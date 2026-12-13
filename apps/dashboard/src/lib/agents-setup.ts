@@ -1,6 +1,6 @@
 /**
  * Whether an agent can run on a machine now (docs/code/agents.md, "Providers"), the one answer
- * the machine card, a project's actions, the launcher and the folded projects all give: a
+ * the machine card, a project's actions and the launcher all give: a
  * machine with no provider installed, or none logged in, can hold projects but can't run an
  * agent, and says what to do next instead of offering a launch that fails.
  */

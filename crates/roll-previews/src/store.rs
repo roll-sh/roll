@@ -7,6 +7,9 @@ use crate::settings::Settings;
 use crate::{Activity, Desired, Error, Kind, Mode, Preview, Resource, ResourceState, Result, Service, ServiceState, State};
 use code_sql::{Conn, Db, OptionalExtension, Target, params};
 
+mod reseal;
+pub use reseal::Resealed;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS settings (
     project_id TEXT PRIMARY KEY,
@@ -612,6 +615,11 @@ CREATE TABLE IF NOT EXISTS page_uploads (
     at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS page_uploads_counted ON page_uploads (preview_id, counted, at);
+-- Where the reseal after a deployment-key rotation is, one row per current key (`reseal.rs`).
+CREATE TABLE IF NOT EXISTS reseal_cursors (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS note_drafts (
     preview_id TEXT NOT NULL,
     token TEXT NOT NULL,
@@ -1186,6 +1194,8 @@ pub struct Store {
     /// Bumped after a write that may have recorded an event, on this node: wakes the followers
     /// waiting on [`Store::wait_events`] at once (another node's events are read on a short timer).
     events_tick: tokio::sync::watch::Sender<u64>,
+    /// This node's reseal heartbeat (`store/reseal.rs`), started with the sealer, rotating or not.
+    reseal_heartbeat: std::sync::OnceLock<roll_keyring::reseal::Heartbeat>,
 }
 
 const COLUMNS: &str = "id, project_id, slug, repo, change_id, branch, number, title, github_pr, head, trusted, desired, state, error, attempts, \
@@ -1309,8 +1319,23 @@ fn checkpoints_fit(others: &[String], steps: &[crate::flows::FlowStep]) -> Resul
     Ok(())
 }
 
+/// What a flow's typed values are sealed to, before each one's step and field.
+fn flow_aad(project: &str, flow: &str) -> String {
+    format!("preview-flow:{project}:{flow}")
+}
+
 fn flow_value_aad(project: &str, flow: &str, step: usize, sel: &str) -> String {
-    format!("preview-flow:{project}:{flow}:{step}:{sel}")
+    flow_step_aad(&flow_aad(project, flow), step, sel)
+}
+
+/// One typed value's, after its flow's [`flow_aad`].
+fn flow_step_aad(flow: &str, step: usize, sel: &str) -> String {
+    format!("{flow}:{step}:{sel}")
+}
+
+/// What a pasted value in a project's rules is sealed to: the project, its scope and its name.
+fn rules_aad(project: &str, scope: &str, name: &str) -> String {
+    format!("preview-rules:{project}:{scope}:{name}")
 }
 
 fn session_aad(preview: &str, id: &str) -> String {
@@ -1699,7 +1724,7 @@ impl Store {
         if !db.has_column("shares", "last_at")? {
             db.add_column("shares", "last_at", "INTEGER")?;
         }
-        let store = Store { db, rates: Rates::default(), signing: std::sync::OnceLock::new(), sealer: std::sync::OnceLock::new(), events_tick: tokio::sync::watch::channel(0).0 };
+        let store = Store { db, rates: Rates::default(), signing: std::sync::OnceLock::new(), sealer: std::sync::OnceLock::new(), events_tick: tokio::sync::watch::channel(0).0, reseal_heartbeat: std::sync::OnceLock::new() };
         // Rules stored before the column: derived once, here.
         if derive {
             store.rederive_egress_watch()?;
@@ -1735,7 +1760,7 @@ impl Store {
     /// (`github.login.steps`) are sealed whole the same way where one types a value of its own;
     /// steps of nothing but `$NAME`s stay as they are.
     fn rules_values(&self, project: &str, mut s: Settings, open: bool) -> Result<Settings> {
-        let aad = |scope: &str, name: &str| format!("preview-rules:{project}:{scope}:{name}");
+        let aad = |scope: &str, name: &str| rules_aad(project, scope, name);
         let each = |scope: &str, vars: &mut std::collections::BTreeMap<String, String>| -> Result<()> {
             for (k, v) in vars.iter_mut() {
                 if crate::settings::is_reference(v) {
@@ -1805,6 +1830,7 @@ impl Store {
         if self.sealer.set(sealer).is_err() {
             return Ok(());
         }
+        self.start_reseal_heartbeat();
         let settings: Vec<(String, String)> = self.db.read(|c| c.query("SELECT project_id, json FROM settings", (), |r| Ok((r.get(0)?, r.get(1)?))))?;
         let vars: Vec<(String, String)> = self.db.read(|c| c.query("SELECT id, vars FROM previews WHERE vars IS NOT NULL AND vars NOT LIKE 'v1:%'", (), |r| Ok((r.get(0)?, r.get(1)?))))?;
         let mut rules = Vec::new();
@@ -4054,7 +4080,7 @@ impl Store {
             return Ok(k.clone());
         }
         let mut raw = [0u8; 32];
-        getrandom::fill(&mut raw).expect("system randomness");
+        roll_crypto::random(&mut raw);
         let fresh = hex::encode(raw);
         let Some(sealer) = self.sealer.get() else {
             // A key from before in the clear goes.
@@ -5182,7 +5208,7 @@ impl Store {
             Some(s) => s,
             None => {
                 let mut key = [0u8; 32];
-                getrandom::fill(&mut key).map_err(|e| Error::Internal(e.to_string()))?;
+                roll_crypto::random(&mut key);
                 let fresh = sealer.seal(&replay_asset_key_aad(id), &base64::engine::general_purpose::STANDARD.encode(key));
                 self.db.write(|c| c.execute("INSERT INTO replay_asset_keys (preview_id, sealed) VALUES (?, ?) ON CONFLICT (preview_id) DO NOTHING", params![id, fresh]).map_err(Error::from))?;
                 read()?.ok_or_else(|| Error::Internal("no replay asset key".into()))?
@@ -6364,7 +6390,7 @@ fn team_access(c: &code_sql::Conn<'_>, project: &str) -> Result<bool> {
 pub(crate) fn new_token() -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut b = [0u8; 24];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     b.iter().map(|x| ALPHABET[(x & 31) as usize] as char).collect()
 }
 

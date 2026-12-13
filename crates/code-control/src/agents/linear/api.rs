@@ -134,14 +134,14 @@ async fn status(State(code): S, caller: Caller, Path(owner): Path<String>) -> Re
 
 fn random_b64(bytes: usize) -> String {
     let mut b = vec![0u8; bytes];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
 }
 
 /// A dashboard path to come back to: `/…`, not `//…` (another host), one line.
 fn return_path(v: Option<&Value>) -> Result<String> {
     let p = match v {
-        None | Some(Value::Null) => return Ok("/dashboard".into()),
+        None | Some(Value::Null) => return Ok("/dashboard/agents/settings/owner".into()),
         Some(Value::String(s)) => s.trim().to_string(),
         Some(_) => return Err(Error::Invalid("return_to is a path".into())),
     };
@@ -235,7 +235,7 @@ fn back(code: &Code, path: &str, outcome: &str, reason: Option<&str>) -> Respons
 async fn callback(State(code): S, Q(q): Q<Callback>) -> Result<Response> {
     let Some(state) = q.state.filter(|s| !s.is_empty() && s.len() <= 200) else { return Err(Error::Invalid("no state".into())) };
     let Some(st) = store::take_state(code.db.sql(), &hash_token(&state))? else {
-        return Ok(back(&code, "/dashboard", "error", Some("the install link expired or was used: start again")));
+        return Ok(back(&code, "/dashboard/agents/settings/owner", "error", Some("the install link expired or was used: start again")));
     };
     if let Some(e) = q.error {
         return Ok(back(&code, &st.return_to, "error", Some(&format!("Linear: {e}"))));

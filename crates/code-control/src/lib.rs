@@ -144,6 +144,9 @@ pub struct Config {
     pub ci_runs: ci::RunsConfig,
     /// CI runners' leases and waits (docs/code/ci-runners.md).
     pub ci_runners: ci_runners::RunnerConfig,
+    /// The most of a branch's own commits a merge base walk reads ([`review::MergeBase::TooFar`]
+    /// past it).
+    pub merge_base_walk: usize,
 }
 
 /// What `Debug` shows for a key, a token or a secret.
@@ -184,6 +187,7 @@ impl std::fmt::Debug for Config {
             ci_retry,
             ci_runs,
             ci_runners,
+            merge_base_walk,
         } = self;
         f.debug_struct("Config")
             .field("home", home)
@@ -217,6 +221,7 @@ impl std::fmt::Debug for Config {
             .field("ci_retry", ci_retry)
             .field("ci_runners", ci_runners)
             .field("ci_runs", ci_runs)
+            .field("merge_base_walk", merge_base_walk)
             .finish()
     }
 }
@@ -319,6 +324,7 @@ impl Config {
             ci_retry: ci::Retry::default(),
             ci_runs: ci::RunsConfig::default(),
             ci_runners: ci_runners::RunnerConfig::default(),
+            merge_base_walk: review::MAX_MERGE_BASE_WALK,
         }
     }
 }
@@ -595,7 +601,9 @@ pub struct Code {
     /// `.roll/review.yaml` and CODEOWNERS per repo, at the default head they were read at.
     pub(crate) review_configs: Mutex<HashMap<String, Arc<review::ReviewConfig>>>,
     /// What review rules need to know about a change's diff, per (repo, merge base, head).
-    pub(crate) review_facts: Cache<(String, Option<ChangesetId>, ChangesetId), Arc<review::rules::Facts>>,
+    pub(crate) review_facts: Cache<(String, review::MergeBase, ChangesetId), Arc<review::rules::Facts>>,
+    /// This node's reseal heartbeat (`reseal.rs`), while it runs.
+    _reseal_heartbeat: Option<roll_keyring::reseal::Heartbeat>,
     /// The secrets a change's added lines hold, per (repo, head), with the merge base they were
     /// found from (`leaks.rs`).
     pub(crate) leak_facts: Cache<(String, ChangesetId), (Option<ChangesetId>, secret_leaks::Leaks)>,
@@ -715,6 +723,8 @@ impl Code {
         let (events, _) = broadcast::channel(4096);
         let ai = ai::Ai::new(&config);
         kept::seal_at_rest(&db, ai.sealer.as_ref())?;
+        // Every node says which key it seals with, rotating or not.
+        let reseal_heartbeat = reseal::start_heartbeat(&db, ai.sealer.as_ref());
         let git_budget = code_git::ServerConfig {
             memory_budget_bytes: config.git_memory_budget_bytes,
             max_request_memory_bytes: config.git_max_request_memory_bytes,
@@ -755,6 +765,7 @@ impl Code {
             objects: objects.clone(),
             review_configs: Mutex::new(HashMap::new()),
             review_facts: Cache::new(16_384),
+            _reseal_heartbeat: reseal_heartbeat,
             leak_facts: Cache::new(16_384),
             env_facts: Cache::new(16_384),
             validity_facts: Arc::new(Cache::new(16_384)),
@@ -879,7 +890,8 @@ impl Code {
     /// the app, even on an open local daemon: apps are scoped to the repos they're installed on.
     pub fn caller(&self, token: Option<&str>) -> Result<Caller> {
         let token = token.map(str::trim).filter(|t| !t.is_empty());
-        // An agent machine's grant only opens git, for its one repo (`agents/code.rs`).
+        // Machine grants open only git and the clone snapshot. Those handlers
+        // check the repo directly via agents::grant, never as a general Caller.
         if token.is_some_and(|t| t.starts_with(agents::GRANT_PREFIX)) {
             return Err(Error::Unauthorized);
         }
@@ -1026,14 +1038,14 @@ fn constant_eq(a: &[u8], b: &[u8]) -> bool {
 pub(crate) fn new_id(prefix: &str) -> String {
     const ALPHABET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     let mut b = [0u8; 14];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     let s: String = b.iter().map(|x| ALPHABET[(*x as usize) % ALPHABET.len()] as char).collect();
     format!("{prefix}_{s}")
 }
 
 pub(crate) fn new_token() -> String {
     let mut b = [0u8; 24];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     format!("rlc_{}", hex::encode(b))
 }
 

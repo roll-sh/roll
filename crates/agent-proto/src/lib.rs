@@ -3046,8 +3046,8 @@ pub enum RelayFrame {
 
 /// A short-lived credential for one roll code repository, minted by the relay for the command
 /// it comes with (docs/code/agents.md, "Agents in roll code"). It opens git for that repository
-/// alone (fetch, and push with `write`) as `agent:<machine name>`, never the HTTP API, and stops
-/// working when it expires or the machine is revoked. The daemon only keeps it in memory.
+/// alone (fetch, and push with `write`) as `agent:<machine name>`, plus that repo's clone
+/// snapshot. It expires on a timer or machine revocation. The daemon only keeps it in memory.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeGrant {
     pub repo: RepoRef,

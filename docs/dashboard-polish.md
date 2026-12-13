@@ -1559,15 +1559,224 @@ Left, ranked on Next: a sweep of release files left by a dropped upload or crash
 by tag and name (`/releases/download/<tag>/<name>`, `latest`), `Range` and a checksum; uploads with
 progress, cancel and a leave guard; a token reader's large private download held in memory.
 
+A release file's row now comes before its bytes and goes after them (`state`: uploading, ready,
+deleting): a dropped upload or a crash leaves a row, which the repo's next upload sweeps with its
+object after an hour, never an object no row names. Two uploads of one name no longer both store
+their bytes before one loses (#2584).
+
+## Release files: links that stay, resumes and a checksum (#2587)
+
+GitHub's release files have a link that never changes (`/releases/download/<tag>/<name>`, and
+`/releases/latest/download/<name>` for whatever is newest), a SHA-256 beside each one, and
+downloads that resume. roll's had none of the three: a file's link held its id, so an install
+script had to look the release up first, and a download that broke started over.
+
+- `GET /releases/download/{tag}/{name}` and `/releases/latest/download/{name}` serve a release's
+  file by its tag (which may hold `/`) and name; a draft's only for its writers. The release card
+  links each file that way, so a copied link keeps working.
+- Each file keeps the SHA-256 of its bytes, hashed as they stream in (`digest`, as GitHub names
+  it), shown with a copy button beside the file.
+- Downloads answer one `Range` (206, 416 past the end), `If-Range`, and `If-None-Match` (304)
+  against an ETag that is the file's SHA-256. Only downloads from the first byte count.
+
+## Uploads you can watch and stop (#2589)
+
+A release file went up with nothing but "Uploading…" on a disabled button: a 2 GiB file gave no
+sign of how far it was, there was no way to stop it, and closing the tab dropped it silently.
+
+- Each file shows its name (which of how many), a bar and how many bytes are up; Cancel stops it
+  and the files after it, and keeps the ones already up (the server drops the partial one).
+- Closing the tab while a file goes up asks first. Moving to another page in roll lets it finish:
+  it's on the release when you come back.
+- The upload goes through XHR, which reports progress (fetch can't), with the same session, token
+  and CSRF header as before.
+
+## A token reader's download, written as it comes (#2591)
+
+A plain link carries a session's cookie, never a token, so a browser that reads a private repo with
+a token fetched the file itself and held all of it in memory before saving (up to 2 GiB), with no
+sign of how far it was.
+
+- Where the browser can write a file as its bytes come (Chromium's save picker), the download asks
+  where to save it and writes it there as it streams, never held whole. Other browsers still save
+  from memory. The answer comes first, so a refusal (401, 404) never makes a file; closing the
+  picker cancels, and one that fails midway is discarded.
+- The link shows a percentage while it goes, from the answer's length.
+- A signed download link (GitHub's way) was weighed and left: it's a new credential in URLs to
+  serve token readers alone (sessions stream natively through the plain link). The save logic
+  stays a static import: a lazy chunk makes every page heavier on the weight check, not lighter.
+
+## A private repo's bytes stay out of shared caches (#2592, #2594)
+
+The fourteenth review found it. Cloudflare sits in front of api.roll.sh and caches by a URL's
+extension, with no cookie in its key. roll code's answers mostly set no `Cache-Control`, and a blob
+at a full changeset id said `public, max-age=31536000, immutable` whatever the repo. So a private
+repo's `…/archive/v1.zip`, `…/blame/main/app.js`, release file or immutable blob, read once with a
+session, could be served from the edge to anyone asking the same URL.
+
+- Every roll code answer without its own `Cache-Control` now says `private, no-cache` (one layer
+  on the router, so a new route can't forget it).
+- A private repo's blob at a full changeset id is `private, max-age=31536000, immutable`; only a
+  public repo's is `public`.
+- The dashboard's own pages had it too, and that one was live (the watchdog saw a `HIT` on
+  roll.sh): `start.ts` now gives every page and server function `private, no-cache` (#2594). A
+  cached page held no private file: server rendering reads repos anonymously, and a private
+  repo's pages read in the browser. What leaked was the shell, a signed-in hint and the CSP nonce.
+- Other products behind api.roll.sh have the same exposure where a path ends in a name a person
+  chose (a bucket's object through the control plane, for one). That's their threads' to fix, and
+  the watchdog was told.
+
+## The fourteenth review's bugs in release files (#2596)
+
+- The sweep took any upload still streaming after an hour (a 2 GiB file on a slow line) when
+  another upload to the repo ran it: the file failed at its last byte. An upload is live on its
+  node while its bytes come, and the sweep leaves it alone.
+- A delete whose object delete failed kept the file's name and its place in the limits, so the
+  same name couldn't go up again, and nothing tried the delete again unless an hour passed and
+  someone uploaded. A 'deleting' row now gives up its name and place at once, and the next upload
+  finishes it.
+- A HEAD (`curl -I`) and a request for one byte each counted as a download and opened the object.
+  Only a download of the whole file counts, and a HEAD opens nothing.
+- A file too big was refused only after its bytes came (a 3 GiB file uploaded for minutes, then
+  failed as a network error). `Content-Length` is checked first, against the file's limit and the
+  repo's room, and the page refuses a file over 2 GiB before sending it.
+- One refused file stopped the rest of a batch, and the error didn't say which. Each file goes on
+  its own now, and the error names each one that failed. Edit and Delete wait while files go up.
+- Checked and not a bug: the inbox's unread count can't count a row whose subject is gone, as
+  changes and issues are only deleted with their repo, which deletes its inbox rows.
+
+## Reviews in the inbox (#2602)
+
+The fourteenth review's first completeness gap: GitHub's inbox is where "review requested" and a
+reviewer's verdict arrive, and roll's inbox had neither (the inbox page lists the pull requests
+waiting on you at its top, but nothing counted or kept them).
+
+- Asking a person for a review writes their row (`review_requested`, from whoever asked; never
+  for asking yourself, and only for a person who reads the repo), in the request's own write.
+- A review given on roll of a pull request you opened writes your row (`reviewed`, from the
+  reviewer: a person, a bot, or roll's own reviewer). A review synced from GitHub or another host
+  told you there, so it writes none.
+- An unread review request isn't overwritten by a later reply. The filter has Review requests, and
+  Your pull requests takes reviews too.
+
+## Release files past 100 MB on roll cloud (#2597)
+
+Cloudflare in front of api.roll.sh refuses a request body over 100 MB, so on roll cloud a release
+file over that never went up, whatever the 2 GiB limit said: the browser saw a refusal with no
+CORS headers and showed "roll couldn't be reached".
+
+- A file over 64 MiB now goes up in parts: `POST …/assets/uploads` holds its name and size in the
+  limits, each part is its own `PUT …/parts/{n}` (any order, sent again if it failed), and
+  `POST …/complete` checks every part is there at its length and lists the file. Each part is its
+  own object; downloads stream the parts in turn, ranges across them included.
+- The dashboard sends the parts one after another, sends a part again twice when roll couldn't be
+  reached, shows the whole file's progress, and deletes a file it stopped or that failed, so the
+  name is free again (a file still going up may be deleted now).
+- The SHA-256 is carried part to part while they come in order, so finishing reads nothing again
+  inside Cloudflare's 100-second answer limit. Out of order, finishing reads the parts once.
+- Each part renews the file's hour before the sweep may take it, so a slow upload in parts is
+  safe however long it takes, as long as a part arrives each hour.
+
+## `roll code release` (#2603)
+
+GitHub's `gh release` is how CI publishes a build: roll had no command for releases, so a script
+had to call the API with curl, and nothing checked a download's bytes.
+
+- `roll code release list|view|create|upload|download|delete|delete-file`. `create` takes the
+  notes from `-n`, a file or stdin, a target for a new tag, draft and prerelease, and files.
+- A file past 64 MiB goes up in parts (#2597), a part sent again twice when roll can't be reached;
+  one that fails is deleted so its name is free.
+- `download` takes the latest release or a tag and `--pattern` (`*`), checks each file's SHA-256
+  against the release's `digest` before it's renamed into place, and never writes over a file
+  without `--clobber`.
+
+## Generated release notes (#2607)
+
+GitHub's release form has Generate release notes: the pull requests merged since the previous
+release, who made each, and first-time contributors. roll's form left the notes to be typed.
+
+- `POST /releases/notes {tag, target?, previous?}` walks first-parent history from the tag (or
+  where it'd be made) back to the previous release's tag, and lists the pull requests that landed
+  there, newest first, each with who landed it and its number; then what landed without a pull
+  request (at most 50 by name); then the people whose first pull request it is, and the range. It
+  looks back at most 1,000 changesets and says so when it stops short. Nothing is stored.
+- The form's Generate notes button puts them after whatever is written already.
+
+## Watching a repo's releases (#2610)
+
+GitHub's Watch → Releases puts each new release of a repo in your notifications, the way people
+follow a tool they depend on. roll had nothing that told anyone of a release.
+
+- Watch releases on a repo's Releases page (anyone signed in who reads it). Each release
+  published (made so, or a draft published) writes a `released` row to each watcher's inbox, in
+  the publishing write, never to whoever published it; a watcher who no longer reads the repo
+  gets none. The newest 1,000 watchers are told.
+- The inbox shows a release by its tag, opens its page, and has a Releases filter. A release row
+  has no mute: unwatching is that.
+
+## Subscribing to a pull request or issue (#2617)
+
+GitHub's sidebar lets anyone Subscribe to a thread they haven't taken part in. roll's only had
+Mute: to follow a pull request you had to comment on it.
+
+- A pull request's and an issue's Notifications are three choices: Participating (the default:
+  mentions, replies where you took part, what happens to it), All activity (subscribed: every
+  comment there, and its landing or closing), Mentions only (muted). Subscribing unmutes and
+  muting unsubscribes.
+- `PUT|DELETE …/subscription`, and `GET …/mute` answers `subscribed` too. A subscriber hears of a
+  comment after the conversation's people, within the same 100, and of a pull request landing or
+  closing as `subscribed` ("A pull request you subscribe to landed").
+
+## The fifteenth review (#2631)
+
+A read-only review of release files in parts, the release CLI, generated notes, watching
+releases, reviews in the inbox and subscriptions found no authorization leak. It did find these,
+fixed here:
+
+- A part retried while its first try was still arriving could land after the file was finished and
+  delete a part of it, leaving a listed file whose download broke midway. Finishing now marks the
+  file 'completing' and waits while any part is going up (409 `parts_in_flight`), and a part only
+  ever deletes its bytes when the file is gone. The count of a file's requests going on was a set,
+  so two parts at once let the first to finish clear the other's hold; it's a count now.
+- A part sent twice, or two at once, could leave a digest of bytes that aren't the stored ones; one
+  that failed threw the carried hash away, so finishing read 2 GiB again inside Cloudflare's 100
+  seconds. Such parts now taint the carried hash (finishing reads the parts once), and a failed
+  part leaves it as it was.
+- Generated notes started at the newest release by date. A hotfix released from a branch isn't in
+  main's history, so the notes listed up to 1,000 changesets and said the hotfix was "further
+  back". They start at the nearest release in the tag's own history; asking for one outside it is
+  a 422.
+- A release deleted or made a draft again left its watchers' inbox rows: the badge counted rows
+  the list hid. They go with it now.
+- The 1,000 watchers told were the newest 1,000 watch rows, read access checked after: watchers
+  past them, or ones who lost access, crowded out readers. Watchers are paged until 1,000 readers.
+- A release file named `D:evil.exe`, `CON` or `file:stream` was accepted; on Windows a download
+  saved under it could land outside its folder or on a device. Such names are refused.
+- Subscribers heard nothing of comments on the diff (the diff's own thread people did); a person
+  asked for a review heard nothing more after the request. Both hear now: diff comments reach
+  subscribers, and asking subscribes the reviewer unless they muted it.
+
+## Release clients that finish what they start (#2633)
+
+The fifteenth review's client half:
+
+- `roll code release create` with files makes a draft, uploads, then publishes, so watchers,
+  webhooks and `latest/download/<name>` see the release only once its files are there. A failed
+  upload leaves a draft (the error says how to finish it), not a release a rerun can't make.
+  `--generate-notes` puts generated notes after any given, and `roll code release publish`
+  publishes a draft.
+- An upload answered 429, 502, 503 or 504, or that never got an answer, is sent again up to three
+  times, waiting longer each time (`Retry-After` honoured in the CLI), in the dashboard and the
+  CLI, a part or a whole file alike. One busy answer no longer loses a 2 GiB upload.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The thirteenth review's rest**: release files' orphan sweep; downloads by tag and name with
-   `Range` and a checksum; upload progress and cancel; large private downloads by token streamed.
+1. **The fourteenth review's rest**: MCP tools for files; replacing or renaming a file.
 2. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
-   - Completeness: generated release notes, a tag picker; the inbox live while it's open (it
+   - Completeness: a tag picker; the inbox live while it's open (it
      reads again on coming back to the tab); cards for scripts Geist lacks.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
@@ -1579,7 +1788,10 @@ Ranked by what a person notices first. The top item is in progress.
 4. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-5. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+5. Left as they are, with the reasons: a published release's watchers are told inside the
+   publishing write (at most 1,000 rows, each a select and an upsert: bounded, and the rows can't
+   miss the release); a release published, made a draft and published again tells its watchers
+   again (its rows went when it became a draft); secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks

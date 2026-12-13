@@ -18,8 +18,8 @@ CLIPPY_PKGS=("${PKGS[@]:0:${#PKGS[@]}-2}")
 # The web part, the same in both gates and sharing one stamp: typecheck (TypeScript 7, ~3 s; Vite's
 # build doesn't type check, so this is the only check), the dashboard's vitest and the desktop's.
 WEB_PATHS=(apps/dashboard/src apps/dashboard/test apps/dashboard/package.json apps/dashboard/vite.config.ts apps/dashboard/vitest.config.mts apps/dashboard/tsconfig.json
-           apps/desktop/src apps/desktop/test apps/desktop/package.json apps/desktop/tsconfig.json
-           packages/brand/src packages/brand/package.json pnpm-lock.yaml scripts/typecheck.mjs scripts/lib/gate.sh)
+           apps/desktop/src apps/desktop/test apps/desktop/package.json apps/desktop/tsconfig.json apps/desktop/vitest.config.ts
+           packages/brand/src packages/brand/package.json package.json pnpm-workspace.yaml pnpm-lock.yaml scripts/typecheck.mjs scripts/lib/gate.sh)
 
 gate_force=0
 mkdir -p "$TARGET"
@@ -40,9 +40,7 @@ web_tests() {
   local h
   h=$(hash_of "${WEB_PATHS[@]}")
   if stale "$TARGET/.test-web.hash" "$h"; then
-    pnpm typecheck
-    pnpm --filter dashboard test
-    pnpm --filter @roll/desktop test
+    pnpm test:web
     echo "$h" > "$TARGET/.test-web.hash"
   else
     echo "$1: typecheck, dashboard and desktop tests unchanged since their last green run; skipping them (--force to run anyway)"
@@ -51,13 +49,20 @@ web_tests() {
 
 # rust_tests <gate name> <cargo target selection…>: builds the selected test targets of the package
 # set in one cargo call, lints the package set (`RUST_CLIPPY=0` skips it), then runs the binaries
-# the caller's `test_args pkg name kind` accepts, side by side: at most ROLL_TEST_JOBS at once (half
-# the cores), the slowest of the last run first. `test_args` sets ARGS (the binary's arguments) and
+# the caller's `test_args pkg name kind` accepts, side by side: at most ROLL_TEST_JOBS at once,
+# the slowest of the last run first. `test_args` sets ARGS (the binary's arguments) and
 # returns non-zero to skip a binary (a target of the same name in another package, say). Clippy
 # runs first, not alongside: tests with real timeouts went red on a loaded machine when it did.
 rust_tests() {
   local gate=$1
   shift
+  # These binaries run outside cargo. Bound both levels of parallelism:
+  # libtest otherwise gives each concurrent binary the whole machine.
+  local jobs=${ROLL_TEST_JOBS:-2}
+  if [[ ! $jobs =~ ^[1-9][0-9]*$ ]]; then
+    echo "$gate: ROLL_TEST_JOBS must be a positive integer" >&2
+    return 2
+  fi
   local list
   list=$(cargo test --no-run --message-format=json-render-diagnostics "${PKGS[@]}" "$@" |
     jq -r 'select(.reason == "compiler-artifact" and .executable != null and .profile.test) | [(.manifest_path | split("/")[-2]), .target.name, .target.kind[0], .executable] | @tsv')
@@ -65,8 +70,7 @@ rust_tests() {
   if [[ ${RUST_CLIPPY:-1} == 1 ]]; then
     cargo clippy "${CLIPPY_PKGS[@]}" --all-targets -- -D warnings || clippy=1
   fi
-  local times=$TARGET/.test-times-$gate logs half=$(( $(nproc 2>/dev/null || sysctl -n hw.ncpu) / 2 ))
-  local jobs=${ROLL_TEST_JOBS:-$(( half > 4 ? half : 4 ))}
+  local times=$TARGET/.test-times-$gate logs
   logs=$(mktemp -d "${TMPDIR:-/tmp}/roll-$gate-tests.XXXXXX")
   touch "$times"
   local names=() pkg name kind exe
@@ -74,7 +78,7 @@ rust_tests() {
     ARGS=()
     test_args "$pkg" "$name" "$kind" || continue
     while (( $(jobs -rp | wc -l) >= jobs )); do wait -n || true; done
-    (s=$(date +%s%N) rc=0; cd "crates/$pkg" && "$exe" "${ARGS[@]}" || rc=$?
+    (s=$(date +%s%N) rc=0; cd "crates/$pkg" && RUST_TEST_THREADS=${RUST_TEST_THREADS:-2} "$exe" "${ARGS[@]}" || rc=$?
      echo "$rc $(( ($(date +%s%N) - s) / 1000000 ))" > "$logs/$pkg-$name.rc") > "$logs/$pkg-$name.log" 2>&1 &
     names+=("$pkg-$name")
   done < <(while IFS=$'\t' read -r pkg name kind exe; do
@@ -95,7 +99,8 @@ rust_tests() {
     if [[ $rc != 0 ]]; then
       failed=1
       echo "$gate: $n failed:" >&2
-      grep -E -A4 '^---- |panicked at' "$logs/$n.log" | head -n 60 >&2
+      # Drain the log under pipefail so a long panic list doesn't abort reporting with SIGPIPE.
+      { grep -E -A4 '^---- |panicked at' "$logs/$n.log" || true; } | sed -n '1,60p' >&2
       tail -n 15 "$logs/$n.log" >&2
       # The whole log outlives the run: a failure that doesn't repeat is read from it.
       mkdir -p "$TARGET/failed-logs" && cp "$logs/$n.log" "$TARGET/failed-logs/$gate-$n.log" &&

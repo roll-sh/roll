@@ -1,17 +1,19 @@
 import { Plus, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { appsApi, type Deployment } from "@/lib/apps-api";
-import { deployFunction, ENTRIES, functionProblem, MAX_FILES, nameProblem, STARTER, type FunctionFile } from "@/lib/apps-function";
+import { deployFunction, ENTRIES, functionProblem, MAX_FILES, nameProblem, SCHEDULED, STARTER, type FunctionFile } from "@/lib/apps-function";
 import { input, LoadError, panel, primary } from "../ui";
 import { CodeArea } from "./code-area";
 import { BuildLog } from "./deployments";
+import { FunctionLog, SendRequest } from "./function-tools";
 
 /**
  * A function's Code tab (Railway Functions, Cloud Run's inline editor): its files in a plain
- * editor; Save uploads them as `roll up` would and deploys them, and the deploy's build log
- * follows below, as on Deployments.
+ * editor; Save uploads them as `roll up` would and deploys them. Under it, a request to send it
+ * (a function on a schedule has its runs instead), and the deploy's build log with its runtime
+ * log beside it.
  */
-export function FunctionCode({ service, env, latest, onSaved }: { service: string; env: string; latest: Deployment | null; onSaved: () => void }) {
+export function FunctionCode({ service, env, latest, scheduled, onSaved }: { service: string; env: string; latest: Deployment | null; scheduled: boolean; onSaved: () => void }) {
   const [files, setFiles] = useState<FunctionFile[] | null>(null);
   const [saved, setSaved] = useState("");
   const [open, setOpen] = useState("");
@@ -27,7 +29,8 @@ export function FunctionCode({ service, env, latest, onSaved }: { service: strin
     appsApi.functionFiles(service, env).then(
       (r) => {
         if (!live) return;
-        const f = r.files.length ? r.files : STARTER;
+        // None yet, or a service just turned into a function (its older uploads aren't one's).
+        const f = r.files.length ? r.files : scheduled ? SCHEDULED : STARTER;
         setFiles(f);
         setSaved(r.files.length ? JSON.stringify(f) : "");
         setOpen(f.find((x) => ENTRIES.includes(x.path))?.path ?? f[0]!.path);
@@ -37,7 +40,7 @@ export function FunctionCode({ service, env, latest, onSaved }: { service: strin
     return () => {
       live = false;
     };
-  }, [service, env, reload]);
+  }, [service, env, reload, scheduled]);
 
   if (loadError) return <LoadError what="its files" error={loadError} onRetry={() => setReload((n) => n + 1)} className="" />;
   if (!files) return <div className={`${panel} h-[420px] animate-pulse motion-reduce:animate-none`} />;
@@ -50,8 +53,10 @@ export function FunctionCode({ service, env, latest, onSaved }: { service: strin
     setError(null);
     setBusy(true);
     try {
-      await deployFunction(service, env, files);
-      setSaved(JSON.stringify(files));
+      // A package.json written for its imports joins its files (and says so in the build log).
+      const sent = (await deployFunction(service, env, files)).files;
+      setFiles(sent);
+      setSaved(JSON.stringify(sent));
       onSaved();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -126,9 +131,19 @@ export function FunctionCode({ service, env, latest, onSaved }: { service: strin
         <CodeArea key={current.path} value={current.text} onChange={edit} onSave={() => void save()} label={current.path} className="h-[420px]" />
       </section>
       <p className="text-[12px] text-muted">
-        {error ? <span className="text-danger">{error}</span> : <>Saving uploads its files and deploys them to {env}. It answers every path with index.ts&apos;s default export; keys go in Variables, read from process.env.</>}
+        {error ? (
+          <span className="text-danger">{error}</span>
+        ) : (
+          <>
+            Saving uploads its files and deploys them to {env}. {scheduled ? "Each run on its schedule calls index.ts's default export once (its runs are on Jobs)" : "It answers every path with index.ts's default export"}; keys go in Variables, read from process.env. Imports without a package.json get one, each at its latest.
+          </>
+        )}
       </p>
-      {latest && <BuildLog key={latest.id} service={service} env={env} d={latest} />}
+      {!scheduled && <SendRequest service={service} env={env} />}
+      <div className="grid gap-5 xl:grid-cols-2">
+        {latest && <BuildLog key={latest.id} service={service} env={env} d={latest} />}
+        <FunctionLog service={service} env={env} scheduled={scheduled} />
+      </div>
     </div>
   );
 }

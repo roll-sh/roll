@@ -156,6 +156,7 @@ fn what_a_disconnect_stops() {
         (es, "POST", "/_ingest/pipeline/p/_simulate"),
         (es, "DELETE", "/_search/scroll"),
         (es, "DELETE", "/_pit"),
+        (es, "POST", "/_sql/close"),
         (os, "POST", "/_plugins/_ml/models/m/_predict"),
     ];
     for (d, m, uri) in stops {

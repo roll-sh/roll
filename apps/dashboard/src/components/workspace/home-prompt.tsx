@@ -10,7 +10,7 @@ import { threadsOf } from "./agents";
 
 /**
  * "What should the agents get done?" on Home: the agents' prompt bar, reachable before the canvas
- * is open. Sending puts the goal in that bar and opens the agents over the page (lib/agents-compose
+ * is open. Sending puts the goal in that bar and opens the agents page (lib/agents-compose
  * `composeGoal`), where the project and the model show before anything starts. `ideas` are goals
  * that fit what the workspace holds; one fills the box, never sends.
  */

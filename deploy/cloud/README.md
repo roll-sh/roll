@@ -68,6 +68,43 @@
   until set. The fleet rolled onto `roll-cloud:480` with no canary, 3/3 healthy, every alarm OK.
   With the new alarm the preflight turns zone rebalancing back on (#1815), and deploys no longer
   wait out instances without a node or settle the canary first.
+- **Swaps leave the system database no room** (2026-12-13, 82791e48b, after be099b2b4: the same
+  failure twice). The swap went out (09:00 UTC); at 09:02 one node failed its health checks
+  without logging a warning (code's p99 183 s at 09:03), ECS started a replacement, the watch saw a
+  node gone and swapped back, and the build before couldn't start on a node (`exited with 1 before
+  it served`). `diagnose`'s node warnings (#2625) say why that start failed: the replacement got
+  `postgres 53300: remaining connection slots are reserved` (09:05:33). Each rolld process may hold
+  `SystemDbConnections` (7); a swap runs two per node, so three nodes hold 42, the whole budget (50
+  less the superuser reserve and PlanetScale's own), and a replacement or a fourth node goes over.
+  Room needs the user: `SystemDbConnections=6` (its minimum, a stack update: 36 during a swap,
+  room for one more process) or a larger `max_connections` at PlanetScale. Why the node went unhealthy first is roll code's to find (requests forwarded to its
+  owner for repo_3pcmtpfrkyc30t, the large repository of 2026-12-11, filled the other nodes' logs).
+- **A node unhealthy after a swap** (2026-12-13, be099b2b4, issue #2620). It changed only roll
+  apps (#2613; apps isn't among roll.sh's products), swapped (08:10 UTC), and then one node failed
+  its health checks (healthy-nodes 2 of 3 from 08:11, code's p99 30 s at 08:14): ECS started a
+  replacement, the watch saw a node gone and swapped back, and on that node (i-0805547a672eee79b)
+  the build before `exited with 1 before it served`, so the rollback replaced its task (08:19).
+  Neither is a task failure, so `explain` read no node's log and the cause isn't in the issue. It
+  now prints every node's warnings and errors over the window, running or stopped since
+  (#2625). roll code's slowness after #2614 is the code thread's.
+- **Latency rollbacks were roll code's** (2026-12-13, b8ba8539a and ae7f642bf, issue #2612). Both
+  swapped and were rolled back by `roll-cloud-latency` in the watch; "p99 latency by product"
+  (#2581) named code both times (6.5 s from the swap's minute, then 17-23 s). Its GitHub webhook
+  answered only once the work was done or 8 s passed, which held code's p99 over the 2 s line most
+  hours since 2026-12-12; #2614 answers within 1 s (the inbox has every part persisted before it
+  runs). 045ad4266, with it, deployed green at 07:33 and closed #2612. Both failures raised the
+  issue (the first opened it, the second commented).
+- **Private pages in Cloudflare's cache** (2026-12-13, SECURITY). Cloudflare proxies roll.sh and
+  api.roll.sh, caches by file extension when the origin sends no Cache-Control, and keys on the
+  URL, not cookies: `https://roll.sh/<owner>/<repo>/blob/main/app.js` came back `cf-cache-status:
+  HIT` with `max-age=14400`, a dashboard page served from the edge to anyone. roll code's and the
+  dashboard's answers now say what they are (#2592); `zones.json` adds a cache rule in roll.sh's
+  zone, so nothing there is cached at the edge but roll.sh's hashed `/assets/` (`apply.mjs`
+  converges it, after any rule it didn't make; #2593). Applying `zones.json` isn't part of
+  the pipeline: `CLOUDFLARE_API_TOKEN=… node deploy/cloud/cloudflare/apply.mjs --dry-run --stack
+  roll-cloud`, then without `--dry-run`, with a token that also has Cache Rules Edit, and AWS
+  credentials for the stack's outputs (or `--origin-dns`). What's cached already goes with a purge
+  of both hosts (the fleet's token, `roll-cloud/cloudflare-api-token`, has Cache Purge).
 - **A latency alarm in a swap's watch** (2026-12-12, bfc2822aa, issue #2579). The swap went out
   (23:27 UTC) and `roll-cloud-latency` crossed 2000 ms from the minute it began (23:26, up to 4.5 s
   until 23:30), so it swapped back. No node stopped or failed, and the next deploy, b9290a0a5, with
@@ -412,6 +449,27 @@ finish first; mail itself turns on with `MailFrom`.
 3. Turn mail on with a stack update that sets `MailFrom` (e.g. `roll <noreply@roll.sh>`).
 
 ## Deploys
+
+The build job checks ECR before installing the Rust build tools. A matching image
+can take another commit tag. When only the web side changed, `deploy.sh plan`
+looks up the `rust-<key>` and `fetch-rust-<key>` tags on two existing images.
+The key covers the Rust workspace, Cargo configuration, vendored code, compiler,
+build flags, deploy script and workflow. Both immutable digests must resolve.
+Otherwise the job builds with the fleet profile and sccache, then tags the images
+for reuse. The tags expire with their images. A manual push never seeds this cache.
+
+The dashboard's production dependencies are packaged in parallel with Vite.
+They stay in their own image layer, so a route edit reuses them. The image
+stores each client chunk once, alongside the chunks older tabs still need.
+An alias for an existing image uses the original build's asset list and freshness date.
+After the fleet image is pushed, the fetch image, swap release and dashboard assets
+can be prepared in parallel. The deploy still requires the assets and retries a
+missing release. Preflight checks up to four supplied secrets at once. It stops
+if a required version is missing or unreadable. It uses the build IDs already
+resolved from immutable images to find their release manifests. Supervisor reports
+are read in parallel, up to eight at once.
+Only one node switches at a time. Run `bash deploy/cloud/test-deploy.sh` for the
+offline checks of build reuse, upload failures and swap ordering.
 
 Every merge to `main` runs `.github/workflows/deploy.yml`. It runs one deploy at a time; a newer
 merge waits. Once the image is pushed, a deploy is a swap when it can be (below: under a minute,

@@ -25,6 +25,7 @@ mod code;
 mod edge;
 mod isolation;
 mod listen;
+mod cache;
 mod logs;
 mod nosql;
 mod intercept;
@@ -98,6 +99,10 @@ struct Args {
     /// It must be one the host doesn't route (docs/cloud/README.md, "Postgres computes' networks").
     #[arg(long, env = "ROLL_PG_COMPUTE_NETWORKS", default_value = "10.251.0.0/16")]
     pg_compute_networks: pg_control::compute::NetworkPool,
+    /// Probe all three Postgres images on startup. Short-lived development nodes can
+    /// defer this until the first use of an image.
+    #[arg(long, env = "ROLL_PG_LEARN_AT_START", value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, default_value = "true")]
+    pg_learn_at_start: bool,
     /// Postgres' pooled URL: an endpoint named `<id>-pooler` on the proxy's port goes to its
     /// compute's pooler (PgBouncer in roll's compute image, sharing backends between a role's
     /// clients a transaction at a time; docs/postgres/pooled-url.md, "Phase 2b"), and computes on
@@ -1212,7 +1217,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // preflight for `If-None-Match` too), so they sit outside the dashboard's, which would answer
     // that preflight for the dashboard's origins only. `/v1/mcp` itself keeps the dashboard's.
     let card = roll_mcp::card::routes(&access::api_url(&args), &args.web_url, Some(access.clone()));
-    let mut router = auth.cors(router).merge(card).layer(axum::middleware::from_fn(logs::access));
+    // Private unless a product says otherwise (cache.rs): a CDN must never keep a session's answer.
+    let mut router = auth.cors(router).merge(card).layer(axum::middleware::from_fn(cache::private_by_default)).layer(axum::middleware::from_fn(logs::access));
     if let Some(c) = &code {
         router = c.router(router);
     }
@@ -1468,6 +1474,7 @@ async fn start_postgres(args: &Args, home: &std::path::Path, storage: &StorageCo
     config.storage = storage.clone();
     config.tenant_superuser = args.postgres_tenant_superuser.unwrap_or_else(|| !auth::edge());
     config.compute_networks = args.pg_compute_networks;
+    config.learn_answers_at_start = args.pg_learn_at_start;
     if args.pg_pooler {
         config.pooler = Some(pg_control::config::Pooler::default());
         info!("postgres: the pooled URL is on (<endpoint>-pooler)");

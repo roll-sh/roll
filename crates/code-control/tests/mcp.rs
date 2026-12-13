@@ -1460,7 +1460,8 @@ async fn agent_tools_drive_a_machine_like_their_routes() {
     for (owner, name) in [("acme", "agent:bot"), ("eve", "t")] {
         a.req("POST", "/v1/code/owners", Some(json!({ "name": owner, "kind": "org" })), root).await;
         if let Some(handle) = name.strip_prefix("agent:") {
-            a.bot(owner, handle, &[], root).await;
+            a.req("POST", "/v1/code/repos", Some(json!({ "owner": owner, "name": "api" })), root).await;
+            a.bot(owner, handle, &["acme/api"], root).await;
         }
         let (_, t) = a.req("POST", &format!("/v1/code/owners/{owner}/tokens"), Some(json!({ "name": name })), root).await;
         tokens.push(t["token"].as_str().unwrap().to_string());

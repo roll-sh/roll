@@ -403,9 +403,10 @@ document.getElementById("pay").onclick = () => {
 }
 
 /// A kept session's recording has every request its page made as the browser timed it: its own
-/// origin's by path, another host's by its origin and path, never a query; each with its phases
-/// where the browser gave them, and another host's that didn't allow its timing to be read
-/// (`Timing-Allow-Origin`) without any, none made up.
+/// origin's by path, another host's by its origin and path, never a query, and a segment of it that
+/// looks like a credential as `…`; each with its phases where the browser gave them, and another
+/// host's that didn't allow its timing to be read (`Timing-Allow-Origin`) without any, none made
+/// up; and the id of roll's line of it where its answer's `Server-Timing` named one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sessions_recording_has_every_request_its_browser_timed() {
     if !browser_or_skip() {
@@ -418,6 +419,7 @@ setTimeout(async () => {
   await fetch("/data?token=sk_live_page");
   await fetch(far + "/timed?q=sk_live_far");
   await fetch(far + "/untimed?q=sk_live_far");
+  await fetch(far + "/files/s--SIG--/pic.jpg");
 }, 1500);
 setTimeout(async () => {
   const b = window.__rec.take("/");
@@ -439,8 +441,9 @@ setTimeout(async () => {
     };
     let app = axum::Router::new()
         .route("/", axum::routing::get(|| async { axum::response::Html(PAGE) }))
-        .route("/data", axum::routing::get(|| async { "data" }))
+        .route("/data", axum::routing::get(|| async { ([("server-timing", r#"app;dur=1, roll;desc="0123456789abcdef""#)], "data") }))
         .route("/timed", axum::routing::get(far(true)))
+        .route("/files/{sig}/pic.jpg", axum::routing::get(far(false)))
         .route("/untimed", axum::routing::get(far(false)))
         .route(
             "/recorder.js",
@@ -466,6 +469,8 @@ setTimeout(async () => {
     let page = of("/data");
     assert_eq!((&page["u"], &page["i"]), (&json!("/data"), &json!("fetch")), "its own origin's by its path");
     assert!(page["p"].as_array().is_some_and(|p| p.len() == 6 && p[4][1].as_u64().is_some()), "with its phases: {page}");
+    assert_eq!(page["r"], "0123456789abcdef", "roll's line of it, as its Server-Timing named it: {page}");
+    assert!(of("/pic.jpg")["u"].as_str().unwrap().ends_with("/files/…/pic.jpg"), "{timed:?}");
     let far_timed = of("/timed");
     assert!(far_timed["u"].as_str().unwrap().starts_with("http://localhost:") && far_timed["p"].is_array(), "another host by its origin, with the phases it allowed: {far_timed}");
     let untimed = of("/untimed");
@@ -602,4 +607,90 @@ async fn a_flows_coverage_names_the_files_its_scripts_maps_name() {
     assert_eq!(of("home").covered, roll_previews::coverage::Covered { sources: vec!["src/main.ts".into()], lines: lines("2m1.2m1.1r"), ..Default::default() });
     // src/lazy.ts's map carries no content: its lines aren't said.
     assert_eq!(of("more").covered, roll_previews::coverage::Covered { sources: vec!["src/lazy.ts".into(), "src/main.ts".into()], unmapped: vec!["/plain.js".into()], lines: lines("2r1.2m1.1r") });
+}
+
+/// src/worker.ts as the merge base has it: `answer` runs when the page asks, `never` never does.
+const WORKER_TS: &str = "function answer(n) {\n  return n * 2;\n}\nfunction never() {\n  console.log(\"x\");\n}\nonmessage = (e) => postMessage(answer(e.data));\n";
+
+/// A page whose "Go" starts a dedicated worker (`/worker.js`, its source `worker_js` and its map
+/// `worker_map`, if any) and shows its answer; the page's own script maps to src/app.ts, content
+/// and all.
+fn worker_page(worker_js: &str, worker_map: Option<String>) -> axum::Router {
+    let app_ts = "document.getElementById(\"go\").onclick = go;\n";
+    let app_js = "document.getElementById(\"go\").onclick=()=>{const w=new Worker(\"/worker.js\");w.onmessage=(e)=>{document.getElementById(\"out\").textContent=\"got \"+e.data};w.postMessage(21)};\n//# sourceMappingURL=app.js.map\n";
+    let app_map = json!({ "version": 3, "sources": ["webpack://shop/./src/app.ts"], "sourcesContent": [app_ts], "names": [], "mappings": "AAAA" }).to_string();
+    let page = r#"<!doctype html><html><head><meta charset="utf-8"><title>Worker</title></head><body><button id="go">Go</button><p id="out"></p><script src="/app.js"></script></body></html>"#;
+    let js = |body: String| ([(axum::http::header::CONTENT_TYPE, "text/javascript")], body);
+    let worker_js = worker_js.to_string();
+    let mut app = axum::Router::new()
+        .route("/", axum::routing::get(move || async move { axum::response::Html(page) }))
+        .route("/app.js", axum::routing::get(move || async move { js(app_js.into()) }))
+        .route("/app.js.map", axum::routing::get(move || async move { app_map }))
+        .route("/worker.js", axum::routing::get(move || async move { js(worker_js) }));
+    if let Some(map) = worker_map {
+        app = app.route("/worker.js.map", axum::routing::get(move || async move { map }));
+    }
+    app
+}
+
+/// `flows` replayed on `app` by main's flows' run (`$COVERAGE`): what it said each flow ran.
+async fn covered(app: axum::Router, flows: &[(&str, Vec<FlowStep>)]) -> Vec<roll_previews::coverage::Ran> {
+    let runs: Vec<roll_previews::flows::FlowRun> = flows.iter().map(|(name, steps)| roll_previews::flows::FlowRun::of(name, "/", steps)).collect();
+    let pages: Vec<String> = runs.iter().flat_map(|f| f.pages()).collect();
+    let out = shot(app, &[("PAGES_ONLY", "1".to_string()), ("COVERAGE", "1".to_string()), ("PAGES", serde_json::to_string(&pages).unwrap()), ("FLOWS", flows_env(&runs))]).await;
+    let said: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(out.path().join("s.png.pages.json")).unwrap()).unwrap();
+    assert!(said.iter().all(|p| p.get("step").is_none()), "every flow passed: {said:?}");
+    roll_previews::coverage::from_browser(&std::fs::read_to_string(out.path().join("s.png.coverage.json")).unwrap())
+}
+
+/// A dedicated worker's coverage is taken in its own isolate from before its first line, and
+/// folded into the flow that ran it by its script's map, as the page's are: its file's lines are
+/// said for that flow (and not for the next, which started none, though roll's navigation took
+/// the first one's page and worker away on the way), so a change inside a worker function no flow
+/// ran keeps the run, and one inside a function a flow ran replays it (docs/previews.md, "Flows
+/// picked by what a change's code reaches").
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flows_coverage_says_the_lines_of_a_worker_it_started() {
+    if !browser_or_skip() {
+        return;
+    }
+    // Minified a line each: `answer`, `never`, then the handler.
+    let worker_js = "function answer(n){return n*2}\nfunction never(){console.log(\"x\")}\nonmessage=(e)=>postMessage(answer(e.data));\n//# sourceMappingURL=worker.js.map\n";
+    let worker_map = json!({ "version": 3, "sources": ["webpack://shop/./src/worker.ts"], "sourcesContent": [WORKER_TS], "names": [], "mappings": "AAAA,mBACE;AAEF,iBACE;AAEF" }).to_string();
+    let ran = covered(worker_page(worker_js, Some(worker_map)), &[("work", vec![Click("#go".into()), Text("got 42".into()), Shot]), ("idle", vec![Shot])]).await;
+    let of = |flow: &str| ran.iter().find(|r| r.flow == flow).unwrap_or_else(|| panic!("{flow}: {ran:?}"));
+    assert!(of("work").whole && of("idle").whole, "{ran:?}");
+    let lines = format!("{}:2r1.2m1.1r", roll_previews::coverage::digest(WORKER_TS.as_bytes()));
+    assert_eq!(of("work").covered.lines.get("src/worker.ts"), Some(&lines), "{ran:?}");
+    assert!(!of("idle").covered.sources.contains(&"src/worker.ts".to_string()), "{ran:?}");
+    let work = &of("work").covered;
+    let browser: Vec<_> = ["src/**"].iter().filter_map(|p| code_control::review::pattern::Pattern::new(p)).collect();
+    let pick = |to: &str| {
+        let shape = roll_previews::coverage::shape("src/worker.ts", WORKER_TS.as_bytes(), &[to.as_bytes()]).unwrap();
+        roll_previews::coverage::pick(&[("work", Some(work))], &[work], Some(&[("src/worker.ts".to_string(), true)]), &browser, &[("src/worker.ts".to_string(), shape)].into())
+    };
+    assert_eq!(pick(&WORKER_TS.replace("\"x\"", "\"y\"")), Ok(()));
+    assert!(pick(&WORKER_TS.replace("n * 2", "n * 3")).is_err());
+}
+
+/// Where a worker's coverage can't be taken soundly, the run's flows don't say what it ran: a
+/// worker script with no map leaves every flow's lines unsaid, and a worker that ends between
+/// two of roll's takes (it closed itself after answering: what it ran last was never taken) leaves
+/// the flows no coverage at all, so they replay.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_roll_cant_cover_soundly_says_no_lines() {
+    if !browser_or_skip() {
+        return;
+    }
+    let go = || vec![Click("#go".into()), Text("got 42".into()), Wait(300), Shot];
+    let unmapped = "onmessage=(e)=>postMessage(e.data*2);\n";
+    let ran = covered(worker_page(unmapped, None), &[("work", go())]).await;
+    assert_eq!(ran.len(), 1);
+    assert!(ran[0].whole, "{ran:?}");
+    assert_eq!(ran[0].covered, roll_previews::coverage::Covered { sources: vec!["src/app.ts".into()], unmapped: vec!["/worker.js".into()], ..Default::default() });
+    let closes = "onmessage=(e)=>{postMessage(e.data*2);close()};\n//# sourceMappingURL=worker.js.map\n";
+    let map = json!({ "version": 3, "sources": ["webpack://shop/./src/worker.ts"], "names": [], "mappings": "AAAA" }).to_string();
+    let ran = covered(worker_page(closes, Some(map)), &[("work", go())]).await;
+    assert_eq!(ran.len(), 1);
+    assert!(!ran[0].whole, "{ran:?}");
 }

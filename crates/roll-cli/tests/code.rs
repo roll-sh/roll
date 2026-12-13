@@ -69,6 +69,8 @@ impl Env {
             .env("ROLL_API_URL", &self.api)
             .env("ROLL_CODE_STATE_DIR", self._dir.path().join("state"))
             .env("ROLL_CODE_RETRY_MS", "20")
+            // A release file past 16 bytes goes up in parts of 16.
+            .env("ROLL_CODE_PART_BYTES", "16")
             .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")
             .env("NO_COLOR", "1")
@@ -471,6 +473,50 @@ async fn merge_queue_commands() {
     let out = e.ok(&["change", "approve", "acme/api#3"]).await;
     assert!(out.contains("approved running acme/api #3"), "{out}");
     let _ = r;
+}
+
+/// `roll code release`: a release made with files (one in parts), more uploaded, listed and
+/// viewed; downloads land checked against their SHA-256 and never over a file; a file and the
+/// release deleted.
+#[tokio::test]
+async fn releases_and_their_files() {
+    let e = env(None).await;
+    e.ok(&["code", "owners", "create", "acme", "--org"]).await;
+    e.ok(&["code", "create", "acme/api"]).await;
+    e.write("notes.txt", "1\n");
+    e.ok(&["land", "-R", "acme/api", "--base", "main", "-m", "init", "notes.txt"]).await;
+    e.write("tool.zip", "small zip");
+    e.write("big.bin", "a file of more than sixteen bytes, in parts");
+    let r = e.json(&["code", "release", "create", "acme/api", "v1.0.0", "-t", "First", "-n", "the notes", "tool.zip", "big.bin"]).await;
+    assert_eq!(r["assets"].as_array().map(Vec::len), Some(2), "{r}");
+    assert!(r["assets"][1]["digest"].as_str().is_some_and(|d| d.starts_with("sha256:")), "{r}");
+    e.write("extra.txt", "extra");
+    e.ok(&["code", "release", "upload", "acme/api", "v1.0.0", "extra.txt"]).await;
+    let list = e.ok(&["code", "release", "list", "acme/api"]).await;
+    assert!(list.contains("v1.0.0") && list.contains("latest") && list.contains("3 files"), "{list}");
+    assert!(e.ok(&["code", "release", "view", "acme/api", "latest"]).await.contains("big.bin"));
+
+    // Downloads: the latest's, by pattern, checked; never over a file without --clobber.
+    let saved = e.json(&["code", "release", "download", "acme/api", "-p", "*.bin", "-D", "out"]).await;
+    assert_eq!(saved.as_array().map(Vec::len), Some(1), "{saved}");
+    assert_eq!(std::fs::read_to_string(e.work.join("out/big.bin")).unwrap(), "a file of more than sixteen bytes, in parts");
+    e.fails(&["code", "release", "download", "acme/api", "v1.0.0", "-p", "big.bin", "-D", "out"], 1).await;
+    e.ok(&["code", "release", "download", "acme/api", "v1.0.0", "-p", "big.bin", "-D", "out", "--clobber"]).await;
+    e.fails(&["code", "release", "download", "acme/api", "v1.0.0", "-p", "*.exe"], 1).await;
+
+    e.ok(&["code", "release", "delete-file", "acme/api", "v1.0.0", "extra.txt"]).await;
+    assert!(!e.ok(&["code", "release", "view", "acme/api", "v1.0.0"]).await.contains("extra.txt"));
+    e.fails(&["code", "release", "delete", "acme/api", "v1.0.0"], 1).await;
+    e.ok(&["code", "release", "delete", "acme/api", "v1.0.0", "--yes"]).await;
+    e.fails(&["code", "release", "view", "acme/api", "v1.0.0"], 1).await;
+
+    // A draft with generated notes, published later.
+    let d = e.json(&["code", "release", "create", "acme/api", "v2.0.0", "--draft", "--generate-notes", "-n", "Intro"]).await;
+    assert_eq!(d["draft"], true, "{d}");
+    assert!(d["body"].as_str().is_some_and(|b| b.starts_with("Intro\n\n## What's changed")), "{d}");
+    e.ok(&["code", "release", "publish", "acme/api", "v2.0.0"]).await;
+    assert!(e.ok(&["code", "release", "list", "acme/api"]).await.contains("latest"));
+    e.fails(&["code", "release", "publish", "acme/api", "v2.0.0"], 1).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -23,6 +23,9 @@ struct Generation {
     id: String,
     built: i64,
     tips: Vec<Oid>,
+    // When all branches point at the same commit, full is already the default pack.
+    branch: Option<String>,
+    default: Option<Pack>,
     full: Pack,
     snapshot: Pack,
 }
@@ -31,15 +34,32 @@ struct Generation {
 struct Pack {
     bytes: u64,
     count: usize,
+    // Pre-index generations remain usable by the smart HTTP reader.
+    download: Option<Download>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Download {
+    hash: Oid,
+    sha256: String,
+    idx_bytes: u64,
+    idx_sha256: String,
 }
 
 fn prefix(repo: &str) -> String {
     format!("code/{repo}/clone/v1")
 }
 
-#[derive(Default)]
 pub(super) struct Jobs {
     pending: Mutex<HashSet<String>>,
+    pub(super) negotiations: Arc<Semaphore>,
+}
+
+impl Default for Jobs {
+    fn default() -> Self {
+        // Leave half the default 16-connection SQL pool for other work.
+        Self { pending: Mutex::default(), negotiations: Arc::new(Semaphore::new(8)) }
+    }
 }
 
 pub(super) fn start(code: &Arc<Code>) {
@@ -92,9 +112,21 @@ impl Code {
         });
     }
 
-    async fn refresh_pack(&self, repo: &str) -> anyhow::Result<Option<Duration>> {
+    async fn refresh_pack(self: &Arc<Self>, repo: &str) -> anyhow::Result<Option<Duration>> {
         static BUILDER: Semaphore = Semaphore::const_new(1);
-        let _slot = BUILDER.acquire().await?;
+        let slot = BUILDER.acquire().await?;
+        if self.git_budget.fetching() {
+            return Ok(Some(Duration::from_secs(5)));
+        }
+        let code = self.clone();
+        let repo = repo.to_owned();
+        code_git::server::offload(async move {
+            let _slot = slot;
+            code.refresh_when_owned(&repo).await
+        }).await?
+    }
+
+    async fn refresh_when_owned(&self, repo: &str) -> anyhow::Result<Option<Duration>> {
         if !self.owns_repo(repo) {
             return Ok(None);
         }
@@ -118,7 +150,9 @@ impl Code {
             let current = self.objects.get_versioned(&key).await?;
             let old = current.as_ref().and_then(|(b, _)| serde_json::from_slice::<Generation>(b).ok());
             if let Some(g) = &old {
-                if g.tips == tips && self.objects.list(&format!("{root}/{}", g.id)).await?.len() == 4 {
+                if g.tips == tips && g.branch.as_ref() == Some(&r.default_branch) && g.full.download.is_some()
+                    && self.objects.list(&format!("{root}/{}", g.id)).await?.len() == if tips.len() == 1 { 6 } else { 9 }
+                {
                     return Ok(None);
                 }
                 let wait = g.built + INTERVAL - now_ms();
@@ -133,19 +167,20 @@ impl Code {
             let Some(snapshot) = self.store.clone_plan(repo, &[head], Some(1), true, true).await? else { return Ok(None) };
             let id = crate::new_id(&now_ms().to_string());
             let path = format!("{root}/{id}");
-            let (full, snapshot) = self.build_packs(repo, &path, &tips, &plan, &snapshot, old.as_ref()).await?;
-            let g = Generation { id, built: now_ms(), tips, full, snapshot };
+            let (full, default, snapshot) = self.build_packs(repo, &path, &tips, &plan, &snapshot, old.as_ref()).await?;
+            let g = Generation { id, built: now_ms(), tips, branch: Some(r.default_branch), default, full, snapshot };
             if self.owns_repo(repo)
                 && self.db.repo_by_id(repo)?.is_some()
                 && self.objects.put_if(&key, serde_json::to_vec(&g)?.into(), current.as_ref().map(|(_, v)| v)).await?.is_some()
             {
-                // In-flight readers have an open GET. Leave a grace period for readers
-                // between the pointer and the GET, and collect interrupted builds too.
+                // Readers can still be fetching windows from the previous generation.
+                // Keep it through the next refresh even if it was built long ago.
                 for (file, _) in self.objects.list(&root).await? {
                     let Some(name) = file.strip_prefix(&format!("{root}/")).and_then(|s| s.split_once('/')).map(|x| x.0) else {
                         continue;
                     };
                     if name != g.id
+                        && old.as_ref().is_none_or(|previous| previous.id != name)
                         && name
                             .split_once('_')
                             .and_then(|(s, _)| s.parse::<i64>().ok())

@@ -94,8 +94,12 @@ pub const MAX_BYTES: usize = 256 << 20;
 #[derive(Default)]
 pub struct Results {
     inner: parking_lot::Mutex<Inner>,
-    /// Some change is noted ([`Results::has_changes`], checked after every request).
+    /// Some change is noted, or taken and not written yet ([`Results::has_changes`], checked
+    /// after every request): set by a note, cleared only by [`Results::written`].
     changed: AtomicBool,
+    /// One save at a time ([`Results::save_turn`]): a request whose change another's save took
+    /// waits for that save, so it's never acknowledged before its result is stored.
+    saving: tokio::sync::Mutex<()>,
     /// The cluster's `request` budget the entries are charged to ([`Results::charge_to`]).
     budget: std::sync::OnceLock<std::sync::Arc<search_aggs::memory::MemoryBudget>>,
 }
@@ -408,17 +412,32 @@ impl Results {
     }
 
     /// The ids changed since the last call, each with its live entry (`None`: removed or
-    /// expired), sorted by id; the notes are cleared.
+    /// expired), sorted by id; the notes are cleared, but [`Results::has_changes`] stays set until
+    /// the taker says they're [`Results::written`] (or notes them again). Take them during a
+    /// [`Results::save_turn`].
     pub fn take_changes(&self, now: i64) -> Vec<(String, Option<Entry>)> {
         let mut g = self.inner.lock();
         g.expire(now);
         self.settle(&mut g);
-        self.changed.store(false, Ordering::Release);
         let dirty = std::mem::take(&mut g.dirty);
         // A deferred result's stored copy stays as it is (nothing to write, nothing to delete).
         let mut out: Vec<(String, Option<Entry>)> = dirty.into_iter().filter(|id| !g.deferred.contains_key(id)).map(|id| { let e = g.entries.get(&id).cloned(); (id, e) }).collect();
         out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         out
+    }
+
+    /// The changes taken are written (or noted again): [`Results::has_changes`] clears unless
+    /// something was noted meanwhile.
+    pub fn written(&self) {
+        let g = self.inner.lock();
+        if g.dirty.is_empty() {
+            self.changed.store(false, Ordering::Release);
+        }
+    }
+
+    /// The turn to save changes in, one save at a time.
+    pub async fn save_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.saving.lock().await
     }
 
     /// Notes `ids` as changed again (writing them failed: the next call retries).
@@ -483,11 +502,105 @@ impl Results {
 
 #[cfg(test)]
 mod tests {
+    /// An owner with only an index's `read` reaches its own async results (get, stop, delete),
+    /// as on Elasticsearch: the handlers check the owner, not a cluster privilege. A running
+    /// query's status still needs `monitor`.
+    #[tokio::test]
+    async fn an_owner_with_only_read_reaches_its_own_results() {
+        use base64::Engine;
+        let c = crate::Cluster::in_memory("own").await;
+        let call = async |m: &str, uri: &str, body: &str, user: bool| {
+            let mut req = if body.is_empty() { crate::EsRequest::new(m, uri) } else { crate::EsRequest::json(m, uri, body.to_string()) };
+            if user {
+                req.headers.push(("Authorization".into(), format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("rd:pw123456"))));
+            }
+            let r = crate::rest::handle(&c, req).await;
+            (r.status, String::from_utf8_lossy(&r.body).into_owned())
+        };
+        for (m, uri, body) in [
+            ("PUT", "/i/_doc/1?refresh=true", r#"{"n":1}"#),
+            ("PUT", "/_security/role/rd", r#"{"indices":[{"names":["i"],"privileges":["read"]}]}"#),
+            ("PUT", "/_security/user/rd", r#"{"password":"pw123456","roles":["rd"]}"#),
+        ] {
+            let (s, b) = call(m, uri, body, false).await;
+            assert!(s < 300, "{m} {uri}: {s} {b}");
+        }
+        let (s, b) = call("POST", "/_query/async", r#"{"query":"FROM i | LIMIT 1","keep_on_completion":true,"wait_for_completion_timeout":"10s"}"#, true).await;
+        assert_eq!(s, 200, "{b}");
+        let id = crate::json::parse(b.as_bytes()).unwrap().unwrap().get("id").and_then(crate::json::Value::as_str).unwrap().to_string();
+        // A running query's status isn't the owner's: it needs `monitor`, as on Elasticsearch.
+        let (s, b) = call("GET", &format!("/_query/queries/{id}"), "", true).await;
+        assert_eq!(s, 403, "{b}");
+        for (m, uri) in [("GET", format!("/_query/async/{id}")), ("POST", format!("/_query/async/{id}/stop")), ("DELETE", format!("/_query/async/{id}"))] {
+            let (s, b) = call(m, &uri, "", true).await;
+            assert_eq!(s, 200, "{m} {uri}: {b}");
+        }
+    }
+
     use super::*;
     use crate::obj;
 
     fn entry(kind: Kind, exp: i64) -> Entry {
         Entry { kind, response: obj! { "a" => 1 }, start_ms: 0, expiration_ms: exp, bytes: 0, extra: Value::Null, owner: None }
+    }
+
+    /// A cluster-state store whose saves wait while `held` is set, counting the saves waiting.
+    struct HeldSaves {
+        inner: crate::cluster::MemoryStore,
+        held: tokio::sync::watch::Receiver<bool>,
+        waiting: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::cluster::MetaStore for HeldSaves {
+        async fn load(&self) -> anyhow::Result<Option<bytes::Bytes>> {
+            crate::cluster::MetaStore::load(&self.inner).await
+        }
+        async fn save(&self, version: u64, state: bytes::Bytes) -> anyhow::Result<()> {
+            if *self.held.borrow() {
+                self.waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = self.held.clone().wait_for(|h| !*h).await;
+                self.waiting.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            crate::cluster::MetaStore::save(&self.inner, version, state).await
+        }
+    }
+
+    async fn stored(c: &crate::Cluster) -> String {
+        let _ = crate::rest::handle(c, crate::EsRequest::new("POST", "/.async-search/_refresh")).await;
+        let r = crate::rest::handle(c, crate::EsRequest::new("GET", "/.async-search/_count")).await;
+        crate::json::parse(&r.body).ok().flatten().and_then(|v| v.get("count").map(|n| n.to_json())).unwrap_or_else(|| format!("{} {}", r.status, String::from_utf8_lossy(&r.body)))
+    }
+
+    /// A request whose async result change another request's save took waits for that save
+    /// (it's never acknowledged before its result is stored): the first save takes both
+    /// changes and is held creating `.async-search`; the second, polled once, doesn't finish.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_whose_change_another_save_took_waits_for_it() {
+        use futures::FutureExt;
+        use std::sync::atomic::Ordering;
+        let (held, rx) = tokio::sync::watch::channel(false);
+        let waiting = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let cfg = crate::cluster::ClusterConfig { unsealed_secrets: true, ..crate::cluster::ClusterConfig::new("held") };
+        let store = HeldSaves { inner: crate::cluster::MemoryStore::new(), held: rx, waiting: waiting.clone() };
+        let c = std::sync::Arc::new(crate::Cluster::open(cfg, std::sync::Arc::new(store)).await.unwrap());
+        c.xpack.results.track_changes();
+        let now = crate::time::now_millis();
+        c.xpack.results.put("a".into(), entry(Kind::Eql, now + 3_600_000), now).unwrap();
+        c.xpack.results.put("b".into(), entry(Kind::Eql, now + 3_600_000), now).unwrap();
+        held.send_replace(true);
+        let c1 = c.clone();
+        let first = tokio::spawn(async move { c1.sync_async_results().await });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while waiting.load(Ordering::SeqCst) == 0 {
+            assert!(std::time::Instant::now() < deadline, "the first save started");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(c.sync_async_results().now_or_never().is_none(), "finished while another save held its change unwritten");
+        held.send_replace(false);
+        first.await.unwrap().unwrap();
+        c.sync_async_results().await.unwrap();
+        assert_eq!(stored(&c).await, "2");
     }
 
     #[test]
@@ -562,6 +675,8 @@ mod tests {
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].0, "b");
         assert_eq!(c[0].1.as_ref().map(|e| e.kind), Some(Kind::Eql));
+        assert!(r.has_changes(), "taken, not written yet");
+        r.written();
         assert!(!r.has_changes());
         r.touch("a", 200);
         assert!(r.remove("b", Kind::Eql));
@@ -575,6 +690,7 @@ mod tests {
         r.note_changed(["c".to_string()]);
         assert!(r.has_changes());
         assert_eq!(r.take_changes(20).len(), 1);
+        r.written();
         // Restored entries aren't changes, unless they expired meanwhile.
         r.restore("d".into(), entry(Kind::SqlCursor, 100), 30);
         assert!(!r.has_changes());

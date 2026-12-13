@@ -48,7 +48,7 @@ import { Route as DashboardAccessIndexRouteImport } from './routes/dashboard/acc
 import { Route as DashboardAccessApprovalsRouteImport } from './routes/dashboard/access/approvals'
 import { Route as DashboardAccessAuditRouteImport } from './routes/dashboard/access/audit'
 import { Route as DashboardAccessNewRouteImport } from './routes/dashboard/access/new'
-import { Route as DashboardAgentsIndexRouteImport } from './routes/dashboard/agents/index'
+import { Route as DashboardAgentsSplatRouteImport } from './routes/dashboard/agents/$'
 import { Route as DashboardAgentsConnectRouteImport } from './routes/dashboard/agents/connect'
 import { Route as DashboardAgentsSharesRouteImport } from './routes/dashboard/agents/shares'
 import { Route as DashboardAppsIndexRouteImport } from './routes/dashboard/apps/index'
@@ -312,9 +312,9 @@ const DashboardAccessNewRoute = DashboardAccessNewRouteImport.update({
   path: '/dashboard/access/new',
   getParentRoute: () => rootRouteImport,
 } as any)
-const DashboardAgentsIndexRoute = DashboardAgentsIndexRouteImport.update({
-  id: '/dashboard/agents/',
-  path: '/dashboard/agents/',
+const DashboardAgentsSplatRoute = DashboardAgentsSplatRouteImport.update({
+  id: '/dashboard/agents/$',
+  path: '/dashboard/agents/$',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DashboardAgentsConnectRoute = DashboardAgentsConnectRouteImport.update({
@@ -698,6 +698,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/access/approvals': typeof DashboardAccessApprovalsRoute
   '/dashboard/access/audit': typeof DashboardAccessAuditRoute
   '/dashboard/access/new': typeof DashboardAccessNewRoute
+  '/dashboard/agents/$': typeof DashboardAgentsSplatRoute
   '/dashboard/agents/connect': typeof DashboardAgentsConnectRoute
   '/dashboard/agents/shares': typeof DashboardAgentsSharesRoute
   '/dashboard/apps/$id': typeof DashboardAppsIdRoute
@@ -726,7 +727,6 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
   '/$owner/@{$handle}/': typeof OwnerAtChar123handleChar125IndexRoute
   '/dashboard/access/': typeof DashboardAccessIndexRoute
-  '/dashboard/agents/': typeof DashboardAgentsIndexRoute
   '/dashboard/apps/': typeof DashboardAppsIndexRoute
   '/dashboard/code/': typeof DashboardCodeIndexRoute
   '/dashboard/nosql/': typeof DashboardNosqlIndexRoute
@@ -804,6 +804,7 @@ export interface FileRoutesByTo {
   '/dashboard/access/approvals': typeof DashboardAccessApprovalsRoute
   '/dashboard/access/audit': typeof DashboardAccessAuditRoute
   '/dashboard/access/new': typeof DashboardAccessNewRoute
+  '/dashboard/agents/$': typeof DashboardAgentsSplatRoute
   '/dashboard/agents/connect': typeof DashboardAgentsConnectRoute
   '/dashboard/agents/shares': typeof DashboardAgentsSharesRoute
   '/dashboard/apps/$id': typeof DashboardAppsIdRoute
@@ -832,7 +833,6 @@ export interface FileRoutesByTo {
   '/$owner/$repo': typeof OwnerRepoIndexRoute
   '/$owner/@{$handle}': typeof OwnerAtChar123handleChar125IndexRoute
   '/dashboard/access': typeof DashboardAccessIndexRoute
-  '/dashboard/agents': typeof DashboardAgentsIndexRoute
   '/dashboard/apps': typeof DashboardAppsIndexRoute
   '/dashboard/code': typeof DashboardCodeIndexRoute
   '/dashboard/nosql': typeof DashboardNosqlIndexRoute
@@ -912,6 +912,7 @@ export interface FileRoutesById {
   '/dashboard/access/approvals': typeof DashboardAccessApprovalsRoute
   '/dashboard/access/audit': typeof DashboardAccessAuditRoute
   '/dashboard/access/new': typeof DashboardAccessNewRoute
+  '/dashboard/agents/$': typeof DashboardAgentsSplatRoute
   '/dashboard/agents/connect': typeof DashboardAgentsConnectRoute
   '/dashboard/agents/shares': typeof DashboardAgentsSharesRoute
   '/dashboard/apps/$id': typeof DashboardAppsIdRoute
@@ -940,7 +941,6 @@ export interface FileRoutesById {
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
   '/$owner/@{$handle}/': typeof OwnerAtChar123handleChar125IndexRoute
   '/dashboard/access/': typeof DashboardAccessIndexRoute
-  '/dashboard/agents/': typeof DashboardAgentsIndexRoute
   '/dashboard/apps/': typeof DashboardAppsIndexRoute
   '/dashboard/code/': typeof DashboardCodeIndexRoute
   '/dashboard/nosql/': typeof DashboardNosqlIndexRoute
@@ -1021,6 +1021,7 @@ export interface FileRouteTypes {
     | '/dashboard/access/approvals'
     | '/dashboard/access/audit'
     | '/dashboard/access/new'
+    | '/dashboard/agents/$'
     | '/dashboard/agents/connect'
     | '/dashboard/agents/shares'
     | '/dashboard/apps/$id'
@@ -1049,7 +1050,6 @@ export interface FileRouteTypes {
     | '/$owner/$repo/'
     | '/$owner/@{$handle}/'
     | '/dashboard/access/'
-    | '/dashboard/agents/'
     | '/dashboard/apps/'
     | '/dashboard/code/'
     | '/dashboard/nosql/'
@@ -1127,6 +1127,7 @@ export interface FileRouteTypes {
     | '/dashboard/access/approvals'
     | '/dashboard/access/audit'
     | '/dashboard/access/new'
+    | '/dashboard/agents/$'
     | '/dashboard/agents/connect'
     | '/dashboard/agents/shares'
     | '/dashboard/apps/$id'
@@ -1155,7 +1156,6 @@ export interface FileRouteTypes {
     | '/$owner/$repo'
     | '/$owner/@{$handle}'
     | '/dashboard/access'
-    | '/dashboard/agents'
     | '/dashboard/apps'
     | '/dashboard/code'
     | '/dashboard/nosql'
@@ -1234,6 +1234,7 @@ export interface FileRouteTypes {
     | '/dashboard/access/approvals'
     | '/dashboard/access/audit'
     | '/dashboard/access/new'
+    | '/dashboard/agents/$'
     | '/dashboard/agents/connect'
     | '/dashboard/agents/shares'
     | '/dashboard/apps/$id'
@@ -1262,7 +1263,6 @@ export interface FileRouteTypes {
     | '/$owner/$repo/'
     | '/$owner/@{$handle}/'
     | '/dashboard/access/'
-    | '/dashboard/agents/'
     | '/dashboard/apps/'
     | '/dashboard/code/'
     | '/dashboard/nosql/'
@@ -1335,6 +1335,7 @@ export interface RootRouteChildren {
   DashboardAccessApprovalsRoute: typeof DashboardAccessApprovalsRoute
   DashboardAccessAuditRoute: typeof DashboardAccessAuditRoute
   DashboardAccessNewRoute: typeof DashboardAccessNewRoute
+  DashboardAgentsSplatRoute: typeof DashboardAgentsSplatRoute
   DashboardAgentsConnectRoute: typeof DashboardAgentsConnectRoute
   DashboardAgentsSharesRoute: typeof DashboardAgentsSharesRoute
   DashboardAppsIdRoute: typeof DashboardAppsIdRoute
@@ -1362,7 +1363,6 @@ export interface RootRouteChildren {
   PackagesOwnerSplatRoute: typeof PackagesOwnerSplatRoute
   OwnerAtChar123handleChar125IndexRoute: typeof OwnerAtChar123handleChar125IndexRoute
   DashboardAccessIndexRoute: typeof DashboardAccessIndexRoute
-  DashboardAgentsIndexRoute: typeof DashboardAgentsIndexRoute
   DashboardAppsIndexRoute: typeof DashboardAppsIndexRoute
   DashboardCodeIndexRoute: typeof DashboardCodeIndexRoute
   DashboardNosqlIndexRoute: typeof DashboardNosqlIndexRoute
@@ -1661,11 +1661,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DashboardAccessNewRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/dashboard/agents/': {
-      id: '/dashboard/agents/'
-      path: '/dashboard/agents'
-      fullPath: '/dashboard/agents/'
-      preLoaderRoute: typeof DashboardAgentsIndexRouteImport
+    '/dashboard/agents/$': {
+      id: '/dashboard/agents/$'
+      path: '/dashboard/agents/$'
+      fullPath: '/dashboard/agents/$'
+      preLoaderRoute: typeof DashboardAgentsSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard/agents/connect': {
@@ -2252,6 +2252,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardAccessApprovalsRoute: DashboardAccessApprovalsRoute,
   DashboardAccessAuditRoute: DashboardAccessAuditRoute,
   DashboardAccessNewRoute: DashboardAccessNewRoute,
+  DashboardAgentsSplatRoute: DashboardAgentsSplatRoute,
   DashboardAgentsConnectRoute: DashboardAgentsConnectRoute,
   DashboardAgentsSharesRoute: DashboardAgentsSharesRoute,
   DashboardAppsIdRoute: DashboardAppsIdRoute,
@@ -2279,7 +2280,6 @@ const rootRouteChildren: RootRouteChildren = {
   PackagesOwnerSplatRoute: PackagesOwnerSplatRoute,
   OwnerAtChar123handleChar125IndexRoute: OwnerAtChar123handleChar125IndexRoute,
   DashboardAccessIndexRoute: DashboardAccessIndexRoute,
-  DashboardAgentsIndexRoute: DashboardAgentsIndexRoute,
   DashboardAppsIndexRoute: DashboardAppsIndexRoute,
   DashboardCodeIndexRoute: DashboardCodeIndexRoute,
   DashboardNosqlIndexRoute: DashboardNosqlIndexRoute,

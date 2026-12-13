@@ -239,6 +239,9 @@ pub struct NewReview<'a> {
     pub url: Option<&'a str>,
     /// Its author can't push to the repo (see [`super::Review::outside`]).
     pub outside: bool,
+    /// Who gave it (an owner or bot id, `roll`), when it tells whoever opened the change: a review
+    /// given on roll (one synced from a host told its people there).
+    pub tells_opener: Option<&'a str>,
 }
 
 /// A new thread, as stored.
@@ -359,6 +362,9 @@ impl Db {
                     t
                 ],
             )?;
+            if let Some(by) = n.tells_opener {
+                crate::inbox::outcome(c, n.change_id, n.repo_id, "reviewed", Some(by))?;
+            }
             let mut p = crate::webhooks::Promises::default();
             p.promise(c, n.repo_id, "review", n.id, None)?;
             Ok(p)
@@ -617,15 +623,30 @@ impl Db {
 
     // ── requests ──
 
-    pub fn request_review(&self, change_id: &str, r: &Reviewer, head: &str, required: bool) -> Result<()> {
-        self.sql().execute(
-            "INSERT INTO review_requests (change_id, reviewer_kind, reviewer_name, reviewer_app, head, required, requested_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (change_id, reviewer_kind, reviewer_name, reviewer_app, head) DO UPDATE SET \
-             required = CASE WHEN excluded.required > review_requests.required THEN excluded.required ELSE review_requests.required END, \
-             done_at = NULL, requested_at = excluded.requested_at",
-            params![change_id, r.kind.as_str(), r.name, r.app.clone().unwrap_or_default(), head, required, now()],
-        )?;
-        Ok(())
+    /// Ask `r` for a review of `head`; `tell` (the person asked, the repo, who asked) writes their
+    /// inbox row in the same write.
+    pub fn request_review(&self, change_id: &str, r: &Reviewer, head: &str, required: bool, tell: Option<(&str, &str, &str)>) -> Result<()> {
+        self.write(|c| {
+            c.execute(
+                "INSERT INTO review_requests (change_id, reviewer_kind, reviewer_name, reviewer_app, head, required, requested_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (change_id, reviewer_kind, reviewer_name, reviewer_app, head) DO UPDATE SET \
+                 required = CASE WHEN excluded.required > review_requests.required THEN excluded.required ELSE review_requests.required END, \
+                 done_at = NULL, requested_at = excluded.requested_at",
+                params![change_id, r.kind.as_str(), r.name, r.app.clone().unwrap_or_default(), head, required, now()],
+            )?;
+            if let Some((to, repo, by)) = tell
+                && to != by
+            {
+                crate::inbox::put(c, to, "review_requested", "change", change_id, repo, by, None)?;
+                // Subscribed to it from then on (GitHub's), unless they muted it.
+                c.execute(
+                    "INSERT INTO inbox_follows (owner_id, subject_kind, subject_id, at) SELECT ?, 'change', ?, ? \
+                     WHERE NOT EXISTS (SELECT 1 FROM inbox_mutes WHERE owner_id = ? AND subject_kind = 'change' AND subject_id = ?) ON CONFLICT DO NOTHING",
+                    params![to, change_id, now(), to, change_id],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     /// A reviewer gave (or no longer owes) a review of `head` (every head when `None`).

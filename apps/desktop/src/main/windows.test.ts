@@ -14,8 +14,9 @@ describe("windows", () => {
 
   it("opens the Agents window on the target's URL", () => {
     expect(agentsUrl("https://roll.sh", { kind: "canvas" })).toBe("https://roll.sh/dashboard/agents");
-    expect(agentsUrl("https://roll.sh", { kind: "thread", thread: "thr_1" })).toBe("https://roll.sh/dashboard/agents?focus=t%3Athr_1");
-    expect(agentsUrl("http://ai-server.example:3000", { kind: "new" })).toBe("http://ai-server.example:3000/dashboard/agents?new");
+    expect(agentsUrl("https://roll.sh", { kind: "thread", thread: "thr_1" })).toBe("https://roll.sh/dashboard/agents/thr_1");
+    expect(agentsUrl("https://roll.sh", { kind: "settings" })).toBe("https://roll.sh/dashboard/agents/settings/owner");
+    expect(agentsUrl("http://ai-server.example:3000", { kind: "new" })).toBe("http://ai-server.example:3000/dashboard/agents/new");
   });
 
   it("hands an open window's page the target as the deep link it already understands", () => {
@@ -35,6 +36,7 @@ describe("windows", () => {
   });
 
   it("accepts only exact targets from a page", () => {
+    expect(parseAgentsTarget({ kind: "settings" })).toEqual({ kind: "settings" });
     expect(parseAgentsTarget({ kind: "canvas" })).toEqual({ kind: "canvas" });
     expect(parseAgentsTarget({ kind: "new", extra: 1 })).toEqual({ kind: "new" });
     expect(parseAgentsTarget({ kind: "thread", thread: "thr_1" })).toEqual({ kind: "thread", thread: "thr_1" });

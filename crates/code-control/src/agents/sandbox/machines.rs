@@ -24,7 +24,7 @@
 //! Every call has timeouts, follows no redirects and reads at most a bounded body. The API key is
 //! sent as a bearer token and never logged, returned or put in an error (`Debug` leaves it out).
 
-use super::{BackendError, BackendState, EnvChange, HourlyCost, PlanLimit, ROLL_ACCOUNT, SandboxBackend, SandboxSpec, Size, Tagged, Tier};
+use super::{BackendError, BackendImage, BackendState, EnvChange, HourlyCost, PlanLimit, ROLL_ACCOUNT, SandboxBackend, SandboxSpec, Size, Tagged, Tier};
 use async_trait::async_trait;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -68,7 +68,7 @@ pub fn check_image(image: &str) -> anyhow::Result<()> {
     let (name, digest) = image.split_once("@sha256:").ok_or_else(|| anyhow::anyhow!("{image:?} isn't pinned by digest (registry/repo@sha256:…)"))?;
     let hex = digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
     let name_ok = name.contains('/') && !name.is_empty() && !name.contains(char::is_whitespace) && !name.contains('@');
-    if !(hex && name_ok) {
+    if image.len() > 512 || !(hex && name_ok) {
         anyhow::bail!("{image:?} isn't registry/repo@sha256:<64 hex digits>");
     }
     Ok(())
@@ -161,8 +161,10 @@ pub fn state_of(machine: &Value) -> BackendState {
         "creating" => BackendState::Creating,
         "running" if matches!(desired, "stopped" | "sleeping") => BackendState::Busy,
         "running" => BackendState::Running,
-        "sleeping" | "stopped" if desired == "running" => BackendState::Busy,
-        "sleeping" | "stopped" => BackendState::Stopped,
+        "sleeping" | "released" | "stopped" if desired == "running" => BackendState::Busy,
+        "sleeping" | "released" => BackendState::Sleeping,
+        "stopped" if machine["released"] == true || matches!(desired, "sleeping" | "released") => BackendState::Sleeping,
+        "stopped" => BackendState::Stopped,
         "unreachable" => BackendState::Busy,
         "failed" => {
             let why = machine["error"]["message"].as_str().unwrap_or("the machine failed");
@@ -171,6 +173,11 @@ pub fn state_of(machine: &Value) -> BackendState {
         "deleting" => BackendState::Gone,
         other => BackendState::Failed(format!("machines reports an unknown state {other:?}")),
     }
+}
+
+fn image_of(machine: &Value) -> Result<BackendImage, BackendError> {
+    let name = machine["image"].as_str().ok_or_else(|| BackendError::Transient("machines returned no image".into()))?;
+    Ok(BackendImage { name: name.into(), pending: machine["image_pending"] == true })
 }
 
 /// Being deleted, or asked to be: not roll's to adopt or sweep any more.
@@ -214,16 +221,23 @@ impl Machines {
         Ok(Answer { status, body: serde_json::from_slice(&bytes).unwrap_or(Value::Null), retry_after })
     }
 
-    /// The tenant's machines (those tagged with `sandbox`, or every one), leaving out what's going.
-    async fn list(&self, sandbox: Option<&str>) -> Result<Vec<Tagged>, BackendError> {
+    /// The tenant's machines (those tagged with `sandbox`, or every one).
+    async fn machines(&self, sandbox: Option<&str>) -> Result<Vec<Value>, BackendError> {
         let query: Vec<(&str, &str)> = sandbox.map(|s| ("metadata.roll_sandbox", s)).into_iter().collect();
-        let a = self.call(Method::GET, "/v1/machines", &query, None, MAX_LIST_BODY).await?;
+        let mut a = self.call(Method::GET, "/v1/machines", &query, None, MAX_LIST_BODY).await?;
         if !a.status.is_success() {
             return Err(a.error());
         }
-        let machines = a.body["machines"].as_array().ok_or_else(|| BackendError::Transient("machines' list has no machines".into()))?;
+        match a.body.get_mut("machines").map(Value::take) {
+            Some(Value::Array(machines)) => Ok(machines),
+            _ => Err(BackendError::Transient("machines' list has no machines".into())),
+        }
+    }
+
+    async fn list(&self, sandbox: Option<&str>) -> Result<Vec<Tagged>, BackendError> {
+        let machines = self.machines(sandbox).await?;
         let mut out = Vec::new();
-        for m in machines {
+        for m in &machines {
             let (Some(tag), Some(id)) = (m["metadata"]["roll_sandbox"].as_str(), m["id"].as_str()) else { continue };
             if !going(m) && sandbox.is_none_or(|s| s == tag) {
                 out.push(Tagged { backend_id: check_id(id)?.to_string(), sandbox_id: tag.to_string() });
@@ -306,7 +320,58 @@ impl SandboxBackend for Machines {
     }
 
     async fn status(&self, backend_id: &str) -> Result<BackendState, BackendError> {
-        Ok(self.get(backend_id).await?.map_or(BackendState::Gone, |m| state_of(&m)))
+        Ok(self.inspect(backend_id).await?.0)
+    }
+
+    fn image(&self) -> Option<&str> {
+        Some(&self.config.image)
+    }
+
+    async fn inspect(&self, backend_id: &str) -> Result<(BackendState, Option<BackendImage>), BackendError> {
+        let Some(m) = self.get(backend_id).await? else { return Ok((BackendState::Gone, None)) };
+        Ok((state_of(&m), Some(image_of(&m)?)))
+    }
+
+    async fn update_image(&self, backend_id: &str, _spec: &SandboxSpec, _running: bool) -> Result<BackendImage, BackendError> {
+        let path = format!("/v1/machines/{}/image", check_id(backend_id)?);
+        let a = self.call(Method::POST, &path, &[], Some(&json!({ "image": self.config.image })), MAX_BODY).await?;
+        match a.status {
+            StatusCode::OK | StatusCode::ACCEPTED => image_of(&a.body),
+            StatusCode::CONFLICT => Err(BackendError::Ours("This sandbox is being deleted.".into())),
+            _ => Err(a.error()),
+        }
+    }
+
+    async fn warm_images(&self) -> Result<(), BackendError> {
+        const PATH: &str = "/v1/images/warm";
+        let a = self.call(Method::GET, PATH, &[], None, MAX_BODY).await?;
+        if !a.status.is_success() {
+            return Err(a.error());
+        }
+        let warm = a.body["images"].as_array().ok_or_else(|| BackendError::Transient("missing warm images".into()))?;
+        let current = self.config.image.as_str();
+        // On the first rollout even the oldest sandboxes have an image in the fleet's list.
+        // Prefer the previous warm image when it's still used, otherwise the most recent one.
+        let machines = self.machines(None).await?;
+        let live = machines.iter().filter(|m| !going(m) && m["metadata"]["roll_sandbox"].is_string());
+        // Pending views hide the image still on disk. Keep the last warm digest until
+        // a host has actually booted the new one.
+        let pending = live.clone().any(|m| m["image_pending"] == true);
+        let older = |image: &&str| *image != current && check_image(image).is_ok();
+        let previous = warm.iter().filter_map(Value::as_str).filter(older)
+            .find(|image| pending || live.clone().any(|m| m["image"] == *image))
+            .or_else(|| live.filter(|m| m["image"].as_str().is_some_and(|image| older(&image)))
+                .max_by_key(|m| m["created_at"].as_str().unwrap_or_default())
+                .and_then(|m| m["image"].as_str()));
+        let mut images = vec![current];
+        if let Some(image) = previous {
+            images.push(image);
+        }
+        let a = self.call(Method::PUT, PATH, &[], Some(&json!({ "images": images })), MAX_BODY).await?;
+        if !a.status.is_success() {
+            return Err(a.error());
+        }
+        Ok(())
     }
 
     /// A sleeping machine wakes.
@@ -365,7 +430,8 @@ mod tests {
         let s = |state: &str, desired: &str| state_of(&json!({ "state": state, "desired": desired, "error": { "code": "boot", "message": "boom" } }));
         assert_eq!(s("creating", "running"), BackendState::Creating);
         assert_eq!(s("running", "running"), BackendState::Running);
-        assert_eq!(s("sleeping", "sleeping"), BackendState::Stopped);
+        assert_eq!(s("sleeping", "sleeping"), BackendState::Sleeping);
+        assert_eq!(s("released", "sleeping"), BackendState::Sleeping);
         assert_eq!(s("stopped", "stopped"), BackendState::Stopped);
         assert_eq!(s("failed", "running"), BackendState::Failed("machines: boom".into()));
         assert_eq!(s("unreachable", "running"), BackendState::Busy);

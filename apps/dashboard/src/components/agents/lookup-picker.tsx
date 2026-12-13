@@ -8,9 +8,10 @@
 import { useMemo } from "react";
 import { problemText, type LookupItem } from "@/lib/lookup-api";
 import { Picker, type PickerOption, type PickerProps, type PickerSource } from "./ui/picker";
+import { agentsHref, setAgentsView } from "@/lib/agents-surface";
 import { useAgents } from "./use-agents";
 
-const SETTINGS = "#agents/settings/owner";
+const SETTINGS = { kind: "settings", target: "owner" } as const;
 
 const option = (i: LookupItem): PickerOption => i;
 
@@ -29,7 +30,7 @@ export function useLookupSource(source: string, kind: string, parent?: string | 
         return {
           items: page.items.map(option),
           next: page.next,
-          problem: pr ? { text: pr.text, action: pr.reconnect ? { label: page.problem!.code === "not_connected" ? "Connect" : "Reconnect", href: SETTINGS } : undefined } : null,
+          problem: pr ? { text: pr.text, action: pr.reconnect ? { label: page.problem!.code === "not_connected" ? "Connect" : "Reconnect", href: agentsHref(SETTINGS), onClick: () => setAgentsView(SETTINGS) } : undefined } : null,
         };
       },
     };

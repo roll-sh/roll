@@ -1,6 +1,7 @@
-import { Bell, BellOff, Check, CircleDot, GitPullRequest, Mail } from "lucide-react";
+import { Bell, BellOff, Check, CircleDot, GitPullRequest, Mail, Tag } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
+import { releaseHref } from "@/components/repo/paths";
 import { codeApi, type Change, type InboxItem, type WorkItem } from "@/lib/code-api";
 import { useReviewAsks } from "@/lib/home-waiting";
 import { refreshInboxCount } from "@/lib/inbox-count";
@@ -10,8 +11,12 @@ import { ago, btn, Connecting, ErrorNote } from "../ui";
 
 const sheet = "rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
 
-// The comment that wrote the row, when one did: its page lands on it.
-const href = (i: InboxItem) => `/${i.repo}/${i.subject.kind === "work" ? "work" : "changes"}/${i.subject.number}${i.comment ? `#${i.comment}` : ""}`;
+// The comment that wrote the row, when one did: its page lands on it. A release opens its page.
+const href = (i: InboxItem) =>
+  i.subject.kind === "release" ? releaseHref(i.repo, i.subject.tag ?? "") : `/${i.repo}/${i.subject.kind === "work" ? "work" : "changes"}/${i.subject.number}${i.comment ? `#${i.comment}` : ""}`;
+
+/** A row's subject as it's named: `owner/repo#12`, or a release's `owner/repo v1.0.0`. */
+const label = (i: InboxItem) => (i.subject.kind === "release" ? `${i.repo} ${i.subject.tag ?? ""}` : `${i.repo}#${i.subject.number}`);
 
 /** Why it's here, in the words a row reads. */
 function why(i: InboxItem) {
@@ -21,6 +26,10 @@ function why(i: InboxItem) {
   if (i.reason === "failed") return "A check failed on your pull request";
   if (i.reason === "mention") return `${who} mentioned you`;
   if (i.reason === "assigned") return `${who} assigned it to you`;
+  if (i.reason === "review_requested") return `${who} asked for your review`;
+  if (i.reason === "reviewed") return `${who} reviewed your pull request`;
+  if (i.reason === "released") return `${who} published a release you watch`;
+  if (i.reason === "subscribed") return i.subject.state === "landed" ? "A pull request you subscribe to landed" : "A pull request you subscribe to was closed";
   return `${who} replied`;
 }
 
@@ -30,7 +39,9 @@ const REASONS = [
   ["mention", "Mentions"],
   ["reply", "Replies"],
   ["assigned", "Assigned"],
-  ["landed,closed,failed", "Your pull requests"],
+  ["review_requested", "Review requests"],
+  ["released", "Releases"],
+  ["reviewed,landed,closed,failed", "Your pull requests"],
 ] as const;
 
 /**
@@ -102,7 +113,7 @@ export function CodeInbox() {
       if (kind === "done" && ids && !done) {
         const gone = items?.filter((i) => ids.includes(i.id)) ?? [];
         showNotice({
-          text: gone.length === 1 ? `Done: ${gone[0].repo}#${gone[0].subject.number}` : `${ids.length} done`,
+          text: gone.length === 1 ? `Done: ${label(gone[0])}` : `${ids.length} done`,
           action: {
             label: "Undo",
             run: () =>
@@ -167,11 +178,14 @@ export function CodeInbox() {
 
   /** Mute or unmute a row's pull request or issue: shown at once, said if it failed. */
   const mute = async (i: InboxItem) => {
+    // A release isn't muted: its repo's releases are unwatched on their page.
+    if (i.subject.kind === "release") return;
+    const kind = i.subject.kind;
     const on = !i.muted;
     const flip = (to: boolean) => setItems((cur) => cur && cur.map((x) => (x.id === i.id ? { ...x, muted: to } : x)));
     flip(on);
     try {
-      await codeApi.setMuted(i.subject.kind, i.subject.id, on);
+      await codeApi.setMuted(kind, i.subject.id, on);
     } catch (e) {
       flip(!on);
       setError(e instanceof Error ? e.message : String(e));
@@ -280,7 +294,7 @@ export function CodeInbox() {
         items && (
           <ul className={`${sheet} mt-6 divide-y divide-line`}>
             {items.map((i, n) => {
-              const Icon = i.subject.kind === "work" ? CircleDot : GitPullRequest;
+              const Icon = i.subject.kind === "work" ? CircleDot : i.subject.kind === "release" ? Tag : GitPullRequest;
               return (
                 <li key={i.id} data-inbox-row={n} aria-current={n === at || undefined} className={`group flex items-center gap-3 px-4 py-2.5 ${n === at ? "bg-fg/[0.04]" : ""}`}>
                   <i aria-hidden className={`size-1.5 shrink-0 rounded-full ${i.read ? "bg-transparent" : "bg-accent"}`} />
@@ -288,7 +302,7 @@ export function CodeInbox() {
                   <Link href={href(i)} onClick={() => !i.read && void mark("read", [i.id])} className="min-w-0 flex-1">
                     <span className={`block truncate text-[13px] ${i.read ? "text-muted" : "font-medium text-fg"}`}>
                       <span className="font-mono text-[12px] font-normal text-muted">
-                        {i.repo}#{i.subject.number}
+                        {label(i)}
                       </span>{" "}
                       {i.subject.title}
                     </span>
@@ -302,29 +316,33 @@ export function CodeInbox() {
                     <button
                       type="button"
                       onClick={() => void markUnread(i)}
-                      aria-label={`Mark unread: ${i.repo}#${i.subject.number}`}
+                      aria-label={`Mark unread: ${label(i)}`}
                       title="Mark unread"
                       className="grid size-6 shrink-0 place-items-center rounded-md text-subtle transition-colors hover:bg-fg/[0.06] hover:text-fg sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
                     >
                       <Mail className="size-3.5" strokeWidth={1.5} />
                     </button>
                   )}
-                  {/* GitHub's Unsubscribe: muted, only a mention brings it back. */}
-                  <button
-                    type="button"
-                    onClick={() => void mute(i)}
-                    aria-pressed={i.muted}
-                    aria-label={`${i.muted ? "Unmute" : "Mute"}: ${i.repo}#${i.subject.number}`}
-                    title={i.muted ? "Muted: only a mention of you brings it back. Unmute" : "Mute: only a mention of you brings it back"}
-                    className={`grid size-6 shrink-0 place-items-center rounded-md transition-colors hover:bg-fg/[0.06] hover:text-fg ${i.muted ? "text-fg" : "text-subtle"}`}
-                  >
-                    {i.muted ? <BellOff className="size-3.5" strokeWidth={1.5} /> : <Bell className="size-3.5" strokeWidth={1.5} />}
-                  </button>
+                  {/* GitHub's Unsubscribe: muted, only a mention brings it back (a release has no mute). */}
+                  {i.subject.kind === "release" ? (
+                    <span aria-hidden className="size-6 shrink-0" />
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void mute(i)}
+                      aria-pressed={i.muted}
+                      aria-label={`${i.muted ? "Unmute" : "Mute"}: ${label(i)}`}
+                      title={i.muted ? "Muted: only a mention of you brings it back. Unmute" : "Mute: only a mention of you brings it back"}
+                      className={`grid size-6 shrink-0 place-items-center rounded-md transition-colors hover:bg-fg/[0.06] hover:text-fg ${i.muted ? "text-fg" : "text-subtle"}`}
+                    >
+                      {i.muted ? <BellOff className="size-3.5" strokeWidth={1.5} /> : <Bell className="size-3.5" strokeWidth={1.5} />}
+                    </button>
+                  )}
                   {!i.done && (
                     <button
                       type="button"
                       onClick={() => void mark("done", [i.id])}
-                      aria-label={`Done: ${i.repo}#${i.subject.number}`}
+                      aria-label={`Done: ${label(i)}`}
                       title="Done"
                       className="grid size-6 shrink-0 place-items-center rounded-md text-subtle transition-colors hover:bg-fg/[0.06] hover:text-fg"
                     >

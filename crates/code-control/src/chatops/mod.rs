@@ -326,7 +326,7 @@ impl Install {
 
 pub(crate) fn random_hex(bytes: usize) -> String {
     let mut b = vec![0u8; bytes];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     hex::encode(b)
 }
 
@@ -492,7 +492,7 @@ pub(crate) fn redirect_uri(code: &Code, platform: Platform) -> String {
 
 /// The dashboard's agents settings, where the install flow ends.
 pub(crate) fn settings_url(code: &Code, query: &str) -> String {
-    format!("{}/dashboard/agents?settings=integrations&{query}", code.config.web_url.trim_end_matches('/'))
+    format!("{}/dashboard/agents/settings/owner?{query}", code.config.web_url.trim_end_matches('/'))
 }
 
 // ── marks: side effects done once ──

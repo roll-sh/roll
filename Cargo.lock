@@ -2155,7 +2155,6 @@ dependencies = [
  "diffy",
  "flate2",
  "futures",
- "getrandom 0.4.3",
  "hex",
  "http-body 1.1.0",
  "http-body-util",
@@ -2318,6 +2317,7 @@ dependencies = [
  "toml",
  "tower",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -6873,7 +6873,6 @@ dependencies = [
  "chrono",
  "code-sql",
  "futures",
- "getrandom 0.4.3",
  "hex",
  "http-body-util",
  "oci-proto",
@@ -8396,7 +8395,6 @@ dependencies = [
  "chrono-tz",
  "crc32fast",
  "flate2",
- "getrandom 0.4.3",
  "qrcode",
  "roll-crypto",
  "roll-secrets-ref",
@@ -8678,6 +8676,7 @@ dependencies = [
  "code-sql",
  "serde",
  "serde_json",
+ "tracing",
  "zeroize",
 ]
 
@@ -8772,13 +8771,13 @@ dependencies = [
  "bytes",
  "code-control",
  "code-preview",
+ "code-review",
  "code-sql",
  "code-store",
  "cssparser",
  "diffy",
  "flate2",
  "futures",
- "getrandom 0.4.3",
  "hex",
  "humantime",
  "hyper 1.12.0",
@@ -8797,6 +8796,7 @@ dependencies = [
  "roll-cluster",
  "roll-crypto",
  "roll-intercept",
+ "roll-keyring",
  "roll-net",
  "roll-oidc",
  "roll-secrets-ref",
@@ -9901,6 +9901,7 @@ dependencies = [
  "roll-auth",
  "roll-cluster",
  "roll-crypto",
+ "roll-keyring",
  "roll-net",
  "roll-otlp",
  "roll-secrets",
@@ -9924,6 +9925,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "urlencoding",
+ "zeroize",
 ]
 
 [[package]]

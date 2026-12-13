@@ -1162,7 +1162,21 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   current key, on a node that seals with the new key (one with `ROLL_SECRET_KEY_NEXT` still set
   reseals nothing). Each reports `"resealed": "all"` with the current key's id (a hash, never the
   key) once a pass under it finished and every value opened; before that, how many were sealed
-  again, and `unopened`, how many no key opens:
+  again, and `unopened`, how many no key opens. Nodes still on the old key (a fleet restarted one
+  at a time, or a blue/green replacement whose old nodes keep serving, with or without the next
+  key, until they drain) seal new values with it, which a pass that already started never sees.
+  So every node, rotating or not and roll code's singleton or not, writes a heartbeat each minute
+  saying which key it seals with (`<product>:reseal:node:<random id>` in the product's cursor
+  table), and a node counts as live for 5 minutes after its last one (`LIVE_MS`: five beats; it
+  may seal until then). The heartbeat is roll-keyring's (`roll_keyring::reseal::Heartbeat`, its
+  own thread): each product starts it unconditionally where it builds its sealer (roll apps'
+  store, roll accounts, roll code's open) and keeps it while it runs, and the sweep refuses to
+  page in a process where none runs, so a product can't leave it out. `"all"` needs a finished pass, every value opened, that started after
+  every node on another key stopped being live; a finished pass that started earlier waits while
+  such a node is live, then runs again. After the last old node stops, `"all"` comes a little
+  over 5 minutes later (the window, then a pass). Only nodes that write heartbeats are seen:
+  **deploy a build that has them on every node before rotating** (an older binary's writes are
+  invisible to it). Heartbeats a day old are deleted:
   - **roll apps** (`crates/apps-control/src/reseal.rs`, every node): variables, every kept
     deployment's copy of its variables (what a rollback restores), registry and Git logins,
     notification and drain targets, link credentials, branch and copy sources, tokens, provenance
@@ -1175,21 +1189,36 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
     reviewer keys, webhooks' and review apps' URLs and signing secrets, chat installs' bot tokens,
     people's GitHub authorizations, host connections' and remotes' tokens and webhook secrets,
     automations' webhook secrets and secrets, Linear connections' tokens and secrets, and a
-    sandbox's env until its backend has it. `GET /v1/code`'s `reseal`, to the admin
-    (docs/code/http-api.md).
+    sandbox's env until its backend has it; then, on Fargate, what each sandbox starts with,
+    kept in S3 (`code/sandboxes/<id>.sealed`; docs/code/agents.md, "Sandboxes"), each object
+    replaced only while it's still the one read (`If-Match` on its ETag, so a start that wrote it
+    meanwhile wins), after a cursor of its own. `GET /v1/code`'s `reseal`, to the admin
+    (docs/code/http-api.md): both passes' counts, `"all"` once both are done.
 
   - **the edge** (`crates/roll-edge/src/acme.rs`, every node with `ROLL_ACME_DIRECTORY`): the ACME
     account key, made once and never written again, at start. Its node's log says `edge: reseal`
     with `key`, `resealed` and `unopened`, a warning when no key there opens it (`deploy.sh
     diagnose` shows warnings).
 
+  - **roll search** (`crates/search-control/src/reseal.rs`, every node; docs/search/architecture.md,
+    "Key rotation"): clusters' passwords, remotes' credentials, export targets' headers and alert
+    rules' webhook secrets in the catalog, on the shared sweep; and everything a cluster seals
+    into its own state in object storage (watches, connector, Fleet and inference secrets, ML
+    Commons credentials, notification channels and secure settings, realms, browser keys' signing
+    secrets, connectors' configuration, repositories' credentials). Only the cluster's owner may
+    write that state, so every load on a rotating node reseals it and records the cluster, and
+    each node wakes the sleeping clusters placed on it, unbilled, a few a minute
+    (`--search-reseal-wakes-per-minute`). A cluster's record counts by the heartbeats' rule too
+    (made after the last node on another key stopped being live). `GET /v1/search`'s `reseal`, to
+    the operator and admins: `"all"` once the catalog's pass is done and every cluster (deleted
+    ones kept for restoring too) has a record that counts, with every value opened.
+
   Other products reseal only what they write again: the edge's certificates at renewal,
   roll-access's audit chain head at its next row, its digest and MCP Events keys at their
-  scheduled rotation (90 days), and Fargate sandboxes' env at their next start; the rest (search
-  cluster secrets, roll-access's audit sinks, MCP Events' webhooks and the MCP gateway's upstream
-  credentials, previews' variables) stay sealed with the previous key until they're set again. So keep
-  `ROLL_SECRET_KEY_PREVIOUS` set after roll secrets, apps, accounts and code report `"resealed":
-  all`: drop it only once each of those was written again, or when losing what wasn't is the point,
+  scheduled rotation (90 days); the rest (roll-access's audit sinks, MCP Events' webhooks and the
+  MCP gateway's upstream credentials, previews' variables) stay sealed with the previous key until
+  they're set again. So keep `ROLL_SECRET_KEY_PREVIOUS` set after roll secrets, apps, accounts,
+  code and search report `"resealed": all`: drop it only once each of those was written again, or when losing what wasn't is the point,
   as after a leak. One-click unsubscribe links in mail sent before the rotation are signed, not
   sealed: they stop working when the previous key goes (each new mail carries a new one).
 - **A wrong key serves nothing.** A deployment key that opens none of the store's data keys (a
@@ -1210,7 +1239,9 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
      `ROLL_SECRET_KEY_NEXT`; restart them one by one. A node already moved seals with the new key,
      which the nodes not yet moved open as their next key; they seal with the old one, which the
      moved nodes open as their previous key. Audit heads MACed on either side check on both.
-  3. Drop `ROLL_SECRET_KEY_PREVIOUS` as "Key rotation" says.
+  3. Once the last node restarted, wait for roll apps', accounts' and code's `"resealed": "all"`
+     (about 5 minutes after the last node on the old key stopped, then a pass), then drop
+     `ROLL_SECRET_KEY_PREVIOUS` as "Key rotation" says.
 
   With a key service, `_KMS_NEXT` (`_GCP_KMS_NEXT`, …) holds the next key wrapped. A sealed start
   takes no previous or next key: finish a rotation before starting sealed.
@@ -1484,9 +1515,25 @@ rolld/fips,roll-cli/fips`) builds aws-lc's FIPS 140-3 module (aws-lc-fips-sys) a
   - Randomness: `roll_crypto::random` is the system's in an ordinary build and the module's DRBG in
     a FIPS build. Everything roll secrets makes takes it: data, transit and SSH CA keys, seeds,
     nonces, tokens and names. That covers roll-secrets, the key shares, rolld's and the CLI's
-    secrets code, TOTP seeds and roll apps' SSH host key. The seal's v2 (P-256) draws from aws-lc
-    itself, and its v1 (X25519) isn't in a FIPS build. A roll-crypto test fails on any
-    other source of randomness there.
+    secrets code, TOTP seeds and roll apps' SSH host key. So does every `rlt_` grant secret
+    (roll-auth's `new_secret`: roll secrets' project tokens and workload logins, roll apps'
+    tokens, the model gateway's client keys) and the rest of roll-access (device codes), roll
+    accounts (sessions, codes, invites), roll code (`rlc_` and `rlm_` tokens, webhook and review
+    app secrets, chat and host connections' secrets, agents' grants), roll packages (registry
+    tokens), roll previews (access tokens, the signing key, the replay asset key) and S3's
+    session tokens (their master keys and the AES-256-GCM nonce in each token's header), access
+    keys and local SSE salts. The seal's v2 (P-256) draws from aws-lc itself, and its v1 (X25519)
+    isn't in a FIPS build. A roll-crypto test (`secrets_randomness_through_roll_crypto`) fails on
+    any other source of randomness in those crates and files.
+
+    What still takes the system's randomness outside the module: identifiers, which protect
+    nothing (S3's account ids and canonical user ids, the deployment's owner id, access point
+    aliases, local blob names and ETags; the model gateway's client ids and the device ids its
+    subscriptions present; roll search's async search, scroll and point-in-time ids), and two
+    crates whose own credentials don't take it yet: roll search's tokens, API key signing secrets
+    and password and secret salts (`rand::random` in `crates/search-es`), and the model gateway's
+    OAuth `state` values and PKCE verifiers for subscription sign-ins (`OsRng` in
+    `subscription/oauth.rs`).
   - rcgen and instant-acme (certificates' keys and signatures, ACME accounts) use aws-lc, which
     both prefer when they have it. A passkey's attestation chain is checked with the FIPS
     provider's algorithms.
@@ -2197,6 +2244,10 @@ work; `key` is its id, `environment` and `path` empty, the detail the claims to 
 domain, whose domains name one, `com`, `github.io` or a single label such as `internal`; it keeps
 signing; `key` is its name, `environment` and `path` empty, the detail the domains; make a CA for a
 domain of your own and move to it),
+`ca_key_unopened` (a warning: a CA whose older key, kept by a renewal while its certificate lasts,
+doesn't open, from a damaged row or a data-key rotation that missed it; the CA still signs with its current
+key, and that key's leaves get a 503 for their CRL; `key` is its name, `environment` and `path` empty,
+the detail which key; renew the CA with a new key and reissue what the older one signed),
 `stale`, then `unread` (nobody revealed, exported, resolved or synced it in 90 days,
 and it's older than that: its row's `last_read_at`, as Insights read it, so a read through an
 import, a shared folder or an ephemeral environment's base counts for the key read; keys read in
@@ -6213,8 +6264,11 @@ has the commit before roll hears of it, so a value found is a leak.
     since as the branch's. A long branch that merged main ran out of candidates in main's own
     files ("Read 0 new commits and the branch since it left the default branch … past 20000
     candidates") and failed without having found anything.
-  - **No merge base.** A branch that shares no commit with the default branch close enough to
-    find (5,000 of its own commits) is named as unread, never read whole.
+  - **No merge base.** A branch whose walk back passes 5,000 of its own commits before it meets
+    the default branch is named as unread, never read whole: merge the default branch into it. A
+    branch that shares no history with the default branch at all (an orphan branch, `git
+    checkout --orphan`) has no "since": only the commits each push brings are read, the check
+    passes when they're clean, and its summary says only what this push brought was read.
 - **Bounds.** At most 1,000 commits, 256 MiB read, files up to 64 MiB, lines up to 8 MiB and
   20,000 candidates a push (one scan). What isn't read is named in the check run and the check
   fails ("Couldn't read all of this push"): never passed unread. Binary files aren't text and
@@ -9902,7 +9956,7 @@ type Insights = { path: string; max_age_days: number | null; reads_since: number
 type Required = { key: string; path: string; comment: string; type?: "url" | "int" | "port" | "bool" | "json" | "email"; pattern?: string; owner?: string /* who supplies it */; password?: { length: number; classes?: ("lower" | "upper" | "digit" | "symbol")[]; symbols?: string } };
 type Sink = { id: string; url: string; status: "new" | "ok" | "error" | "paused" | "closing"; error: string | null; failing_since: number | null; retry_at: number | null; cursor: number; delivered_at: number | null; created_at: number; created_by: string };
 type ProjectFindings = { project: string; project_name: string; findings: Finding[] };
-type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "identity_any_ref" | "ca_public_domain" | "sink_failing" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; adopt?: string }; // adopt: on an operator_made finding a standing admin may adopt (POST /adopt); decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
+type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "identity_any_ref" | "ca_public_domain" | "ca_key_unopened" | "sink_failing" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; adopt?: string }; // adopt: on an operator_made finding a standing admin may adopt (POST /adopt); decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
 type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null };
 type Rotator = { id: string; name: string; host: string; test: boolean; created_at: number; created_by: string }; // test: each value it issues is tested (`{"action": "test"}`) before it's served
 type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle" | "cognito"; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };

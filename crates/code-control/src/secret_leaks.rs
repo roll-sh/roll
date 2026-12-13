@@ -142,6 +142,8 @@ pub(crate) struct LeakFacts {
     /// Something failed (the diff, or roll secrets' lookup, when every credential counts as
     /// unstored): the next prepare tries again.
     retry: bool,
+    /// Unread because what it changes isn't known ([`crate::review::MergeBase::TooFar`]).
+    too_far: bool,
 }
 pub(crate) type Leaks = Arc<LeakFacts>;
 
@@ -197,15 +199,21 @@ impl Code {
             tracing::warn!(change = %c.id, error = %e, "checking a change for leaked secrets");
             self.leak_facts.put(key.clone(), (mb, Arc::new(LeakFacts { unread: true, retry: true, ..Default::default() })));
         };
-        let mb = match self.merge_base(r, &head) {
-            Ok(mb) => mb,
+        let base = match self.merge_base_of(r, &head) {
+            Ok(base) => base,
             Err(e) => return unread(&e, None),
         };
+        let mb = base.id();
         if self.leak_facts.get(&key).is_some_and(|(at, f)| at == mb && !f.retry) {
             return;
         }
-        let (mut candidates, reads, added) = match self.added_candidates(r, mb.as_ref(), &head).await {
-            Ok(found) => found,
+        let (mut candidates, reads, added) = match self.added_candidates(r, base, &head).await {
+            Ok(Some(found)) => found,
+            // A part of the diff would pass what the rest adds: nothing is known.
+            Ok(None) => {
+                self.leak_facts.put(key, (mb, Arc::new(LeakFacts { unread: true, too_far: true, ..Default::default() })));
+                return;
+            }
             Err(e) => return unread(&e, mb),
         };
         let Some(secrets) = secrets else {
@@ -326,7 +334,8 @@ impl Code {
         let Ok(Some(head)) = self.store.resolve(&r.id, &c.head) else { return Vec::new() };
         let Some((_, facts)) = self.leak_facts.get(&(r.id.clone(), head)) else { return Vec::new() };
         if facts.unread {
-            return if blockers { vec![Blocker::new("secret_unstored", "couldn't check this change for credentials: try again, or an admin can land it over this")] } else { Vec::new() };
+            let why = if facts.too_far { format!("couldn't check this change for credentials: {}", crate::review::PATHS_UNKNOWN) } else { "couldn't check this change for credentials: try again, or an admin can land it over this".to_string() };
+            return if blockers { vec![Blocker::new("secret_unstored", why)] } else { Vec::new() };
         }
         let now = now_ms();
         let mut found: Vec<(&Unstored, Option<crate::model::CredentialValidity>)> = facts
@@ -514,9 +523,11 @@ impl Code {
     /// the environment variables they read, and the credentials they hold that aren't
     /// placeholders (at most [`MAX_UNSTORED`]). Binary files, files over [`MAX_FILE`] and lines
     /// over [`MAX_LINE`] are skipped.
-    async fn added_candidates(&self, r: &RepoRow, mb: Option<&ChangesetId>, head: &ChangesetId) -> Result<(Vec<String>, BTreeSet<String>, Vec<Added>)> {
+    /// `None` when what `head` changes isn't known.
+    async fn added_candidates(&self, r: &RepoRow, mb: crate::review::MergeBase, head: &ChangesetId) -> Result<Option<(Vec<String>, BTreeSet<String>, Vec<Added>)>> {
         let (mut out, mut reads, mut added) = (HashSet::new(), BTreeSet::new(), Vec::new());
-        for d in self.changed_paths(r, mb, head)? {
+        let Some(diffs) = self.changed_paths(r, mb, head)? else { return Ok(None) };
+        for d in diffs {
             if out.len() >= MAX_CANDIDATES {
                 break;
             }
@@ -535,7 +546,7 @@ impl Code {
             }
         }
         added.truncate(MAX_UNSTORED);
-        Ok((out.into_iter().take(MAX_CANDIDATES).collect(), reads, added))
+        Ok(Some((out.into_iter().take(MAX_CANDIDATES).collect(), reads, added)))
     }
 
     /// A file diff's unified patch, when it adds text worth reading: not a deletion, a
