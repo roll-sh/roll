@@ -593,7 +593,11 @@ impl Code {
             cur = info.parents.first().copied();
             changesets.push(summary(&info));
         }
-        let files = self.file_diffs(r, self.store.compare(&r.id, &b, &h)?).await?;
-        Ok(json!({ "base": cs_id(&b), "head": cs_id(&h), "changesets": changesets, "files": files }))
+        // The files head changed since it left base (GitHub's three-dot compare), not base's tree
+        // against head's: that would list what base did since as head's, reversed. With no common
+        // history within the walk, base's tree it is, and `merge_base` is null.
+        let mb = if self.store.is_ancestor(&r.id, &b, &h)? { Some(b) } else { self.merge_base_with(r, &b, &h)?.id() };
+        let files = self.file_diffs(r, self.store.compare(&r.id, &mb.unwrap_or(b), &h)?).await?;
+        Ok(json!({ "base": cs_id(&b), "head": cs_id(&h), "merge_base": mb.map(|m| cs_id(&m)), "changesets": changesets, "files": files }))
     }
 }
