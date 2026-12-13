@@ -382,7 +382,7 @@ struct Before {
 /// `access` row names by their names now (a deleted repo keeps its id).
 fn audit_rows(code: &Code, column: &str, id: &str, before: Option<i64>) -> Result<Vec<Value>> {
     let rows: Vec<(i64, Option<String>, String, String, String, i64)> = code.db.sql().query(
-        &format!("SELECT id, bot_id, actor, action, detail, at FROM bot_audit WHERE {column} = ?1 AND (?2 IS NULL OR id < ?2) ORDER BY id DESC LIMIT ?3"),
+        &format!("SELECT id, bot_id, actor, action, detail, at FROM bot_audit WHERE {column} = ?1 AND (id < ?2 OR ?2 IS NULL) ORDER BY id DESC LIMIT ?3"),
         params![id, before, AUDIT_PAGE],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
     )?;

@@ -693,7 +693,7 @@ pub(crate) fn turns_json(code: &Code, session_id: &str, only: Option<&str>) -> R
 fn turns_query(code: &Code, session_id: &str, only: Option<&str>, page: Page) -> Result<Vec<Value>> {
     let mut rows: Vec<Value> = code.db.sql().query(
         "SELECT id, session_id, seq, origin, asked_by, principal, attended, message, model, state, reason, resume_at, credential, home, thread_id, run_id, loaded, usage, \
-         created_at, started_at, ended_at, report, steers, reason_text, relayed_by, root_turn, agents FROM bot_turns WHERE session_id = ?1 AND (?2 IS NULL OR id = ?2) AND seq < ?3 ORDER BY seq DESC LIMIT ?4",
+         created_at, started_at, ended_at, report, steers, reason_text, relayed_by, root_turn, agents FROM bot_turns WHERE session_id = ?1 AND (id = ?2 OR ?2 IS NULL) AND seq < ?3 ORDER BY seq DESC LIMIT ?4",
         params![session_id, only, page.before, page.limit],
         |r| {
             Ok(json!({

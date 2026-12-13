@@ -99,7 +99,8 @@ rust_tests() {
     if [[ $rc != 0 ]]; then
       failed=1
       echo "$gate: $n failed:" >&2
-      grep -E -A4 '^---- |panicked at' "$logs/$n.log" | head -n 60 >&2
+      # Drain the log under pipefail so a long panic list doesn't abort reporting with SIGPIPE.
+      { grep -E -A4 '^---- |panicked at' "$logs/$n.log" || true; } | sed -n '1,60p' >&2
       tail -n 15 "$logs/$n.log" >&2
       # The whole log outlives the run: a failure that doesn't repeat is read from it.
       mkdir -p "$TARGET/failed-logs" && cp "$logs/$n.log" "$TARGET/failed-logs/$gate-$n.log" &&

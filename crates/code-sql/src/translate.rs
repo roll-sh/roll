@@ -87,10 +87,10 @@ pub fn pg_sql(sql: &str) -> Result<String> {
                         }
                     } else {
                         // A lone `?` tested for NULL has nothing for Postgres to type it by: a
-                        // NULL bound there fails (42P18). Number it and compare it too.
+                        // NULL bound there fails (42P18). Compare the numbered parameter to a column first.
                         let rest = code[j..].trim_start();
                         if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("IS NULL") || rest.len() >= 11 && rest[..11].eq_ignore_ascii_case("IS NOT NULL") {
-                            err = Some(Error::Other("a bare `?` tested for NULL can't be typed on Postgres: write `(?N IS NULL OR col = ?N)` with a numbered placeholder".into()));
+                            err = Some(Error::Other("a bare `?` tested for NULL can't be typed on Postgres: write `(col = ?N OR ?N IS NULL)` with a numbered placeholder".into()));
                         }
                         max + 1
                     };
@@ -298,7 +298,7 @@ mod tests {
     #[test]
     fn placeholders() {
         assert_eq!(pg_sql("SELECT a FROM t WHERE x = ? AND y = ?").unwrap(), "SELECT a FROM t WHERE x = $1 AND y = $2");
-        assert_eq!(pg_sql("UPDATE t SET a = ?1 WHERE b < ?1 AND (?2 IS NULL OR c = ?2)").unwrap(), "UPDATE t SET a = $1 WHERE b < $1 AND ($2 IS NULL OR c = $2)");
+        assert_eq!(pg_sql("UPDATE t SET a = ?1 WHERE b < ?1 AND (c = ?2 OR ?2 IS NULL)").unwrap(), "UPDATE t SET a = $1 WHERE b < $1 AND (c = $2 OR $2 IS NULL)");
         // A bare `?` tested for NULL is refused: Postgres can't type it when NULL is bound.
         assert!(pg_sql("SELECT 1 FROM t WHERE a = ? AND (? IS NULL OR c = ?)").is_err());
         assert!(pg_sql("SELECT 1 FROM t WHERE (? is not null)").is_err());
