@@ -8290,6 +8290,104 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## Sorts and groupings, round 43: an ordered aggregation's scan keeps its parts over an updated table (2026-12-13, agent 362)
+
+HANDOFF "Sorts and groupings, round 43" has what it means. Plain dist builds, exact user
+instructions a statement, results equal in every cell: **b54** origin `3faf931583`, **n58**
+the change on origin `bdbdc94b59` (one landing later: agent 360's projection of distinct
+columns, `exec/nodes.rs`); the 22 against **b58**, `bdbdc94b59` itself. Workers off unless said.
+
+**A table of 1.2M rows past the model** (G a statement, alternated twice in a lane-C hold;
+`bulkh` loaded once, `bulkhu` with one row in 100,000 updated; 1,000 groups hashed,
+`work_mem = '1GB'`; peak MB of the server):
+
+| statement | b54 | n58 | | peak MB |
+|---|---|---|---|---|
+| `k2, count(*), sum(a) FROM bulkhu` | 3.9102 | 1.9907 | -49.09% | 592, 590 -> 575, 591 |
+| `k2, max(a), min(id) FROM bulkhu` | 4.1770 | 2.3218 | -44.41% | |
+| `k2, max(a), min(b) FROM bulkhu` | 4.7148 | 2.7706 | -41.24% | 588, 590 -> 581, 579 |
+| the three over `bulkh` (loaded once) | 1.3026, 1.6308, 2.0797 | 1.3025, 1.6306, 2.0795 | -0.01% each | |
+| the six with workers on (never refused) | | | within 0.02% | |
+| `SELECT max(c), min(c) FROM bulku` (a float's, 1M rows) | 2.7363 | 0.9556 | -65.08% | 458, 463 -> 456, 464 |
+| `k2, max(a), min(b) FROM bulkhu`, `enable_hashagg = off` (round 42's cell; against b58) | 4.3349 | 2.6487 | -38.90% | 577, 595 -> 571, 564 |
+| `k2, max(b), min(b) FROM bulkhu`, `enable_hashagg = off` (against b58) | 4.3264 | 3.0105 | -30.41% | |
+| the first at `work_mem` 4 MB (against b58) | 4.3356 | 2.6417 | -39.07% | |
+| the same over `bulkh`, and its count twin over `bulkhu` (against b58) | 1.9601, 1.1658 | 1.9600, 1.1656 | -0.01%, -0.02% | |
+| `k, max(a), min(a) FROM bulkg`, sorted, 300,000 groups of two rows | 2.8659 | 2.8423 | -0.82% | 538 -> 534 |
+| the a362-33 cells besides (int, text, count, filtered, parallel, insert-only) | | | within 0.09% | |
+
+**A table of 811 pages under min_parallel_table_scan_size** (agent 351's aggregate cell:
+100,000 rows of `(id, a, c float8)`, the model's limit 20,000, never analyzed; M a statement,
+the least of three runs; workers on in the first two rows):
+
+| updated | statement | b54 | n58 | |
+|---|---|---|---|---|
+| half the rows | `sum(c)` / `a % 100, sum(c)`, workers on | 36.5 / 259.9 | 36.4 / 260.2 | -0.1% / +0.1% |
+| one in 500 | the same, workers on | 35.6 / 259.0 | 35.6 / 259.3 | +0.0% / +0.1% |
+| one in 500 | `sum(c)` | 276.4 | 154.2 | -44.2% |
+| one in 500 | `a % 100, sum(c)` (a computed key: no batch plan) | 348.4 | 348.4 | -0.0% |
+| one in 500 | `a % 100, max(c), count(*)` | 366.0 | 366.0 | -0.0% |
+| one in 500 | `a, sum(c)` (100,000 groups) | 571.8 | 567.8 | -0.7% |
+| half the rows | `sum(c)` | 320.3 | 316.0 | -1.4% |
+| half the rows | `a % 100, sum(c)` | 392.3 | 392.4 | +0.0% |
+| one in 50 (just over one in 64) | `sum(c)` | 277.1 | 272.6 | -1.6% |
+| one in 50 | `a, sum(c)` | 574.2 | 570.3 | -0.7% |
+
+**Groups beside rows** (the same table with plain key columns, one row in 500 updated; a float
+sum by the key unless said; "analyzed": the same table after ANALYZE):
+
+| groups (rows a group) | b54 | n58 | | analyzed |
+|---|---|---|---|---|
+| 391 (256) | 378.5 | 240.0 | -36.6% | 378.8 -> 240.3, -36.6% |
+| 1,563 (64) | 379.8 | 287.8 | -24.2% | |
+| 2,083 (48) | 383.4 | 380.5 | -0.7% | 383.3 -> 380.5 |
+| 3,125 (32) | 387.5 | 384.5 | -0.8% | |
+| 4,167 (24) | 384.8 | 381.8 | -0.8% | 384.5 -> 381.5 |
+| 6,250 (16) | 386.9 | 383.6 | -0.8% | 386.5 -> 383.3 |
+| 25,000 (4) | 424.1 | 420.8 | -0.8% | 420.3 -> 417.0 |
+| 100,000 (1) | 624.1 | 620.6 | -0.6% | 591.6 -> 591.5 |
+| 6,250, `count(*)` | 380.4 | 377.2 | -0.9% | |
+| 25,000, `count(*), max(a)` | 426.7 | 423.5 | -0.7% | |
+| 100,000, `count(*)` | 595.4 | 591.9 | -0.6% | |
+| ten keys in the first 4,096 rows, then 50,000: a float sum | 461.7 | 458.9 | -0.6% | |
+| the same: `count(*)` | 455.1 | 452.3 | -0.6% | |
+
+(From 2,083 groups on the windows of keys send the statement back to the serial path: the
+figures are that path's, the pass's ranks handed to it.)
+
+**What was measured on the way and dropped** (M; the same cells, earlier builds of the change):
+
+| | base | the build | |
+|---|---|---|---|
+| too many rows out of place, the ranks made twice: half updated, `sum(c)` | 360.4 | 452.6 | +25.6% |
+| after the handover, the rising run searched twice | 360.4 | 370.9 | +2.9% |
+| a computed key through the parts' row path: `a % 100, max(c), count(*)` | 366.9 | 391.5 | +6.7% |
+| a float sum of 6,250 / 25,000 / 100,000 groups in parts | 377.2 / 412.6 / 577.0 | 488.1 / 523.4 / 689.7 | +29.4% / +26.9% / +19.5% |
+| the same at 4,167 / 3,125 / 2,083 groups | 385.7 / 388.3 / 384.2 | 407.9 / 356.7 / 313.4 | +5.8% / -8.1% / -18.4% |
+| counts of 6,250 / 25,000 / 100,000 groups in parts | 381.2 / 433.0 / 594.5 | 337.2 / 390.1 / 545.7 | -11.6% / -9.9% / -8.2% |
+| an int min / max of 300,000 groups of two rows, sorted, in parts (G) | 2.8662 | 3.6064 | +25.9% |
+| the planner's group estimate asked for every spec: q19 (G) | 0.360 | 0.365 | +1.49% |
+| the windows' keys in a hash set, not a bitmap: `k2, count(*), sum(a)` (G) | 3.9107 | 2.0063 | -48.69% (-49.09% now) |
+
+**Many-group cells have more than one level.** The same statement on the same binary reads
+differently by what the server ran before it: the ten-then-50,000-keys float sum on b54 is
+452.4 M alone in a fresh server (eight starts, 452.39 to 452.44) and 461.7 M after eight
+other many-group cells (+2.1%; three runs each, equal to 0.01%); n56 read 452.7 and 461.9 in
+the same two places. The first run of these cells showed `a, sum(c)` over the one-in-50
+table at 600.4 M where three later starts gave 579.5 (+4.0% against the base's 577.0), once,
+not seen again. The cause is not known (the allocator's state is a guess; a profile of the
+two levels shows no function over 0.4% of the statement apart). Such cells are compared
+alone in a fresh server, or at the same place in the same order of cells, as above.
+
+TPC-H SF1's 22 (a warm-up pass, each query in its own window; b58 against n58, each arm
+twice in one hold): 65.089, 65.072 -> 65.073, 65.085 G (-0.02% and +0.02%), every result
+hash equal. Past 0.1% in either pair: q08 -0.04% and +0.42%, q11 -0.15% and +0.02%, q13
+-0.22% and -0.02%, q16 +0.06% and +0.12%, q17 +0.05% and +0.10%. (Against b54, a landing
+behind, q13 had read +0.56%, +0.67% and +0.94% in three holds of three builds; its profile
+put the difference in `parscan::partial_chunk` and memchr's searcher, neither changed, and
+against the same origin it is gone: q13 has levels by server start, as the many-group cells
+do. None of the 22 takes the changed path: their tables are loaded once.)
+
 ## Sorts and groupings, round 42: a string's min / max doesn't pre-sort a sorted grouping (2026-12-12, agent 362)
 
 HANDOFF "Sorts and groupings, round 42" has what it means. Plain dist builds, G user

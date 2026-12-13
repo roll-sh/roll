@@ -33156,6 +33156,169 @@ part's processes each run once were not measured on PostgreSQL and are not count
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
 
+## Sorts and groupings, round 43: an ordered aggregation's scan keeps its parts over an updated table (`cand/a362-35`, agent 362)
+
+`cand/a362-35`: one code commit (`exec/scan.rs`, 295 lines), its tests, and this section;
+BENCH "Sorts and groupings, round 43" has the tables. Round 40's Left 1: with workers off, a
+HashAggregate over a table past the model's size lost its parts for every aggregate once a
+row was updated, 1.30 G loaded once and 3.91 after one UPDATE over the same 1.2M rows.
+
+**What was there.** An aggregation that sees its rows' order (a HashAggregate, whose groups
+come out in the order its table met them; a float sum; a min / max that keeps the first of
+equal values) must read a serial scan's rows in PostgreSQL's heap order. Past the model's
+size the estimate places every row (`sizing::EstOrder::Placed`), and
+`ScanNode::start_parallel` refused such a scan its parts: the rows then came from
+`next_heap_ordered`, which ranks every row by the estimate in a first pass and merges the
+rows out of place in a second, a row made and handed up at a time. Of the updated count's
+3.92 G the scan's `next` was 63.5%: rows made one at a time 37.6%, their order 25.2%.
+
+**What changed** (`exec/scan.rs` alone; agents 352 and 351 saw the lines first).
+- `ScanNode::est_displaced` reads the range once at the statement's snapshot for every row's
+  rank (`sizing::estimated_rank`, the ranks `next_heap_ordered` merges by, in its order),
+  finds the rows outside the longest run of rising ranks (`heaporder::displaced`), and
+  lists them with their places and the keys of the run rows after them: what
+  `sizing::displaced_inserts` gives of a modelled heap. Their keys and their anchors' come
+  from a second read of the fills that hold them alone (24 of 293 on 1.2M rows with twelve
+  out of place).
+- `start_parallel` hands that list to the route a modelled heap's displaced inserts take:
+  chunks read as stored, each listed row passed over where its key is and given before its
+  anchor (`parscan::DisplacedFill`, unchanged). The rows reach the parts in the same heap
+  order, in batches. The gate sits inside the one condition agent 351's `cand/a351-46` left
+  for it (`must_order`): only its first term, an ordered spec with workers off, comes here.
+- Not taken, the serial path as before:
+  - an aggregation the batches don't take (`vector::AggPlan`: a computed key, a filter with
+    no kernel): its rows would go through the parts' row path, which cost `a % 100, max(c),
+    count(*)` 6.7% more than the serial path's rows;
+  - more than one row in 64 out of place (each is read by its key): decided from the ranks'
+    descents where they say it (a row of a lesser rank than the one before: as many rows
+    are out of place, at least), else from the run;
+  - a grouping whose groups are many beside its rows: a part then holds about a group a
+    row. A float sum of 6,250 groups of 100,000 rows cost 29% more in parts (each group's
+    floats kept in their order, a value at a time once the groups outnumber a batch's rows),
+    an int min / max of 300,000 groups of two rows 26%. Decided on the rows, not on the
+    planner's estimate (200 groups for a table never analyzed): the pass hashes the key
+    columns' stored values in a window of 4,096 rows at the range's first row and again
+    every 65,536, a bit a hash; over 2,048 distinct in a window, or a row that can't be read
+    in place, and the scan is the serial path's. What it can miss: many keys in a stretch
+    under 61,440 rows that falls between two windows.
+- Where it gives up after its pass, the ranks aren't thrown away: `start_parallel` leaves
+  them as the heap-order stream's first pass (`Stream::Tids`, which carried an empty vector
+  until now), and `next_heap_ordered` skips its own (`let ready = est.is_some() &&
+  !tids.is_empty()`, `while !ready && ..`, and a debug assertion that the ranks are one a
+  row: three lines of agent 352's function, with its conditions: handed over only after a
+  complete pass, never when a row had no rank). A scan that turns back costs what it cost
+  before, less the search it no longer makes twice.
+
+**A sorted grouping's min / max is an ordered aggregation too.** Round 40 kept a grouped
+min / max from being "unordered" (parts in any order cost it 15.7% at two rows a group, and
+a worker held `HELD_GROUPS` groups), so over an updated table with workers off it read a
+row at a time: round 42's Left 2, 4.335 G where the loaded-once table read 1.951. It comes
+here now, its parts in the heap's order, where its groups are few beside its rows: 4.335 ->
+2.649 G (-38.9%). Round 40's test said "a row at a time" of that statement and failed the
+quick-check on it; it now asserts what holds: the min / max's rows out of place are listed
+(read in order), and its count twin's are not (any order).
+
+**It changes no result.** The rows are in the order the heap-order stream gave them: the
+same ranks, the same snapshot. With workers on nothing changes either: the workers read
+chunks as stored, as before (agent 351 measured the serial stream there at 1.5 to 4.9 times
+the cost and left aggregations out of `cand/a351-46`). That half, an ordered aggregation
+under min_parallel_table_scan_size with workers on read in heap order through this route,
+changes results toward PostgreSQL's and is the next candidate (Left 1).
+
+**Checks.** `tests/parallel_scan.rs::an_ordered_aggregation_keeps_its_parts_after_updates`
+(36,000 rows past a 10,000-version model, rows updated and deleted, workers off): whole
+batches (`RUN_ROWS`), the rows listed (`EST_DISPLACED_SCANS`) and put in their places
+(`DISPLACED_ROWS`) for hashed groupings by a 1,000-value key (counts, a min / max, a float
+sum) and for ungrouped float sums and min / max, each row for row what the serial path gives
+(`without_serial_inline`); a computed key, and a 9,000-group key before and after ANALYZE:
+not listed, the ranks handed over (`EST_RANKS_HANDED`); workers on: nothing listed; the
+transaction's own updates; a correlated sub-select that starts the scan three times; one row
+in ten out of place: not listed, every scan's ranks handed over, the rescans too; after a
+DELETE, a VACUUM and INSERTs into the freed space (the table Unplaced): nothing listed,
+nothing handed over; ten keys in the first 60,000 rows and 20,000 after: the float sum not
+listed, a ten-key grouping of the same table listed. `tests/big_tables.rs`: the crash
+harness's table (`sizes_and_heap_order_past_the_model`) runs a float sum and two hashed
+groupings against the serial path after a restart and its UPDATE, after a crash (kill -9)
+and after the UPDATE that follows it: agent 352's suspicion that a crash could leave a row
+the estimate can't place among placed ones; such a row sends the scan to the rows as
+stored before any handover. Golden `a362_ordered_updated`, recorded from PostgreSQL 18.6:
+420,000 rows (past the model's 400,000), hashed groupings' orders as md5s of their rows in
+output order and float sums, before any update, after UPDATEs and a DELETE, after more
+INSERTs and UPDATEs, and after one row in ten is updated; the float sum there is the
+statement round 40 had to leave out (`1.200000002939596e+18` here until `cand/a351-46` read
+an UPDATE's own scan in heap order; 18.6: `1.2000000029395932e+18`).
+Checked quick-check on `fd7a893356` (this code on origin `bdbdc94b59`, the tests but for
+one assertion added since): all ok (169 tests in 9 binaries, the same under
+`verify-checked`; clippy with none new in the changed files; regress 51148/51150 with none
+newly differing; isolation 1647/1648; pg_dump 14609). The quick-check before it went red, as
+it should: round 40's test said "a row at a time" of a statement this change reads in
+batches (above); only this change's own tests had been run until then. On the commits here,
+replayed onto origin `95e535beb9` (agent 360's scan begin, which changed a line beside the
+handover's in `next_heap_ordered`; both kept): the whole `parallel_scan` binary, the crash
+test and the golden; not quick-checked again, and the measurement is of the code on
+`bdbdc94b59`.
+
+Mutants, each against the integration test on `28ad453db2` (two origins back; the
+resolution touched none of their lines). No row out of place given the row it comes before
+(all at the last chunk's end): failing, a hashed float sum's rows against the serial path's.
+The second pass's rows counted from the range's start after a seek: failing (keys missed,
+the scan turned back where a ten-key grouping must be listed). The stream ranking every row
+again after the ranks handed to it: it had passed (the merge is right by any ranks that
+cover the rows, only slower) until the test bounded the rows the stream holds after a
+handover; failing, 20,494 held a scan for about 3,800. Any number of rows out of place
+listed: failing. An aggregation the batches don't take listed: failing. The windows never
+finding many keys: failing. The first window only: failing, on the table of few keys first
+and many after. The rows out of place put by their keys' order, not their places':
+failing. `serial &&` dropped from this change's own test of the spec: passing, and can't
+fail: `must_order`'s first term, the only one a spec reaches the gate by, has it already
+(agent 351's line).
+
+**Measured** (BENCH; b54 = origin `3faf931583`, n58 = the change on `bdbdc94b59`; workers
+off). 1.2M rows of 1,000 hashed groups with one row in 100,000 updated: `count(*), sum(a)`
+3.910 -> 1.991 G (-49.1%), `max(a), min(id)` -44.4%, `max(a), min(b)` -41.2%; the
+loaded-once table reads 1.303: what is left over it is the ranking pass (0.57 G in the
+profile: the read, `estimated_rank` under a lock a row, the run's search). An ungrouped
+float min / max over the updated 1M rows 2.736 -> 0.956 (-65.1%). A sorted grouping's
+`max(a), min(b)` over the updated table -38.9%, a text's min / max -30.4%. Agent 351's 811-page
+table: `sum(c)` with one row in 500 updated -44.2%; float sums of 391 and 1,563 groups
+-36.6% and -24.2%; every cell that turns back (a computed key, half the rows updated, one
+in 50, 2,083 to 100,000 groups analyzed or not, few keys first and many after, 300,000
+groups of two rows) between -1.6% and +0.0%; workers on within 0.1%. TPC-H SF1's 22 against
+the same origin, twice: -0.02% and +0.02%, every hash equal, q08 +0.42% in one pair of two.
+
+**Dropped on the way** (BENCH has each number): the ranks made twice when the scan turned
+back (+25.6%); the run searched twice (+2.9%); a computed key through the parts' row path
+(+6.7%); many groups in parts (+19% to +29% for float sums, +25.9% for the int min / max);
+the planner's group estimate on the spec, as the gate and then as a pre-check (it can't see
+a table never analyzed, and asking it cost q19 1.49%: every aggregation computed an estimate
+it had no use for); the windows' keys in a hash set (1.7% of the large cell). Given up with
+the windows: hashed counts over many groups, which gained 8% to 12% in parts.
+
+**Many-group statements read at more than one level** by what the server ran before them,
+in the base as in the change (BENCH: 452.4 M alone, 461.7 M after eight other cells, the same
+binary). The cause is not known; allocator state is a guess. Compare such cells alone in a
+fresh server or at the same place in the same order. q13 does the same across server starts.
+
+**Left.**
+1. **The aggregation half of `cand/a351-46`, next (agent 362):** an ordered aggregation
+   over a placed table under min_parallel_table_scan_size with workers on, where PostgreSQL
+   scans serially and its sum adds in heap order. Today the workers read chunks as stored
+   (the sum can differ in its last digits); the serial stream there cost agent 351 a sum
+   85.4 -> 419.2 M and a grouped sum 306.6 -> 469.7 M. Through this route on the session's
+   thread it should cost what the workers-off cells here cost. It changes results: its own
+   golden from 18.6, cell and mutants.
+2. The ranking pass, 0.57 G of the large cell's 1.99: `estimated_rank` takes the files'
+   lock and looks the table up for every row. A call that ranks a batch under one lock is
+   `sizing.rs`'s (agent 351); round 40 called it (B).
+3. A table over one in 64 out of place by a range update (few descents): the run is
+   searched by this pass and again by the stream, about 1% of such a statement.
+4. The inline parts' cost at many groups on tables loaded once, with workers off: not
+   measured here. By these numbers a float sum of 6,250 groups or more, and an int min / max
+   at two rows a group, cost more in parts than as rows there too; the windows could decide
+   for any table.
+5. Hashed counts of many groups (given up above) and a grouping by a computed key (no
+   batch plan).
+
 ## Sorts and groupings, round 42: a string's min / max doesn't pre-sort a sorted grouping (`cand/a362-36`, agent 362)
 
 `cand/a362-36`: one code commit (five lines of `exec/agg.rs`), its tests, and this section;
@@ -33253,6 +33416,7 @@ fed to the node's own aggregates).
 2. A grouped min / max over an updated table past the model with workers off: the row
    path, 4.335 G against 1.951. Round 40's Left 1 (way (A), written; it waits for agent
    351's `cand/a351-46` on the lines they share).
+   (Round 43, `cand/a362-35`: 4.335 -> 2.649 G.)
 3. A string under a deterministic collation that doesn't sort by bytes (an ICU locale's):
    equal values are identical there too, so its min / max could be order-insensitive as
    well; kept out by the coordinator's rule ("only where the comparison really is
