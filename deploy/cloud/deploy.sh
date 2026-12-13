@@ -1346,30 +1346,52 @@ stopped_tasks() {
 
 # Nodes that crashed since epoch $1 (what the task-failures alarm counts), each with the last
 # lines it wrote: a crash's error is the plain text after its JSON log lines.
+# The nodes log JSON (ROLL_LOG_FORMAT=json): their events, as `time level target: msg {fields}`,
+# without access lines and EMF metrics (`route`, `_aws`; dropping every `{` line printed nothing at
+# all, 2026-12-11) or Postgres's "already exists, skipping" notices (dozens at every start). The
+# last `$n` (a jq argument).
+# shellcheck disable=SC2016 # a jq program
+NODE_LOG_FMT='[.events[].message | . as $m | (try fromjson catch $m) | if type == "object" then (select((has("_aws") or has("route")) | not)
+    | select((.msg // "" | test("^NOTICE: .* already exists, skipping")) | not)
+    | "\(.timestamp // "") \(.level // "") \(.target // ""): \(.msg // .message // "") \(del(.timestamp, .level, .target, .msg, .message) | if length > 0 then tojson else "" end)")
+    else . end] | .[-$n:][] | "    \(.[0:400])"'
+
+# Every node's warnings and errors since epoch $1, running or stopped since (ECS keeps a stopped
+# task about an hour), the last NODE_LOG_WARNINGS_EACH (15) of each: a node that went unhealthy
+# without crashing, or a build that couldn't start beside the serving one, says why only in its
+# own log (be099b2b4, 2026-12-13: neither is a task failure, so `crashes` read nothing).
+node_warnings() {
+  local tasks id out st svc
+  tasks=$(for st in RUNNING STOPPED; do for svc in "$SERVICE" "$CANARY"; do
+    aws ecs list-tasks --cluster "$CLUSTER" --service-name "$svc" --desired-status "$st" --query 'taskArns' --output text 2>/dev/null
+  done; done | tr '\t' '\n' | grep -v -e '^None$' -e '^$' | sed 's|.*/||' | sort -u)
+  [ -n "$tasks" ] || { echo "  (no node tasks)"; return 0; }
+  for id in $tasks; do
+    out=$(aws logs filter-log-events --log-group-name "$NODE_LOGS" --log-stream-names "node/rolld/$id" --start-time "$(( $1 * 1000 ))" \
+      --filter-pattern '{ ($.level = "WARN") || ($.level = "ERROR") }' --max-items 500 --output json 2>/dev/null |
+      jq -r --argjson n "${NODE_LOG_WARNINGS_EACH:-15}" "$NODE_LOG_FMT" 2>/dev/null) || continue
+    [ -n "$out" ] || continue
+    echo "  $id:"
+    printf '%s\n' "$out"
+  done
+}
+
 crashes() {
   local events ids id
   events=$(aws logs filter-log-events --log-group-name "/aws/events/$STACK/task-failures" --start-time "$(( $1 * 1000 ))" --output json 2>/dev/null) ||
     { echo "  (can't read /aws/events/$STACK/task-failures)"; return 0; }
   jq -r '.events[].message | fromjson | .detail | "  \(.stoppedAt) \(.group) rev \(.taskDefinitionArn | split(":")[-1]) \(.taskArn | split("/")[-1]): \(.stopCode) \(.containers | map("\(.name) exit \(.exitCode // "none")") | join(", "))"' <<<"$events"
   ids=$(jq -r '[.events[].message | fromjson | .detail.taskArn | split("/")[-1]] | unique | .[-3:][]' <<<"$events")
-  # The nodes log JSON (ROLL_LOG_FORMAT=json): their events, as `time level target: msg {fields}`,
-  # without access lines and EMF metrics (`route`, `_aws`; dropping every `{` line printed nothing
-  # at all, 2026-12-11) or Postgres's "already exists, skipping" notices (dozens at every start).
-  # shellcheck disable=SC2016 # a jq program
-  local fmt='[.events[].message | . as $m | (try fromjson catch $m) | if type == "object" then (select((has("_aws") or has("route")) | not)
-      | select((.msg // "" | test("^NOTICE: .* already exists, skipping")) | not)
-      | "\(.timestamp // "") \(.level // "") \(.target // ""): \(.msg // .message // "") \(del(.timestamp, .level, .target, .msg, .message) | if length > 0 then tojson else "" end)")
-      else . end] | .[-$n:][] | "    \(.[0:400])"'
   for id in $ids; do
     # What took a node down is usually minutes before its end, which its last lines (a drain, a
     # child's start) don't reach: its warnings and errors over the whole window, read by level.
     echo "  warnings and errors of $id since $(iso "$1"):"
     aws logs filter-log-events --log-group-name "$NODE_LOGS" --log-stream-names "node/rolld/$id" --start-time "$(( $1 * 1000 ))" \
       --filter-pattern '{ ($.level = "WARN") || ($.level = "ERROR") }' --max-items 2000 --output json 2>/dev/null |
-      jq -r --argjson n "${NODE_LOG_WARNINGS:-40}" "$fmt" || echo "    (no log stream)"
+      jq -r --argjson n "${NODE_LOG_WARNINGS:-40}" "$NODE_LOG_FMT" || echo "    (no log stream)"
     echo "  last lines of $id:"
     aws logs get-log-events --log-group-name "$NODE_LOGS" --log-stream-name "node/rolld/$id" --limit 10000 --output json 2>/dev/null |
-      jq -r --argjson n "${NODE_LOG_LINES:-20}" "$fmt" || echo "    (no log stream)"
+      jq -r --argjson n "${NODE_LOG_LINES:-20}" "$NODE_LOG_FMT" || echo "    (no log stream)"
   done
 }
 
@@ -1392,6 +1414,8 @@ explain() {
   stopped_tasks
   log "crashed nodes:"
   crashes "$since"
+  log "warnings and errors on the nodes since $(iso "$since"):"
+  node_warnings "$since"
 }
 
 cmd_diagnose() {
