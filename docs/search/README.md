@@ -2019,6 +2019,11 @@ on the watchdog's machine, are folded in):
   other write after it; compatibility.md lists the rules;
   `fairness.rs::a_dropped_bulk_completes_and_gives_everything_back`,
   `::a_dropped_doc_write_completes_and_gives_everything_back`);
+- while an async results save runs (the first, which creates `.async-search`, holds a cluster-state
+  save), every request on the cluster waits for it, also those that noted no change (review 2 of
+  #2574, L1). Letting those skip needs a per-request mark (a generation counter), and then a
+  background change (an async search finishing) is only stored by the next request that noted one
+  of its own, or by the unload, not by the next request. Weigh that before doing it;
 - a role with cluster `monitor` reads anyone's async status in Elasticsearch
   (`GET _sql/async/status/{id}`, `_eql/search/status/{id}`, `_async_search/status/{id}` → 200);
   roll answers 404 to anyone but the opener (review 1 of #2574);

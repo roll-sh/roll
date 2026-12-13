@@ -485,6 +485,13 @@ pub struct ClusterData {
     closed_indices: Mutex<HashSet<String>>,
     /// Some shard holds pending operations.
     has_pending: AtomicBool,
+    /// One drain of the pending operations at a time ([`ClusterData::drain_pending`]): a request
+    /// whose write another request's drain took waits for that drain, so it never reads its
+    /// acknowledgement target before its write has an LSN.
+    drain_turn: tokio::sync::Mutex<()>,
+    /// Tests: holds a shard's attach while set, counting the attaches waiting.
+    #[cfg(test)]
+    attach_hold: Mutex<Option<(tokio::sync::watch::Receiver<bool>, Arc<AtomicU64>)>>,
     /// Some shard crossed a commit-check mark.
     check_wanted: AtomicBool,
     /// Some shard was flushed by a request ([`ShardLog::flush_requested`])…
@@ -627,6 +634,9 @@ impl ClusterData {
             any_async: AtomicBool::new(false),
             closed_indices: Mutex::new(HashSet::new()),
             has_pending: AtomicBool::new(false),
+            drain_turn: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            attach_hold: Mutex::new(None),
             check_wanted: AtomicBool::new(false),
             flush_wanted: AtomicBool::new(false),
             flush_commit: tokio::sync::Mutex::new(()),
@@ -1072,9 +1082,7 @@ impl ClusterData {
         }
         self.reconcile(cluster).await;
         let closed = self.refresh_policies(cluster);
-        if self.has_pending.swap(false, Ordering::SeqCst) {
-            self.drain_all().await?;
-        }
+        self.drain_pending().await?;
         if !cluster.tasks.is_empty() {
             self.ensure_syncer(cluster);
         }
@@ -1224,6 +1232,18 @@ impl ClusterData {
     }
 
     /// Appends every shard's pending operations.
+    /// Appends the operations still pending (their shards weren't attached yet), one drain at
+    /// a time. A caller that finds a drain running waits for it, even when nothing is pending
+    /// any more: that drain may hold the caller's own write, without an LSN until it appends.
+    /// Uncontended (no drain running) it's one lock and one atomic swap.
+    async fn drain_pending(&self) -> Result<(), PersistError> {
+        let _turn = self.drain_turn.lock().await;
+        if self.has_pending.swap(false, Ordering::SeqCst) {
+            self.drain_all().await?;
+        }
+        Ok(())
+    }
+
     async fn drain_all(&self) -> Result<(), PersistError> {
         let states: Vec<Arc<ShardState>> = self.all_shards().into_iter().filter(|s| s.has_pending()).collect();
         let mut futs = Vec::with_capacity(states.len());
@@ -1257,8 +1277,11 @@ impl ClusterData {
             return Err(PersistError::Lost("the cluster was unloaded before the write was made durable".into()));
         }
         self.attach(&mut c, st).await.map_err(|e| self.classify(e))?;
+        // Under the commit lock still: the operations get their LSN before anything else may
+        // commit or detach the shard.
+        let appended = self.append_pending(st);
         drop(c);
-        self.append_pending(st)
+        appended
     }
 
     fn append_pending(&self, st: &ShardState) -> Result<(), PersistError> {
@@ -1296,6 +1319,17 @@ impl ClusterData {
     async fn attach(&self, c: &mut Commit, st: &ShardState) -> anyhow::Result<()> {
         if st.wal.read().is_some() {
             return Ok(());
+        }
+        #[cfg(test)]
+        {
+            let hold = self.attach_hold.lock().clone();
+            if let Some((mut held, waiting)) = hold
+                && *held.borrow()
+            {
+                waiting.fetch_add(1, Ordering::SeqCst);
+                let _ = held.wait_for(|h| !*h).await;
+                waiting.fetch_sub(1, Ordering::SeqCst);
+            }
         }
         anyhow::ensure!(!st.needs_replay.load(Ordering::SeqCst), "shard {} is still recovering", st.id);
         let rec = match c.recovery.take() {
@@ -1699,9 +1733,7 @@ impl ClusterData {
                     break;
                 }
                 let Some(cl) = weak.upgrade() else { break };
-                if me.has_pending.swap(false, Ordering::SeqCst)
-                    && let Err(e) = me.drain_all().await
-                {
+                if let Err(e) = me.drain_pending().await {
                     tracing::warn!(cluster = me.cluster, error = ?e, "background WAL sync failed");
                 }
                 if me.flush_wanted.load(Ordering::SeqCst)
@@ -2157,4 +2189,56 @@ pub fn resident_bytes(cluster: &Cluster) -> u64 {
 /// cost) nor against the cluster's own `max_resident_bytes` (a commit doesn't free it).
 pub fn merge_bytes(cluster: &Cluster) -> u64 {
     cluster.engine.indices_snapshot().iter().flat_map(|ie| ie.shards.iter()).map(|se| se.shard.stats().merges_memory_bytes).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two first writes to a new index (its shard has no WAL until a drain attaches it): one
+    /// request's drain attaches the shard, and the other request, whose write that drain holds,
+    /// isn't acknowledged before its write has an LSN; it waits for the drain.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_write_another_drain_holds_waits_for_its_lsn() {
+        use base64::Engine;
+        use futures::FutureExt;
+        let cache = search_store::test_dir().join(format!("persist-drain-{}", std::process::id()));
+        let cfg = search_store::StoreConfig { node: "n1".into(), verify: Some(segment_verifier()), ..Default::default() };
+        let store = Store::open(search_store::test_objects("persist-drain"), &cache, cfg).await.unwrap();
+        let catalog = Arc::new(crate::StaticCatalog::new());
+        catalog.insert(crate::ClusterSpec::new("c1").with_password("pw"));
+        let n = crate::Node::new(catalog, Arc::new(crate::ObjectStores::new(store)), crate::NodeConfig::default());
+        let mut create = search_es::EsRequest::json("PUT", "/i", br#"{"settings":{"number_of_shards":1}}"#.to_vec());
+        create.headers.push(("authorization".into(), format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("c1:pw"))));
+        let r = n.handle(create).await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let loaded = n.get_loaded("c1").unwrap();
+        let (data, cluster) = (loaded.data.clone().unwrap(), loaded.cluster.clone());
+        let (held, rx) = tokio::sync::watch::channel(true);
+        let waiting = Arc::new(AtomicU64::new(0));
+        *data.attach_hold.lock() = Some((rx, waiting.clone()));
+        // Both writes applied: pending, the shard has no WAL yet.
+        for id in ["1", "2"] {
+            let mut w = search_es::EsRequest::json("PUT", &format!("/i/_doc/{id}"), br#"{"n":1}"#.to_vec());
+            w.verified = Some(search_es::rest::Verified::ClusterUser("elastic".into()));
+            let r = search_es::rest::handle(&cluster, w).await;
+            assert!(r.status < 300, "{}", String::from_utf8_lossy(&r.body));
+        }
+        assert_eq!(data.last_lsn.load(Ordering::SeqCst), 0, "nothing in the WAL yet");
+        // The first request's drain takes both and waits in the shard's attach.
+        let (d1, c1) = (data.clone(), cluster.clone());
+        let first = tokio::spawn(async move { d1.after_request(&c1).await });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while waiting.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the first drain reached the attach");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The second request, polled once: it may not be acknowledged while its write has no LSN.
+        assert!(data.after_request(&cluster).now_or_never().is_none(), "acknowledged before its write was in the WAL");
+        held.send_replace(false);
+        first.await.unwrap().unwrap();
+        data.after_request(&cluster).await.unwrap();
+        assert!(data.last_lsn.load(Ordering::SeqCst) > 0, "both writes in the WAL");
+        assert!(data.acked_lsn.load(Ordering::SeqCst) >= data.last_lsn.load(Ordering::SeqCst), "and acknowledged");
+    }
 }
