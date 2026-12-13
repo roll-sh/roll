@@ -6347,8 +6347,9 @@ async fn an_unusual_request_asks_when_the_policy_says() {
 
 /// A rotated deployment key (docs/permissions.md, "Key rotation"): what roll-access keeps sealed
 /// with it and never writes again (an audit sink's secret, an MCP Events webhook's, the gateway's
-/// upstream credential, hook secret and a person's tokens) is moved onto the current key, so the
-/// previous one can go; the admins' checkup says when.
+/// upstream credential, hook secret and a person's tokens) is moved onto the current key; the
+/// admins' checkup says when. A node not yet restarted still seals with the old key, and says so in
+/// its heartbeat: "all" waits until it can't be live, and for a pass that starts after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rotated_key_reseals_what_access_keeps_under_the_new_key() {
     use code_review::secret::Sealer;
@@ -6380,13 +6381,29 @@ async fn a_rotated_key_reseals_what_access_keeps_under_the_new_key() {
             Ok::<_, code_sql::Error>(())
         })
         .unwrap();
+    // A node not yet restarted (the old key current, the new one next) beats beside this one.
+    let db = d.access.store.db_for_tests().clone();
+    let unmoved = DeploymentKeys::new(zeroize::Zeroizing::new(old.into()), None, Some(zeroize::Zeroizing::new(new.into()))).unwrap();
+    let unmoved = roll_keyring::reseal::Heartbeat::start(db.clone(), "reseal_cursors", "access:reseal", &Sealer::with_keys(&unmoved).unwrap());
     let (_, checkup) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
     assert_eq!(checkup["reseal"]["resealed"], json!(0), "not yet: {checkup}");
+    while d.access.reseal_page().unwrap() {}
+    let (_, checkup) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
+    assert_ne!(checkup["reseal"]["resealed"], json!("all"), "the unmoved node may still be sealing with the old key: {checkup}");
+    // It does: a webhook's rotation there after the pass keeps the secret before it under the old key.
+    let late = before.seal(&aad(EVENT_SUB, "evs_1"), "whsec_before");
+    db.write(|c| c.execute("UPDATE mcp_event_subs SET old_secret = ? WHERE id = 'evs_1'", [&late])).unwrap();
+    assert!(!d.access.reseal_page().unwrap(), "no pass while it may be live");
+    // It stops, and its heartbeat ages past the window: a pass that starts after moves the rest.
+    drop(unmoved);
+    d.access.backdate_reseal_heartbeats().unwrap();
     while d.access.reseal_page().unwrap() {}
     let (_, checkup) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
     assert_eq!((checkup["reseal"]["resealed"].as_str(), checkup["reseal"]["unopened"].as_u64()), (Some("all"), Some(0)), "{checkup}");
     // The previous key gone: every value still opens, with the current key alone.
     let after = Sealer::new(new).unwrap();
+    let late_now: String = db.read(|c| c.query_row("SELECT old_secret FROM mcp_event_subs WHERE id = 'evs_1'", (), |r| r.get(0))).unwrap();
+    assert_eq!(after.open(&aad(EVENT_SUB, "evs_1"), &late_now).unwrap(), "whsec_before");
     for (table, col, aad, value) in &values {
         let now: String = d.access.store.db_for_tests().read(|c| c.query_row(&format!("SELECT {col} FROM {table} LIMIT 1"), (), |r| r.get(0))).unwrap();
         assert_eq!(after.open(aad, &now).unwrap(), *value, "{table}.{col}");

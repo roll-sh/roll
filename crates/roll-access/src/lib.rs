@@ -828,6 +828,8 @@ pub struct Access {
     /// policy, `max_token_days`): for `rules`, the most days and the refusal's words, if capped.
     /// Read on every check, never cached.
     pub lifetime_cap: std::sync::OnceLock<LifetimeCap>,
+    /// This node's reseal heartbeat (`reseal.rs`), while access runs.
+    _reseal_heartbeat: Option<roll_keyring::reseal::Heartbeat>,
 }
 
 /// [`Access::lifetime_cap`].
@@ -849,7 +851,10 @@ impl Access {
 
     /// On a database already open (tests: `code_sql::Db::open_or_test`, so they run on Postgres too).
     pub fn with_db(db: code_sql::Db, config: Config, resolvers: Resolvers) -> Result<Arc<Access>> {
-        Ok(Arc::new(Access { store: Store::with_audit_key(db, config.audit_key.clone())?, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), patterns: Default::default(), lifetime_cap: Default::default() }))
+        let store = Store::with_audit_key(db, config.audit_key.clone())?;
+        // Every node says which key it seals with, rotating or not.
+        let reseal_heartbeat = reseal::start_heartbeat(&store.db, config.sealer.as_ref());
+        Ok(Arc::new(Access { store, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), patterns: Default::default(), lifetime_cap: Default::default(), _reseal_heartbeat: reseal_heartbeat }))
     }
 
     /// The resource of `kind` named `id`, with its project and environment filled in.

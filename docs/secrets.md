@@ -1156,8 +1156,8 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   digest keys' data keys. Each seal records which deployment key made it (its id), and health
   counts those, opening nothing and writing nothing: roll secrets is done with the previous key
   once `GET /v1/secrets/health` reports `"resealed": all`. A data key written before roll recorded
-  the id counts as not resealed until the sweeper has opened it once. roll apps, roll accounts and
-  roll code reseal their own, on one sweep (`roll_keyring::reseal`): a few pages of 250 a minute,
+  the id counts as not resealed until the sweeper has opened it once. roll apps, roll accounts,
+  roll code and roll-access reseal their own, on one sweep (`roll_keyring::reseal`): a few pages of 250 a minute,
   each page one write that replaces a value only while it's the one it read, with a cursor per
   current key, on a node that seals with the new key (one with `ROLL_SECRET_KEY_NEXT` still set
   reseals nothing). Each reports `"resealed": "all"` with the current key's id (a hash, never the
@@ -1170,7 +1170,7 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   table), and a node counts as live for 5 minutes after its last one (`LIVE_MS`: five beats; it
   may seal until then). The heartbeat is roll-keyring's (`roll_keyring::reseal::Heartbeat`, its
   own thread): each product starts it unconditionally where it builds its sealer (roll apps'
-  store, roll accounts, roll code's open) and keeps it while it runs, and the sweep refuses to
+  store, roll accounts, roll code's open, roll-access's open) and keeps it while it runs, and the sweep refuses to
   page in a process where none runs, so a product can't leave it out. `"all"` needs a finished pass, every value opened, that started after
   every node on another key stopped being live; a finished pass that started earlier waits while
   such a node is live, then runs again. After the last old node stops, `"all"` comes a little
@@ -1194,6 +1194,11 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
     replaced only while it's still the one read (`If-Match` on its ETag, so a start that wrote it
     meanwhile wins), after a cursor of its own. `GET /v1/code`'s `reseal`, to the admin
     (docs/code/http-api.md): both passes' counts, `"all"` once both are done.
+  - **roll-access** (`crates/roll-access/src/reseal.rs`, every node): audit sinks' signing secrets
+    and collector headers, MCP Events webhooks' signing secrets, MCP tasks' results and the MCP
+    gateway's upstream credentials, client secrets, bridge bearers, hook secrets, people's tokens,
+    sign-ins under way and recorded calls. `GET /v1/access/checkup`'s `reseal`, to whoever sees
+    every token (docs/permissions.md, "Key rotation").
 
   - **the edge** (`crates/roll-edge/src/acme.rs`, every node with `ROLL_ACME_DIRECTORY`): the ACME
     account key, made once and never written again, at start. Its node's log says `edge: reseal`
@@ -1203,9 +1208,8 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   Other products reseal only what they write again: the edge's certificates at renewal,
   roll-access's audit chain head at its next row, its digest and MCP Events keys at their
   scheduled rotation (90 days); the rest (search
-  cluster secrets, roll-access's audit sinks, MCP Events' webhooks and the MCP gateway's upstream
-  credentials, previews' variables) stay sealed with the previous key until they're set again. So keep
-  `ROLL_SECRET_KEY_PREVIOUS` set after roll secrets, apps, accounts and code report `"resealed":
+  cluster secrets, previews' variables) stay sealed with the previous key until they're set again. So keep
+  `ROLL_SECRET_KEY_PREVIOUS` set after roll secrets, apps, accounts, code and roll-access report `"resealed":
   all`: drop it only once each of those was written again, or when losing what wasn't is the point,
   as after a leak. One-click unsubscribe links in mail sent before the rotation are signed, not
   sealed: they stop working when the previous key goes (each new mail carries a new one).

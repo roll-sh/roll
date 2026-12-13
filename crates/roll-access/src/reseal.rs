@@ -15,13 +15,15 @@
 //! replaced only while it's still the one read, a cursor per current key in `reseal_cursors`).
 //! Every node may run it, a few pages a minute ([`Access::start_reseal`]), as roll apps' and roll
 //! accounts' do: a page is one write and every value it writes is a compare-and-swap. Only a node
-//! that seals with the rotation's new key reseals. Admins read where it is in the checkup's answer
-//! (`GET /v1/access/checkup`, `reseal`).
+//! that seals with the rotation's new key reseals. Every node keeps the sweep's heartbeat from when
+//! access opens, rotating or not ([`start_heartbeat`]; roll-keyring's "Nodes still on the old
+//! key"), so a pass counts only once no node sealing with the old key can be live. Admins read
+//! where it is in the checkup's answer (`GET /v1/access/checkup`, `reseal`).
 
 use crate::upstreams::{bridge_bound, client_bound, hook_bound, tokens_bound, verifier_bound};
 use crate::{Access, Result};
 use code_review::secret::Sealer;
-use roll_keyring::reseal::{Column, Status, Sweep};
+use roll_keyring::reseal::{Column, Heartbeat, Status, Sweep};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -73,15 +75,30 @@ fn sweep(sealer: &Sealer) -> Sweep<'_, Sealer> {
     Sweep { sealer, columns: COLUMNS, table: "reseal_cursors", prefix: "access:reseal" }
 }
 
+/// This node's heartbeat, which says which key it seals with: started where access gets its sealer,
+/// on every node, rotating or not, and kept while access runs (roll-keyring's "Nodes still on the
+/// old key"). None without a deployment key.
+pub(crate) fn start_heartbeat(db: &code_sql::Db, sealer: Option<&Sealer>) -> Option<Heartbeat> {
+    Some(Heartbeat::start(db.clone(), "reseal_cursors", "access:reseal", sealer?))
+}
+
 impl Access {
     /// The reseal under the current deployment key; none without one.
     pub fn resealed(&self) -> Result<Option<Status>> {
         let Some(sealer) = self.config.sealer.as_ref() else { return Ok(None) };
-        Ok(Some(self.store.db.read(|c| sweep(sealer).status(c))?))
+        let now = self.store.db.now_ms()?;
+        Ok(Some(self.store.db.read(|c| sweep(sealer).status_at(c, now))?))
+    }
+
+    /// Tests: every node's heartbeat as if it stopped a window ago.
+    #[doc(hidden)]
+    pub fn backdate_reseal_heartbeats(&self) -> Result<()> {
+        Ok(self.store.db.write(|c| roll_keyring::reseal::backdate_heartbeats(c, "reseal_cursors", "access:reseal"))?)
     }
 
     /// One page of the reseal: `false` once a pass under the current key is finished (or none is
-    /// needed). Every node may call it; each page is one write.
+    /// needed, or one waits for nodes on the old key). Every node may call it; each page is one
+    /// write.
     pub fn reseal_page(&self) -> Result<bool> {
         use roll_keyring::Resealer as _;
         let Some(sealer) = self.config.sealer.as_ref().filter(|s| s.rotating()) else { return Ok(false) };
@@ -89,7 +106,8 @@ impl Access {
         Ok(self.store.db.write(|c| sweep(sealer).page(c, now))?)
     }
 
-    /// The reseal, a few pages a minute while a rotation leaves values under another key.
+    /// The reseal, a few pages a minute while a rotation leaves values under another key (a pass
+    /// waiting for nodes on the old key picks up again once they're gone).
     pub fn start_reseal(self: &Arc<Self>) {
         use roll_keyring::Resealer as _;
         if !self.config.sealer.as_ref().is_some_and(|s| s.rotating()) {
@@ -99,24 +117,19 @@ impl Access {
         tokio::spawn(async move {
             loop {
                 let Some(a) = weak.upgrade() else { return };
-                let more = tokio::task::spawn_blocking(move || {
+                let _ = tokio::task::spawn_blocking(move || {
                     for _ in 0..8 {
                         match a.reseal_page() {
                             Ok(true) => {}
-                            Ok(false) => return false,
+                            Ok(false) => return,
                             Err(e) => {
                                 tracing::warn!(error = %e, "access: resealing under the current deployment key");
-                                return true;
+                                return;
                             }
                         }
                     }
-                    true
                 })
-                .await
-                .unwrap_or(true);
-                if !more {
-                    return;
-                }
+                .await;
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
         });

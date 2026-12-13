@@ -2624,14 +2624,17 @@ apps', accounts' and code's): audit sinks' signing secrets and collector headers
 webhooks' signing secrets, MCP tasks' results, and the MCP gateway's sealed values (upstream
 credentials, roll's OAuth client secrets, stdio bridge bearers, hook secrets, people's tokens,
 sign-ins under way, recorded calls). Every node may run it, a few pages of 250 a minute, each value
-a compare-and-swap; only a node that seals with the new key does. The checkup's answer says where it
-is to whoever sees every token (the operator, an admin, a token of neither's):
-`reseal: {key, resealed: "all" | n, unopened, finished_at}` (`null` without a deployment key; left
-out of a person's own checkup). `resealed: "all"` means the pass found nothing roll-access keeps still
-under the previous key; `unopened` counts values no key this node holds opens. It isn't, on its own,
-a sign that `ROLL_SECRET_KEY_PREVIOUS` may be dropped: during a rolling restart a node not yet
-restarted still seals new writes with the old key. docs/secrets.md, "Key rotation", says when that's
-safe.
+a compare-and-swap; only a node that seals with the new key does. Every node, rotating or not, also
+writes a heartbeat each minute saying which key it seals with (`access:reseal:node:…` in
+`reseal_cursors`). The checkup's answer says where it is to whoever sees every token (the operator,
+an admin, a token of neither's): `reseal: {key, resealed: "all" | n, unopened, finished_at}` (`null`
+without a deployment key; left out of a person's own checkup). `resealed: "all"` means a pass that
+began after every node on the old key stopped being live (5 minutes after its last heartbeat) found
+nothing roll-access keeps still under the previous key; `unopened` counts values no key this node
+holds opens. It isn't, on its own, a sign that `ROLL_SECRET_KEY_PREVIOUS` may be dropped:
+roll-access also keeps values it reseals only when they're written again (its audit chain head, its
+digest and MCP Events keys), and other products keep their own. docs/secrets.md, "Key rotation",
+says when that's safe.
 
 ### New networks
 
