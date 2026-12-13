@@ -1792,14 +1792,24 @@ notes or publish a draft: it had to write the notes itself and couldn't finish w
 - Generated notes quote each landed pull request's title, a fork's too: the notes route marks such
   an answer outside, so lockdown withholds it from an agent as it does a fork's change.
 
+## The inbox, live while it's open (#INBOX_LIVE)
+
+The inbox read its rows when it opened and when the tab came back: something new that arrived
+while you were looking at it didn't show until you left and came back.
+
+- An open inbox looks at the unread count every 15 seconds while the tab shows (the sidebar's
+  count looks every minute everywhere), and a count that rose reads the list again: the first
+  page only, as coming back does, keeping the row you're on.
+- A stream per person would mean telling it from every write that writes a row, in many places;
+  the count is one cheap read, and GitHub's notifications page doesn't stream either.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
-   - Completeness: a tag picker; the inbox live while it's open (it
-     reads again on coming back to the tab); cards for scripts Geist lacks.
+   - Completeness: a tag picker; cards for scripts Geist lacks.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
    operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),
