@@ -4,6 +4,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExterna
 import { Link } from "@/components/link";
 import { blameNote, blameRows, isBlameKey, type BlameRow } from "@/lib/blame";
 import { codeApi, type Blame } from "@/lib/code-api";
+import { parseLines, type Lines } from "@/lib/line-spec";
 import { firstLine, shortId } from "@/lib/code-names";
 import type { Token } from "@/lib/highlight";
 import { ago } from "@/lib/time";
@@ -61,7 +62,7 @@ const typing = (el: EventTarget | null) => el instanceof HTMLElement && (el.isCo
  * A file with line numbers. Click a number to select a line, shift-click or drag down the numbers
  * for a range; the selection lives in the URL hash (`#L10-L20`) so it can be shared, a bar at the
  * foot of the window copies the lines or their permalink, Escape clears it, and `y` pins the URL to
- * a changeset. Long lines wrap or run off (`w`, kept per browser; `prose` wraps until told not to),
+ * a changeset, and `l` asks for a line (or a range) to go to. Long lines wrap or run off (`w`, kept per browser; `prose` wraps until told not to),
  * and where they run off the numbers stay put. Highlighted tokens come from the server; plain text
  * otherwise. With `blame`, a Blame switch (or `b`) adds a gutter naming the changeset that last
  * changed each run of lines.
@@ -97,6 +98,7 @@ export function CodeLines({
   const anchor = useRef<number | null>(null);
   const dragging = useRef(false);
   const { copied, copy } = useCopy();
+  const [jumping, setJumping] = useState(false);
   const wrap = useSyncExternalStore(
     onWrap,
     () => readWrap(prose),
@@ -137,6 +139,9 @@ export function CodeLines({
       if (e.key === "w") {
         e.preventDefault();
         writeWrap(prose, !readWrap(prose));
+      } else if (e.key === "l") {
+        e.preventDefault();
+        setJumping(true);
       } else if (e.key === "Escape" && selected) show(null, true);
     };
     const onUp = () => {
@@ -153,6 +158,18 @@ export function CodeLines({
   }, [prose, selected, show]);
 
   const bl = useBlame(blame, lines.length);
+  const jump = useCallback(
+    ([a, b]: Lines) => {
+      setJumping(false);
+      anchor.current = a;
+      show([a, b], true);
+      const row = document.getElementById(`L${a}`);
+      row?.scrollIntoView({ block: "center" });
+      // The keyboard goes on from the line it asked for.
+      row?.querySelector<HTMLElement>("td[data-n] a")?.focus({ preventScroll: true });
+    },
+    [show],
+  );
   // Numbers that stay put matter only where lines run off, and the blame gutter is left of them.
   const pin = !wrap && !bl.rows;
 
@@ -205,6 +222,7 @@ export function CodeLines({
           {copied === "code" ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
           <span className="max-sm:hidden">Copy</span>
         </button>
+        {jumping && <GoToLine max={lines.length} onGo={jump} onClose={() => setJumping(false)} />}
       </div>
       <BlameNoteBar blame={bl} />
       <div className={`py-3 ${wrap ? "" : "overflow-x-auto"}`}>
@@ -250,6 +268,40 @@ export function CodeLines({
         </div>
       )}
     </div>
+  );
+}
+
+/** `l`: a line or a range to go to (`12`, `12-20`), selected and scrolled to; Escape or leaving closes it. */
+function GoToLine({ max, onGo, onClose }: { max: number; onGo: (r: Lines) => void; onClose: () => void }) {
+  const [typed, setTyped] = useState("");
+  const r = parseLines(typed, max);
+  return (
+    <form
+      role="dialog"
+      aria-label="Go to line"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (r) onGo(r);
+      }}
+      className="pop pop-in absolute top-full right-3 z-20 mt-1.5 flex items-center gap-1 rounded-lg py-1 pr-1 pl-3 text-[12.5px] motion-reduce:animate-none sm:right-4"
+    >
+      <input
+        autoFocus
+        value={typed}
+        onChange={(e) => setTyped(e.target.value)}
+        onKeyDown={(e) => e.key === "Escape" && onClose()}
+        onBlur={onClose}
+        inputMode="numeric"
+        aria-label={`Line, 1 to ${max}`}
+        placeholder={`Go to line (1–${max.toLocaleString("en-US")})`}
+        spellCheck={false}
+        autoComplete="off"
+        className="w-44 bg-transparent font-mono text-[12px] outline-none placeholder:font-sans placeholder:text-subtle"
+      />
+      <button type="submit" disabled={!r} onMouseDown={(e) => e.preventDefault()} className={`${TOOL} disabled:opacity-40`}>
+        Go
+      </button>
+    </form>
   );
 }
 

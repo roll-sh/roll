@@ -2,6 +2,7 @@ import { File, Keyboard, Search } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { codeApi, isNotFound } from "@/lib/code-api";
+import { linesHash, parseLines, splitLine } from "@/lib/line-spec";
 import { useModal } from "../use-modal";
 import { Connecting } from "../ui";
 
@@ -121,6 +122,7 @@ const KEYS: [string[], string][] = [
   [["/"], "Search the code"],
   [["."], "Search the code"],
   [["y"], "Pin the URL to this changeset (a permalink)"],
+  [["l"], "Go to a line, on a file (or path:12 in the finder)"],
   [["b"], "Blame, on a file"],
   [["w"], "Wrap long lines, on a file"],
   [["esc"], "Clear the selected lines"],
@@ -273,7 +275,11 @@ function Finder({ repo, rev, at, onClose }: { repo: string; rev: string; at: str
     };
   }, [repo, rev, at]);
 
-  const results = useMemo(() => (all ? matchPaths(all.paths, q) : []), [all, q]);
+  // `path:12` opens the file at line 12, as editors take it (a markdown file in its code view, where lines are).
+  const { query, lines } = splitLine(q);
+  const at12 = lines ? parseLines(lines, Number.MAX_SAFE_INTEGER) : null;
+  const hash = at12 ? linesHash(at12) : "";
+  const results = useMemo(() => (all ? matchPaths(all.paths, query) : []), [all, query]);
 
   useEffect(() => setSel(0), [q]);
   useEffect(() => {
@@ -283,9 +289,9 @@ function Finder({ repo, rev, at, onClose }: { repo: string; rev: string; at: str
   const go = useCallback(
     (path: string) => {
       onClose();
-      navigate({ href: `/${repo}/blob/${encodeURIComponent(rev)}/${path.split("/").map(encodeURIComponent).join("/")}` });
+      navigate({ href: `/${repo}/blob/${encodeURIComponent(rev)}/${path.split("/").map(encodeURIComponent).join("/")}${hash && /\.(md|markdown|mdx)$/i.test(path) ? "?plain=1" : ""}${hash}` });
     },
-    [onClose, repo, rev, navigate],
+    [onClose, repo, rev, navigate, hash],
   );
 
   const panel = useRef<HTMLDivElement>(null);
@@ -375,6 +381,11 @@ function Finder({ repo, rev, at, onClose }: { repo: string; rev: string; at: str
               );
             })}
           </ul>
+        )}
+        {at12 && results.length > 0 && (
+          <p className="border-t border-line px-4 py-2 text-[11px] text-subtle">
+            Opens at {at12[0] === at12[1] ? `line ${at12[0]}` : `lines ${at12[0]}–${at12[1]}`}.
+          </p>
         )}
         {all?.truncated && (
           <p className="border-t border-line px-4 py-2 text-[11px] text-subtle">Large tree: showing matches from the first part.</p>
