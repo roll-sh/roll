@@ -5709,8 +5709,9 @@ fn sort_rows_by(rows: &mut [Row], cols: &[usize], plan: &Plan, ctx: &ExecCtx) ->
             SortKey { using: super::agg::coll_lt(&expr, Some(plan), ctx), expr, desc: false, nulls_first: false }
         })
         .collect();
-    // (No column with an order of its own, the usual case: one key for every column, fixed
-    // in the comparison, as before the columns had theirs.)
+    // (No column with an order of its own, nor a bpchar's (without its trailing spaces),
+    // the usual case: one key for every column, fixed in the comparison, as before the
+    // columns had theirs.)
     let plain = SortKey {
         expr: Expr::Col(0, crate::types::DataType::Unknown),
         desc: false,
@@ -5737,7 +5738,7 @@ fn sort_rows_by(rows: &mut [Row], cols: &[usize], plan: &Plan, ctx: &ExecCtx) ->
     };
     // (Postgres's quicksort: rows with equal keys in the order its Sort leaves them.)
     let f: &mut dyn FnMut(&Row, &Row) -> Result<Ordering> =
-        if keys.iter().all(|k| k.using.is_none()) { &mut by_value } else { &mut by_key };
+        if keys.iter().all(|k| k.using.is_none() && !k.expr.is_bpchar()) { &mut by_value } else { &mut by_key };
     let mut cmp = super::pgsort::Cmp::new(f);
     super::pgsort::pg_qsort(rows, &mut cmp);
     match cmp.err {
