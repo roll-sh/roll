@@ -758,7 +758,17 @@ async fn release_assets_upload_download_and_go_with_their_release() {
     assert_eq!(etag, format!("\"{}\"", &sha[7..]));
     assert_eq!(get(format!("{p}/releases/{id}/assets/{aid}"), ("range", "bytes=9-".into())).await.status(), StatusCode::RANGE_NOT_SATISFIABLE);
     assert_eq!(get(format!("{p}/releases/download/v1.0.0/tool-linux.zip"), ("if-none-match", etag)).await.status(), StatusCode::NOT_MODIFIED);
-    // Only whole downloads (and resumes from byte 0) count.
+    // A HEAD answers the headers alone; neither it nor a part of the file counts.
+    let res = a.send(Request::head(format!("{p}/releases/{id}/assets/{aid}")).body(Body::empty()).unwrap()).await;
+    assert_eq!((res.status(), res.headers()["content-length"].to_str().unwrap()), (StatusCode::OK, "9"));
+    assert!(axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap().is_empty());
+    assert_eq!(get(format!("{p}/releases/{id}/assets/{aid}"), ("range", "bytes=0-0".into())).await.status(), StatusCode::PARTIAL_CONTENT);
+    // A file that says it's too big is refused before its bytes come.
+    let res = a
+        .send(Request::post(format!("{p}/releases/{id}/assets?name=huge.iso")).header("authorization", "Bearer root").header("content-length", (3u64 << 30).to_string()).body(Body::from(&b"x"[..])).unwrap())
+        .await;
+    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    // Only whole downloads count.
     let shown = a.req("GET", &format!("{p}/releases/tags/v1.0.0"), None, None).await.1;
     assert_eq!(shown["assets"][0]["downloads"].as_u64(), Some(3), "{shown}");
     // One name a release; only writers upload; a name with a slash is no file name.

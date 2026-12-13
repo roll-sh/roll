@@ -480,7 +480,7 @@ async fn remove(State(code): S, caller: Caller, Path((owner, repo, id)): Path<(S
         // Its files go with it: marked 'deleting' here, then each object and its row once this is
         // in (a crash between leaves rows the sweep finishes, never an object nothing names).
         let keys: Vec<(String, String)> = c.query("SELECT id, object_key FROM release_assets WHERE release_id = ?", params![id], |a| Ok((a.get(0)?, a.get(1)?)))?;
-        c.execute("UPDATE release_assets SET state = 'deleting', created_ms = ? WHERE release_id = ?", params![code_store::now_ms(), id])?;
+        c.execute("UPDATE release_assets SET state = 'deleting', name = id, created_ms = ? WHERE release_id = ?", params![code_store::now_ms(), id])?;
         let ev = event("deleted", shape(&was, &s, false));
         promised.promise(c, &r.id, "release", &id, Some(&ev))?;
         Ok(Some((promised, ev, keys)))
@@ -562,6 +562,12 @@ async fn upload_asset(
         .filter(|v| !v.is_empty() && v.len() <= 200)
         .unwrap_or("application/octet-stream")
         .to_string();
+    // A body that says it's too big is refused before a byte is read (a browser shows this 413;
+    // one cut off midway reads as a network error).
+    let declared: Option<u64> = headers.get(axum::http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
+    if declared.is_some_and(|n| n > MAX_ASSET) {
+        return Err(too_big());
+    }
     let asset = new_id("ras");
     let key = format!("{}{asset}", assets_prefix(&r.id));
     let now = code_store::now_ms();
@@ -573,9 +579,9 @@ async fn upload_asset(
             return Err(Error::NotFound(format!("release {id}")));
         }
         let (count, taken, held): (i64, i64, i64) = c.query_row(
-            "SELECT (SELECT COUNT(*) FROM release_assets WHERE release_id = ?), \
+            "SELECT (SELECT COUNT(*) FROM release_assets WHERE release_id = ? AND state <> 'deleting'), \
                     (SELECT COUNT(*) FROM release_assets WHERE release_id = ? AND name = ?), \
-                    (SELECT COALESCE(SUM(size), 0) FROM release_assets WHERE repo_id = ?)",
+                    (SELECT COALESCE(SUM(size), 0) FROM release_assets WHERE repo_id = ? AND state <> 'deleting')",
             params![x.id, x.id, name, r.id],
             |a| Ok((a.get(0)?, a.get(1)?, a.get(2)?)),
         )?;
@@ -585,7 +591,7 @@ async fn upload_asset(
         if count >= MAX_ASSETS {
             return Err(Error::Coded(422, "too_many_assets", format!("a release holds at most {MAX_ASSETS} files")));
         }
-        if held >= MAX_REPO_ASSET_BYTES {
+        if held >= MAX_REPO_ASSET_BYTES || declared.is_some_and(|n| held + n as i64 > MAX_REPO_ASSET_BYTES) {
             return Err(repo_full());
         }
         c.execute(
@@ -595,6 +601,8 @@ async fn upload_asset(
         )?;
         Ok(())
     })?;
+    // Live on this node while its bytes come: the sweep never takes it, however long it takes.
+    let _live = Live::hold(&asset);
     // Counted and hashed as it streams: past the limit the upload stops, never buffers the rest.
     let mut seen = 0u64;
     let hasher = Arc::new(std::sync::Mutex::new(<Sha256 as Digest>::new()));
@@ -614,7 +622,7 @@ async fn upload_asset(
         Ok(size) => code.db.sql().write(|c| {
             // The release (and so this row) may have gone meanwhile; the repo's bytes are counted
             // again with this file's real size.
-            let held: i64 = c.query_row("SELECT COALESCE(SUM(size), 0) FROM release_assets WHERE repo_id = ? AND id <> ?", params![r.id, asset], |a| a.get(0))?;
+            let held: i64 = c.query_row("SELECT COALESCE(SUM(size), 0) FROM release_assets WHERE repo_id = ? AND id <> ? AND state <> 'deleting'", params![r.id, asset], |a| a.get(0))?;
             if held + size as i64 > MAX_REPO_ASSET_BYTES {
                 return Err(repo_full());
             }
@@ -625,7 +633,7 @@ async fn upload_asset(
             Ok(size)
         }),
         Err(e) => Err(if format!("{e:#}").contains(TOO_BIG) {
-            Error::Coded(413, "asset_too_large", format!("a release's file is at most {} GiB", MAX_ASSET >> 30))
+            too_big()
         } else {
             Error::Internal(e)
         }),
@@ -644,25 +652,57 @@ async fn upload_asset(
     }
 }
 
-/// How long a file may stay half uploaded or half deleted before the sweep takes it.
+/// How long a file may stay half uploaded, with no upload of it live on this node, before the
+/// sweep takes it (a dropped connection, a crash, the repo moving to another node mid-upload).
 const HALF_DONE_MS: i64 = 60 * 60 * 1000;
 
-/// Take what a repo's uploads or deletions left half done (an hour or more): each row's object,
-/// then the row. Runs at an upload, on the repo's owner; a repo's deletion takes the rest.
+/// The uploads whose bytes are streaming in on this node: the sweep leaves their rows alone.
+static LIVE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+/// An upload in [`LIVE`] while it's held.
+struct Live(String);
+
+impl Live {
+    fn hold(asset: &str) -> Self {
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(asset.to_string());
+        Live(asset.to_string())
+    }
+
+    fn is(asset: &str) -> bool {
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).contains(asset)
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+/// Take what a repo's uploads or deletions left half done: every 'deleting' row (its delete was
+/// asked for; one that failed is tried again), and 'uploading' rows an hour old that aren't live
+/// here. Each row's object goes, then the row. Runs at an upload, on the repo's owner; a repo's
+/// deletion takes the rest.
 async fn sweep(code: &Code, repo: &str) {
     let cutoff = code_store::now_ms() - HALF_DONE_MS;
     let stale: Vec<(String, String)> = code
         .db
         .sql()
-        .query("SELECT id, object_key FROM release_assets WHERE repo_id = ? AND state IN ('uploading', 'deleting') AND created_ms < ?", params![repo, cutoff], |a| {
-            Ok((a.get(0)?, a.get(1)?))
-        })
+        .query(
+            "SELECT id, object_key FROM release_assets WHERE repo_id = ? AND (state = 'deleting' OR (state = 'uploading' AND created_ms < ?))",
+            params![repo, cutoff],
+            |a| Ok((a.get(0)?, a.get(1)?)),
+        )
         .unwrap_or_default();
-    for (id, key) in stale {
+    for (id, key) in stale.into_iter().filter(|(id, _)| !Live::is(id)) {
         if code.objects.delete(&key).await.is_ok() {
-            let _ = code.db.sql().write(|c| Ok::<_, Error>(c.execute("DELETE FROM release_assets WHERE id = ?", params![id])?));
+            let _ = code.db.sql().write(|c| Ok::<_, Error>(c.execute("DELETE FROM release_assets WHERE id = ? AND state <> 'ready'", params![id])?));
         }
     }
+}
+
+fn too_big() -> Error {
+    Error::Coded(413, "asset_too_large", format!("a release's file is at most {} GiB", MAX_ASSET >> 30))
 }
 
 fn repo_full() -> Error {
@@ -681,11 +721,12 @@ async fn download_asset(
     State(code): S,
     caller: Caller,
     Path((owner, repo, id, asset)): Path<(String, String, String, String)>,
+    method: axum::http::Method,
     headers: axum::http::HeaderMap,
 ) -> Result<axum::response::Response> {
     let r = code.readable(&caller, &owner, &repo)?;
     let x = visible(&code, &caller, &r, &id)?;
-    serve(&code, &x, "id", &asset, &headers).await
+    serve(&code, &x, "id", &asset, &method, &headers).await
 }
 
 /// `GET /releases/download/{tag}/{name}`: a release's file by its tag and name (GitHub's
@@ -695,6 +736,7 @@ async fn download_named(
     State(code): S,
     caller: Caller,
     Path((owner, repo, path)): Path<(String, String, String)>,
+    method: axum::http::Method,
     headers: axum::http::HeaderMap,
 ) -> Result<axum::response::Response> {
     let r = code.readable(&caller, &owner, &repo)?;
@@ -702,7 +744,7 @@ async fn download_named(
     let x = one(&code, &r.id, "tag", tag)?
         .filter(|x| !x.draft || code.check_write(&caller, &r).is_ok())
         .ok_or_else(|| Error::NotFound(format!("release {tag}")))?;
-    serve(&code, &x, "name", name, &headers).await
+    serve(&code, &x, "name", name, &method, &headers).await
 }
 
 /// `GET /releases/latest/download/{name}`: the file named `name` of the latest release (GitHub's
@@ -711,6 +753,7 @@ async fn download_latest(
     State(code): S,
     caller: Caller,
     Path((owner, repo, name)): Path<(String, String, String)>,
+    method: axum::http::Method,
     headers: axum::http::HeaderMap,
 ) -> Result<axum::response::Response> {
     let r = code.readable(&caller, &owner, &repo)?;
@@ -719,15 +762,16 @@ async fn download_latest(
         None => None,
     }
     .ok_or_else(|| Error::NotFound("a latest release".into()))?;
-    serve(&code, &x, "name", &name, &headers).await
+    serve(&code, &x, "name", &name, &method, &headers).await
 }
 
 /// The bytes of release `x`'s ready file whose `column` (`id` or `name`) is `key`, streamed from
 /// object storage as a download (`Content-Disposition`). Its ETag is its SHA-256 (its id for a
 /// file kept before that): a file's bytes never change. `If-None-Match` answers 304; one
 /// `Range` answers 206 (416 past the end) unless `If-Range` names another file, so a download
-/// that broke resumes. Each one served from its first byte counts.
-async fn serve(code: &Code, x: &Row, column: &str, key: &str, headers: &axum::http::HeaderMap) -> Result<axum::response::Response> {
+/// that broke resumes. Each one served whole counts (never a HEAD, or a part of the file). A HEAD
+/// answers the headers alone, opening nothing.
+async fn serve(code: &Code, x: &Row, column: &str, key: &str, method: &axum::http::Method, headers: &axum::http::HeaderMap) -> Result<axum::response::Response> {
     use axum::http::{HeaderValue, header};
     use axum::response::IntoResponse;
     let (asset, name, content_type, object, size, sha256): (String, String, String, String, i64, Option<String>) = code
@@ -773,11 +817,16 @@ async fn serve(code: &Code, x: &Row, column: &str, key: &str, headers: &axum::ht
         Some(Ok(r)) => Some(r),
         None => None,
     };
-    let (stream, _) = code.objects.get_stream(&object, range.clone()).await.map_err(Error::Internal)?.ok_or_else(|| Error::NotFound(format!("release file {key}")))?;
-    if range.as_ref().is_none_or(|r| r.start == 0) {
-        let _ = code.db.sql().write(|c| Ok::<_, Error>(c.execute("UPDATE release_assets SET downloads = downloads + 1 WHERE id = ?", params![asset])?));
-    }
-    let mut res = tagged(axum::body::Body::from_stream(futures::StreamExt::map(stream, |b| b.map_err(std::io::Error::other))).into_response());
+    let body = if method == axum::http::Method::HEAD {
+        axum::body::Body::empty()
+    } else {
+        let (stream, _) = code.objects.get_stream(&object, range.clone()).await.map_err(Error::Internal)?.ok_or_else(|| Error::NotFound(format!("release file {key}")))?;
+        if range.as_ref().is_none_or(|r| r.start == 0 && r.end == size) {
+            let _ = code.db.sql().write(|c| Ok::<_, Error>(c.execute("UPDATE release_assets SET downloads = downloads + 1 WHERE id = ?", params![asset])?));
+        }
+        axum::body::Body::from_stream(futures::StreamExt::map(stream, |b| b.map_err(std::io::Error::other)))
+    };
+    let mut res = tagged(body.into_response());
     let h = res.headers_mut();
     if let Ok(v) = HeaderValue::from_str(&content_type) {
         h.insert(header::CONTENT_TYPE, v);
@@ -839,14 +888,15 @@ fn byte_range(h: Option<&str>, size: u64) -> Option<std::result::Result<std::ops
 async fn remove_asset(State(code): S, caller: Caller, Path((owner, repo, id, asset)): Path<(String, String, String, String)>) -> Result<StatusCode> {
     let r = code.writable(&caller, &owner, &repo)?;
     refuse_bot(&caller)?;
-    // Marked 'deleting' (gone from view at once), then its object, then its row: a crash between
-    // leaves a row the sweep finishes, never an object nothing names.
+    // Marked 'deleting' (gone from view at once), then its object, then its row: a crash or a failed
+    // delete between leaves a row the repo's next upload finishes, never an object nothing names.
     let key: Option<String> = code.db.sql().write(|c| {
         let key: Option<String> = c
             .query_row("SELECT object_key FROM release_assets WHERE id = ? AND release_id = ? AND repo_id = ? AND state = 'ready'", params![asset, id, r.id], |a| a.get(0))
             .optional()?;
         if key.is_some() {
-            c.execute("UPDATE release_assets SET state = 'deleting', created_ms = ? WHERE id = ?", params![code_store::now_ms(), asset])?;
+            // Its name (and its place in the limits) is free at once: the row keeps only its object.
+            c.execute("UPDATE release_assets SET state = 'deleting', name = id, created_ms = ? WHERE id = ?", params![code_store::now_ms(), asset])?;
         }
         Ok::<_, Error>(key)
     })?;
