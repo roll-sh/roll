@@ -514,6 +514,8 @@ export interface Changeset extends ChangesetSummary {
 export interface Compare {
   base: string;
   head: string;
+  /** Where head left base: `files` are against it (null: no common history, base's tree). */
+  merge_base: string | null;
   changesets: ChangesetSummary[];
   files: FileDiff[];
 }
@@ -1651,6 +1653,8 @@ export interface BlameRange {
   time: number;
   /** First line of the message. */
   message: string;
+  /** The changeset's first parent, when the file was there: blame it to see the lines before this change. */
+  before: string | null;
 }
 
 export interface Blame {

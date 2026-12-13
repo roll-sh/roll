@@ -540,8 +540,13 @@ let covering = false;
 // can read, no flow of the run says lines.
 let linesOff = false;
 // Where a worker ran code roll may not have seen, the run's flows keep no coverage (they replay):
-// its scripts may be missing from the files they name, not only from their lines.
-let workersOff = false;
+// its scripts may be missing from the files they name, not only from their lines. Why, the first
+// reason ("worker ended", "worker not attached" or "too many worker scripts"; coverage.rs `Off`),
+// said in each flow's coverage (`why`); "" while it's on.
+let workersOff = "";
+const offBy = (why) => (workersOff ||= why);
+// A worker's script had no map roll could read: no flow says lines.
+let workerUnmapped = false;
 // The run's workers (dedicated, shared and service), by target id: each attached while it waited for
 // a debugger, its precise coverage started before its first line ran, then let go (`ready`). Its
 // scripts are folded in as the page's are: a dedicated worker's by the flow running when it ran
@@ -577,7 +582,7 @@ const coverWorker = async ({ sessionId: s, targetInfo: t, waitingForDebugger }, 
   } catch {
     ok = false;
   }
-  if (!ok) workersOff = true;
+  if (!ok) offBy("worker not attached");
   w.ready = ok;
   await go();
 };
@@ -589,7 +594,7 @@ listeners.add((m) => {
     for (const w of workers.values()) {
       if (w.session !== p.sessionId || w.gone) continue;
       w.gone = true;
-      if (!w.frozen && !coverDone) workersOff = true;
+      if (!w.frozen && !coverDone) offBy("worker ended");
     }
   }
 });
@@ -604,7 +609,7 @@ const freezeWorkers = async () => {
       await send("Debugger.pause", {}, w.session);
       w.frozen = true;
     } catch {
-      workersOff = true;
+      offBy("worker ended");
       continue;
     }
     await takeWorker(w, null);
@@ -690,7 +695,7 @@ const takeCoverage = async (sessionId, flow) => {
 };
 const takeWorker = async (w, flow) => {
   const r = await take(w.session);
-  if (!r) workersOff = true;
+  if (!r) offBy("worker ended");
   else if (!w.long) await fold(r, w.session, (ranAt[flow || ""] ??= new Map()), flow ? covered[flow] : null, true);
   else if (await fold(r, w.session, w.ran, w, true)) {
     if (flow) w.flows.add(flow);
@@ -712,7 +717,7 @@ const fold = async (r, sessionId, at, c, worker) => {
     if (u.origin !== ORIGIN || u.pathname.startsWith("/__roll/")) continue;
     any = true;
     if (worker) {
-      if (workerUrls.size >= COV_URLS && !workerUrls.has(s.url)) workersOff = true;
+      if (workerUrls.size >= COV_URLS && !workerUrls.has(s.url)) offBy("too many worker scripts");
       else workerUrls.add(s.url);
     }
     if (c) {
@@ -884,7 +889,7 @@ const runsOf = (states) => {
 const writeCoverage = async () => {
   if (!covering) return;
   coverDone = true;
-  for (const id of workersSeen) if (!workers.has(id)) workersOff = true;
+  for (const id of workersSeen) if (!workers.has(id)) offBy("worker not attached");
   if (workersOff) for (const c of Object.values(covered)) c.whole = false;
   // A shared or service worker's scripts, all of them, count for every flow it ran code in.
   for (const w of workers.values()) {
@@ -928,7 +933,7 @@ const writeCoverage = async () => {
     }
   };
   await Promise.all(Array.from({ length: 8 }, worker));
-  for (const url of workerUrls) if (maps.get(url) === null) linesOff = true;
+  for (const url of workerUrls) if (maps.get(url) === null) linesOff = workerUnmapped = true;
   // Each script's segments in generated order, where the map places them in this very text.
   const placed = new Map();
   for (const [url, m] of maps) {
@@ -990,6 +995,9 @@ const writeCoverage = async () => {
       said[name.slice(0, 601)] = s;
     }
     out[flow] = whole ? { sources: [...files], unmapped: [...unmapped].slice(0, 20), lines: bytes <= LINES_BYTES ? said : {}, whole } : { sources: [], unmapped: [], whole };
+    // Why workers turned its coverage (or its lines) off.
+    const why = workersOff || (workerUnmapped ? "worker unmapped" : "");
+    if (why) out[flow].why = why;
   }
   // Within the run's line: past it, the flows with the most lines say none.
   const room = 3.5 * (1 << 20);
@@ -1513,10 +1521,10 @@ const tryIt = async (sessionId) => {
     // Every worker held at its start until its coverage is on: the page's own (dedicated), and the
     // browser's (shared, service), as Playwright attaches them; and each one the browser makes
     // seen, so one roll didn't attach to says no lines.
-    const attach = (filter, on) => send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true, filter }, on).catch(() => (workersOff = true));
+    const attach = (filter, on) => send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true, filter }, on).catch(() => offBy("worker not attached"));
     await attach([{ type: "worker" }], sessionId);
     await attach([{ type: "shared_worker" }, { type: "service_worker" }]);
-    await send("Target.setDiscoverTargets", { discover: true, filter: WORKER_KINDS.map((type) => ({ type })) }).catch(() => (workersOff = true));
+    await send("Target.setDiscoverTargets", { discover: true, filter: WORKER_KINDS.map((type) => ({ type })) }).catch(() => offBy("worker not attached"));
   }
   mainFrame = (await send("Page.getFrameTree", {}, sessionId)).frameTree.frame.id;
   // In the checks' world, made with each document before its first script.

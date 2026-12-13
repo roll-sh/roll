@@ -215,6 +215,26 @@ const BASES_SWEPT_EVERY: Duration = Duration::from_secs(600);
 const RESEAL_EVERY: Duration = Duration::from_secs(60);
 const RESEAL_PAGES: usize = 8;
 
+/// One run at a time of something the leader starts each tick and doesn't wait for: a tick that
+/// finds the last run going skips its own.
+#[derive(Default)]
+struct OneRun(Arc<std::sync::atomic::AtomicBool>);
+
+/// Held by a run of a [`OneRun`]: dropped (also on a panic), the next tick may start one.
+struct Running(Arc<std::sync::atomic::AtomicBool>);
+
+impl OneRun {
+    fn start(&self) -> Option<Running> {
+        (!self.0.swap(true, std::sync::atomic::Ordering::AcqRel)).then(|| Running(self.0.clone()))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Code running on a copy of a preview's data on roll's runtime: main's on a change's
 /// (main_on_change.rs), or the preview's own for replayed writes (replay.rs): its revision, and
 /// the copy's variables.
@@ -285,15 +305,17 @@ pub struct Engine {
     /// site. Unset, those aren't kept.
     pub outside: std::sync::OnceLock<Arc<dyn roll_oidc::Fetch + Send + Sync>>,
     /// The node's shrinks of replays' photos at once ([`requests::SHRINKS_AT_ONCE`]: each is a
-    /// sandbox of 1 GiB), held by a recording from reading its first photo past 1 MiB to its
-    /// shrink's end, and its fetches of other sites' fonts at once
-    /// ([`requests::OUTSIDE_AT_ONCE`]: each holds a blocking thread until rolld's client gives up).
-    shrinks: Arc<tokio::sync::Semaphore>,
-    outside_fetches: Arc<tokio::sync::Semaphore>,
+    /// sandbox of 1 GiB), held by a recording around reading its photos past 1 MiB again and their
+    /// shrink, and its fetches of other sites' fonts at once ([`requests::OUTSIDE_AT_ONCE`]: each
+    /// holds a blocking thread until rolld's client gives up); of each, a project holds at most
+    /// [`requests::SHRINKS_A_PROJECT`] and [`requests::OUTSIDE_A_PROJECT`].
+    shrinks: requests::Fair,
+    outside_fetches: requests::Fair,
     /// What each replay's source came to in a preview, by (preview, source: a photo's SHA-256
     /// and the size asked, another site's font's URL): the digest of what was kept of it, or why
-    /// nothing was. A source is shrunk or fetched once a preview (while what it made is kept).
-    kept_from: Mutex<HashMap<(String, String), std::result::Result<String, String>>>,
+    /// nothing was. A source is shrunk or fetched once a preview (while what it made is kept), or
+    /// again after a failure not of its bytes ([`requests::CameTo::Failed`]).
+    kept_from: Mutex<HashMap<(String, String), requests::CameTo>>,
     /// The link variables each preview's service's flows' view last said it reaches none of.
     views_unreached: Mutex<HashMap<(String, String), Vec<String>>>,
     /// Who may name another environment's keys in the project's rules (rolld: roll secrets);
@@ -385,6 +407,8 @@ pub struct Engine {
     /// When the reseal after a deployment-key rotation last took its pages (every
     /// [`RESEAL_EVERY`]).
     resealed: parking_lot::Mutex<Option<std::time::Instant>>,
+    /// The reseal's pages running (a slow minute's must not overlap the next).
+    resealing: OneRun,
     /// When every unresolved note's work item was last read (every
     /// [`requests::FIXED_NOTES_SWEPT_EVERY`]).
     fixed_notes_swept: parking_lot::Mutex<Option<std::time::Instant>>,
@@ -469,6 +493,7 @@ impl Engine {
             swept: Mutex::new(None),
             bases_swept: parking_lot::Mutex::new(None),
             resealed: parking_lot::Mutex::new(None),
+            resealing: OneRun::default(),
             fixed_notes_swept: parking_lot::Mutex::new(None),
             drains: std::sync::OnceLock::new(),
             issuer: std::sync::OnceLock::new(),
@@ -485,8 +510,8 @@ impl Engine {
             span_reader: std::sync::OnceLock::new(),
             shrinker: std::sync::OnceLock::new(),
             outside: std::sync::OnceLock::new(),
-            shrinks: Arc::new(tokio::sync::Semaphore::new(requests::SHRINKS_AT_ONCE)),
-            outside_fetches: Arc::new(tokio::sync::Semaphore::new(requests::OUTSIDE_AT_ONCE)),
+            shrinks: requests::Fair::new(requests::SHRINKS_AT_ONCE, requests::SHRINKS_A_PROJECT),
+            outside_fetches: requests::Fair::new(requests::OUTSIDE_AT_ONCE, requests::OUTSIDE_A_PROJECT),
             kept_from: Mutex::new(HashMap::new()),
             views_unreached: Mutex::new(HashMap::new()),
             reveal: std::sync::OnceLock::new(),
@@ -808,9 +833,10 @@ impl Engine {
             }
             // What only a rotation's previous key opens, sealed again with the current one.
             let reseal = { let mut at = self.resealed.lock(); let due = at.is_none_or(|t| t.elapsed() >= RESEAL_EVERY); if due { *at = Some(std::time::Instant::now()); } due };
-            if reseal {
+            if reseal && let Some(running) = self.resealing.start() {
                 let store = self.store.clone();
                 tokio::task::spawn_blocking(move || {
+                    let _running = running;
                     for _ in 0..RESEAL_PAGES {
                         match store.reseal_page() {
                             Ok(true) => {}
@@ -1463,6 +1489,16 @@ pub use sessions::{Funnel, SESSIONS_SCANNED, SessionsPage};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The leader's reseal tick starts no run while the last one goes, and does once it's done.
+    #[test]
+    fn a_tick_is_skipped_while_its_last_run_goes() {
+        let one = OneRun::default();
+        let first = one.start().expect("the first tick runs");
+        assert!(one.start().is_none(), "skipped while the first runs");
+        drop(first);
+        assert!(one.start().is_some(), "runs again once it's done");
+    }
 
     #[test]
     fn urls_and_rules() {
