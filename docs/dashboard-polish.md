@@ -1857,6 +1857,28 @@ error, and the dashboard said the upload failed.
   with the same key answers the file it stored. The dashboard and `roll code release` both send one.
   (Parts were safe to send again already: a part sent again replaces itself.)
 
+## The seventeenth review: browsing code (#2665)
+
+A read-only review of browsing a repo against GitHub's: the repo page, the tree, a file, a
+selection and its permalink, blame, a file's history, branches, a changeset and code search.
+Paths with spaces, `#`, `%`, unicode and branches with `/` round-trip; raw, download, copy path,
+the outline and tags in the picker are there. Fixed here:
+
+- A line selection followed you to the next file: the page is kept across paths and read the
+  address once. `b.ts` came up with `a.ts`'s lines picked, and its permalink carried them. Each
+  file's lines are its own now.
+- A README's links took you to a changeset (`/blob/cs_…/…`) instead of the branch you were on,
+  and every click after stayed on that snapshot. They stay on the branch now.
+- A README's link to a folder (`examples/`) was a 404, as was any `/blob/` address of a folder;
+  a `/tree/` address of a file was too. Each goes to the right page now.
+- A README link written encoded (`my%20file.md`) was encoded again (`my%2520file.md`): a 404.
+- The file tree and `t` never saw a landing until a full reload (they kept what they read per
+  branch name). They read at the changeset the page read, so the next page shows the new files.
+- `/` searched the default branch from any branch; it searches the branch you're on.
+- A file's history rows opened only the whole changeset; each opens the file as it was there too.
+- The repo page loaded the owner's whole repository list (and what it pulls in) to draw one topic
+  pill: 632 KiB, 586 now (its budget 590).
+
 ## The tag picker leaves out released tags (#2663)
 
 The tag field offered every tag, including those with a release already; picking one was a 409
@@ -1866,7 +1888,24 @@ The tag field offered every tag, including those with a release already; picking
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The twelfth review's rest**, most harmful first:
+1. **The seventeenth review's rest**, most harmful first:
+   - Opening a file downloads all of it before deciding how to show it (a 1 GB binary on a public
+     repo is a gigabyte through the dashboard's server per anonymous view): read its size and kind
+     from its folder's listing, or a Range or HEAD read.
+   - No compare page (`/compare/base...head`): the API and client have it, `DiffViewer` could show
+     it; the branches page has no ahead and behind or Compare link.
+   - Blame has no link to the line's previous revision and no address of its own (`?blame=1`).
+   - No go-to-line (`l`, or `path:123` in the finder).
+   - Every line number is a tab stop (3,000 of them on a long file) and the selection's bar comes
+     after the table: a roving tab stop, and the bar first.
+   - A large text file renders every row (up to 50,000) and re-maps them on each selection step:
+     window them, as the diff does. A folder past 200 entries leaves its last-change column blank
+     without saying so.
+   - Raw and Download are plain links: a private repo read with a token can't follow them.
+   - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
+   - No definitions or references (the index has them; no route shows them), CODEOWNERS isn't
+     shown on a file, and renames show as a delete and an add.
+2. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
