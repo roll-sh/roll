@@ -10646,7 +10646,8 @@ async fn step_up_asks_a_stale_session_to_confirm_before_revealing_and_leaves_tok
     api.set("production", "DB_URL", "fake-db-url").await;
     let token = api.token(json!({ "environments": ["production"], "actions": ["read", "reveal"] }));
     let value = "/environments/production/secrets/DB_URL/value";
-    let ada = |fresh_until: i64| api.signed_in_until("ada", false, fresh_until, Method::GET, &format!("/v1/secrets/projects/{}{value}", api.project), None);
+    let full = format!("/v1/secrets/projects/{}{value}", api.project);
+    let ada = |fresh_until: i64| api.signed_in_until("ada", false, fresh_until, Method::GET, &full, None);
     let fresh = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 3_600_000;
     // Before it's on, nothing changes: a sign-in long ago still reveals.
     assert_eq!(ada(0).await.0, StatusCode::OK);
@@ -10679,12 +10680,13 @@ async fn the_step_up_floor_covers_every_protected_environment() {
     api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0 }))).await;
     let set = api.ok(Method::PUT, "/v1/secrets/policy", Some(json!({ "step_up_protected": true }))).await;
     assert_eq!(set["step_up_protected"], true, "{set}");
-    let root = |env: &str| api.signed_in("root", true, Method::GET, &format!("/v1/secrets/projects/{}/environments/{env}/values", api.project), None);
+    let values = |env: &str| format!("/v1/secrets/projects/{}/environments/{env}/values", api.project);
+    let (production, staging) = (values("production"), values("staging"));
 
-    let (s, v) = root("production").await;
+    let (s, v) = api.signed_in("root", true, Method::GET, &production, None).await;
     assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{v}");
     assert_eq!(api.ok(Method::GET, "/environments/production", None).await["step_up"], true);
-    let (s, v) = root("staging").await;
+    let (s, v) = api.signed_in("root", true, Method::GET, &staging, None).await;
     assert_eq!((s, v["values"]["STAGING_KEY"].as_str()), (StatusCode::OK, Some("fake-staging")), "{v}");
     let (s, v) = api.call(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "step_up": false }))).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
