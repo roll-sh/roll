@@ -523,6 +523,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("release_assets", "part_size", "INTEGER"),
     ("release_assets", "replaces", "TEXT"),
     ("release_assets", "takes_name", "TEXT"),
+    ("release_assets", "upload_key", "TEXT"),
     // Databases from before changes had labels (a GitHub pull request's, or set in roll).
     ("changes", "labels", "TEXT NOT NULL DEFAULT '[]'"),
     // Databases from before a previews rule held a change without a preview.

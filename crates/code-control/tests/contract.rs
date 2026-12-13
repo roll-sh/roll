@@ -898,6 +898,19 @@ async fn release_assets_upload_download_and_go_with_their_release() {
     };
     let res = upload("tool-linux.zip", b"zip bytes", root).await;
     assert_eq!(res.status(), StatusCode::CREATED);
+    // Sent again with its key (its answer lost): the file it stored, not a 409.
+    let keyed = |token: &'static str| {
+        a.send(Request::post(format!("{p}/releases/{id}/assets?name=keyed.bin&key=k-123")).header("authorization", format!("Bearer {token}")).body(Body::from(&b"keyed"[..])).unwrap())
+    };
+    let first = keyed("root").await;
+    assert_eq!(first.status(), StatusCode::CREATED);
+    let first: Value = serde_json::from_slice(&axum::body::to_bytes(first.into_body(), 1 << 20).await.unwrap()).unwrap();
+    let again = keyed("root").await;
+    assert_eq!(again.status(), StatusCode::CREATED);
+    let again_v: Value = serde_json::from_slice(&axum::body::to_bytes(again.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert_eq!(again_v["id"], first["id"]);
+    assert_eq!(upload("keyed.bin", b"other", root).await.status(), StatusCode::CONFLICT, "without the key it's another file of the name");
+    a.req("DELETE", &format!("{p}/releases/{id}/assets/{}", first["id"].as_str().unwrap()), None, root).await;
     let asset: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
     assert_eq!((asset["name"].as_str(), asset["size"].as_u64(), asset["content_type"].as_str()), (Some("tool-linux.zip"), Some(9), Some("application/zip")), "{asset}");
     // A reader downloads it (anonymous, a public repo); each download counts.

@@ -360,11 +360,13 @@ PATCH  /releases/{id} {name?, body?, draft?, prerelease?} → Release (writers);
        one a draft again undates it. Read and written in one transaction: 404 for a release deleted
        meanwhile
 DELETE /releases/{id} → 204 (writers): the release and its files, never its tag
-POST   /releases/{id}/assets?name=&replaces= <the file's bytes> → 201 Asset (writers, never a bot): a file of the release
+POST   /releases/{id}/assets?name=&replaces=&key= <the file's bytes> → 201 Asset (writers, never a bot): a file of the release
        (GitHub's release assets), streamed to object storage as it comes, its `Content-Type` kept (else
        application/octet-stream). `replaces` (a file of the release of this name, by id): the old one stays
        downloadable while this goes up and counts for neither the name nor the limits, then this takes its place
-       in one write and the old one's bytes go (no moment without the file, nothing left over); 400 for a name with `/`, `\`, `:`, a control character, past 255, a Windows device name
+       in one write and the old one's bytes go (no moment without the file, nothing left over). `key` (the
+       client's own, 1-100 letters, digits, `-` or `_`): the same request sent again after its answer was lost
+       answers the file it stored (201), not a 409; 400 for a name with `/`, `\`, `:`, a control character, past 255, a Windows device name
        (`CON`, `nul.txt`) or ending in a dot or space (a download is saved under it); 409
        `asset_exists` for a name the release has; 413 `asset_too_large` past 2 GiB (refused before the bytes when
        `Content-Length` says so, as is a `repo_assets_full` it would cause), `repo_assets_full` past 10 GiB of

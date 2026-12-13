@@ -1847,13 +1847,21 @@ the MCP tools, the live inbox, the inbox scan and the tag picker. Fixed here:
 - A release of a tag behind main from the form was refused (it sent the default branch as where
   to make it), fixed in #2648 before it landed.
 
+## A file sent again after its answer was lost (#2661)
+
+The clients send a whole file again when roll didn't answer, or answered 504; when the first try
+had been stored, the second got 409 `asset_exists`: `create` stopped at a draft with a misleading
+error, and the dashboard said the upload failed.
+
+- A whole file's upload carries the client's own `key`, one for every try of it; the same request
+  with the same key answers the file it stored. The dashboard and `roll code release` both send one.
+  (Parts were safe to send again already: a part sent again replaces itself.)
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The sixteenth review's rest**, most harmful first:
-   - A whole file whose answer was lost (a 504, a dropped connection) and sent again gets 409
-     `asset_exists` though it's stored: the clients should check the release for it.
    - Generated notes saved as a release's body lose their outside mark: `list_releases` returns
      them as a writer's text.
    - The tag picker offers tags that have a release already (picking one is a 409 on save).
