@@ -6816,6 +6816,13 @@ async fn a_renewed_root_keeps_its_old_leaves_verifying() {
         let (_, root) = parse_x509_certificate(&root.contents).unwrap();
         crl.verify_signature(root.public_key()).expect("restored: signed by the key whose leaves it lists");
     }
+
+    // An older key that no longer opens (a damaged row) is left out: the CA still signs with its
+    // current key.
+    let damaged = id.clone();
+    api.db.write(move |c| c.execute("UPDATE ca_previous SET private_key = ? WHERE ca_id = ?", code_sql::params![b"not a sealed key".to_vec(), damaged])).unwrap();
+    let still = sign().await;
+    assert!(verifies(still["certificate"].as_str().unwrap(), &new_root, ""), "the current key signs on: {still}");
 }
 
 #[tokio::test]

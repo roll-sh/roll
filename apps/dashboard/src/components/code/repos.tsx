@@ -2,7 +2,7 @@ import { ChevronDown, GitPullRequest, Lock, Plus, Search } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { usePollLoop } from "@/lib/use-poll-loop";
 import { Link } from "@/components/link";
-import { formatCount } from "@/lib/redis-api";
+import { formatCount } from "@/lib/format-count";
 import { codeApi, cloneCommand, languageShares, type CodeInfo, type Repo } from "@/lib/code-api";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { freeSpot, resourceKey } from "@/lib/workspace-resources";

@@ -842,6 +842,12 @@ fn a_static_sites_functions_are_a_service_of_their_own() {
     for end in ["ROLL_FUNCTIONS", "ROLL_EDGE"] {
         assert_eq!(edge.dockerfile.lines().filter(|l| l.trim() == end).count(), 1, "{end}: {}", edge.dockerfile);
     }
+    // A function from the dashboard: one root index answering every path; a site's own
+    // functions service never is one (its index is the site's).
+    let one = plan(&tree(&[("index.ts", "export default () => new Response('hi')"), ("package.json", "{}")]), &o).unwrap();
+    has(&one, &["ENV ROLL_FUNCTION=/app/index.ts"]);
+    assert!(!p.dockerfile.contains("ROLL_FUNCTION="), "{}", p.dockerfile);
+    assert!(!plan(&tree(&[("index.js", "x"), ("api/ping.js", "x")]), &o).unwrap().dockerfile.contains("ROLL_FUNCTION="));
 }
 
 /// The dashboard's code starters (apps/dashboard/src/lib/starters) are each detected as the

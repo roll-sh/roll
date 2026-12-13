@@ -220,7 +220,7 @@ impl Engine {
         let mut steps = rule.steps.steps().to_vec();
         let mut used = rule.steps.literals();
         if !rule.names().is_empty() {
-            let vars = self.login_vars(r).await?;
+            let vars = self.login_vars(r, "login").await?;
             for st in &mut steps {
                 if let crate::settings::Step::Type(_, text) = st
                     && let Some(name) = crate::settings::var_ref(text)
@@ -235,12 +235,13 @@ impl Engine {
         Ok(crate::ports::Login { page: rule.page.clone(), steps })
     }
 
-    /// What a sign-in's `$NAME`s are read from: the preview's own environment, as a start of
-    /// its would get it.
-    pub(super) async fn login_vars(&self, r: &Row) -> anyhow::Result<std::collections::HashMap<String, String>> {
+    /// What a sign-in's (or a flow's) `$NAME`s are read from: the preview's own environment, as
+    /// a start of its would get it. `purpose`: what roll secrets' audit says read them (`login`,
+    /// `flows`).
+    pub(super) async fn login_vars(&self, r: &Row, purpose: &str) -> anyhow::Result<std::collections::HashMap<String, String>> {
         let s = self.store.settings(&r.project_id)?;
         let untrusted = !(s.secrets.allow_production && r.trusted);
-        let (secrets, _, _) = self.resolve_secrets(r, untrusted, false, "login").await?;
+        let (secrets, _, _) = self.resolve_secrets(r, untrusted, false, purpose).await?;
         let own = project_env(&s, r.branch.as_deref()).into_iter().chain(self.store.vars(&r.id)?).filter(|(_, v)| !crate::settings::is_reference(v));
         Ok(secrets.into_iter().chain(own).collect())
     }
@@ -250,7 +251,7 @@ impl Engine {
     /// wherever the preview's words are kept. A fork's preview signs in with nothing.
     pub(super) async fn replay_login_body(&self, r: &Row, rule: &crate::settings::ReplayLogin) -> anyhow::Result<Vec<u8>> {
         anyhow::ensure!(r.trusted, "a fork's preview signs in with nothing (its code would get what's sent)");
-        let vars = self.login_vars(r).await?;
+        let vars = self.login_vars(r, "login").await?;
         let read = self.replay_login_refs(r, rule.body.references()).await?;
         let (body, used) = rule.body_with(|name| vars.get(name).cloned(), |at| read.get(at).cloned()).map_err(|why| anyhow::anyhow!("replay_login's {why}"))?;
         self.add_masks(&r.id, used);

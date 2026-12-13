@@ -132,7 +132,11 @@ async fn fake_providers(seen: Arc<Mutex<Seen>>) -> String {
 
 impl Env {
     async fn new() -> Env {
-        let dir = tempfile::tempdir().unwrap();
+        Env::on(tempfile::tempdir().unwrap(), "0123456789abcdef0123456789abcdef".into()).await
+    }
+
+    /// Accounts on `dir`'s database (another node, or the same after a restart), with `keys`.
+    async fn on(dir: tempfile::TempDir, keys: roll_keyring::DeploymentKeys) -> Env {
         let seen = Arc::new(Mutex::new(Seen::default()));
         let fake = fake_providers(seen.clone()).await;
         let app = |id: &str| OAuthApp { client_id: id.into(), client_secret: Secret::new("shh") };
@@ -144,7 +148,7 @@ impl Env {
             mail: MailConfig::Outbox(outbox.clone()),
             github: Some(provider(Provider::Github, "github-client", fake.clone())),
             google: Some(provider(Provider::Google, "google-client", format!("{fake}/google"))),
-            secret_key: Some("0123456789abcdef0123456789abcdef".into()),
+            secret_key: Some(keys),
             open: false,
             // The fake SSO provider is on 127.0.0.1.
             sso_allow_private: true,
@@ -598,6 +602,59 @@ async fn totp_enrolment_then_a_sign_in_needs_it() {
     env.email_sign_in(&mut d, "ada@example.com", None).await;
     let a = env.call(&mut d, Method::POST, "/v1/accounts/signin/recovery", Some(json!({ "code": recovery[0] }))).await;
     assert_eq!(a.json["code"], "bad_code");
+}
+
+/// What `GET /v1/accounts` tells the operator of the reseal.
+async fn reseal(env: &Env) -> Value {
+    let req = Request::builder().uri("/v1/accounts").header("authorization", format!("Bearer {OPERATOR}")).body(Body::empty()).unwrap();
+    env.send(req).await.json["reseal"].clone()
+}
+
+/// A rotated deployment key (docs/accounts.md, "Key rotation"): authenticator seeds and SSO
+/// connections' client secrets sealed with the old key are sealed again with the new one, so the
+/// old key can go and both still work.
+#[tokio::test]
+async fn a_rotated_key_reseals_seeds_and_sso_secrets_so_the_previous_key_can_go() {
+    let (old, new) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+    let keys = |current: &str, previous: Option<&str>| {
+        roll_keyring::DeploymentKeys::new(zeroize::Zeroizing::new(current.into()), previous.map(|p| zeroize::Zeroizing::new(p.into())), None).unwrap()
+    };
+    let env = Env::new().await;
+    let mut b = Browser::default();
+    env.email_sign_in(&mut b, "ada@example.com", Some(&env.invite("ada@example.com").await)).await;
+    let a = env.call(&mut b, Method::POST, "/v1/accounts/me/totp", None).await;
+    let seed = roll_auth::totp::base32_decode(a.json["secret"].as_str().unwrap()).unwrap();
+    let step = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 / roll_auth::totp::STEP_S;
+    let code = |s: i64| format!("{:06}", roll_auth::totp::totp(&seed, s));
+    assert_eq!(env.call(&mut b, Method::POST, "/v1/accounts/me/totp/confirm", Some(json!({ "code": code(step) }))).await.status, StatusCode::OK);
+    let idp = fake_idp().await;
+    let issuer = idp.base.lock().unwrap().clone();
+    let txt = Arc::new(Txt::default());
+    env.accounts.set_txt_lookup(txt.clone());
+    let conn = env.operator(Method::POST, "/v1/accounts/sso", json!({ "name": "Acme", "issuer": issuer, "client_id": "roll-sso", "client_secret": "s3cret", "domains": ["acme.test"], "provision": true })).await.json;
+    txt.0.lock().unwrap().insert("_roll-sso.acme.test".into(), vec![conn["dns"]["value"].as_str().unwrap().to_string()]);
+    env.operator(Method::POST, &format!("/v1/accounts/sso/{}/verify", conn["id"].as_str().unwrap()), json!({})).await;
+    assert_eq!(reseal(&env).await["resealed"], "all", "one key: nothing to reseal");
+    assert!(env.call(&mut Browser::default(), Method::GET, "/v1/accounts", None).await.json.get("reseal").is_none(), "only an admin sees it");
+
+    // Rotated: the new key seals, the old one still opens, and the sweep moves what it sealed.
+    let Env { _dir: dir, .. } = env;
+    let rotated = Env::on(dir, keys(new, Some(old))).await;
+    assert_eq!(reseal(&rotated).await["resealed"], 0, "not yet");
+    while rotated.accounts.reseal_page().unwrap() {}
+    let r = reseal(&rotated).await;
+    assert_eq!((&r["resealed"], &r["unopened"]), (&json!("all"), &json!(0)), "{r}");
+
+    // The old key gone: Ada's authenticator and the provider's client secret still work.
+    let Env { _dir: dir, .. } = rotated;
+    let after = Env::on(dir, keys(new, None)).await;
+    let mut b = Browser::default();
+    assert_eq!(after.email_sign_in(&mut b, "ada@example.com", None).await.json["status"], "mfa_required");
+    let a = after.call(&mut b, Method::POST, "/v1/accounts/signin/totp", Some(json!({ "code": code(step + 1) }))).await;
+    assert_eq!(a.json["status"], "signed_in", "{}", a.json);
+    let mut bob = Browser::default();
+    assert_eq!(location(&after.sso(&idp, &mut bob, "bob@acme.test", json!({ "sub": "00u-bob", "email": "bob@acme.test" })).await), "https://roll.test/dashboard");
+    assert_eq!(reseal(&after).await["resealed"], "all");
 }
 
 #[tokio::test]

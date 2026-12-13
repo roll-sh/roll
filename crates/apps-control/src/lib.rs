@@ -41,6 +41,7 @@ pub mod tcp;
 pub mod template;
 pub mod template_previews;
 pub mod template_rotate;
+pub mod template_data;
 pub mod udp;
 pub mod refs;
 pub mod feedback;
@@ -102,6 +103,7 @@ pub mod prom;
 pub mod edge;
 pub mod password;
 pub mod freeze;
+pub mod function;
 pub mod board;
 pub mod silences;
 pub mod status_page;
@@ -1300,6 +1302,7 @@ impl Apps {
         self.check_source(&source)?;
         let build: Build = merge(&Build::default(), o.get("build"), "build")?;
         build.check()?;
+        function::check_settings(&source, &build)?;
         let run = match template {
             Some(t) => Run::default().merged(Some(&t.run()))?.merged(o.get("run"))?,
             None => Run::default().merged(o.get("run"))?,
@@ -1473,7 +1476,7 @@ impl Apps {
         self.offer_email(&row.project).await;
         // A repo, a Git URL or an image deploys at once; an upload waits for `roll up`, a private
         // repository on the GitHub App's host for its connection or login.
-        if !matches!(source, Source::Upload) && !await_connection {
+        if !matches!(source, Source::Upload { .. }) && !await_connection {
             // Its branch's head, as a landing's deploy is: whichever of the two comes second
             // answers the first's deployment.
             self.deploy_as(&row.id, PRODUCTION, json!({}), By { trigger: Trigger::Api, actor: actor.clone() }, None, None, true).await?;
@@ -2095,6 +2098,7 @@ impl Apps {
             row.build.submodule_repos = None;
         }
         row.build.check()?;
+        function::check_settings(&row.source, &row.build)?;
         let was_tcp = row.run.tcp;
         row.run = row.run.merged(o.get("run"))?;
         if let Some(t) = row.template.as_deref().and_then(|t| template::Template::parse(t).ok()) {
@@ -4463,7 +4467,7 @@ impl Apps {
         // An upload from a Git checkout (`roll up`; Vercel's `VERCEL_GIT_COMMIT_SHA` on a CLI
         // deploy): its commit and branch as a Git source's, and `ROLL_GIT_DIRTY=1` when its tree
         // had local changes. Never a remote URL: one can carry a credential.
-        if matches!(svc.source, Source::Upload) && !deployment.is_empty() {
+        if matches!(svc.source, Source::Upload { .. }) && !deployment.is_empty() {
             let d = deployment.to_string();
             if let Ok((dep, git)) = self.db(move |s| Ok((s.deployment(&d)?, s.upload_git(&d)?))).await {
                 if let Some(sha) = dep.revision {

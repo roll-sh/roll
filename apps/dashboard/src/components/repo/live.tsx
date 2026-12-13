@@ -1,7 +1,7 @@
 import { GitMerge } from "lucide-react";
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
-import { formatCount } from "@/lib/redis-api";
+import { formatCount } from "@/lib/format-count";
 import { formatMergeRate, subscribe, type ChangesetSummary, type CodeEvents, type LandedEvent } from "@/lib/code-api";
 import { firstLine, shortId } from "@/lib/code-names";
 import { mayPulse, measuredRate, prependBatch, prune } from "@/lib/live-rate";

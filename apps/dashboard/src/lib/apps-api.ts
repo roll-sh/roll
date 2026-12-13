@@ -134,7 +134,8 @@ export interface NodeStatus {
 export type Source =
   | { kind: "repo"; repo: string; root?: string }
   | { kind: "image"; image: string }
-  | { kind: "upload" }
+  /** `function`: a function from the dashboard (`lib/apps-function.ts`), its files edited on its Code tab. */
+  | { kind: "upload"; function?: boolean }
   /** A public Git repository by URL: each deploy fetches its branch's head. */
   | { kind: "git"; url: string; root?: string };
 
@@ -1424,6 +1425,34 @@ export interface TemplateRotation {
   live: boolean;
 }
 
+/** A template database's table, collection or queue (`GET …/template/tables`, docs/apps/http-api.md). */
+export interface TemplateTable {
+  /** MySQL's schema, MongoDB's database, RabbitMQ's vhost. */
+  database: string;
+  name: string;
+  kind: "table" | "view" | "collection" | "queue" | (string & {});
+  /** An estimate (a queue's messages); none for a view. */
+  rows: number | null;
+}
+
+export interface TemplateTables {
+  template: ServiceTemplate;
+  tables: TemplateTable[];
+  /** More than 1,000: the first ones. */
+  cut: boolean;
+}
+
+/** One read's answer (`POST …/template/query`): MySQL's values are strings or null, MongoDB's relaxed Extended JSON. */
+export interface TemplateQuery {
+  template: ServiceTemplate;
+  columns: string[];
+  rows: unknown[][];
+  /** `rows`: there were more than `limit`; `bytes`: the output passed 1 MiB (the rows before it). */
+  cut: "rows" | "bytes" | null;
+  limit: number;
+  took_ms: number;
+}
+
 /** `reference`: one of its own with `${{ … }}` in it, filled in at the deploy. */
 export type VariableSource = "service" | "secret" | "link" | "roll" | "reference";
 
@@ -2373,6 +2402,8 @@ export const appsApi = {
   /** Keep a deployment from pruning (`on`), or let it go again. */
   /** A folder upload's files as deployed (kept until it's pruned). */
   source: (id: string, e: string, d: string) => call<{ files: { path: string; bytes: number; link?: string }[]; truncated: boolean }>("GET", `${dep(id, e, d)}/source`),
+  /** A function's files as its newest upload in `e` has them (`GET …/function`), for its editor. */
+  functionFiles: (id: string, e: string) => call<{ files: { path: string; text: string }[]; deployment: string | null }>("GET", `${env(id, e)}/function`),
   /** One of them: its text when it's UTF-8 and at most 1 MiB. */
   sourceFile: (id: string, e: string, d: string, path: string) => call<{ path: string; bytes: number; text?: string }>("GET", `${dep(id, e, d)}/source${qs({ path })}`),
   /** A static build's files as served, or one of them (`path`). */
@@ -2397,6 +2428,8 @@ export const appsApi = {
   rotateConfig: (id: string, e: string) => call<Environment>("POST", `${env(id, e)}/config/rotate`),
   /** A template's password changed in its server, the services that link it redeployed with it; the old one revoked once nothing that linked it before runs. */
   rotateTemplate: (id: string, e: string) => call<TemplateRotation>("POST", `${env(id, e)}/template/rotate`),
+  templateTables: (id: string, e: string) => call<TemplateTables>("GET", `${env(id, e)}/template/tables`),
+  templateQuery: (id: string, e: string, query: string, limit?: number) => call<TemplateQuery>("POST", `${env(id, e)}/template/query`, { query, limit }),
   /** `expect`: the deployment of `from` that was looked at; a 409 when `from` runs another now. */
   promote: (id: string, e: string, from: string, expect?: string) => call<Deployment>("POST", `${env(id, e)}/promote`, { from, ...(expect ? { expect } : {}) }),
   backups: (id: string, e: string) => call<Backup[]>("GET", `${env(id, e)}/volume/backups`),
