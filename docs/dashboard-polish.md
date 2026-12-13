@@ -1769,7 +1769,7 @@ The fifteenth review's client half:
   times, waiting longer each time (`Retry-After` honoured in the CLI), in the dashboard and the
   CLI, a part or a whole file alike. One busy answer no longer loses a 2 GiB upload.
 
-## Renaming and replacing a release's file (#RENAME)
+## Renaming and replacing a release's file (#2637)
 
 GitHub renames a release's file in place and `gh release upload --clobber` replaces one. roll had
 neither: a misnamed file had to be deleted and uploaded again, and a new build of a file of the
