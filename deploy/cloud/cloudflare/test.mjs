@@ -29,6 +29,8 @@ function fakeCloudflare() {
       ],
       settings: { ssl: "full", always_use_https: "off", min_tls_version: "1.0", tls_1_3: "on", tls_client_auth: "off", security_header: { strict_transport_security: { enabled: false, max_age: 0, include_subdomains: false, preload: false, nosniff: false } } },
       routes: [],
+      // Someone's own cache rule: kept, ahead of ours.
+      cache: [{ id: "rule-other", description: "someone's rule", expression: "true", action: "set_cache_settings", action_parameters: { cache: true }, version: "1", last_updated: "2026-12-01" }],
     },
     "roll.site": {
       id: "z2",
@@ -36,6 +38,7 @@ function fakeCloudflare() {
       settings: { ssl: "flexible", always_use_https: "off", min_tls_version: "1.0", tls_1_3: "off", tls_client_auth: "off" },
       // A route of ours on a pattern we no longer list: deleted.
       routes: [{ id: id(), pattern: "cdn.roll.site/*", script: "roll-cdn" }, { id: id(), pattern: "other.roll.site/*", script: "someone-else" }],
+      cache: null,
     },
   };
   const writes = [];
@@ -101,6 +104,13 @@ function fakeCloudflare() {
       if (req.method === "DELETE") zone.routes.splice(i, 1);
       return send(200, { result: { id: rid } });
     }
+    if (kind === "rulesets" && url.pathname.endsWith("/phases/http_request_cache_settings/entrypoint")) {
+      if (req.method === "GET") return zone.cache ? send(200, { result: { rules: zone.cache } }) : send(404, {});
+      if (req.method === "PUT") {
+        zone.cache = data.rules.map((r) => ({ id: r.id ?? id(), ...r, version: "2" }));
+        return send(200, { result: { rules: zone.cache } });
+      }
+    }
     return send(404, {});
   });
   return { zones, writes, server };
@@ -132,6 +142,7 @@ test("dry run plans and changes nothing; a run converges; the next run plans not
     assert.ok(dry.lines.includes("roll.sh: + create CNAME origin.us-east-1.roll.sh → " + NLB));
     assert.ok(dry.lines.some((l) => l.startsWith("roll.sh: ~ update CNAME api.roll.sh → elsewhere.example")));
     assert.ok(dry.lines.includes('roll.site: ~ setting ssl: "flexible"  ⇒  "strict"'));
+    assert.ok(dry.lines.some((l) => l.startsWith("roll.sh: ~ cache rule: no edge cache in roll.sh but roll.sh's hashed /assets/")), dry.lines.join("\n"));
     assert.ok(dry.lines.at(-1).startsWith("dry run:"));
 
     const real = await run(api, origin, false);
@@ -149,6 +160,11 @@ test("dry run plans and changes nothing; a run converges; the next run plans not
     const site = fake.zones["roll.site"];
     assert.equal(site.settings.min_tls_version, "1.2");
     assert.deepEqual(site.routes.map((r) => `${r.pattern} ${r.script ?? "-"}`).sort(), ["*.roll.site/* roll-cdn", "other.roll.site/* someone-else", "roll.site/* roll-cdn"]);
+    // Nothing in roll.sh's zone is cached at the edge but roll.sh's hashed assets; someone's own
+    // rule stays, and ours come after it (a later rule's settings win).
+    assert.deepEqual(cloud.cache.map((r) => r.id === "rule-other" ? "other" : `${r.action_parameters.cache} ${r.expression}`), ["other", 'false not (http.host eq "roll.sh" and starts_with(http.request.uri.path, "/assets/"))']);
+    assert.ok(cloud.cache[1].description.endsWith(`(${COMMENT})`));
+    assert.equal(site.cache, null, "roll.site's zone lists no cache rules: left alone");
 
     fake.writes.length = 0;
     const again = await run(api, origin, false);
@@ -190,6 +206,7 @@ test("a second region's file manages only its own records", () =>
     for (const zone of Object.values(eu.zones)) {
       zone.records = zone.records.filter((r) => r.name.includes("{region}"));
       delete zone.workerRoutes;
+      delete zone.cacheRules;
     }
     const lines = [];
     const conflicts = await apply({ config: eu, token: "test-token", api, origin: { dns: "eu.elb.example", ips: [] }, dryRun: false, log: (l) => lines.push(l) });
