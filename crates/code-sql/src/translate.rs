@@ -4,6 +4,11 @@
 //!   far, as in SQLite);
 //! - `INSERT OR IGNORE INTO …` becomes `INSERT INTO … ON CONFLICT DO NOTHING`.
 //!
+//! A placeholder tested for NULL (`?2 IS NULL`) before anything gave it a type is refused:
+//! Postgres types a parameter by its first use, and a NULL test gives it none, so the statement
+//! fails to prepare (42P18 if nothing types it, 42P08 if a later use does). Write
+//! `CAST(?2 AS TEXT) IS NULL` (or `BIGINT`), which means the same on both.
+//!
 //! Anything else must already be portable. `INSERT OR REPLACE` isn't (SQLite deletes the old row
 //! first), so it's refused: write an `ON CONFLICT (…) DO UPDATE` instead.
 //!
@@ -63,6 +68,8 @@ pub fn pg_sql(sql: &str) -> Result<String> {
     let mut out = String::with_capacity(sql.len() + 32);
     let mut max = 0usize;
     let mut err = None;
+    // Placeholders this statement has used other than in a NULL test (see the module doc).
+    let mut typed = std::collections::HashSet::new();
     for (is_code, code) in spans(sql) {
         if !is_code {
             out.push_str(code);
@@ -88,11 +95,24 @@ pub fn pg_sql(sql: &str) -> Result<String> {
                     } else {
                         max + 1
                     };
+                    if null_test(&code[j..]) {
+                        if !typed.contains(&n) {
+                            err = Some(Error::Other(format!(
+                                "`{}` is tested for NULL before anything gives it a type, which Postgres can't prepare: write `CAST(?{n} AS TEXT) IS NULL` (or BIGINT): {sql}",
+                                &code[i..j]
+                            )));
+                        }
+                    } else {
+                        typed.insert(n);
+                    }
                     max = max.max(n);
                     out.push('$');
                     out.push_str(&n.to_string());
                     i = j;
                 } else {
+                    if b[i] == b';' {
+                        typed.clear();
+                    }
                     let ch = code[i..].chars().next().unwrap();
                     out.push(ch);
                     i += ch.len_utf8();
@@ -104,6 +124,20 @@ pub fn pg_sql(sql: &str) -> Result<String> {
         return Err(e);
     }
     rewrite_inserts(&out)
+}
+
+/// Whether `rest` (the code right after a placeholder) starts with `IS [NOT] NULL`.
+fn null_test(rest: &str) -> bool {
+    let mut words = rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty());
+    let lead = rest.trim_start().get(..2).is_some_and(|w| w.eq_ignore_ascii_case("IS"));
+    if !lead || !words.next().is_some_and(|w| w.eq_ignore_ascii_case("IS")) {
+        return false;
+    }
+    match words.next() {
+        Some(w) if w.eq_ignore_ascii_case("NULL") => true,
+        Some(w) if w.eq_ignore_ascii_case("NOT") => words.next().is_some_and(|w| w.eq_ignore_ascii_case("NULL")),
+        _ => false,
+    }
 }
 
 /// Uppercase words of the code parts of `sql`, with their byte offsets.
@@ -292,7 +326,22 @@ mod tests {
     #[test]
     fn placeholders() {
         assert_eq!(pg_sql("SELECT a FROM t WHERE x = ? AND y = ?").unwrap(), "SELECT a FROM t WHERE x = $1 AND y = $2");
-        assert_eq!(pg_sql("UPDATE t SET a = ?1 WHERE b < ?1 AND (?2 IS NULL OR c = ?2)").unwrap(), "UPDATE t SET a = $1 WHERE b < $1 AND ($2 IS NULL OR c = $2)");
+        assert_eq!(pg_sql("UPDATE t SET a = ?1 WHERE b < ?1 AND c = ?2").unwrap(), "UPDATE t SET a = $1 WHERE b < $1 AND c = $2");
+        // A placeholder tested for NULL before anything typed it is refused (42P18/42P08 on
+        // Postgres); a cast types it, and so does an earlier use.
+        assert!(pg_sql("SELECT 1 FROM t WHERE a = ? AND (? IS NULL OR c = ?)").is_err());
+        assert!(pg_sql("SELECT 1 FROM t WHERE (? is not null)").is_err());
+        assert!(pg_sql("SELECT 1 FROM t WHERE (?1\n   IS\n NOT   NULL)").is_err());
+        assert!(pg_sql("SELECT 1 FROM t WHERE ?1 IS DISTINCT FROM c").is_ok());
+        assert!(pg_sql("SELECT 1 FROM t WHERE a = ?1 AND (?2 IS NULL OR c = ?2)").is_err());
+        assert!(pg_sql("UPDATE t SET h = CASE WHEN ?2 IS NULL THEN h WHEN h < ?2 THEN ?2 ELSE h END WHERE id = ?1").is_err());
+        assert!(pg_sql("SELECT 1 FROM t WHERE (?1 IS NULL OR ?1 IS NULL)").is_err());
+        assert!(pg_sql("SELECT 1 FROM t WHERE c = ?1; SELECT 1 FROM t WHERE ?1 IS NULL").is_err());
+        assert_eq!(
+            pg_sql("SELECT 1 FROM t WHERE a = ?1 AND (CAST(?2 AS TEXT) IS NULL OR c = ?2)").unwrap(),
+            "SELECT 1 FROM t WHERE a = $1 AND (CAST($2 AS TEXT) IS NULL OR c = $2)"
+        );
+        assert!(pg_sql("UPDATE t SET e = COALESCE(?2, e), at = CASE WHEN ?2 IS NULL THEN at ELSE ?3 END WHERE id = ?1").is_ok());
         // A bare ? after ?3 is ?4, as in SQLite.
         assert_eq!(pg_sql("SELECT ?3, ?").unwrap(), "SELECT $3, $4");
         assert_eq!(pg_sql("SELECT '?', \"a?\" -- ?\n, ?").unwrap(), "SELECT '?', \"a?\" -- ?\n, $1");

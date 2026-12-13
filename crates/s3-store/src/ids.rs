@@ -2,7 +2,7 @@
 
 fn random_from(alphabet: &[u8], n: usize) -> String {
     let mut bytes = vec![0u8; n];
-    getrandom::fill(&mut bytes).expect("os randomness");
+    roll_crypto::random(&mut bytes);
     // 256 is a multiple of 32 and of every alphabet length used here except 62: the slight bias
     // for secrets is irrelevant at 40 characters.
     bytes.iter().map(|b| alphabet[*b as usize % alphabet.len()] as char).collect()

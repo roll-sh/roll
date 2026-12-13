@@ -150,13 +150,15 @@ async fn a_bot_pushes_only_its_own_branches() {
     assert!(main.starts_with(git(home, &w, &["rev-parse", "HEAD~1"]).trim()), "main didn't move: {main}");
 }
 
-async fn wait_for_pack(a: &common::App, seconds: u64) {
+async fn wait_for_pack(a: &common::App, seconds: u64) -> std::path::PathBuf {
     use tokio::time::{Duration, sleep, timeout};
     let repo = a.code.find_repo("acme", "web").unwrap();
     let pointer = a.dir.path().join(format!("objects/code/{}/clone/v1/current", repo.id));
     timeout(Duration::from_secs(seconds), async {
         while !pointer.exists() { sleep(Duration::from_millis(50)).await; }
     }).await.expect("owner did not publish the clone pack");
+    let generation: serde_json::Value = serde_json::from_slice(&std::fs::read(&pointer).unwrap()).unwrap();
+    pointer.parent().unwrap().join(generation["id"].as_str().unwrap())
 }
 
 fn pack_deltas(home: &std::path::Path, dir: &std::path::Path) -> usize {
@@ -185,6 +187,12 @@ async fn clones_reuse_only_wanted_deltas_after_refs_move() {
         let data = format!("{n}\n{}{n}\n", "a long line of shared content\n".repeat(512));
         writeln!(input, "M 100644 inline file\ndata {}\n{data}", data.len()).unwrap();
         if n == 0 {
+            // Cross a storage window even after compression.
+            let mut large = vec![0; 9 << 20];
+            roll_crypto::random(&mut large);
+            writeln!(input, "M 100644 inline large\ndata {}", large.len()).unwrap();
+            input.write_all(&large).unwrap();
+            writeln!(input).unwrap();
             for i in 0..150 { writeln!(input, "M 100644 inline f{i}\ndata {}\n{i}", i.to_string().len()).unwrap(); }
         }
     }
@@ -197,9 +205,12 @@ async fn clones_reuse_only_wanted_deltas_after_refs_move() {
     git(home, &source, &["commit", "-qm", "side"]);
     let excluded = git(home, &source, &["rev-parse", "HEAD:excluded"]);
     git(home, &source, &["push", "-q", &url, "main", "side"]);
-    wait_for_pack(&a, 45).await;
+    let generation = wait_for_pack(&a, 45).await;
 
     git(home, home, &["clone", "-q", &url, "full"]);
+    let received = std::fs::read_dir(home.join("full/.git/objects/pack")).unwrap().flatten()
+        .map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "pack")).unwrap();
+    assert!(std::fs::read(received).unwrap() == std::fs::read(generation.join("full.pack")).unwrap());
     assert!(pack_deltas(home, &home.join("full")) > 50);
     git(home, &source, &["checkout", "-q", "main"]);
     write(&source, "file", "a new tip\n");
@@ -228,13 +239,15 @@ async fn clones_reuse_only_wanted_deltas_after_refs_move() {
 
 /// Repeatable real-client benchmark. Run with cargo test -p code-control --test git
 /// clone_benchmark -- --ignored --nocapture. Set ROLL_CLONE_SOURCE to import HEAD and origin's branches from a local clone.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// ROLL_CLONE_NO_CHECKOUT measures transfer and indexing without checkout or lazy blobs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "clone throughput benchmark"]
 async fn clone_benchmark() {
     use std::{io::Write, process::{Command, Stdio}, time::Instant};
     let a = app(None);
     a.repo("acme", "web").await;
-    let url = format!("{}/git/acme/web.git", a.serve().await);
+    let base = a.serve().await;
+    let url = format!("{base}/git/acme/web.git");
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
     let source = if let Some(dir) = std::env::var_os("ROLL_CLONE_SOURCE") {
@@ -318,19 +331,43 @@ async fn clone_benchmark() {
     eprintln!("first body bytes {:?}", start.elapsed());
     assert!(String::from_utf8_lossy(&chunk).contains("packfile"));
     drop(response);
+    let no_checkout = std::env::var_os("ROLL_CLONE_NO_CHECKOUT").is_some();
     for (name, flags) in [("full", vec![]), ("repeat", vec![]), ("blobless", vec!["--filter=blob:none"]), ("shallow", vec!["--depth=1"])] {
+        let health = format!("{base}/v1/code/health");
+        let (stop, mut end) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let client = reqwest::Client::new();
+            let mut max = std::time::Duration::ZERO;
+            let mut count = 0;
+            loop {
+                let t = Instant::now();
+                assert_eq!(client.get(&health).send().await.unwrap().status(), 200);
+                count += 1;
+                max = max.max(t.elapsed());
+                tokio::select! {
+                    _ = &mut end => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                }
+            }
+            (count, max)
+        });
         let start = Instant::now();
         let mut args = vec!["clone", "-q"];
+        if no_checkout { args.push("--no-checkout"); }
         args.extend(flags);
         args.extend([&url, name]);
         git(home, home, &args);
         let elapsed = start.elapsed();
+        stop.send(()).unwrap();
+        let (probes, slowest) = task.await.unwrap();
+        eprintln!("{name} health checks {probes}, slowest {slowest:?}");
         let dir = home.join(name);
         assert_eq!(git(home, &dir, &["rev-parse","HEAD"]), head);
         let bytes: u64 = std::fs::read_dir(dir.join(".git/objects/pack")).unwrap().flatten()
             .filter(|f| f.path().extension().is_some_and(|e| e == "pack"))
             .map(|f| f.metadata().unwrap().len()).sum();
         let deltas = pack_deltas(home, &dir);
-        eprintln!("{name} checkout {elapsed:?}, {bytes} pack bytes, {deltas} deltas");
+        let mode = if no_checkout { "no-checkout" } else { "checkout" };
+        eprintln!("{name} {mode} {elapsed:?}, {bytes} pack bytes, {deltas} deltas");
     }
 }

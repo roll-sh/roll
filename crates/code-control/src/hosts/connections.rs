@@ -220,7 +220,7 @@ pub(crate) fn hook_secret(code: &Code, repo_id: &str) -> Result<String> {
         return s.open(&repo_scope("hook", repo_id), &sealed).map_err(|e| Error::Unprocessable(format!("the webhook's secret: {e}")));
     }
     let mut raw = [0u8; 32];
-    getrandom::fill(&mut raw).map_err(|e| Error::Internal(anyhow::anyhow!("randomness: {e}")))?;
+    roll_crypto::random(&mut raw);
     let secret = hex::encode(raw);
     let sealed = s.seal(&repo_scope("hook", repo_id), &secret);
     code.db.write(|c| {

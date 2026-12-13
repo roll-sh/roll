@@ -177,6 +177,7 @@ fn reads() -> Vec<(&'static str, String)> {
         repo("/queue"),
         repo("/ci"),
         repo("/stargazers"),
+        repo("/releases/watch"),
         repo("/ci/runs"),
         repo("/ci/runs/{run}"),
         repo("/ci/runs/{run}/log"),
@@ -205,6 +206,7 @@ fn writes() -> Vec<(&'static str, String)> {
         repo("POST", "/work"),
         repo("POST", "/work/claim"),
         repo("POST", "/releases"),
+        repo("POST", "/releases/notes"),
         repo("PATCH", "/releases/rel_x"),
         repo("POST", "/releases/rel_x/assets?name=a.zip"),
         repo("POST", "/releases/rel_x/assets/uploads?name=a.zip&size=1"),
@@ -774,6 +776,8 @@ async fn bad_tokens_are_401_on_every_route() {
         ("GET", "/v1/code/changes/chg_x/mute".into()),
         ("PUT", "/v1/code/changes/chg_x/mute".into()),
         ("DELETE", "/v1/code/work/wi_x/mute".into()),
+        ("PUT", "/v1/code/changes/chg_x/subscription".into()),
+        ("DELETE", "/v1/code/work/wi_x/subscription".into()),
         ("GET", "/v1/code/changes/chg_x/reactions".into()),
         ("PUT", "/v1/code/changes/chg_x/reactions/heart".into()),
         ("DELETE", "/v1/code/changes/chg_x/comments/cmt_x/reactions/heart".into()),
@@ -790,6 +794,9 @@ async fn bad_tokens_are_401_on_every_route() {
         ("DELETE", "/v1/code/owners/acme/follow".into()),
         ("PUT", format!("{R}/star")),
         ("DELETE", format!("{R}/star")),
+        ("GET", format!("{R}/releases/watch")),
+        ("PUT", format!("{R}/releases/watch")),
+        ("DELETE", format!("{R}/releases/watch")),
         ("GET", "/v1/code/owners/acme/ci/usage".into()),
         ("GET", "/v1/code/owners/acme/ci/runners".into()),
     ]);
@@ -1246,6 +1253,7 @@ async fn sandbox_routes_follow_the_auth_matrix() {
         ("POST", base.to_string(), StatusCode::SERVICE_UNAVAILABLE),
         ("POST", format!("{base}/sbx_nope/start"), NOT_FOUND),
         ("POST", format!("{base}/sbx_nope/stop"), NOT_FOUND),
+        ("POST", format!("{base}/sbx_nope/update"), NOT_FOUND),
         ("DELETE", format!("{base}/sbx_nope"), NOT_FOUND),
     ];
     let body = json!({ "name": "s" });

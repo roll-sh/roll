@@ -3,6 +3,7 @@ import { AnimatePresence, motion, type Transition } from "motion/react";
 import { useEffect, useRef, type ReactNode } from "react";
 import { DRAWER, FADE_IN, POP_OUT } from "@/lib/agents-motion";
 import { hideAgents } from "@/lib/agents-surface";
+import { isExpandedPage, useTeammatePanel } from "@/lib/bots-panel";
 import { useEnteringValue, usePresenceTracks } from "./presence";
 
 /** The agents popup under `AnimatePresence`: in while `open`, out and unmounted after. Its own
@@ -37,6 +38,10 @@ export function PopupFrame({ children }: { children: ReactNode }) {
   // Not modal (the sidebar stays in reach), but opening it takes the keyboard there, unless
   // something inside already took focus (the New agent message box), and closing gives it back.
   const sheet = useRef<HTMLDivElement>(null);
+  // A bot opened from the sidebar docks over the popup (teammate-host.tsx): where the popup keeps
+  // 700 px beside it, the popup makes room as `AppShell` does, so the panel never covers the canvas.
+  const panel = useTeammatePanel();
+  const docked = panel.open && !!panel.view && typeof window !== "undefined" && !isExpandedPage(window.location.pathname);
   useEffect(() => {
     const el = sheet.current;
     const before = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -57,7 +62,9 @@ export function PopupFrame({ children }: { children: ReactNode }) {
         aria-label="Agents"
         data-surface
         data-agents
-        className="absolute inset-0 overflow-hidden bg-bg text-fg md:inset-y-2 md:right-2 md:left-56 md:rounded-xl md:border md:border-line-2 md:shadow-sheet outline-none"
+        className={`absolute inset-0 overflow-hidden bg-bg text-fg transition-[right] duration-[260ms] ease-drawer motion-reduce:transition-none md:inset-y-2 md:right-2 md:left-56 md:rounded-xl md:border md:border-line-2 md:shadow-sheet outline-none ${
+          docked ? "min-[1400px]:right-[476px]" : ""
+        }`}
         style={{ opacity: fade, scale, y }}
       >
         {children}

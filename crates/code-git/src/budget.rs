@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BudgetError {
@@ -31,6 +31,9 @@ pub enum BudgetError {
     #[error("this request needs more than {0} bytes of server memory; split it into smaller pushes")]
     TooLarge(u64),
 }
+
+// A slow reader can hold one producer while a second fetch makes progress.
+const FETCHES: usize = 2;
 
 /// A memory budget; clones share it.
 #[derive(Clone)]
@@ -46,6 +49,8 @@ struct Inner {
     wait: Duration,
     state: Mutex<State>,
     notify: Notify,
+    // Shared across routers on the node, just like the byte limit.
+    fetches: Arc<Semaphore>,
 }
 
 #[derive(Default)]
@@ -91,7 +96,10 @@ impl MemoryBudget {
         let per_request = per_request.min(total);
         let small = ((total - per_request) / 4).min(64 << 20);
         MemoryBudget {
-            inner: Arc::new(Inner { total, per_request, small, wait, state: Mutex::default(), notify: Notify::new() }),
+            inner: Arc::new(Inner {
+                total, per_request, small, wait, state: Mutex::default(), notify: Notify::new(),
+                fetches: Arc::new(Semaphore::new(FETCHES)),
+            }),
         }
     }
 
@@ -126,6 +134,15 @@ impl MemoryBudget {
     /// Charges that failed as busy.
     pub fn busy_count(&self) -> u64 {
         self.inner.lock().busy
+    }
+
+    /// Background builders defer to transfers already in progress.
+    pub fn fetching(&self) -> bool {
+        self.inner.fetches.available_permits() < FETCHES
+    }
+
+    pub(crate) fn try_fetch(&self) -> Option<OwnedSemaphorePermit> {
+        self.inner.fetches.clone().try_acquire_owned().ok()
     }
 
     /// A lease for one request.
@@ -314,7 +331,7 @@ impl Charge {
 
     /// Speculation never waits for memory or evicts another request. Leave room
     /// for the current entry while the next batch is being read.
-    pub(crate) fn spare(lease: &Arc<Lease>, bytes: u64, headroom: u64) -> Option<Charge> {
+    pub fn spare(lease: &Arc<Lease>, bytes: u64, headroom: u64) -> Option<Charge> {
         let mut st = lease.inner.lock();
         if !matches!(lease.inner.decide(&st, lease.id, bytes.saturating_add(headroom)), Decision::Grant) {
             return None;

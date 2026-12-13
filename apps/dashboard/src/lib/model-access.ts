@@ -329,17 +329,20 @@ export function gatewayBehind(host: Machine | undefined): boolean {
 }
 
 /**
- * What `machine`'s agents send through the gateway with nothing there to serve it: "Connect
- * Claude" on its card. Nothing while the host hasn't reported its gateway (offline, joining).
+ * A machine only needs the general setup prompt on an empty gateway. The launcher knows
+ * which provider will run, so check just that one. An offline host's last report can still
+ * list its accounts, but isn't evidence that anything is missing.
  */
-export function accountsNeeded(machine: Machine, plan: GatewayPlan | null | undefined, host: Machine | undefined): ModelProvider[] {
-  if (!plan || !host?.info?.settings?.gateway) return [];
+export function accountsNeeded(machine: Machine, plan: GatewayPlan | null | undefined, host: Machine | undefined, selected?: ProviderId): ModelProvider[] {
+  if (!host?.online || plan?.host !== host.id || !host.info?.settings?.gateway) return [];
   const ep = machine.info?.settings?.endpoints?.find((e) => e.kind === "gateway" || e.id === GATEWAY_LIMITS.endpointId);
   if (!ep) return [];
   const installed = (machine.info?.providers ?? []).filter((p) => p.installed).map((p) => p.id);
   const via = ep.providers?.length ? ep.providers.filter((p) => installed.includes(p)) : installed;
-  return gatewayProviders(host)
-    .filter((p) => p.provider.agents.some((a) => via.includes(a)) && !served(p))
+  const rows = gatewayProviders(host);
+  if (selected === undefined && rows.some(served)) return [];
+  return rows
+    .filter((p) => p.provider.agents.some((a) => via.includes(a) && (selected === undefined || a === selected)) && !served(p))
     .map((p) => p.provider);
 }
 

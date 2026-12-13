@@ -1541,6 +1541,8 @@ pub struct Store {
     /// The audit entries the change this view runs commits with its first write
     /// ([`Store::audited`]); none on the store itself.
     audit: Option<std::sync::Arc<crate::audit::Pending>>,
+    /// This node's reseal heartbeat (`reseal.rs`), while a store on it is kept.
+    _heartbeat: std::sync::Arc<roll_keyring::reseal::Heartbeat>,
 }
 
 /// A project's preview domain: `(hostname, status, token, error, created_at)`.
@@ -2265,7 +2267,9 @@ impl Store {
         // When a held alert is looked at again (one still quiet waits, never in front of others').
         db.add_column("held_alerts", "after_ms", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("ci_waits", "pusher", "INTEGER")?;
-        let store = Store { db, sealer, audit: None };
+        // Every node says which key it seals with, rotating or not.
+        let heartbeat = std::sync::Arc::new(Store::start_heartbeat(&db, &sealer));
+        let store = Store { db, sealer, audit: None, _heartbeat: heartbeat };
         store.mark_references()?;
         // The first start that binds a person's same-environment references opens the window
         // those kept before then still resolve in ([`Store::unbound_refs_until`]).
@@ -2351,7 +2355,7 @@ impl Store {
     /// its own transaction (and only that write: they're written once). A statement that
     /// changes no row ([`Store::execute`]) doesn't take them: nothing changed yet.
     pub fn audited(&self, p: &std::sync::Arc<crate::audit::Pending>) -> Store {
-        Store { db: self.db.clone(), sealer: self.sealer.clone(), audit: Some(p.clone()) }
+        Store { db: self.db.clone(), sealer: self.sealer.clone(), audit: Some(p.clone()), _heartbeat: self._heartbeat.clone() }
     }
 
     /// The entries of a change that wrote nothing of its own (it acted outside the database:

@@ -420,6 +420,12 @@ async fn serve(spec: InstanceSpec, listener: tokio::net::TcpListener, log: LogSi
             if req.uri().path() == "/count" {
                 return answered.load(std::sync::atomic::Ordering::SeqCst).to_string().into_response();
             }
+            // `/echo`: the request as it came (a function's "Send a request").
+            if req.uri().path() == "/echo" {
+                let (method, query, test) = (req.method().to_string(), req.uri().query().map(str::to_string), req.headers().get("x-test").and_then(|v| v.to_str().ok()).map(str::to_string));
+                let body = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap_or_default();
+                return (axum::http::StatusCode::CREATED, [("x-echo", "1")], axum::Json(serde_json::json!({ "method": method, "query": query, "x_test": test, "body": String::from_utf8_lossy(&body) }))).into_response();
+            }
             answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if missing.as_deref().is_some_and(|m| req.uri().path().starts_with(m)) {
                 return (axum::http::StatusCode::NOT_FOUND, axum::Json(serde_json::json!({ "path": req.uri().path() }))).into_response();
@@ -786,7 +792,9 @@ impl Runtime for Fake {
             let code = code.trim().parse::<i32>().ok()?;
             Some(if until.is_some_and(|n| attempt >= n) { 0 } else { code })
         });
-        if let Some(code) = exit.or_else(|| var(&spec, "FAKE_EXIT").and_then(|c| c.parse::<i32>().ok())) {
+        // A function on a schedule calls its handler once and exits, as the functions server does.
+        let once = (var(&spec, "ROLL_FUNCTION_ONCE") == Some("1")).then_some(0);
+        if let Some(code) = exit.or_else(|| var(&spec, "FAKE_EXIT").and_then(|c| c.parse::<i32>().ok())).or(once) {
             // A job's task says which it is.
             log.line(match var(&spec, "ROLL_TASK_INDEX") {
                 Some(i) => format!("job ran as task {i} of {}", var(&spec, "ROLL_TASK_COUNT").unwrap_or("?")),
