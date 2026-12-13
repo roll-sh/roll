@@ -849,6 +849,58 @@ pub fn for_container(url: &str) -> String {
 }
 
 impl Docker {
+    /// `sh -c <command>` in instance `name` through `docker exec`, `env` in a 0600 env file (the
+    /// guard removes it once dropped), killed in the container at `timeout`: the child, its stdin
+    /// written and closed, and when it started.
+    async fn exec_spawn(&self, name: &str, command: &str, env: &[(&str, &str)], timeout: Duration) -> anyhow::Result<(tokio::process::Child, Gone, tokio::time::Instant)> {
+        anyhow::ensure!(name.starts_with(super::PREFIX), "{name} isn't a roll apps instance");
+        // Values through an env file (0600, removed once it ran), as a container's are: never in
+        // the docker CLI's arguments, and Docker's exec record keeps no environment.
+        let env_file = match env.is_empty() {
+            true => None,
+            false => {
+                let mut lines = String::new();
+                for (k, v) in env {
+                    anyhow::ensure!(!v.contains('\n'), "{k} has a line break, which an env file can't take");
+                    lines.push_str(&format!("{k}={v}\n"));
+                }
+                tokio::fs::create_dir_all(&self.scratch).await?;
+                let path = self.scratch.join(format!("exec-{}.env", crate::model::random(16)));
+                write_private(&path, lines.as_bytes()).await?;
+                Some(path)
+            }
+        };
+        let gone = Gone(env_file.clone());
+        let mut args: Vec<String> = vec!["exec".into(), "-i".into()];
+        if let Some(p) = &env_file {
+            args.extend(["--env-file".into(), p.display().to_string()]);
+        }
+        // Killed in the container at its timeout, with everything it started: ending `docker exec`
+        // here leaves the command running, and `timeout` kills only its own child. It runs in a
+        // process group of its own (`setsid`, busybox's and util-linux's) that a watcher kills
+        // whole (`kill -9 -<group>`, the one spelling both dash and busybox take); without
+        // `setsid`, just its shell. The command comes on stdin (never in the host's process list or
+        // Docker's exec record) and runs as `$c`, never spliced into the script; it reads no stdin
+        // of its own.
+        let secs = timeout.as_secs().max(1).to_string();
+        let wrap = r#"c=$(cat); if command -v setsid >/dev/null 2>&1; then setsid sh -c "$c" </dev/null & p=$!; setsid sh -c 'sleep "$0"; kill -9 -"$1"' "$0" "$p" >/dev/null 2>&1 & w=$!; else sh -c "$c" </dev/null & p=$!; (sleep "$0"; kill -9 "$p") >/dev/null 2>&1 & w=$!; fi; wait "$p"; r=$?; kill -9 -"$w" 2>/dev/null || kill -9 "$w" 2>/dev/null; exit "$r""#;
+        args.extend([name.to_string(), "sh".into(), "-c".into(), wrap.into(), secs]);
+        let mut child = Command::new("docker")
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .context("running docker exec")?;
+        {
+            use tokio::io::AsyncWriteExt;
+            let mut stdin = child.stdin.take().context("no stdin")?;
+            stdin.write_all(command.as_bytes()).await?;
+        }
+        Ok((child, gone, tokio::time::Instant::now()))
+    }
+
     /// Follow a container's output from `since` until it stops (the logs request ends with it).
     fn follow_logs(&self, name: &str, since: chrono::DateTime<chrono::Utc>, o: LogSink, e: LogSink) {
         if let Some(engine) = &self.engine {
@@ -1596,83 +1648,11 @@ impl Runtime for Docker {
     }
 
     async fn exec_output_env(&self, name: &str, command: &str, env: &[(&str, &str)], timeout: Duration, max: usize) -> anyhow::Result<super::ExecOutput> {
-        use tokio::io::AsyncReadExt;
-        anyhow::ensure!(name.starts_with(super::PREFIX), "{name} isn't a roll apps instance");
-        // Values through an env file (0600, removed once it ran), as a container's are: never in
-        // the docker CLI's arguments, and Docker's exec record keeps no environment.
-        let env_file = match env.is_empty() {
-            true => None,
-            false => {
-                let mut lines = String::new();
-                for (k, v) in env {
-                    anyhow::ensure!(!v.contains('\n'), "{k} has a line break, which an env file can't take");
-                    lines.push_str(&format!("{k}={v}\n"));
-                }
-                tokio::fs::create_dir_all(&self.scratch).await?;
-                let path = self.scratch.join(format!("exec-{}.env", crate::model::random(16)));
-                write_private(&path, lines.as_bytes()).await?;
-                Some(path)
-            }
-        };
-        struct Gone(Option<std::path::PathBuf>);
-        impl Drop for Gone {
-            fn drop(&mut self) {
-                if let Some(p) = self.0.take() {
-                    let _ = std::fs::remove_file(p);
-                }
-            }
-        }
-        let _gone = Gone(env_file.clone());
-        let mut args: Vec<String> = vec!["exec".into(), "-i".into()];
-        if let Some(p) = &env_file {
-            args.extend(["--env-file".into(), p.display().to_string()]);
-        }
-        // Killed in the container at its timeout, with everything it started: ending `docker exec`
-        // here leaves the command running, and `timeout` kills only its own child. It runs in a
-        // process group of its own (`setsid`, busybox's and util-linux's) that a watcher kills
-        // whole (`kill -9 -<group>`, the one spelling both dash and busybox take); without
-        // `setsid`, just its shell. The command comes on stdin (never in the host's process list or
-        // Docker's exec record) and runs as `$c`, never spliced into the script; it reads no stdin
-        // of its own.
-        let secs = timeout.as_secs().max(1).to_string();
-        let wrap = r#"c=$(cat); if command -v setsid >/dev/null 2>&1; then setsid sh -c "$c" </dev/null & p=$!; setsid sh -c 'sleep "$0"; kill -9 -"$1"' "$0" "$p" >/dev/null 2>&1 & w=$!; else sh -c "$c" </dev/null & p=$!; (sleep "$0"; kill -9 "$p") >/dev/null 2>&1 & w=$!; fi; wait "$p"; r=$?; kill -9 -"$w" 2>/dev/null || kill -9 "$w" 2>/dev/null; exit "$r""#;
-        args.extend([name.to_string(), "sh".into(), "-c".into(), wrap.into(), secs]);
-        let mut child = Command::new("docker")
-            .args(&args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .context("running docker exec")?;
-        {
-            use tokio::io::AsyncWriteExt;
-            let mut stdin = child.stdin.take().context("no stdin")?;
-            stdin.write_all(command.as_bytes()).await?;
-        }
+        let (mut child, _gone, began) = self.exec_spawn(name, command, env, timeout).await?;
         let (out, err) = (child.stdout.take().context("no stdout")?, child.stderr.take().context("no stderr")?);
-        // Each stream read to its end (so the command never blocks on a full pipe), kept to `max`
-        // as it comes: what was read stays even if the streams never end (a process left holding
-        // them).
-        type Kept = std::sync::Arc<parking_lot::Mutex<(Vec<u8>, bool)>>;
-        fn read_kept(mut r: impl tokio::io::AsyncRead + Unpin + Send + 'static, max: usize, kept: Kept) -> tokio::task::JoinHandle<()> {
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 16 << 10];
-                while let Ok(n) = r.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    let mut k = kept.lock();
-                    let room = max.saturating_sub(k.0.len());
-                    k.0.extend_from_slice(&buf[..n.min(room)]);
-                    k.1 |= n > room;
-                }
-            })
-        }
         let (o, e): (Kept, Kept) = Default::default();
         let (ro, re) = (read_kept(out, max, o.clone()), read_kept(err, max, e.clone()));
-        let began = std::time::Instant::now();
-        let ended = tokio::time::timeout(timeout + Duration::from_secs(5), async {
+        let ended = tokio::time::timeout_at(began + timeout + Duration::from_secs(5), async {
             let _ = tokio::join!(ro, re);
             child.wait().await
         })
@@ -1684,6 +1664,30 @@ impl Runtime for Docker {
         };
         let (o, e) = (std::mem::take(&mut *o.lock()), std::mem::take(&mut *e.lock()));
         Ok(super::ExecOutput { code, stdout: o.0, stderr: e.0, truncated: o.1 || e.1 })
+    }
+
+    async fn exec_stream_env(&self, name: &str, command: &str, env: &[(&str, &str)], timeout: Duration, max: usize) -> anyhow::Result<super::ExecStream> {
+        use tokio::io::AsyncReadExt;
+        let (mut child, gone, began) = self.exec_spawn(name, command, env, timeout).await?;
+        let (out, err) = (child.stdout.take().context("no stdout")?, child.stderr.take().context("no stderr")?);
+        let e: Kept = Default::default();
+        let re = read_kept(err, 64 << 10, e.clone());
+        // The child (and the env file) live as long as this: dropped unread, the client is killed.
+        let ended = Box::pin(async move {
+            let _gone = gone;
+            let ended = tokio::time::timeout_at(began + timeout + Duration::from_secs(5), async {
+                let _ = re.await;
+                child.wait().await
+            })
+            .await;
+            let code = match ended {
+                Ok(Ok(status)) => status.code().filter(|_| began.elapsed() < timeout),
+                _ => None,
+            };
+            let stderr = std::mem::take(&mut e.lock().0);
+            (code, stderr)
+        });
+        Ok(super::ExecStream { stdout: Box::new(out.take(max as u64)), ended })
     }
 
     async fn copy_from(&self, name: &str, path: &str) -> anyhow::Result<super::VolumeStream> {
@@ -2574,6 +2578,38 @@ type Exited = std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result
 /// A child's stdout, read while the child (killed when this drops) runs. Its end waits for the
 /// child: one that failed (a daemon error, an image it couldn't pull) is a read error, so a
 /// backup that stopped short is never stored as a good one.
+/// What [`DockerRuntime::exec_spawn`]'s env file is: removed once dropped.
+struct Gone(Option<PathBuf>);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// A stream's first bytes as they come, and whether there were more.
+type Kept = std::sync::Arc<parking_lot::Mutex<(Vec<u8>, bool)>>;
+
+/// `r` read to its end (so the command never blocks on a full pipe), kept to `max` as it comes:
+/// what was read stays even if the stream never ends (a process left holding it).
+fn read_kept(mut r: impl tokio::io::AsyncRead + Unpin + Send + 'static, max: usize, kept: Kept) -> tokio::task::JoinHandle<()> {
+    use tokio::io::AsyncReadExt;
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 16 << 10];
+        while let Ok(n) = r.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            let mut k = kept.lock();
+            let room = max.saturating_sub(k.0.len());
+            k.0.extend_from_slice(&buf[..n.min(room)]);
+            k.1 |= n > room;
+        }
+    })
+}
+
 struct ChildReader {
     child: Option<tokio::process::Child>,
     out: tokio::process::ChildStdout,

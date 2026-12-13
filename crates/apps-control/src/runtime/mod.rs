@@ -491,6 +491,15 @@ pub trait Runtime: Send + Sync {
     async fn exec_output_env(&self, _name: &str, _command: &str, _env: &[(&str, &str)], _timeout: std::time::Duration, _max: usize) -> anyhow::Result<ExecOutput> {
         anyhow::bail!("this runtime can't run a command in a container")
     }
+    /// [`Runtime::exec_output_env`] with its stdout handed back as it comes (at most `max` bytes),
+    /// never held whole: what a data tab's download reads rows from. Its exit and stderr come once
+    /// stdout has ended; dropping it kills the command's client here, and the command is killed in
+    /// the instance at `timeout` as an [`Runtime::exec_output`]'s is. This default reads it all
+    /// first (the fake's), then hands it back.
+    async fn exec_stream_env(&self, name: &str, command: &str, env: &[(&str, &str)], timeout: std::time::Duration, max: usize) -> anyhow::Result<ExecStream> {
+        let o = self.exec_output_env(name, command, env, timeout, max).await?;
+        Ok(ExecStream { stdout: Box::new(std::io::Cursor::new(o.stdout)), ended: Box::pin(async move { (o.code, o.stderr) }) })
+    }
     /// A connection to `port` inside a running instance (any port, any network: its own
     /// namespace's loopback), as a byte stream.
     async fn dial(&self, _name: &str, _port: u16) -> anyhow::Result<Box<dyn ShellStream>> {
@@ -660,6 +669,14 @@ pub struct ExecOutput {
     pub stderr: Vec<u8>,
     /// More than `max` bytes on a stream: the rest was dropped.
     pub truncated: bool,
+}
+
+/// What [`Runtime::exec_stream_env`] runs: its stdout as it comes, then how it ended.
+pub struct ExecStream {
+    pub stdout: VolumeStream,
+    /// Its exit code (none: killed at its timeout) and stderr (its first 64 KiB), once stdout
+    /// has ended.
+    pub ended: std::pin::Pin<Box<dyn std::future::Future<Output = (Option<i32>, Vec<u8>)> + Send>>,
 }
 
 pub struct Shell {
