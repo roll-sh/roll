@@ -1014,6 +1014,17 @@ roll secrets is always on, like workspace projects: it is not a product in `ROLL
   deadline and at least every 45 seconds if a wake is lost. Each item is still claimed in a write
   before its provider is called, so a change of lease holder cannot send two nodes after it.
   Expiry, scheduled rotations and other periodic maintenance run every 30 seconds.
+- **To try it on one's own machine**, `rolld --eval DIR` ([Getting started](secrets/getting-started.md),
+  step 0; `crates/rolld/src/eval.rs`). `DIR` is the home, made 0700. The first start writes a
+  deployment key (`secrets.key`) and an operator token (`admin.token`) into it, 0600, from
+  `roll_crypto::random`, and a later start reuses both. The node runs no product
+  (`Products::resolve`): roll secrets and roll-access are always on and need none. Every listener
+  is refused off loopback (`listen.rs`, where every socket is bound). Once the API listens, rolld
+  prints its address and `export ROLL_API_URL=… ROLL_ADMIN_TOKEN=…`. The token itself goes only to a
+  terminal; when stdout is anything else, the line reads it from `admin.token`. It refuses
+  `ROLL_ADMIN_TOKEN`, any deployment key setting, a sealed start, `--home`, `ROLL_PRODUCTS` and the
+  product switches, `ROLL_EDGE`, and a `DIR` that isn't empty and wasn't made by `--eval`.
+  Without `--eval`, none of this applies.
 
 ## Encryption
 
@@ -1038,7 +1049,7 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   generates a key file at `<home>/secrets.key` (mode 0600) for roll secrets alone and logs that it
   did (roll apps and roll search keep keys of their own then, and once given the deployment key
   still open what those sealed, sealing with the deployment key only; the other products go
-  without). A
+  without). `rolld --eval` writes a key file too, but as the deployment key ("Where it runs"). A
   node using the system database refuses to serve secrets without `ROLL_SECRET_KEY` (every route
   answers 503 and says why), because nodes must share the key.
 - **The deployment key from AWS KMS.** Instead of the key itself, a node can hold it encrypted:
