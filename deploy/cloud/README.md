@@ -74,7 +74,7 @@
   HIT` with `max-age=14400`, a dashboard page served from the edge to anyone. roll code's and the
   dashboard's answers now say what they are (#2592); `zones.json` adds a cache rule in roll.sh's
   zone, so nothing there is cached at the edge but roll.sh's hashed `/assets/` (`apply.mjs`
-  converges it, after any rule it didn't make; #PR_NUMBER). Applying `zones.json` isn't part of
+  converges it, after any rule it didn't make; #2593). Applying `zones.json` isn't part of
   the pipeline: `CLOUDFLARE_API_TOKEN=… node deploy/cloud/cloudflare/apply.mjs --dry-run --stack
   roll-cloud`, then without `--dry-run`, with a token that also has Cache Rules Edit, and AWS
   credentials for the stack's outputs (or `--origin-dns`). What's cached already goes with a purge
