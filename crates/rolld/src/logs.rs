@@ -351,6 +351,26 @@ impl roll_edge::http::Observe for EdgeAccess {
     }
 }
 
+/// One sample per build. Average the binary counters for coverage and
+/// fallback rate. No repository names, user paths or request data.
+pub fn checkout_root(m: code_control::prepared::Metrics) {
+    if !json_on() { return; }
+    let mut fields = Map::new();
+    fields.insert("service".into(), SERVICE.into());
+    fields.insert("CheckoutBuildLag".into(), m.lag_ms.into());
+    fields.insert("CheckoutBuildTime".into(), m.build_ms.into());
+    fields.insert("CheckoutBytes".into(), m.bytes.into());
+    fields.insert("CheckoutCovered".into(), u64::from(m.covered).into());
+    fields.insert("CheckoutFallback".into(), u64::from(!m.covered).into());
+    fields.insert("CheckoutLeaseLost".into(), u64::from(m.lost_lease).into());
+    fields.insert("_aws".into(), emf(&[
+        ("CheckoutBuildLag", "Milliseconds"), ("CheckoutBuildTime", "Milliseconds"),
+        ("CheckoutBytes", "Bytes"), ("CheckoutCovered", "Count"),
+        ("CheckoutFallback", "Count"), ("CheckoutLeaseLost", "Count"),
+    ], &[&["service"]]));
+    write_line(line("INFO", "metrics", "checkout", fields));
+}
+
 // ---- cluster metrics ----
 
 /// Publishes the cluster's lease counters (JSON logs only).

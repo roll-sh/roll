@@ -338,6 +338,7 @@ impl Code {
             Err(e) => return tracing::warn!(repo = %repo_id, error = %e, "resuming a repo's work"),
         };
         self.schedule_pack(repo_id);
+        self.schedule_checkout(repo_id);
         match self.db.active_entries(repo_id) {
             Ok(e) if !e.is_empty() => self.kick(repo_id),
             Ok(_) => {}
