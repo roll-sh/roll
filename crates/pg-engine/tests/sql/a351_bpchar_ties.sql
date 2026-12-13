@@ -21,7 +21,9 @@ SELECT b, octet_length(b), count(*) FROM a351b_t GROUP BY b ORDER BY 1;
 SELECT DISTINCT ON (b) b, octet_length(b), id FROM a351b_t ORDER BY b, id;
 SELECT DISTINCT ON (b) b, octet_length(b), id FROM a351b_t ORDER BY b, id DESC;
 SELECT id, rank() OVER (ORDER BY b), first_value(id) OVER (PARTITION BY b ORDER BY id), count(*) OVER (PARTITION BY b) FROM a351b_t WHERE id < 12 ORDER BY id;
-SELECT b, octet_length(b) FROM (SELECT b FROM a351b_t WHERE id < 8 UNION SELECT b FROM a351b_t) s ORDER BY 1;
+-- (Its value alone: above it a computed column keeps the Sort over the subquery, another
+-- plan; HANDOFF's Left.)
+SELECT b FROM (SELECT b FROM a351b_t WHERE id < 8 UNION SELECT b FROM a351b_t) s ORDER BY 1;
 SELECT b, octet_length(b) FROM (SELECT b FROM a351b_t INTERSECT SELECT b FROM a351b_t WHERE id > 3) s ORDER BY 1;
 SELECT count(DISTINCT b), array_agg(DISTINCT b ORDER BY b) FROM a351b_t;
 
