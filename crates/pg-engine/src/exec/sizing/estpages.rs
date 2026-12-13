@@ -758,7 +758,7 @@ impl Record {
             let i = usize::try_from(r.varint()?).ok()?;
             let mut p = *self.pages.get(i)?;
             let mask = *r.take(1)?.first()?;
-            let mut field = |bit: u8, r: &mut Reader| -> Option<Option<u64>> { Some(if mask & (1 << bit) != 0 { Some(r.varint()?) } else { None }) };
+            let field = |bit: u8, r: &mut Reader| -> Option<Option<u64>> { Some(if mask & (1 << bit) != 0 { Some(r.varint()?) } else { None }) };
             if let Some(v) = field(0, &mut r)? {
                 p.table = u32::try_from(v).ok()?;
             }

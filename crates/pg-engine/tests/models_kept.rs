@@ -187,11 +187,10 @@ fn kept_models_match_models_never_restarted() {
 }
 
 /// Past the model (its limit 5,000 versions here, 20,000 rows), the pages updates changed
-/// (`estpages`) are kept across a clean restart: an update after it stays on its own page
-/// where a prune made room, and the rows inserted next go where PostgreSQL 18.6 puts them
-/// (the same statements in psql sessions with a clean restart of 18.6 between them,
-/// `~/.cache/a351/probes/pastmodel.sh`). After a crash the record starts empty, as before
-/// it was kept: those updates go to the table's end.
+/// (`estpages`) are kept across a clean restart and rebuilt after a crash from what each
+/// commit wrote of them: an update after it stays on its own page where a prune made room,
+/// and the rows inserted next go where PostgreSQL 18.6 puts them (the same statements in psql
+/// sessions with a restart of 18.6 between them, `~/.cache/a351/probes/pastmodel.sh`).
 #[test]
 fn pages_past_the_model_kept_across_a_clean_restart() {
     pg_engine::exec::sizing::with_max_versions(5000, || {
@@ -214,18 +213,91 @@ fn pages_past_the_model_kept_across_a_clean_restart() {
                 INSERT INTO pm SELECT i, i, repeat('y', 80) FROM generate_series(20001, 20100) i");
             let ctids = rows(&mut s, "SELECT string_agg(ctid::text || '=' || id, ' ' ORDER BY id) FROM pm WHERE id IN (50, 70, 140, 350, 20001, 20100)");
             let tail = rows(&mut s, "SELECT string_agg(id::text, ',') FROM (SELECT id FROM pm OFFSET 19990 LIMIT 10) s");
-            let (want_ctids, want_tail) = if clean {
-                ("(307,46)=50 (1,66)=70 (2,66)=140 (307,66)=350 (314,47)=20001 (316,16)=20100", "16800,17150,17500,17850,18200,18550,18900,19250,19600,19950")
-            } else {
-                // (Roll's own places after a crash, the record empty: a heap-order UPDATE
-                // reaches row 350's late version after the early pages, so its new version is
-                // (317,24), and the rows it reaches last, its new versions at the end, are the
-                // multiples of 350 the first UPDATE moved there.)
-                ("(307,46)=50 (313,56)=70 (313,57)=140 (317,24)=350 (318,16)=20001 (319,50)=20100", "16800,17150,17500,17850,18200,18550,18900,19250,19600,19950")
-            };
+            let (want_ctids, want_tail) = ("(307,46)=50 (1,66)=70 (2,66)=140 (307,66)=350 (314,47)=20001 (316,16)=20100", "16800,17150,17500,17850,18200,18550,18900,19250,19600,19950");
             assert_eq!(ctids, [format!("[Text({want_ctids:?})]")], "clean: {clean}");
             assert_eq!(tail, [format!("[Text({want_tail:?})]")], "clean: {clean}");
         }
+    });
+}
+
+/// The pages record after a crash where an estimate's fold (a whole estkeep record, so the
+/// pages record's whole state too, `estkeep::drop_records`) came after the last whole pages
+/// record and more commits followed it: rebuilt from the fold's whole record and the parts after
+/// it, the next writes go where those of an engine that never crashed go.
+#[test]
+fn pages_rebuilt_after_a_fold_then_a_crash() {
+    pg_engine::exec::sizing::with_max_versions(5000, || {
+        let after = |crash: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let eng = open(dir.path());
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            exec(&mut s, "CREATE TABLE pf (id int PRIMARY KEY, v int, pad text) WITH (autovacuum_enabled = off);
+                INSERT INTO pf SELECT i, i, repeat('x', 80) FROM generate_series(1, 20000) i;
+                UPDATE pf SET v = v + 1 WHERE id % 50 = 0");
+            pg_engine::exec::sizing::estkeep::with_fold_after(1, || exec(&mut s, "UPDATE pf SET v = v + 1 WHERE id % 60 = 0"));
+            exec(&mut s, "UPDATE pf SET v = v + 1 WHERE id % 70 = 0;
+                DELETE FROM pf WHERE id % 97 = 0");
+            let (eng, mut s) = if crash {
+                drop(s);
+                drop(eng);
+                let eng = open(dir.path());
+                let s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+                (eng, s)
+            } else {
+                (eng, s)
+            };
+            exec(&mut s, "UPDATE pf SET v = v + 1 WHERE id % 90 = 0;
+                INSERT INTO pf SELECT i, i, repeat('y', 80) FROM generate_series(20001, 20100) i");
+            let out = (
+                rows(&mut s, "SELECT string_agg(ctid::text || '=' || id, ' ' ORDER BY id) FROM pf WHERE id IN (90, 180, 360, 4500, 20001, 20100)"),
+                rows(&mut s, "SELECT string_agg(id::text, ',') FROM (SELECT id FROM pf OFFSET 19700) s"),
+            );
+            drop(s);
+            drop(eng);
+            out
+        };
+        assert_eq!(after(true), after(false));
+    });
+}
+
+/// The pages record after a crash where one of two tables past the model was dropped between
+/// their updates: its pages forgotten, the other's rebuilt, the next writes going where those of
+/// an engine that never crashed go.
+#[test]
+fn pages_rebuilt_after_a_drop_then_a_crash() {
+    pg_engine::exec::sizing::with_max_versions(5000, || {
+        let after = |crash: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let eng = open(dir.path());
+            let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+            exec(&mut s, "CREATE TABLE pa (id int PRIMARY KEY, v int, pad text) WITH (autovacuum_enabled = off);
+                CREATE TABLE pb (id int PRIMARY KEY, v int, pad text) WITH (autovacuum_enabled = off);
+                INSERT INTO pa SELECT i, i, repeat('x', 80) FROM generate_series(1, 12000) i;
+                INSERT INTO pb SELECT i, i, repeat('x', 80) FROM generate_series(1, 12000) i;
+                UPDATE pa SET v = v + 1 WHERE id % 40 = 0;
+                UPDATE pb SET v = v + 1 WHERE id % 40 = 0;
+                DROP TABLE pa;
+                UPDATE pb SET v = v + 1 WHERE id % 70 = 0");
+            let (eng, mut s) = if crash {
+                drop(s);
+                drop(eng);
+                let eng = open(dir.path());
+                let s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+                (eng, s)
+            } else {
+                (eng, s)
+            };
+            exec(&mut s, "UPDATE pb SET v = v + 1 WHERE id % 90 = 0;
+                INSERT INTO pb SELECT i, i, repeat('y', 80) FROM generate_series(12001, 12100) i");
+            let out = (
+                rows(&mut s, "SELECT string_agg(ctid::text || '=' || id, ' ' ORDER BY id) FROM pb WHERE id IN (90, 180, 360, 2520, 12001, 12100)"),
+                rows(&mut s, "SELECT string_agg(id::text, ',') FROM (SELECT id FROM pb OFFSET 11900) s"),
+            );
+            drop(s);
+            drop(eng);
+            out
+        };
+        assert_eq!(after(true), after(false));
     });
 }
 
