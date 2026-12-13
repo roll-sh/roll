@@ -326,7 +326,7 @@ impl Install {
 
 pub(crate) fn random_hex(bytes: usize) -> String {
     let mut b = vec![0u8; bytes];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     hex::encode(b)
 }
 
