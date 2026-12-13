@@ -403,9 +403,10 @@ document.getElementById("pay").onclick = () => {
 }
 
 /// A kept session's recording has every request its page made as the browser timed it: its own
-/// origin's by path, another host's by its origin and path, never a query; each with its phases
-/// where the browser gave them, and another host's that didn't allow its timing to be read
-/// (`Timing-Allow-Origin`) without any, none made up.
+/// origin's by path, another host's by its origin and path, never a query, and a segment of it that
+/// looks like a credential as `…`; each with its phases where the browser gave them, and another
+/// host's that didn't allow its timing to be read (`Timing-Allow-Origin`) without any, none made
+/// up; and the id of roll's line of it where its answer's `Server-Timing` named one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sessions_recording_has_every_request_its_browser_timed() {
     if !browser_or_skip() {
@@ -418,6 +419,7 @@ setTimeout(async () => {
   await fetch("/data?token=sk_live_page");
   await fetch(far + "/timed?q=sk_live_far");
   await fetch(far + "/untimed?q=sk_live_far");
+  await fetch(far + "/files/s--SIG--/pic.jpg");
 }, 1500);
 setTimeout(async () => {
   const b = window.__rec.take("/");
@@ -439,8 +441,9 @@ setTimeout(async () => {
     };
     let app = axum::Router::new()
         .route("/", axum::routing::get(|| async { axum::response::Html(PAGE) }))
-        .route("/data", axum::routing::get(|| async { "data" }))
+        .route("/data", axum::routing::get(|| async { ([("server-timing", r#"app;dur=1, roll;desc="0123456789abcdef""#)], "data") }))
         .route("/timed", axum::routing::get(far(true)))
+        .route("/files/{sig}/pic.jpg", axum::routing::get(far(false)))
         .route("/untimed", axum::routing::get(far(false)))
         .route(
             "/recorder.js",
@@ -466,6 +469,8 @@ setTimeout(async () => {
     let page = of("/data");
     assert_eq!((&page["u"], &page["i"]), (&json!("/data"), &json!("fetch")), "its own origin's by its path");
     assert!(page["p"].as_array().is_some_and(|p| p.len() == 6 && p[4][1].as_u64().is_some()), "with its phases: {page}");
+    assert_eq!(page["r"], "0123456789abcdef", "roll's line of it, as its Server-Timing named it: {page}");
+    assert!(of("/pic.jpg")["u"].as_str().unwrap().ends_with("/files/…/pic.jpg"), "{timed:?}");
     let far_timed = of("/timed");
     assert!(far_timed["u"].as_str().unwrap().starts_with("http://localhost:") && far_timed["p"].is_array(), "another host by its origin, with the phases it allowed: {far_timed}");
     let untimed = of("/untimed");

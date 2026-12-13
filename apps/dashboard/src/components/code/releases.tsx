@@ -1,17 +1,20 @@
-import { FileArchive, Tag } from "lucide-react";
-import { useState } from "react";
+import { FileArchive, Package, Tag, Upload, X } from "lucide-react";
+import { useRef, useState } from "react";
 import { DownloadLink } from "@/components/code/download-link";
 import { Markdown } from "@/components/code/markdown";
 import { Link } from "@/components/link";
 import { releaseHref, treeHref } from "@/components/repo/paths";
-import { btn, Confirm, ErrorNote, input, primary } from "@/components/ui";
+import { btn, Confirm, CopyButton, ErrorNote, input, primary, useCopy } from "@/components/ui";
 import type { NewRelease, Release } from "@/lib/code-api";
 import { releasesApi } from "@/lib/releases-api";
 import { forgetDrafts, useDraft, useLeaveGuard } from "@/lib/drafts";
-import { ROLL_API } from "@/lib/roll-api";
+import { formatBytes, ROLL_API } from "@/lib/roll-api";
 import { ago } from "@/lib/time";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** A release file's largest (the server's `MAX_ASSET`, GitHub's 2 GiB). */
+const MAX_FILE = 2 * 1024 ** 3;
 
 /** A release's source archives (`…/archive/{tag}.zip`): each part of a tag encoded (it may hold `/`). */
 const archive = (repo: string, tag: string, ext: "zip" | "tar.gz") => `${ROLL_API}/v1/code/repos/${repo}/archive/${tag.split("/").map(encodeURIComponent).join("/")}.${ext}`;
@@ -43,8 +46,43 @@ export function ReleaseCard({
   onChanged: (r: Release | null) => void;
 }) {
   const [mode, setMode] = useState<"view" | "edit" | "delete">("view");
+  // A file asked about before it goes (GitHub's): its id while the question is open.
+  const [dropping, setDropping] = useState<string | null>(null);
+  const { copied, copy } = useCopy();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The file going up (which of how many, and how far), and what stops it.
+  const [sending, setSending] = useState<{ name: string; at: number; of: number; loaded: number; total: number } | null>(null);
+  const stop = useRef<AbortController | null>(null);
+  // Closing the tab asks first; moving to another page lets it finish (it shows when you're back).
+  useLeaveGuard(sending !== null);
+  // Each file goes up in turn; one refused doesn't stop the rest, and the error names each one
+  // that failed. Cancel stops the file going up and those after it.
+  const upload = async (files: File[]) => {
+    const ctl = new AbortController();
+    stop.current = ctl;
+    setError(null);
+    let sent = 0;
+    const failed: string[] = [];
+    for (const [i, f] of files.entries()) {
+      if (ctl.signal.aborted) break;
+      if (f.size > MAX_FILE) {
+        failed.push(`${f.name}: over a release file's ${formatBytes(MAX_FILE)}`);
+        continue;
+      }
+      setSending({ name: f.name, at: i + 1, of: files.length, loaded: 0, total: f.size });
+      try {
+        await releasesApi.uploadAsset(repo, r.id, f, { signal: ctl.signal, onProgress: (loaded, total) => setSending((s) => s && { ...s, loaded, total }) });
+        sent++;
+      } catch (e) {
+        if (!ctl.signal.aborted) failed.push(`${f.name}: ${message(e)}`);
+      }
+    }
+    stop.current = null;
+    setSending(null);
+    if (failed.length) setError(failed.join(" · "));
+    if (sent) onChanged(r);
+  };
   const act = async (f: () => Promise<Release | null>) => {
     setBusy(true);
     setError(null);
@@ -81,10 +119,11 @@ export function ReleaseCard({
                 Publish
               </button>
             )}
-            <button type="button" className={btn} disabled={busy} onClick={() => setMode("edit")}>
+            {/* Not while files go up: the form would hide their progress, and deleting would drop them. */}
+            <button type="button" className={btn} disabled={busy || sending !== null} onClick={() => setMode("edit")}>
               Edit
             </button>
-            <button type="button" className={btn} disabled={busy} onClick={() => setMode("delete")}>
+            <button type="button" className={btn} disabled={busy || sending !== null} onClick={() => setMode("delete")}>
               Delete
             </button>
           </span>
@@ -114,7 +153,7 @@ export function ReleaseCard({
       {mode === "delete" && (
         <div className="px-5 pt-4">
           <Confirm word={r.tag} action="Delete release" busy={busy} onConfirm={() => void act(async () => (await releasesApi.remove(repo, r.id), null))} onCancel={() => setMode("view")}>
-            Delete the release {r.name}? Its tag stays, with its files.
+            Delete the release {r.name} and its uploaded files? Its tag stays, with the code at it.
           </Confirm>
         </div>
       )}
@@ -122,21 +161,98 @@ export function ReleaseCard({
         {r.body.trim() ? <Markdown source={r.body} repo={repo} className="text-[14px]" /> : <p className="text-[13px] text-subtle">No notes.</p>}
         <ErrorNote error={error} />
       </div>
-      {r.changeset !== null && (
+      {(r.changeset !== null || r.assets.length > 0 || writer) && (
         <footer className="border-t border-line px-5 py-3">
           <h3 className="text-[12px] font-medium text-muted">Assets</h3>
-          <ul className="mt-1.5 flex flex-wrap gap-x-5 gap-y-1 text-[13px]">
-            {(["zip", "tar.gz"] as const).map((ext) => (
-              <li key={ext}>
-                <DownloadLink href={archive(repo, r.tag, ext)} open={open} className="inline-flex items-center gap-1.5 text-accent hover:underline">
-                  <FileArchive className="size-3.5" strokeWidth={1.5} /> Source code ({ext})
-                </DownloadLink>
-              </li>
-            ))}
-          </ul>
+          {r.assets.length > 0 && (
+            <ul className="mt-1.5 divide-y divide-line text-[13px]">
+              {r.assets.map((a) => (
+                <li key={a.id} className="flex items-center gap-3 py-1.5">
+                  <DownloadLink href={releasesApi.fileUrl(repo, r.tag, a.name)} open={open} className="inline-flex min-w-0 items-center gap-1.5 text-accent hover:underline">
+                    <Package className="size-3.5 shrink-0" strokeWidth={1.5} /> <span className="truncate">{a.name}</span>
+                  </DownloadLink>
+                  <span className="ml-auto shrink-0 font-mono text-[11.5px] text-subtle tabular-nums">
+                    {formatBytes(a.size)} · {a.downloads} {a.downloads === 1 ? "download" : "downloads"}
+                  </span>
+                  {a.digest && <CopyButton id={a.id} text={a.digest} copied={copied} onCopy={copy} label={`Copy SHA-256 of ${a.name}: ${a.digest.slice(7, 19)}…`} />}
+                  {writer &&
+                    (dropping === a.id ? (
+                      <span className="flex shrink-0 items-center gap-1.5 text-[12px]">
+                        <span className="text-muted">Delete it?</span>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void act(async () => (await releasesApi.removeAsset(repo, r.id, a.id), setDropping(null), r))}
+                          className="inline-flex h-6 items-center rounded-md px-2 text-danger hover:bg-danger/10"
+                        >
+                          Delete
+                        </button>
+                        <button type="button" onClick={() => setDropping(null)} className="inline-flex h-6 items-center rounded-md px-2 text-muted hover:text-fg">
+                          Keep
+                        </button>
+                      </span>
+                    ) : (
+                      <button type="button" aria-label={`Delete ${a.name}`} title="Delete" disabled={busy} onClick={() => setDropping(a.id)} className="grid size-6 shrink-0 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg">
+                        <X className="size-3.5" strokeWidth={1.5} />
+                      </button>
+                    ))}
+                </li>
+              ))}
+            </ul>
+          )}
+          {r.changeset !== null && (
+            <ul className="mt-1.5 flex flex-wrap gap-x-5 gap-y-1 text-[13px]">
+              {(["zip", "tar.gz"] as const).map((ext) => (
+                <li key={ext}>
+                  <DownloadLink href={archive(repo, r.tag, ext)} open={open} className="inline-flex items-center gap-1.5 text-accent hover:underline">
+                    <FileArchive className="size-3.5" strokeWidth={1.5} /> Source code ({ext})
+                  </DownloadLink>
+                </li>
+              ))}
+            </ul>
+          )}
+          {writer && sending && <UploadProgress {...sending} onCancel={() => stop.current?.abort()} />}
+          {writer && !sending && (
+            <label className={`${btn} mt-2.5 cursor-pointer ${busy ? "pointer-events-none opacity-40" : ""}`}>
+              <Upload className="size-3.5" strokeWidth={1.5} /> Upload files
+              <input
+                type="file"
+                multiple
+                className="sr-only"
+                onChange={(e) => {
+                  const files = [...(e.target.files ?? [])];
+                  e.target.value = "";
+                  if (files.length) void upload(files);
+                }}
+              />
+            </label>
+          )}
         </footer>
       )}
     </article>
+  );
+}
+
+/** A release file going up: its name (which of how many), a bar, how far, and Cancel (the files
+ *  already up stay). */
+function UploadProgress({ name, at, of, loaded, total, onCancel }: { name: string; at: number; of: number; loaded: number; total: number; onCancel: () => void }) {
+  const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+  return (
+    <div className="mt-2.5 flex items-center gap-3 text-[12.5px]">
+      <span className="min-w-0 truncate">
+        {of > 1 && <span className="text-muted">{at} of {of} · </span>}
+        {name}
+      </span>
+      <span role="progressbar" aria-label={`Uploading ${name}`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct} className="relative h-1 w-24 shrink-0 overflow-hidden rounded-full bg-line-2">
+        <span className="absolute inset-y-0 left-0 rounded-full bg-accent motion-safe:transition-[width] motion-safe:duration-200 motion-safe:ease-out" style={{ width: `${pct}%` }} />
+      </span>
+      <span className="shrink-0 font-mono text-[11.5px] text-subtle tabular-nums">
+        {formatBytes(loaded)} of {formatBytes(total)}
+      </span>
+      <button type="button" onClick={onCancel} className="ml-auto inline-flex h-6 shrink-0 items-center rounded-md px-2 text-muted hover:bg-fg/[0.06] hover:text-fg">
+        Cancel
+      </button>
+    </div>
   );
 }
 

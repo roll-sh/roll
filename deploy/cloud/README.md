@@ -68,6 +68,28 @@
   until set. The fleet rolled onto `roll-cloud:480` with no canary, 3/3 healthy, every alarm OK.
   With the new alarm the preflight turns zone rebalancing back on (#1815), and deploys no longer
   wait out instances without a node or settle the canary first.
+- **Private pages in Cloudflare's cache** (2026-12-13, SECURITY). Cloudflare proxies roll.sh and
+  api.roll.sh, caches by file extension when the origin sends no Cache-Control, and keys on the
+  URL, not cookies: `https://roll.sh/<owner>/<repo>/blob/main/app.js` came back `cf-cache-status:
+  HIT` with `max-age=14400`, a dashboard page served from the edge to anyone. roll code's and the
+  dashboard's answers now say what they are (#2592); `zones.json` adds a cache rule in roll.sh's
+  zone, so nothing there is cached at the edge but roll.sh's hashed `/assets/` (`apply.mjs`
+  converges it, after any rule it didn't make; #2593). Applying `zones.json` isn't part of
+  the pipeline: `CLOUDFLARE_API_TOKEN=… node deploy/cloud/cloudflare/apply.mjs --dry-run --stack
+  roll-cloud`, then without `--dry-run`, with a token that also has Cache Rules Edit, and AWS
+  credentials for the stack's outputs (or `--origin-dns`). What's cached already goes with a purge
+  of both hosts (the fleet's token, `roll-cloud/cloudflare-api-token`, has Cache Purge).
+- **A latency alarm in a swap's watch** (2026-12-12, bfc2822aa, issue #2579). The swap went out
+  (23:27 UTC) and `roll-cloud-latency` crossed 2000 ms from the minute it began (23:26, up to 4.5 s
+  until 23:30), so it swapped back. No node stopped or failed, and the next deploy, b9290a0a5, with
+  the same change in it, swapped and watched green at 23:50 and closed the issue: the change wasn't
+  the cause. Which product's p99 it was isn't in the log: `explain` (a failure's issue, `diagnose`)
+  now lists the products whose p99 passed `LATENCY_P99_MS` (2000), with those minutes. Letting
+  scaling go after the rollback also hit `ConcurrentUpdateException` (an update a moment before
+  still applying); it's tried three times now (#2581). The runs then building and deploying
+  side by side (b9290a0a5's deploy, 11afe77d1's build) can't meet: the build and deploy jobs each
+  have their own concurrency group, and a deploy's release pruning keeps the five newest releases,
+  a fresh build's among them.
 - **Two deploys into a failing node, and a red green one** (2026-12-11, issue #2486). 237c95e3e's
   swap saw `handoff-failures` (21:08, 21:09) and swapped back (one more at 21:11). From 21:17 one
   node (task 9fecb1bb, up since 17:09) answered in about 8 s, then failed its health checks; ECS

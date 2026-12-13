@@ -13,7 +13,7 @@ import {
   type Version,
   type VersionDetail,
 } from "@/lib/packages-api";
-import { formatCount } from "@/lib/redis-api";
+import { formatCount } from "@/lib/format-count";
 import { formatBytes } from "@/lib/roll-api";
 import { agoMs, formatDateTime } from "@/lib/time";
 import { Command, DigestChip, ShowMore, TagChip, usePages } from "./shared";

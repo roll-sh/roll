@@ -515,6 +515,10 @@ impl Code {
             let _ = tokio::fs::remove_dir_all(self.config.home.join("code").join("previews").join(&c.id)).await;
         }
         self.db.delete_repo(&r.id)?;
+        // Its releases' files: every object under the repo's own prefix (no other repo's are there).
+        if let Err(e) = self.objects.delete_prefix(&crate::releases::assets_prefix(&r.id)).await {
+            tracing::warn!(repo = %r.id, error = %e, "removing a deleted repo's release files");
+        }
         // Its queue worker notices the repo is gone and stops.
         self.unsettle(&r.id);
         self.drop_worktrees(&r.id);

@@ -435,11 +435,11 @@ async fn review_requests_and_pending_reviews() {
     assert!(v[0]["done_at"].is_number());
     // A request for a new head starts pending again; finishing it by hand clears it.
     let cv = t.a.code.change_or_404(id).unwrap();
-    t.a.code.request_review(&r, &cv, &Reviewer::roll(), true).unwrap();
+    t.a.code.request_review(&r, &cv, &Reviewer::roll(), true, None).unwrap();
     ok(&t.a, "POST", &format!("/v1/code/changes/{id}/revise"), Some(json!({ "base": "main", "message": "r2", "files": { "src/util.rs": { "content": "r2\n" } } })), Some(ROOT), &[]).await;
     assert!(kinds(&get_change(&t, id).await).is_empty(), "a request is for the head it was made for");
     let cv = t.a.code.change_or_404(id).unwrap();
-    t.a.code.request_review(&r, &cv, &Reviewer::roll(), true).unwrap();
+    t.a.code.request_review(&r, &cv, &Reviewer::roll(), true, None).unwrap();
     assert_eq!(kinds(&get_change(&t, id).await), vec!["review_pending"]);
     t.a.code.finish_review_request(&cv, &Reviewer::roll()).unwrap();
     assert!(kinds(&get_change(&t, id).await).is_empty());

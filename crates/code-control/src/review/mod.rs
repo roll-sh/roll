@@ -792,6 +792,14 @@ impl Code {
             })?);
         }
         let id = new_id("rv");
+        // A review given on roll tells whoever opened the change (a host's told its people there).
+        let by = match reviewer.kind {
+            _ if origin.source != "roll" => None,
+            ReviewerKind::User => self.db.owner(&reviewer.name)?.map(|o| o.id),
+            ReviewerKind::Agent => crate::bots::bot_by_handle(self.db.sql(), &r.owner_id, &reviewer.name)?.map(|b| b.id),
+            ReviewerKind::Roll => Some("roll".to_string()),
+            ReviewerKind::App => None,
+        };
         let mut promised = self.db.insert_review(&store::NewReview {
             id: &id,
             change_id: &c.id,
@@ -805,6 +813,7 @@ impl Code {
             external_id: origin.external_id,
             url: input.get("url").and_then(Value::as_str),
             outside: origin.outside,
+            tells_opener: by.as_deref(),
         })?;
         let mut threads = Vec::new();
         for (t, p) in comments.iter().zip(placed) {
@@ -1120,8 +1129,14 @@ impl Code {
 
     /// Ask `reviewer` for a review of the change's current head. A required one adds a
     /// `review_pending` blocker until they review it (or [`finish_review_request`](Self::finish_review_request)).
-    pub fn request_review(&self, r: &RepoRow, c: &Change, reviewer: &Reviewer, required: bool) -> Result<()> {
-        self.db.request_review(&c.id, reviewer, &c.head, required)?;
+    /// A person asked (`by`, an owner id) tells the reviewer when they're a person who reads the repo.
+    pub fn request_review(&self, r: &RepoRow, c: &Change, reviewer: &Reviewer, required: bool, by: Option<&str>) -> Result<()> {
+        let to = match reviewer.kind {
+            ReviewerKind::User => crate::inbox::reader(self, r, &reviewer.name)?,
+            _ => None,
+        };
+        let tell = to.as_deref().map(|to| (to, r.id.as_str(), by.unwrap_or("roll")));
+        self.db.request_review(&c.id, reviewer, &c.head, required, tell)?;
         if reviewer.kind == ReviewerKind::App
             && let Some(app) = reviewer.app.as_deref().and_then(|id| self.db.app(id).ok().flatten())
         {
@@ -1218,7 +1233,7 @@ impl Code {
             }
             if app.required && c.state != ChangeState::Landed {
                 let reviewer = apps::app_reviewer(&app);
-                if let Err(e) = self.db.request_review(&c.id, &reviewer, &c.head, true) {
+                if let Err(e) = self.db.request_review(&c.id, &reviewer, &c.head, true, None) {
                     tracing::warn!(change = %c.id, error = %e, "requesting a review");
                 }
                 self.deliver(r, &app, "review.requested", json!({ "change": c, "required": true }));

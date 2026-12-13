@@ -169,9 +169,17 @@ GET /v1/code/repos/{owner}/{repo}/refs
 GET /v1/code/repos/{owner}/{repo}/releases
 POST /v1/code/repos/{owner}/{repo}/releases
 GET /v1/code/repos/{owner}/{repo}/releases/latest
+GET /v1/code/repos/{owner}/{repo}/releases/latest/download/{name}
+GET /v1/code/repos/{owner}/{repo}/releases/download/{*path}
 GET /v1/code/repos/{owner}/{repo}/releases/tags/{*tag}
 PATCH /v1/code/repos/{owner}/{repo}/releases/{id}
 DELETE /v1/code/repos/{owner}/{repo}/releases/{id}
+POST /v1/code/repos/{owner}/{repo}/releases/{id}/assets
+POST /v1/code/repos/{owner}/{repo}/releases/{id}/assets/uploads
+PUT /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}/parts/{n}
+POST /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}/complete
+GET /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}
+DELETE /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}
 GET /v1/code/repos/{owner}/{repo}/landings
 GET /v1/code/repos/{owner}/{repo}/review-settings
 GET /v1/code/repos/{owner}/{repo}/reviewer

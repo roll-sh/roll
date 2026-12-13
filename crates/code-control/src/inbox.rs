@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS inbox_mutes (
 "#;
 
 /// The reasons a row is written for, the list's `reason` filter's words.
-const REASONS: [&str; 6] = ["mention", "reply", "assigned", "landed", "closed", "failed"];
+const REASONS: [&str; 8] = ["mention", "reply", "assigned", "review_requested", "reviewed", "landed", "closed", "failed"];
 
 /// Most people one comment tells besides those it mentions (a long conversation's people).
 const REPLY_MAX: usize = 100;
@@ -73,7 +73,7 @@ const IDS_MAX: usize = 200;
 
 /// A row's cause that a newer reply doesn't replace while it's unread: a mention, an issue given to
 /// them or a failed check stays what the row says until it's read (GitHub keeps the stronger reason).
-const KEEP: &str = "inbox.read_at IS NULL AND inbox.done_at IS NULL AND excluded.reason = 'reply' AND inbox.reason IN ('mention', 'assigned', 'failed')";
+const KEEP: &str = "inbox.read_at IS NULL AND inbox.done_at IS NULL AND excluded.reason = 'reply' AND inbox.reason IN ('mention', 'assigned', 'review_requested', 'failed')";
 
 /// Writes (or brings back as unread) `to`'s row for a subject, inside the write that caused it.
 #[allow(clippy::too_many_arguments)]
@@ -107,15 +107,22 @@ pub(crate) fn mentioned(code: &Code, r: &RepoRow, text: &str) -> Result<Vec<Stri
         if m.owner.is_some() || bot_by_handle(code.db.sql(), &r.owner_id, &m.handle)?.is_some() {
             continue;
         }
-        if let Some(o) = code.db.owner(&m.handle)?
-            && o.kind == OwnerKind::User
-            && !out.contains(&o.id)
-            && code.person_caller(&o.id)?.is_some_and(|c| Code::can_read(&c, r))
+        if let Some(id) = reader(code, r, &m.handle)?
+            && !out.contains(&id)
         {
-            out.push(o.id);
+            out.push(id);
         }
     }
     Ok(out)
+}
+
+/// The person `name` is, as their owner id, when they read the repo now: whom a mention or a review
+/// request tells (anyone else would get a row they can't open or clear).
+pub(crate) fn reader(code: &Code, r: &RepoRow, name: &str) -> Result<Option<String>> {
+    Ok(match code.db.owner(name)? {
+        Some(o) if o.kind == OwnerKind::User && code.person_caller(&o.id)?.is_some_and(|c| Code::can_read(&c, r)) => Some(o.id),
+        _ => None,
+    })
 }
 
 /// Who a new comment on a subject tells, in the comment's own write: the people it mentions, then
@@ -210,6 +217,7 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/inbox/read", post(read))
         .route("/v1/code/inbox/done", post(done))
         .route("/v1/code/inbox/unread", post(unread))
+        .route("/v1/code/inbox/undone", post(undone))
         .route("/v1/code/changes/{id}/mute", get(muted_change).put(mute_change).delete(unmute_change))
         .route("/v1/code/work/{id}/mute", get(muted_work).put(mute_work).delete(unmute_work))
 }
@@ -327,6 +335,29 @@ struct Row {
     done: bool,
 }
 
+/// The list's filters as SQL (`AND …`): only unread rows, these reasons (comma-separated), one
+/// repo the caller reads. Their words are checked against fixed sets and the repo's id is roll's
+/// own, so they're written into the SQL as is; the marks take the same ones.
+fn filter_sql(code: &Code, caller: &Caller, unread: bool, reason: Option<&str>, repo: Option<&str>) -> Result<String> {
+    let mut filters = String::new();
+    if unread {
+        filters.push_str(" AND read_at IS NULL");
+    }
+    if let Some(rs) = reason.filter(|r| !r.is_empty()) {
+        let rs: Vec<&str> = rs.split(',').map(str::trim).collect();
+        if let Some(bad) = rs.iter().find(|r| !REASONS.contains(r)) {
+            return Err(Error::Invalid(format!("reason {bad:?} isn't one of {}", REASONS.join(", "))));
+        }
+        filters.push_str(&format!(" AND reason IN ({})", rs.iter().map(|r| format!("'{r}'")).collect::<Vec<_>>().join(", ")));
+    }
+    if let Some(full) = repo.filter(|r| !r.is_empty()) {
+        let (o, n) = full.split_once('/').ok_or_else(|| Error::Invalid("repo is owner/name".into()))?;
+        let r = code.readable(caller, o, n)?;
+        filters.push_str(&format!(" AND repo_id = '{}'", r.id.replace('\'', "")));
+    }
+    Ok(filters)
+}
+
 /// `GET /v1/code/inbox`: the caller's rows, newest first, in repos they read now.
 async fn list(State(code): S, caller: Caller, Query(q): Query<ListQuery>) -> Result<Json<Vec<Value>>> {
     let Some(me) = person(&code, &caller)? else { return Ok(Json(Vec::new())) };
@@ -341,24 +372,7 @@ async fn list(State(code): S, caller: Caller, Query(q): Query<ListQuery>) -> Res
     } else {
         "AND done_at IS NULL"
     };
-    // Filters: their words are checked against fixed sets, so they're written into the SQL as is.
-    let mut filters = String::new();
-    if q.unread.unwrap_or(false) {
-        filters.push_str(" AND read_at IS NULL");
-    }
-    if let Some(rs) = q.reason.as_deref().filter(|r| !r.is_empty()) {
-        let rs: Vec<&str> = rs.split(',').map(str::trim).collect();
-        if let Some(bad) = rs.iter().find(|r| !REASONS.contains(r)) {
-            return Err(Error::Invalid(format!("reason {bad:?} isn't one of {}", REASONS.join(", "))));
-        }
-        filters.push_str(&format!(" AND reason IN ({})", rs.iter().map(|r| format!("'{r}'")).collect::<Vec<_>>().join(", ")));
-    }
-    if let Some(full) = q.repo.as_deref().filter(|r| !r.is_empty()) {
-        let (o, n) = full.split_once('/').ok_or_else(|| Error::Invalid("repo is owner/name".into()))?;
-        let r = code.readable(&caller, o, n)?;
-        // A repo id is roll's own (`rep_…`): never a quote in it.
-        filters.push_str(&format!(" AND repo_id = '{}'", r.id.replace('\'', "")));
-    }
+    let filters = filter_sql(&code, &caller, q.unread.unwrap_or(false), q.reason.as_deref(), q.repo.as_deref())?;
     let which = format!("{which}{filters}");
     let sql = format!(
         "SELECT id, subject_kind, subject_id, repo_id, reason, actor, comment_id, updated_at, read_at, done_at FROM inbox \
@@ -449,6 +463,11 @@ struct Mark {
     /// Without `ids`: rows up to this `cursor` only (the newest the caller had seen), so rows that
     /// came after it aren't marked unseen.
     upto: Option<i64>,
+    /// Without `ids`: only the rows the list's filters show (GitHub marks what the filter shows).
+    #[serde(default)]
+    unread: bool,
+    reason: Option<String>,
+    repo: Option<String>,
 }
 
 /// `POST /v1/code/inbox/read`: rows read (they stay in the list).
@@ -482,6 +501,21 @@ async fn unread(State(code): S, caller: Caller, Json(u): Json<Unread>) -> Result
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `POST /v1/code/inbox/undone`: done rows back in the list (an undo of Done), by id only.
+async fn undone(State(code): S, caller: Caller, Json(u): Json<Unread>) -> Result<StatusCode> {
+    let Some(me) = person(&code, &caller)? else { return Err(Error::Forbidden("an inbox is a signed-in person's".into())) };
+    if u.ids.len() > IDS_MAX {
+        return Err(Error::Invalid(format!("at most {IDS_MAX} ids at once")));
+    }
+    code.db.sql().write(|c| {
+        for id in &u.ids {
+            c.execute("UPDATE inbox SET done_at = NULL WHERE owner_id = ? AND id = ?", params![me, id])?;
+        }
+        Ok::<_, Error>(())
+    })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// One of the marks over the caller's own rows: `sql` takes the time (twice for done), the owner,
 /// and gets `AND id = ?` for each id named. Ids that aren't the caller's change nothing.
 fn mark(code: &Code, caller: &Caller, m: Mark, sql: &str) -> Result<StatusCode> {
@@ -491,12 +525,13 @@ fn mark(code: &Code, caller: &Caller, m: Mark, sql: &str) -> Result<StatusCode> 
     }
     let twice = sql.contains("COALESCE");
     let upto = m.upto.unwrap_or(i64::MAX);
+    let filters = if m.ids.is_none() { filter_sql(code, caller, m.unread, m.reason.as_deref(), m.repo.as_deref())? } else { String::new() };
     code.db.sql().write(|c| {
         let t = now();
         let run = |id: Option<&str>| -> code_sql::Result<usize> {
             match (twice, id) {
-                (false, None) => c.execute(&format!("{sql} AND updated_at <= ?"), params![t, me, upto]),
-                (true, None) => c.execute(&format!("{sql} AND updated_at <= ?"), params![t, t, me, upto]),
+                (false, None) => c.execute(&format!("{sql} AND updated_at <= ?{filters}"), params![t, me, upto]),
+                (true, None) => c.execute(&format!("{sql} AND updated_at <= ?{filters}"), params![t, t, me, upto]),
                 (false, Some(id)) => c.execute(&format!("{sql} AND id = ?"), params![t, me, id]),
                 (true, Some(id)) => c.execute(&format!("{sql} AND id = ?"), params![t, t, me, id]),
             }

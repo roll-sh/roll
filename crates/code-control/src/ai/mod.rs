@@ -727,7 +727,7 @@ impl Code {
             return Ok(());
         }
         if s.required {
-            self.request_review(r, c, &Reviewer::roll(), true)?;
+            self.request_review(r, c, &Reviewer::roll(), true, None)?;
         }
         let eligible = s.auto_review && (!c.draft || s.drafts) && (c.trusted || c.run_approved) && !self.db.ai_paused(&c.id)?;
         if eligible {
@@ -763,7 +763,7 @@ impl Code {
         let full = body.get("full").and_then(Value::as_bool).unwrap_or(false);
         let (s, ..) = self.reviewer_settings(r).await;
         if s.required {
-            self.request_review(r, c, &Reviewer::roll(), true)?;
+            self.request_review(r, c, &Reviewer::roll(), true, None)?;
         }
         self.enqueue_review(r, c, mode, full, caller.identity().as_deref())
     }

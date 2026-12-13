@@ -450,6 +450,14 @@ async fn deploy_tree_with(w: &World, name: &str, files: &[(&str, &str)], build: 
     let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": name, "source": {"kind": "upload"}, "build": build, "run": {"memory_mb": 256, "cpu": 0.5} })), "application/json", None).await;
     assert_eq!(st, StatusCode::CREATED, "{svc}");
     let id = svc["id"].as_str().unwrap().to_string();
+    upload_tree(w, &id, files).await;
+    let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None, "application/json", None).await;
+    (id, env["url"].as_str().unwrap().trim_start_matches("http://").split(':').next().unwrap().to_string())
+}
+
+/// `files` uploaded to an upload service's production, as `roll up` sends them, and live: the
+/// deployment.
+async fn upload_tree(w: &World, id: &str, files: &[(&str, &str)]) -> Value {
     let tree = tempfile::tempdir().unwrap();
     for (path, body) in files {
         let p = tree.path().join(path);
@@ -471,9 +479,8 @@ async fn deploy_tree_with(w: &World, name: &str, files: &[(&str, &str)], build: 
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let (_, log) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/deploys/{dep}/logs?tail=200"), None, "application/json", None).await;
-    assert_eq!(d["status"], "active", "{name}: {d}\n{log}");
-    let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None, "application/json", None).await;
-    (id, env["url"].as_str().unwrap().trim_start_matches("http://").split(':').next().unwrap().to_string())
+    assert_eq!(d["status"], "active", "{id}: {d}\n{log}");
+    d
 }
 
 /// Where a redeploy's time went, read off its deployment (its `steps`, `build_steps` and
@@ -712,6 +719,38 @@ async fn a_warm_redeploy_is_measured_and_held_to_a_ceiling() {
     eprintln!("MEASURED a redeploy on a new builder reading roll storage's layers, median of {}: {} (spread {:?} ms)", fresh.len(), fresh_m.line(), spread(&fresh));
     within_ceiling("a warm redeploy on one node", Duration::from_millis(node_m.total as u64), 11_000);
     within_ceiling("a redeploy on a new builder reading roll storage's layers", Duration::from_millis(fresh_m.total as u64), 36_000);
+    assert_eq!(delete_for_good(&w.api, &id).await.0, StatusCode::NO_CONTENT);
+    let _ = apps_control::runtime::docker::docker(&["network", "rm", &apps_control::network_name(&w.project, "production")]).await;
+    w.apps.shutdown().await;
+}
+
+/// A function from the dashboard (README "Functions from the dashboard"): one `index.ts`, built
+/// by the functions builder, answers every path; an edit's upload (Node's `(req, res)` now, and a
+/// second file) is a new version, live in seconds with the layer cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_function_from_one_file_builds_answers_and_an_edit_goes_live() {
+    let Some(w) = docker_world().await else { return };
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "hello-fn", "source": {"kind": "upload", "function": true}, "build": {"builder": "functions"}, "run": {"port": 8080, "memory_mb": 256, "cpu": 0.5} })), "application/json", None).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    upload_tree(&w, &id, &[("index.ts", "export default (req: Request): Response => new Response(`one ${new URL(req.url).pathname}`);\n")]).await;
+    let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None, "application/json", None).await;
+    let host = env["url"].as_str().unwrap().trim_start_matches("http://").split(':').next().unwrap().to_string();
+    let fetch = |path: &'static str| {
+        let req = Request::get(path).header("host", host.as_str()).body(Body::empty()).unwrap();
+        let public = w.public.clone();
+        async move {
+            let resp = public.oneshot(req).await.unwrap();
+            let st = resp.status();
+            (st, String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap())
+        }
+    };
+    assert_eq!(fetch("/any/path").await, (StatusCode::OK, "one /any/path".to_string()));
+    let began = Instant::now();
+    upload_tree(&w, &id, &[("index.js", "const { word } = require('./lib/word.js');\nmodule.exports = (req, res) => res.status(201).send(word);\n"), ("lib/word.js", "exports.word = 'two';\n"), ("package.json", "{\"type\": \"commonjs\"}")]).await;
+    let took = began.elapsed();
+    eprintln!("an edit live in {:.2} s", took.as_secs_f64());
+    assert_eq!(fetch("/").await, (StatusCode::CREATED, "two".to_string()));
     assert_eq!(delete_for_good(&w.api, &id).await.0, StatusCode::NO_CONTENT);
     let _ = apps_control::runtime::docker::docker(&["network", "rm", &apps_control::network_name(&w.project, "production")]).await;
     w.apps.shutdown().await;
@@ -1060,14 +1099,48 @@ async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &s
         let (api, path) = (w.api.clone(), format!("{env}/template/{path}"));
         async move { call(&api, if body.is_some() { "POST" } else { "GET" }, &path, body, "application/json", None).await }
     };
-    let (st, tables) = data("tables", None).await;
+    // As roll_read, which the deploy going live makes (a 409 until it has).
+    let (mut st, mut tables) = data("tables", None).await;
+    for _ in 0..300 {
+        if st != StatusCode::CONFLICT {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        (st, tables) = data("tables", None).await;
+    }
     assert!(st == StatusCode::OK && tables["tables"].as_array().unwrap().iter().any(|x| x["name"] == "t"), "{tables}");
     match template {
         "mysql" => {
             let (st, q) = data("query", Some(json!({ "query": "SELECT v, NULL AS n, 'NULL' AS s FROM t\nUNION ALL SELECT 7, NULL, 'x' -- two", "limit": 1 }))).await;
             assert_eq!((st, &q["columns"], &q["rows"], &q["cut"]), (StatusCode::OK, &json!(["v", "n", "s"]), &json!([["42", null, "NULL"]]), &json!("rows")), "{q}");
             let (st, e) = data("query", Some(json!({ "query": "WITH x AS (SELECT 1) DELETE FROM t" }))).await;
-            assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("READ ONLY"), "{st}: {e}");
+            assert!(st == StatusCode::BAD_REQUEST && (e.to_string().contains("READ ONLY") || e.to_string().contains("denied")), "{st}: {e}");
+            // A line break before a digit stays one (review 25, finding 4: `\012` then `4` was `T`).
+            let (st, q) = data("query", Some(json!({ "query": "SELECT v FROM t WHERE v IN (1,\n42)" }))).await;
+            assert_eq!((st, &q["rows"]), (StatusCode::OK, &json!([["42"]])), "{q}");
+            // Review 25, finding 1: the client read `--\x01` as no comment and ran the rest as root.
+            // Refused, as a plain write is; and roll_read's own grants refuse a write that gets past
+            // every check, with the table as it was.
+            for query in ["SELECT 1 --\u{1} ;SET SESSION TRANSACTION READ WRITE;DROP DATABASE app;", "DROP TABLE t"] {
+                let (st, e) = data("query", Some(json!({ "query": query }))).await;
+                assert_eq!(st, StatusCode::BAD_REQUEST, "{query}: {e}");
+            }
+            let reader = w.apps.store.variables(&id, "production").unwrap().remove("MYSQL_READ_PASSWORD").expect("the reader's password, sealed");
+            // The instance (`roll-apps-<service>-production-<deployment>-<n>`), not a helper beside it.
+            let db = docker(&["ps", "--format", "{{.Names}}", "--filter", &format!("label=sh.roll.apps={id}")]).await.unwrap();
+            let db = db.lines().find(|n| n.contains("-production-") && n.rsplit_once('-').is_some_and(|(_, i)| i.parse::<u32>().is_ok())).unwrap_or_else(|| panic!("the database runs: {db}")).to_string();
+            let as_reader = |sql: &str| {
+                let o = std::process::Command::new("docker").args(["exec", "-e", "MYSQL_PWD", &db, "mysql", "-uroll_read", "-N", "-e", sql, "app"]).env("MYSQL_PWD", &reader).output().unwrap();
+                (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
+            };
+            let (ok, grants) = as_reader("SHOW GRANTS");
+            assert!(ok && grants.trim().lines().count() == 1 && grants.contains("GRANT SELECT, SHOW VIEW ON *.* TO `roll_read`@`localhost`"), "{grants}");
+            for sql in ["SET SESSION TRANSACTION READ WRITE; DROP TABLE t", "SET SESSION TRANSACTION READ WRITE; DELETE FROM t", "SET GLOBAL read_only = ON", "SELECT LOAD_FILE('/etc/passwd') IS NULL"] {
+                let (ok, out) = as_reader(sql);
+                assert!(!ok || out.trim() == "1", "{sql}: {out}");
+            }
+            let (st, q) = data("query", Some(json!({ "query": "SELECT COUNT(*) AS n FROM t" }))).await;
+            assert!(st == StatusCode::OK && q["rows"][0][0].as_str().is_some_and(|n| n != "0"), "the table is as it was: {q}");
         }
         "mongodb" => {
             let (st, q) = data("query", Some(json!({ "query": r#"{"find": "t", "projection": {"_id": 0}}"# }))).await;

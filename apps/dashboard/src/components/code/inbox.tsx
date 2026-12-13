@@ -4,6 +4,7 @@ import { Link } from "@/components/link";
 import { codeApi, type Change, type InboxItem, type WorkItem } from "@/lib/code-api";
 import { useReviewAsks } from "@/lib/home-waiting";
 import { refreshInboxCount } from "@/lib/inbox-count";
+import { showNotice } from "@/lib/notice";
 import { CodeShell } from "./shell";
 import { ago, btn, Connecting, ErrorNote } from "../ui";
 
@@ -20,6 +21,8 @@ function why(i: InboxItem) {
   if (i.reason === "failed") return "A check failed on your pull request";
   if (i.reason === "mention") return `${who} mentioned you`;
   if (i.reason === "assigned") return `${who} assigned it to you`;
+  if (i.reason === "review_requested") return `${who} asked for your review`;
+  if (i.reason === "reviewed") return `${who} reviewed your pull request`;
   return `${who} replied`;
 }
 
@@ -29,7 +32,8 @@ const REASONS = [
   ["mention", "Mentions"],
   ["reply", "Replies"],
   ["assigned", "Assigned"],
-  ["landed,closed,failed", "Your pull requests"],
+  ["review_requested", "Review requests"],
+  ["reviewed,landed,closed,failed", "Your pull requests"],
 ] as const;
 
 /**
@@ -93,9 +97,25 @@ export function CodeInbox() {
     const hit = (i: InboxItem) => !ids || ids.includes(i.id);
     setItems((cur) => cur && (kind === "done" && !done ? cur.filter((i) => !hit(i)) : cur.map((i) => (hit(i) ? { ...i, read: true } : i))));
     try {
-      // Without ids: only what this page has shown (its newest row and older), never rows that came since.
-      const which = ids ? { ids } : { upto: items?.[0]?.cursor ?? 0 };
+      // Without ids: only what this page has shown (its newest row and older, under its filters),
+      // never rows that came since or that the filters hide.
+      const which = ids ? { ids } : { upto: items?.[0]?.cursor ?? 0, ...filters };
       await (kind === "read" ? codeApi.inboxRead(which) : codeApi.inboxDone(which));
+      // Done is undone in one press (Linear's): back in the list, where it was.
+      if (kind === "done" && ids && !done) {
+        const gone = items?.filter((i) => ids.includes(i.id)) ?? [];
+        showNotice({
+          text: gone.length === 1 ? `Done: ${gone[0].repo}#${gone[0].subject.number}` : `${ids.length} done`,
+          action: {
+            label: "Undo",
+            run: () =>
+              void codeApi.inboxUndone(ids).then(
+                () => (setItems((cur) => cur && [...gone, ...cur].sort((a, b) => b.cursor - a.cursor || (a.id < b.id ? 1 : -1))), refreshInboxCount()),
+                (e) => setError(e instanceof Error ? e.message : String(e)),
+              ),
+          },
+        });
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -115,19 +135,24 @@ export function CodeInbox() {
 
   // Keyboard triage (GitHub's and Linear's): j/k move, o or Enter opens, e is Done, u flips
   // read and unread, m mutes. Never while typing in a field or with a dialog open.
-  const [at, setAt] = useState(-1);
+  // The selected row by its id (a re-read puts new rows above it), none on a new view or filter.
+  const [atId, setAtId] = useState<string | null>(null);
+  useEffect(() => setAtId(null), [view, unreadOnly, reason]);
+  const at = items?.findIndex((i) => i.id === atId) ?? -1;
   useEffect(() => {
-    if (!items) return;
+    if (!items || (view !== "inbox" && view !== "done")) return;
     const key = (e: KeyboardEvent) => {
       const el = e.target instanceof HTMLElement ? e.target : null;
-      if (e.metaKey || e.ctrlKey || e.altKey || (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.closest("[role=dialog]")))) return;
-      const cur = items[at];
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.closest("[role=dialog]")))) return;
+      const cur = at >= 0 ? items[at] : undefined;
+      // Enter belongs to a focused button or link: it opens the selected row only from the page.
+      const onControl = !!el?.closest("button, a, summary, [role=button], [role=menuitem], [role=tab]");
       if (e.key === "j" || e.key === "k") {
         e.preventDefault();
         const next = Math.max(0, Math.min(items.length - 1, at + (e.key === "j" ? 1 : -1)));
-        setAt(next);
+        setAtId(items[next]?.id ?? null);
         document.querySelector(`[data-inbox-row="${next}"]`)?.scrollIntoView({ block: "nearest" });
-      } else if (cur && (e.key === "o" || e.key === "Enter")) {
+      } else if (cur && (e.key === "o" || (e.key === "Enter" && !onControl))) {
         e.preventDefault();
         // Its own link: marked read and opened as a click on it would.
         document.querySelector<HTMLAnchorElement>(`[data-inbox-row="${at}"] a`)?.click();
@@ -282,7 +307,7 @@ export function CodeInbox() {
                       onClick={() => void markUnread(i)}
                       aria-label={`Mark unread: ${i.repo}#${i.subject.number}`}
                       title="Mark unread"
-                      className="grid size-6 shrink-0 place-items-center rounded-md text-subtle opacity-0 transition-colors group-hover:opacity-100 hover:bg-fg/[0.06] hover:text-fg focus-visible:opacity-100"
+                      className="grid size-6 shrink-0 place-items-center rounded-md text-subtle transition-colors hover:bg-fg/[0.06] hover:text-fg sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
                     >
                       <Mail className="size-3.5" strokeWidth={1.5} />
                     </button>

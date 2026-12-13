@@ -162,7 +162,7 @@ impl Apps {
                 Source::Image { image: img.clone() }.check_for(self.roll_registry_host().as_deref())?;
                 (None, Some(img), trigger)
             }
-            (Source::Upload, false, None) => return Err(Error::BadRequest("this service deploys uploads: run `roll up` in its directory, or redeploy (`POST …/redeploy`) to apply variables and settings".into())),
+            (Source::Upload { .. }, false, None) => return Err(Error::BadRequest("this service deploys uploads: run `roll up` in its directory, or redeploy (`POST …/redeploy`) to apply variables and settings".into())),
             (Source::Image { image }, false, None) => (None, Some(image.clone()), trigger),
             (Source::Repo { repo, .. }, false, None) => {
                 let sources = self.deps.sources.as_ref().ok_or_else(|| Error::BadRequest("roll code isn't on this node".into()))?;
@@ -206,6 +206,7 @@ impl Apps {
         if image_upload && upload.is_none() {
             return Err(Error::BadRequest("image_upload is an uploaded image archive's".into()));
         }
+        self.check_function_upload(&svc.source, upload.as_ref(), image_upload).await?;
         let upload_key = upload.as_ref().map(|_| format!("apps/uploads/{}.{}", random(16), if image_upload { "image.tar" } else { "tgz" }));
         if let (Some(key), Some(bytes)) = (&upload_key, upload) {
             match &self.deps.objects {
@@ -1709,6 +1710,11 @@ impl Apps {
             let (this, sid, e) = (self.clone(), svc.id.clone(), env.name.clone());
             tokio::spawn(async move { this.template_app_user(&sid, &e).await });
         }
+        // A MySQL or MongoDB template's read-only account, which the data tab reads as.
+        if matches!(svc.template.as_deref(), Some("mysql" | "mongodb")) {
+            let (this, sid, e) = (self.clone(), svc.id.clone(), env.name.clone());
+            tokio::spawn(async move { this.template_reader(&sid, &e).await });
+        }
         // A preview's seed, now that a deployment serves: due after its first, or after a data
         // reset ([`crate::preview_seed`]); the run claims it only while it's due.
         if crate::preview_seed::seeds(&env) {
@@ -2107,7 +2113,7 @@ impl Apps {
                 }
                 root.clone()
             }
-            (Source::Upload, _) => anyhow::bail!("this service deploys uploads"),
+            (Source::Upload { .. }, _) => anyhow::bail!("this service deploys uploads"),
             (Source::Image { .. }, _) => unreachable!("images aren't built"),
         };
         let mut context: PathBuf = match &root {

@@ -410,10 +410,25 @@ export interface Release {
   changeset: string | null;
   /** A draft's: the changeset its tag is made at when it's published (the tag doesn't exist yet). */
   target: string | null;
+  /** Its uploaded files, oldest first. */
+  assets: ReleaseAsset[];
   git: string | null;
   created_at: number;
   /** Null for a draft. */
   published_at: number | null;
+}
+
+/** A file uploaded to a release (GitHub's release assets). */
+export interface ReleaseAsset {
+  id: string;
+  name: string;
+  size: number;
+  content_type: string;
+  /** How many times it was downloaded. */
+  downloads: number;
+  created_at: number;
+  /** `sha256:<hex>` of its bytes; null for a file kept before roll took one. */
+  digest: string | null;
 }
 
 export interface NewRelease {
@@ -1356,7 +1371,7 @@ export interface Reaction {
 export interface InboxItem {
   id: string;
   /** A change's outcome (`landed`, `closed`, `failed`) is told to whoever opened it; roll is its actor. */
-  reason: "mention" | "reply" | "assigned" | "landed" | "closed" | "failed";
+  reason: "mention" | "reply" | "assigned" | "review_requested" | "reviewed" | "landed" | "closed" | "failed";
   read: boolean;
   done: boolean;
   updated_at: number;
@@ -2244,9 +2259,11 @@ export function createCodeApi(
     /** The open issues given to the caller across the repos they read. */
     myWork: () => call<WorkItem[]>("GET", "/v1/code/me/work"),
     /** Marks the caller's rows read: `ids`, or every one up to `upto` (the newest row's `cursor` they saw). */
-    inboxRead: (mark: { ids: string[] } | { upto: number }) => call<null>("POST", "/v1/code/inbox/read", mark),
+    inboxRead: (mark: { ids: string[] } | { upto: number; unread?: boolean; reason?: string; repo?: string }) => call<null>("POST", "/v1/code/inbox/read", mark),
     /** Marks the caller's rows done: out of the list until something new happens there. */
-    inboxDone: (mark: { ids: string[] } | { upto: number }) => call<null>("POST", "/v1/code/inbox/done", mark),
+    inboxDone: (mark: { ids: string[] } | { upto: number; unread?: boolean; reason?: string; repo?: string }) => call<null>("POST", "/v1/code/inbox/done", mark),
+    /** Done rows back in the list (an undo of Done). */
+    inboxUndone: (ids: string[]) => call<null>("POST", "/v1/code/inbox/undone", { ids }),
     /** Rows back to unread (GitHub's Mark as unread). */
     inboxUnread: (ids: string[]) => call<null>("POST", "/v1/code/inbox/unread", { ids }),
     reviewRequests: (id: string) => call<ReviewRequest[]>("GET", `${ch(id)}/review-requests`),

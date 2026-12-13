@@ -430,8 +430,9 @@ function Timeline({ lines, at, from, to, onSeek }: { lines: TimelineEntry[]; at:
               {l.kind === "request" ? (
                 <span className="min-w-0 flex-1">
                   <span className="block break-words font-mono text-[11px]">
-                    {l.host && <span className="text-subtle">{l.host}</span>}
-                    {words.slice(l.host?.length ?? 0)}
+                    {l.method && `${l.method} `}
+                    {(l.service || l.host) && <span className="text-subtle">{l.service ? `${l.service} ` : l.host}</span>}
+                    {requestRest(l)}
                   </span>
                   {/* Its place in the waterfall: when it started, for how long, in its phases. */}
                   <span className="relative mt-0.5 block h-1 rounded-full bg-fg/[0.06]" aria-hidden="true">
@@ -475,9 +476,14 @@ function LineIcon({ line: l }: { line: TimelineEntry }) {
 }
 
 /** `POST /api/pay 502 · 1.2 s`; another host's `https://cdn.example.com/app.js 200 · 80 ms` (the
- * browser doesn't say a method). */
+ * browser doesn't say a method); the preview's other service's `GET api /v1/me 200 · 40 ms`. */
 function requestWords(l: RequestLine): string {
-  return `${l.method ? `${l.method} ` : ""}${l.host ?? ""}${l.path}${l.status ? ` ${l.status}` : ""} · ${took(l.ms)}`;
+  return `${l.method ? `${l.method} ` : ""}${l.service ? `${l.service} ` : (l.host ?? "")}${requestRest(l)}`;
+}
+
+/** A request's path, status and time: what follows its method and where it went. */
+function requestRest(l: RequestLine): string {
+  return `${l.path}${l.status ? ` ${l.status}` : ""} · ${took(l.ms)}`;
 }
 
 /** Each phase's colour: the chart tokens, waiting for the first byte the strongest. */

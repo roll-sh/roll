@@ -462,6 +462,12 @@ pub struct FakeApps {
     pub views_unreached: Mutex<Vec<String>>,
     /// The service's holder predates views: a screenshot in one is refused (its hop's 404).
     pub view_holder_old: std::sync::atomic::AtomicBool,
+    /// A deploy lands after every read of the active deployment (`dep_<reads>`), and the
+    /// deployment each view there now is of: one asked again of another is a 409
+    /// (`ViewTaken`), as is every view while `views_taken` is set.
+    pub active_reads: std::sync::atomic::AtomicUsize,
+    pub views_of: Mutex<HashMap<(String, String, String), String>>,
+    pub views_taken: std::sync::atomic::AtomicBool,
     /// The webhook URLs each service was last deployed with: (path, token SHA-256).
     pub hooks: Mutex<HashMap<(String, String), Vars>>,
     /// The bypass secret's SHA-256 each service was last deployed with (roll apps' own copy).
@@ -750,8 +756,16 @@ impl Apps for FakeApps {
     async fn views(&self) -> bool {
         self.has_views.load(Ordering::SeqCst)
     }
-    async fn view(&self, preview: &str, service: &str, name: &str, plain: &[(String, String)], _: &[roll_previews::ports::BranchVars]) -> anyhow::Result<Option<roll_previews::ports::ViewStatus>> {
+    async fn active_deployment(&self, _: &str, _: &str) -> anyhow::Result<Option<String>> {
+        Ok(Some(format!("dep_{}", self.active_reads.fetch_add(1, Ordering::SeqCst) + 1)))
+    }
+    async fn view(&self, preview: &str, service: &str, name: &str, deployment: &str, plain: &[(String, String)], _: &[roll_previews::ports::BranchVars]) -> anyhow::Result<Option<roll_previews::ports::ViewStatus>> {
         let key = (preview.to_string(), service.to_string(), name.to_string());
+        let taken = self.views_taken.load(Ordering::SeqCst) || self.views_of.lock().get(&key).is_some_and(|d| d != deployment);
+        if taken {
+            return Err(roll_previews::ports::ViewTaken(name.to_string()).into());
+        }
+        self.views_of.lock().insert(key.clone(), deployment.to_string());
         let mut live = self.views_live.lock();
         if live.contains_key(&key) {
             return Ok(Some(roll_previews::ports::ViewStatus::Ready(self.views_unreached.lock().clone())));
@@ -762,6 +776,7 @@ impl Apps for FakeApps {
     }
     async fn delete_view(&self, preview: &str, service: &str, name: &str) -> anyhow::Result<()> {
         let key = (preview.to_string(), service.to_string(), name.to_string());
+        self.views_of.lock().remove(&key);
         if self.views_live.lock().remove(&key).is_some() {
             self.views_deleted.lock().push(key);
         }
