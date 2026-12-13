@@ -1929,7 +1929,7 @@ trace's `src/app.ts:120` meant finding the file, then scrolling.
 - The finder (`t`, ⌘K) takes `path:120` (or `:120-140`) as editors do: it matches the path and opens
   the file at that line, a markdown file in its code view where lines are. The `?` sheet lists `l`.
 
-## A file's line numbers are one tab stop (#TABSTOP)
+## A file's line numbers are one tab stop (#2680)
 
 Every line number was a tab stop: reaching the toolbar's far side, or the selection's bar (which
 came after the table), meant tabbing through 3,000 numbers on a long file.
