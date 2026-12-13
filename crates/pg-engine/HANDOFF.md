@@ -27258,6 +27258,112 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A statement's Gathers counted without its EXPLAIN tree where its shape has none (agent 361)
+
+The first of two levers on the Left item "a Query message of several statements doesn't go through the
+statement templates" of "A system column anywhere in a statement" below: cand/a361-29. The second (the
+statements of such a message read through their templates) follows as its own candidate.
+
+**Where the cost was.** A point select by primary key costs 343,000 user instructions in a query string of
+several statements, 61,000 sent alone, 52,500 prepared (verify builds). Profiled (perf, LBR call graphs, fresh
+texts each message): parsing the string 16%, binding and planning 30%, running 9%, and 35% in
+`exec::parallel_part::start` -> `gathers` -> `explain::tree_total_gathers`: the plan's whole EXPLAIN tree,
+built to find the Gathers whose workers the run starts and counts. A plan kept for many executions builds it
+once (`BoundQuery::gathers`). A statement bound afresh builds it at every run, unless
+`paths::parallel::may_gather` says no Gather can be part of it, and that bound was by relation size alone:
+any table past min_parallel_table_scan_size (8 MB) read by the statement. `tree_total_gathers` has a serial
+bound of its own (a Gather costs at least parallel_setup_cost, so a plan whose every node costs less
+serially has none), but it builds the serial tree to apply it, and the build is the cost.
+
+**What changed.** `sql/paths/parallel.rs` `may_gather` answers two more shapes before any tree (+81;
+`costs::RANDOM_PAGE_COST` made `pub(crate)`):
+
+- A statement that writes: a top-level Insert, Update, Delete or Merge. `tree_total_gathers` returns no
+  Gather for a plan with a parallel-unsafe hazard before anything else, and standard_planner has parallel
+  mode for CMD_SELECT only. (A data-modifying WITH query below a SELECT falls through to the tree, as
+  before.)
+- `serial_by_shape`: projections over one table scan that reads one row through a unique index: `=` itself
+  on every key column of a valid, ready btree index that is unique and has no predicate (no `= ANY`, skip
+  or range bounds; no row mark, CURRENT OF or TABLESAMPLE; no sub-select in the projections, the key values
+  or the filter). Its serial cost is bounded from the shape: a random page for the index and one for the
+  heap, each at the dearest of `random_page_cost`, `seq_page_cost` and the constants the EXPLAIN tree's
+  index costing has (`costs::index_scan_cost` charges 4.0 a random page whatever the setting), taken four
+  times over; 2.0 for the descent and the row's CPU (the cpu costs are constants here); the expressions'
+  own cost (`costs::qual_cost`), four times over. When that, with add_path's fuzz, is under
+  parallel_setup_cost, the plan has no Gather: the tree's own argument, without the tree. With the
+  defaults the bound is 18 against 1000.
+
+The settings the engine reads for parallel plans (`ParCfg`: parallel_setup_cost, parallel_tuple_cost,
+min_parallel_table_scan_size, min_parallel_index_scan_size, max_parallel_workers_per_gather,
+parallel_leader_participation, enable_parallel_append, enable_parallel_hash, enable_gathermerge; and
+debug_parallel_query) were each looked at for whether it can put a Gather over such a row. Two enter the
+rule: parallel_setup_cost (the bound is compared with it) and debug_parallel_query (tested before the rule,
+as before it: under it the tree is always built). Neither changes what PostgreSQL 18.6 or the engine does
+with the one row: with setup cost, tuple cost and both minimum sizes at 0 PostgreSQL keeps the plain Index
+Scan; and debug_parallel_query's single-copy Gather is not found through `may_gather` at all (the session
+runs and counts that worker, `session/mod.rs` `run_as_parallel_worker`; `explain.rs` `single_copy` is on
+the EXPLAIN statement's path only). The others can't matter to a plan under parallel_setup_cost.
+
+Agent 360 reviewed the lines (the page term read the settings alone at first, where the costing has its
+constant: fixed as above; the DML rule and the readers of `may_gather`, `parallel_part::gathers` and
+`start`, confirmed: both take false as "nothing to count or launch").
+
+**What stands behind the rule.** In builds with debug assertions `serial_by_shape` builds the tree anyway
+when it says "serial" and asserts it has no Gather; quick-check's checked build runs the golden suite, wire
+and the parallel tests so. A mutant of a single condition survives every golden, by design: each shape
+condition is covered a second time by the cost bound (a Gather over an index scan needs a setup cost near
+0, and the bound declines at 18), and no setting puts a Gather over the one row in PostgreSQL. So the
+conditions' soundness rests on that assert, not on a golden. What the golden shows is the rule's answer
+reaching the run: the mutant that answers "serial" for every plan loses the workers of a parallel aggregate
+and of a plain Parallel Seq Scan (the table's scans counted 3 for 4, and on).
+
+**Measured.** BENCH "Statements bound afresh: the EXPLAIN tree no longer built to count Gathers a shape
+can't have". Verify builds (the coordinator's call), the base's two files against the candidate, lane a,
+user instructions a statement over a table of 12 MB:
+
+- Point selects by primary key, the value in the text, fifty a Query message: 341,196 to 342,095 -> 225,086
+  to 225,706, -34% (two server starts each; one reading a start is 347,300 and 229,800).
+- TPC-B's transactions, the values in the text, eight a message: 216,995 to 217,409 -> 179,917 to 180,345,
+  -17%.
+- One point select a message whose text the templates refuse (an exponent literal): 388,998 to 394,595 ->
+  269,165 to 278,634 at the last three of six reps, -31%.
+- Level where the plan is kept: one templated point select a message 59,820 to 61,232 -> 59,506 to 60,669;
+  the same in extended-protocol pipelines 52,949 to 53,068 -> 53,034 to 53,038 (both builds read 52,950 or
+  53,035 to 53,067 by the server start).
+
+**Tests.** `tests/sql/a361_gather_bound.sql`, recorded from PostgreSQL 18.6: over a table of 100,000 rows
+past 8 MB, the table's sequential and index scans (pg_stat_user_tables) after point selects, after writes
+(one of them a full scan: one scan, no worker's), after a point select with every parallel cost and size at
+0, after a parallel aggregate and a plain parallel scan (two scans each: the leader's and the worker's),
+and after point selects with page costs of 0.5 and parallel_setup_cost 5 (the rule declines: the bound is
+18) and 20. One mutant, above.
+
+**Gates.** Quick-check on 163acd3a0d (the code commit, on origin bdbdc94b59): all ok. Clippy: none new in
+the changed files; tests: 503 passed in 11 binaries (golden, wire, wire_waits, parallel_scan, kept_plans,
+models_kept, session_state, big_tables, heap_order_scan, query_spill and the lib's unit tests), and on the
+checked build, where the rule's assert runs; regress: 51148/51150 units match, 0 newly differing; isolation:
+1647/1648 permutations; pg_dump: 14609 passed. `crash-binary` was not run: left to the train (no dist build
+was made for this candidate). On the same code before its commits were made one (67abc80f3f on bdbdc94b59):
+the golden recorded from PostgreSQL 18.6 and equal on the first run, in process and over the wire; the whole
+golden suite (3 passed, 0 failed); the mutant; the pair (its builds are of the commit before the golden's
+last form: the same two source files). `git merge-tree` against agent 362's newest work (913927986b, which
+touches neither file): clean.
+
+**Left.**
+
+- The same Left item's other lever: a query string of several statements still parses, binds and plans each
+  statement every time (225,000 instructions a point select after this change, 61,000 sent alone). Written
+  (the statements read through their templates, positions shifted back by a generated walk), its own
+  candidate next.
+- A statement bound afresh that isn't one of the two shapes still builds its serial EXPLAIN tree at every
+  run when a table it reads is past 8 MB: a range of a key, a join of two point lookups, a point select with
+  a sub-select. A cost the planner's own paths carried to the plan would bound those without the tree; the
+  plan has none today (`BoundQuery::cost` comes from the same tree).
+- pg_stat_database's parallel_workers_to_launch and parallel_workers_launched read 0 for a session without a
+  backend of its own (the in-process golden run) where PostgreSQL and the wire server count a Gather's
+  workers; and debug_parallel_query's single-copy worker is counted over the wire only. A harness-only gap,
+  on the coordinator's list; the golden counts table scans for it.
+
 ## References found wherever they stand: a WITH query's reference count, a trigger WHEN's OLD and NEW (agent 361)
 
 Two of the Left items of the section below ("the other callers of pg_query's `nodes()`"), and the test the
