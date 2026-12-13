@@ -1,0 +1,392 @@
+{
+  "description": "highlight: the mapping types a wildcard field pattern highlights (text, keyword, match_only_text and pattern_text, multi-fields and runtime keyword fields too; not wildcard, constant_keyword, version or search_as_you_type), and the same fields named outright",
+  "steps": [
+    {
+      "req": "PUT /esm-hlw",
+      "body": {
+        "settings": {
+          "index": {
+            "number_of_shards": 1
+          }
+        },
+        "mappings": {
+          "properties": {
+            "f_text": {
+              "type": "text",
+              "fields": {
+                "kw": {
+                  "type": "keyword"
+                },
+                "mot": {
+                  "type": "match_only_text"
+                },
+                "wc": {
+                  "type": "wildcard"
+                },
+                "pt": {
+                  "type": "pattern_text"
+                }
+              }
+            },
+            "f_keyword": {
+              "type": "keyword",
+              "fields": {
+                "txt": {
+                  "type": "text"
+                }
+              }
+            },
+            "f_mot": {
+              "type": "match_only_text"
+            },
+            "f_pattern": {
+              "type": "pattern_text"
+            },
+            "f_wildcard": {
+              "type": "wildcard"
+            },
+            "f_const": {
+              "type": "constant_keyword",
+              "value": "foo"
+            },
+            "f_version": {
+              "type": "version"
+            },
+            "f_sayt": {
+              "type": "search_as_you_type"
+            },
+            "f_ip": {
+              "type": "ip"
+            },
+            "f_long": {
+              "type": "long"
+            },
+            "obj": {
+              "properties": {
+                "inner": {
+                  "type": "pattern_text"
+                },
+                "kw": {
+                  "type": "keyword"
+                }
+              }
+            }
+          },
+          "runtime": {
+            "r_kw": {
+              "type": "keyword",
+              "script": {
+                "source": "emit('foo')"
+              }
+            },
+            "r_long": {
+              "type": "long",
+              "script": {
+                "source": "emit(1)"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "req": "PUT /esm-hlw/_doc/1?refresh=true",
+      "body": {
+        "f_text": "foo",
+        "f_keyword": "foo",
+        "f_mot": "foo",
+        "f_pattern": "foo",
+        "f_wildcard": "foo",
+        "f_version": "foo",
+        "f_sayt": "foo",
+        "f_ip": "1.2.3.4",
+        "f_long": 1,
+        "obj": {
+          "inner": "foo",
+          "kw": "foo"
+        }
+      }
+    },
+    {
+      "req": "POST /esm-hlw/_search?filter_path=hits.hits.highlight",
+      "body": {
+        "query": {
+          "bool": {
+            "should": [
+              {
+                "match": {
+                  "f_text": "foo"
+                }
+              },
+              {
+                "term": {
+                  "f_keyword": "foo"
+                }
+              },
+              {
+                "term": {
+                  "f_long": 1
+                }
+              },
+              {
+                "term": {
+                  "f_ip": "1.2.3.4"
+                }
+              }
+            ]
+          }
+        },
+        "highlight": {
+          "require_field_match": false,
+          "fields": {
+            "*": {}
+          }
+        }
+      }
+    },
+    {
+      "req": "POST /esm-hlw/_search?filter_path=hits.hits.highlight",
+      "body": {
+        "query": {
+          "bool": {
+            "should": [
+              {
+                "match": {
+                  "f_text": "foo"
+                }
+              },
+              {
+                "term": {
+                  "f_keyword": "foo"
+                }
+              },
+              {
+                "term": {
+                  "f_long": 1
+                }
+              },
+              {
+                "term": {
+                  "f_ip": "1.2.3.4"
+                }
+              }
+            ]
+          }
+        },
+        "highlight": {
+          "require_field_match": false,
+          "fields": {
+            "f_*": {}
+          }
+        }
+      }
+    },
+    {
+      "req": "POST /esm-hlw/_search?filter_path=hits.hits.highlight",
+      "body": {
+        "query": {
+          "bool": {
+            "should": [
+              {
+                "match": {
+                  "f_text": "foo"
+                }
+              },
+              {
+                "term": {
+                  "f_keyword": "foo"
+                }
+              },
+              {
+                "term": {
+                  "f_long": 1
+                }
+              },
+              {
+                "term": {
+                  "f_ip": "1.2.3.4"
+                }
+              }
+            ]
+          }
+        },
+        "highlight": {
+          "require_field_match": false,
+          "fields": {
+            "obj.*": {}
+          }
+        }
+      }
+    },
+    {
+      "req": "POST /esm-hlw/_search?filter_path=hits.hits.highlight",
+      "body": {
+        "query": {
+          "bool": {
+            "should": [
+              {
+                "match": {
+                  "f_text": "foo"
+                }
+              },
+              {
+                "term": {
+                  "f_keyword": "foo"
+                }
+              },
+              {
+                "term": {
+                  "f_long": 1
+                }
+              },
+              {
+                "term": {
+                  "f_ip": "1.2.3.4"
+                }
+              }
+            ]
+          }
+        },
+        "highlight": {
+          "require_field_match": false,
+          "fields": {
+            "*.pt": {}
+          }
+        }
+      }
+    },
+    {
+      "req": "POST /esm-hlw/_search?filter_path=hits.hits.highlight",
+      "body": {
+        "query": {
+          "bool": {
+            "should": [
+              {
+                "match": {
+                  "f_text": "foo"
+                }
+              },
+              {
+                "term": {
+                  "f_keyword": "foo"
+                }
+              },
+              {
+                "term": {
+                  "f_long": 1
+                }
+              },
+              {
+                "term": {
+                  "f_ip": "1.2.3.4"
+                }
+              }
+            ]
+          }
+        },
+        "highlight": {
+          "require_field_match": false,
+          "fields": {
+            "f_text*": {}
+          }
+        }
+      }
+    },
+    {
+      "req": "POST /esm-hlw/_search?filter_path=hits.hits.highlight",
+      "body": {
+        "query": {
+          "bool": {
+            "should": [
+              {
+                "match": {
+                  "f_text": "foo"
+                }
+              },
+              {
+                "term": {
+                  "f_keyword": "foo"
+                }
+              },
+              {
+                "term": {
+                  "f_long": 1
+                }
+              },
+              {
+                "term": {
+                  "f_ip": "1.2.3.4"
+                }
+              }
+            ]
+          }
+        },
+        "highlight": {
+          "require_field_match": false,
+          "fields": {
+            "f_pattern": {},
+            "f_text.pt": {},
+            "obj.inner": {}
+          }
+        }
+      }
+    },
+    {
+      "req": "POST /esm-hlw/_search?filter_path=hits.hits.highlight",
+      "body": {
+        "query": {
+          "bool": {
+            "should": [
+              {
+                "match": {
+                  "f_text": "foo"
+                }
+              },
+              {
+                "term": {
+                  "f_keyword": "foo"
+                }
+              },
+              {
+                "term": {
+                  "f_long": 1
+                }
+              },
+              {
+                "term": {
+                  "f_ip": "1.2.3.4"
+                }
+              }
+            ]
+          }
+        },
+        "highlight": {
+          "require_field_match": false,
+          "fields": {
+            "f_const": {},
+            "f_version": {},
+            "f_sayt": {}
+          }
+        }
+      }
+    },
+    {
+      "req": "POST /esm-hlw/_search?filter_path=hits.hits.highlight",
+      "body": {
+        "query": {
+          "match": {
+            "f_pattern": "foo"
+          }
+        },
+        "highlight": {
+          "fields": {
+            "*": {}
+          }
+        }
+      }
+    },
+    {
+      "req": "DELETE /esm-hlw"
+    }
+  ]
+}

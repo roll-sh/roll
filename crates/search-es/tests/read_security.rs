@@ -410,40 +410,80 @@ async fn request_runtime_fields_never_widen_read_security() {
     for (who, (s, v)) in [("the role", call(&c, "POST", "/pub-a/_search", all, Some("pub")).await), ("the per-index route", call_scoped(&c, "POST", "/pub-a/_search", all, "pub-a").await), ("a role query", call(&c, "POST", "/shared/_search", all, Some("dls")).await)] {
         assert!(s == 200 && v.to_json().contains("a-only") && !v.to_json().contains("b-only"), "{who}: {s} {}", v.to_json());
     }
-    // A restriction on a field that is only a runtime field doesn't build: it hides every
-    // document, where a negated clause on a field taken for unmapped would show them all.
-    // While `hidden` is in no mapping, the negated clause excludes nothing, as on Elasticsearch.
+    // A restriction on a field that is only a runtime field of the mapping runs its script, as
+    // Elasticsearch's role queries do. While `hidden` is in no mapping, the negated clause
+    // excludes nothing, as on Elasticsearch.
     let plain = r#"{"bool":{"must_not":{"term":{"hidden":"yes"}}}}"#;
     for (who, (s, v)) in negated(&c, plain).await.into_iter().filter(|(who, _)| !who.ends_with("no document")) {
         assert!(s == 200 && v.to_json().contains("b-only"), "{who}, hidden unmapped: {s} {}", v.to_json());
     }
-    // `hidden` by its name, `comp.flag` as a composite's sub-field, `obj.flag` under a path.
-    let hidden = r#"{"runtime":{"hidden":{"type":"keyword","script":{"source":"emit(doc['note'].value == 'b-only' ? 'yes' : 'no')"}},"comp":{"type":"composite","script":{"source":"emit(['flag': 'yes'])"},"fields":{"flag":{"type":"keyword"}}},"obj.flag":{"type":"keyword","script":{"source":"emit('yes')"}}}}"#;
+    // `hidden` by its name, `comp.flag` as a composite's sub-field and `obj.flag` under a path
+    // say `yes` of b's document alone; `look` is a lookup field.
+    let hidden = r#"{"runtime":{"hidden":{"type":"keyword","script":{"source":"emit(doc['note'].value == 'b-only' ? 'yes' : 'no')"}},"comp":{"type":"composite","script":{"source":"emit(['flag': doc['note'].value == 'b-only' ? 'yes' : 'no'])"},"fields":{"flag":{"type":"keyword"}}},"obj.flag":{"type":"keyword","script":{"source":"if (doc['note'].value == 'b-only') { emit('yes') }"}},"look":{"type":"lookup","target_index":"p","input_field":"tenant","target_field":"team","fetch_fields":["team"]}}}"#;
     let (s, v) = call(&c, "PUT", "/shared/_mapping", hidden, None).await;
     assert_eq!(s, 200, "{}", v.to_json());
     let (s, v) = call(&c, "POST", "/neg-a/_search", all, None).await;
     assert!(s == 200 && v.to_json().contains("a-only") && !v.to_json().contains("b-only"), "the alias's filter on the runtime field: {s} {}", v.to_json());
-    // Every way a restriction reaches a runtime-only field: its name, a composite's sub-field,
-    // `exists` by pattern and by object path, a field pattern. No reader gets a document, and
-    // a get answers not found whether or not the id exists (it doesn't tell which ids do).
-    let shapes = [
+    // What the restriction evaluates, each answer Elasticsearch 9.5.5's for the role query
+    // (`fixtures/rest/dls_runtime_fields.json`): every reader reads a's document and never b's.
+    let evaluated = [
         ("its name", plain),
         ("a composite's sub-field", r#"{"bool":{"must_not":{"term":{"comp.flag":"yes"}}}}"#),
-        ("exists on a composite's sub-field", r#"{"bool":{"must_not":{"exists":{"field":"comp.flag"}}}}"#),
-        ("exists by pattern", r#"{"bool":{"must_not":{"exists":{"field":"obj.fl*"}}}}"#),
-        ("exists by object path", r#"{"bool":{"must_not":{"exists":{"field":"obj"}}}}"#),
         ("a field pattern", r#"{"bool":{"must_not":{"query_string":{"query":"yes","fields":["comp.*"]}}}}"#),
+        ("free text over the default fields", r#"{"bool":{"must_not":{"query_string":{"query":"yes"}}}}"#),
+        ("a script reading it", r#"{"script":{"script":{"source":"doc['hidden'].value == 'no'"}}}"#),
     ];
-    let mut read = Vec::new();
-    for (shape, query) in shapes {
+    let mut wrong = Vec::new();
+    for (shape, query) in evaluated {
         for (who, (s, v)) in negated(&c, query).await {
             let text = v.to_json();
-            if text.contains("b-only") || text.contains("a-only") || (who.contains("get") && s != 404) {
+            let ok = if who.ends_with("search") { s == 200 && text.contains("a-only") && !text.contains("b-only") } else { s == 404 && !text.contains("b-only") };
+            if !ok {
+                wrong.push(format!("{shape}: {who}: {s} {text}"));
+            }
+        }
+    }
+    // `comp.flag` has a value in every document, so its negated `exists` hides them all.
+    for (who, (s, v)) in negated(&c, r#"{"bool":{"must_not":{"exists":{"field":"comp.flag"}}}}"#).await {
+        let (text, want) = (v.to_json(), if who.ends_with("search") { 200 } else { 404 });
+        if text.contains("-only") || s != want {
+            wrong.push(format!("exists on a composite's sub-field: {who}: {s} {text}"));
+        }
+    }
+    assert!(wrong.is_empty(), "a restriction on a runtime field:\n{}", wrong.join("\n"));
+    // What it can't evaluate doesn't build, where a negated clause on a field taken for
+    // unmapped would show every document: `exists` by pattern and by object path (roll's
+    // expand over indexed fields), a lookup field (Elasticsearch refuses it too) and a
+    // composite's own name. No reader gets a document: searches fail, and a get answers not
+    // found whether or not the id exists (it doesn't tell which ids do).
+    let closed = [
+        ("exists by pattern", r#"{"bool":{"must_not":{"exists":{"field":"obj.fl*"}}}}"#),
+        ("exists by object path", r#"{"bool":{"must_not":{"exists":{"field":"obj"}}}}"#),
+        ("a lookup field", r#"{"bool":{"must_not":{"term":{"look":"red"}}}}"#),
+        ("a composite's own name", r#"{"bool":{"must_not":{"term":{"comp":"yes"}}}}"#),
+    ];
+    let mut read = Vec::new();
+    for (shape, query) in closed {
+        for (who, (s, v)) in negated(&c, query).await {
+            let (text, want) = (v.to_json(), if who.ends_with("search") { 400 } else { 404 });
+            if text.contains("-only") || s != want {
                 read.push(format!("{shape}: {who}: {s} {text}"));
             }
         }
     }
-    assert!(read.is_empty(), "read under a restriction on a runtime-only field:\n{}", read.join("\n"));
+    assert!(read.is_empty(), "read under a restriction that doesn't build:\n{}", read.join("\n"));
+    // A runtime field mapped over an indexed field never stands in for it in a restriction
+    // (Elasticsearch's does): not by its name (`tenant`, above) and not in a script or another
+    // runtime field's script the restriction runs.
+    let chained = r#"{"runtime":{"via":{"type":"keyword","script":{"source":"emit(doc['tenant'].value)"}}}}"#;
+    assert_eq!(call(&c, "PUT", "/shared/_mapping", chained, None).await.0, 200);
+    for (shape, query) in [("a runtime field reading it", r#"{"term":{"via":"a"}}"#), ("a script reading it", r#"{"script":{"script":{"source":"doc['tenant'].value == 'a'"}}}"#)] {
+        for (who, (s, v)) in negated(&c, query).await {
+            let text = v.to_json();
+            let ok = if who.ends_with("search") { s == 200 && text.contains("a-only") && !text.contains("b-only") } else { s == 404 };
+            assert!(ok, "an indexed field under a runtime field, {shape}: {who}: {s} {text}");
+        }
+    }
 }
 
 /// A search on a point in time reads under its reader's role as it is now, as Elasticsearch's

@@ -176,8 +176,9 @@ impl Rewriter<'_, '_> {
     /// Runtime fields only by their exact name, and only when `runtime` is set.
     fn fields(&self, scope: &str, name: &str, runtime: bool) -> Vec<(String, Kind)> {
         let full = qualified(scope, name);
-        let mut out: Vec<(String, Kind)> =
-            self.ctx.matching(&full).into_iter().filter_map(|f| self.ctx.field(&f).map(|i| (f, i.kind))).collect();
+        // A name the runtime branch below reads isn't one a security filter left out.
+        let names = if runtime && !full.contains('*') { self.ctx.matching_beside_runtime(&full) } else { self.ctx.matching(&full) };
+        let mut out: Vec<(String, Kind)> = names.into_iter().filter_map(|f| self.ctx.field(&f).map(|i| (f, i.kind))).collect();
         if out.is_empty() && !full.contains('*') {
             if runtime && let Some(rt) = self.ctx.runtime_field(&full) {
                 use super::runtime::RtType;

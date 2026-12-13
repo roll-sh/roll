@@ -510,6 +510,36 @@ impl RuntimeScope {
         Ok(Some(Arc::new(scope)))
     }
 
+    /// The scope of a security filter on `idx` ([`super::query::QueryCtx::for_security`]): the
+    /// mapping's runtime fields that no indexed field of `table` (the index's whole field
+    /// table) sits under, and none of a request's. A runtime field mapped over an indexed
+    /// field (or over a `flattened` field's key) isn't in it, so neither a restriction nor a
+    /// script it runs reads the runtime field in the indexed one's place.
+    pub fn of_restriction(scripts: &Arc<crate::scripting::ScriptService>, st: Arc<crate::meta::ClusterState>, idx: &crate::meta::IndexMeta, table: &Arc<FieldTable>, shard: i32) -> EsResult<Option<Arc<RuntimeScope>>> {
+        if idx.mapping.runtime.is_empty() {
+            return Ok(None);
+        }
+        let mapped = mapping_fields(&idx.mapping)?;
+        let over_indexed = |name: &str| table.get(name).is_some() || table.keyed(name).is_some();
+        // Nothing to leave out (the usual mapping): the mapping's own parsed fields, shared.
+        let shared = if !mapped.fields.fields.keys().any(|n| over_indexed(n)) {
+            mapped
+        } else {
+            let mut fields = RuntimeFields::default();
+            for (name, f) in mapped.fields.fields.iter().filter(|(n, _)| !over_indexed(n)) {
+                fields.fields.insert(name.clone(), f.clone());
+            }
+            let slots = fields.fields.keys().enumerate().map(|(i, k)| (k.clone(), i)).collect();
+            let shadowing = fields.fields.keys().cloned().collect();
+            Arc::new(ScopeFields { fields, slots, shadowing })
+        };
+        if shared.fields.is_empty() {
+            return Ok(None);
+        }
+        let evaluators = (0..shared.fields.fields.len()).map(|_| std::sync::OnceLock::new()).collect();
+        Ok(Some(Arc::new(RuntimeScope { shared, evaluators, scripts: scripts.clone(), st, table: table.clone(), shard, index: idx.name.clone() })))
+    }
+
     /// The scope carried by a search control.
     pub fn of_control(ctl: Option<&search_index::search::SearchControl>) -> Option<Arc<RuntimeScope>> {
         super::scripts::ScriptExt::of_control(ctl)?.runtime.clone()
@@ -566,8 +596,9 @@ pub enum RuntimeSource {
     /// request's `runtime_mappings`.
     #[default]
     Ambient,
-    /// This scope only (`None`: no runtime fields, a security filter's: neither a request's
-    /// runtime field nor the mapping's can shadow a field it reads).
+    /// This scope only (`None`: no runtime fields). A security filter's is
+    /// [`RuntimeScope::of_restriction`]: neither a request's runtime field nor the mapping's
+    /// can shadow an indexed field it reads.
     Fixed(Option<Arc<RuntimeScope>>),
 }
 
