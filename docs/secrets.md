@@ -8314,6 +8314,10 @@ and the operator always pass):
   reading, leasing, renewing or rotating through one; revoking what one issued always goes on);
 - the references a person chose for another product (`bind_ref`) resolve only while they may
   still reveal what they name;
+- the secrets environments a person let a roll code CI runner on someone's machine receive
+  (`Secrets::register_reveal`, kept as roll code's `ci_runner_repos.secrets_by`) go to it only
+  while they may still `reveal` them (`Secrets::registration_reveals`, `registration_reaches`,
+  asked at every start of the runner's attempt; docs/code/ci-runners.md, "Secrets");
 - a key's host binding swaps placeholders while whoever bound it may still `admin` its folder, and
   a placeholder made for a person's consumer (`maker`) while they may still `reveal` there;
 - what an admin's session makes is the person's (`Caller::maker`, recorded through
