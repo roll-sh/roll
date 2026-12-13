@@ -6487,6 +6487,22 @@ impl SetOpNode {
                 // `hashed_union`.)
                 let sorted = self.plan.as_ref().and_then(|p| crate::sql::explain::distinct_order(p, ctx));
                 let mut seen: HashMap<Row, ()> = HashMap::default();
+                // (Values that compare equal but differ (bpchar's trailing spaces, `1.0` and
+                // `1.00`, a nondeterministic collation's): the one kept is the first of its run
+                // in the Sort's order, so all rows are sorted first, as for a DISTINCT.)
+                if let (Some(cols), Some(plan)) = (&sorted, self.plan.as_ref())
+                    && (!self.nondet.is_empty() || row_types(&self.left).iter().any(|t| !equal_is_identical(t)))
+                {
+                    let mut all: Vec<Row> = left.into_iter().chain(right).collect();
+                    sort_rows_by(&mut all, cols, plan, ctx)?;
+                    for r in all {
+                        if let std::collections::hash_map::Entry::Vacant(e) = seen.entry(key(&r)) {
+                            e.insert(());
+                            out.push(r);
+                        }
+                    }
+                    return Ok(out);
+                }
                 for r in left.into_iter().chain(right) {
                     if let std::collections::hash_map::Entry::Vacant(e) = seen.entry(key(&r)) {
                         e.insert(());

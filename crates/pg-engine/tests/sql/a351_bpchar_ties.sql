@@ -3,7 +3,7 @@
 -- sort's order, and DISTINCT, GROUP BY, UNION, DISTINCT ON and a window's partitions keep the
 -- row that order puts first, its own value. A char(n)'s values padded alike, one with a byte
 -- below a space among them. In memory and with workers off, sorted and hashed, over an index,
--- under a LIMIT.
+-- under a LIMIT. A sorted UNION over numerics alike.
 
 SET max_parallel_workers_per_gather = 0;
 CREATE TABLE a351b_t (id int, b bpchar, c char(4));
@@ -30,6 +30,10 @@ EXPLAIN (COSTS OFF) SELECT DISTINCT b FROM a351b_t;
 SELECT b, octet_length(b) FROM (SELECT DISTINCT b FROM a351b_t) s ORDER BY 1;
 SELECT b, octet_length(b), count(*), min(id) FROM a351b_t GROUP BY b ORDER BY 1;
 SELECT b, octet_length(b) FROM (SELECT b FROM a351b_t WHERE id < 8 UNION SELECT b FROM a351b_t) s ORDER BY 1;
+-- (A numeric's equal values differ too: the one kept is the first in the Sort's order.)
+CREATE TABLE a351b_n (id int, n numeric);
+INSERT INTO a351b_n SELECT g, CASE g % 3 WHEN 0 THEN 1.0 WHEN 1 THEN 1.00 ELSE 1.000 END + (g % 4) FROM generate_series(1, 30) g;
+SELECT n, n::text FROM (SELECT n FROM a351b_n WHERE id < 10 UNION SELECT n FROM a351b_n) s ORDER BY 1;
 RESET enable_hashagg;
 
 SET enable_sort = off;
