@@ -650,6 +650,11 @@ pub trait Source: Send + Sync {
     async fn screenshots(&self, _repo: &str, _revision: &str, _root: &str) -> anyhow::Result<Option<code_preview::config::Screenshots>> {
         Ok(None)
     }
+    /// The `[preview]` roll suggests for `repo`, read on its default branch's head
+    /// ([`crate::suggest::for_tree`]: files only, nothing run). `None`: not known here.
+    async fn suggest(&self, _repo: &str) -> anyhow::Result<Option<crate::suggest::RepoSuggestion>> {
+        Ok(None)
+    }
     /// The paths `head` of `repo` changes since it left the default branch (`None`: not known,
     /// which the path filters take as a match).
     async fn paths(&self, _repo: &str, _head: &str) -> anyhow::Result<Option<Vec<String>>> {

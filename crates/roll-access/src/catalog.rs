@@ -2618,6 +2618,10 @@ static ROWS: &[Row] = &[
     // A project's preview settings carry the variable values every preview's services get
     // (`env`, and per service `env_for`): API keys among them. A preview's own are reveal.
     row("GET", "/v1/previews/projects/{project}/settings", "previews", R, one(&["project"], "project")).reveals(&["env", "env_for"]),
+    // The `[preview]` roll suggests for the project's repos (their default branches read by roll
+    // apps' detector): read, as its settings are. Never a repo's own file: opening the change that
+    // adds it is roll code's, as the person.
+    row("GET", "/v1/previews/projects/{project}/suggest", "previews", R, one(&["project"], "project")),
     // Setting them answers them all, values too: admin, hidden as reading them is.
     row("PUT", "/v1/previews/projects/{project}/settings", "previews", ADMIN, one(&["project"], "project")).reveals(&["env", "env_for"]),
     // A subset's size before it runs, under draft rules: admin, as saving them is (a draft's

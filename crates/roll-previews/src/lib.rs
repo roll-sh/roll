@@ -41,6 +41,7 @@ pub mod schema;
 pub mod settings;
 pub mod store;
 pub mod subset;
+pub mod suggest;
 pub mod visit;
 pub mod visual;
 
@@ -337,6 +338,24 @@ pub struct SkippedAt {
     pub skipped: Skipped,
 }
 
+/// What a preview with no services says (`no_services`).
+pub const NO_SERVICES: &str = "no services: roll.toml has no [preview]";
+
+/// A preview whose project has no roll apps services and whose repos' `roll.toml` name none at
+/// its head (`no_services`, a runtime fact for that head): it's `ready` with its data only, and
+/// says so, with the `[preview]` roll suggests for its repo (docs/previews.md, "A repo without
+/// `[preview]`").
+#[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
+pub struct NoServices {
+    /// The head it was said at.
+    pub head: String,
+    pub why: String,
+    /// The section to add to its repo's `roll.toml` (`None`: nothing detected).
+    pub suggestion: Option<String>,
+    /// How it was detected, or why nothing was.
+    pub suggestion_why: Option<String>,
+}
+
 /// What a preview's pages served, looked in at a head (`served_secrets`, a runtime fact).
 #[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
 pub struct ServedSecrets {
@@ -549,6 +568,10 @@ pub struct Preview {
     /// Its secret values its pages served at its head, by name and path (never the value).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub served_secrets: Vec<ServedSecret>,
+    /// It has no services at its head: its project has no roll apps services and its repos'
+    /// `roll.toml` no `[preview]` (still `ready`, with its data only), with what roll suggests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_services: Option<NoServices>,
     /// What its latest screenshot run left out at its head (pages past a run's ten, stories past
     /// forty or out of time), so a cut list is never a silent one.
     #[serde(skip_serializing_if = "Option::is_none")]

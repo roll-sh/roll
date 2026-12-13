@@ -58,6 +58,60 @@ async fn a_change_gets_a_full_preview_that_follows_pushes_and_goes_when_it_lands
     assert_eq!(*e.code.forgotten.lock(), vec![p.id.clone()]);
 }
 
+/// A project whose repos' `roll.toml` name no service still gets its data-only preview `ready`,
+/// and the preview says why it has no services, in its activity and on its record, with the
+/// `[preview]` roll suggests (once a head).
+#[tokio::test]
+async fn a_preview_with_no_services_says_so() {
+    let e = env(json!({ "enabled": true }));
+    let toml = "[preview]\nimage = \"node:22-slim\"\nrun = \"npm ci && npm start\"\nport = 3000\n";
+    *e.code.no_preview.lock() = Some(roll_previews::suggest::RepoSuggestion { repo: "acme/web".into(), toml: Some(toml.into()), why: "next (node)".into(), base: Some("cs_web0".into()) });
+    e.code.open(change("chg_1", 7));
+    e.engine.pass().await.unwrap();
+    e.engine.pass().await.unwrap();
+    let p = e.code.last_report("chg_1");
+    assert_eq!((p.state, p.services.len()), (State::Ready, 0), "{p:?}");
+    let said = p.no_services.expect("it says it has no services");
+    assert_eq!((said.why.as_str(), said.suggestion.as_deref()), (roll_previews::NO_SERVICES, Some(toml)));
+    let activity: Vec<String> = e.engine.store.activity(&p.id).unwrap().into_iter().map(|a| a.message).filter(|m| m.starts_with(roll_previews::NO_SERVICES)).collect();
+    assert_eq!(activity.len(), 1, "said once a head: {activity:?}");
+}
+
+/// A repo with only a `package.json` (Next.js) gets a suggested `[preview]` from roll apps'
+/// detector, read on its default branch through real roll code; one whose `roll.toml` has a
+/// `[preview]` gets none.
+#[tokio::test]
+async fn a_repo_without_a_preview_section_gets_one_suggested() {
+    let dir = tempfile::tempdir().unwrap();
+    let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+    let code = code_control::Code::open(code_control::Config::local(dir.path().to_path_buf()), objects).unwrap();
+    let admin = code_control::Caller::Admin;
+    code.create_owner(&admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
+    let package = r#"{"scripts": {"build": "next build", "start": "next start"}, "dependencies": {"next": "15.0.0", "react": "19.0.0"}}"#;
+    let configured = "[preview]\nimage = \"node:22\"\nrun = \"node app.js\"\nport = 3000\n";
+    for (name, file, text) in [("web", "package.json", package), ("api", "roll.toml", configured)] {
+        let repo = code.create_repo(&admin, &json!({ "owner": "acme", "name": name })).await.unwrap();
+        code.land_api(&repo, &admin, &serde_json::from_value(json!({ "message": "one", "files": { file: { "content": text } } })).unwrap(), None, false).await.unwrap();
+    }
+    let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
+    let shop = ws.create("", "shop", "", None).unwrap();
+    for repo in ["acme/web", "acme/api"] {
+        ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, repo, 0.0, 0.0).unwrap();
+    }
+    let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
+    let source = roll_previews::code::CodeSource::new(code.clone());
+    let engine = roll_previews::Engine::new(Default::default(), store, ws, source, Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
+
+    let got = engine.suggest(&shop.id).await.unwrap();
+    let of = |repo: &str| got["repos"].as_array().unwrap().iter().find(|r| r["repo"] == repo).cloned().unwrap();
+    let web = of("acme/web");
+    let toml = web["toml"].as_str().unwrap_or_else(|| panic!("a suggestion for the Next.js repo: {web}"));
+    let spec = code_preview::RollToml::parse(toml).unwrap().preview.expect("a [preview] section");
+    assert!(spec.run.contains("next start") && spec.port > 0 && !spec.image.is_empty(), "{toml}");
+    assert_eq!(web["base"], code.store.get_ref(&code.find_repo_following("acme", "web").unwrap().id, "main").unwrap().unwrap().to_string());
+    assert_eq!(of("acme/api")["toml"], json!(null), "a repo with a [preview] gets none");
+}
+
 /// A roll code event wakes only the previews of the projects whose repo it names: another
 /// project's change, pushed to at the same moment with no event heard of it, waits for the sweep
 /// (or for a feed that lagged, which discovers every project). A preview that's due converges on

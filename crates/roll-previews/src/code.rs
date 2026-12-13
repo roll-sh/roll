@@ -527,6 +527,18 @@ impl Source for CodeSource {
         Ok(specs)
     }
 
+    async fn suggest(&self, repo: &str) -> anyhow::Result<Option<crate::suggest::RepoSuggestion>> {
+        let r = self.repo(repo)?;
+        let Some(cs) = self.code.store.get_ref(&r.id, &r.default_branch)? else {
+            return Ok(Some(crate::suggest::RepoSuggestion::none(repo, format!("nothing on {} yet", r.default_branch))));
+        };
+        // A leased work tree, only read (`DirTree` follows no link and leaves no root), and let go
+        // once read.
+        let tree = self.code.checkout(&r.id, &cs).await?;
+        let (repo, base) = (repo.to_string(), cs.to_string());
+        Ok(Some(tokio::task::spawn_blocking(move || crate::suggest::for_tree(&repo, &base, &apps_build::DirTree::new(tree.path()))).await?))
+    }
+
     async fn screenshots(&self, repo: &str, revision: &str, root: &str) -> anyhow::Result<Option<code_preview::config::Screenshots>> {
         // A root inside the repo only (`apps/web`), never out of it.
         let root = root.trim_matches('/');
