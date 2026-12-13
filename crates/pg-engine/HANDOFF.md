@@ -27187,6 +27187,91 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## References found wherever they stand: a WITH query's reference count, a trigger WHEN's OLD and NEW (agent 361)
+
+Two of the Left items of the section below ("the other callers of pg_query's `nodes()`"), and the test the
+generated walk was owed: cand/a361-28.
+
+**What it was.** Two more checks walked a parse tree with pg_query's `nodes()`, which follows an
+expression's operators, function arguments, CASE branches, casts, rows and sub-selects and nothing else:
+
+- `binder/select.rs` `count_cte_refs` counts how often a statement names each of its WITH queries
+  (PostgreSQL's cterefcount): read once, a query is put in place of its reference (inline_cte); read by
+  nothing, it isn't planned. A reference inside `ARRAY[(SELECT ...)]`, a CASE's argument, a sub-select in
+  LIMIT or OFFSET, an aggregate's FILTER, GROUPING SETS, a SQL/JSON constructor, `ARRAY(SELECT ...)`, a
+  VALUES row or a subscript wasn't counted. A query read twice, once of them there, was put in place of both
+  references where PostgreSQL scans the CTE twice (`CTE Scan on w`, `CTE Scan on w w_1`); one read only
+  there was kept as `CTE w` where PostgreSQL puts it in place. Fourteen statements of the golden planned the
+  other way round. And the table a statement writes to counted as a reference: `WITH w AS (...) INSERT INTO
+  w SELECT id FROM w` kept its CTE (read "twice") where PostgreSQL puts it in place.
+- `session/ddl/trigger.rs` `check_when_refs` (CreateTrigger's checks of a WHEN condition's OLD and NEW)
+  didn't see a reference in those places either: `CREATE TRIGGER ... BEFORE INSERT ... WHEN (ARRAY[OLD.id] IS
+  NOT NULL)` was created, as were NEW on a DELETE trigger, a column on a statement trigger and NEW's
+  generated column on a BEFORE trigger, inside `ARRAY[...]`, a CASE's argument, a subscript, COLLATE or
+  JSON_ARRAY. PostgreSQL refuses each (42P17, "INSERT trigger's WHEN condition cannot reference OLD values"
+  and its kin). Of the golden's thirteen forms roll created ten, and reported two at a later reference than
+  PostgreSQL's (the first offender stood in such a child).
+
+**What changed.** Both walk with `nodewalk::any` (the generated search of every node, cand/a361-27), under
+the tree's stack headroom, collecting what they collected before. `count_cte_refs` counts every RangeVar
+node without a schema; a statement's target relation is no node of its own in the tree (a field of the
+statement), so it is no longer counted. `check_when_refs` reports the first offending reference in the
+condition's order, as before. +47 -17.
+
+`sql/mod.rs` `generated::nodewalk_is_its_generators_output` (the coordinator's follow-up to cand/a361-27):
+a unit test that finds the pg_query the crate builds with (`cargo metadata --offline`), runs
+`tools/gen_nodewalk.py` on its `protobuf.rs` and compares the output with `sql/nodewalk.rs` byte for byte.
+A hand edit of the generated file, or a pg_query bump without the generator, fails it with the command to
+run; a missing python3 or package fails it with that reason.
+
+**Measured.** BENCH "A WITH query's reference count: what looking at every node costs a statement".
+`count_cte_refs` runs once for a statement with a WITH, the trigger check at CREATE TRIGGER only. Verify
+builds (the coordinator's call for these walks), v15 the old `count_cte_refs` and v16 the candidate, lane a,
+user instructions a statement: a point select by primary key through a WITH query (`WITH w AS (SELECT
+abalance ... WHERE aid = N) SELECT abalance FROM w`), the value in the text, fifty a Query message: 648,351
+to 649,276 -> 647,193 to 648,221 (two server starts each; one reading a start is 653,000 to 654,200 in
+both). Level, 0.15% under.
+
+**Tests.** `tests/sql/a361_walked_refs.sql`, recorded from PostgreSQL 18.6, 64 statements: ten plans of a
+query read twice with one read in a child the old walk skipped, four of one read once there, their rows; a
+volatile query (nextval, random) read twice and once, run once either way and never put in place; a
+data-modifying query's rows read inside `ARRAY[...]`; the written table of the WITH query's name; thirteen
+trigger WHEN forms PostgreSQL refuses, two with several offenders (the first in the condition's order is the
+one reported), three it creates with OLD and NEW inside such children, and what they fire for. On origin's
+code the fourteen plans, the INSERT's and twelve of the CREATE TRIGGERs differ. Two mutants, each failing
+the golden: the old `count_cte_refs` (48 lines) and the old `check_when_refs` (24). The drift test passes on the tree, and fails with the
+generator made to emit one more line (no recompile: it reads the generator when it runs).
+
+**Gates.** Quick-check on e84927035c (the code commit, on origin 238347b13c): all ok. Clippy: none new in
+the changed files; tests: 389 passed in 4 binaries (golden, wire, wire_waits and the lib's unit tests, the
+drift test among them), and on the checked build; regress: 51148/51150 units match, 0 newly differing;
+isolation: 1647/1648 permutations; pg_dump: 14609 passed. `crash-binary` was not run: left to the train (no
+dist build was made for this candidate). On the same code before its commits were made one (5c6cd27606 on
+a53fbac8ba): the golden recorded from PostgreSQL 18.6 and equal on the first run; the whole golden suite (3
+passed, 0 failed); the two mutants; the pair. The drift test and its mutant ran on 6b05aba447 (chain135).
+
+**Left.**
+
+- System columns of OLD and NEW in a trigger's WHEN condition (unowned, on the coordinator's list). roll
+  refuses every form, the plain ones too: `WHEN (OLD.ctid IS NOT NULL)`, `WHEN (OLD.ctid = '(0,1)')`, `WHEN
+  (NEW.ctid IS NOT NULL AND OLD.xmin IS NOT NULL)` on an AFTER trigger, `CASE OLD.ctid WHEN ...`,
+  `ARRAY[OLD.ctid] <> ARRAY[NEW.ctid]` answer `column old.ctid does not exist` (42703, "There is a column
+  named "ctid" in table "old", but it cannot be referenced from this part of the query"). PostgreSQL 18.6
+  creates them and fires by them: OLD's ctid and xmin are the stored row's; in a BEFORE UPDATE trigger
+  OLD.xmax is the updating transaction (the row is locked before the triggers run), so `OLD.xmax::text =
+  '0'` is false there; NEW's system columns are refused on a BEFORE trigger, tableoid too (0A000, "BEFORE
+  trigger's WHEN condition cannot reference NEW system columns"), where roll gives the 42703 text for all
+  but tableoid; OLD.tableoid works in both. Not a walk: the binder's OLD and NEW rows
+  (`binder/dml.rs` `bind_trigger_when_as`) have no system columns, and `exec/trigger.rs` `when_ok` is given
+  rows without their keys or xmin by about fifteen call sites of the DML executor. Probe:
+  `~/.cache/a361/t1.sql` (`t1.pg`, `t1.n50`).
+- `session/ddl/objects.rs` `mentions_system_column`, `session/ddl/stats.rs` and a generated column's
+  expression still walk with `nodes()`: `CREATE INDEX ... ((ARRAY[ctid]))`, `CREATE STATISTICS ... ON
+  (ARRAY[ctid]), id`, `GENERATED ALWAYS AS ((ARRAY[ctid::text])[1])` answer `column "ctid" does not exist`
+  for PostgreSQL's own refusals (the section below). Error texts only.
+- `count_cte_refs` counts by name over the whole statement: a WITH query of the same name in a sub-select
+  hides the outer one in PostgreSQL and its references count for the inner. As before.
+
 ## A system column anywhere in a statement: the walk that looks for one sees every node (agent 361)
 
 Agent 351's find (`count(*) FILTER (WHERE (ctid::text::point)[0] >= 88)` fails with `column "ctid" does not

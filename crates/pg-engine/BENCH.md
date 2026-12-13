@@ -3925,6 +3925,26 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A WITH query's reference count: what looking at every node costs a statement (2026-12-13, agent 361)
+
+cand/a361-28 (HANDOFF "References found wherever they stand"): `binder/select.rs` `count_cte_refs` runs once
+for each statement with a WITH that the binder binds, and is now a search of every node of the statement
+(`sql/nodewalk.rs` `any`) where it walked with pg_query's `nodes()`. The trigger check of the same candidate
+runs at CREATE TRIGGER only.
+
+Builds: verify, v15 = the candidate's tree with origin's `binder/select.rs` (the old walk), v16 = the
+candidate. Lane a (`bench/ptpipe-b.sh`, pgbench -M simple, perf stat of the server's cgroup around each rep),
+user instructions a statement, a group a server start:
+
+| statements | v15, the old walk | v16, the generated walk |
+|---|---|---|
+| `WITH w AS (SELECT abalance FROM a361b_accounts WHERE aid = N) SELECT abalance FROM w` over 100,000 rows, the value in the text, 50 a Query message, 2,000 messages a rep (`pi-with50.pgb`) | 649,276 654,133 648,719 648,351 / 649,143 654,204 648,774 649,090 | 648,137 653,012 647,651 648,118 / 648,221 653,199 647,782 647,193 |
+
+Level; the generated walk reads 0.15% under the old one. (The statement costs 648,000 where the plain point
+select of the section below costs 342,000: the WITH query is bound as a query of its own and then put in
+place. Both are messages of several statements, which are bound and planned each time: HANDOFF's Left of
+"A system column anywhere in a statement".)
+
 ## The walk for a system column: what looking at every node costs a statement (2026-12-12, agent 361)
 
 cand/a361-27 (HANDOFF "A system column anywhere in a statement"): `binder/mod.rs` `mentions_sys_column` runs
