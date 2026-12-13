@@ -326,13 +326,16 @@ GET    /releases/latest → Release: the newest published that isn't a prereleas
 GET    /releases/tags/{*tag} → Release; 404 for none (a draft, for a reader)
 POST   /releases/notes {tag, target?, previous?} → {name, body} (writers; nothing stored): notes as GitHub generates
        them, in markdown: the pull requests landed in first-parent history from the tag (or where it would be made,
-       `target`, the default branch) back to `previous`'s tag (the latest published release's other than `tag`'s;
-       404 for a tag that isn't one), newest first with who landed each; then what landed without one (at most 50
-       named); the people whose first pull request it is; the range. At most 1,000 changesets, saying so past them
+       `target`, the default branch) back to `previous`'s tag (the nearest published release in that history other
+       than `tag`'s, so a hotfix branch's release isn't taken; 404 for a tag that isn't one, 422 `not_an_ancestor` for
+       one outside the history), newest first with who landed each; then what landed without one (at most 50
+       named); the people whose first pull request it is; the range. At most 1,000 changesets, saying so when no
+       earlier release is among them
 GET    /releases/watch → {watching} · PUT → 204 · DELETE → 204: the signed-in person watching the repo's releases
        (GitHub's Watch → Releases; anyone who reads the repo; 403 `not_a_person` for a token that isn't a person's).
        Each release published (made so, or a draft published) writes a `released` inbox row, its subject the
-       release, to each watcher who reads the repo then, never to whoever published it: the 1,000 newest watchers
+       release, to each watcher who reads the repo then, never to whoever published it: the 1,000 newest who do (one
+       who no longer reads it takes no one's place). Deleting the release, or making it a draft again, takes the rows
 POST   /releases {tag, target?: rev /* where a new tag is made: the default branch */, name?, body?,
        draft?, prerelease?} → 201 Release (writers). A tag that doesn't exist is made at `target`
        (404 for a target that isn't one; a draft only remembers it); one that does stays where it is
@@ -346,7 +349,8 @@ PATCH  /releases/{id} {name?, body?, draft?, prerelease?} → Release (writers);
 DELETE /releases/{id} → 204 (writers): the release and its files, never its tag
 POST   /releases/{id}/assets?name= <the file's bytes> → 201 Asset (writers, never a bot): a file of the release
        (GitHub's release assets), streamed to object storage as it comes, its `Content-Type` kept (else
-       application/octet-stream); 400 for a name with `/`, `\`, a control character or past 255; 409
+       application/octet-stream); 400 for a name with `/`, `\`, `:`, a control character, past 255, a Windows device name
+       (`CON`, `nul.txt`) or ending in a dot or space (a download is saved under it); 409
        `asset_exists` for a name the release has; 413 `asset_too_large` past 2 GiB (refused before the bytes when
        `Content-Length` says so, as is a `repo_assets_full` it would cause), `repo_assets_full` past 10 GiB of
        the repo's release files together; 422 `too_many_assets` past 100 (each checked again as it's stored); 429 past
@@ -369,8 +373,10 @@ PUT    /releases/{id}/assets/{asset}/parts/{n} <the part's bytes> → 204: part 
        (the last what's left; 400 for another length or a part past the last); sending one again replaces it. Each
        renews the file's hour before the sweep may take it; 404 for a file no longer going up (deleted meanwhile)
 POST   /releases/{id}/assets/{asset}/complete → 201 Asset: every part there at its length (409 `parts_missing` naming
-       the rest), its SHA-256 taken (carried part to part when they came in order), and it's listed and served (whole,
-       or a range across its parts)
+       the rest), none still going up (409 `parts_in_flight`: a part's retry racing its first try), its SHA-256 taken
+       (carried part to part when they came in order and one at a time; read once otherwise), and it's listed and
+       served (whole, or a range across its parts). It's 'completing' meanwhile, so no part is stored once it's
+       ready; a refusal puts it back to going up
 DELETE /releases/{id}/assets/{asset} → 204 (writers, never a bot); a file still going up may go too (an upload
        cancelled: its name is free at once)
 
@@ -874,8 +880,9 @@ GET|PUT|DELETE /v1/code/{changes|work}/{id}/mute → {muted, subscribed} | 204  
       muting unsubscribes. Readers of the repo; anyone else (an agent's token) gets `{muted: false, subscribed: false}`
       and 403 on a write
 PUT|DELETE /v1/code/{changes|work}/{id}/subscription → 204    a person subscribing to a pull request or issue they read
-      without taking part (GitHub's Subscribe): every comment there writes their row (`reply`, after the conversation's
-      people, within the same 100), and a pull request landing or closing (`subscribed`; the row's state says which).
+      without taking part (GitHub's Subscribe): every comment there, on its diff too, writes their row (`reply`, after
+      the conversation's people, within the same 100), and a pull request landing or closing (`subscribed`; the row's
+      state says which). A person asked for a review is subscribed to it, unless they muted it.
       Subscribing unmutes; 403 for a token that isn't a person's
 GET   /v1/code/inbox/count → {unread}    the same rows, unread and not done
 POST  /v1/code/inbox/undone {ids: string[]} → 204    done rows back in the list (an undo of Done; at most 200)
@@ -2398,7 +2405,7 @@ DELETE /v1/code/agents/{owner}/linear → 204 /* revokes roll's OAuth token, or 
 POST   /v1/code/agents/{owner}/linear/oauth {return_to?} → {url}
        Linear's authorize URL (scopes read,write,issues:create,comments:create,app:assignable,app:mentionable,
        actor=app, PKCE S256, a state good for 15 minutes and once). `return_to`: a dashboard path (default
-       /dashboard). 400 not a path; 422 no OAuth app on the server, or no ROLL_SECRET_KEY.
+       /dashboard/agents/settings/owner). 400 not a path; 422 no OAuth app on the server, or no ROLL_SECRET_KEY.
 GET    /v1/code/linear/oauth/callback?code&state[&error]  (no token: the state is the credential)
        → 303 to {web_url}{return_to}?linear=connected, or ?linear=error&reason=… (a used or expired state,
        Linear refused, the workspace is another owner's). Installs the "Linear agent" automation once.
@@ -2520,7 +2527,7 @@ its platform isn't configured, and 401 on a missing, wrong or stale signature (m
 minutes off).
 
 ```
-GET  /v1/code/chat/slack/oauth?code&state      → 303 to {web}/dashboard/agents?owner=…&settings=integrations&integration=slack&connected=<team>
+GET  /v1/code/chat/slack/oauth?code&state      → 303 to {web}/dashboard/agents/settings/owner?owner=…&integration=slack&connected=<team>
                                                   (or &error=expired | <why>, e.g. the workspace belongs to another owner)
 GET  /v1/code/chat/discord/oauth?code&state     → the same for Discord (the guild from the token exchange, not the query)
 POST /v1/code/chat/slack/events                 Events API: {challenge} for url_verification; else 200, recorded once per event_id

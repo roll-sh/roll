@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { hashFor, viewFromHash, type AutomationsView } from "./agents-surface";
+import { pathFor, viewFromPath, type AutomationsView } from "./agents-surface";
 import { backOf, depth, parentOf } from "./automations-nav";
 
 const list: AutomationsView = { kind: "automations" };
@@ -28,8 +28,10 @@ describe("the automations sheet's stack", () => {
   });
 
   it("deep-links every level, the conversation under its run too", () => {
-    for (const v of [list, runs, overview, edit, settings, history, run, thread]) expect(viewFromHash(hashFor(v))).toEqual(v);
-    expect(hashFor(thread)).toBe("#agents/automations/aut_1/runs/arn_9/thr_1");
-    expect(hashFor(edit)).toBe("#agents/automations/aut_1/edit");
+    const orphan: AutomationsView = { ...runs, tab: "runs", run: "arn_9", thread: "thr_1" };
+    for (const v of [list, runs, overview, edit, settings, history, run, thread, orphan]) expect(viewFromPath(pathFor(v))).toEqual(v);
+    expect(pathFor(orphan)).toBe("/dashboard/agents/automations/runs/arn_9/thr_1");
+    expect(pathFor(thread)).toBe("/dashboard/agents/automations/aut_1/runs/arn_9/thr_1");
+    expect(pathFor(edit)).toBe("/dashboard/agents/automations/aut_1/edit");
   });
 });

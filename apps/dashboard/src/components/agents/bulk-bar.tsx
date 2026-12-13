@@ -105,7 +105,7 @@ export function SelectionHost({ data }: { data: AgentsData }) {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
       const el = e.target as HTMLElement | null;
-      if (typing(el) || el?.closest?.("[role=dialog]:not([data-surface]), [role=menu], [role=listbox]")) return;
+      if (typing(el) || el?.closest?.("[role=dialog], [role=menu], [role=listbox]")) return;
       if (e.key === "Escape" && selection.get().ids.size > 0) {
         e.preventDefault();
         e.stopPropagation();

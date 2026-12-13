@@ -39,7 +39,7 @@ const ROWS: Partial<Record<GatewayTab, GatewayPart[]>> = {
 /**
  * Mounted once in the agents surface. It's the whole window's, not the surface's: portaled to
  * <body> (carrying the agents tokens, `useLayer`) at the dialogs' layer, its scrim over the
- * dashboard's sidebar and header and the agents popup alike, never inside a transformed or clipped
+ * dashboard's sidebar and header and the agents page alike, never inside a transformed or clipped
  * ancestor. It grows from what opened it (`DialogSheet`), still under reduced motion.
  */
 export function GatewayPopupHost() {

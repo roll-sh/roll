@@ -17,7 +17,7 @@ it("subscribes to, mutes and goes back on a pull request from its page", async (
   expect(await screen.findByRole("radio", { name: "Participating" })).toHaveAttribute("aria-checked", "true");
   fireEvent.click(screen.getByRole("radio", { name: "All activity" }));
   expect(api.setSubscribed).toHaveBeenLastCalledWith("change", "chg_1", true);
-  expect(screen.getByText("Every comment here, and its landing or closing, reaches your inbox.")).toBeInTheDocument();
+  expect(screen.getByText("Every comment here, and a pull request's landing or closing, reaches your inbox.")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("radio", { name: "Mentions only" }));
   await vi.waitFor(() => expect(api.setMuted).toHaveBeenLastCalledWith("change", "chg_1", true));
   expect(screen.getByRole("radio", { name: "Mentions only" })).toHaveAttribute("aria-checked", "true");

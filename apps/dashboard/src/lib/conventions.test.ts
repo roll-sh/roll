@@ -416,7 +416,7 @@ it("server functions live in src/lib, and loaders import them on demand", () => 
 /**
  * The app shell is on every page, and so is everything it imports without `import()`. The motion
  * library is as big again as React's DOM half: it comes with the agents surface and the first
- * dialog that opens (components/agents/popup-frame.tsx, ui/dialog.tsx's crossfade), never in a
+ * dialog that opens (components/agents/agents-page.tsx, ui/dialog.tsx's crossfade), never in a
  * page's first load. Static imports only; `import type` and `import()` don't count.
  */
 /** Modules the shell and Home use only a part of, that part kept in a file of its own. */

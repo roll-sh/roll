@@ -3051,9 +3051,15 @@ async fn watched_releases_reach_the_inbox() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(rows("bo").await.len(), 2);
 
+    // A release deleted takes its rows with it: the unread count matches the list.
+    let v1 = w.as_person("ana", "GET", &format!("{p}/releases/tags/v1"), None).await.1;
+    assert_eq!(w.as_person("ana", "DELETE", &format!("{p}/releases/{}", v1["id"].as_str().unwrap()), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(rows("bo").await.len(), 1);
+    let count = w.as_person("bo", "GET", "/v1/code/inbox/count", None).await.1["unread"].as_i64().unwrap();
+    assert_eq!(count, w.as_person("bo", "GET", "/v1/code/inbox?unread=true", None).await.1.as_array().unwrap().len() as i64);
     assert_eq!(w.as_person("bo", "DELETE", &format!("{p}/releases/watch"), None).await.0, StatusCode::NO_CONTENT);
     w.as_person("ana", "POST", &format!("{p}/releases"), Some(json!({ "tag": "v3" }))).await;
-    assert_eq!(rows("bo").await.len(), 2, "no more once unwatched");
+    assert_eq!(rows("bo").await.len(), 1, "no more once unwatched");
 }
 
 /// GitHub's "review requested" and a verdict: a person asked for a review hears of it (asking
@@ -3072,6 +3078,8 @@ async fn review_requests_and_verdicts_reach_the_inbox() {
     assert_eq!(s, StatusCode::CREATED, "{v}");
     let bo = inbox("bo").await;
     assert_eq!((bo[0]["reason"].as_str(), bo[0]["actor"]["user"].as_str(), bo[0]["subject"]["id"].as_str()), (Some("review_requested"), Some("ana"), Some(change.as_str())), "{bo}");
+    // Asked, they're subscribed to it from then on (GitHub's).
+    assert_eq!(w.as_person("bo", "GET", &format!("/v1/code/changes/{change}/mute"), None).await.1["subscribed"], json!(true));
     w.as_person("ana", "POST", &format!("/v1/code/changes/{change}/review-requests"), Some(json!({ "reviewer": "@ana" }))).await;
     assert_eq!(inbox("ana").await, json!([]), "asking yourself tells nobody");
     // bo's review reaches ana, who opened it; the filter reads the new reasons.

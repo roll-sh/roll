@@ -197,7 +197,11 @@ pub(crate) fn outcome(c: &Conn<'_>, change: &str, repo: &str, reason: &str, by: 
 
 /// The people subscribed to a pull request or issue, earliest first.
 fn followers(c: &Conn<'_>, kind: &str, subject: &str) -> code_sql::Result<Vec<String>> {
-    c.query("SELECT owner_id FROM inbox_follows WHERE subject_kind = ? AND subject_id = ? ORDER BY at, owner_id", params![kind, subject], |r| r.get(0))
+    c.query(
+        "SELECT owner_id FROM inbox_follows WHERE subject_kind = ? AND subject_id = ? ORDER BY at, owner_id LIMIT ?",
+        params![kind, subject, REPLY_MAX as i64],
+        |r| r.get(0),
+    )
 }
 
 /// Who a new comment on a pull request's diff tells, in its own write: the people it mentions
@@ -229,6 +233,8 @@ pub(crate) fn review_comment(c: &Conn<'_>, thread: &str, repo: &str, author: &Re
         |r| r.get(0),
     )?;
     people.extend(c.query("SELECT opened_by FROM changes WHERE id = ?", [change.as_str()], |r| r.get::<_, Option<String>>(0))?.into_iter().flatten());
+    // Those subscribed to the pull request: a comment on its diff is a comment there too.
+    people.extend(followers(c, "change", &change)?);
     for to in people.iter().filter(|p| p.starts_with("own_")).take(REPLY_MAX) {
         if told.insert(to.clone()) {
             put(c, to, "reply", "change", &change, repo, &actor, Some(comment))?;

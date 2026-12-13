@@ -1,8 +1,7 @@
 import { useLocation } from "@tanstack/react-router";
 import { Suspense, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { onDemand } from "@/components/on-demand";
-import { useAgentsSurface } from "@/lib/agents-surface";
-import { closeTeammate, PanelLinks, isExpandedPage, shellPresence, useTeammatePanel } from "@/lib/bots-panel";
+import { closeTeammate, PanelLinks, useDocked, shellPresence, useTeammatePanel } from "@/lib/bots-panel";
 import { useTeamFollow } from "@/lib/bots-team";
 import { useOrgs } from "@/lib/org-scope";
 import { useViewer } from "@/lib/viewer";
@@ -63,11 +62,8 @@ function Follow({ handle }: { handle: string | null }) {
 
 function Frame() {
   const panel = useTeammatePanel();
-  // Over the agents popup while it's open (its frame is z-50; it makes room for the panel), under
-  // the page's own dialogs otherwise.
-  const { open: agentsOpen } = useAgentsSurface();
   const pathname = useLocation({ select: (l) => l.pathname });
-  const docked = panel.open && !!panel.view && !isExpandedPage(pathname);
+  const docked = useDocked(pathname);
   // Mounted while open and while it leaves; `shown` drives the slide (set a frame after mounting, so it slides in).
   const [mounted, setMounted] = useState(docked);
   const [shown, setShown] = useState(docked);
@@ -108,7 +104,7 @@ function Frame() {
           closeTeammate();
         }
       }}
-      className={`fixed inset-0 ${agentsOpen ? "z-[55]" : "z-[45]"} flex flex-col overflow-hidden bg-sheet outline-none md:inset-y-2 md:right-2 md:left-auto md:w-[460px] md:rounded-xl md:border md:border-line-2 md:shadow-sheet md:inset-shadow-highlight ${
+      className={`fixed inset-0 z-[45] flex flex-col overflow-hidden bg-sheet outline-none md:inset-y-2 md:right-2 md:left-auto md:w-[460px] md:rounded-xl md:border md:border-line-2 md:shadow-sheet md:inset-shadow-highlight ${
         shown ? "translate-x-0 opacity-100 transition-[translate,opacity] duration-[260ms] ease-drawer" : "translate-x-[calc(100%+16px)] opacity-0 transition-[translate,opacity] duration-[260ms] ease-[cubic-bezier(0.4,0,0.2,1)]"
       } motion-reduce:transition-none`}
     >

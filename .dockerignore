@@ -1,4 +1,6 @@
 target
+target-*
+.claude/worktrees
 node_modules
 **/node_modules
 .roll
