@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { GitCommitHorizontal, X } from "lucide-react";
+import { FileCode, GitCommitHorizontal, X } from "lucide-react";
 import { Link } from "@/components/link";
 import { KeysTarget } from "@/components/repo/finder";
 import { blobHref, changesetHref, commitsHref } from "@/components/repo/paths";
@@ -81,6 +81,12 @@ function Commits() {
                       {c.parents.length > 1 && " · merge"} · {c.files_changed} file{c.files_changed === 1 ? "" : "s"}
                     </p>
                   </div>
+                  {/* A file's (or folder's) history: it as it was then (GitHub's "View file at this point"). */}
+                  {path && (
+                    <Link href={blobHref(repo, c.id, path)} aria-label={`${path} at ${shortId(c.id)}`} title="View it as it was here" className="grid size-6 shrink-0 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg">
+                      <FileCode className="size-3.5" strokeWidth={1.5} />
+                    </Link>
+                  )}
                   <div className="hidden shrink-0 text-right font-mono text-[11px] sm:block">
                     <Link href={changesetHref(repo, c.id)} className="block text-muted hover:text-fg">
                       {shortId(c.id)}
