@@ -59,7 +59,7 @@ jobs:
       - name: Look up fleet binaries
         id: plan
         env:
-          ROLL_CI_PUSHED_AT: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ROLL_CI_FLEET == 'true' && github.event.repository.pushed_at || '' }}
+          FLEET_PUSHED_AT: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.FLEET_BUILDER == 'true' && github.event.repository.pushed_at || '' }}
         run: deploy/cloud/deploy.sh plan >>"$GITHUB_OUTPUT"
       # rolld's release link takes most of the runner's 16 GB.
       - name: Swap

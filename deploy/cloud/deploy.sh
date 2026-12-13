@@ -751,24 +751,22 @@ fleet_key() {
 }
 
 # The push timestamp includes time spent queued for a hosted runner.
-wait_for_roll_ci() {
-  local tag=$1 pushed=${ROLL_CI_PUSHED_AT:-} now deadline
+wait_for_builder() {
+  local tag=$1 pushed=${FLEET_PUSHED_AT:-} now deadline
   [[ $pushed =~ ^[1-9][0-9]{9}$ ]] || return 1
   now=$(date +%s)
   (( pushed <= now )) || return 1
   deadline=$((pushed + 720))
   while :; do
-    if AWS_MAX_ATTEMPTS=1 image_exists "ci-$tag" &&
-       { image_exists "fetch-$tag" || tag_image "ci-fetch-$tag" "fetch-$tag"; } &&
-       tag_image "ci-$tag" "$tag"; then
-      log "roll CI published $tag"
+    if AWS_MAX_ATTEMPTS=1 image_exists "$tag"; then
+      log "fleet builder published $tag"
       return 0
     fi
     now=$(date +%s)
     (( now < deadline )) || break
     sleep "$(( deadline - now < 15 ? deadline - now : 15 ))"
   done
-  log "roll CI image unavailable, building on GitHub"
+  log "fleet builder image unavailable, building on GitHub"
   return 1
 }
 
@@ -778,7 +776,7 @@ cmd_plan() {
   [ "${GITHUB_ACTIONS:-}" = true ] && [ "${GITHUB_SHA:-}" = "$tag" ] ||
     die "plan requires an Actions checkout of GITHUB_SHA"
   outputs
-  if image_exists "$tag" || image_exists "inputs-$(inputs_of "$tag")" || wait_for_roll_ci "$tag"; then
+  if image_exists "$tag" || image_exists "inputs-$(inputs_of "$tag")" || wait_for_builder "$tag"; then
     echo build=false
     echo reuse=true
     return
@@ -865,12 +863,12 @@ cmd_push() {
     -f "$root/deploy/cloud/Dockerfile" \
     --build-arg "ROLL_COMMIT=$tag" --build-arg "ROLL_COMMITTED_AT=$made" \
     --label "org.opencontainers.image.revision=$tag" \
-    -t "$REPO:$tag" -t "$REPO:$key" --push "$root"
+    -t "$REPO:$tag" -t "$REPO:$key" --push "$root" || image_exists "$tag" || die "fleet image push failed"
   log "pushed $REPO:$tag"
   # The release and the asset list both read the immutable fleet image.
   # Fetch can build alongside them. Wait for every required upload before
   # updating asset history. A missing release is retried by deploy.
-  local release_pid assets_pid fetch_pid rc=0
+  local release_pid assets_pid rc=0
   ensure_push_release "$tag" "$live" &
   release_pid=$!
   ensure_assets "$tag" "$live" "$tag" logged-in &
@@ -881,9 +879,7 @@ cmd_push() {
     docker buildx build "${BUILDER[@]}" "${jobs[@]}" "${stage[@]}" --platform linux/arm64 \
       -f "$root/deploy/cloud/Dockerfile" --target fetch \
       --label "org.opencontainers.image.revision=$tag" \
-      -t "$REPO:fetch-$tag" -t "$REPO:fetch-$key" --push "$root" &
-    fetch_pid=$!
-    wait "$fetch_pid" || rc=1
+      -t "$REPO:fetch-$tag" -t "$REPO:fetch-$key" --push "$root" || image_exists "fetch-$tag" || rc=1
   fi
   wait "$assets_pid" || rc=1
   wait "$release_pid" || log "release preparation failed (the deploy will retry)"

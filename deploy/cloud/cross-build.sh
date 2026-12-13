@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Run in the disposable roll CI workspace with R2 credentials scoped to sccache.
 set -euo pipefail
-ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+ROOT=$(git rev-parse --show-toplevel)
 PREBUILT=$ROOT/deploy/cloud/.prebuilt
 log() { echo "$*" >&2; }
 die() { log "$*"; exit 1; }
@@ -21,7 +20,6 @@ compile_fleet() {
   export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
   export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
   export BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu="--target=aarch64-linux-gnu -isystem /usr/aarch64-linux-gnu/include"
-  export CARGO_INCREMENTAL=0 RUSTC_WRAPPER=sccache SCCACHE_IGNORE_SERVER_IO_ERROR=1
   rm -rf "$PREBUILT"
   log "building rolld and roll-fetch (fleet profile)"
   (cd "$ROOT" && cargo build --locked "${args[@]}" --profile fleet -p rolld --bin rolld -p roll-fetch --bin roll-fetch)

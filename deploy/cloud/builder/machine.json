@@ -1,0 +1,24 @@
+{
+  "account": "roll-main-builder",
+  "metadata": {
+    "role": "roll-main-builder"
+  },
+  "tier": "vm",
+  "reserved": true,
+  "home": "/home/roll",
+  "network": {
+    "egress": "public"
+  },
+  "env": {},
+  "size": {
+    "vcpus": 10,
+    "memory_mb": 32768,
+    "disk_gb": 128
+  },
+  "image": "public.ecr.aws/s7b9u4q5/roll-builder-base@sha256:bcb15982a5e056b7fc3148c3e9ebddbb024ee8eca965735d549db022fe1191f2",
+  "command": [
+    "/bin/sh",
+    "-c",
+    "umask 077; cd \"$HOME\"; if [ -n \"$SETUP\" ]; then printf %s \"$SETUP\" >setup; unset SETUP; printf %s \"$PUSH_KEY\" >credentials; unset PUSH_KEY; fi; while :; do if [ -f setup ]; then sh setup >builder.log 2>&1; fi; sleep 15; done"
+  ]
+}
