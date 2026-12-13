@@ -203,7 +203,8 @@ fn production(text: &str) -> (&str, &str) {
 /// Their tests (`tests/` and test modules) take `roll_crypto::random` too: most of these crates
 /// don't depend on `getrandom` or `rand`'s `OsRng` any more, so a test naming one breaks the
 /// build. Test keys for `rsa` may come from `rand`'s thread RNG (`thread_rng`, `rand::random`):
-/// `rsa` wants an `RngCore`, and a test's key protects nothing.
+/// `rsa` wants an `RngCore`, and a test's key protects nothing. A test's generator seeded with a
+/// number (`StdRng::seed_from_u64`) takes nothing from the system: its bytes are test data.
 #[test]
 fn secrets_randomness_through_roll_crypto() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -232,6 +233,7 @@ fn secrets_randomness_through_roll_crypto() {
     files.extend(sources(&crates.join("rolld/src/secrets")).into_iter().chain(single.map(|f| crates.join(f))).map(|f| (f, false)));
     const ANY: &[&str] = &["getrandom::", "OsRng", "thread_rng", "rand::random", "rand::rng"];
     const IN_TESTS: &[&str] = &["getrandom::", "OsRng", "rand::rng"];
+    const SEEDED: &str = "rand::rngs::StdRng::seed_from_u64";
     let mut found = Vec::new();
     // roll search's REST layer: its tokens, API key and service token secrets, signing secrets,
     // password and secret salts, and the ids that are all that names a search someone left open
@@ -248,7 +250,7 @@ fn secrets_randomness_through_roll_crypto() {
     for (path, test) in files {
         let text = std::fs::read_to_string(&path).unwrap();
         let (code, tests) = if test { ("", text.as_str()) } else { production(&text) };
-        let lines = code.lines().map(|l| (l, ANY)).chain(tests.lines().map(|l| (l, IN_TESTS)));
+        let lines = code.lines().map(|l| (l.to_string(), ANY)).chain(tests.lines().map(|l| (l.replace(SEEDED, ""), IN_TESTS)));
         for (n, (line, banned)) in lines.enumerate() {
             if banned.iter().any(|p| line.contains(p)) && !line.trim_start().starts_with("//") {
                 found.push(format!("{}:{}", path.strip_prefix(crates).unwrap().display(), n + 1));
