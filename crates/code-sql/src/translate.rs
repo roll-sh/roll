@@ -9,6 +9,10 @@
 //! fails to prepare (42P18 if nothing types it, 42P08 if a later use does). Write
 //! `CAST(?2 AS TEXT) IS NULL` (or `BIGINT`), which means the same on both.
 //!
+//! Numbered placeholders must leave no gap: a statement that uses `?3` must use `?1` and `?2`.
+//! SQLite binds and ignores an unused one, but Postgres can't type an unused `$2`, so the
+//! statement fails to prepare (42P18).
+//!
 //! Anything else must already be portable. `INSERT OR REPLACE` isn't (SQLite deletes the old row
 //! first), so it's refused: write an `ON CONFLICT (…) DO UPDATE` instead.
 //!
@@ -70,6 +74,8 @@ pub fn pg_sql(sql: &str) -> Result<String> {
     let mut err = None;
     // Placeholders this statement has used other than in a NULL test (see the module doc).
     let mut typed = std::collections::HashSet::new();
+    // Placeholders this statement has used at all, to find a gap (see the module doc).
+    let mut used = std::collections::BTreeSet::new();
     for (is_code, code) in spans(sql) {
         if !is_code {
             out.push_str(code);
@@ -106,12 +112,14 @@ pub fn pg_sql(sql: &str) -> Result<String> {
                         typed.insert(n);
                     }
                     max = max.max(n);
+                    used.insert(n);
                     out.push('$');
                     out.push_str(&n.to_string());
                     i = j;
                 } else {
                     if b[i] == b';' {
                         typed.clear();
+                        gap(&std::mem::take(&mut used), sql, &mut err);
                     }
                     let ch = code[i..].chars().next().unwrap();
                     out.push(ch);
@@ -120,10 +128,21 @@ pub fn pg_sql(sql: &str) -> Result<String> {
             }
         }
     }
+    gap(&used, sql, &mut err);
     if let Some(e) = err {
         return Err(e);
     }
     rewrite_inserts(&out)
+}
+
+/// Refuse a statement whose placeholders leave a number below the highest one unused.
+fn gap(used: &std::collections::BTreeSet<usize>, sql: &str, err: &mut Option<Error>) {
+    let Some(&top) = used.last() else { return };
+    if let Some(n) = (1..top).find(|n| !used.contains(n)) {
+        *err = Some(Error::Other(format!(
+            "`?{n}` is never used though `?{top}` is: Postgres can't type an unused parameter and won't prepare the statement (42P18), so use it or renumber: {sql}"
+        )));
+    }
 }
 
 /// Whether `rest` (the code right after a placeholder) starts with `IS [NOT] NULL`.
@@ -342,8 +361,14 @@ mod tests {
             "SELECT 1 FROM t WHERE a = $1 AND (CAST($2 AS TEXT) IS NULL OR c = $2)"
         );
         assert!(pg_sql("UPDATE t SET e = COALESCE(?2, e), at = CASE WHEN ?2 IS NULL THEN at ELSE ?3 END WHERE id = ?1").is_ok());
-        // A bare ? after ?3 is ?4, as in SQLite.
-        assert_eq!(pg_sql("SELECT ?3, ?").unwrap(), "SELECT $3, $4");
+        // A bare ? after ?2 is ?3, as in SQLite.
+        assert_eq!(pg_sql("SELECT ?2, ?1, ?").unwrap(), "SELECT $2, $1, $3");
+        // A number below the highest one left unused is refused (42P18 on Postgres).
+        let e = pg_sql("UPDATE t SET a = ?1 WHERE b = ?3").unwrap_err().to_string();
+        assert!(e.contains("`?2` is never used though `?3` is"), "{e}");
+        assert!(pg_sql("SELECT ?3, ?").is_err());
+        assert!(pg_sql("SELECT ?1; SELECT ?2").is_err());
+        assert!(pg_sql("UPDATE t SET a = ?3 WHERE b = ?1 AND c = ?2").is_ok());
         assert_eq!(pg_sql("SELECT '?', \"a?\" -- ?\n, ?").unwrap(), "SELECT '?', \"a?\" -- ?\n, $1");
         assert_eq!(pg_sql("SELECT 'it''s ?', ?").unwrap(), "SELECT 'it''s ?', $1");
         assert!(pg_sql("SELECT ?0").is_err());
