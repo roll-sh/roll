@@ -26,6 +26,10 @@
 //!
 //! While jobs run, [`Jobs::busy`] is true: the host must not unload the cluster then (their
 //! steps write through the cluster like requests do).
+//!
+//! The host can hold the scheduler ([`Jobs::hold`]: a cluster at its spend cap, which takes no
+//! billable work): held, it starts nothing, whatever is due, and its task ends once the run under
+//! way has. Jobs stay due in the cluster state, so letting go runs what came due meanwhile.
 
 use crate::cluster::Cluster;
 use std::sync::Arc;
@@ -39,6 +43,8 @@ struct Shared {
     /// Whether the task is alive (only one per cluster).
     started: AtomicBool,
     running: AtomicUsize,
+    /// The host holds the scheduler: nothing starts ([`Jobs::hold`]).
+    held: AtomicBool,
     /// When the ILM and data stream lifecycle passes last ran (their polls count from there).
     ilm_polled: std::sync::atomic::AtomicI64,
     dsl_polled: std::sync::atomic::AtomicI64,
@@ -65,7 +71,7 @@ impl Jobs {
             self.shared.wake.notify_one();
             return;
         }
-        if !has_work(cluster) {
+        if self.shared.held.load(Ordering::SeqCst) || !has_work(cluster) {
             return;
         }
         let Some(strong) = cluster.handle() else { return };
@@ -85,14 +91,17 @@ impl Jobs {
                     break;
                 }
                 let due = match weak.upgrade() {
+                    // Held: as with no job left, until the host lets go.
+                    Some(_) if shared.held.load(Ordering::SeqCst) => None,
                     Some(c) => loaded_due(&c, &shared).map(|(t, _, _)| t),
                     None => break,
                 };
                 let Some(due) = due else {
                     // No job left: end; the next managed index starts a new task. Recheck
-                    // after clearing the flag, so a job added meanwhile isn't missed.
+                    // after clearing the flag, so a job added (or a hold let go) meanwhile
+                    // isn't missed.
                     shared.started.store(false, Ordering::SeqCst);
-                    let again = weak.upgrade().is_some_and(|c| has_work(&c));
+                    let again = !shared.held.load(Ordering::SeqCst) && weak.upgrade().is_some_and(|c| has_work(&c));
                     if again && !shared.started.swap(true, Ordering::SeqCst) {
                         continue;
                     }
@@ -105,6 +114,10 @@ impl Jobs {
                         _ = tokio::time::sleep_until(deadline) => {}
                         _ = shared.wake.notified() => continue,
                     }
+                }
+                // Held while it slept: nothing starts.
+                if shared.held.load(Ordering::SeqCst) {
+                    continue;
                 }
                 let Some(c) = weak.upgrade() else { break };
                 shared.running.fetch_add(1, Ordering::SeqCst);
@@ -143,6 +156,25 @@ impl Jobs {
             }
             shared.started.store(false, Ordering::SeqCst);
         });
+    }
+
+    /// Holds the scheduler (`on`) or lets it go: held, it starts no job, whatever is due (a run
+    /// under way ends on its own); let go, it runs what came due meanwhile. The same call again
+    /// changes nothing.
+    pub fn hold(&self, cluster: &Cluster, on: bool) {
+        if self.shared.held.swap(on, Ordering::SeqCst) == on {
+            return;
+        }
+        match on {
+            // Its task, asleep until the next due time, ends now.
+            true => self.shared.wake.notify_one(),
+            false => self.kick(cluster),
+        }
+    }
+
+    /// Whether the host holds the scheduler ([`Jobs::hold`]).
+    pub fn held(&self) -> bool {
+        self.shared.held.load(Ordering::SeqCst)
     }
 
     /// Whether jobs are running right now.
@@ -258,6 +290,55 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(!c.jobs.shared.started.load(Ordering::SeqCst));
+    }
+
+    /// A held scheduler starts nothing, due or not, and its task ends; let go, it runs what came
+    /// due meanwhile (a cluster at its spend cap, then under it again).
+    #[tokio::test]
+    async fn a_held_scheduler_runs_nothing_until_it_is_let_go() {
+        let mut cfg = ClusterConfig::new("c");
+        cfg.dialect = Dialect::OpenSearch;
+        let c = Arc::new(Cluster::open(cfg, Arc::new(MemoryStore::new())).await.unwrap());
+        c.jobs.hold(&c, true);
+        c.enable_background_tasks();
+        assert_eq!(call(&c, "PUT", "/_plugins/_ism/policies/p", r#"{"policy":{"description":"d","default_state":"a","states":[{"name":"a"}]}}"#).await, 201);
+        assert_eq!(call(&c, "PUT", "/i", "").await, 200);
+        assert_eq!(call(&c, "POST", "/_plugins/_ism/add/i", r#"{"policy_id":"p"}"#).await, 200);
+        let due_now = |c: &Arc<Cluster>| {
+            let c = c.clone();
+            async move {
+                let due = crate::time::now_millis();
+                c.update(|st| {
+                    if let Some(Value::Obj(r)) = crate::xpack::store::family_mut(st, super::super::ism::MANAGED).get_mut("i") {
+                        r.insert("next_run".into(), Value::from(due));
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+        };
+        due_now(&c).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!c.jobs.shared.started.load(Ordering::SeqCst), "held: no task, though a job is due");
+        assert_eq!(metadata_info(&c, "i"), None, "the due job didn't run");
+        assert_eq!(super::next_due(&c, &c.state()).map(|t| t <= crate::time::now_millis()), Some(true), "it stays due");
+
+        // Let go: what came due runs.
+        c.jobs.hold(&c, false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while metadata_info(&c, "i").is_none() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(metadata_info(&c, "i").as_deref(), Some("Successfully initialized policy: p"));
+
+        // Held again while its task sleeps until the next run: the task ends, and nothing starts.
+        c.jobs.hold(&c, true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while c.jobs.shared.started.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!c.jobs.shared.started.load(Ordering::SeqCst) && !c.jobs.busy());
     }
 
     #[tokio::test]

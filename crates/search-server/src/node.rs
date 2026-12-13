@@ -1753,6 +1753,8 @@ impl Node {
                 return Err(e);
             }
         };
+        // The cap as the catalog has it now decides whether its jobs run.
+        cluster.jobs.hold(&cluster, spec.spend_capped.is_some());
         // Loaded: its keys are the live cluster's again.
         self.capped_keys.lock().remove(&name);
         self.hooks.loaded(&cluster).await;
@@ -1935,6 +1937,10 @@ impl Node {
             None => None,
         };
         let cluster = Arc::new(cluster);
+        // At its spend cap it takes no billable work, its own scheduled jobs included: whoever
+        // loads it (roll's reseal after a key rotation, the control plane's reads), its scheduler
+        // is held until the cap lifts (`Node::apply_spec`).
+        cluster.jobs.hold(&cluster, spec.spend_capped.is_some());
         // `wait_for_completion=false` by-query tasks run on after their response.
         cluster.enable_background_tasks();
         if let Some(d) = &data {
@@ -2048,14 +2054,19 @@ impl Node {
         false
     }
 
-    /// Whether a cluster can wake now without unloading another to stay within the node's memory
-    /// budget (always, without one). Roll's own wakes wait for room rather than take it from a
-    /// cluster in use.
-    pub fn wake_fits(&self) -> bool {
+    /// Whether a cluster that holds `resident` bytes loaded (what its shards held when it was last
+    /// measured, as [`persist::resident_bytes`] counts; at least what any wake needs) can wake now
+    /// without unloading another to stay within the node's memory budget: always without a
+    /// budget, and when no cluster is loaded (there's none to take room from). Roll's own wakes
+    /// wait for room rather than take it from a cluster in use.
+    pub fn wake_fits(&self, resident: u64) -> bool {
         let Some(budget) = self.cfg.memory_budget else { return true };
         let loaded: Vec<Arc<Loaded>> = self.clusters.read().values().filter_map(|s| s.get().cloned()).collect();
+        if loaded.is_empty() {
+            return true;
+        }
         let held: u64 = loaded.iter().map(|l| persist::resident_bytes(&l.cluster) + persist::merge_bytes(&l.cluster)).sum::<u64>() + self.cfg.embedder.as_ref().map_or(0, |e| e.resident_bytes());
-        held.saturating_add(self.request_memory.used()).saturating_add(self.cache_memory.used()).saturating_add(WAKE_ROOM) <= budget
+        held.saturating_add(self.request_memory.used()).saturating_add(self.cache_memory.used()).saturating_add(resident.max(WAKE_ROOM)) <= budget
     }
 
     /// Unloads a cluster unless requests are in flight: commits its shards, detaches them from
@@ -2290,6 +2301,8 @@ impl Node {
         let max_body = spec.max_body_bytes.unwrap_or(l.default_max_body);
         l.bytes.set_limit(spec.max_in_flight_bytes.unwrap_or(max_body.saturating_mul(2)));
         *l.cluster.config.http_settings.write() = http_settings(&spec);
+        // At its spend cap its scheduler starts nothing; the cap lifted, it runs what came due.
+        l.cluster.jobs.hold(&l.cluster, spec.spend_capped.is_some());
         *l.spec.write() = Arc::new(spec);
     }
 

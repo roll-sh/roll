@@ -11007,3 +11007,201 @@ async fn all_comes_once_the_old_key_node_stopped_and_a_pass_ran_after() {
     assert_eq!(status["resealed"], "all", "{status}");
     assert_eq!(listed.map_err(|e| e.to_string()).ok(), Some(2), "everything opens with the new key alone");
 }
+
+const RESEAL_OLD: &str = "0123456789abcdef0123456789abcdef-old";
+const RESEAL_NEW: &str = "0123456789abcdef0123456789abcdef-new";
+
+/// A sealer after the rotation from [`RESEAL_OLD`] to [`RESEAL_NEW`].
+fn rotated_sealer() -> Option<Arc<search_control::Sealer>> {
+    let z = |k: &str| zeroize::Zeroizing::new(k.to_string());
+    search_control::Sealer::from_keys(&roll_keyring::DeploymentKeys::new(z(RESEAL_NEW), Some(z(RESEAL_OLD)), None).unwrap())
+}
+
+/// Waits (up to 30 s) until `f` answers something.
+async fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(std::time::Instant::now() < deadline, "never: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A cluster at its spend cap woken for its reseal stays at its cap: its due watch doesn't run
+/// while it's up, nothing is billed, and it sleeps again, resealed. Its scheduler is only held:
+/// the cap lifted while the reseal's instance is up, the watch runs there, and on a later load.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_capped_cluster_woken_for_its_reseal_runs_no_job() {
+    let e = old_key_test_env().await;
+    let watch = json!({"trigger": {"schedule": {"interval": "1s"}}, "input": {"simple": {"n": 1}}, "actions": {"keep": {"index": {"index": "ticks"}}}});
+    let mut made = Vec::new();
+    for name in ["kept", "lifted"] {
+        let c = e.post("/v1/search/clusters", json!({ "name": name })).await;
+        let (user, pw) = creds(&c);
+        let (s, v) = e.es(&user, &pw, reqwest::Method::PUT, "/_watcher/watch/tick", Some(watch.clone())).await;
+        assert_eq!(s, 201, "{v}");
+        made.push((c["id"].as_str().unwrap().to_string(), user, pw));
+    }
+    // Their usage so far is in the catalog; a cap below it is reached at once, and they unload.
+    e.control.sample().await.unwrap();
+    for (id, ..) in &made {
+        let (s, v) = e.call(reqwest::Method::PATCH, &format!("/v1/search/clusters/{id}"), Some(json!({ "spend_cap_usd": 1e-12 }))).await;
+        assert!(s == 200 && v["spend_capped_at"].is_i64(), "{s} {v}");
+    }
+    assert!(e.control.node.loaded().is_empty());
+    // Asleep at their caps, their watches come due.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    e.control.shutdown().await.unwrap();
+    let [(kept, ..), (lifted, user, pw)] = <[_; 2]>::try_from(made).unwrap();
+
+    let r = start_on(&e, e.home.clone(), "cap-r", rotated_sealer()).await;
+    let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", api_listener.local_addr().unwrap());
+    let router = search_control::api::router(r.clone()).layer(axum::middleware::from_fn(as_person));
+    tokio::spawn(async move { axum::serve(api_listener, router).await });
+    r.store.backdate_reseal_heartbeats().unwrap();
+    while r.store.reseal_page().unwrap() {}
+    let far = i64::MAX / 4;
+    let billed = async |id: &str| {
+        r.sample().await.unwrap();
+        let u = r.store.usage_since(id, 0, far).await.unwrap();
+        (u.loaded_seconds, u.requests)
+    };
+    let kept_before = billed(&kept).await;
+    let now_ms = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    let due = |c: &search_es::Cluster| search_es::opensearch::jobs::next_due(c, &c.state());
+
+    // The pass wakes both, one after the other; `lifted`'s reseal waits here, so its instance
+    // stays up at its cap past its watch's next run.
+    let turn = r.hold_reseal(&lifted).await;
+    let woken_from = now_ms();
+    let pass = tokio::spawn({
+        let r = r.clone();
+        async move { r.reseal_sleeping(&mut String::new()).await.map_err(|e| e.to_string()) }
+    });
+    let up = until("the reseal wakes the capped cluster", || r.node.get_loaded("lifted").map(|l| l.cluster.clone())).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(up.jobs.held(), "at its cap, its scheduler is held");
+    assert!(due(&up).is_some_and(|d| d <= woken_from), "its due watch didn't run: next due {:?}, woken from {woken_from}", due(&up));
+
+    // The owner raises the cap while the reseal's instance is up: its jobs run there.
+    let lifted_at = now_ms();
+    let v: Value = e.http.patch(format!("{api}/v1/search/clusters/{lifted}")).json(&json!({ "spend_cap_usd": 1000.0 })).send().await.unwrap().json().await.unwrap();
+    assert!(v["spend_capped_at"].is_null(), "{v}");
+    until("the watch runs once the cap lifts", || (!up.jobs.held() && due(&up).is_some_and(|d| d > lifted_at)).then_some(())).await;
+    drop(up);
+    drop(turn);
+    assert_eq!(pass.await.unwrap(), Ok(()));
+
+    // Both resealed; the one still at its cap is asleep again and was billed nothing.
+    assert_eq!(r.resealed().unwrap()["clusters"]["pending"], 0);
+    assert!(r.node.get_loaded("kept").is_none(), "asleep again at its cap");
+    assert_eq!(billed(&kept).await, kept_before, "woken for roll's reseal at its cap: nothing billed");
+    assert!(r.store.get(&kept).await.unwrap().unwrap().spend_capped_at.is_some());
+
+    // A later load of the one whose cap lifted runs its jobs as ever.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while r.node.get_loaded("lifted").is_some() {
+        assert!(std::time::Instant::now() < deadline, "it never unloaded");
+        r.node.unload("lifted").await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let asleep_at = now_ms();
+    let res = e.http.get(format!("http://127.0.0.1:{}/_watcher/watch/tick", r.cfg.http_port)).basic_auth(&user, Some(&pw)).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    until("its watch runs on its next load", || r.node.get_loaded("lifted").and_then(|l| (!l.cluster.jobs.held() && due(&l.cluster).is_some_and(|d| d > asleep_at)).then_some(()))).await;
+    r.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(e.home.with_extension("cap-r"));
+}
+
+/// The reseal wakes a sleeping cluster only when the node has room for what it last held loaded:
+/// one last measured over the node's free memory waits (no cluster in use is unloaded for it)
+/// while a small one behind or before it is done, and it's woken once the node is empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reseal_wakes_a_cluster_only_when_the_node_has_room_for_its_size() {
+    let mut e = old_key_test_env().await;
+    let mut ids = Vec::new();
+    for name in ["big", "small", "busy"] {
+        let c = e.post("/v1/search/clusters", json!({ "name": name })).await;
+        let (user, pw) = creds(&c);
+        assert_eq!(e.es(&user, &pw, reqwest::Method::PUT, "/docs/_doc/1?refresh=true", Some(json!({ "n": 1 }))).await.0, 201);
+        ids.push((c["id"].as_str().unwrap().to_string(), user, pw));
+    }
+    // Unloading meters each at its size (a few MiB over the meter's base).
+    e.control.shutdown().await.unwrap();
+    // `big` was last measured at 4 GiB, by an interval after that.
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + 60;
+    let sample = search_control::store::UsageSample { at, seconds: 60, loaded_bytes: 4 << 30, ..Default::default() };
+    e.control.store.record_usage(&ids[0].0, &sample).await.unwrap();
+
+    // The rotated node holds at most 1 GiB.
+    e.cfg.memory_budget = Some(1 << 30);
+    let r = start_on(&e, e.home.clone(), "room-r", rotated_sealer()).await;
+    r.store.backdate_reseal_heartbeats().unwrap();
+    while r.store.reseal_page().unwrap() {}
+    let pending = || r.resealed().unwrap()["clusters"]["pending"].as_i64().unwrap();
+    // A cluster in use here: its own load reseals it.
+    let (_, user, pw) = &ids[2];
+    let res = e.http.get(format!("http://127.0.0.1:{}/docs/_count", r.cfg.http_port)).basic_auth(user, Some(pw)).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    until("the cluster in use is resealed by its load", || (pending() == 2).then_some(())).await;
+
+    let mut after = String::new();
+    r.reseal_sleeping(&mut after).await.unwrap();
+    assert_eq!(pending(), 1, "the small one is done; no room for the big one");
+    assert_eq!(r.node.loaded(), ["busy"], "nothing in use was unloaded for it, and it wasn't woken");
+    assert_ne!(r.resealed().unwrap()["resealed"], "all");
+
+    // The node empties: there's nobody to take room from, and the next pass wakes it.
+    assert!(r.node.unload("busy").await);
+    r.reseal_sleeping(&mut after).await.unwrap();
+    assert_eq!(pending(), 0);
+    assert!(r.node.loaded().is_empty(), "asleep again");
+    r.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(e.home.with_extension("room-r"));
+}
+
+/// A cold start on a rotating node serves before its reseal: the request that wakes the cluster is
+/// answered (a secret under the previous key reads as ever) while the reseal hasn't run, the
+/// cluster counts as pending until it has, and then everything opens with the new key alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_start_on_a_rotating_node_serves_before_its_reseal() {
+    let e = old_key_test_env().await;
+    let c = e.post("/v1/search/clusters", json!({"name": "cold"})).await;
+    let (id, (user, pw)) = (c["id"].as_str().unwrap().to_string(), creds(&c));
+    let (s, v) = e.es(&user, &pw, reqwest::Method::POST, "/_connector/_secret", Some(json!({"value": "conn-1"}))).await;
+    assert_eq!(s, 200, "{v}");
+    let secret = v["id"].as_str().unwrap().to_string();
+    e.control.shutdown().await.unwrap();
+
+    let r = start_on(&e, e.home.clone(), "cold-r", rotated_sealer()).await;
+    r.store.backdate_reseal_heartbeats().unwrap();
+    while r.store.reseal_page().unwrap() {}
+    let read = async |c: &Control| {
+        let get = e.http.get(format!("http://127.0.0.1:{}/_connector/_secret/{secret}", c.cfg.http_port)).basic_auth(&user, Some(&pw)).send();
+        let res = tokio::time::timeout(Duration::from_secs(30), get).await.expect("the request waited for the reseal").unwrap();
+        (res.status().as_u16(), res.json::<Value>().await.unwrap()["value"].clone())
+    };
+    // The reseal can't start: the request that wakes the cluster is answered all the same.
+    let turn = r.hold_reseal(&id).await;
+    assert_eq!(read(&r).await, (200, json!("conn-1")));
+    let status = r.resealed().unwrap();
+    assert!(status["clusters"]["pending"] == 1 && status["resealed"] != "all", "serving, not resealed: never counted as done: {status}");
+    drop(turn);
+    until("the load's reseal runs once it may", || (r.resealed().unwrap()["clusters"]["pending"] == 0).then_some(())).await;
+    assert_eq!(r.resealed().unwrap()["resealed"], "all");
+    assert_eq!(read(&r).await, (200, json!("conn-1")));
+    r.shutdown().await.unwrap();
+    drop(r);
+
+    // The previous key gone: the secret opens.
+    let n = start_on(&e, e.home.with_extension("cold-r"), "cold-n", search_control::Sealer::from_secret(RESEAL_NEW)).await;
+    let got = read(&n).await;
+    n.shutdown().await.unwrap();
+    for h in ["cold-r", "cold-n"] {
+        let _ = std::fs::remove_dir_all(e.home.with_extension(h));
+    }
+    assert_eq!(got, (200, json!("conn-1")));
+}

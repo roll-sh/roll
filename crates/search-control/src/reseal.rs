@@ -17,12 +17,19 @@
 //!   holding its lease, where it's loaded) may write its state, and only through its state
 //!   updates, which are fenced. So every load on a rotating node reseals the cluster's state in
 //!   one update and records it in `search_reseal_clusters` under the current key
-//!   ([`Control::reseal_loaded`]). A sleeping cluster's state can't be rewritten without loading
+//!   ([`Control::reseal_loaded`]): once the instance is published and serves, so the request that
+//!   woke it never waits for the walk. Until that update the state's old-key values open with the
+//!   previous key as they did, and the cluster has no record: it counts as pending. One reseal of
+//!   a cluster runs at a time (the load's and the pass's take turns). A sleeping cluster's state
+//!   can't be rewritten without loading
 //!   it (its saved state is written only by its owner), so each node walks the catalog's clusters
 //!   no load has recorded, by id ([`Store::reseal_pending`]), and wakes the ones placed on it,
-//!   `reseal_wakes_per_minute` a pass, unbilled ([`crate::meter::Meter::exempt_load`]), only when
-//!   the node has room for them without unloading another, putting each to sleep again once
-//!   resealed unless something used it meanwhile. A cluster loaded or placed elsewhere is that
+//!   `reseal_wakes_per_minute` a pass, unbilled ([`crate::meter::Meter::exempt_load`]), each only
+//!   when the node has room for what it last held loaded without unloading another
+//!   ([`Control::wake_room`]), putting each to sleep again once
+//!   resealed unless something used it meanwhile. One at its spend cap is woken with its job
+//!   scheduler held (`search_server::Node`: a capped cluster's never runs), so it runs nothing of
+//!   its own and stays at its cap. A cluster loaded or placed elsewhere is that
 //!   node's to do; one that fails backs off (a minute, doubling, at most an hour).
 //!
 //! **Nodes still on an older key.** During a rolling or blue/green deploy, nodes not yet replaced
@@ -323,8 +330,40 @@ impl Control {
     }
 
     /// Reseals loaded cluster `cluster`'s state under the current key and records it, on a node
-    /// that's rotating. Run by every load (the node holding its lease).
+    /// that's rotating. Run by every load once its instance is published (the node holding its
+    /// lease: [`Control::reconcile`]), by the pass for a loaded cluster with no record that counts,
+    /// and by the pass's own wakes before they put the cluster back to sleep. One at a time per
+    /// cluster: whoever comes second finds the state resealed and writes nothing.
+    ///
+    /// The cluster serves meanwhile. Its state changes only in state updates, one at a time, and
+    /// the reseal is one of them over the state as it is then: a value sealed before it is
+    /// replaced there, one sealed after is the current key's already. The record is written only
+    /// after that update, so a cluster whose reseal hasn't run (or failed) never counts as done.
     pub(crate) async fn reseal_loaded(&self, cluster: &Arc<Cluster>) {
+        if !cluster.config.sealer.as_ref().is_some_and(|s| s.rotating()) {
+            return;
+        }
+        let id = crate::meter::id_of(cluster);
+        let turn = self.reseals.lock().entry(id.to_string()).or_default().clone();
+        let held = turn.lock().await;
+        self.reseal_in_turn(cluster).await;
+        drop(held);
+        // The map's and this one: nobody waits for the turn.
+        let mut turns = self.reseals.lock();
+        if turns.get(id).is_some_and(|t| Arc::strong_count(t) == 2) {
+            turns.remove(id);
+        }
+    }
+
+    /// Tests: holds cluster `id`'s reseal turn, so its reseal waits until the guard is dropped.
+    #[doc(hidden)]
+    pub async fn hold_reseal(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let turn = self.reseals.lock().entry(id.to_string()).or_default().clone();
+        turn.lock_owned().await
+    }
+
+    /// [`Control::reseal_loaded`], holding the cluster's turn.
+    async fn reseal_in_turn(&self, cluster: &Arc<Cluster>) {
         let id = crate::meter::id_of(cluster);
         let Some(key) = cluster.config.sealer.as_ref().filter(|s| s.rotating()).map(|s| s.key_id()) else { return };
         if self.wakes.is_deleting(&cluster.name) {
@@ -342,6 +381,9 @@ impl Control {
                     tracing::warn!(cluster = cluster.name, error = %e, "recording a search cluster's reseal failed");
                 }
             }
+            // Unloaded under the reseal (it runs while the cluster serves): no failure of the
+            // cluster's, and its next load, or the pass, does it.
+            Err(_) if !self.node.get_loaded(&cluster.name).is_some_and(|l| Arc::ptr_eq(&l.cluster, cluster)) => {}
             Err(e) => {
                 tracing::warn!(cluster = cluster.name, error = %e.reason(), "resealing a search cluster's secrets failed: tried again later");
                 if let Err(e) = self.store.note_reseal_failed(id, &key) {
@@ -397,34 +439,70 @@ impl Control {
         }
         let page = self.store.reseal_pending(&key, after, CLUSTERS_PER_PAGE, now, counts_after(live_until)).await?;
         let full = page.len() as i64 == CLUSTERS_PER_PAGE;
-        let (mut woke, mut skipped) = (0, false);
+        // `left`: a cluster of this node's stays for a later pass, which goes on from the first.
+        let (mut woke, mut left) = (0, false);
         for c in &page {
             if let Some(l) = self.node.get_loaded(&c.name) {
-                self.reseal_loaded(&l.cluster).await;
+                let cluster = l.cluster.clone();
+                drop(l);
+                self.reseal_loaded(&cluster).await;
             } else if !self.wakes.is_deleting(&c.name) && self.wakes_here(&c.name) {
-                // Out of wakes for this pass, or no room without unloading a cluster in use: the
-                // loaded ones further on are still done, and the next pass goes on from here.
-                if skipped || woke == self.cfg.reseal_wakes_per_minute || !self.node.wake_fits() {
-                    skipped = true;
+                // Out of wakes for this pass, or no room for this one without unloading a cluster
+                // in use: the loaded ones further on are still done, and so are the sleeping ones
+                // there's room for while wakes last.
+                if woke == self.cfg.reseal_wakes_per_minute || !self.wake_fits(c) {
+                    left = true;
                     continue;
                 }
                 woke += 1;
                 self.reseal_wake(c.clone(), &key).await;
             }
-            if !skipped {
+            if !left {
                 after.clone_from(&c.id);
             }
         }
-        if !full && !skipped {
-            after.clear();
+        match (left, full, page.last()) {
+            // A whole page of this node's with room for none (out of wakes it would have woken
+            // one): the clusters after it get their turn, and these come round again.
+            (true, true, Some(last)) if woke == 0 => after.clone_from(&last.id),
+            (false, false, _) => after.clear(),
+            _ => {}
         }
         Ok(())
     }
 
-    /// Wakes sleeping cluster `c` for its reseal, which its load does ([`Control::reseal_loaded`]).
+    /// Whether the node has room to wake sleeping cluster `c` without unloading another
+    /// (`search_server::Node::wake_fits`), for what [`Control::wake_room`] says it holds loaded.
+    fn wake_fits(&self, c: &crate::store::SearchCluster) -> bool {
+        // No room for any wake: nothing to look up.
+        self.node.wake_fits(0) && self.node.wake_fits(self.wake_room(c))
+    }
+
+    /// What sleeping cluster `c` holds once loaded, as the node's memory budget counts it (its
+    /// shards' heap): the size the meter last measured it at while loaded, less what the meter
+    /// adds for the cluster itself ([`crate::meter::LOADED_BASE_BYTES`]). Never measured (never
+    /// loaded but by roll's own unbilled loads: a branch nobody opened), the bytes it stores, as
+    /// the meter takes a cluster it can't see.
+    pub(crate) fn wake_room(&self, c: &crate::store::SearchCluster) -> u64 {
+        let measured = self.store.last_loaded_bytes(&c.id).unwrap_or_else(|e| {
+            tracing::warn!(cluster = c.name, error = %e, "reading a search cluster's last measured size failed");
+            None
+        });
+        let bytes = match measured {
+            Some(loaded) => loaded.saturating_sub(crate::meter::LOADED_BASE_BYTES),
+            None => c.stored_bytes,
+        };
+        u64::try_from(bytes).unwrap_or(0)
+    }
+
+    /// Wakes sleeping cluster `c` and reseals it ([`Control::reseal_loaded`]: here, before it's
+    /// put back to sleep, whether or not its load's own reseal got there first).
     /// Unbilled ([`crate::meter::Meter::exempt_load`]; a capped one too, as managing it is) and put
     /// back to sleep, unless something keeps it (a request, a task, a job, a sync, a follower):
-    /// then it's billed from now and sleeps when idle. An always-on cluster under no cap stays
+    /// then it's billed from now and sleeps when idle. One at its spend cap runs no job while it's
+    /// up (the node holds a capped cluster's scheduler), and anything else of its own that keeps
+    /// it is ended by unloading it, as its cap's pass does: only a request in flight keeps it. An
+    /// always-on cluster under no cap stays
     /// loaded, billed as ever. A password no key here opens is a failure, tried again later (the
     /// catalog's pass counts it unopened).
     async fn reseal_wake(&self, mut c: crate::store::SearchCluster, key: &str) {
@@ -440,10 +518,20 @@ impl Control {
         }
         let opened = self.node.open(crate::control::spec_for(&c)).await;
         self.meter.end_exempt(&c.id);
+        if let Ok(l) = &opened {
+            self.reseal_loaded(&l.cluster).await;
+        }
         match opened {
             Ok(_) if always_on => {}
             Ok(l) => {
-                if !self.node.unload_if_unused(&l).await {
+                let mut asleep = self.node.unload_if_unused(&l).await;
+                drop(l);
+                // At its cap, what came up with it that isn't the scheduler's (a follower's reads,
+                // a restore going on) ends as the cap's own pass ends it: it unloads.
+                if !asleep && c.spend_capped_at.is_some() {
+                    asleep = self.node.unload(&c.name).await;
+                }
+                if !asleep {
                     self.meter.bill_from_now(&c.id);
                 }
             }

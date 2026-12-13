@@ -1877,6 +1877,8 @@ placed on. At the cap:
 - **Stopped**: its running tasks (a by-query run or a restore in the background) are cancelled and
   it unloads, always-on or not, so its own scheduled jobs (watches, transforms, ILM, connector
   syncs) stop with it; nothing wakes it for its jobs, or loads it as always-on, until the cap lifts.
+  While it's up at its cap (an exempt read above, or roll's own reseal after a key rotation) its
+  job scheduler is held: what came due starts when the cap lifts, not before.
 - A credential only a loaded cluster could check is checked, while it sleeps, against the
   cluster's own API keys as the node that unloaded it at the cap kept them (their records with
   each secret's hash, from the unload until it loads again: keys change only while it's loaded;
@@ -2098,18 +2100,11 @@ on the watchdog's machine, are folded in):
   references for the accounts' secrets through roll's API, `http` and `reporting` email
   attachments, Jira actions, SNS channels and SES accounts;
 - what the reseal after a key rotation leaves ([architecture, "Key rotation"](architecture.md#key-rotation)):
-  - a capped cluster woken for its reseal runs its due jobs (watches, ISM, connector syncs) until
-    it's put back to sleep: load it with its scheduler held, or skip capped clusters and report
-    them;
-  - `wake_fits` asks for 1 MiB of room, not the woken cluster's size: use its last measured
-    resident size;
   - deleted clusters kept for restoring are resealed only once restored, so they hold `resealed`
     back from `all` for up to the deleted-retention window. Resealing their saved state without
     restoring them needs a claim like restore's and purge's;
   - a restore into a loaded always-on cluster (`include_global_state`) drops its reseal records,
     so old-key values it brings back are resealed;
-  - a cold start on a rotating node does the reseal walk before the cluster serves: run it after
-    the instance is published, under the same state lock;
   - crawler site verification tokens checked under the previous key too while it's set, so a
     rotation doesn't unverify sites until their new tokens are published;
 - the review LOWs left open: #1299's L-3 and L-8, #1354's H2, a pattern in

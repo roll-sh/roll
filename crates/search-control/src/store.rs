@@ -1537,6 +1537,14 @@ impl Store {
         Ok(self.db.read(|x| x.query(&sql, params![key, after, limit, now, counts_after], row))?)
     }
 
+    /// The resident size cluster `id` was last measured at while loaded (the meter's newest
+    /// interval with loaded time in `search_usage`); `None` when it never was (never loaded, or
+    /// only by roll's own unbilled loads).
+    pub(crate) fn last_loaded_bytes(&self, id: &str) -> anyhow::Result<Option<i64>> {
+        let rows: Vec<i64> = self.db.read(|x| x.query("SELECT loaded_bytes FROM search_usage WHERE cluster_id = ?1 AND seconds > 0 ORDER BY at DESC LIMIT 1", params![id], |r| r.get(0)))?;
+        Ok(rows.first().copied())
+    }
+
     /// Opens the password of a cluster [`Store::reseal_pending`] listed; an error (naming the
     /// cluster, never the value) when no key here opens it.
     pub(crate) fn reveal_one(&self, c: &mut SearchCluster) -> anyhow::Result<()> {
