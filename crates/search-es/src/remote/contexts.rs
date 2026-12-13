@@ -58,7 +58,7 @@ pub fn is_ccs(id: &str) -> bool {
 fn new_id() -> String {
     use base64::Engine as _;
     let mut b = MARKER.to_vec();
-    b.extend_from_slice(&rand::random::<[u8; 16]>());
+    b.extend_from_slice(&roll_crypto::random_array::<16>());
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
 }
 

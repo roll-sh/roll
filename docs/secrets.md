@@ -1531,16 +1531,20 @@ rolld/fips,roll-cli/fips`) builds aws-lc's FIPS 140-3 module (aws-lc-fips-sys) a
     Postgres's control plane (roles' passwords, decoy roles' salts), roll MCP (hooks' `whsec_`
     secrets, stdio bridges' bearers), Redis's `ACL GENPASS`, the queue's password salts and SCRAM
     nonces, the CLI (the fallback file's salt, login's PKCE verifier and state, generated
-    variables, environments' access tokens) and the model gateway's OAuth `state` values and PKCE
-    verifiers for subscription sign-ins. Those crates take it for their identifiers too. The seal's v2 (P-256) draws from aws-lc itself, and its v1 (X25519)
+    variables, environments' access tokens), the model gateway's OAuth `state` values and PKCE
+    verifiers for subscription sign-ins, and roll search's REST layer (`crates/search-es`: access
+    and refresh tokens, API keys' and service tokens' secrets, browser keys' signing secrets,
+    password and secret salts, and the async search, scroll and point-in-time ids that are all
+    that names a search someone left open). Those crates take it for their identifiers too. The seal's v2 (P-256) draws from aws-lc itself, and its v1 (X25519)
     isn't in a FIPS build. A roll-crypto test (`secrets_randomness_through_roll_crypto`) fails on
     any other source of randomness in those crates and files.
 
-    What still takes the system's randomness outside the module: identifiers, which protect
-    nothing (the model gateway's client ids and the device ids its subscriptions present; roll
-    search's async search, scroll and point-in-time ids), and one crate whose own credentials
-    don't take it yet: roll search's tokens, API key signing secrets and password and secret
-    salts (`rand::random` in `crates/search-es`).
+    What still takes the system's randomness outside the module protects nothing: identifiers
+    (the model gateway's client ids and the device ids its subscriptions present; roll search's
+    index, cluster and node UUIDs and the ids of documents indexed without one) and roll search's
+    sampling, seeds and jitter (ES|QL's `SAMPLE`, `random_score`, PPL's `rand()`, schedulers'
+    delays). The test names each of roll search's files that keeps it, and why
+    (`SEARCH_NOT_SECRETS`); every other file of `crates/search-es/src` is checked.
   - rcgen and instant-acme (certificates' keys and signatures, ACME accounts) use aws-lc, which
     both prefer when they have it. A passkey's attestation chain is checked with the FIPS
     provider's algorithms.
