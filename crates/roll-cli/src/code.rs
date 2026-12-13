@@ -23,6 +23,7 @@ mod runner;
 mod fallback;
 mod host_login;
 mod ops;
+mod release;
 mod review;
 mod reviewer;
 
@@ -147,6 +148,10 @@ pub enum Code {
     /// A change's reviews: status (default), approve, request-changes, comment, dismiss
     /// <review>, request <reviewer>.
     Review(review::ReviewArgs),
+    /// A repo's releases and their files: list, view, create, upload, download, delete,
+    /// delete-file (GitHub's `gh release`).
+    #[command(subcommand)]
+    Release(release::ReleaseCmd),
     /// Inline review threads: list, open, reply, resolve, unresolve, apply a suggestion.
     #[command(subcommand)]
     Thread(review::ThreadCmd),
@@ -1426,6 +1431,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: Code) -> anyhow::Result<()> {
             return Ok(());
         }
         Code::Review(a) => return review::review(&c, json_out, a).await,
+        Code::Release(cmd) => return release::release(&c, json_out, cmd).await,
         Code::Thread(cmd) => return review::thread(&c, json_out, cmd).await,
         Code::ReviewSettings { repo, set } => return review::settings(&c, json_out, &repo, &set).await,
         Code::ReviewApps(cmd) => return review::apps(&c, json_out, cmd).await,
