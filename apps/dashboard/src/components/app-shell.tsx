@@ -5,7 +5,7 @@ import { WaitingApprovals } from "./access/waiting";
 import { AgentsControl } from "./agents/agents-control";
 import { ShellDialogSheet as DialogSheet } from "./lazy-dialogs";
 import { useModal } from "./use-modal";
-import { InShell } from "./shell-context";
+import { InShell, ShellMenu } from "./shell-context";
 import { ContentBoundary } from "./error-page";
 import { GoKeys } from "./go-keys";
 import { NavProgress } from "./loading";
@@ -43,6 +43,7 @@ export function AppShell({
   crumb,
   actions,
   bleed = false,
+  ownHeader = false,
   wide = false,
   full = false,
   crumbOnPhone = false,
@@ -51,6 +52,8 @@ export function AppShell({
   crumb: ReactNode;
   actions?: ReactNode;
   bleed?: boolean;
+  /** The page supplies its own toolbar. Keep the shell menu on phones. */
+  ownHeader?: boolean;
   wide?: boolean;
   full?: boolean;
   /** On a phone the crumb, not the logo: for a page with no title of its own (a project's canvas). */
@@ -105,6 +108,15 @@ export function AppShell({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  const menu = (
+    <button
+      onClick={() => setDrawer(true)}
+      aria-label="Menu"
+      className="grid size-7 place-items-center rounded-md text-muted hover:bg-fg/[0.05] hover:text-fg md:hidden"
+    >
+      <Menu className="size-4" />
+    </button>
+  );
   const sidebar = (
     <Sidebar
       onSearch={(from) => {
@@ -132,37 +144,35 @@ export function AppShell({
               bleed ? "overflow-hidden" : ""
             }`}
           >
-            <header className="sticky top-0 z-20 shrink-0 border-b border-line bg-canvas/85 backdrop-blur md:rounded-t-xl">
-              {/* The bar's contents sit on the page's own column (the same width and gutters as
-                  `main` below), so the crumb starts where the content starts and the buttons end
-                  where it ends; a page that bleeds has the whole bar. */}
-              <div className={`flex h-11 items-center gap-2 px-3 ${bleed ? "" : `mx-auto w-full md:px-6 ${column}`}`}>
-              <button
-                onClick={() => setDrawer(true)}
-                aria-label="Menu"
-                className="grid size-7 place-items-center rounded-md text-muted hover:bg-fg/[0.05] hover:text-fg md:hidden"
-              >
-                <Menu className="size-4" />
-              </button>
-              <span className={crumbOnPhone ? "md:hidden max-sm:hidden" : "md:hidden"}>
-                <MarkLogo size={15} />
-              </span>
-              <span className={`flex min-w-0 items-center gap-1.5 text-[13px] font-medium ${crumbOnPhone ? "" : "max-sm:hidden"}`}>{crumb}</span>
-              <span className="scroll-fade-x ml-auto flex min-w-0 shrink items-center gap-2 overflow-x-auto [scrollbar-width:none]">
-                {/* A page's buttons (Review, Land, Deploy) scroll sideways on a phone rather than widen the page. */}
-                {actions}
-              </span>
-              <WaitingApprovals />
-              <AgentsControl pill={false} />
-              </div>
-              <NavProgress />
-            </header>
+            <AgentsControl pill={false} />
+            {!ownHeader && (
+              <header className="sticky top-0 z-20 shrink-0 border-b border-line bg-canvas/85 backdrop-blur md:rounded-t-xl">
+                {/* The bar's contents sit on the page's own column (the same width and gutters as
+                    `main` below), so the crumb starts where the content starts and the buttons end
+                    where it ends; a page that bleeds has the whole bar. */}
+                <div className={`flex h-11 items-center gap-2 px-3 ${bleed ? "" : `mx-auto w-full md:px-6 ${column}`}`}>
+                  {menu}
+                  <span className={crumbOnPhone ? "md:hidden max-sm:hidden" : "md:hidden"}>
+                    <MarkLogo size={15} />
+                  </span>
+                  <span className={`flex min-w-0 items-center gap-1.5 text-[13px] font-medium ${crumbOnPhone ? "" : "max-sm:hidden"}`}>{crumb}</span>
+                  <span className="scroll-fade-x ml-auto flex min-w-0 shrink items-center gap-2 overflow-x-auto [scrollbar-width:none]">
+                    {/* A page's buttons (Review, Land, Deploy) scroll sideways on a phone rather than widen the page. */}
+                    {actions}
+                  </span>
+                  <WaitingApprovals />
+                </div>
+                <NavProgress />
+              </header>
+            )}
             <SecondFactorNotice />
-            <UnreachableNotice />
+            {!ownHeader && <UnreachableNotice />}
 
             {bleed ? (
               <main id="main" tabIndex={-1} className="relative min-h-0 flex-1 outline-none">
-                <ContentBoundary>{children}</ContentBoundary>
+                <ShellMenu.Provider value={menu}>
+                  <ContentBoundary>{children}</ContentBoundary>
+                </ShellMenu.Provider>
               </main>
             ) : (
               <main id="main" tabIndex={-1} className={`mx-auto w-full flex-1 px-4 py-6 outline-none md:px-6 ${column}`}>

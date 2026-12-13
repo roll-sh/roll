@@ -17,6 +17,8 @@ export function routeLink(link: DeepLink): LinkRoute {
       return { window: "agents", target: { kind: "thread", thread: link.thread } };
     case "new":
       return { window: "agents", target: { kind: "new" } };
+    case "settings":
+      return { window: "agents", target: link };
     case "connect":
       return { window: "main", path: deepLinkPath(link) };
   }
@@ -27,7 +29,7 @@ export function targetLink(target: AgentsTarget): DeepLink {
   return target.kind === "canvas" ? { kind: "agents" } : target;
 }
 
-/** The URL the Agents window loads to show `target` (`?focus=t:<thread>`, `?new`). */
+/** The URL the Agents window loads to show `target`. */
 export function agentsUrl(origin: string, target: AgentsTarget): string {
   return origin + deepLinkPath(targetLink(target));
 }
@@ -41,6 +43,8 @@ export function parseAgentsTarget(raw: unknown): AgentsTarget | null {
       return { kind: "canvas" };
     case "new":
       return { kind: "new" };
+    case "settings":
+      return { kind: "settings" };
     case "thread":
       return typeof o.thread === "string" && THREAD_ID.test(o.thread) ? { kind: "thread", thread: o.thread } : null;
     default:

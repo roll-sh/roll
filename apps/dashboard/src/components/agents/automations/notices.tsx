@@ -16,7 +16,7 @@ import { DRAWER, POP_OUT, TOAST_IN } from "@/lib/agents-motion";
 import type { AgentsClient } from "@/lib/agents-client";
 import type { AutomationRun, AutomationsApi, Notice } from "@/lib/automations-api";
 import { automationsFor, noticesOver, unseenNotices, useAutomationsState } from "@/lib/automations-store";
-import { setAgentsView, viewFromHash } from "@/lib/agents-surface";
+import { setAgentsView, viewFromPath } from "@/lib/agents-surface";
 import { ago } from "../shared";
 import { cn } from "../ui";
 import { useAgents } from "../use-agents";
@@ -27,7 +27,7 @@ import { QuietButton, useAutomations, useAutomationsStore } from "./shared";
 export function noticeActions(n: Notice, run: AutomationRun | undefined, openThread: (thread: string) => void): { label: string; go: () => void }[] {
   const out: { label: string; go: () => void }[] = [];
   if (n.link) {
-    const v = n.link.startsWith("#") ? viewFromHash(n.link) : null;
+    const v = viewFromPath(n.link.split("?")[0]);
     if (v) out.push({ label: "Open", go: () => setAgentsView(v) });
     else if (/^https?:\/\//.test(n.link)) out.push({ label: "Open", go: () => window.open(n.link!, "_blank", "noopener,noreferrer") });
   }

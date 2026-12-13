@@ -152,8 +152,9 @@ rand.workspace = true
 rcgen.workspace = true
 reqwest = { workspace = true, features = ["json", "rustls"] }
 rusqlite.workspace = true
-# The Google Secret Manager sync's test signs with a key made then (no key in the repo).
-rsa = { workspace = true, features = ["sha2"] }
+# The sync test uses roll_crypto::sha2. Enabling rsa's optional sha2 re-export
+# here makes Cargo rebuild every roll-crypto dependent for tests.
+rsa.workspace = true
 roll-keyshares.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

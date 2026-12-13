@@ -1340,6 +1340,20 @@ once). Either way, backups and WAL archives
 taken before the key came still hold the clear values: rotate or expire them. Roll secrets'
 thirty-fourth review found them in the clear.
 
+**Key rotation** (docs/secrets.md, "Key rotation"). With `ROLL_SECRET_KEY_PREVIOUS` set, what the
+previous key sealed still opens, and previews' leader (the singleton `previews`) seals it again
+with the new key, a few pages of 250 a minute, each value replaced only while it's still the one
+read (`roll_keyring::reseal`, `crates/roll-previews/src/store/reseal.rs`): the rules (each pasted
+value, `replay_login`'s body, `github.login`'s and `github.logins`' steps; a project's rules count
+once), a preview's own variables, the screenshot links' key, branches' `kept` (live, earlier
+pushes' and restore points'), the writes a replay sends, notes' recordings and drafts, kept
+sessions and their summaries, replays' pictures and fonts and their digests' key, and flows' typed
+values. A node with `ROLL_SECRET_KEY_NEXT` still set reseals nothing. `GET /v1/previews/health`
+(the operator's) says how far: `reseal: {key, resealed: "all" | n, unopened, finished_at}`, `key`
+the current key's id (a hash, never the key), `all` once a pass under it finished and every value
+opened (this pass's progress: whether the previous key can go is docs/secrets.md's "Key
+rotation"), `unopened` how many no key here opens.
+
 ## Safety
 
 - **Secret values in what a preview serves** (Netlify's secrets scan). A preview's pages are
@@ -4413,9 +4427,37 @@ service's: "Notes on every preview", below).
     ran in the flow, by V8's innermost function range around the segment, and which only code of
     functions that never did. A file whose every naming script can't say so (no content, mappings
     that don't decode or fall outside the script, a script whose text changed between loads, past
-    2,000,000 segments a map) says no lines. Neither does any flow of a run where a worker
-    started (a dedicated, shared or service worker: its code runs where the page's coverage can't
-    see). What a flow that passed ran is kept per flow and per revision of its service main ran
+    2,000,000 segments a map) says no lines.
+
+    Workers' code runs in isolates of their own, and their coverage is taken there the same way:
+    every dedicated worker (the page's, and a worker's own), shared worker and service worker is
+    held at its start (`Target.setAutoAttach` with `waitForDebuggerOnStart`: the page's session
+    for dedicated workers, the browser's for shared and service workers, as Playwright attaches
+    them), its precise coverage started, then let go (`Runtime.runIfWaitingForDebugger`). Its
+    scripts are taken at the page's takes and folded in by the same maps and digests: a dedicated
+    worker's into the flow running when it ran them (it goes with its page); a shared or service
+    worker's, all of them, into every flow it ran code in, and into every flow where it ran some
+    between flows, as the page's code between flows is. Before each navigation of roll's own
+    (a flow's start), each dedicated worker is paused (`Debugger.pause`) and taken once more, so
+    nothing it runs before its page goes is missed. Soundness fails closed:
+    - a worker script with no map roll can read: no flow of the run says lines (the script is
+      `unmapped`, so its runs replay anyway);
+    - a worker roll may not have seen all of: one already running when roll attached, one the
+      browser made that roll didn't attach to (a cross-origin frame's), one whose coverage the
+      browser refused, or one that ended between two takes without roll pausing it first (it
+      closed itself, its page called `terminate()`, a flow's own click navigated away, a shared
+      worker whose last page went, a service worker replaced): the run's flows keep no coverage at
+      all, so their runs replay. Its scripts may be missing from the files the flows name, not only
+      from their lines, and a file no flow names could otherwise be kept as another run's code.
+
+    Measured on ai-server (2026-12-13, under a load of 36 to 53 from other work; the run of 8 flows
+    and 24 checkpoints the lines' overhead was measured on (#2500), its 300-file map carrying its
+    content; 3 interleaved runs each, medians; `~/.cache/rpv/cw/measure`): with a dedicated worker
+    running the 4,000-function script at every click, the run took 46.1 s and said all 300 files'
+    lines, where main's took 45.7 s and said none (+0.4 s, under 1%); with no worker, 45.7 s
+    against 45.5 s (within the runs' spread).
+
+    What a flow that passed ran is kept per flow and per revision of its service main ran
     (`flow_coverage`, keyed by its steps' digest): file names, digests and line states only, never
     a script's source, bounded ("Bounds").
 
@@ -4476,7 +4518,8 @@ service's: "Notes on every preview", below).
     sees unless a function that ran says so. The server's code, other engines' and a flow rather
     than a run are in "Next".
     `a_change_keeps_the_flows_runs_its_code_isnt_in`, `a_flows_coverage_names_the_files_its_scripts_maps_name`,
-    `a_single_run_service_keeps_its_run_when_the_push_changes_only_functions_its_flows_never_ran`.
+    `a_single_run_service_keeps_its_run_when_the_push_changes_only_functions_its_flows_never_ran`,
+    `a_flows_coverage_says_the_lines_of_a_worker_it_started`, `a_worker_roll_cant_cover_soundly_says_no_lines`.
   - **Bounds.** 100 flows a project, 30 steps a flow, 5 checkpoints a flow, 40 a run and 200 in
     all (five runs' worth, taken side by side). Picked from a flows' run measured on ai-server (2026-12-09,
     under a load of about 60 from other work; Playwright's image at the run's 1 CPU and 1 GiB,
@@ -5031,6 +5074,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews?project=&state=&notes=` | | `Preview[]`, newest first, light (`Preview::light`): each with `notes: {open, unanswered}` when it has open notes (counted for all rows in one read; `notes=open`: only those with any, `notes=unanswered`: only those with one nobody answered; 400 for another word), and every count and state a row reads, without each page's accessibility issues, links and comparison, the first page's issues' markup and axe-core's words, or the words against main (by the bounds, about 130 KB a preview whose pages have the most violations, down to a few KB); `GET …/{id}` has all of it |
 | `POST /v1/previews` | `{project, repo, branch? , change?}` | 201 `Preview` (or 200 with the project's existing one). 404 unless the repo is on the project's canvas and the project stands for it (`Workspace::trusts`, as for the previews it makes itself: a preview builds and runs the repo). 409 when the change's preview is another project's (a change has one; it's never handed to another project); 400 when `X-Roll-Project` (the project roll-access decided the create on) names another project than the body |
 | `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "note" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head; `note` is a note or a reply said on the preview's pages (a branch's, main's or a Git URL service's own, in the write that keeps it; a change's, as roll code takes its review, once a review), `data: {head, id, reply_to: string \| null, path: string \| null, branch: string \| null, by, outside, note, mentions: string[]}`: `id` the note's or reply's (a change's: its review's), `reply_to` the note a reply answers, `path` its page, `note` its words on one line, cut to 280 characters (`…` where cut), `mentions` the handles it mentions that name someone who can open the project's previews (at most 10; never one that names nobody, and none from outside the team); `outside` a share link's guest's, a reader's who can't push, or any on a fork's preview, which roll MCP's lockdown withholds (`note`, `path`, a guest's name). Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
+| `GET /v1/previews/health` | | `{reseal: {key, resealed: "all" \| n, unopened, finished_at} \| null}`: the reseal after a deployment-key rotation ("Credentials at rest", "Key rotation"); null with no deployment key. The operator's and an admin account's (roll-access's catalogue: a token or another person gets 403) |
 | `GET /v1/previews/mail/me` | | `{note_mail: "all" \| "threads" \| "off"}`: the signed-in person's own setting for the mail about notes, in every project ("Your own mail"); 400 for the operator (no person). Never a token's (403) |
 | `PUT /v1/previews/mail/me` | `{note_mail: "all" \| "threads" \| "off"}` | `{note_mail}`: what of the mail about notes reaches the caller from now on, queued mail too |
 | `GET /v1/previews/unsubscribe?t=` | | An HTML page that asks (it never acts); 400 for a link roll didn't sign, that expired, or made before the person last changed their setting (while their mail is on). Public: the token is the credential |
@@ -6639,8 +6683,6 @@ Then sessions on roll apps' `pv-…` previews: a roll person's session kept with
    - a change outside every function (a top-level statement, a constant), in a function a
      minifier inlined away, or in a file whose map carries no content: the build's own module
      graph would say which module each line of a script came from;
-   - a run where a worker started: its code runs in its own isolate, whose coverage roll doesn't
-     take, so its flows say no lines;
    - another engine's runs: Chromium's coverage doesn't say what Firefox or WebKit load (a
      polyfill only they ask for), so theirs replay;
    - a flow, not a run: a run's flows share their copies, so keeping one and replaying the next

@@ -6,7 +6,7 @@ const origins: Origins = { app: "https://roll.sh", extra: ["https://github.com"]
 
 describe("navigation policy", () => {
   it("keeps the app's own origin in the window", () => {
-    expect(decideNavigation(origins, "https://roll.sh/dashboard/agents?thread=t1", false)).toEqual({ action: "allow" });
+    expect(decideNavigation(origins, "https://roll.sh/dashboard/agents/thr_1", false)).toEqual({ action: "allow" });
     expect(decideNavigation(origins, "https://github.com/login/oauth/authorize", false)).toEqual({ action: "allow" });
   });
 
@@ -90,8 +90,8 @@ describe("deep links", () => {
 
   it("maps links to dashboard paths with escaped values", () => {
     expect(deepLinkPath({ kind: "agents" })).toBe("/dashboard/agents");
-    expect(deepLinkPath({ kind: "thread", thread: "t_1" })).toBe("/dashboard/agents?focus=t%3At_1");
-    expect(deepLinkPath({ kind: "new" })).toBe("/dashboard/agents?new");
+    expect(deepLinkPath({ kind: "thread", thread: "t_1" })).toBe("/dashboard/agents/t_1");
+    expect(deepLinkPath({ kind: "new" })).toBe("/dashboard/agents/new");
     expect(deepLinkPath({ kind: "connect", code: "AB-CD" })).toBe("/dashboard/agents/connect?code=AB-CD");
   });
 

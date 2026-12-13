@@ -233,6 +233,12 @@ impl GitBackend for GitAdapter {
         entries
     }
 
+    async fn compact_entries(
+        &self, repo: &str, objects: &[ObjectId], lease: &Arc<code_git::Lease>,
+    ) -> anyhow::Result<Option<tokio::io::Take<tokio::fs::File>>> {
+        self.code.compact_entries(&self.repo(repo)?.id, objects, lease).await
+    }
+
     async fn receive(&self, repo: &str, mut req: ReceiveRequest) -> GitResult<ReceiveOutcome> {
         let r = self.repo(repo)?;
         let mut out = ReceiveOutcome::default();

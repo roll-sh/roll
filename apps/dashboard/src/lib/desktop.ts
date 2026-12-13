@@ -40,13 +40,14 @@ export interface DesktopNotice {
 }
 
 /** What the Agents window should show. */
-export type AgentsTarget = { kind: "canvas" } | { kind: "thread"; thread: string } | { kind: "new" };
+export type AgentsTarget = { kind: "canvas" } | { kind: "thread"; thread: string } | { kind: "new" } | { kind: "settings" };
 
 /** Where a `roll://` link points. */
 export type DeepLink =
   | { kind: "agents" }
   | { kind: "thread"; thread: string }
   | { kind: "new" }
+  | { kind: "settings" }
   | { kind: "connect"; code: string };
 
 export interface RollDesktop {

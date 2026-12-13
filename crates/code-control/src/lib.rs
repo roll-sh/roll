@@ -890,7 +890,8 @@ impl Code {
     /// the app, even on an open local daemon: apps are scoped to the repos they're installed on.
     pub fn caller(&self, token: Option<&str>) -> Result<Caller> {
         let token = token.map(str::trim).filter(|t| !t.is_empty());
-        // An agent machine's grant only opens git, for its one repo (`agents/code.rs`).
+        // Machine grants open only git and the clone snapshot. Those handlers
+        // check the repo directly via agents::grant, never as a general Caller.
         if token.is_some_and(|t| t.starts_with(agents::GRANT_PREFIX)) {
             return Err(Error::Unauthorized);
         }

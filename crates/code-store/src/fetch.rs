@@ -94,7 +94,7 @@ impl Store {
     {
         let groups = futures::stream::iter(ids.chunks(PAGE)).map(move |page| {
             let mut sizes = self.git_rows::<i64>(repo, page, "blobs", "size")?;
-            for table in ["trees", "git_commits"] {
+            for table in ["trees", "git_commits", "git_raw"] {
                 let missing: Vec<_> = page.iter().copied().filter(|o| !sizes.contains_key(o)).collect();
                 sizes.extend(self.git_rows::<i64>(repo, &missing, table, "length(data)")?);
             }

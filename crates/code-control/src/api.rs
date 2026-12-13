@@ -146,6 +146,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route(&repo(""), get(get_repo).patch(update_repo).delete(delete_repo))
         .route(&repo("/transfer"), post(transfer_repo))
         .route(&repo("/refs"), get(refs))
+        .route(&repo("/clone-snapshot"), get(clone_snapshot))
         .route(&repo("/landings"), get(landings))
         .route(&repo("/tree/{rev}"), get(tree_root))
         .route(&repo("/tree/{rev}/"), get(tree_root))
@@ -578,6 +579,24 @@ async fn landings(State(code): S, caller: Caller, Path((owner, repo)): Path<(Str
     }
     let (events, next) = code.landings_after(&r.id, q.after.unwrap_or(0), q.limit.unwrap_or(100).clamp(1, 500))?;
     Ok(Json(json!({ "events": events, "next": next })))
+}
+
+async fn clone_snapshot(State(code): S, Path((owner, repo)): Path<(String, String)>, mut parts: Parts) -> Result<Response> {
+    // The same live, single-repo machine grant as git fetch. It opens no other API.
+    let r = if let Some(t) = token(&parts).filter(|t| t.starts_with(crate::agents::GRANT_PREFIX)) {
+        let grant = crate::agents::grant(&code, &t)?.ok_or(Error::Unauthorized)?;
+        let r = code.repo_by_id(&grant.repo_id)?;
+        if !r.full_name().eq_ignore_ascii_case(&format!("{owner}/{repo}")) {
+            return Err(Error::NotFound(format!("repository {owner}/{repo}")));
+        }
+        r
+    } else {
+        let caller = Caller::from_request_parts(&mut parts, &code).await?;
+        code.readable(&caller, &owner, &repo)?
+    };
+    let snapshot = code_git::server::offload(async move { code.clone_snapshot(&r).await }).await
+        .map_err(anyhow::Error::from)??;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(snapshot)).into_response())
 }
 
 async fn refs(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Vec<Value>>> {

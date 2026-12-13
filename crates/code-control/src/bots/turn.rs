@@ -1208,7 +1208,11 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         // A person's chat is theirs alone, and so are the agents it starts.
         private_to: (s.subject_kind == "chat").then(|| s.subject_id.clone()),
     };
-    let thread = match code.machine_command(&m, format!("bot_{}", t.id), "roll".into(), cmd, None).await {
+    let grant = match crate::agents::grant_for(code, &caller, &m, &cmd).await {
+        Ok(g) => g.filter(|(_, r)| r.id == repo.id).map(|(grant, _)| grant),
+        Err(e) => return failed(code, &t, "home_refused", e.to_string()),
+    };
+    let thread = match code.machine_command(&m, format!("bot_{}", t.id), "roll".into(), cmd, grant).await {
         Reply::Created { id } => id,
         // The gateway's keys it dropped to make room for this one are revoked.
         Reply::BotStarted { id, dropped } => {

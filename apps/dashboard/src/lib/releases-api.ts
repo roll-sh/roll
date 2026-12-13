@@ -29,6 +29,25 @@ class Unreachable extends Error {
   }
 }
 
+/** Waits (1 s, 2 s, 4 s) between tries; tests shorten it. */
+export const retryWait = { ms: 1000 };
+
+/**
+ * `attempt` again, up to three more times, when roll couldn't be reached or was busy (429, or its
+ * edge couldn't reach it: 502, 503, 504), waiting longer each time; stopped by `signal`.
+ */
+async function again<T>(attempt: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  for (let n = 0; ; n++) {
+    try {
+      return await attempt();
+    } catch (e) {
+      const busy = e instanceof Unreachable || (e instanceof ApiError && [429, 502, 503, 504].includes(e.status));
+      if (!busy || n >= 3 || signal?.aborted) throw e;
+      await new Promise((r) => setTimeout(r, retryWait.ms * 2 ** n));
+    }
+  }
+}
+
 export type ReleasesApi = ReturnType<typeof createReleasesApi>;
 
 export function createReleasesApi(base: string, token?: string | (() => string | undefined), onUnauthorized?: () => void) {
@@ -81,7 +100,7 @@ export function createReleasesApi(base: string, token?: string | (() => string |
     /**
      * A file for the release. Up to `partSize` (64 MiB) its bytes are one request's body; past it they
      * go in parts, each its own request under the 100 MB a proxy in front lets through (Cloudflare on
-     * api.roll.sh), each sent again twice if roll couldn't be reached, then finished. Progress is
+     * api.roll.sh), each sent again when roll couldn't be reached or was busy, then finished. Progress is
      * the whole file's. `signal` stops it (an `AbortError`); a file stopped or failed in parts is
      * deleted, so its name is free again.
      */
@@ -93,7 +112,7 @@ export function createReleasesApi(base: string, token?: string | (() => string |
     ): Promise<ReleaseAsset> => {
       const type = file.type || "application/octet-stream";
       const assets = `${rp(repo)}/${enc(id)}/assets`;
-      if (file.size <= partSize) return (await send(`${assets}?name=${enc(file.name)}`, "POST", file, type, (loaded) => onProgress?.(loaded, file.size), signal)) as ReleaseAsset;
+      if (file.size <= partSize) return (await again(() => send(`${assets}?name=${enc(file.name)}`, "POST", file, type, (loaded) => onProgress?.(loaded, file.size), signal), signal)) as ReleaseAsset;
       const begun = await call<{ id: string; part_size: number; parts: number }>(
         "POST",
         `${assets}/uploads?name=${enc(file.name)}&size=${file.size}&part_size=${partSize}&content_type=${enc(type)}`,
@@ -102,14 +121,7 @@ export function createReleasesApi(base: string, token?: string | (() => string |
         for (let n = 0; n < begun.parts; n++) {
           const from = n * begun.part_size;
           const part = file.slice(from, Math.min(file.size, from + begun.part_size));
-          for (let attempt = 0; ; attempt++) {
-            try {
-              await send(`${assets}/${enc(begun.id)}/parts/${n}`, "PUT", part, "application/octet-stream", (loaded) => onProgress?.(from + loaded, file.size), signal);
-              break;
-            } catch (e) {
-              if (!(e instanceof Unreachable) || attempt >= 2) throw e;
-            }
-          }
+          await again(() => send(`${assets}/${enc(begun.id)}/parts/${n}`, "PUT", part, "application/octet-stream", (loaded) => onProgress?.(from + loaded, file.size), signal), signal);
         }
         return await call<ReleaseAsset>("POST", `${assets}/${enc(begun.id)}/complete`);
       } catch (e) {

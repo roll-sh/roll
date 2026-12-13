@@ -136,6 +136,7 @@ POST /v1/code/owners/{owner}/tokens                                             
 DELETE /v1/code/owners/{owner}/tokens/{id}                                      a person's: revoking a token that may be the caller's
 DELETE /v1/code/repos/{owner}/{repo}                                            a person's: a repository and its history go for good (GitHub's MCP server has no such tool either)
 PATCH /v1/code/repos/{owner}/{repo}                                             an admin's: visibility, the default branch and landing settings
+GET /v1/code/repos/{owner}/{repo}/clone-snapshot                               temporary object storage credentials for git checkout clients only
 POST /v1/code/repos/{owner}/{repo}/changesets                                   create_change and revise_change write files as a change; a bare changeset is git's (a push)
 GET /v1/code/repos/{owner}/{repo}/ci                                            counters and history for the dashboard: a check's own decision and its reason are on get_change
 PATCH /v1/code/repos/{owner}/{repo}/ci/runners                                  a manager's: where the repo's code runs (agent tokens can't)

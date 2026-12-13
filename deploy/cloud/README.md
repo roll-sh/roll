@@ -68,6 +68,17 @@
   until set. The fleet rolled onto `roll-cloud:480` with no canary, 3/3 healthy, every alarm OK.
   With the new alarm the preflight turns zone rebalancing back on (#1815), and deploys no longer
   wait out instances without a node or settle the canary first.
+- **Swaps leave the system database no room** (2026-12-13, 82791e48b, after be099b2b4: the same
+  failure twice). The swap went out (09:00 UTC); at 09:02 one node failed its health checks
+  without logging a warning (code's p99 183 s at 09:03), ECS started a replacement, the watch saw a
+  node gone and swapped back, and the build before couldn't start on a node (`exited with 1 before
+  it served`). `diagnose`'s node warnings (#2625) say why that start failed: the replacement got
+  `postgres 53300: remaining connection slots are reserved` (09:05:33). Each rolld process may hold
+  `SystemDbConnections` (7); a swap runs two per node, so three nodes hold 42, the whole budget (50
+  less the superuser reserve and PlanetScale's own), and a replacement or a fourth node goes over.
+  Room needs the user: `SystemDbConnections=6` (its minimum, a stack update: 36 during a swap,
+  room for one more process) or a larger `max_connections` at PlanetScale. Why the node went unhealthy first is roll code's to find (requests forwarded to its
+  owner for repo_3pcmtpfrkyc30t, the large repository of 2026-12-11, filled the other nodes' logs).
 - **A node unhealthy after a swap** (2026-12-13, be099b2b4, issue #2620). It changed only roll
   apps (#2613; apps isn't among roll.sh's products), swapped (08:10 UTC), and then one node failed
   its health checks (healthy-nodes 2 of 3 from 08:11, code's p99 30 s at 08:14): ECS started a
@@ -438,6 +449,27 @@ finish first; mail itself turns on with `MailFrom`.
 3. Turn mail on with a stack update that sets `MailFrom` (e.g. `roll <noreply@roll.sh>`).
 
 ## Deploys
+
+The build job checks ECR before installing the Rust build tools. A matching image
+can take another commit tag. When only the web side changed, `deploy.sh plan`
+looks up the `rust-<key>` and `fetch-rust-<key>` tags on two existing images.
+The key covers the Rust workspace, Cargo configuration, vendored code, compiler,
+build flags, deploy script and workflow. Both immutable digests must resolve.
+Otherwise the job builds with the fleet profile and sccache, then tags the images
+for reuse. The tags expire with their images. A manual push never seeds this cache.
+
+The dashboard's production dependencies are packaged in parallel with Vite.
+They stay in their own image layer, so a route edit reuses them. The image
+stores each client chunk once, alongside the chunks older tabs still need.
+An alias for an existing image uses the original build's asset list and freshness date.
+After the fleet image is pushed, the fetch image, swap release and dashboard assets
+can be prepared in parallel. The deploy still requires the assets and retries a
+missing release. Preflight checks up to four supplied secrets at once. It stops
+if a required version is missing or unreadable. It uses the build IDs already
+resolved from immutable images to find their release manifests. Supervisor reports
+are read in parallel, up to eight at once.
+Only one node switches at a time. Run `bash deploy/cloud/test-deploy.sh` for the
+offline checks of build reuse, upload failures and swap ordering.
 
 Every merge to `main` runs `.github/workflows/deploy.yml`. It runs one deploy at a time; a newer
 merge waits. Once the image is pushed, a deploy is a swap when it can be (below: under a minute,
