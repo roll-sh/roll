@@ -274,7 +274,10 @@ pub fn get(ctx: &Ctx) -> EsResult<Reply> {
 }
 
 pub fn status(ctx: &Ctx) -> EsResult<Reply> {
-    let (id, e) = stored(ctx)?;
+    // Also somebody else's, to a caller with cluster `monitor` (`async_results::get_for_status`).
+    let id = ctx.path_param("id").unwrap_or_default().to_string();
+    async_results::check_id(&id)?;
+    let Some(e) = async_results::get_for_status(ctx, &id, Kind::Eql)? else { return Err(EsError::resource_not_found(id)) };
     Reply::ok(obj! {
         "id" => id,
         "is_running" => false,
