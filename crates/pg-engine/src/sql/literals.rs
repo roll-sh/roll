@@ -247,8 +247,10 @@ pub fn scan(sql: &str) -> Option<Scan> {
 /// the parser's to say (`parse::parse_pieces`): a `BEGIN ATOMIC` body's statements are not.
 pub fn split(sql: &str) -> Option<Vec<std::ops::Range<usize>>> {
     let s = sql.as_bytes();
-    // (One statement with its `;`, or none at all: nothing to read.)
-    let first = s.iter().position(|&b| b == b';')?;
+    // (One statement with its `;`, or none at all: nothing to read. Asked of every query
+    // string and every Parse: a byte at a time it cost a pipelined point select 219
+    // instructions.)
+    let first = memchr::memchr(b';', s)?;
     if s.len() > MAX_SPLIT || s[first + 1..].iter().all(u8::is_ascii_whitespace) {
         return None;
     }
