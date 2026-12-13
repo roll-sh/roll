@@ -49,7 +49,7 @@ Monorepo for roll, serverless infrastructure. Use pnpm for the web side (`apps/*
   highlight and a soft deep shadow, arriving from its trigger with `pop-in`. Never a floating panel
   in `bg-panel` with a plain border: over a panel it reads as part of it. Rows inside one hover
   with `bg-fg/[0.06]`, not `bg-panel-2` (that's the surface's own colour).
-- **Exception: the agents surface and the dashboard's frame** (popup, `/dashboard/agents`, desktop
+- **Exception: the agents surface and the dashboard's frame** (`/dashboard/agents`, desktop
   Agents window; the dashboard shell, its projects sidebar and Bots section, the teammate panel and the project canvas). At the user's
   request they have layered surfaces, soft shadows on floating things, glass popovers and
   Linear-style weights. Their rules are in `docs/code/agents-design.md`. Everything else above still
@@ -114,7 +114,19 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     SHA-1 only through `roll_crypto::legacy`, naming the use (a test fails on any other; a FIPS
     build refuses the uses that protect something).
   - `crates/pg-proxy` is the Postgres wire proxy. The pooled URL (`<id>-pooler`) is PgBouncer in each compute (roll's image, `deploy/postgres`), which pg-proxy only routes to (`Path::Pooled`); it's roll apps' thread's (docs/postgres/pooled-url.md, "Decided", "Phase 2b"). `crates/pg-control` is the control plane. `rolld` is the daemon and `roll-cli` is the `roll` CLI.
-  - Run `cargo build`, `cargo test` and `cargo clippy` before you finish.
+  - Use one `target/` per checkout. A separate target per agent or test recompiles the
+    dependency tree. Wait for Cargo's lock. For iteration use `cargo check -p <crate>`.
+    `pnpm dev:test <crate or prefix>` runs just unit tests (e.g. `pg` or `redis-engine`).
+    For one live Postgres test use `pnpm test:pg --e2e-only <filter>`. To run a daemon,
+    `pnpm dev:rolld <products>` automatically shares compiled libraries across worktrees
+    with an installed nightly, otherwise it reuses a matching finished daemon.
+    `pnpm dev:rolld --warm` builds without starting services. Use `ROLL_DEV_COMPACT=0`
+    for the checkout's toolchain and target.
+    Run `cargo build`, `cargo test` and `cargo clippy` for the affected packages before finishing.
+    Keep the product gates below. For web-only iteration `pnpm test:web` runs the shared web
+    checks without a Rust build. `pnpm dev:space` reports builds across worktrees, add
+    `--target-dir <path>` for external caches. On APFS, `--compress` keeps libraries usable.
+    Mixing toolchains in the same target duplicates artifacts.
   - rolld runs the products in `ROLL_PRODUCTS` (`crates/rolld/src/products.rs` decides; the old
     `--no-*`/`--*-only` flags are shorthands). A product's new top-level API prefix goes in
     `Product::prefixes`: off products' 404s and the metrics read it. Access lines and EMF metrics
@@ -559,8 +571,8 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     orchestrator MCP, the relay link, and the providers in `provider/{codex,claude,acp}`).
     `crates/code-control/src/agents/` is the relay and `/v1/code/agents` (machines, device login,
     the mirror, SSE, commands, grants, sandboxes, shares). `apps/dashboard` has them as a
-    row in the sidebar's nav on every page, opening as a popup (canvas, conversations, new agent;
-    no page of their own in the shell), and filling the window at `/dashboard/agents`; `apps/desktop` is the Electron shell (roll in its
+    row in the sidebar's nav on every page. The canvas, conversations, settings, launcher and
+    automations have paths under `/dashboard/agents` in the dashboard shell. `apps/desktop` is the Electron shell (roll in its
     main window, the agents in an Agents window).
   - The daemon owns the truth for its machine; the relay only mirrors full records (upserts keyed
     by id, newest `seq` wins) and forwards commands. Never make the relay decide thread state.
@@ -731,9 +743,12 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     `crates/search-yaml/baseline/`, and a pass count only goes up (`docs/search/compatibility.md`
     holds the minimums).
   - After touching anything search-related, run `pnpm test:search` (it skips itself when nothing
-    relevant changed; `--unit` skips Docker). Put new tests in the matching place: engine
-    behaviour as unit tests in its crate, REST behaviour as fixtures checked against Elasticsearch
-    (`search-es/tests/`), the node in `search-server/tests/`, `/v1/search` and the fleet in
+    relevant changed; `--unit` skips the Docker compatibility checks). `--docker` also runs
+    search-control's suites on a throwaway Postgres (`ROLL_CODE_TEST_DATABASE`, a fleet's
+    catalog): run it after touching search-control's SQL, `code-sql` or `roll-keyring`. Put new
+    tests in the matching place: engine behaviour as unit tests in its crate, REST behaviour as
+    fixtures checked against Elasticsearch (`search-es/tests/`), the node in
+    `search-server/tests/`, `/v1/search` and the fleet in
     `search-control/tests/{control,cluster}.rs`, the CLI in `roll-cli/tests/search.rs`.
 - **Local state:**
   - `.roll/` holds SQLite and branch data. Never commit it.

@@ -36,7 +36,7 @@ sidebar app.
 - **`crates/code-control/src/agents/`**: the relay and the `/v1/code/agents` API, machines and
   machine tokens, device login, sandboxes and shares.
 - **`apps/dashboard`**: the agents as a row in the sidebar's nav on every page (how many are live,
-  "New agent"), opening as a popup over the page; the same surface fills the window at `/dashboard/agents`;
+  "New agent") and a page at `/dashboard/agents`, with
   public shares at `/agents/s/<id>` (listed, to copy or revoke, in the agents settings' "Shared links") (`src/routes/agents/s/$id`, replayed by `lib/agents-replay.ts`).
 - **`apps/desktop`**: the desktop app (Electron): roll in a main window and the canvas in its own
   Agents window, plus this machine's daemon, a tray and notifications (see "Desktop app").
@@ -937,12 +937,12 @@ that change (checks, reviews, the merge queue, landing) shows on the thread. The
 
 - **Machine identity for code: per-command grants.** A machine token (`rlm_…`) only opens the
   relay link; it never opens git or the API. When a command needs a repo (`project.add` with
-  `clone`, `thread.publish` in a roll code project), the relay mints a **grant** and sends it in
+  `clone`, a new worktree or `thread.publish` in a roll code project), the relay mints a **grant** and sends it in
   that command's frame (`RelayFrame::Command.grant`, `agent_proto::CodeGrant`): a token
   (`rlg_…`, kept as sha256 in `agent_grants`) for that one repository and that machine, valid ten
-  minutes. It opens git smart HTTP for that repo only, acts as `agent:<machine name>` (the pusher
-  of the push), and is refused by every API route (401), even
-  on an open daemon, like review app tokens. It is looked up on every git request (never cached),
+  minutes. It opens git smart HTTP and the clone snapshot for that repo only, acts as
+  `agent:<machine name>` on a push and is refused by other API routes (401).
+  It is looked up on every request,
   so revoking the machine ends it at once. The daemon passes it to git in the environment of that
   one process (`GIT_CONFIG_*` `http.extraHeader`), never in a remote URL, a config file or the
   command line, and forgets it after. That process runs no hooks (`core.hooksPath=/dev/null`: not
@@ -1009,10 +1009,15 @@ that change (checks, reviews, the merge queue, landing) shows on the thread. The
   is refused. The clone is made in a temporary directory next to the path and moved into place
   once complete, so a failed or killed clone leaves nothing there. It goes on as long as git
   reports progress (two minutes without any give up). The project records `repo`.
+  Both foreground and background clones try the [indexed checkout](architecture.md#indexed-checkouts)
+  for the default branch. The project in the machine's persistent home holds the Git objects.
+  Each new thread worktree fetches with a fresh read grant and shares that database. The fetch
+  updates remote-tracking refs only, leaving edits in the project and other worktrees alone.
+  A bot starting on an existing change can fetch its branch on demand.
   The dashboard asks for `background: true`. The daemon stores the project with
-  `clone_status.status = "cloning"` before replying, then mirrors Git's receiving percentage
-  up to four times a second. It fetches depth one, clears the status after the checkout is
-  installed, and fetches the remaining history using the same grant. A failed transfer or a
+  `clone_status.status = "cloning"` before replying, then mirrors the receiving percentage
+  up to four times a second. On fallback it fetches depth one, clears the status after the
+  checkout is installed, and fetches the remaining default branch history using the same grant. A failed transfer or a
   restart before checkout leaves a failed project. Adding it again with a fresh command id
   retries. Local commands need no credentials to read the files. If the second fetch fails
   the checkout stays shallow.
@@ -1073,9 +1078,8 @@ that change (checks, reviews, the merge queue, landing) shows on the thread. The
   `checking`, `failing`, `blocked`, `ready`, `queued`, `landed`, `conflict`, `closed`.
   - **Following.** The node serving an owner's agents re-reads every unsettled linked change from
     the changes table, the durable record that checks, statuses, reviews, the merge queue and
-    landings all write: every second, sooner when the event feed mentions a change, check, queue,
-    review or landing (only a hint; a dropped event loses nothing), and before every `/state`
-    snapshot. A changed status re-stamps the thread record under a new cursor, so it reaches
+    landings all write. Commits and the event feed wake the follower. It also checks every
+    45 seconds, every second while keeping a claim alive, and before each `/state` snapshot. A changed status re-stamps the thread record under a new cursor, so it reaches
     streams like any other change. Landed and closed changes stop being followed.
 - **Work items.** `POST /v1/code/agents/{owner}/threads/{thread}/work {work? | repo, labels?,
   lease_s?, agent?}`: the thread takes `work` (`wi_…` or `owner/repo#N`, read through the API),
@@ -1617,7 +1621,7 @@ document per owner, kept by roll beside the canvas's (`GET`/`PUT /v1/code/agents
 `agents/docs.rs`): opaque JSON of at most 32 KiB, saved over a revision, and announced on the event
 stream as `settings`, so open devices load it again. `lib/owner-settings.ts` is its schema (keys it
 doesn't know are kept). Agent tokens read it but never change it. It opens beside the canvas
-(`#agents/settings/owner`) from the agents header's gear and ⌘, (T3's desktop menu shortcut; on
+(`/dashboard/agents/settings/owner`) from the agents header's gear and ⌘, (T3's desktop menu shortcut; on
 every page), and links to each machine's settings.
 
 **Every T3 setting, and where it lives in roll.** Machine: in the daemon (above). Owner: in the
@@ -1885,7 +1889,7 @@ on the server meanwhile.
   set it too, and so does coming up (its status becoming `running`), so the window starts once
   it's running however long it took to start.
 - **Sleeping**: the owner's reconciler stops a running sandbox once nothing happened for
-  `ROLL_SANDBOX_IDLE_STOP` (5 min; `0` turns sleeping off). Its desired state becomes `asleep`
+  `ROLL_SANDBOX_IDLE_STOP` (30 min; `0` turns sleeping off). Its desired state becomes `asleep`
   (`Sandbox.status` `stopped`, `stopped_reason: idle`), apart from the owner's stop (`stopped`,
   `stopped_reason: owner`); both are in the API and in `SandboxInfo` on the machine. On roll's
   machines it's the service's sleep (a memory checkpoint; disk-only billing, like a stop) and an
@@ -1939,16 +1943,16 @@ settle with them before this is marketed; API keys have no such question.
 
 ## Canvas
 
-Agents are a row in the dashboard's nav (Home, Agents; repositories are on their project's
-canvas, and MCP & access is in the account menu), not a page of their own: the row shows how many are live (accent when one waits on you) and a "+" for a new agent, and
-either opens the agents as a popup over the page, beside the sidebar (⌘J toggles it; `#agents`,
-`#agents/new` and `#agents/<thread>` open it from a link, and the popup keeps the URL in step).
-While the popup is open the Agents row is the nav's current one, not the page's under it. Under
-the projects the sidebar lists the live threads (waiting on you, working, failed; at most four,
-then "n more"), each opening its conversation over the page; with nothing live that list isn't
-there. In the desktop app's main window the same control opens the Agents window instead,
-which shows `/dashboard/agents`: the same surface, filling the window. `lib/agents-surface.ts`
-holds what's open, so the header, the popup, the window and deep links agree.
+The Agents row in the dashboard sidebar opens `/dashboard/agents` and stays highlighted on
+every agents view. It shows how many are live (accent when one waits on you). The "+" opens
+`/dashboard/agents/new`. Under the projects, the sidebar lists up to four live threads, then
+"n more". Each opens its conversation at `/dashboard/agents/<thread>`. The teammate panel
+docks beside the page as it does elsewhere in the dashboard.
+
+Back and Forward walk the views. The header's × and ⌘J return to the page that opened the
+agents, or to `/dashboard` for a direct link. The dashboard and the desktop app's dedicated
+Agents window share the route and the history in `lib/agents-surface.ts`. Only the dedicated
+window hides the dashboard frame.
 
 The surface has three views:
 
@@ -2284,12 +2288,12 @@ The surface has three views:
   at most 12 per view, sizes remembered per view.
 - **Automations.** ⚡ in the header, A on the canvas, or ⌘K "Automations" slides the automations
   sheet in beside the canvas, in the conversation's frame (one right sheet: opening a conversation
-  from the canvas replaces it). It is a stack, kept in the URL (`#agents/automations/<id>/runs/<run>/<thread>`,
+  from the canvas replaces it). It is a stack, kept in the URL (`/dashboard/agents/automations/<id>/runs/<run>/<thread>`,
   lib/automations-nav.ts): the list, an automation's overview, its builder (which can maximize over
   the canvas) or runs, one run (its threads' cards highlighted on the canvas), and a conversation
   that run started, with Back to the run. Back and Escape go up one level, from the list Escape,
   ⚡ and A close it. docs/code/automations-ui.md has the details.
-- **A conversation.** Clicking a thread opens it in a panel docked beside the canvas (resizable, remembered; on a phone it covers the canvas), its card selected on the canvas. A machine's or project's settings open in the same panel (`#agents/settings/<key>`, from its card), and so do the owner's (`#agents/settings/owner`, the header's gear or ⌘,; "Machine settings", "Owner settings"). Unsaved project settings hold the panel: closing it, or opening anything else (a card, a row, ⌘K), says "Save or discard your changes first" and keeps the edit; Discard throws the edit away and goes on (where the held move was going, else the panel closes), with focus back on what opened the settings. Finished subagents (a done provider subagent, a delegated thread that's done) leave the canvas; their results stay in the parent's transcript, and an orchestrator's chip (on its card and in its header) is a menu of every agent it started, each opening its conversation. The conversation is T3's chat
+- **A conversation.** Clicking a thread opens it in a panel docked beside the canvas (resizable, remembered; on a phone it covers the canvas), its card selected on the canvas. A machine's or project's settings open in the same panel (`/dashboard/agents/settings/<key>`, from its card), and so do the owner's (`/dashboard/agents/settings/owner`, the header's gear or ⌘,; "Machine settings", "Owner settings"). Unsaved project settings hold the panel: closing it, or opening anything else (a card, a row, ⌘K, Back or a dashboard link), says "Save or discard your changes first" and keeps the edit; Discard throws the edit away and goes on (where the held move was going, else the panel closes), with focus back on what opened the settings. Finished subagents (a done provider subagent, a delegated thread that's done) leave the canvas; their results stay in the parent's transcript, and an orchestrator's chip (on its card and in its header) is a menu of every agent it started, each opening its conversation. The conversation is T3's chat
   view (`session.tsx`, `transcript.tsx`, `work-log.tsx`, `composer.tsx`; the grouping is
   `lib/agents-worklog.ts`): a header that is a breadcrumb (the project, the title, T3's status
   pill) with Diff, Terminal and Share and the rest under More; the transcript in a 46 rem column
@@ -2314,7 +2318,7 @@ The surface has three views:
   last used; adding a project is right there), the model picker, permissions, plan and worktree
   from the project's defaults. Enter starts it: the popup closes and the new thread opens in the
   side panel, selected on the canvas. It opens from "New agent" (the surface's header and the
-  header pill), ⌘N or ⌘⇧O (T3's `chat.new` bindings; not in a terminal), `#agents/new`, the + on
+  header pill), ⌘N or ⌘⇧O (T3's `chat.new` bindings; not in a terminal), `/dashboard/agents/new`, the + on
   a machine card (preset to that machine) or a project card (preset to that project). **Drag to
   launch:** the same + is a handle: dragged out of the card it draws a calm dashed accent line
   to the pointer ("New agent here"), and dropped on empty canvas it opens the launcher there for
@@ -2346,7 +2350,7 @@ The surface has three views:
   and honour reduced motion; highlights are a neutral fill and only an "on" state is accent.
 - **The command palette** (T3's CommandPalette; `components/agents/command-palette.tsx`, its
   logic in `command-palette.logic.ts`, T3's ranking in `lib/palette-search.ts`). ⌘K (Ctrl+K)
-  while the agents are showing, in the popup, at `/dashboard/agents` and in the desktop app's
+  while the agents are showing, at `/dashboard/agents` and in the desktop app's
   Agents window, or the search button in their bar. It comes before the dashboard's own ⌘K ("Ask
   roll"), which stays on every page while the agents are closed (⌘J opens them, then ⌘K); a
   terminal keeps Ctrl+K. Before typing: actions ("Orchestrate…", new agent, new agent in a
@@ -2424,7 +2428,7 @@ The surface has three views:
   outside a worktree is offered a fork into one first, and new threads in a roll code project
   start in a worktree (a repository with no commits yet has nothing to branch from: its threads work
   in the project folder until there's a commit).
-- **Phones.** Below 640 px the popup is the whole screen; a conversation's actions fold into its
+- **Phones.** Below 640 px a conversation's actions fold into its
   menu and the diff or a terminal takes the transcript's place; the oldest waiting request sits at
   the bottom of the canvas, answerable with one tap (it folds to one line; the zoom bar moves to the
   top while it shows); a tapped card shows its tools at a finger's size; fitting the canvas keeps cards readable (at
@@ -2503,22 +2507,22 @@ the shell never talks to the relay itself:
 rollDesktop.window                    // "main" | "agents": the window this page is in
 rollDesktop.setStatus({ running, pending: [{ thread, title, request, kind, summary? }], machines? })
 rollDesktop.notify({ title, body?, thread? })
-rollDesktop.onDeepLink((link) => …)   // { kind: "agents" | "thread" | "new" | "connect", … }; returns unsubscribe
-rollDesktop.openAgents(target)        // { kind: "canvas" } | { kind: "thread", thread } | { kind: "new" }
+rollDesktop.onDeepLink((link) => …)   // { kind: "agents" | "thread" | "new" | "settings" | "connect", … }; returns unsubscribe
+rollDesktop.openAgents(target)        // { kind: "canvas" } | { kind: "thread", thread } | { kind: "new" } | { kind: "settings" }
 ```
 
 `apps/dashboard/src/lib/desktop.ts` has the same types (a test keeps them identical). Its
 `useDesktop(data, focus)` is the canvas's one call: it sends the status from the agents store
 whenever the status changes, and opens thread links with `focus("t:<id>")`. Its
 `openAgentsWindow(target)` opens the Agents window from the main window and returns true; in a
-browser, in the Agents window or in an older app it returns false, so the header control shows
-its in-page popup instead. In a browser every helper does nothing.
+browser, in the Agents window or in an older app it returns false, so the control navigates
+to the corresponding agents path. In a browser every helper does nothing.
 
 **Deep links.** `roll://agents`, `roll://agents/thread/<id>`, `roll://agents/new` and
 `roll://agents/connect?code=<user code>` are registered at install (macOS `Info.plist`, Linux
 `x-scheme-handler/roll`, Windows NSIS) and at runtime. They reach the running instance (one
 instance at a time). Agents, thread and new links (and `openAgents`) go to the Agents window. If
-it is closed, it opens on `/dashboard/agents`, `?focus=t:<id>` or `?new`. If it is open, it comes
+it is closed, it opens on `/dashboard/agents`, `/dashboard/agents/<id>`, `/dashboard/agents/settings/owner` or `/dashboard/agents/new`. If it is open, it comes
 to the front and its page gets the link through `onDeepLink` without a reload. While the page is
 still loading, the link waits until the page listens. A page that never listens (one that isn't
 the canvas) gets the link's URL loaded 3 s after it finishes loading. Connect links load the

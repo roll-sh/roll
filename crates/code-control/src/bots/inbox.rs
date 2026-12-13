@@ -134,7 +134,7 @@ impl Code {
             Ok::<_, code_sql::Error>(())
         });
         match done {
-            Ok(()) if woke => self.wake_automations(owner_id),
+            Ok(()) if woke || rows.len() == PAGE as usize => self.wake_automations(owner_id),
             Ok(()) => {}
             Err(e) => tracing::warn!(owner = %owner_id, error = %e, "bots: taking the inbox"),
         }

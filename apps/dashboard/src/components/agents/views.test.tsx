@@ -23,7 +23,7 @@ const entities = [
 
 function setup(services = fakeServices()) {
   const h = agentsHarness({ entities, follow: ["thr_1", "thr_2"] });
-  renderAgents(<AgentsSurface client={h.client} services={services} demo={false} chrome="popup" />, h);
+  renderAgents(<AgentsSurface client={h.client} services={services} demo={false} chrome="dashboard" />, h);
   return { h, services };
 }
 
@@ -101,7 +101,7 @@ describe("moving around the canvas from the keyboard", () => {
   const cardKey = () => (document.activeElement as HTMLElement | null)?.closest<HTMLElement>("[data-card]")?.dataset.key;
   function start() {
     const h = agentsHarness({ entities: [...entities, ...web], follow: ["thr_1", "thr_2"] });
-    renderAgents(<AgentsSurface client={h.client} services={fakeServices()} demo={false} chrome="popup" />, h);
+    renderAgents(<AgentsSurface client={h.client} services={fakeServices()} demo={false} chrome="dashboard" />, h);
   }
 
   it("arrows go from card to card along the tree, Enter opens, Space goes to what's waiting", async () => {
@@ -133,7 +133,7 @@ describe("the display menu", () => {
   it("sets density and what's shown for the view, saved with it", async () => {
     const services = fakeServices();
     const h = agentsHarness({ entities: [...entities, mirrored("thread", thread({ id: "thr_q", title: "Docs pass" }), 8)], follow: ["thr_1", "thr_2"] });
-    renderAgents(<AgentsSurface client={h.client} services={services} demo={false} chrome="popup" />, h);
+    renderAgents(<AgentsSurface client={h.client} services={services} demo={false} chrome="dashboard" />, h);
     const canvas = screen.getByLabelText("Agents canvas");
     expect(canvas).toHaveAttribute("data-density", "comfortable");
     await userEvent.click(screen.getByRole("button", { name: "Display" }));
@@ -161,7 +161,7 @@ describe("loading the agents", () => {
         return { cursor: 0, machines: [], entities: [] };
       },
     });
-    renderAgents(<AgentsSurface client={h.client} services={fakeServices()} demo={false} chrome="popup" />, h);
+    renderAgents(<AgentsSurface client={h.client} services={fakeServices()} demo={false} chrome="dashboard" />, h);
     expect(await screen.findByText(/didn't let the saved token see acme's agents \(403\)/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Use another token" })).toBeInTheDocument();
     refuse = false;

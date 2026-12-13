@@ -346,6 +346,11 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bot_goals", "told", "TEXT NOT NULL DEFAULT '{}'"),
     // The agents a turn's run started, as they were when it ended (§5.13): `[{thread, title, state}]`.
     ("bot_turns", "agents", "TEXT"),
+    // Memory a turn wrote while it held untrusted text (§7.8), until an admin confirms it; what
+    // the turn held (NULL until its prompt is built).
+    ("bot_memory", "untrusted", "INTEGER NOT NULL DEFAULT 0"),
+    ("bot_memory", "confirmed_by", "TEXT"),
+    ("bot_turns", "untrusted", "INTEGER"),
 ];
 
 /// The longest instructions are (16 KiB).

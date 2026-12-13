@@ -106,6 +106,14 @@ const MAX_MERGE_COUNT_EXTRA: usize = 5;
 /// Segment attribute marking segments that contain nested blocks.
 pub const NESTED_ATTR: &str = "roll.nested";
 
+/// How long indexing has been throttled ([`Shard::indexing_throttle`]): since when the
+/// throttle is on (`None`: it's off), and the milliseconds of its earlier periods.
+#[derive(Default)]
+struct ThrottleClock {
+    since: Option<Instant>,
+    millis: u64,
+}
+
 /// Shard settings.
 #[derive(Clone, Debug)]
 pub struct ShardConfig {
@@ -799,8 +807,11 @@ struct Inner {
     converting: AtomicBool,
     /// Elasticsearch's `InternalEngine.IndexThrottle`: while `throttled` (merges can't keep up,
     /// [`Shard::update_throttle`]), index and delete ops take `throttle` one at a time.
+    /// `throttle_clock` is the state (since when, and for how long before); `throttled` mirrors
+    /// it for the write path, which never takes the clock's lock.
     throttle: Mutex<()>,
     throttled: AtomicBool,
+    throttle_clock: Mutex<ThrottleClock>,
     published: RwLock<Searcher>,
     dirty: AtomicBool,
     ram: AtomicUsize,
@@ -1029,6 +1040,7 @@ impl Shard {
             converting: AtomicBool::new(false),
             throttle: Mutex::new(()),
             throttled: AtomicBool::new(false),
+            throttle_clock: Mutex::new(ThrottleClock::default()),
         });
         *inner.weak.lock() = Arc::downgrade(&inner);
         let handle = Some(Arc::new(Handle(Arc::downgrade(&inner))));
@@ -1707,10 +1719,22 @@ impl Shard {
         self.inner.throttled.load(Ordering::Acquire)
     }
 
-    /// Elasticsearch's `InternalEngine.EngineMergeScheduler` (`beforeMerge`/`afterMerge`): with
-    /// more merges in flight (queued or running) than `index.merge.scheduler.max_merge_count`
+    /// Whether indexing is throttled now, and how long it has been in all: Elasticsearch's
+    /// `indexing.is_throttled` and `throttle_time_in_millis`, read together. The time is the
+    /// wall-clock time the throttle was on, the period running now included, whether or not a
+    /// write waited in it (on Elasticsearch 9.5.5 it grows on a throttled shard nobody writes
+    /// to, and stays when the throttle ends). It starts over with the shard.
+    pub fn indexing_throttle(&self) -> (bool, Duration) {
+        let c = self.inner.throttle_clock.lock();
+        let running = c.since.map_or(0, |t| t.elapsed().as_millis() as u64);
+        (c.since.is_some(), Duration::from_millis(c.millis + running))
+    }
+
+    /// Elasticsearch's `InternalEngine.EngineThreadPoolMergeScheduler`: with more merges in
+    /// flight (queued or running) than `index.merge.scheduler.max_merge_count`
     /// (`max_thread_count + 5`), indexing drops to one op at a time ([`Shard::throttle`]) until
-    /// fewer than that are left, so a shard written faster than it merges stops piling up
+    /// no more than that are left (9.5.5 logs "stop throttling indexing" with exactly
+    /// `max_merge_count` in flight), so a shard written faster than it merges stops piling up
     /// segments. Called under the merges lock wherever their count changes. Inline merges
     /// (`merge_threads == 0`) run on the writers themselves and need none.
     fn update_throttle(&self, m: &MergeState) {
@@ -1720,11 +1744,17 @@ impl Shard {
         }
         let max = threads + MAX_MERGE_COUNT_EXTRA;
         let in_flight = m.queue.len() + m.active;
+        let mut clock = self.inner.throttle_clock.lock();
         if in_flight > max {
-            if !self.inner.throttled.swap(true, Ordering::AcqRel) {
+            if clock.since.is_none() {
+                clock.since = Some(Instant::now());
+                self.inner.throttled.store(true, Ordering::Release);
                 tracing::debug!(in_flight, max, "now throttling indexing");
             }
-        } else if in_flight < max && self.inner.throttled.swap(false, Ordering::AcqRel) {
+        } else if let Some(since) = clock.since.take() {
+            // Whole milliseconds a period, as Elasticsearch's counter adds them.
+            clock.millis += since.elapsed().as_millis() as u64;
+            self.inner.throttled.store(false, Ordering::Release);
             tracing::debug!(in_flight, max, "stop throttling indexing");
         }
     }
@@ -3499,18 +3529,21 @@ mod tests {
     }
 
     /// Elasticsearch's indexing throttle: with more merges in flight than `max_merge_count`, an
-    /// index op waits for the one before it; once fewer are left, writers run at once again.
+    /// index op waits for the one before it; once no more than that are left, writers run at once
+    /// again. The time it was on is counted, and kept.
     #[test]
     fn indexing_is_throttled_while_merges_fall_behind() {
         let s = &Shard::open(ShardConfig { merge_threads: 1, ..Default::default() }, body_schema(), Vec::new()).unwrap();
         let max = 1 + MAX_MERGE_COUNT_EXTRA;
         let in_flight = |n: usize| s.update_throttle(&MergeState { active: n, ..Default::default() });
         in_flight(max);
-        assert!(!s.is_throttled());
+        assert_eq!(s.indexing_throttle(), (false, Duration::ZERO));
         in_flight(max + 1);
         assert!(s.is_throttled());
-        in_flight(max);
-        assert!(s.is_throttled(), "throttled until fewer than max_merge_count are in flight");
+        in_flight(max + 2);
+        std::thread::sleep(Duration::from_millis(20));
+        let (on, time) = s.indexing_throttle();
+        assert!(on && time >= Duration::from_millis(20), "the time counts while the throttle is on: {time:?}");
         // One op at a time: while another holds the throttle, an index op waits for it.
         let held = s.inner.throttle.lock();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -3520,8 +3553,17 @@ mod tests {
             drop(held);
             rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
         });
-        in_flight(max - 1);
-        assert!(!s.is_throttled());
+        in_flight(max);
+        assert!(!s.is_throttled(), "throttled until no more than max_merge_count are in flight");
+        // Off: the time stays, and counts on from there when merges fall behind again.
+        let (on, stopped) = s.indexing_throttle();
+        assert!(!on && stopped >= time);
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(s.indexing_throttle(), (false, stopped));
+        in_flight(max + 1);
+        std::thread::sleep(Duration::from_millis(5));
+        in_flight(0);
+        assert!(s.indexing_throttle().1 >= stopped + Duration::from_millis(5));
         // Off again: an index op doesn't wait for the throttle (a timeout, not a hang, if it did).
         let held = s.inner.throttle.lock();
         let (tx, rx) = std::sync::mpsc::channel();

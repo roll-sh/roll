@@ -239,6 +239,14 @@ pub trait GitBackend: Send + Sync {
         Ok(None)
     }
 
+    /// Optional Git-compressed entries for the exact remainder after shared
+    /// and node-local reuse. No header, trailer or bases outside this set.
+    async fn compact_entries(
+        &self, _repo: &str, _objects: &[ObjectId], _lease: &std::sync::Arc<crate::Lease>,
+    ) -> anyhow::Result<Option<tokio::io::Take<tokio::fs::File>>> {
+        Ok(None)
+    }
+
     /// Applies a push. Rejections go in the outcome; `Err` fails the whole push.
     async fn receive(&self, repo: &str, req: ReceiveRequest) -> GitResult<ReceiveOutcome>;
 }

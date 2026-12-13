@@ -24,6 +24,8 @@ ARG DASHBOARD_ASSETS=dashboard-assets-none
 # Where rolld and roll-fetch come from: `rolld` builds them here; `rolld-prebuilt` takes the ones
 # `deploy.sh build` made outside Docker, with its compiler cache (deploy/cloud/.prebuilt/).
 ARG ROLLD_STAGE=rolld
+# A previous fleet image contains only rolld. Its companion contains roll-fetch.
+ARG FETCH_STAGE=rolld-bin
 
 # ── rolld ──
 FROM ${RUST_IMAGE} AS chef
@@ -62,28 +64,37 @@ FROM scratch AS rolld-prebuilt
 COPY deploy/cloud/.prebuilt/rolld deploy/cloud/.prebuilt/roll-fetch /usr/local/bin/
 
 FROM ${ROLLD_STAGE} AS rolld-bin
+FROM ${FETCH_STAGE} AS fetch-bin
 
 # ── roll-fetch: its own small image (no shell needed, root only to write the task's volumes) ──
 FROM debian:trixie-slim AS fetch
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
-COPY --from=rolld-bin /usr/local/bin/roll-fetch /usr/local/bin/roll-fetch
+COPY --link --from=fetch-bin /usr/local/bin/roll-fetch /usr/local/bin/roll-fetch
 CMD ["roll-fetch"]
 
 # ── the dashboard ──
-FROM ${NODE_IMAGE} AS dashboard
+FROM ${NODE_IMAGE} AS dashboard-deps
 WORKDIR /src
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 # The pnpm version the repository pins (`packageManager`).
 RUN npm install -g "$(node -p 'require("./package.json").packageManager')"
 COPY packages packages
 COPY apps/dashboard/package.json apps/dashboard/package.json
+# A standalone deploy must carry all its dependencies outside the build container.
+ENV pnpm_config_enable_global_virtual_store=false
 RUN pnpm install --frozen-lockfile --filter dashboard...
+
+# Package dependencies in parallel with Vite. Keep them in their own image
+# layer so a route edit doesn't repack or upload node_modules.
+FROM dashboard-deps AS dashboard-runtime
+RUN pnpm --filter dashboard deploy --prod --legacy /out
+
+FROM dashboard-deps AS dashboard
 COPY apps/dashboard apps/dashboard
 # The API as browsers reach it, built into the client. The server reaches rolld at ROLL_API_URL.
 ARG VITE_ROLL_API=https://api.roll.sh
-RUN pnpm --filter dashboard build \
- && pnpm --filter dashboard deploy --prod --legacy /out \
- && cp -r apps/dashboard/dist /out/dist
+# History already carries every asset of this build. Ship each chunk once.
+RUN pnpm --filter dashboard build && mv apps/dashboard/dist/client/assets /assets
 
 # ── the dashboard's assets: this build's and the last builds' ──
 # A tab keeps loading chunks of the build it started on, after a deploy too (apps/dashboard/assets.mjs).
@@ -92,11 +103,10 @@ RUN mkdir -p /history/assets /history/builds
 
 FROM ${DASHBOARD_ASSETS} AS dashboard-assets-before
 
-FROM ${NODE_IMAGE} AS dashboard-assets-merge
-COPY --from=dashboard /out /dash
+FROM dashboard AS dashboard-assets-merge
 COPY --from=dashboard-assets-before /history /history
 ARG ROLL_COMMIT=""
-RUN node /dash/assets.mjs keep /dash/dist/client/assets /history "${ROLL_COMMIT:-local}"
+RUN node apps/dashboard/assets.mjs keep /assets /history "${ROLL_COMMIT:-local}"
 
 # Pushed as the next build's DASHBOARD_ASSETS (deploy.sh push).
 FROM scratch AS dashboard-assets
@@ -111,10 +121,12 @@ ADD https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem /etc/roll/
 RUN chmod 755 /etc/roll && chmod 644 /etc/roll/rds-global-bundle.pem \
  && apt-get update && apt-get install -y --no-install-recommends ca-certificates git tini curl && rm -rf /var/lib/apt/lists/* \
  && useradd --system --home /data --create-home --uid 10001 roll
-COPY --from=rolld-bin /usr/local/bin/rolld /usr/local/bin/rolld
-COPY --from=dashboard /out /opt/roll/dashboard
-COPY --from=dashboard-assets /history/assets /opt/roll/dashboard/dist/client/assets
-COPY --from=dashboard-assets /history/builds /opt/roll/dashboard/builds
+COPY --link --from=rolld-bin /usr/local/bin/rolld /usr/local/bin/rolld
+COPY --link --from=dashboard-runtime /out /opt/roll/dashboard
+COPY --link --from=dashboard /src/apps/dashboard/server.mjs /src/apps/dashboard/assets.mjs /opt/roll/dashboard/
+COPY --link --from=dashboard /src/apps/dashboard/dist /opt/roll/dashboard/dist
+COPY --link --from=dashboard-assets /history/assets /opt/roll/dashboard/dist/client/assets
+COPY --link --from=dashboard-assets /history/builds /opt/roll/dashboard/builds
 COPY --chmod=755 deploy/cloud/entrypoint.sh /usr/local/bin/roll-cloud-entrypoint
 COPY --chmod=755 deploy/cloud/health.sh /usr/local/bin/roll-health
 USER roll

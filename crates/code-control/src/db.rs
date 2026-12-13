@@ -637,6 +637,9 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("ci_runs", "runner", "TEXT"),
     ("ci_runs", "runner_name", "TEXT"),
     ("ci_runners", "link_id", "TEXT"),
+    // From before a runner's environments were bound to who let it receive them: such a row's
+    // environments go nowhere until a manager who may reveal them enables it again.
+    ("ci_runner_repos", "secrets_by", "TEXT"),
     // Host connections from before roll noticed a refused token and a token could be replaced.
     ("host_connections", "refused_at", "INTEGER"),
     ("host_connections", "replaced_at", "INTEGER"),
@@ -729,6 +732,9 @@ impl Db {
             c.execute("UPDATE bot_turns SET origin = 'carry_on' WHERE substr(key, 1, 9) = 'carry_on:' AND origin <> 'carry_on'", ())?;
             Ok(())
         })?;
+        // A turn's memory is its repo's, and fenced until an admin confirms it (bots.md §7.8):
+        // what turns wrote before that is untrusted.
+        sql.migrate("bot_memory_turns_fenced", crate::bots::memory::fence_old_turns)?;
         sql.migrate("agent_tokens_need_a_bot", |c| {
             c.execute("DELETE FROM owner_tokens WHERE name LIKE 'agent:%' AND bot_id IS NULL", ())?;
             Ok(())

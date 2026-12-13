@@ -996,7 +996,7 @@ async fn set_hook(State(g): G, Path(id): Path<String>, ext: Extensions, body: ax
     let url = fields.get("url").and_then(Value::as_str).unwrap_or_default().trim().to_string();
     g.check_hook_url(&url).map_err(Error::BadRequest)?;
     let seal = g.settings.seal.clone().ok_or_else(|| Error::BadRequest("hooks aren't on this server (their secrets need ROLL_SECRET_KEY)".into()))?;
-    let secret = hook::new_secret().map_err(Error::Internal)?;
+    let secret = hook::new_secret();
     let sealed = seal.seal(&upstreams::hook_bound(&up.id), &secret).map_err(Error::Internal)?;
     let (a, uid, who) = (g.access.clone(), up.id.clone(), by(&ext));
     let up = blocking(move || a.set_upstream_hook(&uid, Some((&url, &sealed)), &who)).await?;

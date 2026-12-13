@@ -1928,6 +1928,7 @@ should be billed is a pricing decision that is still open.
 ```sh
 pnpm test:search              # scripts/test-search.sh: skips itself when nothing changed
 scripts/test-search.sh --unit # no Docker
+pnpm test:search --docker     # also search-control's suites on Postgres
 ```
 
 `scripts/test-search.sh` builds and lints every `search-*` crate, `rolld` and `roll-cli`, runs
@@ -1951,6 +1952,19 @@ Raise the minimum whenever the count goes up, so it can't silently go back down.
 differential suite against a real Elasticsearch (`crates/search-server/tests/differential.rs`)
 and the client matrix (`tests/search/clients/run.sh`) run when present. CI:
 `.github/workflows/search.yml`, triggered from `ci.yml` when search code changes.
+
+On a fleet the catalog is Postgres, not SQLite, and the tests above run on SQLite. `--docker`
+runs search-control's suites (its unit tests, `tests/cluster.rs` and `tests/control.rs`) again on
+Postgres 18: the script starts a container of its own (`roll-search-test-pg-<pid>`, on 127.0.0.1
+only, removed when the run ends, fails or is interrupted) and sets `ROLL_CODE_TEST_DATABASE` for
+that run alone; each test makes its own schema. The test binaries are the ones the SQLite run
+built, run by the local gates' runner (`scripts/lib/gate.sh`). The Postgres run has a stamp of
+its own: it runs when `crates/search-control`, `crates/code-sql` or `crates/roll-keyring` changed
+since its last green run, whether or not the rest is due, and with `--unit` too
+(`pnpm test:search --unit --docker` is the unit suite and the Postgres run, no compatibility
+checks). Run it after touching search-control's SQL, code-sql or roll-keyring: a spend cap that
+was never applied on a Postgres catalog reached `main` because nothing ran these suites there
+(#2623).
 
 [test-coverage.md](test-coverage.md) maps search's flows to the tests that guard them: every
 `/v1/search` route, MCP tool, `roll search` command and dashboard flow, with the gaps.
@@ -2009,10 +2023,13 @@ on the watchdog's machine, are folded in):
     inference endpoint, up to 120 s) hold no slot while they wait, so tenants with slow
     endpoints of their own hold none another tenant needs
     ([architecture, "Waits on remote services hold no slot"](architecture.md)). A request's CPU
-    is metered; the merges, conversions and refreshes it causes aren't (below). Left:
-    - report the indexing throttle in `_stats` (`indexing.is_throttled`,
-      `throttle_time_in_millis`; both stay false and 0), and measure it on a flood whose merges
-      starve (the benchmark's runs never reached it);
+    is metered; the merges, conversions and refreshes it causes aren't (below). The throttle
+    shows in `_stats` and `_nodes/stats` as in Elasticsearch 9.5.5 (`indexing.is_throttled`,
+    and `throttle_time_in_millis` as the time it has been on). On a flood whose merges starve
+    (one merge thread) it came on after 19-20 s and stayed on for 35-38 s of the 60, with
+    writes about 30% slower meanwhile and the segment count held at 77-118 ([benchmarks, "The
+    indexing throttle on a starved shard"](../benchmarks/search.md#the-indexing-throttle-on-a-starved-shard-2026-12-13)).
+    Left:
     - what keeps the last 0.3-1.3 threads idle in the flood (the clients or the one shard);
   - the runs on S3 (the cold start at 4–10 GiB, the takeover download) wait for S3 credentials
     on the benchmark host (`ROLL_E2E_S3_BUCKET`); a local MinIO doesn't stand in for them;

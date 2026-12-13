@@ -55,7 +55,7 @@ impl User {
 
 pub fn hash_password(password: &str) -> String {
     let mut salt = [0u8; 4];
-    getrandom::fill(&mut salt).expect("random salt");
+    roll_crypto::random(&mut salt);
     hash_with_salt(&salt, password)
 }
 

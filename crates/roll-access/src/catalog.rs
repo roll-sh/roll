@@ -645,6 +645,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/previews/mail/me", "a person's own previews mail settings are their session's (rolld's gate sees it), never a token's"),
     ("/v1/previews/{id}/visit", "a browser session in a team-access preview is a signed-in person's (rolld's gate sees their session), never a token's"),
     ("/v1/apps/services/{id}/environments/{env}/visit", "a browser session in a sign-in-gated environment is a signed-in person's (rolld's gate sees their session), never a token's"),
+    ("/v1/previews/health", "the whole deployment's reseal under its deployment key (counts and a key's id, no value): whether the previous key can go is the operator's question"),
     ("/v1/apps/health", "the whole deployment's reseal under its deployment key (counts and a key's id, no value): whether the previous key can go is the operator's question"),
     ("/v1/apps/services/{id}/environments/{env}/views/{name}", "a view runs a preview's code on copies of its data, shut in: roll previews' plumbing for its flows runs (in process, as the operator), never a token's, and of people only an admin's (who acts as the operator)"),
     ("/v1/apps/services/{id}/github", "roll's GitHub App installations span tenants: connecting a service to one (its tokens fetch any repository the installation sees) is the operator's, as connecting a repo is roll code's admin token's"),
@@ -2746,6 +2747,7 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/documents/{id}", "code", R, one(PG, "document")),
     row("POST", "/v1/code/repos", "code", Act::Body(code_repo_action), create("repo", "full_name")),
     row("GET", "/v1/code/repos/{owner}/{repo}", "code", R, one(REPO, "repo")),
+    row("GET", "/v1/code/repos/{owner}/{repo}/clone-snapshot", "code", R, one(REPO, "repo")).reveals(&["url"]),
     row("PATCH", "/v1/code/repos/{owner}/{repo}", "code", ADMIN, one(REPO, "repo")),
     row("DELETE", "/v1/code/repos/{owner}/{repo}", "code", D, one(REPO, "repo")),
     // A repo moves to another owner (docs/orgs.md, "Transfer"): the repo's admin, and roll code
@@ -2911,6 +2913,9 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/memory", "agents", R, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/memory", "agents", W, one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/bots/{handle}/memory/{id}", "agents", ADMIN, one(&["owner"], "owner")),
+    // Vouching for what a turn remembered while it held outsiders' words (§7.8), or making it
+    // owner-wide: its admins'.
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/memory/{id}/confirm", "agents", ADMIN, one(&["owner"], "owner")),
     // Its audit log is its admins' (§7.7).
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/audit", "agents", ADMIN, one(&["owner"], "owner")),
     // What a bot used this month: its members read it (no message, no transcript).

@@ -157,8 +157,8 @@ const CLAIM_MS: i64 = 30_000;
 const MAX_ATTEMPTS: i64 = 6;
 /// First retry after this, then ×4 (at most 10 minutes).
 const RETRY_BASE_MS: i64 = 2_000;
-/// How often every node looks for due actions.
-const POLL: Duration = Duration::from_secs(5);
+/// Safety poll and cleanup interval.
+const POLL: Duration = code_sql::Worker::SAFETY;
 /// Handled actions are kept this long, so a late redelivery is still recognised.
 const KEEP_MS: i64 = 3 * 24 * 3_600_000;
 /// A connect link works this long.
@@ -492,7 +492,7 @@ pub(crate) fn redirect_uri(code: &Code, platform: Platform) -> String {
 
 /// The dashboard's agents settings, where the install flow ends.
 pub(crate) fn settings_url(code: &Code, query: &str) -> String {
-    format!("{}/dashboard/agents?settings=integrations&{query}", code.config.web_url.trim_end_matches('/'))
+    format!("{}/dashboard/agents/settings/owner?{query}", code.config.web_url.trim_end_matches('/'))
 }
 
 // ── marks: side effects done once ──
@@ -690,7 +690,7 @@ pub(crate) fn record_action(code: &Code, key: &str, install_id: &str, kind: &str
     let id = new_id("cha");
     let now = code_sql::now_ms();
     let until = now + CLAIM_MS;
-    let n = code.db.sql().execute(
+    let n = code.db.sql().execute_waking("roll_chat_actions",
         "INSERT INTO chat_actions (id, key, install_id, kind, payload, state, attempts, next_at, created_at) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?) ON CONFLICT (key) DO NOTHING",
         params![id, key, install_id, kind, payload, until, now],
     )?;
@@ -762,7 +762,7 @@ async fn run_action(code: &Arc<Code>, id: &str, expected: i64) {
     let (state, next, error) = match handled {
         Handled::Again(ms) => {
             let next = now + ms.max(1);
-            match code.db.sql().execute("UPDATE chat_actions SET next_at = ?, attempts = 0, error = NULL WHERE id = ? AND next_at = ?", params![next, id, until]) {
+            match code.db.sql().execute_waking("roll_chat_actions", "UPDATE chat_actions SET next_at = ?, attempts = 0, error = NULL WHERE id = ? AND next_at = ?", params![next, id, until]) {
                 Ok(1) => spawn_action_in(code, id.to_string(), next, ms),
                 Ok(_) => {}
                 Err(e) => tracing::warn!(error = %e, "rescheduling a chat action"),
@@ -783,7 +783,7 @@ async fn run_action(code: &Arc<Code>, id: &str, expected: i64) {
             ("pending", now + delay, Some(why))
         }
     };
-    if let Err(e) = code.db.sql().execute("UPDATE chat_actions SET state = ?, next_at = ?, error = ? WHERE id = ? AND next_at = ?", params![state, next, error, id, until]) {
+    if let Err(e) = code.db.sql().execute_waking("roll_chat_actions", "UPDATE chat_actions SET state = ?, next_at = ?, error = ? WHERE id = ? AND next_at = ?", params![state, next, error, id, until]) {
         tracing::warn!(error = %e, "recording a chat action's outcome");
     }
     // A follower that gave up still leaves its agent conversation ready for the next message.
@@ -792,27 +792,35 @@ async fn run_action(code: &Arc<Code>, id: &str, expected: i64) {
     }
 }
 
-/// Every few seconds on every node: due actions (a node that died holding one, retries), and old
-/// handled ones dropped.
+/// One node recovers actions whose handler died, runs retries and drops old handled actions.
 fn start_worker(code: &Arc<Code>) {
     if tokio::runtime::Handle::try_current().is_err() {
         return;
     }
     let me = Arc::downgrade(code);
+    let mut work = code.db.sql().worker("roll_chat_actions");
     tokio::spawn(async move {
+        let mut cleaned = std::time::Instant::now();
         loop {
-            tokio::time::sleep(POLL).await;
             let Some(code) = me.upgrade() else { return };
-            poll_once(&code).await;
+            let mut delay = POLL;
+            if code.singleton("chat-actions") {
+                if cleaned.elapsed() >= POLL {
+                    cleaned = std::time::Instant::now();
+                    let _ = code.db.sql().execute("DELETE FROM chat_actions WHERE state <> 'pending' AND created_at < ?", [code_sql::now_ms() - KEEP_MS]);
+                }
+                poll_once(&code).await;
+                let next = code.db.sql().query_row("SELECT MIN(next_at) FROM chat_actions WHERE state = 'pending'", (), |r| r.get(0));
+                delay = next.map(|at| code_sql::Worker::delay(at, code_sql::now_ms())).unwrap_or(Duration::from_secs(1));
+            }
+            drop(code);
+            work.wait(delay).await;
         }
     });
 }
 
-/// One pass of the worker (tests call it to skip the wait).
-#[doc(hidden)]
-pub async fn poll_once(code: &Arc<Code>) {
+async fn poll_once(code: &Arc<Code>) {
     let now = code_sql::now_ms();
-    let _ = code.db.sql().execute("DELETE FROM chat_actions WHERE state <> 'pending' AND created_at < ?", [now - KEEP_MS]);
     let due: Vec<(String, i64)> = match code.db.sql().query(
         "SELECT id, next_at FROM chat_actions WHERE state = 'pending' AND next_at <= ? ORDER BY created_at LIMIT 50",
         [now],

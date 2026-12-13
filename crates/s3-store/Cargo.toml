@@ -16,7 +16,6 @@ base64.workspace = true
 bytes.workspace = true
 crc32c.workspace = true
 futures.workspace = true
-getrandom.workspace = true
 hex.workspace = true
 http-body.workspace = true
 pg-storage.workspace = true

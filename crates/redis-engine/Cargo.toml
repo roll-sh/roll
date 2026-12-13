@@ -10,7 +10,6 @@ publish.workspace = true
 roll-crypto.workspace = true
 bytes.workspace = true
 foldhash.workspace = true
-getrandom.workspace = true
 itoa.workspace = true
 parking_lot.workspace = true
 redis-proto.workspace = true

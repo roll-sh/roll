@@ -249,6 +249,7 @@ impl World {
         let resp = self.a.send(Request::get(format!("/v1/code/chat/slack/oauth?code=grant-1&state={state}")).body(Body::empty()).unwrap()).await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         let to = resp.headers()["location"].to_str().unwrap().to_string();
+        assert!(to.contains("/dashboard/agents/settings/owner?"), "{to}");
         assert!(to.contains("connected=Acme"), "{to}");
         let v = self.a.ok_as("GET", "/v1/code/agents/acme/integrations", &self.owner).await;
         v["slack"]["installs"].as_array().unwrap().iter().find(|i| i["team_id"] == team).unwrap()["id"].as_str().unwrap().to_string()
@@ -1250,13 +1251,7 @@ async fn a_slack_mention_of_a_bot_starts_a_turn() {
     let t = turns(&session);
     assert_eq!((t[0].0.as_deref(), t[0].1.contains("@bot look at the login page")), (Some(ada.as_str()), true), "asked as ada: {t:?}");
     let reported = || w.mock.calls_to("chat.postMessage").into_iter().filter(|m| m["thread_ts"] == "1.3").collect::<Vec<_>>();
-    for _ in 0..300 {
-        if !reported().is_empty() {
-            break;
-        }
-        chatops::poll_once(&w.a.code).await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    until("the bot’s report", || !reported().is_empty()).await;
     let report = reported().remove(0);
     let text = report["text"].as_str().unwrap();
     assert!(text.starts_with("*@bot*: ") && text.ends_with("/dashboard/bots/acme/bot"), "{text}");

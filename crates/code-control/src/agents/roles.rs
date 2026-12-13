@@ -39,7 +39,7 @@ fn busy_threads_on(c: &Conn<'_>, owner_id: &str, machine: Option<&str>) -> code_
     let busy = ["starting", "running", "waiting"];
     let like: Vec<String> = busy.iter().map(|s| format!("%\"status\":\"{s}\"%")).collect();
     let rows: Vec<(String, String)> = c.query(
-        "SELECT machine_id, json FROM agent_entities WHERE owner_id = ?1 AND kind = 'thread' AND (?2 IS NULL OR machine_id = ?2) AND (json LIKE ?3 OR json LIKE ?4 OR json LIKE ?5)",
+        "SELECT machine_id, json FROM agent_entities WHERE owner_id = ?1 AND kind = 'thread' AND (CAST(?2 AS TEXT) IS NULL OR machine_id = ?2) AND (json LIKE ?3 OR json LIKE ?4 OR json LIKE ?5)",
         code_sql::params![owner_id, machine, like[0], like[1], like[2]],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -231,7 +231,7 @@ impl Code {
             _ => (format!("{} was {}", m.name, if sandbox { "deleted" } else { "unlinked" }), format!("Its lifetime ended ({}).", lifetime_words(t.lifetime)), NoticeLevel::Info),
         };
         let owner = store::owner_name(self.db.sql(), &m.owner_id).ok().flatten().unwrap_or_default();
-        let link = (step != "gone").then(|| format!("/dashboard/agents?owner={owner}&focus=m:{}", m.id));
+        let link = (step != "gone").then(|| format!("/dashboard/agents/settings/m:{}?owner={owner}", m.id));
         let id = match step {
             "wait" => format!("ntc_exp_{}_{ends}_wait_{}", m.id, if t.waiting.as_deref() == Some(HOSTS_GATEWAY) { "gateway" } else { "threads" }),
             s => format!("ntc_exp_{}_{ends}_{s}", m.id),

@@ -1,12 +1,11 @@
 # roll code agents: design system
 
-The visual system of the agents surface: the popup over every dashboard page, `/dashboard/agents`,
-and the desktop app's Agents window. Everything else in the dashboard follows AGENTS.md's
+The visual system of the agents surface: the dashboard page at `/dashboard/agents` and the desktop app's Agents window. Everything else in the dashboard follows AGENTS.md's
 "Aesthetics" (quiet, flat, no shadows). The agents surface is the one place that has depth,
 because the user asked for it: "better designed than Linear", with T3 Code's look and motion.
 
 The tokens are in `apps/dashboard/src/globals.css`. The surface is scoped by `[data-agents]`
-(on the popup's dialog and on the full-window page). Inside the scope, the shared tokens (`--bg`,
+(on the dashboard page and in the desktop window). Inside the scope, the shared tokens (`--bg`,
 `--panel`, `--line`, `--muted`…) take the agents values, so a plain `bg-panel` or `border-line`
 in an agents component already sits on the right layer. The agents-only tokens are on `:root` too,
 because Base UI popups portal to `<body>`.
@@ -453,7 +452,6 @@ docs/dashboard-polish.md, "Accessibility"). Faint is for disabled text only, whi
 
 | What | How |
 |---|---|
-| popup opening and closing | `PopupFrame` (agents-control.tsx, presence): translateY 10px, scale 0.985 → 1, fade, 260ms on `--ease-drawer`; out the same way over 170ms (`POP_OUT`) however it closes, inert, then unmounts |
 | chrome settling | `.chrome-in`: translateY −4px, fade, 300ms on the drawer curve, 50ms after the sheet |
 | the right sheet (conversation, settings, automations) | one frame (`RightDock`, right-dock.tsx): an in-flow gap grows to the sheet's width with the sheet pinned to its left edge, so the sheet slides in from the window's edge and the canvas narrows in step; 260ms on the drawer curve, the sheet fading in over 200ms. Closing is the same backwards over 260ms on `EASE_LEAVE` (the standard ease-in-out: on an ease-out a closing sheet covered most of the way in 100 ms and read as gone at once), holding its opacity for 100ms before fading, inert meanwhile, then it unmounts |
 | switching what the right sheet shows | the frame stays put; the new pane fades in (and 8px across) over the old one fading out, 200ms on `--ease-out-soft`. Never a second sheet, never an empty frame |

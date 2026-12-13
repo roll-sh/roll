@@ -1,6 +1,6 @@
 /**
  * The owner's agents settings in the side panel (`{ kind: "settings", target: "owner" }`,
- * `#agents/settings/owner`, ⌘,): what follows the user to every device, T3 Code's client settings
+ * `/dashboard/agents/settings/owner`, ⌘,): what follows the user to every device, T3 Code's client settings
  * that roll has a use for (`SettingsPanels.tsx` there: General, Chat, Threads, Keybindings), the
  * way to each machine's own settings, the owner's endpoint profiles (`endpoint-settings.tsx`), the
  * owner's model gateway (`gateway/section.tsx`), the

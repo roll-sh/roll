@@ -1,17 +1,14 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetProjectDialogs } from "@/lib/agents-project-dialogs";
 import { setActiveClient } from "@/lib/agents-client";
 import { agentsSurface, resetAgentsSurface } from "@/lib/agents-surface";
 import { machine, mirrored, project, thread } from "@/test/agents";
 import { agentsHarness, fakeServices, renderAgents, type AgentsHarness } from "@/test/agents-render";
 import { MarkStateProvider } from "../mark-state";
-import { AgentsControl, loadSurface } from "./agents-control";
+import { AgentsRoute } from "@/test/agents-route";
 import { Launcher } from "./new-agent";
-
-// The header loads the canvas lazily (agents-control.tsx): have its code in before a test opens it.
-beforeAll(() => loadSurface(), 30_000);
 
 let conn: { client: AgentsHarness["client"] | null; services: ReturnType<typeof fakeServices> | null; error: string | null } = { client: null, services: null, error: null };
 vi.mock("./use-connection", () => ({ useAgentsConnection: () => conn, useDemoParam: () => false }));
@@ -30,7 +27,7 @@ function surface() {
   conn = { client: h.client, services: fakeServices(), error: null };
   renderAgents(
     <MarkStateProvider>
-      <AgentsControl />
+      <AgentsRoute />
     </MarkStateProvider>,
     h,
   );
@@ -83,10 +80,10 @@ describe("launching from the surface", () => {
     const h = surface();
     await userEvent.keyboard("{Meta>}{Shift>}o{/Shift}{/Meta}");
     expect(agentsSurface.get()).toEqual({ open: true, view: { kind: "new" } });
-    const popup = screen.getByRole("dialog", { name: "Agents" });
+    const page = screen.getByRole("main");
     // The canvas stays under it.
-    expect(within(popup).getByLabelText("Agents canvas")).toBeInTheDocument();
-    await userEvent.type(within(popup).getByRole("textbox", { name: "Message" }), "Add a --json flag{Enter}");
+    expect(within(page).getByLabelText("Agents canvas")).toBeInTheDocument();
+    await userEvent.type(within(page).getByRole("textbox", { name: "Message" }), "Add a --json flag{Enter}");
     await waitFor(() => expect(agentsSurface.get().view).toEqual({ kind: "thread", thread: "thr_new" }));
     expect(commands(h)).toContainEqual(expect.objectContaining({ type: "thread.create", project: "prj_1", prompt: "Add a --json flag" }));
     expect(screen.queryByRole("dialog", { name: "New agent" })).toBeNull();

@@ -1,3 +1,4 @@
+import { Link } from "@/components/link";
 import { HorizonMark, RollMark } from "@roll/brand";
 import { Check, KeyRound, Laptop } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -134,9 +135,9 @@ function Approve({ code }: { code: string }) {
               The machine is signed in to <span className="font-mono">{owner}</span>. Start it with <code className="font-mono">roll agent up</code> and it shows up with
               your agents.
             </p>
-            <a href="#agents" className="text-accent hover:underline">
+            <Link href={`/dashboard/agents?owner=${encodeURIComponent(owner)}`} className="text-accent hover:underline">
               Open your agents
-            </a>
+            </Link>
           </div>
         </div>
       </Panel>

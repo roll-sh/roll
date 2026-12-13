@@ -116,6 +116,12 @@ impl Code {
 
     /// The bot that wrote a changeset between `c`'s base and head, first-parent from its head.
     fn bot_in(&self, r: &RepoRow, c: &Change) -> Option<String> {
+        // Most repos hold no changeset a bot wrote: then there's nothing to walk. Every GitHub
+        // sync checks each open change's blockers, and the walk reads a changeset a step.
+        let any = self.db.sql().query_row("SELECT 1 FROM bot_written WHERE repo_id = ? LIMIT 1", params![r.id], |_| Ok(())).optional();
+        if matches!(any, Ok(None)) {
+            return None;
+        }
         let mut at = self.store.resolve(&r.id, &c.head).ok().flatten()?;
         let base = self.store.resolve(&r.id, &c.base).ok().flatten();
         for _ in 0..WALK {
