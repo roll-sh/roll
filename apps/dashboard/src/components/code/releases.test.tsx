@@ -114,11 +114,11 @@ it("generates notes after what's written", async () => {
 
 const withFile: Release = { ...release, assets: [{ id: "ras_old", name: "a.zip", size: 4, content_type: "application/zip", downloads: 2, created_at: 1, digest: null }] };
 
-/** A file of a name the release has: asked first, then the new one goes up under a name of its
- *  own, the old one goes and the new one takes its name (no moment without the file). */
+/** A file of a name the release has: asked first, then it goes up in the other's place (the server
+ *  swaps them once it's in: no moment without the file, nothing left over). */
 it("replaces a file of the same name once asked", async () => {
   vi.stubGlobal("XMLHttpRequest", FakeXhr);
-  const fetched = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => (init?.method === "PATCH" ? Response.json({ id: "ras_new", name: "a.zip" }) : new Response(null, { status: 204 })));
+  const fetched = vi.spyOn(globalThis, "fetch");
   const changed = vi.fn();
   const { container } = render(<ReleaseCard repo="acme/x" open release={withFile} now={1_700_000_100_000} writer linked={false} onChanged={changed} />);
   fireEvent.change(container.querySelector<HTMLInputElement>('input[type="file"]')!, { target: { files: [new File(["new!"], "a.zip")] } });
@@ -126,12 +126,10 @@ it("replaces a file of the same name once asked", async () => {
   expect(FakeXhr.sent).toHaveLength(0);
   fireEvent.click(screen.getByRole("button", { name: "Replace it" }));
   const up = await vi.waitFor(() => FakeXhr.sent[0] ?? Promise.reject(new Error("not sent")));
-  expect(up.url).toMatch(/assets\?name=\.a\.zip\.[0-9a-f]+$/);
-  up.answer(201, { id: "ras_new", name: ".a.zip.1", size: 4, content_type: "application/zip", downloads: 0, created_at: 2, digest: null });
+  expect(up.url).toContain("/releases/rel_1/assets?name=a.zip&replaces=ras_old");
+  up.answer(201, { id: "ras_new", name: "a.zip", size: 4, content_type: "application/zip", downloads: 0, created_at: 2, digest: null });
   await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(1));
-  const calls = fetched.mock.calls.map(([url, init]) => `${init?.method} ${String(url).split("/assets/")[1]}`);
-  expect(calls).toEqual(["DELETE ras_old", "PATCH ras_new"]);
-  expect(JSON.parse(String(fetched.mock.calls[1][1]?.body))).toEqual({ name: "a.zip" });
+  expect(fetched).not.toHaveBeenCalled();
   fetched.mockRestore();
 });
 
