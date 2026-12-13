@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { SERVICE_NAME, type Service } from "@/lib/apps-api";
 import { functionProblem, makeFunction, SCHEDULED, scheduleProblem, STARTER } from "@/lib/apps-function";
 import { input, primary } from "../ui";
@@ -17,6 +17,7 @@ export function NewFunction({ project, spot, onCreated }: { project: string; spo
   const [schedule, setSchedule] = useState("0 * * * *");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const why = useId();
   const files = [{ path: "index.ts", text: code }];
   const badSchedule = scheduled ? scheduleProblem(schedule) : null;
   const ready = SERVICE_NAME.test(name) && !functionProblem(files) && !badSchedule && !busy;
@@ -47,14 +48,19 @@ export function NewFunction({ project, spot, onCreated }: { project: string; spo
             </button>
           ))}
         </div>
-        {scheduled && <input value={schedule} onChange={(e) => setSchedule(e.target.value)} aria-label="Schedule" aria-invalid={!!badSchedule} title="Five cron fields in UTC (minute hour day month weekday), or @hourly, @daily…" spellCheck={false} className={`${input} !py-1 w-36 font-mono !text-[12px]`} />}
+        {scheduled && <input value={schedule} onChange={(e) => setSchedule(e.target.value)} aria-label="Schedule" aria-invalid={!!badSchedule} aria-describedby={badSchedule ? why : undefined} title="Five cron fields in UTC (minute hour day month weekday), or @hourly, @daily…" spellCheck={false} className={`${input} !py-1 w-36 font-mono !text-[12px]`} />}
       </div>
       <div className="overflow-hidden rounded-lg border border-line bg-panel">
         <div className="border-b border-line px-3 py-1.5 font-mono text-[11.5px] text-muted">index.ts</div>
         <CodeArea value={code} onChange={setCode} onSave={() => void make()} label="index.ts" className="h-[260px]" />
       </div>
+      {badSchedule && (
+        <p id={why} className="text-[11.5px] text-danger">
+          {badSchedule}
+        </p>
+      )}
       <p className="text-[11.5px] leading-relaxed text-muted">
-        {badSchedule ?? (scheduled ? "Each run calls its default export once, in UTC on that schedule; its runs and their output are on its Jobs tab." : "Answers every path with its default export.")} Add files and edit it on its Code tab; each save deploys in seconds.
+        {scheduled ? "Each run calls its default export once, in UTC on that schedule; its runs and their output are on its Jobs tab." : "Answers every path with its default export."} Add files and edit it on its Code tab; each save deploys in seconds.
       </p>
       {error && <p className="rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-[11.5px] text-danger">{error}</p>}
       <button type="button" className={primary} disabled={!ready} onClick={() => void make()}>
