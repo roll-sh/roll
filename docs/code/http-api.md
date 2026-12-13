@@ -329,6 +329,10 @@ POST   /releases/notes {tag, target?, previous?} → {name, body} (writers; noth
        `target`, the default branch) back to `previous`'s tag (the latest published release's other than `tag`'s;
        404 for a tag that isn't one), newest first with who landed each; then what landed without one (at most 50
        named); the people whose first pull request it is; the range. At most 1,000 changesets, saying so past them
+GET    /releases/watch → {watching} · PUT → 204 · DELETE → 204: the signed-in person watching the repo's releases
+       (GitHub's Watch → Releases; anyone who reads the repo; 403 `not_a_person` for a token that isn't a person's).
+       Each release published (made so, or a draft published) writes a `released` inbox row, its subject the
+       release, to each watcher who reads the repo then, never to whoever published it: the 1,000 newest watchers
 POST   /releases {tag, target?: rev /* where a new tag is made: the default branch */, name?, body?,
        draft?, prerelease?} → 201 Release (writers). A tag that doesn't exist is made at `target`
        (404 for a target that isn't one; a draft only remembers it); one that does stays where it is
@@ -837,8 +841,8 @@ POST  /v1/code/changes/{id}/suggestions/apply {threads: (string | {thread, comme
 POST  /v1/code/threads/{id}/apply {comment?} → {change: Change, thread: Thread}
       writers; applies the comment's (default: the latest) suggestion as a new revision and resolves the thread.
       409 when its lines changed since (outdated, or for an older revision); 422 without a suggestion or on the old side
-GET   /v1/code/inbox?all=&done=&unread=&reason=&repo=&before=&before_id=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "review_requested" | "reviewed" | "landed" | "closed" | "failed", read: bool, done: bool,
-      updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work", id, number, title, state}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
+GET   /v1/code/inbox?all=&done=&unread=&reason=&repo=&before=&before_id=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "review_requested" | "reviewed" | "released" | "landed" | "closed" | "failed", read: bool, done: bool,
+      updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work" | "release", id, number /* 0 for a release */, title, state, tag /* a release's */}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
       comment: string | null, muted: bool}]
       a signed-in person's inbox (GitHub's Notifications): one row per pull request or issue, written with what caused it
       (a comment @mentioning them; a comment on a pull request or issue they opened, where they commented before, or on an

@@ -177,6 +177,7 @@ fn reads() -> Vec<(&'static str, String)> {
         repo("/queue"),
         repo("/ci"),
         repo("/stargazers"),
+        repo("/releases/watch"),
         repo("/ci/runs"),
         repo("/ci/runs/{run}"),
         repo("/ci/runs/{run}/log"),
@@ -790,6 +791,9 @@ async fn bad_tokens_are_401_on_every_route() {
         ("DELETE", "/v1/code/owners/acme/follow".into()),
         ("PUT", format!("{R}/star")),
         ("DELETE", format!("{R}/star")),
+        ("GET", format!("{R}/releases/watch")),
+        ("PUT", format!("{R}/releases/watch")),
+        ("DELETE", format!("{R}/releases/watch")),
         ("GET", "/v1/code/owners/acme/ci/usage".into()),
         ("GET", "/v1/code/owners/acme/ci/runners".into()),
     ]);

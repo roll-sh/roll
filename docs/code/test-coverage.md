@@ -72,6 +72,9 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | `POST /v1/code/repos/{owner}/{repo}/releases` | 201, 400, 401, 403, 404, 409 | `contract.rs::releases_tag_publish_and_stay_tagged`, `routes.rs::every_repo_route_follows_the_auth_matrix`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `GET /v1/code/repos/{owner}/{repo}/releases/latest` | 200, 404 | `contract.rs::releases_tag_publish_and_stay_tagged` |
 | `POST /v1/code/repos/{owner}/{repo}/releases/notes` | 200, 400, 401, 403, 404 | `contract.rs::release_notes_list_what_landed_since_the_last_release`, `apps/dashboard/src/components/code/releases.test.tsx` (Generate notes, after what's written), `routes.rs::every_repo_route_follows_the_auth_matrix`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `GET /v1/code/repos/{owner}/{repo}/releases/watch` | 200, 404 | `bots.rs::watched_releases_reach_the_inbox`, `routes.rs::statuses_of_every_route`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `PUT /v1/code/repos/{owner}/{repo}/releases/watch` | 204, 403, 404 | `bots.rs::watched_releases_reach_the_inbox`, `apps/dashboard/src/components/code/watch-releases.test.tsx` (Watch releases on the Releases page), `apps/dashboard/src/components/code/inbox.test.tsx` (a watched release's row opens its page), `routes.rs::statuses_of_every_route`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `DELETE /v1/code/repos/{owner}/{repo}/releases/watch` | 204, 403, 404 | `bots.rs::watched_releases_reach_the_inbox`, `routes.rs::statuses_of_every_route`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `GET /v1/code/repos/{owner}/{repo}/releases/tags/{*tag}` | 200, 404 | `contract.rs::releases_tag_publish_and_stay_tagged` |
 | `PATCH /v1/code/repos/{owner}/{repo}/releases/{id}` | 200, 400, 401, 403, 404 | `contract.rs::releases_tag_publish_and_stay_tagged`, `routes.rs::every_repo_route_follows_the_auth_matrix`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `DELETE /v1/code/repos/{owner}/{repo}/releases/{id}` | 204, 401, 403, 404 | `contract.rs::releases_tag_publish_and_stay_tagged`, `routes.rs::every_repo_route_follows_the_auth_matrix`, `routes.rs::bad_tokens_are_401_on_every_route` |
@@ -197,7 +200,7 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | `POST /v1/code/changes/{id}/threads` | 201, 400, 401, 404, 409 | `review.rs::every_review_route_answers_every_status`, `review.rs::threads_suggestions_and_carry_forward` |
 | `GET /v1/code/changes/{id}/review-status` | 200, 401, 404 | `review.rs::every_review_route_answers_every_status` |
 | `GET /v1/code/review-requests` | 200 | `review.rs::review_requests_and_pending_reviews`, `routes.rs::bad_tokens_are_401_on_every_route` |
-| `GET /v1/code/inbox` | 200, 400 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `bots.rs::review_requests_and_verdicts_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `GET /v1/code/inbox` | 200, 400 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `bots.rs::watched_releases_reach_the_inbox`, `bots.rs::review_requests_and_verdicts_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `GET /v1/code/changes/{id}/mute` | 200, 404 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `PUT /v1/code/changes/{id}/mute` | 204, 403, 404 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `DELETE /v1/code/changes/{id}/mute` | 204, 403, 404 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |

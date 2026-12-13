@@ -2,6 +2,7 @@ import { createFileRoute, useNavigate, useRouter } from "@tanstack/react-router"
 import { Tag } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { ReleaseCard, ReleaseForm } from "@/components/code/releases";
+import { WatchReleases } from "@/components/code/watch-releases";
 import { Link } from "@/components/link";
 import { branchesHref, newReleaseHref, releaseHref, releasesHref } from "@/components/repo/paths";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
@@ -58,11 +59,14 @@ function List({ releases, now }: { releases: Release[]; now: number }) {
         <Link href={branchesHref(full, "tags")} className="inline-flex items-center gap-1.5 text-[13px] text-muted hover:text-fg">
           <Tag className="size-3.5" strokeWidth={1.5} /> Tags
         </Link>
-        {writer && (
-          <Link href={newReleaseHref(full)} className={`${primary} ml-auto`}>
-            Draft a new release
-          </Link>
-        )}
+        <span className="ml-auto flex flex-wrap items-center gap-2">
+          <WatchReleases repo={full} />
+          {writer && (
+            <Link href={newReleaseHref(full)} className={primary}>
+              Draft a new release
+            </Link>
+          )}
+        </span>
       </div>
       {releases.length === 0 ? (
         <div className="rounded-xl border border-line bg-panel px-6 py-12 text-center">
