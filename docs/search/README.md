@@ -51,7 +51,7 @@ pnpm dev                                # dashboard: /dashboard/search
 | `--search-max-time` (`ROLL_SEARCH_MAX_TIME`) | `60`, none on an open daemon | seconds one request that searches may run, all its shards and phases together (node setting `roll.search.max_time`; 0: no cap; compatibility.md "Operations") |
 | `--search-max-clusters-per-person` (`ROLL_SEARCH_MAX_CLUSTERS_PER_PERSON`) | `50` | clusters a signed-in person may own, branches included (0: no cap; the operator and admins aren't capped) |
 | `--search-max-always-on-per-person` (`ROLL_SEARCH_MAX_ALWAYS_ON_PER_PERSON`) | `2` | of those, always-on ones (`idle_timeout_s` 0) (0: no cap) |
-| `--search-reseal-wakes-per-minute` (`ROLL_SEARCH_RESEAL_WAKES_PER_MINUTE`) | `6` | sleeping clusters this node wakes a minute, one after the other, to seal their secrets again after a deployment-key rotation (unbilled; architecture.md, "Key rotation") |
+| `--search-reseal-wakes-per-minute` (`ROLL_SEARCH_RESEAL_WAKES_PER_MINUTE`) | `6` | sleeping clusters this node wakes a minute (at least 1), one after the other, to seal their secrets again after a deployment-key rotation (unbilled; architecture.md, "Key rotation") |
 | `--search-audit-retention-days` (`ROLL_SEARCH_AUDIT_RETENTION_DAYS`) | `7` | how long each cluster's security audit log keeps its entries |
 | `--search-audit-max-mb` (`ROLL_SEARCH_AUDIT_MAX_MB`) | `32` | audit entries kept per cluster, compressed MiB; past it the oldest go |
 | `--search-embed-model` (`ROLL_SEARCH_EMBED_MODEL`) | `e5`              | `off`: the E5 endpoint answers as Elasticsearch without ML nodes (429), and no weights are fetched |

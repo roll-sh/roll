@@ -700,7 +700,9 @@ key is set. Search keeps sealed values in two places, and each gets a pass that 
     cluster does work of its own while it's up. A request, CPU or tokens are billed from the
     metering pass that counts them, so a request that joined the reseal's load goes unbilled for
     at most one metering interval (a minute). A task, job, sync or follower that keeps the cluster
-    loaded is billed from the reseal's end. A spend-capped cluster is woken too, as managing it is.
+    loaded is billed from the reseal's end. So is a load that roll's own background work (the
+    load's reconcile, lease renewal, a memory-budget pass) holds for more than the 2 s the unload
+    waits: billed until it idles out. A spend-capped cluster is woken too, as managing it is.
   - **Sleep again.** Each woken cluster is unloaded again (the instance it woke, capped ones
     included) when nothing used it: no request since it woke or in flight, no task, job, sync,
     run or follower, and no one else holding it. That's checked again once it's closed. Otherwise
@@ -722,8 +724,8 @@ once a node that isn't rotating (on the old key, or with a next key set) may wri
 - That needs a node name that outlives the process. On a fleet it's roll-cluster's node id, which
   is random each start unless `ROLL_NODE_ID` (or `--node-id`) names the node (roll cloud sets it
   to the instance's id). Without one, a node keeps no mark and forgets nothing as it starts, so a
-  restart never re-wakes the fleet. The marks of nodes that were replaced are removed once they're a
-  day old.
+  restart never re-wakes the fleet. A running node refreshes its mark hourly, so a mark over a
+  day old is a replaced node's, whatever key it names, and it's removed.
 - A node of a version from before this that is never restarted (a blue/green replacement drains
   old nodes instead) can still write with the old key after a record was made. The catalog's
   restart has the same gap.
@@ -737,7 +739,8 @@ set. Each alert rule with such a webhook secret counts once.
 While the node is rotating, `resealed` is a count and `catalog` is `"unverified"`: the counts say
 how far the passes got, never that the previous key can go. That becomes the real status once
 roll-keyring's heartbeats let the catalog's pass see nodes still on an older key. `"all"` appears
-only when nothing is to be resealed.
+only when nothing is to be resealed. It's about the key in `key` only: a node that isn't rotating
+reports `"all"` for its own key, so compare `key` with the new key's id.
 
 What it doesn't cover:
 

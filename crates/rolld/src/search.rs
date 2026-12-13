@@ -200,8 +200,8 @@ pub struct SearchArgs {
     /// Sleeping search clusters this node wakes a minute, one after the other, to seal their
     /// secrets again after a deployment-key rotation (unbilled; only with room in its memory
     /// budget; at least 1; docs/search/architecture.md, "Key rotation").
-    #[arg(long = "search-reseal-wakes-per-minute", env = "ROLL_SEARCH_RESEAL_WAKES_PER_MINUTE", default_value_t = 6)]
-    pub search_reseal_wakes_per_minute: usize,
+    #[arg(long = "search-reseal-wakes-per-minute", env = "ROLL_SEARCH_RESEAL_WAKES_PER_MINUTE", default_value_t = 6, value_parser = clap::value_parser!(u32).range(1..))]
+    pub search_reseal_wakes_per_minute: u32,
     /// Days each search cluster's security audit log keeps its entries.
     #[arg(long = "search-audit-retention-days", env = "ROLL_SEARCH_AUDIT_RETENTION_DAYS", default_value_t = 7)]
     pub search_audit_retention_days: u64,
@@ -370,7 +370,7 @@ impl Search {
         cfg.deleted_retention = Duration::from_secs(args.search_deleted_retention_days.saturating_mul(86_400));
         cfg.default_repository = Some(args.search_default_repository.trim().to_string()).filter(|n| !n.is_empty());
         cfg.person_caps = search_control::store::Caps { clusters: args.search_max_clusters_per_person.into(), always_on: args.search_max_always_on_per_person.into() };
-        cfg.reseal_wakes_per_minute = args.search_reseal_wakes_per_minute;
+        cfg.reseal_wakes_per_minute = args.search_reseal_wakes_per_minute as usize;
         if args.search_connectors_allow_private {
             cfg.node_settings.push((search_control::CONNECTORS_ALLOW_PRIVATE.to_string(), "true".to_string()));
         }

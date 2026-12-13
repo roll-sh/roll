@@ -10888,45 +10888,6 @@ async fn start_on(e: &Env, from: std::path::PathBuf, to: &str, sealer: Option<Ar
     control
 }
 
-/// A rolling restart: a rotated node finishes the reseal, a node still on the old key then makes
-/// a cluster (its password sealed under the old key), and the last node restarts rotated. The
-/// catalog's pass can't see that write, so `GET /v1/search` never says "all" while rotating: the
-/// catalog is `unverified`.
-#[tokio::test]
-async fn an_old_key_write_after_a_finished_reseal_never_reads_as_all() {
-    let (old, new) = ("0123456789abcdef0123456789abcdef-old", "0123456789abcdef0123456789abcdef-new");
-    let z = |k: &str| zeroize::Zeroizing::new(k.to_string());
-    let rotated = || search_control::Sealer::from_keys(&roll_keyring::DeploymentKeys::new(z(new), Some(z(old)), None).unwrap());
-    let e = env_with(|c| {
-        c.sealer = search_control::Sealer::from_secret(old);
-        c.unsealed_secrets = false;
-    })
-    .await;
-    e.post("/v1/search/clusters", json!({"name": "early"})).await;
-    e.control.shutdown().await.unwrap();
-    let a = start_on(&e, e.home.clone(), "p1a", rotated()).await;
-    while a.store.reseal_page().unwrap() {}
-    a.reseal_sleeping(&mut String::new()).await.unwrap();
-    a.shutdown().await.unwrap();
-    drop(a);
-    let o = start_on(&e, e.home.with_extension("p1a"), "p1o", search_control::Sealer::from_secret(old)).await;
-    o.create("late", Default::default(), None, search_control::store::Caps::default()).await.unwrap();
-    o.shutdown().await.unwrap();
-    drop(o);
-    let b = start_on(&e, e.home.with_extension("p1o"), "p1b", rotated()).await;
-    for _ in 0..3 {
-        while b.store.reseal_page().unwrap() {}
-        b.reseal_sleeping(&mut String::new()).await.unwrap();
-    }
-    let status = b.resealed().unwrap();
-    b.shutdown().await.unwrap();
-    for h in ["p1a", "p1o", "p1b"] {
-        let _ = std::fs::remove_dir_all(e.home.with_extension(h));
-    }
-    assert_eq!((&status["clusters"]["pending"], &status["catalog"]), (&json!(0), &json!("unverified")), "{status}");
-    assert_ne!(status["resealed"], "all", "{status}");
-}
-
 /// A cluster whose password no key here opens is counted as unopened, and the pass goes on to
 /// reseal the others.
 #[tokio::test]

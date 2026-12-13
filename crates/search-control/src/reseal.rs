@@ -61,6 +61,9 @@ const CLUSTERS_PER_PAGE: i64 = 250;
 /// A failed cluster's first wait before it's tried again, and the longest (ms).
 const RETRY_FIRST_MS: i64 = 60_000;
 const RETRY_MAX_MS: i64 = 3_600_000;
+/// How often a running node refreshes its mark, and the age past which a mark is a replaced node's.
+const MARK_TOUCH: Duration = Duration::from_secs(3600);
+const MARK_KEPT_MS: i64 = 86_400_000;
 
 /// How a catalog column's value is sealed.
 #[derive(Clone, Copy)]
@@ -245,8 +248,9 @@ impl Store {
     }
 
     /// The key node `node` sealed with when it last started, and marks `key` (`<key>@<ms>`, the
-    /// database's clock `now`) as this run's. Other nodes' marks of the same key over a day old go:
-    /// nodes replaced since (a new instance has a new name) leave theirs behind.
+    /// database's clock `now`) as this run's. A running node refreshes its mark hourly
+    /// ([`Store::touch_node_key`]), so other marks over a day old, whatever key they name, are
+    /// those of nodes replaced since (a new instance has a new name): they go.
     pub(crate) fn swap_node_key(&self, node: &str, key: &str, now: i64) -> anyhow::Result<Option<String>> {
         let at = node_mark(node);
         let prefix = node_mark("");
@@ -256,13 +260,19 @@ impl Store {
             x.execute("INSERT INTO search_reseal (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value", code_sql::params![at, mark])?;
             let marks: Vec<(String, String)> = x.query("SELECT key, value FROM search_reseal WHERE key LIKE ?1", code_sql::params![format!("{prefix}%")], |r| Ok((r.get(0)?, r.get(1)?)))?;
             for (k, v) in marks {
-                let old = v.split_once('@').is_some_and(|(kid, ms)| kid == key && ms.parse::<i64>().is_ok_and(|ms| ms < now - 86_400_000));
+                let old = v.split_once('@').is_some_and(|(_, ms)| ms.parse::<i64>().is_ok_and(|ms| ms < now - MARK_KEPT_MS));
                 if k != at && old {
                     x.execute("DELETE FROM search_reseal WHERE key = ?1", code_sql::params![k])?;
                 }
             }
             Ok::<_, code_sql::Error>(was.map(|v| v.split_once('@').map_or(v.clone(), |(k, _)| k.to_string())))
         })?)
+    }
+
+    /// Refreshes node `node`'s mark of key `key` to `now` (the database's clock): it's running.
+    pub(crate) fn touch_node_key(&self, node: &str, key: &str, now: i64) -> anyhow::Result<()> {
+        self.db().write(|x| x.execute("UPDATE search_reseal SET value = ?2 WHERE key = ?1", code_sql::params![node_mark(node), format!("{key}@{now}")]))?;
+        Ok(())
     }
 
     /// Under key `key`: live clusters no load has resealed, deleted ones kept for restoring that
@@ -391,11 +401,18 @@ impl Control {
         if !Keys::of(&self.store).rotating() && rotating.is_none() {
             return;
         }
+        let marked = self.cfg.stable_node_name.then(|| self.cfg.sealer.as_ref().map(|s| s.key_id())).flatten();
         tokio::spawn(async move {
-            let mut after = String::new();
+            let (mut after, mut touched) = (String::new(), std::time::Instant::now());
             loop {
                 tokio::time::sleep(EVERY).await;
                 let Some(c) = me.upgrade() else { return };
+                if let Some(key) = marked.as_deref().filter(|_| touched.elapsed() >= MARK_TOUCH) {
+                    if let Err(e) = c.db_now().and_then(|now| c.store.touch_node_key(&c.cfg.node_name, key, now)) {
+                        tracing::warn!(error = %e, "refreshing the mark of the key this search node seals with failed");
+                    }
+                    touched = std::time::Instant::now();
+                }
                 for _ in 0..PAGES_PER_PASS {
                     match c.store.reseal_page() {
                         Ok(true) => {}
@@ -431,7 +448,7 @@ impl Control {
             } else if !self.wakes.is_deleting(&c.name) && self.wakes_here(&c.name) {
                 // Out of wakes for this pass, or no room without unloading a cluster in use: the
                 // loaded ones further on are still done, and the next pass goes on from here.
-                if woke == self.cfg.reseal_wakes_per_minute || !self.node.wake_fits() {
+                if skipped || woke == self.cfg.reseal_wakes_per_minute || !self.node.wake_fits() {
                     skipped = true;
                     continue;
                 }
@@ -481,5 +498,25 @@ impl Control {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    const DAY: i64 = 86_400_000;
+
+    /// A running node's mark outlives a day (refreshed hourly), so its restart on the same key
+    /// forgets nothing; a replaced node's mark over a day old goes, whatever key it names.
+    #[test]
+    fn a_running_node_keeps_its_mark_and_a_replaced_node_s_goes() {
+        let s = crate::store::Store::memory().unwrap();
+        assert_eq!(s.swap_node_key("a", "K", 1_000).unwrap(), None);
+        assert_eq!(s.swap_node_key("b", "K", 1_000).unwrap(), None);
+        assert_eq!(s.swap_node_key("gone", "OLD", 1_000).unwrap(), None);
+        // b runs on, refreshing its mark; two days later a deploy restarts a, then b.
+        s.touch_node_key("b", "K", 1_000 + 2 * DAY - 3_600_000).unwrap();
+        assert_eq!(s.swap_node_key("a", "K", 1_000 + 2 * DAY).unwrap().as_deref(), Some("K"));
+        assert_eq!(s.swap_node_key("b", "K", 1_000 + 2 * DAY + 60_000).unwrap().as_deref(), Some("K"), "a running node's mark is kept");
+        assert_eq!(s.swap_node_key("gone", "K", 1_000 + 2 * DAY + 120_000).unwrap(), None, "a replaced node's mark of an older key went");
     }
 }
