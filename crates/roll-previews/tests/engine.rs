@@ -89,9 +89,10 @@ async fn a_repo_without_a_preview_section_gets_one_suggested() {
     code.create_owner(&admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
     let package = r#"{"scripts": {"build": "next build", "start": "next start"}, "dependencies": {"next": "15.0.0", "react": "19.0.0"}}"#;
     let configured = "[preview]\nimage = \"node:22\"\nrun = \"node app.js\"\nport = 3000\n";
-    for (name, file, text) in [("web", "package.json", package), ("api", "roll.toml", configured)] {
+    // The same app in both; only `api` says how its previews run it.
+    for (name, files) in [("web", json!({ "package.json": { "content": package } })), ("api", json!({ "package.json": { "content": package }, "roll.toml": { "content": configured } }))] {
         let repo = code.create_repo(&admin, &json!({ "owner": "acme", "name": name })).await.unwrap();
-        code.land_api(&repo, &admin, &serde_json::from_value(json!({ "message": "one", "files": { file: { "content": text } } })).unwrap(), None, false).await.unwrap();
+        code.land_api(&repo, &admin, &serde_json::from_value(json!({ "message": "one", "files": files })).unwrap(), None, false).await.unwrap();
     }
     let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
     let shop = ws.create("", "shop", "", None).unwrap();
@@ -107,7 +108,8 @@ async fn a_repo_without_a_preview_section_gets_one_suggested() {
     let web = of("acme/web");
     let toml = web["toml"].as_str().unwrap_or_else(|| panic!("a suggestion for the Next.js repo: {web}"));
     let spec = code_preview::RollToml::parse(toml).unwrap().preview.expect("a [preview] section");
-    assert!(spec.run.contains("next start") && spec.port > 0 && !spec.image.is_empty(), "{toml}");
+    // Its own scripts, built then started, in the image roll apps builds it from.
+    assert_eq!((spec.image.as_str(), spec.run.as_str(), spec.port), ("node:22-slim", "npm install && npm run build && npm run start", 8080), "{toml}");
     assert_eq!(web["base"], code.store.get_ref(&code.find_repo_following("acme", "web").unwrap().id, "main").unwrap().unwrap().to_string());
     assert_eq!(of("acme/api")["toml"], json!(null), "a repo with a [preview] gets none");
 }
