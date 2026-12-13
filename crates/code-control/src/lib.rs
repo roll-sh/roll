@@ -688,7 +688,7 @@ impl Code {
                 let control = code_sql::Db::connect(&d.url, &d.control_schema, d.options(d.connections))?;
                 // Leases get a small pool of their own, so renewals never queue behind requests.
                 let cluster = match (&config.cluster, &config.cluster_backend) {
-                    (Some(_), ClusterBackend::Database) => Some(code_sql::Db::connect(&d.url, &d.control_schema, d.options(4))?),
+                    (Some(_), ClusterBackend::Database) => Some(code_sql::Db::connect_membership(&d.url, &d.control_schema, d.options(4))?),
                     _ => None,
                 };
                 Code::open_on(config, objects, Databases { store, control, cluster })
