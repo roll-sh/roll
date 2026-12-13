@@ -1727,7 +1727,7 @@ Mute: to follow a pull request you had to comment on it.
   comment after the conversation's people, within the same 100, and of a pull request landing or
   closing as `subscribed` ("A pull request you subscribe to landed").
 
-## The fifteenth review (#REVIEW15)
+## The fifteenth review (#2631)
 
 A read-only review of release files in parts, the release CLI, generated notes, watching
 releases, reviews in the inbox and subscriptions found no authorization leak. It did find these,
