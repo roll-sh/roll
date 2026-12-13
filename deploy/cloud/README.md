@@ -76,8 +76,8 @@
   `postgres 53300: remaining connection slots are reserved` (09:05:33). Each rolld process may hold
   `SystemDbConnections` (7); a swap runs two per node, so three nodes hold 42, the whole budget (50
   less the superuser reserve and PlanetScale's own), and a replacement or a fourth node goes over.
-  Room needs the user: a lower `SystemDbConnections` (a stack update) or a larger `max_connections`
-  at PlanetScale. Why the node went unhealthy first is roll code's to find (requests forwarded to its
+  Room needs the user: `SystemDbConnections=6` (its minimum, a stack update: 36 during a swap,
+  room for one more process) or a larger `max_connections` at PlanetScale. Why the node went unhealthy first is roll code's to find (requests forwarded to its
   owner for repo_3pcmtpfrkyc30t, the large repository of 2026-12-11, filled the other nodes' logs).
 - **A node unhealthy after a swap** (2026-12-13, be099b2b4, issue #2620). It changed only roll
   apps (#2613; apps isn't among roll.sh's products), swapped (08:10 UTC), and then one node failed
