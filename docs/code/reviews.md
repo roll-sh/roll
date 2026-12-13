@@ -95,7 +95,7 @@ reviewer:                        # roll's own reviewer
 ```
 
 `Code::mergeable` adds these blockers: `needs_approval`, `needs_codeowner` (with the owners
-named), `changes_requested`, `unresolved_threads` (when required, outdated threads included) and
+named), `paths_unknown` (too far from the default branch to know its paths, below), `changes_requested`, `unresolved_threads` (when required, outdated threads included) and
 `review_pending`. roll previews' `required` rules add `visual`, `notes`, `release`, `browser` and
 `regressions`: every project's with the repo on its canvas, kept on the repo (never read from
 the change), from a change's first head, whether it has a preview or not, and each at the
@@ -122,6 +122,12 @@ repo (409).
   trailing docs commit can't hide a code change. The merge base is the newest commit both have
   (`git merge-base`): a branch that merged the default branch is compared with what it merged,
   never with where it was first cut.
+  - Looking for it reads at most 5,000 of the branch's own commits. Past that, the paths aren't
+    known and nothing decides on a part of them: no auto-approval applies, and while code owners
+    or auto-approval rules are on, a `paths_unknown` blocker tells the author to merge the default
+    branch into the change. A branch with no history in common with the default branch counts
+    every file its first-parent line adds, when that line is within the walk (`paths_unknown`
+    otherwise). roll secrets' credential check of such a change is unread the same way.
 - **CODEOWNERS** is GitHub's syntax, read from the first of `CODEOWNERS`, `.roll/CODEOWNERS`,
   `.github/CODEOWNERS` and `docs/CODEOWNERS`.
   - The last matching line wins, and a line without owners un-owns its paths.

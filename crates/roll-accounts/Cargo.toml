@@ -17,7 +17,6 @@ axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
 code-sql.workspace = true
-getrandom.workspace = true
 hex.workspace = true
 ipnet.workspace = true
 p521.workspace = true
@@ -39,6 +38,7 @@ x509-parser.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+getrandom.workspace = true
 rcgen.workspace = true
 roll-workspace.workspace = true
 http-body-util.workspace = true

@@ -274,16 +274,31 @@ impl Accounts {
         let id_exp = jwt.claims.get("exp").and_then(Value::as_i64).unwrap_or(now);
         // A provider that rotates refresh tokens gives a new one; one that doesn't keeps the old.
         let refresh = answer["refresh_token"].as_str().filter(|t| token_shaped(t)).map(str::to_string).or(Some(refresh));
+        let started = zeroize::Zeroizing::new(grant.text());
         let renewed = SsoGrant { refresh, id_token: id_token.clone(), id_exp, subject: grant.subject };
         let (a, id, u, c, old) = (self.clone(), session.to_string(), user.to_string(), conn.id.clone(), sealed.to_string());
-        let kept = tokio::task::spawn_blocking(move || -> Result<()> {
-            let new = a.sso_grant_sealer()?.seal(&grant_bound(&id, &u, &c), &renewed.text());
-            a.db.write(|db| db.execute("UPDATE sessions SET sso_grant = ? WHERE id = ? AND sso_grant = ?", params![new, id, old]))?;
-            Ok(())
+        let kept = tokio::task::spawn_blocking(move || -> Result<bool> {
+            let sealer = a.sso_grant_sealer()?;
+            let bound = grant_bound(&id, &u, &c);
+            let new = sealer.seal(&bound, &renewed.text());
+            Ok(a.db.write(|db| {
+                let swap = |was: &str| db.execute("UPDATE sessions SET sso_grant = ? WHERE id = ? AND sso_grant = ?", params![new, id, was]);
+                if swap(&old)? == 1 {
+                    return Ok::<_, code_sql::Error>(true);
+                }
+                // A key rotation's reseal may have sealed the same grant again meanwhile: the
+                // renewal still replaces it (the provider just retired the refresh token it holds).
+                // Anything else is another renewal's, which won.
+                let Some(now) = db.query_row("SELECT sso_grant FROM sessions WHERE id = ?", [id.as_str()], |r| r.get::<_, Option<String>>(0)).optional()?.flatten() else { return Ok(false) };
+                let same = now != old && sealer.open(&bound, &now).and_then(|t| SsoGrant::parse(&t)).is_some_and(|g| g.text() == *started);
+                Ok(same && swap(&now)? == 1)
+            })?)
         })
         .await;
-        if !matches!(kept, Ok(Ok(()))) {
-            tracing::warn!(connection = %conn.id, "accounts: a renewed enterprise sign-in wasn't kept");
+        match kept {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => tracing::warn!(connection = %conn.id, "accounts: a renewed enterprise sign-in wasn't kept: another renewal of it won"),
+            _ => tracing::warn!(connection = %conn.id, "accounts: a renewed enterprise sign-in wasn't kept"),
         }
         Ok(id_token)
     }

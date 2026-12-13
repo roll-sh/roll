@@ -1677,7 +1677,7 @@ CORS headers and showed "roll couldn't be reached".
 - Each part renews the file's hour before the sweep may take it, so a slow upload in parts is
   safe however long it takes, as long as a part arrives each hour.
 
-## `roll code release` (#RELEASE_CLI)
+## `roll code release` (#2603)
 
 GitHub's `gh release` is how CI publishes a build: roll had no command for releases, so a script
 had to call the API with curl, and nothing checked a download's bytes.

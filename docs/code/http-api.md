@@ -41,7 +41,10 @@ GET /v1/code → {storage, git_url /* the base of clone URLs: the web app's addr
                 sealed again with the new key (`src/reseal.rs`): its database's, and what the sandbox
                 backend keeps outside it (Fargate's kept envs in S3); "all" once a pass under the current
                 key finished over both with every value opened, so roll code no longer needs the previous
-                key; else how many it sealed again so far. `unopened`: values no key opens (a key dropped too soon).
+                key; else how many it sealed again so far. Every node writes a heartbeat each minute
+                saying which key it seals with, and "all" needs passes that started after every node on
+                the old key stopped being live (5 minutes after its last heartbeat; docs/secrets.md, "Key
+                rotation"). `unopened`: values no key opens (a key dropped too soon).
                 null without ROLL_SECRET_KEY.
 
 GET /v1/code/names/{owner}/{repo} → same shape, for a repo name within an owner
@@ -457,7 +460,8 @@ Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, tit
            review: ReviewSummary /* see Reviews */,
            created_at, updated_at}
 Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "settings" /* queue repos: the default branch's roll.toml can't be used, the queue holds */
-                   | "ci" /* queue repos: roll couldn't run the queue's checks lately; holds the queue, keeps no change out of line */ | "needs_approval" | "needs_codeowner" | "changes_requested"
+                   | "ci" /* queue repos: roll couldn't run the queue's checks lately; holds the queue, keeps no change out of line */ | "needs_approval" | "needs_codeowner"
+                   | "paths_unknown" /* too far from the default branch (5,000 of its own commits) to know its paths, while code owners or auto-approval are on: merge the default branch into it */ | "changes_requested"
                    | "unresolved_threads" | "review_pending" | "review_required"
                    | "visual" /* its preview's pages differ from main's, or a flow failed where main's didn't, and nobody accepted them (visual_review = "required") */
                    | "bot_authored" /* a bot wrote a changeset of it: a person with write access approves it at its current revision (Bots) */

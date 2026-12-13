@@ -22,7 +22,6 @@ code-sql.workspace = true
 diffy.workspace = true
 flate2.workspace = true
 futures.workspace = true
-getrandom.workspace = true
 hex.workspace = true
 humantime.workspace = true
 hyper.workspace = true

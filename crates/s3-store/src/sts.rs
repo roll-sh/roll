@@ -690,7 +690,7 @@ struct SessionKeys {
 impl KeyEntry {
     fn new(id: u32, now: i64) -> Result<Self> {
         let mut k = [0u8; 32];
-        getrandom::fill(&mut k).map_err(|e| StoreError::internal(format!("randomness: {e}")))?;
+        roll_crypto::random(&mut k);
         let key = hex::encode(k);
         k.zeroize();
         Ok(Self { id, key, created_at: now })
@@ -729,7 +729,7 @@ pub(crate) fn seal(kid: u32, master: &[u8; 32], claims: &[u8]) -> String {
     let mut header = [0u8; HEADER];
     header[0] = VERSION;
     header[1..5].copy_from_slice(&kid.to_be_bytes());
-    getrandom::fill(&mut header[5..]).expect("os randomness");
+    roll_crypto::random(&mut header[5..]);
     let mut k = subkey(master, &header[5..21]);
     let cipher = Aes256Gcm::new(&k);
     k.zeroize();

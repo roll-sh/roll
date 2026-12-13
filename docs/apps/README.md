@@ -1287,13 +1287,10 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   any key but the current one opens, every node's reseal seals each kept value again with the
   current key, deployments' copies, logins, targets and links included (`reseal.rs`), and `GET
   /v1/apps/health` (`roll apps health`) says `"resealed": "all"` once a pass finished with
-  every value opened, so the previous key or the key file can go
-  (`api.rs::a_rotated_key_reseals_what_apps_keeps_so_the_previous_key_can_go`). On more than
-  one node, don't drop `ROLL_SECRET_KEY_PREVIOUS` (or the key file) on `"all"` yet: during a
-  rolling restart a node not yet restarted still seals new writes with the old key, and the
-  finished pass is stored per key and never runs again, so a node restarted later reads that same
-  `"all"` without a fresh pass. That waits for roll secrets' fix to the shared
-  `roll_keyring::reseal`. On a single node `"all"` is safe. Never
+  every value opened, so the previous key or the key file can go (and the pass started after
+  every node on the old key stopped being live: each node writes a heartbeat a minute, live for 5
+  minutes after; docs/secrets.md, "Key rotation")
+  (`api.rs::a_rotated_key_reseals_what_apps_keeps_so_the_previous_key_can_go`). Never
   logged, and never in a `RunTask` or `StartBuild` request (a task's come from its
   own environment file, a build's from its own Secrets Manager secret, each deleted once read; an
   environment file a node died before deleting is swept by any node every ten minutes once it's

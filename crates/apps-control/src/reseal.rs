@@ -12,7 +12,7 @@
 //! an older key opens, no next key is set).
 
 use super::*;
-use roll_keyring::reseal::{Column, Status, Sweep};
+use roll_keyring::reseal::{Column, Heartbeat, Status, Sweep};
 
 /// What [`Store::resealed`] says of the current key.
 pub type Resealed = Status;
@@ -83,18 +83,32 @@ impl Store {
         Sweep { sealer: &self.sealer, columns: COLUMNS, table: "state", prefix: "apps:reseal" }
     }
 
+    /// This node's heartbeat, which says which key it seals with: started with the store, on
+    /// every node, rotating or not (roll-keyring's "Nodes still on the old key").
+    pub(crate) fn start_heartbeat(db: &Db, sealer: &Sealer) -> Heartbeat {
+        Heartbeat::start(db.clone(), "state", "apps:reseal", sealer)
+    }
+
+    /// Tests: every node's heartbeat as if it stopped a window ago.
+    #[doc(hidden)]
+    pub fn backdate_reseal_heartbeats(&self) -> Result<()> {
+        self.write(|c| Ok(roll_keyring::reseal::backdate_heartbeats(c, "state", "apps:reseal")?))
+    }
+
     /// The reseal's state under the current key.
     pub fn resealed(&self) -> Result<Resealed> {
-        Ok(self.db.read(|c| self.sweep().status(c))?)
+        let now = self.db.now_ms()?;
+        Ok(self.db.read(|c| self.sweep().status_at(c, now))?)
     }
 
     /// One page of the reseal: `false` once a pass under the current key is finished (or none
-    /// is needed). Every node may call it; each page is one write.
+    /// is needed, or one waits for nodes on the old key). Every node may call it; each page is one
+    /// write.
     pub fn reseal_page(&self) -> Result<bool> {
         if !self.sealer.rotating() {
             return Ok(false);
         }
-        let now = code_sql::now_ms();
+        let now = self.db.now_ms()?;
         self.write(|c| Ok(self.sweep().page(c, now)?))
     }
 }
