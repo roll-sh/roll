@@ -361,6 +361,10 @@ impl StreamRow {
     }
 }
 
+/// What a change reads of the target it changes: its URL, sealed headers, `exact`, streams and
+/// encoding.
+type Kept = (String, Option<String>, i64, String, Option<String>);
+
 /// What a URL shows in an answer: its origin and path, never its query (it may hold a key).
 fn shown(url: &str) -> String {
     match url::Url::parse(url) {
@@ -476,7 +480,7 @@ impl Control {
         let (cid, name, made_by, cluster) = (c.id.clone(), target.to_string(), made_by.to_string(), c.name.clone());
         let start_minute = now_s - now_s.rem_euclid(60) - 60;
         self.store.db().write(move |x| {
-            let kept: Option<(String, Option<String>, i64, String, Option<String>)> = x
+            let kept: Option<Kept> = x
                 .query_row("SELECT url, headers, exact, streams, encoding FROM search_export_targets WHERE cluster_id = ?1 AND name = ?2", params![cid, name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
                 .optional()?;
             let had = kept.is_some();
