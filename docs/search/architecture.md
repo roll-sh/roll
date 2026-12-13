@@ -737,8 +737,8 @@ key is set. Search keeps sealed values in two places, and each gets a pass that 
     - No room for one cluster doesn't hold up the others: the pass goes on to the sleeping ones
       there's room for while it has wakes left, and it still reseals the loaded clusters further
       on. The next pass goes on from the first cluster left.
-    - A whole page (250) of the node's clusters with room for none moves the pass on to the next
-      page. They come round again.
+    - A page (250) of the node's clusters with room for none moves the pass on to the next page,
+      or back to the first at the catalog's end. They come round again.
     - A cluster larger than the room the node ever has free waits for its own next load, which
       reseals it. Until then it's `pending`.
     - The pace is at least 1.

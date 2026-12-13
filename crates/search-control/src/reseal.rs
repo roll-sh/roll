@@ -461,11 +461,13 @@ impl Control {
                 after.clone_from(&c.id);
             }
         }
-        match (left, full, page.last()) {
-            // A whole page of this node's with room for none (out of wakes it would have woken
-            // one): the clusters after it get their turn, and these come round again.
-            (true, true, Some(last)) if woke == 0 => after.clone_from(&last.id),
-            (false, false, _) => after.clear(),
+        match (left, page.last()) {
+            // The catalog's end: from the start again.
+            (false, _) if !full => after.clear(),
+            // Room for none of this node's here (out of wakes, it would have woken one): the
+            // clusters after these get their turn, or the first ones again at the catalog's end.
+            (true, Some(last)) if woke == 0 && full => after.clone_from(&last.id),
+            (true, _) if woke == 0 => after.clear(),
             _ => {}
         }
         Ok(())
@@ -525,10 +527,12 @@ impl Control {
             Ok(_) if always_on => {}
             Ok(l) => {
                 let mut asleep = self.node.unload_if_unused(&l).await;
+                // As the instance has it now: the cap may have lifted while it was up.
+                let capped = l.spec().spend_capped.is_some();
                 drop(l);
                 // At its cap, what came up with it that isn't the scheduler's (a follower's reads,
                 // a restore going on) ends as the cap's own pass ends it: it unloads.
-                if !asleep && c.spend_capped_at.is_some() {
+                if !asleep && capped {
                     asleep = self.node.unload(&c.name).await;
                 }
                 if !asleep {
