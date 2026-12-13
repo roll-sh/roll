@@ -31,7 +31,7 @@ fn git(dir: &Path) -> Command {
         .stderr(Stdio::null())
         // Git otherwise maps the entire inflated input pack on 64-bit nodes.
         .args(["-c", "core.packedGitLimit=64m", "-c", "core.packedGitWindowSize=16m"])
-        .args(["-c", "core.deltaBaseCacheLimit=32m", "-c", "pack.deltaCacheSize=32m", "-c", "pack.threads=2"]);
+        .args(["-c", "core.deltaBaseCacheLimit=32m", "-c", "pack.deltaCacheSize=32m", "-c", "pack.threads=1"]);
     cmd
 }
 
@@ -156,7 +156,7 @@ impl Code {
             .args([
                 "pack-objects",
                 "--quiet",
-                "--threads=2",
+                "--threads=1",
                 "--window-memory=32m",
                 "--depth=50",
                 "--no-reuse-object",
@@ -210,5 +210,5 @@ impl Code {
 }
 
 fn index(dir: &Path) -> anyhow::Result<Child> {
-    Ok(git(dir).args(["index-pack", "--stdin", "--threads=2"]).stdin(Stdio::piped()).spawn()?)
+    Ok(git(dir).args(["index-pack", "--stdin", "--threads=1"]).stdin(Stdio::piped()).spawn()?)
 }
