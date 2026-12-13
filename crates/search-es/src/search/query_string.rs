@@ -870,7 +870,7 @@ impl Parser<'_, '_> {
                 let q = self.each_field(field.as_deref(), &mut |ctx, f| {
                     // OpenSearch 3.x normalizes the regex with the text field's analyzer
                     // (`/UPPERCASE/` finds `uppercase`); Elasticsearch keeps it as written.
-                    let value = match ctx.analysis_field(f) {
+                    let value = match ctx.indexed_field(f) {
                         Some(fi) if crate::opensearch::active() && fi.kind.is_text() => match fi.query_analyzer() {
                             Some(a) => a.normalize(&r),
                             None => r.clone(),
@@ -997,7 +997,7 @@ impl Parser<'_, '_> {
             let pattern = raw.to_string();
             let is_prefix = pattern.ends_with('*') && !pattern[..pattern.len() - 1].contains(['*', '?']);
             return self.each_field(field, &mut |ctx, f| {
-                let fi = ctx.analysis_field(f);
+                let fi = ctx.indexed_field(f);
                 let norm = |s: &str| -> String {
                     match fi.as_ref().and_then(|fi| fi.query_analyzer().cloned()) {
                         Some(a) if fi.as_ref().is_some_and(|x| x.kind.is_text()) => a.normalize(s),
@@ -1023,7 +1023,7 @@ impl Parser<'_, '_> {
                 }
             };
             return self.each_field(field, &mut |ctx, f| {
-                let fi = ctx.analysis_field(f);
+                let fi = ctx.indexed_field(f);
                 let t = match fi.as_ref().and_then(|fi| fi.query_analyzer().cloned()) {
                     Some(a) if fi.as_ref().is_some_and(|x| x.kind.is_text()) => a.normalize(&term),
                     _ => term.clone(),
@@ -1516,7 +1516,7 @@ impl Simple<'_, '_> {
 
     fn prefix(&self, t: &str) -> EsResult<Option<QueryRef>> {
         self.per_field(&mut |name| {
-            let fi = self.ctx.analysis_field(name);
+            let fi = self.ctx.indexed_field(name);
             let p = match fi.as_ref().and_then(|f| f.query_analyzer().cloned()) {
                 Some(a) if fi.as_ref().is_some_and(|x| x.kind.is_text()) => a.normalize(t),
                 _ => t.to_string(),
@@ -1530,7 +1530,7 @@ impl Simple<'_, '_> {
 
     fn fuzzy_query(&self, t: &str, edits: u8) -> EsResult<Option<QueryRef>> {
         self.per_field(&mut |name| {
-            let fi = self.ctx.analysis_field(name);
+            let fi = self.ctx.indexed_field(name);
             let v = match fi.as_ref().and_then(|f| f.query_analyzer().cloned()) {
                 Some(a) if fi.as_ref().is_some_and(|x| x.kind.is_text()) => a.normalize(t),
                 _ => t.to_string(),

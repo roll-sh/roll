@@ -464,11 +464,13 @@ impl<'a> QueryCtx<'a> {
         f
     }
 
-    /// The indexed field under `name`, for a caller that reads only its analysis (a term's
-    /// normalizer) and then builds its query by the name, through [`Self::to_query`],
-    /// [`Self::prefix_query`] or [`Self::wildcard_query`]: those evaluate a runtime field of the
-    /// name or note it ([`Self::note_runtime_only`]), which a lookup here doesn't.
-    pub fn analysis_field(&self, name: &str) -> Option<Arc<FieldInfo>> {
+    /// The indexed field under `name`, for a caller that only looks at it (a term's
+    /// normalizer, whether it is a `constant_keyword`) and concludes nothing from its absence:
+    /// the query is still built by the name, through [`Self::to_query`],
+    /// [`Self::prefix_query`] or [`Self::wildcard_query`], which evaluate a runtime field of
+    /// the name or note it ([`Self::note_runtime_only`]). A lookup here notes nothing, so a
+    /// caller that takes a missing field for unmapped asks [`Self::field`].
+    pub fn indexed_field(&self, name: &str) -> Option<Arc<FieldInfo>> {
         self.table.get(name).cloned().or_else(|| self.table.keyed(name))
     }
 

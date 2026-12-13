@@ -1,340 +1,513 @@
 {
-  "description": "document level security: a role's query on the mapping's runtime fields runs their scripts (term-level and match queries, a composite's sub-field, field patterns, a script query, a script reading _source), in searches, counts and gets; a request's runtime field never reaches it",
-  "steps": [
+  "description" : "document level security: a role's query on the mapping's runtime fields runs their scripts (term-level and match queries, a composite's sub-field, field patterns, a script query, a script reading _source), in searches, counts and gets; a request's runtime field never reaches it",
+  "steps" : [
     {
-      "req": "PUT /esm-dlsrt",
-      "body": {
-        "settings": {
-          "index": {
-            "number_of_shards": 1
+      "req" : "PUT /esm-dlsrt",
+      "body" : {
+        "settings" : {
+          "index" : {
+            "number_of_shards" : 1
           }
         },
-        "mappings": {
-          "properties": {
-            "tenant": {
-              "type": "keyword"
+        "mappings" : {
+          "properties" : {
+            "tenant" : {
+              "type" : "keyword"
             },
-            "note": {
-              "type": "keyword"
+            "note" : {
+              "type" : "keyword"
             },
-            "obj": {
-              "type": "object",
-              "enabled": false
+            "obj" : {
+              "type" : "object",
+              "enabled" : false
             }
           },
-          "runtime": {
-            "hid": {
-              "type": "keyword",
-              "script": {
-                "source": "emit(doc['note'].value == 'b-only' ? 'yes' : 'no')"
+          "runtime" : {
+            "hid" : {
+              "type" : "keyword",
+              "script" : {
+                "source" : "emit(doc['note'].value == 'b-only' ? 'yes' : 'no')"
               }
             },
-            "nos": {
-              "type": "keyword"
+            "nos" : {
+              "type" : "keyword"
             },
-            "src": {
-              "type": "keyword",
-              "script": {
-                "source": "emit(params._source.obj.secret)"
+            "src" : {
+              "type" : "keyword",
+              "script" : {
+                "source" : "emit(params._source.obj.secret)"
               }
             },
-            "comp": {
-              "type": "composite",
-              "script": {
-                "source": "emit(['flag': doc['note'].value == 'b-only' ? 'yes' : 'no'])"
+            "comp" : {
+              "type" : "composite",
+              "script" : {
+                "source" : "emit(['flag': doc['note'].value == 'b-only' ? 'yes' : 'no'])"
               },
-              "fields": {
-                "flag": {
-                  "type": "keyword"
+              "fields" : {
+                "flag" : {
+                  "type" : "keyword"
                 }
               }
             }
           }
         }
+      },
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true,
+        "shards_acknowledged" : true,
+        "index" : "esm-dlsrt"
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /esm-dlsrt/_doc/a?refresh=true",
-      "body": {
-        "tenant": "a",
-        "note": "a-only",
-        "nos": "keep",
-        "obj": {
-          "secret": "mission"
+      "req" : "PUT /esm-dlsrt/_doc/a?refresh=true",
+      "body" : {
+        "tenant" : "a",
+        "note" : "a-only",
+        "nos" : "keep",
+        "obj" : {
+          "secret" : "mission"
         }
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-dlsrt",
+        "_id" : "a",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 0,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /esm-dlsrt/_doc/b?refresh=true",
-      "body": {
-        "tenant": "b",
-        "note": "b-only",
-        "nos": "drop",
-        "obj": {
-          "secret": "common"
+      "req" : "PUT /esm-dlsrt/_doc/b?refresh=true",
+      "body" : {
+        "tenant" : "b",
+        "note" : "b-only",
+        "nos" : "drop",
+        "obj" : {
+          "secret" : "common"
         }
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-dlsrt",
+        "_id" : "b",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 1,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/role/esm-dlsrt-term",
-      "body": {
-        "indices": [
+      "req" : "PUT /_security/role/esm-dlsrt-term",
+      "body" : {
+        "indices" : [
           {
-            "names": [
+            "names" : [
               "esm-dlsrt"
             ],
-            "privileges": [
+            "privileges" : [
               "read"
             ],
-            "query": {
-              "term": {
-                "hid": "no"
+            "query" : {
+              "term" : {
+                "hid" : "no"
               }
             }
           }
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/user/esm-dlsrt-term",
-      "body": {
-        "password": "esm-dlsrt-password-1",
-        "roles": [
+      "req" : "PUT /_security/user/esm-dlsrt-term",
+      "body" : {
+        "password" : "esm-dlsrt-password-1",
+        "roles" : [
           "esm-dlsrt-term"
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/role/esm-dlsrt-neg",
-      "body": {
-        "indices": [
+      "req" : "PUT /_security/role/esm-dlsrt-neg",
+      "body" : {
+        "indices" : [
           {
-            "names": [
+            "names" : [
               "esm-dlsrt"
             ],
-            "privileges": [
+            "privileges" : [
               "read"
             ],
-            "query": {
-              "bool": {
-                "must_not": {
-                  "term": {
-                    "hid": "yes"
+            "query" : {
+              "bool" : {
+                "must_not" : {
+                  "term" : {
+                    "hid" : "yes"
                   }
                 }
               }
             }
           }
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/user/esm-dlsrt-neg",
-      "body": {
-        "password": "esm-dlsrt-password-1",
-        "roles": [
+      "req" : "PUT /_security/user/esm-dlsrt-neg",
+      "body" : {
+        "password" : "esm-dlsrt-password-1",
+        "roles" : [
           "esm-dlsrt-neg"
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/role/esm-dlsrt-noscript",
-      "body": {
-        "indices": [
+      "req" : "PUT /_security/role/esm-dlsrt-noscript",
+      "body" : {
+        "indices" : [
           {
-            "names": [
+            "names" : [
               "esm-dlsrt"
             ],
-            "privileges": [
+            "privileges" : [
               "read"
             ],
-            "query": {
-              "term": {
-                "nos": "keep"
+            "query" : {
+              "term" : {
+                "nos" : "keep"
               }
             }
           }
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/user/esm-dlsrt-noscript",
-      "body": {
-        "password": "esm-dlsrt-password-1",
-        "roles": [
+      "req" : "PUT /_security/user/esm-dlsrt-noscript",
+      "body" : {
+        "password" : "esm-dlsrt-password-1",
+        "roles" : [
           "esm-dlsrt-noscript"
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/role/esm-dlsrt-comp",
-      "body": {
-        "indices": [
+      "req" : "PUT /_security/role/esm-dlsrt-comp",
+      "body" : {
+        "indices" : [
           {
-            "names": [
+            "names" : [
               "esm-dlsrt"
             ],
-            "privileges": [
+            "privileges" : [
               "read"
             ],
-            "query": {
-              "bool": {
-                "must_not": {
-                  "term": {
-                    "comp.flag": "yes"
+            "query" : {
+              "bool" : {
+                "must_not" : {
+                  "term" : {
+                    "comp.flag" : "yes"
                   }
                 }
               }
             }
           }
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/user/esm-dlsrt-comp",
-      "body": {
-        "password": "esm-dlsrt-password-1",
-        "roles": [
+      "req" : "PUT /_security/user/esm-dlsrt-comp",
+      "body" : {
+        "password" : "esm-dlsrt-password-1",
+        "roles" : [
           "esm-dlsrt-comp"
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/role/esm-dlsrt-compexists",
-      "body": {
-        "indices": [
+      "req" : "PUT /_security/role/esm-dlsrt-compexists",
+      "body" : {
+        "indices" : [
           {
-            "names": [
+            "names" : [
               "esm-dlsrt"
             ],
-            "privileges": [
+            "privileges" : [
               "read"
             ],
-            "query": {
-              "bool": {
-                "must_not": {
-                  "exists": {
-                    "field": "comp.flag"
+            "query" : {
+              "bool" : {
+                "must_not" : {
+                  "exists" : {
+                    "field" : "comp.flag"
                   }
                 }
               }
             }
           }
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/user/esm-dlsrt-compexists",
-      "body": {
-        "password": "esm-dlsrt-password-1",
-        "roles": [
+      "req" : "PUT /_security/user/esm-dlsrt-compexists",
+      "body" : {
+        "password" : "esm-dlsrt-password-1",
+        "roles" : [
           "esm-dlsrt-compexists"
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/role/esm-dlsrt-exists",
-      "body": {
-        "indices": [
+      "req" : "PUT /_security/role/esm-dlsrt-exists",
+      "body" : {
+        "indices" : [
           {
-            "names": [
+            "names" : [
               "esm-dlsrt"
             ],
-            "privileges": [
+            "privileges" : [
               "read"
             ],
-            "query": {
-              "exists": {
-                "field": "hid"
+            "query" : {
+              "exists" : {
+                "field" : "hid"
               }
             }
           }
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/user/esm-dlsrt-exists",
-      "body": {
-        "password": "esm-dlsrt-password-1",
-        "roles": [
+      "req" : "PUT /_security/user/esm-dlsrt-exists",
+      "body" : {
+        "password" : "esm-dlsrt-password-1",
+        "roles" : [
           "esm-dlsrt-exists"
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/role/esm-dlsrt-range",
-      "body": {
-        "indices": [
+      "req" : "PUT /_security/role/esm-dlsrt-range",
+      "body" : {
+        "indices" : [
           {
-            "names": [
+            "names" : [
               "esm-dlsrt"
             ],
-            "privileges": [
+            "privileges" : [
               "read"
             ],
-            "query": {
-              "range": {
-                "hid": {
-                  "lte": "no"
+            "query" : {
+              "range" : {
+                "hid" : {
+                  "lte" : "no"
                 }
               }
             }
           }
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/user/esm-dlsrt-range",
-      "body": {
-        "password": "esm-dlsrt-password-1",
-        "roles": [
+      "req" : "PUT /_security/user/esm-dlsrt-range",
+      "body" : {
+        "password" : "esm-dlsrt-password-1",
+        "roles" : [
           "esm-dlsrt-range"
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/role/esm-dlsrt-prefix",
-      "body": {
-        "indices": [
+      "req" : "PUT /_security/role/esm-dlsrt-prefix",
+      "body" : {
+        "indices" : [
           {
-            "names": [
+            "names" : [
               "esm-dlsrt"
             ],
-            "privileges": [
+            "privileges" : [
               "read"
             ],
-            "query": {
-              "prefix": {
-                "hid": "n"
+            "query" : {
+              "prefix" : {
+                "hid" : "n"
               }
             }
           }
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/user/esm-dlsrt-prefix",
-      "body": {
-        "password": "esm-dlsrt-password-1",
-        "roles": [
+      "req" : "PUT /_security/user/esm-dlsrt-prefix",
+      "body" : {
+        "password" : "esm-dlsrt-password-1",
+        "roles" : [
           "esm-dlsrt-prefix"
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/role/esm-dlsrt-terms",
-      "body": {
-        "indices": [
+      "req" : "PUT /_security/role/esm-dlsrt-terms",
+      "body" : {
+        "indices" : [
           {
-            "names": [
+            "names" : [
               "esm-dlsrt"
             ],
-            "privileges": [
+            "privileges" : [
               "read"
             ],
-            "query": {
-              "terms": {
-                "hid": [
+            "query" : {
+              "terms" : {
+                "hid" : [
                   "no",
                   "zzz"
                 ]
@@ -342,125 +515,189 @@
             }
           }
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/user/esm-dlsrt-terms",
-      "body": {
-        "password": "esm-dlsrt-password-1",
-        "roles": [
+      "req" : "PUT /_security/user/esm-dlsrt-terms",
+      "body" : {
+        "password" : "esm-dlsrt-password-1",
+        "roles" : [
           "esm-dlsrt-terms"
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/role/esm-dlsrt-wildcard",
-      "body": {
-        "indices": [
+      "req" : "PUT /_security/role/esm-dlsrt-wildcard",
+      "body" : {
+        "indices" : [
           {
-            "names": [
+            "names" : [
               "esm-dlsrt"
             ],
-            "privileges": [
+            "privileges" : [
               "read"
             ],
-            "query": {
-              "wildcard": {
-                "hid": "n*"
+            "query" : {
+              "wildcard" : {
+                "hid" : "n*"
               }
             }
           }
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/user/esm-dlsrt-wildcard",
-      "body": {
-        "password": "esm-dlsrt-password-1",
-        "roles": [
+      "req" : "PUT /_security/user/esm-dlsrt-wildcard",
+      "body" : {
+        "password" : "esm-dlsrt-password-1",
+        "roles" : [
           "esm-dlsrt-wildcard"
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/role/esm-dlsrt-match",
-      "body": {
-        "indices": [
+      "req" : "PUT /_security/role/esm-dlsrt-match",
+      "body" : {
+        "indices" : [
           {
-            "names": [
+            "names" : [
               "esm-dlsrt"
             ],
-            "privileges": [
+            "privileges" : [
               "read"
             ],
-            "query": {
-              "match": {
-                "hid": "no"
+            "query" : {
+              "match" : {
+                "hid" : "no"
               }
             }
           }
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/user/esm-dlsrt-match",
-      "body": {
-        "password": "esm-dlsrt-password-1",
-        "roles": [
+      "req" : "PUT /_security/user/esm-dlsrt-match",
+      "body" : {
+        "password" : "esm-dlsrt-password-1",
+        "roles" : [
           "esm-dlsrt-match"
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/role/esm-dlsrt-qsall",
-      "body": {
-        "indices": [
+      "req" : "PUT /_security/role/esm-dlsrt-qsall",
+      "body" : {
+        "indices" : [
           {
-            "names": [
+            "names" : [
               "esm-dlsrt"
             ],
-            "privileges": [
+            "privileges" : [
               "read"
             ],
-            "query": {
-              "bool": {
-                "must_not": {
-                  "query_string": {
-                    "query": "yes"
+            "query" : {
+              "bool" : {
+                "must_not" : {
+                  "query_string" : {
+                    "query" : "yes"
                   }
                 }
               }
             }
           }
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/user/esm-dlsrt-qsall",
-      "body": {
-        "password": "esm-dlsrt-password-1",
-        "roles": [
+      "req" : "PUT /_security/user/esm-dlsrt-qsall",
+      "body" : {
+        "password" : "esm-dlsrt-password-1",
+        "roles" : [
           "esm-dlsrt-qsall"
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/role/esm-dlsrt-qsfields",
-      "body": {
-        "indices": [
+      "req" : "PUT /_security/role/esm-dlsrt-qsfields",
+      "body" : {
+        "indices" : [
           {
-            "names": [
+            "names" : [
               "esm-dlsrt"
             ],
-            "privileges": [
+            "privileges" : [
               "read"
             ],
-            "query": {
-              "bool": {
-                "must_not": {
-                  "query_string": {
-                    "query": "yes",
-                    "fields": [
+            "query" : {
+              "bool" : {
+                "must_not" : {
+                  "query_string" : {
+                    "query" : "yes",
+                    "fields" : [
                       "comp.*"
                     ]
                   }
@@ -469,34 +706,50 @@
             }
           }
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/user/esm-dlsrt-qsfields",
-      "body": {
-        "password": "esm-dlsrt-password-1",
-        "roles": [
+      "req" : "PUT /_security/user/esm-dlsrt-qsfields",
+      "body" : {
+        "password" : "esm-dlsrt-password-1",
+        "roles" : [
           "esm-dlsrt-qsfields"
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/role/esm-dlsrt-mm",
-      "body": {
-        "indices": [
+      "req" : "PUT /_security/role/esm-dlsrt-mm",
+      "body" : {
+        "indices" : [
           {
-            "names": [
+            "names" : [
               "esm-dlsrt"
             ],
-            "privileges": [
+            "privileges" : [
               "read"
             ],
-            "query": {
-              "bool": {
-                "must_not": {
-                  "multi_match": {
-                    "query": "yes",
-                    "fields": [
+            "query" : {
+              "bool" : {
+                "must_not" : {
+                  "multi_match" : {
+                    "query" : "yes",
+                    "fields" : [
                       "hid",
                       "comp.flag"
                     ]
@@ -506,34 +759,50 @@
             }
           }
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/user/esm-dlsrt-mm",
-      "body": {
-        "password": "esm-dlsrt-password-1",
-        "roles": [
+      "req" : "PUT /_security/user/esm-dlsrt-mm",
+      "body" : {
+        "password" : "esm-dlsrt-password-1",
+        "roles" : [
           "esm-dlsrt-mm"
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/role/esm-dlsrt-sqs",
-      "body": {
-        "indices": [
+      "req" : "PUT /_security/role/esm-dlsrt-sqs",
+      "body" : {
+        "indices" : [
           {
-            "names": [
+            "names" : [
               "esm-dlsrt"
             ],
-            "privileges": [
+            "privileges" : [
               "read"
             ],
-            "query": {
-              "bool": {
-                "must_not": {
-                  "simple_query_string": {
-                    "query": "yes",
-                    "fields": [
+            "query" : {
+              "bool" : {
+                "must_not" : {
+                  "simple_query_string" : {
+                    "query" : "yes",
+                    "fields" : [
                       "hid"
                     ]
                   }
@@ -542,747 +811,1735 @@
             }
           }
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/user/esm-dlsrt-sqs",
-      "body": {
-        "password": "esm-dlsrt-password-1",
-        "roles": [
+      "req" : "PUT /_security/user/esm-dlsrt-sqs",
+      "body" : {
+        "password" : "esm-dlsrt-password-1",
+        "roles" : [
           "esm-dlsrt-sqs"
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/role/esm-dlsrt-script",
-      "body": {
-        "indices": [
+      "req" : "PUT /_security/role/esm-dlsrt-script",
+      "body" : {
+        "indices" : [
           {
-            "names": [
+            "names" : [
               "esm-dlsrt"
             ],
-            "privileges": [
+            "privileges" : [
               "read"
             ],
-            "query": {
-              "script": {
-                "script": {
-                  "source": "doc['hid'].value == 'no'"
+            "query" : {
+              "script" : {
+                "script" : {
+                  "source" : "doc['hid'].value == 'no'"
                 }
               }
             }
           }
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/user/esm-dlsrt-script",
-      "body": {
-        "password": "esm-dlsrt-password-1",
-        "roles": [
+      "req" : "PUT /_security/user/esm-dlsrt-script",
+      "body" : {
+        "password" : "esm-dlsrt-password-1",
+        "roles" : [
           "esm-dlsrt-script"
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/role/esm-dlsrt-source",
-      "body": {
-        "indices": [
+      "req" : "PUT /_security/role/esm-dlsrt-source",
+      "body" : {
+        "indices" : [
           {
-            "names": [
+            "names" : [
               "esm-dlsrt"
             ],
-            "privileges": [
+            "privileges" : [
               "read"
             ],
-            "query": {
-              "term": {
-                "src": "mission"
+            "query" : {
+              "term" : {
+                "src" : "mission"
               }
             }
           }
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "PUT /_security/user/esm-dlsrt-source",
-      "body": {
-        "password": "esm-dlsrt-password-1",
-        "roles": [
+      "req" : "PUT /_security/user/esm-dlsrt-source",
+      "body" : {
+        "password" : "esm-dlsrt-password-1",
+        "roles" : [
           "esm-dlsrt-source"
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXRlcm06ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
+      "req" : "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXRlcm06ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
       },
-      "body": {
-        "query": {
-          "match_all": {}
+      "body" : {
+        "query" : {
+          "match_all" : { }
         },
-        "sort": [
+        "sort" : [
           "note"
         ]
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_count?filter_path=count",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXRlcm06ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXRlcm06ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXRlcm06ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
-      }
-    },
-    {
-      "req": "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LW5lZzplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
       },
-      "body": {
-        "query": {
-          "match_all": {}
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_count?filter_path=count",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXRlcm06ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
+      },
+      "status" : 200,
+      "response" : {
+        "count" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXRlcm06ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
+      },
+      "status" : 200,
+      "response" : {
+        "_id" : "a",
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXRlcm06ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
+      },
+      "status" : 404,
+      "response" : {
+        "_id" : "b",
+        "found" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LW5lZzplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
         },
-        "sort": [
+        "sort" : [
           "note"
         ]
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_count?filter_path=count",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LW5lZzplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LW5lZzplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LW5lZzplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
-      }
-    },
-    {
-      "req": "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LW5vc2NyaXB0OmVzbS1kbHNydC1wYXNzd29yZC0x"
       },
-      "body": {
-        "query": {
-          "match_all": {}
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_count?filter_path=count",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LW5lZzplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "status" : 200,
+      "response" : {
+        "count" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LW5lZzplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "status" : 200,
+      "response" : {
+        "_id" : "a",
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LW5lZzplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "status" : 404,
+      "response" : {
+        "_id" : "b",
+        "found" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LW5vc2NyaXB0OmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
         },
-        "sort": [
+        "sort" : [
           "note"
         ]
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_count?filter_path=count",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LW5vc2NyaXB0OmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LW5vc2NyaXB0OmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LW5vc2NyaXB0OmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LWNvbXA6ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
       },
-      "body": {
-        "query": {
-          "match_all": {}
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_count?filter_path=count",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LW5vc2NyaXB0OmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 200,
+      "response" : {
+        "count" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LW5vc2NyaXB0OmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 200,
+      "response" : {
+        "_id" : "a",
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LW5vc2NyaXB0OmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 404,
+      "response" : {
+        "_id" : "b",
+        "found" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LWNvbXA6ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
         },
-        "sort": [
+        "sort" : [
           "note"
         ]
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_count?filter_path=count",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LWNvbXA6ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LWNvbXA6ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LWNvbXA6ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
-      }
-    },
-    {
-      "req": "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LWNvbXBleGlzdHM6ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
       },
-      "body": {
-        "query": {
-          "match_all": {}
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_count?filter_path=count",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LWNvbXA6ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
+      },
+      "status" : 200,
+      "response" : {
+        "count" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LWNvbXA6ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
+      },
+      "status" : 200,
+      "response" : {
+        "_id" : "a",
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LWNvbXA6ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
+      },
+      "status" : 404,
+      "response" : {
+        "_id" : "b",
+        "found" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LWNvbXBleGlzdHM6ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
         },
-        "sort": [
+        "sort" : [
           "note"
         ]
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_count?filter_path=count",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LWNvbXBleGlzdHM6ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LWNvbXBleGlzdHM6ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LWNvbXBleGlzdHM6ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
-      }
-    },
-    {
-      "req": "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LWV4aXN0czplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
       },
-      "body": {
-        "query": {
-          "match_all": {}
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0,
+            "relation" : "eq"
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_count?filter_path=count",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LWNvbXBleGlzdHM6ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
+      },
+      "status" : 200,
+      "response" : {
+        "count" : 0
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LWNvbXBleGlzdHM6ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
+      },
+      "status" : 404,
+      "response" : {
+        "_id" : "a",
+        "found" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LWNvbXBleGlzdHM6ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
+      },
+      "status" : 404,
+      "response" : {
+        "_id" : "b",
+        "found" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LWV4aXN0czplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
         },
-        "sort": [
+        "sort" : [
           "note"
         ]
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_count?filter_path=count",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LWV4aXN0czplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LWV4aXN0czplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LWV4aXN0czplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
-      }
-    },
-    {
-      "req": "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXJhbmdlOmVzbS1kbHNydC1wYXNzd29yZC0x"
       },
-      "body": {
-        "query": {
-          "match_all": {}
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 2,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            },
+            {
+              "_id" : "b"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_count?filter_path=count",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LWV4aXN0czplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "status" : 200,
+      "response" : {
+        "count" : 2
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LWV4aXN0czplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "status" : 200,
+      "response" : {
+        "_id" : "a",
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LWV4aXN0czplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "status" : 200,
+      "response" : {
+        "_id" : "b",
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXJhbmdlOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
         },
-        "sort": [
+        "sort" : [
           "note"
         ]
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_count?filter_path=count",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXJhbmdlOmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXJhbmdlOmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXJhbmdlOmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXByZWZpeDplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
       },
-      "body": {
-        "query": {
-          "match_all": {}
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_count?filter_path=count",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXJhbmdlOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 200,
+      "response" : {
+        "count" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXJhbmdlOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 200,
+      "response" : {
+        "_id" : "a",
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXJhbmdlOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 404,
+      "response" : {
+        "_id" : "b",
+        "found" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXByZWZpeDplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
         },
-        "sort": [
+        "sort" : [
           "note"
         ]
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_count?filter_path=count",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXByZWZpeDplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXByZWZpeDplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXByZWZpeDplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
-      }
-    },
-    {
-      "req": "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXRlcm1zOmVzbS1kbHNydC1wYXNzd29yZC0x"
       },
-      "body": {
-        "query": {
-          "match_all": {}
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_count?filter_path=count",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXByZWZpeDplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "status" : 200,
+      "response" : {
+        "count" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXByZWZpeDplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "status" : 200,
+      "response" : {
+        "_id" : "a",
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXByZWZpeDplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "status" : 404,
+      "response" : {
+        "_id" : "b",
+        "found" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXRlcm1zOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
         },
-        "sort": [
+        "sort" : [
           "note"
         ]
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_count?filter_path=count",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXRlcm1zOmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXRlcm1zOmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXRlcm1zOmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXdpbGRjYXJkOmVzbS1kbHNydC1wYXNzd29yZC0x"
       },
-      "body": {
-        "query": {
-          "match_all": {}
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_count?filter_path=count",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXRlcm1zOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 200,
+      "response" : {
+        "count" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXRlcm1zOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 200,
+      "response" : {
+        "_id" : "a",
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXRlcm1zOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 404,
+      "response" : {
+        "_id" : "b",
+        "found" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXdpbGRjYXJkOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
         },
-        "sort": [
+        "sort" : [
           "note"
         ]
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_count?filter_path=count",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXdpbGRjYXJkOmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXdpbGRjYXJkOmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXdpbGRjYXJkOmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LW1hdGNoOmVzbS1kbHNydC1wYXNzd29yZC0x"
       },
-      "body": {
-        "query": {
-          "match_all": {}
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_count?filter_path=count",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXdpbGRjYXJkOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 200,
+      "response" : {
+        "count" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXdpbGRjYXJkOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 200,
+      "response" : {
+        "_id" : "a",
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXdpbGRjYXJkOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 404,
+      "response" : {
+        "_id" : "b",
+        "found" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LW1hdGNoOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
         },
-        "sort": [
+        "sort" : [
           "note"
         ]
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_count?filter_path=count",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LW1hdGNoOmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LW1hdGNoOmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LW1hdGNoOmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXFzYWxsOmVzbS1kbHNydC1wYXNzd29yZC0x"
       },
-      "body": {
-        "query": {
-          "match_all": {}
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_count?filter_path=count",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LW1hdGNoOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 200,
+      "response" : {
+        "count" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LW1hdGNoOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 200,
+      "response" : {
+        "_id" : "a",
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LW1hdGNoOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 404,
+      "response" : {
+        "_id" : "b",
+        "found" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXFzYWxsOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
         },
-        "sort": [
+        "sort" : [
           "note"
         ]
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_count?filter_path=count",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXFzYWxsOmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXFzYWxsOmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXFzYWxsOmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXFzZmllbGRzOmVzbS1kbHNydC1wYXNzd29yZC0x"
       },
-      "body": {
-        "query": {
-          "match_all": {}
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_count?filter_path=count",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXFzYWxsOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 200,
+      "response" : {
+        "count" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXFzYWxsOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 200,
+      "response" : {
+        "_id" : "a",
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXFzYWxsOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 404,
+      "response" : {
+        "_id" : "b",
+        "found" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXFzZmllbGRzOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
         },
-        "sort": [
+        "sort" : [
           "note"
         ]
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_count?filter_path=count",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXFzZmllbGRzOmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXFzZmllbGRzOmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXFzZmllbGRzOmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LW1tOmVzbS1kbHNydC1wYXNzd29yZC0x"
       },
-      "body": {
-        "query": {
-          "match_all": {}
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_count?filter_path=count",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXFzZmllbGRzOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 200,
+      "response" : {
+        "count" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXFzZmllbGRzOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 200,
+      "response" : {
+        "_id" : "a",
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXFzZmllbGRzOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 404,
+      "response" : {
+        "_id" : "b",
+        "found" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LW1tOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
         },
-        "sort": [
+        "sort" : [
           "note"
         ]
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_count?filter_path=count",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LW1tOmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LW1tOmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LW1tOmVzbS1kbHNydC1wYXNzd29yZC0x"
-      }
-    },
-    {
-      "req": "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXNxczplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
       },
-      "body": {
-        "query": {
-          "match_all": {}
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_count?filter_path=count",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LW1tOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 200,
+      "response" : {
+        "count" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LW1tOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 200,
+      "response" : {
+        "_id" : "a",
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LW1tOmVzbS1kbHNydC1wYXNzd29yZC0x"
+      },
+      "status" : 404,
+      "response" : {
+        "_id" : "b",
+        "found" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXNxczplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
         },
-        "sort": [
+        "sort" : [
           "note"
         ]
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_count?filter_path=count",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXNxczplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXNxczplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXNxczplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
-      }
-    },
-    {
-      "req": "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXNjcmlwdDplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
       },
-      "body": {
-        "query": {
-          "match_all": {}
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_count?filter_path=count",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXNxczplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "status" : 200,
+      "response" : {
+        "count" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXNxczplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "status" : 200,
+      "response" : {
+        "_id" : "a",
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXNxczplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "status" : 404,
+      "response" : {
+        "_id" : "b",
+        "found" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXNjcmlwdDplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
         },
-        "sort": [
+        "sort" : [
           "note"
         ]
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_count?filter_path=count",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXNjcmlwdDplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXNjcmlwdDplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXNjcmlwdDplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
-      }
-    },
-    {
-      "req": "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXNvdXJjZTplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
       },
-      "body": {
-        "query": {
-          "match_all": {}
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_count?filter_path=count",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXNjcmlwdDplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "status" : 200,
+      "response" : {
+        "count" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXNjcmlwdDplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "status" : 200,
+      "response" : {
+        "_id" : "a",
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXNjcmlwdDplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "status" : 404,
+      "response" : {
+        "_id" : "b",
+        "found" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXNvdXJjZTplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
         },
-        "sort": [
+        "sort" : [
           "note"
         ]
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_count?filter_path=count",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXNvdXJjZTplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXNvdXJjZTplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
-      }
-    },
-    {
-      "req": "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXNvdXJjZTplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
-      }
-    },
-    {
-      "req": "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
-      "headers": {
-        "Authorization": "Basic ZXNtLWRsc3J0LXRlcm06ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
       },
-      "body": {
-        "runtime_mappings": {
-          "hid": {
-            "type": "keyword",
-            "script": {
-              "source": "emit('no')"
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_count?filter_path=count",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXNvdXJjZTplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "status" : 200,
+      "response" : {
+        "count" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/a?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXNvdXJjZTplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "status" : 200,
+      "response" : {
+        "_id" : "a",
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-dlsrt/_doc/b?filter_path=_id,found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXNvdXJjZTplc20tZGxzcnQtcGFzc3dvcmQtMQ=="
+      },
+      "status" : 404,
+      "response" : {
+        "_id" : "b",
+        "found" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-dlsrt/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLWRsc3J0LXRlcm06ZXNtLWRsc3J0LXBhc3N3b3JkLTE="
+      },
+      "body" : {
+        "runtime_mappings" : {
+          "hid" : {
+            "type" : "keyword",
+            "script" : {
+              "source" : "emit('no')"
             }
           }
         },
-        "query": {
-          "match_all": {}
+        "query" : {
+          "match_all" : { }
         },
-        "sort": [
+        "sort" : [
           "note"
         ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
       }
     },
     {
-      "req": "DELETE /_security/user/esm-dlsrt-term"
+      "req" : "DELETE /_security/user/esm-dlsrt-term",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/role/esm-dlsrt-term"
+      "req" : "DELETE /_security/role/esm-dlsrt-term",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/user/esm-dlsrt-neg"
+      "req" : "DELETE /_security/user/esm-dlsrt-neg",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/role/esm-dlsrt-neg"
+      "req" : "DELETE /_security/role/esm-dlsrt-neg",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/user/esm-dlsrt-noscript"
+      "req" : "DELETE /_security/user/esm-dlsrt-noscript",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/role/esm-dlsrt-noscript"
+      "req" : "DELETE /_security/role/esm-dlsrt-noscript",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/user/esm-dlsrt-comp"
+      "req" : "DELETE /_security/user/esm-dlsrt-comp",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/role/esm-dlsrt-comp"
+      "req" : "DELETE /_security/role/esm-dlsrt-comp",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/user/esm-dlsrt-compexists"
+      "req" : "DELETE /_security/user/esm-dlsrt-compexists",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/role/esm-dlsrt-compexists"
+      "req" : "DELETE /_security/role/esm-dlsrt-compexists",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/user/esm-dlsrt-exists"
+      "req" : "DELETE /_security/user/esm-dlsrt-exists",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/role/esm-dlsrt-exists"
+      "req" : "DELETE /_security/role/esm-dlsrt-exists",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/user/esm-dlsrt-range"
+      "req" : "DELETE /_security/user/esm-dlsrt-range",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/role/esm-dlsrt-range"
+      "req" : "DELETE /_security/role/esm-dlsrt-range",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/user/esm-dlsrt-prefix"
+      "req" : "DELETE /_security/user/esm-dlsrt-prefix",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/role/esm-dlsrt-prefix"
+      "req" : "DELETE /_security/role/esm-dlsrt-prefix",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/user/esm-dlsrt-terms"
+      "req" : "DELETE /_security/user/esm-dlsrt-terms",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/role/esm-dlsrt-terms"
+      "req" : "DELETE /_security/role/esm-dlsrt-terms",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/user/esm-dlsrt-wildcard"
+      "req" : "DELETE /_security/user/esm-dlsrt-wildcard",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/role/esm-dlsrt-wildcard"
+      "req" : "DELETE /_security/role/esm-dlsrt-wildcard",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/user/esm-dlsrt-match"
+      "req" : "DELETE /_security/user/esm-dlsrt-match",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/role/esm-dlsrt-match"
+      "req" : "DELETE /_security/role/esm-dlsrt-match",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/user/esm-dlsrt-qsall"
+      "req" : "DELETE /_security/user/esm-dlsrt-qsall",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/role/esm-dlsrt-qsall"
+      "req" : "DELETE /_security/role/esm-dlsrt-qsall",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/user/esm-dlsrt-qsfields"
+      "req" : "DELETE /_security/user/esm-dlsrt-qsfields",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/role/esm-dlsrt-qsfields"
+      "req" : "DELETE /_security/role/esm-dlsrt-qsfields",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/user/esm-dlsrt-mm"
+      "req" : "DELETE /_security/user/esm-dlsrt-mm",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/role/esm-dlsrt-mm"
+      "req" : "DELETE /_security/role/esm-dlsrt-mm",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/user/esm-dlsrt-sqs"
+      "req" : "DELETE /_security/user/esm-dlsrt-sqs",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/role/esm-dlsrt-sqs"
+      "req" : "DELETE /_security/role/esm-dlsrt-sqs",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/user/esm-dlsrt-script"
+      "req" : "DELETE /_security/user/esm-dlsrt-script",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/role/esm-dlsrt-script"
+      "req" : "DELETE /_security/role/esm-dlsrt-script",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/user/esm-dlsrt-source"
+      "req" : "DELETE /_security/user/esm-dlsrt-source",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /_security/role/esm-dlsrt-source"
+      "req" : "DELETE /_security/role/esm-dlsrt-source",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     },
     {
-      "req": "DELETE /esm-dlsrt"
+      "req" : "DELETE /esm-dlsrt",
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
     }
   ]
 }

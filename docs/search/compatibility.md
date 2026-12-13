@@ -707,6 +707,10 @@ on that field: `term`, `terms`, `prefix`, `wildcard`, `regexp`, `fuzzy`, `range`
 `match` report what they match, as `StringScriptFieldTermQuery.visit` and its siblings do. An
 `exists` query and runtime fields of other types report no terms, so they highlight nothing,
 which is what Elasticsearch does too. Wildcard field patterns include runtime `keyword` fields.
+Of mapped fields a wildcard pattern highlights the `text`, `keyword`, `match_only_text` and
+`pattern_text` ones (multi-fields too), by mapping type as `HighlightPhase` picks them: not
+`wildcard`, `constant_keyword`, `version` or `search_as_you_type` fields, which highlight only
+when named outright (`highlight_wildcard_types.json`).
 With `require_field_match: false` a runtime query highlights other fields too. A hit's
 `highlight` object lists its fields in the order of a Java `HashMap`, as `HighlightPhase` builds
 it, whatever order the request names them in.
@@ -1979,20 +1983,28 @@ Checked against Elasticsearch 9.5.5 (captures in
   - a change to the index's mapping or settings through the alias is refused (403).
 - Document level security, a role's query or an alias bound alike, differs from Elasticsearch
   9.5.5 in five places, each checked against it:
-  - **Indexed fields only.** A role query reads no runtime field, where Elasticsearch's reads the
-    mapping's: there a runtime field mapped over the field a role query reads decides what the
-    reader sees. On roll it reads the indexed field. A role query, or the filter of an alias
-    that bounds the reader, that names a field which is only a runtime field doesn't build: by
-    its name, as a composite's sub-field (`comp.flag`), or by a pattern or object path that
-    reaches it (`exists` on `obj` or `obj.fl*`, a `fields` pattern such as `*`, or free text
-    with no `fields` at all, which searches the index's default fields: `*`). The reader's
-    searches on the index fail (400), its reads by id answer not found for every id, and it
-    reads nothing there, whatever the clause (a negated clause on a field taken for unmapped
-    would show every document). A field no mapping has is unmapped, as on Elasticsearch. Two
-    things follow. On an index with `dynamic: runtime`, the first document that holds a field a
-    restriction negates makes it a runtime field, and the restricted reader's requests fail
-    from then on. And a `script` query in a restriction sees no runtime field either:
-    `doc['f']` fails for one, and `doc.containsKey('f')` is false.
+  - **Runtime fields in a restriction.** A role query, or the filter of an alias that bounds
+    the reader, runs the script of a runtime field of the mapping, as Elasticsearch's role
+    queries do (`dls_runtime_fields.json`): a term-level or `match` query on its name, a
+    composite's sub-field (`comp.flag`), a `fields` pattern or free text over the default
+    fields (`query_string`, `multi_match`, `simple_query_string`), and `doc['f']` in a `script`
+    query. A request's `runtime_mappings` never reach it, as on Elasticsearch. Two things
+    differ, both on the closed side:
+    - **A runtime field mapped over an indexed field never stands in for it.** The restriction
+      reads the indexed field, by its name and in a script or another runtime field's script
+      it runs. On Elasticsearch the runtime field decides what the reader sees: a role that
+      holds `manage` beside its query maps one over the field the query reads and reads every
+      document (checked on 9.5.5).
+    - **What roll doesn't evaluate doesn't build.** `exists` on an object path or a pattern
+      that reaches a runtime field (`obj`, `obj.fl*`; roll's `exists` expands over indexed
+      fields, Elasticsearch's over runtime fields too), a composite's own name (no field on
+      Elasticsearch, where a negated clause on it shows every document), a `lookup` field
+      (Elasticsearch refuses a query on one too, 400, and takes its `exists` for nothing),
+      and a query with no runtime form (`span_term`, `more_like_this`). The reader's
+      searches on the index fail (400), its reads by id answer not found for every id, and
+      it reads nothing there, whatever the clause (a negated clause on a field taken for
+      unmapped would show every document). A field no mapping has is unmapped, as on
+      Elasticsearch.
   - **Term vectors' statistics.** `term_statistics`, `field_statistics` and `filter` are refused
     (400) for a reader some documents are hidden from, and `field_statistics` is off by default
     for it. Elasticsearch answers the shard's numbers, which say how many hidden documents hold

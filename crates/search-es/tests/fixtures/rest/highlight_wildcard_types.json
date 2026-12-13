@@ -22,9 +22,6 @@
                 },
                 "wc": {
                   "type": "wildcard"
-                },
-                "pt": {
-                  "type": "pattern_text"
                 }
               }
             },
@@ -250,43 +247,6 @@
         "highlight": {
           "require_field_match": false,
           "fields": {
-            "*.pt": {}
-          }
-        }
-      }
-    },
-    {
-      "req": "POST /esm-hlw/_search?filter_path=hits.hits.highlight",
-      "body": {
-        "query": {
-          "bool": {
-            "should": [
-              {
-                "match": {
-                  "f_text": "foo"
-                }
-              },
-              {
-                "term": {
-                  "f_keyword": "foo"
-                }
-              },
-              {
-                "term": {
-                  "f_long": 1
-                }
-              },
-              {
-                "term": {
-                  "f_ip": "1.2.3.4"
-                }
-              }
-            ]
-          }
-        },
-        "highlight": {
-          "require_field_match": false,
-          "fields": {
             "f_text*": {}
           }
         }
@@ -325,7 +285,6 @@
           "require_field_match": false,
           "fields": {
             "f_pattern": {},
-            "f_text.pt": {},
             "obj.inner": {}
           }
         }

@@ -1154,11 +1154,12 @@ promises only for searches. For such a caller:
   missing document, and a query's lookup of one finds nothing.
 - A join stays inside the filter: `has_child` and `has_parent` (and their inner hits) and the
   `children` and `parent` aggregations don't reach a parent or child outside it.
-- The filter reads indexed fields only: a runtime field, the request's or the mapping's, can't
-  shadow a field it reads. An alias whose filter reaches a field that is only a runtime field
-  (by name, as a composite's sub-field, or by a pattern or object path) shows such a caller
-  nothing: its searches fail (400) and its reads by id answer not found, whatever the clause,
-  since a negated clause on a field taken for unmapped would show every document.
+- A runtime field, the request's or the mapping's, can't shadow an indexed field the filter
+  reads. A filter on a field that is only a runtime field of the mapping runs its script, as
+  Elasticsearch does. What roll doesn't evaluate there (`exists` on an object path or a
+  pattern that reaches a runtime field, a `lookup` field, a composite's own name) shows such
+  a caller nothing: its searches fail (400) and its reads by id answer not found, whatever
+  the clause, since a negated clause on a field taken for unmapped would show every document.
 - What reads every document's terms doesn't run: `suggest`, `profile` and `_validate` with
   `explain` or `rewrite` are refused (400), `_terms_enum` answers no terms, and a `terms` or
   `multi_terms` aggregation with `min_doc_count: 0` lists only the terms of documents the alias
