@@ -1929,13 +1929,22 @@ trace's `src/app.ts:120` meant finding the file, then scrolling.
 - The finder (`t`, ⌘K) takes `path:120` (or `:120-140`) as editors do: it matches the path and opens
   the file at that line, a markdown file in its code view where lines are. The `?` sheet lists `l`.
 
+## A file's line numbers are one tab stop (#TABSTOP)
+
+Every line number was a tab stop: reaching the toolbar's far side, or the selection's bar (which
+came after the table), meant tabbing through 3,000 numbers on a long file.
+
+- The numbers are one roving tab stop: the selection's first line, else where the arrows last
+  were. ↑ ↓, Page Up/Down, Home and End move along them, shift with ↑ ↓ extends the selection,
+  Enter selects; `?` lists them.
+- The selection's bar (Copy lines, Copy permalink, Clear) stays at the window's foot but comes
+  right after the toolbar for Tab.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The seventeenth review's rest**, most harmful first:
-   - Every line number is a tab stop (3,000 of them on a long file) and the selection's bar comes
-     after the table: a roving tab stop, and the bar first.
    - A large text file renders every row (up to 50,000) and re-maps them on each selection step:
      window them, as the diff does. A folder past 200 entries leaves its last-change column blank
      without saying so.

@@ -128,6 +128,26 @@ describe("CodeLines: selecting lines", () => {
     expect(screen.queryByRole("toolbar", { name: "Selected lines" })).toBeNull();
   });
 
+  it("makes the numbers one tab stop the arrows move along, shift extending the selection", async () => {
+    const u = userEvent.setup();
+    render(<CodeLines tokens={null} text={TEXT} permalink={null} />);
+    const number = (n: number) => lineCell(n).querySelector<HTMLElement>("td[data-n] a")!;
+    expect([1, 2, 3, 4, 5, 6].filter((n) => number(n).tabIndex === 0)).toEqual([1]);
+    number(1).focus();
+    await u.keyboard("{ArrowDown}{ArrowDown}");
+    expect(number(3)).toHaveFocus();
+    expect(window.location.hash).toBe("");
+    await u.keyboard("{Shift>}{ArrowDown}{ArrowDown}{/Shift}");
+    expect(number(5)).toHaveFocus();
+    expect(window.location.hash).toBe("#L3-L5");
+    await u.keyboard("{End}");
+    expect(number(6)).toHaveFocus();
+    expect([1, 2, 3, 4, 5, 6].filter((n) => number(n).tabIndex === 0)).toEqual([6]);
+    // The selection's bar comes before the lines for Tab.
+    const bar = screen.getByRole("toolbar", { name: "Selected lines" });
+    expect(bar.compareDocumentPosition(number(1)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
   it("goes to the line or range asked for with l, and the keyboard goes on from there", async () => {
     const u = userEvent.setup();
     render(<CodeLines tokens={null} text={TEXT} permalink={null} />);
