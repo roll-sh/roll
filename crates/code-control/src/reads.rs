@@ -25,6 +25,104 @@ const MAX_PATCH_FILES: usize = 300;
 /// Changesets touching a file that blame diffs before it stops (and says so).
 const BLAME_MAX_CHANGESETS: usize = 2_000;
 
+/// Each repo's newest languages and contributors and the head they're of ([`Code::repo_summary`]).
+#[derive(Default)]
+pub(crate) struct Summaries {
+    /// The summary, and whether a refresh of it is running.
+    latest: parking_lot::Mutex<HashMap<String, (Summary, bool)>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Summary {
+    head: ChangesetId,
+    languages: Arc<BTreeMap<String, u64>>,
+    contributors: Arc<HashSet<String>>,
+}
+
+enum Lookup {
+    Fresh(Summary),
+    /// The last summary, and whether this caller starts its refresh.
+    Stale(Summary, bool),
+    None,
+}
+
+/// Repos a node keeps summaries of before it starts over.
+const SUMMARIES: usize = 4096;
+
+impl Summaries {
+    fn lookup(&self, repo: &str, head: &ChangesetId) -> Lookup {
+        let mut m = self.latest.lock();
+        match m.get_mut(repo) {
+            Some((s, _)) if s.head == *head => Lookup::Fresh(s.clone()),
+            Some((s, running)) => {
+                let start = !*running;
+                *running = true;
+                Lookup::Stale(s.clone(), start)
+            }
+            None => Lookup::None,
+        }
+    }
+
+    fn refresh(&self, store: &Store, repo: &str, head: ChangesetId) -> anyhow::Result<Summary> {
+        let before = self.latest.lock().get(repo).map(|(s, _)| s.clone());
+        let done = summarize(store, repo, head, before.as_ref());
+        let mut m = self.latest.lock();
+        match &done {
+            Ok(s) => {
+                if m.len() >= SUMMARIES && !m.contains_key(repo) {
+                    m.clear();
+                }
+                m.insert(repo.to_owned(), (s.clone(), false));
+            }
+            Err(_) => {
+                if let Some((_, running)) = m.get_mut(repo) {
+                    *running = false;
+                }
+            }
+        }
+        done
+    }
+
+    /// Forget `repo`'s summary (another node took it over).
+    pub(crate) fn forget(&self, repo: &str) {
+        self.latest.lock().remove(repo);
+    }
+}
+
+/// `repo`'s languages at `head`, and its contributors: the first-parent changesets down to the
+/// last summary's head joined with that summary's, or the whole first-parent history (at most
+/// [`CONTRIBUTOR_SCAN`]) when the last head isn't on it.
+fn summarize(store: &Store, repo: &str, head: ChangesetId, before: Option<&Summary>) -> anyhow::Result<Summary> {
+    let mut languages: BTreeMap<String, u64> = BTreeMap::new();
+    walk(store, repo, &head, LANGUAGE_WALK, |e| {
+        let vendored = e.path.split('/').any(|c| matches!(c, "node_modules" | "vendor" | "dist" | "target" | "third_party"));
+        if e.kind == EntryKind::File
+            && !vendored
+            && let Some(lang) = render::language(&e.path)
+        {
+            *languages.entry(lang.to_string()).or_default() += e.size.unwrap_or(0);
+        }
+    })?;
+    let mut contributors = HashSet::new();
+    let mut cur = Some(head);
+    let mut scanned = 0;
+    while let Some(id) = cur
+        && scanned < CONTRIBUTOR_SCAN
+    {
+        if let Some(b) = before
+            && b.head == id
+        {
+            contributors.extend(b.contributors.iter().cloned());
+            break;
+        }
+        scanned += 1;
+        let Some(m) = store.meta(repo, &id)? else { break };
+        contributors.insert(m.cs.author.email().to_ascii_lowercase());
+        cur = m.cs.parents.first().copied();
+    }
+    Ok(Summary { head, languages: Arc::new(languages), contributors: Arc::new(contributors) })
+}
+
 fn entry_kind(k: EntryKind) -> &'static str {
     match k {
         EntryKind::File => "file",
@@ -328,56 +426,30 @@ impl Code {
         Ok(json!({ "changeset": cs_id(&cs), "paths": paths, "truncated": truncated }))
     }
 
-    pub(crate) async fn languages_at(&self, r: &RepoRow, cs: &ChangesetId) -> Result<Arc<BTreeMap<String, u64>>> {
-        let key = (r.id.clone(), *cs);
-        if let Some(v) = self.languages.get(&key) {
-            return Ok(v);
-        }
-        let (store, repo, cs) = (self.store.clone(), r.id.clone(), *cs);
-        let langs = tokio::task::spawn_blocking(move || -> anyhow::Result<BTreeMap<String, u64>> {
-            let mut out: BTreeMap<String, u64> = BTreeMap::new();
-            walk(&store, &repo, &cs, LANGUAGE_WALK, |e| {
-                let vendored = e.path.split('/').any(|c| matches!(c, "node_modules" | "vendor" | "dist" | "target" | "third_party"));
-                if e.kind == EntryKind::File
-                    && !vendored
-                    && let Some(lang) = render::language(&e.path)
-                {
-                    *out.entry(lang.to_string()).or_default() += e.size.unwrap_or(0);
+    /// `r`'s languages and contributor count at `head`. Once a repo has a summary, a list or page
+    /// never waits on a walk: a newer head answers with the last summary while one computation per
+    /// repo works out the new one. A repo that lands often moved its head before most loads, and
+    /// each load walked the whole tree and up to [`CONTRIBUTOR_SCAN`] changesets.
+    pub(crate) async fn repo_summary(&self, r: &RepoRow, head: &ChangesetId) -> Result<(Arc<BTreeMap<String, u64>>, u64)> {
+        let s = match self.summaries.lookup(&r.id, head) {
+            Lookup::Fresh(s) => s,
+            Lookup::Stale(s, start) => {
+                if start {
+                    let (store, summaries, repo, head) = (self.store.clone(), self.summaries.clone(), r.id.clone(), *head);
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(e) = summaries.refresh(&store, &repo, head) {
+                            tracing::warn!(repo, error = %e, "summarizing a repo");
+                        }
+                    });
                 }
-            })?;
-            Ok(out)
-        })
-        .await
-        .map_err(|e| Error::Internal(e.into()))??;
-        let langs = Arc::new(langs);
-        self.languages.put(key, langs.clone());
-        Ok(langs)
-    }
-
-    pub(crate) async fn contributors_at(&self, r: &RepoRow, cs: &ChangesetId) -> Result<u64> {
-        let key = (r.id.clone(), *cs);
-        if let Some(v) = self.contributors.get(&key) {
-            return Ok(v);
-        }
-        let (store, repo, cs) = (self.store.clone(), r.id.clone(), *cs);
-        let n = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
-            let mut seen = HashSet::new();
-            let mut cur = Some(cs);
-            let mut scanned = 0;
-            while let Some(id) = cur
-                && scanned < CONTRIBUTOR_SCAN
-            {
-                scanned += 1;
-                let Some(m) = store.meta(&repo, &id)? else { break };
-                seen.insert(m.cs.author.email().to_ascii_lowercase());
-                cur = m.cs.parents.first().copied();
+                s
             }
-            Ok(seen.len() as u64)
-        })
-        .await
-        .map_err(|e| Error::Internal(e.into()))??;
-        self.contributors.put(key, n);
-        Ok(n)
+            Lookup::None => {
+                let (store, summaries, repo, head) = (self.store.clone(), self.summaries.clone(), r.id.clone(), *head);
+                tokio::task::spawn_blocking(move || summaries.refresh(&store, &repo, head)).await.map_err(|e| Error::Internal(e.into()))??
+            }
+        };
+        Ok((s.languages, s.contributors.len() as u64))
     }
 
     pub fn log_view(&self, r: &RepoRow, rev: Option<&str>, path: Option<&str>, limit: usize, cursor: Option<&str>) -> Result<Value> {
