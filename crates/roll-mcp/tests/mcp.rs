@@ -26,7 +26,7 @@ impl roll_auth::Sessions for Alice {
         Box::pin(async { Ok(None) })
     }
     fn person_now(&self, user: &str) -> Result<Option<roll_auth::SignedIn>, String> {
-        Ok((user == "usr_alice").then(|| roll_auth::SignedIn { user: user.into(), handle: "alice".into(), admin: false, code_owner: None, fresh_until: 0, session: String::new() }))
+        Ok((user == "usr_alice").then(|| roll_auth::SignedIn { user: user.into(), handle: "alice".into(), admin: false, code_owner: None, session: String::new() }))
     }
 }
 

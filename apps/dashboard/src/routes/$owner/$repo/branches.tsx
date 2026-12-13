@@ -3,7 +3,7 @@ import { GitBranch, Search, Tag } from "lucide-react";
 import { useState } from "react";
 import { Link } from "@/components/link";
 import { Portrait } from "@/components/repo/avatar";
-import { branchesHref, changesetHref, commitsHref, compareHref, newReleaseHref, releaseHref, treeHref } from "@/components/repo/paths";
+import { branchesHref, changesetHref, commitsHref, newReleaseHref, releaseHref, treeHref } from "@/components/repo/paths";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { firstLine, shortId } from "@/lib/code-names";
 import { repoHead } from "@/lib/code-meta";
@@ -92,11 +92,6 @@ function Branches() {
                     </Link>
                   )
                 ))}
-              {r.name !== repo.default_branch && (
-                <Link href={compareHref(full, repo.default_branch, short(r.name))} className="shrink-0 text-[12px] text-subtle hover:text-fg">
-                  Compare
-                </Link>
-              )}
               <Link href={commitsHref(full, r.name)} className="shrink-0 text-[12px] text-subtle hover:text-fg">
                 Commits
               </Link>

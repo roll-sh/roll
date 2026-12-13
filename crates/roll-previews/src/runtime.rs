@@ -2492,9 +2492,8 @@ fn shrink_for(photos: usize) -> Duration {
 }
 
 /// The reasons `shrink.js` gives that roll repeats (what the sandbox writes is the page's picture's
-/// doing: anything else is said as the last, which is no verdict on the photo: asked again later).
-const SHRINK_WHYS: [&str; 3] = ["it doesn't decode", "still past 1 MiB", SHRINK_BROKE];
-pub(crate) const SHRINK_BROKE: &str = "it couldn't be drawn";
+/// doing: anything else is said as the last).
+const SHRINK_WHYS: [&str; 3] = ["it doesn't decode", "still past 1 MiB", "it couldn't be drawn"];
 
 /// A replay's photos past 1 MiB (docs/previews.md, "Its pictures and fonts, from roll"), shrunk in
 /// `image` (roll's browsers image, [`BROWSERS_IMAGE`]) by Chromium, which decodes pages' pictures
@@ -4293,23 +4292,10 @@ fn fork_policy(rt: &Runtime, preview: &str) -> Option<HeaderValue> {
 /// random), so the page's browser can say which line its timing of the request is; and
 /// `Timing-Allow-Origin` naming the preview's own hosts (`own`, never `*`), so a page on one of
 /// them reads that and the phases of its requests to the others. Both appended: an app's own
-/// `Server-Timing` and `Timing-Allow-Origin` stay as it sent them, but any `roll` entry of its own
-/// (an app could echo another visitor's line's id, and the page show that visitor's line): only
-/// roll's reaches the browser.
+/// `Server-Timing` and `Timing-Allow-Origin` stay as it sent them.
 ///
 /// [`RequestLine::id`]: crate::RequestLine::id
 fn timed_by_roll(headers: &mut axum::http::HeaderMap, id: &str, own: &[String]) {
-    let name = HeaderName::from_static("server-timing");
-    let app: Vec<HeaderValue> = headers.get_all(&name).iter().cloned().collect();
-    if app.iter().any(|v| server_timing_entries(v.as_bytes()).iter().any(|e| roll_entry(e))) {
-        headers.remove(&name);
-        for v in app {
-            let kept: Vec<&[u8]> = server_timing_entries(v.as_bytes()).into_iter().filter(|e| !roll_entry(e)).collect();
-            if let Ok(v) = HeaderValue::from_bytes(&kept.join(&b", "[..])) && !kept.is_empty() {
-                headers.append(name.clone(), v);
-            }
-        }
-    }
     if let Ok(v) = HeaderValue::from_str(&format!("roll;desc=\"{id}\"")) {
         headers.append(HeaderName::from_static("server-timing"), v);
     }
@@ -4318,31 +4304,6 @@ fn timed_by_roll(headers: &mut axum::http::HeaderMap, id: &str, own: &[String]) 
     {
         headers.append(HeaderName::from_static("timing-allow-origin"), v);
     }
-}
-
-/// A `Server-Timing` value's entries (split at commas outside quoted strings), each trimmed.
-fn server_timing_entries(v: &[u8]) -> Vec<&[u8]> {
-    let (mut out, mut from, mut quoted, mut escaped) = (Vec::new(), 0, false, false);
-    for (i, b) in v.iter().enumerate() {
-        match (*b, quoted, escaped) {
-            (_, true, true) => escaped = false,
-            (b'\\', true, false) => escaped = true,
-            (b'"', _, false) => quoted = !quoted,
-            (b',', false, _) => {
-                out.push(v[from..i].trim_ascii());
-                from = i + 1;
-            }
-            _ => {}
-        }
-    }
-    out.push(v[from..].trim_ascii());
-    out.retain(|e| !e.is_empty());
-    out
-}
-
-/// Whether a `Server-Timing` entry is named `roll` (in any case).
-fn roll_entry(e: &[u8]) -> bool {
-    e.split(|b| *b == b';').next().is_some_and(|n| n.trim_ascii().eq_ignore_ascii_case(b"roll"))
 }
 
 /// A URL's scheme and host (and port), when it's a plain one.
@@ -4712,18 +4673,6 @@ mod tests {
         for out in [get("web-pr1-shop.preview.test", String::new()).await, get("roll.test", String::new()).await] {
             assert!(!out.contains("server-timing") && !out.contains("timing-allow-origin"), "{out}");
         }
-    }
-
-    /// An app's own `roll` entries in its `Server-Timing` (another visitor's line's id, echoed)
-    /// never reach the browser: only roll's does, after the app's other entries.
-    #[test]
-    fn an_apps_own_roll_server_timing_is_dropped() {
-        let mut h = axum::http::HeaderMap::new();
-        h.append("server-timing", HeaderValue::from_static("db;dur=5, roll;desc=\"bbbbbbbbbbbbbbbb\", cache;desc=\"a, b\""));
-        h.append("server-timing", HeaderValue::from_static("Roll;desc=\"cccccccccccccccc\""));
-        super::timed_by_roll(&mut h, "aaaaaaaaaaaaaaaa", &[]);
-        let got: Vec<&str> = h.get_all("server-timing").iter().map(|v| v.to_str().unwrap()).collect();
-        assert_eq!(got, ["db;dur=5, cache;desc=\"a, b\"", "roll;desc=\"aaaaaaaaaaaaaaaa\""]);
     }
 
     /// A preview service's host reaches its container; other hosts reach the API.

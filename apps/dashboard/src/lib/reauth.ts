@@ -1,40 +1,27 @@
 /**
  * Sudo mode (docs/accounts.md): a change to how an account is reached, or a token made from a
- * session, answers 403 `reauth_required` without a recent proof; roll secrets' step-up
- * (docs/secrets.md, "Step-up") answers 403 `step_up_required` for what a protected environment
- * guards (revealing its values, a backup, a bypass, a purge). The `ReauthDialog` the app shell
- * mounts registers here; a call that hits either waits for the person to confirm it's them, then
- * runs once more. Nobody to ask (no dialog mounted): the error stands.
+ * session, answers 403 `reauth_required` without a recent proof. The `ReauthDialog` the app shell
+ * mounts registers here; a call that hits it waits for the person to confirm it's them, then runs
+ * once more. Nobody to ask (no dialog mounted): the error stands.
  */
+let confirmIdentity: (() => Promise<void>) | null = null;
 
-/** Why a proof is asked for: a change to the account (or a token), or an environment's step-up. */
-export type ReauthReason = "reauth_required" | "step_up_required";
-
-let confirmIdentity: ((why: ReauthReason) => Promise<void>) | null = null;
-
-export function onReauthRequired(f: ((why: ReauthReason) => Promise<void>) | null) {
+export function onReauthRequired(f: (() => Promise<void>) | null) {
   confirmIdentity = f;
 }
 
-/** The refusal's reason when `e` asks for a recent proof (an error carrying the API's `code`). */
-export function reauthReason(e: unknown): ReauthReason | null {
-  const code = typeof e === "object" && e !== null ? (e as { code?: unknown }).code : undefined;
-  return code === "reauth_required" || code === "step_up_required" ? code : null;
-}
-
-/** Whether `e` asks for a recent proof. */
+/** Whether `e` is sudo mode's refusal (an error carrying the API's `code`). */
 export function needsReauth(e: unknown): boolean {
-  return reauthReason(e) !== null;
+  return typeof e === "object" && e !== null && (e as { code?: unknown }).code === "reauth_required";
 }
 
-/** Run `once`; when it asks for a recent proof, ask the person to confirm, then run it once more. */
+/** Run `once`; on sudo mode's refusal, ask the person to confirm, then run it once more. */
 export async function withReauth<T>(once: () => Promise<T>): Promise<T> {
   try {
     return await once();
   } catch (e) {
-    const why = reauthReason(e);
-    if (!why || !confirmIdentity) throw e;
-    await confirmIdentity(why);
+    if (!needsReauth(e) || !confirmIdentity) throw e;
+    await confirmIdentity();
     return once();
   }
 }

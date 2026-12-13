@@ -105,7 +105,7 @@ impl World {
             .header("content-type", "application/json")
             .body(axum::body::Body::from(body.map(|b| b.to_string()).unwrap_or_default()))
             .unwrap();
-        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{user}"), handle: user.into(), admin: false, code_owner: Some(self.ids[user].clone()), fresh_until: 0, session: format!("ses_{user}") });
+        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{user}"), handle: user.into(), admin: false, code_owner: Some(self.ids[user].clone()), session: format!("ses_{user}") });
         let r = self.a.send(req).await;
         let s = r.status();
         let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();

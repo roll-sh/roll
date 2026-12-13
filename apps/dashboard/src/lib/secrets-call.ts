@@ -9,7 +9,6 @@ import { withSession } from "./code-token";
 import { noteRefusal } from "./elevation-offer";
 import { viaEarly } from "./prefetch";
 import { reaching } from "./reach";
-import { withReauth } from "./reauth";
 import { apiHeaders, onApiStatus, apiUrl, ROLL_API } from "./roll-api";
 
 /** An answer that isn't 2xx: the API's `error`, its `code` (`approval_required`, `stale`, `conflict`…) and the status. */
@@ -31,20 +30,17 @@ export const needsApproval = (e: unknown): e is SecretsError => e instanceof Sec
  * Like `call` in roll-api.ts, but keeps the error's `code`, which the approval flow needs. Through
  * `viaEarly` (lib/prefetch.ts), keyed by who's asking too: another token never takes an answer
  * started for someone else. Identical GETs in flight share one request (two panels reading the
- * same list, React's double effects in development); a write lets the next GET start afresh. A
- * protected environment's step-up (`step_up_required`) asks the person to confirm it's them, then
- * the call runs once more (`withReauth`).
+ * same list, React's double effects in development); a write lets the next GET start afresh.
  */
 export function req<T>(method: string, path: string, body?: unknown): Promise<T> {
   const key = earlyKey(path);
-  const once = () => withReauth(() => send<T>(method, path, body));
   if (method !== "GET") {
     inflight.clear();
-    return viaEarly(method, key, once);
+    return viaEarly(method, key, () => send<T>(method, path, body));
   }
   const on = inflight.get(key);
   if (on) return on as Promise<T>;
-  const answer = viaEarly(method, key, once);
+  const answer = viaEarly(method, key, () => send<T>(method, path, body));
   inflight.set(key, answer);
   const done = () => inflight.get(key) === answer && inflight.delete(key);
   answer.then(done, done);

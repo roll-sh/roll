@@ -355,10 +355,6 @@ pub struct FlowResult {
     /// Not replayed at this head: why ([`KeptWhy`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_why: Option<KeptWhy>,
-    /// Replayed at this head where its code might have been left out of the change: main's replay
-    /// of its steps kept no coverage, because of its workers (Chromium's).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replayed_why: Option<crate::coverage::Off>,
     /// Needs a sign-in: the service its flows run on signed out (none in `github.logins`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<String>,
@@ -775,7 +771,7 @@ pub fn results(pages: &[crate::PageCheck]) -> Vec<FlowResult> {
             let retried = checkpoints.iter().find_map(|(_, p)| p.retried.clone());
             // Not replayed at this head: its checkpoints are an earlier head's.
             let kept_from = checkpoints.iter().find_map(|(_, p)| p.kept_from.clone());
-            let result = |state, failed, page, stop, retried| FlowResult { name: name.to_string(), engine: engine.map(str::to_string), state, failed, page, stop, retried, steady_on_main: None, kept_from: kept_from.clone(), kept_why: kept_from.as_ref().map(|_| KeptWhy::Unchanged), replayed_why: None, sign_in: None, quarantined: None };
+            let result = |state, failed, page, stop, retried| FlowResult { name: name.to_string(), engine: engine.map(str::to_string), state, failed, page, stop, retried, steady_on_main: None, kept_from: kept_from.clone(), kept_why: kept_from.as_ref().map(|_| KeptWhy::Unchanged), sign_in: None, quarantined: None };
             match (failing, stopped) {
                 (Some((p, failure)), _) => {
                     let on_main = p.against.as_ref().and_then(|a| a.flow_main.as_ref()).is_some_and(|main| main.as_ref() == Some(&failure));

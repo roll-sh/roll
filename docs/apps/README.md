@@ -7036,7 +7036,9 @@ environment of its own, `mcp` (docs/mcp.md, "stdio servers"). roll apps enforces
   rolld's `apps::ForMcp` sets the mark in process on the gateway's own calls, after
   `stdio::narrow`. It's a request extension, never a header, so no client can send it. On a
   fleet, the node that took the request decides, and a verified hop to the service's owner isn't
-  asked again.
+  asked again. The gateway's own call carries its mark there, with the operator's standing, as a
+  signed forward attribute (`mcp_env::MARK`; docs/mcp.md, "stdio servers", "On a fleet"): an
+  unsigned one is a 401.
 
   What stays open:
   - reads (the service, its deploys and logs, the names of its variables)

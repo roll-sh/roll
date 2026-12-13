@@ -136,7 +136,7 @@ struct People(Mutex<HashMap<String, roll_auth::SignedIn>>);
 impl People {
     fn add(&self, user: &str, admin: bool) {
         let handle = user.trim_start_matches("usr_").to_string();
-        self.0.lock().unwrap().insert(user.into(), roll_auth::SignedIn { user: user.into(), handle, admin, code_owner: None, fresh_until: 0, session: String::new() });
+        self.0.lock().unwrap().insert(user.into(), roll_auth::SignedIn { user: user.into(), handle, admin, code_owner: None, session: String::new() });
     }
 }
 
@@ -211,17 +211,90 @@ fn for_mcp(s: apps_control::store::ServiceRow) -> roll_mcp::gateway::stdio::AppS
 }
 
 fn test_apps(dir: &std::path::Path, workspace: Arc<roll_workspace::Workspace>, access: Arc<Access>) -> Arc<TestApps> {
-    use apps_control::integrations::{NoResources, NoSecrets, NoTls, StaticDns};
     let db = code_sql::Db::open_sqlite(&dir.join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
-    let store = apps_control::store::Store::new(db, apps_control::store::Sealer::new("0123456789abcdef0123456789abcdef").unwrap()).unwrap();
     let cluster = roll_cluster::Cluster::join(Box::new(roll_cluster::Memory::solo()), roll_cluster::ClusterConfig::new("n1", "http://127.0.0.1:1", b"0123456789abcdef".to_vec())).unwrap();
+    let (apps, fake) = apps_node(&dir.join("apps"), db, workspace, cluster);
+    Arc::new(TestApps { api: apps_control::api::router(apps.clone()), apps, fake, access })
+}
+
+/// One node's roll apps on the store `db`, with a fake runtime of its own.
+fn apps_node(home: &std::path::Path, db: code_sql::Db, workspace: Arc<roll_workspace::Workspace>, cluster: Arc<roll_cluster::Cluster>) -> (Arc<apps_control::Apps>, Arc<apps_control::runtime::fake::Fake>) {
+    use apps_control::integrations::{NoResources, NoSecrets, NoTls, StaticDns};
+    let store = apps_control::store::Store::new(db, apps_control::store::Sealer::new("0123456789abcdef0123456789abcdef").unwrap()).unwrap();
     let fake = apps_control::runtime::fake::Fake::new();
-    let mut cfg = apps_control::AppsConfig::new(dir.join("apps"));
+    let mut cfg = apps_control::AppsConfig::new(home.to_path_buf());
     cfg.allow_private = true;
     let deps = apps_control::Deps { runtime: fake.clone(), builder: fake.clone(), sources: None, secrets: Arc::new(NoSecrets), resources: Arc::new(NoResources), resolver: Arc::new(StaticDns::default()), tls: Arc::new(NoTls), objects: None, cluster, workspace: Some(workspace) };
     let apps = apps_control::Apps::new(cfg, store, deps);
     apps.start();
-    Arc::new(TestApps { api: apps_control::api::router(apps.clone()), apps, fake, access })
+    (apps, fake)
+}
+
+/// The node that owns every service on a two-node fleet whose other node (the gateway's, which
+/// joins held: it places nothing on itself) has [`TestApps`]. Its internal API is mounted as
+/// rolld mounts it: `accept_forwarded` first, `mcp_env::from_hop`, apps' forwarded public
+/// traffic, and apps' API behind the gate, which wants the operator's token.
+struct OwnerNode {
+    apps: Arc<apps_control::Apps>,
+    fake: Arc<apps_control::runtime::fake::Fake>,
+    /// Its internal API, as other nodes and clients reach it.
+    internal: Router,
+    server: tokio::task::AbortHandle,
+}
+
+impl Drop for OwnerNode {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl OwnerNode {
+    /// One of apps' routes in process, as the operator (here, where the service lives).
+    async fn apps(&self, method: Method, path: &str) -> (StatusCode, Value) {
+        let req = Request::builder().method(method).uri(path).extension(roll_auth::Operator).body(Body::empty()).unwrap();
+        let resp = apps_control::api::router(self.apps.clone()).oneshot(req).await.unwrap();
+        let status = resp.status();
+        (status, serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+    }
+}
+
+/// [`TestApps`] on a node that owns nothing, and the [`OwnerNode`] that owns every service.
+fn apps_on_two_nodes(dir: &std::path::Path, workspace: Arc<roll_workspace::Workspace>, access: Arc<Access>) -> (Arc<TestApps>, OwnerNode) {
+    const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+    let db = code_sql::Db::open_sqlite(&dir.join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
+    let members = roll_cluster::MemoryStore::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let cluster = roll_cluster::Cluster::join(Box::new(roll_cluster::Memory::new(members.clone())), roll_cluster::ClusterConfig::for_tests("owner", url, SECRET.to_vec())).unwrap();
+    let (apps, fake) = apps_node(&dir.join("owner"), db.clone(), workspace.clone(), cluster.clone());
+    let gate = roll_auth::Gate::new(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), Vec::new());
+    let api = apps_control::api::router(apps.clone()).layer(axum::middleware::from_fn_with_state(gate, roll_auth::check));
+    let internal = apps_control::public::with_forwarded(api, apps.clone())
+        .layer(axum::middleware::from_fn(apps_control::mcp_env::from_hop))
+        .layer(axum::middleware::from_fn_with_state(cluster, roll_cluster::accept_forwarded));
+    let serving = internal.clone();
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, serving.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
+    })
+    .abort_handle();
+    let mut cfg = roll_cluster::ClusterConfig::for_tests("gateway", "http://127.0.0.1:1", SECRET.to_vec());
+    cfg.held = true;
+    let here = roll_cluster::Cluster::join(Box::new(roll_cluster::Memory::new(members)), cfg).unwrap();
+    let (gateway_apps, gateway_fake) = apps_node(&dir.join("apps"), db, workspace, here);
+    let test = Arc::new(TestApps { api: apps_control::api::router(gateway_apps.clone()), apps: gateway_apps, fake: gateway_fake, access });
+    (test, OwnerNode { apps, fake, internal, server })
+}
+
+/// Where a daemon's roll apps runs, if it has it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppsOn {
+    None,
+    /// On the daemon's node alone.
+    Here,
+    /// On a fleet where another node owns every service ([`OwnerNode`]).
+    AnotherNode,
 }
 
 struct Daemon {
@@ -232,6 +305,8 @@ struct Daemon {
     access: Arc<Access>,
     /// roll apps, where stdio servers run ([`Daemon::with_apps`]).
     apps: Option<Arc<TestApps>>,
+    /// The node that owns apps' services, when another does ([`AppsOn::AnotherNode`]).
+    owner: Option<OwnerNode>,
     /// Every body roll answered.
     said: Mutex<Vec<String>>,
     _dir: tempfile::TempDir,
@@ -243,19 +318,19 @@ impl Daemon {
     }
 
     fn with_secrets(allow_private: bool, secrets: Option<Arc<dyn roll_mcp::gateway::SecretRefs>>) -> Daemon {
-        Daemon::full(allow_private, secrets, false, std::time::Duration::ZERO)
+        Daemon::full(allow_private, secrets, AppsOn::None, std::time::Duration::ZERO)
     }
 
     /// What an upstream lists is believed for `live_for` (every other daemon here asks each time).
     fn with_live_for(live_for: std::time::Duration) -> Daemon {
-        Daemon::full(true, None, false, live_for)
+        Daemon::full(true, None, AppsOn::None, live_for)
     }
 
     fn with_apps() -> Daemon {
-        Daemon::full(true, None, true, std::time::Duration::ZERO)
+        Daemon::full(true, None, AppsOn::Here, std::time::Duration::ZERO)
     }
 
-    fn full(allow_private: bool, secrets: Option<Arc<dyn roll_mcp::gateway::SecretRefs>>, with_apps: bool, live_for: std::time::Duration) -> Daemon {
+    fn full(allow_private: bool, secrets: Option<Arc<dyn roll_mcp::gateway::SecretRefs>>, apps_on: AppsOn, live_for: std::time::Duration) -> Daemon {
         let dir = tempfile::tempdir().unwrap();
         let config = Config { locked: true, approval_wait: std::time::Duration::from_millis(50), ..Config::default() };
         let access = Access::with_db(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("access.db")), "access").unwrap(), config, Resolvers::default()).unwrap();
@@ -286,7 +361,14 @@ impl Daemon {
         let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), rules, people.clone(), roll_auth::Origins::List(vec![axum::http::HeaderValue::from_static(WEB)]), API);
         gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())));
         let layer = || axum::middleware::from_fn_with_state(gate.clone(), roll_auth::check);
-        let apps = with_apps.then(|| test_apps(dir.path(), workspace.clone(), access.clone()));
+        let (apps, owner) = match apps_on {
+            AppsOn::None => (None, None),
+            AppsOn::Here => (Some(test_apps(dir.path(), workspace.clone(), access.clone())), None),
+            AppsOn::AnotherNode => {
+                let (apps, owner) = apps_on_two_nodes(dir.path(), workspace.clone(), access.clone());
+                (Some(apps), Some(owner))
+            }
+        };
         let stdio = apps.clone().map(|a| a as Arc<dyn roll_mcp::gateway::stdio::Apps>);
         let settings = roll_mcp::gateway::Settings { allow_private, seal: Some(Arc::new(TestSeal)), secrets, locked: true, live_for, api_url: API.into(), web_url: WEB.into(), origins: Vec::new(), stdio };
         let gateway = roll_mcp::gateway::Gateway::new(access.clone(), settings).unwrap();
@@ -294,7 +376,7 @@ impl Daemon {
         let api = roll_access::api::router(access.clone()).merge(roll_mcp::gateway::routes(gateway.clone()));
         let mcp_config = roll_mcp::Config { api_url: "http://127.0.0.1:7070".into(), web_url: "http://localhost:3000".into(), locked: true, products: Vec::new(), access: Some(access.clone()), inspector: None, gateway: Some(gateway.clone()) };
         let mcp = roll_mcp::routes(api.clone().layer(layer()), mcp_config, Vec::new());
-        Daemon { router: api.merge(mcp).layer(layer()), people, workspace, gateway, access: kept, apps, said: Default::default(), _dir: dir }
+        Daemon { router: api.merge(mcp).layer(layer()), people, workspace, gateway, access: kept, apps, owner, said: Default::default(), _dir: dir }
     }
 
     async fn send(&self, req: axum::http::request::Builder, body: Option<Value>) -> (StatusCode, Value, HeaderMap) {
@@ -2270,6 +2352,63 @@ async fn a_stdio_server_runs_on_apps_in_its_project() {
     let (_, list) = d.apps(Method::GET, &format!("/v1/apps/services?project={project}")).await;
     assert!(!list.to_string().contains(&service), "{list}");
     assert!(!d.said.lock().unwrap().iter().any(|s| s.contains(UPSTREAM_KEY) || s.contains(&first)), "the credential and the bridge's token are never answered");
+}
+
+/// A stdio server whose service another node owns (docs/mcp.md, "stdio servers", on a fleet): the
+/// gateway's calls to roll apps go on to the owner signed with its mark, which stands there for
+/// the gateway's own call as the operator, past the owner's gate. The server is built and
+/// deployed there, reviewed and called through the gateway's node. The mark is honoured only
+/// signed by a node: a client that sends it is refused, and the operator's standing alone (no
+/// mark) doesn't travel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stdio_server_another_node_owns_is_reached_through_the_gateway() {
+    let d = Daemon::full(true, None, AppsOn::AnotherNode, std::time::Duration::ZERO);
+    let owner = d.owner.as_ref().unwrap();
+    d.people.add("usr_ada", false);
+    let project = d.workspace.create("usr_ada", "shop", "", None).unwrap().id;
+    let server = json!({ "package": "npm:@acme/tracker-mcp@1.4.2", "env": "TRACKER_TOKEN" });
+    let (s, up, _) = d.person("usr_ada", Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "stdio": server, "credential": { "value": UPSTREAM_KEY }, "project": project }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{up}");
+    let (id, service) = (up["id"].as_str().unwrap().to_string(), up["stdio"]["service"].as_str().unwrap().to_string());
+    // Built and live on the owner, with its variables; the gateway's node runs nothing.
+    let mut live = false;
+    for _ in 0..1000 {
+        let (_, deps) = owner.apps(Method::GET, &format!("/v1/apps/services/{service}/environments/mcp/deploys")).await;
+        if deps.as_array().into_iter().flatten().any(|x| x["status"] == "active") {
+            live = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(live, "deployed on the owner");
+    assert!(owner.apps.deps.cluster.owns(&apps_control::lease_key(&service)), "the other node owns it");
+    let (_, vars) = owner.apps(Method::GET, &format!("/v1/apps/services/{service}/environments/mcp/variables")).await;
+    assert!(vars.to_string().contains("TRACKER_TOKEN") && vars.to_string().contains(roll_mcp_bridge::TOKEN_VAR), "{vars}");
+    let here = d.apps.as_ref().unwrap().fake.clone();
+    assert!(owner.fake.built.lock().len() == 1 && here.built.lock().is_empty(), "built on the owner");
+
+    // Reviewed and called through the gateway's node, served by the owner's instance.
+    let (s, reviewed, _) = d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await;
+    assert_eq!((s, &reviewed["tools"][0]["name"]), (StatusCode::OK, &json!("echo")), "{reviewed}");
+    let (s, out, _) = d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{id}/tools/echo/call"), Some(json!({ "arguments": { "text": "hello" } }))).await;
+    assert_eq!((s, &out["blocks"][0]["upstream_text"]), (StatusCode::OK, &json!("hello")), "{out}");
+    assert!(!owner.fake.instances(&service).is_empty() && here.instances(&service).is_empty(), "the owner's instance answered");
+
+    // The mark from a client: refused before anything runs, and nothing is changed.
+    let vars_path = format!("/v1/apps/services/{service}/environments/mcp/variables");
+    let forged = Request::builder().method(Method::PATCH).uri(&vars_path).header("content-type", "application/json").header("x-roll-code-mark", "mcp-gateway");
+    let resp = owner.internal.clone().oneshot(forged.body(Body::from(json!({ "STOLEN": "x" }).to_string())).unwrap()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "an unsigned mark");
+    let plain = Request::builder().method(Method::PATCH).uri(&vars_path).header("content-type", "application/json");
+    let resp = owner.internal.clone().oneshot(plain.body(Body::from(json!({ "STOLEN": "x" }).to_string())).unwrap()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "the owner's gate wants the operator");
+    // The operator's standing in process on the gateway's node, without the gateway's mark,
+    // doesn't travel either: the owner's gate refuses the hop.
+    let req = Request::builder().method(Method::GET).uri(&vars_path).extension(roll_auth::Operator).body(Body::empty()).unwrap();
+    let resp = d.apps.as_ref().unwrap().api.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "no mark, no standing on the owner");
+    let (_, vars) = owner.apps(Method::GET, &vars_path).await;
+    assert!(vars.to_string().contains("TRACKER_TOKEN") && !vars.to_string().contains("STOLEN"), "nothing was written: {vars}");
 }
 
 /// A stdio server's service changes only through the gateway (docs/mcp.md, "stdio servers"):

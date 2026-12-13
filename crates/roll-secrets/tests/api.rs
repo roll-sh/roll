@@ -2069,14 +2069,8 @@ impl Api {
     }
 
     async fn signed_in(&self, handle: &str, admin: bool, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
-        self.signed_in_until(handle, admin, 0, method, path, body).await
-    }
-
-    /// [`Api::signed_in`] with a session that proved who it is until `fresh_until` (ms; 0: a sign-in
-    /// over two hours ago), as roll accounts resolves it with the request (sudo mode).
-    async fn signed_in_until(&self, handle: &str, admin: bool, fresh_until: i64, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
         let mut req = Request::builder().method(method).uri(path).header("content-type", "application/json").body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).unwrap();
-        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{handle}"), handle: handle.into(), admin, code_owner: None, fresh_until, session: format!("ses_{handle}") });
+        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{handle}"), handle: handle.into(), admin, code_owner: None, session: format!("ses_{handle}") });
         if admin {
             req.extensions_mut().insert(roll_auth::Operator);
         } else {
@@ -3178,7 +3172,7 @@ async fn links_read_live_values_issue_managed_credentials_rotate_and_lease_dynam
     // An admin's session too: its rows name its person (`usr_…`), not `operator`.
     let as_admin = || {
         let mut r = Request::get(format!("/v1/secrets/projects/{}/environments/development/values", api.project)).header("if-none-match", format!("\"{}\"", moved.as_deref().unwrap())).body(Body::empty()).unwrap();
-        r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_root".into(), handle: "root".into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_root".into() });
+        r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_root".into(), handle: "root".into(), admin: true, code_owner: None, session: "ses_root".into() });
         r.extensions_mut().insert(roll_auth::Operator);
         let router = api.router.clone();
         async move { router.oneshot(r).await.unwrap().status() }
@@ -7951,7 +7945,7 @@ async fn a_signed_in_person_manages_only_their_own_projects_secrets() {
     for (project, want) in [(&mine, StatusCode::OK), (&api.project, StatusCode::NOT_FOUND)] {
         let mut req = Request::builder().uri(at(project, "/environments")).body(Body::empty()).unwrap();
         req.extensions_mut().insert(grant.clone());
-        req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_ada".into() });
+        req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, session: "ses_ada".into() });
         assert_eq!(api.router.clone().oneshot(req).await.unwrap().status(), want, "{project}");
     }
     // An admin's own token reaches what its rules say, as the admin's session does.
@@ -9519,7 +9513,7 @@ async fn a_reference_a_person_chose_reads_only_what_they_may_reveal_now() {
     use roll_workspace::Kind;
     let api = Api::new().await;
     let s = api.secrets.clone();
-    let session = |user: &str, admin: bool| roll_auth::SignedIn { user: format!("usr_{user}"), handle: user.into(), admin, code_owner: None, fresh_until: 0, session: format!("ses_{user}") };
+    let session = |user: &str, admin: bool| roll_auth::SignedIn { user: format!("usr_{user}"), handle: user.into(), admin, code_owner: None, session: format!("ses_{user}") };
     let as_root = s.caller_of(true, Some(&session("root", true)), None).unwrap();
     api.ok(Method::PUT, &format!("/v1/workspace/projects/{}/resources/search/logs", api.project), Some(json!({ "x": 0, "y": 0 }))).await;
     let logs = ResourceRef::new(Kind::Search, "logs");
@@ -10641,66 +10635,6 @@ async fn a_policy_floor_holds_against_a_project_admin_and_new_projects_are_born_
     let after = p["id"].as_str().unwrap();
     let (s, e) = api.as_ada(Method::GET, &format!("/v1/secrets/projects/{after}/environments/production"), None).await;
     assert_eq!((s, e["protected"].as_bool(), e["approvals"].as_i64()), (StatusCode::OK, Some(true), Some(1)), "{e}");
-}
-
-/// Step-up (docs/secrets.md, "Step-up"): a protected environment whose protection says `step_up`
-/// asks a signed-in person's session for a recent sign-in (sudo mode's two hours) before it hands
-/// out a value, with a 403 `step_up_required` that holds none. The same session, once it confirmed
-/// it's them, reveals; a project's token, which has no session, is unaffected.
-#[tokio::test]
-async fn step_up_asks_a_stale_session_to_confirm_before_revealing_and_leaves_tokens_alone() {
-    let api = Api::new().await;
-    api.member("ada", "admin", None).await;
-    api.set("production", "DB_URL", "fake-db-url").await;
-    let token = api.token(json!({ "environments": ["production"], "actions": ["read", "reveal"] }));
-    let value = "/environments/production/secrets/DB_URL/value";
-    let full = format!("/v1/secrets/projects/{}{value}", api.project);
-    let ada = |fresh_until: i64| api.signed_in_until("ada", false, fresh_until, Method::GET, &full, None);
-    let fresh = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 3_600_000;
-    // Before it's on, nothing changes: a sign-in long ago still reveals.
-    assert_eq!(ada(0).await.0, StatusCode::OK);
-
-    let e = api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "step_up": true }))).await;
-    assert_eq!(e["step_up"], true, "{e}");
-    let (s, refused) = ada(0).await;
-    assert_eq!((s, refused["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{refused}");
-    assert!(refused["error"].as_str().unwrap().contains("confirm it's you") && !refused.to_string().contains("fake-db-url"), "{refused}");
-    // Nor through the folder's values, or a stale session turning it off first.
-    let (s, v) = api.as_member("ada", Method::GET, "/environments/production/values", None).await;
-    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{v}");
-    let (s, v) = api.as_member("ada", Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "step_up": false }))).await;
-    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{v}");
-
-    let (s, v) = ada(fresh).await;
-    assert_eq!((s, v["value"].as_str()), (StatusCode::OK, Some("fake-db-url")), "{v}");
-    let (s, v) = api.req(Method::GET, value, None, Some(&token)).await;
-    assert_eq!((s, v["value"].as_str()), (StatusCode::OK, Some("fake-db-url")), "{v}");
-}
-
-/// roll secrets' policy's `step_up_protected` asks it of every protected environment, whatever its
-/// own protection says, and a protection can't turn it off under it; one that isn't protected
-/// stays as it was.
-#[tokio::test]
-async fn the_step_up_floor_covers_every_protected_environment() {
-    let api = Api::new().await;
-    api.set("production", "PROD_KEY", "fake-prod").await;
-    api.set("staging", "STAGING_KEY", "fake-staging").await;
-    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0 }))).await;
-    let set = api.ok(Method::PUT, "/v1/secrets/policy", Some(json!({ "step_up_protected": true }))).await;
-    assert_eq!(set["step_up_protected"], true, "{set}");
-    let values = |env: &str| format!("/v1/secrets/projects/{}/environments/{env}/values", api.project);
-    let (production, staging) = (values("production"), values("staging"));
-
-    let (s, v) = api.signed_in("root", true, Method::GET, &production, None).await;
-    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{v}");
-    assert_eq!(api.ok(Method::GET, "/environments/production", None).await["step_up"], true);
-    let (s, v) = api.signed_in("root", true, Method::GET, &staging, None).await;
-    assert_eq!((s, v["values"]["STAGING_KEY"].as_str()), (StatusCode::OK, Some("fake-staging")), "{v}");
-    let (s, v) = api.call(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "step_up": false }))).await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
-    assert!(v["error"].as_str().unwrap().contains("step_up_protected"), "{v}");
-    // The operator's token has no session: it reads as before.
-    assert_eq!(api.values("production", "/").await["values"]["PROD_KEY"], "fake-prod");
 }
 
 /// A restore comes back within roll secrets' policy: a sync of a kind it rules out isn't restored,
@@ -12691,7 +12625,7 @@ async fn an_elevated_admin_does_the_work_and_never_decides_for_others() {
     // An agent's tool call through roll MCP on her standing admin's session decides nothing for
     // others either (`secrets_update_environment` with `confirm`): told to do it signed in.
     let mut mcp = Request::builder().method(Method::PATCH).uri(format!("{base}/environments/staging?confirm=staging-old")).header("content-type", "application/json").body(Body::from(json!({ "slug": "staging-old" }).to_string())).unwrap();
-    mcp.extensions_mut().insert(roll_auth::SignedIn { user: "usr_vic".into(), handle: "vic".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_vic".into() });
+    mcp.extensions_mut().insert(roll_auth::SignedIn { user: "usr_vic".into(), handle: "vic".into(), admin: false, code_owner: None, session: "ses_vic".into() });
     mcp.extensions_mut().insert(api.gate.elevate(session_of(&api.ws, "usr_vic")));
     mcp.extensions_mut().insert(roll_secrets::ThroughMcp);
     let resp = api.router.clone().oneshot(mcp).await.unwrap();
@@ -12850,7 +12784,7 @@ async fn what_an_elevation_issues_ends_with_it_and_its_start_and_end_are_chained
     api.gate.more_elevations.lock().unwrap().push(roll_auth::Elevated { rules: dev.clone(), until: longer, approval: "apr_longerdev".into(), by: vec!["usr_cy".into()] });
     api.gate.elevated.lock().unwrap().get_mut("usr_vic").unwrap().extend(dev);
     let mut req = Request::builder().uri(format!("/v1/secrets/projects/{p}/environments/development/values")).body(Body::empty()).unwrap();
-    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_vic".into(), handle: "vic".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_vic".into() });
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_vic".into(), handle: "vic".into(), admin: false, code_owner: None, session: "ses_vic".into() });
     req.extensions_mut().insert(api.gate.elevate(session_of(&api.ws, "usr_vic")));
     req.extensions_mut().insert(roll_auth::Approved { id: "apr_longerdev".into(), by: vec!["usr_cy".into()], until: Some(longer) });
     let before = issued.as_array().unwrap().len();

@@ -115,7 +115,9 @@
 //! URL with the original path and query, method and headers (minus hop-by-hop ones; `Host` is
 //! kept), streaming bodies both ways (git pushes, server-sent events), signed, with
 //! `x-roll-code-hop`, `x-roll-code-client` and, when the request has a [`Decided`] extension (the
-//! access decision a node made for a grant), `x-roll-code-decided`. Bodies with a known length up to
+//! access decision a node made for a grant), `x-roll-code-decided`; an [`Acting`] one (the grant
+//! roll's own work acts for), `x-roll-code-acting`; a [`Mark`] one (which of roll's own
+//! in-process callers made it), `x-roll-code-mark`. Bodies with a known length up to
 //! `forward_buffer` (4 MiB) are buffered so the forward can be retried once, after routing
 //! again, on a connection error or on an Unavailable answer (a 503 carrying
 //! `x-roll-code-unavailable`, from [`unavailable`]); bigger or unsized bodies stream with one
@@ -124,7 +126,8 @@
 //! request (`GET`, `HEAD`, `OPTIONS`) with a buffered body whose connection breaks before an
 //! answer is sent again. The receiving side runs
 //! [`accept_forwarded`]: requests carrying `x-roll-code-*` headers must verify (else 401), and
-//! get a [`Forwarded`] extension with the sender, hop count, client address and decision.
+//! get a [`Forwarded`] extension with the sender, hop count, client address, decision, grant acted
+//! for and mark.
 //!
 //! # Blocking
 //!
@@ -145,7 +148,7 @@ pub mod sign;
 pub use backend::{Backend, DynamoDb, DynamoDbConfig, Memory, MemoryStore, Postgres};
 pub use cluster::{Cluster, Guard, Node, Ownership, Route, Stats};
 pub use config::ClusterConfig;
-pub use forward::{Acting, ClientAddr, Decided, FORWARD_FAILED, Forwarded, MAX_HOPS, accept_forwarded, client_addr, hops, is_upgrade, require_signed, unavailable};
+pub use forward::{Acting, ClientAddr, Decided, FORWARD_FAILED, Forwarded, MAX_HOPS, Mark, accept_forwarded, client_addr, hops, is_upgrade, require_signed, unavailable};
 pub use sign::VerifyError;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

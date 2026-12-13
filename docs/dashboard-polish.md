@@ -1884,67 +1884,20 @@ the outline and tags in the picker are there. Fixed here:
 The tag field offered every tag, including those with a release already; picking one was a 409
 `release_exists` on save. It now leaves out the tags of the newest hundred releases.
 
-## Opening a file asks what it is first (#2670)
-
-Opening a file downloaded all of it before deciding how to show it: a 1 GB binary on a public repo
-was a gigabyte through the dashboard's server for each anonymous view (in the browser for a private
-one), and an image was fetched twice (once to decide, once to show).
-
-- `HEAD /blob/{rev}/{path}` answers a file's size, type and changeset from its tree entry, reading
-  no bytes. The file page asks it first: an image shows from its raw address and a file over the
-  2 MB it shows is only said to be large, neither downloaded; only a file it will show is read.
-
-## Two revisions compared (#2675)
-
-The API had a compare (`/compare/base...head`) and nothing showed it: there was no way to see what
-a branch would bring before opening a change, as GitHub's Compare page shows.
-
-- `/$owner/$repo/compare/<base>...<head>` (a splat: branch names hold `/`): a base and a head
-  picked from the repo's branches and tags (or any changeset), a swap, head's changesets since base
-  and their files in the diff viewer. A side that isn't a revision says so instead of a 404, and so
-  does a head with nothing base lacks. The branches page has a Compare link on each other branch.
-- The API compared base's tree with head's (two-dot): on a branch whose base moved on since, every
-  change base made since came back as the branch removing it. It now diffs from the merge base (as
-  `git diff base...head` and GitHub do) and names it (`merge_base`); with no common history it's
-  base's tree, said on the page.
-
-## Blame goes back, and has an address (#2676)
-
-Blame named who last changed each line and stopped there: a line touched by a reformat couldn't be
-followed to the change before it, and blame couldn't be linked to or survive a reload.
-
-- Each run in the gutter has a link to the file's blame just before its changeset (its first
-  parent, from the API's new `before`; none where the changeset added the file, so it never leads
-  to a missing file).
-- Blame is in the address (`?blame=1`, GitHub's blame page): a link or a reload opens it on, and
-  switching it (button or `b`) updates the address in place, keeping the selected lines.
-
-## Going to a line (#2677)
-
-A file couldn't be opened at a line short of scrolling to it, and the finder took no line: a stack
-trace's `src/app.ts:120` meant finding the file, then scrolling.
-
-- `l` on a file opens a small Go to line box in its toolbar: `120` or `120-140` selects those lines
-  (in the address, as a click does), scrolls to them and moves the keyboard to the first.
-- The finder (`t`, ⌘K) takes `path:120` (or `:120-140`) as editors do: it matches the path and opens
-  the file at that line, a markdown file in its code view where lines are. The `?` sheet lists `l`.
-
-## A file's line numbers are one tab stop (#2680)
-
-Every line number was a tab stop: reaching the toolbar's far side, or the selection's bar (which
-came after the table), meant tabbing through 3,000 numbers on a long file.
-
-- The numbers are one roving tab stop: the selection's first line, else where the arrows last
-  were. ↑ ↓, Page Up/Down, Home and End move along them, shift with ↑ ↓ extends the selection,
-  Enter selects; `?` lists them.
-- The selection's bar (Copy lines, Copy permalink, Clear) stays at the window's foot but comes
-  right after the toolbar for Tab.
-
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The seventeenth review's rest**, most harmful first:
+   - Opening a file downloads all of it before deciding how to show it (a 1 GB binary on a public
+     repo is a gigabyte through the dashboard's server per anonymous view): read its size and kind
+     from its folder's listing, or a Range or HEAD read.
+   - No compare page (`/compare/base...head`): the API and client have it, `DiffViewer` could show
+     it; the branches page has no ahead and behind or Compare link.
+   - Blame has no link to the line's previous revision and no address of its own (`?blame=1`).
+   - No go-to-line (`l`, or `path:123` in the finder).
+   - Every line number is a tab stop (3,000 of them on a long file) and the selection's bar comes
+     after the table: a roving tab stop, and the bar first.
    - A large text file renders every row (up to 50,000) and re-maps them on each selection step:
      window them, as the diff does. A folder past 200 entries leaves its last-change column blank
      without saying so.
@@ -1952,7 +1905,6 @@ Ranked by what a person notices first. The top item is in progress.
    - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
    - No definitions or references (the index has them; no route shows them), CODEOWNERS isn't
      shown on a file, and renames show as a delete and an add.
-   - The branches page doesn't say how far each branch is ahead of and behind the default one.
 2. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.

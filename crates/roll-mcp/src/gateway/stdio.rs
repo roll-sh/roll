@@ -25,7 +25,6 @@
 //!   process holds one credential, so a stdio upstream is `shared`, never `oauth`.
 
 use super::{Bounds, Failure, Gateway, Posted, Secret, sse_answer};
-use roll_access::upstreams::bridge_bound;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
@@ -120,6 +119,11 @@ pub struct AppService {
     pub name: String,
     /// It serves HTTP (`run.type` `web`): a worker or a cron job has no endpoint to reach.
     pub web: bool,
+}
+
+/// What a stdio upstream's bridge bearer is sealed to: its id, apart from its credential's.
+fn bridge_bound(upstream: &str) -> String {
+    format!("bridge\n{upstream}")
 }
 
 /// A new bridge bearer: 32 random bytes, hex.

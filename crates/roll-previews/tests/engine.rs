@@ -1938,7 +1938,7 @@ async fn a_signed_in_person_sees_only_their_own_projects_previews() {
     let p = e.engine.store.row_by_change("chg_o").unwrap().unwrap();
     let call = |who: Option<(&str, bool)>, path: String| {
         let router = roll_previews::api::router(e.engine.clone());
-        let who = who.map(|(user, admin)| roll_auth::SignedIn { user: user.into(), handle: user.into(), admin, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+        let who = who.map(|(user, admin)| roll_auth::SignedIn { user: user.into(), handle: user.into(), admin, code_owner: None, session: "ses_1".into() });
         async move {
             let mut req = axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap();
             if let Some(w) = who {
@@ -1984,7 +1984,7 @@ async fn a_signed_in_person_sees_only_their_own_projects_previews() {
     e.ws.accept("usr_v", url.split("token=").nth(1).unwrap(), None).unwrap();
     assert_eq!(call(Some(("usr_v", false)), format!("/v1/previews/{}", p.id)).await.0, 404, "no role decided");
     let mut req = axum::http::Request::get(format!("/v1/previews/{}", p.id)).body(axum::body::Body::empty()).unwrap();
-    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_v".into(), handle: "v".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_v".into() });
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_v".into(), handle: "v".into(), admin: false, code_owner: None, session: "ses_v".into() });
     req.extensions_mut().insert(roll_auth::Grant { id: "ses_v".into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope: std::sync::Arc::new(roll_auth::scope::Scope(Vec::new())), user: Some("usr_v".into()), ask_otherwise: false, consented: false });
     assert_eq!(roll_previews::api::router(e.engine.clone()).oneshot(req).await.unwrap().status().as_u16(), 200, "decided by their role");
     // A token (no signed-in person) and an admin see it.
@@ -2031,7 +2031,7 @@ async fn a_rules_reference_to_another_environment_needs_its_writers_reveal_there
     let put = |env: serde_json::Value| {
         let router = roll_previews::api::router(e.engine.clone());
         let mut req = axum::http::Request::put(format!("/v1/previews/projects/{}/settings", mine.id)).header("content-type", "application/json").body(axum::body::Body::from(json!({ "env": env }).to_string())).unwrap();
-        req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_b".into(), handle: "b".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+        req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_b".into(), handle: "b".into(), admin: false, code_owner: None, session: "ses_1".into() });
         async move { router.oneshot(req).await.unwrap().status().as_u16() }
     };
     assert_eq!(put(json!({ "K": "roll://qa/KEY" })).await, 403, "no reveal on qa");
@@ -2043,12 +2043,12 @@ async fn a_rules_reference_to_another_environment_needs_its_writers_reveal_there
     // Following another environment is the same reach: it needs reveal there too.
     let router = roll_previews::api::router(e.engine.clone());
     let mut req = axum::http::Request::put(format!("/v1/previews/projects/{}/settings", mine.id)).header("content-type", "application/json").body(axum::body::Body::from(json!({ "secrets": { "base": "qa" } }).to_string())).unwrap();
-    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_b".into(), handle: "b".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_b".into(), handle: "b".into(), admin: false, code_owner: None, session: "ses_1".into() });
     assert_eq!(router.oneshot(req).await.unwrap().status().as_u16(), 403, "no reveal on qa");
     // A reference to the base, free while it's the base, is checked as new once the base moves.
     let router = roll_previews::api::router(e.engine.clone());
     let mut req = axum::http::Request::put(format!("/v1/previews/projects/{}/settings", mine.id)).header("content-type", "application/json").body(axum::body::Body::from(json!({ "secrets": { "base": "dev2" } }).to_string())).unwrap();
-    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_b".into(), handle: "b".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_b".into(), handle: "b".into(), admin: false, code_owner: None, session: "ses_1".into() });
     assert_eq!(router.oneshot(req).await.unwrap().status().as_u16(), 403, "B names the old base, which usr_b can't reveal");
 
     // A preview gets a reference only while who wrote it still may: one by someone who can't now
@@ -2072,7 +2072,7 @@ async fn a_rules_reference_to_another_environment_needs_its_writers_reveal_there
     assert!(e.secrets.refs.lock().iter().any(|(k, _)| k == "K"));
 
     // A preview's own variable may be one too: its setter's reveal there, read as them.
-    let signed = |user: &str| roll_auth::SignedIn { user: user.into(), handle: user.into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() };
+    let signed = |user: &str| roll_auth::SignedIn { user: user.into(), handle: user.into(), admin: false, code_owner: None, session: "ses_1".into() };
     let (b, c) = (signed("usr_b"), signed("usr_c"));
     let own = |v: &str| std::collections::BTreeMap::from([("OWN".to_string(), Some(v.to_string()))]);
     let by = |u| roll_previews::ports::Asker { operator: false, user: Some(u), grant: None };
@@ -2423,7 +2423,7 @@ async fn a_note_on_a_branch_preview_reaches_someone() {
     let call = |method: &str, path: String, body: serde_json::Value, who: Option<&str>| {
         let mut req = axum::http::Request::builder().method(method).uri(path).header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap();
         if let Some(user) = who {
-            req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+            req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.into(), admin: false, code_owner: None, session: "ses_1".into() });
         }
         let router = roll_previews::api::router(e.engine.clone());
         async move {
@@ -2566,7 +2566,7 @@ async fn a_persons_own_mail_setting_and_one_click_unsubscribe() {
     let call = |method: &str, uri: &str, body: &str, who: Option<&str>| {
         let mut req = axum::http::Request::builder().method(method).uri(uri).header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap();
         if let Some(h) = who {
-            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{h}"), handle: h.into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{h}"), handle: h.into(), admin: false, code_owner: None, session: "ses_1".into() });
         }
         roll_previews::api::router(e.engine.clone()).oneshot(req)
     };

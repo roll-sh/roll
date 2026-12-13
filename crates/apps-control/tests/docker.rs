@@ -1380,7 +1380,7 @@ async fn private_network_on_docker(closed: bool) {
     // server only on the tunnel's address.
     let net = if closed {
         let mut req = Request::builder().method("PUT").uri(format!("/v1/apps/services/{id}/environments/staging")).header("content-type", "application/json").body(Body::from(json!({"egress": {"mode": "roll"}}).to_string())).unwrap();
-        req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+        req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() });
         assert!(w.api.clone().oneshot(req).await.unwrap().status().is_success());
         let tree = tempfile::tempdir().unwrap();
         std::fs::write(tree.path().join("index.html"), "<h1>closed</h1>").unwrap();
@@ -2953,7 +2953,7 @@ async fn plain_ssh_rsync_and_scp_reach_a_real_instance() {
             Box::pin(async { Ok(None) })
         }
         fn person<'a>(&'a self, user: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::SignedIn>, String>> {
-            Box::pin(async move { Ok((user == "usr_ada").then(|| roll_auth::SignedIn { user: user.into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until: 0, session: String::new() })) })
+            Box::pin(async move { Ok((user == "usr_ada").then(|| roll_auth::SignedIn { user: user.into(), handle: "ada".into(), admin: true, code_owner: None, session: String::new() })) })
         }
     }
     struct Keys(String);

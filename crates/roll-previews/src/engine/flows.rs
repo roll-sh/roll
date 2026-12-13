@@ -41,9 +41,6 @@ pub(super) struct FlowsTaken {
     pub failed_ms: u64,
     /// The flows not replayed because none of their code is in the push ([`crate::FLOWS_KEPT`]).
     pub not_its_code: Vec<String>,
-    /// The flows replayed because main's replay kept no coverage of them, its workers' doing, and
-    /// why ([`crate::FLOWS_KEPT`]).
-    pub replayed: Vec<(String, crate::coverage::Off)>,
     /// The other engines that didn't replay (some of) the flows at this head, and why: said on
     /// the change, never held (docs/previews.md, "Best effort").
     pub missed: Vec<crate::EngineMissed>,
@@ -338,7 +335,7 @@ impl Engine {
         use futures::StreamExt as _;
         let until = std::time::Instant::now() + crate::flows::FLOWS_STAGE;
         let services = self.store.services(&r.id)?;
-        let mut taken = FlowsTaken { shot: None, data: Vec::new(), kept: Vec::new(), inputs: Vec::new(), failed: Vec::new(), failed_ms: 0, not_its_code: Vec::new(), replayed: Vec::new(), missed: Vec::new() };
+        let mut taken = FlowsTaken { shot: None, data: Vec::new(), kept: Vec::new(), inputs: Vec::new(), failed: Vec::new(), failed_ms: 0, not_its_code: Vec::new(), missed: Vec::new() };
         let shares = crate::flows::shares(ran);
         let mut units: Vec<FlowsUnit> = Vec::new();
         // Each service's sign-in for its flows (`github.logins`; the first's, `github.login` where
@@ -394,9 +391,6 @@ impl Engine {
                 Some((p, globs)) => match self.code_unreached(r, &u, p, globs, &mut shapes).await {
                     Ok(()) => Some(p),
                     Err(why) => {
-                        if let crate::coverage::Why::Off(flow, off) = &why {
-                            taken.replayed.push((flow.clone(), *off));
-                        }
                         let names: Vec<&str> = u.flows.iter().map(|f| f.name.as_str()).collect();
                         self.store.log(&r.id, &format!("its flows {} on {} are replayed: {}", names.join(", "), u.svc.name, why.said()))?;
                         None
@@ -580,10 +574,9 @@ impl Engine {
         // On the preview's own data what the flows wrote stays: the next run never starts from the same.
         out.whole = run.on_copy && flows.iter().all(|f| crate::flows::LastRun::failure(&shot.pages, f, engine).is_none());
         // What each flow that passed ran, for the changes' pushes to pick by: one that failed
-        // stopped short of code a passing run reaches. One whose workers turned its coverage off
-        // keeps only why, which a change's push that replays it says.
+        // stopped short of code a passing run reaches.
         if let (true, Some(rev)) = (u.coverage, svc.revision.as_deref()) {
-            for ran in std::mem::take(&mut shot.coverage).into_iter().filter(|c| c.whole || c.covered.off.is_some()) {
+            for ran in std::mem::take(&mut shot.coverage).into_iter().filter(|c| c.whole) {
                 let Some(f) = flows.iter().find(|f| f.name == ran.flow) else { continue };
                 if crate::flows::LastRun::failure(&shot.pages, f, None).is_some() {
                     continue;
@@ -864,10 +857,8 @@ impl Engine {
 
     /// roll apps' view `name` of `svc` on the copies (`plain` and `branches`: their variables),
     /// asked for again until it's ready: `Ok(Ok(()))`. `Ok(Err(why))` where it can't be (none
-    /// here, it failed, or roll apps refused it any way but one: the environment is at its views'
-    /// limit, the deployment's image is gone, its runtime can't shut a view in): the run goes on
-    /// the preview's own data. `Err`: the flows' time was up first, or the name is another
-    /// deployment's view ([`crate::ports::ViewTaken`], roll apps' 409 `name_taken` only). Gone unless it's ready, and one of that name a
+    /// here, it failed, the environment is at its views' limit): the run goes on the preview's own
+    /// data. `Err`: the flows' time was up first. Gone unless it's ready, and one of that name a
     /// crash left goes before it's made (the same name on other copies is another view).
     async fn flows_view(&self, r: &Row, svc: &crate::Service, name: &str, plain: &[(String, String)], branches: &[crate::ports::BranchVars], until: std::time::Instant) -> anyhow::Result<std::result::Result<(), String>> {
         let couldnt = |e: anyhow::Error| -> anyhow::Result<std::result::Result<(), String>> { Ok(Err(format!("{}'s view on a copy of the data couldn't be made: {e:#}", svc.name))) };

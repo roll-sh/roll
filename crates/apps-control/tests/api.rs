@@ -1152,7 +1152,7 @@ async fn a_signed_in_person_gets_into_a_gated_environment() {
     let ask = |user: Option<&str>, to: String| {
         let mut req = Request::builder().method("POST").uri(format!("{env}/visit")).header("content-type", "application/json").body(Body::from(json!({ "to": to, "state": binding }).to_string())).unwrap();
         if let Some(u) = user {
-            req.extensions_mut().insert(roll_auth::SignedIn { user: u.into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+            req.extensions_mut().insert(roll_auth::SignedIn { user: u.into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() });
         }
         let api = w.api.clone();
         async move {
@@ -4975,7 +4975,7 @@ async fn a_previews_snapshot_goes_to_roll_previews_with_the_bypass() {
     // operator (roll previews, in process) makes one, by a PUT or a deploy.
     let as_person = |method: &str, path: String, body: Value| {
         let mut r = Request::builder().method(method).uri(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
-        r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+        r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, session: "ses_1".into() });
         let api = w.api.clone();
         async move { api.oneshot(r).await.unwrap().status() }
     };
@@ -5054,7 +5054,7 @@ async fn ci_opens_a_private_preview_with_its_oidc_token() {
     let put = |body: Value, person: bool| {
         let mut r = Request::builder().method("PUT").uri(&pv).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
         if person {
-            r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+            r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() });
         } else {
             r.extensions_mut().insert(roll_auth::Operator);
         }
@@ -5118,7 +5118,7 @@ async fn a_private_previews_services_reach_each_other() {
     let as_operator = |path: String, body: Value, person: bool| {
         let mut r = Request::builder().method("PUT").uri(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
         if person {
-            r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+            r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() });
         } else {
             r.extensions_mut().insert(roll_auth::Operator);
         }
@@ -5285,7 +5285,7 @@ async fn a_private_previews_services_reach_each_other() {
     // the round remembered for as long as her session lasts.
     let state = "state-0123456789abcdef0123456789abcdef";
     let mut r = Request::builder().method("POST").uri(format!("/v1/apps/services/{web}/environments/pv-2/visit")).header("content-type", "application/json").body(Body::from(json!({"to": format!("{web2}/x"), "state": sha(state)}).to_string())).unwrap();
-    r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+    r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() });
     let t: Value = serde_json::from_slice(&w.api.clone().oneshot(r).await.unwrap().into_body().collect().await.unwrap().to_bytes()).unwrap();
     let url = t["url"].as_str().unwrap_or_else(|| panic!("{t}"));
     let state_cookie = format!("roll_visit_state_pv-2={state}");
@@ -9035,7 +9035,7 @@ async fn a_rollback_with_its_data_rewinds_each_database_as_the_caller() {
         let api = w.api.clone();
         async move {
             let mut req = Request::builder().method("POST").uri(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
-            req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+            req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.into(), admin: false, code_owner: None, session: "ses_1".into() });
             let resp = api.oneshot(req).await.unwrap();
             let st = resp.status();
             (st, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
@@ -9811,7 +9811,7 @@ async fn a_deploy_waits_for_another_persons_approval() {
     let as_person = |method: &'static str, path: String, user: Option<&'static str>, body: Value| {
         let mut req = Request::builder().method(method).uri(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
         if let Some(u) = user {
-            req.extensions_mut().insert(roll_auth::SignedIn { user: u.into(), handle: u.into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+            req.extensions_mut().insert(roll_auth::SignedIn { user: u.into(), handle: u.into(), admin: true, code_owner: None, session: "ses_1".into() });
         }
         let api = w.api.clone();
         async move {
@@ -9893,7 +9893,7 @@ async fn a_press_in_chat_approves_a_waiting_deploy_as_the_person() {
             Box::pin(async { Ok(None) })
         }
         fn person<'a>(&'a self, user: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::SignedIn>, String>> {
-            let p = |admin| roll_auth::SignedIn { user: user.into(), handle: user.into(), admin, code_owner: None, fresh_until: 0, session: String::new() };
+            let p = |admin| roll_auth::SignedIn { user: user.into(), handle: user.into(), admin, code_owner: None, session: String::new() };
             Box::pin(async move {
                 Ok(match user {
                     "usr_ada" | "usr_grace" | "usr_keyed" => Some(p(true)),
@@ -9938,7 +9938,7 @@ async fn a_press_in_chat_approves_a_waiting_deploy_as_the_person() {
     let (st, t) = with("POST", bind, json!({"install": "chi_1", "channel": "C1"}), None).await;
     assert_eq!((st, t["kind"].as_str(), t["host"].as_str()), (StatusCode::CREATED, Some("chat"), Some("slack: Acme")), "{t}");
     // Ada deploys: it waits at ready, and the channel gets its card with Approve.
-    let ada = roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_1".into() };
+    let ada = roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() };
     let (st, d) = with("POST", format!("{env}/deploys"), json!({}), Some(ada)).await;
     assert_eq!(st, StatusCode::ACCEPTED, "{d}");
     let dep = d["id"].as_str().unwrap().to_string();
@@ -11867,7 +11867,7 @@ async fn a_failed_deploy_emails_the_projects_people_as_they_are_now() {
     let (_, test) = call(&w.api, "POST", &format!("{base}/{}/test", targets[2]), None).await;
     assert_eq!(test["ok"], true, "{test}");
     let mut req = Request::builder().method("POST").uri(format!("{base}/{}/test", targets[0])).body(Body::empty()).unwrap();
-    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_cy".into(), handle: "cy".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_2".into() });
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_cy".into(), handle: "cy".into(), admin: false, code_owner: None, session: "ses_2".into() });
     assert_eq!(w.api.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
     assert_eq!(mail.0.lock().iter().map(|(u, ..)| u.as_str()).collect::<Vec<_>>(), ["usr_ada", "usr_cy"], "the owner, then only the caller");
     // dee leaves before anything fails; bob's own deploy fails its health check.
@@ -11878,7 +11878,7 @@ async fn a_failed_deploy_emails_the_projects_people_as_they_are_now() {
     settled(&w, id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
     call(&w.api, "PATCH", &format!("/v1/apps/services/{id}/environments/production/variables"), Some(json!({"set": {"FAKE_UNHEALTHY": "1"}}))).await;
     let mut req = Request::builder().method("POST").uri(format!("/v1/apps/services/{id}/environments/production/deploys")).header("content-type", "application/json").body(Body::from("{}")).unwrap();
-    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_bob".into(), handle: "bob".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_bob".into(), handle: "bob".into(), admin: false, code_owner: None, session: "ses_1".into() });
     let resp = w.api.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
     let d: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
@@ -11921,7 +11921,7 @@ async fn each_person_narrows_their_own_email_and_unsubscribes_in_one_click() {
     let me = format!("{base}/me");
     let as_person = |user: &str, method: &str, body: Option<Value>| {
         let mut req = Request::builder().method(method).uri(&me).header("content-type", "application/json").body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).unwrap();
-        req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.trim_start_matches("usr_").into(), admin: false, code_owner: None, fresh_until: 0, session: format!("ses_{user}") });
+        req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.trim_start_matches("usr_").into(), admin: false, code_owner: None, session: format!("ses_{user}") });
         let api = w.api.clone();
         async move {
             let resp = api.oneshot(req).await.unwrap();
@@ -12838,7 +12838,7 @@ async fn a_private_network_reaches_the_customers_hosts_through_a_peer() {
     assert!(w.fake.peers.lock().is_empty() && call(&w.api, "GET", &url, None).await.0 == StatusCode::NOT_FOUND);
     // A closed environment's: on its closed network, out through a network of the peer's own.
     let mut req = Request::builder().method("PUT").uri(format!("/v1/apps/services/{id}/environments/staging")).header("content-type", "application/json").body(Body::from(json!({"egress": {"mode": "roll"}}).to_string())).unwrap();
-    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() });
     assert!(w.api.clone().oneshot(req).await.unwrap().status().is_success());
     let (_, d) = call(&w.api, "POST", &format!("/v1/apps/services/{id}/environments/staging/deploys"), Some(json!({}))).await;
     settled(&w, &id, "staging", d["id"].as_str().unwrap()).await;
@@ -13701,7 +13701,7 @@ async fn a_closed_environment_uses_its_keys_without_seeing_them() {
     // reveal there).
     let close = |svc: &str| {
         let mut req = Request::builder().method("PUT").uri(format!("/v1/apps/services/{svc}/environments/staging")).header("content-type", "application/json").body(Body::from(json!({"egress": {"mode": "roll", "hosts": ["api.stripe.com"]}}).to_string())).unwrap();
-        req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+        req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() });
         let api = w.api.clone();
         async move { api.oneshot(req).await.unwrap().status() }
     };
@@ -13731,7 +13731,7 @@ async fn a_closed_environment_uses_its_keys_without_seeing_them() {
         let api = w.api.clone();
         async move { api.oneshot(req).await.unwrap().status() }
     };
-    assert_eq!(put(Some(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() }), false).await, StatusCode::FORBIDDEN);
+    assert_eq!(put(Some(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, session: "ses_1".into() }), false).await, StatusCode::FORBIDDEN);
     // No one at all on a locked daemon (an open one's caller is the operator: `AppsConfig::open`).
     assert_eq!(put(None, false).await, StatusCode::FORBIDDEN);
     // Nor a token, even one the operator made (it carries the operator marker beside its grant).
@@ -14023,7 +14023,7 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
         }
         // Ada may use roll apps (an admin); Mallory may not.
         fn person<'a>(&'a self, user: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::SignedIn>, String>> {
-            let p = |admin| roll_auth::SignedIn { user: user.into(), handle: user.into(), admin, code_owner: None, fresh_until: 0, session: String::new() };
+            let p = |admin| roll_auth::SignedIn { user: user.into(), handle: user.into(), admin, code_owner: None, session: String::new() };
             Box::pin(async move { Ok(match user { "usr_ada" => Some(p(true)), "usr_mallory" => Some(p(false)), _ => None }) })
         }
     }

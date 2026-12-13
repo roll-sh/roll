@@ -1339,13 +1339,6 @@ pub enum Envs {
         /// whole environment only). Not given: kept as it is (by default, its admins).
         #[arg(long = "bypasser", conflicts_with = "folder")]
         bypassers: Vec<String>,
-        /// A signed-in session needs a recent sign-in to reveal here, back it up, bypass, purge or
-        /// delete (step-up; the whole environment only). Not given: kept as it is.
-        #[arg(long = "step-up", conflicts_with_all = ["folder", "no_step_up"])]
-        step_up: bool,
-        /// Stop asking for a recent sign-in here.
-        #[arg(long = "no-step-up", conflicts_with = "folder")]
-        no_step_up: bool,
     },
     Unprotect {
         slug: String,
@@ -5946,16 +5939,13 @@ async fn envs(c: &Client<'_>, e: Envs, json_out: bool) -> anyhow::Result<()> {
             }
             p
         }
-        Envs::Protect { slug, approvals, folder: None, approvers, approval_ttl_days, bypassers, step_up, no_step_up } => {
+        Envs::Protect { slug, approvals, folder: None, approvers, approval_ttl_days, bypassers } => {
             let mut body = json!({ "protected": true, "approvals": approvals, "approvers": approvers });
             if let Some(d) = approval_ttl_days {
                 body["approval_ttl_days"] = json!(d);
             }
             if !bypassers.is_empty() {
                 body["bypass"] = json!(bypassers);
-            }
-            if step_up || no_step_up {
-                body["step_up"] = json!(step_up);
             }
             c.call(Method::PUT, &format!("{}/policy", c.env(&slug)), Some(body)).await?
         }

@@ -245,7 +245,6 @@ export function blameRange(over: Partial<BlameRange> & { changeset: string; star
     author: { name: "ada", email: "ada@example.com", time: T0 },
     time: T0,
     message: "a change",
-    before: null,
     ...over,
   };
 }

@@ -924,12 +924,7 @@ or make someone an admin.
   their own). It's fresh for another two hours (`sessions.verified_at`).
 - The dashboard asks in place: the change's call answers `reauth_required`, a "Confirm it's you"
   dialog (mounted by the app shell) takes the proof, and the call runs once more (`withReauth` in
-  `lib/reauth.ts`, used by the accounts client, every product's `call` in `roll-api.ts` and roll
-  secrets' calls, where it also takes `step_up_required`).
-- Other products read the same freshness: rolld's gate puts until when the session is fresh on
-  `roll_auth::SignedIn` (`fresh_until`, resolved with the session on every request, never cached;
-  0 for anything that isn't a session). roll secrets' step-up asks it of a protected environment's
-  riskiest calls (docs/secrets.md, "Step-up"), answering 403 `step_up_required`.
+  `lib/reauth.ts`, used by the accounts client and every product's `call` in `roll-api.ts`).
 - Each confirmation, and each refused one, is in the person's security log (`reauth`).
 - Approving a risky request is stricter than sudo mode (docs/permissions.md, "A fresh second
   factor"): two hours of freshness don't count. Each such approval takes its own proof, bound to

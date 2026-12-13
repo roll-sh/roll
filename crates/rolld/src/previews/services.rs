@@ -490,9 +490,8 @@ impl roll_previews::ports::Apps for RollApps {
     /// roll apps' `PUT …/views/{name}` of `deployment` (the `pv-` environment's, read once a
     /// view), with the copies' variables over the environment's own ([`copy_variables`]: every
     /// link to a branched parent read, or nothing is asked: a link left as the environment has it
-    /// would be the preview's own branch). Its 409 `name_taken` (one of that name of another
-    /// deployment) is [`roll_previews::ports::ViewTaken`]; any other refusal (`limit_reached`,
-    /// `image_gone`, a runtime that can't shut a view in) is an error like the rest.
+    /// would be the preview's own branch). Its 409 (one of that name of another deployment) is
+    /// [`roll_previews::ports::ViewTaken`].
     async fn view(&self, preview: &str, service: &str, name: &str, deployment: &str, plain: &[(String, String)], branches: &[roll_previews::ports::BranchVars]) -> anyhow::Result<Option<roll_previews::ports::ViewStatus>> {
         let Some((id, env)) = self.find(preview, service).await? else { return Ok(None) };
         let path = Self::env_path(&id, &env);
@@ -502,7 +501,7 @@ impl roll_previews::ports::Apps for RollApps {
         let set = copy_variables(plain, branches, &links, |k| has.contains(k));
         anyhow::ensure!(!set.is_empty(), "its environment has none of the copies' variables");
         let v = match self.api.call(Method::PUT, &format!("{path}/views/{}", seg(name)), Some(json!({ "deployment": deployment, "variables": set }))).await {
-            Err(e) if view_taken(&e) => return Err(roll_previews::ports::ViewTaken(name.to_string()).into()),
+            Err(e) if status_of(&e) == Some(StatusCode::CONFLICT) => return Err(roll_previews::ports::ViewTaken(name.to_string()).into()),
             v => v?,
         };
         Ok(Some(match v["status"].as_str() {
@@ -623,12 +622,6 @@ impl roll_previews::ports::Apps for RollApps {
 /// (a bucket's endpoint, a stream's brokers and SASL login, a search cluster's API key or
 /// OpenSearch login, from the branch's `ELASTICSEARCH_URL` and its credentials). `None`: the
 /// branch has nothing for it.
-/// Whether roll apps refused a view because one of its name runs another deployment (409
-/// `name_taken`): only that one fails a flow's run as taken; its other 409s fall back to own data.
-fn view_taken(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<super::Refused>().is_some_and(|r| r.status == StatusCode::CONFLICT && r.code.as_deref() == Some("name_taken"))
-}
-
 fn link_value(name: &str, vars: &[(String, String)]) -> Option<String> {
     let get = |k: &str| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
     let search = || get("ELASTICSEARCH_URL").and_then(|u| url::Url::parse(&u).ok());
@@ -1529,17 +1522,6 @@ fn loopback(mut addr: std::net::SocketAddr) -> std::net::SocketAddr {
 
 #[cfg(test)]
 mod tests {
-    /// Only roll apps' 409 `name_taken` is a view taken (the run fails saying so); its other 409s
-    /// (`limit_reached`, `image_gone`, a runtime that can't shut a view in) fall back to own data.
-    #[test]
-    fn only_a_name_taken_409_is_a_view_taken() {
-        let refused = |status: u16, code: Option<&str>| anyhow::Error::from(super::super::Refused { status: axum::http::StatusCode::from_u16(status).unwrap(), error: "no".into(), code: code.map(str::to_string), reset: None });
-        assert!(super::view_taken(&refused(409, Some("name_taken"))));
-        for other in [refused(409, Some("limit_reached")), refused(409, Some("image_gone")), refused(409, None), refused(400, Some("name_taken"))] {
-            assert!(!super::view_taken(&other), "{other}");
-        }
-    }
-
     /// A roll apps that doesn't know one of a preview's newer fields refuses it in its own words,
     /// and the environment is made again without it, whatever else the refusal lists; another
     /// field it refuses fails the deploy, and so does `untrusted` for a fork's code (only the repo's

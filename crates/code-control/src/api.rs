@@ -640,29 +640,9 @@ async fn tree(
 async fn blob(
     State(code): S,
     caller: Caller,
-    method: axum::http::Method,
     Path((owner, repo, rev, path)): Path<(String, String, String, String)>,
 ) -> Result<Response> {
     let r = code.readable(&caller, &owner, &repo)?;
-    // A HEAD says what the file is (its size, its type by name, its changeset) without reading its
-    // bytes: the dashboard asks before it downloads one too big to show.
-    if method == axum::http::Method::HEAD {
-        let cs = code.resolve_rev(&r, &rev)?;
-        let e = code.store.entry(&r.id, &cs, &path)?.filter(|e| e.file_mode().is_some()).ok_or_else(|| Error::NotFound(format!("file {path}")))?;
-        let size = code.store.blob_size(&r.id, &e.oid)?.unwrap_or(0);
-        let mut resp = StatusCode::OK.into_response();
-        let h = resp.headers_mut();
-        h.insert(header::CONTENT_TYPE, HeaderValue::from_static(render::content_type(&path, &[])));
-        h.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
-        if let Ok(v) = HeaderValue::from_str(&cs_id(&cs)) {
-            h.insert("x-roll-changeset", v);
-        }
-        if let Ok(v) = HeaderValue::from_str(&e.oid.hex()) {
-            h.insert(header::ETAG, v);
-        }
-        h.insert(header::CACHE_CONTROL, blob_cache(&r, &rev));
-        return Ok(resp);
-    }
     let (cs, file) = code.blob(&r, &rev, &path).await?;
     let mut resp = file.data.clone().into_response();
     let h = resp.headers_mut();
@@ -685,22 +665,20 @@ async fn blob(
     if let Ok(v) = HeaderValue::from_str(&file.oid.hex()) {
         h.insert(header::ETAG, v);
     }
-    h.insert(header::CACHE_CONTROL, blob_cache(&r, &rev));
-    Ok(resp)
-}
-
-/// A file's `Cache-Control`: a full changeset id never changes what it points at; a private repo's
-/// bytes are only ever the reader's browser's to keep, never a shared cache's (a CDN's key holds no
-/// cookie).
-fn blob_cache(r: &RepoRow, rev: &str) -> HeaderValue {
+    // A full changeset id never changes what it points at. A private repo's bytes are only ever
+    // the reader's browser's to keep, never a shared cache's (a CDN's key holds no cookie).
     let immutable = rev.trim_start_matches("cs_").len() == 64;
     let public = r.visibility == crate::model::Visibility::Public;
-    HeaderValue::from_static(match (public, immutable) {
-        (true, true) => "public, max-age=31536000, immutable",
-        (true, false) => "no-cache",
-        (false, true) => "private, max-age=31536000, immutable",
-        (false, false) => "private, no-cache",
-    })
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(match (public, immutable) {
+            (true, true) => "public, max-age=31536000, immutable",
+            (true, false) => "no-cache",
+            (false, true) => "private, max-age=31536000, immutable",
+            (false, false) => "private, no-cache",
+        }),
+    );
+    Ok(resp)
 }
 
 async fn blame(

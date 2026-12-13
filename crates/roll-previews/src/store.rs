@@ -3571,15 +3571,11 @@ impl Store {
             use crate::flows::FlowState;
             let kept = self.flows(&r.project_id)?;
             let first = self.services(&r.id)?.into_iter().next().map(|s| s.name);
-            // Kept because none of their code is in the push, or replayed because main's replay
-            // kept no coverage of them (Chromium's): said so.
-            let fact = self.runtime_fact::<crate::FlowsKept>(&r.id, crate::FLOWS_KEPT)?.filter(|k| shot.as_deref() == Some(k.head.as_str())).unwrap_or_default();
+            // Kept because none of their code is in the push (Chromium's): said so.
+            let not_its_code = self.runtime_fact::<crate::FlowsKept>(&r.id, crate::FLOWS_KEPT)?.filter(|k| shot.as_deref() == Some(k.head.as_str())).map(|k| k.not_its_code).unwrap_or_default();
             for f in flows.iter_mut() {
-                if f.kept_from.is_some() && f.engine.is_none() && fact.not_its_code.contains(&f.name) {
+                if f.kept_from.is_some() && f.engine.is_none() && not_its_code.contains(&f.name) {
                     f.kept_why = Some(crate::flows::KeptWhy::NotItsCode);
-                }
-                if f.kept_from.is_none() && f.engine.is_none() {
-                    f.replayed_why = fact.replayed.get(&f.name).copied();
                 }
                 let flow = kept.iter().find(|k| k.name == f.name);
                 // Main's runs of its current steps in its engine, each engine's its own.

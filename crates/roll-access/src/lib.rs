@@ -51,7 +51,6 @@ pub mod store;
 pub mod sponsors;
 pub mod tighten;
 pub mod recordings;
-pub mod reseal;
 pub mod upstreams;
 pub mod unusual;
 
@@ -353,9 +352,6 @@ pub struct Config {
     /// What seals MCP Events' webhook signing key, from `ROLL_SECRET_KEY` (events_key.rs); without
     /// it deliveries carry the HMAC only.
     pub events_key: Option<events_key::EventsKey>,
-    /// rolld's deployment-key sealer, which seals sinks', MCP Events webhooks' and the MCP
-    /// gateway's secrets: what the reseal after a key rotation moves them with (`reseal.rs`).
-    pub sealer: Option<code_review::secret::Sealer>,
     /// Tokens each checkup scan checks at most ([`checkup::SCAN_BATCH`]; tests lower it).
     pub checkup_batch: usize,
 }
@@ -378,7 +374,6 @@ impl Default for Config {
             device_interval: std::time::Duration::from_secs(5),
             audit_key: None,
             events_key: None,
-            sealer: None,
             checkup_batch: checkup::SCAN_BATCH,
         }
     }
@@ -828,20 +823,10 @@ pub struct Access {
     /// policy, `max_token_days`): for `rules`, the most days and the refusal's words, if capped.
     /// Read on every check, never cached.
     pub lifetime_cap: std::sync::OnceLock<LifetimeCap>,
-    /// This node's reseal heartbeat (`reseal.rs`), while access runs.
-    _reseal_heartbeat: Option<roll_keyring::reseal::Heartbeat>,
-    /// Whether a grant with these rules could reveal where a product asks a person's session for
-    /// a recent proof (rolld: roll secrets' step-up, docs/secrets.md "Step-up"): such a grant is
-    /// made or changed from a session only while it's fresh ([`Access::step_up_for`]). Read on
-    /// every check, never cached.
-    pub step_up_reach: std::sync::OnceLock<StepUpReach>,
 }
 
 /// [`Access::lifetime_cap`].
 pub type LifetimeCap = Box<dyn Fn(&roll_auth::scope::Scope) -> Option<(u32, String)> + Send + Sync>;
-
-/// [`Access::step_up_reach`].
-pub type StepUpReach = Box<dyn Fn(&roll_auth::scope::Scope) -> bool + Send + Sync>;
 
 /// What a user who isn't an admin reaches, and so what their tokens can (docs/accounts.md, "What a
 /// session can reach"): roll code and agents through their own owners, and every product whose
@@ -859,10 +844,7 @@ impl Access {
 
     /// On a database already open (tests: `code_sql::Db::open_or_test`, so they run on Postgres too).
     pub fn with_db(db: code_sql::Db, config: Config, resolvers: Resolvers) -> Result<Arc<Access>> {
-        let store = Store::with_audit_key(db, config.audit_key.clone())?;
-        // Every node says which key it seals with, rotating or not.
-        let reseal_heartbeat = reseal::start_heartbeat(&store.db, config.sealer.as_ref());
-        Ok(Arc::new(Access { store, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), patterns: Default::default(), lifetime_cap: Default::default(), _reseal_heartbeat: reseal_heartbeat, step_up_reach: Default::default() }))
+        Ok(Arc::new(Access { store: Store::with_audit_key(db, config.audit_key.clone())?, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), patterns: Default::default(), lifetime_cap: Default::default() }))
     }
 
     /// The resource of `kind` named `id`, with its project and environment filled in.
@@ -2598,25 +2580,6 @@ impl Access {
     pub fn meets_policy(&self, rules: &roll_auth::scope::Scope, expires_at: Option<i64>, rate: Option<u32>) -> Result<()> {
         self.check_policy(expires_at, rate)?;
         self.check_lifetime_cap(rules, expires_at)
-    }
-
-    /// Step-up (docs/secrets.md, "Step-up"): a person's session (not a token's request, which is
-    /// within that token) makes or changes a grant whose `rules` could reveal where a product asks
-    /// for a recent proof only while it proved who it is lately (`SignedIn::fresh_until`, resolved
-    /// by the gate with the request). 403 `reauth_required` otherwise, as making a token is: the
-    /// dashboard asks and tries again. Asked by a token's change, a consent (a device's too) and
-    /// an OAuth step-up; a token's making asks for a recent proof whatever its rules.
-    pub(crate) fn step_up_for(&self, ext: &axum::http::Extensions, rules: &roll_auth::scope::Scope) -> Result<()> {
-        let Some(u) = ext.get::<roll_auth::SignedIn>() else { return Ok(()) };
-        if roll_auth::Grant::on(ext).is_some_and(|g| g.kind != roll_auth::GrantKind::Session) || u.fresh_at(code_sql::now_ms()) {
-            return Ok(());
-        }
-        match self.step_up_reach.get() {
-            Some(reach) if reach(rules) => Err(Error::ReauthRequired(
-                "confirm it's you first (on your account page, or GET /v1/accounts/me/reauth): these rules could reveal values in a protected environment that asks for a recent sign-in (step-up), so giving them needs a sign-in or a confirmation in the last two hours".into(),
-            )),
-            _ => Ok(()),
-        }
     }
 
     /// `rate` brought within the policy's `max_rate_per_minute`: what a person connects (a

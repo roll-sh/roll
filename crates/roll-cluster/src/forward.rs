@@ -1,7 +1,7 @@
 //! Forwarding requests to a key's owner, and accepting forwarded requests.
 
 use crate::cluster::{Cluster, Guard, Node, Route};
-use crate::sign::{self, ACTING_HEADER, CLIENT_HEADER, Carried, DECIDED_HEADER, HEADERS, HOP_HEADER, UNAVAILABLE_HEADER, VerifyError};
+use crate::sign::{self, ACTING_HEADER, CLIENT_HEADER, Carried, DECIDED_HEADER, HEADERS, HOP_HEADER, MARK_HEADER, UNAVAILABLE_HEADER, VerifyError};
 use crate::{Error, Result};
 use axum::body::{Body, HttpBody};
 use axum::extract::{ConnectInfo, OriginalUri, Request, State};
@@ -32,6 +32,8 @@ pub struct Forwarded {
     pub decided: Option<String>,
     /// The grant roll's own work acts for there ([`Acting`]): the gate acts for it here too.
     pub acting: Option<String>,
+    /// Which of roll's own in-process callers made it there ([`Mark`]).
+    pub mark: Option<String>,
 }
 
 /// Set by the node that decided a request's access (roll-access's evaluator, for a grant): a
@@ -49,24 +51,35 @@ pub struct Decided(pub String);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Acting(pub String);
 
-/// What a forward carries past this node: the client's address, the access decision and the grant
-/// roll acts for.
+/// Set by roll's own code on a request it makes in process, naming which of its callers made it
+/// (roll's MCP gateway calling roll apps: `apps_control::mcp_env::MARK`), when the owner must
+/// know: a forward carries it signed, as [`Forwarded::mark`]. Only the product that set it reads
+/// it on the owner, and decides there what it stands for. A client can't send one: an extension
+/// isn't a header, and [`accept_forwarded`] refuses an unsigned `x-roll-code-mark`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mark(pub String);
+
+/// What a forward carries past this node: the client's address, the access decision, the grant
+/// roll acts for and roll's own caller's mark.
 #[derive(Clone, Debug, Default)]
 struct Carry {
     client: Option<String>,
     decided: Option<String>,
     acting: Option<String>,
+    mark: Option<String>,
 }
 
 impl Carry {
     fn of(ext: &axum::http::Extensions) -> Carry {
-        let decided = ext.get::<Decided>().map(|d| d.0.clone()).or_else(|| ext.get::<Forwarded>().and_then(|f| f.decided.clone()));
-        let acting = ext.get::<Acting>().map(|a| a.0.clone()).or_else(|| ext.get::<Forwarded>().and_then(|f| f.acting.clone()));
-        Carry { client: client_from(ext), decided, acting }
+        let hop = ext.get::<Forwarded>();
+        let decided = ext.get::<Decided>().map(|d| d.0.clone()).or_else(|| hop.and_then(|f| f.decided.clone()));
+        let acting = ext.get::<Acting>().map(|a| a.0.clone()).or_else(|| hop.and_then(|f| f.acting.clone()));
+        let mark = ext.get::<Mark>().map(|m| m.0.clone()).or_else(|| hop.and_then(|f| f.mark.clone()));
+        Carry { client: client_from(ext), decided, acting, mark }
     }
 
     fn signed(&self) -> Carried<'_> {
-        Carried { client: self.client.as_deref(), decided: self.decided.as_deref(), acting: self.acting.as_deref() }
+        Carried { client: self.client.as_deref(), decided: self.decided.as_deref(), acting: self.acting.as_deref(), mark: self.mark.as_deref() }
     }
 }
 
@@ -616,7 +629,14 @@ fn verify_request(cluster: &Cluster, req: &Request) -> std::result::Result<Forwa
     let node = cluster.verify(req.headers(), req.method(), &pq)?;
     let get = |h: &str| req.headers().get(h).and_then(|v| v.to_str().ok()).filter(|s| !s.is_empty());
     let hops = get(HOP_HEADER).map_or(Ok(0), |h| h.parse::<u8>()).map_err(|_| VerifyError::Malformed(HOP_HEADER))?;
-    Ok(Forwarded { node, hops, client: get(CLIENT_HEADER).map(str::to_string), decided: get(DECIDED_HEADER).map(str::to_string), acting: get(ACTING_HEADER).map(str::to_string) })
+    Ok(Forwarded {
+        node,
+        hops,
+        client: get(CLIENT_HEADER).map(str::to_string),
+        decided: get(DECIDED_HEADER).map(str::to_string),
+        acting: get(ACTING_HEADER).map(str::to_string),
+        mark: get(MARK_HEADER).map(str::to_string),
+    })
 }
 
 /// Middleware for the API router (`axum::middleware::from_fn_with_state(cluster,

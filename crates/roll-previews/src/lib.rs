@@ -1493,15 +1493,11 @@ pub struct FlowsMissed {
 pub const FLOWS_MISSED: &str = "flows_missed";
 
 /// The runtime fact a change's screenshot run leaves: the flows it didn't replay at its head
-/// because none of their code is in the push ([`crate::flows::KeptWhy::NotItsCode`]; Chromium's),
-/// and those it replayed because main's replay of them kept no coverage, its workers' doing
-/// ([`crate::flows::FlowResult::replayed_why`]).
+/// because none of their code is in the push ([`crate::flows::KeptWhy::NotItsCode`]; Chromium's).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
 pub struct FlowsKept {
     pub head: String,
     pub not_its_code: Vec<String>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub replayed: std::collections::BTreeMap<String, crate::coverage::Off>,
 }
 
 /// [`FlowsKept`]'s name among a preview's runtime facts.

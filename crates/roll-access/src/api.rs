@@ -645,14 +645,7 @@ async fn get_one(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate:
 async fn checkup(State(a): S, ext: Extensions) -> crate::Result<Json<Value>> {
     // A person's checkup is of their own tokens.
     let who = who(&a, &ext)?;
-    // Whoever sees every token also sees the reseal after a deployment-key rotation (`reseal.rs`):
-    // whether what roll-access keeps sealed still needs the previous key. `null` without a key.
-    let whole = who.mine().is_none();
-    let (found, reseal) = blocking(a.clone(), move |a| {
-        let reseal = if whole { a.resealed()?.map(|r| r.json()) } else { None };
-        Ok((checkup_rows(a, &who)?, reseal))
-    })
-    .await?;
+    let found = blocking(a.clone(), move |a| checkup_rows(a, &who)).await?;
     // No scan has run yet (the first answer after an upgrade): one node works the stored findings
     // out in the background (claimed for ten minutes), and until then the answer is the live ones.
     if !found.scanned {
@@ -663,11 +656,7 @@ async fn checkup(State(a): S, ext: Extensions) -> crate::Result<Json<Value>> {
             }
         });
     }
-    let mut out = json!({ "computed_at": found.computed_at, "tokens": found.rows });
-    if whole {
-        out["reseal"] = json!(reseal);
-    }
-    Ok(Json(out))
+    Ok(Json(json!({ "computed_at": found.computed_at, "tokens": found.rows })))
 }
 
 /// The checkup as someone sees it ([`checkup_rows`]).
@@ -1044,11 +1033,6 @@ async fn update(State(a): S, ext: Extensions, Path(id): Path<String>, body: axum
     // A token whose rules, lifetime, addresses or rate change meets the policy as it is now.
     if change.rules.is_some() || change.expires_at.is_some() || change.ip_allow.is_some() || change.rate_per_minute.is_some() {
         a.meets_policy(change.rules.as_ref().unwrap_or(&target.rules), change.expires_at.unwrap_or(target.expires_at), change.rate_per_minute.unwrap_or(target.rate_per_minute))?;
-    }
-    // A change that gives it (new rules, a longer life, asking instead of refusing) where a
-    // product asks for a recent sign-in takes one from a session.
-    if change.rules.is_some() || change.expires_at.is_some() || change.ask_otherwise.is_some() {
-        a.step_up_for(&ext, change.rules.as_ref().unwrap_or(&target.rules))?;
     }
     // A person widening their own token past what the policy has an admin approve: it waits again.
     let asker = match &who_handle {

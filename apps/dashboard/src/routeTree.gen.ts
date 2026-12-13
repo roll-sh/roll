@@ -88,7 +88,6 @@ import { Route as OwnerRepoCiIndexRouteImport } from './routes/$owner/$repo/ci/i
 import { Route as OwnerRepoCiNumberRouteImport } from './routes/$owner/$repo/ci/$number'
 import { Route as OwnerRepoCommitsIndexRouteImport } from './routes/$owner/$repo/commits/index'
 import { Route as OwnerRepoCommitsRevRouteImport } from './routes/$owner/$repo/commits/$rev'
-import { Route as OwnerRepoCompareSplatRouteImport } from './routes/$owner/$repo/compare/$'
 import { Route as OwnerRepoInfoRefsRouteImport } from './routes/$owner/$repo/info/refs'
 import { Route as OwnerRepoReleasesSplatRouteImport } from './routes/$owner/$repo/releases/$'
 import { Route as OwnerRepoWorkIndexRouteImport } from './routes/$owner/$repo/work/index'
@@ -516,11 +515,6 @@ const OwnerRepoCommitsRevRoute = OwnerRepoCommitsRevRouteImport.update({
   path: '/commits/$rev',
   getParentRoute: () => OwnerRepoRouteRoute,
 } as any)
-const OwnerRepoCompareSplatRoute = OwnerRepoCompareSplatRouteImport.update({
-  id: '/compare/$',
-  path: '/compare/$',
-  getParentRoute: () => OwnerRepoRouteRoute,
-} as any)
 const OwnerRepoInfoRefsRoute = OwnerRepoInfoRefsRouteImport.update({
   id: '/info/refs',
   path: '/info/refs',
@@ -744,7 +738,6 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/changeset/$id': typeof OwnerRepoChangesetIdRoute
   '/$owner/$repo/ci/$number': typeof OwnerRepoCiNumberRoute
   '/$owner/$repo/commits/$rev': typeof OwnerRepoCommitsRevRoute
-  '/$owner/$repo/compare/$': typeof OwnerRepoCompareSplatRoute
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
   '/$owner/$repo/releases/$': typeof OwnerRepoReleasesSplatRoute
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRouteWithChildren
@@ -851,7 +844,6 @@ export interface FileRoutesByTo {
   '/$owner/$repo/changeset/$id': typeof OwnerRepoChangesetIdRoute
   '/$owner/$repo/ci/$number': typeof OwnerRepoCiNumberRoute
   '/$owner/$repo/commits/$rev': typeof OwnerRepoCommitsRevRoute
-  '/$owner/$repo/compare/$': typeof OwnerRepoCompareSplatRoute
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
   '/$owner/$repo/releases/$': typeof OwnerRepoReleasesSplatRoute
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRouteWithChildren
@@ -960,7 +952,6 @@ export interface FileRoutesById {
   '/$owner/$repo/changeset/$id': typeof OwnerRepoChangesetIdRoute
   '/$owner/$repo/ci/$number': typeof OwnerRepoCiNumberRoute
   '/$owner/$repo/commits/$rev': typeof OwnerRepoCommitsRevRoute
-  '/$owner/$repo/compare/$': typeof OwnerRepoCompareSplatRoute
   '/$owner/$repo/info/refs': typeof OwnerRepoInfoRefsRoute
   '/$owner/$repo/releases/$': typeof OwnerRepoReleasesSplatRoute
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRouteWithChildren
@@ -1070,7 +1061,6 @@ export interface FileRouteTypes {
     | '/$owner/$repo/changeset/$id'
     | '/$owner/$repo/ci/$number'
     | '/$owner/$repo/commits/$rev'
-    | '/$owner/$repo/compare/$'
     | '/$owner/$repo/info/refs'
     | '/$owner/$repo/releases/$'
     | '/$owner/$repo/work/$number'
@@ -1177,7 +1167,6 @@ export interface FileRouteTypes {
     | '/$owner/$repo/changeset/$id'
     | '/$owner/$repo/ci/$number'
     | '/$owner/$repo/commits/$rev'
-    | '/$owner/$repo/compare/$'
     | '/$owner/$repo/info/refs'
     | '/$owner/$repo/releases/$'
     | '/$owner/$repo/work/$number'
@@ -1285,7 +1274,6 @@ export interface FileRouteTypes {
     | '/$owner/$repo/changeset/$id'
     | '/$owner/$repo/ci/$number'
     | '/$owner/$repo/commits/$rev'
-    | '/$owner/$repo/compare/$'
     | '/$owner/$repo/info/refs'
     | '/$owner/$repo/releases/$'
     | '/$owner/$repo/work/$number'
@@ -1953,13 +1941,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerRepoCommitsRevRouteImport
       parentRoute: typeof OwnerRepoRouteRoute
     }
-    '/$owner/$repo/compare/$': {
-      id: '/$owner/$repo/compare/$'
-      path: '/compare/$'
-      fullPath: '/$owner/$repo/compare/$'
-      preLoaderRoute: typeof OwnerRepoCompareSplatRouteImport
-      parentRoute: typeof OwnerRepoRouteRoute
-    }
     '/$owner/$repo/info/refs': {
       id: '/$owner/$repo/info/refs'
       path: '/info/refs'
@@ -2185,7 +2166,6 @@ interface OwnerRepoRouteRouteChildren {
   OwnerRepoChangesetIdRoute: typeof OwnerRepoChangesetIdRoute
   OwnerRepoCiNumberRoute: typeof OwnerRepoCiNumberRoute
   OwnerRepoCommitsRevRoute: typeof OwnerRepoCommitsRevRoute
-  OwnerRepoCompareSplatRoute: typeof OwnerRepoCompareSplatRoute
   OwnerRepoInfoRefsRoute: typeof OwnerRepoInfoRefsRoute
   OwnerRepoReleasesSplatRoute: typeof OwnerRepoReleasesSplatRoute
   OwnerRepoWorkNumberRoute: typeof OwnerRepoWorkNumberRouteWithChildren
@@ -2210,7 +2190,6 @@ const OwnerRepoRouteRouteChildren: OwnerRepoRouteRouteChildren = {
   OwnerRepoChangesetIdRoute: OwnerRepoChangesetIdRoute,
   OwnerRepoCiNumberRoute: OwnerRepoCiNumberRoute,
   OwnerRepoCommitsRevRoute: OwnerRepoCommitsRevRoute,
-  OwnerRepoCompareSplatRoute: OwnerRepoCompareSplatRoute,
   OwnerRepoInfoRefsRoute: OwnerRepoInfoRefsRoute,
   OwnerRepoReleasesSplatRoute: OwnerRepoReleasesSplatRoute,
   OwnerRepoWorkNumberRoute: OwnerRepoWorkNumberRouteWithChildren,

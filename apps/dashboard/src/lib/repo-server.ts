@@ -11,7 +11,7 @@ import { serverCode } from "./code-server";
 import { createReleasesApi } from "./releases-api";
 import { serverApi } from "./roll-api";
 import type { RunFilter } from "./code-api";
-import { readBlob, readBranches, readChange, readChanges, readChangeset, readCompare, readCommits, readHome, readRelease, readReleases, readRun, readRuns, readWork, readWorkItem, runSearch, type ChangeTab, type Query, type WorkTab } from "./repo-read";
+import { readBlob, readBranches, readChange, readChanges, readChangeset, readCommits, readHome, readRelease, readReleases, readRun, readRuns, readWork, readWorkItem, runSearch, type ChangeTab, type Query, type WorkTab } from "./repo-read";
 
 export const loadHome = createServerFn({ method: "GET" })
   .validator((d: { repo: string; rev: string }) => d)
@@ -37,10 +37,6 @@ export const loadRelease = createServerFn({ method: "GET" })
 export const loadBranches = createServerFn({ method: "GET" })
   .validator((d: { repo: string }) => d)
   .handler(({ data: { repo } }) => readBranches(serverCode(), createReleasesApi(serverApi()), repo));
-
-export const loadCompare = createServerFn({ method: "GET" })
-  .validator((d: { repo: string; base: string; head: string }) => d)
-  .handler(({ data: { repo, base, head } }) => readCompare(serverCode(), repo, base, head));
 
 export const loadChangeset = createServerFn({ method: "GET" })
   .validator((d: { repo: string; id: string }) => d)

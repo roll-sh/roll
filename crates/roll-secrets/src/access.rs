@@ -743,36 +743,6 @@ pub struct Caller {
     /// A workload identity's login: its own grant's id ([`Caller::login`]). Every login of one
     /// identity is the same principal; this tells them apart. Private, so only that sets it.
     login: Option<String>,
-    /// A signed-in person's session (theirs, or an admin's): until when it proved who it is, and
-    /// which environments need that ([`Caller::need_fresh`]). `None` for everything that isn't a
-    /// session (the operator's token, any roll-access token, a runtime, something roll runs for
-    /// someone): step-up never asks them. Private, so only [`Caller::with_step_up`] sets it.
-    /// Behind an `Arc`: a caller is moved and cloned a lot, and is one pointer bigger for it.
-    step_up: Option<std::sync::Arc<StepUp>>,
-}
-
-/// Whether `project`'s environment `env` needs a recent proof from a session (docs/secrets.md,
-/// "Step-up"); `None`: any of the project's (a whole-project reveal, a backup).
-pub(crate) type NeedsStepUp = std::sync::Arc<dyn Fn(&str, Option<&str>) -> bool + Send + Sync>;
-
-/// The 403 a stale session gets ([`Caller::need_fresh`]): what it tried, where, and what to do.
-fn step_up_required(what: &str, place: &str) -> crate::Error {
-    crate::Error::StepUpRequired(format!(
-        "confirm it's you first: {what} {place} needs you to have signed in or confirmed it's you in the last two hours (the dashboard asks; GET /v1/accounts/me/reauth says how), then try again"
-    ))
-}
-
-/// A session's freshness and what needs it ([`Caller::step_up`]).
-#[derive(Clone)]
-pub(crate) struct StepUp {
-    fresh_until: i64,
-    needs: NeedsStepUp,
-}
-
-impl std::fmt::Debug for StepUp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StepUp").field("fresh_until", &self.fresh_until).finish_non_exhaustive()
-    }
 }
 
 /// An approval from roll-access's gate, as the audit log records it (roll-secrets-chain, so an
@@ -795,7 +765,7 @@ pub const PREVIEWS: &str = "roll:previews";
 
 impl Caller {
     pub fn operator() -> Caller {
-        Caller { principal: "operator".into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true, mcp: false, client_of: None, login: None, step_up: None }
+        Caller { principal: "operator".into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true, mcp: false, client_of: None, login: None }
     }
 
     /// An admin's session: the operator, with the person (`usr_…`) as the maker of what it makes.
@@ -807,23 +777,23 @@ impl Caller {
     /// handing out the call may do, named for the audit log. Never past a freeze: the services,
     /// checks and previews reading a leaked folder are what a freeze stops.
     pub fn consumer(name: &str) -> Caller {
-        Caller { principal: name.into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: true, approval: None, frozen: false, maker: None, session: false, mcp: false, client_of: None, login: None, step_up: None }
+        Caller { principal: name.into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: true, approval: None, frozen: false, maker: None, session: false, mcp: false, client_of: None, login: None }
     }
 
     /// A signed-in person (`usr_…`), with what they may do.
     pub(crate) fn person(user: &str, grants: std::sync::Arc<dyn Grants>) -> Caller {
-        Caller { principal: user.into(), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true, mcp: false, client_of: None, login: None, step_up: None }
+        Caller { principal: user.into(), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true, mcp: false, client_of: None, login: None }
     }
 
     /// A roll-access token (`token:<id>`), with what its rules allow here.
     pub(crate) fn token(id: &str, grants: std::sync::Arc<dyn Grants>) -> Caller {
-        Caller { principal: format!("token:{id}"), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: false, mcp: false, client_of: None, login: None, step_up: None }
+        Caller { principal: format!("token:{id}"), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: false, mcp: false, client_of: None, login: None }
     }
 
     /// Something roll runs on someone's behalf that isn't a person or their token (a sync, a
     /// workload identity's login, a share link): not a runtime, never past a freeze.
     pub(crate) fn acting(principal: String, grants: std::sync::Arc<dyn Grants>) -> Caller {
-        Caller { principal, grants, ip: None, runtime: false, approval: None, frozen: false, maker: None, session: false, mcp: false, client_of: None, login: None, step_up: None }
+        Caller { principal, grants, ip: None, runtime: false, approval: None, frozen: false, maker: None, session: false, mcp: false, client_of: None, login: None }
     }
 
     /// This caller's access, acting as `principal` ([`Caller::acting`]): a sync runs as its maker.
@@ -846,41 +816,7 @@ impl Caller {
     }
 
     pub(crate) fn acting_as(self, principal: String) -> Caller {
-        Caller { principal, frozen: false, session: false, client_of: None, login: None, step_up: None, ..self }
-    }
-
-    /// This caller as a person's session that proved who it is until `fresh_until` (ms;
-    /// `roll_auth::SignedIn::fresh_until`), with `needs` saying where that's asked.
-    pub(crate) fn with_step_up(mut self, fresh_until: i64, needs: NeedsStepUp) -> Caller {
-        self.step_up = Some(std::sync::Arc::new(StepUp { fresh_until, needs }));
-        self
-    }
-
-    /// Refused with 403 `step_up_required` when this caller is a person's session that hasn't
-    /// proved who it is lately (sudo mode's two hours, docs/accounts.md) and `env` of `project`
-    /// (`None`: any of its environments) needs it (docs/secrets.md, "Step-up"): `what` is said in
-    /// the refusal, which names no value. The one check every step-up guard goes through:
-    /// [`Caller::need`] for a reveal, and each guarded call that isn't one (a backup, an approval's
-    /// bypass, a purge, a delete). Anything that isn't a session passes.
-    pub(crate) fn need_fresh(&self, project: &str, env: Option<&str>, what: &str) -> crate::Result<()> {
-        let Some(s) = &self.step_up else { return Ok(()) };
-        if s.fresh_until > code_sql::now_ms() || !(s.needs)(project, env) {
-            return Ok(());
-        }
-        let place = match env {
-            Some(e) => format!("in {e}, whose protection asks for a recent sign-in,"),
-            None => "in a project whose protected environments ask for a recent sign-in".to_string(),
-        };
-        Err(step_up_required(what, &place))
-    }
-
-    /// [`Caller::need_fresh`] wherever step-up is asked for now, for what loosens it everywhere
-    /// (roll secrets' policy's `step_up_protected` turned off).
-    pub(crate) fn need_fresh_now(&self, what: &str) -> crate::Result<()> {
-        match &self.step_up {
-            Some(s) if s.fresh_until <= code_sql::now_ms() => Err(step_up_required(what, "on this server")),
-            _ => Ok(()),
-        }
+        Caller { principal, frozen: false, session: false, client_of: None, login: None, ..self }
     }
 
     /// This caller as workload identity login `grant` (`roll_auth::Grant::id`).
@@ -980,7 +916,7 @@ impl Caller {
     /// otherwise do: an untrusted one ([`Secrets::untrusted`](crate::Secrets::untrusted)), which
     /// never reads past a freeze.
     pub fn without(&self, except: Vec<String>) -> Caller {
-        Caller { principal: self.principal.clone(), grants: std::sync::Arc::new(Narrowed(self.grants.clone(), Except(except))), ip: self.ip.clone(), runtime: self.runtime, approval: self.approval.clone(), frozen: false, maker: self.maker.clone(), session: false, mcp: self.mcp, client_of: self.client_of.clone(), login: self.login.clone(), step_up: self.step_up.clone() }
+        Caller { principal: self.principal.clone(), grants: std::sync::Arc::new(Narrowed(self.grants.clone(), Except(except))), ip: self.ip.clone(), runtime: self.runtime, approval: self.approval.clone(), frozen: false, maker: self.maker.clone(), session: false, mcp: self.mcp, client_of: self.client_of.clone(), login: self.login.clone() }
     }
 
     pub fn allows(&self, action: Action, at: &Scope<'_>) -> bool {
@@ -1009,15 +945,8 @@ impl Caller {
         self.need(action, &Scope::project(project))
     }
 
-    /// Refused unless the caller may `action` at `at`. A reveal also asks for a session's recent
-    /// proof where the environment (or, with none, any of the project's) asks for one
-    /// ([`Caller::need_fresh`]): every route that hands out values, and every rule a caller writes
-    /// for a token or an identity that would reveal there, comes through here.
     pub fn need(&self, action: Action, at: &Scope<'_>) -> crate::Result<()> {
         if self.allows(action, at) {
-            if action == Action::Reveal {
-                self.need_fresh(at.project, at.env, "revealing values")?;
-            }
             return Ok(());
         }
         if !self.grants.sees(at.project) {

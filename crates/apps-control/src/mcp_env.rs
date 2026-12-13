@@ -14,7 +14,13 @@
 //!   not behaviour. Reads stay as they are. Removing the service stays open to whoever may,
 //!   so a server left behind can be cleaned up.
 //! - **On a fleet** the node that took the request decides. A verified hop
-//!   (`roll_cluster::Forwarded`) was let through there already.
+//!   (`roll_cluster::Forwarded`) was let through there already. The gateway's call to a service
+//!   another node owns carries its mark there as a signed forward attribute
+//!   (`roll_cluster::Mark`, [`MARK`]), set by [`guard`] only for a request that has [`Gateway`]
+//!   and the operator's standing it was made with. On the owner, [`guard`] turns a verified hop's
+//!   mark back into [`Gateway`], and [`from_hop`] (rolld's layer, before its gate) into the
+//!   operator's standing (`roll_auth::ActAsOperator`); nothing else changes there. An unsigned
+//!   `x-roll-code-mark` is a 401 (`roll_cluster::accept_forwarded`).
 
 use crate::{Apps, Error, Result};
 use axum::extract::{Request, State};
@@ -32,6 +38,26 @@ pub const PREFIX: &str = "mcp-";
 /// `stdio::narrow`). It is a request extension, never a header: no client can send it.
 #[derive(Clone, Copy, Debug)]
 pub struct Gateway;
+
+/// The gateway's mark on a hop to a stdio server's service another node owns
+/// (`roll_cluster::Mark`).
+pub const MARK: &str = "mcp-gateway";
+
+/// A verified hop the gateway's own call made (its signed [`MARK`]).
+fn marked_hop(ext: &Extensions) -> bool {
+    ext.get::<roll_cluster::Forwarded>().is_some_and(|f| f.mark.as_deref() == Some(MARK))
+}
+
+/// rolld's layer before its gate, on a fleet: the gateway's call to a service's route, signed on
+/// to this node (its owner), stands as the operator here, as it did in process on the node that
+/// took it ([`guard`] gives it [`Gateway`] back). Only under `/v1/apps/services/`, and never beside
+/// an `Authorization` header (which the gate judges alone).
+pub async fn from_hop(mut req: Request, next: Next) -> Response {
+    if marked_hop(req.extensions()) && req.uri().path().starts_with("/v1/apps/services/") && !req.headers().contains_key(axum::http::header::AUTHORIZATION) {
+        req.extensions_mut().insert(roll_auth::ActAsOperator);
+    }
+    next.run(req).await
+}
 
 /// A stdio server's service, by its name.
 pub fn is_mcp_service(name: &str) -> bool {
@@ -76,8 +102,19 @@ fn changes(method: &Method, rest: &str, upgrade: bool) -> bool {
 
 /// The route layer on `/v1/apps/services/{id}/…`, before the request goes to the service's owner
 /// ([`check_env`] and [`may_make`] cover the rest).
-pub async fn guard(State(apps): State<Arc<Apps>>, req: Request, next: Next) -> Response {
-    if req.extensions().get::<Gateway>().is_some() || req.extensions().get::<roll_cluster::Forwarded>().is_some() {
+pub async fn guard(State(apps): State<Arc<Apps>>, mut req: Request, next: Next) -> Response {
+    let ext = req.extensions();
+    // The gateway's own call: if it goes on to the owner, its mark goes signed with it.
+    if ext.get::<Gateway>().is_some() {
+        if roll_auth::Operator::on(ext) {
+            req.extensions_mut().insert(roll_cluster::Mark(MARK.into()));
+        }
+        return next.run(req).await;
+    }
+    if ext.get::<roll_cluster::Forwarded>().is_some() {
+        if marked_hop(ext) {
+            req.extensions_mut().insert(Gateway);
+        }
         return next.run(req).await;
     }
     let Some(after) = req.uri().path().strip_prefix("/v1/apps/services/") else { return next.run(req).await };

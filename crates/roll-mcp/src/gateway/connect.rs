@@ -25,9 +25,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use roll_access::Error;
-use roll_access::upstreams::{self, Auth, Connect, Connection, OauthClient, Upstream, verifier_bound};
-// What each value is sealed to: roll-access's, where the reseal after a key rotation reads them too.
-pub(super) use roll_access::upstreams::{client_bound, tokens_bound};
+use roll_access::upstreams::{self, Auth, Connect, Connection, OauthClient, Upstream};
 use roll_auth::scope::Action;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -66,6 +64,21 @@ fn in_session(ext: &Extensions) -> Result<roll_auth::SignedIn, Box<Response>> {
         Some(p) => Ok(p.clone()),
         None => Err(Box::new(refuse(StatusCode::FORBIDDEN, "no_person", "connecting to an upstream takes a person signed in to roll: the operator's token acts for nobody"))),
     }
+}
+
+/// What a person's tokens are sealed to: them, the upstream, and the issuer of the tokens.
+pub(super) fn tokens_bound(upstream: &str, user: &str, issuer: &str) -> String {
+    format!("connection\n{upstream}\n{user}\n{issuer}")
+}
+
+/// What a sign-in's PKCE verifier is sealed to, while it's under way.
+fn verifier_bound(upstream: &str, user: &str) -> String {
+    format!("connect\n{upstream}\n{user}")
+}
+
+/// What roll's client secret at an upstream's authorization server is sealed to.
+pub(super) fn client_bound(upstream: &str) -> String {
+    format!("client\n{upstream}")
 }
 
 /// A path on the dashboard: where a sign-in may land.

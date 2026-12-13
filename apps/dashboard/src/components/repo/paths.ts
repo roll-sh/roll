@@ -15,14 +15,5 @@ export const releaseHref = (repo: string, tag: string) => `/${repo}/releases/tag
 export const newReleaseHref = (repo: string, tag?: string) => `/${repo}/releases/new${tag ? `?tag=${encodeURIComponent(tag)}` : ""}`;
 export const branchesHref = (repo: string, tab?: "tags") => `/${repo}/branches${tab ? "?tab=tags" : ""}`;
 export const changesetHref = (repo: string, id: string) => `/${repo}/changeset/${encodeURIComponent(id)}`;
-/** Two revisions compared (GitHub's `/compare/base...head`): each encoded, `...` between them. */
-export const compareHref = (repo: string, base: string, head: string) => `/${repo}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`;
-/** A compare page's address read back: what's before the first `...` (git refuses `..` in a ref
- *  name) and after it; null without one. */
-export function compareSpec(splat: string): { base: string; head: string } | null {
-  const at = splat.indexOf("...");
-  if (at <= 0 || at + 3 >= splat.length) return null;
-  return { base: splat.slice(0, at), head: splat.slice(at + 3) };
-}
 export const changeHref = (repo: string, number: number | string) => `/${repo}/changes/${number}`;
 export const runHref = (repo: string, n: number) => `/${repo}/ci/${n}`;

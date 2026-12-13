@@ -51,42 +51,6 @@ pub struct Ran {
     pub whole: bool,
 }
 
-/// Why the run's workers turned a flow's coverage off (`shot.js`'s `why`): its run keeps none, and
-/// a change's push replays it saying so; or (`WorkerUnmapped`) only its lines.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Off {
-    /// A worker ended between two of roll's takes of its coverage.
-    WorkerEnded,
-    /// A worker ran before roll could attach to it (or attaching failed).
-    WorkerNotAttached,
-    /// A worker's script has no source map roll could read: no lines.
-    WorkerUnmapped,
-    /// Workers ran more scripts than roll follows.
-    TooManyWorkerScripts,
-}
-
-impl Off {
-    fn parse(said: &str) -> Option<Off> {
-        Some(match said {
-            "worker ended" => Off::WorkerEnded,
-            "worker not attached" => Off::WorkerNotAttached,
-            "worker unmapped" => Off::WorkerUnmapped,
-            "too many worker scripts" => Off::TooManyWorkerScripts,
-            _ => return None,
-        })
-    }
-
-    pub fn said(self) -> &'static str {
-        match self {
-            Off::WorkerEnded => "a worker ended before roll could take its coverage",
-            Off::WorkerNotAttached => "a worker ran before roll could attach to it",
-            Off::WorkerUnmapped => "a worker's script has no source map roll could read",
-            Off::TooManyWorkerScripts => "workers ran more scripts than roll follows",
-        }
-    }
-}
-
 /// A flow's coverage at a main head: the files the scripts it ran name (each as [`tail`] reads
 /// it, sorted), the scripts of the preview's own it ran without a source map (their paths), and,
 /// for each of those files whose every naming script's map places its code and carries its
@@ -98,10 +62,6 @@ pub struct Covered {
     pub unmapped: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lines: BTreeMap<String, String>,
-    /// Why workers turned its coverage off ([`Off`]): with no sources, main has none of the flow
-    /// (as with no row), and a change's push says why it replays.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub off: Option<Off>,
 }
 
 /// What a flow's scripts' maps say of one file's lines: its content's [`digest`] (the map's
@@ -169,8 +129,6 @@ pub fn from_browser(line: &str) -> Vec<Ran> {
         whole: bool,
         #[serde(default)]
         lines: BTreeMap<String, String>,
-        #[serde(default)]
-        why: String,
     }
     if line.len() > LINE_MAX {
         return Vec::new();
@@ -212,8 +170,7 @@ pub fn from_browser(line: &str) -> Vec<Ran> {
                 }
             }
             lines.retain(|t, _| !twice.contains(t));
-            let off = Off::parse(&s.why);
-            let covered = if whole { Covered { sources: sources.into_iter().collect(), unmapped, lines, off } } else { Covered { off: off.filter(|o| *o != Off::WorkerUnmapped), ..Covered::default() } };
+            let covered = if whole { Covered { sources: sources.into_iter().collect(), unmapped, lines } } else { Covered::default() };
             Ran { flow, covered, whole }
         })
         .collect()
@@ -466,8 +423,6 @@ pub enum Why {
     TooMany(usize),
     /// Main has no coverage of this flow's steps at the change's merge base.
     NoCoverage(String),
-    /// Main's replay of this flow's steps there kept none: its workers turned it off.
-    Off(String, Off),
     /// The flow ran a script of the preview's own without a source map.
     NoSourceMap(String, String),
     /// The change touches a file coverage can't see ([`unseen_kind`]).
@@ -491,7 +446,6 @@ impl Why {
             Why::PathsUnknown => "roll code didn't say which files the change touches".into(),
             Why::TooMany(n) => format!("the change touches {n} files"),
             Why::NoCoverage(f) => format!("its flow {f} has no coverage from main's replay of the same steps at the change's merge base"),
-            Why::Off(f, off) => format!("its flow {f} has no coverage from main's replay of the same steps at the change's merge base: {}", off.said()),
             Why::NoSourceMap(f, u) => format!("its flow {f} ran {u} on main, which has no source map, so roll can't see whose code it is"),
             Why::Kind(p, what) => format!("the change touches {p}, {what}, which the browser's coverage can't see"),
             Why::Added(p) => format!("the change adds, deletes or renames {p}"),
@@ -535,9 +489,6 @@ pub fn pick(run: &[(&str, Option<&Covered>)], seen: &[&Covered], files: Option<&
     let mut covered = Vec::with_capacity(run.len());
     for (flow, c) in run {
         let c = c.ok_or_else(|| Why::NoCoverage(flow.to_string()))?;
-        if let (Some(off), true) = (c.off, c.sources.is_empty()) {
-            return Err(Why::Off(flow.to_string(), off));
-        }
         if let Some(u) = c.unmapped.first() {
             return Err(Why::NoSourceMap(flow.to_string(), u.clone()));
         }

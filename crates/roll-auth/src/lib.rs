@@ -133,6 +133,14 @@ pub struct Operator;
 #[derive(Clone, Debug)]
 pub struct ActAs(pub Arc<str>);
 
+/// roll's own call as the operator, made on another node: set only by roll's own code, from a
+/// verified hop whose mark says which in-process caller made it there (roll's MCP gateway calling
+/// roll apps: `apps_control::mcp_env::from_hop`), never with an `Authorization` header. The gate
+/// lets it through as the operator, as the caller's in-process call was on the node it ran on.
+/// A request off the network never has extensions.
+#[derive(Clone, Copy, Debug)]
+pub struct ActAsOperator;
+
 /// Something a person did where roll knows it was them without a session (a button they pressed
 /// in chat, their chat identity linked to their account by them): set only by roll's own code on a
 /// request it makes in process, never with an `Authorization` header or a cookie. The gate looks
@@ -538,21 +546,8 @@ pub struct SignedIn {
     pub admin: bool,
     /// The user's roll code owner (`own_…`), once it exists.
     pub code_owner: Option<String>,
-    /// Until when (ms) the session counts as having proved who it is lately: sudo mode
-    /// (docs/accounts.md), its sign-in or its last confirmation. Resolved with the session on
-    /// every request, never cached. 0 for anything that isn't a session (a person's token, a
-    /// person looked up off a request): it never counts as fresh, and a product asks for
-    /// freshness only of a session ([`SignedIn::fresh_at`]).
-    pub fresh_until: i64,
     /// The session's public id (`ses_…`).
     pub session: String,
-}
-
-impl SignedIn {
-    /// Whether the session proved who it is lately, at `now` (ms).
-    pub fn fresh_at(&self, now: i64) -> bool {
-        self.fresh_until > now
-    }
 }
 
 /// A session that still owes its second factor, in a request's extensions: only the
@@ -906,6 +901,11 @@ pub async fn check(State(gate): State<Arc<Gate>>, mut req: Request, next: Next) 
     if let (Some(token), Some(p)) = (&gate.token, presented)
         && token.matches(p)
     {
+        req.extensions_mut().insert(Operator);
+        return next.run(req).await;
+    }
+    // roll's own call as the operator, from another node (in process only): no token presented.
+    if presented.is_none() && !req.headers().contains_key(header::AUTHORIZATION) && req.extensions().get::<ActAsOperator>().is_some() {
         req.extensions_mut().insert(Operator);
         return next.run(req).await;
     }

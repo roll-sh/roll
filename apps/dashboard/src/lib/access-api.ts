@@ -407,11 +407,6 @@ export interface Checkup {
 export interface CheckupAnswer {
   computed_at: number | null;
   tokens: Checkup[];
-  /**
-   * The reseal after a deployment-key rotation: `resealed: "all"` once nothing roll-access keeps
-   * needs the previous key. Only to whoever sees every token; `null` without a deployment key.
-   */
-  reseal?: { key: string; resealed: "all" | number; unopened: number; finished_at: number | null } | null;
 }
 
 /** Checkup findings, most serious first. */

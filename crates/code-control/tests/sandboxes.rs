@@ -79,7 +79,7 @@ impl World {
     async fn create_as(&self, user: &str, body: Value) -> String {
         let acme = self.a.code.owner_or_404("acme").unwrap().id;
         let mut req = axum::http::Request::builder().method("POST").uri("/v1/code/agents/acme/sandboxes").header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap();
-        req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.into(), admin: false, code_owner: Some(acme), fresh_until: 0, session: "ses_1".into() });
+        req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.into(), admin: false, code_owner: Some(acme), session: "ses_1".into() });
         let r = self.a.send(req).await;
         assert_eq!(r.status(), StatusCode::CREATED);
         let made: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap();
@@ -537,7 +537,7 @@ async fn a_sandbox_gets_secrets_only_from_someone_who_may_reveal_them() {
             .header("content-type", "application/json")
             .body(axum::body::Body::from(body.to_string()))
             .unwrap();
-        req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.into(), admin: false, code_owner: Some(acme.clone()), fresh_until: 0, session: "ses_1".into() });
+        req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.into(), admin: false, code_owner: Some(acme.clone()), session: "ses_1".into() });
         req
     };
     let answer = |r: axum::response::Response| async move {

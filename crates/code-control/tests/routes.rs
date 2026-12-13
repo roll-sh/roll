@@ -645,7 +645,7 @@ async fn a_persons_bot_calls_refuse_tokens() {
         }
         let mut req = b.body(Body::from(body.to_string())).unwrap();
         if let Some(g) = grant {
-            req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_root".into(), handle: "root".into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_t".into() });
+            req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_root".into(), handle: "root".into(), admin: true, code_owner: None, session: "ses_t".into() });
             req.extensions_mut().insert(g);
         }
         async move {
@@ -1595,7 +1595,7 @@ async fn chatops_routes_follow_the_auth_matrix() {
             assert_eq!(call(a, m, p, Some(&json!({ "code": "nope" })), token).await, FORBIDDEN, "{who}: {m} {p}");
         }
         let mut req = Request::builder().method(m).uri(p).header("content-type", "application/json").body(Body::from(json!({ "code": "nope" }).to_string())).unwrap();
-        req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+        req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, session: "ses_1".into() });
         assert_eq!(a.send(req).await.status(), as_person, "a person's own session: {m} {p}");
     }
 }

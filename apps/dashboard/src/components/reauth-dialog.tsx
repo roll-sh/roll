@@ -1,6 +1,6 @@
 import { Fingerprint, LoaderCircle, Mail } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { onReauthRequired, type ReauthReason } from "@/lib/reauth";
+import { onReauthRequired } from "@/lib/reauth";
 import { ShellDialog as Dialog } from "./lazy-dialogs";
 import { credentialJSON, passkeyProblem, passkeysSupported, requestOptions } from "@/lib/webauthn";
 
@@ -8,13 +8,7 @@ const btn = "flex h-8 items-center justify-center gap-2 rounded-lg border border
 const primary = "h-8 rounded-lg bg-fg px-3.5 text-[12.5px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40";
 const field = "h-8 w-full rounded-lg border border-line-2 bg-canvas px-2.5 font-mono text-[12.5px] tracking-[0.15em] outline-none transition-colors focus:border-accent/60";
 
-type Pending = { resolve: () => void; reject: (e: Error) => void; why: ReauthReason };
-
-/** What the proof is for, said under the title. */
-const LEAD: Record<ReauthReason, string> = {
-  reauth_required: "This changes how your account is reached. roll asks again after two hours.",
-  step_up_required: "This environment asks for a recent sign-in before its values are revealed or its protection is set aside. roll asks again after two hours.",
-};
+type Pending = { resolve: () => void; reject: (e: Error) => void };
 
 /** The accounts client, loaded when a change first asks for a proof: the shell mounts this dialog on every page. */
 const accounts = () => import("@/lib/accounts-api").then((m) => m.accountsApi);
@@ -22,9 +16,8 @@ type Methods = ("totp" | "passkey" | "email")[];
 
 /**
  * Sudo mode (docs/accounts.md): when a change to how the account is reached needs a recent proof,
- * or a protected environment's step-up does (docs/secrets.md), this asks the person to confirm it's
- * them (a passkey, their authenticator app, or an email code), then the call runs again on its
- * own. Mounted once, by the app shell.
+ * this asks the person to confirm it's them (a passkey, their authenticator app, or an email
+ * code), then the change runs again on its own. Mounted once, by the app shell.
  */
 export function ReauthDialog() {
   const [pending, setPending] = useState<Pending | null>(null);
@@ -37,9 +30,9 @@ export function ReauthDialog() {
 
   useEffect(() => {
     onReauthRequired(
-      (why) =>
+      () =>
         new Promise<void>((resolve, reject) => {
-          setPending({ resolve, reject, why });
+          setPending({ resolve, reject });
           setMethods(null);
           setChallenge(null);
           setCode("");
@@ -94,7 +87,7 @@ export function ReauthDialog() {
       onClose={() => finish(false)}
       busy={busy}
       title="Confirm it's you"
-      lead={LEAD[pending.why]}
+      lead="This changes how your account is reached. roll asks again after two hours."
       className="w-[min(400px,100%)]"
       footer={
         <button onClick={() => finish(false)} className="h-8 rounded-md px-3 text-[12.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">

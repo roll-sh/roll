@@ -439,7 +439,6 @@ fn consented(a: &Arc<Access>, ext: &Extensions, client: &crate::store::Client, a
     // A connection a product caps (roll secrets' `max_token_days`) ends within it: the consent
     // screen says so (the catalogue's `lifetime_caps`).
     let expires_at = a.within_cap(&allowed.rules, allowed.expires_at);
-    a.step_up_for(ext, &allowed.rules)?;
     // The policy's rate cap, as a product's lifetime cap: set, not refused.
     let rate_per_minute = a.within_rate(allowed.rate_per_minute);
     a.meets_policy(&allowed.rules, expires_at, rate_per_minute)?;
@@ -563,7 +562,6 @@ async fn step_up(a: &Arc<Access>, ext: &Extensions, c: &Consent, client: &crate:
     let ends = a.within_cap(&rules, g.expires_at);
     let rate = a.within_rate(g.rate_per_minute);
     a.meets_policy(&rules, ends, rate)?;
-    a.step_up_for(ext, &rules)?;
     let policy = a.policy_now();
     let person = asker.is_some();
     let (a2, id2, gid) = (a.clone(), id.clone(), g.id.clone());

@@ -130,19 +130,13 @@ export interface FileData {
 
 /** One file, prepared for the page: only what it shows leaves the reader, never the bytes. */
 export async function readBlob(code: CodeApi, repo: string, rev: string, path: string, plain: boolean): Promise<FileData | null> {
-  // What it is first (a HEAD): an image shows from its raw address and a file too big to show is
-  // only said to be, so neither is downloaded here (a 1 GB binary is never pulled to be shown).
-  const [head, log] = await Promise.all([orNull(code.blobHead(repo, rev, path)), orNull(code.log(repo, { rev, path, limit: 1 }))]);
-  if (!head) return null;
-  const at = { changeset: head.changeset ?? log?.items[0]?.id ?? null, last: log?.items[0] ?? null, now: nowSeconds(), size: head.size };
-  if (IMAGE.test(path)) return { ...at, view: { kind: "image" } };
-  if (head.size > VIEW_MAX_BYTES) return { ...at, view: { kind: "large" } };
-  const blob = await orNull(code.blob(repo, head.changeset ?? rev, path));
+  const [blob, log] = await Promise.all([orNull(code.blob(repo, rev, path)), orNull(code.log(repo, { rev, path, limit: 1 }))]);
   if (!blob) return null;
-  const changeset = blob.changeset ?? at.changeset;
+  const changeset = blob.changeset ?? log?.items[0]?.id ?? null;
   const size = blob.bytes.byteLength;
   const binary = blob.bytes.subarray(0, 8000).includes(0);
-  const base = { ...at, changeset, size };
+  const base = { changeset, last: log?.items[0] ?? null, now: nowSeconds(), size };
+  if (IMAGE.test(path)) return { ...base, view: { kind: "image" } };
   if (binary || size > VIEW_MAX_BYTES) return { ...base, view: { kind: binary ? "binary" : "large" } };
 
   const { highlightFile, HIGHLIGHT_MAX_BYTES, languageFor, languageName } = await import("./highlight");
@@ -174,12 +168,6 @@ export async function readBranches(code: CodeApi, rel: ReleasesApi, repo: string
     }),
   );
   return { refs: refs.map((r) => ({ ...r, latest: latest.get(r.name) ?? null })), released: releases.map((x) => x.tag), now: nowSeconds() };
-}
-
-/** Two revisions compared: the changesets on head since base, and the files they change; null when
- *  either isn't a revision. */
-export async function readCompare(code: CodeApi, repo: string, base: string, head: string) {
-  return { cmp: await orNull(code.compare(repo, base, head)), now: nowSeconds() };
 }
 
 export async function readChangeset(code: CodeApi, repo: string, id: string) {

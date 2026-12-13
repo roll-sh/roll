@@ -27,12 +27,10 @@ const OWN_SCREEN_FORK: &str = "a fork's preview takes no picture of your own scr
 
 /// `text` with each of `words` (a preview's own names) as `*`.
 /// A URL's origin as a browser serializes it (`https://host[:port]`, no default port).
-/// What [`Engine::kept_assets`] read of one picture or font: its type and bytes to keep, a photo
-/// past 1 MiB to read again and shrink (its URL), one to shrink (then waiting on the sandbox), why
-/// roll didn't keep it, or nothing to say.
+/// What [`Engine::kept_assets`] read of one picture or font: its type and bytes to keep, a photo to
+/// shrink first (then waiting on the sandbox), why roll didn't keep it, or nothing to say.
 enum ToKeep {
     Asset(&'static str, Vec<u8>),
-    Big(String),
     /// A photo to shrink, and its source's key ([`Engine::came_to`]).
     Shrink(crate::recording::assets::Shrink, String),
     Shrinking,
@@ -40,69 +38,13 @@ enum ToKeep {
     None,
 }
 
-/// What a replay's source came to in a preview ([`Engine::came_to`]).
-#[derive(Clone)]
-pub(super) enum CameTo {
-    /// The digest of what was kept of it.
-    Kept(String),
-    /// Why nothing was, said of its bytes (not a font, the sandbox's own verdict on the photo):
-    /// the same every time, so asked once a preview.
-    Verdict(String),
-    /// Why nothing was this time (a timeout, the network, a site's error, a sandbox that broke):
-    /// asked again once [`FAILED_FOR`] has passed since `at`.
-    Failed(String, std::time::Instant),
-}
-
-/// What a source came to, for [`Engine::comes_to`].
-enum Made<'a> {
-    Bytes(&'a [u8]),
-    Verdict(String),
-    Failed(String),
-}
-
-/// A node's slots for one kind of work (shrinking photos, fetching other sites' fonts): `node` at
-/// once, at most `per` of them one project's, each waited on at most [`SLOT_WAIT`] in all.
-pub(super) struct Fair {
-    node: Arc<tokio::sync::Semaphore>,
-    per: usize,
-    projects: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
-}
-
-/// One of a [`Fair`]'s slots, held until dropped (it can move to the thread doing the work).
-pub(super) struct FairSlot {
-    _project: tokio::sync::OwnedSemaphorePermit,
-    _node: tokio::sync::OwnedSemaphorePermit,
-}
-
-/// Why no [`FairSlot`] was taken.
-#[derive(Debug, PartialEq)]
-pub(super) enum NoSlot {
-    /// None came within the wait.
-    Waited,
-    /// The node is shutting down.
-    Closed,
-}
-
-impl Fair {
-    pub(super) fn new(node: usize, per: usize) -> Fair {
-        Fair { node: Arc::new(tokio::sync::Semaphore::new(node)), per, projects: Mutex::new(HashMap::new()) }
-    }
-
-    /// A slot for `project`: its own first (at most `per`), then the node's, within `wait`.
-    pub(super) async fn take(&self, project: &str, wait: std::time::Duration) -> std::result::Result<FairSlot, NoSlot> {
-        let mine = {
-            let mut m = self.projects.lock();
-            // A project's semaphore lives while anything holds or waits on it.
-            m.retain(|_, s| Arc::strong_count(s) > 1);
-            m.entry(project.to_string()).or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(self.per))).clone()
-        };
-        let take = async {
-            let p = mine.acquire_owned().await.map_err(|_| NoSlot::Closed)?;
-            let n = self.node.clone().acquire_owned().await.map_err(|_| NoSlot::Closed)?;
-            Ok(FairSlot { _project: p, _node: n })
-        };
-        tokio::time::timeout(wait, take).await.unwrap_or(Err(NoSlot::Waited))
-    }
+/// A recording's photos past 1 MiB as [`Engine::kept_assets`] reads them: the node's shrink slot
+/// its first one takes (`None` inside: the node is shutting down), and how many have one of the
+/// recording's shrinks.
+#[derive(Clone, Copy)]
+struct BigReads<'a> {
+    slot: &'a tokio::sync::OnceCell<Option<tokio::sync::OwnedSemaphorePermit>>,
+    shrinking: &'a std::sync::atomic::AtomicUsize,
 }
 
 /// How long another site's font is waited on (rolld's guarded client gives up at 15 s itself).
@@ -111,14 +53,6 @@ const OUTSIDE_FOR: std::time::Duration = std::time::Duration::from_secs(20);
 /// the most other sites' fonts it fetches at once (each a blocking thread for up to 15 s).
 pub(super) const SHRINKS_AT_ONCE: usize = 2;
 pub(super) const OUTSIDE_AT_ONCE: usize = 4;
-/// Of those, the most one project holds at once: one shrink, two fonts' fetches.
-pub(super) const SHRINKS_A_PROJECT: usize = 1;
-pub(super) const OUTSIDE_A_PROJECT: usize = 2;
-/// How long a recording waits for one of those slots before it keeps the photo or font out,
-/// saying so.
-const SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
-/// How long a source that failed for a reason not its own ([`CameTo::Failed`]) stays failed.
-const FAILED_FOR: std::time::Duration = std::time::Duration::from_secs(600);
 /// The most sources [`Engine::came_to`] remembers on a node; past it, it starts again.
 const KEPT_FROM_MAX: usize = 4096;
 
@@ -1363,46 +1297,25 @@ impl Engine {
         let Ok(listed) = serde_json::from_str::<crate::recording::Assets>(json) else { return Ok(0) };
         let hosts = self.preview_origins(id)?;
         let wanted: Vec<(Kind, usize, String)> = listed.fonts.iter().cloned().enumerate().map(|(n, u)| (Kind::Font, n, u)).chain(listed.pictures.iter().cloned().enumerate().map(|(n, u)| (Kind::Picture, n, u))).collect();
-        let project = self.store.row(id)?.project_id;
-        let (listed, hosts, project) = (&listed, &hosts, project.as_str());
-        // Read in order; the photos past 1 MiB are read again and shrunk after, together.
+        let (listed, hosts) = (&listed, &hosts);
+        // The node's shrink slot, taken by the first photo past 1 MiB and held to the shrink's
+        // end; and how many of the recording's photos have one of its shrinks.
+        let (slot, shrinking) = (tokio::sync::OnceCell::new(), std::sync::atomic::AtomicUsize::new(0));
+        let big_reads = BigReads { slot: &slot, shrinking: &shrinking };
+        // Read in order; the photos to shrink go to the sandbox together.
         let mut got: Vec<(Kind, usize, ToKeep)> = Vec::new();
-        {
-            let mut reads = std::pin::pin!(futures::stream::iter(wanted).map(|(kind, n, url)| async move { (kind, n, self.read_to_keep(id, service, hosts, project, kind, &url).await) }).buffered(4));
-            while let Some(read) = reads.next().await {
-                got.push(read);
-            }
-        }
-        // The node's shrink slot (one a project), held only around the big reads and the shrink.
-        let bigs: Vec<usize> = got.iter().enumerate().filter(|(_, (_, _, r))| matches!(r, ToKeep::Big(_))).map(|(i, _)| i).collect();
-        let slot = match bigs.is_empty() {
-            true => None,
-            false => match self.shrinks.take(project, SLOT_WAIT).await {
-                Ok(slot) => Some(slot),
-                Err(no) => {
-                    for &at in &bigs {
-                        got[at].2 = match no {
-                            NoSlot::Waited => ToKeep::Skip(format!("past {}, and none of the node's photo shrinks came free within {} s", mib(PICTURE_MAX), SLOT_WAIT.as_secs())),
-                            NoSlot::Closed => ToKeep::None,
-                        };
-                    }
-                    None
-                }
-            },
-        };
         let mut big = Vec::new();
-        if slot.is_some() {
-            let mut shrinking = 0;
-            for at in bigs {
-                let (n, ToKeep::Big(url)) = (got[at].1, &got[at].2) else { continue };
-                let url = url.clone();
-                got[at].2 = match self.read_big(id, service, listed, n, &url, &mut shrinking).await {
+        {
+            let mut reads = std::pin::pin!(futures::stream::iter(wanted).map(|(kind, n, url)| async move { (kind, n, self.read_to_keep(id, service, hosts, listed, kind, n, &url, big_reads).await) }).buffered(4));
+            while let Some((kind, n, read)) = reads.next().await {
+                let read = match read {
                     ToKeep::Shrink(s, key) => {
-                        big.push((at, s, key));
+                        big.push((got.len(), s, key));
                         ToKeep::Shrinking
                     }
                     read => read,
                 };
+                got.push((kind, n, read));
             }
         }
         if !big.is_empty() {
@@ -1420,12 +1333,10 @@ impl Engine {
                     Ok(None) => ToKeep::Skip(format!("{was}: not shrunk")),
                     Err(e) => ToKeep::Skip(format!("{was}: not shrunk ({e})")),
                 };
-                // What the sandbox said of the photo is its own; a shrinking that broke (all of it,
-                // or a page that couldn't draw it) is asked again, soon.
-                match (&got[at].2, made.as_ref().map(|m| m.get(i))) {
-                    (ToKeep::Asset(_, out), _) => self.comes_to(id, key, Made::Bytes(out)),
-                    (ToKeep::Skip(why), Ok(Some(Err(said)))) if said == crate::runtime::SHRINK_BROKE => self.comes_to(id, key, Made::Failed(why.clone())),
-                    (ToKeep::Skip(why), Ok(Some(_))) => self.comes_to(id, key, Made::Verdict(why.clone())),
+                // What the sandbox said of the photo is its own; a shrinking that broke is asked again.
+                match &got[at].2 {
+                    ToKeep::Asset(_, out) => self.comes_to(id, key, Ok(out)),
+                    ToKeep::Skip(why) if matches!(made.as_ref().map(|m| m.get(i)), Ok(Some(_))) => self.comes_to(id, key, Err(why.clone())),
                     _ => {}
                 }
             }
@@ -1442,7 +1353,7 @@ impl Engine {
                     tokio::task::spawn_blocking(move || store.skip_replay_asset(&id, &rec, &slot, &why)).await.map_err(|e| Error::Internal(format!("keeping a replay's picture: {e}")))??;
                     continue;
                 }
-                ToKeep::None | ToKeep::Big(_) | ToKeep::Shrink(..) | ToKeep::Shrinking => continue,
+                ToKeep::None | ToKeep::Shrink(..) | ToKeep::Shrinking => continue,
             };
             let digest = roll_crypto::sha2::Sha256::digest(&bytes);
             let new = !seen.contains(&digest);
@@ -1470,50 +1381,47 @@ impl Engine {
 
     /// One of a recording's pictures or fonts as [`Engine::kept_assets`] reads it to keep: a
     /// picture or font from the preview's own services as [`Engine::read_asset`] reads it, a
-    /// photo past [`crate::recording::assets::PICTURE_MAX`] left for [`Engine::read_big`]
-    /// (`Big`), another site's font through rolld's guarded client ([`Engine::outside_font`]).
-    async fn read_to_keep(&self, id: &str, service: &str, hosts: &[String], project: &str, kind: crate::recording::assets::Kind, url: &str) -> ToKeep {
-        use crate::recording::assets::{Kind, PICTURE_MAX};
-        match kind {
-            Kind::Font if !url_origin(url).is_some_and(|o| hosts.contains(&o)) => self.outside_font(id, project, url).await,
-            Kind::Font => self.read_asset(id, service, kind, url).await.map_or(ToKeep::None, |(t, b)| ToKeep::Asset(t, b)),
-            Kind::Picture => match self.fetch_asset(id, service, kind, url, PICTURE_MAX).await {
-                Ok((declared, body)) => self.as_served(id, kind, &declared, body).await.map_or(ToKeep::None, |(t, b)| ToKeep::Asset(t, b)),
-                Err(false) => ToKeep::None,
-                Err(true) => ToKeep::Big(url.to_string()),
-            },
-        }
-    }
-
-    /// A recording's photo `n` past [`crate::recording::assets::PICTURE_MAX`], read again up to
-    /// [`crate::recording::assets::SHRINK_IN_MAX`] (the caller holding the node's shrink slot) to
-    /// be shrunk to the size the recording shows it at
-    /// ([`crate::recording::assets::big_picture`]), once a preview ([`Engine::came_to`]) and only
-    /// while the recording's [`crate::recording::assets::SHRINK_AT_MOST`] shrinks last
-    /// (`shrinking`: how many it has).
-    async fn read_big(&self, id: &str, service: &str, listed: &crate::recording::Assets, n: usize, url: &str, shrinking: &mut usize) -> ToKeep {
+    /// photo past [`crate::recording::assets::PICTURE_MAX`] read again up to
+    /// [`crate::recording::assets::SHRINK_IN_MAX`] (holding the node's shrink slot, `big`) to be
+    /// shrunk to the size the recording shows it at ([`crate::recording::assets::big_picture`]),
+    /// once a preview ([`Engine::came_to`]) and only while the recording's
+    /// [`crate::recording::assets::SHRINK_AT_MOST`] shrinks last; another site's font through
+    /// rolld's guarded client ([`Engine::outside_font`]).
+    #[allow(clippy::too_many_arguments)]
+    async fn read_to_keep(&self, id: &str, service: &str, hosts: &[String], listed: &crate::recording::Assets, kind: crate::recording::assets::Kind, n: usize, url: &str, big: BigReads<'_>) -> ToKeep {
         use crate::recording::assets::{Kind, PICTURE_MAX, SHRINK_AT_MOST, SHRINK_IN_MAX, big_picture, served_as};
         use roll_crypto::sha2::Digest as _;
+        use std::sync::atomic::Ordering;
         let past = || ToKeep::Skip(format!("past {}, and past the {SHRINK_AT_MOST} photos a recording has shrunk", mib(PICTURE_MAX)));
-        if *shrinking >= SHRINK_AT_MOST {
-            return past();
-        }
-        let (declared, body) = match self.fetch_asset(id, service, Kind::Picture, url, SHRINK_IN_MAX).await {
-            Ok(read) => read,
-            Err(true) => return ToKeep::Skip(format!("past the {} a photo is read at to be shrunk", mib(SHRINK_IN_MAX))),
-            Err(false) => return ToKeep::None,
-        };
-        let s = match big_picture(&declared, &body, listed.shown(n).unwrap_or((1280, 800))) {
-            Ok(s) => s,
-            Err(why) => return ToKeep::Skip(why),
-        };
-        let key = format!("photo:{}:{}:{}", hex::encode(roll_crypto::sha2::Sha256::digest(&s.bytes)), s.scale.to_bits(), s.side);
-        match self.came_to(id, &key) {
-            Some(Ok(out)) => served_as(Kind::Picture, "image/webp", &out).map_or(ToKeep::None, |t| ToKeep::Asset(t, out)),
-            Some(Err(why)) => ToKeep::Skip(why),
-            None => {
-                *shrinking += 1;
-                ToKeep::Shrink(s, key)
+        match kind {
+            Kind::Font if !url_origin(url).is_some_and(|o| hosts.contains(&o)) => self.outside_font(id, url).await,
+            Kind::Font => self.read_asset(id, service, kind, url).await.map_or(ToKeep::None, |(t, b)| ToKeep::Asset(t, b)),
+            Kind::Picture => {
+                match self.fetch_asset(id, service, kind, url, PICTURE_MAX).await {
+                    Ok((declared, body)) => return self.as_served(id, kind, &declared, body).await.map_or(ToKeep::None, |(t, b)| ToKeep::Asset(t, b)),
+                    Err(false) => return ToKeep::None,
+                    Err(true) if big.shrinking.load(Ordering::SeqCst) >= SHRINK_AT_MOST => return past(),
+                    Err(true) => {}
+                }
+                if big.slot.get_or_init(|| async { self.shrinks.clone().acquire_owned().await.ok() }).await.is_none() {
+                    return ToKeep::None;
+                }
+                let (declared, body) = match self.fetch_asset(id, service, kind, url, SHRINK_IN_MAX).await {
+                    Ok(read) => read,
+                    Err(true) => return ToKeep::Skip(format!("past the {} a photo is read at to be shrunk", mib(SHRINK_IN_MAX))),
+                    Err(false) => return ToKeep::None,
+                };
+                let s = match big_picture(&declared, &body, listed.shown(n).unwrap_or((1280, 800))) {
+                    Ok(s) => s,
+                    Err(why) => return ToKeep::Skip(why),
+                };
+                let key = format!("photo:{}:{}:{}", hex::encode(roll_crypto::sha2::Sha256::digest(&s.bytes)), s.scale.to_bits(), s.side);
+                match self.came_to(id, &key) {
+                    Some(Ok(out)) => served_as(kind, "image/webp", &out).map_or(ToKeep::None, |t| ToKeep::Asset(t, out)),
+                    Some(Err(why)) => ToKeep::Skip(why),
+                    None if big.shrinking.fetch_add(1, Ordering::SeqCst) < SHRINK_AT_MOST => ToKeep::Shrink(s, key),
+                    None => past(),
+                }
             }
         }
     }
@@ -1521,35 +1429,22 @@ impl Engine {
     /// What source `key` came to in preview `id` before ([`Engine::comes_to`]): what was kept of
     /// it (its bytes, as the preview's replay assets keep them by digest), or why nothing was.
     /// `None`: not asked before, or what it made is no longer kept.
-    /// `None` too once a failure not of its bytes is [`FAILED_FOR`] old: it's asked again.
     fn came_to(&self, id: &str, key: &str) -> Option<std::result::Result<Vec<u8>, String>> {
         let was = self.kept_from.lock().get(&(id.to_string(), key.to_string())).cloned()?;
         match was {
-            CameTo::Verdict(why) => Some(Err(why)),
-            CameTo::Failed(why, at) => (at.elapsed() < FAILED_FOR).then_some(Err(why)),
-            CameTo::Kept(digest) => self.store.replay_asset_by_digest(id, &digest).ok().flatten().map(|(_, bytes)| Ok(bytes)),
-        }
-    }
-
-    /// Tests: every failure not of a source's bytes as if [`FAILED_FOR`] had passed.
-    #[cfg(test)]
-    pub(crate) fn age_failures(&self) {
-        for was in self.kept_from.lock().values_mut() {
-            if let CameTo::Failed(_, at) = was {
-                *at = at.checked_sub(FAILED_FOR).unwrap_or(*at);
-            }
+            Err(why) => Some(Err(why)),
+            Ok(digest) => self.store.replay_asset_by_digest(id, &digest).ok().flatten().map(|(_, bytes)| Ok(bytes)),
         }
     }
 
     /// Source `key` of preview `id` came to `made`: the bytes to keep, or why there are none.
-    fn comes_to(&self, id: &str, key: String, made: Made<'_>) {
+    fn comes_to(&self, id: &str, key: String, made: std::result::Result<&[u8], String>) {
         let was = match made {
-            Made::Bytes(bytes) => match self.store.replay_asset_digest(id, bytes) {
-                Ok(Some(digest)) => CameTo::Kept(digest),
+            Ok(bytes) => match self.store.replay_asset_digest(id, bytes) {
+                Ok(Some(digest)) => Ok(digest),
                 _ => return,
             },
-            Made::Verdict(why) => CameTo::Verdict(why),
-            Made::Failed(why) => CameTo::Failed(why, std::time::Instant::now()),
+            Err(why) => Err(why),
         };
         let mut m = self.kept_from.lock();
         if m.len() >= KEPT_FROM_MAX {
@@ -1563,12 +1458,10 @@ impl Engine {
     /// every later recording's), never from the visitor's browser: only through rolld's guarded
     /// client ([`Engine::outside`]: public addresses, no redirects, a 2xx), at most
     /// [`crate::recording::assets::FONT_MAX`] bytes within [`OUTSIDE_FOR`], [`OUTSIDE_AT_ONCE`] on
-    /// the node at once and [`OUTSIDE_A_PROJECT`] of them a project's (a slot held until the
-    /// fetch's thread is done, whatever the wait; one not free within [`SLOT_WAIT`] keeps the font
-    /// out, saying so), and kept only as a WOFF2, WOFF, TrueType or OpenType font by its bytes
-    /// ([`crate::recording::assets::outside_font`]). A fetch that failed (a timeout, the network,
-    /// the site's error) is asked again after [`FAILED_FOR`]; a font that isn't one never is.
-    async fn outside_font(&self, id: &str, project: &str, url: &str) -> ToKeep {
+    /// the node at once (its slot held until the fetch's thread is done, whatever the wait), and
+    /// kept only as a WOFF2, WOFF, TrueType or OpenType font by its bytes
+    /// ([`crate::recording::assets::outside_font`]).
+    async fn outside_font(&self, id: &str, url: &str) -> ToKeep {
         use crate::recording::assets::{FONT_MAX, outside_font};
         let Some(fetch) = self.outside.get().cloned() else { return ToKeep::Skip("nothing here fetches another site's font".into()) };
         let key = format!("font:{url}");
@@ -1579,11 +1472,7 @@ impl Engine {
         if let Some(out) = self.came_to(id, &key) {
             return was(out);
         }
-        let slot = match self.outside_fetches.take(project, SLOT_WAIT).await {
-            Ok(slot) => slot,
-            Err(NoSlot::Waited) => return ToKeep::Skip(format!("none of the node's fetches of other sites' fonts came free within {} s", SLOT_WAIT.as_secs())),
-            Err(NoSlot::Closed) => return ToKeep::None,
-        };
+        let Ok(slot) = self.outside_fetches.clone().acquire_owned().await else { return ToKeep::None };
         // Another recording's fetch of it may have ended while this one waited.
         if let Some(out) = self.came_to(id, &key) {
             return was(out);
@@ -1597,22 +1486,16 @@ impl Engine {
             }),
         )
         .await;
-        // Whether it's what the font's bytes are (kept as long as the preview), or a failure.
-        let (out, of_bytes) = match got {
+        let out = match got {
             Ok(Ok(Ok(body))) => match outside_font(&body) {
-                Some(_) => (Ok(body), true),
-                None => (Err("its site's answer isn't a WOFF2, WOFF, TrueType or OpenType font within 384 KiB".to_string()), true),
+                Some(_) => Ok(body),
+                None => Err("its site's answer isn't a WOFF2, WOFF, TrueType or OpenType font within 384 KiB".to_string()),
             },
-            Ok(Ok(Err(e))) => (Err(format!("its site's font wasn't fetched: {e}")), false),
+            Ok(Ok(Err(e))) => Err(format!("its site's font wasn't fetched: {e}")),
             Ok(Err(e)) => return ToKeep::Skip(format!("its site's font wasn't fetched: {e}")),
-            Err(_) => (Err(format!("its site didn't answer within {} s", OUTSIDE_FOR.as_secs())), false),
+            Err(_) => Err(format!("its site didn't answer within {} s", OUTSIDE_FOR.as_secs())),
         };
-        let made = match &out {
-            Ok(body) => Made::Bytes(body),
-            Err(why) if of_bytes => Made::Verdict(why.clone()),
-            Err(why) => Made::Failed(why.clone()),
-        };
-        self.comes_to(id, key, made);
+        self.comes_to(id, key, out.as_deref().map_err(Clone::clone));
         was(out)
     }
 
@@ -2716,21 +2599,5 @@ fn kept_url(url: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    /// A project's recordings hold at most one of the node's two shrink slots: a second project
-    /// gets the other while the first holds one, and the first's next waits until its limit, then
-    /// gives up (the photo is kept out, saying so).
-    #[tokio::test]
-    async fn a_second_project_gets_a_slot_while_the_first_holds_one_and_a_long_wait_gives_up() {
-        let fair = super::Fair::new(super::SHRINKS_AT_ONCE, super::SHRINKS_A_PROJECT);
-        let wait = std::time::Duration::from_millis(200);
-        let held = fair.take("prj_a", wait).await.expect("the first project's first");
-        // The node has a slot free, but not for the project holding one.
-        let again = tokio::time::timeout(std::time::Duration::from_secs(5), fair.take("prj_a", wait)).await.expect("never waits past its limit");
-        assert_eq!(again.err(), Some(super::NoSlot::Waited), "the first project's second waits, then gives up");
-        let other = tokio::time::timeout(std::time::Duration::from_secs(5), fair.take("prj_b", wait)).await.expect("never waits past its limit");
-        assert!(other.is_ok(), "another project gets the node's second slot");
-        drop(held);
-        assert!(fair.take("prj_a", wait).await.is_ok(), "free again once its first is done");
-    }
 }
 

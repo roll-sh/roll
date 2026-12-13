@@ -514,8 +514,6 @@ export interface Changeset extends ChangesetSummary {
 export interface Compare {
   base: string;
   head: string;
-  /** Where head left base: `files` are against it (null: no common history, base's tree). */
-  merge_base: string | null;
   changesets: ChangesetSummary[];
   files: FileDiff[];
 }
@@ -1653,8 +1651,6 @@ export interface BlameRange {
   time: number;
   /** First line of the message. */
   message: string;
-  /** The changeset's first parent, when the file was there: blame it to see the lines before this change. */
-  before: string | null;
 }
 
 export interface Blame {
@@ -2141,13 +2137,6 @@ export function createCodeApi(
       if (res.status === 404) return null;
       if (!res.ok) throw new ApiError(`${res.status} ${res.statusText}`, res.status, null);
       return { bytes: new Uint8Array(await res.arrayBuffer()), changeset: res.headers.get("x-roll-changeset") };
-    },
-    /** What a file is without its bytes (`HEAD`): its size and the changeset it was read at; null when missing. */
-    blobHead: async (repo: string, rev: string, path: string) => {
-      const res = await request("HEAD", `${rp(repo)}/blob/${enc(rev)}/${filePath(path)}`);
-      if (res.status === 404) return null;
-      if (!res.ok) throw new ApiError(`${res.status} ${res.statusText}`, res.status, null);
-      return { size: Number(res.headers.get("content-length") ?? 0), changeset: res.headers.get("x-roll-changeset") };
     },
     readme: (repo: string, rev: string, path?: string) =>
       call<Readme>("GET", `${rp(repo)}/readme/${enc(rev)}${qs({ path })}`),

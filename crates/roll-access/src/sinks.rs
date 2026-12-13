@@ -207,7 +207,7 @@ fn sink_row(r: &code_sql::Row<'_>) -> code_sql::Result<Sink> {
 }
 
 /// What a sink's headers are sealed to, apart from its secret: one can't be opened as the other.
-pub(crate) fn headers_binding(id: &str) -> String {
+fn headers_binding(id: &str) -> String {
     format!("{id}/headers")
 }
 

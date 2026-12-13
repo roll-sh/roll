@@ -261,7 +261,7 @@ mod tests {
     }
 
     fn person(session: &str) -> SignedIn {
-        SignedIn { user: "usr_1".into(), handle: "ada".into(), admin: false, code_owner: None, fresh_until: 0, session: session.into() }
+        SignedIn { user: "usr_1".into(), handle: "ada".into(), admin: false, code_owner: None, session: session.into() }
     }
 
     /// Who an event is by comes from what the gate left: a token is a grant (its person's, when

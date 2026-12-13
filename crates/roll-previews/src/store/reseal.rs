@@ -18,8 +18,7 @@
 //!   key their digests are made with;
 //! - `flows.steps`: a flow's typed values, each sealed on its own inside the steps.
 //!
-//! The pass is roll-keyring's ([`roll_keyring::reseal`]: pages of 250 rows and at most
-//! [`PAGE_BYTES`] of sealed values (a recording is up to 2 MiB, a replay's picture over 1 MB), one write each, each value
+//! The pass is roll-keyring's ([`roll_keyring::reseal`]: pages of 250, one write each, each value
 //! replaced only while it's still the one read, a cursor per current key in `reseal_cursors`). Only
 //! a node that seals with the rotation's new key reseals, and of those only previews' leader (the
 //! cluster singleton `previews`), a few pages a minute (`Engine::run`).
@@ -43,27 +42,23 @@ enum Which {
     Flow,
 }
 
-/// Sealed values a reseal page reads at most (past its first row): its write stays small whatever
-/// a column's rows hold.
-const PAGE_BYTES: i64 = 8 << 20;
-
 /// Each whole value only where it's sealed (`v1:…`): one may be empty, or kept in the clear from
 /// before the node had a key.
 const COLUMNS: &[Column<Which>] = &[
-    Column::new("settings", &["project_id"], "json", Which::Rules, |v| v[0].clone()).only("json LIKE '%v1:%'").bytes(PAGE_BYTES),
-    Column::new("previews", &["id"], "vars", Which::Whole, |v| vars_aad(&v[0])).only("vars LIKE 'v1:%'").bytes(PAGE_BYTES),
-    Column::new("keys", &["name"], "value", Which::Whole, |_| SIGNING_AAD.to_string()).only("name = 'screenshots' AND value LIKE 'v1:%'").bytes(PAGE_BYTES),
-    Column::new("resources", &["preview_id", "kind", "parent"], "kept", Which::Whole, |v| kept_of(&v[0], &v[1], &v[2], "")).only("kept LIKE 'v1:%'").bytes(PAGE_BYTES),
-    Column::new("pinned_data", &["preview_id", "revision", "kind", "parent"], "kept", Which::Whole, |v| kept_of(&v[0], &v[2], &v[3], &v[1])).only("kept LIKE 'v1:%'").bytes(PAGE_BYTES),
-    Column::new("restore_points", &["preview_id", "point", "kind", "parent"], "kept", Which::Whole, |v| kept_of(&v[0], &v[2], &v[3], &v[1])).only("kept LIKE 'v1:%'").bytes(PAGE_BYTES),
-    Column::new("replay_writes", &["id"], "sealed", Which::Whole, |v| write_aad(&v[1], &v[0])).more(&["preview_id"]).only("sealed LIKE 'v1:%'").bytes(PAGE_BYTES),
-    Column::new("note_recordings", &["preview_id", "token"], "sealed", Which::Whole, |v| recording_aad(&v[0], &v[1])).only("sealed LIKE 'v1:%'").bytes(PAGE_BYTES),
-    Column::new("note_drafts", &["preview_id", "token"], "sealed", Which::Whole, |v| draft_aad(&v[0], &v[1])).only("sealed LIKE 'v1:%'").bytes(PAGE_BYTES),
-    Column::new("sessions", &["preview_id", "id"], "sealed", Which::Whole, |v| session_aad(&v[0], &v[1])).only("sealed LIKE 'v1:%'").bytes(PAGE_BYTES),
-    Column::new("sessions", &["preview_id", "id"], "log", Which::Whole, |v| session_log_aad(&v[0], &v[1])).only("log LIKE 'v1:%'").bytes(PAGE_BYTES),
-    Column::new("replay_assets", &["preview_id", "digest"], "sealed", Which::Whole, |v| replay_asset_aad(&v[0], &v[1])).only("sealed LIKE 'v1:%'").bytes(PAGE_BYTES),
-    Column::new("replay_asset_keys", &["preview_id"], "sealed", Which::Whole, |v| replay_asset_key_aad(&v[0])).only("sealed LIKE 'v1:%'").bytes(PAGE_BYTES),
-    Column::new("flows", &["id"], "steps", Which::Flow, |v| flow_aad(&v[1], &v[0])).more(&["project_id"]).bytes(PAGE_BYTES),
+    Column::new("settings", &["project_id"], "json", Which::Rules, |v| v[0].clone()).only("json LIKE '%v1:%'"),
+    Column::new("previews", &["id"], "vars", Which::Whole, |v| vars_aad(&v[0])).only("vars LIKE 'v1:%'"),
+    Column::new("keys", &["name"], "value", Which::Whole, |_| SIGNING_AAD.to_string()).only("name = 'screenshots' AND value LIKE 'v1:%'"),
+    Column::new("resources", &["preview_id", "kind", "parent"], "kept", Which::Whole, |v| kept_of(&v[0], &v[1], &v[2], "")).only("kept LIKE 'v1:%'"),
+    Column::new("pinned_data", &["preview_id", "revision", "kind", "parent"], "kept", Which::Whole, |v| kept_of(&v[0], &v[2], &v[3], &v[1])).only("kept LIKE 'v1:%'"),
+    Column::new("restore_points", &["preview_id", "point", "kind", "parent"], "kept", Which::Whole, |v| kept_of(&v[0], &v[2], &v[3], &v[1])).only("kept LIKE 'v1:%'"),
+    Column::new("replay_writes", &["id"], "sealed", Which::Whole, |v| write_aad(&v[1], &v[0])).more(&["preview_id"]).only("sealed LIKE 'v1:%'"),
+    Column::new("note_recordings", &["preview_id", "token"], "sealed", Which::Whole, |v| recording_aad(&v[0], &v[1])).only("sealed LIKE 'v1:%'"),
+    Column::new("note_drafts", &["preview_id", "token"], "sealed", Which::Whole, |v| draft_aad(&v[0], &v[1])).only("sealed LIKE 'v1:%'"),
+    Column::new("sessions", &["preview_id", "id"], "sealed", Which::Whole, |v| session_aad(&v[0], &v[1])).only("sealed LIKE 'v1:%'"),
+    Column::new("sessions", &["preview_id", "id"], "log", Which::Whole, |v| session_log_aad(&v[0], &v[1])).only("log LIKE 'v1:%'"),
+    Column::new("replay_assets", &["preview_id", "digest"], "sealed", Which::Whole, |v| replay_asset_aad(&v[0], &v[1])).only("sealed LIKE 'v1:%'"),
+    Column::new("replay_asset_keys", &["preview_id"], "sealed", Which::Whole, |v| replay_asset_key_aad(&v[0])).only("sealed LIKE 'v1:%'"),
+    Column::new("flows", &["id"], "steps", Which::Flow, |v| flow_aad(&v[1], &v[0])).more(&["project_id"]),
 ];
 
 /// A branch's credentials' associated data from its row; a kind no version wrote opens nothing.
@@ -329,35 +324,5 @@ mod tests {
 
         // With the new key alone, everything opens.
         reads(&keyed(&file, DeploymentKeys::from(NEW)));
-    }
-
-    /// A reseal page reads at most [`PAGE_BYTES`] of sealed values: big recordings go a few a
-    /// page, so one write never holds hundreds of MB.
-    #[test]
-    fn a_reseal_page_stops_at_its_byte_budget() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("p.db");
-        let old = code_review::secret::Sealer::with_keys(&DeploymentKeys::from(OLD)).unwrap();
-        // Seven recordings of about 1.6 MB sealed each: five fit in 8 MiB.
-        let plain = "r".repeat(1_200_000);
-        let before = keyed(&file, DeploymentKeys::from(OLD));
-        for i in 0..7 {
-            let token = format!("rrc_{i}");
-            let sealed = old.seal(&recording_aad("prv_1", &token), &plain);
-            before
-                .db
-                .write(|c| c.execute("INSERT INTO note_recordings (preview_id, token, owner, visitor, service, size, sealed, at, note_id) VALUES ('prv_1', ?, 'team', '', 'web', 1, ?, 1, 'n')", params![token, sealed]))
-                .unwrap();
-        }
-        drop(before);
-        let rotated = keyed(&file, DeploymentKeys::new(NEW.to_string().into(), Some(OLD.to_string().into()), None).unwrap());
-        rotated.backdate_reseal_heartbeats().unwrap();
-        let (mut done, mut most) = (0, 0);
-        while rotated.reseal_page().unwrap() {
-            let now = rotated.resealed().unwrap().unwrap().resealed;
-            most = most.max(now - done);
-            done = now;
-        }
-        assert_eq!((done, most), (7, 5), "every recording, at most five a page");
     }
 }

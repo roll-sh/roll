@@ -1113,9 +1113,7 @@ impl Secrets {
     /// With a `bypass` list on the environment's protection, only those on it apply without
     /// approval: the person behind the caller, named, in a named group, or with a named role or
     /// higher (as they are now). Without one, any standing admin there, as before.
-    /// Asked of every bypass (a request's, a rollback's): a session's step-up comes first.
     pub(crate) fn on_bypass_list(&self, project: &str, slug: &str, caller: &Caller) -> Result<()> {
-        caller.need_fresh(project, Some(slug), "applying a change without its approvals")?;
         let env = self.db.read(|c| envs::by_slug(c, project, slug))?;
         let Some(list) = &env.bypass else { return Ok(()) };
         let me = self.approver_of(caller);

@@ -49,7 +49,7 @@ impl roll_auth::Sessions for People {
     fn person<'a>(&'a self, user: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::SignedIn>, String>> {
         let owner = self.owners.lock().get(user).cloned();
         let handle = user.trim_start_matches("usr_").to_string();
-        Box::pin(async move { Ok(owner.map(|o| roll_auth::SignedIn { user: user.into(), handle, admin: false, code_owner: Some(o), fresh_until: 0, session: String::new() })) })
+        Box::pin(async move { Ok(owner.map(|o| roll_auth::SignedIn { user: user.into(), handle, admin: false, code_owner: Some(o), session: String::new() })) })
     }
 }
 

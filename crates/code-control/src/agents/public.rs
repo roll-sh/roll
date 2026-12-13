@@ -398,7 +398,7 @@ mod tests {
         }
         let mut r = b.body(Body::empty()).unwrap();
         if hop {
-            r.extensions_mut().insert(roll_cluster::Forwarded { node: "n2".into(), hops: 1, client: None, decided: None, acting: None });
+            r.extensions_mut().insert(roll_cluster::Forwarded { node: "n2".into(), hops: 1, client: None, decided: None, acting: None, mark: None });
         }
         r
     }

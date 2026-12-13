@@ -1859,6 +1859,8 @@ impl apps_control::integrations::SshKeys for AccountsSsh {
 /// but only the ones `narrow` lets through for that upstream's own service (the registry says
 /// which), marked as the gateway's (`mcp_env::Gateway`: the only calls that change the `mcp`
 /// environment), and its waking proxy, which reaches a closed instance through apps' ingress.
+/// When another node owns the service, the mark and the operator's standing go there as a signed
+/// forward attribute (`mcp_env::MARK`), which that node's `mcp_env::from_hop` and `guard` read.
 pub struct ForMcp {
     apps: Arc<Apps>,
     api: axum::Router,

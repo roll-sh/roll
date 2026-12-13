@@ -112,9 +112,6 @@ pub struct ArchivedEnvironment {
     /// Who alone may apply without approval; absent: the environment's standing admins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bypass: Option<Vec<String>>,
-    /// Its protection asks a session for a recent proof (step-up); absent: it doesn't.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub step_up: bool,
     pub max_age_days: Option<i64>,
     #[serde(default)]
     pub folders: Vec<String>,
@@ -359,7 +356,6 @@ impl Secrets {
                     approvers: e.approvers.clone(),
                     approval_ttl_days: Some(e.approval_ttl_days),
                     bypass: e.bypass.clone(),
-                    step_up: e.step_up,
                     max_age_days: e.max_age_days,
                     folders,
                     folder_policies: self.db.read(|c| crate::folder_policy::all(c, &e.id))?.into_iter().map(|p| ArchivedFolderPolicy(p.path, p.approvals, p.approvers, Some(p.approval_ttl_days))).collect(),
@@ -573,7 +569,7 @@ impl Secrets {
         let floor = self.floors()?.production_approvals.unwrap_or(0);
         for e in order.iter().filter(|e| e.protected) {
             let approvals = if e.slug == crate::PRODUCTION { e.approvals.max(floor) } else { e.approvals };
-            let p = envs::Policy { protected: true, approvals: Some(approvals), approvers: Some(e.approvers.clone()), notify_url: None, approval_ttl_days: Some(e.approval_ttl_days), bypass: Some(e.bypass.clone()), step_up: e.step_up.then_some(true) };
+            let p = envs::Policy { protected: true, approvals: Some(approvals), approvers: Some(e.approvers.clone()), notify_url: None, approval_ttl_days: Some(e.approval_ttl_days), bypass: Some(e.bypass.clone()) };
             if let Err(err) = self.set_policy_as(project, &e.slug, p, false, caller) {
                 warnings.push(format!("{} policy: {err}", e.slug));
             }
