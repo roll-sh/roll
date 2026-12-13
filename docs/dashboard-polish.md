@@ -1645,7 +1645,7 @@ session, could be served from the edge to anyone asking the same URL.
 - Checked and not a bug: the inbox's unread count can't count a row whose subject is gone, as
   changes and issues are only deleted with their repo, which deletes its inbox rows.
 
-## Release files past 100 MB on roll cloud (#PARTS)
+## Release files past 100 MB on roll cloud (#2597)
 
 Cloudflare in front of api.roll.sh refuses a request body over 100 MB, so on roll cloud a release
 file over that never went up, whatever the 2 GiB limit said: the browser saw a refusal with no
