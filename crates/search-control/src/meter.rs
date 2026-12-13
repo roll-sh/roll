@@ -170,6 +170,31 @@ struct State {
     dirty: HashSet<String>,
     /// Index counts seen when clusters unloaded, for the next refresh.
     indices: HashMap<String, i64>,
+    /// Loads roll makes for its own work (the reseal after a key rotation, [`Meter::exempt_load`]),
+    /// by catalog id: unbilled until their cluster does work of its own.
+    exempt: HashMap<String, Exempt>,
+}
+
+/// A load [`Meter::exempt_load`] asked for.
+enum Exempt {
+    /// Asked for; the load hasn't happened.
+    Asked,
+    /// Loaded, and nothing counted for it yet: no loaded time accrues.
+    Loaded(Option<Weak<Cluster>>),
+}
+
+impl State {
+    /// A cluster roll loaded for itself did work of its own: billed as loaded from `since` (ms) on.
+    /// Work counted at a metering pass (requests, CPU, tokens) is billed from that pass, so a
+    /// request that joined roll's load goes unbilled for at most one metering interval.
+    fn bill_exempt(&mut self, cluster: &str, since: i64) {
+        if !matches!(self.exempt.get(cluster), Some(Exempt::Loaded(_))) {
+            return;
+        }
+        let Some(Exempt::Loaded(instance)) = self.exempt.remove(cluster) else { return };
+        self.loaded.entry(cluster.to_string()).or_insert(Resident { since, cluster: instance, bytes: None });
+        self.dirty.insert(cluster.to_string());
+    }
 }
 
 /// What a cluster did in an interval, besides being loaded.
@@ -206,34 +231,74 @@ impl Meter {
 
     pub fn count_requests(&self, cluster: &str, n: i64) {
         let mut st = self.state.lock();
+        st.bill_exempt(cluster, now_ms());
         let c = st.counted.entry(cluster.to_string()).or_default();
         c.requests = c.requests.saturating_add(n);
     }
 
     /// CPU time the node's embedding pool spent on `cluster`'s inputs.
     pub fn count_inference(&self, cluster: &str, cpu: std::time::Duration) {
-        self.state.lock().counted.entry(cluster.to_string()).or_default().inference += cpu;
+        let mut st = self.state.lock();
+        st.bill_exempt(cluster, now_ms());
+        st.counted.entry(cluster.to_string()).or_default().inference += cpu;
     }
 
     /// CPU time `cluster`'s requests took on the node.
     pub fn count_request_cpu(&self, cluster: &str, cpu: std::time::Duration) {
-        self.state.lock().counted.entry(cluster.to_string()).or_default().request_cpu += cpu;
+        let mut st = self.state.lock();
+        st.bill_exempt(cluster, now_ms());
+        st.counted.entry(cluster.to_string()).or_default().request_cpu += cpu;
     }
 
     /// Provider tokens of `cluster`'s completions and chat answers.
     pub fn count_tokens(&self, cluster: &str, input: u64, output: u64) {
         let mut st = self.state.lock();
+        st.bill_exempt(cluster, now_ms());
         let c = st.counted.entry(cluster.to_string()).or_default();
         c.input_tokens = c.input_tokens.saturating_add(input.min(i64::MAX as u64) as i64);
         c.output_tokens = c.output_tokens.saturating_add(output.min(i64::MAX as u64) as i64);
     }
 
+    /// Whether the cluster is loaded as the meter saw it (roll's own unbilled loads too).
     pub fn is_loaded(&self, cluster: &str) -> bool {
-        self.state.lock().loaded.contains_key(cluster)
+        let st = self.state.lock();
+        st.loaded.contains_key(cluster) || matches!(st.exempt.get(cluster), Some(Exempt::Loaded(_)))
+    }
+
+    /// The next load of `cluster` is roll's own (the reseal after a key rotation): it accrues no
+    /// loaded time, and its unload records none, until the cluster does work of its own (a request,
+    /// CPU, tokens), from when it's billed as any load. Ended with [`Meter::end_exempt`].
+    pub fn exempt_load(&self, cluster: &str) {
+        self.state.lock().exempt.insert(cluster.to_string(), Exempt::Asked);
+    }
+
+    /// A load roll made for its own work stays up for the cluster's own (a task, a job, a sync, a
+    /// follower, or always on): billed as any load from now on.
+    pub fn bill_from_now(&self, cluster: &str) {
+        self.bill_from(cluster, now_ms());
+    }
+
+    fn bill_from(&self, cluster: &str, at_ms: i64) {
+        self.state.lock().bill_exempt(cluster, at_ms);
+    }
+
+    /// Takes back an [`Meter::exempt_load`] the load didn't use (the cluster was loaded already,
+    /// or the load failed), so it never covers another load.
+    pub fn end_exempt(&self, cluster: &str) {
+        let mut st = self.state.lock();
+        if matches!(st.exempt.get(cluster), Some(Exempt::Asked)) {
+            st.exempt.remove(cluster);
+        }
     }
 
     /// A cluster loaded at `at_ms`; `instance` lets the meter measure its resident size.
     pub fn on_loaded(&self, cluster: &str, at_ms: i64, instance: Option<&Arc<Cluster>>) {
+        let mut st = self.state.lock();
+        if let Some(e) = st.exempt.get_mut(cluster).filter(|e| matches!(e, Exempt::Asked)) {
+            *e = Exempt::Loaded(instance.map(Arc::downgrade));
+            return;
+        }
+        drop(st);
         let bytes = instance.map(|c| resident_bytes(c));
         let mut st = self.state.lock();
         st.loaded.entry(cluster.to_string()).or_insert(Resident { since: at_ms, cluster: instance.map(Arc::downgrade), bytes });
@@ -245,6 +310,15 @@ impl Meter {
     pub async fn on_unloading(&self, cluster: &str, at_ms: i64, indices: Option<i64>, resident: Option<i64>) -> anyhow::Result<()> {
         let (r, counted) = {
             let mut st = self.state.lock();
+            // Roll's own load that did nothing of the cluster's: nothing to bill.
+            if matches!(st.exempt.get(cluster), Some(Exempt::Loaded(_))) {
+                st.exempt.remove(cluster);
+                st.dirty.insert(cluster.to_string());
+                if let Some(n) = indices {
+                    st.indices.insert(cluster.to_string(), n);
+                }
+                return Ok(());
+            }
             let r = st.loaded.remove(cluster);
             st.dirty.insert(cluster.to_string());
             if let Some(n) = indices {
@@ -459,6 +533,46 @@ mod tests {
         assert_eq!(s.usage_since("srch_a", 0, 300).await.unwrap().loaded_seconds, 62);
         // Not measurable (no instance): base + stored bytes.
         assert_eq!(s.usage_since("srch_a", 0, 300).await.unwrap().peak_loaded_bytes, LOADED_BASE_BYTES + 1000);
+    }
+
+    /// A load roll makes for its own work (the reseal) bills nothing, unless the cluster then did
+    /// work of its own: billed from then on.
+    #[tokio::test]
+    async fn roll_s_own_loads_bill_nothing_until_used() {
+        let (m, s) = meter().await;
+        m.exempt_load("srch_a");
+        m.on_loaded("srch_a", 0, None);
+        m.end_exempt("srch_a");
+        m.sample(120_000).await.unwrap();
+        m.on_unloading("srch_a", 130_000, None, None).await.unwrap();
+        assert_eq!(s.usage_since("srch_a", 0, 1000).await.unwrap().loaded_seconds, 0);
+        // Asked, but the cluster was loaded already: that load is billed as ever.
+        m.on_loaded("srch_a", 200_000, None);
+        m.exempt_load("srch_a");
+        m.end_exempt("srch_a");
+        m.on_unloading("srch_a", 210_000, None, None).await.unwrap();
+        assert_eq!(s.usage_since("srch_a", 0, 1000).await.unwrap().loaded_seconds, 10);
+        // Used while it was up: billed from the first request.
+        m.exempt_load("srch_a");
+        m.on_loaded("srch_a", 300_000, None);
+        m.count_request("srch_a");
+        assert!(m.is_loaded("srch_a"));
+    }
+
+    /// A load roll made for itself that the cluster's own work keeps up (a task, a job, a sync, a
+    /// follower) is billed from when it stayed.
+    #[tokio::test]
+    async fn a_reseal_load_kept_for_the_cluster_s_work_is_billed() {
+        let (m, s) = meter().await;
+        m.exempt_load("srch_a");
+        m.on_loaded("srch_a", 0, None);
+        m.end_exempt("srch_a");
+        m.bill_from("srch_a", 60_000);
+        for t in 2..=120 {
+            m.sample(t * 60_000).await.unwrap();
+        }
+        m.on_unloading("srch_a", 7_200_000, None, None).await.unwrap();
+        assert_eq!(s.usage_since("srch_a", 0, 100_000).await.unwrap().loaded_seconds, 7_140, "from when it stayed, not the reseal's own minute");
     }
 
     #[tokio::test]

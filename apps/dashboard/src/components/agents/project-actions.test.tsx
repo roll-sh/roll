@@ -55,7 +55,7 @@ describe("a project's actions", () => {
     expect(folder).not.toContain("Pull");
     expect(projectActions({ ...h.ctx, readOnly: true, canvas: NO_CANVAS }, ROLL, { remove: () => {} }).map((a) => a.label)).toEqual(["Focus on this project only", "Open in roll code", "Settings", "Settled and archived (1)"]);
     // On the canvas, pinning it onto the view.
-    const pinned = projectActions({ ...h.ctx, canvas: { unused: new Map(), kept: () => true, keep: vi.fn() } }, ROLL).map((a) => a.label);
+    const pinned = projectActions({ ...h.ctx, canvas: { kept: () => true, keep: vi.fn() } }, ROLL).map((a) => a.label);
     expect(pinned).toContain("Unpin from the canvas");
   });
 

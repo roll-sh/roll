@@ -2027,7 +2027,7 @@ The surface has three views:
   view, so it never changes what a view picks.
 
   **A project's actions** (`projectActions` in `project-actions.tsx`) are one list wherever the
-  project shows: its card's ⋯, its row under a machine's folded projects, its group's header in
+  project shows: its card's ⋯, its group's header in
   the sidebar, and ⌘K "Project: roll" (which starts with "Show on the canvas"). In order: New agent
   here, Run on another machine or a sandbox…, Focus on this project only, Pin to the canvas (on
   the canvas), Pull (a notice says what it did), Open in roll code, Settings, Settled and archived
@@ -2052,8 +2052,7 @@ The surface has three views:
   says so in a toast. A viewer gets Settings alone.
 
   **Adding a project** (`AddProjectDialog` in `project-new.tsx`) is one dialog wherever it starts:
-  a machine card's + (and its "Add a project" when it has none), the foot of its folded
-  projects, ⌘K "Add project…", the launcher's project picker and its "No project yet", the
+  a machine card's + (and its "Add a project" when it has none), ⌘K "Add project…", the launcher's project picker and its "No project yet", the
   prompt bar's chip. Nothing grows inside a card. It picks the machine when there are several it
   can reach: connected ones, and sandboxes asleep or stopped (adding a project wakes one; the
   dialog says so). One that's offline is never swapped for another: the dialog says it's offline
@@ -2080,8 +2079,8 @@ The surface has three views:
   Providers with "Add agent" open, or at Endpoints), or check again after doing it elsewhere;
   "Add a project" stays, no longer the primary button. Its projects' + and "Start an agent" say
   why not ("No agent provider on ada-mbp yet. Set one up"), their actions disable "New agent
-  here" and offer "Set up a provider on ada-mbp…" (or "Log in to a provider…") under it, a
-  folded project's row opens its settings instead of starting, and the launcher shows the same
+  here" and offer "Set up a provider on ada-mbp…" (or "Log in to a provider…") under it, an
+  empty project's card opens its settings, and the launcher shows the same
   steps in place of the composer.
 
   **Display** (Linear's display options; `DisplayMenu` in `views.tsx`, `applyDisplay` in
@@ -2097,7 +2096,7 @@ The surface has three views:
   - **Show:** idle threads (not working, not waiting, nothing unseen; an idle thread stays while
     a fork under it works, or while a card of it is pinned) and terminals. Leaving idle threads
     off makes the canvas the work in flight, the thing an owner checks most. **Projects without
-    threads** (off by default) gives every project a card again.
+    threads** is on by default. Switch it off to hide empty projects.
   - "Reset to default" when anything differs (projects pinned onto the view stay pinned).
 
   **A machine's card stays short.** Its system line (OS, architecture, roll version) and a
@@ -2106,17 +2105,14 @@ The surface has three views:
   in its tooltip; a click opens the machine's Providers settings); one waiting for a login or
   still being probed always keeps its chip.
 
-  **Projects without a card** (`collapseUnused` in `lib/agents-graph.ts`, `machine-projects.tsx`).
-  A project with nothing on the canvas in this view (no thread, terminal or pin, after the
-  filters and the display) isn't drawn. Its machine says so in one line, "3 more projects" (or
-  "3 projects" when none of its projects has a card) with their tiles stacked, which opens on
-  hover (250 ms) or a click into a list beside the card, scaling from the line: a row starts an
-  agent there, its pin keeps the project's card on this view (`Display.keep`, unpinned from the
-  card's ⋯ menu), its ⋯ has the project's actions, and "Add a project" (the dialog) is at the foot. A
-  project gets its card back with its first thread; projects focused or named by the view's
-  filter always keep theirs, and so do projects grouped as the anchors. Focusing a folded project
-  (a deep link, a palette pick) frames its machine. Linear folds empty groups the same way; T3's
-  sidebar shows every project but only those with threads take room.
+  **Project cards.** Each project has a card next to its machine, including before the first
+  thread. Click an empty card to start an agent there, or to open settings when the machine
+  can't run one. The checkout determines which machine owns the card. Other machines with
+  work on that project ID connect to the same card, including in the focused view. Separate
+  checkouts of the same repo are separate projects.
+  A view can hide projects with no thread, terminal or pin left after filtering
+  (`Display.hide` includes `emptyProjects`). Projects pinned to the view, focused, cloning,
+  named by a project filter or grouped as anchors keep their cards.
 
   **At scale** (`foldQuiet`, `groupByStatus`, `absorbChildren` in `lib/agents-graph.ts`;
   `planWraps` in `lib/agents-layout.ts`; `folded-threads.tsx`, `minimap.tsx`). One busy project (25 threads, or
@@ -2131,8 +2127,8 @@ The surface has three views:
     all. The project's card sums it up: a hairline status strip in proportion (needs you and
     running in the accent, failed red, done green, the rest the line colour) over "38 threads · 1
     need you · 1 failed · 11 done".
-  - **A project's space.** A click on a project's card or its fold card (or F, or ⌘K "Focus a
-    project…") drills in: the canvas is that project, its machine above it, and its threads under
+  - **A project's space.** A click on a project with threads or its fold card (or F, or ⌘K "Focus a
+    project…") drills in: the canvas shows the project, its machines and its threads under
     status headers, Needs you · Running · Failed · Done · Quiet, only those with threads, in that
     order: rows growing right, columns growing down (Linear's board). Done and Quiet show their 12
     most recent and fold the rest into a card that expands the group in place (and folds it

@@ -498,6 +498,11 @@ async fn info(State(c): State<AppState>, caller: Caller) -> Json<Value> {
         v["storage"] = json!(c.objects().description);
         v["loaded"] = json!(c.node.loaded().len());
         v["cache"] = json!({ "used_bytes": stats.cache.used, "budget_bytes": stats.cache.budget });
+        // The reseal after a deployment-key rotation (docs/secrets.md, "Key rotation").
+        match c.resealed() {
+            Ok(r) => v["reseal"] = r,
+            Err(e) => tracing::warn!(error = %e, "reading roll search's reseal failed"),
+        }
     }
     Json(v)
 }

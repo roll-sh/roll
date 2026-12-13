@@ -8,9 +8,12 @@ import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { Command, EndpointInfo, EndpointSpec, GatewayPlan, LogEntry, Machine, Reply, UsageReport } from "@/lib/agents-api";
 import type { GatewayCommands } from "@/lib/agents-gateway";
 import type { GatewayApi } from "@/lib/agents-gateway-api";
-import { machine, machineConfig, provider, SEAL_KEY } from "@/test/agents";
+import { machine, machineConfig, project, provider, SEAL_KEY } from "@/test/agents";
 import { agentsHarness, fakeServices, renderAgents } from "@/test/agents-render";
 import { macClick } from "@/test/mac-click";
+import { AccessNode, AccessProvider, CardAccountNeeded, useAccess } from "./access";
+import { useAgentsSnapshot } from "./use-agents";
+import { Composer } from "./composer";
 import { MachineEndpoints, profileFor } from "./endpoint-settings";
 import { RequestLog, TAIL_MS } from "./gateway/log";
 import { MembersList } from "./gateway/members";
@@ -56,6 +59,45 @@ const PLAN: GatewayPlan = {
 describe("the notice, wherever a machine uses the gateway", () => {
   const endpoint: EndpointInfo = { id: "roll-gateway", name: "roll gateway on ai-server", kind: "gateway", base_url: "http://ai-server.tail.ts.net:8790", providers: ["claude"], key: "sealed", models: [{ id: "fast" }] };
   const member: Machine = { ...LAPTOP, info: { ...LAPTOP.info!, settings: machineConfig({}, { endpoints: [endpoint] }) } };
+
+  it("uses the gateway's Claude accounts for Opus even when Codex has none, including while asleep", async () => {
+    const host = machine({
+      ...HOST,
+      info: {
+        ...HOST.info!,
+        providers: [provider(), provider({ id: "codex", name: "Codex", models: [{ id: "gpt-6", name: "GPT-6", default: true, options: [] }] })],
+        settings: machineConfig({}, {
+          endpoints: [{ ...endpoint, providers: ["claude", "codex"] }],
+          gateway: {
+            settings: { enabled: true, port: 8790 }, keys: [], clients: [], run: { state: "running", addresses: [], since: 1 },
+            accounts: [{ id: "gwa_1", provider: "claude", state: "ready", created_at: 1 }, { id: "gwa_2", provider: "claude", state: "ready", created_at: 2 }],
+          },
+        }),
+      },
+    });
+    const h = agentsHarness({ machines: [host], ctx: { services: fakeServices({ gateway: memoryGateway(PLAN).api }) } });
+    function Surface() {
+      const live = useAgentsSnapshot(h.client)!.data.machines.get(host.id)!.value;
+      const a = useAccess([live]);
+      return (
+        <AccessProvider value={a.ctx}>
+          <AccessNode cardKey="a:gateway" />
+          <CardAccountNeeded machine={live} />
+          <Composer mode={{ kind: "new", project: project(), machine: live }} />
+        </AccessProvider>
+      );
+    }
+    renderAgents(<Surface />, h);
+    expect(await screen.findByRole("list", { name: "Your accounts" })).toHaveTextContent("Claude · 2 accounts");
+    expect(screen.queryByText("Connect an account")).toBeNull();
+    macClick(screen.getByRole("button", { name: /^Model: Opus 5.5/ }));
+    macClick(await screen.findByRole("button", { name: "Codex" }));
+    macClick(await screen.findByRole("option", { name: /GPT-6/ }));
+    expect(await screen.findByRole("group", { name: "Connect an account" })).toHaveTextContent("ChatGPT");
+    act(() => h.client.enqueue({ type: "machine", cursor: 9, machine: { ...host, online: false, sandbox: { size: "small", tier: "shared", status: "stopped" } } }));
+    expect(screen.queryByText("Connect an account")).toBeNull();
+    expect(screen.getByRole("list", { name: "Your accounts" })).toHaveTextContent("Claude · 2 accounts");
+  });
 
   it("in a member's endpoints: read-only, managed, with the notice", () => {
     const h = agentsHarness({ machines: [member], ctx: { services: fakeServices() } });

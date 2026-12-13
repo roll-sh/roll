@@ -58,8 +58,14 @@ fn label(kind: &str) -> &str {
 pub struct Sealer {
     /// The current deployment key's seals; the previous and next ones' open too, while a rotation
     /// runs (docs/secrets.md, "Key rotation").
-    ciphers: roll_keyring::Ring<Aes256Gcm>,
+    ciphers: roll_keyring::Ring<Key>,
     site_key: [u8; 32],
+}
+
+/// One key's cipher and its id ([`Sealer::key_id`]).
+struct Key {
+    cipher: Aes256Gcm,
+    id: String,
 }
 
 impl std::fmt::Debug for Sealer {
@@ -71,8 +77,8 @@ impl std::fmt::Debug for Sealer {
 impl Sealer {
     /// The sealer of a deployment secret (at least 32 bytes of it).
     pub fn from_secret(secret: &str) -> Option<Arc<Sealer>> {
-        let (cipher, site_key) = Sealer::derive(secret)?;
-        Some(Arc::new(Sealer { ciphers: roll_keyring::Ring::of(cipher), site_key }))
+        let (key, site_key) = Sealer::derive(secret)?;
+        Some(Arc::new(Sealer { ciphers: roll_keyring::Ring::of(key), site_key }))
     }
 
     /// The deployment key's sealer: its current key seals and makes site tokens, every one opens.
@@ -82,14 +88,44 @@ impl Sealer {
         Some(Arc::new(Sealer { ciphers, site_key }))
     }
 
-    fn derive(secret: &str) -> Option<(Aes256Gcm, [u8; 32])> {
+    fn derive(secret: &str) -> Option<(Key, [u8; 32])> {
         if secret.trim().len() < 32 {
             return None;
         }
-        let (mut key, mut site_key) = (zeroize::Zeroizing::new([0u8; 32]), [0u8; 32]);
+        let (mut key, mut site_key, mut id) = (zeroize::Zeroizing::new([0u8; 32]), [0u8; 32], [0u8; 6]);
         roll_crypto::kdf::hkdf_sha256(None, secret.as_bytes(), b"roll search: sealed cluster secrets v1", key.as_mut());
         roll_crypto::kdf::hkdf_sha256(None, secret.as_bytes(), b"roll search: crawler site verification tokens v1", &mut site_key);
-        Some((Aes256Gcm::new(&key), site_key))
+        roll_crypto::kdf::hkdf_sha256(None, secret.as_bytes(), b"roll search: key id v1", &mut id);
+        let id = id.iter().map(|b| format!("{b:02x}")).collect();
+        Some((Key { cipher: Aes256Gcm::new(&key), id }, site_key))
+    }
+
+    /// The sealing key's id: derived from the key under a label of its own, never the key.
+    pub fn key_id(&self) -> String {
+        self.ciphers.sealing().id.clone()
+    }
+
+    /// The ids of every key that opens here, the sealing one first.
+    pub fn opening_ids(&self) -> Vec<String> {
+        self.ciphers.iter().map(|k| k.id.clone()).collect()
+    }
+
+    /// Whether this node moves what a rotation's previous key sealed onto its own
+    /// ([`roll_keyring::Ring::rotating`]).
+    pub fn rotating(&self) -> bool {
+        self.ciphers.rotating()
+    }
+
+    /// What `stored`, sealed for `kind`, becomes under the sealing key: [`roll_keyring::Reseal::Current`]
+    /// for anything that isn't a sealed value (in the clear, [`INHERITED`]).
+    pub fn reseal_text(&self, kind: &str, stored: &str) -> roll_keyring::Reseal {
+        let Some(raw) = stored.strip_prefix(PREFIX).and_then(|b| STANDARD.decode(b).ok()) else {
+            return match is_sealed(stored) {
+                true => roll_keyring::Reseal::Unopened,
+                false => roll_keyring::Reseal::Current,
+            };
+        };
+        self.ciphers.reseal(|k| k.cipher.open(kind.as_bytes(), &raw), |k, plain| format!("{PREFIX}{}", STANDARD.encode(k.cipher.seal(kind.as_bytes(), &plain))))
     }
 
     /// The token `identity` publishes to verify `site` for the web crawler: HMAC-SHA256 of the
@@ -111,7 +147,7 @@ impl Sealer {
     }
 
     fn seal(&self, kind: &str, plain: &str) -> String {
-        let out = self.ciphers.sealing().seal(kind.as_bytes(), plain.as_bytes());
+        let out = self.ciphers.sealing().cipher.seal(kind.as_bytes(), plain.as_bytes());
         format!("{PREFIX}{}", STANDARD.encode(out))
     }
 
@@ -128,7 +164,7 @@ impl Sealer {
 
     fn open(&self, kind: &str, sealed: &str) -> Option<String> {
         let raw = STANDARD.decode(sealed).ok()?;
-        let plain = self.ciphers.open(|c| c.open(kind.as_bytes(), &raw))?;
+        let plain = self.ciphers.open(|k| k.cipher.open(kind.as_bytes(), &raw))?;
         String::from_utf8(plain.to_vec()).ok()
     }
 }
@@ -453,6 +489,179 @@ async fn settle_leftovers(cluster: &Cluster) -> EsResult<Leftovers> {
     Ok(out)
 }
 
+/// What [`reseal_cluster`] did.
+#[derive(Debug, Default, PartialEq)]
+pub struct Resealed {
+    /// Values it sealed again with the current key.
+    pub resealed: u64,
+    /// Sealed values no key here opens (a key dropped too soon, or a binding that changed, as an
+    /// SMTP credential's account pointed at another server): left as they are.
+    pub unopened: u64,
+}
+
+/// Counts what each sealed value becomes as [`each_sealed`] goes over them.
+struct Resealing<'a> {
+    sealer: &'a Sealer,
+    resealed: std::sync::atomic::AtomicU64,
+    unopened: std::sync::atomic::AtomicU64,
+}
+
+impl Resealing<'_> {
+    fn one(&self, kind: &str, stored: &mut String) {
+        match self.sealer.reseal_text(kind, stored) {
+            roll_keyring::Reseal::Current => {}
+            roll_keyring::Reseal::Unopened => _ = self.unopened.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            roll_keyring::Reseal::New(v) => {
+                *stored = v;
+                self.resealed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// The records [`each_sealed`] changed (family, id, the new record) and the repositories.
+type Rewritten = (Vec<(&'static str, String, crate::json::Value)>, Vec<(String, crate::meta::snapshots::Repository)>);
+
+/// Goes over every sealed value cluster state `st` keeps, with what it's sealed as, letting `f`
+/// replace it: the records of `st`'s families that `f` changed (family, id, the new record), and
+/// the repositories whose credentials it changed. Every place a value is sealed into a cluster's
+/// state is here; a new one goes here too (docs/search/architecture.md, "Key rotation").
+fn each_sealed(cluster: &Cluster, st: &crate::meta::ClusterState, f: &dyn Fn(&str, &mut String)) -> Rewritten {
+    use crate::json::Value;
+    use crate::xpack::{entsearch::connectors, fleet, inference, security, watcher};
+    let mut changed: Vec<(&'static str, String, Value)> = Vec::new();
+    let mut each = |family: &'static str, rewrite: &dyn Fn(&String, &mut Value)| {
+        for (id, rec) in st.metadata.xpack.iter(family) {
+            let mut next = rec.clone();
+            rewrite(id, &mut next);
+            if &next != rec {
+                changed.push((family, id.clone(), next));
+            }
+        }
+    };
+    let str_at = |v: &mut Value, path: &[&str], kind: &str| {
+        let mut at = Some(v);
+        for p in path {
+            at = at.and_then(|v| v.as_object_mut()).and_then(|m| m.get_mut(*p));
+        }
+        if let Some(Value::Str(s)) = at {
+            f(kind, s);
+        }
+    };
+    // Inference endpoints' keys and ML Commons connectors' credentials: `{key: sealed}`.
+    let inference_kind = bind(cluster, inference::SECRET_KIND);
+    for family in inference::SECRET_FAMILIES {
+        each(family, &|_, rec| {
+            if let Value::Obj(m) = rec {
+                for v in m.values_mut() {
+                    if let Value::Str(s) = v {
+                        f(&inference_kind, s);
+                    }
+                }
+            }
+        });
+    }
+    // Connector and Fleet secrets: `{"sealed": …}`, bound to their id too.
+    for (family, kind) in [(connectors::SECRETS, connectors::SECRET_KIND), (fleet::SECRETS, fleet::SECRET_KIND)] {
+        let bound = bind(cluster, kind);
+        each(family, &|id, rec| str_at(rec, &["sealed"], &format!("{bound}:{id}")));
+    }
+    // Connectors' own sensitive configuration values.
+    let me = crate::branch::cluster_id(cluster);
+    each(connectors::CONNECTORS, &|_, rec| {
+        if let Value::Obj(m) = rec {
+            crate::xpack::entsearch::sync::config::each_sealed(m, &me, f);
+        }
+    });
+    // Notification channels' URLs and headers.
+    {
+        use crate::opensearch::notifications as n;
+        let kind = bind(cluster, n::SEAL_KIND);
+        each(n::CONFIGS, &|_, rec| {
+            if let Some(Value::Obj(config)) = rec.as_object_mut().and_then(|m| m.get_mut("config")) {
+                let _ = n::each_secret(config, &mut |s| {
+                    f(&kind, s);
+                    Ok(())
+                });
+            }
+        });
+    }
+    // Notification accounts' secure settings, an SMTP credential bound to the server its account
+    // names now (one pointed elsewhere since opens under no key: it's unopened, as it is to send).
+    {
+        use crate::notify::secure;
+        let setting = |k: &str| st.metadata.cluster_setting(k).or_else(|| cluster.config.node_setting(k)).map(str::to_string);
+        each(secure::FAMILY, &|id, rec| {
+            let target = secure::target_for(st, id, &setting).ok().flatten();
+            if let Value::Str(s) = rec {
+                f(&secure::kind(cluster, id, target.as_deref()), s);
+            }
+        });
+    }
+    // Watches' HTTP requests (inputs, webhook actions).
+    each(watcher::WATCHES, &|_, rec| {
+        if let Some(Value::Obj(w)) = rec.as_object_mut().and_then(|m| m.get_mut("watch")) {
+            *w = watcher::parse::resealed_watch(cluster, w, f);
+        }
+    });
+    // Security realms' secret settings.
+    each(security::realms::REALMS, &|name, rec| {
+        if let Some(Value::Obj(secrets)) = rec.as_object_mut().and_then(|m| m.get_mut("secrets")) {
+            for (k, v) in secrets.iter_mut() {
+                if let Value::Str(s) = v {
+                    f(&security::realms::secret_kind(cluster, name, k), s);
+                }
+            }
+        }
+    });
+    // Browser keys' signing secrets, bound to the cluster's catalog id and the key.
+    if let Some(catalog_id) = cluster.config.catalog_id.as_deref() {
+        use security::{browser::METADATA, derived};
+        each(security::api_keys::KEYS, &|id, rec| str_at(rec, &["metadata", METADATA, derived::DERIVE, "secret"], &derived::seal_kind(catalog_id, id)));
+    }
+    // Snapshot repositories' credentials.
+    let mut repos = Vec::new();
+    for (name, r) in st.metadata.repositories.iter() {
+        let kind = crate::api::snapshots::secret_kind(&r.ty);
+        let mut next = (**r).clone();
+        for v in next.secrets.values_mut() {
+            f(kind, v);
+        }
+        if next.secrets != r.secrets {
+            repos.push((name.clone(), next));
+        }
+    }
+    (changed, repos)
+}
+
+/// Seals again with the current key every value the cluster's state keeps that only an older key
+/// opens (docs/secrets.md, "Key rotation"), in one state update (on its owner: the node it's
+/// loaded on). Nothing unless the node is rotating
+/// ([`Sealer::rotating`]). The update goes over the state as it is then: a value written since the
+/// look before it is the current key's already. A value no key opens is counted, never an error.
+pub async fn reseal_cluster(cluster: &Cluster) -> EsResult<Resealed> {
+    let Some(sealer) = cluster.config.sealer.clone().filter(|s| s.rotating()) else { return Ok(Resealed::default()) };
+    let r = Resealing { sealer: &sealer, resealed: Default::default(), unopened: Default::default() };
+    let (changed, repos) = each_sealed(cluster, &cluster.state(), &|k, s| r.one(k, s));
+    if changed.is_empty() && repos.is_empty() {
+        return Ok(Resealed { resealed: 0, unopened: r.unopened.load(std::sync::atomic::Ordering::Relaxed) });
+    }
+    let r = Resealing { sealer: &sealer, resealed: Default::default(), unopened: Default::default() };
+    cluster
+        .update(|st| {
+            let (changed, repos) = each_sealed(cluster, st, &|k, s| r.one(k, s));
+            for (family, id, rec) in changed {
+                crate::xpack::store::family_mut(st, family).insert(id, rec);
+            }
+            for (name, repo) in repos {
+                st.metadata.repositories.insert(name, Arc::new(repo));
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(Resealed { resealed: r.resealed.load(std::sync::atomic::Ordering::Relaxed), unopened: r.unopened.load(std::sync::atomic::Ordering::Relaxed) })
+}
+
 /// The value of an entry [`seal_value`] made.
 pub fn open_value(cluster: &Cluster, kind: &str, entry: &crate::json::Value) -> EsResult<crate::json::Value> {
     let Some(sealed) = entry.get("sealed").and_then(crate::json::Value::as_str) else {
@@ -554,5 +763,69 @@ mod tests {
         assert_eq!(seal_leftovers(&c).await.unwrap().changed, 1);
         let got = call(&c, "GET", "/_connector/_secret/old", "").await;
         assert!(String::from_utf8_lossy(&got.body).contains("bare-5"), "{}", String::from_utf8_lossy(&got.body));
+    }
+
+    /// After a key rotation, a cluster's owner seals again with the new key what only the previous
+    /// key opens (a watch's password and header, connector, Fleet and secure-setting secrets, a
+    /// repository's credentials), and it all opens once the previous key is gone.
+    #[tokio::test]
+    async fn a_rotation_reseals_what_the_previous_key_sealed() {
+        use crate::cluster::{ClusterConfig, MemoryStore};
+        use zeroize::Zeroizing;
+        let (old, new) = ("0123456789abcdef0123456789abcdef-old", "0123456789abcdef0123456789abcdef-new");
+        let store = Arc::new(MemoryStore::new());
+        let open = |sealer: Option<Arc<Sealer>>| {
+            let store = store.clone();
+            async move {
+                let mut cfg = ClusterConfig::new("c");
+                cfg.catalog_id = Some("srch_c".into());
+                cfg.sealer = sealer;
+                Cluster::open(cfg, store).await.unwrap()
+            }
+        };
+        async fn call(c: &Cluster, method: &str, uri: &str, body: &str) -> crate::EsResponse {
+            crate::rest::handle(c, crate::EsRequest::json(method, uri, body.to_string())).await
+        }
+        let c = open(Sealer::from_secret(old)).await;
+        let watch = r#"{"trigger":{"schedule":{"interval":"1h"}},"input":{"http":{"request":{"url":"http://h.example/x","auth":{"basic":{"username":"u","password":"pw-1"}},"headers":{"Authorization":"Bearer tok-2"}}}},"actions":{}}"#;
+        assert_eq!(call(&c, "PUT", "/_watcher/watch/w?active=false", watch).await.status, 201);
+        let r = call(&c, "POST", "/_connector/_secret", r#"{"value":"conn-3"}"#).await;
+        let id = crate::json::parse(&r.body).unwrap().unwrap().get("id").and_then(crate::json::Value::as_str).unwrap().to_string();
+        assert_eq!(call(&c, "POST", "/_fleet/secret", r#"{"value":"fleet-4"}"#).await.status, 200);
+        let r = call(&c, "PUT", "/_cluster/settings", r#"{"persistent":{"xpack.notification.slack.account.ops.secure_url":"https://hooks.example/slack-5"}}"#).await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        // A repository's credentials as `PUT _snapshot` keeps them (registering one checks the
+        // bucket, which a test doesn't reach).
+        let sealer = c.config.sealer.clone().unwrap();
+        let kind = crate::api::snapshots::secret_kind("s3");
+        let secrets = [("access_key", "ak-6"), ("secret_key", "sk-7")].into_iter().map(|(k, v)| (k.to_string(), sealer.seal_text(kind, v))).collect();
+        let repo = crate::meta::snapshots::Repository { ty: "s3".into(), settings: Default::default(), secrets, refs_by: None };
+        c.update(move |st| Ok(st.metadata.repositories.insert("r".into(), Arc::new(repo)))).await.unwrap();
+        drop(c);
+        // What the new key alone opens of the state: nothing yet.
+        let count = |c: &Cluster, sealer: &Sealer| {
+            let r = Resealing { sealer, resealed: Default::default(), unopened: Default::default() };
+            each_sealed(c, &c.state(), &|k, s| r.one(k, s));
+            (r.resealed.load(std::sync::atomic::Ordering::Relaxed), r.unopened.load(std::sync::atomic::Ordering::Relaxed))
+        };
+        let alone = Sealer::from_secret(new).unwrap();
+        let held = open(Sealer::from_secret(old)).await;
+        let n = count(&held, &alone).1;
+        assert_eq!(n, 8, "the watch's password, header and path, the connector's, Fleet's, the secure setting and two credentials");
+        drop(held);
+
+        let z = |k: &str| Zeroizing::new(k.to_string());
+        let rotated = Sealer::from_keys(&roll_keyring::DeploymentKeys::new(z(new), Some(z(old)), None).unwrap()).unwrap();
+        assert!(rotated.rotating() && rotated.key_id() == alone.key_id() && rotated.opening_ids().len() == 2);
+        let c = open(Some(rotated)).await;
+        assert_eq!(reseal_cluster(&c).await.unwrap(), Resealed { resealed: n, unopened: 0 });
+        assert_eq!(reseal_cluster(&c).await.unwrap(), Resealed::default(), "nothing left under the previous key");
+        drop(c);
+        // A node with the old key alone (or a value no key opens) counts it, never fails.
+        let c = open(Some(alone.clone())).await;
+        assert_eq!(count(&c, &alone), (0, 0), "every value opens with the new key alone");
+        let got = call(&c, "GET", &format!("/_connector/_secret/{id}"), "").await;
+        assert!(String::from_utf8_lossy(&got.body).contains("conn-3"), "{}", String::from_utf8_lossy(&got.body));
+        assert_eq!(count(&c, &Sealer::from_secret(old).unwrap()).1, n, "and none with the old one");
     }
 }

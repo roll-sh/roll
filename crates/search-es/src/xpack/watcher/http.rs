@@ -351,6 +351,17 @@ pub fn rebind(cluster: &Cluster, stored: &Value, sealer: &crate::seal::Sealer, i
     v
 }
 
+/// A stored template with each of its secrets as `f` leaves it, given what it's sealed as (a
+/// reseal, [`crate::seal::reseal_cluster`]).
+pub fn reseal(cluster: &Cluster, stored: &Value, f: &dyn Fn(&str, &mut String)) -> Value {
+    let mut v = stored.clone();
+    let _ = each_secret(&mut v, &mut |slot, t| {
+        f(&crate::seal::bind(cluster, slot.kind()), t);
+        Ok(())
+    });
+    v
+}
+
 /// A stored template with none of its secrets ([`crate::seal::INHERITED`] in their place): a
 /// branch's copy of its parent's ([`crate::branch::mark_inherited`]).
 pub fn inherited(stored: &Value) -> Value {

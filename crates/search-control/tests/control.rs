@@ -187,6 +187,16 @@ impl Env {
     }
 }
 
+/// A node's catalog and the key that seals its passwords, copied to another home: a node that
+/// starts on another machine. On Postgres the catalog is the schema `Db::open_or_test` named
+/// next to the SQLite path (`search.db.pg-schema`), so that goes too: without it the new node
+/// opens an empty catalog.
+fn copy_catalog(from: &std::path::Path, to: &std::path::Path) {
+    for f in ["search.db", "search.db-wal", "search.db-shm", "search.db.pg-schema", "key"] {
+        let _ = std::fs::copy(from.join(f), to.join(f));
+    }
+}
+
 fn creds(v: &Value) -> (String, String) {
     (v["username"].as_str().unwrap().to_string(), v["password"].as_str().unwrap().to_string())
 }
@@ -867,9 +877,7 @@ async fn an_export_pushes_metrics_slow_logs_and_audit_over_otlp() {
     let mut cfg = e.cfg.clone();
     cfg.home = e.home.with_extension("restarted");
     std::fs::create_dir_all(&cfg.home).unwrap();
-    for f in ["search.db", "search.db-wal", "search.db-shm", "key"] {
-        let _ = std::fs::copy(e.home.join(f), cfg.home.join(f));
-    }
+    copy_catalog(&e.home, &cfg.home);
     let restarted_home = cfg.home.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     cfg.http_port = listener.local_addr().unwrap().port();
@@ -1184,19 +1192,21 @@ async fn an_export_set_before_targets_is_the_default_target() {
     let mut cfg = e.cfg.clone();
     cfg.home = e.home.with_extension("upgraded");
     std::fs::create_dir_all(&cfg.home).unwrap();
-    for f in ["search.db", "search.db-wal", "search.db-shm", "search.db.pg-schema", "key"] {
-        let _ = std::fs::copy(e.home.join(f), cfg.home.join(f));
-    }
+    copy_catalog(&e.home, &cfg.home);
     // Sealed as the version before sealed it (kind `search export headers <cluster id>`), so the
     // test fails if the default target's sealing kind ever moves.
     let sealed = e.control.store.seal_secret(&format!("search export headers {id}"), r#"[["authorization","Bearer legacy-key"]]"#);
     assert!(!sealed.contains("legacy-key"));
     let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(cfg.home.join("search.db")), "search").unwrap();
+    // Made as the version before made them, through `ensure_schema`: it gives Postgres SQLite's
+    // types (INTEGER is 64 bits). `Conn::execute_batch` runs a statement as written, and there
+    // Postgres's INTEGER holds 32.
+    db.ensure_schema(
+        "CREATE TABLE search_exports (cluster_id TEXT PRIMARY KEY, url TEXT NOT NULL, headers TEXT, header_names TEXT NOT NULL, streams TEXT NOT NULL, made_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, test_asked INTEGER, test TEXT, paused TEXT);
+         CREATE TABLE search_export_streams (cluster_id TEXT NOT NULL, signal TEXT NOT NULL, cursor TEXT NOT NULL, state TEXT NOT NULL, error TEXT, error_at INTEGER, delivered_at INTEGER, failures INTEGER NOT NULL, retry_at INTEGER NOT NULL, running_until INTEGER NOT NULL, records INTEGER NOT NULL, bytes INTEGER NOT NULL, rejected INTEGER NOT NULL, held_cursor TEXT, held_records INTEGER, batch_limit INTEGER, PRIMARY KEY (cluster_id, signal))",
+    )
+    .unwrap();
     db.write(|x| {
-        x.execute_batch(
-            "CREATE TABLE search_exports (cluster_id TEXT PRIMARY KEY, url TEXT NOT NULL, headers TEXT, header_names TEXT NOT NULL, streams TEXT NOT NULL, made_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, test_asked INTEGER, test TEXT, paused TEXT);
-             CREATE TABLE search_export_streams (cluster_id TEXT NOT NULL, signal TEXT NOT NULL, cursor TEXT NOT NULL, state TEXT NOT NULL, error TEXT, error_at INTEGER, delivered_at INTEGER, failures INTEGER NOT NULL, retry_at INTEGER NOT NULL, running_until INTEGER NOT NULL, records INTEGER NOT NULL, bytes INTEGER NOT NULL, rejected INTEGER NOT NULL, held_cursor TEXT, held_records INTEGER, batch_limit INTEGER, PRIMARY KEY (cluster_id, signal))",
-        )?;
         let row: i64 = x.query_row("SELECT MAX(rowid) FROM search_slowlog WHERE cluster_id = ?1", code_sql::params![id], |r| r.get(0))?;
         x.execute(
             "INSERT INTO search_exports (cluster_id, url, headers, header_names, streams, made_by, created_at, updated_at) VALUES (?1, ?2, ?3, '[\"authorization\"]', '[\"slowlog\"]', 'operator', 1, 1)",
@@ -3782,10 +3792,7 @@ async fn documents() {
         cfg.http_port = listener.local_addr().unwrap().port();
         cfg.home = e.home.with_extension("restarted");
         std::fs::create_dir_all(&cfg.home).unwrap();
-        // The catalog and the node's key that seals its passwords.
-        for f in ["search.db", "search.db-wal", "search.db-shm", "key"] {
-            let _ = std::fs::copy(e.home.join(f), cfg.home.join(f));
-        }
+        copy_catalog(&e.home, &cfg.home);
         let restarted_home = cfg.home.clone();
         let control = Control::new(cfg, e.objects.clone()).await.unwrap();
         tokio::spawn(search_server::serve(listener, control.node.clone(), search_server::ListenOptions::default()));
@@ -4558,10 +4565,7 @@ async fn always_on_clusters_load_without_a_request() {
     let mut cfg = e.cfg.clone();
     cfg.home = e.home.with_extension("restarted");
     std::fs::create_dir_all(&cfg.home).unwrap();
-    // The catalog and the node's key that seals its passwords.
-    for f in ["search.db", "search.db-wal", "search.db-shm", "key"] {
-        let _ = std::fs::copy(e.home.join(f), cfg.home.join(f));
-    }
+    copy_catalog(&e.home, &cfg.home);
     let restarted_home = cfg.home.clone();
     let control = Control::new(cfg, e.objects.clone()).await.unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -10806,4 +10810,194 @@ async fn following_is_decided_on_the_leader_and_ends_with_its_grant() {
     settle().await;
     assert_eq!((status_of("copy-c").await.as_str(), hits("copy-c").await), ("paused", Some(1)));
     e.control.shutdown().await.unwrap();
+}
+
+/// After a deployment-key rotation, roll search seals again with the new key what only the
+/// previous one opens: the catalog's (a cluster's password) and a sleeping cluster's own (a
+/// connector secret: woken on its node, resealed, asleep again). `GET /v1/search` says `"all"`, and
+/// everything opens with the new key alone.
+#[tokio::test]
+async fn a_rotation_reseals_the_catalog_and_sleeping_clusters() {
+    let (old, new) = ("0123456789abcdef0123456789abcdef-old", "0123456789abcdef0123456789abcdef-new");
+    let z = |k: &str| zeroize::Zeroizing::new(k.to_string());
+    let e = env_with(|c| {
+        c.sealer = search_control::Sealer::from_secret(old);
+        c.unsealed_secrets = false;
+    })
+    .await;
+    let c = e.post("/v1/search/clusters", json!({"name": "rot"})).await;
+    let (user, pw) = creds(&c);
+    let (s, v) = e.es(&user, &pw, reqwest::Method::POST, "/_connector/_secret", Some(json!({"value": "conn-1"}))).await;
+    assert_eq!(s, 200, "{v}");
+    let secret = v["id"].as_str().unwrap().to_string();
+    e.control.shutdown().await.unwrap();
+
+    // Each start is a node of its own on a copy of the catalog (the one before still holds its
+    // home's cache).
+    let start = |from: std::path::PathBuf, to: &str, sealer| {
+        let (mut cfg, objects) = (e.cfg.clone(), e.objects.clone());
+        cfg.home = e.home.with_extension(to);
+        async move {
+            std::fs::create_dir_all(&cfg.home).unwrap();
+            for f in ["search.db", "search.db-wal", "search.db-shm", "search.db.pg-schema", "key"] {
+                let _ = std::fs::copy(from.join(f), cfg.home.join(f));
+            }
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            cfg.http_port = listener.local_addr().unwrap().port();
+            cfg.sealer = sealer;
+            let control = Control::new(cfg, objects).await.unwrap();
+            tokio::spawn(search_server::serve(listener, control.node.clone(), search_server::ListenOptions::default()));
+            control
+        }
+    };
+    let rotated = search_control::Sealer::from_keys(&roll_keyring::DeploymentKeys::new(z(new), Some(z(old)), None).unwrap());
+    let control = start(e.home.clone(), "rotated", rotated).await;
+    let before = control.resealed().unwrap();
+    assert!(before["resealed"] != "all" && before["clusters"]["pending"] == 1, "{before}");
+    // The node on the old key stopped a while ago (its heartbeat's window is past).
+    control.store.backdate_reseal_heartbeats().unwrap();
+    while control.store.reseal_page().unwrap() {}
+    control.reseal_sleeping(&mut String::new()).await.unwrap();
+    assert!(control.node.loaded().is_empty(), "asleep again");
+    let after = control.resealed().unwrap();
+    let key = search_control::Sealer::from_secret(new).unwrap().key_id();
+    assert_eq!((&after["key"], &after["resealed"], &after["unopened"], &after["clusters"]["pending"]), (&json!(key), &json!("all"), &json!(0), &json!(0)), "{after}");
+    control.shutdown().await.unwrap();
+    drop(control);
+
+    // The previous key gone: the password and the connector secret open.
+    let control = start(e.home.with_extension("rotated"), "new-only", search_control::Sealer::from_secret(new)).await;
+    let r = e.http.get(format!("http://127.0.0.1:{}/_connector/_secret/{secret}", control.cfg.http_port)).basic_auth(&user, Some(&pw)).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(r.json::<Value>().await.unwrap()["value"], "conn-1");
+    control.shutdown().await.unwrap();
+    for h in ["rotated", "new-only"] {
+        let _ = std::fs::remove_dir_all(e.home.with_extension(h));
+    }
+}
+
+/// A node with `sealer` on a copy of `from`'s catalog, at `<e.home>.<to>` (the node before still
+/// holds its home's cache).
+async fn start_on(e: &Env, from: std::path::PathBuf, to: &str, sealer: Option<Arc<search_control::Sealer>>) -> Arc<Control> {
+    let (mut cfg, objects) = (e.cfg.clone(), e.objects.clone());
+    cfg.home = e.home.with_extension(to);
+    std::fs::create_dir_all(&cfg.home).unwrap();
+    for f in ["search.db", "search.db-wal", "search.db-shm", "search.db.pg-schema", "key"] {
+        let _ = std::fs::copy(from.join(f), cfg.home.join(f));
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    cfg.http_port = listener.local_addr().unwrap().port();
+    cfg.sealer = sealer;
+    let control = Control::new(cfg, objects).await.unwrap();
+    tokio::spawn(search_server::serve(listener, control.node.clone(), search_server::ListenOptions::default()));
+    control
+}
+
+/// A cluster whose password no key here opens is counted as unopened, and the pass goes on to
+/// reseal the others.
+#[tokio::test]
+async fn a_cluster_no_key_opens_is_counted_and_the_reseal_goes_on() {
+    let (old, new, other) = ("0123456789abcdef0123456789abcdef-old", "0123456789abcdef0123456789abcdef-new", "0123456789abcdef0123456789abcdef-oth");
+    let z = |k: &str| zeroize::Zeroizing::new(k.to_string());
+    let e = env_with(|c| {
+        c.sealer = search_control::Sealer::from_secret(old);
+        c.unsealed_secrets = false;
+    })
+    .await;
+    e.post("/v1/search/clusters", json!({"name": "fine"})).await;
+    e.control.shutdown().await.unwrap();
+    let x = start_on(&e, e.home.clone(), "p2x", search_control::Sealer::from_secret(other)).await;
+    x.create("lost", Default::default(), None, search_control::store::Caps::default()).await.unwrap();
+    x.shutdown().await.unwrap();
+    drop(x);
+    let r = start_on(&e, e.home.with_extension("p2x"), "p2r", search_control::Sealer::from_keys(&roll_keyring::DeploymentKeys::new(z(new), Some(z(old)), None).unwrap())).await;
+    r.store.backdate_reseal_heartbeats().unwrap();
+    while r.store.reseal_page().unwrap() {}
+    let pass = r.reseal_sleeping(&mut String::new()).await.map_err(|e| e.to_string());
+    let status = r.resealed().unwrap();
+    r.shutdown().await.unwrap();
+    for h in ["p2x", "p2r"] {
+        let _ = std::fs::remove_dir_all(e.home.with_extension(h));
+    }
+    assert_eq!(pass, Ok(()));
+    // Counted once (the catalog's pass), and the cluster is a failure tried again later, for a key
+    // that opens it.
+    assert_eq!((&status["clusters"]["pending"], &status["clusters"]["failing"], &status["unopened"]), (&json!(1), &json!(1), &json!(1)), "{status}");
+    assert_ne!(status["resealed"], "all");
+}
+
+/// A rolling restart: a rotated node finishes the reseal, then a node still on the old key makes a
+/// cluster (its password sealed under the old key) while a second rotated node runs its passes.
+async fn rolling_restart(e: &Env) -> (Arc<Control>, Arc<Control>) {
+    let (old, new) = ("0123456789abcdef0123456789abcdef-old", "0123456789abcdef0123456789abcdef-new");
+    let z = |k: &str| zeroize::Zeroizing::new(k.to_string());
+    let rotated = || search_control::Sealer::from_keys(&roll_keyring::DeploymentKeys::new(z(new), Some(z(old)), None).unwrap());
+    e.post("/v1/search/clusters", json!({"name": "early"})).await;
+    e.control.shutdown().await.unwrap();
+    let a = start_on(e, e.home.clone(), "rr-a", rotated()).await;
+    a.store.backdate_reseal_heartbeats().unwrap();
+    while a.store.reseal_page().unwrap() {}
+    a.reseal_sleeping(&mut String::new()).await.unwrap();
+    assert_eq!(a.resealed().unwrap()["resealed"], "all");
+    a.shutdown().await.unwrap();
+    drop(a);
+    // Still running on the old key (its heartbeat live), it makes a cluster.
+    let o = start_on(e, e.home.with_extension("rr-a"), "rr-o", search_control::Sealer::from_secret(old)).await;
+    o.create("late", Default::default(), None, search_control::store::Caps::default()).await.unwrap();
+    let b = start_on(e, e.home.with_extension("rr-o"), "rr-b", rotated()).await;
+    for _ in 0..2 {
+        while b.store.reseal_page().unwrap() {}
+        b.reseal_sleeping(&mut String::new()).await.unwrap();
+    }
+    (o, b)
+}
+
+fn old_key_test_env() -> impl std::future::Future<Output = Env> {
+    env_with(|c| {
+        c.sealer = search_control::Sealer::from_secret("0123456789abcdef0123456789abcdef-old");
+        c.unsealed_secrets = false;
+    })
+}
+
+/// While a node on the old key may still be live (its heartbeat), what it sealed after a pass
+/// finished may need the old key: `GET /v1/search` never says "all".
+#[tokio::test]
+async fn an_old_key_write_after_a_finished_reseal_never_reads_as_all() {
+    let e = old_key_test_env().await;
+    let (o, b) = rolling_restart(&e).await;
+    let status = b.resealed().unwrap();
+    for c in [&o, &b] {
+        c.shutdown().await.unwrap();
+    }
+    for h in ["rr-a", "rr-o", "rr-b"] {
+        let _ = std::fs::remove_dir_all(e.home.with_extension(h));
+    }
+    assert_ne!(status["resealed"], "all", "{status}");
+}
+
+/// Once the node on the old key stopped and its heartbeat's window passed, the next passes reseal
+/// what it sealed (the catalog's pass begins again, and its clusters are woken again): "all", and
+/// everything opens with the new key alone.
+#[tokio::test]
+async fn all_comes_once_the_old_key_node_stopped_and_a_pass_ran_after() {
+    let e = old_key_test_env().await;
+    let (o, b) = rolling_restart(&e).await;
+    o.shutdown().await.unwrap();
+    drop(o);
+    b.store.backdate_reseal_heartbeats().unwrap();
+    for _ in 0..2 {
+        while b.store.reseal_page().unwrap() {}
+        b.reseal_sleeping(&mut String::new()).await.unwrap();
+    }
+    let status = b.resealed().unwrap();
+    b.shutdown().await.unwrap();
+    drop(b);
+    let n = start_on(&e, e.home.with_extension("rr-b"), "rr-n", search_control::Sealer::from_secret("0123456789abcdef0123456789abcdef-new")).await;
+    let listed = n.list().await.map(|v| v.len());
+    n.shutdown().await.unwrap();
+    for h in ["rr-a", "rr-o", "rr-b", "rr-n"] {
+        let _ = std::fs::remove_dir_all(e.home.with_extension(h));
+    }
+    assert_eq!(status["resealed"], "all", "{status}");
+    assert_eq!(listed.map_err(|e| e.to_string()).ok(), Some(2), "everything opens with the new key alone");
 }
