@@ -605,6 +605,33 @@ async fn state_survives_a_restart() {
 
 /// A revision downloads as one archive (GitHub's "Download ZIP" and source archives): every file
 /// under `<repo>-<rev>/`, an executable's mode and a symlink kept, in a zip and a tar.gz alike.
+/// A private repo's bytes are never a shared cache's: a CDN in front caches by a URL's extension
+/// and keeps no cookie in its key, so whatever a session reads says `private` (an immutable blob
+/// too), and only a public repo's immutable blob is `public`.
+#[tokio::test]
+async fn a_private_repos_bytes_are_never_a_shared_caches() {
+    let a = app(Some("root"));
+    let root = Some("root");
+    a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), root).await;
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "secret", "visibility": "private" })), root).await;
+    let p = "/v1/code/repos/acme/secret";
+    let landed = a.req("POST", &format!("{p}/land"), Some(json!({ "message": "one", "files": { "app.js": { "content": "let x = 1;\n" } } })), root).await.1;
+    let cs = landed["changeset"].as_str().unwrap().to_string();
+    let rel = a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v1" })), root).await.1;
+    let res = a.send(Request::post(format!("{p}/releases/{}/assets?name=app.zip", rel["id"].as_str().unwrap())).header("authorization", "Bearer root").body(Body::from(&b"zip"[..])).unwrap()).await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let a = &a;
+    let cache = |path: String| async move {
+        let res = a.send(Request::get(&path).header("authorization", "Bearer root").body(Body::empty()).unwrap()).await;
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        res.headers()["cache-control"].to_str().unwrap().to_string()
+    };
+    assert_eq!(cache(format!("{p}/blob/{cs}/app.js")).await, "private, max-age=31536000, immutable");
+    for path in [format!("{p}/blob/main/app.js"), format!("{p}/blame/main/app.js"), format!("{p}/archive/v1.zip"), format!("{p}/releases/download/v1/app.zip")] {
+        assert_eq!(cache(path.clone()).await, "private, no-cache", "{path}");
+    }
+}
+
 #[tokio::test]
 async fn a_revision_downloads_as_an_archive() {
     use std::io::Read;
@@ -741,6 +768,36 @@ async fn release_assets_upload_download_and_go_with_their_release() {
     assert_eq!((s, bytes.as_slice()), (StatusCode::OK, &b"zip bytes"[..]));
     let shown = a.req("GET", &format!("{p}/releases/tags/v1.0.0"), None, None).await.1;
     assert_eq!((shown["assets"][0]["name"].as_str(), shown["assets"][0]["downloads"].as_u64()), (Some("tool-linux.zip"), Some(1)), "{shown}");
+    // Its digest is the bytes' SHA-256 (GitHub's `digest`), its ETag the same.
+    let sha = "sha256:5b7a2754b389130e138d57ba83f1eae7f05a41c66becacfa2dd2060143ae66db";
+    assert_eq!((asset["digest"].as_str(), shown["assets"][0]["digest"].as_str()), (Some(sha), Some(sha)));
+    // By tag and name, and as the latest release's, the same file: links that stay the same.
+    for path in [format!("{p}/releases/download/v1.0.0/tool-linux.zip"), format!("{p}/releases/latest/download/tool-linux.zip")] {
+        assert_eq!(a.raw("GET", &path, None, None).await, (StatusCode::OK, b"zip bytes".to_vec()), "{path}");
+    }
+    assert_eq!(a.raw("GET", &format!("{p}/releases/download/v1.0.0/other.zip"), None, None).await.0, StatusCode::NOT_FOUND);
+    // A broken download resumes from a byte (206), past the end is a 416, and a copy it has is a 304.
+    let get = |path: String, h: (&'static str, String)| a.send(Request::builder().uri(path).header(h.0, h.1).body(Body::empty()).unwrap());
+    let res = get(format!("{p}/releases/{id}/assets/{aid}"), ("range", "bytes=4-".into())).await;
+    let etag = res.headers()["etag"].to_str().unwrap().to_string();
+    assert_eq!((res.status(), res.headers()["content-range"].to_str().unwrap()), (StatusCode::PARTIAL_CONTENT, "bytes 4-8/9"));
+    assert_eq!(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()[..], b"bytes");
+    assert_eq!(etag, format!("\"{}\"", &sha[7..]));
+    assert_eq!(get(format!("{p}/releases/{id}/assets/{aid}"), ("range", "bytes=9-".into())).await.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(get(format!("{p}/releases/download/v1.0.0/tool-linux.zip"), ("if-none-match", etag)).await.status(), StatusCode::NOT_MODIFIED);
+    // A HEAD answers the headers alone; neither it nor a part of the file counts.
+    let res = a.send(Request::head(format!("{p}/releases/{id}/assets/{aid}")).body(Body::empty()).unwrap()).await;
+    assert_eq!((res.status(), res.headers()["content-length"].to_str().unwrap()), (StatusCode::OK, "9"));
+    assert!(axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap().is_empty());
+    assert_eq!(get(format!("{p}/releases/{id}/assets/{aid}"), ("range", "bytes=0-0".into())).await.status(), StatusCode::PARTIAL_CONTENT);
+    // A file that says it's too big is refused before its bytes come.
+    let res = a
+        .send(Request::post(format!("{p}/releases/{id}/assets?name=huge.iso")).header("authorization", "Bearer root").header("content-length", (3u64 << 30).to_string()).body(Body::from(&b"x"[..])).unwrap())
+        .await;
+    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    // Only whole downloads count.
+    let shown = a.req("GET", &format!("{p}/releases/tags/v1.0.0"), None, None).await.1;
+    assert_eq!(shown["assets"][0]["downloads"].as_u64(), Some(3), "{shown}");
     // One name a release; only writers upload; a name with a slash is no file name.
     assert_eq!(upload("tool-linux.zip", b"again", root).await.status(), StatusCode::CONFLICT);
     assert_eq!(upload("other.zip", b"x", None).await.status(), StatusCode::UNAUTHORIZED);
@@ -748,12 +805,22 @@ async fn release_assets_upload_download_and_go_with_their_release() {
     // Deleted, its download is gone.
     assert_eq!(a.req("DELETE", &format!("{p}/releases/{id}/assets/{aid}"), None, root).await.0, StatusCode::NO_CONTENT);
     assert_eq!(a.raw("GET", &format!("{p}/releases/{id}/assets/{aid}"), None, None).await.0, StatusCode::NOT_FOUND);
+    // Its name is free again once it's gone.
+    assert_eq!(upload("tool-linux.zip", b"new", root).await.status(), StatusCode::CREATED);
     // A draft's files are its writers': a reader gets a 404.
     let draft = a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v2.0.0", "draft": true })), root).await.1;
     let did = draft["id"].as_str().unwrap().to_string();
     let res = a.send(Request::builder().method("POST").uri(format!("{p}/releases/{did}/assets?name=secret.bin")).header("authorization", "Bearer root").body(Body::from(&b"s"[..])).unwrap()).await;
     let secret: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
     assert_eq!(a.raw("GET", &format!("{p}/releases/{did}/assets/{}", secret["id"].as_str().unwrap()), None, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(a.raw("GET", &format!("{p}/releases/download/v2.0.0/secret.bin"), None, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(a.raw("GET", &format!("{p}/releases/download/v2.0.0/secret.bin"), None, root).await.0, StatusCode::OK);
+    // A tag may hold a slash; a file's name never does.
+    let nightly = a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "nightly/2026-12-13", "prerelease": true })), root).await.1;
+    let nid = nightly["id"].as_str().unwrap();
+    let res = a.send(Request::builder().method("POST").uri(format!("{p}/releases/{nid}/assets?name=n.bin")).header("authorization", "Bearer root").body(Body::from(&b"n"[..])).unwrap()).await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    assert_eq!(a.raw("GET", &format!("{p}/releases/download/nightly/2026-12-13/n.bin"), None, None).await, (StatusCode::OK, b"n".to_vec()));
     // A release deleted takes its files.
     let res = upload("notes.txt", b"n", root).await;
     let kept: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();

@@ -1042,6 +1042,11 @@ pub struct RequestLine {
     pub ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace: Option<String>,
+    /// Its id, said to the browser in the answer's `Server-Timing` (`roll;desc="<id>"`, random:
+    /// nothing else of the request), so a kept session joins the browser's timing of it to this
+    /// line exactly (docs/previews.md, "One row a request"). Only ever in this node's memory.
+    #[serde(skip)]
+    pub id: Option<String>,
 }
 
 /// The page's speed at the latest screenshot's head, and at the one before (to compare).

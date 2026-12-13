@@ -427,6 +427,8 @@ export interface ReleaseAsset {
   /** How many times it was downloaded. */
   downloads: number;
   created_at: number;
+  /** `sha256:<hex>` of its bytes; null for a file kept before roll took one. */
+  digest: string | null;
 }
 
 export interface NewRelease {
