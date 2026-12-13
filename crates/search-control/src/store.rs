@@ -1293,13 +1293,19 @@ impl Store {
     /// month write it once, and a pass that read a cap since changed writes nothing (the next
     /// judges the new one). Whether it changed.
     pub async fn set_spend_capped(&self, id: &str, cap: Option<f64>, was: Option<i64>, to: Option<i64>) -> anyhow::Result<bool> {
-        let cap_is = if cap.is_some() { "spend_cap_usd = ?4" } else { "spend_cap_usd IS NULL" };
+        // Placeholders are numbered with no gap: Postgres can't type a parameter no clause uses
+        // (42P18), so a cap reached for the first time (`was` none) was never written there.
         let was_is = if was.is_some() { "spend_capped_at = ?3" } else { "spend_capped_at IS NULL" };
+        let cap_is = match (cap, was) {
+            (None, _) => "spend_cap_usd IS NULL",
+            (Some(_), Some(_)) => "spend_cap_usd = ?4",
+            (Some(_), None) => "spend_cap_usd = ?3",
+        };
         let sql = format!("UPDATE search_clusters SET spend_capped_at = ?2 WHERE id = ?1 AND {was_is} AND {cap_is}");
         Ok(self.db.write(|x| match (was, cap) {
             (Some(w), Some(c)) => x.execute(&sql, params![id, to, w, c]),
             (Some(w), None) => x.execute(&sql, params![id, to, w]),
-            (None, Some(c)) => x.execute(&sql, params![id, to, Option::<i64>::None, c]),
+            (None, Some(c)) => x.execute(&sql, params![id, to, c]),
             (None, None) => x.execute(&sql, params![id, to]),
         })? == 1)
     }
