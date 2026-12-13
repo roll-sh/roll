@@ -34,7 +34,7 @@ mod sqlite;
 pub mod translate;
 mod value;
 
-pub use pg::{limit_connections, pg_config};
+pub use pg::{ConnectionLimit, limit_connections, pg_config};
 pub use sqlite::uncounted_allocations;
 pub use value::{FromValue, Params, ToValue, Value, ValueRef};
 
@@ -194,7 +194,13 @@ impl Db {
     /// Connect to Postgres (`postgres://user:pass@host:5432/db?sslmode=require`) and create
     /// `schema` if it doesn't exist. Connections are opened as they're needed.
     pub fn connect(url: &str, schema: &str, opts: PgOptions) -> Result<Db> {
-        Ok(Db(Arc::new(Inner::Pg(pg::Pool::connect(url, schema, opts)?))))
+        Ok(Db(Arc::new(Inner::Pg(pg::Pool::connect(url, schema, opts, false)?))))
+    }
+
+    /// The cluster's membership and lease pool. When this server has a
+    /// connection limit, reserve one session inside it for this pool alone.
+    pub fn connect_membership(url: &str, schema: &str, opts: PgOptions) -> Result<Db> {
+        Ok(Db(Arc::new(Inner::Pg(pg::Pool::connect(url, schema, opts, true)?))))
     }
 
     /// `target` unless [`TEST_DATABASE_ENV`] names a Postgres URL and `target` is SQLite: then

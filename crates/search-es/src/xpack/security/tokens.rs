@@ -32,7 +32,7 @@ fn token_key(token: &str) -> String {
 
 fn new_token() -> String {
     use base64::Engine;
-    let bytes: [u8; 29] = rand::random();
+    let bytes: [u8; 29] = roll_crypto::random_array();
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 

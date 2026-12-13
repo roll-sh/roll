@@ -1822,7 +1822,7 @@ already existed (it stays where it is).
 - The tag field offers the repo's tags as you type, and still takes a new name.
 - "Made at, when new" shows only for a tag that doesn't exist yet.
 
-## The sixteenth review (#REVIEW16)
+## The sixteenth review (#2655)
 
 A read-only review of the fifteenth review's fixes, the release clients, renaming and replacing,
 the MCP tools, the live inbox, the inbox scan and the tag picker. Fixed here:
