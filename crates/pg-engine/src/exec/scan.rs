@@ -3799,13 +3799,6 @@ impl ScanNode {
         Ok(Begun(()))
     }
 
-    /// Its ranges taken, to be bound again (`rescan_index`).
-    fn take_ranges(&mut self) -> Vec<(Vec<u8>, Vec<u8>)> {
-        match std::mem::replace(&mut self.phase, Phase::Begun(Vec::new())) {
-            Phase::Bound { ranges, .. } | Phase::Begun(ranges) => ranges,
-        }
-    }
-
     /// `Node::rescan` (ExecReScanIndexScan): a btree or hash index scan's ranges bound again
     /// to the enclosing rows pushed now, and read from their start. What it compiled,
     /// decided and allocated stays (the plan, `need`, the masks, the row buffers); what it
@@ -3826,7 +3819,11 @@ impl ScanNode {
         {
             return Ok(false);
         }
-        let r = ranges_again(&s.table, ix, b, self.take_ranges(), ctx)?;
+        // (Its ranges taken from the field, the plan still borrowed: bound again below.)
+        let taken = match std::mem::replace(&mut self.phase, Phase::Begun(Vec::new())) {
+            Phase::Bound { ranges, .. } | Phase::Begun(ranges) => ranges,
+        };
+        let r = ranges_again(&s.table, ix, b, taken, ctx)?;
         // (The entries the last scan passed are marked as it goes; its marker starts over.)
         let last = self.kills.take();
         let bound = bind_scan(s, r, false, self.rev, last, ctx)?;
@@ -5511,7 +5508,7 @@ impl ScanNode {
         let (start, end) = &ranges_of(&self.phase, b)[0];
         let mut keep = |v: &[u8]| {
             if !matches!(v.first(), Some(&(ROW_HEADER_TID | ROW_HEADER_TID_EXT))) {
-                return Ok(true);
+                return true;
             }
             let rejects = !crate::storage::toast::has_external(v) && row_data_fast(v).and_then(|d| c.passes(d)) == Some(false);
             *rejected += rejects as u32;
