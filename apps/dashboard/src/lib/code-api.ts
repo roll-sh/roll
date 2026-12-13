@@ -514,6 +514,8 @@ export interface Changeset extends ChangesetSummary {
 export interface Compare {
   base: string;
   head: string;
+  /** Where head left base: `files` are against it (null: no common history, base's tree). */
+  merge_base: string | null;
   changesets: ChangesetSummary[];
   files: FileDiff[];
 }

@@ -241,6 +241,15 @@ async fn land_merge_and_conflict() {
     assert_eq!(v["ref"], "release");
     let raw = a.raw("GET", &format!("{p}/blob/release/r.txt"), None, None).await;
     assert_eq!(raw.1, b"r");
+    // Compared with main, which moved on since: only what the branch did since it left (the
+    // three-dot compare), never main's own changes listed as removed.
+    let cmp = a.ok("GET", &format!("{p}/compare/main...release"), None).await;
+    assert_eq!(cmp["merge_base"], base.as_str());
+    assert_eq!(cmp["changesets"].as_array().unwrap().len(), 1);
+    let files: Vec<&str> = cmp["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+    assert_eq!(files, ["r.txt"]);
+    let back = a.ok("GET", &format!("{p}/compare/release...{base}"), None).await;
+    assert_eq!((back["merge_base"].as_str(), back["files"].as_array().unwrap().len()), (Some(base.as_str()), 0));
 }
 
 #[tokio::test]

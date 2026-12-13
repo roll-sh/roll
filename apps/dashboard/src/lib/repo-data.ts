@@ -106,6 +106,12 @@ export async function branches(repo: Repo) {
   return loadBranches({ data: { repo: repo.full_name } });
 }
 
+export async function compare(repo: Repo, base: string, head: string) {
+  if (inBrowser(repo)) return read.readCompare(viewerCode(), repo.full_name, base, head);
+  const { loadCompare } = await import("./repo-server");
+  return loadCompare({ data: { repo: repo.full_name, base, head } });
+}
+
 export async function changeset(repo: Repo, id: string) {
   if (inBrowser(repo)) return read.readChangeset(viewerCode(), repo.full_name, id);
   const { loadChangeset } = await import("./repo-server");

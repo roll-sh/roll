@@ -1,0 +1,139 @@
+import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import { ArrowLeftRight, GitCommitHorizontal } from "lucide-react";
+import { useEffect, useState } from "react";
+import { DiffViewer } from "@/components/code/diff";
+import { Link } from "@/components/link";
+import { changesetHref, compareHref, compareSpec } from "@/components/repo/paths";
+import { TableSkeleton } from "@/components/repo/table-skeleton";
+import { btn, input } from "@/components/ui";
+import { codeApi } from "@/lib/code-api";
+import { repoHead } from "@/lib/code-meta";
+import { firstLine, shortId } from "@/lib/code-names";
+import { ago } from "@/lib/time";
+
+/**
+ * Two revisions compared (GitHub's `/compare/base...head`): the changesets on head since base, and
+ * the files they change. Either side is a branch, a tag or a changeset; picked at the top.
+ */
+export const Route = createFileRoute("/$owner/$repo/compare/$")({
+  loader: async ({ context: { repo }, params: { _splat = "" } }) => {
+    const spec = compareSpec(_splat);
+    if (!spec) return { base: repo.default_branch, head: _splat.replace(/\.+$/, ""), cmp: null, now: 0, asked: false };
+    const data = await import("@/lib/repo-data");
+    return { ...spec, ...(await data.compare(repo, spec.base, spec.head)), asked: true };
+  },
+  head: ({ match, loaderData }) => repoHead(match, loaderData?.asked ? `${loaderData.base}...${loaderData.head}` : "Compare"),
+  component: ComparePage,
+  pendingComponent: () => <TableSkeleton />,
+});
+
+function ComparePage() {
+  const repo = Route.useRouteContext().repo.full_name;
+  const { base, head, cmp, now, asked } = Route.useLoaderData();
+  const navigate = useNavigate();
+  const [from, setFrom] = useState(base);
+  const [to, setTo] = useState(head);
+  const [refs, setRefs] = useState<string[]>([]);
+  useEffect(() => {
+    setFrom(base);
+    setTo(head);
+  }, [base, head]);
+  useEffect(() => {
+    let live = true;
+    codeApi.refs(repo).then(
+      (rs) => live && setRefs(rs.map((r) => r.name.replace(/^refs\/tags\//, "")).filter((n) => !n.startsWith("refs/"))),
+      () => {},
+    );
+    return () => {
+      live = false;
+    };
+  }, [repo]);
+  const go = (b: string, h: string) => b.trim() && h.trim() && void navigate({ href: compareHref(repo, b.trim(), h.trim()) });
+  return (
+    <div className="space-y-6">
+      <h1 className="text-[20px] font-semibold tracking-[-0.04em]">Compare</h1>
+      <form
+        className="flex flex-wrap items-end gap-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          go(from, to);
+        }}
+      >
+        <label className="flex min-w-40 flex-1 flex-col gap-1 text-[12px] text-muted">
+          Base
+          <input className={`${input} font-mono`} value={from} onChange={(e) => setFrom(e.target.value)} list="compare-refs" spellCheck={false} />
+        </label>
+        <button type="button" aria-label="Swap base and head" title="Swap" onClick={() => go(to, from)} className="mb-1 grid size-7 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg">
+          <ArrowLeftRight className="size-3.5" strokeWidth={1.5} />
+        </button>
+        <label className="flex min-w-40 flex-1 flex-col gap-1 text-[12px] text-muted">
+          Head
+          <input className={`${input} font-mono`} value={to} onChange={(e) => setTo(e.target.value)} list="compare-refs" spellCheck={false} autoFocus={!asked} />
+        </label>
+        <button type="submit" className={btn}>
+          Compare
+        </button>
+        <datalist id="compare-refs">
+          {refs.map((r) => (
+            <option key={r} value={r} />
+          ))}
+        </datalist>
+      </form>
+      {!asked ? (
+        <p className="text-[13px] text-muted">Pick a branch, tag or changeset on each side: what landed on the head since the base, and what it changes.</p>
+      ) : !cmp ? (
+        <p className="rounded-xl border border-line bg-panel px-5 py-8 text-center text-[13px] text-muted">
+          <span className="font-mono">{base}</span> or <span className="font-mono">{head}</span> isn&apos;t a branch, tag or changeset of this repository.
+        </p>
+      ) : cmp.changesets.length === 0 && cmp.files.length === 0 ? (
+        <p className="rounded-xl border border-line bg-panel px-5 py-8 text-center text-[13px] text-muted">
+          <span className="font-mono">{head}</span> has nothing <span className="font-mono">{base}</span> doesn&apos;t.
+        </p>
+      ) : (
+        <>
+          <p className="text-[13px] text-muted">
+            {`${cmp.changesets.length.toLocaleString("en-US")}${cmp.changesets.length >= 250 ? "+" : ""} changeset${cmp.changesets.length === 1 ? "" : "s"} on `}
+            <span className="font-mono text-fg">{head}</span>
+            {cmp.merge_base ? (
+              <>
+                {" "}since it left <span className="font-mono text-fg">{base}</span>
+                {cmp.merge_base !== cmp.base && (
+                  <>
+                    {" "}at{" "}
+                    <Link href={changesetHref(repo, cmp.merge_base)} className="font-mono hover:text-fg">
+                      {shortId(cmp.merge_base)}
+                    </Link>
+                  </>
+                )}
+                .
+              </>
+            ) : (
+              <>
+                {" "}and <span className="font-mono text-fg">{base}</span> share no history: the files are compared with {base}&apos;s.
+              </>
+            )}
+          </p>
+          {cmp.changesets.length > 0 && (
+            <ul className="overflow-hidden rounded-xl border border-line bg-panel">
+              {cmp.changesets.map((c) => (
+                <li key={c.id} className="flex items-center gap-3 border-b border-line px-4 py-2.5 text-[13px] last:border-0">
+                  <GitCommitHorizontal className="size-3.5 shrink-0 text-subtle" strokeWidth={1.5} />
+                  <Link href={changesetHref(repo, c.id)} className="min-w-0 flex-1 truncate hover:text-accent">
+                    {firstLine(c.message) || "(no message)"}
+                  </Link>
+                  <span className="hidden shrink-0 text-[12px] text-subtle sm:inline">
+                    {c.author.name} · {ago(c.author.time, now)}
+                  </span>
+                  <Link href={changesetHref(repo, c.id)} className="shrink-0 font-mono text-[11px] text-muted hover:text-fg">
+                    {shortId(c.id)}
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          )}
+          <DiffViewer files={cmp.files} />
+        </>
+      )}
+    </div>
+  );
+}
