@@ -107,7 +107,12 @@ use search_index::{PublishedView, SegmentHandle, Shard, ShardConfig};
 use search_store::{SegmentId, SegmentRef, ShardId, ShardManifest, ShardRecovery, Store, WalShard};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+
+/// [`ClusterData::wal_queue`]: some shard holds pending operations.
+const QUEUED: u8 = 1;
+/// [`ClusterData::wal_queue`]: a drain took the pending operations and hasn't appended them.
+const DRAINING: u8 = 2;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -483,8 +488,10 @@ pub struct ClusterData {
     any_async: AtomicBool,
     /// Uuids of indices closed in the last state applied.
     closed_indices: Mutex<HashSet<String>>,
-    /// Some shard holds pending operations.
-    has_pending: AtomicBool,
+    /// [`QUEUED`]: some shard holds pending operations; [`DRAINING`]: a drain took them and
+    /// hasn't appended them yet. One word, so "neither" ([`ClusterData::drain_pending`]'s fast
+    /// path) is never seen while a write waits in a drain without its LSN.
+    wal_queue: AtomicU8,
     /// One drain of the pending operations at a time ([`ClusterData::drain_pending`]): a request
     /// whose write another request's drain took waits for that drain, so it never reads its
     /// acknowledgement target before its write has an LSN.
@@ -633,7 +640,7 @@ impl ClusterData {
             policies_at: AtomicU64::new(u64::MAX),
             any_async: AtomicBool::new(false),
             closed_indices: Mutex::new(HashSet::new()),
-            has_pending: AtomicBool::new(false),
+            wal_queue: AtomicU8::new(0),
             drain_turn: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             attach_hold: Mutex::new(None),
@@ -1237,11 +1244,29 @@ impl ClusterData {
     /// any more: that drain may hold the caller's own write, without an LSN until it appends.
     /// Uncontended (no drain running) it's one lock and one atomic swap.
     async fn drain_pending(&self) -> Result<(), PersistError> {
-        let _turn = self.drain_turn.lock().await;
-        if self.has_pending.swap(false, Ordering::SeqCst) {
-            self.drain_all().await?;
+        if self.wal_queue.load(Ordering::SeqCst) == 0 {
+            return Ok(());
         }
-        Ok(())
+        let _turn = self.drain_turn.lock().await;
+        // Claim what's queued in the same step that marks a drain running.
+        if self.wal_queue.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & QUEUED != 0).then_some((s & !QUEUED) | DRAINING)).is_err() {
+            return Ok(());
+        }
+        /// Ends the drain however it ends: dropped before it appended, it leaves the operations
+        /// queued for the next drain.
+        struct Draining<'a>(&'a AtomicU8, bool);
+        impl Drop for Draining<'_> {
+            fn drop(&mut self) {
+                if !self.1 {
+                    self.0.fetch_or(QUEUED, Ordering::SeqCst);
+                }
+                self.0.fetch_and(!DRAINING, Ordering::SeqCst);
+            }
+        }
+        let mut draining = Draining(&self.wal_queue, false);
+        let r = self.drain_all().await;
+        draining.1 = true;
+        r
     }
 
     async fn drain_all(&self) -> Result<(), PersistError> {
@@ -1259,7 +1284,7 @@ impl ClusterData {
         match first {
             Some(e) => {
                 // Still pending: the next request (or the syncer) tries again.
-                self.has_pending.store(true, Ordering::SeqCst);
+                self.wal_queue.fetch_or(QUEUED, Ordering::SeqCst);
                 Err(e)
             }
             None => Ok(()),
@@ -1386,14 +1411,14 @@ impl ClusterData {
                     drop(g);
                     // Applied but not logged: keep it for the next append, and fail the write.
                     st.pending.lock().push((seq_no, parts.concat()));
-                    self.has_pending.store(true, Ordering::SeqCst);
+                    self.wal_queue.fetch_or(QUEUED, Ordering::SeqCst);
                     return Err(self.classify(e).to_es(&self.cluster));
                 }
             },
             None => {
                 drop(g);
                 st.pending.lock().push((seq_no, parts.concat()));
-                self.has_pending.store(true, Ordering::SeqCst);
+                self.wal_queue.fetch_or(QUEUED, Ordering::SeqCst);
             }
         }
         self.records.fetch_add(1, Ordering::Relaxed);
@@ -1744,12 +1769,12 @@ impl ClusterData {
                     let _ = me.classify(e);
                 }
                 me.maybe_commit(&cl);
-                let busy = me.has_pending.load(Ordering::SeqCst) || !cl.tasks.is_empty();
+                let busy = (me.wal_queue.load(Ordering::SeqCst) & QUEUED != 0) || !cl.tasks.is_empty();
                 if !busy {
                     me.syncer.store(false, Ordering::SeqCst);
                     // A write that raced this decision may have seen the syncer still running:
                     // take the job back rather than leave it unlogged.
-                    if (me.has_pending.load(Ordering::SeqCst) || !cl.tasks.is_empty()) && !me.syncer.swap(true, Ordering::SeqCst) {
+                    if ((me.wal_queue.load(Ordering::SeqCst) & QUEUED != 0) || !cl.tasks.is_empty()) && !me.syncer.swap(true, Ordering::SeqCst) {
                         continue;
                     }
                     return;
