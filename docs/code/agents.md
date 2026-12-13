@@ -1890,7 +1890,7 @@ on the server meanwhile.
   set it too, and so does coming up (its status becoming `running`), so the window starts once
   it's running however long it took to start.
 - **Sleeping**: the owner's reconciler stops a running sandbox once nothing happened for
-  `ROLL_SANDBOX_IDLE_STOP` (5 min; `0` turns sleeping off). Its desired state becomes `asleep`
+  `ROLL_SANDBOX_IDLE_STOP` (30 min; `0` turns sleeping off). Its desired state becomes `asleep`
   (`Sandbox.status` `stopped`, `stopped_reason: idle`), apart from the owner's stop (`stopped`,
   `stopped_reason: owner`); both are in the API and in `SandboxInfo` on the machine. On roll's
   machines it's the service's sleep (a memory checkpoint; disk-only billing, like a stop) and an

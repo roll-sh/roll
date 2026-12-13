@@ -2297,7 +2297,7 @@ old image with `image_failed` and `update_available` true. Image names and diges
 
 A `failed` sandbox stays until it's deleted (a refused create isn't tried again). One that stopped on
 its own while it should run is started again. A running one goes to sleep (desired "asleep", status
-"stopped", stopped_reason "idle") once its machine has done nothing for ROLL_SANDBOX_IDLE_STOP (5 min;
+"stopped", stopped_reason "idle") once its machine has done nothing for ROLL_SANDBOX_IDLE_STOP (30 min;
 `0` keeps sandboxes up): no thread on it starting or running (a thread waiting on its user is idle),
 no command for it and no terminal output. "starting" is a stopped sandbox on its way up again (a wake,
 or start); its machine comes online once its daemon connects. Asleep, it's billed only its stopped rate.
