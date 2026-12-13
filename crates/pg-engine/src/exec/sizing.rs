@@ -125,6 +125,8 @@ pub struct Models {
     /// The pages updates past the model changed, for all tables (`estpages`). Taken under a
     /// shard's lock, never the other way round.
     pages: parking_lot::Mutex<estpages::Record>,
+    /// The table whose estimate record carries the pages record's part (`estkeep::take`).
+    est_carrier: std::sync::atomic::AtomicU32,
 }
 
 /// (A power of two: hot tables' oids are usually close together, and land in shards of
@@ -142,6 +144,7 @@ impl Default for Models {
             locks_maybe: Default::default(),
             vm_maybe: Default::default(),
             pages: Default::default(),
+            est_carrier: Default::default(),
         }
     }
 }

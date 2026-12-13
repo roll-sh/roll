@@ -8,9 +8,9 @@
 //! Agent 331. Kept across a clean close with the kept models (`encode`, `decode`,
 //! `kept::persist` / `kept::open`). After a crash it is rebuilt from what every commit wrote
 //! of it: the slots it changed since the commit before (`take_part`, field by field against
-//! what was last sent), carried in an estkeep record each, in one sequence for the database,
-//! applied in that order over the last whole record written (`encode_full`, when an estkeep
-//! fold would delete parts it doesn't cover) by `restore`.
+//! what was last sent), carried in one estkeep record of the commit (`estkeep::take`), in one
+//! sequence for the database, applied in that order over the last whole record written
+//! (`encode_full`, when an estkeep fold would delete parts it doesn't cover) by `restore`.
 
 use super::{EstHeap, Tid};
 use crate::catalog::{heapsim, relsize};
@@ -62,7 +62,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub(super) fn fnv(b: &[u8]) -> u64 {
+fn fnv(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &c| (h ^ u64::from(c)).wrapping_mul(0x100_0000_01b3))
 }
 
@@ -229,15 +229,22 @@ fn put_varint(b: &mut Vec<u8>, mut v: u64) {
     b.push(v as u8);
 }
 
-fn put_dead(b: &mut Vec<u8>, d: &Dead) {
+/// `d` in a part, its newest updater's xid as `base` less it, plus one (0: none, as an
+/// empty one's): a part's are mostly its commit's own xid, a byte each.
+fn put_dead(b: &mut Vec<u8>, d: &Dead, base: u64) {
     b.extend_from_slice(&[d.redirect, d.only, d.dead, d.chain]);
     put_varint(b, u64::from(d.bytes));
-    put_varint(b, d.newest);
+    put_varint(b, if d.newest == 0 { 0 } else { base - d.newest + 1 });
 }
 
-fn read_dead(r: &mut Reader) -> Option<Dead> {
+fn read_dead(r: &mut Reader, base: u64) -> Option<Dead> {
     let c = r.take(4)?;
-    Some(Dead { redirect: c[0], only: c[1], dead: c[2], chain: c[3], bytes: u16::try_from(r.varint()?).ok()?, newest: r.varint()? })
+    let bytes = u16::try_from(r.varint()?).ok()?;
+    let newest = match r.varint()? {
+        0 => 0,
+        v => base.checked_sub(v - 1)?,
+    };
+    Some(Dead { redirect: c[0], only: c[1], dead: c[2], chain: c[3], bytes, newest })
 }
 
 /// The free space maps, by table, as `encode` writes them.
@@ -693,6 +700,9 @@ impl Record {
         let mut b = Vec::with_capacity(16 + s.dirty_pages.len() * 24 + s.dirty_rows.len() * 11);
         put_varint(&mut b, s.seq);
         let pages: Vec<u32> = s.dirty_pages.drain(..).filter(|&i| self.pages[i as usize] != s.pages[i as usize]).collect();
+        // (The newest xid of the changed pages' dead tuples, theirs written against it.)
+        let base = pages.iter().map(|&i| &self.pages[i as usize]).flat_map(|p| [p.older.newest, p.last.newest]).max().unwrap_or(0);
+        put_varint(&mut b, base);
         put_varint(&mut b, pages.len() as u64);
         for i in pages {
             let (p, was) = (self.pages[i as usize], s.pages[i as usize]);
@@ -712,19 +722,28 @@ impl Record {
                 }
             }
             if mask & (1 << 6) != 0 {
-                put_dead(&mut b, &p.older);
+                put_dead(&mut b, &p.older, base);
             }
             if mask & (1 << 7) != 0 {
-                put_dead(&mut b, &p.last);
+                put_dead(&mut b, &p.last, base);
             }
             s.pages[i as usize] = p;
         }
         let rows: Vec<u32> = s.dirty_rows.drain(..).filter(|&i| self.rows[i as usize] != s.rows[i as usize]).collect();
         put_varint(&mut b, rows.len() as u64);
+        // (A slot: its row's tag, 4 bytes, then its page and heap-only bit, a varint: 0, an
+        // emptied slot, alone.)
         for i in rows {
             put_varint(&mut b, u64::from(i));
-            b.extend_from_slice(&self.rows[i as usize].to_le_bytes());
-            s.rows[i as usize] = self.rows[i as usize];
+            let v = self.rows[i as usize];
+            match v {
+                0 => b.push(0),
+                _ => {
+                    put_varint(&mut b, ((v & 0x7fff_ffff) << 1 | (v >> 31 & 1)) + 1);
+                    b.extend_from_slice(&((v >> 32) as u32).to_le_bytes());
+                }
+            }
+            s.rows[i as usize] = v;
         }
         s.page_bits.fill(0);
         s.row_bits.fill(0);
@@ -754,6 +773,7 @@ impl Record {
         if r.varint()? != s.seq + 1 {
             return None;
         }
+        let base = r.varint()?;
         for _ in 0..r.varint()? {
             let i = usize::try_from(r.varint()?).ok()?;
             let mut p = *self.pages.get(i)?;
@@ -778,17 +798,24 @@ impl Record {
                 p.lp_dead = u16::try_from(v).ok()?;
             }
             if mask & (1 << 6) != 0 {
-                p.older = read_dead(&mut r)?;
+                p.older = read_dead(&mut r, base)?;
             }
             if mask & (1 << 7) != 0 {
-                p.last = read_dead(&mut r)?;
+                p.last = read_dead(&mut r, base)?;
             }
             self.pages[i] = p;
             s.pages[i] = p;
         }
         for _ in 0..r.varint()? {
             let i = usize::try_from(r.varint()?).ok()?;
-            let v = u64::from_le_bytes(r.take(8)?.try_into().ok()?);
+            let v = match r.varint()? {
+                0 => 0,
+                low => {
+                    let low = low - 1;
+                    let low = (low >> 1) | (low & 1) << 31;
+                    u64::from(u32::from_le_bytes(r.take(4)?.try_into().ok()?)) << 32 | low
+                }
+            };
             *self.rows.get_mut(i)? = v;
             s.rows[i] = v;
         }
@@ -801,10 +828,10 @@ impl Record {
         (r.at == b.len()).then_some(())
     }
 
-    /// Whether parts were written since the last whole record (`encode_full`): a commit that
-    /// deletes estkeep records holding them writes one first.
-    pub(super) fn uncovered(&self) -> bool {
-        self.sent.seq > self.sent.full
+    /// Whether the last whole record (`encode_full`) covers the parts up to `seq`: a commit
+    /// that deletes estkeep records holding parts it doesn't cover writes one first.
+    pub(super) fn covers(&self, seq: u64) -> bool {
+        seq <= self.sent.full
     }
 
     /// The whole record as the sequence has it now, for the database's key of it: the last
