@@ -1677,6 +1677,19 @@ CORS headers and showed "roll couldn't be reached".
 - Each part renews the file's hour before the sweep may take it, so a slow upload in parts is
   safe however long it takes, as long as a part arrives each hour.
 
+## `roll code release` (#2603)
+
+GitHub's `gh release` is how CI publishes a build: roll had no command for releases, so a script
+had to call the API with curl, and nothing checked a download's bytes.
+
+- `roll code release list|view|create|upload|download|delete|delete-file`. `create` takes the
+  notes from `-n`, a file or stdin, a target for a new tag, draft and prerelease, and files.
+- A file past 64 MiB goes up in parts (#2597), a part sent again twice when roll can't be reached;
+  one that fails is deleted so its name is free.
+- `download` takes the latest release or a tag and `--pattern` (`*`), checks each file's SHA-256
+  against the release's `digest` before it's renamed into place, and never writes over a file
+  without `--clobber`.
+
 ## Generated release notes (#NOTES)
 
 GitHub's release form has Generate release notes: the pull requests merged since the previous
@@ -1695,7 +1708,7 @@ Ranked by what a person notices first. The top item is in progress.
 
 1. **The fourteenth review's rest**, most harmful first:
    - Completeness: subscribing to a thread, watching a
-     repo's releases; `roll code release …` and MCP tools for files; replacing or renaming a file.
+     repo's releases; MCP tools for files; replacing or renaming a file.
 2. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
    - Completeness: a tag picker; the inbox live while it's open (it
