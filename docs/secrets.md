@@ -688,6 +688,16 @@ injector](#a-kubernetes-injector) adds to the pods that ask (the steps for each:
 - **Push (the `kubernetes` sync)**: roll writes a Secret with credentials for the cluster it holds,
   sealed. For clusters roll can reach and the operator can't run in.
 
+**Images.** Each `cli-v*` release publishes three to ghcr.io, for linux/amd64 and linux/arm64,
+tagged with its version (`cli-v0.3.0`: `0.3.0`) and `latest` (not for a prerelease):
+`ghcr.io/roll-sh/roll` (the release's own Linux `roll`, not rebuilt: the sidecar's),
+`ghcr.io/roll-sh/roll-secrets-operator` (the operator and the injector) and
+`ghcr.io/roll-sh/roll-secrets-csi-provider`. `.github/workflows/release-images.yml` builds them once
+the release exists, with build provenance (`gh attestation verify oci://ghcr.io/roll-sh/roll:<version>
+--repo roll-sh/roll --signer-workflow roll-sh/roll/.github/workflows/release-images.yml`). The
+charts and `deploy/` manifests name their own version's images; the `roll` image runs as non-root
+(65532) on a read-only root filesystem, as any user a pod names.
+
 Access *to* a cluster is the other way round: roll issues short-lived service account tokens per
 lease (["Kubernetes service-account tokens"](#kubernetes-service-account-tokens)).
 ## A Kubernetes injector
@@ -728,7 +738,7 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   | `containers` | which containers get the agent (default every one, init containers too) |
   | `run-as-user` | the sidecar's user, when the pod's `securityContext` names none |
   | `port` | the agent's port on 127.0.0.1 (default 2773) |
-  | `image` | the agent's image (default the chart's `agent.image`) |
+  | `image` | the agent's image (default the chart's `agent.image`, else `ghcr.io/roll-sh/roll` at the chart's version) |
   | `cpu-request`, `cpu-limit`, `memory-request`, `memory-limit` | the sidecar's resources (defaults the chart's) |
 
   Each is checked strictly, and so is the pod: an annotation the injector doesn't know, a value

@@ -305,12 +305,17 @@ GET /blame/{rev}/{*path} → {rev /* as asked */, changeset /* resolved */, path
       changesets touching the file), with the remaining lines given to the oldest changeset reached; binary
       files and files over 1 MiB come back `binary: true` with no ranges; 404 for a missing file or revision.
 GET /changesets/{id} → Changeset
-GET /compare/{base}...{head} → {base, head, merge_base: id | null, changesets: ChangesetSummary[], files: FileDiff[]}
+GET /compare/{base}...{head} → {base, head, merge_base: id | null, merge_base_missing: "unrelated" | "too_far" | null,
+      changesets: ChangesetSummary[], changesets_truncated: bool, files: FileDiff[], files_total, files_truncated: bool}
       what head did since it left base (GitHub's three-dot compare): `changesets` are head's first-parent
-      line down to base's history (250 at most), and `files` are head's tree against `merge_base`, the
-      newest changeset both have; with no common history (or none within 5,000 of head's own
-      changesets) `merge_base` is null and `files` are against base's tree.
-GET /compare/{base}...{head}?format=diff → text/plain: each file's unified diff after a `diff --git a/… b/…` line
+      line down to base's history (250 at most, `changesets_truncated` past that), and `files` are head's
+      tree against `merge_base`, the newest changeset both have (the first 1,000; `files_total` counts
+      them all). Where they meet is one walk down both histories in generation order, at most 5,000 of
+      head's own changesets and 200,000 in all: with no common history (`merge_base_missing:
+      "unrelated"`) or none found within that (`"too_far"`), `merge_base` is null and `files` are
+      against base's tree.
+GET /compare/{base}..{head} → the same, with `files` base's tree against head's (two dots: an interdiff)
+GET /compare/{spec}?format=diff → text/plain: each file's unified diff after a `diff --git a/… b/…` line
 
 A read at a revision someone who can't push wrote says so for MCP's lockdown. Such a revision is
 one recorded where it came in (`outside_changesets`): every commit a fork's pull request brought

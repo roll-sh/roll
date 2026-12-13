@@ -18,8 +18,10 @@ import { ago } from "@/lib/time";
 export const Route = createFileRoute("/$owner/$repo/compare/$")({
   loader: async ({ context: { repo }, params: { _splat = "" } }) => {
     const { compareSpec } = await import("@/components/repo/paths");
-    const spec = compareSpec(_splat);
-    if (!spec) return { base: repo.default_branch, head: _splat.replace(/\.+$/, ""), cmp: null, now: 0, asked: false };
+    // `/compare/feature` alone: feature against the default branch, as GitHub takes it.
+    const lone = _splat.replace(/\.+$/, "");
+    const spec = compareSpec(_splat) ?? (lone && lone !== repo.default_branch ? { base: repo.default_branch, head: lone } : null);
+    if (!spec) return { base: repo.default_branch, head: lone, cmp: null, now: 0, problem: null, asked: false };
     const data = await import("@/lib/repo-data");
     return { ...spec, ...(await data.compare(repo, spec.base, spec.head)), asked: true };
   },
@@ -30,7 +32,7 @@ export const Route = createFileRoute("/$owner/$repo/compare/$")({
 
 function ComparePage() {
   const repo = Route.useRouteContext().repo.full_name;
-  const { base, head, cmp, now, asked } = Route.useLoaderData();
+  const { base, head, cmp, now, problem, asked } = Route.useLoaderData();
   const navigate = useNavigate();
   const [from, setFrom] = useState(base);
   const [to, setTo] = useState(head);
@@ -42,7 +44,7 @@ function ComparePage() {
   useEffect(() => {
     let live = true;
     codeApi.refs(repo).then(
-      (rs) => live && setRefs(rs.map((r) => r.name.replace(/^refs\/tags\//, "")).filter((n) => !n.startsWith("refs/"))),
+      (rs) => live && setRefs([...new Set(rs.map((r) => r.name.replace(/^refs\/tags\//, "")).filter((n) => !n.startsWith("refs/")))]),
       () => {},
     );
     return () => {
@@ -84,16 +86,25 @@ function ComparePage() {
         <p className="text-[13px] text-muted">Pick a branch, tag or changeset on each side: what landed on the head since the base, and what it changes.</p>
       ) : !cmp ? (
         <p className="rounded-xl border border-line bg-panel px-5 py-8 text-center text-[13px] text-muted">
-          <span className="font-mono">{base}</span> or <span className="font-mono">{head}</span> isn&apos;t a branch, tag or changeset of this repository.
+          {problem && !/not found/i.test(problem) ? (
+            problem
+          ) : (
+            <>
+              <span className="font-mono">{base}</span> or <span className="font-mono">{head}</span> isn&apos;t a branch, tag or changeset of this repository.
+            </>
+          )}
         </p>
       ) : cmp.changesets.length === 0 && cmp.files.length === 0 ? (
         <p className="rounded-xl border border-line bg-panel px-5 py-8 text-center text-[13px] text-muted">
-          <span className="font-mono">{head}</span> has nothing <span className="font-mono">{base}</span> doesn&apos;t.
+          <span className="font-mono">{head}</span> has nothing <span className="font-mono">{base}</span> doesn&apos;t.{" "}
+          <button type="button" onClick={() => go(head, base)} className="text-accent hover:underline">
+            Compare the other way
+          </button>
         </p>
       ) : (
         <>
           <p className="text-[13px] text-muted">
-            {`${cmp.changesets.length.toLocaleString("en-US")}${cmp.changesets.length >= 250 ? "+" : ""} changeset${cmp.changesets.length === 1 ? "" : "s"} on `}
+            {`${cmp.changesets.length.toLocaleString("en-US")}${cmp.changesets_truncated ? "+" : ""} changeset${cmp.changesets.length === 1 && !cmp.changesets_truncated ? "" : "s"} on `}
             <span className="font-mono text-fg">{head}</span>
             {cmp.merge_base ? (
               <>
@@ -107,6 +118,10 @@ function ComparePage() {
                   </>
                 )}
                 .
+              </>
+            ) : cmp.merge_base_missing === "too_far" ? (
+              <>
+                : too far from <span className="font-mono text-fg">{base}</span> to find where they split, so the files are compared with {base}&apos;s as they are now.
               </>
             ) : (
               <>
@@ -133,6 +148,11 @@ function ComparePage() {
             </ul>
           )}
           <DiffViewer files={cmp.files} />
+          {cmp.files_truncated && (
+            <p className="text-[12px] text-subtle">
+              {(cmp.files_total - cmp.files.length).toLocaleString("en-US")} more changed file{cmp.files_total - cmp.files.length === 1 ? "" : "s"} not shown: compare nearer revisions to see them.
+            </p>
+          )}
         </>
       )}
     </div>

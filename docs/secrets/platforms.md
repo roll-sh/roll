@@ -172,6 +172,11 @@ cluster whose issuer roll can't reach, pin its keys on the identity: `--jwks <(k
 
 The rules for all of them are in ["Kubernetes"](../secrets.md#kubernetes).
 
+Their images are on ghcr.io (`roll-sh/roll`, `roll-sh/roll-secrets-operator`,
+`roll-sh/roll-secrets-csi-provider`), for linux/amd64 and linux/arm64, published with each `cli-v*`
+release and tagged with its version and `latest`. The charts default to the images of their own
+version. ["Kubernetes"](../secrets.md#kubernetes) says how to check an image's build provenance.
+
 ### The operator
 
 1. Make an identity for the operator's service account:
@@ -332,7 +337,7 @@ spec:
       emptyDir: { medium: Memory }
   initContainers:
     - name: roll-secrets-agent
-      image: ghcr.io/roll-sh/roll:latest       # any image with the roll binary
+      image: ghcr.io/roll-sh/roll:latest       # or a version (0.3.0), or any image with the roll binary
       restartPolicy: Always                    # a native sidecar: up before the app starts
       args: [secrets, -p, shop, -e, production, agent, --token-file, /run/roll/agent-token, --prefetch, "production:/"]
       env:

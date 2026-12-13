@@ -1940,11 +1940,47 @@ came after the table), meant tabbing through 3,000 numbers on a long file.
 - The selection's bar (Copy lines, Copy permalink, Clear) stays at the window's foot but comes
   right after the toolbar for Tab.
 
+## Compare, bounded (#2684)
+
+The eighteenth review (of #2675-#2677) found the compare page's API doing quadratic work for anyone:
+where two revisions meet was found by an ancestry walk per commit of head's own (each walking base's
+history since), inline on the request, for any pair a reader of a public repo typed; and the switch
+to three dots had taken the interdiff (two dots) from MCP's `compare` and review apps.
+
+- Where two histories meet is now one walk down both at once in generation order (git's
+  `paint_down_to_common`, `Store::meet`): each commit read once, at most 5,000 of head's own and
+  200,000 in all, off the async runtime. Reviews, the secrets check and the compare all use it.
+- `base..head` is the interdiff again (base's tree against head's), and MCP's `compare` takes
+  `two_dot`. The answer says why there's no merge base (`merge_base_missing`: no shared history, or
+  too far apart to find), caps its files at 1,000 (`files_total`, `files_truncated`) and says when
+  its changesets are cut at 250.
+- The page says which of those it is ("too far from main to find where they split", "N more
+  changed files not shown", "250+"), takes `/compare/feature` as feature against the default
+  branch, says an ambiguous prefix in place, and offers the other way round when head has nothing.
+  A tag on the branches page links what landed since it (its full name where a branch shares it).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The seventeenth review's rest**, most harmful first:
+1. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
+   harmful first:
+   - `?blame=1` on a markdown file opens its preview, which has no blame (a shared link, and every
+     "Blame before" on a `.md`); the Preview and Code switch drops the other parameters.
+   - The finder's `path:40` onto the file already open puts `#L40` in the address and selects
+     nothing (the selection reads the hash only on load and `hashchange`).
+   - `b` (and `y`) with lines selected scroll the page back to them (the router scrolls to a hash
+     unless told not to: `hashScrollIntoView: false`).
+   - The finder takes `path:12` but not what people paste: `path:12:5`, `path:12:` (grep -n),
+     `path#L12`.
+   - Blame's way back ends at a rename (`before` is null where the file had another name), leads to
+     a "binary" page when the older file was, and drops the reader's place (`#L` of the run).
+   - Go to line has no button (touch, discoverability); Escape leaves the keyboard on the page
+     rather than the line it was on; a line past the end selects nothing, unsaid.
+   - Compare: no ahead and behind; no "Open a change" from a branch's compare; no `.diff` link (the
+     API has `?format=diff`); no way in from a changeset or a release ("since the previous tag");
+     the list is first-parent only (a merge of 40 reads as one).
+2. **The seventeenth review's rest**, most harmful first:
    - A large text file renders every row (up to 50,000) and re-maps them on each selection step:
      window them, as the diff does. A folder past 200 entries leaves its last-change column blank
      without saying so.
@@ -1953,7 +1989,7 @@ Ranked by what a person notices first. The top item is in progress.
    - No definitions or references (the index has them; no route shows them), CODEOWNERS isn't
      shown on a file, and renames show as a delete and an add.
    - The branches page doesn't say how far each branch is ahead of and behind the default one.
-2. **The twelfth review's rest**, most harmful first:
+3. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
