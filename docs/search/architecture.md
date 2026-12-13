@@ -98,6 +98,20 @@ server.
    its records are durable on local disk (`index.translog.durability: request`, the default) or
    immediately (`async`). With `--search-sync-objects` the ack waits for object storage instead,
    for nodes with ephemeral disks.
+
+   A shard joins the WAL at its first write after a wake, or at its index's creation. Until then
+   its writes queue, and the first request to finish attaches the shard (object-storage I/O)
+   and appends the queue: one drain at a time (`ClusterData::drain_pending`). A request that
+   finds a drain running waits for it before it's acknowledged, because the drain may hold its
+   write. A request with nothing queued and no drain running pays one atomic load.
+
+   The cost is right after a wake, or after an index is created. A write then waits for at
+   most one or two attach round-trips: the drain running when it finished, then the one for
+   writes that queued meanwhile. That includes writes to shards already attached.
+
+   A full commit appends a shard's queued writes before it uploads segments, and a drain
+   waiting for those writes goes on as soon as they're appended. It doesn't wait for the
+   uploads.
 3. The document goes into the shard's in-memory buffer (a writable segment: hash-based term
    dictionary, growable postings) and the live version map (`_id → seq_no, version, location`),
    which serves realtime `GET`.
