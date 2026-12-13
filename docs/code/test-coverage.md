@@ -201,12 +201,16 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | `GET /v1/code/changes/{id}/review-status` | 200, 401, 404 | `review.rs::every_review_route_answers_every_status` |
 | `GET /v1/code/review-requests` | 200 | `review.rs::review_requests_and_pending_reviews`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `GET /v1/code/inbox` | 200, 400 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `bots.rs::watched_releases_reach_the_inbox`, `bots.rs::review_requests_and_verdicts_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
-| `GET /v1/code/changes/{id}/mute` | 200, 404 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `GET /v1/code/changes/{id}/mute` | 200, 404 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `bots.rs::a_subscriber_hears_of_a_pull_request`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `PUT /v1/code/changes/{id}/mute` | 204, 403, 404 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `DELETE /v1/code/changes/{id}/mute` | 204, 403, 404 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `GET /v1/code/work/{id}/mute` | 200, 404 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `PUT /v1/code/work/{id}/mute` | 204, 403, 404 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `DELETE /v1/code/work/{id}/mute` | 204, 403, 404 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `PUT /v1/code/changes/{id}/subscription` | 204, 403, 404 | `bots.rs::a_subscriber_hears_of_a_pull_request`, `apps/dashboard/src/components/code/mute-toggle.test.tsx` (Participating, All activity, Mentions only on the page), `routes.rs::bad_tokens_are_401_on_every_route` |
+| `DELETE /v1/code/changes/{id}/subscription` | 204, 403, 404 | `bots.rs::a_subscriber_hears_of_a_pull_request`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `PUT /v1/code/work/{id}/subscription` | 204, 403, 404 | `bots.rs::a_subscriber_hears_of_a_pull_request`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `DELETE /v1/code/work/{id}/subscription` | 204, 403, 404 | `bots.rs::a_subscriber_hears_of_a_pull_request`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `GET /v1/code/changes/{id}/reactions` | 200 | `bots.rs::reactions_on_issues_pull_requests_and_comments`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `PUT /v1/code/changes/{id}/reactions/{emoji}` | 204, 400, 403, 404 | `bots.rs::reactions_on_issues_pull_requests_and_comments`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `DELETE /v1/code/changes/{id}/reactions/{emoji}` | 204, 400, 403, 404 | `bots.rs::reactions_on_issues_pull_requests_and_comments`, `routes.rs::bad_tokens_are_401_on_every_route` |
