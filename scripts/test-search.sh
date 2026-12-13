@@ -18,6 +18,13 @@
 # regardless; `--unit` skips the Docker checks. Set ROLL_E2E_S3_BUCKET (+ ROLL_E2E_S3_ENDPOINT,
 # AWS_* credentials) to run the storage and control-plane tests against S3 instead of a local
 # directory, and ROLL_CODE_TEST_DATABASE (a Postgres URL) to run the catalog on Postgres.
+#
+#   --docker  search-control's suites (its unit tests, tests/cluster.rs and tests/control.rs) again
+#             on Postgres 18, as a fleet's catalog is: a container of its own, on 127.0.0.1 only,
+#             removed afterwards, with ROLL_CODE_TEST_DATABASE set for that run alone. It has a
+#             stamp of its own (search-control, code-sql and roll-keyring), so it runs when one of
+#             those changed even if the rest is green, and with `--unit` too. Run it after
+#             touching search-control's SQL, code-sql or roll-keyring.
 # ROLL_PORT / ROLL_JOBS are passed to the YAML runner (search-dev ports and processes).
 #
 # Pass thresholds: docs/search/compatibility.md lines of the form
@@ -42,12 +49,17 @@ PATHS=(crates/search-* crates/snowball crates/pg-storage crates/roll-cluster cra
        apps/dashboard/src/lib/search-chat.ts apps/dashboard/src/lib/search-chat.test.ts
        apps/dashboard/src/components/search/playground-chat.tsx apps/dashboard/src/components/search/playground-chat.test.tsx)
 STAMP=target/.test-search.hash
+# What the Postgres run (--docker) covers: the catalog's SQL and what it's written through.
+PG_PATHS=(crates/search-control crates/code-sql crates/roll-keyring Cargo.toml Cargo.lock scripts/test-search.sh scripts/lib/gate.sh)
+# Pinned by digest (tag@multi-arch index digest), as scripts/test-code.sh's.
+POSTGRES_IMAGE=postgres:18-alpine@sha256:123b17998ccaf47e53b502e8c6a1e79afd8f579c6f3eec83c563da026f957395
 
-force=0 unit_only=0
+force=0 unit_only=0 docker=0
 for a in "$@"; do
   case "$a" in
     --force) force=1 ;;
     --unit) unit_only=1 ;;
+    --docker) docker=1 ;;
     *) echo "unknown argument $a" >&2; exit 2 ;;
   esac
 done
@@ -56,7 +68,52 @@ if command -v sha256sum >/dev/null; then SHA=(sha256sum); else SHA=(shasum -a 25
 # Optional paths (compatibility.md, the workflow) may not exist yet: find then exits non-zero,
 # which pipefail would turn into a silent exit.
 hash=$({ find "${PATHS[@]}" -type f -not -path '*/target/*' 2>/dev/null || true; } | LC_ALL=C sort | xargs "${SHA[@]}" | "${SHA[@]}" | cut -d' ' -f1)
+
+# search-control's suites on Postgres (--docker). The runner and the stamps are the local gates'
+# (scripts/lib/gate.sh), over this script's own package set: the test binaries are the ones
+# `cargo test "${CRATES[@]}"` builds below, so nothing builds twice.
+pg=""
+if [[ $docker == 1 ]]; then
+  # shellcheck source=scripts/lib/gate.sh
+  source scripts/lib/gate.sh
+  gate_force=$force
+  PKGS=("${CRATES[@]}")
+  pg_hash=$(hash_of "${PG_PATHS[@]}")
+  trap '[[ -z $pg ]] || docker rm -fv "$pg" >/dev/null 2>&1 || true' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+fi
+postgres_suite() {
+  if ! stale "$TARGET/.test-search-pg.hash" "$pg_hash"; then
+    echo "search: --docker: nothing the Postgres run covers changed since its last green run; skipping it (--force to run anyway)"
+    return 0
+  fi
+  if ! docker info >/dev/null 2>&1; then
+    echo "search: --docker needs Docker running" >&2
+    exit 1
+  fi
+  # A fresh database each run: every test makes its own schema, and nothing is left behind.
+  pg=roll-search-test-pg-$$
+  docker run -d --rm --init --name "$pg" --shm-size=1g -p 127.0.0.1::5432 -e POSTGRES_USER=roll -e POSTGRES_PASSWORD=roll -e POSTGRES_DB=roll \
+    "$POSTGRES_IMAGE" -c max_connections=3000 -c fsync=off -c synchronous_commit=off -c full_page_writes=off >/dev/null
+  local port
+  port=$(docker port "$pg" 5432/tcp | head -1 | sed 's/.*://')
+  for _ in $(seq 60); do docker exec "$pg" pg_isready -U roll -h 127.0.0.1 >/dev/null 2>&1 && break; sleep 1; done
+  docker exec "$pg" pg_isready -U roll -h 127.0.0.1 >/dev/null 2>&1 || { echo "search: --docker: Postgres didn't start" >&2; exit 1; }
+  # Which test binaries run: search-control's alone (the package set's other crates keep no catalog).
+  test_args() { [[ $1 == search-control ]]; }
+  ROLL_CODE_TEST_DATABASE="postgres://roll:roll@127.0.0.1:$port/roll?sslmode=disable" RUST_CLIPPY=0 rust_tests search-pg --lib --test cluster --test control
+  docker rm -fv "$pg" >/dev/null
+  pg=""
+  echo "$pg_hash" > "$TARGET/.test-search-pg.hash"
+}
+
 if [[ $force == 0 && -f $STAMP && "$(cat "$STAMP")" == "$hash" ]]; then
+  if [[ $docker == 1 ]]; then
+    postgres_suite
+    echo "search: the rest: no changes since the last green run; skipping (--force to run anyway)"
+    exit 0
+  fi
   echo "search: no changes since the last green run; skipping (--force to run anyway)"
   exit 0
 fi
@@ -64,6 +121,9 @@ fi
 cargo build "${CRATES[@]}" -p rolld -p roll-cli
 cargo clippy "${CRATES[@]}" -p rolld -p roll-cli --all-targets -- -D warnings
 cargo test "${CRATES[@]}"
+if [[ $docker == 1 ]]; then
+  postgres_suite
+fi
 # rolld's own tests check the flags (clap only reports a clash between flattened groups at run
 # time), run rolld with every product, and classify every route; `roll search` end to end.
 # Other products' CLI and daemon tests belong to their own gates.
