@@ -2724,10 +2724,11 @@ mod tests {
         let fair = super::Fair::new(super::SHRINKS_AT_ONCE, super::SHRINKS_A_PROJECT);
         let wait = std::time::Duration::from_millis(200);
         let held = fair.take("prj_a", wait).await.expect("the first project's first");
-        let other = tokio::time::timeout(std::time::Duration::from_secs(5), fair.take("prj_b", wait)).await.expect("never waits past its limit");
-        assert!(other.is_ok(), "another project gets the node's second slot");
+        // The node has a slot free, but not for the project holding one.
         let again = tokio::time::timeout(std::time::Duration::from_secs(5), fair.take("prj_a", wait)).await.expect("never waits past its limit");
         assert_eq!(again.err(), Some(super::NoSlot::Waited), "the first project's second waits, then gives up");
+        let other = tokio::time::timeout(std::time::Duration::from_secs(5), fair.take("prj_b", wait)).await.expect("never waits past its limit");
+        assert!(other.is_ok(), "another project gets the node's second slot");
         drop(held);
         assert!(fair.take("prj_a", wait).await.is_ok(), "free again once its first is done");
     }
