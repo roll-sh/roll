@@ -13,6 +13,7 @@ use code_sql::{OptionalExtension, params};
 use code_store::Expect;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use roll_crypto::sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 type S = State<Arc<Code>>;
@@ -38,7 +39,8 @@ CREATE TABLE IF NOT EXISTS releases (
 CREATE INDEX IF NOT EXISTS releases_repo ON releases (repo_id, created_ms);
 -- A release's uploaded files (GitHub's release assets): the bytes are one object under
 -- `object_key`, never rewritten; `downloads` counts the ones served. `created_ms` in unix
--- milliseconds. `state`: 'uploading' (the row comes first and holds the name and the limits while
+-- milliseconds. `sha256`: the bytes' hex SHA-256, taken as they streamed in (none on rows from
+-- before it was kept). `state`: 'uploading' (the row comes first and holds the name and the limits while
 -- the bytes come), 'ready' (shown and served), 'deleting' (its object goes, then the row): a row
 -- left 'uploading' or 'deleting' an hour is swept with its object, so no object outlives its row.
 CREATE TABLE IF NOT EXISTS release_assets (
@@ -53,6 +55,7 @@ CREATE TABLE IF NOT EXISTS release_assets (
     downloads INTEGER NOT NULL DEFAULT 0,
     created_ms INTEGER NOT NULL,
     state TEXT NOT NULL DEFAULT 'ready',
+    sha256 TEXT,
     UNIQUE (release_id, name)
 );
 "#;
@@ -68,6 +71,8 @@ pub fn routes() -> Router<Arc<Code>> {
     Router::new()
         .route("/v1/code/repos/{owner}/{repo}/releases", get(list).post(create))
         .route("/v1/code/repos/{owner}/{repo}/releases/latest", get(latest))
+        .route("/v1/code/repos/{owner}/{repo}/releases/latest/download/{name}", get(download_latest))
+        .route("/v1/code/repos/{owner}/{repo}/releases/download/{*path}", get(download_named))
         .route("/v1/code/repos/{owner}/{repo}/releases/tags/{*tag}", get(by_tag))
         .route("/v1/code/repos/{owner}/{repo}/releases/{id}", axum::routing::patch(update).delete(remove))
         .route("/v1/code/repos/{owner}/{repo}/releases/{id}/assets", axum::routing::post(upload_asset))
@@ -150,11 +155,12 @@ fn seen(code: &Code, r: &crate::model::RepoRow, x: &Row) -> Result<Seen> {
         None => None,
     };
     let assets = code.db.sql().query(
-        "SELECT id, name, size, content_type, downloads, created_ms FROM release_assets WHERE release_id = ? AND state = 'ready' ORDER BY created_ms, id",
+        "SELECT id, name, size, content_type, downloads, created_ms, sha256 FROM release_assets WHERE release_id = ? AND state = 'ready' ORDER BY created_ms, id",
         params![x.id],
         |a| {
             Ok(json!({ "id": a.get::<_, String>(0)?, "name": a.get::<_, String>(1)?, "size": a.get::<_, i64>(2)?,
-                "content_type": a.get::<_, String>(3)?, "downloads": a.get::<_, i64>(4)?, "created_at": a.get::<_, i64>(5)? / 1000 }))
+                "content_type": a.get::<_, String>(3)?, "downloads": a.get::<_, i64>(4)?, "created_at": a.get::<_, i64>(5)? / 1000,
+                "digest": digest(a.get(6)?) }))
         },
     )?;
     Ok(Seen { changeset: cs.as_ref().map(cs_id), git, author, assets })
@@ -497,6 +503,12 @@ const MAX_ASSETS: i64 = 100;
 pub const MAX_REPO_ASSET_BYTES: i64 = 10 << 30;
 
 /// Where a repo's release files live in object storage: theirs alone (keys carry roll's own ids).
+/// A file's `digest` as GitHub's release assets give it: `sha256:<hex>`, or null for one kept
+/// before roll took it.
+fn digest(sha256: Option<String>) -> Value {
+    sha256.map_or(Value::Null, |h| Value::String(format!("sha256:{h}")))
+}
+
 pub(crate) fn assets_prefix(repo: &str) -> String {
     format!("code/release-assets/{repo}/")
 }
@@ -583,17 +595,21 @@ async fn upload_asset(
         )?;
         Ok(())
     })?;
-    // Counted as it streams: past the limit the upload stops, never buffers the rest.
+    // Counted and hashed as it streams: past the limit the upload stops, never buffers the rest.
     let mut seen = 0u64;
+    let hasher = Arc::new(std::sync::Mutex::new(<Sha256 as Digest>::new()));
+    let hashing = hasher.clone();
     let counted = futures::StreamExt::map(body.into_data_stream(), move |chunk| {
         let chunk = chunk.map_err(std::io::Error::other)?;
         seen += chunk.len() as u64;
         if seen > MAX_ASSET {
             return Err(std::io::Error::other(TOO_BIG));
         }
+        hashing.lock().unwrap_or_else(|e| e.into_inner()).update(&chunk);
         Ok::<_, std::io::Error>(chunk)
     });
     let uploaded = code.objects.upload(&key, tokio_util::io::StreamReader::new(counted)).await;
+    let sha256 = hex::encode(std::mem::take(&mut *hasher.lock().unwrap_or_else(|e| e.into_inner())).finalize());
     let done = match uploaded {
         Ok(size) => code.db.sql().write(|c| {
             // The release (and so this row) may have gone meanwhile; the repo's bytes are counted
@@ -602,7 +618,7 @@ async fn upload_asset(
             if held + size as i64 > MAX_REPO_ASSET_BYTES {
                 return Err(repo_full());
             }
-            let n = c.execute("UPDATE release_assets SET size = ?, state = 'ready' WHERE id = ? AND state = 'uploading'", params![size as i64, asset])?;
+            let n = c.execute("UPDATE release_assets SET size = ?, sha256 = ?, state = 'ready' WHERE id = ? AND state = 'uploading'", params![size as i64, sha256, asset])?;
             if n == 0 {
                 return Err(Error::Coded(409, "asset_exists", format!("{} is gone", x.tag)));
             }
@@ -615,7 +631,10 @@ async fn upload_asset(
         }),
     };
     match done {
-        Ok(size) => Ok((StatusCode::CREATED, Json(json!({ "id": asset, "name": name, "size": size, "content_type": content_type, "downloads": 0, "created_at": now / 1000 })))),
+        Ok(size) => Ok((
+            StatusCode::CREATED,
+            Json(json!({ "id": asset, "name": name, "size": size, "content_type": content_type, "downloads": 0, "created_at": now / 1000, "digest": digest(Some(sha256)) })),
+        )),
         Err(e) => {
             // Not stored: the object, then its row (a crash in between is the sweep's).
             let _ = code.objects.delete(&key).await;
@@ -656,34 +675,164 @@ async fn resp_text(resp: axum::response::Response) -> String {
     serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| v["error"].as_str().map(str::to_string)).unwrap_or_else(|| "too many streams open; try again shortly".into())
 }
 
-/// `GET /releases/{id}/assets/{asset}`: the file, streamed (a download: `Content-Disposition`).
-/// Readers of the repo; a draft's only its writers. Each one served counts.
-async fn download_asset(State(code): S, caller: Caller, Path((owner, repo, id, asset)): Path<(String, String, String, String)>) -> Result<axum::response::Response> {
-    use axum::response::IntoResponse;
+/// `GET /releases/{id}/assets/{asset}`: the file (see [`serve`]). Readers of the repo; a draft's
+/// only its writers.
+async fn download_asset(
+    State(code): S,
+    caller: Caller,
+    Path((owner, repo, id, asset)): Path<(String, String, String, String)>,
+    headers: axum::http::HeaderMap,
+) -> Result<axum::response::Response> {
     let r = code.readable(&caller, &owner, &repo)?;
     let x = visible(&code, &caller, &r, &id)?;
-    let (name, content_type, key): (String, String, String) = code
+    serve(&code, &x, "id", &asset, &headers).await
+}
+
+/// `GET /releases/download/{tag}/{name}`: a release's file by its tag and name (GitHub's
+/// `/releases/download/<tag>/<name>`), a link that stays the same; the tag may hold `/`, a name
+/// never does. A draft's only for its writers.
+async fn download_named(
+    State(code): S,
+    caller: Caller,
+    Path((owner, repo, path)): Path<(String, String, String)>,
+    headers: axum::http::HeaderMap,
+) -> Result<axum::response::Response> {
+    let r = code.readable(&caller, &owner, &repo)?;
+    let (tag, name) = path.rsplit_once('/').ok_or_else(|| Error::NotFound(format!("release file {path}")))?;
+    let x = one(&code, &r.id, "tag", tag)?
+        .filter(|x| !x.draft || code.check_write(&caller, &r).is_ok())
+        .ok_or_else(|| Error::NotFound(format!("release {tag}")))?;
+    serve(&code, &x, "name", name, &headers).await
+}
+
+/// `GET /releases/latest/download/{name}`: the file named `name` of the latest release (GitHub's
+/// `/releases/latest/download/<name>`): the newest build's link that never changes.
+async fn download_latest(
+    State(code): S,
+    caller: Caller,
+    Path((owner, repo, name)): Path<(String, String, String)>,
+    headers: axum::http::HeaderMap,
+) -> Result<axum::response::Response> {
+    let r = code.readable(&caller, &owner, &repo)?;
+    let x = match latest_id(&code, &r.id)? {
+        Some(id) => one(&code, &r.id, "id", &id)?,
+        None => None,
+    }
+    .ok_or_else(|| Error::NotFound("a latest release".into()))?;
+    serve(&code, &x, "name", &name, &headers).await
+}
+
+/// The bytes of release `x`'s ready file whose `column` (`id` or `name`) is `key`, streamed from
+/// object storage as a download (`Content-Disposition`). Its ETag is its SHA-256 (its id for a
+/// file kept before that): a file's bytes never change. `If-None-Match` answers 304; one
+/// `Range` answers 206 (416 past the end) unless `If-Range` names another file, so a download
+/// that broke resumes. Each one served from its first byte counts.
+async fn serve(code: &Code, x: &Row, column: &str, key: &str, headers: &axum::http::HeaderMap) -> Result<axum::response::Response> {
+    use axum::http::{HeaderValue, header};
+    use axum::response::IntoResponse;
+    let (asset, name, content_type, object, size, sha256): (String, String, String, String, i64, Option<String>) = code
         .db
         .sql()
-        .query_row("SELECT name, content_type, object_key FROM release_assets WHERE id = ? AND release_id = ? AND state = 'ready'", params![asset, x.id], |a| Ok((a.get(0)?, a.get(1)?, a.get(2)?)))
+        .query_row(
+            &format!("SELECT id, name, content_type, object_key, size, sha256 FROM release_assets WHERE release_id = ? AND {column} = ? AND state = 'ready'"),
+            params![x.id, key],
+            |a| Ok((a.get(0)?, a.get(1)?, a.get(2)?, a.get(3)?, a.get(4)?, a.get(5)?)),
+        )
         .optional()?
-        .ok_or_else(|| Error::NotFound(format!("asset {asset}")))?;
-    let (stream, size) = code.objects.get_stream(&key, None).await.map_err(Error::Internal)?.ok_or_else(|| Error::NotFound(format!("asset {asset}")))?;
-    let _ = code.db.sql().write(|c| Ok::<_, Error>(c.execute("UPDATE release_assets SET downloads = downloads + 1 WHERE id = ?", params![asset])?));
-    let mut res = axum::body::Body::from_stream(futures::StreamExt::map(stream, |b| b.map_err(std::io::Error::other))).into_response();
-    let h = res.headers_mut();
-    if let Ok(v) = axum::http::HeaderValue::from_str(&content_type) {
-        h.insert(axum::http::header::CONTENT_TYPE, v);
+        .ok_or_else(|| Error::NotFound(format!("release file {key}")))?;
+    let size = size.max(0) as u64;
+    let etag = format!("\"{}\"", sha256.as_deref().unwrap_or(&asset));
+    let header_str = |n: header::HeaderName| headers.get(n).and_then(|v| v.to_str().ok());
+    let tagged = |mut res: axum::response::Response| {
+        let h = res.headers_mut();
+        if let Ok(v) = HeaderValue::from_str(&etag) {
+            h.insert(header::ETAG, v);
+        }
+        h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        res
+    };
+    let names_this = |t: &str| {
+        let t = t.trim().trim_start_matches("W/");
+        t == etag || t == "*"
+    };
+    if header_str(header::IF_NONE_MATCH).is_some_and(|v| v.split(',').any(names_this)) {
+        return Ok(tagged(StatusCode::NOT_MODIFIED.into_response()));
     }
-    h.insert(axum::http::header::CONTENT_LENGTH, axum::http::HeaderValue::from(size));
+    let range = match header_str(header::IF_RANGE) {
+        Some(v) if v.trim() != etag => None,
+        _ => byte_range(header_str(header::RANGE), size),
+    };
+    let range = match range {
+        Some(Err(())) => {
+            let mut res = tagged(StatusCode::RANGE_NOT_SATISFIABLE.into_response());
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{size}")) {
+                res.headers_mut().insert(header::CONTENT_RANGE, v);
+            }
+            return Ok(res);
+        }
+        Some(Ok(r)) => Some(r),
+        None => None,
+    };
+    let (stream, _) = code.objects.get_stream(&object, range.clone()).await.map_err(Error::Internal)?.ok_or_else(|| Error::NotFound(format!("release file {key}")))?;
+    if range.as_ref().is_none_or(|r| r.start == 0) {
+        let _ = code.db.sql().write(|c| Ok::<_, Error>(c.execute("UPDATE release_assets SET downloads = downloads + 1 WHERE id = ?", params![asset])?));
+    }
+    let mut res = tagged(axum::body::Body::from_stream(futures::StreamExt::map(stream, |b| b.map_err(std::io::Error::other))).into_response());
+    let h = res.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(&content_type) {
+        h.insert(header::CONTENT_TYPE, v);
+    }
+    match &range {
+        Some(r) => {
+            *res.status_mut() = StatusCode::PARTIAL_CONTENT;
+            let h = res.headers_mut();
+            h.insert(header::CONTENT_LENGTH, HeaderValue::from(r.end - r.start));
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes {}-{}/{size}", r.start, r.end - 1)) {
+                h.insert(header::CONTENT_RANGE, v);
+            }
+        }
+        None => {
+            h.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+        }
+    }
+    let h = res.headers_mut();
     // The name as given, quotes and odd characters dashed in the header's plain form.
     let plain: String = name.chars().map(|c| if c.is_ascii_graphic() && c != '"' && c != '\\' || c == ' ' { c } else { '-' }).collect();
     // The name itself too, percent-encoded (RFC 6266's `filename*`): a browser shows `发布说明.pdf`.
     let utf8: String = name.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
-    if let Ok(v) = axum::http::HeaderValue::from_str(&format!("attachment; filename=\"{plain}\"; filename*=UTF-8''{utf8}")) {
-        h.insert(axum::http::header::CONTENT_DISPOSITION, v);
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{plain}\"; filename*=UTF-8''{utf8}")) {
+        h.insert(header::CONTENT_DISPOSITION, v);
     }
     Ok(res)
+}
+
+/// One `Range: bytes=` range of a file `size` bytes long (RFC 9110 §14.1.2): `Some(Ok(range))`
+/// to serve that part, `Some(Err(()))` for one that starts past the end (416), `None` to serve
+/// it whole (no range, several of them, or one that doesn't parse).
+fn byte_range(h: Option<&str>, size: u64) -> Option<std::result::Result<std::ops::Range<u64>, ()>> {
+    let spec = h?.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (first, last) = spec.split_once('-')?;
+    let (first, last) = (first.trim(), last.trim());
+    let range = if first.is_empty() {
+        // The last `n` bytes.
+        let n: u64 = last.parse().ok()?;
+        size.saturating_sub(n)..size
+    } else {
+        let start: u64 = first.parse().ok()?;
+        let end = if last.is_empty() { u64::MAX } else { last.parse::<u64>().ok()?.saturating_add(1) };
+        // A last byte before the first isn't a range at all: the whole file.
+        if end <= start {
+            return None;
+        }
+        start..end.min(size)
+    };
+    if range.start >= range.end {
+        return Some(Err(()));
+    }
+    Some(Ok(range))
 }
 
 /// `DELETE /releases/{id}/assets/{asset}`: the file goes (its object once its row is gone).
@@ -710,7 +859,27 @@ async fn remove_asset(State(code): S, caller: Caller, Path((owner, repo, id, ass
 
 #[cfg(test)]
 mod tests {
-    use super::valid_tag;
+    use super::{byte_range, valid_tag};
+
+    #[test]
+    fn byte_ranges_follow_rfc_9110() {
+        let r = |h: &str| byte_range(Some(h), 10);
+        assert_eq!(r("bytes=0-3"), Some(Ok(0..4)));
+        assert_eq!(r("bytes=4-"), Some(Ok(4..10)));
+        assert_eq!(r("bytes=-3"), Some(Ok(7..10)));
+        assert_eq!(r("bytes=-30"), Some(Ok(0..10)));
+        assert_eq!(r("bytes=8-99"), Some(Ok(8..10)));
+        // Past the end: 416.
+        assert_eq!(r("bytes=10-"), Some(Err(())));
+        assert_eq!(r("bytes=12-20"), Some(Err(())));
+        assert_eq!(r("bytes=-0"), Some(Err(())));
+        assert_eq!(byte_range(Some("bytes=0-"), 0), Some(Err(())));
+        // Not one range we read: the whole file.
+        for h in ["bytes=5-3", "bytes=0-1,4-5", "items=0-1", "bytes=x-", "bytes=-"] {
+            assert_eq!(r(h), None, "{h}");
+        }
+        assert_eq!(byte_range(None, 10), None);
+    }
 
     #[test]
     fn tag_names_follow_gits_rules() {

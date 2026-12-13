@@ -1564,12 +1564,27 @@ deleting): a dropped upload or a crash leaves a row, which the repo's next uploa
 object after an hour, never an object no row names. Two uploads of one name no longer both store
 their bytes before one loses (#2584).
 
+## Release files: links that stay, resumes and a checksum (#2587)
+
+GitHub's release files have a link that never changes (`/releases/download/<tag>/<name>`, and
+`/releases/latest/download/<name>` for whatever is newest), a SHA-256 beside each one, and
+downloads that resume. roll's had none of the three: a file's link held its id, so an install
+script had to look the release up first, and a download that broke started over.
+
+- `GET /releases/download/{tag}/{name}` and `/releases/latest/download/{name}` serve a release's
+  file by its tag (which may hold `/`) and name; a draft's only for its writers. The release card
+  links each file that way, so a copied link keeps working.
+- Each file keeps the SHA-256 of its bytes, hashed as they stream in (`digest`, as GitHub names
+  it), shown with a copy button beside the file.
+- Downloads answer one `Range` (206, 416 past the end), `If-Range`, and `If-None-Match` (304)
+  against an ETag that is the file's SHA-256. Only downloads from the first byte count.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The thirteenth review's rest**: downloads by tag and name with
-   `Range` and a checksum; upload progress and cancel; large private downloads by token streamed.
+1. **The thirteenth review's rest**: upload progress, cancel and a leave guard; a token reader's
+   large private download streamed, not held in memory.
 2. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
    - Completeness: generated release notes, a tag picker; the inbox live while it's open (it

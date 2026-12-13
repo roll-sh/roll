@@ -33,8 +33,9 @@ export function createReleasesApi(base: string, token?: string | (() => string |
     create: (repo: string, r: NewRelease) => call<Release>("POST", rp(repo), r),
     update: (repo: string, id: string, patch: Partial<Pick<Release, "name" | "body" | "draft" | "prerelease">>) => call<Release>("PATCH", `${rp(repo)}/${enc(id)}`, patch),
     remove: (repo: string, id: string) => call<null>("DELETE", `${rp(repo)}/${enc(id)}`),
-    /** A file's download (`GET`): a link, or `DownloadLink` for a private repo read by token. */
-    assetUrl: (repo: string, id: string, asset: string) => `${base}${apiPath(`${rp(repo)}/${enc(id)}/assets/${enc(asset)}`)}`,
+    /** A file's download by its release's tag and its name (`GET`), a link that stays the same: a
+     *  link, or `DownloadLink` for a private repo read by token. */
+    fileUrl: (repo: string, tag: string, name: string) => `${base}${apiPath(`${rp(repo)}/download/${tagPath(tag)}/${enc(name)}`)}`,
     /** A file for the release: its bytes as the body (never JSON), streamed by the browser. */
     uploadAsset: async (repo: string, id: string, file: File): Promise<ReleaseAsset> => {
       const res = await fetch(
