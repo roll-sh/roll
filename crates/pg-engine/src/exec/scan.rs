@@ -1328,6 +1328,27 @@ struct Begin {
 #[derive(Clone, Copy)]
 struct Begun(());
 
+/// A range's bounds for a size decision only (`ScanNode::reads_little`): it measures, it reads
+/// no row, so a scan asks it without beginning (`Phase`): one that then declines its workers
+/// and is never read (a hash join's outer side over an empty table) isn't begun by asking.
+#[derive(Clone, Copy)]
+struct RangeSize<'a> {
+    start: &'a [u8],
+    end: &'a [u8],
+}
+
+impl RangeSize<'_> {
+    /// Whether it holds the whole of the rows under key prefix `t`.
+    fn covers(&self, t: &[u8]) -> bool {
+        self.start <= t && (self.end.is_empty() || self.end >= prefix_end(t).as_slice())
+    }
+
+    /// Whether the store holds at least `bytes` in it (`Store::range_at_least`).
+    fn at_least(&self, bytes: u64, ctx: &ExecCtx) -> bool {
+        ctx.sess.db.store.range_at_least(self.start, self.end, bytes)
+    }
+}
+
 /// The ranges of a scan that has begun (a field's borrow, so the node's other fields stay free).
 fn ranges_of(phase: &Phase, _: Begun) -> &[(Vec<u8>, Vec<u8>)] {
     match phase {
@@ -3746,6 +3767,12 @@ impl ScanNode {
         }
     }
 
+    /// Its first range, for a size decision (`RangeSize`): doesn't begin it.
+    fn first_range_size(&self) -> Option<RangeSize<'_>> {
+        let (Phase::Bound { ranges, .. } | Phase::Begun(ranges)) = &self.phase;
+        ranges.first().map(|(start, end)| RangeSize { start, end })
+    }
+
     /// Begins the scan, once (`Phase`, `begin_scan`): what reading its ranges' bounds needs.
     fn begin(&mut self, ctx: &ExecCtx) -> Result<Begun> {
         if let Phase::Bound { .. } = self.phase {
@@ -6040,13 +6067,13 @@ impl ScanNode {
     /// (`Store::range_at_least`), against 8 kB pages. (A prepared statement's generic plan
     /// doesn't know its range: pgbench's 100-row ranges of a 3.2 M-row table, and `aid >= $1
     /// ORDER BY aid LIMIT 100`, were cut into chunks for workers, 3-9 M user instructions.)
-    fn reads_little(&self, start: &[u8], end: &[u8], table: Option<&[u8]>, ctx: &ExecCtx) -> bool {
+    fn reads_little(&self, range: RangeSize<'_>, table: Option<&[u8]>, ctx: &ExecCtx) -> bool {
         let rows = self.plan.est.1;
         let fraction = match self.bound {
             Some(n) if rows > n as f64 => n as f64 / rows,
             _ => 1.0,
         };
-        let whole = table.is_some_and(|t| start <= t && (end.is_empty() || end >= prefix_end(t).as_slice()));
+        let whole = table.is_some_and(|t| range.covers(t));
         if whole && fraction >= 1.0 {
             return false;
         }
@@ -6056,7 +6083,7 @@ impl ScanNode {
             return false;
         }
         let bytes = (pages * 8192.0 / fraction).min(u64::MAX as f64) as u64;
-        !ctx.sess.db.store.range_at_least(start, end, bytes)
+        !range.at_least(bytes, ctx)
     }
 
     /// A sequential scan of a big table (its heap not modelled: rows in storage order)
@@ -6194,12 +6221,15 @@ impl ScanNode {
         // are known (else it stays serial). So does any aggregating scan with workers off
         // (`serial`), modelled or not.
         let inline = serial || rows_only || self.nblocks.is_some_and(|n| n < INLINE_MAX_PAGES);
+        // (Decided over the range's size before the scan begins: one that declines here may
+        // never be read.)
+        let table_rows = index_prefix(self.plan.table.oid, 0);
+        if self.first_range_size().is_some_and(|r| self.reads_little(r, Some(&table_rows), ctx)) {
+            return Ok(None);
+        }
         let b = self.begin(ctx)?;
         let p = &self.plan;
         let (start, end) = ranges_of(&self.phase, b)[0].clone();
-        if self.reads_little(&start, &end, Some(&index_prefix(p.table.oid, 0)), ctx) {
-            return Ok(None);
-        }
         // (A heap whose rows only inserts put out of key order, as a COPY puts some in an
         // earlier page's free space: the model names them, and the chunks read keys with those
         // rows moved to their places in heap order (`DisplacedFill`). Else the rows are read
@@ -6439,6 +6469,11 @@ impl ScanNode {
         if serial && vis.is_none() {
             return Ok(None);
         }
+        // (Decided over the range's size before the scan begins: one that declines here may
+        // never be read.)
+        if self.first_range_size().is_some_and(|r| self.reads_little(r, None, ctx)) {
+            return Ok(None);
+        }
         // (Its range's bounds read below: the scan begins, before the transaction is borrowed
         // for the reads, as beginning takes its SSI locks through it.)
         let b = self.begin(ctx)?;
@@ -6452,9 +6487,6 @@ impl ScanNode {
             },
         };
         let (start, end) = ranges_of(&self.phase, b)[0].clone();
-        if self.reads_little(&start, &end, None, ctx) {
-            return Ok(None);
-        }
         // (Inline: the range as one chunk, no seeks for its ends or cuts.)
         let bounds = if serial {
             vec![start, end]
