@@ -543,7 +543,7 @@ struct NotesFor {
 /// history from the tag, or from where it would be made, back to the previous release's tag),
 /// newest first, who landed each, the people whose first one this is, and the changesets that
 /// landed without one. Writers (it's for making a release); nothing is stored.
-async fn generate_notes(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Body(b): Body) -> Result<Json<Value>> {
+async fn generate_notes(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Body(b): Body) -> Result<axum::response::Response> {
     let r = code.writable(&caller, &owner, &repo)?;
     let q: NotesFor = parsed(b)?;
     let tag = q.tag.trim().to_string();
@@ -585,16 +585,20 @@ async fn generate_notes(State(code): S, caller: Caller, Path((owner, repo)): Pat
     // Every pull request that landed as one of these changesets, by its landing.
     let ids: Vec<String> = range.iter().map(|i| cs_id(&i.id)).collect();
     let mut landed: std::collections::HashMap<String, (i64, String, String, Option<String>)> = std::collections::HashMap::new();
+    // A fork's pull request's title is its author's words: the notes then say so (lockdown).
+    let mut outside = false;
     for chunk in ids.chunks(100) {
         let marks = vec!["?"; chunk.len()].join(", ");
         let mut args: Vec<code_sql::Value> = vec![code_sql::Value::Text(r.id.clone())];
         args.extend(chunk.iter().map(|c| code_sql::Value::Text(c.clone())));
-        let rows: Vec<(String, i64, String, String, Option<String>)> = code.db.sql().query(
-            &format!("SELECT landed_as, number, title, author, opened_by FROM changes WHERE repo_id = ? AND state = 'landed' AND landed_as IN ({marks})"),
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(String, i64, String, String, Option<String>, bool)> = code.db.sql().query(
+            &format!("SELECT landed_as, number, title, author, opened_by, trusted FROM changes WHERE repo_id = ? AND state = 'landed' AND landed_as IN ({marks})"),
             args,
-            |a| Ok((a.get(0)?, a.get(1)?, a.get(2)?, a.get(3)?, a.get(4)?)),
+            |a| Ok((a.get(0)?, a.get(1)?, a.get(2)?, a.get(3)?, a.get(4)?, a.get(5)?)),
         )?;
-        for (cs, n, title, author, by) in rows {
+        for (cs, n, title, author, by, trusted) in rows {
+            outside |= !trusted;
             landed.insert(cs, (n, title, author, by));
         }
     }
@@ -653,7 +657,11 @@ async fn generate_notes(State(code): S, caller: Caller, Path((owner, repo)): Pat
     if let Some(p) = &previous {
         body.push_str(&format!("\n**Full changelog**: {p}...{tag}\n"));
     }
-    Ok(Json(json!({ "name": tag, "body": body })))
+    let mut res = axum::response::IntoResponse::into_response(Json(json!({ "name": tag, "body": body })));
+    if outside {
+        res.headers_mut().insert(roll_auth::lockdown::OUTSIDE_HEADER, axum::http::HeaderValue::from_static("true"));
+    }
+    Ok(res)
 }
 
 /// Most watchers one published release tells (the newest to watch first).
