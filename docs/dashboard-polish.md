@@ -1792,7 +1792,7 @@ notes or publish a draft: it had to write the notes itself and couldn't finish w
 - Generated notes quote each landed pull request's title, a fork's too: the notes route marks such
   an answer outside, so lockdown withholds it from an agent as it does a fork's change.
 
-## The inbox, live while it's open (#INBOX_LIVE)
+## The inbox, live while it's open (#2646)
 
 The inbox read its rows when it opened and when the tab came back: something new that arrived
 while you were looking at it didn't show until you left and came back.
