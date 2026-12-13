@@ -583,6 +583,19 @@ impl BackendError {
     }
 }
 
+/// One page of a backend's reseal of what it keeps sealed with the deployment key outside the
+/// control database ([`SandboxBackend::reseal_kept`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeptPage {
+    /// The last entry the page looked at, where the next one starts after; `None`: none was
+    /// left, the pass is done.
+    pub last: Option<String>,
+    /// Sealed again with the current key.
+    pub resealed: u64,
+    /// Opened by no key here (a key dropped too soon): left as it is.
+    pub unopened: u64,
+}
+
 /// A sandbox a backend holds that roll made: its id there, and roll's id it's tagged with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tagged {
@@ -640,6 +653,15 @@ pub trait SandboxBackend: Send + Sync {
     async fn move_account(&self, backend_id: &str, account: &str) -> Result<(), BackendError> {
         let _ = (backend_id, account);
         Ok(())
+    }
+    /// After a deployment-key rotation, one page of what the backend keeps sealed with the
+    /// deployment key outside the control database, after `after` (the last entry a page did),
+    /// sealed again with the current key; each entry replaced only while it's still the one read
+    /// (a write meanwhile wins). `None`: it keeps nothing so. roll code's reseal calls it
+    /// (`src/reseal.rs`), only on a node that seals with the rotation's new key.
+    async fn reseal_kept(&self, after: Option<&str>) -> Result<Option<KeptPage>, BackendError> {
+        let _ = after;
+        Ok(None)
     }
 }
 

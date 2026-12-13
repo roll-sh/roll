@@ -450,6 +450,14 @@ async fn deploy_tree_with(w: &World, name: &str, files: &[(&str, &str)], build: 
     let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": name, "source": {"kind": "upload"}, "build": build, "run": {"memory_mb": 256, "cpu": 0.5} })), "application/json", None).await;
     assert_eq!(st, StatusCode::CREATED, "{svc}");
     let id = svc["id"].as_str().unwrap().to_string();
+    upload_tree(w, &id, files).await;
+    let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None, "application/json", None).await;
+    (id, env["url"].as_str().unwrap().trim_start_matches("http://").split(':').next().unwrap().to_string())
+}
+
+/// `files` uploaded to an upload service's production, as `roll up` sends them, and live: the
+/// deployment.
+async fn upload_tree(w: &World, id: &str, files: &[(&str, &str)]) -> Value {
     let tree = tempfile::tempdir().unwrap();
     for (path, body) in files {
         let p = tree.path().join(path);
@@ -471,9 +479,8 @@ async fn deploy_tree_with(w: &World, name: &str, files: &[(&str, &str)], build: 
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let (_, log) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/deploys/{dep}/logs?tail=200"), None, "application/json", None).await;
-    assert_eq!(d["status"], "active", "{name}: {d}\n{log}");
-    let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None, "application/json", None).await;
-    (id, env["url"].as_str().unwrap().trim_start_matches("http://").split(':').next().unwrap().to_string())
+    assert_eq!(d["status"], "active", "{id}: {d}\n{log}");
+    d
 }
 
 /// Where a redeploy's time went, read off its deployment (its `steps`, `build_steps` and
@@ -712,6 +719,38 @@ async fn a_warm_redeploy_is_measured_and_held_to_a_ceiling() {
     eprintln!("MEASURED a redeploy on a new builder reading roll storage's layers, median of {}: {} (spread {:?} ms)", fresh.len(), fresh_m.line(), spread(&fresh));
     within_ceiling("a warm redeploy on one node", Duration::from_millis(node_m.total as u64), 11_000);
     within_ceiling("a redeploy on a new builder reading roll storage's layers", Duration::from_millis(fresh_m.total as u64), 36_000);
+    assert_eq!(delete_for_good(&w.api, &id).await.0, StatusCode::NO_CONTENT);
+    let _ = apps_control::runtime::docker::docker(&["network", "rm", &apps_control::network_name(&w.project, "production")]).await;
+    w.apps.shutdown().await;
+}
+
+/// A function from the dashboard (README "Functions from the dashboard"): one `index.ts`, built
+/// by the functions builder, answers every path; an edit's upload (Node's `(req, res)` now, and a
+/// second file) is a new version, live in seconds with the layer cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_function_from_one_file_builds_answers_and_an_edit_goes_live() {
+    let Some(w) = docker_world().await else { return };
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "hello-fn", "source": {"kind": "upload", "function": true}, "build": {"builder": "functions"}, "run": {"port": 8080, "memory_mb": 256, "cpu": 0.5} })), "application/json", None).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    upload_tree(&w, &id, &[("index.ts", "export default (req: Request): Response => new Response(`one ${new URL(req.url).pathname}`);\n")]).await;
+    let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None, "application/json", None).await;
+    let host = env["url"].as_str().unwrap().trim_start_matches("http://").split(':').next().unwrap().to_string();
+    let fetch = |path: &'static str| {
+        let req = Request::get(path).header("host", host.as_str()).body(Body::empty()).unwrap();
+        let public = w.public.clone();
+        async move {
+            let resp = public.oneshot(req).await.unwrap();
+            let st = resp.status();
+            (st, String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap())
+        }
+    };
+    assert_eq!(fetch("/any/path").await, (StatusCode::OK, "one /any/path".to_string()));
+    let began = Instant::now();
+    upload_tree(&w, &id, &[("index.js", "const { word } = require('./lib/word.js');\nmodule.exports = (req, res) => res.status(201).send(word);\n"), ("lib/word.js", "exports.word = 'two';\n"), ("package.json", "{\"type\": \"commonjs\"}")]).await;
+    let took = began.elapsed();
+    eprintln!("an edit live in {:.2} s", took.as_secs_f64());
+    assert_eq!(fetch("/").await, (StatusCode::CREATED, "two".to_string()));
     assert_eq!(delete_for_good(&w.api, &id).await.0, StatusCode::NO_CONTENT);
     let _ = apps_control::runtime::docker::docker(&["network", "rm", &apps_control::network_name(&w.project, "production")]).await;
     w.apps.shutdown().await;
@@ -1062,19 +1101,8 @@ async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &s
     };
     let (st, tables) = data("tables", None).await;
     assert!(st == StatusCode::OK && tables["tables"].as_array().unwrap().iter().any(|x| x["name"] == "t"), "{tables}");
-    match template {
-        "mysql" => {
-            let (st, q) = data("query", Some(json!({ "query": "SELECT v, NULL AS n, 'NULL' AS s FROM t\nUNION ALL SELECT 7, NULL, 'x' -- two", "limit": 1 }))).await;
-            assert_eq!((st, &q["columns"], &q["rows"], &q["cut"]), (StatusCode::OK, &json!(["v", "n", "s"]), &json!([["42", null, "NULL"]]), &json!("rows")), "{q}");
-            let (st, e) = data("query", Some(json!({ "query": "WITH x AS (SELECT 1) DELETE FROM t" }))).await;
-            assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("READ ONLY"), "{st}: {e}");
-        }
-        "mongodb" => {
-            let (st, q) = data("query", Some(json!({ "query": r#"{"find": "t", "projection": {"_id": 0}}"# }))).await;
-            assert_eq!((st, &q["columns"], &q["rows"][0]), (StatusCode::OK, &json!(["v"]), &json!([42])), "{q}");
-        }
-        _ => assert_eq!(data("query", Some(json!({ "query": "x" }))).await.0, StatusCode::BAD_REQUEST),
-    }
+    // Queries are off until they run as a read-only account (review 25).
+    assert_eq!(data("query", Some(json!({ "query": "SELECT 1" }))).await.0, StatusCode::SERVICE_UNAVAILABLE);
     // Never on the host's public side: no port of its own, only its private name.
     let (_, e) = call(&w.api, "GET", &env, None, "application/json", None).await;
     assert!(e["url"].is_null() && e["tcp"].is_null(), "{e}");

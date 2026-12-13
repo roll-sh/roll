@@ -64,7 +64,7 @@ impl Apps {
                 Source::Image { image } if template.is_some_and(|t| t.image() == image) => {}
                 Source::Image { image } if template.is_some() => notes.push(format!("{}: made from the {} template, now on {image}: `roll up --all` makes it on the template's image", svc.name, template.map(|t| t.name()).unwrap_or_default())),
                 Source::Image { image } => a.image = Some(image.clone()),
-                Source::Upload => {
+                Source::Upload { .. } => {
                     a.root = Some(".".into());
                     notes.push(format!("{}: uploaded with `roll up`; its root here is this directory (change it to the app's)", svc.name));
                 }

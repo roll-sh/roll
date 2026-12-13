@@ -22,7 +22,7 @@ const LIMITS: roll_fetch::Limits = roll_fetch::Limits { max_bytes: 512 << 20, ma
 
 /// A file named as a secret's (`.env`, a private key, a registry login): never listed or read,
 /// whatever an older client put in a bundle.
-fn secret_name(path: &str) -> bool {
+pub(crate) fn secret_name(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     name == ".env" || name.starts_with(".env.") || name.ends_with(".pem") || name.ends_with(".key") || name.ends_with(".p12") || name.ends_with(".pfx")
         || name.starts_with("id_rsa") || name.starts_with("id_ed25519") || name.starts_with("id_ecdsa")

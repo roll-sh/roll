@@ -1,7 +1,7 @@
 import { HorizonMark } from "@roll/brand";
 import { CloudDownload } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { formatCount } from "@/lib/redis-api";
+import { formatCount } from "@/lib/format-count";
 import { EVERY_OPTIONS, formatSpan, importSourceKind, nosqlApi, type NosqlDb, type NosqlImport } from "@/lib/nosql-api";
 import { ago, Connecting, ErrorNote, input, Panel, primary } from "../ui";
 import { Field, formatTime, POLL_MS, useAction } from "./shared";

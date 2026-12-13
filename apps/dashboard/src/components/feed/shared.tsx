@@ -6,7 +6,7 @@ import { StarButton } from "@/components/repo/star";
 import { codeApi, type Owner, type Repo } from "@/lib/code-api";
 import { languageColor } from "@/lib/language-colors";
 import { mainLanguage } from "@/lib/owner-page";
-import { formatCount } from "@/lib/redis-api";
+import { formatCount } from "@/lib/format-count";
 import { useViewer } from "@/lib/viewer";
 
 const FOLLOW =
