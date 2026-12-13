@@ -156,6 +156,7 @@ fn reads() -> Vec<(&'static str, String)> {
     vec![
         repo(""),
         repo("/refs"),
+        repo("/clone-snapshot"),
         repo("/releases"),
         repo("/landings"),
         repo("/tree/main"),

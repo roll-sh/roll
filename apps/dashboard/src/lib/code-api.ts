@@ -387,6 +387,21 @@ export interface RepoSettings {
   topics?: string[];
 }
 
+interface CloneFile {
+  url: string;
+  bytes: number;
+  sha256: string;
+}
+
+export interface CloneSnapshot {
+  generation: string;
+  default_branch: string;
+  head: string;
+  hash: string;
+  pack: CloneFile;
+  idx: CloneFile;
+}
+
 export interface Ref {
   name: string;
   changeset: string;
@@ -2127,6 +2142,7 @@ export function createCodeApi(
     /** Moves the repo to another owner the caller manages (an org, docs/orgs.md); its old URL redirects. */
     transferRepo: (repo: string, owner: string) => call<Repo>("POST", `${rp(repo)}/transfer`, { owner }),
 
+    cloneSnapshot: (repo: string) => call<CloneSnapshot | null>("GET", `${rp(repo)}/clone-snapshot`),
     refs: (repo: string) => call<Ref[]>("GET", `${rp(repo)}/refs`),
     tree: (repo: string, rev: string, path = "") => call<Tree>("GET", `${rp(repo)}/tree/${enc(rev)}/${filePath(path)}`),
     /** Raw file bytes; fetch it directly or link to it. */
