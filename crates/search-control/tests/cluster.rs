@@ -149,7 +149,7 @@ async fn gate(axum::extract::State(events): axum::extract::State<Arc<Events>>, m
     }
     if let Some(who) = req.headers().get("x-test-as").and_then(|v| v.to_str().ok()).map(str::to_string) {
         req.extensions_mut().insert(roll_auth::Operator);
-        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who, admin: true, code_owner: None, session: "ses_test".into() });
+        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who, admin: true, code_owner: None, fresh_until: 0, session: "ses_test".into() });
     }
     req.extensions_mut().insert(roll_auth::AuditTo::new(events));
     next.run(req).await

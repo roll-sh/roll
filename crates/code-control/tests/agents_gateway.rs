@@ -859,7 +859,7 @@ async fn as_person(a: &App, user: &str, id: &str, method: &str, path: &str, body
         .header("content-type", "application/json")
         .body(axum::body::Body::from(body.map(|b| b.to_string()).unwrap_or_default()))
         .unwrap();
-    req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{user}"), handle: user.into(), admin: false, code_owner: Some(id.into()), session: format!("ses_{user}") });
+    req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{user}"), handle: user.into(), admin: false, code_owner: Some(id.into()), fresh_until: 0, session: format!("ses_{user}") });
     let r = a.send(req).await;
     let s = r.status();
     let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();

@@ -766,6 +766,7 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     tell_decoys(&access, secrets.clone());
     tell_elevations(&access, secrets.clone());
     cap_token_lifetimes(&access, secrets.clone());
+    step_up_grants(&access, secrets.clone());
     // ACME's http-01 and dns-01 checks: public addresses only, as webhooks.
     secrets.set_acme_checks(Arc::new(acme::Checks::new(allow_private)));
     // Publicly trusted certificates: the edge's ACME client, over a guarded client, dns-01 through
@@ -847,6 +848,13 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
         }
     });
     Ok(secrets)
+}
+
+/// roll secrets' step-up (docs/secrets.md, "Step-up"): a session makes or changes a roll-access
+/// grant that could reveal where it's asked for only while the session is fresh.
+fn step_up_grants(access: &roll_access::Access, secrets: Arc<Secrets>) {
+    let reach: roll_access::StepUpReach = Box::new(move |rules| secrets.step_up_reached(rules));
+    let _ = access.step_up_reach.set(reach);
 }
 
 /// roll secrets' policy caps the lifetime of roll-access tokens with a secrets rule (or every
@@ -4127,7 +4135,7 @@ fn for_code(e: Error) -> code_control::Error {
     match e {
         Error::BadRequest(m) => C::Invalid(m),
         Error::Unauthorized(_) => C::Unauthorized,
-        Error::Forbidden(m) | Error::MakerUnreachable(m) | Error::NeedsSession(m) => C::Forbidden(m),
+        Error::Forbidden(m) | Error::MakerUnreachable(m) | Error::NeedsSession(m) | Error::StepUpRequired(m) => C::Forbidden(m),
         // "no environment staging" reads "environment staging not found".
         Error::NotFound(m) => C::NotFound(m.strip_prefix("no ").map(str::to_string).unwrap_or(m)),
         Error::Conflict("no_project", m) => C::Unprocessable(m),

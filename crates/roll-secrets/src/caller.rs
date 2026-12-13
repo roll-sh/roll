@@ -94,9 +94,11 @@ impl Secrets {
         if let Some(g) = grant {
             let grants = self.grant_grants(g)?;
             // A person's session (docs/members.md): the person, by their memberships' rules.
+            // Its freshness is the session's, as the gate resolved it with this request.
             if g.kind == roll_auth::GrantKind::Session {
+                let fresh_until = user.map_or(0, |u| u.fresh_until);
                 let user = g.user.as_deref().or(user.map(|u| u.user.as_str())).unwrap_or_default();
-                return Ok(Caller::person(user, grants));
+                return Ok(Caller::person(user, grants).with_step_up(fresh_until, self.needs_step_up()));
             }
             // A workload token an identity's login got is that identity in the audit log, and
             // reads as one: never past a freeze, whatever its rules.
@@ -114,7 +116,7 @@ impl Secrets {
         // token would be, but what it makes is theirs (`Caller::maker`): it acts only while they're
         // still an admin or a member who may.
         if let Some(u) = user {
-            return self.person_caller(&u.user, u.admin);
+            return Ok(self.person_caller(&u.user, u.admin)?.with_step_up(u.fresh_until, self.needs_step_up()));
         }
         if self.open || operator {
             return Ok(Caller::operator());
@@ -251,6 +253,64 @@ impl Secrets {
             Some(g) => g.try_grant(id).map_err(|e| Error::Internal(format!("looking up a token: {e}"))),
             None => Ok(None),
         }
+    }
+
+    /// Which environments ask a person's session for a recent proof (docs/secrets.md, "Step-up"):
+    /// a protected one whose protection says `step_up`, or every protected one under roll secrets'
+    /// policy's `step_up_protected`. `None` asks about any of the project's. Read on every check,
+    /// never cached; a lookup that fails counts as asking (the refusal says to confirm, which is
+    /// never a value).
+    pub(crate) fn needs_step_up(&self) -> crate::access::NeedsStepUp {
+        let db = self.db.clone();
+        Arc::new(move |project, env| {
+            db.read(|c| {
+                let floor = crate::guardrails::read(c)?.step_up_protected;
+                let found = match env {
+                    Some(e) => c
+                        .query_row("SELECT protected, COALESCE(step_up, 0) FROM environments WHERE project_id = ? AND slug = ?", [project, e], |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, i64>(1)? != 0)))
+                        .optional()?
+                        .is_some_and(|(protected, own)| protected && (own || floor)),
+                    None => c
+                        .query_row("SELECT 1 FROM environments WHERE project_id = ? AND protected = 1 AND (COALESCE(step_up, 0) = 1 OR ? = 1) LIMIT 1", code_sql::params![project, floor as i64], |_| Ok(()))
+                        .optional()?
+                        .is_some(),
+                };
+                Ok::<_, Error>(found)
+            })
+            .unwrap_or(true)
+        })
+    }
+
+    /// Whether a grant with `rules` could reveal anything in an environment that asks a session for
+    /// a recent proof ([`Secrets::needs_step_up`]): roll-access asks before a session makes or
+    /// changes such a grant (`Access::step_up_for`). Each rule is asked alone over the whole of each
+    /// such environment (its folders, keys and hours left out, a deny elsewhere ignored), and only
+    /// an `allow` counts: an `ask` puts each use to a person, whose approval there takes a fresh
+    /// second factor (docs/permissions.md). A lookup that fails counts as reaching one.
+    pub fn step_up_reached(&self, rules: &roll_auth::scope::Scope) -> bool {
+        use roll_auth::scope;
+        let reveals: Vec<scope::Rule> = rules
+            .0
+            .iter()
+            .filter(|r| (r.product == "secrets" || r.product == "*") && !r.unprotected)
+            .map(|r| scope::Rule { paths: None, keys: None, hours: None, quota: None, ..r.clone() })
+            .collect();
+        if reveals.is_empty() {
+            return false;
+        }
+        let envs = self.db.read(|c| {
+            let floor = crate::guardrails::read(c)?.step_up_protected;
+            Ok::<_, Error>(c.query(
+                "SELECT project_id, slug FROM environments WHERE protected = 1 AND forgotten_at IS NULL AND (COALESCE(step_up, 0) = 1 OR ? = 1)",
+                code_sql::params![floor as i64],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )?)
+        });
+        let Ok(envs) = envs else { return true };
+        envs.iter().any(|(project, env)| {
+            let at = scope::Target::One(scope::Resource { product: "secrets".into(), id: Some(project.clone()), project: Some(project.clone()), environment: Some(env.clone()), protected: Some(true), ..Default::default() });
+            reveals.iter().any(|r| scope::Scope(vec![r.clone()]).outcome(&at, scope::Action::Reveal) == scope::Outcome::Allow)
+        })
     }
 
     /// Which environments are protected (a protection policy), for rules that leave them out.

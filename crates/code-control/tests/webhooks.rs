@@ -1817,7 +1817,7 @@ async fn signed_in(a: &App, owner: &str, method: &str, path: &str, body: Option<
         .header("content-type", "application/json")
         .body(axum::body::Body::from(body.map(|b| b.to_string()).unwrap_or_default()))
         .unwrap();
-    req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{owner}"), handle: owner.into(), admin: false, code_owner: Some(owner.into()), session: "ses_1".into() });
+    req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{owner}"), handle: owner.into(), admin: false, code_owner: Some(owner.into()), fresh_until: 0, session: "ses_1".into() });
     let r = a.send(req).await;
     let s = r.status();
     let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();

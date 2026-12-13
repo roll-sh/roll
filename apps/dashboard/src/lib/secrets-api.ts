@@ -13,6 +13,7 @@ import { withSession } from "./code-token";
 import { grantFor, tokenOf } from "./secrets-tokens";
 import { apiHeaders, onApiStatus, apiUrl } from "./roll-api";
 import { startEarly } from "./prefetch";
+import { withReauth } from "./reauth";
 import { earlyKey, req, SecretsError, send } from "./secrets-call";
 
 /** The API's shapes live in the `@roll/secrets` package, shared with services. */
@@ -49,8 +50,13 @@ export function qs(q: Record<string, string | number | boolean | undefined | nul
   return parts.length ? `?${parts.join("&")}` : "";
 }
 
-/** A route that answers a file (an export): its text, or the API's error. */
-async function text(url: string): Promise<string> {
+/** A route that answers a file (an export): its text, or the API's error. A protected
+ *  environment's step-up asks the person to confirm it's them, then it's asked once more. */
+function text(url: string): Promise<string> {
+  return withReauth(() => textOnce(url));
+}
+
+async function textOnce(url: string): Promise<string> {
   const res = await fetch(apiUrl(url), withSession({ headers: apiHeaders(), cache: "no-store" }));
   onApiStatus(res.status);
   const body = await res.text();
@@ -88,7 +94,7 @@ export function secretsApi(project: string) {
     /** What deleting `env` would do: its secrets, the window, whether it needs a confirm or a change request, and what breaks. */
     environmentDeletion: (env: string) => req<EnvironmentDeletion>("GET", `${E(env)}/deletion`),
     /** `notify_url`: where opened change requests are announced (null stops it, absent keeps it). */
-    policy: (env: string, p: { protected: boolean; approvals?: number; approvers?: string[]; notify_url?: string | null; approval_ttl_days?: number | null; bypass?: string[] | null }) => req<Environment>("PUT", `${E(env)}/policy`, p),
+    policy: (env: string, p: { protected: boolean; approvals?: number; approvers?: string[]; notify_url?: string | null; approval_ttl_days?: number | null; bypass?: string[] | null; step_up?: boolean }) => req<Environment>("PUT", `${E(env)}/policy`, p),
     folderPolicies: (env: string) => req<FolderPolicy[]>("GET", `${E(env)}/folder-policies`),
     setFolderPolicy: (env: string, path: string, p: { approvals?: number; approvers?: string[]; approval_ttl_days?: number } = {}) => req<FolderPolicy>("PUT", `${E(env)}/folder-policies${qs({ path })}`, p),
     deleteFolderPolicy: (env: string, path: string) => req<null>("DELETE", `${E(env)}/folder-policies${qs({ path })}`),

@@ -513,7 +513,7 @@ async fn an_orgs_roles_reach_its_repos_per_request_and_a_repo_moves_in() {
             .header("content-type", "application/json")
             .body(axum::body::Body::from(body.map(|b| b.to_string()).unwrap_or_default()))
             .unwrap();
-        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{user}"), handle: user.into(), admin: false, code_owner: Some(owner), session: format!("ses_{user}") });
+        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{user}"), handle: user.into(), admin: false, code_owner: Some(owner), fresh_until: 0, session: format!("ses_{user}") });
         let a = &a;
         async move {
             let r = a.send(req).await;
@@ -1050,7 +1050,7 @@ async fn an_orgs_page_names_only_the_members_who_chose_to_be_named() {
     let page = |who: Option<(&'static str, String)>, owner: &'static str| {
         let mut req = axum::http::Request::builder().uri(format!("/v1/code/owners/{owner}/profile")).body(axum::body::Body::empty()).unwrap();
         if let Some((user, code_owner)) = who {
-            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{user}"), handle: user.into(), admin: false, code_owner: Some(code_owner), session: format!("ses_{user}") });
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{user}"), handle: user.into(), admin: false, code_owner: Some(code_owner), fresh_until: 0, session: format!("ses_{user}") });
         }
         let a = &a;
         async move {
