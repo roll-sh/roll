@@ -6,6 +6,9 @@
 //! `--search-only` leave just one. A product
 //! that's off binds no port, starts no background work, and its HTTP routes answer 404 saying
 //! so ([`Products::off_routes`]); with Postgres off rolld never runs `docker` for computes.
+//!
+//! `rolld --eval` (`crate::eval`) runs none of them: roll secrets and roll-access are always on and
+//! need no product, so an evaluation node is just those two, and takes no switch.
 
 use axum::Json;
 use axum::http::StatusCode;
@@ -91,6 +94,8 @@ pub struct Switches {
     pub queues_only: bool,
     pub nosql_only: bool,
     pub search_only: bool,
+    /// `--eval`: no product, and no switch may name one.
+    pub eval: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +107,11 @@ impl Products {
     }
 
     pub fn resolve(s: Switches) -> anyhow::Result<Products> {
+        if s.eval {
+            let named = s.products.is_some() || s.no_storage || s.no_queues || s.no_nosql || s.no_search || s.code_only || s.queues_only || s.nosql_only || s.search_only;
+            anyhow::ensure!(!named, "--eval runs roll secrets and access alone: unset ROLL_PRODUCTS (--products) and the --no-<product> and --<product>-only switches");
+            return Ok(Products(0));
+        }
         let only: Vec<Product> = [(s.code_only, Product::Code), (s.queues_only, Product::Queues), (s.nosql_only, Product::Nosql), (s.search_only, Product::Search)].into_iter().filter(|(on, _)| *on).map(|(_, p)| p).collect();
         anyhow::ensure!(only.len() <= 1, "--code-only, --queues-only, --nosql-only and --search-only can't be combined: use ROLL_PRODUCTS={}", only.iter().map(|p| p.name()).collect::<Vec<_>>().join(","));
         let mut set = match (&s.products, only.first()) {
@@ -205,6 +215,9 @@ mod tests {
         assert!(resolve(Switches { code_only: true, queues_only: true, ..Default::default() }).is_err());
         assert!(resolve(Switches { code_only: true, products: Some(vec![Product::Code]), ..Default::default() }).is_err());
         assert!(resolve(Switches { products: Some(vec![Product::Queues]), no_queues: true, ..Default::default() }).is_err(), "nothing left");
+        assert_eq!(resolve(Switches { eval: true, ..Default::default() }).unwrap(), "", "secrets and access need no product");
+        assert!(resolve(Switches { eval: true, products: Some(vec![Product::Tasks]), ..Default::default() }).is_err());
+        assert!(resolve(Switches { eval: true, no_storage: true, ..Default::default() }).is_err());
     }
 
     #[test]
