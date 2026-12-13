@@ -3214,23 +3214,15 @@ async fn a_template_databases_rows_are_read_in_its_instance_and_cut_at_the_limit
         }
         s + "</resultset>\n"
     };
-    let answer = |out: String| vec![("mysql -uroot".to_string(), apps_control::runtime::ExecOutput { code: Some(0), stdout: out.into_bytes(), stderr: b"roll-exit 0\n".to_vec(), truncated: false })];
-    *w.fake.exec_answers.lock() = answer(xml(&[&[("database", Some("app")), ("name", Some("users")), ("kind", Some("BASE TABLE")), ("rows", Some("3"))]]));
+    let out = xml(&[&[("database", Some("app")), ("name", Some("users")), ("kind", Some("BASE TABLE")), ("rows", Some("3"))]]);
+    *w.fake.exec_answers.lock() = vec![("mysql -uroot".to_string(), apps_control::runtime::ExecOutput { code: Some(0), stdout: out.into_bytes(), stderr: b"roll-exit 0\n".to_vec(), truncated: false })];
     let (st, t) = call(&w.api, "GET", &format!("{base}/tables"), None).await;
     assert_eq!((st, &t["tables"]), (StatusCode::OK, &json!([{ "database": "app", "name": "users", "kind": "table", "rows": 3 }])), "{t}");
-    *w.fake.exec_answers.lock() = answer(xml(&[&[("id", Some("1")), ("note", None)], &[("id", Some("2")), ("note", Some("NULL"))], &[("id", Some("3")), ("note", Some("x"))]]));
-    let (st, q) = call(&w.api, "POST", &format!("{base}/query"), Some(json!({ "query": "SELECT * FROM users WHERE note <> 'hunter2';", "limit": 2 }))).await;
-    assert_eq!(st, StatusCode::OK, "{q}");
-    assert_eq!((&q["columns"], &q["rows"], &q["cut"]), (&json!(["id", "note"]), &json!([["1", null], ["2", "NULL"]]), &json!("rows")), "{q}");
-    let (_, command, env) = w.fake.commands_env.lock().last().cloned().unwrap();
-    let sent = env.iter().find(|(k, _)| k == "ROLL_QUERY").map(|(_, v)| v.clone());
-    assert_eq!(sent.as_deref(), Some("SELECT * FROM users WHERE note <> 'hunter2'\\012"), "on one line, for printf '%b'");
-    assert!(command.contains("READ ONLY") && !command.contains("hunter2"), "{command}");
-    // A write never reaches the server.
+    // Queries are off until they run as a read-only account (review 25): refused, nothing runs.
     let before = w.fake.commands_env.lock().len();
-    for query in ["DELETE FROM users", "SELECT 1; DROP TABLE users"] {
+    for query in ["SELECT * FROM users", "SELECT 1 --\u{1} ;DROP DATABASE app;"] {
         let (st, e) = call(&w.api, "POST", &format!("{base}/query"), Some(json!({ "query": query }))).await;
-        assert_eq!(st, StatusCode::BAD_REQUEST, "{query}: {e}");
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{query}: {e}");
     }
     assert_eq!(w.fake.commands_env.lock().len(), before);
 }
