@@ -20,6 +20,12 @@ while sleep 10; do
   git checkout --detach -f FETCH_HEAD
   git clean -fdx
   sha=$(git rev-parse HEAD)
+  # The builder runs main's copy of its scripts: main is all it ever builds.
+  updated=0
+  for f in deploy/cloud/builder/run.sh deploy/cloud/cross-build.sh deploy/cloud/builder/publish.sh; do
+    [[ -f $f ]] && ! cmp -s "$f" "../${f##*/}" && cp "$f" "../${f##*/}" && updated=1
+  done
+  (( updated )) && cd .. && exec bash run.sh
   mkdir -p ../target
   if (( $(du -sm ../target | cut -f1) > 81920 || $(df -Pm .. | awk 'END {print $4}') < 16384 )); then
     rm -rf ../target
@@ -27,7 +33,8 @@ while sleep 10; do
   fi
   date -u
   time timeout 3600 bash ../cross-build.sh
-  [[ $(head_sha) == "$sha" ]] || continue
+  # Published even when main moved on: a deploy may be waiting for this commit, and a deploy of
+  # an older commit takes a newer one's image (deploy.sh newer_image).
   if [[ -s /root/.aws/credentials && -f deploy/cloud/builder/run.sh ]]; then
     timeout 1800 bash ../publish.sh "$sha"
   fi
