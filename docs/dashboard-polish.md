@@ -1564,7 +1564,7 @@ deleting): a dropped upload or a crash leaves a row, which the repo's next uploa
 object after an hour, never an object no row names. Two uploads of one name no longer both store
 their bytes before one loses (#2584).
 
-## Release files: links that stay, resumes and a checksum (#ASSET_DL)
+## Release files: links that stay, resumes and a checksum (#2587)
 
 GitHub's release files have a link that never changes (`/releases/download/<tag>/<name>`, and
 `/releases/latest/download/<name>` for whatever is newest), a SHA-256 beside each one, and
