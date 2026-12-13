@@ -3,7 +3,8 @@
 # (.github/workflows/deploy.yml) runs it; so can you, with AWS credentials for the stack.
 #
 #   deploy.sh plan            CI only: look up both linked binaries before installing build tools
-#   deploy.sh build           build and smoke-test arm64 binaries on arm64 or x86_64 Linux
+#   deploy.sh build           build rolld and roll-fetch here (an arm64 Linux host), with the
+#                             compiler cache in the stack's build cache bucket, for `push`
 #   deploy.sh push [tag]      build the image for linux/arm64 and push it to ECR (default tag:
 #                             the commit; skipped if it's there already, and a commit that changed
 #                             nothing the image is built from gets the last image that did), then
@@ -88,6 +89,7 @@ outputs() {
   SUPPLIED=$(out SuppliedSecrets)
   NODE_LOGS=$(out NodeLogGroup)
   BUCKET=$(out DataBucket)
+  BUILD_CACHE=$(out BuildCacheBucket)
   [ -n "$CLUSTER" ] && [ -n "$REPO" ] || die "stack $STACK has no outputs (is it created?)"
 }
 
@@ -680,60 +682,11 @@ swap_back() {
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 PREBUILT=$ROOT/deploy/cloud/.prebuilt
 
-# The same fleet profile on both paths. Keep the host tools native, including
-# proc macros and libclang. Cross GCC supplies the target headers and glibc.
-compile_fleet() {
-  local target=aarch64-unknown-linux-gnu dir=${CARGO_TARGET_DIR:-$ROOT/target}
-  local strip_tool=strip args=() emulator=()
-  export LC_ALL=C
-  [[ $dir == /* ]] || dir="$ROOT/$dir"
-  case "$(uname -s)/$(uname -m)" in
-    Linux/aarch64)
-      export CARGO_INCREMENTAL=0 RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-fuse-ld=mold"
-      ;;
-    Linux/x86_64)
-      args=(--target "$target")
-      dir="$dir/$target"
-      strip_tool=aarch64-linux-gnu-strip
-      emulator=(qemu-aarch64 -L /usr/aarch64-linux-gnu)
-      export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
-      export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"
-      export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
-      export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
-      export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
-      export BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu="--target=aarch64-linux-gnu -isystem /usr/aarch64-linux-gnu/include"
-      # Cargo incrementally builds workspace crates. sccache can reuse the
-      # non-incremental dependencies even after a target directory cleanup.
-      export CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-1}
-      export RUSTC_WRAPPER=sccache SCCACHE_CACHE_SIZE=8G
-      export SCCACHE_DIR=${SCCACHE_DIR:-$HOME/fleet-sccache}
-      ;;
-    *) die "build requires arm64 or x86_64 Linux" ;;
-  esac
-  rm -rf "$PREBUILT"
-  log "building rolld and roll-fetch (fleet profile)"
-  (cd "$ROOT" && cargo build --locked "${args[@]}" --profile fleet -p rolld --bin rolld -p roll-fetch --bin roll-fetch)
-  local stage=$PREBUILT/stage
-  mkdir -p "$stage"
-  local bin
-  for bin in rolld roll-fetch; do
-    "$strip_tool" --strip-debug -o "$stage/$bin" "$dir/fleet/$bin"
-    chmod 755 "$stage/$bin"
-    # Both runtime bases are Debian trixie (glibc 2.41). Check every
-    # requirement, including a future incompatible toolchain upgrade.
-    readelf -h "$stage/$bin" | grep -q 'Machine:.*AArch64' || die "$bin is not arm64"
-    readelf --version-info "$stage/$bin" | awk -F 'GLIBC_' '
-      /Name: GLIBC_/ { split($2, v, "."); if (v[1]+0 > 2 || (v[1]+0 == 2 && v[2]+0 > 41)) bad=1 }
-      END { exit bad }
-    ' || die "$bin needs a newer glibc than trixie"
-    log "built: $(du -h "$stage/$bin" | cut -f1) $bin; needs $(readelf -d "$stage/$bin" | awk '/NEEDED/ { gsub(/[][]/, "", $5); printf "%s ", $5 }')"
-  done
-  "${emulator[@]}" "$stage/rolld" --version
-  "${emulator[@]}" "$stage/roll-fetch" deadline 0
-  mv "$stage/rolld" "$stage/roll-fetch" "$PREBUILT/"
-  rmdir "$stage"
-}
-
+# rolld and roll-fetch for the image, built outside Docker so the compiler cache (sccache, objects
+# in s3://<BuildCacheBucket>/sccache/) carries every crate a commit didn't change from the last
+# build: a build compiles what changed and what depends on it, then links. The image's
+# `rolld-prebuilt` stage takes them (Dockerfile). Linked with mold. Needs an arm64 Linux host with
+# Rust, libclang, mold and sccache (the deploy workflow's build job sets them up).
 cmd_build() {
   outputs
   local tag
@@ -742,7 +695,26 @@ cmd_build() {
     log "an image of $tag's build inputs is in ECR already: nothing to build"
     return 0
   fi
-  compile_fleet
+  [ "$(uname -s)/$(uname -m)" = Linux/aarch64 ] || die "build runs on an arm64 Linux host (the fleet's); elsewhere push builds in Docker"
+  if command -v sccache >/dev/null && [ -n "$BUILD_CACHE" ]; then
+    export RUSTC_WRAPPER=sccache SCCACHE_BUCKET=$BUILD_CACHE SCCACHE_REGION=$AWS_REGION SCCACHE_S3_KEY_PREFIX=sccache/
+    # The cache unreachable: compile without it, never fail the build.
+    export SCCACHE_IGNORE_SERVER_IO_ERROR=1
+    sccache --stop-server >/dev/null 2>&1 || true
+    sccache --start-server
+  else
+    log "no compiler cache (sccache, or the stack's BuildCacheBucket, is missing): building everything"
+  fi
+  export CARGO_INCREMENTAL=0 RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-fuse-ld=mold"
+  local jobs=()
+  [ -z "${CARGO_BUILD_JOBS:-}" ] || jobs=(-j "$CARGO_BUILD_JOBS")
+  log "building rolld and roll-fetch (fleet profile)"
+  (cd "$ROOT" && cargo build --locked "${jobs[@]}" --profile fleet -p rolld --bin rolld -p roll-fetch --bin roll-fetch)
+  [ -z "${RUSTC_WRAPPER:-}" ] || sccache --show-stats >&2 || true
+  rm -rf "$PREBUILT" && mkdir -p "$PREBUILT"
+  cp "$ROOT/target/fleet/rolld" "$ROOT/target/fleet/roll-fetch" "$PREBUILT/"
+  strip --strip-debug "$PREBUILT/rolld" "$PREBUILT/roll-fetch"
+  log "built: $(du -h "$PREBUILT/rolld" | cut -f1) rolld; needs $(readelf -d "$PREBUILT/rolld" | awk '/NEEDED/ { gsub(/[][]/, "", $5); printf "%s ", $5 }')"
 }
 
 # ── push ──
@@ -763,7 +735,7 @@ tag_image() {
 
 digest_of() { aws ecr describe-images --repository-name "${REPO#*/}" --image-ids "imageTag=$1" --query 'imageDetails[0].imageDigest' --output text 2>/dev/null; }
 
-# On a disposable runner an extra immutable tag on each
+# sccache doesn't cache the final binary crate. An extra immutable tag on each
 # existing image lets a web-only build copy the two executables by digest. ECR
 # expires them with their images. Never seed this cache from a local checkout.
 fleet_key() {
@@ -778,24 +750,42 @@ fleet_key() {
   } | sha256 | cut -d' ' -f1
 }
 
+# The push timestamp includes time spent queued for a hosted runner.
+wait_for_roll_ci() {
+  local tag=$1 pushed=${ROLL_CI_PUSHED_AT:-} now deadline
+  [[ $pushed =~ ^[1-9][0-9]{9}$ ]] || return 1
+  now=$(date +%s)
+  (( pushed <= now )) || return 1
+  deadline=$((pushed + 720))
+  while :; do
+    if AWS_MAX_ATTEMPTS=1 image_exists "ci-$tag" &&
+       { image_exists "fetch-$tag" || tag_image "ci-fetch-$tag" "fetch-$tag"; } &&
+       tag_image "ci-$tag" "$tag"; then
+      log "roll CI published $tag"
+      return 0
+    fi
+    now=$(date +%s)
+    (( now < deadline )) || break
+    sleep "$(( deadline - now < 15 ? deadline - now : 15 ))"
+  done
+  log "roll CI image unavailable, building on GitHub"
+  return 1
+}
+
 cmd_plan() {
   local tag key rolld fetch
   tag=$(default_tag)
   [ "${GITHUB_ACTIONS:-}" = true ] && [ "${GITHUB_SHA:-}" = "$tag" ] ||
     die "plan requires an Actions checkout of GITHUB_SHA"
   outputs
-  if image_exists "$tag" || image_exists "inputs-$(inputs_of "$tag")"; then
+  if image_exists "$tag" || image_exists "inputs-$(inputs_of "$tag")" || wait_for_roll_ci "$tag"; then
     echo build=false
     echo reuse=true
     return
   fi
   key=$(fleet_key) || return 1
   echo "key=$key"
-  # The persistent builder keeps both executables locally. Never import or
-  # publish the hosted runner's binary cache from there.
-  if [[ ${RUNNER_ENVIRONMENT:-} == self-hosted ]]; then
-    echo build=true
-  elif rolld=$(digest_of "rust-$key") && [[ $rolld =~ ^sha256:[0-9a-f]{64}$ ]] &&
+  if rolld=$(digest_of "rust-$key") && [[ $rolld =~ ^sha256:[0-9a-f]{64}$ ]] &&
      fetch=$(digest_of "fetch-rust-$key") && [[ $fetch =~ ^sha256:[0-9a-f]{64}$ ]]; then
     log "matching fleet binaries in ECR, skipping Rust compilation and linking"
     printf 'build=false\nrolld=%s\nfetch=%s\n' "$rolld" "$fetch"
@@ -834,16 +824,8 @@ cmd_push() {
     return 0
   fi
   ecr_login
-  # machined's VM has no Docker bridge. Reuse its named BuildKit container
-  # and give build steps the VM's network for apt and pnpm.
-  local network=()
-  if [[ ${RUNNER_ENVIRONMENT:-} == self-hosted ]]; then
-    docker buildx inspect roll-cloud >/dev/null 2>&1 ||
-      docker buildx create --name roll-cloud --driver docker-container --driver-opt network=host \
-        --buildkitd-flags '--allow-insecure-entitlement network.host' >/dev/null
-    BUILDER=(--builder roll-cloud)
-    network=(--network host --allow network.host)
-  elif [ "$(docker buildx inspect 2>/dev/null | awk '/^Driver:/ { print $2; exit }')" = docker ]; then
+  # Registry caches need BuildKit in a container (the workflow's setup-buildx-action makes one).
+  if [ "$(docker buildx inspect 2>/dev/null | awk '/^Driver:/ { print $2; exit }')" = docker ]; then
     docker buildx inspect roll-cloud >/dev/null 2>&1 || docker buildx create --name roll-cloud --driver docker-container >/dev/null
     BUILDER=(--builder roll-cloud)
   fi
@@ -879,7 +861,7 @@ cmd_push() {
     log "no dashboard-assets image yet: this build carries its own assets only"
   fi
   log "building $REPO:$tag (linux/arm64)"
-  docker buildx build "${BUILDER[@]}" "${network[@]}" "${jobs[@]}" "${history[@]}" "${stage[@]}" --platform linux/arm64 \
+  docker buildx build "${BUILDER[@]}" "${jobs[@]}" "${history[@]}" "${stage[@]}" --platform linux/arm64 \
     -f "$root/deploy/cloud/Dockerfile" \
     --build-arg "ROLL_COMMIT=$tag" --build-arg "ROLL_COMMITTED_AT=$made" \
     --label "org.opencontainers.image.revision=$tag" \
@@ -895,23 +877,25 @@ cmd_push() {
   assets_pid=$!
   # roll-fetch, beside customer code in isolated tasks (the runner templates use fetch-<tag>);
   # its layers come from the build above.
-  docker buildx build "${BUILDER[@]}" "${network[@]}" "${jobs[@]}" "${stage[@]}" --platform linux/arm64 \
-    -f "$root/deploy/cloud/Dockerfile" --target fetch \
-    --label "org.opencontainers.image.revision=$tag" \
-    -t "$REPO:fetch-$tag" -t "$REPO:fetch-$key" --push "$root" &
-  fetch_pid=$!
-  wait "$fetch_pid" || rc=1
+  if ! image_exists "fetch-$tag"; then
+    docker buildx build "${BUILDER[@]}" "${jobs[@]}" "${stage[@]}" --platform linux/arm64 \
+      -f "$root/deploy/cloud/Dockerfile" --target fetch \
+      --label "org.opencontainers.image.revision=$tag" \
+      -t "$REPO:fetch-$tag" -t "$REPO:fetch-$key" --push "$root" &
+    fetch_pid=$!
+    wait "$fetch_pid" || rc=1
+  fi
   wait "$assets_pid" || rc=1
   wait "$release_pid" || log "release preparation failed (the deploy will retry)"
   (( rc == 0 )) || die "fetch image or dashboard asset upload failed"
   log "pushed $REPO:fetch-$tag"
-  if [[ ${RUNNER_ENVIRONMENT:-} != self-hosted && -n ${FLEET_KEY:-} && -z ${FLEET_ROLLD:-} ]]; then
+  if [ -n "${FLEET_KEY:-}" ] && [ -z "${FLEET_ROLLD:-}" ]; then
     tag_image "$tag" "rust-$FLEET_KEY" || log "couldn't cache rolld"
     tag_image "fetch-$tag" "fetch-rust-$FLEET_KEY" || log "couldn't cache roll-fetch"
   fi
   # The assets this image carries, for the next build to carry forward. Only after the image is
   # pushed: a build that failed never drops the last builds' assets.
-  docker buildx build "${BUILDER[@]}" "${network[@]}" "${jobs[@]}" "${history[@]}" --platform linux/arm64 \
+  docker buildx build "${BUILDER[@]}" "${jobs[@]}" "${history[@]}" --platform linux/arm64 \
     -f "$root/deploy/cloud/Dockerfile" --target dashboard-assets \
     --build-arg "ROLL_COMMIT=$tag" \
     -t "$CACHE:dashboard-assets" --push "$root"
@@ -1641,7 +1625,7 @@ cmd_diagnose() {
 cmd_aws-cli() {
   if ! command -v aws >/dev/null; then
     local tmp=${RUNNER_TEMP:-/tmp}
-    curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip" -o "$tmp/awscli.zip"
+    curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-aarch64.zip -o "$tmp/awscli.zip"
     unzip -q "$tmp/awscli.zip" -d "$tmp"
     sudo "$tmp/aws/install"
   fi

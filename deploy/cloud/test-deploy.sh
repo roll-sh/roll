@@ -3,36 +3,6 @@
 set -euo pipefail
 # shellcheck source=deploy/cloud/deploy.sh
 source "$(dirname "$0")/deploy.sh"
-# The scheduler can only choose a group restricted to this workflow on main.
-(
-  export GITHUB_REPOSITORY=roll-sh/roll GITHUB_REF=refs/heads/main GITHUB_EVENT_NAME=push
-  export DEPLOY_RUNNER_GROUP_ID=42 GH_TOKEN=fixture
-  gh() {
-    [[ $2 == orgs/roll-sh/actions/runner-groups/42* && $fixture != denied ]] || return 1
-    case "$2" in
-      */runners) jq -nc --arg state "$fixture" '{total_count:1,runners:[{os:"linux",status:$state,labels:[{name:"roll-fleet-amd64"}]}]}' ;;
-      */repositories) jq -nc --arg name "$GITHUB_REPOSITORY" '{total_count:1,repositories:[{full_name:$name}]}' ;;
-      *) jq -nc --arg ref "$ref" '{name:"roll-production-build",visibility:"selected",allows_public_repositories:true,
-           restricted_to_workflows:true,selected_workflows:["roll-sh/roll/.github/workflows/deploy.yml@"+$ref]}' ;;
-    esac
-  }
-  # shellcheck source=deploy/cloud/select-builder.sh
-  select_runner() { source "$ROOT/deploy/cloud/select-builder.sh"; }
-  fallback='runner="ubuntu-24.04-arm"'
-  fixture=online ref=refs/heads/main
-  for event in push workflow_dispatch; do
-    [[ $(GITHUB_EVENT_NAME=$event select_runner) == 'runner={"group":"roll-production-build","labels":"roll-fleet-amd64"}' ]]
-  done
-  for event in pull_request pull_request_target; do
-    [[ $(GITHUB_EVENT_NAME=$event select_runner) == "$fallback" ]]
-  done
-  [[ $(GITHUB_REF=refs/heads/topic select_runner) == "$fallback" ]]
-  [[ $(ref=refs/heads/topic select_runner) == "$fallback" ]]
-  [[ $(fixture=offline select_runner) == "$fallback" ]]
-  [[ $(fixture=denied select_runner) == "$fallback" ]]
-  [[ $(GH_TOKEN='' select_runner) == "$fallback" ]]
-)
-
 ROOT=$(mktemp -d)
 trap 'rm -rf "$ROOT"' EXIT
 cd "$ROOT"
@@ -62,6 +32,18 @@ digest_of() {
     *) return 1 ;;
   esac
 }
+(
+  ROLL_CI_PUSHED_AT=1800000000
+  fixture_time=1800000710
+  date() { echo "$fixture_time"; }
+  sleep() { [[ $1 == 10 ]] || exit 1; fixture_time=$((fixture_time + $1)); }
+  image_exists() { [[ $1 == "ci-$GITHUB_SHA" && $fixture_time == 1800000720 ]]; }
+  tag_image() { [[ $1 == "ci-$2" ]]; }
+  cmd_plan | grep -qx reuse=true
+  image_exists() { return 1; }
+  wait_for_roll_ci "$GITHUB_SHA" && exit 1
+  [[ $fixture_time == 1800000720 ]]
+)
 saved=none
 plan=$(cmd_plan)
 grep -qx build=true <<<"$plan"
@@ -71,49 +53,6 @@ echo edit >apps/dashboard/server.mjs
 commit
 plan=$(cmd_plan)
 grep -qx build=false <<<"$plan"
-# On the VM a web-only change uses the local target, even on an ECR binary hit.
-# Exercise the artifact paths and reject an incompatible binary before push.
-(
-  export RUNNER_ENVIRONMENT=self-hosted
-  cmd_plan | grep -qx build=true
-  uname() { if [[ $1 == -s ]]; then echo Linux; else echo x86_64; fi; }
-  cargo() {
-    [[ $* == *"--target aarch64-unknown-linux-gnu"* && $CARGO_INCREMENTAL == 1 && $RUSTC_WRAPPER == sccache ]]
-    mkdir -p "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/fleet"
-    touch "$CARGO_TARGET_DIR"/aarch64-unknown-linux-gnu/fleet/{rolld,roll-fetch}
-  }
-  # shellcheck disable=SC2329 # called through strip_tool
-  aarch64-linux-gnu-strip() { cp "$4" "$3"; }
-  readelf() {
-    case $1 in
-      -h) echo "Machine: AArch64" ;;
-      --version-info) echo "Name: GLIBC_$glibc" ;;
-      -d) echo NEEDED ;;
-    esac
-  }
-  # shellcheck disable=SC2329 # called through emulator
-  qemu-aarch64() { [[ -f $3 ]] && echo "${3##*/} $4" >>ran; }
-  glibc=2.41
-  (CARGO_TARGET_DIR="$ROOT/artifacts" cmd_build)
-  grep -qx 'rolld --version' ran
-  grep -qx 'roll-fetch deadline' ran
-  (
-    unset -f cargo uname
-    FLEET_KEY=$saved
-    docker() { echo "$*" >>vm-builds; }
-    ensure_push_release() { :; }
-    ensure_assets() { :; }
-    tag_image() { echo "$*" >>vm-tags; }
-    cmd_push "$GITHUB_SHA"
-    grep -q -- '--builder roll-cloud --network host .*ROLLD_STAGE=rolld-prebuilt' vm-builds
-    test ! -f vm-tags
-  )
-  glibc=2.42
-  if (CARGO_TARGET_DIR="$ROOT/artifacts" cmd_build); then exit 1; fi
-  test ! -e "$PREBUILT/rolld"
-  rm -rf "$PREBUILT"
-)
-
 FLEET_KEY=$saved
 FLEET_ROLLD=$(sed -n 's/^rolld=//p' <<<"$plan")
 FLEET_FETCH=$(sed -n 's/^fetch=//p' <<<"$plan")

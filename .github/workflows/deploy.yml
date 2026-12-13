@@ -27,41 +27,13 @@ permissions:
   issues: write
 
 jobs:
-  # No runner-group credentials on the VM. Skip the probe entirely until enabled.
-  builder:
-    if: >-
-      github.repository == 'roll-sh/roll' && github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-      vars.DEPLOY_RUNNER_GROUP_ID != '' && vars.AWS_DEPLOY_ROLE_ARN != '' &&
-      !inputs.diagnose && inputs.tag == ''
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    timeout-minutes: 2
-    outputs:
-      runner: ${{ steps.select.outputs.runner }}
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          sparse-checkout: deploy/cloud
-          persist-credentials: false
-      - id: select
-        env:
-          GH_TOKEN: ${{ secrets.DEPLOY_RUNNERS_READ }}
-          DEPLOY_RUNNER_GROUP_ID: ${{ vars.DEPLOY_RUNNER_GROUP_ID }}
-        run: timeout 20 deploy/cloud/select-builder.sh >> "$GITHUB_OUTPUT" || echo 'runner="ubuntu-24.04-arm"' >> "$GITHUB_OUTPUT"
-
   # The image, apart from the deploy, so the next merge builds while the previous one bakes and
   # rolls: a deploy starts with its image ready. One build at a time; a newer merge's build waits,
   # and only the newest waiting one runs.
   build:
     # Skipped until the stack exists and the repository variable names its deploy role.
-    needs: builder
-    if: >-
-      !cancelled() && github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-      vars.AWS_DEPLOY_ROLE_ARN != '' && !inputs.diagnose && inputs.tag == ''
-    runs-on: ${{ fromJSON(needs.builder.outputs.runner || '"ubuntu-24.04-arm"') }}
+    if: vars.AWS_DEPLOY_ROLE_ARN != '' && !inputs.diagnose && inputs.tag == ''
+    runs-on: ubuntu-24.04-arm
     environment: production
     timeout-minutes: 120
     concurrency:
@@ -76,19 +48,6 @@ jobs:
       TAG: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - name: Persistent build disk
-        if: runner.environment == 'self-hosted'
-        run: |
-          {
-            echo "CARGO_TARGET_DIR=$HOME/fleet-target"
-            echo "CARGO_BUILD_JOBS=10"
-            echo "SCCACHE_DIR=$HOME/fleet-sccache"
-            echo "DOCKER_CONFIG=$RUNNER_TEMP/docker"
-            echo "BUILDX_CONFIG=$HOME/.docker/buildx"
-          } >> "$GITHUB_ENV"
-          mkdir -p "$RUNNER_TEMP/docker"
       - uses: aws-actions/configure-aws-credentials@v5
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
@@ -97,13 +56,14 @@ jobs:
       - name: AWS CLI
         run: deploy/cloud/deploy.sh aws-cli
       - uses: dtolnay/rust-toolchain@stable
-        if: runner.environment == 'github-hosted'
       - name: Look up fleet binaries
         id: plan
+        env:
+          ROLL_CI_PUSHED_AT: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ROLL_CI_FLEET == 'true' && github.event.repository.pushed_at || '' }}
         run: deploy/cloud/deploy.sh plan >>"$GITHUB_OUTPUT"
       # rolld's release link takes most of the runner's 16 GB.
       - name: Swap
-        if: runner.environment == 'github-hosted' && steps.plan.outputs.build == 'true'
+        if: steps.plan.outputs.build == 'true'
         run: |
           free -m
           if [ "$(swapon --show=SIZE --bytes --noheadings | awk '{s += $1} END {print s + 0}')" -lt 8000000000 ]; then
@@ -115,14 +75,18 @@ jobs:
           free -m
           df -h /
       - uses: docker/setup-buildx-action@v3
-        if: runner.environment == 'github-hosted' && steps.plan.outputs.reuse != 'true'
+        if: steps.plan.outputs.reuse != 'true'
+      # rolld outside Docker, with its compiler cache in S3 (deploy.sh build): only the crates a
+      # commit changed, and what depends on them, are compiled.
+      - uses: mozilla-actions/sccache-action@v0.0.9
+        if: steps.plan.outputs.build == 'true'
       - name: Build tools
-        if: runner.environment == 'github-hosted' && steps.plan.outputs.build == 'true'
+        if: steps.plan.outputs.build == 'true'
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libclang-dev mold
       - name: Build rolld
         if: steps.plan.outputs.build == 'true'
         shell: bash
-        timeout-minutes: 95
+        timeout-minutes: 60
         run: deploy/cloud/deploy.sh build 2>&1 | tee -a "$RUNNER_TEMP/deploy.log"
       # A build past 75 minutes is stuck or swapping, and fails (and opens the failure issue)
       # instead of holding the queue.
@@ -140,9 +104,6 @@ jobs:
         shell: bash
         run: |
           if deploy/cloud/deploy.sh unchanged "$TAG"; then echo deploy=false; else echo deploy=true; fi >>"$GITHUB_OUTPUT"
-      - name: Remove registry credentials
-        if: always() && runner.environment == 'self-hosted'
-        run: rm -f "$RUNNER_TEMP/docker/config.json"
       - name: Memory after the build
         if: always()
         run: free -m

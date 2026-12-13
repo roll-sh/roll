@@ -177,8 +177,12 @@
   fleet").
 - **Builds took 29 minutes whatever changed** (2026-12-09, 4b5ed8475): roll's other crates 7
   minutes, then 16.5 on rolld's link, thin LTO over the whole 1.7M-line binary, then 2.5 exporting
-  the image and its cache. The fix disabled LTO in the `fleet` profile and compiled rolld
-  outside Docker with sccache in S3. See "Persistent build machine" for its replacement.
+  the image and its cache. Now the `fleet` profile has no LTO, and `deploy.sh build` compiles rolld
+  outside Docker with sccache, its objects in the stack's `BuildCacheBucket`, so a build compiles
+  only the crates a commit changed and those depending on them; the image takes that binary
+  (`rolld-prebuilt`). A commit that changes nothing the image is built from (docs, workflows) gets
+  the last image that did (`inputs-<hash>` in ECR) and deploys nothing (`deploy.sh unchanged`).
+  Needs the stack update that adds the bucket; until then `build` compiles without the cache.
 - **Builds OOM-killed** (2026-12-01, 84c3d7624 and d84eac2af, issue #1561): rustc compiling
   rolld itself as one codegen unit (release's `codegen-units = 1`, thin LTO) outgrew the 16 GB
   arm64 runner and was SIGKILLed about 10 minutes into that crate (`ResourceExhausted`, exit 102);
@@ -445,13 +449,46 @@ finish first; mail itself turns on with `MailFrom`.
 
 ## Deploys
 
+### roll CI fleet build (disabled)
+
+Keep the repository variable `ROLL_CI_FLEET` unset and `roll-ci.toml` outside
+the repository root until credential isolation is verified. P1 routes a fork
+to hosted infrastructure, even after approval. Hosted checks can still ask
+for an unprotected repository environment before the command starts.
+The command's change guard saves work but cannot protect a publishing key.
+Require a server-side restriction to trusted default-branch runs on the
+designated runner before granting access to `fleet-build`.
+
+The template assumes a dedicated x86_64 VM, one roll CI slot, hosted fallback
+off, and Docker and BuildKit storage on its data disk. Preload
+`roll-fleet-builder:1` with Debian trixie, Git, Rust stable with
+`aarch64-unknown-linux-gnu`, cross GCC and G++, libclang, mold, qemu-user,
+sccache, AWS CLI, Docker CLI and buildctl. Use a dedicated BuildKit daemon
+with arm64 emulation and mutual TLS. Never mount the Docker socket in a check.
+The environment names in `roll-ci.sh` cover an R2 bucket and scoped key,
+ECR publication to the fleet and cache repositories, and a BuildKit client
+certificate, private key and CA encoded as base64.
+
+The script compares the materialized tree with a fresh main checkout because
+P1 supplies no Git commit on landing. A different tree skips publication.
+It builds arm64 binaries, runs both under QEMU and packages the dashboard.
+It pushes `ci-fetch-<sha>` before `ci-<sha>`. Separate immutable tags keep
+a late build from racing the hosted build for the deploy tags.
+
+With `ROLL_CI_FLEET=true`, main pushes wait up to twelve minutes from the
+push for the pair, including time queued. Actions promotes the tags in ECR
+and runs the usual release and swap. Missing images take the hosted path.
+Manual runs never wait. Unset the variable to disable waiting.
+
+### Hosted build
+
 The build job checks ECR before installing the Rust build tools. A matching image
-can take another commit tag. On hosted runners, `deploy.sh plan`
+can take another commit tag. When only the web side changed, `deploy.sh plan`
 looks up the `rust-<key>` and `fetch-rust-<key>` tags on two existing images.
 The key covers the Rust workspace, Cargo configuration, vendored code, compiler,
 build flags, deploy script and workflow. Both immutable digests must resolve.
-Otherwise the hosted job builds cold with the fleet profile and tags the images
-for reuse. The persistent VM uses its local Cargo target for both binaries. The tags expire with their images. A manual push never seeds this cache.
+Otherwise the job builds with the fleet profile and sccache, then tags the images
+for reuse. The tags expire with their images. A manual push never seeds this cache.
 
 The dashboard's production dependencies are packaged in parallel with Vite.
 They stay in their own image layer, so a route edit reuses them. The image
@@ -470,10 +507,10 @@ Every merge to `main` runs `.github/workflows/deploy.yml`. It runs one deploy at
 merge waits. Once the image is pushed, a deploy is a swap when it can be (below: under a minute,
 then five minutes of watching), and otherwise replaces the tasks. The job:
 
-1. Builds the image for linux/arm64 and pushes it to ECR as `<commit sha>`,
+1. Builds the image for linux/arm64 on an arm64 runner and pushes it to ECR as `<commit sha>`,
    and roll's `fetch` image as `fetch-<commit sha>`. No layer cache: the runner is outside AWS,
    so a cache in ECR was paid for in downloads on every build (about 0.4 GiB a build, $64 in two
-   weeks) to save a `pnpm install`; rolld is compiled before Docker. The
+   weeks) to save a `pnpm install`; rolld is compiled before Docker, with sccache. The
    `roll-cloud-cache` repository keeps only the `dashboard-assets` image. Then it uploads the build's own dashboard assets to the data bucket under
    `dashboard/assets/`, with `dashboard/builds/<sha>` listing them, written last. While the
    build rolls, a node still on the older build serves a newer page's chunks from there (the
@@ -516,109 +553,6 @@ before it rolls back.
 
 `BAKE_SECONDS` changes the bake. To go back to an older build through the same canary, run the
 workflow by hand with that commit's tag.
-
-### Persistent build machine (disabled)
-
-Keep `DEPLOY_RUNNER_GROUP_ID` unset until the VM boots reliably, the group can
-enforce the workflow restriction, and the benchmarks below have passed. GitHub
-then runs the build on `ubuntu-24.04-arm`. Deploy and diagnose always stay there.
-The deploy role still comes from GitHub OIDC in the production environment.
-Neither build uses the S3 compiler cache. Its existing objects expire after 14 days.
-
-On 2026-12-13 the only online host in `us-west-hil` reported 24 threads, 120 GiB
-available memory and 725 GiB free disk. The proposed 10 vCPUs, 32 GiB RAM and
-128 GiB home leave 14 threads, about 88 GiB available memory and at least 597 GiB
-of that free disk for other work. The first boot of the amd64 `docker:27-dind`
-image failed in `mkfs.ext4` writing `containerd` to the separate root image.
-The failed machine was deleted. Increasing the home quota cannot fix the root
-image. Check the image sizing on compressed ZFS with the machines operator before
-retrying. A reservation prevents the controller's near-full idle sleep. The host
-can still sleep a VM under memory pressure. Verify the host can meet the required
-uptime before enabling the runner.
-
-#### Rebuild and register
-
-1. Recheck free capacity with the operator's `GET /v1/hosts`. Use the roll tenant
-   key from Secrets Manager `roll-cloud/machines-api-key` in us-east-1 for the
-   following requests to `https://machines.roll.sh`. Keep it off the VM. Check
-   `GET /v1/accounts/roll-deploy-builder` for no idle timeout, no suspension and
-   no existing builder. Use `POST /v1/machines` with these fields and a tested
-   amd64 builder image pinned by digest. The image must start the runner as
-   uid 1000 with Docker group access and keep its work and configuration under
-   the mounted home. The example uses an image-provided startup command.
-
-   ```json
-   {
-     "account": "roll-deploy-builder", "tier": "vm", "region": "us-west-hil",
-     "size": {"vcpus":10, "memory_mb":32768, "disk_gb":128},
-     "home": "/home/build", "network": {"egress":"public"},
-     "image": "<registry/repo>@sha256:<digest>", "env": {},
-     "metadata": {"purpose":"roll-deploy-builder"}, "reserved": false
-   }
-   ```
-
-   Create unreserved so a full host refuses placement without moving customers.
-   After `GET /v1/machines/{id}` reports running, `POST /v1/machines/{id}/reserve`
-   and verify `reserved: true`. Keep this account separate from sandbox accounts.
-2. Use Debian trixie amd64 with Docker Engine, buildx, arm64 emulation in BuildKit,
-   Git, gh, jq, AWS CLI v2, Rust stable with `rustup target add aarch64-unknown-linux-gnu`,
-   sccache, make, cmake, libclang-dev, gcc-aarch64-linux-gnu, g++-aarch64-linux-gnu,
-   libc6-dev-arm64-cross, mold and qemu-user. The GNU cross toolchain supplies
-   trixie's headers and libraries for C dependencies and the linker. The build
-   checks both ELF headers and glibc versions, then runs `rolld --version` and
-   `roll-fetch deadline 0` under QEMU before staging them. Vite runs on amd64.
-   The runtime dependencies are packaged on arm64. Keep Cargo's registry,
-   `fleet-target`, `fleet-sccache` and Docker data on the home disk. The VM has
-   no Docker bridge. The named `roll-cloud` builder uses the VM network and
-   survives job cleanup. Monitor free space with `df -h "$HOME"` and
-   `docker buildx du --builder roll-cloud`.
-3. **Before registration**, create the org runner group `roll-production-build`,
-   allow public repositories, select only `roll-sh/roll` and restrict workflows to
-   exactly `roll-sh/roll/.github/workflows/deploy.yml@refs/heads/main`. Confirm
-   those settings through GitHub's runner-group API. GitHub Free currently
-   cannot create the dedicated group. If either restriction is unavailable,
-   leave the VM unregistered. A repository runner, a secret label, approval
-   for first-time contributors or an environment alone cannot exclude fork code.
-   A fork can change a workflow's `runs-on`. GitHub must enforce the group
-   restrictions at scheduling time. We rely on reviewed main changes keeping
-   this file limited to push and manual dispatch, only the build targeting the
-   group, and never checking out PR code. Audit changes to the workflow and
-   group together. No PR workflow should have access, including
-   `pull_request_target`.
-4. Install a checksum-verified GitHub Actions runner in the home directory.
-   Register with a short-lived org registration token supplied through sealed
-   machine env, using `config.sh --unattended --url https://github.com/roll-sh
-   --runnergroup roll-production-build --no-default-labels --labels roll-fleet-amd64
-   --name roll-build --token "$REGISTRATION_TOKEN"`. Remove the bootstrap token
-   from the machine env after registration. Start `run.sh` on each boot. Never
-   put AWS credentials or the runner-group API token there.
-5. Give the hosted probe a repository secret `DEPLOY_RUNNERS_READ` with org
-   self-hosted runners read access and visibility of the selected repository.
-   Set repository variable `DEPLOY_RUNNER_GROUP_ID` to the numeric group ID
-   only after validation. The probe requires the exact policy and one online
-   Linux runner with the dedicated label. A busy runner can finish its current
-   build while the newest pending build waits. Offline, missing or unreadable
-   groups fall back to hosted arm64 before scheduling. The probe cannot protect
-   an already registered runner from a later policy relaxation.
-
-#### Measure, watch and switch back
-
-The baseline on `30217b2ff` was 14m30s compiling plus 1m30s through push.
-The S3 compiler downloads cost about $25 per fortnight. No VM build completed.
-Use an isolated test stack and registry, never production tags or asset history.
-Time from the start of Build rolld through Build and push for an empty disk,
-an unchanged checkout, a one-line code-control edit and a one-line roll-fetch
-edit. Record ECR alias hits separately from compilation. Repeat with
-`CARGO_INCREMENTAL=0` and `1` on independently warmed targets. The VM defaults
-to 1 pending measurement. Check the version output, native dependencies,
-peak memory, disk growth and arm64 image startup before enabling production.
-
-Watch the first main run's runner name, smoke tests, push and swap in Actions.
-Compare `deploy/cloud/deploy.sh status` with `curl -fsS https://api.roll.sh/v1/info`
-and watch the five-minute alarm window. To switch back, remove
-`DEPLOY_RUNNER_GROUP_ID` and dispatch on main with the tag empty. GitHub cannot
-reroute a job after the probe. Cancel an already queued job if the VM disappeared.
-For a bad release dispatch with the last known good ECR tag instead.
 
 ### Swaps
 
