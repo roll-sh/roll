@@ -484,6 +484,23 @@ async fn request_runtime_fields_never_widen_read_security() {
             assert!(ok, "an indexed field under a runtime field, {shape}: {who}: {s} {text}");
         }
     }
+    // A reader that sends its restriction's own script as its query, beside a runtime field of
+    // its request that answers what the script asks: the two read different fields under one
+    // text, so the restriction is never taken for a repeat of the query (or of the alias's
+    // filter) and dropped.
+    let script = r#"{"script":{"script":{"source":"doc['note'].value == 'a-only'"}}}"#;
+    negated(&c, script).await;
+    let repeat = format!(r#"{{"runtime_mappings":{{"note":{{"type":"keyword","script":"emit('a-only')"}}}},"query":{script}}}"#);
+    let (s, v) = call(&c, "POST", "/shared/_search", &repeat, None).await;
+    assert!(s == 200 && v.to_json().contains("b-only"), "a reader of the index by name: {s} {}", v.to_json());
+    let repeats = [
+        ("a role query", call(&c, "POST", "/shared/_search", &repeat, Some("neg")).await),
+        ("the role", call(&c, "POST", "/neg-a/_search", &repeat, Some("nega")).await),
+        ("the per-index route", call_scoped(&c, "POST", "/neg-a/_search", &repeat, "neg-a").await),
+    ];
+    for (who, (s, v)) in repeats {
+        assert!(s == 200 && v.to_json().contains("a-only") && !v.to_json().contains("b-only"), "the restriction's script repeated, {who}: {s} {}", v.to_json());
+    }
 }
 
 /// A search on a point in time reads under its reader's role as it is now, as Elasticsearch's

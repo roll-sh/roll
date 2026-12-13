@@ -84,6 +84,15 @@
             }
           }
         }
+      },
+      "status": 200,
+      "response": {
+        "acknowledged": true,
+        "shards_acknowledged": true,
+        "index": "esm-hlw"
+      },
+      "response_headers": {
+        "content-type": "application/json"
       }
     },
     {
@@ -102,6 +111,24 @@
           "inner": "foo",
           "kw": "foo"
         }
+      },
+      "status": 201,
+      "response": {
+        "_index": "esm-hlw",
+        "_id": "1",
+        "_version": 1,
+        "result": "created",
+        "forced_refresh": true,
+        "_shards": {
+          "total": 2,
+          "successful": 1,
+          "failed": 0
+        },
+        "_seq_no": 0,
+        "_primary_term": 1
+      },
+      "response_headers": {
+        "content-type": "application/json"
       }
     },
     {
@@ -139,6 +166,50 @@
             "*": {}
           }
         }
+      },
+      "status": 200,
+      "response": {
+        "hits": {
+          "hits": [
+            {
+              "highlight": {
+                "obj.inner": [
+                  "<em>foo</em>"
+                ],
+                "f_mot": [
+                  "<em>foo</em>"
+                ],
+                "f_text.kw": [
+                  "<em>foo</em>"
+                ],
+                "f_keyword": [
+                  "<em>foo</em>"
+                ],
+                "f_text": [
+                  "<em>foo</em>"
+                ],
+                "f_keyword.txt": [
+                  "<em>foo</em>"
+                ],
+                "f_pattern": [
+                  "<em>foo</em>"
+                ],
+                "r_kw": [
+                  "<em>foo</em>"
+                ],
+                "obj.kw": [
+                  "<em>foo</em>"
+                ],
+                "f_text.mot": [
+                  "<em>foo</em>"
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "response_headers": {
+        "content-type": "application/json"
       }
     },
     {
@@ -176,6 +247,41 @@
             "f_*": {}
           }
         }
+      },
+      "status": 200,
+      "response": {
+        "hits": {
+          "hits": [
+            {
+              "highlight": {
+                "f_mot": [
+                  "<em>foo</em>"
+                ],
+                "f_text.kw": [
+                  "<em>foo</em>"
+                ],
+                "f_keyword": [
+                  "<em>foo</em>"
+                ],
+                "f_text": [
+                  "<em>foo</em>"
+                ],
+                "f_pattern": [
+                  "<em>foo</em>"
+                ],
+                "f_keyword.txt": [
+                  "<em>foo</em>"
+                ],
+                "f_text.mot": [
+                  "<em>foo</em>"
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "response_headers": {
+        "content-type": "application/json"
       }
     },
     {
@@ -213,6 +319,26 @@
             "obj.*": {}
           }
         }
+      },
+      "status": 200,
+      "response": {
+        "hits": {
+          "hits": [
+            {
+              "highlight": {
+                "obj.inner": [
+                  "<em>foo</em>"
+                ],
+                "obj.kw": [
+                  "<em>foo</em>"
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "response_headers": {
+        "content-type": "application/json"
       }
     },
     {
@@ -250,6 +376,29 @@
             "f_text*": {}
           }
         }
+      },
+      "status": 200,
+      "response": {
+        "hits": {
+          "hits": [
+            {
+              "highlight": {
+                "f_text.kw": [
+                  "<em>foo</em>"
+                ],
+                "f_text": [
+                  "<em>foo</em>"
+                ],
+                "f_text.mot": [
+                  "<em>foo</em>"
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "response_headers": {
+        "content-type": "application/json"
       }
     },
     {
@@ -288,6 +437,26 @@
             "obj.inner": {}
           }
         }
+      },
+      "status": 200,
+      "response": {
+        "hits": {
+          "hits": [
+            {
+              "highlight": {
+                "obj.inner": [
+                  "<em>foo</em>"
+                ],
+                "f_pattern": [
+                  "<em>foo</em>"
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "response_headers": {
+        "content-type": "application/json"
       }
     },
     {
@@ -322,9 +491,9 @@
         "highlight": {
           "require_field_match": false,
           "fields": {
-            "f_const": {},
             "f_version": {},
-            "f_sayt": {}
+            "f_sayt": {},
+            "f_pattern.template_id": {}
           }
         }
       }
@@ -342,10 +511,34 @@
             "*": {}
           }
         }
+      },
+      "status": 200,
+      "response": {
+        "hits": {
+          "hits": [
+            {
+              "highlight": {
+                "f_pattern": [
+                  "<em>foo</em>"
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "response_headers": {
+        "content-type": "application/json"
       }
     },
     {
-      "req": "DELETE /esm-hlw"
+      "req": "DELETE /esm-hlw",
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      },
+      "response_headers": {
+        "content-type": "application/json"
+      }
     }
   ]
 }

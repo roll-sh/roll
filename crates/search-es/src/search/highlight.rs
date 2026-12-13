@@ -390,7 +390,9 @@ fn options(f: &HlField<'_>, field: &Map, global: &Map, index: &crate::meta::Inde
 }
 
 fn highlightable(f: &FieldInfo) -> bool {
-    f.kind.is_text() || matches!(f.kind, Kind::Keyword | Kind::ConstantKeyword | Kind::Wildcard | Kind::Version)
+    // A `pattern_text`'s `template_id` has no value to highlight (Elasticsearch fetches none
+    // for it, named or reached by a pattern): its parent's text isn't its own.
+    !f.template_id && (f.kind.is_text() || matches!(f.kind, Kind::Keyword | Kind::ConstantKeyword | Kind::Wildcard | Kind::Version))
 }
 
 /// Highlights one hit.

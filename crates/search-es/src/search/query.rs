@@ -50,6 +50,48 @@ impl DocFilter {
     }
 }
 
+/// A security filter built beside runtime fields ([`QueryCtx::scoped`]), as one clause of the
+/// query it restricts. A `bool` query merges clauses of one type and text (Lucene's rewrite:
+/// a filter a `must` clause repeats is dropped, equal filters become one), and text is all a
+/// script or a runtime field query has: the reader's own query, or an alias's filter, with
+/// the restriction's text reads the request's runtime fields where the restriction reads the
+/// indexed ones. So the restriction stays a clause of its own type, never merged with theirs.
+/// It searches, explains and prints as the query it holds.
+#[derive(Debug)]
+pub struct Restriction(QueryRef);
+
+impl Restriction {
+    /// `q` as a restriction (a query that matches every document or none is the same query
+    /// wherever it was built, and callers ask for those by type).
+    fn of(q: QueryRef) -> QueryRef {
+        if q.as_any().is::<MatchNoneQuery>() || q.as_any().is::<MatchAllQuery>() { q } else { arc(Restriction(q)) }
+    }
+}
+
+impl search_index::search::Query for Restriction {
+    fn weight(&self, s: &Searcher, mode: search_index::ScoreMode, boost: f32) -> search_index::Result<Box<dyn search_index::Weight>> {
+        self.0.weight(s, mode, boost)
+    }
+    fn rewrite(&self, s: &Searcher) -> search_index::Result<Option<QueryRef>> {
+        Ok(self.0.rewrite(s)?.map(Restriction::of))
+    }
+    fn lucene_string(&self, schema: &search_index::Schema) -> String {
+        self.0.lucene_string(schema)
+    }
+    fn visit(&self, v: &mut dyn search_index::search::QueryVisitor) {
+        self.0.visit(v)
+    }
+    fn cache_identity(&self, h: &mut dyn std::hash::Hasher) -> bool {
+        self.0.cache_identity(h)
+    }
+    fn profile_name(&self) -> String {
+        self.0.profile_name()
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 /// What converting a query needs: the index's fields, its shard's searcher, the cluster.
 pub struct QueryCtx<'a> {
     pub cluster: &'a Cluster,
@@ -95,6 +137,10 @@ pub struct QueryCtx<'a> {
     /// A security filter's context ([`QueryCtx::for_security`]): a runtime field never stands
     /// in for an indexed one, and one it reaches is evaluated or the filter doesn't build.
     pub restriction: bool,
+    /// A security filter's context beside runtime fields (the mapping's, the request's): what
+    /// it builds may match other documents than the same query built for the request, so it
+    /// is kept apart from the request's clauses ([`Restriction`]).
+    pub scoped: bool,
     /// The first field such a context was asked for that is only a runtime field of the
     /// mapping and that the query asking didn't evaluate ([`QueryCtx::note_runtime_only`]).
     /// It isn't a field that is merely unmapped (a negated clause on an unmapped field
@@ -282,6 +328,7 @@ impl<'a> QueryCtx<'a> {
             strict_unmapped: std::cell::Cell::new(false),
             unmapped: RefCell::new(None),
             restriction: false,
+            scoped: false,
             runtime_only: RefCell::new(None),
             percolate: RefCell::new(Vec::new()),
             security,
@@ -335,6 +382,7 @@ impl<'a> QueryCtx<'a> {
         let scope = super::runtime::RuntimeScope::of_restriction(&self.cluster.scripts, self.cluster.state(), self.idx, table, self.shard as i32)?;
         c.runtime_source = super::runtime::RuntimeSource::Fixed(scope);
         c.restriction = true;
+        c.scoped = !self.idx.mapping.runtime.is_empty() || self.runtime_mappings.as_ref().is_some_and(|m| !m.is_empty()) || super::runtime::RuntimeScope::ambient().is_some();
         Ok(c)
     }
 
@@ -577,7 +625,10 @@ impl<'a> QueryCtx<'a> {
         let was = self.owner.replace(true);
         let r = self.to_filter(q);
         self.owner.set(was);
-        r
+        match r {
+            Ok(q) if self.scoped => Ok(Restriction::of(q)),
+            r => r,
+        }
     }
 
     /// Refuses painless for a browser key that doesn't allow scripts: called wherever a query,
