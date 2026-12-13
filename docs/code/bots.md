@@ -2121,7 +2121,7 @@ Where the build differs from this design, both here and in `http-api.md`:
     `bot.start`), and a machine an admin puts on the pool keeps one with its `roll-pool` endpoint.
   - A sandbox host doesn't sleep while a pool turn of its org runs on any home (it is busy
     then, as with a running thread); it sleeps an idle window after (`ROLL_SANDBOX_IDLE_STOP`,
-    not §6.3's 30 minutes), and the next pool turn's `pool.status` wakes it. Reading the pool
+    30 minutes like §6.3's), and the next pool turn's `pool.status` wakes it. Reading the pool
     wakes an asleep host only to set the pool up again, not to show a ready one.
   - It runs as the daemon's own user, not a separate `pool` user (the daemon has no root); its
     directory is 0700 and its config 0600, under the daemon's home.

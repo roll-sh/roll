@@ -392,6 +392,7 @@ async fn the_dashboard_has_the_built_in_catalog() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_run_starts_an_agent_waits_for_it_and_notifies() {
     let w = world().await;
+    repo(&w, "app").await;
     let fake = Fake::start(&w, "box").await;
     let a = w
         .create(json!({
