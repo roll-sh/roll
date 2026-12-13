@@ -2509,6 +2509,7 @@ mod tests {
                 ("access_request_access", "for", keys(between(include_str!("../../roll-access/src/api.rs"), "fn request_duration(", "\n}\n"))),
                 ("access_list_approvals", "state", roll_access::store::APPROVAL_STATES.iter().map(|s| s.to_string()).collect()),
                 ("previews_project_sessions", "why", list(between(include_str!("../../roll-previews/src/api.rs"), "const SESSION_WHY", "];"))),
+                ("previews_logs", "job", list(between(include_str!("../../roll-previews/src/api.rs"), "const LOG_JOBS", "];"))),
                 ("nosql_create_database", "dialect", list(between(include_str!("../../nosql-control/src/api.rs"), "\"dialects\": [", "]"))),
                 ("queues_declare_queue", "type", keys(between(include_str!("../../mq-core/src/queue/config.rs"), "impl QueueType {", "\n}\n"))),
                 ("queues_set_policy", "apply_to", list(between(include_str!("../../mq-mgmt/src/api/admin.rs"), "const APPLY_TO", "];"))),

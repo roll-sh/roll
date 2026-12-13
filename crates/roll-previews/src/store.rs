@@ -2509,6 +2509,7 @@ impl Store {
     /// one again replaces it): its end, [`KEPT_OUTPUT_BYTES`] at most, for the newest
     /// [`KEPT_HEADS`] heads and each head's newest [`KEPT_ATTEMPTS`] attempts. It goes with its
     /// preview (`cut`: the caller cut its start already).
+    #[allow(clippy::too_many_arguments)]
     pub fn keep_output(&self, id: &str, head: &str, attempt: i64, what: &str, ok: bool, cut: bool, text: &str) -> Result<()> {
         let (text, cut_here) = output_end(text);
         let cut = cut || cut_here;

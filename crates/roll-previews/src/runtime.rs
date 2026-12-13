@@ -35,6 +35,7 @@ pub trait Trees: Send + Sync {
     /// job's container is made.
     /// On `network` (the preview's own) when one is given; its whole output to `watch` as it
     /// comes, when one is given.
+    #[allow(clippy::too_many_arguments)]
     async fn run(&self, iso: &Arc<dyn Isolation>, spec: &code_preview::config::CheckSpec, repo: &str, revision: &str, env: &[(String, String)], network: Option<code_preview::isolation::Network>, watch: Option<code_preview::docker::Watch>) -> anyhow::Result<code_preview::runner::RunOutput>;
 }
 
