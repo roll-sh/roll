@@ -559,7 +559,7 @@ mod tests {
             "SELECT 1 ; ; SELECT 2 ;; ",
             "SELECT 1; -- one; two\n SELECT 2 /* ; */; /* c */ SELECT 3",
             "WITH w AS (SELECT 1) SELECT * FROM w; WITH v AS (SELECT 2) SELECT * FROM v",
-            "SELECT \";\" FROM t; SELECT ARRAY[1, 2][1]; SELECT $1 + 1",
+            "SELECT \";\" FROM t; SELECT (ARRAY[1, 2])[1]; SELECT $1 + 1",
             "  SELECT 1;\n\tSELECT 'é', 2;\nVALUES (1), (2)",
             "SELECT 1; SELECT 2 INTO x FROM t; CREATE TABLE y (a int)",
             // One statement beside empty ones.
