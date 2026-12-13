@@ -849,33 +849,42 @@
   // A phase from `a` to `b`, as [from, ms] after the request's start `s`; [0, 0] where the browser
   // gave none (0: not timed, or another host's without Timing-Allow-Origin).
   const span = (a, b, s) => (a > 0 && b >= a ? [Math.max(0, Math.round(a - s)), Math.round(b - a)] : [0, 0]);
-  // roll's id of a request's line, where its answer's Server-Timing names one.
+  // roll's id of a request's line, where its answer's Server-Timing names one: the last, which is
+  // roll's own (its proxy drops an app's and appends its own after the app's entries).
   const LINE_ID = /^[0-9a-f]{16}$/;
   const lineId = (r) => {
-    for (const t of r.serverTiming || []) if (t.name === "roll" && LINE_ID.test(t.description)) return t.description;
-    return "";
+    let id = "";
+    for (const t of r.serverTiming || []) if (t.name === "roll" && LINE_ID.test(t.description)) id = t.description;
+    return id;
   };
-  // A segment of another host's path that looks like a credential (recording.rs, `credential_like`).
+  // credentials: from (recording.rs's test runs what's between these lines)
+  // A segment of another host's path that looks like a credential (recording.rs, `credential_like`):
+  // its percent-escapes decoded (a byte a character), each `:`-joined part on its own.
   const B64URL = /^[A-Za-z0-9_-]+$/;
-  const credentialLike = (seg) => {
-    const digit = /[0-9]/.test(seg), upper = /[A-Z]/.test(seg), lower = /[a-z]/.test(seg);
-    const parts = seg.split(".");
-    return (seg.length >= 16 && B64URL.test(seg) && digit && (upper || lower))
-      || seg.includes("--")
-      || (parts.length === 3 && parts.every((p) => B64URL.test(p)) && parts[0].length >= 8 && parts[1].length >= 8)
-      || (seg.length >= 12 && /^[0-9A-Fa-f]+$/.test(seg))
-      || (seg.length >= 20 && /^[A-Za-z0-9+=_-]+$/.test(seg) && (digit || (upper && lower) || /[+=]/.test(seg)));
+  const SLUG = (s) => s.split(/[-_]/).every((p) => /^([a-z]+|[0-9]+)$/.test(p));
+  const WORD = (p) => /^[a-z0-9._-]+$/.test(p) && /[a-z]/.test(p);
+  const credentialPart = (s) => {
+    const digit = /[0-9]/.test(s), upper = /[A-Z]/.test(s), lower = /[a-z]/.test(s);
+    const parts = s.split("."), dashes = s.split("--");
+    return (s.length >= 16 && B64URL.test(s) && digit && ((upper && lower) || (s.length >= 32 && !SLUG(s))))
+      || (dashes.length > 1 && !dashes.every(WORD))
+      || (parts.length === 3 && parts.every((p) => B64URL.test(p)) && !parts.every((p) => /^[a-z0-9_-]+$/.test(p))
+        && parts[0].length >= 8 && (parts[1].length >= 8 || parts[2].length >= 20))
+      || (s.length >= 12 && /^[0-9A-Fa-f]+$/.test(s))
+      || (s.length >= 20 && /^[A-Za-z0-9+\/=_-]+$/.test(s) && ((upper && lower) || /[+\/=]/.test(s) || (digit && !SLUG(s))));
   };
+  const credentialLike = (seg) => seg.replace(/%([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16))).split(":").some(credentialPart);
   // Another host's path with each such segment as `…`, the last keeping its file extension.
   const withoutCredentials = (path) => {
     const segs = path.split("/");
     return segs.map((seg, n) => {
-      if (credentialLike(seg)) return "…";
       const dot = seg.lastIndexOf(".");
       if (n === segs.length - 1 && dot > 0 && /^[A-Za-z0-9]{1,8}$/.test(seg.slice(dot + 1)) && credentialLike(seg.slice(0, dot))) return "…" + seg.slice(dot);
+      if (credentialLike(seg)) return "…";
       return seg;
     }).join("/");
   };
+  // credentials: to
   const heardTimed = (entries) => {
     if (dead) return;
     let values = null;

@@ -291,13 +291,23 @@ impl Code {
         for x in &b.ranges {
             if let std::collections::hash_map::Entry::Vacant(e) = infos.entry(x.changeset) {
                 let v = match self.store.info(&r.id, &x.changeset)? {
-                    Some(i) => json!({
-                        "git_commit": i.git_commit.map(|g| g.hex()),
-                        "author": i.author,
-                        "time": i.author.time(),
-                        "message": i.summary,
-                    }),
-                    None => json!({ "git_commit": null, "author": null, "time": null, "message": null }),
+                    Some(i) => {
+                        // Where to blame the lines before this changeset: its first parent, when the
+                        // file was there (not where this changeset added it).
+                        let parent = i.parents.first().copied();
+                        let before = match parent {
+                            Some(p) if self.store.entry(&r.id, &p, &path)?.is_some_and(|e| e.file_mode().is_some()) => Some(cs_id(&p)),
+                            _ => None,
+                        };
+                        json!({
+                            "git_commit": i.git_commit.map(|g| g.hex()),
+                            "author": i.author,
+                            "time": i.author.time(),
+                            "message": i.summary,
+                            "before": before,
+                        })
+                    }
+                    None => json!({ "git_commit": null, "author": null, "time": null, "message": null, "before": null }),
                 };
                 e.insert(v);
             }
@@ -310,6 +320,7 @@ impl Code {
                 "author": i["author"],
                 "time": i["time"],
                 "message": i["message"],
+                "before": i["before"],
             }));
         }
         let v = json!({
@@ -593,7 +604,11 @@ impl Code {
             cur = info.parents.first().copied();
             changesets.push(summary(&info));
         }
-        let files = self.file_diffs(r, self.store.compare(&r.id, &b, &h)?).await?;
-        Ok(json!({ "base": cs_id(&b), "head": cs_id(&h), "changesets": changesets, "files": files }))
+        // The files head changed since it left base (GitHub's three-dot compare), not base's tree
+        // against head's: that would list what base did since as head's, reversed. With no common
+        // history within the walk, base's tree it is, and `merge_base` is null.
+        let mb = if self.store.is_ancestor(&r.id, &b, &h)? { Some(b) } else { self.merge_base_with(r, &b, &h)?.id() };
+        let files = self.file_diffs(r, self.store.compare(&r.id, &mb.unwrap_or(b), &h)?).await?;
+        Ok(json!({ "base": cs_id(&b), "head": cs_id(&h), "merge_base": mb.map(|m| cs_id(&m)), "changesets": changesets, "files": files }))
     }
 }
