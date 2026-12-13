@@ -38,10 +38,13 @@ function RepoFrame() {
       const m = ms[ms.length - 1];
       const dir = FILES[m.routeId];
       const at = m.params as { rev?: string; _splat?: string };
-      return dir === undefined || !at.rev ? null : `${dir ? "d" : "f"}\n${at.rev}\n${at._splat ?? ""}`;
+      // The changeset the page read the ref as: the tree lists at it, so a landing is never stale.
+      const data = m.loaderData as { changeset?: string | null; tree?: { changeset?: string } } | undefined;
+      const cs = data?.changeset ?? data?.tree?.changeset ?? "";
+      return dir === undefined || !at.rev ? null : `${dir ? "d" : "f"}\n${at.rev}\n${at._splat ?? ""}\n${cs}`;
     },
   });
-  const [kind, rev, path] = reading?.split("\n") ?? [];
+  const [kind, rev, path, cs] = reading?.split("\n") ?? [];
   return (
     <RepoKeys repo={r.full_name} defaultRev={r.default_branch}>
       <RepoLive
@@ -57,7 +60,7 @@ function RepoFrame() {
           <ConfirmHost />
           <NoticeHost />
           {reading !== null ? (
-            <FilesWorkspace repo={r} rev={rev} path={path} dir={kind === "d"}>
+            <FilesWorkspace repo={r} rev={rev} at={cs || undefined} path={path} dir={kind === "d"}>
               <Outlet />
             </FilesWorkspace>
           ) : (

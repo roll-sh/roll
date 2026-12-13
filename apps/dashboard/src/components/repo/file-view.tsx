@@ -63,7 +63,7 @@ export function FileView({ repo, rev, path, data: { changeset, last, now, size, 
   const entries = useOutline(symbols, html);
   const head = (
     <>
-      <KeysTarget rev={rev} permalink={permalink} />
+      <KeysTarget rev={rev} permalink={permalink} at={changeset} />
       <LastChangeBar repo={repo} rev={rev} path={path} last={last} now={now} flat />
     </>
   );
@@ -153,6 +153,8 @@ export function FileView({ repo, rev, path, data: { changeset, last, now, size, 
 
   return frame(
     <CodeLines
+      // One file's selection never carries to the next (the router keeps this page across paths).
+      key={`${repo}@${rev}:${path}`}
       tokens={view.tokens}
       text={view.text}
       permalink={permalink}
