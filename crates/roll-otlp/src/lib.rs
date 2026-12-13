@@ -313,7 +313,8 @@ pub fn outcome_as(sent: Result<Answered, String>, otlp: Option<(Signal, usize)>,
     };
     if (200..300).contains(&a.status) {
         let Some((signal, records)) = otlp else { return Outcome::Taken(None) };
-        return Outcome::Taken(match if binary(&a.body) { proto::partial(&a.body) } else { rejected(&a.body, signal) } {
+        let said = if binary(&a.body) { proto::partial(&a.body) } else { rejected(&a.body, signal) };
+        return Outcome::Taken(match said {
             (0, _) => None,
             (n, why) => Some((n, format!("{host} rejected {n} of {records} {}{}", signal.records(), why.and_then(|w| words(&w, headers)).map(|w| format!(": {w}")).unwrap_or_default()))),
         });

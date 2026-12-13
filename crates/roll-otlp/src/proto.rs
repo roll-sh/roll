@@ -141,7 +141,7 @@ fn varint(out: &mut Vec<u8>, mut v: u64) {
 
 /// A field's key: its number and wire type (0 a varint, 1 eight bytes, 2 length-delimited).
 fn key(out: &mut Vec<u8>, number: u32, wire: u8) {
-    varint(out, u64::from(number) << 3 | u64::from(wire));
+    varint(out, (u64::from(number) << 3) | u64::from(wire));
 }
 
 fn delimited(out: &mut Vec<u8>, number: u32, bytes: &[u8]) {
