@@ -2009,10 +2009,13 @@ on the watchdog's machine, are folded in):
     inference endpoint, up to 120 s) hold no slot while they wait, so tenants with slow
     endpoints of their own hold none another tenant needs
     ([architecture, "Waits on remote services hold no slot"](architecture.md)). A request's CPU
-    is metered; the merges, conversions and refreshes it causes aren't (below). Left:
-    - report the indexing throttle in `_stats` (`indexing.is_throttled`,
-      `throttle_time_in_millis`; both stay false and 0), and measure it on a flood whose merges
-      starve (the benchmark's runs never reached it);
+    is metered; the merges, conversions and refreshes it causes aren't (below). The throttle
+    shows in `_stats` and `_nodes/stats` as in Elasticsearch 9.5.5 (`indexing.is_throttled`,
+    and `throttle_time_in_millis` as the time it has been on). On a flood whose merges starve
+    (one merge thread) it came on after 19-20 s and stayed on for 35-38 s of the 60, with
+    writes about 30% slower meanwhile and the segment count held at 77-118 ([benchmarks, "The
+    indexing throttle on a starved shard"](../benchmarks/search.md#the-indexing-throttle-on-a-starved-shard-2026-12-13)).
+    Left:
     - what keeps the last 0.3-1.3 threads idle in the flood (the clients or the one shard);
   - the runs on S3 (the cold start at 4–10 GiB, the takeover download) wait for S3 credentials
     on the benchmark host (`ROLL_E2E_S3_BUCKET`); a local MinIO doesn't stand in for them;
