@@ -144,7 +144,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/template/tables"), get(template_tables))
         .route(&format!("{env}/template/query"), post(template_query))
         .route(&format!("{env}/template/queries"), get(saved_queries).post(save_query))
-        .route(&format!("{env}/template/queries/{{q}}"), axum::routing::patch(rename_saved_query).delete(delete_saved_query))
+        .route(&format!("{env}/template/queries/{{q}}"), axum::routing::patch(change_saved_query).delete(delete_saved_query))
         .route(&format!("{env}/template/queries/{{q}}/links"), get(query_links).post(add_query_link))
         .route(&format!("{env}/template/queries/{{q}}/links/{{link}}"), axum::routing::delete(delete_query_link))
         .route(&format!("{env}/push"), get(push_states))
@@ -797,7 +797,8 @@ async fn template_query(State(apps): S, Path((id, env)): Path<(String, String)>,
 /// cache on the way (rows are data; Cloudflare keeps answers by their URL's extension).
 fn download(a: &crate::template_data::Answer, f: crate::template_data::Format, name: &str) -> Response {
     use crate::template_data::Format;
-    let name: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')).collect();
+    let name: String = name.chars().map(|c| if c == ' ' { '-' } else { c }).filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')).take(100).collect();
+    let name = if name.is_empty() { "query".to_string() } else { name };
     let (kind, ext, body) = match f {
         Format::Csv => ("text/csv; charset=utf-8", "csv", crate::template_data::csv(a)),
         Format::Json => ("application/json", "json", serde_json::to_string(a).expect("an answer serializes")),
@@ -829,8 +830,12 @@ async fn save_query(State(apps): S, Path((id, env)): Path<(String, String)>, ext
     Ok((StatusCode::CREATED, Json(saved)).into_response())
 }
 
-async fn rename_saved_query(State(apps): S, Path((id, env, q)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
-    ok(apps.audit_change(Audit::service("template.query_renamed", &id, &env, actor(&ext), json!({ "saved": q })), apps.rename_saved_query(&id, &env, &q, body(&b)?)).await?)
+/// `PATCH …/template/queries/{q} {name?, query?}`: audited as `template.query_changed` when its
+/// text changes (never the text), else `template.query_renamed`.
+async fn change_saved_query(State(apps): S, Path((id, env, q)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
+    let v = body(&b)?;
+    let what = if v.get("query").is_some() { "template.query_changed" } else { "template.query_renamed" };
+    ok(apps.audit_change(Audit::service(what, &id, &env, actor(&ext), json!({ "saved": q })), apps.change_saved_query(&id, &env, &q, v)).await?)
 }
 
 async fn delete_saved_query(State(apps): S, Path((id, env, q)): Path<(String, String, String)>, ext: Extensions) -> R {
@@ -846,7 +851,9 @@ async fn query_links(State(apps): S, Path((id, env, q)): Path<(String, String, S
 /// holds it, its path (the token in it) answered once.
 async fn add_query_link(State(apps): S, Path((id, env, q)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
     let entry = Audit::service("template.query_link_made", &id, &env, actor(&ext), json!({ "saved": q }));
-    let link = apps.audit_deferred(entry, apps.add_query_link(&id, &env, &q, body(&b)?, actor(&ext)), |r| r.as_ref().ok().map(|l| vec![("link", l["id"].clone()), ("expires_at", l["expires_at"].clone())])).await?;
+    // Who it reads as from now on, asked again on every read (`LinkMakers`).
+    let maker = acting(&apps, &ext).map_err(|_| Error::Forbidden("a link reads as whoever made it: sign in, or use a token".into()))?;
+    let link = apps.audit_deferred(entry, apps.add_query_link(&id, &env, &q, body(&b)?, actor(&ext), maker), |r| r.as_ref().ok().map(|l| vec![("link", l["id"].clone()), ("expires_at", l["expires_at"].clone())])).await?;
     Ok((StatusCode::CREATED, Json(link)).into_response())
 }
 
@@ -1910,7 +1917,7 @@ struct HookQuery {
 fn hooks_router(apps: Arc<Apps>) -> Router {
     Router::new()
         .route("/v1/apps/hooks/{id}/{env}/{token}", post(run_hook))
-        .route("/v1/apps/query-links/{id}/{token}", get(shared_query))
+        .route("/v1/apps/query-links/{id}/{token}", get(shared_query).head(shared_query_head))
 
         .route_layer(axum::middleware::from_fn_with_state(apps.clone(), hook_on_owner))
         .with_state(apps)
@@ -1944,13 +1951,27 @@ struct LinkQuery {
 /// holds the link (`template_saved.rs`). Never cached on the way, never sent on as a referrer.
 async fn shared_query(State(apps): S, Path((id, token)): Path<(String, String)>, q: Result<Query<LinkQuery>, axum::extract::rejection::QueryRejection>) -> Response {
     let Ok(Query(q)) = q else { return Error::BadRequest("a link takes only format (csv or json)".into()).into_response() };
-    let mut r = match apps.shared_query(&id, &token).await {
-        Ok((saved, a)) => match q.format {
-            Some(f) => download(&a, f, &saved),
+    let r = match apps.shared_query(&id, &token).await {
+        Ok((name, a)) => match q.format {
+            Some(f) => download(&a, f, &name),
             None => Json(a).into_response(),
         },
         Err(e) => e.into_response(),
     };
+    link_headers(r)
+}
+
+/// `HEAD` on a link: whether it's live, without running its query (a link unfurler or a mail
+/// scanner sends one for every paste).
+async fn shared_query_head(State(apps): S, Path((id, token)): Path<(String, String)>) -> Response {
+    link_headers(match apps.query_link_live(&id, &token).await {
+        Ok(_) => StatusCode::OK.into_response(),
+        Err(e) => e.into_response(),
+    })
+}
+
+/// A link's answer is never cached on the way, sent on as a referrer, or indexed.
+fn link_headers(mut r: Response) -> Response {
     let h = r.headers_mut();
     h.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("private, no-store"));
     h.insert(header::REFERRER_POLICY, axum::http::HeaderValue::from_static("no-referrer"));
@@ -2386,9 +2407,15 @@ async fn fetch_page(State(apps): S, Path((id, env)): Path<(String, String)>, Que
 
 /// A request of the caller's own to the environment (a function's "Send a request"), sent as
 /// `GET …/fetch` reads a page: `{status, url, headers, body, truncated, took_ms}`.
-async fn send_request(State(apps): S, Path((id, env)): Path<(String, String)>, b: Bytes) -> R {
+/// Every send is audited as `fetch.sent` (its method, its path without the query string, and the
+/// status it got), never its headers or body.
+async fn send_request(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
     let ask: crate::visit::SendAsk = serde_json::from_slice(&b).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
-    ok(apps.send_request(&id, &env, ask).await?)
+    let method = ask.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
+    let path = ask.path.as_deref().unwrap_or("/").split(['?', '#']).next().unwrap_or("/").to_string();
+    let answer = apps.send_request(&id, &env, ask).await?;
+    apps.audit("fetch.sent", &id, &env, actor(&ext), json!({ "method": method, "path": path, "status": answer["status"] })).await;
+    ok(answer)
 }
 
 /// What its last week says about its settings (`advice.rs`).

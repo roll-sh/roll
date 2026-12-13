@@ -346,8 +346,23 @@ impl Apps {
 /// An answer as CSV (RFC 4180): its columns, then its rows, every field quoted (a null is an
 /// empty field, unquoted; MongoDB's other values their JSON). A field that a spreadsheet would
 /// read as a formula (`=`, `+`, `-`, `@`, a tab or a carriage return first) starts with `'`
-/// (OWASP's CSV injection).
+/// (OWASP's CSV injection), unless it's wholly a plain number (`-12.50`, `+3e5`): a number is
+/// never a formula, and a `'` would make it text a SUM skips.
 pub fn csv(a: &Answer) -> String {
+    /// `[+-]?(digits[.digits*] | .digits)([eE][+-]?digits)?`, the whole field.
+    fn number(t: &str) -> bool {
+        let t = t.strip_prefix(['+', '-']).unwrap_or(t);
+        let (mantissa, exp) = match t.find(['e', 'E']) {
+            Some(i) => (&t[..i], Some(&t[i + 1..])),
+            None => (t, None),
+        };
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let mantissa_ok = match mantissa.split_once('.') {
+            Some((whole, frac)) => (digits(whole) && (frac.is_empty() || digits(frac))) || (whole.is_empty() && digits(frac)),
+            None => digits(mantissa),
+        };
+        mantissa_ok && exp.is_none_or(|e| digits(e.strip_prefix(['+', '-']).unwrap_or(e)))
+    }
     fn field(out: &mut String, v: &Value) {
         let text = match v {
             Value::Null => return,
@@ -355,7 +370,7 @@ pub fn csv(a: &Answer) -> String {
             other => other.to_string(),
         };
         out.push('"');
-        if text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        if text.starts_with(['=', '+', '-', '@', '\t', '\r']) && !number(&text) {
             out.push('\'');
         }
         out.push_str(&text.replace('"', "\"\""));

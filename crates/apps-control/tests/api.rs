@@ -3256,12 +3256,25 @@ async fn a_template_databases_rows_are_read_in_its_instance_and_cut_at_the_limit
     assert!(!act.to_string().contains("hunter"), "{act}");
 }
 
+/// Whether a link's maker may still make it, as rolld asks roll-access (`LinkMakers`).
+struct Makers(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait]
+impl apps_control::integrations::LinkMakers for Makers {
+    async fn reaches(&self, maker: &apps_control::integrations::Acting, _service: &str, _env: &str, _saved: &str) -> bool {
+        *maker == apps_control::integrations::Acting::Operator && self.0.load(Ordering::SeqCst)
+    }
+}
+
 /// The data tab's saved queries (README, "Data tab"; Heroku's Dataclips): one kept sealed, run by
-/// its id as roll_read and audited by it, downloaded as CSV with a formula cell neutralised, and a
-/// link that runs it and nothing else until it's revoked or expires.
+/// its id as roll_read and audited by it, downloaded as CSV with a formula cell neutralised and a
+/// number left alone, and a link that runs it and nothing else, under its own service, while its
+/// maker may still make it, until it's revoked, leaked or expires.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() {
     let w = world().await;
+    let reaches = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    w.apps.set_link_makers(Arc::new(Makers(reaches.clone())));
     let (st, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" }))).await;
     assert_eq!(st, StatusCode::CREATED, "{db}");
     let id = db["id"].as_str().unwrap().to_string();
@@ -3286,7 +3299,7 @@ async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() 
     let (_, list) = call(&w.api, "GET", &format!("{base}/queries"), None).await;
     assert_eq!((list[0]["id"].as_str(), &list[0]["query"]), (Some(sq.as_str()), &json!(text)), "{list}");
     // Run by its id: as roll_read, its text in the exec's environment, downloaded as CSV.
-    let xml = "<?xml version=\"1.0\"?>\n<resultset statement=\"q\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <row>\n\t<field name=\"email\">=HYPERLINK(\"http://x\")</field>\n\t<field name=\"note\" xsi:nil=\"true\" />\n  </row>\n  <row>\n\t<field name=\"email\">a@b.c</field>\n\t<field name=\"note\">say \"hi\", then go</field>\n  </row>\n</resultset>\n";
+    let xml = "<?xml version=\"1.0\"?>\n<resultset statement=\"q\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <row>\n\t<field name=\"email\">=HYPERLINK(\"http://x\")</field>\n\t<field name=\"note\" xsi:nil=\"true\" />\n\t<field name=\"balance\">-5</field>\n  </row>\n  <row>\n\t<field name=\"email\">a@b.c</field>\n\t<field name=\"note\">say \"hi\", then go</field>\n\t<field name=\"balance\">7</field>\n  </row>\n</resultset>\n";
     let answer = || vec![("mysql -uroll_read".to_string(), apps_control::runtime::ExecOutput { code: Some(0), stdout: xml.as_bytes().to_vec(), stderr: b"roll-exit 0\n".to_vec(), truncated: false })];
     *w.fake.exec_answers.lock() = answer();
     let req = Request::builder().method("POST").uri(format!("{base}/query")).header("content-type", "application/json").body(Body::from(json!({ "saved": sq, "format": "csv", "limit": 1 }).to_string())).unwrap();
@@ -3294,24 +3307,41 @@ async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() 
     assert_eq!((resp.status(), resp.headers().get("x-roll-cut").map(|v| v.to_str().unwrap().to_string())), (StatusCode::OK, Some("rows".into())));
     assert!(resp.headers()["content-type"].to_str().unwrap().starts_with("text/csv") && resp.headers()["cache-control"] == "private, no-store");
     let csv = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
-    assert_eq!(csv, "\"email\",\"note\"\r\n\"'=HYPERLINK(\"\"http://x\"\")\",\r\n", "a formula cell starts with ', quotes doubled, a null empty");
+    assert_eq!(csv, "\"email\",\"note\",\"balance\"\r\n\"'=HYPERLINK(\"\"http://x\"\")\",,\"-5\"\r\n", "a formula cell starts with ', quotes doubled, a null empty, a number as it is");
     let (_, command, env) = w.fake.commands_env.lock().last().cloned().unwrap();
     assert!(command.contains("-uroll_read") && !command.contains("-uroot") && !command.contains("hunter2"), "{command}");
     assert_eq!(env.iter().find(|(k, _)| k == "ROLL_QUERY").map(|(_, v)| v.clone()), Some(format!("{text}\\0012")), "the saved text, on one line");
-    // A link runs that saved query for whoever holds it, and no other.
-    let (st, link) = call(&w.api, "POST", &format!("{base}/queries/{sq}/links"), Some(json!({}))).await;
+    // A link runs that saved query for whoever holds it, and no other. Made by the operator, as
+    // rolld's gate marks it: it reads as them.
+    let make_link = |body: Value| {
+        let mut r = Request::builder().method("POST").uri(format!("{base}/queries/{sq}/links")).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+        r.extensions_mut().insert(roll_auth::Operator);
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(r).await.unwrap();
+            (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let (st, link) = make_link(json!({})).await;
     assert_eq!(st, StatusCode::CREATED, "{link}");
     let path = link["path"].as_str().unwrap().to_string();
     assert!(path.contains("/rlk_") && (link["expires_at"].as_i64().unwrap() - link["created_at"].as_i64().unwrap()) == 7 * 86_400_000, "{link}");
     *w.fake.exec_answers.lock() = answer();
     let (st, rows) = call(&w.api, "GET", &path, None).await;
-    assert_eq!((st, &rows["rows"][1]), (StatusCode::OK, &json!(["a@b.c", "say \"hi\", then go"])), "{rows}");
+    assert_eq!((st, &rows["rows"][1]), (StatusCode::OK, &json!(["a@b.c", "say \"hi\", then go", "7"])), "{rows}");
     let ran = w.fake.commands_env.lock().len();
     for other in ["?query=DROP%20TABLE%20users", "?saved=sq_other", "?limit=1&format=csv"] {
         assert_eq!(call(&w.api, "GET", &format!("{path}{other}"), None).await.0, StatusCode::BAD_REQUEST, "{other}");
     }
     let forged = format!("{}{}", &path[..path.len() - 1], if path.ends_with('a') { 'b' } else { 'a' });
     assert_eq!(call(&w.api, "GET", &forged, None).await.0, StatusCode::NOT_FOUND);
+    // Under another service's path, it's no link.
+    let (_, other) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "other", "source": { "kind": "image", "image": "nginx:1.27" }, "run": { "port": 80 } }))).await;
+    assert_eq!(call(&w.api, "GET", &path.replace(&id, other["id"].as_str().unwrap()), None).await.0, StatusCode::NOT_FOUND);
+    // Its maker can't make it any more (a revoked token, a person who lost admin): the same 404.
+    reaches.store(false, Ordering::SeqCst);
+    assert_eq!(call(&w.api, "GET", &path, None).await.0, StatusCode::NOT_FOUND);
+    reaches.store(true, Ordering::SeqCst);
     assert_eq!(w.fake.commands_env.lock().len(), ran, "nothing else ran");
     let (_, act) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
     let queried: Vec<&Value> = act.as_array().unwrap().iter().filter(|e| e["kind"] == "audit.template.queried").collect();
@@ -3321,7 +3351,12 @@ async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() 
     let lid = link["id"].as_str().unwrap();
     assert_eq!(call(&w.api, "DELETE", &format!("{base}/queries/{sq}/links/{lid}"), None).await.0, StatusCode::NO_CONTENT);
     assert_eq!(call(&w.api, "GET", &path, None).await.0, StatusCode::NOT_FOUND);
-    let (_, link) = call(&w.api, "POST", &format!("{base}/queries/{sq}/links"), Some(json!({ "days": 1 }))).await;
+    // Leaked (secret scanning found its token), it's revoked.
+    let (_, leaked) = make_link(json!({})).await;
+    let leaked = leaked["path"].as_str().unwrap().to_string();
+    assert!(w.apps.revoke_leaked_hook(leaked.rsplit('/').next().unwrap()).is_some());
+    assert_eq!(call(&w.api, "GET", &leaked, None).await.0, StatusCode::NOT_FOUND);
+    let (_, link) = make_link(json!({ "days": 1 })).await;
     let sqlite = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 256 }).unwrap();
     sqlite.write(|c| -> code_sql::Result<()> { c.execute("UPDATE query_links SET expires_at = 1", ())?; Ok(()) }).unwrap();
     let (st, e) = call(&w.api, "GET", link["path"].as_str().unwrap(), None).await;
