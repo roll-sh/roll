@@ -1769,11 +1769,25 @@ The fifteenth review's client half:
   times, waiting longer each time (`Retry-After` honoured in the CLI), in the dashboard and the
   CLI, a part or a whole file alike. One busy answer no longer loses a 2 GiB upload.
 
+## Renaming and replacing a release's file (#RENAME)
+
+GitHub renames a release's file in place and `gh release upload --clobber` replaces one. roll had
+neither: a misnamed file had to be deleted and uploaded again, and a new build of a file of the
+same name was refused.
+
+- `PATCH /releases/{id}/assets/{asset} {name}` renames a file; its bytes, digest and downloads
+  stay, and its link follows the name. The release card renames inline.
+- Choosing files with names the release has asks first (Replace, Skip, Cancel). A replacement
+  goes up under a name of its own while the old file stays downloadable, then the old one goes and
+  the new one takes the name. `roll code release upload --clobber` does the same; without it a
+  name the release has is refused before anything goes up.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The fourteenth review's rest**: MCP tools for files; replacing or renaming a file.
+1. **The fourteenth review's rest**: MCP tools for release files (generated notes, publishing a
+   draft) for agents preparing a release.
 2. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
    - Completeness: a tag picker; the inbox live while it's open (it

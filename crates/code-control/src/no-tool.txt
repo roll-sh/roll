@@ -247,6 +247,7 @@ POST /v1/code/repos/{owner}/{repo}/releases/{id}/assets/uploads                 
 PUT /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}/parts/{n}        one part of a release file's bytes, from the dashboard or a script
 POST /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}/complete        a release file in parts finished, after its bytes went up
 GET /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}                  a release file's download, for a browser or curl
+PATCH /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}                a person renaming a release's file, in the dashboard or `roll code release upload --clobber`
 DELETE /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}               a person deleting a release's file, in the dashboard
 GET /v1/code/changes/{id}/reactions                                             what people reacted on a pull request and its comments, read by the dashboard
 PUT /v1/code/changes/{id}/reactions/{emoji}                                     a person's reaction, in the dashboard

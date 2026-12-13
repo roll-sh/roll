@@ -91,7 +91,7 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/repos/{owner}/{repo}/releases/{id}/assets/uploads", axum::routing::post(begin_upload))
         .route("/v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}/parts/{n}", axum::routing::put(put_part))
         .route("/v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}/complete", axum::routing::post(complete_upload))
-        .route("/v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}", get(download_asset).delete(remove_asset))
+        .route("/v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}", get(download_asset).patch(rename_asset).delete(remove_asset))
 }
 
 struct Row {
@@ -1449,6 +1449,40 @@ fn byte_range(h: Option<&str>, size: u64) -> Option<std::result::Result<std::ops
         return Some(Err(()));
     }
     Some(Ok(range))
+}
+
+/// `PATCH /releases/{id}/assets/{asset} {name}` → Asset: a release's file renamed (GitHub's asset
+/// `name`): 400 for a name a release can't hold, 409 `asset_exists` for one another of its files
+/// has. Its bytes, digest and downloads stay. Writers, never a bot.
+async fn rename_asset(State(code): S, caller: Caller, Path((owner, repo, id, asset)): Path<(String, String, String, String)>, Body(b): Body) -> Result<Json<Value>> {
+    let r = code.writable(&caller, &owner, &repo)?;
+    refuse_bot(&caller)?;
+    let q: AssetName = parsed(b)?;
+    let name = q.name.trim().to_string();
+    if !valid_asset_name(&name) {
+        return Err(Error::Invalid(format!("{name:?} isn't a file name a release holds")));
+    }
+    let row: Value = code.db.sql().write(|c| {
+        let tag: Option<String> = c
+            .query_row(
+                "SELECT r.tag FROM release_assets a JOIN releases r ON r.id = a.release_id WHERE a.id = ? AND a.release_id = ? AND a.repo_id = ? AND a.state = 'ready'",
+                params![asset, id, r.id],
+                |a| a.get(0),
+            )
+            .optional()?;
+        let Some(tag) = tag else { return Err(Error::NotFound(format!("asset {asset}"))) };
+        // Checked first: the name's uniqueness is the table's, and a failed statement ends the write.
+        let taken: i64 = c.query_row("SELECT COUNT(*) FROM release_assets WHERE release_id = ? AND name = ? AND id <> ?", params![id, name, asset], |a| a.get(0))?;
+        if taken > 0 {
+            return Err(Error::Coded(409, "asset_exists", format!("{tag} has a file named {name}")));
+        }
+        c.execute("UPDATE release_assets SET name = ? WHERE id = ?", params![name, asset])?;
+        Ok(c.query_row("SELECT id, name, size, content_type, downloads, created_ms, sha256 FROM release_assets WHERE id = ?", params![asset], |a| {
+            Ok(json!({ "id": a.get::<_, String>(0)?, "name": a.get::<_, String>(1)?, "size": a.get::<_, i64>(2)?, "content_type": a.get::<_, String>(3)?,
+                "downloads": a.get::<_, i64>(4)?, "created_at": a.get::<_, i64>(5)? / 1000, "digest": digest(a.get(6)?) }))
+        })?)
+    })?;
+    Ok(Json(row))
 }
 
 /// `DELETE /releases/{id}/assets/{asset}`: the file goes (its object once its row is gone).

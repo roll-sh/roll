@@ -130,6 +130,8 @@ export function createReleasesApi(base: string, token?: string | (() => string |
       }
     },
     removeAsset: (repo: string, id: string, asset: string) => call<null>("DELETE", `${rp(repo)}/${enc(id)}/assets/${enc(asset)}`),
+    /** A file renamed: its bytes, digest and downloads stay. */
+    renameAsset: (repo: string, id: string, asset: string, name: string) => call<ReleaseAsset>("PATCH", `${rp(repo)}/${enc(id)}/assets/${enc(asset)}`, { name }),
   };
 }
 
