@@ -4505,9 +4505,8 @@ async fn a_failed_starts_output_is_kept_masked_after_its_container_and_capped() 
             let all: Vec<String> = (0..30_000).map(|i| format!("line {i:05} {}", "x".repeat(60))).chain(["boom: STRIPE_KEY=sk_test_51Hx9 rejected".to_string()]).collect();
             all[all.len().saturating_sub(lines)..].join("\n")
         }
-        async fn remove(&self, name: &str) {
-            self.gone.lock().push(name.to_string());
-        }
+        // A start removes any container of its name first: nothing there yet.
+        async fn remove(&self, _: &str) {}
         async fn release(&self, name: &str) {
             self.gone.lock().push(name.to_string());
         }
