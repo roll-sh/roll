@@ -235,8 +235,8 @@ impl Db {
     /// Re-run on Postgres if the connection drops.
     pub fn read<T, E: From<Error>>(&self, mut f: impl FnMut(&Conn<'_>) -> Result<T, E>) -> Result<T, E> {
         match &*self.0 {
-            Inner::Sqlite(s) => s.read(|c| f(&Conn(ConnRef::Sqlite(c)))),
-            Inner::Pg(p) => p.read(|c| f(&Conn(ConnRef::Pg(c)))),
+            Inner::Sqlite(s) => s.read(|c| f(&Conn(ConnRef::Sqlite(c), None))),
+            Inner::Pg(p) => p.read(|c| f(&Conn(ConnRef::Pg(c), None))),
         }
     }
 
@@ -248,8 +248,8 @@ impl Db {
 
     pub fn write_with<T, E: From<Error>>(&self, iso: Isolation, mut f: impl FnMut(&Conn<'_>) -> Result<T, E>) -> Result<T, E> {
         match &*self.0 {
-            Inner::Sqlite(s) => s.write(true, |c| f(&Conn(ConnRef::Sqlite(c)))),
-            Inner::Pg(p) => p.write(iso, |c| f(&Conn(ConnRef::Pg(c)))),
+            Inner::Sqlite(s) => s.with_wakes(|wakes| s.write(true, |c| f(&Conn(ConnRef::Sqlite(c), Some(wakes))))),
+            Inner::Pg(p) => p.write(iso, |c| f(&Conn(ConnRef::Pg(c), Some(&c.wakes)))),
         }
     }
 
@@ -261,15 +261,15 @@ impl Db {
     /// reuses their pages.
     pub fn write_erasing<T, E: From<Error>>(&self, mut f: impl FnMut(&Conn<'_>) -> Result<T, E>) -> Result<T, E> {
         match &*self.0 {
-            Inner::Sqlite(s) => s.write_erasing(|c| f(&Conn(ConnRef::Sqlite(c)))),
-            Inner::Pg(p) => p.write(Isolation::Serializable, |c| f(&Conn(ConnRef::Pg(c)))),
+            Inner::Sqlite(s) => s.with_wakes(|wakes| s.write_erasing(|c| f(&Conn(ConnRef::Sqlite(c), Some(wakes))))),
+            Inner::Pg(p) => p.write(Isolation::Serializable, |c| f(&Conn(ConnRef::Pg(c), Some(&c.wakes)))),
         }
     }
 
     pub fn write_unsynced<T, E: From<Error>>(&self, mut f: impl FnMut(&Conn<'_>) -> Result<T, E>) -> Result<T, E> {
         match &*self.0 {
-            Inner::Sqlite(s) => s.write(false, |c| f(&Conn(ConnRef::Sqlite(c)))),
-            Inner::Pg(p) => p.write(Isolation::Serializable, |c| f(&Conn(ConnRef::Pg(c)))),
+            Inner::Sqlite(s) => s.with_wakes(|wakes| s.write(false, |c| f(&Conn(ConnRef::Sqlite(c), Some(wakes))))),
+            Inner::Pg(p) => p.write(Isolation::Serializable, |c| f(&Conn(ConnRef::Pg(c), Some(&c.wakes)))),
         }
     }
 
@@ -287,6 +287,17 @@ impl Db {
             Inner::Sqlite(s) => s.wal.synced(),
             Inner::Pg(_) => 0,
         }
+    }
+
+    /// As [`Db::execute`], waking listeners only when the statement changed rows.
+    pub fn execute_waking(&self, channel: &'static str, sql: &str, params: impl Params) -> Result<usize> {
+        self.write(|c| {
+            let n = c.execute(sql, &params)?;
+            if n > 0 {
+                c.wake(channel);
+            }
+            Ok(n)
+        })
     }
 
     /// One statement in its own write transaction.
@@ -327,8 +338,8 @@ impl Db {
             Ok(())
         };
         match &*self.0 {
-            Inner::Sqlite(s) => s.write(true, |c| run(&Conn(ConnRef::Sqlite(c)))),
-            Inner::Pg(p) => p.locked(|c| run(&Conn(ConnRef::Pg(c)))),
+            Inner::Sqlite(s) => s.with_wakes(|wakes| s.write(true, |c| run(&Conn(ConnRef::Sqlite(c), Some(wakes))))),
+            Inner::Pg(p) => p.locked(|c| run(&Conn(ConnRef::Pg(c), Some(&c.wakes)))),
         }
     }
 
@@ -346,13 +357,15 @@ impl Db {
         match &*self.0 {
             // Checked again under the writer's lock: another thread may have just added it.
             Inner::Sqlite(s) => s.write(true, |c| {
-                let conn = Conn(ConnRef::Sqlite(c));
+                let conn = Conn(ConnRef::Sqlite(c), None);
                 if !conn.has_column(table, column)? {
                     conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
                 }
                 Ok(())
             }),
             Inner::Pg(p) => {
+                // A SQLite column can be a Postgres keyword (apps' `freeze`).
+                let column = pg::quote_ident(column);
                 let decl = translate::pg_ddl(&format!("CREATE TABLE x ({column} {decl}) WITHOUT ROWID"))?.remove(0);
                 let decl = decl.trim_start_matches("CREATE TABLE x (").trim_end_matches(')');
                 p.ensure_schema(&[format!("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {decl}")])
@@ -365,7 +378,7 @@ impl Db {
         match &*self.0 {
             Inner::Sqlite(_) => Ok(now_ms()),
             Inner::Pg(p) => p.read(|c| {
-                Conn(ConnRef::Pg(c)).query_row("SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)", (), |r| r.get(0))
+                Conn(ConnRef::Pg(c), None).query_row("SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)", (), |r| r.get(0))
             }),
         }
     }
@@ -381,13 +394,21 @@ impl Db {
     /// A wake-up for notifications on `channel`: notified on each one. On Postgres, for
     /// `NOTIFY channel` from any connection (and after the listening connection is
     /// re-established: anything may have been missed meanwhile). On SQLite, for
-    /// [`Db::notify_after_commit`] through this handle or a clone of it (one process). Wake-ups are
+    /// [`Db::notify_after_commit`] on this file in this process. Wake-ups are
     /// hints: readers must also poll.
     pub fn listen(&self, channel: &str) -> Option<tokio::sync::watch::Receiver<u64>> {
         match &*self.0 {
             Inner::Pg(p) => Some(p.listen(channel)),
             Inner::Sqlite(s) => Some(s.listen(channel)),
         }
+    }
+
+    /// Subscribe before reading the queue, so a change during the read stays pending.
+    pub fn worker(&self, channel: &str) -> Worker {
+        Worker(match &*self.0 {
+            Inner::Pg(p) => p.worker(channel),
+            Inner::Sqlite(s) => s.listen(channel),
+        })
     }
 
     /// After a write committed: wake SQLite listeners of `channel` in this process. Postgres
@@ -413,8 +434,10 @@ fn random_suffix() -> String {
     format!("{:016x}", h.finish())
 }
 
+type Wakes = std::cell::RefCell<Vec<&'static str>>;
+
 /// A connection, inside [`Db::read`] or a [`Db::write`] transaction.
-pub struct Conn<'a>(ConnRef<'a>);
+pub struct Conn<'a>(ConnRef<'a>, Option<&'a Wakes>);
 
 enum ConnRef<'a> {
     Sqlite(&'a rusqlite::Connection),
@@ -422,6 +445,15 @@ enum ConnRef<'a> {
 }
 
 impl Conn<'_> {
+    /// Queue a hint for [`Db::worker`] on this schema. Rollback and serialization retries discard it.
+    /// The listener must always re-read durable work, including on its safety timer.
+    pub fn wake(&self, channel: &'static str) {
+        let mut channels = self.1.expect("wake requires a write transaction").borrow_mut();
+        if !channels.contains(&channel) {
+            channels.push(channel);
+        }
+    }
+
     /// Serialize this write with every other write that claims `key` (on Postgres; SQLite has
     /// one writer). A read-committed write takes the key's lock at once: claim first, before
     /// the rows it guards. A serializable write runs optimistically, and if it loses a conflict,
@@ -600,5 +632,26 @@ impl Row<'_> {
             Error::Conversion(m) => Error::Conversion(format!("column {i}: {m}")),
             e => e,
         })
+    }
+}
+
+/// A durable queue's wake-up hint, coalescing any burst of writes into one read.
+pub struct Worker(tokio::sync::watch::Receiver<u64>);
+
+impl Worker {
+    pub const SAFETY: std::time::Duration = std::time::Duration::from_secs(45);
+
+    pub async fn wait(&mut self, delay: std::time::Duration) {
+        let delay = delay.min(Self::SAFETY);
+        if let Ok(Err(_)) = tokio::time::timeout(delay, self.0.changed()).await {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    /// Bound retries for work that's already due but couldn't be claimed.
+    pub fn delay(next: Option<i64>, now: i64) -> std::time::Duration {
+        let Some(at) = next else { return Self::SAFETY };
+        let millis = at.saturating_sub(now).max(250) as u64;
+        std::time::Duration::from_millis(millis).min(Self::SAFETY)
     }
 }

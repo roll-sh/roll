@@ -1,6 +1,6 @@
 /**
  * Adding a project (docs/code/agents.md, "Projects"): one dialog wherever it starts (a machine
- * card's +, a machine's folded projects, ⌘K, the launcher, the empty states), T3's add-project
+ * card's +, ⌘K, the launcher, the empty states), T3's add-project
  * feel (`CommandPaletteAddProject.tsx`, `AddProjectToMachineDialog.tsx`): it grows out of what
  * opened it, picks the machine when there's a choice, and puts everything in one searchable list:
  * the owner's roll code repos (cloned: `project.add` with `clone`), the person's own GitHub repos
@@ -19,7 +19,7 @@
 import { ArrowUpRight, BookMarked, Check, ChevronLeft, ChevronRight, Folder, FolderOpen, Link2, Lock, Plus, Search } from "lucide-react";
 import { Fragment, lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { cloneLabel, commandId, expectOk, machineState, NO_SETTINGS, reachable, type FsEntry, type Machine, type Project } from "@/lib/agents-api";
-import { hideAgents, setAgentsView } from "@/lib/agents-surface";
+import { setAgentsView } from "@/lib/agents-surface";
 import type { ProjectChoice, RepoChoice, RepoGroup } from "@/lib/agents-services";
 import { Portrait } from "../repo/avatar";
 import { Link } from "@/components/link";
@@ -761,7 +761,6 @@ function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFo
                     </button>
                     <Link
                       href={`/dashboard/projects/${p.id}`}
-                      onClick={() => hideAgents()}
                       title={`Open ${p.name}'s page`}
                       aria-label={`Open ${p.name}'s page`}
                       className="ml-0.5 grid size-7 shrink-0 place-items-center rounded-md text-subtle opacity-60 transition-[opacity,background-color,color] group-hover/project:opacity-100 hover:bg-fg/[0.06] hover:text-fg focus-visible:opacity-100"

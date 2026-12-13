@@ -135,7 +135,7 @@ pub fn acl_genpass(_cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     }
     let chars = ((bits + 3) / 4) as usize;
     let mut raw = vec![0u8; chars.div_ceil(2)];
-    getrandom::fill(&mut raw).map_err(|e| Error::msg(format!("ERR {e}")))?;
+    roll_crypto::random(&mut raw);
     let mut hex = String::with_capacity(chars + 1);
     for b in raw {
         hex.push(char::from(b"0123456789abcdef"[(b >> 4) as usize]));

@@ -99,6 +99,10 @@ struct Args {
     /// It must be one the host doesn't route (docs/cloud/README.md, "Postgres computes' networks").
     #[arg(long, env = "ROLL_PG_COMPUTE_NETWORKS", default_value = "10.251.0.0/16")]
     pg_compute_networks: pg_control::compute::NetworkPool,
+    /// Probe all three Postgres images on startup. Short-lived development nodes can
+    /// defer this until the first use of an image.
+    #[arg(long, env = "ROLL_PG_LEARN_AT_START", value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, default_value = "true")]
+    pg_learn_at_start: bool,
     /// Postgres' pooled URL: an endpoint named `<id>-pooler` on the proxy's port goes to its
     /// compute's pooler (PgBouncer in roll's compute image, sharing backends between a role's
     /// clients a transaction at a time; docs/postgres/pooled-url.md, "Phase 2b"), and computes on
@@ -986,7 +990,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Its tokens are roll-access's: grants for syncs a token made, workload tokens for identities.
     // Gateways into private networks: their links follow leases on the node's cluster.
     let gateways = secrets::gateway::Gateways::new(cluster.clone(), access.clone() as std::sync::Arc<dyn roll_auth::Grants>, args.code_webhook_allow_private.unwrap_or(!auth.enforcing()));
-    let secrets = secrets::open(&args, &home, workspace.clone(), !auth.enforcing(), products_api.clone(), access.clone(), people, gateways.clone(), apps.as_ref().map_or_else(|| secrets::AppsAt::Not(cluster.clone()), |a| secrets::AppsAt::Here(a.apps.clone())))?;
+    let secrets = secrets::open(&args, &home, workspace.clone(), !auth.enforcing(), products_api.clone(), access.clone(), people, gateways.clone(), cluster.clone(), apps.as_ref().map_or_else(|| secrets::AppsAt::Not(cluster.clone()), |a| secrets::AppsAt::Here(a.apps.clone())))?;
     // What canvases, homes and roll secrets' links kept of search clusters from before is put
     // right (docs/search/architecture.md, "Who sees a cluster"): the canvases first, before the
     // API listens (below), so no request acts on a home from before; then the links, which look
@@ -1106,7 +1110,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         access.on_leaked("rpb_", move |secret, _why| e.revoke_leaked_bypass(secret));
     }
     // The audit log streamed to SIEMs (it needs ROLL_SECRET_KEY to keep each sink's secret).
-    access::sinks(&access, args.deployment_key());
+    access::sinks(&access, args.deployment_key(), cluster.clone());
     access::event_hooks(&access, args.deployment_key());
     // Trusted machine clients' issuers' keys: the guarded client roll secrets' identities use.
     let _ = access.oidc_fetch.set(secrets::oidc_fetch(&args, !auth.enforcing()));
@@ -1470,6 +1474,7 @@ async fn start_postgres(args: &Args, home: &std::path::Path, storage: &StorageCo
     config.storage = storage.clone();
     config.tenant_superuser = args.postgres_tenant_superuser.unwrap_or_else(|| !auth::edge());
     config.compute_networks = args.pg_compute_networks;
+    config.learn_answers_at_start = args.pg_learn_at_start;
     if args.pg_pooler {
         config.pooler = Some(pg_control::config::Pooler::default());
         info!("postgres: the pooled URL is on (<endpoint>-pooler)");

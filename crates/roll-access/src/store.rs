@@ -1006,6 +1006,7 @@ fn write_audit(db: &Db, key: Option<&crate::audit_chain::AuditKey>, events: &[Au
         let sql = format!("INSERT INTO audit ({AUDIT_FIELDS}) VALUES {}", vec![marks.as_str(); rows.len()].join(", "));
         let args: Vec<code_sql::Value> = rows.iter().flat_map(audit_values).collect();
         db.write_unsynced(|c| {
+            c.wake("roll_access_sinks");
             c.execute(&sql, args.as_slice())?;
             Ok(())
         })

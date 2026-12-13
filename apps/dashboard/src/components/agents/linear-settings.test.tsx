@@ -45,7 +45,7 @@ function show(linear: LinearApi) {
   return h;
 }
 
-beforeEach(() => window.history.replaceState(null, "", "/dashboard/agents#agents/settings/owner"));
+beforeEach(() => window.history.replaceState(null, "", "/dashboard/agents/settings/owner"));
 
 describe("the Linear settings", () => {
   it("not connected: offers roll's app and an API key, and connects with the key", async () => {
@@ -63,10 +63,10 @@ describe("the Linear settings", () => {
 
   it("Connect Linear asks roll for Linear's authorize URL, coming back to these settings", async () => {
     const linear = spied(DISCONNECTED);
-    linear.connectOAuth.mockResolvedValue("#agents/settings/owner");
+    linear.connectOAuth.mockResolvedValue("/dashboard/agents/settings/owner");
     show(linear);
     await userEvent.click(await screen.findByRole("button", { name: "Connect Linear" }));
-    await waitFor(() => expect(linear.connectOAuth).toHaveBeenCalledWith("acme", "/dashboard/agents#agents/settings/owner"));
+    await waitFor(() => expect(linear.connectOAuth).toHaveBeenCalledWith("acme", "/dashboard/agents/settings/owner"));
   });
 
   it("connected: the workspace, the webhook, team repos and the deliveries, newest first", async () => {

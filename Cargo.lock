@@ -2192,6 +2192,7 @@ dependencies = [
  "url",
  "zeroize",
  "zip",
+ "zstd 0.14.3",
 ]
 
 [[package]]
@@ -5756,7 +5757,6 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "crc32fast",
- "getrandom 0.4.3",
  "parking_lot",
  "rcgen",
  "regex",
@@ -7094,7 +7094,6 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures",
- "getrandom 0.4.3",
  "hex",
  "humantime",
  "pg-proxy",
@@ -8103,7 +8102,6 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "foldhash 0.2.0",
- "getrandom 0.4.3",
  "half",
  "indexmap",
  "itoa",
@@ -8318,7 +8316,6 @@ dependencies = [
  "crc32fast",
  "ed25519-dalek 2.2.0",
  "futures",
- "getrandom 0.4.3",
  "hex",
  "http-body-util",
  "ipnet",
@@ -8357,7 +8354,6 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "code-sql",
- "getrandom 0.4.3",
  "hex",
  "http-body-util",
  "ipnet",
@@ -8457,7 +8453,6 @@ dependencies = [
  "code-review",
  "code-sql",
  "futures",
- "getrandom 0.4.3",
  "http-body-util",
  "hyper 1.12.0",
  "hyper-util",
@@ -8686,7 +8681,6 @@ name = "roll-keyshares"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "getrandom 0.4.3",
  "roll-crypto",
  "thiserror 2.0.21",
  "zeroize",
@@ -8703,7 +8697,6 @@ dependencies = [
  "chrono",
  "code-sql",
  "futures",
- "getrandom 0.4.3",
  "http-body-util",
  "percent-encoding",
  "regex",
@@ -8772,6 +8765,7 @@ dependencies = [
  "bytes",
  "code-control",
  "code-preview",
+ "code-review",
  "code-sql",
  "code-store",
  "cssparser",
@@ -8796,6 +8790,7 @@ dependencies = [
  "roll-cluster",
  "roll-crypto",
  "roll-intercept",
+ "roll-keyring",
  "roll-net",
  "roll-oidc",
  "roll-secrets-ref",
@@ -8840,7 +8835,6 @@ dependencies = [
  "code-sql",
  "der 0.7.10",
  "ed25519-dalek 2.2.0",
- "getrandom 0.4.3",
  "hickory-proto",
  "http-body-util",
  "httpdate",
@@ -9633,7 +9627,6 @@ dependencies = [
  "bytes",
  "crc32c",
  "futures",
- "getrandom 0.4.3",
  "hex",
  "http-body 1.1.0",
  "md-5",
@@ -9900,6 +9893,7 @@ dependencies = [
  "roll-auth",
  "roll-cluster",
  "roll-crypto",
+ "roll-keyring",
  "roll-net",
  "roll-otlp",
  "roll-secrets",
@@ -9923,6 +9917,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "urlencoding",
+ "zeroize",
 ]
 
 [[package]]

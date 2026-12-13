@@ -576,6 +576,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("list_refs", "GET", "/v1/code/repos/{owner}/{repo}/refs"),
     ("list_releases", "GET", "/v1/code/repos/{owner}/{repo}/releases"),
     ("create_release", "POST", "/v1/code/repos/{owner}/{repo}/releases"),
+    ("update_release", "PATCH", "/v1/code/repos/{owner}/{repo}/releases/{id}"),
+    ("generate_release_notes", "POST", "/v1/code/repos/{owner}/{repo}/releases/notes"),
     ("create_repo", "POST", "/v1/code/repos"),
     ("request_ai_review", "POST", "/v1/code/changes/{id}/ai-review"),
     ("get_change", "GET", "/v1/code/changes/{id}/review-requests"),
@@ -984,8 +986,8 @@ fn every_tool() -> Vec<Value> {
         tool(
             "remember",
             "Remember",
-            "For a bot, with its turn's token (or its admins): keep a short note for its later turns (at most 2 KiB, 500 notes). With repo, it loads only in that repo; without, everywhere. Learned in a private repo, it never loads in a public one. Never a secret.",
-            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "text": s("The note"), "repo": json!({ "type": ["string", "null"], "description": "\"owner/name\" it's about, or null for everywhere" }) }),
+            "For a bot, with its turn's token (or its admins): keep a short note for its later turns (at most 2 KiB, 500 notes). A turn's note loads only in its turn's repo (naming another is refused); an admin's without repo loads everywhere. A turn that held outsiders' words keeps it untrusted: it loads fenced until an admin confirms it. Learned in a private repo, it never loads in a public one. Never a secret.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "text": s("The note"), "repo": json!({ "type": ["string", "null"], "description": "\"owner/name\" it's about (a turn's own repo), or null: a turn's repo, or everywhere for an admin" }) }),
             &["owner", "bot", "text"],
             false,
         ),
@@ -1223,6 +1225,28 @@ fn every_tool() -> Vec<Value> {
             json!({
                 "repo": repo, "tag": s("The tag, such as v1.2.0"), "target": s("Where a new tag is made: a branch, tag or changeset (the default branch)"),
                 "name": s("Title (the tag when empty)"), "body": s("Release notes (markdown)"), "draft": boolean("Save it unpublished"), "prerelease": boolean("Mark it not ready for production"),
+            }),
+            &["repo", "tag"],
+            false,
+        ),
+        tool(
+            "update_release",
+            "Update a release",
+            "Change a release's title, notes or prerelease mark, or publish a draft (`draft: false`; its tag is made then at the target it was saved with, when it doesn't exist yet). `release` is its id from list_releases.",
+            json!({
+                "repo": repo.clone(), "release": s("The release's id (rel_…)"), "name": s("Title (the tag when empty)"), "body": s("Release notes (markdown)"),
+                "draft": boolean("false publishes a draft; true makes a published one a draft again"), "prerelease": boolean("Mark it not ready for production"),
+            }),
+            &["repo", "release"],
+            false,
+        ),
+        tool(
+            "generate_release_notes",
+            "Generate release notes",
+            "Notes for a release as GitHub generates them, in markdown: the pull requests landed since the previous release (the nearest one in the tag's history, or `previous`), newest first with who landed each, what landed without one, and first-time contributors. Nothing is stored: pass the body to create_release or update_release.",
+            json!({
+                "repo": repo.clone(), "tag": s("The release's tag, such as v1.2.0"), "target": s("Where a tag that doesn't exist yet would be made (the default branch)"),
+                "previous": s("The release to start from: its tag (the nearest published one in the tag's history)"),
             }),
             &["repo", "tag"],
             false,
@@ -2210,6 +2234,15 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
         "create_release" => {
             let base = c.repo(args)?;
             pass(c.post(&format!("{base}/releases"), body_of(args, &["repo"])).await)
+        }
+        "update_release" => {
+            let base = c.repo(args)?;
+            let id = str_arg(args, "release").ok_or_else(|| fail("release is required (its id, rel_…, from list_releases)"))?;
+            pass(c.api(Method::PATCH, &format!("{base}/releases/{}", seg(id)), Some(body_of(args, &["repo", "release"]))).await)
+        }
+        "generate_release_notes" => {
+            let base = c.repo(args)?;
+            pass(c.post(&format!("{base}/releases/notes"), body_of(args, &["repo"])).await)
         }
         "create_repo" => pass(c.post("/v1/code/repos", body_of(args, &[])).await),
         "request_ai_review" => {

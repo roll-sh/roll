@@ -1,7 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Release } from "@/lib/code-api";
-import { ReleaseCard } from "./releases";
+import { ReleaseCard, ReleaseForm } from "./releases";
 
 /** The requests the card sends, held open until the test answers them. */
 class FakeXhr {
@@ -97,4 +97,55 @@ it("goes on past a refused file and names it", async () => {
   second.answer(201, { id: "ras_b", name: "b.zip", size: 4, content_type: "application/zip", downloads: 0, created_at: 1, digest: null });
   expect(await screen.findByRole("alert")).toHaveTextContent("a.zip: v1.0.0 has a file named a.zip");
   expect(changed).toHaveBeenCalledTimes(1);
+});
+
+/** Generate notes (GitHub's): what landed since the last release, after what's written. */
+it("generates notes after what's written", async () => {
+  const fetched = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ name: "v2", body: "## What's changed\n\n- Add b by @ana in #1\n" }));
+  render(<ReleaseForm repo="acme/x" initialTag="v2" defaultBranch="main" branches={["main"]} onCancel={() => {}} onSaved={() => {}} />);
+  fireEvent.change(screen.getByLabelText("Release notes"), { target: { value: "Intro" } });
+  fireEvent.click(screen.getByRole("button", { name: "Generate notes" }));
+  await vi.waitFor(() => expect((screen.getByLabelText("Release notes") as HTMLTextAreaElement).value).toBe("Intro\n\n## What's changed\n\n- Add b by @ana in #1\n"));
+  const [url, init] = fetched.mock.calls[0];
+  expect(String(url)).toContain("/v1/code/repos/acme/x/releases/notes");
+  expect(JSON.parse(String(init?.body))).toEqual({ tag: "v2", target: "main" });
+  fetched.mockRestore();
+});
+
+const withFile: Release = { ...release, assets: [{ id: "ras_old", name: "a.zip", size: 4, content_type: "application/zip", downloads: 2, created_at: 1, digest: null }] };
+
+/** A file of a name the release has: asked first, then the new one goes up under a name of its
+ *  own, the old one goes and the new one takes its name (no moment without the file). */
+it("replaces a file of the same name once asked", async () => {
+  vi.stubGlobal("XMLHttpRequest", FakeXhr);
+  const fetched = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => (init?.method === "PATCH" ? Response.json({ id: "ras_new", name: "a.zip" }) : new Response(null, { status: 204 })));
+  const changed = vi.fn();
+  const { container } = render(<ReleaseCard repo="acme/x" open release={withFile} now={1_700_000_100_000} writer linked={false} onChanged={changed} />);
+  fireEvent.change(container.querySelector<HTMLInputElement>('input[type="file"]')!, { target: { files: [new File(["new!"], "a.zip")] } });
+  expect(await screen.findByText("a.zip is on this release already.")).toBeInTheDocument();
+  expect(FakeXhr.sent).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", { name: "Replace it" }));
+  const up = await vi.waitFor(() => FakeXhr.sent[0] ?? Promise.reject(new Error("not sent")));
+  expect(up.url).toMatch(/assets\?name=\.a\.zip\.[0-9a-f]+$/);
+  up.answer(201, { id: "ras_new", name: ".a.zip.1", size: 4, content_type: "application/zip", downloads: 0, created_at: 2, digest: null });
+  await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(1));
+  const calls = fetched.mock.calls.map(([url, init]) => `${init?.method} ${String(url).split("/assets/")[1]}`);
+  expect(calls).toEqual(["DELETE ras_old", "PATCH ras_new"]);
+  expect(JSON.parse(String(fetched.mock.calls[1][1]?.body))).toEqual({ name: "a.zip" });
+  fetched.mockRestore();
+});
+
+/** A file renamed in place: its bytes stay, its link follows. */
+it("renames a file", async () => {
+  const fetched = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ id: "ras_old", name: "tool.zip" }));
+  render(<ReleaseCard repo="acme/x" open release={withFile} now={1_700_000_100_000} writer linked={false} onChanged={() => {}} />);
+  fireEvent.click(screen.getByRole("button", { name: "Rename a.zip" }));
+  fireEvent.change(screen.getByLabelText("New name for a.zip"), { target: { value: "tool.zip" } });
+  fireEvent.click(screen.getByRole("button", { name: "Rename" }));
+  await vi.waitFor(() => expect(fetched).toHaveBeenCalled());
+  const [url, init] = fetched.mock.calls[0];
+  expect(String(url).endsWith("/releases/rel_1/assets/ras_old")).toBe(true);
+  expect(init?.method).toBe("PATCH");
+  expect(JSON.parse(String(init?.body))).toEqual({ name: "tool.zip" });
+  fetched.mockRestore();
 });

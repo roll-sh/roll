@@ -12,7 +12,7 @@
 //! - **The owner couldn't be reached, or died mid-way**: the rows stay and GitHub gets 202. The
 //!   owner (whoever takes the repo next) handles them: on taking the repo over, when it's woken,
 //!   and every few seconds.
-//! - **Too slow** (past the budget GitHub allows): GitHub gets 202 and the part finishes in the
+//! - **Too slow** (past `WEBHOOK_BUDGET`, 1 s): GitHub gets 202 and the part finishes in the
 //!   background; if it fails then, it's retried with backoff.
 //!
 //! Each attempt holds a claim on its row (`next_at` moved a claim's length ahead on the
@@ -53,7 +53,7 @@ const MAX_ATTEMPTS: i64 = 8;
 /// First retry delay, then ×4 per attempt (at most an hour).
 const RETRY_BASE_MS: i64 = 2_000;
 /// How often an owner looks for due parts of its repos.
-pub(super) const POLL: Duration = Duration::from_secs(5);
+pub(super) const POLL: Duration = code_sql::Worker::SAFETY;
 
 /// A part, persisted: (row id, repo id).
 pub(super) type Part = (String, String);
@@ -88,6 +88,7 @@ pub(super) fn persist(code: &Code, hub: &Hub, delivery: Option<&str>, event: &st
         let mut parts = Vec::new();
         for repo in repos {
             let id = new_id("ghi");
+            c.wake("roll_github_inbox");
             c.execute(
                 "INSERT INTO github_inbox (id, receipt, repo_id, event, payload, state, attempts, next_at, created_at) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)",
                 params![id, receipt, repo, event, payload, until, now],
@@ -128,6 +129,7 @@ pub(super) fn forget(code: &Code, receipt: &str, delivery: Option<&str>) {
 pub(super) fn release(code: &Code, ids: &[String], claimed_until: i64) {
     let r = code.db.write(|c| {
         for id in ids {
+            c.wake("roll_github_inbox");
             c.execute("UPDATE github_inbox SET next_at = 0 WHERE id = ? AND state = 'pending' AND next_at = ?", params![id, claimed_until])?;
         }
         Ok(())
@@ -198,7 +200,7 @@ pub(crate) async fn process(code: &Arc<Code>, repo_id: &str, id: &str, expected:
                 let delay = RETRY_BASE_MS.saturating_mul(4i64.saturating_pow((attempts - 1).max(0) as u32)).min(3_600_000);
                 ("pending", now + delay)
             };
-            code.db.sql().execute(
+            code.db.sql().execute_waking("roll_github_inbox",
                 "UPDATE github_inbox SET state = ?, next_at = ?, error = ? WHERE id = ? AND next_at = ?",
                 params![state, next, msg, id, until],
             )?;
@@ -253,16 +255,19 @@ fn wake_later(code: &Arc<Code>, repo_id: &str, after: Duration) {
     });
 }
 
-/// Every few seconds: the due parts of the repos this node owns (a node that died holding a
+/// On notification, at the next deadline, and periodically: the due parts of the repos this node owns (a node that died holding a
 /// claim, a receiving node that couldn't reach the owner, retries after a restart).
 pub(super) fn start_poll(code: &Arc<Code>) {
     if tokio::runtime::Handle::try_current().is_err() {
         return;
     }
     let me = Arc::downgrade(code);
+    let mut work = code.db.sql().worker("roll_github_inbox");
     tokio::spawn(async move {
+        let mut delay = Duration::ZERO;
         loop {
-            tokio::time::sleep(POLL).await;
+            work.wait(delay).await;
+            delay = Duration::from_secs(1);
             let Some(code) = me.upgrade() else { return };
             let now = match code.db.sql().now_ms() {
                 Ok(n) => n,
@@ -279,19 +284,6 @@ pub(super) fn start_poll(code: &Arc<Code>) {
                     continue;
                 }
             };
-            // Notifications for GitHub wait on their repo's owner too (another node's, or nobody's).
-            if code.cluster().is_some() {
-                match super::outbox::due_repos(&code, now) {
-                    Ok(r) => {
-                        for repo in r {
-                            if !code.owns_repo(&repo) && !repos.contains(&repo) {
-                                code.kick_owner(&repo);
-                            }
-                        }
-                    }
-                    Err(e) => tracing::warn!(error = %e, "looking for due notifications to GitHub"),
-                }
-            }
             for repo in repos {
                 if code.owns_repo(&repo) {
                     process_due(&code, &repo).await;
@@ -300,6 +292,13 @@ pub(super) fn start_poll(code: &Arc<Code>) {
                     code.kick_owner(&repo);
                 }
             }
+            // A retry or a claim that outlived its node. Due rows still here may
+            // belong to another node, or to a repo whose import hasn't finished.
+            delay = match code.db.sql().query_row("SELECT MIN(next_at) FROM github_inbox WHERE state = 'pending'", (), |r| r.get::<_, Option<i64>>(0)) {
+                Ok(None) => POLL,
+                Ok(Some(at)) if at > now => code_sql::Worker::delay(Some(at), code.db.sql().now_ms().unwrap_or(now)),
+                _ => Duration::from_secs(1),
+            };
         }
     });
 }

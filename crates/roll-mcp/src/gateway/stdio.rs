@@ -94,7 +94,7 @@ impl Deployed {
     /// A new deploy's: a fresh key, replacing `live` when that one is the gateway's.
     fn next(up: Option<&Upstream>, live: Option<Live>) -> Deployed {
         let mut b = [0u8; 16];
-        getrandom::fill(&mut b).expect("system randomness");
+        roll_crypto::random(&mut b);
         let replacing = live.filter(|l| up.and_then(Deployed::of).is_some_and(|d| d.ours(l))).map(|l| l.id);
         Deployed { key: format!("mcp-{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>()), id: None, replacing, redeploying: false }
     }
@@ -125,7 +125,7 @@ pub struct AppService {
 /// A new bridge bearer: 32 random bytes, hex.
 fn new_bridge_token() -> Secret {
     let mut b = [0u8; 32];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     Secret::new(b.iter().map(|x| format!("{x:02x}")).collect::<String>())
 }
 

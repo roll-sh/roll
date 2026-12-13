@@ -10,6 +10,7 @@ publish.workspace = true
 roll-crypto.workspace = true
 agent-proto.workspace = true
 zeroize.workspace = true
+zstd.workspace = true
 # A runner's tree, packed to a file of its own and streamed (`ci_runners/api.rs`).
 tempfile.workspace = true
 # A CI runner's tree: the bundle Fargate's tasks get (`ci_runners/api.rs`).

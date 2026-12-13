@@ -1975,9 +1975,12 @@ async fn the_audit_log_keeps_changes_for_its_days_and_streams_them() {
             connection: None,
             rule: None,
         };
+        let mut worker = d.access.sink_worker();
         for n in 0..3 {
             d.access.store.audit(&row(n));
         }
+        tokio::time::timeout(std::time::Duration::from_secs(2), worker.wait(code_sql::Worker::SAFETY)).await.expect("audit wakes the sink worker");
+        assert!(d.access.sink_delay().unwrap() < std::time::Duration::from_secs(1));
         fake.fail.store(true, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(d.access.sweep_sinks().await.unwrap(), (0, 1));
         let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/audit/sinks", None).await;
@@ -3274,7 +3277,7 @@ async fn a_machine_client_trades_its_credential_for_a_token_its_rules_bound() {
 
     // A key it signs with: nothing secret is stored, and an assertion works once.
     let mut seed = [0u8; 32];
-    getrandom::fill(&mut seed).unwrap();
+    roll_crypto::random(&mut seed);
     let public = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key();
     let jwk = json!({ "kty": "OKP", "crv": "Ed25519", "x": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.as_bytes()) });
     let (s, keyed) = d.call(OPERATOR, Method::POST, "/v1/access/clients", Some(json!({ "name": "deployer", "rules": rules, "public_jwk": jwk }))).await;

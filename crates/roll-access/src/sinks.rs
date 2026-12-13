@@ -320,6 +320,7 @@ impl Access {
                 (true, true) => Some(0),
                 (true, false) => Some(c.query_row("SELECT COALESCE(MAX(seq), 0) FROM audit_head WHERE id = ?", [crate::audit_chain::CHAIN], |r| r.get(0))?),
             };
+            c.wake("roll_access_sinks");
             c.execute(
                 "INSERT INTO audit_sinks (id, url, secret, cursor_at, cursor_id, status, error, delivered_at, running_until, retry_at, created_at, created_by, kind, headers, header_names, cursor_seq) \
                  VALUES (?, ?, ?, ?, '', 'new', NULL, NULL, 0, 0, ?, ?, ?, ?, ?, ?)",
@@ -332,7 +333,7 @@ impl Access {
 
     /// Send a failed sink's batch at the next sweep rather than after its wait.
     pub fn retry_sink(&self, id: &str) -> Result<()> {
-        let n = self.store.db.write(|c| Ok::<_, Error>(c.execute("UPDATE audit_sinks SET retry_at = 0 WHERE id = ?", [id])?))?;
+        let n = self.store.db.execute_waking("roll_access_sinks", "UPDATE audit_sinks SET retry_at = 0 WHERE id = ?", [id])?;
         if n == 0 { Err(Error::NotFound(format!("no audit sink {id}"))) } else { Ok(()) }
     }
 
@@ -382,7 +383,27 @@ impl Access {
         if n == 0 { Err(Error::NotFound(format!("no audit sink {id}"))) } else { Ok(()) }
     }
 
-    /// A sweep (rolld runs one every 10 seconds): each sink's next batches, until none has a full
+    pub fn sink_worker(&self) -> code_sql::Worker {
+        self.store.db.worker("roll_access_sinks")
+    }
+
+    /// Chained rows can go at commit. Only unchained rows have to settle.
+    pub fn sink_delay(&self) -> Result<std::time::Duration> {
+        let db = &self.store.db;
+        let next = db.query_row(
+            "SELECT MIN(CASE WHEN running_until > retry_at AND running_until > ready THEN running_until
+                       WHEN retry_at > ready THEN retry_at ELSE ready END)
+             FROM (SELECT running_until, retry_at, CASE WHEN cursor_seq IS NOT NULL THEN 0 ELSE
+                 COALESCE((SELECT MIN(at) FROM audit WHERE seq IS NULL AND (at > s.cursor_at OR (at = s.cursor_at AND id > s.cursor_id))) + ?, 0)
+                 END AS ready FROM audit_sinks s) deadlines
+             WHERE ready > 0 OR retry_at > 0 OR running_until > 0", [SETTLE_MS], |r| r.get::<_,Option<i64>>(0))?;
+        Ok(match next {
+            Some(at) => code_sql::Worker::delay(Some(at), db.now_ms()?),
+            None => code_sql::Worker::SAFETY,
+        })
+    }
+
+    /// A sweep: each sink's next batches, until none has a full
     /// one waiting (at most 25 rounds, 5,000 rows a sink). `(delivered, failed)` batches.
     pub async fn sweep_sinks(self: &Arc<Self>) -> Result<(usize, usize)> {
         let (mut ok, mut failed) = (0, 0);

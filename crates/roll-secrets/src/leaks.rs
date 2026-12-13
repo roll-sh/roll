@@ -1041,6 +1041,7 @@ impl Secrets {
                             requested.push(id);
                         } else {
                             if cred.starts_with("live:") {
+                                c.wake("roll_secrets_leaks");
                                 c.execute("UPDATE leak_rotations SET state = 'queued' WHERE env_id = ? AND credential = ?", params![e.id, cred])?;
                             }
                             now_rotating.push((e.id.clone(), cred.to_string(), key.to_string()));
@@ -1143,7 +1144,7 @@ impl Secrets {
 
     /// Leaked live links' resources queued by [`Secrets::respond`], rotated (the sweeper's), oldest
     /// first, until none is left that can start: how many rotated, and failed. rolld runs a few
-    /// of these side by side on each node, and a project has at most one in flight across the
+    /// of these side by side on the lease holder, and a project has at most one in flight across the
     /// fleet, so one project's slow product (roll apps' redeploys) holds up no other's.
     pub(crate) fn rotate_queued_leaks(&self) -> Result<(usize, usize)> {
         let (mut rotated, mut failed) = (0, 0);
@@ -1307,6 +1308,7 @@ impl Secrets {
                     }
                 }
             }
+            if n > 0 { c.wake("roll_secrets_leaks"); }
             Ok::<_, Error>((n, spent))
         })?;
         for (project, slug, path, key) in &spent {

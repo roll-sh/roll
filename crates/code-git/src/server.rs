@@ -420,6 +420,7 @@ async fn post_handler(State(s): State<Arc<Server>>, Path(path): Path<String>, ex
                 }
                 Err(UploadError::Git(e)) => error_response(e),
                 Err(UploadError::Memory(e)) => memory_response(&e),
+                Err(UploadError::Busy) => busy_response(),
             }
         }
         Endpoint::ReceivePack => {
@@ -432,7 +433,31 @@ async fn post_handler(State(s): State<Arc<Server>>, Path(path): Path<String>, ex
     }
 }
 
+/// Run synchronous database calls and pack CPU work on a blocking thread.
+/// Keep I/O on the existing reactor. Dropping the caller cancels even a worker
+/// waiting on a socket or a budget charge (aborting a blocking task cannot).
+pub fn offload<T: Send + 'static>(
+    work: impl Future<Output = T> + Send + 'static,
+) -> tokio::sync::oneshot::Receiver<T> {
+    let (mut send, receive) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(async {
+            tokio::select! {
+                biased;
+                _ = send.closed() => {}
+                out = work => { let _ = send.send(out); }
+            }
+        })
+    });
+    receive
+}
+
+pub fn busy_response() -> Response {
+    (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "5")], "git server busy, retry shortly\n").into_response()
+}
+
 enum UploadError {
+    Busy,
     /// Sent to the client as an `ERR` packet.
     Protocol(String),
     Git(GitError),
@@ -564,7 +589,7 @@ async fn upload_v2(s: &Arc<Server>, repo: String, body: &[u8], lease: &Arc<Lease
                 f.section(&mut out, "ready");
                 pktline::delim(&mut out);
             }
-            Ok(stream_pack(s.clone(), repo, out, f, true, lease.clone()))
+            stream_pack(s.clone(), repo, out, f, true, lease.clone())
         }
         other => Err(UploadError::Protocol(format!("unknown command {other}"))),
     }
@@ -691,7 +716,7 @@ async fn upload_v0(s: &Arc<Server>, repo: String, body: &[u8], lease: &Arc<Lease
         }
         return Ok(Body::from(out.freeze()));
     }
-    Ok(stream_pack(s.clone(), repo, out, f, false, lease.clone()))
+    stream_pack(s.clone(), repo, out, f, false, lease.clone())
 }
 
 /// Streams `prefix`, then the pack (in side-band packets, or raw), then an optional flush.
@@ -707,11 +732,14 @@ fn stream_pack(
     f: FetchArgs,
     v2: bool,
     lease: Arc<Lease>,
-) -> Body {
+) -> Result<Body, UploadError> {
+    // Ref advertisements and negotiation can still run when both pack
+    // producers are blocked on slow readers. Refuse before any pack bytes.
+    let slot = s.budget.try_fetch().ok_or(UploadError::Busy)?;
     const FIRST_BATCH: usize = 16;
     const MAX_BATCH: usize = 256;
     const BATCH_BYTES: u64 = 8 << 20;
-    const CHUNK: usize = 1 << 16;
+    const CHUNK: usize = pktline::MAX_SIDEBAND_DATA;
     const FRAMES: usize = 8;
     let sideband = f.sideband;
     let progress = sideband && !f.no_progress;
@@ -732,6 +760,7 @@ fn stream_pack(
     // included) and everything it holds is released.
     let gone = tx.clone();
     let work = async move {
+        let slot = Arc::new(slot);
         let section = if v2 { "packfile" } else { "NAK" };
         if !shallow {
             f.section(&mut prefix, section);
@@ -746,10 +775,12 @@ fn stream_pack(
                 return;
             }
         }
+        let started = std::time::Instant::now();
         let (mut objects, _planned) = match plan(&s, &repo, &f, &mut prefix, v2, &lease).await {
             Ok(p) => p,
             Err(e) => {
                 let message = match e {
+                    UploadError::Busy => "git server busy".into(),
                     UploadError::Protocol(m) => m,
                     UploadError::Memory(e) => e.to_string(),
                     UploadError::Git(e) => {
@@ -768,6 +799,7 @@ fn stream_pack(
                 return;
             }
         };
+        let plan_ms = started.elapsed().as_millis() as u64;
         if shallow {
             f.section(&mut prefix, section);
             if tx.send(Ok(prefix.freeze())).await.is_err() {
@@ -793,25 +825,42 @@ fn stream_pack(
         let (mut w, header) = pack::Writer::new(objects.len() as u32);
         if tx.send(Ok(frame(&header, BAND_DATA))).await.is_err() { return; }
         let clone = f.req.haves.is_empty() || f.req.depth == Some(i32::MAX as u32);
-        if clone && objects.len() >= 128 {
+        let planned = objects.len();
+        if clone && planned >= 128 {
             match s.backend.stored_entries(&repo, &f.req, &mut objects, &lease).await {
                 Ok(Some(mut entries)) => {
+                    tracing::info!(planned, plan_ms, reused = planned - objects.len(), "serving stored git pack");
+                    // S3 and gaps in a stale pack can yield many small pieces.
+                    // Coalesce before hashing and framing for the HTTP stream.
+                    let mut buf = BytesMut::with_capacity(CHUNK);
                     while let Some(part) = entries.next().await {
                         let data = match part {
                             Ok(data) => data,
                             Err(e) => {
+                                tracing::warn!(error = %e, "stored git pack stream failed");
                                 let _ = tx.send(Err(std::io::Error::other(e))).await;
                                 return;
                             }
                         };
-                        for chunk in data.chunks(CHUNK) {
-                            w.reuse(chunk);
-                            if tx.send(Ok(frame(chunk, BAND_DATA))).await.is_err() { return; }
+                        let mut rest = &data[..];
+                        while !rest.is_empty() {
+                            let n = rest.len().min(CHUNK - buf.len());
+                            buf.extend_from_slice(&rest[..n]);
+                            rest = &rest[n..];
+                            if buf.len() == CHUNK {
+                                w.reuse(&buf);
+                                if tx.send(Ok(frame(&buf, BAND_DATA))).await.is_err() { return; }
+                                buf.clear();
+                            }
                         }
                     }
+                    if !buf.is_empty() {
+                        w.reuse(&buf);
+                        if tx.send(Ok(frame(&buf, BAND_DATA))).await.is_err() { return; }
+                    }
                 }
-                Ok(None) => {}
-                Err(e) => tracing::warn!(repo, error = %e, "reading clone pack, using live objects"),
+                Ok(None) => tracing::info!(planned, plan_ms, "no shared git pack matched"),
+                Err(e) => tracing::warn!(planned, plan_ms, error = %e, "reading clone pack, using live objects"),
             }
         }
         let (cached, mut fill) = if clone {
@@ -819,8 +868,22 @@ fn stream_pack(
         } else {
             (None, None)
         };
-        if let Some(mut file) = cached {
-            use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncReadExt;
+        // A cold clone, a subset with missing delta bases, or an incremental
+        // fetch. Keep the low-memory streaming path if packing is unavailable.
+        let entries = cached.map(|file| file.take(u64::MAX));
+        let mut compact = None;
+        if objects.len() >= 32 {
+            match s.backend.compact_entries(&repo, &objects, &lease).await {
+                Ok(Some(file)) => {
+                    objects.clear();
+                    compact = Some(file);
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!(error = %e, "packing live objects, using streaming writer"),
+            }
+        }
+        for mut file in entries.into_iter().chain(compact) {
             let mut buf = vec![0; CHUNK];
             loop {
                 match file.read(&mut buf).await {
@@ -828,6 +891,9 @@ fn stream_pack(
                     Ok(n) => {
                         w.reuse(&buf[..n]);
                         if tx.send(Ok(frame(&buf[..n], BAND_DATA))).await.is_err() { return; }
+                        if let Some(cache) = &mut fill && !cache.append(&buf[..n]).await {
+                            fill = None;
+                        }
                     }
                     Err(e) => {
                         let _ = tx.send(Err(e)).await;
@@ -840,12 +906,17 @@ fn stream_pack(
         let mut next = 0;
         let mut batch_len = FIRST_BATCH;
         // Dropping the producer aborts the one speculative read and releases its charge.
-        let mut ahead = tokio::task::JoinSet::new();
+        type Batch = Result<Vec<Option<Object>>, GitError>;
+        let mut ahead: Option<tokio::sync::oneshot::Receiver<(Batch, Charge)>> = None;
         while next < objects.len() {
             let batch = &objects[next..(next + batch_len).min(objects.len())];
-            let result = match ahead.join_next().await {
-                Some(Ok(Some((read, _reservation)))) => read,
-                _ => s.backend.read_objects(&repo, batch, None).await,
+            let result = if let Some(pending) = ahead.take()
+                && let Ok((read, _reservation)) = pending.await
+                && !matches!(&read, Ok(objects) if objects.is_empty())
+            {
+                read
+            } else {
+                s.backend.read_objects(&repo, batch, None).await
             };
             let read = match result {
                 Ok(r) => r,
@@ -877,13 +948,12 @@ fn stream_pack(
                 let ids = objects[next..(next + batch_len).min(objects.len())].to_vec();
                 let backend = s.backend.clone();
                 let repo = repo.clone();
-                ahead.spawn(async move {
-                    let result = backend.read_objects(&repo, &ids, Some(BATCH_BYTES)).await;
-                    if let Ok(read) = &result && read.is_empty() {
-                        return None;
-                    }
-                    Some((result, reservation))
-                });
+                // A disconnected client can't free the slot under a synchronous read.
+                let reading = slot.clone();
+                ahead = Some(offload(async move {
+                    let _slot = reading;
+                    (backend.read_objects(&repo, &ids, Some(BATCH_BYTES)).await, reservation)
+                }));
             }
             let mut base: Option<Object> = None;
             let mut depth = 0;
@@ -943,7 +1013,11 @@ fn stream_pack(
     };
     tokio::spawn(async move {
         tokio::select! {
-            () = work => {}
+            result = offload(work) => {
+                if let Err(e) = result {
+                    let _ = gone.send(Err(std::io::Error::other(e))).await;
+                }
+            }
             () = gone.closed() => {}
         }
     });
@@ -956,7 +1030,7 @@ fn stream_pack(
     } else {
         Bytes::from_static(b"0005\x02")
     };
-    Body::from_stream(futures::stream::unfold((rx, early, keepalive), move |(mut rx, ready, keepalive)| async move {
+    Ok(Body::from_stream(futures::stream::unfold((rx, early, keepalive), move |(mut rx, ready, keepalive)| async move {
         let item = if sideband && ready {
             tokio::time::timeout(Duration::from_secs(10), rx.recv()).await
                 .unwrap_or_else(|_| Some(Ok(keepalive.clone())))
@@ -964,7 +1038,7 @@ fn stream_pack(
             rx.recv().await
         };
         item.map(|item| (item, (rx, true, keepalive)))
-    }))
+    })))
 }
 
 fn fail(sideband: bool, msg: &str) -> Bytes {

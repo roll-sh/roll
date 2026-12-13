@@ -287,10 +287,10 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
 
 /// Audit sinks (roll_access::sinks): delivered through roll-net's private-address guard, without
 /// redirects, in 10 seconds, reading at most 64 KiB of the answer; each sink's secret sealed with
-/// the deployment key (`Args::deployment_key`). Every node sweeps; a claim in the store keeps a batch to one of them.
+/// the deployment key (`Args::deployment_key`). One node sweeps. Claims protect a batch across a handoff.
 /// `ROLL_ACCESS_SINK_ALLOW_PRIVATE` lets a sink be plain http on a private address (local
 /// development only).
-pub fn sinks(access: &Arc<Access>, keys: Option<&roll_keyring::DeploymentKeys>) {
+pub fn sinks(access: &Arc<Access>, keys: Option<&roll_keyring::DeploymentKeys>, cluster: Arc<roll_cluster::Cluster>) {
     let Some(key) = keys else {
         tracing::info!("audit sinks are off: they need ROLL_SECRET_KEY");
         return;
@@ -311,12 +311,16 @@ pub fn sinks(access: &Arc<Access>, keys: Option<&roll_keyring::DeploymentKeys>) 
     let _ = access.sinks.set(Arc::new(SinkPost { client, sealer, allow_private, aad: roll_access::reseal::SINK }));
     let a = access.clone();
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+        let mut work = a.sink_worker();
         loop {
-            tick.tick().await;
-            if let Err(e) = a.sweep_sinks().await {
-                tracing::warn!(error = %e, "sweeping audit sinks");
+            let mut delay = code_sql::Worker::SAFETY;
+            if cluster.singleton("access-audit-sinks") {
+                if let Err(e) = a.sweep_sinks().await {
+                    tracing::warn!(error = %e, "sweeping audit sinks");
+                }
+                delay = a.sink_delay().unwrap_or(std::time::Duration::from_secs(5));
             }
+            work.wait(delay).await;
         }
     });
 }

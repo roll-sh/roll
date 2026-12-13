@@ -20,6 +20,26 @@ use code_store::{ChangesetId, Expect, Kind, Oid};
 use serde_json::json;
 use std::sync::Arc;
 
+pub(crate) async fn serve_read(
+    axum::extract::State(code): axum::extract::State<Arc<Code>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if req.uri().path().ends_with("/git-receive-pack") {
+        return next.run(req).await;
+    }
+    let Ok(slot) = code.clone_packs.negotiations.clone().try_acquire_owned() else {
+        return code_git::server::busy_response();
+    };
+    code_git::server::offload(async move {
+        let _slot = slot;
+        next.run(req).await
+    })
+    .await
+    .unwrap_or_else(|e| Error::Internal(e.into()).into_response())
+}
+
 pub struct GitAdapter {
     code: Arc<Code>,
 }
@@ -204,8 +224,19 @@ impl GitBackend for GitAdapter {
         &self, repo: &str, req: &FetchRequest, objects: &mut Vec<ObjectId>, lease: &Arc<code_git::Lease>,
     ) -> anyhow::Result<Option<futures::stream::BoxStream<'static, anyhow::Result<bytes::Bytes>>>> {
         let r = self.repo(repo)?;
-        self.code.schedule_pack(&r.id);
-        self.code.pack_entries(&r.id, req, objects, lease).await
+        let entries = self.code.pack_entries(&r.id, req, objects, lease).await;
+        // Ref changes and owner acquisition already schedule refreshes.
+        // Clone demand only needs to recover a missing or broken generation.
+        if !matches!(entries, Ok(Some(_))) {
+            self.code.schedule_pack(&r.id);
+        }
+        entries
+    }
+
+    async fn compact_entries(
+        &self, repo: &str, objects: &[ObjectId], lease: &Arc<code_git::Lease>,
+    ) -> anyhow::Result<Option<tokio::io::Take<tokio::fs::File>>> {
+        self.code.compact_entries(&self.repo(repo)?.id, objects, lease).await
     }
 
     async fn receive(&self, repo: &str, mut req: ReceiveRequest) -> GitResult<ReceiveOutcome> {

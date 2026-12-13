@@ -604,6 +604,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("agent_sandboxes", "account", "TEXT"),
     ("agent_sandboxes", "project", "TEXT"),
     ("agent_sandboxes", "plan_limit", "TEXT"),
+    ("agent_sandboxes", "image", "TEXT"),
+    ("agent_sandboxes", "image_target", "TEXT"),
     ("agent_sandbox_usage", "stopped_ms", "INTEGER NOT NULL DEFAULT 0"),
     ("agent_sandbox_usage", "cost_nanos", "INTEGER"),
     ("agent_sandbox_usage", "price_nanos", "INTEGER NOT NULL DEFAULT 0"),
@@ -635,6 +637,9 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("ci_runs", "runner", "TEXT"),
     ("ci_runs", "runner_name", "TEXT"),
     ("ci_runners", "link_id", "TEXT"),
+    // From before a runner's environments were bound to who let it receive them: such a row's
+    // environments go nowhere until a manager who may reveal them enables it again.
+    ("ci_runner_repos", "secrets_by", "TEXT"),
     // Host connections from before roll noticed a refused token and a token could be replaced.
     ("host_connections", "refused_at", "INTEGER"),
     ("host_connections", "replaced_at", "INTEGER"),
@@ -727,6 +732,9 @@ impl Db {
             c.execute("UPDATE bot_turns SET origin = 'carry_on' WHERE substr(key, 1, 9) = 'carry_on:' AND origin <> 'carry_on'", ())?;
             Ok(())
         })?;
+        // A turn's memory is its repo's, and fenced until an admin confirms it (bots.md §7.8):
+        // what turns wrote before that is untrusted.
+        sql.migrate("bot_memory_turns_fenced", crate::bots::memory::fence_old_turns)?;
         sql.migrate("agent_tokens_need_a_bot", |c| {
             c.execute("DELETE FROM owner_tokens WHERE name LIKE 'agent:%' AND bot_id IS NULL", ())?;
             Ok(())
@@ -1166,13 +1174,18 @@ impl Db {
 
     pub fn delete_repo(&self, id: &str) -> Result<()> {
         self.write(|c| {
-            // People's mutes of its pull requests and issues, while those still name them.
+            // People's mutes of its pull requests and issues and subscriptions to them, while those still name them.
             c.execute(
                 "DELETE FROM inbox_mutes WHERE subject_id IN (SELECT id FROM changes WHERE repo_id = ?) OR subject_id IN (SELECT id FROM work_items WHERE repo_id = ?)",
                 [id, id],
             )?;
+            c.execute(
+                "DELETE FROM inbox_follows WHERE subject_id IN (SELECT id FROM changes WHERE repo_id = ?) OR subject_id IN (SELECT id FROM work_items WHERE repo_id = ?)",
+                [id, id],
+            )?;
             // Its releases and their files' rows (the files' objects go after, `Code::delete_repo`).
             c.execute("DELETE FROM release_assets WHERE repo_id = ?", [id])?;
+            c.execute("DELETE FROM release_watches WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM releases WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM checks WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;
             c.execute("DELETE FROM check_reports WHERE change_id IN (SELECT id FROM changes WHERE repo_id = ?)", [id])?;

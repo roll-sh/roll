@@ -12,7 +12,7 @@ use code_sql::ValueRef::{self, Blob, Int, Text};
 use std::collections::HashMap;
 
 pub const TABLES: &[&str] =
-    &["changesets", "cs_git", "git_commits", "trees", "git_raw", "blobs", "refs", "path_index", "land_stats", "land_log", "repos"];
+    &["changesets", "cs_git", "git_commits", "trees", "git_raw", "blobs", "refs", "path_index", "land_stats", "land_log", "checkout_roots", "repos"];
 
 pub const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS repos (
@@ -103,6 +103,14 @@ pub const SCHEMA: &str = "
         record TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS land_log_repo ON land_log (repo);
+    CREATE INDEX IF NOT EXISTS land_log_repo_seq ON land_log (repo, seq);
+    CREATE TABLE IF NOT EXISTS checkout_roots (
+        repo TEXT PRIMARY KEY,
+        lease INTEGER NOT NULL,
+        attempt INTEGER NOT NULL,
+        cursor_seq INTEGER NOT NULL,
+        published TEXT
+    );
 ";
 
 /// SQLite reader connections.

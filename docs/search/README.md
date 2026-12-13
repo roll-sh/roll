@@ -51,6 +51,7 @@ pnpm dev                                # dashboard: /dashboard/search
 | `--search-max-time` (`ROLL_SEARCH_MAX_TIME`) | `60`, none on an open daemon | seconds one request that searches may run, all its shards and phases together (node setting `roll.search.max_time`; 0: no cap; compatibility.md "Operations") |
 | `--search-max-clusters-per-person` (`ROLL_SEARCH_MAX_CLUSTERS_PER_PERSON`) | `50` | clusters a signed-in person may own, branches included (0: no cap; the operator and admins aren't capped) |
 | `--search-max-always-on-per-person` (`ROLL_SEARCH_MAX_ALWAYS_ON_PER_PERSON`) | `2` | of those, always-on ones (`idle_timeout_s` 0) (0: no cap) |
+| `--search-reseal-wakes-per-minute` (`ROLL_SEARCH_RESEAL_WAKES_PER_MINUTE`) | `6` | sleeping clusters this node wakes a minute (at least 1), one after the other, to seal their secrets again after a deployment-key rotation (unbilled; architecture.md, "Key rotation") |
 | `--search-audit-retention-days` (`ROLL_SEARCH_AUDIT_RETENTION_DAYS`) | `7` | how long each cluster's security audit log keeps its entries |
 | `--search-audit-max-mb` (`ROLL_SEARCH_AUDIT_MAX_MB`) | `32` | audit entries kept per cluster, compressed MiB; past it the oldest go |
 | `--search-embed-model` (`ROLL_SEARCH_EMBED_MODEL`) | `e5`              | `off`: the E5 endpoint answers as Elasticsearch without ML nodes (429), and no weights are fetched |
@@ -1927,6 +1928,7 @@ should be billed is a pricing decision that is still open.
 ```sh
 pnpm test:search              # scripts/test-search.sh: skips itself when nothing changed
 scripts/test-search.sh --unit # no Docker
+pnpm test:search --docker     # also search-control's suites on Postgres
 ```
 
 `scripts/test-search.sh` builds and lints every `search-*` crate, `rolld` and `roll-cli`, runs
@@ -1950,6 +1952,19 @@ Raise the minimum whenever the count goes up, so it can't silently go back down.
 differential suite against a real Elasticsearch (`crates/search-server/tests/differential.rs`)
 and the client matrix (`tests/search/clients/run.sh`) run when present. CI:
 `.github/workflows/search.yml`, triggered from `ci.yml` when search code changes.
+
+On a fleet the catalog is Postgres, not SQLite, and the tests above run on SQLite. `--docker`
+runs search-control's suites (its unit tests, `tests/cluster.rs` and `tests/control.rs`) again on
+Postgres 18: the script starts a container of its own (`roll-search-test-pg-<pid>`, on 127.0.0.1
+only, removed when the run ends, fails or is interrupted) and sets `ROLL_CODE_TEST_DATABASE` for
+that run alone; each test makes its own schema. The test binaries are the ones the SQLite run
+built, run by the local gates' runner (`scripts/lib/gate.sh`). The Postgres run has a stamp of
+its own: it runs when `crates/search-control`, `crates/code-sql` or `crates/roll-keyring` changed
+since its last green run, whether or not the rest is due, and with `--unit` too
+(`pnpm test:search --unit --docker` is the unit suite and the Postgres run, no compatibility
+checks). Run it after touching search-control's SQL, code-sql or roll-keyring: a spend cap that
+was never applied on a Postgres catalog reached `main` because nothing ran these suites there
+(#2623).
 
 [test-coverage.md](test-coverage.md) maps search's flows to the tests that guard them: every
 `/v1/search` route, MCP tool, `roll search` command and dashboard flow, with the gaps.
@@ -2019,6 +2034,12 @@ on the watchdog's machine, are folded in):
   other write after it; compatibility.md lists the rules;
   `fairness.rs::a_dropped_bulk_completes_and_gives_everything_back`,
   `::a_dropped_doc_write_completes_and_gives_everything_back`);
+- while an async results save runs (the first, which creates `.async-search`, holds a cluster-state
+  save), every request on the cluster waits for it, also those that noted no change (review 2 of
+  #2574, L1). Letting those skip needs a per-request mark (a generation counter). The risk to
+  weigh: a request that reads a just-finished async result (`GET _async_search/{id}`) during
+  another request's save would answer before that result is stored, so a crash would lose a
+  result the client saw (Elasticsearch stores a finished result before it serves it);
 - a role with cluster `monitor` reads anyone's async status in Elasticsearch
   (`GET _sql/async/status/{id}`, `_eql/search/status/{id}`, `_async_search/status/{id}` → 200);
   roll answers 404 to anyone but the opener (review 1 of #2574);
@@ -2057,6 +2078,21 @@ on the watchdog's machine, are folded in):
 - what the actions (#1619) leave: health alerts' PagerDuty and email targets, `roll://`
   references for the accounts' secrets through roll's API, `http` and `reporting` email
   attachments, Jira actions, SNS channels and SES accounts;
+- what the reseal after a key rotation leaves ([architecture, "Key rotation"](architecture.md#key-rotation)):
+  - a capped cluster woken for its reseal runs its due jobs (watches, ISM, connector syncs) until
+    it's put back to sleep: load it with its scheduler held, or skip capped clusters and report
+    them;
+  - `wake_fits` asks for 1 MiB of room, not the woken cluster's size: use its last measured
+    resident size;
+  - deleted clusters kept for restoring are resealed only once restored, so they hold `resealed`
+    back from `all` for up to the deleted-retention window. Resealing their saved state without
+    restoring them needs a claim like restore's and purge's;
+  - a restore into a loaded always-on cluster (`include_global_state`) drops its reseal records,
+    so old-key values it brings back are resealed;
+  - a cold start on a rotating node does the reseal walk before the cluster serves: run it after
+    the instance is published, under the same state lock;
+  - crawler site verification tokens checked under the previous key too while it's set, so a
+    rotation doesn't unverify sites until their new tokens are published;
 - the review LOWs left open: #1299's L-3 and L-8, #1354's H2, a pattern in
   `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote, #1551's
   LOW-5 (a drop recorded in the index's metadata), #1632's mapping cache rebuilt on every state

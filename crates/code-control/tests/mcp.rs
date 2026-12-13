@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 const MCP: &str = "/v1/code/mcp";
 
 /// The tools docs/code/mcp.md lists.
-const TOOLS: [&str; 113] = [
+const TOOLS: [&str; 115] = [
     "list_repos", "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "create_change", "revise_change", "land", "get_change",
     "list_changes", "claim_work", "heartbeat_work", "release_work", "complete_work", "list_work", "create_work", "comment", "review", "queue_status",
     "request_ai_review", "list_agent_machines", "list_agent_threads", "create_agent_thread", "send_agent_message", "respond_agent_request",
@@ -28,7 +28,7 @@ const TOOLS: [&str; 113] = [
     "comment_change", "comment_work", "list_bots", "bot_session", "ask_bot", "bot_chat", "chat_bot", "message_bot", "stop_bot_session", "report",
     "remember", "delegate_work", "set_work_blockers", "update_work_plan", "mentionable", "message_teammate", "teammate_replies", "make_bot", "change_bot",
     "delete_bot", "set_bot_access", "set_bot_instructions", "pause_bot", "resume_bot", "list_routines", "make_routine", "change_routine", "remove_routine",
-    "get_change_runs", "list_ci_runs", "get_ci_run", "read_ci_log", "cancel_ci_run", "rerun_ci_check", "get_ci_usage", "list_ci_runners", "list_releases", "create_release",
+    "get_change_runs", "list_ci_runs", "get_ci_run", "read_ci_log", "cancel_ci_run", "rerun_ci_check", "get_ci_usage", "list_ci_runners", "list_releases", "create_release", "update_release", "generate_release_notes",
 ];
 /// The agents tools (not repo-scoped: `agent_tools_drive_a_machine_like_their_routes`,
 /// `agent_tools_work_in_roll_code_like_their_routes`, `automation_tools_map_onto_their_routes` and
@@ -630,6 +630,13 @@ async fn tools_map_onto_their_routes() {
     let rel = c.tool("create_release", json!({ "repo": repo, "tag": "v1.0.0", "body": "notes" })).await;
     assert_eq!((rel["tag"].as_str(), rel["body"].as_str()), (Some("v1.0.0"), Some("notes")), "{rel}");
     assert_eq!(c.tool("list_releases", json!({ "repo": repo })).await["items"], a.ok("GET", &format!("{p}/releases"), None).await);
+    // An agent preparing the next release: notes as generated, a draft, then published.
+    let notes = c.tool("generate_release_notes", json!({ "repo": repo, "tag": "v1.1.0" })).await;
+    assert_eq!(notes, a.ok("POST", &format!("{p}/releases/notes"), Some(json!({ "tag": "v1.1.0" }))).await);
+    assert!(notes["body"].as_str().is_some_and(|b| b.contains("**Full changelog**: v1.0.0...v1.1.0")), "{notes}");
+    let drafted = c.tool("create_release", json!({ "repo": repo, "tag": "v1.1.0", "draft": true, "body": notes["body"] })).await;
+    let published = c.tool("update_release", json!({ "repo": repo, "release": drafted["id"], "draft": false })).await;
+    assert_eq!((published["draft"].as_bool(), published["body"].as_str()), (Some(false), notes["body"].as_str()), "{published}");
     let ch = c
         .tool(
             "create_change",
@@ -1180,6 +1187,8 @@ async fn every_tool_is_authorized_like_its_route() {
                 ("list_refs", json!({ "repo": f.repo }), get(format!("{p}/refs")), true),
                 ("list_releases", json!({ "repo": f.repo }), get(format!("{p}/releases")), true),
                 ("create_release", json!({ "repo": f.repo, "tag": "v1" }), post(format!("{p}/releases"), json!({ "tag": "v1" })), false),
+                ("update_release", json!({ "repo": f.repo, "release": "rel_x", "draft": false }), ("PATCH", format!("{p}/releases/rel_x"), Some(json!({ "draft": false }))), false),
+                ("generate_release_notes", json!({ "repo": f.repo, "tag": "v9" }), post(format!("{p}/releases/notes"), json!({ "tag": "v9" })), false),
                 ("enqueue_change", json!({ "change": ch }), post(format!("/v1/code/changes/{ch}/enqueue"), json!({})), false),
                 ("dequeue_change", json!({ "change": ch }), ("DELETE", format!("/v1/code/changes/{ch}/enqueue"), None), false),
                 ("close_change", json!({ "change": ch }), post(format!("/v1/code/changes/{ch}/close"), json!({})), false),
@@ -1460,7 +1469,8 @@ async fn agent_tools_drive_a_machine_like_their_routes() {
     for (owner, name) in [("acme", "agent:bot"), ("eve", "t")] {
         a.req("POST", "/v1/code/owners", Some(json!({ "name": owner, "kind": "org" })), root).await;
         if let Some(handle) = name.strip_prefix("agent:") {
-            a.bot(owner, handle, &[], root).await;
+            a.req("POST", "/v1/code/repos", Some(json!({ "owner": owner, "name": "api" })), root).await;
+            a.bot(owner, handle, &["acme/api"], root).await;
         }
         let (_, t) = a.req("POST", &format!("/v1/code/owners/{owner}/tokens"), Some(json!({ "name": name })), root).await;
         tokens.push(t["token"].as_str().unwrap().to_string());
@@ -1731,6 +1741,8 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         "list_agent_automation_runs", "get_agent_automation_run",
         // What a fork's code printed when it ran: a run's `summary`, a log's `text`.
         "get_change_runs", "list_ci_runs", "get_ci_run", "read_ci_log", "cancel_ci_run", "rerun_ci_check",
+        // Generated release notes quote each landed pull request's title, a fork's too.
+        "generate_release_notes",
         // A bot's session on a fork's change or an issue anyone opened: its subject, and its
         // turns' words, which worked an outsider's task.
         "bot_session", "ask_bot", "message_bot", "stop_bot_session",
@@ -1741,6 +1753,7 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         ("list_refs", "branches writers pushed (roll's own refs are never listed)"),
         ("list_releases", "releases writers made"),
         ("create_release", "a release the caller made"),
+        ("update_release", "a release writers made"),
         ("get_repo_audit", "writers' and roll's actions"),
         ("get_reviewer", "the repo's settings"),
         ("get_review_rules", "the default branch's review rules"),

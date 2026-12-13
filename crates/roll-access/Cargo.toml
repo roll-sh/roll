@@ -39,7 +39,6 @@ url.workspace = true
 [dev-dependencies]
 ed25519-dalek.workspace = true
 futures.workspace = true
-getrandom.workspace = true
 http-body-util.workspace = true
 tempfile.workspace = true
 tower.workspace = true

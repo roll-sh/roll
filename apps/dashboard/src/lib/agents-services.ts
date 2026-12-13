@@ -98,7 +98,7 @@ export interface OwnerDoc {
 }
 
 export interface AgentsServices {
-  sandboxes: Pick<SandboxesApi, "list" | "create" | "start" | "stop" | "remove" | "usage">;
+  sandboxes: Pick<SandboxesApi, "list" | "create" | "start" | "stop" | "update" | "remove" | "usage">;
   /** Renaming, colouring and removing (revoking) a machine: the owner's, from its settings. */
   machines: {
     rename(owner: string, machine: MachineId, name: string): Promise<Machine>;

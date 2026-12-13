@@ -119,7 +119,7 @@ pub use issuer::Subject;
 pub use required::Required;
 pub use shares::{NewShare, Peek, Share};
 pub use value_requests::{Answer, NewValueRequest, ValuePeek, ValueRequest};
-pub use sweep::{Lease, Pending, Retired, Swept};
+pub use sweep::{Lease, Pending, Retired, Sweep, Swept};
 pub use sinks::{Deliver, NewSink, Sink};
 pub use notifications::{Channel, NewNotification, Notification, Notifier};
 pub use syncs::{NewSync, Push, SecretSync, SyncEdit, SyncField, SyncKind, SyncTarget, Syncs};

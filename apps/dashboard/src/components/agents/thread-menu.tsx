@@ -57,7 +57,7 @@ export function menuFromKey(e: KeyboardEvent) {
   if (!((e.key === "." && !e.shiftKey) || (e.key === "F10" && e.shiftKey))) return;
   const el = e.target;
   if (!(el instanceof HTMLElement) || el === document.body) return;
-  if (el.closest("input, textarea, select, [contenteditable=true], .xterm, [role=menu], [role=listbox], [role=dialog]:not([data-surface])")) return;
+  if (el.closest("input, textarea, select, [contenteditable=true], .xterm, [role=menu], [role=listbox], [role=dialog]")) return;
   const menu = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 0, clientX: 0, clientY: 0 });
   el.dispatchEvent(menu);
   if (menu.defaultPrevented) e.preventDefault();

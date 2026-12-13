@@ -1,7 +1,6 @@
 import { Pin, PinOff } from "lucide-react";
 import { useState } from "react";
 import { Link } from "@/components/link";
-import { hideAgents } from "@/lib/agents-surface";
 import { useOrgs } from "@/lib/org-scope";
 import { isPinned, pin, unpin, useShortcuts } from "@/lib/shortcuts";
 import type { Shortcut, WorkspaceProject } from "@/lib/workspace-api";
@@ -97,7 +96,7 @@ function ShortcutRow({ shortcut: x, project, pathname }: { shortcut: Shortcut; p
   const name = x.kind === "project" ? (project?.name ?? x.ref) : (view?.name ?? x.ref);
   return (
     <div className={`group/pin relative flex items-center rounded-lg border transition-colors duration-150 motion-reduce:transition-none ${active ? "border-line-2 bg-raised inset-shadow-highlight" : "border-transparent hover:bg-fg/[0.03]"}`}>
-      <Link href={href} onClick={() => hideAgents()} className="flex min-w-0 flex-1 items-center gap-2.5 px-2 py-1.5">
+      <Link href={href} className="flex min-w-0 flex-1 items-center gap-2.5 px-2 py-1.5">
         {x.kind === "project" ? project ? <ProjectIcon project={project} className="size-6" /> : <Portrait name={x.org.name} size={24} org /> : <KindTile kind={x.kind} size={24} />}
         <span className="min-w-0 flex-1 leading-tight">
           <span title={name} className="block truncate text-[12.5px] font-medium">

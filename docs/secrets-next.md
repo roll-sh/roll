@@ -4,6 +4,23 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-13 13:00 CET.** The eightieth review is done (#2582 and #2604 read together), and every finding from it is fixed on main (#2640). Next item 4 is done (#2609). Roll search's reseal (#2583) and roll previews' (#2590) have landed on the heartbeat. Since #2605:
+- #2609: health reports `ca_key_unopened` when a CA's older key doesn't open. It names the key and says to renew the CA with a new key (#2575 kept such a CA signing, but only logged it).
+- #2640, the 80th's fixes:
+  - Medium: every credential the review found now takes `roll_crypto::random`, the module's DRBG in a FIPS build: Postgres role passwords, S3's target-sealing and API keys, the MCP gateway's hook secrets, Redis `GENPASS`, queue salts, the CLI's fallback salt and the model gateway's OAuth. The scan covers those crates whole, tests included, so a new test can't bring `getrandom` back. Only search-es's credentials remain (told roll search).
+  - Medium: an orphan branch's push check reads its whole tree, so a later clean push no longer hides a value.
+  - Low:
+    - apps' and code's rotation tests prove a non-rotating node beats and holds back "all";
+    - one wait/restart helper (`roll_keyring::reseal::again`) serves both the database sweep and the Fargate pass;
+    - accounts' `invalid_grant` clear is reseal-safe;
+    - the "too far" message is neutral.
+
+In flight: the eighty-first review, a product review against Doppler, Infisical, Vault, AWS Secrets Manager, 1Password, GitHub environments, Vercel and Railway. Phase B is in the other threads (MCP/access sinks and upstreams, the edge's ACME keys).
+
+Ranked next:
+1. The eighty-first review's findings, ranked when it reports.
+2. "Key rotation" close-out once MCP/access and the edge reseal too: every product's status says "all" with this build on every node, then the previous key goes.
+
 **State, 2026-12-13 07:00 CET.** The seventy-ninth review is done (#2521, #2529, #2534, #2535, #2545, #2561 and #2575 read together, plus what a FIPS build left outside the module), and every finding from it is fixed on main (#2604). Every product roll secrets owns reseals after a deployment-key rotation. Since #2537:
 - #2545: a flow test for `roll run --watch` after a refused renewal (409): it reads its folder again and restarts with the new credential (the 78th's last finding).
 - #2561: roll accounts (TOTP seeds, SSO secrets and grants) and roll code (reviewer and provider keys, webhook and review-app secrets, chat tokens, GitHub and host tokens, automations, Linear, sandboxes) reseal under the new key, through one shared sweep (`roll_keyring::reseal`, roll apps' moved out). Each reports `reseal` to admins in `GET /v1/accounts` and `GET /v1/code`.

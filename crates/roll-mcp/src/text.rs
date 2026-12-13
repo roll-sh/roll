@@ -255,7 +255,7 @@ pub struct Fence(String);
 impl Fence {
     pub fn fresh() -> Fence {
         let mut b = [0u8; 16];
-        getrandom::fill(&mut b).expect("system randomness");
+        roll_crypto::random(&mut b);
         Fence(b.iter().map(|x| format!("{x:02x}")).collect())
     }
 

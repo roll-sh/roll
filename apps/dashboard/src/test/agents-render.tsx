@@ -2,7 +2,9 @@
 import { memoryLookup } from "@/lib/lookup-api";
 import { render } from "@testing-library/react";
 import type { ReactElement } from "react";
-import { vi, type Mock } from "vitest";
+import { createMemoryHistory, type RouterHistory } from "@tanstack/react-router";
+import { bindAgentsHistory } from "@/lib/agents-surface";
+import { beforeEach, vi, type Mock } from "vitest";
 import type { Command, EndpointProfile, Machine, MachineId, Mirrored, Reply, SandboxPrice } from "@/lib/agents-api";
 import { AgentsClient, type AgentsTransport } from "@/lib/agents-client";
 import { memoryCanvas, memoryEndpoints, memorySettings, type AgentsServices } from "@/lib/agents-services";
@@ -11,6 +13,12 @@ import { DISCONNECTED, memoryLinear } from "@/lib/linear-api";
 import type { SandboxCharges, SandboxOffer } from "@/lib/sandboxes-api";
 import { AgentsContext, type AgentsCtx } from "@/components/agents/use-agents";
 import { machine as machineFixture, M1, mirrored, thread as threadFixture } from "./agents";
+
+export let agentsHistory: RouterHistory;
+beforeEach(() => {
+  agentsHistory = createMemoryHistory({ initialEntries: ["/dashboard"] });
+  return bindAgentsHistory(agentsHistory);
+});
 
 export interface AgentsHarness {
   client: AgentsClient;
@@ -94,6 +102,7 @@ export function fakeServices(
       create: vi.fn(),
       start: vi.fn(),
       stop: vi.fn(),
+      update: vi.fn(),
       remove: vi.fn(async () => null),
       usage: vi.fn(async () => ({ owner: "acme", month: "2026-11", sandboxes: [], totals: NO_CHARGES })),
       ...sandboxes,

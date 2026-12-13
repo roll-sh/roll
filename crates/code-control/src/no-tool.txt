@@ -60,6 +60,7 @@ PATCH /v1/code/agents/{owner}/machines/{machine}                                
 POST /v1/code/agents/{owner}/sandboxes                                          a person's: a sandbox is a machine billed while it runs
 DELETE /v1/code/agents/{owner}/sandboxes/{id}                                   a person's: a sandbox's disk goes with it
 POST /v1/code/agents/{owner}/sandboxes/{id}/start                               a person's: a sandbox is a machine billed while it runs
+POST /v1/code/agents/{owner}/sandboxes/{id}/update                              a person's decision to discard running processes or a sleep checkpoint
 GET /v1/code/agents/{owner}/settings                                            a person's: the owner's agent settings
 PUT /v1/code/agents/{owner}/settings                                            a person's: the owner's agent settings
 GET /v1/code/agents/{owner}/shares                                              a credential: a share link reads the thread without signing in
@@ -135,6 +136,7 @@ POST /v1/code/owners/{owner}/tokens                                             
 DELETE /v1/code/owners/{owner}/tokens/{id}                                      a person's: revoking a token that may be the caller's
 DELETE /v1/code/repos/{owner}/{repo}                                            a person's: a repository and its history go for good (GitHub's MCP server has no such tool either)
 PATCH /v1/code/repos/{owner}/{repo}                                             an admin's: visibility, the default branch and landing settings
+GET /v1/code/repos/{owner}/{repo}/clone-snapshot                               temporary object storage credentials for git checkout clients only
 POST /v1/code/repos/{owner}/{repo}/changesets                                   create_change and revise_change write files as a change; a bare changeset is git's (a push)
 GET /v1/code/repos/{owner}/{repo}/ci                                            counters and history for the dashboard: a check's own decision and its reason are on get_change
 PATCH /v1/code/repos/{owner}/{repo}/ci/runners                                  a manager's: where the repo's code runs (agent tokens can't)
@@ -179,6 +181,7 @@ GET /v1/code/agents/{owner}/bots/{handle}/instructions/{rev}                    
 GET /v1/code/agents/{owner}/bots/{handle}/memory                                the prompt carries what a turn loads; the list is the dashboard's
 PATCH /v1/code/agents/{owner}/bots/{handle}/memory/{id}                         a person's: editing what a bot remembered
 DELETE /v1/code/agents/{owner}/bots/{handle}/memory/{id}                        a person's: making a bot forget
+POST /v1/code/agents/{owner}/bots/{handle}/memory/{id}/confirm                  a person's: vouching for what a bot remembered from outsiders' words
 GET /v1/code/agents/{owner}/bots/{handle}/audit                                 a person's: the admins' audit log, read in the dashboard
 GET /v1/code/agents/{owner}/bots/{handle}/usage                                 the dashboard's Budget tab: a month's totals
 GET /v1/code/agents/{owner}/bots/settings                                       the dashboard's Settings → Bots; a turn reads them itself
@@ -232,16 +235,19 @@ GET /v1/code/me/changes                                                         
 GET /v1/code/me/work                                                            a person's own open issues across repos, read by the dashboard; an agent claims work per repo
 GET /v1/code/repos/{owner}/{repo}/archive/{*spec}                               a download for a browser (zip or tar.gz); an agent reads files with read_file or clones
 GET /v1/code/repos/{owner}/{repo}/releases/latest                               the release page's "Latest"; list_releases marks it
+GET /v1/code/repos/{owner}/{repo}/releases/watch                                a person's own watch of a repo's releases, on its Releases page
+PUT /v1/code/repos/{owner}/{repo}/releases/watch                                a person watching a repo's releases into their inbox: their call
+DELETE /v1/code/repos/{owner}/{repo}/releases/watch                             a person no longer watching a repo's releases
 GET /v1/code/repos/{owner}/{repo}/releases/latest/download/{name}               the latest release's file, a link for a browser or curl
 GET /v1/code/repos/{owner}/{repo}/releases/download/{*path}                     a release's file by tag and name, a link for a browser or curl
 GET /v1/code/repos/{owner}/{repo}/releases/tags/{*tag}                          one release's page, in the dashboard; list_releases has each one whole
-PATCH /v1/code/repos/{owner}/{repo}/releases/{id}                               a person editing or publishing a release, in the dashboard
 DELETE /v1/code/repos/{owner}/{repo}/releases/{id}                              a person deleting a release, in the dashboard
 POST /v1/code/repos/{owner}/{repo}/releases/{id}/assets                         a file uploaded to a release (a body of bytes), in the dashboard or with curl
 POST /v1/code/repos/{owner}/{repo}/releases/{id}/assets/uploads                 a release file begun in parts (the dashboard, past a proxy's body limit)
 PUT /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}/parts/{n}        one part of a release file's bytes, from the dashboard or a script
 POST /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}/complete        a release file in parts finished, after its bytes went up
 GET /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}                  a release file's download, for a browser or curl
+PATCH /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}                a person renaming a release's file, in the dashboard or `roll code release upload --clobber`
 DELETE /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}               a person deleting a release's file, in the dashboard
 GET /v1/code/changes/{id}/reactions                                             what people reacted on a pull request and its comments, read by the dashboard
 PUT /v1/code/changes/{id}/reactions/{emoji}                                     a person's reaction, in the dashboard
@@ -265,3 +271,7 @@ DELETE /v1/code/changes/{id}/mute                                               
 GET /v1/code/work/{id}/mute                                                     whether a person muted it, read by the dashboard
 PUT /v1/code/work/{id}/mute                                                     a person muting a thread of their own inbox, in the dashboard
 DELETE /v1/code/work/{id}/mute                                                  a person unmuting a thread of their own inbox, in the dashboard
+PUT /v1/code/changes/{id}/subscription                                          a person subscribing to a thread of their own inbox, in the dashboard
+DELETE /v1/code/changes/{id}/subscription                                       a person unsubscribing from a thread of their own inbox, in the dashboard
+PUT /v1/code/work/{id}/subscription                                             a person subscribing to a thread of their own inbox, in the dashboard
+DELETE /v1/code/work/{id}/subscription                                          a person unsubscribing from a thread of their own inbox, in the dashboard

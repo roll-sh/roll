@@ -146,6 +146,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route(&repo(""), get(get_repo).patch(update_repo).delete(delete_repo))
         .route(&repo("/transfer"), post(transfer_repo))
         .route(&repo("/refs"), get(refs))
+        .route(&repo("/clone-snapshot"), get(clone_snapshot))
         .route(&repo("/landings"), get(landings))
         .route(&repo("/tree/{rev}"), get(tree_root))
         .route(&repo("/tree/{rev}/"), get(tree_root))
@@ -242,11 +243,18 @@ pub fn router(code: Arc<Code>) -> Router {
         }
         crate::profile::GIT_PERSON.scope(person, next.run(req)).await
     }));
-    let mut all = api.merge(git);
-    // In a cluster every repo-scoped request runs on the repo's owner (crate::cluster).
-    if code.cluster().is_some() {
-        all = all.layer(axum::middleware::from_fn_with_state(code.clone(), crate::cluster::route));
-    }
+    // Include cluster routing in the read worker: even looking up a repo's
+    // owner can wait synchronously for a database connection. Pushes keep
+    // their existing caller context and streaming unpacker.
+    let routed = |router: Router| {
+        if code.cluster().is_some() {
+            router.layer(axum::middleware::from_fn_with_state(code.clone(), crate::cluster::route))
+        } else {
+            router
+        }
+    };
+    let git = routed(git).layer(axum::middleware::from_fn_with_state(code.clone(), crate::git::serve_read));
+    let all = routed(api).merge(git);
     // The agents relay calls the rest of the API on a caller's behalf, like MCP tools. It's a
     // request extension on the outer router, so `all` itself never holds it (no cycle).
     let calls = crate::agents::ApiRouter(all.clone(), code.relay_api.clone());
@@ -571,6 +579,24 @@ async fn landings(State(code): S, caller: Caller, Path((owner, repo)): Path<(Str
     }
     let (events, next) = code.landings_after(&r.id, q.after.unwrap_or(0), q.limit.unwrap_or(100).clamp(1, 500))?;
     Ok(Json(json!({ "events": events, "next": next })))
+}
+
+async fn clone_snapshot(State(code): S, Path((owner, repo)): Path<(String, String)>, mut parts: Parts) -> Result<Response> {
+    // The same live, single-repo machine grant as git fetch. It opens no other API.
+    let r = if let Some(t) = token(&parts).filter(|t| t.starts_with(crate::agents::GRANT_PREFIX)) {
+        let grant = crate::agents::grant(&code, &t)?.ok_or(Error::Unauthorized)?;
+        let r = code.repo_by_id(&grant.repo_id)?;
+        if !r.full_name().eq_ignore_ascii_case(&format!("{owner}/{repo}")) {
+            return Err(Error::NotFound(format!("repository {owner}/{repo}")));
+        }
+        r
+    } else {
+        let caller = Caller::from_request_parts(&mut parts, &code).await?;
+        code.readable(&caller, &owner, &repo)?
+    };
+    let snapshot = code_git::server::offload(async move { code.clone_snapshot(&r).await }).await
+        .map_err(anyhow::Error::from)??;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(snapshot)).into_response())
 }
 
 async fn refs(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Vec<Value>>> {

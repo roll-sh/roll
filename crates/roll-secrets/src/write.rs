@@ -688,7 +688,9 @@ pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env:
     let project = &env.project_id;
     c.execute("UPDATE projects SET seq = seq + 1 WHERE project_id = ?", [project])?;
     // The project's syncs check their digests next, within seconds, ahead of their turn.
-    c.execute("UPDATE syncs SET checked_at = NULL WHERE project_id = ? AND checked_at IS NOT NULL", [project])?;
+    if c.execute("UPDATE syncs SET checked_at = NULL WHERE project_id = ? AND checked_at IS NOT NULL", [project])? > 0 {
+        c.wake("roll_secrets_syncs");
+    }
     let seq: i64 = c.query_row("SELECT seq FROM projects WHERE project_id = ?", [project], |r| r.get(0))?;
     // Every key's row first, and a returning key's old id: a few reads, however large the change.
     let mut now_at = currents(c, &env.id, items.iter())?;

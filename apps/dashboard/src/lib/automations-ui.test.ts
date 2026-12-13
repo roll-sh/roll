@@ -6,7 +6,7 @@ import { STEP_KINDS } from "./automations-api";
 import { CHATOPS_CATALOG, withChatops } from "./chatops-catalog";
 import { LINEAR_CATALOG } from "./linear-templates";
 import { blankSpec, cronShape, cronText, defaultConfig, ev, insertVariable, matchVariables, newStep, newStepId, openTemplate, sampleEvent, schemaOf, validate, variablesAt, withBuiltIns, withoutUnset } from "./automations-ui";
-import { hashFor, viewFromHash, type AgentsView } from "./agents-surface";
+import { pathFor, viewFromPath, type AgentsView } from "./agents-surface";
 
 const catalog = withBuiltIns(null);
 
@@ -139,11 +139,12 @@ describe("automations: the catalog and samples", () => {
 });
 
 describe("automations: links", () => {
-  it("round-trips every automations view through the hash", () => {
+  it("round-trips every automations view through the path", () => {
     const views: AgentsView[] = [
       { kind: "automations" },
       { kind: "automations", list: "runs" },
       { kind: "automations", list: "templates" },
+      { kind: "automations", list: "runs", tab: "runs", run: "arn_9", thread: "thr_1" },
       { kind: "automations", open: "new" },
       { kind: "automations", open: "new", template: "main-breaks" },
       { kind: "automations", open: "aut_1" },
@@ -151,10 +152,10 @@ describe("automations: links", () => {
       { kind: "automations", open: "aut_1", tab: "runs" },
       { kind: "automations", open: "aut_1", tab: "runs", run: "arn_9" },
     ];
-    for (const v of views) expect(viewFromHash(hashFor(v))).toEqual(v);
-    expect(hashFor({ kind: "automations", open: "aut_1", tab: "runs", run: "arn_9" })).toBe("#agents/automations/aut_1/runs/arn_9");
+    for (const v of views) expect(viewFromPath(pathFor(v))).toEqual(v);
+    expect(pathFor({ kind: "automations", open: "aut_1", tab: "runs", run: "arn_9" })).toBe("/dashboard/agents/automations/aut_1/runs/arn_9");
     // Threads keep their links.
-    expect(viewFromHash("#agents/thr_1")).toEqual({ kind: "thread", thread: "thr_1" });
+    expect(viewFromPath("/dashboard/agents/thr_1")).toEqual({ kind: "thread", thread: "thr_1" });
   });
 });
 

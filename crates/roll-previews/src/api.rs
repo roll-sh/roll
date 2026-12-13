@@ -121,6 +121,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route_layer(axum::middleware::from_fn_with_state(engine.clone(), scoped))
         // A deploy hook: the secret in its path is the credential (rolld's gate lets it through).
         .route("/v1/previews/hooks/{secret}", axum::routing::post(run_hook))
+        // The whole deployment's reseal after a deployment-key rotation: the operator's (rolld's gate).
+        .route("/v1/previews/health", get(health))
         // A person's own mail about notes (their session; rolld's gate lets no token here).
         .route("/v1/previews/mail/me", get(my_mail).put(put_my_mail))
         // A mail's one-click unsubscribe link: public (rolld's gate lets it through), its signed
@@ -2360,6 +2362,14 @@ async fn delete_flow(AxState(e): S, Path((project, flow)): Path<(String, String)
 /// operator or a token (rolld's gate lets no token reach these routes).
 fn person(who: Option<axum::Extension<roll_auth::SignedIn>>) -> crate::Result<String> {
     who.map(|axum::Extension(u)| u.user).ok_or_else(|| Error::BadRequest("only a signed-in person has their own previews mail settings".into()))
+}
+
+/// `GET /v1/previews/health`: `{reseal}`, the reseal under the current deployment key
+/// (`store/reseal.rs`): `{key, resealed: "all" | count, unopened, finished_at}`, the key its id
+/// (a hash, never the key); null without a key.
+async fn health(AxState(e): S) -> crate::Result<Json<Value>> {
+    let r = blocking(e, |e| e.store.resealed()).await?;
+    Ok(Json(serde_json::json!({ "reseal": r.map(|r| r.json()) })))
 }
 
 /// `GET /v1/previews/mail/me`: `{note_mail: "all" | "threads" | "off"}`, the caller's own setting
