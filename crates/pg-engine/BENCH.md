@@ -8003,6 +8003,65 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## Sorts and groupings, round 42: a string's min / max doesn't pre-sort a sorted grouping (2026-12-12, agent 362)
+
+HANDOFF "Sorts and groupings, round 42" has what it means. Plain dist builds, G user
+instructions a statement, alternated twice in one hold, lane C at 3.3 foreign cores: **b51**
+origin `28a63405ea`, **n51** the change on it. Results equal in every cell. Every statement
+runs with `enable_hashagg = off` (PostgreSQL's plan: a GroupAggregate over a Sort) and reads
+its grouping's columns through an outer `count(*), max(x), min(y)`. `bulkh`: 1.2M rows of
+1,000 groups (`k2`), `a` int, `b` text of 1,000 values; `bulkhu`: the same with one row in
+100,000 updated; `bulkg`: 600,000 rows of 300,000 groups, updated likewise. `work_mem = '1GB'`
+unless said.
+
+| statement | b51 | n51 | | peak MB b51 | n51 |
+|---|---|---|---|---|---|
+| `k2, max(a), min(b) FROM bulkh`, workers off | 4.6499 | 1.9510 | -58.04% | 767, 755 | 565, 565 |
+| `k2, max(b), min(b) FROM bulkh`, workers off | 4.0355 | 2.3194 | -42.53% | 725, 724 | 565, 565 |
+| `k2, max(a), min(b) FROM bulkh`, workers on | 4.6431 | 2.4696 | -46.81% | 778, 779 | 571, 572 |
+| `k2, max(b), min(b) FROM bulkh`, workers on | 4.0359 | 2.8479 | -29.44% | | |
+| `k2, max(a), min(b) FROM bulkh`, `work_mem` 4 MB, workers off | 7.1523 | 1.9510 | -72.72% | | |
+| `k2, count(*), sum(a) FROM bulkh` (the count twin) | 1.1643 | 1.1646 | +0.02% | | |
+| `k2, max(a), min(b) FROM bulkhu`, workers off | 6.6901 | 4.3352 | -35.20% | | |
+| `k2, max(b), min(b) FROM bulkhu`, workers off | 6.0858 | 4.3335 | -28.79% | | |
+| `k2, max(a), min(b) FROM bulkhu`, workers on | 6.6907 | 2.4699 | -63.09% | | |
+| `k2, max(b), min(b) FROM bulkhu`, workers on | 6.0799 | 2.8463 | -53.18% | | |
+| `k2, max(a), min(b) FROM bulkhu`, `work_mem` 4 MB, workers off | 9.2249 | 4.3352 | -53.01% | | |
+| `k2, count(*), sum(a) FROM bulkhu` | 1.1646 | 1.1648 | +0.02% | | |
+| `k, max(a), min(b) FROM bulkg` (300,000 groups), workers off | 3.8930 | 3.0298 | -22.17% | 662, 663 | 653, 648 |
+| the same, workers on | 3.8983 | 3.6135 | -7.31% | 665, 676 | 689, 691 |
+| the same, `work_mem` 4 MB, workers off (the external sort's stream) | 4.1565 | 4.1546 | -0.05% | 582, 581 | 582, 584 |
+| `k, max(a), min(a) FROM bulkg` (ints: never pre-sorted) | 2.8654 | 2.8652 | -0.01% | | |
+| `k2, max(a), min(b) FROM bulkh`, hashed (`enable_hashagg` on) | 2.0864 | 2.0866 | +0.01% | | |
+| the same over `bulkhu`, hashed | 4.7136 | 4.7147 | +0.02% | | |
+| the 100,000 groups | 1.3810 | 1.3780 | -0.22% | | |
+| groups by a text column | 0.8578 | 0.8579 | +0.01% | | |
+| `SELECT count(DISTINCT b) FROM bulk` | 5.2261 | 5.2255 | -0.01% | | |
+| `SELECT b ... ORDER BY b OFFSET 999999` | 3.6491 | 3.6480 | -0.03% | | |
+| `SELECT max(b), min(b) FROM bulk`, workers on | 0.5341 | 0.5341 | -0.01% | | |
+
+**The one cost:** with two workers at 300,000 groups the server's peak is about 20 MB
+higher (+3%: 665, 676 -> 689, 691 MB) while instructions fall 7.3%. Each worker holds its
+groups' strings where the sort held rows.
+
+TPC-H SF1's 22 (a warm-up pass, each query in its own window): 65.102 -> 65.131 G
+(+0.04%), every result hash equal; none moves more than 0.3%: q10 +0.25%, q16 -0.13%, q04
++0.11%, q20 +0.11%, q14 +0.10%, the rest within 0.09%.
+
+**Wall time, one run each** (600,000 rows of 3,000 groups, workers off, `work_mem = '1GB'`;
+the previous round's build against n51; ms):
+
+| the grouping's aggregates | before | n51 |
+|---|---|---|
+| `min(t), max(t)` (text) | 334 | 147 |
+| `max(v), min(v), count(*)` (varchar) | 370 | 196 |
+| `min(t), sum(id) WHERE id <= 540000` | 452 | 106 |
+| `min(u COLLATE "C"), max(u COLLATE "C")` (`u` an ICU column) | 337 | 187 |
+| `min(b), max(b)` (bytea: no batch kernel, the row path's parts) | 330 | 213 |
+| `min(u), max(u)` (ICU: sorted first) | 473 | 493 |
+| `min(u), max(u COLLATE "C")` | 427 | 435 |
+| `count(*), sum(id)` | 66 | 63 |
+
 ## Sorts and groupings, round 41: an aggregate without GROUP BY feeds its one group's states (2026-12-12, agent 362)
 
 HANDOFF "Sorts and groupings, round 41" has what it means. Plain dist builds, G user

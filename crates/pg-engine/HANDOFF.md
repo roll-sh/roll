@@ -32637,6 +32637,109 @@ part's processes each run once were not measured on PostgreSQL and are not count
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
 
+## Sorts and groupings, round 42: a string's min / max doesn't pre-sort a sorted grouping (`cand/a362-36`, agent 362)
+
+`cand/a362-36`: one code commit (five lines of `exec/agg.rs`), its tests, and this section;
+BENCH "Sorts and groupings, round 42" has the tables. Round 40 found it while sizing
+something else: a grouping PostgreSQL runs sorted took 769 to 1,052 ms with a `min(b)` over
+text where its `count(*), sum(a)` twin took 110.
+
+**What was there.** Where PostgreSQL's plan is a GroupAggregate over a Sort, `AggNode::run`
+doesn't run that sort unless something shows the rows' order: a key whose equal values look
+different, or an aggregate whose result depends on the order its rows come in. It then
+groups by hashing and puts the groups out in the keys' order, and its scan below aggregates
+in parts. `agg::order_insensitive` says which aggregates don't care: counts, exact sums and
+averages, and a min / max over an integer, a date, a timestamp, an oid or a boolean. No
+string's: so one `min(b)` had the whole input sorted first, every row made and held.
+
+**What changed** (`order_insensitive` alone). A min / max over text or bytea (a varchar's
+and a name's argument is text by then) is order-insensitive when the call has no ordering
+operator of its own (`AggCall::cmp` is None): it compares bytes, and equal strings are the same bytes, so which of them a group
+keeps can't be seen. The binder gives a min / max that operator under any collation that
+doesn't sort by bytes (a column's, an explicit COLLATE, the database's default), and those
+keep the sort; so does a bpchar's, where `'ab'` and `'ab  '` are equal and the group shows
+the first. Each call is decided on its own: `min(u), max(u COLLATE "C")` over an ICU column
+is sorted first for its `min`. The same function decides for the streamed grouping
+(`sorted_stream`), which follows.
+
+**What the scan then does.** Text and varchar have a batch kernel (round 39), so the scan
+aggregates whole batches. A bytea's min / max has none: its rows go through the parts' row
+path, not sorted but not batched (330 -> 213 ms where text went 334 -> 147). A table past
+the model whose rows an UPDATE displaced still refuses a serial grouped min / max its
+parts (round 40: only an ungrouped one is "unordered"), so with workers off it saves the
+sort and not the row path: 6.690 -> 4.335 G where the loaded-once table reads 1.951. That
+is round 40's Left 1, way (A).
+
+**Checks.** `tests/parallel_scan.rs::a_sorted_grouping_takes_a_string_min_max_in_parts`
+(`enable_hashagg = off`, a table past the model's size loaded once, workers off): whole
+batches asserted (`RUN_ROWS`) for `min(t), max(t)`, a varchar's beside a count, a filtered
+one, and an ICU column's under `COLLATE "C"`, whose first group must read `Banana` and
+`cherry` (the bytes' order); every result against the row path and the serial plan. A
+bytea's and a `%`-filtered one by their results (no batch kernel takes either). For
+the ones that stay sorted first (a bpchar's min, an ICU column's, a text's beside a
+bpchar's, an ICU `min` beside a `COLLATE "C"` max, `apple` and `cherry`) the test checks
+results and a quiet run of the batch counter in fifty; that counter is quiet for them
+whether the sort ran or not (none has a batch kernel), so it is the golden that holds the
+sort: see the mutants.
+Golden `a362_sorted_minmax`, recorded from PostgreSQL 18.6, 30 statements under
+`enable_hashagg = off`: text, varchar, bytea and name; a bpchar's with its octet length; ICU
+columns and expressions both ways, a nondeterministic collation; beside a float sum, an
+`array_agg`, an ordered `string_agg` and a `count(DISTINCT)`; HAVING, ORDER BY and LIMIT
+above; `work_mem` 64 kB; workers off; EXPLAIN and EXPLAIN ANALYZE (unchanged: under ANALYZE
+the Sort runs, for its figures).
+Checked quick-check on `7e1639599e` (the two commits on origin `a53fbac8ba`, where they
+are): all ok (475 tests in 10 binaries, the same under `verify-checked`; clippy with none new
+in the changed files; regress 51148/51150 with none newly differing; isolation 1647/1648;
+pg_dump 14609). The measurement is of the commit before the rule lost its `Varchar` arm
+(below: an arm no call reaches), on origin `28a63405ea`, three landings earlier.
+
+Mutants. A bpchar's min / max order-insensitive too: failing the golden (`ab` where 18.6
+keeps `ab  ` in sixteen groups of forty, and the reverse); it had passed the integration
+test, whose check of it can't tell (above). A collated string's too: failing the golden
+under the nondeterministic collation (`abc` where 18.6 keeps `Abc`). No string's, the
+behaviour before: failing the integration test (no batch). A varchar's not: it survived,
+and showed the arm was dead: a varchar's and a name's min / max has a text argument by the
+time the rule reads it (`max((v)::text)`), so the arm was taken out and the rule is `Text |
+Bytea`. A bytea's not: not run; no counter shows it (no batch kernel) and its results are
+the same either way.
+
+**Measured** (BENCH; plain dist b51 = origin `28a63405ea` against n51; 1.2M rows of 1,000
+groups). `max(a), min(b)` 4.650 -> 1.951 G (-58.0%) with workers off and -46.8% with them
+on; `max(b), min(b)` -42.5% and -29.4%; at 4 MB of work_mem, where the sort went to tape,
+-72.7%. The server's peak falls from 755-767 MB to 565 (the sort's rows no longer held).
+The updated table: -35.2% and -28.8% with workers off (the row path, above), -63.1% and
+-53.2% with them on. 300,000 groups of two rows: -22.2% with workers off; with two workers
+-7.3% and the peak up 20 MB (665-676 -> 689-691: each worker holds its groups' strings
+where the sort held rows); at 4 MB, PostgreSQL's external sort and the streamed grouping
+over it, level. Level too: the count twins, the hashed twins, the int twin, the 100,000
+groups, groups by text, `count(DISTINCT b)`, the text sort. TPC-H SF1's 22 65.102 -> 65.131
+G (+0.04%) with every hash equal, no query past 0.3% (q10 +0.25%).
+
+**The test took three builds.** Two batch assertions were wrong about the scan, not the
+change: a bytea's min / max and a `%` filter have no batch kernel. A wall-time probe of each
+statement on both builds would have said so before the first compile; it does now.
+
+**Round 41's mutants, closed** (the section below says two were owed). Both ran on the
+landed code and survive the golden, as expected: an aggregate sharing another's state fed
+too (its own state is overwritten by the other's at the end, `copy_shared`: wasted work
+only), and the group not told its aggregate's input is sorted (the aggregate sorts its
+rows itself, to the same result). Final count for `cand/a362-34`: six mutants, three killed
+(the first row not fed, a batch's first row not fed, the path taken when the input comes in
+parts) and three that no result, EXPLAIN line or error can show (those two, and narrow rows
+fed to the node's own aggregates).
+
+**Left.**
+1. A bytea's min / max in batches (`vector::AggPlan::compile`'s `Best` arm takes text and
+   varchar).
+2. A grouped min / max over an updated table past the model with workers off: the row
+   path, 4.335 G against 1.951. Round 40's Left 1 (way (A), written; it waits for agent
+   351's `cand/a351-46` on the lines they share).
+3. A string under a deterministic collation that doesn't sort by bytes (an ICU locale's):
+   equal values are identical there too, so its min / max could be order-insensitive as
+   well; kept out by the coordinator's rule ("only where the comparison really is
+   bytewise"), and the aggregate isn't computed in parts under such a collation anyway.
+4. Two workers at 300,000 groups: +20 MB of peak.
+
 ## Sorts and groupings, round 41: an aggregate without GROUP BY feeds its one group's states (`cand/a362-34`, agent 362)
 
 `cand/a362-34`: one code commit (`exec/agg.rs`, 75 lines), its golden, and this section;
@@ -32712,8 +32815,8 @@ and not `NarrowIn`'s. A scan's rows of the columns read alone always come as fla
 (`parscan::makes_flat`: a projection, no spec, no stage); narrow rows that are not flat are
 rows of every column of the table, where `NarrowIn`'s aggregates are the node's own. The
 loop keeps `NarrowIn`'s all the same.
-Two more are written and not yet run (the disk was under the builds' floor), their results
-owed to the coordinator; neither is expected to show, by the code: an aggregate sharing
+Two more ran after the hand-in and survive, as expected (round 42 has the final count:
+six mutants, three killed, three that nothing can show): an aggregate sharing
 another's state fed too (its own state is overwritten by the other's at the end,
 `copy_shared`), and the group not told its aggregate's input is sorted (the aggregate then
 sorts its rows itself, to the same result).

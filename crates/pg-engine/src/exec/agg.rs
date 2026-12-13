@@ -5359,8 +5359,13 @@ fn order_insensitive(a: &AggCall) -> bool {
     match a.def.sig.name {
         "count" | "bool_and" | "bool_or" | "every" | "bit_and" | "bit_or" | "bit_xor" => true,
         "sum" | "avg" => arg.is_some_and(|t| matches!(t, D::Int2 | D::Int4 | D::Int8 | D::Numeric(_))),
+        // (A string by its bytes too, equal ones being the same bytes: with no ordering
+        // operator of its own, `AggCall::cmp`, which the binder gives a min / max under a
+        // collation that doesn't sort by bytes, a column's or the database's. A varchar's
+        // and a name's argument is text by here. Not a bpchar: 'ab' and 'ab  ' are equal.)
         "min" | "max" => arg.is_some_and(|t| {
             matches!(t, D::Int2 | D::Int4 | D::Int8 | D::Date | D::Timestamp(_) | D::Timestamptz(_) | D::Oid | D::Bool)
+                || (a.cmp.is_none() && matches!(t, D::Text | D::Bytea))
         }),
         _ => false,
     }
