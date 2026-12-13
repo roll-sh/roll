@@ -829,7 +829,9 @@ The installed index matched all 67,433 ids from `git rev-list --objects`.
 To repeat, point `ROLL_CLONE_SOURCE` at a main-only clone and run
 `cargo test -p code-control --test git clone_benchmark -- --ignored --nocapture`.
 This separate check uses local filesystem storage. A cold request pays for reading
-and packing the whole plan before sending the first compressed entries.
+and packing the whole plan before sending the first compressed entries. In this
+heavily contended development run the cold checkout took 799 s. With the generation
+ready, the same single-branch checkout took 6.06 s.
 
 For the checkout measurements we ran development builds of rolld on loopback with
 SQLite, MinIO, a 4 GiB Git budget and Git 2.54. The fixture starts with roll's tree,
@@ -865,6 +867,11 @@ worktree. After a one-file landing, the next thread took 2.11 s including fetch
 and checkout. Both worktrees reported the same Git common directory, and the
 second contained the landed file. These are single command timings with a test
 provider and no model call.
+
+While that generation was one commit behind, we alternated the order of
+`git clone --single-branch` and `roll clone` for five more pairs. Both checked out
+the new tip. Median time was 7.35 s for Git and 3.06 s for roll. All five roll
+checkouts retained the published pack and fetched the new objects separately.
 
 ### git server memory
 
