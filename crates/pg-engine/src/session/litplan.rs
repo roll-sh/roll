@@ -40,6 +40,9 @@ pub(crate) struct LitStmt {
     pub text: Box<str>,
     pub scan: Scan,
     pub tpl: Arc<Template>,
+    /// Where `text` starts in the query string it is a statement of (`literals::Piece`; 0: it
+    /// is the string): its tree's positions count from the string's start.
+    pub base: usize,
 }
 
 /// A statement's parse tree. One read through a template is made from the template and its
@@ -92,7 +95,11 @@ impl std::ops::Deref for StmtTree {
         self.tree.get_or_init(|| {
             let l = self.lit.as_deref().expect("a statement tree to make");
             let stmts = crate::stack::with_headroom(crate::stack::tree_headroom(l.text.len()), || {
-                crate::sql::literals::instantiate(&l.tpl, &l.text, &l.scan)
+                let mut stmts = crate::sql::literals::instantiate(&l.tpl, &l.text, &l.scan);
+                if l.base > 0 {
+                    stmts.iter_mut().for_each(|s| crate::sql::nodewalk::shift_raw_stmt(s, l.base as i32));
+                }
+                stmts
             });
             stmts.into_iter().next().and_then(|s| s.stmt).map(|n| *n)
         })
