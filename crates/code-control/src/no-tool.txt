@@ -270,3 +270,7 @@ DELETE /v1/code/changes/{id}/mute                                               
 GET /v1/code/work/{id}/mute                                                     whether a person muted it, read by the dashboard
 PUT /v1/code/work/{id}/mute                                                     a person muting a thread of their own inbox, in the dashboard
 DELETE /v1/code/work/{id}/mute                                                  a person unmuting a thread of their own inbox, in the dashboard
+PUT /v1/code/changes/{id}/subscription                                          a person subscribing to a thread of their own inbox, in the dashboard
+DELETE /v1/code/changes/{id}/subscription                                       a person unsubscribing from a thread of their own inbox, in the dashboard
+PUT /v1/code/work/{id}/subscription                                             a person subscribing to a thread of their own inbox, in the dashboard
+DELETE /v1/code/work/{id}/subscription                                          a person unsubscribing from a thread of their own inbox, in the dashboard

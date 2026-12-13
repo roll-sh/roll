@@ -12,7 +12,7 @@ import { RebaseActions } from "@/components/agents/change";
 import { requestPublish } from "@/components/agents/session";
 import { showAgents } from "@/lib/agents-surface";
 
-/** Opens the conversation over the page and its publish form, once the conversation is there. */
+/** Opens the thread on the agents page, then its publish form when the conversation loads. */
 function publishAgain(thread: string) {
   showAgents({ kind: "thread", thread });
   requestPublish(thread);

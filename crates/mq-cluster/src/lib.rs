@@ -352,8 +352,26 @@ impl Cluster {
     // ── background loops ──
 
     async fn follow(self: Arc<Self>) {
+        // A store that says when something changed (Postgres' notifications) is read then, and
+        // every `SAFETY` besides in case one was missed; others every `config.follow`.
+        const SAFETY: Duration = Duration::from_secs(5);
+        let mut changed = self.meta.changed();
         loop {
-            tokio::time::sleep(self.config.follow).await;
+            let mut gone = false;
+            match changed.as_mut() {
+                Some(rx) => {
+                    tokio::select! {
+                        r = rx.changed() => gone = r.is_err(),
+                        _ = tokio::time::sleep(SAFETY) => {}
+                    }
+                    // A burst of writes (a client declaring its topology) is read as one batch.
+                    tokio::time::sleep(self.config.follow.min(Duration::from_millis(20))).await;
+                }
+                None => tokio::time::sleep(self.config.follow).await,
+            }
+            if gone {
+                changed = None;
+            }
             if self.stopped() {
                 return;
             }

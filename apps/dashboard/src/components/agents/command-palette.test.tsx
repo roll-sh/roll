@@ -1,6 +1,6 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Command } from "@/lib/agents-api";
 import { setActiveClient } from "@/lib/agents-client";
 import { agentsPalette, resetPalette } from "@/lib/agents-palette";
@@ -9,10 +9,7 @@ import { resetShelves } from "@/lib/agents-shelf";
 import { approval, mirrored, project, run, thread } from "@/test/agents";
 import { agentsHarness, fakeServices, renderAgents, type AgentsHarness } from "@/test/agents-render";
 import { MarkStateProvider } from "../mark-state";
-import { AgentsControl, loadSurface } from "./agents-control";
-
-// The header loads the canvas lazily (agents-control.tsx): have its code in before a test opens it.
-beforeAll(() => loadSurface(), 30_000);
+import { AgentsRoute } from "@/test/agents-route";
 
 let conn: { client: AgentsHarness["client"] | null; services: ReturnType<typeof fakeServices> | null; error: string | null } = { client: null, services: null, error: null };
 vi.mock("./use-connection", () => ({ useAgentsConnection: () => conn, useDemoParam: () => false }));
@@ -21,7 +18,7 @@ const busy = thread({ status: "running", active_run: "run_1", run_count: 1, acti
 const waiting = thread({ id: "thr_2", title: "Upgrade to Next 16.4", status: "waiting", pending_requests: 1, updated_at: 5 });
 const entities = [mirrored("project", project(), 1), mirrored("thread", busy, 2), mirrored("thread", waiting, 3), mirrored("run", run(), 4), mirrored("request", approval({ thread: "thr_2" }), 5)];
 
-/** The agents open over a page, with a client whose `thread.create` makes the thread. */
+/** The agents page, with a client whose `thread.create` makes the thread. */
 function setup(extra: typeof entities = []) {
   let h: AgentsHarness | null = null;
   h = agentsHarness({
@@ -36,7 +33,7 @@ function setup(extra: typeof entities = []) {
   conn = { client: h.client, services: fakeServices(), error: null };
   renderAgents(
     <MarkStateProvider>
-      <AgentsControl />
+      <AgentsRoute />
     </MarkStateProvider>,
     h,
   );

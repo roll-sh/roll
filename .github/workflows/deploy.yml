@@ -55,9 +55,13 @@ jobs:
           role-duration-seconds: 7200
       - name: AWS CLI
         run: deploy/cloud/deploy.sh aws-cli
-      # rolld's release link takes most of the runner's 16 GB: swap keeps a peak from being
-      # OOM-killed (it was, on 2026-12-01). The build runs in BuildKit's container on this kernel.
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Look up fleet binaries
+        id: plan
+        run: deploy/cloud/deploy.sh plan >>"$GITHUB_OUTPUT"
+      # rolld's release link takes most of the runner's 16 GB.
       - name: Swap
+        if: steps.plan.outputs.build == 'true'
         run: |
           free -m
           if [ "$(swapon --show=SIZE --bytes --noheadings | awk '{s += $1} END {print s + 0}')" -lt 8000000000 ]; then
@@ -69,23 +73,31 @@ jobs:
           free -m
           df -h /
       - uses: docker/setup-buildx-action@v3
+        if: steps.plan.outputs.reuse != 'true'
       # rolld outside Docker, with its compiler cache in S3 (deploy.sh build): only the crates a
       # commit changed, and what depends on them, are compiled.
-      - uses: dtolnay/rust-toolchain@stable
       - uses: mozilla-actions/sccache-action@v0.0.9
+        if: steps.plan.outputs.build == 'true'
       - name: Build tools
+        if: steps.plan.outputs.build == 'true'
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libclang-dev mold
       - name: Build rolld
+        if: steps.plan.outputs.build == 'true'
         shell: bash
         timeout-minutes: 60
         run: deploy/cloud/deploy.sh build 2>&1 | tee -a "$RUNNER_TEMP/deploy.log"
       # A build past 75 minutes is stuck or swapping, and fails (and opens the failure issue)
       # instead of holding the queue.
       - name: Build and push
+        env:
+          FLEET_KEY: ${{ steps.plan.outputs.key }}
+          FLEET_ROLLD: ${{ steps.plan.outputs.rolld }}
+          FLEET_FETCH: ${{ steps.plan.outputs.fetch }}
         shell: bash
         timeout-minutes: 75
         run: deploy/cloud/deploy.sh push "$TAG" 2>&1 | tee -a "$RUNNER_TEMP/deploy.log"
       - name: Anything to deploy
+        if: steps.plan.outputs.reuse == 'true'
         id: changed
         shell: bash
         run: |
