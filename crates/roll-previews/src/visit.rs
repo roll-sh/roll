@@ -1121,7 +1121,7 @@ mod tests {
             .unwrap();
         let (ada, bob) = ("aaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbb");
         let now = p.store.now_ms().unwrap();
-        let line = |ago: i64, path: &str, status: u16, ms: u64| crate::RequestLine { at: now - ago, service: "web".into(), method: "POST".into(), path: path.into(), status, ms, trace: Some("4bf92f3577b34da6a3ce929d0e0e4736".into()) };
+        let line = |ago: i64, path: &str, status: u16, ms: u64| crate::RequestLine { at: now - ago, service: "web".into(), method: "POST".into(), path: path.into(), status, ms, trace: Some("4bf92f3577b34da6a3ce929d0e0e4736".into()), id: None };
         // The session covers the last 4 s: one from before it, 250 quick ones with long paths (more
         // than a session's bytes hold), 10 failed ones among them, a slow one, and Bob's.
         p.rt.log_request(&p.id, line(10_000, "/api/before", 500, 15), ada);
@@ -1206,8 +1206,8 @@ mod tests {
         // A summary as roll makes it from a page's recording and Ada's requests (`(sent ms ago, status)`).
         let rec = |events: serde_json::Value, requests: &[(i64, u16)]| {
             let json = crate::recording::clean(serde_json::json!({ "v": 1, "path": "/", "at": 5000, "events": events }).to_string().as_bytes(), None, &[], false).unwrap();
-            let lines: Vec<_> = requests.iter().map(|&(ago, status)| crate::RequestLine { at: -ago, service: "web".into(), method: "GET".into(), path: "/api".into(), status, ms: 0, trace: None }).collect();
-            crate::recording::log_summary(&crate::recording::session_log(&json, Some(&[][..]), &lines, 0))
+            let lines: Vec<_> = requests.iter().map(|&(ago, status)| crate::RequestLine { at: -ago, service: "web".into(), method: "GET".into(), path: "/api".into(), status, ms: 0, trace: None, id: None }).collect();
+            crate::recording::log_summary(&crate::recording::session_log(&json, Some(&[][..]), &crate::recording::Proxied { own: lines, service: "web".into(), ..Default::default() }))
         };
         let snap = serde_json::json!({ "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [] });
         // On /checkout, a 404, clicked #pay, then an error.
@@ -2021,6 +2021,143 @@ mod tests {
         assert!(String::from_utf8_lossy(&why).contains("isn't a WOFF2, WOFF, TrueType or OpenType font"), "{}", String::from_utf8_lossy(&why));
         // Never read live from another site: what it kept is what it serves.
         assert_eq!(sites.0.lock().len(), 2);
+    }
+
+    /// A private preview's recording kept with the pictures or fonts its snapshot (`nodes`, under
+    /// `<body>`) shows, as its page sends it: its token.
+    async fn keep_recording(app: &axum::Router, store: &Store, id: &str, nodes: serde_json::Value) -> String {
+        let host = "web-pr1-shop.preview.test";
+        let cookie = format!("roll_access_{id}={}; roll_own_{id}=aaaaaaaaaaaaaaaaaaaaaaaa", store.access(id).unwrap().unwrap().token);
+        let recording = serde_json::json!({ "v": 1, "path": "/", "at": 1000, "events": [{ "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": nodes }] });
+        let req = Request::post(crate::runtime::RECORDING_PATH).header(header::HOST, host).header(header::ORIGIN, format!("http://{host}")).header(header::COOKIE, cookie).body(axum::body::Body::from(recording.to_string())).unwrap();
+        let r = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(r.status().as_u16(), 201);
+        let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["recording"].as_str().unwrap().to_string()
+    }
+
+    /// Waits until each recording keeps what it shows at `slot`.
+    async fn kept_at(store: &Store, id: &str, tokens: &[String], slot: &str) {
+        for _ in 0..200 {
+            if tokens.iter().all(|t| store.replay_asset(id, t, slot).unwrap().is_some()) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("not kept at {slot}");
+    }
+
+    /// The sandbox, slow: how many shrinks run at once now and at most, and the bytes of each
+    /// photo it was asked to shrink.
+    #[derive(Default)]
+    struct SlowShrinks {
+        now: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+        asked: parking_lot::Mutex<Vec<usize>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ports::Shrinker for SlowShrinks {
+        async fn shrink(&self, photos: Vec<crate::recording::assets::Shrink>) -> anyhow::Result<Vec<Result<Vec<u8>, String>>> {
+            let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            self.now.fetch_sub(1, Ordering::SeqCst);
+            self.asked.lock().extend(photos.iter().map(|p| p.bytes.len()));
+            Ok(photos.iter().map(|_| Ok(webp_of(1280, 960))).collect())
+        }
+    }
+
+    /// However many recordings send photos past 1 MiB, the node shrinks at most two at once (each
+    /// is a sandbox of 1 GiB), and a photo it shrank for a preview is never shrunk again there: a
+    /// later recording showing it keeps what the first shrinking made.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_nodes_photo_shrinks_are_bounded_at_once_and_a_photo_is_shrunk_once_a_preview() {
+        let Pair { _dir, store, engine, app, id, rt, .. } = pair();
+        let _ = store.sealer.set(Arc::new(Hex));
+        let shrinks = Arc::new(SlowShrinks::default());
+        let _ = engine.shrinker.set(shrinks.clone());
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        rt.pretend_running(&id, "web", upstream.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = upstream.accept().await else { return };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let path = String::from_utf8_lossy(&buf[..n]).split(' ').nth(1).unwrap_or("").to_string();
+                    // `/p<n>.jpg`: a photo of its own bytes.
+                    let n: usize = path.trim_start_matches("/p").trim_end_matches(".jpg").parse().unwrap_or(0);
+                    let body = jpeg(4000, 3000, 2_000_000 + n);
+                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                });
+            }
+        });
+        let photo = |n: usize| serde_json::json!([{ "i": 1, "p": 0, "n": "html" }, { "i": 2, "p": 1, "n": "body" }, { "i": 3, "p": 2, "n": "img", "a": { "src": format!("/p{n}.jpg"), "data-roll-box": "640x480" } }]);
+        // Four recordings at once, each with a photo of its own.
+        let mut tokens = Vec::new();
+        for n in 0..4 {
+            tokens.push(keep_recording(&app, &store, &id, photo(n)).await);
+        }
+        kept_at(&store, &id, &tokens, "p0").await;
+        assert!(shrinks.most.load(Ordering::SeqCst) <= 2, "{} shrinks at once", shrinks.most.load(Ordering::SeqCst));
+        // A fifth showing the first's photo again keeps what its shrinking made.
+        let again = keep_recording(&app, &store, &id, photo(0)).await;
+        kept_at(&store, &id, std::slice::from_ref(&again), "p0").await;
+        let asked = shrinks.asked.lock().clone();
+        assert_eq!(asked.len(), 4, "{asked:?}");
+        assert_eq!(store.replay_asset(&id, &again, "p0").unwrap(), store.replay_asset(&id, &tokens[0], "p0").unwrap());
+    }
+
+    /// Another site's font server, slow: how many fetches run at once now and at most, and each
+    /// URL asked (`…/f<n>.woff2`: a font of its own bytes).
+    #[derive(Default)]
+    struct SlowSites {
+        now: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+        asked: parking_lot::Mutex<Vec<String>>,
+    }
+
+    impl roll_oidc::Fetch for SlowSites {
+        fn get(&self, url: &str, _limit: usize) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+            let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            self.now.fetch_sub(1, Ordering::SeqCst);
+            self.asked.lock().push(url.to_string());
+            let n: usize = url.trim_start_matches("https://fonts.example/f").trim_end_matches(".woff2").parse().unwrap_or(0);
+            Ok(woff2((8 + n) << 10))
+        }
+    }
+
+    /// However many recordings name other sites' fonts, the node fetches at most four at once
+    /// (each holds one of its blocking threads until the site answers or rolld's client gives up),
+    /// and a font URL it fetched for a preview is never fetched again there: a later recording
+    /// naming it keeps what the first fetch kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_nodes_fetches_of_other_sites_fonts_are_bounded_at_once_and_a_url_is_fetched_once_a_preview() {
+        let Pair { _dir, store, engine, app, id, .. } = pair();
+        let _ = store.sealer.set(Arc::new(Hex));
+        let sites = Arc::new(SlowSites::default());
+        let _ = engine.outside.set(sites.clone());
+        let fonts = |of: &[usize]| {
+            let faces: String = of.iter().map(|n| format!("@font-face{{font-family:F{n};src:url(\"https://fonts.example/f{n}.woff2\")}}")).collect();
+            serde_json::json!([{ "i": 1, "p": 0, "n": "html" }, { "i": 2, "p": 1, "n": "head" }, { "i": 3, "p": 2, "n": "style" }, { "i": 4, "p": 3, "x": faces }])
+        };
+        // Three recordings at once, each with four fonts of its own.
+        let mut tokens = Vec::new();
+        for r in 0..3 {
+            tokens.push(keep_recording(&app, &store, &id, fonts(&[r * 4, r * 4 + 1, r * 4 + 2, r * 4 + 3])).await);
+        }
+        kept_at(&store, &id, &tokens, "f3").await;
+        assert!(sites.most.load(Ordering::SeqCst) <= 4, "{} fetches at once", sites.most.load(Ordering::SeqCst));
+        // A fourth naming the first's font again keeps what that fetch kept.
+        let again = keep_recording(&app, &store, &id, fonts(&[0])).await;
+        kept_at(&store, &id, std::slice::from_ref(&again), "f0").await;
+        let asked = sites.asked.lock().clone();
+        assert_eq!(asked.len(), 12, "{asked:?}");
+        assert_eq!(store.replay_asset(&id, &again, "f0").unwrap(), store.replay_asset(&id, &tokens[0], "f0").unwrap());
     }
 
     /// A private preview's session replay shows its page's own pictures (its host answers the

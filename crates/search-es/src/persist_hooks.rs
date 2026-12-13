@@ -635,56 +635,57 @@ impl crate::cluster::Cluster {
         if !results.has_changes() {
             return Ok(());
         }
+        // One save at a time. A change stays noted (`has_changes`) until the save that took it
+        // has written it, so a request whose change another request's save took waits here for
+        // that save, and writes what it put back if it was dropped, before it's acknowledged.
+        let _turn = results.save_turn().await;
+        if !results.has_changes() {
+            return Ok(());
+        }
         let now = crate::time::now_millis();
         let st = self.state();
-        let mut changes = match st.metadata.indices.get(ASYNC_RESULTS_INDEX) {
-            Some(_) => results.take_changes(now),
+        // What this call took is every request's changes, not only its caller's: whatever it
+        // doesn't get to write (an error, or the caller's client going away mid-save, which
+        // drops this future) is noted again for the next call, never lost.
+        let mut pending = match st.metadata.indices.get(ASYNC_RESULTS_INDEX) {
+            Some(_) => Unwritten { results, changes: results.take_changes(now), written: 0 },
             None => {
                 // Never written, or deleted since: every live result needs its copy.
                 results.note_all();
-                let c = results.take_changes(now);
-                if c.iter().all(|(_, e)| e.is_none()) {
+                let mut pending = Unwritten { results, changes: results.take_changes(now), written: 0 };
+                if pending.changes.iter().all(|(_, e)| e.is_none()) {
+                    // Only removals, and no copies to remove them from.
+                    pending.written = pending.changes.len();
                     return Ok(());
                 }
-                let created = self
-                    .update(move |st| {
-                        if st.metadata.indices.contains_key(ASYNC_RESULTS_INDEX) {
-                            return Ok(());
-                        }
-                        crate::api::indices::create_index(st, ASYNC_RESULTS_INDEX, ASYNC_RESULTS_INDEX, async_results_index_request(), now).map(|_| ())
-                    })
-                    .await;
-                if let Err(e) = created {
-                    results.note_changed(c.into_iter().map(|(id, _)| id));
-                    return Err(e);
-                }
-                c
+                self.update(move |st| {
+                    if st.metadata.indices.contains_key(ASYNC_RESULTS_INDEX) {
+                        return Ok(());
+                    }
+                    crate::api::indices::create_index(st, ASYNC_RESULTS_INDEX, ASYNC_RESULTS_INDEX, async_results_index_request(), now).map(|_| ())
+                })
+                .await?;
+                pending
             }
         };
         let Some(idx) = self.state().metadata.indices.get(ASYNC_RESULTS_INDEX).cloned() else {
-            results.note_changed(changes.into_iter().map(|(id, _)| id));
             return Ok(());
         };
         let args = crate::write::WriteArgs::default();
-        let mut i = 0;
-        while i < changes.len() {
-            let (id, entry) = &changes[i];
-            let r = match entry {
+        while pending.written < pending.changes.len() {
+            let (id, entry) = &pending.changes[pending.written];
+            match entry {
                 Some(e) => {
                     let value = async_result_doc(e);
                     let source = Bytes::from(value.to_json());
-                    match crate::write::prepare(self, idx.clone(), id, None, &source, &value, None).await {
-                        Ok(p) => crate::write::apply_index(p, &args, false, id).map(|_| ()),
-                        Err(e) => Err(e),
-                    }
+                    let p = crate::write::prepare(self, idx.clone(), id, None, &source, &value, None).await?;
+                    crate::write::apply_index(p, &args, false, id)?;
                 }
-                None => crate::write::apply_delete(self, &idx, id, None, &args).map(|_| ()),
-            };
-            if let Err(e) = r {
-                results.note_changed(changes.drain(i..).map(|(id, _)| id));
-                return Err(e);
+                None => {
+                    crate::write::apply_delete(self, &idx, id, None, &args)?;
+                }
             }
-            i += 1;
+            pending.written += 1;
         }
         Ok(())
     }
@@ -789,5 +790,22 @@ impl crate::cluster::Cluster {
             }
         }
         Ok(live)
+    }
+}
+
+/// The async result changes a [`Cluster::sync_async_results`] took: those past `written`, unwritten
+/// when it ends (an error, or its future dropped mid-save), are noted again for the next call.
+struct Unwritten<'a> {
+    results: &'a crate::xpack::async_results::Results,
+    changes: Vec<(String, Option<crate::xpack::async_results::Entry>)>,
+    written: usize,
+}
+
+impl Drop for Unwritten<'_> {
+    fn drop(&mut self) {
+        if self.written < self.changes.len() {
+            self.results.note_changed(self.changes.drain(self.written..).map(|(id, _)| id));
+        }
+        self.results.written();
     }
 }

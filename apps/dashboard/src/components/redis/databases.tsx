@@ -4,15 +4,8 @@ import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { formatBytes } from "@/lib/roll-api";
-import {
-  formatCount,
-  formatDuration,
-  formatMb,
-  redisApi,
-  type RedisDb,
-  type RedisInfo,
-  type RedisSettings,
-} from "@/lib/redis-api";
+import { formatDuration, formatMb, redisApi, type RedisDb, type RedisInfo, type RedisSettings } from "@/lib/redis-api";
+import { formatCount } from "@/lib/format-count";
 import { AppShell } from "../app-shell";
 import { btn, Connecting, EmptyPanel, ErrorNote, input, Meter, Offline, panel, primary, StaleNote, Stats, AdminsOnly, adminsOnly } from "../ui";
 import { POLL_MS, RedisStateDot, SettingsFields, stateLabel, useAction } from "./shared";

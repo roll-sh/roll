@@ -29,7 +29,7 @@ describe("importSpec", () => {
     expect(flow.name).toBe("checkout");
     expect(flow.page).toBe("/checkout");
     expect(flow.steps).toEqual(steps.map((s) => (typeof s === "object" && "type" in s ? { type: [s.type[0], null] } : s)));
-    expect(flow.given).toEqual([{ step: 2, selector: EMAIL, variable: "CHECKOUT_EMAIL", value: null }]);
+    expect(flow.given).toEqual([{ step: 2, selector: EMAIL, variable: "CHECKOUT_EMAIL", value: null, fallback: null }]);
     expect(flow.said).toEqual([]);
     // The export's sign-in is roll's to take, not the flow's.
     expect(flow.skipped.map((s) => s.source)).toEqual(["test.beforeEach(…)"]);
@@ -59,7 +59,7 @@ test("Pay with a card", async ({ page }) => {
     expect(flow.name).toBe("pay-with-a-card");
     expect(flow.page).toBe("/pay");
     expect(flow.steps).toEqual([{ type: ['[data-testid="card-no"]', null] }, { press: ['[data-testid="card-no"]', "Enter"] }, { text: "Thank you" }, "shot"]);
-    expect(flow.given).toEqual([{ step: 1, selector: '[data-testid="card-no"]', variable: null, value: "4242 4242 4242 4242" }]);
+    expect(flow.given).toEqual([{ step: 1, selector: '[data-testid="card-no"]', variable: null, value: "4242 4242 4242 4242", fallback: null }]);
     expect(flow.skipped.map((s) => [s.line, s.why.split(":")[0]])).toEqual([
       [5, "roll doesn't replay this"],
       [6, 'its selector ".btn-primary" isn\'t a selector roll replays'],
@@ -74,7 +74,8 @@ test("Pay with a card", async ({ page }) => {
   });
 
   /** A value the test reads from its environment becomes a given value: `$X`, the preview's
-   * variable, unless the person types one; one they empty is given later, in the flow's editor. */
+   * variable, unless the person types one (its fallback in the test offered); one they empty is
+   * given later, in the flow's editor. */
   it("turns process.env into given values", () => {
     const spec = `test("sign up", async ({ page }) => {
   await page.goto(\`\${BASE_URL}/signup\`);
@@ -85,7 +86,7 @@ test("Pay with a card", async ({ page }) => {
 });`;
     const [flow] = importSpec(spec);
     expect(flow.page).toBe("/signup");
-    expect(flow.given.map((g) => [g.step, g.variable])).toEqual([[1, "SIGNUP_EMAIL"], [2, "SIGNUP_NAME"], [3, "PROMO"]]);
+    expect(flow.given.map((g) => [g.step, g.variable, g.fallback])).toEqual([[1, "SIGNUP_EMAIL", null], [2, "SIGNUP_NAME", "Ada"], [3, "PROMO", null]]);
     const body = importBody(flow, "sign-up", { repo: "shop", service: "web" }, "signup.spec.ts", { 2: "Ada Lovelace", 3: "" });
     expect(body).toEqual({
       name: "sign-up",

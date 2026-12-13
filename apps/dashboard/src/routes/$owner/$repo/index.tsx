@@ -13,7 +13,7 @@ import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { codeApi, type ChangesetSummary, type Release, type Repo } from "@/lib/code-api";
 import { repoHead } from "@/lib/code-meta";
 import { or404 } from "@/lib/public-pages";
-import { formatCount } from "@/lib/redis-api";
+import { formatCount } from "@/lib/format-count";
 import { ago, formatDate } from "@/lib/time";
 import { canChange, useViewer } from "@/lib/viewer";
 
