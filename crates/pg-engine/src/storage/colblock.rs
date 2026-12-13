@@ -1646,7 +1646,9 @@ mod tests {
     /// with and without columns taken as NULL: numerics of scales 0 to 8 at base-10000 digit
     /// boundaries (9,999 / 10,000 and past them, in the integer part and the fraction), zero,
     /// negative, NULL, up to i64's; and from stored bytes alone NaN, the infinities and values
-    /// past i64. Their digits are counted as from their text (`relsize::numeric_digits`).
+    /// past i64, and values at the edges of each stored length (-128 / -129, 32,767 / 32,768 ...),
+    /// whose bytes are checked to be their shortest two's complement. Their digits are counted as
+    /// from their text (`relsize::numeric_digits`).
     #[test]
     fn numerics_are_sized_from_their_parts() {
         use crate::catalog::relsize;
@@ -1662,7 +1664,7 @@ mod tests {
             Value::Numeric(n) => n.to_string(),
             other => panic!("{other:?}"),
         };
-        let mags: [i128; 16] = [0, 1, 9, 10, 9_999, 10_000, 10_001, 99_999_999, 100_000_000, 100_010_000, 999_999_999_999, 1_000_000_000_000, 1_000_000_000_000_001, 999_999_999_999_999_999, 9_223_372_036_854_775_807, 5];
+        let mags: [i128; 20] = [0, 1, 9, 10, 127, 128, 9_999, 10_000, 10_001, 32_767, 32_768, 99_999_999, 100_000_000, 100_010_000, 999_999_999_999, 1_000_000_000_000, 1_000_000_000_000_001, 999_999_999_999_999_999, 9_223_372_036_854_775_807, 5];
         let scales = [0usize, 1, 2, 3, 4, 5, 8];
         // (Every value's digits as its text gives them.)
         for &s in &scales {
@@ -1673,6 +1675,27 @@ mod tests {
                     assert_eq!(relsize::scaled_numeric_digits(u.unsigned_abs(), s as u32), Some(want), "{u} scale {s}");
                 }
             }
+        }
+        // (A stored numeric's bytes are its unscaled value's shortest little-endian two's
+        // complement (`decint::i128_signed_le`): the sign is its last byte's top bit, which the
+        // sizing sign-extends from, at every length's edges.)
+        for &u in &[127i128, 128, 129, -127, -128, -129, 32_767, 32_768, -32_768, -32_769, 8_388_607, -8_388_608, -8_388_609, i64::MAX as i128, i64::MIN as i128, -(1i128 << 100)] {
+            let b = row::encode_row(&[dec(u, 0)]);
+            // (Its column count, its tag, its scale, then its bytes' length and the bytes.)
+            let mut p = 0;
+            assert_eq!(get_varint(&b, &mut p).unwrap(), 1);
+            assert_eq!(b[p], tag::NUMERIC, "{u}");
+            p += 1;
+            assert_eq!(get_varint(&b, &mut p).unwrap(), 0);
+            let n = get_varint(&b, &mut p).unwrap() as usize;
+            let v = &b[p..p + n];
+            let fits = |k: usize| k >= 16 || (-(1i128 << (8 * k - 1))..1i128 << (8 * k - 1)).contains(&u);
+            assert!(fits(n) && (n == 1 || !fits(n - 1)), "{u}: {n} bytes");
+            let mut w = [if v[n - 1] & 0x80 != 0 { 0xFF } else { 0 }; 16];
+            w[..n].copy_from_slice(v);
+            assert_eq!(i128::from_le_bytes(w), u);
+            let want = relsize::heap_tuple_len(&[DataType::Numeric(-1)], &[dec(u, 0)], &text);
+            assert_eq!(row::stored_tuple_len(&b, &[DataType::Numeric(-1)], &[]), Some(want), "{u}");
         }
         let mut types = vec![DataType::Int4];
         types.extend(scales.iter().map(|_| DataType::Numeric(-1)));
