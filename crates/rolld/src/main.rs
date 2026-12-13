@@ -23,6 +23,7 @@ mod billing;
 mod cluster;
 mod code;
 mod edge;
+mod eval;
 mod isolation;
 mod listen;
 mod cache;
@@ -371,6 +372,17 @@ struct Args {
     /// and read the file (`listen.rs`).
     #[arg(long, env = "ROLL_ADDR_FILE")]
     addr_file: Option<PathBuf>,
+    /// Try roll secrets on this machine: DIR is the home, made 0700, with a random deployment key
+    /// (`secrets.key`) and operator token (`admin.token`) written into it 0600. Runs roll secrets
+    /// and access alone, on loopback only, and prints the API's address and an `export` line for
+    /// the CLI. Running `rolld --eval DIR` again reuses the same key, token and data; a DIR that
+    /// exists, isn't empty and isn't an earlier --eval directory is refused. Takes no
+    /// ROLL_PRODUCTS, ROLL_ADMIN_TOKEN, ROLL_SECRET_KEY or --home (docs/secrets/getting-started.md).
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["home", "secret_key_sealed"])]
+    eval: Option<PathBuf>,
+    /// What `--eval` set up (`eval::open`): its directory and operator token.
+    #[arg(skip)]
+    evaluation: Option<eval::Eval>,
 }
 
 impl Args {
@@ -400,6 +412,7 @@ impl Args {
             queues_only: self.queues_only,
             nosql_only: self.nosql.nosql_only,
             search_only: self.search.search_only,
+            eval: self.eval.is_some(),
         })
     }
 }
@@ -478,8 +491,17 @@ fn default_git_url(web_url: &str, web_url_set: bool, code_public: &str) -> Strin
 }
 
 async fn run_with(mut args: Args) -> anyhow::Result<()> {
+    // `--eval DIR`: loopback only before any listener is reserved, and nothing written until the
+    // rest of the start's settings are known to be fine.
+    if args.eval.is_some() {
+        eval::check(&args)?;
+    }
     // Port-0 listeners get their ports before anything reads the flags (the edge's Kafka move too).
     listen::reserve(&mut args)?;
+    // `--eval DIR`'s home, key and token, before anything reads them.
+    if let Some(dir) = args.eval.clone() {
+        eval::open(&mut args, &dir)?;
+    }
     // From here on a stop (or the supervisor's handover) is heard, however far the start has got:
     // it runs once the node is up, rather than end the process with the signal's default action.
     let mut signals = StopSignals::listen()?;
@@ -499,7 +521,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // roll packages' owners are roll code's (docs/packages/README.md).
     anyhow::ensure!(!on.on(Product::Packages) || on.on(Product::Code), "ROLL_PRODUCTS names packages without code: roll packages' owners are roll code's; add code, or take packages out");
     info!(products = %on, "starting");
-    cluster::cap_system_db(&args.code.cluster, on)?;
+    cluster::cap_system_db(&args.code, on)?;
     let home = std::path::absolute(&args.home)?;
     // The deployment key is wrapped by one KMS at a time (`ROLL_SECRET_KEY_KMS`, `_GCP_KMS`).
     secrets::check_wrappers()?;
@@ -990,7 +1012,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Its tokens are roll-access's: grants for syncs a token made, workload tokens for identities.
     // Gateways into private networks: their links follow leases on the node's cluster.
     let gateways = secrets::gateway::Gateways::new(cluster.clone(), access.clone() as std::sync::Arc<dyn roll_auth::Grants>, args.code_webhook_allow_private.unwrap_or(!auth.enforcing()));
-    let secrets = secrets::open(&args, &home, workspace.clone(), !auth.enforcing(), products_api.clone(), access.clone(), people, gateways.clone(), apps.as_ref().map_or_else(|| secrets::AppsAt::Not(cluster.clone()), |a| secrets::AppsAt::Here(a.apps.clone())))?;
+    let secrets = secrets::open(&args, &home, workspace.clone(), !auth.enforcing(), products_api.clone(), access.clone(), people, gateways.clone(), cluster.clone(), apps.as_ref().map_or_else(|| secrets::AppsAt::Not(cluster.clone()), |a| secrets::AppsAt::Here(a.apps.clone())))?;
     // What canvases, homes and roll secrets' links kept of search clusters from before is put
     // right (docs/search/architecture.md, "Who sees a cluster"): the canvases first, before the
     // API listens (below), so no request acts on a home from before; then the links, which look
@@ -1110,7 +1132,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         access.on_leaked("rpb_", move |secret, _why| e.revoke_leaked_bypass(secret));
     }
     // The audit log streamed to SIEMs (it needs ROLL_SECRET_KEY to keep each sink's secret).
-    access::sinks(&access, args.deployment_key());
+    access::sinks(&access, args.deployment_key(), cluster.clone());
     access::event_hooks(&access, args.deployment_key());
     // Trusted machine clients' issuers' keys: the guarded client roll secrets' identities use.
     let _ = access.oidc_fetch.set(secrets::oidc_fetch(&args, !auth.enforcing()));
@@ -1369,6 +1391,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let announce = async {
         if let Some(path) = &args.addr_file {
             listen::announce(path, &listeners, false)?;
+        }
+        if let Some(e) = &args.evaluation {
+            eval::announce(e, args.api);
         }
         if listen::supervised() {
             if let Some(d) = &edge_drain {

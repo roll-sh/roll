@@ -405,6 +405,30 @@ impl Secrets {
         self.maker_reaches(by, needs)
     }
 
+    /// `caller` registers another product to hand `slug:path` of `project` on later (roll code's
+    /// CI runner on someone's machine receiving it at each start): they may reveal it now, and the
+    /// maker to keep is answered (the person, never their token). Every use asks
+    /// [`Secrets::registration_reveals`] again.
+    pub fn register_reveal(&self, caller: &Caller, project: &str, slug: &str, path: &str) -> Result<String> {
+        let at = names::path(path)?;
+        caller.need(Action::Reveal, &Scope::at(project, slug, &at))?;
+        let by = self.maker_of(caller)?;
+        self.registration_reveals(&by, project, slug, &at)?;
+        Ok(by)
+    }
+
+    /// Whether what `by` registered with [`Secrets::register_reveal`] may still hand `slug:path`
+    /// of `project` on: [`Secrets::registration_reaches`] for reveal there, as they are now. A no
+    /// is `MakerUnreachable`.
+    pub fn registration_reveals(&self, by: &str, project: &str, slug: &str, path: &str) -> Result<()> {
+        let at = names::path(path)?;
+        if self.registration_reaches(by, &[(Action::Reveal, Scope::at(project, slug, &at))])? {
+            return Ok(());
+        }
+        let place = if at == "/" { slug.to_string() } else { format!("{slug}:{at}") };
+        Err(Error::MakerUnreachable(format!("{by}, who registered it, may no longer reveal {place} or can no longer sign in")))
+    }
+
     /// The exports (`(env_id, path, to_project)`) matching `filter` whose maker may no longer manage
     /// the folder they share, on their standing rules (D16: sharing decides who reads it, so an
     /// elevation never keeps one alive, nor brings one back on a later elevation): they count for

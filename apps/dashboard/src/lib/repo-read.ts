@@ -89,7 +89,8 @@ export async function readDirectory(code: CodeApi, repo: string, rev: string, pa
   const [tree, log] = await Promise.all([orNull(code.tree(repo, rev, path)), orNull(code.log(repo, { rev, path: path || undefined, limit: 1 }))]);
   if (!tree) return null;
   const entry = tree.entries.find((e) => e.kind === "file" && README.test(e.name));
-  const doc = entry ? await readDoc(code, repo, tree.changeset, entry.path) : null;
+  // Its links stay on the branch you're on (`rev`), never pinned to this changeset.
+  const doc = entry ? await readDoc(code, repo, rev, entry.path) : null;
   return { tree, last: log?.items[0] ?? null, readme: doc && { ...doc, name: entry!.name }, now: nowSeconds() };
 }
 
@@ -142,7 +143,7 @@ export async function readBlob(code: CodeApi, repo: string, rev: string, path: s
   const text = new TextDecoder().decode(blob.bytes);
   const lang = languageFor(path);
   const info = { lines: text.replace(/\n$/, "").split("\n").length, lang, label: lang && languageName(lang), highlighted: size <= HIGHLIGHT_MAX_BYTES };
-  if (MARKDOWN.test(path) && !plain) return { ...base, view: { kind: "markdown", info, doc: await readDoc(code, repo, changeset ?? rev, path) } };
+  if (MARKDOWN.test(path) && !plain) return { ...base, view: { kind: "markdown", info, doc: await readDoc(code, repo, rev, path) } };
   const lit = await highlightFile(text, lang);
   return { ...base, view: { kind: "code", info, text, tokens: lit?.tokens ?? null, outline: lit?.outline ?? [] } };
 }

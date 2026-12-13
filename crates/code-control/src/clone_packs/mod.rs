@@ -3,7 +3,9 @@
 //! refresh it: a stale pack is still useful, and fetch always plans independently.
 
 mod build;
+pub(crate) use build::git;
 mod read;
+mod snapshot;
 
 use crate::{Code, db::now_ms};
 use code_store::Oid;
@@ -15,7 +17,7 @@ use tokio::sync::{Semaphore, broadcast::error::RecvError};
 use tokio::time::{Duration, sleep};
 
 const INTERVAL: i64 = 15 * 60 * 1000;
-const MAX_IDS: usize = 1_000_000;
+pub(crate) const MAX_IDS: usize = 1_000_000;
 const RECORD: usize = 32; // oid, end offset, one-based position of base (zero for a whole object)
 
 #[derive(Serialize, Deserialize)]
@@ -39,11 +41,11 @@ struct Pack {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Download {
-    hash: Oid,
-    sha256: String,
-    idx_bytes: u64,
-    idx_sha256: String,
+pub(crate) struct Download {
+    pub(crate) hash: Oid,
+    pub(crate) sha256: String,
+    pub(crate) idx_bytes: u64,
+    pub(crate) idx_sha256: String,
 }
 
 fn prefix(repo: &str) -> String {
@@ -100,6 +102,11 @@ impl Code {
                 let Some(code) = weak.upgrade() else { return };
                 match code.refresh_pack(&repo).await {
                     Ok(Some(next)) => delay = next,
+                    // A concurrent transfer can temporarily hold the builder's
+                    // working set. Retry without holding the node's build slot.
+                    Err(e) if matches!(e.downcast_ref(), Some(code_git::budget::BudgetError::Busy)) => {
+                        delay = Duration::from_secs(5);
+                    }
                     result => {
                         if let Err(e) = result {
                             tracing::warn!(repo, error = %e, "preparing clone pack");
@@ -115,9 +122,6 @@ impl Code {
     async fn refresh_pack(self: &Arc<Self>, repo: &str) -> anyhow::Result<Option<Duration>> {
         static BUILDER: Semaphore = Semaphore::const_new(1);
         let slot = BUILDER.acquire().await?;
-        if self.git_budget.fetching() {
-            return Ok(Some(Duration::from_secs(5)));
-        }
         let code = self.clone();
         let repo = repo.to_owned();
         code_git::server::offload(async move {
@@ -156,7 +160,8 @@ impl Code {
                     return Ok(None);
                 }
                 let wait = g.built + INTERVAL - now_ms();
-                if (1..=INTERVAL).contains(&wait) {
+                // Don't throttle the first indexed generation after an upgrade.
+                if g.full.download.is_some() && (1..=INTERVAL).contains(&wait) {
                     return Ok(Some(Duration::from_millis(wait as u64)));
                 }
             }

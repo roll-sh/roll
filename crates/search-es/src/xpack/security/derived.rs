@@ -130,7 +130,7 @@ pub fn seal_kind(cluster_id: &str, key_id: &str) -> String {
 
 /// A new signing secret: 32 random bytes.
 pub fn new_secret() -> String {
-    let bytes: [u8; 32] = rand::random();
+    let bytes: [u8; 32] = roll_crypto::random_array();
     format!("{SECRET_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes))
 }
 

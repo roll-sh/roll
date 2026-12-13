@@ -322,10 +322,10 @@ fn survives_connections_being_killed() {
 fn listen_wakes_on_notify_after_commit_in_one_process() {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(&Target::Sqlite(dir.path().join("t.db"))).unwrap();
-    let other = db.clone();
+    let other = Db::open(&Target::Sqlite(dir.path().join("t.db"))).unwrap();
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     rt.block_on(async {
-        // Every clone of the handle shares the listeners; other channels don't wake it.
+        // Independent handles to the same file share the listeners; other channels don't wake it.
         let mut rx = db.listen("code_test").unwrap();
         let before = *rx.borrow_and_update();
         other.notify_after_commit("elsewhere");
@@ -505,5 +505,31 @@ fn execute_pipeline_runs_statements_in_order() {
         });
         assert!(r.unwrap_err().is_unique_violation());
         assert_eq!(db.query_row("SELECT COUNT(*) FROM kv", (), |r| r.get::<_, i64>(0)).unwrap(), 1500, "nothing was written");
+    }
+}
+
+#[tokio::test]
+async fn workers_see_only_committed_work_even_during_a_pass() {
+    use std::time::Duration;
+    for f in each("worker") {
+        let db = f.db;
+        db.ensure_schema(SCHEMA).unwrap();
+        let mut work = db.worker("test_work_committed");
+        if db.backend() == Backend::Postgres {
+            tokio::time::timeout(Duration::from_secs(5), work.wait(code_sql::Worker::SAFETY)).await.unwrap();
+        }
+        let failed: code_sql::Result<()> = db.write(|c| {
+            c.wake("test_work_committed");
+            Err(Error::Other("rollback".into()))
+        });
+        assert!(failed.is_err());
+        db.execute_waking("test_other_queue", "INSERT INTO kv (k, v) VALUES ('one', 1)", ()).unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(100), work.wait(code_sql::Worker::SAFETY)).await.is_err());
+        db.write(|c| {
+            c.wake("test_work_committed");
+            c.execute("UPDATE kv SET v = 2 WHERE k = 'one'", ())
+        }).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), work.wait(code_sql::Worker::SAFETY)).await.unwrap();
+        assert_eq!(db.query_row("SELECT v FROM kv WHERE k = 'one'", (), |r| r.get::<_, i64>(0)).unwrap(), 2);
     }
 }

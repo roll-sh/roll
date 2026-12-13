@@ -338,6 +338,7 @@ impl Code {
             Err(e) => return tracing::warn!(repo = %repo_id, error = %e, "resuming a repo's work"),
         };
         self.schedule_pack(repo_id);
+        self.schedule_checkout(repo_id);
         match self.db.active_entries(repo_id) {
             Ok(e) if !e.is_empty() => self.kick(repo_id),
             Ok(_) => {}
@@ -354,6 +355,7 @@ impl Code {
             Err(e) => tracing::warn!(repo = %repo_id, error = %e, "requeueing reviews"),
         }
         self.ai.wake.notify_one();
+        self.kick_deliveries();
         crate::github::resume(self, &r);
         crate::hosts::resume(self, &r);
         if let Some(index) = &self.ai.index {
@@ -379,8 +381,7 @@ impl Code {
         self.settings_cache.lock().remove(repo_id);
         self.review_configs.lock().remove(repo_id);
         self.landing_changes.retain(|k| k.0 != repo_id);
-        self.languages.retain(|k| k.0 != repo_id);
-        self.contributors.retain(|k| k.0 != repo_id);
+        self.summaries.forget(repo_id);
         self.last_changes.retain(|k| k.0 != repo_id);
         self.readmes.retain(|k| k.0 != repo_id);
         self.blames.retain(|k| k.0 != repo_id);
@@ -626,7 +627,7 @@ fn decode(s: &str) -> String {
 fn classify(path: &str) -> Option<Target> {
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let t = match segs.as_slice() {
-        ["v1", "code", "repos", owner, repo, ..] => Target::Repo(decode(owner), decode(repo)),
+        ["v1", "code", "repos" | "clone-files", owner, repo, ..] => Target::Repo(decode(owner), decode(repo)),
         ["v1", "code", "changes", id, ..] => Target::Change(decode(id)),
         ["v1", "code", "threads", id, ..] => Target::Thread(decode(id)),
         ["v1", "code", "work", id, ..] => Target::Work(decode(id)),

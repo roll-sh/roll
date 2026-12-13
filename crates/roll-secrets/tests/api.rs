@@ -3960,8 +3960,11 @@ async fn a_sync_runs_from_a_queue_and_is_edited_in_place() {
     let sync = api.ok(Method::POST, "/syncs", Some(json!({ "environment": "staging", "kind": "fake-store", "target": { "name": "ci" } }))).await;
     let id = sync["id"].as_str().unwrap().to_string();
     api.secrets.sweep().unwrap();
+    let mut worker = api.secrets.worker(roll_secrets::Sweep::Syncs);
     let (s, queued) = api.call(Method::POST, &format!("/syncs/{id}/run"), None).await;
     assert_eq!((s, &queued["queued"]), (StatusCode::ACCEPTED, &json!(true)), "{queued}");
+    tokio::time::timeout(std::time::Duration::from_secs(2), worker.wait(code_sql::Worker::SAFETY)).await.expect("Syncs worker woke");
+    assert!(api.secrets.sweep_delay(roll_secrets::Sweep::Syncs).unwrap() < std::time::Duration::from_secs(1));
     api.secrets.sweep_due_syncs().unwrap();
     let shown = api.ok(Method::GET, "/syncs", None).await["syncs"][0].clone();
     assert!(shown.get("queued").is_none() && shown["status"] == "ok", "{shown}");
@@ -4140,7 +4143,10 @@ async fn the_audit_log_exports_and_streams_to_a_sink_without_values() {
     let sink = api.ok(Method::POST, "/audit/sinks", Some(json!({ "url": "https://siem.example/roll" }))).await;
     assert!(sink["secret"].as_str().unwrap().starts_with("whsec_"));
     // From now on: rows after the sink was made, once each, in order.
+    let mut worker = api.secrets.worker(roll_secrets::Sweep::Sinks);
     api.set("production", "STRIPE_KEY", "sk_live_never_sent").await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), worker.wait(code_sql::Worker::SAFETY)).await.expect("Sinks worker woke");
+    assert!(api.secrets.sweep_delay(roll_secrets::Sweep::Sinks).unwrap() < code_sql::Worker::SAFETY, "wake when the first row settles");
     api.values("production", "/").await;
     // Rows go out once they've settled (a late commit can't be skipped).
     let s = api.secrets.clone();
@@ -5166,8 +5172,10 @@ async fn a_leaked_live_value_is_found_and_its_resource_rotated() {
     // land) answers while the product still rotates (roll apps' redeploys).
     let (started, go) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
     *api.fake.rotate_held.lock().unwrap() = Some((started.0, go.1));
+    let mut worker = api.secrets.worker(roll_secrets::Sweep::Leaks);
     let found = tokio::time::timeout(std::time::Duration::from_secs(10), leak_in_code(&api, "s3://assets?pw=0")).await.expect("the leak's check waits for no rotation");
     assert_eq!(found, [("BUCKET_URL".to_string(), false)]);
+    tokio::time::timeout(std::time::Duration::from_secs(2), worker.wait(code_sql::Worker::SAFETY)).await.expect("Leaks worker woke");
     go.0.send(()).unwrap();
     // The node that claimed it stopped (21 minutes ago, before its product was asked): the
     // sweeper puts it back and rotates it.
@@ -11956,7 +11964,10 @@ async fn public_certificates_are_ordered_in_the_background_renewed_and_a_failed_
     assert_eq!(api.call(Method::POST, "/public-certs", Some(other)).await.0, StatusCode::BAD_REQUEST);
     let (s, e) = api.call(Method::POST, "/public-certs", Some(new(json!(["www.example.org"]), "fake-cf-dns-token"))).await;
     assert!(s == StatusCode::BAD_REQUEST && e.to_string().contains("no zone for www.example.org"), "{e}");
+    let mut worker = api.secrets.worker(roll_secrets::Sweep::Certificates);
     let cert = api.ok(Method::POST, "/public-certs", Some(new(json!(["www.roll-fake.test", "*.roll-fake.test"]), "fake-cf-dns-token"))).await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), worker.wait(code_sql::Worker::SAFETY)).await.expect("Certificates worker woke");
+    assert!(api.secrets.sweep_delay(roll_secrets::Sweep::Certificates).unwrap() < std::time::Duration::from_secs(1));
     let id = cert["id"].as_str().unwrap().to_string();
     assert_eq!((cert["status"].as_str(), ca.orders.lock().unwrap().len()), (Some("pending"), 0), "nothing ordered in the request: {cert}");
     assert!(!cert.to_string().contains("fake-cf-dns-token") && !cert.to_string().contains("cm9sbC1mYWtl"), "{cert}");
@@ -12557,7 +12568,10 @@ async fn every_due_subscription_is_served_within_two_passes() {
         .unwrap();
     // Every one has something new before each pass.
     for value in ["fake-busy-value-1", "fake-busy-value-2"] {
+        let mut worker = api.secrets.worker(roll_secrets::Sweep::Notifications);
         api.as_ada(Method::PUT, &at("/environments/production/secrets/DB_PASSWORD"), Some(json!({ "value": value }))).await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), worker.wait(code_sql::Worker::SAFETY)).await.expect("Notifications worker woke");
+        assert!(api.secrets.sweep_delay(roll_secrets::Sweep::Notifications).unwrap() < std::time::Duration::from_secs(1));
         api.secrets.sweep_notifications().unwrap();
     }
     let p = team.clone();

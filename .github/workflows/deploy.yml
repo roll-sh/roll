@@ -42,6 +42,8 @@ jobs:
     outputs:
       # false: the fleet already runs this commit's image (it changed nothing the image is built from).
       deploy: ${{ steps.changed.outputs.deploy }}
+      # The image this run ships: its commit's, or a newer main commit's the fleet builder made.
+      tag: ${{ steps.plan.outputs.tag || github.sha }}
     env:
       AWS_REGION: us-east-1
       ROLL_CLOUD_STACK: roll-cloud
@@ -58,6 +60,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Look up fleet binaries
         id: plan
+        env:
+          FLEET_PUSHED_AT: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.FLEET_BUILDER == 'true' && github.event.repository.pushed_at || '' }}
         run: deploy/cloud/deploy.sh plan >>"$GITHUB_OUTPUT"
       # rolld's release link takes most of the runner's 16 GB.
       - name: Swap
@@ -93,15 +97,18 @@ jobs:
           FLEET_KEY: ${{ steps.plan.outputs.key }}
           FLEET_ROLLD: ${{ steps.plan.outputs.rolld }}
           FLEET_FETCH: ${{ steps.plan.outputs.fetch }}
+          PLAN_TAG: ${{ steps.plan.outputs.tag }}
         shell: bash
         timeout-minutes: 75
-        run: deploy/cloud/deploy.sh push "$TAG" 2>&1 | tee -a "$RUNNER_TEMP/deploy.log"
+        run: deploy/cloud/deploy.sh push "${PLAN_TAG:-$TAG}" 2>&1 | tee -a "$RUNNER_TEMP/deploy.log"
       - name: Anything to deploy
         if: steps.plan.outputs.reuse == 'true'
         id: changed
+        env:
+          PLAN_TAG: ${{ steps.plan.outputs.tag }}
         shell: bash
         run: |
-          if deploy/cloud/deploy.sh unchanged "$TAG"; then echo deploy=false; else echo deploy=true; fi >>"$GITHUB_OUTPUT"
+          if deploy/cloud/deploy.sh unchanged "${PLAN_TAG:-$TAG}"; then echo deploy=false; else echo deploy=true; fi >>"$GITHUB_OUTPUT"
       - name: Memory after the build
         if: always()
         run: free -m
@@ -128,7 +135,7 @@ jobs:
     env:
       AWS_REGION: us-east-1
       ROLL_CLOUD_STACK: roll-cloud
-      TAG: ${{ inputs.tag || github.sha }}
+      TAG: ${{ inputs.tag || needs.build.outputs.tag || github.sha }}
     steps:
       - uses: actions/checkout@v5
       - uses: aws-actions/configure-aws-credentials@v5

@@ -714,6 +714,23 @@ async fn secrets_api(api: &Api) -> anyhow::Result<Api> {
     Ok(Api { base: api.base.clone(), http: api.http.clone(), key: token, headers: api.headers.clone(), login })
 }
 
+/// [`secrets_api`] for a command that starts from a fallback file in an outage (`name`, for its
+/// line on stderr): a workload identity's login that gets no answer goes on to the fallback (whose
+/// key is ROLL_FALLBACK_KEY then), and logs in at the first request rolld answers, so a watch
+/// started from the fallback reloads then, as with a token.
+async fn outage_api(api: Api, name: &str) -> anyhow::Result<Api> {
+    match secrets_api(&api).await {
+        Ok(a) => Ok(a),
+        Err(e) if secrets::no_answer(&e) => {
+            eprintln!("{name}: logging in: {e}");
+            let identity = std::env::var("ROLL_TOKEN").ok().filter(|t| !t.trim().is_empty()).is_none().then(|| std::env::var("ROLL_IDENTITY").ok()).flatten().filter(|i| !i.trim().is_empty());
+            let login = identity.map(|i| std::sync::Arc::new(secrets::Relogin::pending(i.trim())));
+            Ok(Api { key: None, login, ..api })
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn s(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -934,27 +951,20 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Search(cmd) => return search::run(&api, cli.json, cmd).await,
         Cmd::Storage(cmd) => return storage::run(&api, cli.json, cmd).await,
         Cmd::Packages(cmd) => return packages::run(&api, cli.json, cmd).await,
+        // `roll secrets agent --fallback` starts through an outage as `roll run --fallback` does.
+        Cmd::Secrets { at, cmd: secrets::Secrets::Agent(a) } if a.fallback.is_some() => {
+            let timed = Api { http: crate::http().connect_timeout(std::time::Duration::from_secs(5)).build()?, ..api };
+            return secrets::run(&outage_api(timed, "roll secrets agent").await?, cli.json, at, secrets::Secrets::Agent(a)).await;
+        }
         Cmd::Secrets { at, cmd } => return secrets::run(&secrets_api(&api).await?, cli.json, at, cmd).await,
-        Cmd::Run(r) => {
+        Cmd::Run(mut r) => {
+            r.settle_fallback();
             if r.fallback.is_none() {
                 return secrets::run_command(&secrets_api(&api).await?, r).await;
             }
-            // Through an outage: don't wait on a hung rolld, and a workload identity's login that
-            // gets no answer goes on to the fallback (whose key is ROLL_FALLBACK_KEY then).
+            // Through an outage: don't wait on a hung rolld.
             let timed = Api { http: crate::http().connect_timeout(std::time::Duration::from_secs(5)).timeout(std::time::Duration::from_secs(30)).build()?, ..api };
-            let api = match secrets_api(&timed).await {
-                Ok(a) => a,
-                Err(e) if secrets::no_answer(&e) => {
-                    eprintln!("roll run: logging in: {e}");
-                    // A workload identity logs in at the first request rolld answers: a watch
-                    // started from the fallback reloads then, as with a token.
-                    let identity = std::env::var("ROLL_TOKEN").ok().filter(|t| !t.trim().is_empty()).is_none().then(|| std::env::var("ROLL_IDENTITY").ok()).flatten().filter(|i| !i.trim().is_empty());
-                    let login = identity.map(|i| std::sync::Arc::new(secrets::Relogin::pending(i.trim())));
-                    Api { key: None, login, ..timed }
-                }
-                Err(e) => return Err(e),
-            };
-            return secrets::run_command(&api, r).await;
+            return secrets::run_command(&outage_api(timed, "roll run").await?, r).await;
         }
         Cmd::Ssh(a) => return secrets::ssh_command(&secrets_api(&api).await?, a).await,
         Cmd::Preview(cmd) => return preview::run(&api, cli.json, cmd).await,

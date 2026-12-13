@@ -2192,6 +2192,7 @@ dependencies = [
  "url",
  "zeroize",
  "zip",
+ "zstd 0.14.3",
 ]
 
 [[package]]
@@ -2227,6 +2228,7 @@ dependencies = [
  "bytes",
  "flate2",
  "futures",
+ "memchr",
  "reqwest",
  "roll-crypto",
  "sha1 0.10.7",
