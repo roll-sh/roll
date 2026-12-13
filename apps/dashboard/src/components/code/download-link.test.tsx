@@ -47,6 +47,16 @@ describe("a download of a private repo's file", () => {
     expect(URL.createObjectURL).not.toHaveBeenCalled();
   });
 
+  it("makes no file for a download the server refuses", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ error: "release file gone.zip" }), { status: 404 }));
+    const picked = vi.fn();
+    vi.stubGlobal("showSaveFilePicker", picked);
+    render(<DownloadLink href="http://api.test/v1/code/repos/acme/secret/releases/download/v1.0.0/gone.zip" open={false}>gone.zip</DownloadLink>);
+    await userEvent.click(screen.getByText("gone.zip"));
+    await vi.waitFor(() => expect(screen.getByText("gone.zip").closest("a")).not.toHaveAttribute("aria-busy"));
+    expect(picked).not.toHaveBeenCalled();
+  });
+
   it("stays a plain link on a public repo", async () => {
     const fetched = vi.spyOn(globalThis, "fetch");
     render(<DownloadLink href={URL_} open>Source code (zip)</DownloadLink>);

@@ -36,50 +36,48 @@ export function fileName(res: Response, url: string): string {
 /**
  * Fetch `href` with the token and save it, telling `onProgress` how far it is (0–100, when the
  * answer says its length). Resolves once it's saved, or at once when the person closes the save
- * picker; a failed download leaves no half-written file.
+ * picker.
  */
 export async function saveWithToken(href: string, onProgress: (pct: number) => void): Promise<void> {
+  // The answer first: a refusal (401, 404) says so before any file is made.
+  const res = await fetch(href, { headers: { authorization: `Bearer ${getToken()}` } });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `${res.status} ${res.statusText}`);
+  }
   const picker = (globalThis as { showSaveFilePicker?: SavePicker }).showSaveFilePicker;
-  let sink: FileSystemWritableFileStream | null = null;
-  if (picker) {
+  let file: FileSystemWritableFileStream | null = null;
+  if (picker && res.body) {
     try {
-      sink = await (await picker({ suggestedName: urlName(href) })).createWritable();
+      file = await (await picker({ suggestedName: fileName(res, href) })).createWritable();
     } catch (e) {
-      if (e instanceof DOMException && e.name === "AbortError") return;
+      if (e instanceof DOMException && e.name === "AbortError") {
+        await res.body.cancel().catch(() => {});
+        return;
+      }
       // Refused for another reason (the click's activation ran out): saved from memory instead.
     }
   }
-  try {
-    const res = await fetch(href, { headers: { authorization: `Bearer ${getToken()}` } });
-    if (!res.ok) {
-      const body = (await res.json().catch(() => null)) as { error?: string } | null;
-      throw new Error(body?.error ?? `${res.status} ${res.statusText}`);
-    }
-    const total = Number(res.headers.get("content-length")) || 0;
-    let got = 0;
-    const counted = res.body?.pipeThrough(
-      new TransformStream<Uint8Array, Uint8Array>({
-        transform(chunk, out) {
-          got += chunk.byteLength;
-          if (total) onProgress(Math.min(100, Math.floor((got * 100) / total)));
-          out.enqueue(chunk);
-        },
-      }),
-    );
-    if (sink && counted) {
-      // `pipeTo` closes the file when the bytes end (and discards it when they fail).
-      const file = sink;
-      sink = null;
-      await counted.pipeTo(file);
-      return;
-    }
-    const url = URL.createObjectURL(await new Response(counted ?? null).blob());
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = fileName(res, href);
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 60_000);
-  } finally {
-    await sink?.abort().catch(() => {});
+  const total = Number(res.headers.get("content-length")) || 0;
+  let got = 0;
+  const counted = res.body?.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, out) {
+        got += chunk.byteLength;
+        if (total) onProgress(Math.min(100, Math.floor((got * 100) / total)));
+        out.enqueue(chunk);
+      },
+    }),
+  );
+  if (file && counted) {
+    // `pipeTo` closes the file when the bytes end, and discards what was written when they fail.
+    await counted.pipeTo(file);
+    return;
   }
+  const url = URL.createObjectURL(await new Response(counted ?? null).blob());
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName(res, href);
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }

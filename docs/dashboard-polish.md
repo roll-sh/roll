@@ -1579,7 +1579,19 @@ script had to look the release up first, and a download that broke started over.
 - Downloads answer one `Range` (206, 416 past the end), `If-Range`, and `If-None-Match` (304)
   against an ETag that is the file's SHA-256. Only downloads from the first byte count.
 
-## A token reader's download, written as it comes (#TOKEN_DL)
+## Uploads you can watch and stop (#2589)
+
+A release file went up with nothing but "Uploading…" on a disabled button: a 2 GiB file gave no
+sign of how far it was, there was no way to stop it, and closing the tab dropped it silently.
+
+- Each file shows its name (which of how many), a bar and how many bytes are up; Cancel stops it
+  and the files after it, and keeps the ones already up (the server drops the partial one).
+- Closing the tab while a file goes up asks first. Moving to another page in roll lets it finish:
+  it's on the release when you come back.
+- The upload goes through XHR, which reports progress (fetch can't), with the same session, token
+  and CSRF header as before.
+
+## A token reader's download, written as it comes (#2591)
 
 A plain link carries a session's cookie, never a token, so a browser that reads a private repo with
 a token fetched the file itself and held all of it in memory before saving (up to 2 GiB), with no
@@ -1587,7 +1599,8 @@ sign of how far it was.
 
 - Where the browser can write a file as its bytes come (Chromium's save picker), the download asks
   where to save it and writes it there as it streams, never held whole. Other browsers still save
-  from memory. Closing the picker cancels, and a failed download leaves no half-written file.
+  from memory. The answer comes first, so a refusal (401, 404) never makes a file; closing the
+  picker cancels, and one that fails midway is discarded.
 - The link shows a percentage while it goes, from the answer's length.
 - A signed download link (GitHub's way) was weighed and left: it's a new credential in URLs to
   serve token readers alone (sessions stream natively through the plain link). The save logic
