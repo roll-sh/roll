@@ -1919,7 +1919,7 @@ followed to the change before it, and blame couldn't be linked to or survive a r
 - Blame is in the address (`?blame=1`, GitHub's blame page): a link or a reload opens it on, and
   switching it (button or `b`) updates the address in place, keeping the selected lines.
 
-## Going to a line (#GOTO)
+## Going to a line (#2677)
 
 A file couldn't be opened at a line short of scrolling to it, and the finder took no line: a stack
 trace's `src/app.ts:120` meant finding the file, then scrolling.
