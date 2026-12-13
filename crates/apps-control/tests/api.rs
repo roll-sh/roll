@@ -4685,6 +4685,8 @@ async fn a_rotated_key_reseals_what_apps_keeps_so_the_previous_key_can_go() {
     assert!(!unmoved.reseal_page().unwrap(), "never seals back under the key about to be the previous one");
     let rotated = open(DeploymentKeys::new(zeroize::Zeroizing::new(new.into()), Some(zeroize::Zeroizing::new(old.into())), None).unwrap());
     assert!(!rotated.resealed().unwrap().all, "not yet");
+    // The nodes on the old key (this world's, the unmoved one) stopped a while ago.
+    rotated.backdate_reseal_heartbeats().unwrap();
     while rotated.reseal_page().unwrap() {}
     let r = rotated.resealed().unwrap();
     assert!(r.all && r.resealed >= 3 && r.unopened == 0, "{r:?}");

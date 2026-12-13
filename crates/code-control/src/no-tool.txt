@@ -60,6 +60,7 @@ PATCH /v1/code/agents/{owner}/machines/{machine}                                
 POST /v1/code/agents/{owner}/sandboxes                                          a person's: a sandbox is a machine billed while it runs
 DELETE /v1/code/agents/{owner}/sandboxes/{id}                                   a person's: a sandbox's disk goes with it
 POST /v1/code/agents/{owner}/sandboxes/{id}/start                               a person's: a sandbox is a machine billed while it runs
+POST /v1/code/agents/{owner}/sandboxes/{id}/update                              a person's decision to discard running processes or a sleep checkpoint
 GET /v1/code/agents/{owner}/settings                                            a person's: the owner's agent settings
 PUT /v1/code/agents/{owner}/settings                                            a person's: the owner's agent settings
 GET /v1/code/agents/{owner}/shares                                              a credential: a share link reads the thread without signing in
@@ -232,6 +233,10 @@ GET /v1/code/me/changes                                                         
 GET /v1/code/me/work                                                            a person's own open issues across repos, read by the dashboard; an agent claims work per repo
 GET /v1/code/repos/{owner}/{repo}/archive/{*spec}                               a download for a browser (zip or tar.gz); an agent reads files with read_file or clones
 GET /v1/code/repos/{owner}/{repo}/releases/latest                               the release page's "Latest"; list_releases marks it
+POST /v1/code/repos/{owner}/{repo}/releases/notes                               notes drafted for the release form's Generate notes; create_release takes the body an agent writes
+GET /v1/code/repos/{owner}/{repo}/releases/watch                                a person's own watch of a repo's releases, on its Releases page
+PUT /v1/code/repos/{owner}/{repo}/releases/watch                                a person watching a repo's releases into their inbox: their call
+DELETE /v1/code/repos/{owner}/{repo}/releases/watch                             a person no longer watching a repo's releases
 GET /v1/code/repos/{owner}/{repo}/releases/latest/download/{name}               the latest release's file, a link for a browser or curl
 GET /v1/code/repos/{owner}/{repo}/releases/download/{*path}                     a release's file by tag and name, a link for a browser or curl
 GET /v1/code/repos/{owner}/{repo}/releases/tags/{*tag}                          one release's page, in the dashboard; list_releases has each one whole

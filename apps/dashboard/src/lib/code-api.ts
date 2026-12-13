@@ -559,6 +559,7 @@ export interface Blocker {
     | "checks"
     | "needs_approval"
     | "needs_codeowner"
+    | "paths_unknown"
     | "changes_requested"
     | "unresolved_threads"
     | "review_pending"
@@ -1371,14 +1372,15 @@ export interface Reaction {
 export interface InboxItem {
   id: string;
   /** A change's outcome (`landed`, `closed`, `failed`) is told to whoever opened it; roll is its actor. */
-  reason: "mention" | "reply" | "assigned" | "review_requested" | "reviewed" | "landed" | "closed" | "failed";
+  reason: "mention" | "reply" | "assigned" | "review_requested" | "reviewed" | "released" | "landed" | "closed" | "failed";
   read: boolean;
   done: boolean;
   updated_at: number;
   /** The next page's `before`, from the last row. */
   cursor: number;
   repo: string;
-  subject: { kind: "change" | "work"; id: string; number: number; title: string; state: string };
+  /** A release's `number` is 0; its `tag` names it. */
+  subject: { kind: "change" | "work" | "release"; id: string; number: number; title: string; state: string; tag?: string | null };
   actor: { kind: "person"; user: string; name: string } | { kind: "bot"; bot: string; handle: string; owner: string };
   comment: string | null;
   /** The person muted this pull request or issue: only a mention writes its row now. */

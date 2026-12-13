@@ -94,3 +94,13 @@ it("lists your open pull requests across repos", async () => {
   expect(row.closest("a")?.getAttribute("href")).toBe("/acme/api/changes/9");
   expect(row.closest("a")?.textContent).toContain("draft");
 });
+
+/** A release you watch: it opens the release's page, named by its tag, with no mute. */
+it("shows a release you watch", async () => {
+  api.inbox.mockResolvedValue([row("ibx_r", { reason: "released", comment: null, subject: { kind: "release", id: "rel_1", number: 0, title: "First", state: "published", tag: "v1.0.0" } })]);
+  render(<CodeInbox />);
+  const link = await screen.findByRole("link", { name: /acme\/web v1\.0\.0 First/ });
+  expect(link).toHaveAttribute("href", "/acme/web/releases/tag/v1.0.0");
+  expect(screen.getByText("Ana published a release you watch")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /^Mute/ })).toBeNull();
+});

@@ -12,7 +12,7 @@
 //! There's no provider to charge roll: a sandbox costs what the operator says an hour of its size
 //! costs them (`ROLL_SANDBOX_SIZES`), or each resource at `ROLL_SANDBOX_RATES`, else nothing.
 
-use super::{BackendError, BackendState, EnvChange, HourlyCost, ResourceRates, SandboxBackend, SandboxSpec, Size, Tagged};
+use super::{BackendError, BackendImage, BackendState, EnvChange, HourlyCost, ResourceRates, SandboxBackend, SandboxSpec, Size, Tagged};
 use async_trait::async_trait;
 use std::process::Stdio;
 use std::time::Duration;
@@ -144,7 +144,7 @@ impl EnvFile {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let mut b = [0u8; 12];
-        getrandom::fill(&mut b).expect("system randomness");
+        roll_crypto::random(&mut b);
         let path = std::env::temp_dir().join(format!("roll-sandbox-{}.env", hex::encode(b)));
         let mut text = String::new();
         for (k, v) in env {
@@ -210,9 +210,13 @@ impl Docker {
 
     /// The `docker run` arguments for a sandbox (the env comes from `env_file`).
     pub async fn run_args(&self, spec: &SandboxSpec, env_file: &str) -> Vec<String> {
-        let name = container_name(&spec.id);
+        self.container_args(spec, env_file, &container_name(&spec.id), true).await
+    }
+
+    async fn container_args(&self, spec: &SandboxSpec, env_file: &str, name: &str, run: bool) -> Vec<String> {
         let mem = format!("{}g", spec.size.memory_gb.max(1));
-        let mut a: Vec<String> = vec!["run".into(), "-d".into(), "--name".into(), name.clone(), "--label".into(), format!("{LABEL}={}", spec.id), "--hostname".into(), "sandbox".into()];
+        let mut a: Vec<String> = if run { vec!["run".into(), "-d".into()] } else { vec!["create".into()] };
+        a.extend(["--name".into(), name.into(), "--label".into(), format!("{LABEL}={}", spec.id), "--hostname".into(), "sandbox".into()]);
         a.extend(["--init", "--restart", "unless-stopped", "--security-opt", "no-new-privileges", "--cap-drop", "ALL"].map(String::from));
         for cap in &self.config.cap_add {
             a.extend(["--cap-add".into(), cap.clone()]);
@@ -228,9 +232,66 @@ impl Docker {
         if self.config.host_gateway {
             a.extend(["--add-host".into(), "host.docker.internal:host-gateway".into()]);
         }
-        a.extend(["-v".into(), format!("{}:{HOME}", volume_name(&name)), "--env-file".into(), env_file.into(), self.config.image.clone()]);
+        a.extend(["-v".into(), format!("{}:{HOME}", volume_name(&container_name(&spec.id))), "--env-file".into(), env_file.into(), self.config.image.clone()]);
         a.extend(self.config.command.iter().cloned());
         a
+    }
+
+    /// Prepare the replacement before interrupting the old container. Both mount the same
+    /// named home, but only one may run at a time. An image update alone never wakes it.
+    async fn replace(&self, backend_id: &str, spec: &SandboxSpec, change: Option<&EnvChange>, start: bool) -> Result<(), BackendError> {
+        let name = check_name(backend_id)?;
+        let fail = |e: String| if missing(&e) { BackendError::Permanent(e) } else { BackendError::Transient(e) };
+        let out = docker(&["inspect", "-f", "{{json .Config.Env}}", name], TIMEOUT).await.map_err(fail)?;
+        let had: Vec<String> = serde_json::from_str(&out).map_err(|_| BackendError::Transient("docker's answer for the container's env isn't a list".into()))?;
+        // The image's own variables come back with the image; giving them again changes nothing.
+        let had: std::collections::BTreeMap<String, String> = had.iter().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let mut env = had.clone();
+        if let Some(change) = change {
+            change.apply(&mut env);
+            if env == had {
+                return self.start(name).await;
+            }
+        }
+        if name != container_name(&spec.id) || !network_allowed(self.network()) {
+            return Err(BackendError::Ours("This sandbox can't be recreated safely.".into()));
+        }
+        let mount = docker(&["inspect", "-f", r#"{{range .Mounts}}{{if eq .Destination "/home/roll"}}{{.Name}}{{end}}{{end}}"#, name], TIMEOUT).await.map_err(fail)?;
+        if mount != volume_name(name) {
+            return Err(BackendError::Ours("Can't update this sandbox because its home volume is missing.".into()));
+        }
+        self.ensure_network().await?;
+        let file = EnvFile::write(&env)?;
+        let aside = format!("{name}-old");
+        let next = format!("{name}-new");
+        let args = self.container_args(spec, &file.0.to_string_lossy(), check_name(&next)?, false).await;
+        let replacement = docker(&args.iter().map(String::as_str).collect::<Vec<_>>(), RUN_TIMEOUT).await.map_err(fail)?;
+        drop(file);
+        // Roll back by the new container's id. Its name can be either one if a rename failed.
+        let running = self.status(name).await? == BackendState::Running;
+        let swap = async {
+            if running {
+                self.stop(name).await?;
+            }
+            docker(&["rename", name, &aside], TIMEOUT).await.map_err(fail)?;
+            docker(&["rename", &next, name], TIMEOUT).await.map_err(fail)?;
+            if start {
+                self.start(name).await?;
+            }
+            Ok(())
+        }.await;
+        if let Err(e) = swap {
+            let _ = docker(&["rm", "-fv", &replacement], TIMEOUT).await;
+            let _ = docker(&["rename", &aside, name], TIMEOUT).await;
+            if running {
+                self.start(name).await?;
+            }
+            return Err(e);
+        }
+        if let Err(e) = docker(&["rm", "-v", &aside], TIMEOUT).await {
+            tracing::warn!(container = %aside, error = %e, "removing a sandbox's old container");
+        }
+        Ok(())
     }
 }
 
@@ -291,20 +352,31 @@ impl SandboxBackend for Docker {
     }
 
     async fn status(&self, backend_id: &str) -> Result<BackendState, BackendError> {
-        let out = match docker(&["inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", check_name(backend_id)?], TIMEOUT).await {
+        Ok(self.inspect(backend_id).await?.0)
+    }
+
+    fn image(&self) -> Option<&str> {
+        Some(&self.config.image)
+    }
+
+    async fn inspect(&self, backend_id: &str) -> Result<(BackendState, Option<BackendImage>), BackendError> {
+        let out = match docker(&["inspect", "-f", "{{.State.Status}} {{.State.ExitCode}} {{.Config.Image}}", check_name(backend_id)?], TIMEOUT).await {
             Ok(o) => o,
-            Err(e) if missing(&e) => return Ok(BackendState::Gone),
+            Err(e) if missing(&e) => return Ok((BackendState::Gone, None)),
             Err(e) => return Err(BackendError::Transient(e)),
         };
-        let (status, code) = out.split_once(' ').unwrap_or((&out, "0"));
-        Ok(match status {
+        let (state, image) = out.rsplit_once(' ').ok_or_else(|| BackendError::Transient("missing container image".into()))?;
+        let (status, code) = state.split_once(' ').unwrap_or((state, "0"));
+        let state = match status {
             "running" => BackendState::Running,
-            "created" => BackendState::Creating,
+            "created" => BackendState::Stopped,
             "restarting" | "removing" => BackendState::Busy,
-            "exited" | "paused" => BackendState::Stopped,
+            "exited" => BackendState::Stopped,
+            "paused" => BackendState::Sleeping,
             "dead" => BackendState::Failed(format!("the container died (exit code {code})")),
             other => BackendState::Failed(format!("docker reports {other:?}")),
-        })
+        };
+        Ok((state, Some(BackendImage { name: image.into(), pending: false })))
     }
 
     async fn start(&self, backend_id: &str) -> Result<(), BackendError> {
@@ -315,32 +387,13 @@ impl SandboxBackend for Docker {
     /// from the old one's env with `change` made, on the same home volume. The old one is set aside
     /// first and put back if the new one doesn't run.
     async fn start_with(&self, backend_id: &str, spec: &SandboxSpec, change: &EnvChange) -> Result<bool, BackendError> {
-        let name = check_name(backend_id)?;
-        let fail = |e: String| if missing(&e) { BackendError::Permanent(e) } else { BackendError::Transient(e) };
-        let out = docker(&["inspect", "-f", "{{json .Config.Env}}", name], TIMEOUT).await.map_err(fail)?;
-        let had: Vec<String> = serde_json::from_str(&out).map_err(|_| BackendError::Transient("docker's answer for the container's env isn't a list".into()))?;
-        // The image's own variables come back with the image; giving them again changes nothing.
-        let had: std::collections::BTreeMap<String, String> = had.iter().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        let mut env = had.clone();
-        change.apply(&mut env);
-        if env == had {
-            self.start(name).await?;
-            return Ok(true);
-        }
-        let file = EnvFile::write(&env)?;
-        let aside = format!("{name}-old");
-        let _ = docker(&["rm", "-fv", check_name(&aside)?], TIMEOUT).await;
-        docker(&["rename", name, &aside], TIMEOUT).await.map_err(fail)?;
-        let args = self.run_args(spec, &file.0.to_string_lossy()).await;
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        if let Err(e) = docker(&args, RUN_TIMEOUT).await {
-            let _ = docker(&["rename", &aside, name], TIMEOUT).await;
-            return Err(BackendError::Transient(e));
-        }
-        if let Err(e) = docker(&["rm", "-fv", &aside], TIMEOUT).await {
-            tracing::warn!(container = %aside, error = %e, "removing a sandbox's old container");
-        }
+        self.replace(backend_id, spec, Some(change), true).await?;
         Ok(true)
+    }
+
+    async fn update_image(&self, backend_id: &str, spec: &SandboxSpec, running: bool) -> Result<BackendImage, BackendError> {
+        self.replace(backend_id, spec, None, running).await?;
+        Ok(BackendImage { name: self.config.image.clone(), pending: false })
     }
 
     async fn stop(&self, backend_id: &str) -> Result<(), BackendError> {

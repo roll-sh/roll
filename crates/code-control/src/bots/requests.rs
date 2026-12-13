@@ -647,7 +647,7 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
 /// Inside a write: a session's open requests (of `kind`, or all) are withdrawn (it stopped or
 /// closed, or a newer plan replaces one).
 pub(crate) fn withdraw(c: &Conn<'_>, promised: &mut Promises, session: &str, kind: Option<&str>) -> code_sql::Result<Vec<Kept>> {
-    let ids: Vec<String> = c.query("SELECT id FROM bot_requests WHERE session_id = ? AND state = 'open' AND (? IS NULL OR kind = ?)", params![session, kind, kind], |r| r.get(0))?;
+    let ids: Vec<String> = c.query("SELECT id FROM bot_requests WHERE session_id = ?1 AND state = 'open' AND (?2 IS NULL OR kind = ?2)", params![session, kind], |r| r.get(0))?;
     let kept = super::events::requests(c, promised, &ids, "withdrawn")?;
     for id in &ids {
         c.execute("UPDATE bot_requests SET state = 'withdrawn' WHERE id = ? AND state = 'open'", [id.as_str()])?;
