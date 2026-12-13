@@ -1381,8 +1381,8 @@ impl Engine {
         // What each service's flows ran on; the checkpoints kept from an earlier head (their
         // runs not replayed: nothing they start from changed), the runs that passed whole, and
         // the other engines one of whose runs didn't come back.
-        let (flows_data, flows_kept, flows_passed, engines_failed, engines_missed, not_its_code) = match &flows_shot {
-            Ok(Some(f)) => (f.data.clone(), f.kept.clone(), f.inputs.clone(), f.failed.clone(), f.missed.clone(), f.not_its_code.clone()),
+        let (flows_data, flows_kept, flows_passed, engines_failed, engines_missed, not_its_code, replayed) = match &flows_shot {
+            Ok(Some(f)) => (f.data.clone(), f.kept.clone(), f.inputs.clone(), f.failed.clone(), f.missed.clone(), f.not_its_code.clone(), f.replayed.clone()),
             _ => (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
         };
         let data_of = |f: &crate::flows::FlowRun| -> (bool, Option<String>) {
@@ -1531,7 +1531,7 @@ impl Engine {
                 if kept {
                     let _ = self.store.set_runtime_fact(&r.id, crate::FLOWS_MISSED, Some(&crate::FlowsMissed { head: r.build().to_string(), missed: engines_missed }));
                     // And the flows it didn't replay because none of their code is in the push.
-                    let _ = self.store.set_runtime_fact(&r.id, crate::FLOWS_KEPT, Some(&crate::FlowsKept { head: r.build().to_string(), not_its_code }));
+                    let _ = self.store.set_runtime_fact(&r.id, crate::FLOWS_KEPT, Some(&crate::FlowsKept { head: r.build().to_string(), not_its_code, replayed: replayed.into_iter().collect() }));
                 }
                 if kept && r.change_id.is_some() {
                     self.compare_with_default_branch(r).await;
