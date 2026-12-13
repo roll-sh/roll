@@ -123,7 +123,8 @@ mod fake {
     impl Ctl {
         fn write(&self, line: Value) {
             if let Some(log) = self.log.lock().unwrap().as_mut() {
-                writeln!(log, "{line}").unwrap();
+                // Tests poll the live log. Append a whole record in one write.
+                log.write_all(format!("{line}\n").as_bytes()).unwrap();
             }
         }
 
@@ -1124,6 +1125,12 @@ async fn an_execution_left_running_stops_before_the_next_turn() {
         answer("session.create", json!({ "data": { "id": "ses_1", "model": { "providerID": "opencode", "id": "big-pickle" } } })),
         expect("session.instructions.entry.put", json!({ "sessionID": "ses_1", "key": "roll" })),
         answer("session.instructions.entry.put", Value::Null),
+        // Deliver the stray execution after a real turn. An event immediately after
+        // setup can reach the stream before the client registers the new session.
+        expect("session.prompt", json!({ "sessionID": "ses_1", "id": "msg_first", "text": "first" })),
+        answer("session.prompt", json!({ "data": { "id": "msg_first" } })),
+        event("session.execution.started", json!({ "sessionID": "ses_1" })),
+        event("session.execution.interrupted", json!({ "sessionID": "ses_1" })),
         // OpenCode started an execution by itself (a report after an interrupted turn).
         event("session.execution.started", json!({ "sessionID": "ses_1" })),
         event("permission.asked", json!({ "id": "per_stray", "sessionID": "ses_1", "action": "shell", "resources": ["ls"] })),
@@ -1143,6 +1150,7 @@ async fn an_execution_left_running_stops_before_the_next_turn() {
     let provider = OpenCode::new(fake_config(Path::new(&transcript), &dir.path().join("log.ndjson"), &work, "2.0.18"));
     let (session, rx) = provider.start(session_config(&work)).await.expect("start");
     let mut h = Harness { dir, provider, session, rx, events: Vec::new() };
+    assert_eq!(h.turn("first").await, TurnEnd::Interrupted);
     // The stray's ask is refused (nothing can show it) before the turn.
     for _ in 0..100 {
         if ops(&h.log()).iter().any(|o| o["type"] == "permission.reply") {
