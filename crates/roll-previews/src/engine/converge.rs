@@ -1383,7 +1383,7 @@ impl Engine {
         // the other engines one of whose runs didn't come back.
         let (flows_data, flows_kept, flows_passed, engines_failed, engines_missed, not_its_code, replayed) = match &flows_shot {
             Ok(Some(f)) => (f.data.clone(), f.kept.clone(), f.inputs.clone(), f.failed.clone(), f.missed.clone(), f.not_its_code.clone(), f.replayed.clone()),
-            _ => (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            _ => (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
         };
         let data_of = |f: &crate::flows::FlowRun| -> (bool, Option<String>) {
             let svc = f.service.as_deref().unwrap_or(&first.name);
