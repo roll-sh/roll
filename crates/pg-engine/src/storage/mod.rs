@@ -4551,7 +4551,10 @@ impl Cursor {
             n += 1;
             last = kts;
             if n < max {
-                let (m, ver) = b.run_rows_col(pos, ts, max - n, batch, buf, lazy, stop);
+                let (m, ver) = match stop {
+                    None => b.run_rows_col(pos, ts, max - n, batch, buf, lazy),
+                    Some(s) => b.run_rows_col_to(pos, ts, max - n, batch, buf, lazy, s),
+                };
                 #[cfg(test)]
                 COL_RUN_WITH_STOP.fetch_add((stop.is_some() && m > 0) as u64, std::sync::atomic::Ordering::Relaxed);
                 if m > 0 {

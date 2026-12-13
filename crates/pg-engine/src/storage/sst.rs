@@ -3298,17 +3298,22 @@ impl Block {
         pos.i = self.len;
     }
 
-    /// `run_rows` of a column block: its rows into the batch unmade, as rows of its buffer
-    /// `cbuf` (`LazyRows::buf_of`), up to `stop` when there is one (another source's head or
-    /// the range's end, as `run_rows` takes it: the run stops on the first entry at or past it,
-    /// left to the merge). (Never out of line: none of its rows are.)
-    #[allow(clippy::too_many_arguments)]
-    pub fn run_rows_col(&self, pos: &mut BlockPos, ts: u64, max: usize, batch: &mut super::batch::RowBatch, cbuf: u32, lazy: &mut super::batch::LazyRows, stop: Option<&[u8]>) -> (usize, u64) {
+    /// `run_rows` of a column block, without a stop: its rows into the batch unmade, as rows
+    /// of its buffer `cbuf` (`LazyRows::buf_of`). (Never out of line: none of its rows are.)
+    pub fn run_rows_col(&self, pos: &mut BlockPos, ts: u64, max: usize, batch: &mut super::batch::RowBatch, cbuf: u32, lazy: &mut super::batch::LazyRows) -> (usize, u64) {
         debug_assert!(self.is_cols());
-        match stop {
-            None => self.run_rows_to::<false, true, Overlay, false>(pos, ts, max, false, batch, &[], None, cbuf, Some(lazy)),
-            Some(s) => self.run_rows_to::<true, true, Overlay, false>(pos, ts, max, false, batch, s, None, cbuf, Some(lazy)),
-        }
+        self.run_rows_to::<false, true, Overlay, false>(pos, ts, max, false, batch, &[], None, cbuf, Some(lazy))
+    }
+
+    /// `run_rows_col` up to `stop` (another source's head or the range's end, as `run_rows`
+    /// takes it: the run stops on the first entry at or past it, left to the merge). Out of
+    /// line: with this loop in it too, `Cursor::run_into_cols`' run without a stop went slower
+    /// (format 5's TPC-H q12 +1.6%, q01 +1.2%).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_rows_col_to(&self, pos: &mut BlockPos, ts: u64, max: usize, batch: &mut super::batch::RowBatch, cbuf: u32, lazy: &mut super::batch::LazyRows, stop: &[u8]) -> (usize, u64) {
+        debug_assert!(self.is_cols());
+        self.run_rows_to::<true, true, Overlay, false>(pos, ts, max, false, batch, stop, None, cbuf, Some(lazy))
     }
 
     /// Rows `rows` of a column block (in that order) onto `out`, each one's end pushed onto
