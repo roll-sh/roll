@@ -54,7 +54,7 @@ fn server() -> Server {
         let kept = store_for_test.clone();
         let access = roll_access::Access::open(&code_sql::Target::Sqlite(path.join("access.db")), Default::default(), Default::default(), Default::default()).unwrap();
         // Signed in as rolld's gate leaves it: an admin, `ana`.
-        let ana = roll_auth::SignedIn { user: "usr_ana".into(), handle: "ana".into(), admin: true, code_owner: None, session: "ses_ana".into() };
+        let ana = roll_auth::SignedIn { user: "usr_ana".into(), handle: "ana".into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_ana".into() };
         let router = roll_previews::api::router(engine)
             .merge(roll_workspace::router(ws))
             .merge(roll_access::api::router(access))

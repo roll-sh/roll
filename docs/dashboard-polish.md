@@ -1908,15 +1908,43 @@ a branch would bring before opening a change, as GitHub's Compare page shows.
   `git diff base...head` and GitHub do) and names it (`merge_base`); with no common history it's
   base's tree, said on the page.
 
+## Blame goes back, and has an address (#2676)
+
+Blame named who last changed each line and stopped there: a line touched by a reformat couldn't be
+followed to the change before it, and blame couldn't be linked to or survive a reload.
+
+- Each run in the gutter has a link to the file's blame just before its changeset (its first
+  parent, from the API's new `before`; none where the changeset added the file, so it never leads
+  to a missing file).
+- Blame is in the address (`?blame=1`, GitHub's blame page): a link or a reload opens it on, and
+  switching it (button or `b`) updates the address in place, keeping the selected lines.
+
+## Going to a line (#2677)
+
+A file couldn't be opened at a line short of scrolling to it, and the finder took no line: a stack
+trace's `src/app.ts:120` meant finding the file, then scrolling.
+
+- `l` on a file opens a small Go to line box in its toolbar: `120` or `120-140` selects those lines
+  (in the address, as a click does), scrolls to them and moves the keyboard to the first.
+- The finder (`t`, ⌘K) takes `path:120` (or `:120-140`) as editors do: it matches the path and opens
+  the file at that line, a markdown file in its code view where lines are. The `?` sheet lists `l`.
+
+## A file's line numbers are one tab stop (#2680)
+
+Every line number was a tab stop: reaching the toolbar's far side, or the selection's bar (which
+came after the table), meant tabbing through 3,000 numbers on a long file.
+
+- The numbers are one roving tab stop: the selection's first line, else where the arrows last
+  were. ↑ ↓, Page Up/Down, Home and End move along them, shift with ↑ ↓ extends the selection,
+  Enter selects; `?` lists them.
+- The selection's bar (Copy lines, Copy permalink, Clear) stays at the window's foot but comes
+  right after the toolbar for Tab.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The seventeenth review's rest**, most harmful first:
-   - Blame has no link to the line's previous revision and no address of its own (`?blame=1`).
-   - No go-to-line (`l`, or `path:123` in the finder).
-   - Every line number is a tab stop (3,000 of them on a long file) and the selection's bar comes
-     after the table: a roving tab stop, and the bar first.
    - A large text file renders every row (up to 50,000) and re-maps them on each selection step:
      window them, as the diff does. A folder past 200 entries leaves its last-change column blank
      without saying so.

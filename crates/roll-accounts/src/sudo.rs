@@ -16,7 +16,7 @@ impl Accounts {
         self.sudo_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn sudo_ms(&self) -> i64 {
+    pub(crate) fn sudo_ms(&self) -> i64 {
         self.sudo_ms.load(std::sync::atomic::Ordering::Relaxed)
     }
 

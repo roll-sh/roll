@@ -360,6 +360,11 @@ pub enum Error {
     /// answers its `session_only` rows.
     #[error("{0}")]
     NeedsSession(String),
+    /// 403 `step_up_required`: a signed-in person's session that hasn't proved who it is lately
+    /// (sudo mode, docs/accounts.md), on what an environment's step-up guards (docs/secrets.md,
+    /// "Step-up"). Confirming it's them (`POST /v1/accounts/me/reauth`) and asking again does it.
+    #[error("{0}")]
+    StepUpRequired(String),
     #[error("{0}")]
     NotFound(String),
     /// 409 with a code: `conflict`, `approval_required`, `stale`, `last_environment`.
@@ -642,6 +647,9 @@ impl Secrets {
         // approvers were last mailed for, and the mails themselves.
         db.add_column("environments", "approval_ttl_days", "INTEGER")?;
         db.add_column("environments", "bypass", "TEXT")?;
+        // Step-up (docs/secrets.md, "Step-up"): a protected environment that asks a person's session
+        // for a recent proof (NULL or 0: it doesn't).
+        db.add_column("environments", "step_up", "INTEGER")?;
         db.add_column("folder_policies", "approval_ttl_days", "INTEGER")?;
         db.add_column("requests", "round", "INTEGER NOT NULL DEFAULT 0")?;
         // Who set a protected folder's imports (`Secrets::set_imports`; NULL: nobody had to

@@ -10,6 +10,7 @@ const range = (start: number, end: number, changeset: string, time = 100): Blame
   author: { name: "ana", email: "ana@example.com", time },
   time,
   message: `msg ${changeset}`,
+  before: null,
 });
 
 describe("blame rows", () => {
