@@ -238,6 +238,9 @@ GET /v1/code/repos/{owner}/{repo}/releases/tags/{*tag}                          
 PATCH /v1/code/repos/{owner}/{repo}/releases/{id}                               a person editing or publishing a release, in the dashboard
 DELETE /v1/code/repos/{owner}/{repo}/releases/{id}                              a person deleting a release, in the dashboard
 POST /v1/code/repos/{owner}/{repo}/releases/{id}/assets                         a file uploaded to a release (a body of bytes), in the dashboard or with curl
+POST /v1/code/repos/{owner}/{repo}/releases/{id}/assets/uploads                 a release file begun in parts (the dashboard, past a proxy's body limit)
+PUT /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}/parts/{n}        one part of a release file's bytes, from the dashboard or a script
+POST /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}/complete        a release file in parts finished, after its bytes went up
 GET /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}                  a release file's download, for a browser or curl
 DELETE /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}               a person deleting a release's file, in the dashboard
 GET /v1/code/changes/{id}/reactions                                             what people reacted on a pull request and its comments, read by the dashboard

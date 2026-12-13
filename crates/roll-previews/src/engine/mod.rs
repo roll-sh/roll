@@ -441,7 +441,7 @@ impl Engine {
             error_counts_read: Mutex::new(HashMap::new()),
             errors_key: {
                 let mut k = [0u8; 32];
-                getrandom::fill(&mut k).expect("system randomness");
+                roll_crypto::random(&mut k);
                 k
             },
             secrets_told: Mutex::new(HashMap::new()),

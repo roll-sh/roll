@@ -42,6 +42,8 @@ export function blockerCopy(b: Blocker): BlockerCopy {
       return { title: "Needs approval", detail: b.message, action: "review" };
     case "needs_codeowner":
       return { title: "Needs a code owner's approval", detail: b.message, action: "review" };
+    case "paths_unknown":
+      return { title: "Too far from the default branch", detail: b.message, action: null };
     case "changes_requested":
       return { title: "Changes requested", detail: b.message, action: null };
     case "unresolved_threads":
