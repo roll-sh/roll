@@ -65,6 +65,9 @@ pub enum ReleaseCmd {
         tag: String,
         #[arg(required = true)]
         files: Vec<PathBuf>,
+        /// Replace a file of the same name: the new one goes up first, then takes its place.
+        #[arg(long)]
+        clobber: bool,
     },
     /// Download a release's files (all, or those `--pattern` matches; `*` is any run of
     /// characters), each checked against its SHA-256.
@@ -175,10 +178,21 @@ pub(super) async fn release(c: &Client<'_>, json_out: bool, cmd: ReleaseCmd) -> 
             println!("released {tag}");
             Ok(())
         }
-        ReleaseCmd::Upload { repo, tag, files } => {
+        ReleaseCmd::Upload { repo, tag, files, clobber } => {
             let spec = Spec::parse(&repo)?;
             let r = by_tag(c, &spec, &tag).await?;
-            let uploaded = upload_all(c, &spec, &s(&r["id"]), &files).await?;
+            let id = s(&r["id"]);
+            let had: Vec<(String, String)> = r["assets"].as_array().into_iter().flatten().map(|a| (s(&a["name"]), s(&a["id"]))).collect();
+            let mut uploaded = Vec::new();
+            for f in &files {
+                let name = f.file_name().and_then(|n| n.to_str()).with_context(|| format!("{} has no file name", f.display()))?;
+                let old = had.iter().find(|(n, _)| n == name).map(|(_, id)| id.clone());
+                uploaded.push(match (old, clobber) {
+                    (Some(old), true) => replace(c, &spec, &id, f, name, &old).await.with_context(|| format!("replacing {name}"))?,
+                    (Some(_), false) => bail!("{tag} has a file named {name} (--clobber replaces it)"),
+                    (None, _) => upload(c, &spec, &id, f, name).await.with_context(|| format!("uploading {}", f.display()))?,
+                });
+            }
             if json_out {
                 return pretty(&Value::Array(uploaded));
             }
@@ -287,9 +301,21 @@ fn matches(pattern: &str, name: &str) -> bool {
 async fn upload_all(c: &Client<'_>, spec: &Spec, release: &str, files: &[PathBuf]) -> anyhow::Result<Vec<Value>> {
     let mut out = Vec::new();
     for f in files {
-        out.push(upload(c, spec, release, f).await.with_context(|| format!("uploading {}", f.display()))?);
+        let name = f.file_name().and_then(|n| n.to_str()).with_context(|| format!("{} has no file name", f.display()))?;
+        out.push(upload(c, spec, release, f, name).await.with_context(|| format!("uploading {}", f.display()))?);
     }
     Ok(out)
+}
+
+/// `file` in place of the release's file `old` of the same `name`: it goes up under a name of its
+/// own while the old one stays downloadable, then the old one goes and it takes the name.
+async fn replace(c: &Client<'_>, spec: &Spec, release: &str, file: &Path, name: &str, old: &str) -> anyhow::Result<Value> {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let staged = format!(".{name}.{nonce:x}");
+    let new = upload(c, spec, release, file, &staged).await?;
+    let assets = format!("{}/releases/{}/assets", spec.path(), enc(release));
+    c.call(Method::DELETE, &format!("{assets}/{}", enc(old)), None).await?;
+    c.patch(&format!("{assets}/{}", enc(&s(&new["id"]))), json!({ "name": name })).await
 }
 
 /// Whether an answer is worth sending again: roll was busy (429) or its edge couldn't reach it.
@@ -331,9 +357,8 @@ async fn answer(res: reqwest::Response) -> anyhow::Result<Value> {
 
 /// One file: its bytes as one request's body, or in parts past [`part`], each sent again when roll
 /// couldn't be reached or was busy ([`sent_again`]). A file that failed in parts is deleted.
-async fn upload(c: &Client<'_>, spec: &Spec, release: &str, file: &Path) -> anyhow::Result<Value> {
+async fn upload(c: &Client<'_>, spec: &Spec, release: &str, file: &Path, name: &str) -> anyhow::Result<Value> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
-    let name = file.file_name().and_then(|n| n.to_str()).with_context(|| format!("{} has no file name", file.display()))?;
     let size = std::fs::metadata(file)?.len();
     let assets = format!("{}/releases/{}/assets", spec.path(), enc(release));
     let part = part();

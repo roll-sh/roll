@@ -180,7 +180,7 @@ pub const SYSTEM_EXCHANGES: &[(&str, &str)] =
 pub fn generate_queue_name() -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut b = [0u8; 22];
-    getrandom::fill(&mut b).expect("random");
+    roll_crypto::random(&mut b);
     let s: String = b.iter().map(|x| ALPHABET[(*x & 63) as usize] as char).collect();
     format!("amq.gen-{s}")
 }

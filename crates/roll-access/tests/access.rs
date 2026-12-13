@@ -3274,7 +3274,7 @@ async fn a_machine_client_trades_its_credential_for_a_token_its_rules_bound() {
 
     // A key it signs with: nothing secret is stored, and an assertion works once.
     let mut seed = [0u8; 32];
-    getrandom::fill(&mut seed).unwrap();
+    roll_crypto::random(&mut seed);
     let public = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key();
     let jwk = json!({ "kty": "OKP", "crv": "Ed25519", "x": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.as_bytes()) });
     let (s, keyed) = d.call(OPERATOR, Method::POST, "/v1/access/clients", Some(json!({ "name": "deployer", "rules": rules, "public_jwk": jwk }))).await;

@@ -917,7 +917,20 @@ async fn release_assets_upload_download_and_go_with_their_release() {
     assert_eq!(a.req("DELETE", &format!("{p}/releases/{id}/assets/{aid}"), None, root).await.0, StatusCode::NO_CONTENT);
     assert_eq!(a.raw("GET", &format!("{p}/releases/{id}/assets/{aid}"), None, None).await.0, StatusCode::NOT_FOUND);
     // Its name is free again once it's gone.
-    assert_eq!(upload("tool-linux.zip", b"new", root).await.status(), StatusCode::CREATED);
+    let res = upload("tool-linux.zip", b"new", root).await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let again: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+    // Renamed (GitHub's asset name): its bytes stay, its link follows the name; a name another file
+    // has, or one a release can't hold, is refused; a reader can't.
+    let rename_path = format!("{p}/releases/{id}/assets/{}", again["id"].as_str().unwrap());
+    let rename = |to: &str, token: Option<&'static str>| a.req("PATCH", &rename_path, Some(json!({ "name": to })), token);
+    let (s, v) = rename("tool-linux-x64.zip", root).await;
+    assert_eq!((s, v["name"].as_str(), v["size"].as_u64()), (StatusCode::OK, Some("tool-linux-x64.zip"), Some(3)), "{v}");
+    assert_eq!(a.raw("GET", &format!("{p}/releases/download/v1.0.0/tool-linux-x64.zip"), None, None).await, (StatusCode::OK, b"new".to_vec()));
+    upload("other.zip", b"o", root).await;
+    assert_eq!(rename("other.zip", root).await.0, StatusCode::CONFLICT);
+    assert_eq!(rename("CON", root).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(rename("x.zip", None).await.0, StatusCode::UNAUTHORIZED);
     // A draft's files are its writers': a reader gets a 404.
     let draft = a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v2.0.0", "draft": true })), root).await.1;
     let did = draft["id"].as_str().unwrap().to_string();

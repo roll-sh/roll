@@ -2913,6 +2913,9 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/memory", "agents", R, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/memory", "agents", W, one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/bots/{handle}/memory/{id}", "agents", ADMIN, one(&["owner"], "owner")),
+    // Vouching for what a turn remembered while it held outsiders' words (§7.8), or making it
+    // owner-wide: its admins'.
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/memory/{id}/confirm", "agents", ADMIN, one(&["owner"], "owner")),
     // Its audit log is its admins' (§7.7).
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/audit", "agents", ADMIN, one(&["owner"], "owner")),
     // What a bot used this month: its members read it (no message, no transcript).

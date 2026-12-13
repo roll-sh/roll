@@ -44,7 +44,6 @@ base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
-getrandom.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 nosql-engine = { workspace = true, optional = true }

@@ -2294,7 +2294,7 @@ async fn an_sso_providers_logout_ends_its_sessions() {
 
 fn rand_hex() -> String {
     let mut b = [0u8; 8];
-    getrandom::fill(&mut b).unwrap();
+    roll_crypto::random(&mut b);
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 

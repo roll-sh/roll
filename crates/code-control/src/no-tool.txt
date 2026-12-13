@@ -181,6 +181,7 @@ GET /v1/code/agents/{owner}/bots/{handle}/instructions/{rev}                    
 GET /v1/code/agents/{owner}/bots/{handle}/memory                                the prompt carries what a turn loads; the list is the dashboard's
 PATCH /v1/code/agents/{owner}/bots/{handle}/memory/{id}                         a person's: editing what a bot remembered
 DELETE /v1/code/agents/{owner}/bots/{handle}/memory/{id}                        a person's: making a bot forget
+POST /v1/code/agents/{owner}/bots/{handle}/memory/{id}/confirm                  a person's: vouching for what a bot remembered from outsiders' words
 GET /v1/code/agents/{owner}/bots/{handle}/audit                                 a person's: the admins' audit log, read in the dashboard
 GET /v1/code/agents/{owner}/bots/{handle}/usage                                 the dashboard's Budget tab: a month's totals
 GET /v1/code/agents/{owner}/bots/settings                                       the dashboard's Settings → Bots; a turn reads them itself
@@ -248,6 +249,7 @@ POST /v1/code/repos/{owner}/{repo}/releases/{id}/assets/uploads                 
 PUT /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}/parts/{n}        one part of a release file's bytes, from the dashboard or a script
 POST /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}/complete        a release file in parts finished, after its bytes went up
 GET /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}                  a release file's download, for a browser or curl
+PATCH /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}                a person renaming a release's file, in the dashboard or `roll code release upload --clobber`
 DELETE /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}               a person deleting a release's file, in the dashboard
 GET /v1/code/changes/{id}/reactions                                             what people reacted on a pull request and its comments, read by the dashboard
 PUT /v1/code/changes/{id}/reactions/{emoji}                                     a person's reaction, in the dashboard

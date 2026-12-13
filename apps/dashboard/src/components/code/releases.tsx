@@ -1,4 +1,4 @@
-import { FileArchive, Package, Tag, Upload, X } from "lucide-react";
+import { FileArchive, Package, Pencil, Tag, Upload, X } from "lucide-react";
 import { useRef, useState } from "react";
 import { DownloadLink } from "@/components/code/download-link";
 import { Markdown } from "@/components/code/markdown";
@@ -58,7 +58,24 @@ export function ReleaseCard({
   useLeaveGuard(sending !== null);
   // Each file goes up in turn; one refused doesn't stop the rest, and the error names each one
   // that failed. Cancel stops the file going up and those after it.
-  const upload = async (files: File[]) => {
+  // Files chosen with names the release has: asked about before anything goes up.
+  const [clash, setClash] = useState<{ files: File[]; names: string[] } | null>(null);
+  // A file being renamed: its id and the name typed so far.
+  const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
+  const choose = (files: File[]) => {
+    const names = files.map((f) => f.name).filter((n) => r.assets.some((a) => a.name === n));
+    if (names.length) setClash({ files, names });
+    else void upload(files);
+  };
+  /** One file in place of the release's of its name: it goes up under a name of its own while the
+   *  old one stays downloadable, then the old one goes and it takes the name. */
+  const replace = async (f: File, old: string, signal: AbortSignal, onProgress: (loaded: number, total: number) => void) => {
+    const staged = new File([f], `.${f.name}.${Date.now().toString(16)}`, { type: f.type });
+    const up = await releasesApi.uploadAsset(repo, r.id, staged, { signal, onProgress });
+    await releasesApi.removeAsset(repo, r.id, old);
+    await releasesApi.renameAsset(repo, r.id, up.id, f.name);
+  };
+  const upload = async (files: File[], replacing = false) => {
     const ctl = new AbortController();
     stop.current = ctl;
     setError(null);
@@ -71,8 +88,11 @@ export function ReleaseCard({
         continue;
       }
       setSending({ name: f.name, at: i + 1, of: files.length, loaded: 0, total: f.size });
+      const onProgress = (loaded: number, total: number) => setSending((s) => s && { ...s, loaded, total });
+      const old = replacing ? r.assets.find((a) => a.name === f.name) : undefined;
       try {
-        await releasesApi.uploadAsset(repo, r.id, f, { signal: ctl.signal, onProgress: (loaded, total) => setSending((s) => s && { ...s, loaded, total }) });
+        if (old) await replace(f, old.id, ctl.signal, onProgress);
+        else await releasesApi.uploadAsset(repo, r.id, f, { signal: ctl.signal, onProgress });
         sent++;
       } catch (e) {
         if (!ctl.signal.aborted) failed.push(`${f.name}: ${message(e)}`);
@@ -168,13 +188,47 @@ export function ReleaseCard({
             <ul className="mt-1.5 divide-y divide-line text-[13px]">
               {r.assets.map((a) => (
                 <li key={a.id} className="flex items-center gap-3 py-1.5">
-                  <DownloadLink href={releasesApi.fileUrl(repo, r.tag, a.name)} open={open} className="inline-flex min-w-0 items-center gap-1.5 text-accent hover:underline">
-                    <Package className="size-3.5 shrink-0" strokeWidth={1.5} /> <span className="truncate">{a.name}</span>
-                  </DownloadLink>
+                  {renaming?.id === a.id ? (
+                    <form
+                      className="flex min-w-0 flex-1 items-center gap-1.5"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const to = renaming.name.trim();
+                        if (!to || to === a.name) return setRenaming(null);
+                        void act(async () => (await releasesApi.renameAsset(repo, r.id, a.id, to), setRenaming(null), r));
+                      }}
+                    >
+                      <input
+                        aria-label={`New name for ${a.name}`}
+                        className={`${input} h-7 min-w-0 flex-1 font-mono text-[12.5px]`}
+                        value={renaming.name}
+                        onChange={(e) => setRenaming({ id: a.id, name: e.target.value })}
+                        onKeyDown={(e) => e.key === "Escape" && setRenaming(null)}
+                        maxLength={255}
+                        autoFocus
+                        spellCheck={false}
+                      />
+                      <button type="submit" disabled={busy} className="inline-flex h-6 items-center rounded-md px-2 text-[12px] text-fg hover:bg-fg/[0.06]">
+                        Rename
+                      </button>
+                      <button type="button" onClick={() => setRenaming(null)} className="inline-flex h-6 items-center rounded-md px-2 text-[12px] text-muted hover:text-fg">
+                        Cancel
+                      </button>
+                    </form>
+                  ) : (
+                    <DownloadLink href={releasesApi.fileUrl(repo, r.tag, a.name)} open={open} className="inline-flex min-w-0 items-center gap-1.5 text-accent hover:underline">
+                      <Package className="size-3.5 shrink-0" strokeWidth={1.5} /> <span className="truncate">{a.name}</span>
+                    </DownloadLink>
+                  )}
                   <span className="ml-auto shrink-0 font-mono text-[11.5px] text-subtle tabular-nums">
                     {formatBytes(a.size)} · {a.downloads} {a.downloads === 1 ? "download" : "downloads"}
                   </span>
                   {a.digest && <CopyButton id={a.id} text={a.digest} copied={copied} onCopy={copy} label={`Copy SHA-256 of ${a.name}: ${a.digest.slice(7, 19)}…`} />}
+                  {writer && renaming?.id !== a.id && (
+                    <button type="button" aria-label={`Rename ${a.name}`} title="Rename" disabled={busy} onClick={() => setRenaming({ id: a.id, name: a.name })} className="grid size-6 shrink-0 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg">
+                      <Pencil className="size-3.5" strokeWidth={1.5} />
+                    </button>
+                  )}
                   {writer &&
                     (dropping === a.id ? (
                       <span className="flex shrink-0 items-center gap-1.5 text-[12px]">
@@ -212,7 +266,25 @@ export function ReleaseCard({
             </ul>
           )}
           {writer && sending && <UploadProgress {...sending} onCancel={() => stop.current?.abort()} />}
-          {writer && !sending && (
+          {writer && clash && !sending && (
+            <div role="alert" className="mt-2.5 flex flex-wrap items-center gap-2 text-[12.5px]">
+              <span className="text-muted">
+                {clash.names.length === 1 ? `${clash.names[0]} is` : `${clash.names.join(", ")} are`} on this release already.
+              </span>
+              <button type="button" onClick={() => (setClash(null), void upload(clash.files, true))} className="inline-flex h-6 items-center rounded-md px-2 text-fg hover:bg-fg/[0.06]">
+                Replace {clash.names.length === 1 ? "it" : "them"}
+              </button>
+              {clash.files.length > clash.names.length && (
+                <button type="button" onClick={() => (setClash(null), void upload(clash.files.filter((f) => !clash.names.includes(f.name))))} className="inline-flex h-6 items-center rounded-md px-2 text-muted hover:text-fg">
+                  Skip {clash.names.length === 1 ? "it" : "them"}
+                </button>
+              )}
+              <button type="button" onClick={() => setClash(null)} className="inline-flex h-6 items-center rounded-md px-2 text-muted hover:text-fg">
+                Cancel
+              </button>
+            </div>
+          )}
+          {writer && !sending && !clash && (
             <label className={`${btn} mt-2.5 cursor-pointer ${busy ? "pointer-events-none opacity-40" : ""}`}>
               <Upload className="size-3.5" strokeWidth={1.5} /> Upload files
               <input
@@ -222,7 +294,7 @@ export function ReleaseCard({
                 onChange={(e) => {
                   const files = [...(e.target.files ?? [])];
                   e.target.value = "";
-                  if (files.length) void upload(files);
+                  if (files.length) choose(files);
                 }}
               />
             </label>

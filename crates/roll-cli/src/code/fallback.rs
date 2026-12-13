@@ -231,7 +231,7 @@ pub(super) async fn queue(c: &Client<'_>, json_out: bool, spec: &Spec, land: boo
         None => bail!("{down}. This machine hasn't seen {} reach roll yet, so it doesn't know where else it's kept: try again once roll is back", spec.full()),
     };
     let mut b = [0u8; 4];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     let id = hex_id(b);
     let branch = format!("roll/queued-{id}");
     let message = body.get("message").and_then(Value::as_str).unwrap_or(title).to_string();
