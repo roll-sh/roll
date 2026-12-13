@@ -2747,6 +2747,7 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/documents/{id}", "code", R, one(PG, "document")),
     row("POST", "/v1/code/repos", "code", Act::Body(code_repo_action), create("repo", "full_name")),
     row("GET", "/v1/code/repos/{owner}/{repo}", "code", R, one(REPO, "repo")),
+    row("GET", "/v1/code/repos/{owner}/{repo}/clone-snapshot", "code", R, one(REPO, "repo")).reveals(&["url"]),
     row("PATCH", "/v1/code/repos/{owner}/{repo}", "code", ADMIN, one(REPO, "repo")),
     row("DELETE", "/v1/code/repos/{owner}/{repo}", "code", D, one(REPO, "repo")),
     // A repo moves to another owner (docs/orgs.md, "Transfer"): the repo's admin, and roll code
@@ -2912,6 +2913,9 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/memory", "agents", R, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/bots/{handle}/memory", "agents", W, one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/bots/{handle}/memory/{id}", "agents", ADMIN, one(&["owner"], "owner")),
+    // Vouching for what a turn remembered while it held outsiders' words (§7.8), or making it
+    // owner-wide: its admins'.
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/memory/{id}/confirm", "agents", ADMIN, one(&["owner"], "owner")),
     // Its audit log is its admins' (§7.7).
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/audit", "agents", ADMIN, one(&["owner"], "owner")),
     // What a bot used this month: its members read it (no message, no transcript).

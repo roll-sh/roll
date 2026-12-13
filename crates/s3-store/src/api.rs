@@ -477,7 +477,7 @@ impl Store {
             return Ok(k);
         }
         let mut k = [0u8; 32];
-        getrandom::fill(&mut k).map_err(|e| StoreError::internal(format!("randomness: {e}")))?;
+        roll_crypto::random(&mut k);
         let mut hexed = hex::encode(k);
         k.zeroize();
         let r = self

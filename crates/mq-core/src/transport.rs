@@ -240,7 +240,7 @@ impl Transport {
 
 fn nonce() -> [u8; 32] {
     let mut n = [0u8; 32];
-    getrandom::fill(&mut n).expect("system randomness");
+    roll_crypto::random(&mut n);
     n
 }
 

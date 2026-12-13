@@ -868,8 +868,22 @@ fn stream_pack(
         } else {
             (None, None)
         };
-        if let Some(mut file) = cached {
-            use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncReadExt;
+        // A cold clone, a subset with missing delta bases, or an incremental
+        // fetch. Keep the low-memory streaming path if packing is unavailable.
+        let entries = cached.map(|file| file.take(u64::MAX));
+        let mut compact = None;
+        if objects.len() >= 32 {
+            match s.backend.compact_entries(&repo, &objects, &lease).await {
+                Ok(Some(file)) => {
+                    objects.clear();
+                    compact = Some(file);
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!(error = %e, "packing live objects, using streaming writer"),
+            }
+        }
+        for mut file in entries.into_iter().chain(compact) {
             let mut buf = vec![0; CHUNK];
             loop {
                 match file.read(&mut buf).await {
@@ -877,6 +891,9 @@ fn stream_pack(
                     Ok(n) => {
                         w.reuse(&buf[..n]);
                         if tx.send(Ok(frame(&buf[..n], BAND_DATA))).await.is_err() { return; }
+                        if let Some(cache) = &mut fill && !cache.append(&buf[..n]).await {
+                            fill = None;
+                        }
                     }
                     Err(e) => {
                         let _ = tx.send(Err(e)).await;

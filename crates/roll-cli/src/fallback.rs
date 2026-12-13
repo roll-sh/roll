@@ -67,7 +67,7 @@ fn b64() -> base64::engine::GeneralPurpose {
 /// Write `values` for `header` to `file`: a new file beside it, 0600 (owner-only on Windows), renamed over the old one.
 pub fn write(file: &Path, secret: &str, header: Header, values: &Map<String, Value>) -> anyhow::Result<()> {
     let mut salt = [0u8; 16];
-    getrandom::fill(&mut salt).context("randomness")?;
+    roll_crypto::random(&mut salt);
     let plain = zeroize::Zeroizing::new(serde_json::to_vec(values)?);
     let sealed = cipher(secret, &salt).seal(&aad(&header), &plain);
     let (nonce, ct) = sealed.split_at(roll_crypto::aead::NONCE);

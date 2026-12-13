@@ -495,6 +495,13 @@ async fn releases_and_their_files() {
     let list = e.ok(&["code", "release", "list", "acme/api"]).await;
     assert!(list.contains("v1.0.0") && list.contains("latest") && list.contains("3 files"), "{list}");
     assert!(e.ok(&["code", "release", "view", "acme/api", "latest"]).await.contains("big.bin"));
+    // A file of the same name: refused, or replaced with --clobber (the new one up before the old goes).
+    e.write("extra.txt", "extra, again");
+    e.fails(&["code", "release", "upload", "acme/api", "v1.0.0", "extra.txt"], 1).await;
+    e.ok(&["code", "release", "upload", "acme/api", "v1.0.0", "extra.txt", "--clobber"]).await;
+    e.ok(&["code", "release", "download", "acme/api", "v1.0.0", "-p", "extra.txt", "-D", "again"]).await;
+    assert_eq!(std::fs::read_to_string(e.work.join("again/extra.txt")).unwrap(), "extra, again");
+    assert!(e.ok(&["code", "release", "list", "acme/api"]).await.contains("3 files"));
 
     // Downloads: the latest's, by pattern, checked; never over a file without --clobber.
     let saved = e.json(&["code", "release", "download", "acme/api", "-p", "*.bin", "-D", "out"]).await;
@@ -509,6 +516,14 @@ async fn releases_and_their_files() {
     e.fails(&["code", "release", "delete", "acme/api", "v1.0.0"], 1).await;
     e.ok(&["code", "release", "delete", "acme/api", "v1.0.0", "--yes"]).await;
     e.fails(&["code", "release", "view", "acme/api", "v1.0.0"], 1).await;
+
+    // A draft with generated notes, published later.
+    let d = e.json(&["code", "release", "create", "acme/api", "v2.0.0", "--draft", "--generate-notes", "-n", "Intro"]).await;
+    assert_eq!(d["draft"], true, "{d}");
+    assert!(d["body"].as_str().is_some_and(|b| b.starts_with("Intro\n\n## What's changed")), "{d}");
+    e.ok(&["code", "release", "publish", "acme/api", "v2.0.0"]).await;
+    assert!(e.ok(&["code", "release", "list", "acme/api"]).await.contains("latest"));
+    e.fails(&["code", "release", "publish", "acme/api", "v2.0.0"], 1).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

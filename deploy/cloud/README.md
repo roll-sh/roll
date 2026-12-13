@@ -476,8 +476,10 @@ merge waits. Once the image is pushed, a deploy is a swap when it can be (below:
 then five minutes of watching), and otherwise replaces the tasks. The job:
 
 1. Builds the image for linux/arm64 on an arm64 runner and pushes it to ECR as `<commit sha>`,
-   and roll's `fetch` image as `fetch-<commit sha>`. Layers are cached in the `roll-cloud-cache`
-   repository. Then it uploads the build's own dashboard assets to the data bucket under
+   and roll's `fetch` image as `fetch-<commit sha>`. No layer cache: the runner is outside AWS,
+   so a cache in ECR was paid for in downloads on every build (about 0.4 GiB a build, $64 in two
+   weeks) to save a `pnpm install`; rolld is compiled before Docker, with sccache. The
+   `roll-cloud-cache` repository keeps only the `dashboard-assets` image. Then it uploads the build's own dashboard assets to the data bucket under
    `dashboard/assets/`, with `dashboard/builds/<sha>` listing them, written last. While the
    build rolls, a node still on the older build serves a newer page's chunks from there (the
    dashboard server fetches the one object with the task role, cached for good only when found:

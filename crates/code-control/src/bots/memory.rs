@@ -2,7 +2,10 @@
 //! edit adds one, against the revision it was based on (`409 stale_rev` otherwise). Memory is short
 //! notes the bot keeps (`remember`, from a turn) and its people edit, each with where it came
 //! from; one learned in a private repo or a members-only chat is private and never loads in a
-//! public repo. [`load`] is what a turn's prompt takes of it.
+//! public repo. A turn's note is its turn's repo's only: owner-wide notes are its admins', written
+//! by hand or confirmed. One a turn wrote while it held anything untrusted (`bot_turns.untrusted`)
+//! is `untrusted`, and loads fenced until an admin confirms it. [`load`] is what a turn's prompt
+//! takes of it.
 
 use super::api::{admin_owner, bot_or_404, member_owner};
 use super::{BotRow, MAX_INSTRUCTIONS, audit, parse_json};
@@ -34,6 +37,7 @@ pub(crate) fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/agents/{owner}/bots/{handle}/instructions/{rev}", get(revision))
         .route("/v1/code/agents/{owner}/bots/{handle}/memory", get(memory).post(remember))
         .route("/v1/code/agents/{owner}/bots/{handle}/memory/{id}", axum::routing::patch(edit_memory).delete(forget))
+        .route("/v1/code/agents/{owner}/bots/{handle}/memory/{id}/confirm", axum::routing::post(confirm))
 }
 
 fn too_large(what: &str, max: usize) -> Error {
@@ -118,7 +122,7 @@ async fn set_instructions(State(code): S, caller: Caller, Path((owner, handle)):
 
 // ── memory ──
 
-const MEMORY_COLS: &str = "id, repo_id, text, private, source, created_at, updated_at, edited_by";
+const MEMORY_COLS: &str = "id, repo_id, text, private, source, created_at, updated_at, edited_by, untrusted, confirmed_by";
 
 fn memory_json(code: &Code, r: &code_sql::Row<'_>) -> code_sql::Result<Value> {
     let repo: Option<String> = r.get(1)?;
@@ -128,6 +132,7 @@ fn memory_json(code: &Code, r: &code_sql::Row<'_>) -> code_sql::Result<Value> {
         _ => json!({ "kind": "person", "user": code.owner_name_of(source["user"].as_str().unwrap_or_default()) }),
     };
     let edited_by: Option<String> = r.get(7)?;
+    let confirmed_by: Option<String> = r.get(9)?;
     Ok(json!({
         "id": r.get::<_, String>(0)?,
         "repo": repo.as_deref().and_then(|id| code.db.repo_by_id(id).ok().flatten()).map(|r| r.full_name()),
@@ -135,6 +140,8 @@ fn memory_json(code: &Code, r: &code_sql::Row<'_>) -> code_sql::Result<Value> {
         "private": r.get::<_, i64>(3)? != 0,
         "source": source,
         "edited_by": edited_by.map(|e| code.owner_name_of(&e)),
+        "untrusted": r.get::<_, i64>(8)? != 0,
+        "confirmed_by": confirmed_by.map(|e| code.owner_name_of(&e)),
         "created_at": r.get::<_, i64>(5)?,
         "updated_at": r.get::<_, i64>(6)?,
     }))
@@ -198,8 +205,10 @@ async fn memory(State(code): S, caller: Caller, Path((owner, handle)): Path<(Str
 }
 
 /// `POST …/bots/{handle}/memory` (`{text, repo}` → `MemoryEntry`): the bot, from a turn (its
-/// token), or its admins. Private when learned in a private repo or a members-only chat (the
-/// turn's), or when it names a private repo. 429 `memory_full` past [`MEMORY_ENTRIES`].
+/// token), or its admins. A turn's is its turn's repo's (400 naming another); `untrusted` when the
+/// turn held anything untrusted. Only an admin's is owner-wide (`repo: null`). Private when learned
+/// in a private repo or a members-only chat (the turn's), or when it names a private repo. 429
+/// `memory_full` past [`MEMORY_ENTRIES`].
 async fn remember(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
     let o = member_owner(&code, &caller, &owner)?;
     let bot = bot_or_404(&code, &o, &handle)?;
@@ -212,21 +221,29 @@ async fn remember(State(code): S, caller: Caller, Path((owner, handle)): Path<(S
     let text = memory_text(&b)?;
     let repo = memory_repo(&code, &bot, b.get("repo"))?;
     let named_private = repo.as_ref().is_some_and(|r| r.visibility == Visibility::Private);
-    let (source, private) = match caller.bot() {
+    let (source, private, repo, untrusted) = match caller.bot() {
         Some(me) if me.bot.id == bot.id => {
             let turn = me.turn.as_deref().ok_or_else(|| Error::Forbidden("A bot remembers during a turn, with that turn's token.".into()))?;
-            let found: Option<(String, Option<String>, String)> = code
+            let found: Option<(String, Option<String>, String, Option<i64>)> = code
                 .db
                 .sql()
-                .query_row("SELECT s.id, s.repo_id, s.subject_kind FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id WHERE t.id = ?", [turn], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .query_row("SELECT s.id, s.repo_id, s.subject_kind, t.untrusted FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id WHERE t.id = ?", [turn], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
                 .optional()?;
-            let (session, learned_in, kind) = found.ok_or_else(|| Error::Forbidden("This token's turn is gone.".into()))?;
-            let in_private = learned_in.as_deref().and_then(|r| code.db.repo_by_id(r).ok().flatten()).is_some_and(|r| r.visibility == Visibility::Private);
+            let (session, learned_in, kind, held) = found.ok_or_else(|| Error::Forbidden("This token's turn is gone.".into()))?;
+            // The turn's repo, whatever it names: owner-wide is an admin's to make.
+            let here = learned_in.as_deref().and_then(|r| code.db.repo_by_id(r).ok().flatten()).ok_or_else(|| Error::Forbidden("This token's turn has no repo yet.".into()))?;
+            if repo.as_ref().is_some_and(|r| r.id != here.id) {
+                return Err(Error::Invalid(format!("A turn remembers for its own repo ({}): its admins make a note for anywhere else.", here.full_name())));
+            }
             let members_chat = kind == "chat" && bot.visibility == "members";
-            (json!({ "kind": "turn", "turn": turn, "session": session }), named_private || in_private || members_chat)
+            let private = named_private || here.visibility == Visibility::Private || members_chat;
+            // Not yet known (the prompt is still being built, or a turn from before this): untrusted.
+            (json!({ "kind": "turn", "turn": turn, "session": session }), private, Some(here), held.is_none_or(|h| h != 0))
         }
         Some(_) => return Err(Error::Forbidden("Only the bot itself, or its admins, add to its memory.".into())),
-        None if Code::manages(&caller, &o.id) => (json!({ "kind": "person", "user": code.bot_actor(&caller) }), named_private),
+        None if Code::manages(&caller, &o.id) => (json!({ "kind": "person", "user": code.bot_actor(&caller) }), named_private, repo, false),
         None => return Err(Error::Forbidden(format!("Only {}'s admins add to a bot's memory.", o.name))),
     };
     let id = new_id("bmm");
@@ -238,10 +255,10 @@ async fn remember(State(code): S, caller: Caller, Path((owner, handle)): Path<(S
         }
         let t = now();
         c.execute(
-            "INSERT INTO bot_memory (id, bot_id, repo_id, text, private, source, created_at, updated_at, edited_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)",
-            params![id, bot.id, repo.as_ref().map(|r| r.id.clone()), text, private as i64, source.to_string(), t, t],
+            "INSERT INTO bot_memory (id, bot_id, repo_id, text, private, source, created_at, updated_at, edited_by, untrusted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+            params![id, bot.id, repo.as_ref().map(|r| r.id.clone()), text, private as i64, source.to_string(), t, t, untrusted as i64],
         )?;
-        audit(c, &o.id, Some(&bot.id), &actor, "memory.add", &json!({ "memory": id }))?;
+        audit(c, &o.id, Some(&bot.id), &actor, "memory.add", &json!({ "memory": id, "untrusted": untrusted }))?;
         Ok(())
     })?;
     Ok((StatusCode::CREATED, Json(entry(&code, &bot.id, &id)?)))
@@ -257,6 +274,34 @@ async fn edit_memory(State(code): S, caller: Caller, Path((owner, handle, id)): 
         let n = c.execute("UPDATE bot_memory SET text = ?, edited_by = ?, updated_at = ? WHERE bot_id = ? AND id = ?", params![text, actor, now(), bot.id, id])?;
         if n > 0 {
             audit(c, &o.id, Some(&bot.id), &actor, "memory.edit", &json!({ "memory": id }))?;
+        }
+        Ok::<_, code_sql::Error>(n)
+    })?;
+    if n == 0 {
+        return Err(Error::NotFound(format!("memory {id}")));
+    }
+    Ok(Json(entry(&code, &bot.id, &id)?))
+}
+
+/// `POST …/bots/{handle}/memory/{id}/confirm` (`{owner_wide?}` → `MemoryEntry`): its admins vouch
+/// for a note: it loads as the bot's own, no longer fenced, and with `owner_wide` in every repo
+/// (still never a private one in a public repo).
+async fn confirm(State(code): S, caller: Caller, Path((owner, handle, id)): Path<(String, String, String)>, Body(b): Body) -> Result<Json<Value>> {
+    let o = admin_owner(&code, &caller, &owner)?;
+    let bot = bot_or_404(&code, &o, &handle)?;
+    let owner_wide = match b.get("owner_wide") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(w)) => *w,
+        Some(_) => return Err(Error::Invalid("owner_wide is true or false".into())),
+    };
+    let actor = code.bot_actor(&caller);
+    let n = code.db.sql().write(|c| {
+        let n = c.execute(
+            "UPDATE bot_memory SET untrusted = 0, confirmed_by = ?, updated_at = ?, repo_id = CASE WHEN ? = 1 THEN NULL ELSE repo_id END WHERE bot_id = ? AND id = ?",
+            params![actor, now(), owner_wide as i64, bot.id, id],
+        )?;
+        if n > 0 {
+            audit(c, &o.id, Some(&bot.id), &actor, "memory.confirm", &json!({ "memory": id, "owner_wide": owner_wide }))?;
         }
         Ok::<_, code_sql::Error>(n)
     })?;
@@ -284,22 +329,30 @@ async fn forget(State(code): S, caller: Caller, Path((owner, handle, id)): Path<
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// One memory entry a turn loads.
+pub(crate) struct Note {
+    pub id: String,
+    pub text: String,
+    /// Written by a turn that held untrusted text, and not confirmed: the prompt fences it.
+    pub untrusted: bool,
+}
+
+/// What [`load`] answers: the entries loaded, and what it skipped.
+pub(crate) type Loaded = (Vec<Note>, Vec<Value>);
+
 /// What a turn in `repo` loads of the bot's memory (§7.8), newest first within `budget` bytes:
 /// the owner-wide entries and `repo`'s own. A private entry never loads in a public repo (it's
 /// listed in `skipped` as `private`); past the budget, the oldest are skipped (`size`). Other
-/// repos' entries aren't this turn's. `(entries, skipped)`; the caller takes the bytes used.
-/// What [`load`] answers: the entries loaded (`(id, text)`), and what it skipped.
-pub(crate) type Loaded = (Vec<(String, String)>, Vec<Value>);
-
+/// repos' entries aren't this turn's. The caller takes the bytes used.
 pub(crate) fn load(code: &Code, bot_id: &str, repo: &RepoRow, budget: usize) -> Result<Loaded> {
-    let rows: Vec<(String, String, bool)> = code.db.sql().query(
-        "SELECT id, text, private FROM bot_memory WHERE bot_id = ? AND (repo_id IS NULL OR repo_id = ?) ORDER BY created_at DESC, id DESC LIMIT ?",
+    let rows: Vec<(String, String, bool, bool)> = code.db.sql().query(
+        "SELECT id, text, private, untrusted FROM bot_memory WHERE bot_id = ? AND (repo_id IS NULL OR repo_id = ?) ORDER BY created_at DESC, id DESC LIMIT ?",
         params![bot_id, repo.id, MEMORY_ENTRIES],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get::<_, i64>(3)? != 0)),
     )?;
     let public = repo.visibility == Visibility::Public;
     let (mut out, mut skipped, mut left) = (Vec::new(), Vec::new(), budget);
-    for (id, text, private) in rows {
+    for (id, text, private, untrusted) in rows {
         if private && public {
             skipped.push(json!({ "what": id, "why": "private" }));
         } else if text.len() > left {
@@ -307,8 +360,25 @@ pub(crate) fn load(code: &Code, bot_id: &str, repo: &RepoRow, budget: usize) -> 
             left = 0;
         } else {
             left -= text.len();
-            out.push((id, text));
+            out.push(Note { id, text, untrusted });
         }
     }
     Ok((out, skipped))
+}
+
+/// Inside a write at startup (`bot_memory_turns_fenced`): notes turns wrote before turns knew what
+/// they held are untrusted, and the owner-wide ones become their turn's repo's.
+pub(crate) fn fence_old_turns(c: &code_sql::Conn<'_>) -> code_sql::Result<()> {
+    let rows: Vec<(String, String)> = c.query("SELECT id, source FROM bot_memory", (), |r| Ok((r.get(0)?, r.get(1)?)))?;
+    for (id, source) in rows {
+        let source = parse_json(&source, json!({}));
+        if source["kind"] != "turn" {
+            continue;
+        }
+        let turn = source["turn"].as_str().unwrap_or_default();
+        let repo: Option<String> =
+            c.query_row("SELECT s.repo_id FROM bot_turns t JOIN bot_sessions s ON s.id = t.session_id WHERE t.id = ?", [turn], |r| r.get(0)).optional()?.flatten();
+        c.execute("UPDATE bot_memory SET untrusted = 1, repo_id = COALESCE(repo_id, ?) WHERE id = ?", params![repo, id])?;
+    }
+    Ok(())
 }

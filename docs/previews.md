@@ -4446,9 +4446,37 @@ service's: "Notes on every preview", below).
     ran in the flow, by V8's innermost function range around the segment, and which only code of
     functions that never did. A file whose every naming script can't say so (no content, mappings
     that don't decode or fall outside the script, a script whose text changed between loads, past
-    2,000,000 segments a map) says no lines. Neither does any flow of a run where a worker
-    started (a dedicated, shared or service worker: its code runs where the page's coverage can't
-    see). What a flow that passed ran is kept per flow and per revision of its service main ran
+    2,000,000 segments a map) says no lines.
+
+    Workers' code runs in isolates of their own, and their coverage is taken there the same way:
+    every dedicated worker (the page's, and a worker's own), shared worker and service worker is
+    held at its start (`Target.setAutoAttach` with `waitForDebuggerOnStart`: the page's session
+    for dedicated workers, the browser's for shared and service workers, as Playwright attaches
+    them), its precise coverage started, then let go (`Runtime.runIfWaitingForDebugger`). Its
+    scripts are taken at the page's takes and folded in by the same maps and digests: a dedicated
+    worker's into the flow running when it ran them (it goes with its page); a shared or service
+    worker's, all of them, into every flow it ran code in, and into every flow where it ran some
+    between flows, as the page's code between flows is. Before each navigation of roll's own
+    (a flow's start), each dedicated worker is paused (`Debugger.pause`) and taken once more, so
+    nothing it runs before its page goes is missed. Soundness fails closed:
+    - a worker script with no map roll can read: no flow of the run says lines (the script is
+      `unmapped`, so its runs replay anyway);
+    - a worker roll may not have seen all of: one already running when roll attached, one the
+      browser made that roll didn't attach to (a cross-origin frame's), one whose coverage the
+      browser refused, or one that ended between two takes without roll pausing it first (it
+      closed itself, its page called `terminate()`, a flow's own click navigated away, a shared
+      worker whose last page went, a service worker replaced): the run's flows keep no coverage at
+      all, so their runs replay. Its scripts may be missing from the files the flows name, not only
+      from their lines, and a file no flow names could otherwise be kept as another run's code.
+
+    Measured on ai-server (2026-12-13, under a load of 36 to 53 from other work; the run of 8 flows
+    and 24 checkpoints the lines' overhead was measured on (#2500), its 300-file map carrying its
+    content; 3 interleaved runs each, medians; `~/.cache/rpv/cw/measure`): with a dedicated worker
+    running the 4,000-function script at every click, the run took 46.1 s and said all 300 files'
+    lines, where main's took 45.7 s and said none (+0.4 s, under 1%); with no worker, 45.7 s
+    against 45.5 s (within the runs' spread).
+
+    What a flow that passed ran is kept per flow and per revision of its service main ran
     (`flow_coverage`, keyed by its steps' digest): file names, digests and line states only, never
     a script's source, bounded ("Bounds").
 
@@ -4509,7 +4537,8 @@ service's: "Notes on every preview", below).
     sees unless a function that ran says so. The server's code, other engines' and a flow rather
     than a run are in "Next".
     `a_change_keeps_the_flows_runs_its_code_isnt_in`, `a_flows_coverage_names_the_files_its_scripts_maps_name`,
-    `a_single_run_service_keeps_its_run_when_the_push_changes_only_functions_its_flows_never_ran`.
+    `a_single_run_service_keeps_its_run_when_the_push_changes_only_functions_its_flows_never_ran`,
+    `a_flows_coverage_says_the_lines_of_a_worker_it_started`, `a_worker_roll_cant_cover_soundly_says_no_lines`.
   - **Bounds.** 100 flows a project, 30 steps a flow, 5 checkpoints a flow, 40 a run and 200 in
     all (five runs' worth, taken side by side). Picked from a flows' run measured on ai-server (2026-12-09,
     under a load of about 60 from other work; Playwright's image at the run's 1 CPU and 1 GiB,
@@ -6675,8 +6704,6 @@ answer's `Server-Timing`, as previews' own proxy does.
    - a change outside every function (a top-level statement, a constant), in a function a
      minifier inlined away, or in a file whose map carries no content: the build's own module
      graph would say which module each line of a script came from;
-   - a run where a worker started: its code runs in its own isolate, whose coverage roll doesn't
-     take, so its flows say no lines;
    - another engine's runs: Chromium's coverage doesn't say what Firefox or WebKit load (a
      polyfill only they ask for), so theirs replay;
    - a flow, not a run: a run's flows share their copies, so keeping one and replaying the next

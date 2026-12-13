@@ -91,7 +91,7 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/repos/{owner}/{repo}/releases/{id}/assets/uploads", axum::routing::post(begin_upload))
         .route("/v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}/parts/{n}", axum::routing::put(put_part))
         .route("/v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}/complete", axum::routing::post(complete_upload))
-        .route("/v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}", get(download_asset).delete(remove_asset))
+        .route("/v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}", get(download_asset).patch(rename_asset).delete(remove_asset))
 }
 
 struct Row {
@@ -543,7 +543,7 @@ struct NotesFor {
 /// history from the tag, or from where it would be made, back to the previous release's tag),
 /// newest first, who landed each, the people whose first one this is, and the changesets that
 /// landed without one. Writers (it's for making a release); nothing is stored.
-async fn generate_notes(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Body(b): Body) -> Result<Json<Value>> {
+async fn generate_notes(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Body(b): Body) -> Result<axum::response::Response> {
     let r = code.writable(&caller, &owner, &repo)?;
     let q: NotesFor = parsed(b)?;
     let tag = q.tag.trim().to_string();
@@ -585,16 +585,20 @@ async fn generate_notes(State(code): S, caller: Caller, Path((owner, repo)): Pat
     // Every pull request that landed as one of these changesets, by its landing.
     let ids: Vec<String> = range.iter().map(|i| cs_id(&i.id)).collect();
     let mut landed: std::collections::HashMap<String, (i64, String, String, Option<String>)> = std::collections::HashMap::new();
+    // A fork's pull request's title is its author's words: the notes then say so (lockdown).
+    let mut outside = false;
     for chunk in ids.chunks(100) {
         let marks = vec!["?"; chunk.len()].join(", ");
         let mut args: Vec<code_sql::Value> = vec![code_sql::Value::Text(r.id.clone())];
         args.extend(chunk.iter().map(|c| code_sql::Value::Text(c.clone())));
-        let rows: Vec<(String, i64, String, String, Option<String>)> = code.db.sql().query(
-            &format!("SELECT landed_as, number, title, author, opened_by FROM changes WHERE repo_id = ? AND state = 'landed' AND landed_as IN ({marks})"),
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(String, i64, String, String, Option<String>, bool)> = code.db.sql().query(
+            &format!("SELECT landed_as, number, title, author, opened_by, trusted FROM changes WHERE repo_id = ? AND state = 'landed' AND landed_as IN ({marks})"),
             args,
-            |a| Ok((a.get(0)?, a.get(1)?, a.get(2)?, a.get(3)?, a.get(4)?)),
+            |a| Ok((a.get(0)?, a.get(1)?, a.get(2)?, a.get(3)?, a.get(4)?, a.get(5)?)),
         )?;
-        for (cs, n, title, author, by) in rows {
+        for (cs, n, title, author, by, trusted) in rows {
+            outside |= !trusted;
             landed.insert(cs, (n, title, author, by));
         }
     }
@@ -653,7 +657,11 @@ async fn generate_notes(State(code): S, caller: Caller, Path((owner, repo)): Pat
     if let Some(p) = &previous {
         body.push_str(&format!("\n**Full changelog**: {p}...{tag}\n"));
     }
-    Ok(Json(json!({ "name": tag, "body": body })))
+    let mut res = axum::response::IntoResponse::into_response(Json(json!({ "name": tag, "body": body })));
+    if outside {
+        res.headers_mut().insert(roll_auth::lockdown::OUTSIDE_HEADER, axum::http::HeaderValue::from_static("true"));
+    }
+    Ok(res)
 }
 
 /// Most watchers one published release tells (the newest to watch first).
@@ -1449,6 +1457,40 @@ fn byte_range(h: Option<&str>, size: u64) -> Option<std::result::Result<std::ops
         return Some(Err(()));
     }
     Some(Ok(range))
+}
+
+/// `PATCH /releases/{id}/assets/{asset} {name}` → Asset: a release's file renamed (GitHub's asset
+/// `name`): 400 for a name a release can't hold, 409 `asset_exists` for one another of its files
+/// has. Its bytes, digest and downloads stay. Writers, never a bot.
+async fn rename_asset(State(code): S, caller: Caller, Path((owner, repo, id, asset)): Path<(String, String, String, String)>, Body(b): Body) -> Result<Json<Value>> {
+    let r = code.writable(&caller, &owner, &repo)?;
+    refuse_bot(&caller)?;
+    let q: AssetName = parsed(b)?;
+    let name = q.name.trim().to_string();
+    if !valid_asset_name(&name) {
+        return Err(Error::Invalid(format!("{name:?} isn't a file name a release holds")));
+    }
+    let row: Value = code.db.sql().write(|c| {
+        let tag: Option<String> = c
+            .query_row(
+                "SELECT r.tag FROM release_assets a JOIN releases r ON r.id = a.release_id WHERE a.id = ? AND a.release_id = ? AND a.repo_id = ? AND a.state = 'ready'",
+                params![asset, id, r.id],
+                |a| a.get(0),
+            )
+            .optional()?;
+        let Some(tag) = tag else { return Err(Error::NotFound(format!("asset {asset}"))) };
+        // Checked first: the name's uniqueness is the table's, and a failed statement ends the write.
+        let taken: i64 = c.query_row("SELECT COUNT(*) FROM release_assets WHERE release_id = ? AND name = ? AND id <> ?", params![id, name, asset], |a| a.get(0))?;
+        if taken > 0 {
+            return Err(Error::Coded(409, "asset_exists", format!("{tag} has a file named {name}")));
+        }
+        c.execute("UPDATE release_assets SET name = ? WHERE id = ?", params![name, asset])?;
+        Ok(c.query_row("SELECT id, name, size, content_type, downloads, created_ms, sha256 FROM release_assets WHERE id = ?", params![asset], |a| {
+            Ok(json!({ "id": a.get::<_, String>(0)?, "name": a.get::<_, String>(1)?, "size": a.get::<_, i64>(2)?, "content_type": a.get::<_, String>(3)?,
+                "downloads": a.get::<_, i64>(4)?, "created_at": a.get::<_, i64>(5)? / 1000, "digest": digest(a.get(6)?) }))
+        })?)
+    })?;
+    Ok(Json(row))
 }
 
 /// `DELETE /releases/{id}/assets/{asset}`: the file goes (its object once its row is gone).
