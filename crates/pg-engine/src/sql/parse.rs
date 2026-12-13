@@ -134,12 +134,70 @@ fn parse_scanned(sql: &str, o: super::scs::LexOpts) -> Result<(std::borrow::Cow<
     }
 }
 
-/// `parse`, through the query's template when it has literals (`literals`).
+/// A query string of several statements read a statement at a time, each as a query of that
+/// one statement is (`parse_one`: its template, or the parse tree cache by its own text), so
+/// that the statements of a string sent again with other constants are parsed, and planned
+/// (`session::litplan`), once. PostgreSQL parses the whole string before it runs any of it:
+/// None unless every piece `literals::split` finds parses on its own as exactly one
+/// statement, and the string is then parsed whole as before (its syntax error, with its
+/// position; a `BEGIN ATOMIC` body, whose statements are no pieces).
+fn parse_pieces(sql: &str) -> Option<super::literals::Stmts> {
+    use super::literals::{Piece, Stmts};
+    let ranges = super::literals::split(sql)?;
+    let mut out = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        let stmts = parse_one(&sql[r.clone()]).ok()?;
+        match &stmts {
+            Stmts::Trees(t) if t.len() == 1 && t[0].stmt.is_some() => {}
+            Stmts::Template(_, t) if t.stmts.len() == 1 => {}
+            _ => return None,
+        }
+        // (A piece that runs to the string's end has no `;` of its own.)
+        out.push(Piece { at: r.start, end: r.end, closed: r.end < sql.len(), stmts });
+    }
+    Some(Stmts::Pieces(out))
+}
+
+/// `parse`, through the query's template when it has literals (`literals`); a string of
+/// several statements, through each statement's (`parse_pieces`).
 fn parse_templated(sql: &str) -> Result<super::literals::Stmts> {
+    use super::literals::{NoScan, Stmts};
+    // (The one scan a query of one statement had before tells which it is: a templated
+    // statement, or one without a literal, a pipelined Parse's, is never looked at a second
+    // time for a `;`. That look cost a pipelined point select 130 to 220 instructions.)
+    let mut why = NoScan::Refused;
+    let sc = super::literals::scan_why(sql, &mut why);
+    match (sc, why) {
+        (Some(sc), _) => return parse_scanned_one(sql, sc),
+        (None, NoScan::Plain) => return parse(sql).map(Stmts::Trees),
+        (None, _) => {}
+    }
+    if let Some(pieces) = parse_pieces(sql) {
+        // (Debug builds: the statements read one at a time are the parser's of the string.)
+        #[cfg(debug_assertions)]
+        if let super::literals::Stmts::Pieces(ps) = &pieces {
+            crate::stack::with_headroom(crate::stack::tree_headroom(sql.len()), || {
+                let made: Vec<RawStmt> = ps.iter().map(|p| p.tree(sql)).collect();
+                assert!(parse_uncached(sql, 0).ok().as_ref() == Some(&made), "piecewise parse of {sql:?} differs");
+            });
+        }
+        return Ok(pieces);
+    }
+    parse(sql).map(Stmts::Trees)
+}
+
+/// `parse_templated` of a string read as it is: one of a query string's statements.
+fn parse_one(sql: &str) -> Result<super::literals::Stmts> {
     use super::literals::Stmts;
-    let Some(sc) = super::literals::scan(sql) else {
-        return parse(sql).map(Stmts::Trees);
-    };
+    match super::literals::scan(sql) {
+        Some(sc) => parse_scanned_one(sql, sc),
+        None => parse(sql).map(Stmts::Trees),
+    }
+}
+
+/// `sql`, one statement whose literals `sc` holds, through its template.
+fn parse_scanned_one(sql: &str, sc: super::literals::Scan) -> Result<super::literals::Stmts> {
+    use super::literals::Stmts;
     let r = super::literals::parse(sql, sc, || parse_opts(sql, 0));
     // (Debug builds: the tree the template makes is the parser's.)
     #[cfg(debug_assertions)]
@@ -148,6 +206,7 @@ fn parse_templated(sql: &str) -> Result<super::literals::Stmts> {
             let made = match s {
                 Stmts::Trees(t) => t.clone(),
                 Stmts::Template(sc, t) => super::literals::instantiate(t, sql, sc),
+                Stmts::Pieces(_) => unreachable!("one string read as it is"),
             };
             assert!(parse_uncached(sql, 0).ok().as_ref() == Some(&made), "template parse of {sql:?} differs");
         });
@@ -487,6 +546,59 @@ pub fn stmt_text<'a>(sql: &'a str, s: &RawStmt) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A string of several statements read a statement at a time gives the parser's trees of
+    /// the string (in debug builds `parse_templated` checks every one it reads so; here the
+    /// forms are named, with which are read so and which are left to the whole parse).
+    #[test]
+    fn pieces_are_the_strings_statements() {
+        let split = [
+            "SELECT 1; SELECT 2",
+            "SELECT a FROM t WHERE id = 7; UPDATE t SET a = a + 1 WHERE id = 8;",
+            "BEGIN; INSERT INTO t VALUES (1, 'a;b'); END",
+            "SELECT 1 ; ; SELECT 2 ;; ",
+            "SELECT 1; -- one; two\n SELECT 2 /* ; */; /* c */ SELECT 3",
+            "WITH w AS (SELECT 1) SELECT * FROM w; WITH v AS (SELECT 2) SELECT * FROM v",
+            "SELECT \";\" FROM t; SELECT (ARRAY[1, 2])[1]; SELECT $1 + 1",
+            "  SELECT 1;\n\tSELECT 'é', 2;\nVALUES (1), (2)",
+            "SELECT 1; SELECT 2 INTO x FROM t; CREATE TABLE y (a int)",
+            // One statement beside empty ones.
+            "SELECT 1 ;\n;",
+            ";; SELECT 2;",
+        ];
+        for sql in split {
+            assert!(parse_pieces(sql).is_some(), "{sql:?} is read a statement at a time");
+            let (text, trees) = parse_live(sql).unwrap();
+            assert_eq!(text, sql);
+            assert!(parse_uncached(sql, 0).ok().as_ref() == Some(&trees), "{sql:?}");
+        }
+        let whole = [
+            // One statement.
+            "SELECT 1",
+            "SELECT 1;",
+            "SELECT 'a;b'",
+            // A later statement right after its `;`.
+            "SELECT 1;SELECT 2",
+            // What the scanner leaves to the grammar's.
+            "SELECT $$a;b$$; SELECT 2",
+            "SELECT E'a\\';'; SELECT 2",
+            "SELECT U&'a'; SELECT 2",
+            // Statements inside a statement.
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END",
+            "CREATE RULE r AS ON INSERT TO t DO ALSO (INSERT INTO u VALUES (1); INSERT INTO u VALUES (2))",
+        ];
+        for sql in whole {
+            assert!(parse_pieces(sql).is_none(), "{sql:?} is parsed whole");
+            let (_, trees) = parse_live(sql).unwrap();
+            assert!(parse_uncached(sql, 0).ok().as_ref() == Some(&trees), "{sql:?}");
+        }
+        // A syntax error anywhere is the string's, with its position in the string.
+        for sql in ["SELECT 1; SELEC 2", "SELECT 1 FRM t; SELECT 2", "SELECT 1; SELECT (2; SELECT 3"] {
+            assert!(parse_pieces(sql).is_none(), "{sql:?}");
+            let (e, w) = (parse_live(sql).unwrap_err(), parse_uncached(sql, 0).unwrap_err());
+            assert_eq!((&e.message, e.position), (&w.message, w.position), "{sql:?}");
+        }
+    }
 
     #[test]
     fn syntax_error_position() {

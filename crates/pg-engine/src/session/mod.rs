@@ -1423,7 +1423,7 @@ impl Session {
             // (A query read through a template: its tree is made only if something reads
             // it; a plan kept for its template's shape needs none.)
             crate::sql::literals::Stmts::Template(scan, tpl) => {
-                let l = Arc::new(litplan::LitStmt { text: sql.into(), scan, tpl });
+                let l = Arc::new(litplan::LitStmt { text: sql.into(), scan, tpl, base: 0 });
                 if let Some(stmt) = litplan::StmtTree::lazy(l.clone()) {
                     return Ok(vec![prepared(&l.clone().tpl.stmts[0], stmt, Some(l))]);
                 }
@@ -1431,6 +1431,39 @@ impl Session {
                 (crate::stack::with_headroom(headroom, || crate::sql::literals::instantiate(&l.tpl, sql, &l.scan)), Some(l))
             }
             crate::sql::literals::Stmts::Trees(t) => (t, None),
+            // (A string of several statements, each read as a query of that one statement
+            // is: through its template, its plan one kept for the template's shape.)
+            crate::sql::literals::Stmts::Pieces(pieces) => {
+                let headroom = crate::stack::tree_headroom(sql.len());
+                let out = pieces
+                    .into_iter()
+                    .map(|p| {
+                        // (Where the statement stands, for its text and offset.)
+                        let (stmt_location, stmt_len) = p.span();
+                        let at = pg_query::protobuf::RawStmt { stmt: None, stmt_location, stmt_len };
+                        if let crate::sql::literals::Stmts::Template(..) = &p.stmts {
+                            let crate::sql::literals::Piece { at: base, end, stmts, .. } = p;
+                            let crate::sql::literals::Stmts::Template(scan, tpl) = stmts else { unreachable!() };
+                            let l = Arc::new(litplan::LitStmt { text: sql[base..end].into(), scan, tpl, base });
+                            if let Some(stmt) = litplan::StmtTree::lazy(l.clone()) {
+                                return prepared(&at, stmt, Some(l));
+                            }
+                            let mut s = crate::stack::with_headroom(headroom, || {
+                                crate::sql::literals::instantiate(&l.tpl, &l.text, &l.scan).swap_remove(0)
+                            });
+                            if base > 0 {
+                                crate::sql::nodewalk::shift_raw_stmt(&mut s, base as i32);
+                            }
+                            let tree = s.stmt.take().map(|n| crate::sql::binder::ast::select_into_as_ctas(&n).unwrap_or(*n));
+                            return prepared(&at, tree.into(), None);
+                        }
+                        let mut s = crate::stack::with_headroom(headroom, || p.tree(sql));
+                        let tree = s.stmt.take().map(|n| crate::sql::binder::ast::select_into_as_ctas(&n).unwrap_or(*n));
+                        prepared(&at, tree.into(), None)
+                    })
+                    .collect();
+                return Ok(out);
+            }
         };
         let mut lit = lit.filter(|_| stmts.len() == 1);
         let out: Vec<Arc<Prepared>> = stmts
