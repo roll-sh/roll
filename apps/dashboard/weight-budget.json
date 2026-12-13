@@ -9,7 +9,7 @@
   },
   "repo": {
     "kib": 590,
-    "why": "a repository's page, public: 586 KiB on 2026-12-13, after it stopped loading the owner's repository list (owner-repos and what it pulls in) for one topic pill (#BROWSE); 632 before"
+    "why": "a repository's page, public: 586 KiB on 2026-12-13, after it stopped loading the owner's repository list (owner-repos and what it pulls in) for one topic pill (#2665); 632 before"
   },
   "change": {
     "kib": 1120,

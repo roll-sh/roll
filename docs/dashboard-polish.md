@@ -1857,7 +1857,7 @@ error, and the dashboard said the upload failed.
   with the same key answers the file it stored. The dashboard and `roll code release` both send one.
   (Parts were safe to send again already: a part sent again replaces itself.)
 
-## The seventeenth review: browsing code (#BROWSE)
+## The seventeenth review: browsing code (#2665)
 
 A read-only review of browsing a repo against GitHub's: the repo page, the tree, a file, a
 selection and its permalink, blame, a file's history, branches, a changeset and code search.
