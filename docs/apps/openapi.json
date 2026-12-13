@@ -6669,7 +6669,7 @@
         "tags": [
           "services"
         ],
-        "x-roll-action": "admin (it hands rows to whoever holds it)"
+        "x-roll-action": "admin, and reveal before it's made (it hands rows to whoever holds it, and is shown once)"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/template/queries/{q}/links/{link}": {
