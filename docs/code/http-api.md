@@ -266,6 +266,13 @@ GET    /v1/code/documents/{id} → {id, title, text, url, metadata: {kind, repo,
 ## Reading code
 
 ```
+GET /clone-snapshot → null | {generation, default_branch, head: sha, hash: sha,
+      pack: {url, bytes, sha256}, idx: {url, bytes, sha256}}
+     Read access, including a live one-repo machine grant. Private, no-store. Scoped grants need
+     reveal for the URLs. Each URL signs one GET key for five minutes and accepts byte ranges.
+     hash is the Git pack name without pack- or an extension. Both SHA-256 digests are hex.
+     Seed origin’s default branch at head. Fetch for subsequent changes. null means use
+     smart HTTP (including local storage, no ready generation, deleted or rewritten history).
 GET /refs → [{name /* "main" */, changeset, git: sha | null}]
 GET /landings?after=&limit=&latest= → {events: [/* a `landed` event's data */ & {seq, at, kind: "landed"}], next}
      what landed on the repo after a place in the land log, oldest first (`limit` 1-500, default 100);
@@ -2118,7 +2125,8 @@ POST /v1/code/agents/{owner}/machines/{machine}/commands CommandRequest {id, com
        exist or the caller can't read it; publishing needs write access to it (403); 403 `member_machines`
        when its org keeps its repos to its own machines (docs/code/agents.md, "Agents in roll code"). A
        clone's grant only fetches; a publish's pushes only the thread's worktree branch (400 when that
-       is the repo's default branch; a thread without a worktree gets none). `project.pull`, and
+       is the repo's default branch; a thread without a worktree gets none). New thread and
+       bot worktrees, `project.pull` and
        `project.update` with `settings.auto_pull` (it pulls at once), in a roll code project carry a
        fetch-only grant too (docs/code/agents.md, "Project settings"); `project.pull` answers
        {type: "pulled", at, outcome: {status: "pulled", branch, from, to, commits} | {status:
@@ -2766,7 +2774,8 @@ exposed (`x-roll-changeset`).
   app is installed on (private ones too) and review their changes, nothing else.
 - Agent machine grants (`rlg_…`, minted by the relay inside a command; see Agents) are always
   scoped too: git for one repo, as `agent:<machine name>`, pushing at most one ref (the thread's
-  branch: never the default branch, a tag or a delete), never the API (401).
+  branch: never the default branch, a tag or a delete). The only API route that accepts
+  one is that repo's `GET /clone-snapshot`.
 - When `auth.required` is true, the dashboard shows a sign-in button. It keeps the token in
   localStorage, sends it as `Bearer`, and opens the prompt on any 401. The event stream uses
   `fetch`, not `EventSource`, so it can send the header too.

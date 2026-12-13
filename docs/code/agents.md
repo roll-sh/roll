@@ -937,12 +937,12 @@ that change (checks, reviews, the merge queue, landing) shows on the thread. The
 
 - **Machine identity for code: per-command grants.** A machine token (`rlm_…`) only opens the
   relay link; it never opens git or the API. When a command needs a repo (`project.add` with
-  `clone`, `thread.publish` in a roll code project), the relay mints a **grant** and sends it in
+  `clone`, a new worktree or `thread.publish` in a roll code project), the relay mints a **grant** and sends it in
   that command's frame (`RelayFrame::Command.grant`, `agent_proto::CodeGrant`): a token
   (`rlg_…`, kept as sha256 in `agent_grants`) for that one repository and that machine, valid ten
-  minutes. It opens git smart HTTP for that repo only, acts as `agent:<machine name>` (the pusher
-  of the push), and is refused by every API route (401), even
-  on an open daemon, like review app tokens. It is looked up on every git request (never cached),
+  minutes. It opens git smart HTTP and the clone snapshot for that repo only, acts as
+  `agent:<machine name>` on a push and is refused by other API routes (401).
+  It is looked up on every request,
   so revoking the machine ends it at once. The daemon passes it to git in the environment of that
   one process (`GIT_CONFIG_*` `http.extraHeader`), never in a remote URL, a config file or the
   command line, and forgets it after. That process runs no hooks (`core.hooksPath=/dev/null`: not
@@ -1009,10 +1009,15 @@ that change (checks, reviews, the merge queue, landing) shows on the thread. The
   is refused. The clone is made in a temporary directory next to the path and moved into place
   once complete, so a failed or killed clone leaves nothing there. It goes on as long as git
   reports progress (two minutes without any give up). The project records `repo`.
+  Both foreground and background clones try the [indexed checkout](architecture.md#indexed-checkouts)
+  for the default branch. The project in the machine's persistent home holds the Git objects.
+  Each new thread worktree fetches with a fresh read grant and shares that database. The fetch
+  updates remote-tracking refs only, leaving edits in the project and other worktrees alone.
+  A bot starting on an existing change can fetch its branch on demand.
   The dashboard asks for `background: true`. The daemon stores the project with
-  `clone_status.status = "cloning"` before replying, then mirrors Git's receiving percentage
-  up to four times a second. It fetches depth one, clears the status after the checkout is
-  installed, and fetches the remaining history using the same grant. A failed transfer or a
+  `clone_status.status = "cloning"` before replying, then mirrors the receiving percentage
+  up to four times a second. On fallback it fetches depth one, clears the status after the
+  checkout is installed, and fetches the remaining default branch history using the same grant. A failed transfer or a
   restart before checkout leaves a failed project. Adding it again with a fresh command id
   retries. Local commands need no credentials to read the files. If the second fetch fails
   the checkout stays shallow.

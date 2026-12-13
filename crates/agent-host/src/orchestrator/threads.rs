@@ -42,6 +42,7 @@ impl Host {
         spec: NewThread,
         prompt: Option<String>,
         attachments: Vec<Attachment>,
+        grant: Option<CodeGrant>,
     ) -> Res<Reply> {
         check_options(&spec.options).map_err(Fail::Invalid)?;
         let project = self.project(&spec.project)?;
@@ -56,6 +57,9 @@ impl Host {
         // there's a commit). A folder that isn't a repository still says it can't have worktrees.
         let repo = Path::new(&project.path);
         let unborn = git::root(repo).await.is_some() && git::head(repo).await?.is_none();
+        if spec.worktree && !unborn && let Some(grant) = grant {
+            git::refresh_for_worktree(&project, &grant, None).await.map_err(Fail::git)?;
+        }
         let worktree = if spec.worktree && !unborn { Some(self.make_worktree(&project, &id, &title, None).await?) } else { None };
         let at = now();
         let thread = Thread {
@@ -114,7 +118,7 @@ impl Host {
     /// of the repo's project. A lead's (`lead`) gets no checkout at all: an empty directory of its
     /// own under the daemon's `leads` project, which is no repository.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn bot_start(&self, spec: NewThread, prompt: String, thread: Option<ThreadId>, branch: String, mut bot: BotPrivate, lead: bool, private_to: Option<String>) -> Res<Reply> {
+    pub(crate) async fn bot_start(&self, spec: NewThread, prompt: String, thread: Option<ThreadId>, branch: String, mut bot: BotPrivate, lead: bool, private_to: Option<String>, grant: Option<CodeGrant>) -> Res<Reply> {
         // A lead starts no agents (docs/code/bots.md §7.5): it writes no code, and neither would they.
         if lead {
             bot.agents = 0;
@@ -172,8 +176,16 @@ impl Host {
                 return Err(Fail::Invalid(format!("{} has no commits to work from", project.path)));
             }
             let path = self.worktree_path(project.id.as_str(), id.as_str());
-            let base = git::worktree_base(repo).await?.ok_or_else(|| Fail::Invalid("the repository has no commits yet".into()))?;
-            if git::branch_exists(repo, &branch).await? {
+            let existing = git::branch_exists(repo, &branch).await?;
+            let remote = match grant {
+                Some(g) => git::refresh_for_worktree(&project, &g, (!existing).then_some(branch.as_str())).await.map_err(Fail::git)?,
+                None => None,
+            };
+            let base = match remote {
+                Some(commit) => commit,
+                None => git::worktree_base(repo).await?.ok_or_else(|| Fail::Invalid("the repository has no commits yet".into()))?,
+            };
+            if existing {
                 git::worktree_checkout(repo, &path, &branch).await?;
             } else {
                 git::worktree_add(repo, &path, &branch, &base).await?;

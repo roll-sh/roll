@@ -63,7 +63,7 @@ roll show                                # a commit; `roll diff` is git diff
 
 | command | what it does |
 | --- | --- |
-| `roll clone <owner/repo> [dir]` | `git clone` of the repo's clone URL as this CLI. An empty repo's checkout starts on its default branch. |
+| `roll clone <owner/repo> [dir]` | Checks out the default branch with this CLI's credentials. For another branch, use `git fetch origin feature:refs/remotes/origin/feature` with Git credentials, or `roll pull` on that local branch. Plain `git clone` still tracks all branches. |
 | `roll status` | The branch, how far it is ahead of and behind `origin`'s as last fetched, the uncommitted paths (`git status --short`), and on a branch with a change its number, state, checks, place in the merge queue and what blocks it. |
 | `roll commit -m <msg> [paths…]` | A local commit: with nothing staged and no paths, every change in the tree (`.gitignore` holds); the paths given; or what's staged. `--author "Name <email>"` (`ROLL_CODE_AUTHOR`). Your hooks run as git runs them. |
 | `roll push` | On the default branch: lands the commits through `refs/land/<branch>`, prints the landed changeset (or `queued … at position N` on a queue repo), then moves the checkout onto what landed. On any other branch: pushes it and prints its change. `--force` replaces a branch you rebased, only if roll's is still what you last fetched. |
