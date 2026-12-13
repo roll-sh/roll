@@ -803,6 +803,8 @@ pub fn kept_records(db: &Database, oid: u32) -> (Vec<u64>, Option<u64>) {
 
 /// The database is closing: every estimate's changes folded into a full record.
 pub fn persist(db: &Database) {
+    let [parts, part_bytes, maps, map_bytes, fulls, full_bytes] = db.relfiles.pages.lock().stats();
+    tracing::debug!(parts, part_bytes, maps, map_bytes, fulls, full_bytes, "pages record since the open");
     let cat = db.latest_catalog();
     let mut writes = Vec::new();
     for shard in db.relfiles.all() {

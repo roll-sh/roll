@@ -183,13 +183,17 @@ struct Sent {
     /// changed slot that differ from it.
     pages: Vec<Page>,
     rows: Vec<u64>,
-    /// The slots changed since, once each (`page_bits`, `row_bits`), and whether a free space map
-    /// did.
+    /// The slots changed since, once each (`page_bits`, `row_bits`); whether a free space map's
+    /// pages did (`fsm`: all of them sent), or only where its next one is (`fsm_at`).
     dirty_pages: Vec<u32>,
     dirty_rows: Vec<u32>,
     page_bits: Vec<u64>,
     row_bits: Vec<u64>,
     fsm: bool,
+    fsm_at: bool,
+    /// Parts taken and their bytes, whole free space maps among them and theirs, whole records
+    /// and theirs (the debug log at a clean close).
+    stats: [u64; 6],
     /// The last part's seq, and the one the last whole record covers.
     seq: u64,
     full: u64,
@@ -480,7 +484,7 @@ impl Record {
                 continue;
             };
             // (The map's next page moves on, or the page takes the version.)
-            self.sent.fsm = true;
+            self.sent.fsm_at = true;
             let p = &mut self.pages[i];
             if page != not
                 && (page != e.fill || e.pages == 0)
@@ -689,7 +693,7 @@ impl Record {
     /// are now, so a part applied over a record that already has them changes nothing.
     pub(super) fn take_part(&mut self) -> Option<(u64, Vec<u8>)> {
         let s = &mut self.sent;
-        if s.dirty_pages.is_empty() && s.dirty_rows.is_empty() && !s.fsm {
+        if s.dirty_pages.is_empty() && s.dirty_rows.is_empty() && !s.fsm && !s.fsm_at {
             return None;
         }
         if s.pages.len() != self.pages.len() {
@@ -699,6 +703,12 @@ impl Record {
         s.seq += 1;
         let mut b = Vec::with_capacity(16 + s.dirty_pages.len() * 24 + s.dirty_rows.len() * 11);
         put_varint(&mut b, s.seq);
+        for &i in &s.dirty_pages {
+            s.page_bits[i as usize / 64] = 0;
+        }
+        for &i in &s.dirty_rows {
+            s.row_bits[i as usize / 64] = 0;
+        }
         let pages: Vec<u32> = s.dirty_pages.drain(..).filter(|&i| self.pages[i as usize] != s.pages[i as usize]).collect();
         // (The newest xid of the changed pages' dead tuples, theirs written against it.)
         let base = pages.iter().map(|&i| &self.pages[i as usize]).flat_map(|p| [p.older.newest, p.last.newest]).max().unwrap_or(0);
@@ -745,12 +755,29 @@ impl Record {
             }
             s.rows[i as usize] = v;
         }
-        s.page_bits.fill(0);
-        s.row_bits.fill(0);
-        b.push(u8::from(std::mem::take(&mut s.fsm)));
-        if b.last() == Some(&1) {
+        // (The free space maps: 1, whole; 2, where each one's next page is, theirs alone
+        // changed since; 0, neither.)
+        let at = std::mem::take(&mut s.fsm_at);
+        if std::mem::take(&mut s.fsm) {
+            b.push(1);
+            let n = b.len();
             put_fsm(&mut b, &self.fsm);
+            s.stats[2] += 1;
+            s.stats[3] += (b.len() - n) as u64;
+        } else if at {
+            b.push(2);
+            let mut fsm: Vec<(u32, usize)> = self.fsm.iter().map(|(&t, &(_, at))| (t, at)).collect();
+            fsm.sort_unstable();
+            put_varint(&mut b, fsm.len() as u64);
+            for (t, at) in fsm {
+                b.extend_from_slice(&t.to_le_bytes());
+                put_varint(&mut b, at as u64);
+            }
+        } else {
+            b.push(0);
         }
+        s.stats[0] += 1;
+        s.stats[1] += b.len() as u64;
         Some((s.seq, b))
     }
 
@@ -822,6 +849,17 @@ impl Record {
         match *r.take(1)?.first()? {
             0 => {}
             1 => self.fsm = read_fsm(&mut r)?,
+            2 => {
+                for _ in 0..r.varint()? {
+                    let t = u32::from_le_bytes(r.take(4)?.try_into().ok()?);
+                    let at = usize::try_from(r.varint()?).ok()?;
+                    let e = self.fsm.get_mut(&t)?;
+                    if at > e.0.len() {
+                        return None;
+                    }
+                    e.1 = at;
+                }
+            }
             _ => return None,
         }
         s.seq += 1;
@@ -840,7 +878,15 @@ impl Record {
         self.sent.full = self.sent.seq;
         let mut out = self.sent.seq.to_le_bytes().to_vec();
         out.extend(self.encode().unwrap_or_default());
+        self.sent.stats[4] += 1;
+        self.sent.stats[5] += out.len() as u64;
         out
+    }
+
+    /// Parts taken and their bytes, whole free space maps among them and theirs, whole records
+    /// written and theirs, since the open.
+    pub(super) fn stats(&self) -> [u64; 6] {
+        self.sent.stats
     }
 
     /// The record rebuilt after a crash: whole record `full` (`encode_full`; None: none was
