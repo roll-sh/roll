@@ -28,7 +28,8 @@ pub const LINK_DAYS: i64 = 7;
 pub const MAX_LINK_DAYS: i64 = 90;
 const DAY_MS: i64 = 86_400_000;
 
-#[derive(Serialize, Debug, Clone)]
+/// No `Debug`: its text can hold a value.
+#[derive(Serialize, Clone)]
 pub struct SavedQuery {
     pub id: String,
     pub name: String,
