@@ -71,19 +71,22 @@ export function DataTab({ service, env, template }: { service: string; env: stri
       setError(message(e));
     }
   };
-  const name = () =>
-    naming?.name.trim() &&
-    act(async () => {
-      if (naming.id) {
-        const q = await appsApi.renameQuery(service, env, naming.id, naming.name.trim());
+  const name = async () => {
+    const id = naming?.id;
+    const n = naming?.name.trim();
+    if (!n) return;
+    await act(async () => {
+      if (id) {
+        const q = await appsApi.renameQuery(service, env, id, n);
         setSaved((l) => l.map((x) => (x.id === q.id ? q : x)));
       } else {
-        const q = await appsApi.saveQuery(service, env, naming.name.trim(), query);
+        const q = await appsApi.saveQuery(service, env, n, query);
         setSaved((l) => [...l, q].sort((a, b) => a.name.localeCompare(b.name)));
         setCurrent(q.id);
       }
       setNaming(null);
     });
+  };
   const download = (format: "csv" | "json") =>
     act(async () => {
       const blob = await appsApi.downloadQuery(service, env, askFor(query, chosen), MOST, format);
