@@ -112,7 +112,7 @@ pub(crate) fn key_for(enc: Option<&Encryption>, given: Option<&BlobSse>, what: &
 
 fn random_etag() -> String {
     let mut b = [0u8; 16];
-    getrandom::fill(&mut b).expect("os randomness");
+    roll_crypto::random(&mut b);
     hex::encode(b)
 }
 

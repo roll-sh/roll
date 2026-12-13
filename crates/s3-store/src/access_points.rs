@@ -120,7 +120,7 @@ pub fn is_alias(name: &str) -> bool {
 fn new_alias(name: &str, kind: AccessPointKind) -> String {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     let mut b = [0u8; 26];
-    getrandom::fill(&mut b).expect("os randomness");
+    roll_crypto::random(&mut b);
     let random: String = b.iter().map(|x| ALPHABET[*x as usize % ALPHABET.len()] as char).collect();
     // At most 63 characters, like a bucket name.
     let stem: String = name.chars().take(26).collect::<String>().trim_end_matches('-').to_string();

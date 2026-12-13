@@ -23,10 +23,12 @@
 //! (with or without the next key) until they drain. What they seal after a pass started is never
 //! resealed by it. So every node, rotating or not, writes a heartbeat each minute
 //! ([`Heartbeat`]): `<prefix>:node:<node id>` → `{key: <its sealing key's id>, at}` in the cursor
-//! table, the node id random per heartbeat (one per process). A product starts its [`Heartbeat`] unconditionally
-//! where it builds its sealer and keeps it as long as it can seal (a node that isn't rotating, or
-//! doesn't run the sweep, is exactly the one to be seen); [`Sweep::page`] refuses to run in a
-//! process where none runs for its table and prefix, so a product can't forget it. A node counts
+//! table, the node id random per heartbeat (one per process). A product starts its [`Heartbeat`]
+//! unconditionally where it builds its sealer and keeps it as long as it can seal (a node that
+//! isn't rotating, or doesn't run the sweep, is exactly the one to be seen). [`Sweep::page`]
+//! refuses to run on a rotating node where none runs for its table and prefix; a node that isn't
+//! rotating never gets that far, so each product's tests check that one beats (a non-rotating
+//! node on the same database holds the rotated one's "all" back until its heartbeat ages). A node counts
 //! as live for [`LIVE_MS`] (five of its minute beats) after its last heartbeat, and may have
 //! sealed until then: it beats once a minute, so it can write for up to a minute after its last
 //! word. "All" ([`Sweep::status`])
@@ -204,23 +206,9 @@ impl<R: Resealer> Sweep<'_, R> {
         let mut cur = kept.as_deref().and_then(|v| serde_json::from_str::<Cursor>(v).ok()).unwrap_or_else(fresh);
         if cur.finished_at.is_some() {
             let live_until = self.others_live_until(c, &key)?;
-            let new: Vec<&String> = opening.iter().filter(|k| !cur.opening.contains(k)).collect();
-            if let Some(until) = live_until.filter(|l| *l >= cur.started_at) {
-                // A node on another key may have sealed after the pass began, under the old key.
-                // Wait while it may be live; then once more, after it stopped.
-                if now <= until {
-                    return Ok(false);
-                }
-                cur = Cursor { opening: cur.opening, ..fresh() };
-            } else if cur.unopened > 0 && !new.is_empty() {
-                // Values no key opened, and a key here no pass had (put back, or this node's own
-                // former key file): once more, counting every key the passes had.
-                let mut had = cur.opening.clone();
-                had.extend(new.into_iter().cloned());
-                had.sort();
-                cur = Cursor { opening: had, ..fresh() };
-            } else {
-                return Ok(false);
+            match again(cur.started_at, &cur.opening, cur.unopened, &opening, live_until, now) {
+                Some(had) => cur = Cursor { opening: had, ..fresh() },
+                None => return Ok(false),
             }
         }
         let Some(column) = self.columns.get(cur.column) else {
@@ -279,6 +267,28 @@ impl<R: Resealer> Sweep<'_, R> {
         c.execute(&format!("INSERT INTO {} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", self.table), [at, v.as_str()])?;
         Ok(())
     }
+}
+
+/// What a finished pass under the current key does next (the sweep's, or one a product keeps
+/// beside it): the keys a new pass starts with, or `None` to stay finished. `started_at`, `had`
+/// and `unopened` are the finished pass's; `opening` this node's keys ([`Resealer::opening_ids`]);
+/// `live_until` [`Sweep::old_keys_live_until`]'s.
+pub fn again(started_at: i64, had: &[String], unopened: u64, opening: &[String], live_until: Option<i64>, now: i64) -> Option<Vec<String>> {
+    if let Some(until) = live_until.filter(|l| *l >= started_at) {
+        // A node on another key may have sealed after the pass began, under the old key. Wait
+        // while it may be live; then once more, after it stopped.
+        return (now > until).then(|| had.to_vec());
+    }
+    // Values no key opened, and a key here no pass had (put back, or this node's own former key
+    // file): once more, counting every key the passes had.
+    let new: Vec<&String> = opening.iter().filter(|k| !had.contains(k)).collect();
+    if unopened == 0 || new.is_empty() {
+        return None;
+    }
+    let mut all = had.to_vec();
+    all.extend(new.into_iter().cloned());
+    all.sort();
+    Some(all)
 }
 
 fn node_prefix(prefix: &str) -> String {
@@ -377,11 +387,12 @@ impl Drop for Heartbeat {
     }
 }
 
-/// Tests: every heartbeat of `prefix` in `table` as if its node stopped just now and the window
-/// has passed since (its last word a window ago; one older stays), inside the caller's write.
+/// Tests: every heartbeat of `prefix` in `table` as if its node stopped at `now` (the database's
+/// clock, as beats are) and the window has passed since (its last word a window ago; one older
+/// stays), inside the caller's write.
 #[doc(hidden)]
-pub fn backdate_heartbeats(c: &code_sql::Conn<'_>, table: &str, prefix: &str) -> code_sql::Result<()> {
-    let stopped = code_sql::now_ms() - LIVE_MS - 1;
+pub fn backdate_heartbeats(c: &code_sql::Conn<'_>, table: &str, prefix: &str, now: i64) -> code_sql::Result<()> {
+    let stopped = now - LIVE_MS - 1;
     for (k, b) in beats(c, table, prefix)? {
         let Some(b) = b else { continue };
         let value = serde_json::to_string(&Beat { at: b.at.min(stopped), ..b }).expect("serializes");

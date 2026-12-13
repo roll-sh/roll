@@ -176,8 +176,9 @@ fn production(text: &str) -> &str {
 /// roll secrets' and roll apps' randomness comes from the module in a FIPS build
 /// (`roll_crypto::random`): keys, seeds, nonces, passwords and tokens alike, in every crate and
 /// file that is roll secrets', roll apps' control plane (its templates' passwords), roll's grant
-/// secrets (`rlt_`), roll-access, roll accounts, roll code, roll packages, roll previews and S3's
-/// session tokens. What still takes the system's is listed in docs/secrets.md, "A FIPS build".
+/// secrets (`rlt_`), roll-access, roll accounts, roll code, roll packages, roll previews, S3,
+/// roll Postgres's control plane, roll MCP, Redis, the queue, the CLI and the model gateway's
+/// sign-ins. What still takes the system's is listed in docs/secrets.md, "A FIPS build".
 /// Tests are out of scope.
 #[test]
 fn secrets_randomness_through_roll_crypto() {
@@ -194,8 +195,15 @@ fn secrets_randomness_through_roll_crypto() {
     }
     let single = ["rolld/src/secrets.rs", "roll-cli/src/secrets.rs", "roll-auth/src/totp.rs", "roll-auth/src/credentials.rs", "roll-auth/src/dpop.rs"];
     files.extend(single.map(|f| crates.join(f)));
-    // S3's session tokens (AES-256-GCM: master keys and nonces), access keys and local SSE salts.
-    files.extend(["s3-store/src/sts.rs", "s3-store/src/ids.rs", "s3-store/src/backend/local_sse.rs"].map(|f| crates.join(f)));
+    // Whole crates that make credentials and keys: Postgres role passwords and decoy salts, S3's
+    // (session tokens, access keys, SSE salts, the API and replication-target keys), roll MCP's
+    // hook secrets and bridge bearers, Redis's ACL GENPASS, the queue's password salts and SCRAM
+    // nonces, and the CLI's (the fallback file's salt, login's PKCE and state, generated values).
+    for dir in ["pg-control/src", "s3-store/src", "roll-mcp/src", "redis-engine/src", "mq-core/src", "roll-cli/src"] {
+        files.extend(sources(&crates.join(dir)));
+    }
+    // The model gateway's subscription sign-ins: OAuth `state` values and PKCE verifiers.
+    files.push(crates.join("model-gateway/src/subscription/oauth.rs"));
     let mut found = Vec::new();
     for path in files {
         let text = std::fs::read_to_string(&path).unwrap();
