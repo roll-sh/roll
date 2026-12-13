@@ -2909,7 +2909,12 @@ and `package-lock.json` beside it), deployed to the function of that name, made 
   …/environments/{env}/fetch` (MCP's `apps_send_request`), sent as `GET …/fetch` reads a page,
   through its own proxy in process, past its gates. It takes a path, never a host, so it reaches
   the environment and nothing else; roll's headers (`x-roll-*`), `Host` and the connection's are
-  refused. The runtime log follows beside the build log (`…/logs`, as the Logs tab reads it).
+  refused. Every request sent is audited as `audit.fetch.sent` (its method, its path without the
+  query string, and the status it got; never its headers or body), so a write past the gates
+  shows in the activity feed (review 26, finding 6). It stays `reveal`, writes too: `reveal`
+  already reads the environment's variables, the database passwords and API keys among them,
+  which reach more than any one request to the app can. The runtime log follows beside the build
+  log (`…/logs`, as the Logs tab reads it).
 - **On a schedule.** New → Function → On a schedule makes it a cron service (`run.type: "cron"`,
   `run.schedule`): each run calls its handler once (`GET /`, `User-Agent: roll-cron/1.0`; the
   functions server's `ROLL_FUNCTION_ONCE`, which roll sets for a function's runs) and ends with
@@ -7541,12 +7546,19 @@ proxy` reaches its management UI.
   rotation). `POST …/template/query {saved}` runs one as `roll_read` with the same checks, caps and
   audit, the audit naming its id, never its text. Listing, saving, renaming and deleting are all
   `reveal`, as running a query is; the MCP tools are `apps_template_queries`,
-  `apps_save_template_query`, `apps_rename_template_query` and `apps_delete_template_query`, and
-  `roll apps data saved` lists them (`roll apps data query --saved <id>`).
+  `apps_save_template_query`, `apps_update_template_query` and `apps_delete_template_query`, and
+  `roll apps data saved` lists them (`roll apps data query --saved <id>`). A saved query's text
+  can change (`PATCH …/queries/{q} {query}`, `apps_update_template_query`): checked as a save is,
+  sealed again, and audited as `audit.template.query_changed`, never with the text. In the tab,
+  editing a loaded query offers Update (in place) and Save as… (a new one). Only queries whose
+  seal opens count toward the 100 (one mid key rotation is neither listed nor counted). A
+  preview's `pv-` environment starts with none: they're kept per environment.
 - **Downloads:** `format: "csv"` or `"json"` on `…/template/query` answers a file with the same
   500 rows and 1 MiB (no new bound, no streaming past them; a CSV's `cut` is its `X-Roll-Cut`
   header). The CSV quotes every field, and a cell starting with `=`, `+`, `-`, `@`, a tab or a
-  carriage return gets a leading `'`, so a spreadsheet never runs it as a formula. The Data tab
+  carriage return gets a leading `'`, so a spreadsheet never runs it as a formula, unless it's
+  wholly a plain number (`-12.50`, `+3e5`): a number is never a formula, and a `'` would make a
+  balance text that a SUM skips. The Data tab
   downloads either; `roll apps data query --csv` prints the CSV.
 - **Links** to one saved query (Dataclips' links), made as `admin` with `…/queries/{q}/links
   {days?}` (7 days by default, 90 at most, 10 live a query), revoked with a `DELETE`, gone with
@@ -7554,11 +7566,30 @@ proxy` reaches its management UI.
   random (`rlk_…`, shown once, so secret scanning revokes a leaked one), kept only as a hash and
   looked up on every request on the service's owner. It runs its saved query as `roll_read` with the
   same caps (500 rows) and nothing else: the URL names no query, and `format` is its only parameter
-  (anything else is a 400), so whoever holds it can't change what runs. One read at a time a link
-  (a 409 meanwhile); each is audited as `audit.template.queried` by `query link`, with the saved
-  query's and the link's ids, and counted. Its answer is never cached on the way (`private,
-  no-store`) or sent on as a referrer. rolld's gate lets `/v1/apps/query-links` through, as it does
-  deploy hooks: the token decides.
+  (anything else is a 400), so whoever holds it can't change what runs. A link follows its query's
+  id: it runs the saved text as it is when it's read, so changing the query changes what its links
+  answer. One read at a time a link (a 409 meanwhile), the slot held by the run itself, so a holder
+  who drops the request doesn't free it while the query still runs in the instance; `HEAD`
+  answers whether it's live without running anything (link unfurlers and mail scanners send one).
+  Each read is audited as `audit.template.queried` by `query link`, with the saved query's and the
+  link's ids, and counted; a download is named after the query. A failed run tells the holder only
+  `the saved query failed; its owner sees why in the Data tab`, with its status: the server's
+  words can echo the saved text, and the 409's name the environment. Its answer is never cached on
+  the way (`private, no-store`) or sent on as a referrer. rolld's gate lets `/v1/apps/query-links`
+  through, as it does deploy hooks: the token decides.
+- **A link acts at its maker's rights now** (review 26, finding 1; as roll secrets'
+  `maker_reaches`): it keeps who made it (the operator, a token's grant, or a signed-in person),
+  and every read asks again, through `integrations::LinkMakers`, which rolld answers with
+  roll-access's evaluator as it would that maker's own request to list the query's links: they
+  must still exist and be allowed `admin` on the service there, outright. A revoked or expired
+  token, a person who can't sign in or lost the role, ends every link they made at once, with the
+  same 404 as an unknown link. Never cached. A link made before makers were kept reads for nobody.
+- **Seeing and revoking links.** In the Data tab, a loaded saved query shows its live links (who
+  made each, when it expires; "Revoke") to whoever may list them (`admin`), and "Share link" makes
+  one for 7 days, its URL shown once with a copy button. `roll apps data links <saved>`, `roll
+  apps data link <saved> [--days N]` (the URL printed once) and `roll apps data unlink <saved>
+  <link>` do the same. Links aren't MCP tools (`no-tool.txt`: a standing credential for whoever
+  holds it is a person's call).
 
 Tests: `api.rs::a_template_databases_rows_are_read_in_its_instance_and_cut_at_the_limit` (fake
 runtime: tables listed, a query answered with the query only in the exec's environment, a write
@@ -7568,8 +7599,9 @@ break before a digit, review 25's escape and `DROP TABLE` refused, `roll_read`'s
 refusing a write with the table unchanged; MongoDB's `find`; RabbitMQ's queues);
 `api.rs::a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link` (fake runtime: a
 write refused before it's kept, the text sealed at rest, renamed and listed, run by its id as
-`roll_read` and downloaded as CSV with a formula cell neutralised, a link that reads, takes no
-other query or parameter, and is refused once revoked or expired, then deleted); `data.test.tsx`
+`roll_read` and downloaded as CSV with a formula cell neutralised and a `-5` left alone, a link
+that reads, takes no other query or parameter, is no link under another service's path, and is
+refused once its maker can't make it, revoked, leaked or expired, then deleted); `data.test.tsx`
 the tab (a saved query run by its id only while the box holds its text).
 
 ## Templates in previews

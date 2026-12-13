@@ -2142,6 +2142,11 @@ type AuditEvent = {
   Names that only end in "key" are kept where they aren't secrets (a partition, sort, object or
   primary key, and roll queues' AMQP `routing_key`); a `routing_key` anywhere else is a credential
   (PagerDuty's integration key on an apps notification) and is redacted.
+- A body field a route's catalogue row names as one that can hold a value (`redacts_body`: apps'
+  saved `query` on `…/template/query` and `…/template/queries`) is kept only as its length,
+  `"[redacted, N bytes]"`, in the log, the operator's inspector and an approval's chat card. The
+  approval itself keeps it whole, so the person deciding in the dashboard reads what would run,
+  and its request hash binds the exact text.
 - The log is kept for 90 days (`ROLL_ACCESS_AUDIT_DAYS`; older rows are deleted 5,000 at a time,
   so a large prune never holds the database's write lock; a chained log is cut only at a signed
   digest, "Tamper evidence" below) and read through `/v1/access/audit`,

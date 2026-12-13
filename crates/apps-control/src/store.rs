@@ -2145,6 +2145,9 @@ impl Store {
         // that ran it stopped.
         db.add_column("copy_follows", "cutover", "TEXT")?;
         db.add_column("copy_follows", "stopped", "INTEGER NOT NULL DEFAULT 0")?;
+        // Who made a saved query's link (`Acting::as_kept`), asked again on every read: one made
+        // before has none, and reads for nobody.
+        db.add_column("query_links", "maker", "TEXT")?;
         db.execute("CREATE INDEX IF NOT EXISTS events_project ON events (project, seq)", ())?;
         db.migrate("apps:events_project", |c| {
             c.execute("UPDATE events SET project = (SELECT project FROM services WHERE services.id = events.service) WHERE project IS NULL AND service <> ''", ())?;

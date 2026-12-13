@@ -614,6 +614,13 @@ pub fn mail_name(name: &str) -> String {
     if kept.is_empty() { "(unnamed)".into() } else { kept }
 }
 
+/// An approval as it leaves roll (a chat card): its route's body fields that can hold a value
+/// (`catalog::Row::redacts_body`) only as their length. The dashboard reads it whole.
+fn outward(mut a: store::Approval) -> store::Approval {
+    redact::outward(&a.method, &a.route, &a.path, &mut a.args);
+    a
+}
+
 /// Who is mailed about a new approval: the people who can decide it, at most
 /// [`MAX_DECIDERS_MAILED`], never the token's person when someone else must decide.
 /// - No gate (two-person rules, "Two-person approvals"): the token's person, who decides their own
@@ -1748,7 +1755,7 @@ impl Access {
         let (Some(chat), Some((install, channel))) = (self.chat.get().cloned(), self.chat_target()) else { return };
         let (me, a) = (self.clone(), self.gated(a.clone()));
         tokio::spawn(async move {
-            match chat.post(install.clone(), channel.clone(), a.clone()).await {
+            match chat.post(install.clone(), channel.clone(), outward(a.clone())).await {
                 Ok(ts) => {
                     // A change while the post was on its way found no card to edit ([`Access::changed`]
                     // reads the reference stored here): once it's stored, the card catches up.
@@ -1825,7 +1832,7 @@ impl Access {
             let id = a.id.clone();
             let Ok(Ok(Some(at))) = tokio::task::spawn_blocking(move || me.store.approval_chat(&id)).await else { return };
             let (Some(i), Some(c), Some(ts)) = (at["install"].as_str(), at["channel"].as_str(), at["ts"].as_str()) else { return };
-            if let Err(e) = chat.update(i.into(), c.into(), ts.into(), a).await {
+            if let Err(e) = chat.update(i.into(), c.into(), ts.into(), outward(a)).await {
                 tracing::warn!(error = %e, "editing an approval's chat card");
             }
         });

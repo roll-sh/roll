@@ -2477,10 +2477,15 @@ export const appsApi = {
   templateQuery: (id: string, e: string, ask: QueryAsk, limit?: number) => call<TemplateQuery>("POST", `${env(id, e)}/template/query`, { ...ask, limit }),
   savedQueries: (id: string, e: string) => call<SavedQuery[]>("GET", `${env(id, e)}/template/queries`),
   saveQuery: (id: string, e: string, name: string, query: string) => call<SavedQuery>("POST", `${env(id, e)}/template/queries`, { name, query }),
-  renameQuery: (id: string, e: string, q: string, name: string) => call<SavedQuery>("PATCH", `${env(id, e)}/template/queries/${enc(q)}`, { name }),
+  /** Renamed, its text changed (checked and sealed again; its links run the new text), or both. */
+  changeQuery: (id: string, e: string, q: string, change: { name?: string; query?: string }) => call<SavedQuery>("PATCH", `${env(id, e)}/template/queries/${enc(q)}`, change),
   deleteQuery: (id: string, e: string, q: string) => call<void>("DELETE", `${env(id, e)}/template/queries/${enc(q)}`),
   queryLinks: (id: string, e: string, q: string) => call<QueryLink[]>("GET", `${env(id, e)}/template/queries/${enc(q)}/links`),
-  addQueryLink: (id: string, e: string, q: string, days?: number) => call<QueryLink>("POST", `${env(id, e)}/template/queries/${enc(q)}/links`, { days }),
+  /** A new link, with its URL (shown once: only its hash is kept). */
+  addQueryLink: async (id: string, e: string, q: string, days?: number) => {
+    const l = await call<QueryLink>("POST", `${env(id, e)}/template/queries/${enc(q)}/links`, { days });
+    return { ...l, url: `${ROLL_API}${l.path}` };
+  },
   deleteQueryLink: (id: string, e: string, q: string, link: string) => call<void>("DELETE", `${env(id, e)}/template/queries/${enc(q)}/links/${enc(link)}`),
   /** The answer as a file (`format`), with the same caps; a CSV's cut is its `X-Roll-Cut` header. */
   downloadQuery: async (id: string, e: string, ask: QueryAsk, limit: number, format: "csv" | "json"): Promise<Blob> => {

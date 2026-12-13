@@ -21,7 +21,10 @@ impl Store {
         let (id, now) = (new_id("sq"), self.now()?);
         let sealed = self.sealer.seal(&aad(service, env, &id), query);
         self.write(|c| {
-            let n: i64 = c.query_row("SELECT COUNT(*) FROM saved_queries WHERE service = ? AND env = ?", [service, env], |r| r.get(0))?;
+            // Only those that open count, as only those are listed: one that won't (mid key
+            // rotation) never holds a place the team can't see.
+            let rows: Vec<(String, String)> = c.query("SELECT id, sealed FROM saved_queries WHERE service = ? AND env = ?", [service, env], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let n = rows.iter().filter(|(id, sealed)| self.sealer.open(&aad(service, env, id), sealed).is_ok()).count() as i64;
             if n >= MAX_SAVED {
                 return Err(Error::Refused(Code::LimitReached, format!("at most {MAX_SAVED} saved queries in an environment: delete one first")));
             }
@@ -57,9 +60,21 @@ impl Store {
         Ok(SavedQuery { id: id.into(), name, query, created_at, updated_at })
     }
 
-    pub fn rename_saved_query(&self, service: &str, env: &str, id: &str, name: &str) -> Result<SavedQuery> {
+    /// Whether `env` has saved query `id`, without opening its text.
+    pub fn saved_query_exists(&self, service: &str, env: &str, id: &str) -> Result<()> {
+        let there: Option<i64> = self.db.query_row("SELECT 1 FROM saved_queries WHERE service = ? AND env = ? AND id = ?", [service, env, id], |r| r.get(0)).optional()?;
+        there.map(|_| ()).ok_or_else(|| Error::NotFound(format!("no saved query {id}")))
+    }
+
+    /// A saved query renamed, its text changed (sealed again for its row), or both.
+    pub fn change_saved_query(&self, service: &str, env: &str, id: &str, name: Option<&str>, query: Option<&str>) -> Result<SavedQuery> {
         let now = self.now()?;
-        if self.execute("UPDATE saved_queries SET name = ?, updated_at = ? WHERE service = ? AND env = ? AND id = ?", params![name, now, service, env, id])? == 0 {
+        let sealed = query.map(|q| self.sealer.seal(&aad(service, env, id), q));
+        if self.execute(
+            "UPDATE saved_queries SET name = COALESCE(?, name), sealed = COALESCE(?, sealed), updated_at = ? WHERE service = ? AND env = ? AND id = ?",
+            params![name, sealed, now, service, env, id],
+        )? == 0
+        {
             return Err(Error::NotFound(format!("no saved query {id}")));
         }
         self.saved_query(service, env, id)
@@ -75,7 +90,9 @@ impl Store {
 
     /// A link to a saved query (its token's hash), until `expires_at`. Expired ones go in the same
     /// write; at most [`MAX_LINKS`] live a query.
-    pub fn add_query_link(&self, service: &str, env: &str, saved: &str, hash: &str, expires_at: i64, by: Option<&str>) -> Result<QueryLink> {
+    /// `maker` (`Acting::as_kept`) is asked again on every read.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_query_link(&self, service: &str, env: &str, saved: &str, hash: &str, expires_at: i64, by: Option<&str>, maker: &str) -> Result<QueryLink> {
         let (id, now) = (new_id("ql"), self.now()?);
         self.write(|c| {
             let there: Option<i64> = c.query_row("SELECT 1 FROM saved_queries WHERE service = ? AND env = ? AND id = ?", [service, env, saved], |r| r.get(0)).optional()?;
@@ -88,8 +105,8 @@ impl Store {
                 return Err(Error::Refused(Code::LimitReached, format!("at most {MAX_LINKS} live links to a saved query: revoke one first")));
             }
             c.execute(
-                "INSERT INTO query_links (id, service, env, saved, hash, created_at, expires_at, created_by, reads) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
-                params![id, service, env, saved, hash, now, expires_at, by],
+                "INSERT INTO query_links (id, service, env, saved, hash, created_at, expires_at, created_by, reads, maker) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+                params![id, service, env, saved, hash, now, expires_at, by, maker],
             )?;
             Ok(())
         })?;
@@ -110,14 +127,14 @@ impl Store {
         Ok(self.execute("DELETE FROM query_links WHERE service = ? AND env = ? AND saved = ? AND id = ?", [service, env, saved, id])? > 0)
     }
 
-    /// The link of `service` with this token hash, and its environment (expired or not: the
-    /// caller decides).
-    pub fn query_link_by_hash(&self, service: &str, hash: &str) -> Result<Option<(String, QueryLink)>> {
+    /// The link of `service` with this token hash, its environment and its maker (expired or not:
+    /// the caller decides).
+    pub fn query_link_by_hash(&self, service: &str, hash: &str) -> Result<Option<(String, QueryLink, Option<String>)>> {
         Ok(self
             .db
-            .query_row(&format!("SELECT env, {LINK_COLUMNS} FROM query_links WHERE service = ? AND hash = ?"), [service, hash], |r| {
-                let env: String = r.get(0)?;
-                Ok((env, QueryLink { id: r.get(1)?, saved: r.get(2)?, created_at: r.get(3)?, expires_at: r.get(4)?, created_by: r.get(5)?, reads: r.get(6)?, last_read_at: r.get(7)? }))
+            .query_row(&format!("SELECT env, maker, {LINK_COLUMNS} FROM query_links WHERE service = ? AND hash = ?"), [service, hash], |r| {
+                let (env, maker): (String, Option<String>) = (r.get(0)?, r.get(1)?);
+                Ok((env, QueryLink { id: r.get(2)?, saved: r.get(3)?, created_at: r.get(4)?, expires_at: r.get(5)?, created_by: r.get(6)?, reads: r.get(7)?, last_read_at: r.get(8)? }, maker))
             })
             .optional()?)
     }
