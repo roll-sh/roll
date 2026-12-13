@@ -255,6 +255,78 @@ pub fn with_fold_after<R>(n: usize, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// The pages record's whole state (`estpages::Record::encode_full`), one key a database.
+pub(super) const PAGES_FULL: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 0x2c];
+
+/// A pages record's part no estimate record carried (`take`), by its seq.
+const PAGES_PART: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 0x2d];
+
+/// The end of a record carrying a pages part (`put_part`): the part, its length (4 bytes), an
+/// FNV-1a hash of it (8), then this.
+const PART_MAGIC: &[u8; 4] = b"PGp1";
+
+/// Pages part `b` appended to record `out` behind its trailer. The bytes it took.
+fn put_part(out: &mut Vec<u8>, b: &[u8]) -> usize {
+    let at = out.len();
+    out.extend_from_slice(b);
+    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    out.extend_from_slice(&super::estpages::fnv(b).to_le_bytes());
+    out.extend_from_slice(PART_MAGIC);
+    out.len() - at
+}
+
+/// The pages part record `v` carries, when it carries one whose hash holds.
+fn part_of(v: &[u8]) -> Option<&[u8]> {
+    let n = v.len();
+    if n < 16 || &v[n - 4..] != PART_MAGIC {
+        return None;
+    }
+    let h = u64::from_le_bytes(v[n - 12..n - 4].try_into().ok()?);
+    let len = u32::from_le_bytes(v[n - 16..n - 12].try_into().ok()?) as usize;
+    let b = v.get(n.checked_sub(16 + len)?..n - 16)?;
+    (super::estpages::fnv(b) == h).then_some(b)
+}
+
+/// A part's seq (its first varint).
+fn part_seq(b: &[u8]) -> Option<u64> {
+    let mut v = 0u64;
+    for (i, &c) in b.iter().take(10).enumerate() {
+        v |= u64::from(c & 0x7f) << (7 * i);
+        if c < 0x80 {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// What the store holds of the pages record (`kept::open`, after a crash): its whole record,
+/// the parts every estimate record and part key holds (seq, bytes), the highest seq any of
+/// them names, and the part keys (deleted once the open's whole record covers them).
+pub(super) fn pages_parts(store: &crate::storage::Store, ts: u64) -> crate::error::Result<(Option<Vec<u8>>, Vec<(u64, Vec<u8>)>, u64, Vec<Vec<u8>>)> {
+    let full = store.get(PAGES_FULL, ts)?.map(|b| b.to_vec());
+    let mut last = full.as_deref().and_then(|b| b.get(..8)).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes).unwrap_or(0);
+    let mut parts = Vec::new();
+    for r in store.scan(PREFIX, &prefix_end(PREFIX), ts) {
+        let (_, v) = r?;
+        if let Some(b) = part_of(&v)
+            && let Some(seq) = part_seq(b)
+        {
+            last = last.max(seq);
+            parts.push((seq, b.to_vec()));
+        }
+    }
+    let mut keys = Vec::new();
+    for r in store.scan(PAGES_PART, &prefix_end(PAGES_PART), ts) {
+        let (k, v) = r?;
+        if let Some(seq) = part_seq(&v) {
+            last = last.max(seq);
+            parts.push((seq, v.to_vec()));
+        }
+        keys.push(k);
+    }
+    Ok((full, parts, last, keys))
+}
+
 fn rec_key(oid: u32, seq: u64) -> Vec<u8> {
     let mut k = PREFIX.to_vec();
     k.extend_from_slice(&oid.to_be_bytes());
@@ -530,9 +602,14 @@ pub fn take(db: &Database, cat: Option<&Catalog>, writes: &mut Vec<(Vec<u8>, Opt
         }
     };
     let mut again = false;
+    let mut carried = false;
     for shard in db.relfiles.all() {
         let mut rf = shard.write();
-        again |= take_shard(db, cat, &mut rf, writes, false);
+        again |= take_shard(db, cat, &mut rf, writes, false, &mut carried);
+    }
+    // (The pages record's part, when no estimate record took it: a key of its own.)
+    if !carried && let Some((seq, b)) = db.relfiles.pages.lock().take_part() {
+        writes.push(([PAGES_PART, &seq.to_be_bytes()[..]].concat(), Some(bytes::Bytes::from(b))));
     }
     // (A table whose relfilenode isn't committed yet: its estimate waits for that commit.)
     if again {
@@ -542,7 +619,7 @@ pub fn take(db: &Database, cat: Option<&Catalog>, writes: &mut Vec<(Vec<u8>, Opt
 
 /// `take` for one shard; `all`: every estimate, in full (the database is closing). True
 /// when one is left for a later commit.
-fn take_shard(db: &Database, cat: &Catalog, rf: &mut RelFiles, writes: &mut Vec<(Vec<u8>, Option<bytes::Bytes>)>, all: bool) -> bool {
+fn take_shard(db: &Database, cat: &Catalog, rf: &mut RelFiles, writes: &mut Vec<(Vec<u8>, Option<bytes::Bytes>)>, all: bool, carried: &mut bool) -> bool {
     let RelFiles { estimated, est_btrees, est_saved, est_gone, .. } = rf;
     for oid in est_gone.drain(..) {
         if estimated.contains_key(&oid) {
@@ -615,10 +692,18 @@ fn take_shard(db: &Database, cat: &Catalog, rf: &mut RelFiles, writes: &mut Vec<
             }
             b.encode(&mut enc, full);
         }
+        // (The pages record's changes since the last commit, with the first record this
+        // commit writes: no key of their own. Not counted toward the fold, `estpages` folds
+        // them on its own: `drop_records`.)
+        let mut part = 0;
+        if !*carried && let Some((_, b)) = db.relfiles.pages.lock().take_part() {
+            part = put_part(&mut enc.0, &b);
+            *carried = true;
+        }
         // (Its bytes alone: `Bytes::from` keeps a vector's spare capacity, up to half of a
         // full record's megabytes, for as long as the memtable holds it.)
         enc.0.shrink_to_fit();
-        let len = enc.0.len();
+        let len = enc.0.len() - part;
         if full {
             drop_records(db, oid, saved.seq, false, writes);
             writes.push((rec_key(oid, 0), Some(bytes::Bytes::from(enc.0))));
@@ -639,6 +724,17 @@ fn take_shard(db: &Database, cat: &Catalog, rf: &mut RelFiles, writes: &mut Vec<
 /// build before this one kept under `est_key`), and its full record when `full` (the
 /// table's estimate went; else a new one replaces it in the same commit).
 fn drop_records(db: &Database, oid: u32, seq: Option<u64>, full: bool, writes: &mut Vec<(Vec<u8>, Option<bytes::Bytes>)>) {
+    // (Records that may carry pages parts go: the pages record's whole state first, covering
+    // them, and the part keys it covers.)
+    let mut rec = db.relfiles.pages.lock();
+    if rec.uncovered() {
+        writes.push((PAGES_FULL.to_vec(), Some(bytes::Bytes::from(rec.encode_full()))));
+        let ts = db.store.visible_ts();
+        for (k, _) in db.store.scan(PAGES_PART, &prefix_end(PAGES_PART), ts).flatten() {
+            writes.push((k, None));
+        }
+    }
+    drop(rec);
     if full {
         writes.push((rec_key(oid, 0), None));
     }
@@ -680,7 +776,7 @@ pub fn persist(db: &Database) {
         let mut rf = shard.write();
         let all = rf.estimated.values().any(|e| e.dirty) || rf.est_saved.values().any(|s| s.seq != Some(0)) || !rf.est_gone.is_empty();
         if all {
-            take_shard(db, &cat, &mut rf, &mut writes, true);
+            take_shard(db, &cat, &mut rf, &mut writes, true, &mut true);
         }
     }
     if writes.is_empty() {

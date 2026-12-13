@@ -2462,6 +2462,7 @@ fn set_estimated(db: &Database, t: &Table, est: Option<EstHeap>) -> u32 {
     }
     forget(&mut rf, t);
     db.relfiles.pages.lock().forget(t.oid);
+    estkeep::note(&db);
     let pages = est.pages;
     rf.estimated.insert(t.oid, EstHeap { limit: max_limit(), ..est });
     full_next(db, &mut rf, t.oid);
@@ -3831,6 +3832,9 @@ fn est_deleted<'a>(t: &Table, rows: impl Iterator<Item = (&'a [u8], usize, Optio
         // (The row is gone: an entry for its key is no row's now.)
         rec.row_moved(h, None, false);
     }
+    drop(rec);
+    // (Its dead tuples are the pages record's: durable with the next commit, `estkeep`.)
+    estkeep::note(db);
 }
 
 /// A row is about to be deleted (heap_delete, and its out-of-line values).
@@ -4816,6 +4820,7 @@ pub fn truncated(t: &Table, db: &Database) {
     if rf.estimated.remove(&t.oid).is_some() {
         estkeep::gone(db, &mut rf, t.oid);
         db.relfiles.pages.lock().forget(t.oid);
+        estkeep::note(&db);
     }
     for i in t.indexes.iter().chain(&t.pkey_index) {
         rf.est_btrees.remove(i);
@@ -5645,6 +5650,7 @@ pub fn dropped(oids: &[u32], db: &Database) {
         for o in oids {
             if rf.estimated.contains_key(o) {
                 db.relfiles.pages.lock().forget(*o);
+                estkeep::note(&db);
             }
             forget_dropped(&mut rf, o);
         }
@@ -5749,6 +5755,7 @@ pub fn loaded(
     if rf.estimated.remove(&t.oid).is_some() {
         estkeep::gone(&ctx.sess.db, &mut rf, t.oid);
         ctx.sess.db.relfiles.pages.lock().forget(t.oid);
+        estkeep::note(&ctx.sess.db);
     }
     forget(&mut rf, t);
     let RelFiles {
@@ -5909,6 +5916,7 @@ pub fn rewritten(t: &Table, order: Option<&[Vec<u8>]>, ctx: &ExecCtx) -> Result<
         let mut rf = ctx.sess.db.relfiles.of(t.oid).write();
         rf.estimated.insert(t.oid, est);
         ctx.sess.db.relfiles.pages.lock().forget(t.oid);
+        estkeep::note(&ctx.sess.db);
         full_next(&ctx.sess.db, &mut rf, t.oid);
         return Ok(());
     }
@@ -6475,6 +6483,7 @@ pub fn vacuum(t: &Table, ctx: &ExecCtx) -> Result<Option<Vacuumed>> {
         // (The dead versions it removes from the pages updates changed.)
         let horizon = ctx.sess.db.xids().horizon();
         ctx.sess.db.relfiles.pages.lock().vacuumed(t.oid, horizon);
+        estkeep::note(&ctx.sess.db);
         // (Every page it counts all-visible, as its relallvisible: the map known again.)
         if let Some(e) = ctx.sess.db.relfiles.of(t.oid).write().estimated.get_mut(&t.oid) {
             ctx.sess.db.relfiles.note_vm(t.oid);

@@ -6,7 +6,11 @@
 //! `WAYS`): a page that isn't in it is taken as loaded (rows of the new version's size
 //! up to the fillfactor), a row that isn't by where its estimate or its stored TID puts it.
 //! Agent 331. Kept across a clean close with the kept models (`encode`, `decode`,
-//! `kept::persist` / `kept::open`): after a crash it starts empty.
+//! `kept::persist` / `kept::open`). After a crash it is rebuilt from what every commit wrote
+//! of it: the slots it changed since the commit before (`take_part`, field by field against
+//! what was last sent), carried in an estkeep record each, in one sequence for the database,
+//! applied in that order over the last whole record written (`encode_full`, when an estkeep
+//! fold would delete parts it doesn't cover) by `restore`.
 
 use super::{EstHeap, Tid};
 use crate::catalog::{heapsim, relsize};
@@ -58,7 +62,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn fnv(b: &[u8]) -> u64 {
+pub(super) fn fnv(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &c| (h ^ u64::from(c)).wrapping_mul(0x100_0000_01b3))
 }
 
@@ -66,7 +70,7 @@ fn fnv(b: &[u8]) -> u64 {
 const FULL: u16 = 1 << 15;
 
 /// A page an update changed.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Page {
     /// Its table (0: the slot is empty) and block.
     table: u32,
@@ -86,7 +90,7 @@ struct Page {
 
 /// Dead versions of a page, by what a prune leaves of their line pointers (`Pruned`), their
 /// bytes, and the newest of their updaters' xids.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Dead {
     redirect: u8,
     only: u8,
@@ -168,6 +172,109 @@ pub(in crate::exec) struct Record {
     /// to look at (the free space map an update's new version finds a page in when its own
     /// page has no room).
     fsm: FastMap<u32, (Vec<u32>, usize)>,
+    /// What the commits wrote of it (`take_part`, `encode_full`).
+    sent: Sent,
+}
+
+/// What changed since the last part (`take_part`), what the parts sent, and their sequence.
+#[derive(Default)]
+struct Sent {
+    /// Each slot as last sent (allocated with the first part): a part writes the fields of a
+    /// changed slot that differ from it.
+    pages: Vec<Page>,
+    rows: Vec<u64>,
+    /// The slots changed since, once each (`page_bits`, `row_bits`), and whether a free space map
+    /// did.
+    dirty_pages: Vec<u32>,
+    dirty_rows: Vec<u32>,
+    page_bits: Vec<u64>,
+    row_bits: Vec<u64>,
+    fsm: bool,
+    /// The last part's seq, and the one the last whole record covers.
+    seq: u64,
+    full: u64,
+}
+
+impl Sent {
+    fn page(&mut self, i: usize) {
+        if self.page_bits.is_empty() {
+            self.page_bits = vec![0; PAGE_SLOTS / 64];
+            self.row_bits = vec![0; ROW_SLOTS / 64];
+        }
+        let (w, b) = (i / 64, 1u64 << (i % 64));
+        if self.page_bits[w] & b == 0 {
+            self.page_bits[w] |= b;
+            self.dirty_pages.push(i as u32);
+        }
+    }
+
+    fn row(&mut self, i: usize) {
+        if self.row_bits.is_empty() {
+            self.page_bits = vec![0; PAGE_SLOTS / 64];
+            self.row_bits = vec![0; ROW_SLOTS / 64];
+        }
+        let (w, b) = (i / 64, 1u64 << (i % 64));
+        if self.row_bits[w] & b == 0 {
+            self.row_bits[w] |= b;
+            self.dirty_rows.push(i as u32);
+        }
+    }
+}
+
+fn put_varint(b: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        b.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    b.push(v as u8);
+}
+
+fn put_dead(b: &mut Vec<u8>, d: &Dead) {
+    b.extend_from_slice(&[d.redirect, d.only, d.dead, d.chain]);
+    put_varint(b, u64::from(d.bytes));
+    put_varint(b, d.newest);
+}
+
+fn read_dead(r: &mut Reader) -> Option<Dead> {
+    let c = r.take(4)?;
+    Some(Dead { redirect: c[0], only: c[1], dead: c[2], chain: c[3], bytes: u16::try_from(r.varint()?).ok()?, newest: r.varint()? })
+}
+
+/// The free space maps, by table, as `encode` writes them.
+fn put_fsm(b: &mut Vec<u8>, fsm: &FastMap<u32, (Vec<u32>, usize)>) {
+    let mut fsm: Vec<(&u32, &(Vec<u32>, usize))> = fsm.iter().collect();
+    fsm.sort_unstable_by_key(|(t, _)| **t);
+    put_varint(b, fsm.len() as u64);
+    for (t, (pages, at)) in fsm {
+        b.extend_from_slice(&t.to_le_bytes());
+        put_varint(b, *at as u64);
+        put_varint(b, pages.len() as u64);
+        let mut prev = 0u32;
+        for &pg in pages {
+            put_varint(b, u64::from(pg.wrapping_sub(prev)));
+            prev = pg;
+        }
+    }
+}
+
+fn read_fsm(r: &mut Reader) -> Option<FastMap<u32, (Vec<u32>, usize)>> {
+    let mut fsm = FastMap::default();
+    for _ in 0..r.varint()? {
+        let t = u32::from_le_bytes(r.take(4)?.try_into().ok()?);
+        let next = r.varint()? as usize;
+        let len = r.varint()? as usize;
+        if len > PAGE_SLOTS {
+            return None;
+        }
+        let mut pages = Vec::with_capacity(len);
+        let mut prev = 0u32;
+        for _ in 0..len {
+            prev = prev.wrapping_add(u32::try_from(r.varint()?).ok()?);
+            pages.push(prev);
+        }
+        fsm.insert(t, (pages, next));
+    }
+    Some(fsm)
 }
 
 /// The first slot of the set of `table`'s page `page`.
@@ -225,11 +332,13 @@ impl Record {
                 // (Its own slot, else an empty one, else one by its hash.)
                 let i = own.or_else(|| slots.iter().position(|&e| e == 0)).unwrap_or((row >> 24) as usize % WAYS);
                 slots[i] = row_tag(row) | u64::from(page) | if only { 0x8000_0000 } else { 0 };
+                self.sent.row(set + i);
             }
             // (Its place not known: its entry goes.)
             _ => {
                 if let Some(i) = own {
                     slots[i] = 0;
+                    self.sent.row(set + i);
                 }
             }
         }
@@ -260,6 +369,7 @@ impl Record {
         let tail = !fill && e.tail.as_ref().is_some_and(|t| t.page == page);
         let only = self.row(row).is_some_and(|(p, only)| p == page && only);
         let (i, kept) = self.page_slot(table, page);
+        self.sent.page(i);
         let p = &mut self.pages[i];
         if !kept {
             *p = Page::loaded(table, page, need, reserve);
@@ -339,6 +449,7 @@ impl Record {
             _ => self.page_slot(table, page),
         };
         *slot = i;
+        self.sent.page(i);
         let p = &mut self.pages[i];
         if !kept {
             *p = Page::loaded(table, page, size + heapsim::ITEM_ID, reserve);
@@ -357,16 +468,20 @@ impl Record {
         let reserve = heapsim::BLCKSZ * (100 - fillfactor.min(100)) / 100;
         while let Some(&page) = pages.get(*at) {
             let set = page_set(table, page);
-            let Some(p) = self.pages[set..set + WAYS].iter_mut().find(|p| p.table == table && p.page == page) else {
+            let Some(i) = (set..set + WAYS).find(|&i| self.pages[i].table == table && self.pages[i].page == page) else {
                 *at += 1;
                 continue;
             };
+            // (The map's next page moves on, or the page takes the version.)
+            self.sent.fsm = true;
+            let p = &mut self.pages[i];
             if page != not
                 && (page != e.fill || e.pages == 0)
                 && e.tail.as_ref().is_none_or(|t| t.page != page)
                 && need + reserve <= p.free as usize
                 && (p.unused > 0 || (p.items() as usize) < relsize::MAX_HEAP_TUPLES)
             {
+                self.sent.page(i);
                 if p.unused > 0 {
                     p.unused -= 1;
                     p.free -= size as u16;
@@ -389,7 +504,9 @@ impl Record {
             return;
         }
         let mut fsm = Vec::new();
-        for p in self.pages.iter_mut().filter(|p| p.table == table) {
+        self.sent.fsm = true;
+        for (i, p) in self.pages.iter_mut().enumerate().filter(|(_, p)| p.table == table) {
+            self.sent.page(i);
             let d = p.prunable(horizon);
             p.free += d.bytes;
             p.unused += u16::from(d.only) + u16::from(d.dead) + 2 * u16::from(d.chain);
@@ -541,16 +658,192 @@ impl Record {
     /// `table`'s pages are new files (a rewrite, TRUNCATE, DROP) or modelled again: nothing
     /// kept of them, nor of any row (the rows' entries don't say their table).
     pub(super) fn forget(&mut self, table: u32) {
-        self.fsm.remove(&table);
+        if self.fsm.remove(&table).is_some() {
+            self.sent.fsm = true;
+        }
         let mut had = false;
-        for p in self.pages.iter_mut().filter(|p| p.table == table) {
+        for (i, p) in self.pages.iter_mut().enumerate().filter(|(_, p)| p.table == table) {
             *p = Page::default();
+            self.sent.page(i);
             had = true;
         }
         if had {
-            self.rows.fill(0);
+            for (i, r) in self.rows.iter_mut().enumerate().filter(|(_, r)| **r != 0) {
+                *r = 0;
+                self.sent.row(i);
+            }
         }
     }
+
+    /// What changed since the last part, as the next part of the record's sequence (None:
+    /// nothing did): its seq, each changed page slot's position and the fields of it that
+    /// differ from what was last sent (a mask, then those fields), each changed row slot's
+    /// position and entry, and the free space maps when one changed. Fields are written as they
+    /// are now, so a part applied over a record that already has them changes nothing.
+    pub(super) fn take_part(&mut self) -> Option<(u64, Vec<u8>)> {
+        let s = &mut self.sent;
+        if s.dirty_pages.is_empty() && s.dirty_rows.is_empty() && !s.fsm {
+            return None;
+        }
+        if s.pages.len() != self.pages.len() {
+            s.pages = vec![Page::default(); self.pages.len()];
+            s.rows = vec![0; self.rows.len()];
+        }
+        s.seq += 1;
+        let mut b = Vec::with_capacity(16 + s.dirty_pages.len() * 24 + s.dirty_rows.len() * 11);
+        put_varint(&mut b, s.seq);
+        let pages: Vec<u32> = s.dirty_pages.drain(..).filter(|&i| self.pages[i as usize] != s.pages[i as usize]).collect();
+        put_varint(&mut b, pages.len() as u64);
+        for i in pages {
+            let (p, was) = (self.pages[i as usize], s.pages[i as usize]);
+            put_varint(&mut b, u64::from(i));
+            let mask = u8::from(p.table != was.table)
+                | u8::from(p.page != was.page) << 1
+                | u8::from(p.free != was.free) << 2
+                | u8::from(p.lps != was.lps) << 3
+                | u8::from(p.unused != was.unused) << 4
+                | u8::from(p.lp_dead != was.lp_dead) << 5
+                | u8::from(p.older != was.older) << 6
+                | u8::from(p.last != was.last) << 7;
+            b.push(mask);
+            for (bit, v) in [(0, u64::from(p.table)), (1, u64::from(p.page)), (2, u64::from(p.free)), (3, u64::from(p.lps)), (4, u64::from(p.unused)), (5, u64::from(p.lp_dead))] {
+                if mask & (1 << bit) != 0 {
+                    put_varint(&mut b, v);
+                }
+            }
+            if mask & (1 << 6) != 0 {
+                put_dead(&mut b, &p.older);
+            }
+            if mask & (1 << 7) != 0 {
+                put_dead(&mut b, &p.last);
+            }
+            s.pages[i as usize] = p;
+        }
+        let rows: Vec<u32> = s.dirty_rows.drain(..).filter(|&i| self.rows[i as usize] != s.rows[i as usize]).collect();
+        put_varint(&mut b, rows.len() as u64);
+        for i in rows {
+            put_varint(&mut b, u64::from(i));
+            b.extend_from_slice(&self.rows[i as usize].to_le_bytes());
+            s.rows[i as usize] = self.rows[i as usize];
+        }
+        s.page_bits.fill(0);
+        s.row_bits.fill(0);
+        b.push(u8::from(std::mem::take(&mut s.fsm)));
+        if b.last() == Some(&1) {
+            put_fsm(&mut b, &self.fsm);
+        }
+        Some((s.seq, b))
+    }
+
+    /// A record restored from a clean close's (`decode`): its sequence goes on from `last`, as
+    /// `restore`'s does.
+    pub(super) fn continue_from(&mut self, last: u64) {
+        self.sent = Sent { seq: last, full: last, ..Default::default() };
+    }
+
+    /// Part `b` (`take_part`) applied, when it is the next of the sequence (its seq the last
+    /// one's next). None: it isn't, or the bytes aren't a part.
+    fn apply_part(&mut self, b: &[u8]) -> Option<()> {
+        self.alloc();
+        let s = &mut self.sent;
+        if s.pages.len() != self.pages.len() {
+            s.pages = self.pages.clone();
+            s.rows = self.rows.clone();
+        }
+        let mut r = Reader { b, at: 0 };
+        if r.varint()? != s.seq + 1 {
+            return None;
+        }
+        for _ in 0..r.varint()? {
+            let i = usize::try_from(r.varint()?).ok()?;
+            let mut p = *self.pages.get(i)?;
+            let mask = *r.take(1)?.first()?;
+            let mut field = |bit: u8, r: &mut Reader| -> Option<Option<u64>> { Some(if mask & (1 << bit) != 0 { Some(r.varint()?) } else { None }) };
+            if let Some(v) = field(0, &mut r)? {
+                p.table = u32::try_from(v).ok()?;
+            }
+            if let Some(v) = field(1, &mut r)? {
+                p.page = u32::try_from(v).ok()?;
+            }
+            if let Some(v) = field(2, &mut r)? {
+                p.free = u16::try_from(v).ok()?;
+            }
+            if let Some(v) = field(3, &mut r)? {
+                p.lps = u16::try_from(v).ok()?;
+            }
+            if let Some(v) = field(4, &mut r)? {
+                p.unused = u16::try_from(v).ok()?;
+            }
+            if let Some(v) = field(5, &mut r)? {
+                p.lp_dead = u16::try_from(v).ok()?;
+            }
+            if mask & (1 << 6) != 0 {
+                p.older = read_dead(&mut r)?;
+            }
+            if mask & (1 << 7) != 0 {
+                p.last = read_dead(&mut r)?;
+            }
+            self.pages[i] = p;
+            s.pages[i] = p;
+        }
+        for _ in 0..r.varint()? {
+            let i = usize::try_from(r.varint()?).ok()?;
+            let v = u64::from_le_bytes(r.take(8)?.try_into().ok()?);
+            *self.rows.get_mut(i)? = v;
+            s.rows[i] = v;
+        }
+        match *r.take(1)?.first()? {
+            0 => {}
+            1 => self.fsm = read_fsm(&mut r)?,
+            _ => return None,
+        }
+        s.seq += 1;
+        (r.at == b.len()).then_some(())
+    }
+
+    /// Whether parts were written since the last whole record (`encode_full`): a commit that
+    /// deletes estkeep records holding them writes one first.
+    pub(super) fn uncovered(&self) -> bool {
+        self.sent.seq > self.sent.full
+    }
+
+    /// The whole record as the sequence has it now, for the database's key of it: the last
+    /// part's seq it covers, then `encode`'s bytes (none when the record is empty).
+    pub(super) fn encode_full(&mut self) -> Vec<u8> {
+        self.sent.full = self.sent.seq;
+        let mut out = self.sent.seq.to_le_bytes().to_vec();
+        out.extend(self.encode().unwrap_or_default());
+        out
+    }
+
+    /// The record rebuilt after a crash: whole record `full` (`encode_full`; None: none was
+    /// written), then the parts `parts` (seq, bytes) after it, in their sequence. Empty when the
+    /// whole record or a part isn't one, or a part is missing from the sequence. Its sequence
+    /// goes on from `last`, the highest seq any record holds, covered by the whole record
+    /// written at the open (`kept::open`).
+    pub(super) fn restore(full: Option<&[u8]>, mut parts: Vec<(u64, Vec<u8>)>, last: u64) -> Record {
+        let rebuilt = (|| {
+            let mut rec = match full {
+                Some(b) => {
+                    let seq = u64::from_le_bytes(b.get(..8)?.try_into().ok()?);
+                    let mut rec = if b.len() == 8 { Record::default() } else { Record::decode(&b[8..])? };
+                    rec.sent.seq = seq;
+                    rec
+                }
+                None => Record::default(),
+            };
+            parts.retain(|p| p.0 > rec.sent.seq);
+            parts.sort_unstable_by_key(|p| p.0);
+            for (_, b) in &parts {
+                rec.apply_part(b)?;
+            }
+            Some(rec)
+        })();
+        let mut rec = rebuilt.unwrap_or_default();
+        rec.sent = Sent { seq: last, full: last, ..Default::default() };
+        rec
+    }
+
 }
 
 #[cfg(test)]

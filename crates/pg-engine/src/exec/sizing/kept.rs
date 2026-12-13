@@ -142,16 +142,30 @@ pub fn open(db: &Database, reset: &[u32]) -> Result<()> {
     if store.get(PAGES, ts)?.is_some() {
         gone.push((PAGES.to_vec(), None));
     }
-    if !gone.is_empty() {
-        store.commit(gone, |_| Ok(()))?;
-    }
-    {
-        let mut rec = pages.unwrap_or_default();
-        for &oid in reset {
-            rec.forget(oid);
+    // (The pages updates changed: the clean close's record, else after a crash what the
+    // commits wrote of it, `estpages::Record::restore`. Its sequence goes on from the highest
+    // seq any record holds, and a whole record of it now covers them all.)
+    let (full, parts, last, part_keys) = super::estkeep::pages_parts(store, ts)?;
+    let mut rec = match pages {
+        Some(mut r) => {
+            r.continue_from(last);
+            r
         }
-        *db.relfiles.pages.lock() = rec;
+        None if DROP_PAGES.with(std::cell::Cell::get) => {
+            let mut r = super::estpages::Record::default();
+            r.continue_from(last);
+            r
+        }
+        None => super::estpages::Record::restore(full.as_deref(), parts, last),
+    };
+    for &oid in reset {
+        rec.forget(oid);
     }
+    let _ = rec.take_part();
+    gone.push((super::estkeep::PAGES_FULL.to_vec(), Some(bytes::Bytes::from(rec.encode_full()))));
+    gone.extend(part_keys.into_iter().map(|k| (k, None)));
+    store.commit(gone, |_| Ok(()))?;
+    *db.relfiles.pages.lock() = rec;
     for shard in db.relfiles.all() {
         let mut rf = shard.write();
         rf.kept.clear();
