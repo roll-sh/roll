@@ -1959,7 +1959,7 @@ to three dots had taken the interdiff (two dots) from MCP's `compare` and review
   branch, says an ambiguous prefix in place, and offers the other way round when head has nothing.
   A tag on the branches page links what landed since it (its full name where a branch shares it).
 
-## Browsing, the eighteenth review's fixes (#BROWSE2)
+## Browsing, the eighteenth review's fixes (#2687)
 
 - `?blame=1` opens a file in its code view, where blame is: a shared link to a markdown file's blame
   and "Blame before" on one opened the preview, which has none. "Blame before" keeps the reader's
