@@ -149,3 +149,16 @@ it("renames a file", async () => {
   expect(JSON.parse(String(init?.body))).toEqual({ name: "tool.zip" });
   fetched.mockRestore();
 });
+
+/** A release of a tag there is already (GitHub's tag picker): offered as you type, and no branch
+ *  to make it at, since it stays where it is. */
+it("offers the tags there are, and asks where only for a new one", () => {
+  render(<ReleaseForm repo="acme/x" defaultBranch="main" branches={["main", "dev"]} tags={["v1.0.0", "v1.1.0"]} onCancel={() => {}} onSaved={() => {}} />);
+  const tag = screen.getByRole("combobox", { name: "Tag" });
+  const options = [...document.querySelectorAll(`#${CSS.escape(tag.getAttribute("list") ?? "")} option`)].map((o) => o.getAttribute("value"));
+  expect(options).toEqual(["v1.0.0", "v1.1.0"]);
+  fireEvent.change(tag, { target: { value: "v1.1.0" } });
+  expect(screen.queryByRole("combobox", { name: "Made at, when new" })).toBeNull();
+  fireEvent.change(tag, { target: { value: "v2.0.0" } });
+  expect(screen.getByRole("combobox", { name: "Made at, when new" })).toBeInTheDocument();
+});

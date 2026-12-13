@@ -1813,12 +1813,22 @@ an empty or short inbox, whatever was behind them.
   list, from an index on owner and repo), and reads only rows in those. Rows in a repo they left
   are never read, so no number of them hides the rest.
 
+## Picking a tag for a release (#TAG_PICKER)
+
+GitHub's release form picks an existing tag or makes a new one. roll's tag field was free text:
+nothing showed which tags there were, and "Made at, when new" asked where to make a tag that
+already existed (it stays where it is).
+
+- The tag field offers the repo's tags as you type, and still takes a new name.
+- "Made at, when new" shows only for a tag that doesn't exist yet.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The twelfth review's rest**, most harmful first:
-   - Completeness: a tag picker; cards for scripts Geist lacks.
+   - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
+     draw as boxes.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
    operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),

@@ -338,6 +338,7 @@ export function ReleaseForm({
   release,
   initialTag = "",
   branches = [],
+  tags = [],
   defaultBranch = "",
   onCancel,
   onSaved,
@@ -347,6 +348,8 @@ export function ReleaseForm({
   initialTag?: string;
   /** Where a new tag can be made. */
   branches?: string[];
+  /** The tags there are: offered as you type one (a release of one keeps it where it is). */
+  tags?: string[];
   defaultBranch?: string;
   onCancel: () => void;
   onSaved: (r: Release) => void;
@@ -412,13 +415,21 @@ export function ReleaseForm({
             value={draft.tag}
             onChange={(e) => set({ tag: e.target.value })}
             placeholder="v1.0.0"
+            list={!release && tags.length ? `release-tags-${repo}` : undefined}
             disabled={!!release}
             required
             autoFocus={!release && !initialTag}
             spellCheck={false}
           />
         </label>
-        {!release && branches.length > 0 && (
+        {!release && tags.length > 0 && (
+          <datalist id={`release-tags-${repo}`}>
+            {tags.map((t) => (
+              <option key={t} value={t} />
+            ))}
+          </datalist>
+        )}
+        {!release && branches.length > 0 && !tags.includes(draft.tag.trim()) && (
           <label className="flex min-w-40 flex-col gap-1 text-[12px] text-muted">
             Made at, when new
             <select className={input} value={draft.target} onChange={(e) => set({ target: e.target.value })}>
