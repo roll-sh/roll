@@ -1979,6 +1979,12 @@ to three dots had taken the interdiff (two dots) from MCP's `compare` and review
 - A Diff link gives the whole compare as one unified diff (the API's `?format=diff`), and a
   branch with an open change links to it (pushing a branch opens one).
 
+## A release links what changed since the one before (#2691)
+
+- Each published release links "Changes since v1.2": a compare from the release made before it
+  (the next card on the list; a release's own page asks for it after it shows). Three dots, so a
+  release on a maintenance branch shows what it did since it left, not the main line's work.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -1988,8 +1994,7 @@ Ranked by what a person notices first. The top item is in progress.
    - Blame's way back ends at a rename (`before` is null where the file had another name) and leads
      to a "binary" page when the older file was.
    - Go to line has no button (touch, discoverability).
-   - Compare: no way in from a changeset or a release ("since the previous tag"); the list is
-     first-parent only (a merge of 40 reads as one); the branches page has no ahead and behind (a
+   - Compare: the list is first-parent only (a merge of 40 reads as one); the branches page has no ahead and behind (a
      walk per branch: wants a cached count).
 2. **The seventeenth review's rest**, most harmful first:
    - A large text file renders every row (up to 50,000) and re-maps them on each selection step:
