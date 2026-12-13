@@ -1908,12 +1908,22 @@ a branch would bring before opening a change, as GitHub's Compare page shows.
   `git diff base...head` and GitHub do) and names it (`merge_base`); with no common history it's
   base's tree, said on the page.
 
+## Blame goes back, and has an address (#BLAME)
+
+Blame named who last changed each line and stopped there: a line touched by a reformat couldn't be
+followed to the change before it, and blame couldn't be linked to or survive a reload.
+
+- Each run in the gutter has a link to the file's blame just before its changeset (its first
+  parent, from the API's new `before`; none where the changeset added the file, so it never leads
+  to a missing file).
+- Blame is in the address (`?blame=1`, GitHub's blame page): a link or a reload opens it on, and
+  switching it (button or `b`) updates the address in place, keeping the selected lines.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The seventeenth review's rest**, most harmful first:
-   - Blame has no link to the line's previous revision and no address of its own (`?blame=1`).
    - No go-to-line (`l`, or `path:123` in the finder).
    - Every line number is a tab stop (3,000 of them on a long file) and the selection's bar comes
      after the table: a roving tab stop, and the bar first.

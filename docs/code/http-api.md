@@ -299,8 +299,9 @@ GET /readme/{rev}?path= → {path, html /* rendered GitHub-flavoured markdown, s
 GET /log?rev=&path=&limit=&cursor= → {items: ChangesetSummary[], cursor: string | null}
 GET /blame/{rev}/{*path} → {rev /* as asked */, changeset /* resolved */, path, lines, complete: bool, binary: bool,
       ranges: [{start, end /* 1-based, inclusive */, changeset, git_commit: sha | null, author: {name, email, time},
-                time, message /* first line */}]}
-      first-parent history (`git blame --first-parent`); `complete: false` when the walk stopped early (2,000
+                time, message /* first line */, before: id | null}]}
+      first-parent history (`git blame --first-parent`); `before` is the range's changeset's first parent when
+      the file was there (blame it to see the lines before that change; null where the changeset added the file); `complete: false` when the walk stopped early (2,000
       changesets touching the file), with the remaining lines given to the oldest changeset reached; binary
       files and files over 1 MiB come back `binary: true` with no ranges; 404 for a missing file or revision.
 GET /changesets/{id} → Changeset
