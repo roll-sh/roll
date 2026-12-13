@@ -924,6 +924,13 @@ errors included), 2 a conflict to rebase, 3 `work claim` with nothing to claim.
 | `roll code thread apply` | latest suggestion, `--comment`; unknown comment exit 1 | `roll-cli/tests/code.rs::reviews_threads_and_review_apps`, `roll-cli/tests/code.rs::reviewer_webhook_and_thread_edges` |
 | `roll code review-settings` | show, `--set`; invalid and malformed exit 1 | `roll-cli/tests/code.rs::reviews_threads_and_review_apps`, `roll-cli/tests/code.rs::reviewer_webhook_and_thread_edges` |
 | `roll code review-apps list` | lists; unknown owner exit 1 | `roll-cli/tests/code.rs::reviews_threads_and_review_apps`, `roll-cli/tests/code.rs::reviewer_webhook_and_thread_edges` |
+| `roll code release list` | tag, title, state (latest, draft, prerelease), files, when | `roll-cli/tests/code.rs::releases_and_their_files` |
+| `roll code release view` | by tag or `latest`, notes, each file with its size, downloads and SHA-256; an unknown tag exits 1 | `roll-cli/tests/code.rs::releases_and_their_files` |
+| `roll code release create` | title, notes (`-n`, `-F` file or stdin), target, draft, prerelease, with files (one in parts past the part size) | `roll-cli/tests/code.rs::releases_and_their_files` |
+| `roll code release upload` | files to a release by tag; past 64 MiB in parts (`ROLL_CODE_PART_BYTES` in tests), a part sent again twice when roll can't be reached, a failed one deleted | `roll-cli/tests/code.rs::releases_and_their_files` |
+| `roll code release download` | the latest or a tag, `--pattern` (`*`), `-D` dir; each checked against its SHA-256 and renamed into place only then; never over a file without `--clobber`; nothing matching exits 1 | `roll-cli/tests/code.rs::releases_and_their_files` |
+| `roll code release delete` | asks (exit 1 without a terminal), `--yes`; the tag stays | `roll-cli/tests/code.rs::releases_and_their_files` |
+| `roll code release delete-file` | one file by name | `roll-cli/tests/code.rs::releases_and_their_files` |
 | `roll code review-apps create` | `--event`, `--repo`, `--required`; bad event exit 1 | `roll-cli/tests/code.rs::reviews_threads_and_review_apps`, `roll-cli/tests/code.rs::reviewer_webhook_and_thread_edges` |
 | `roll code review-apps show` | unknown exit 1 | `roll-cli/tests/code.rs::reviews_threads_and_review_apps`, `roll-cli/tests/code.rs::reviewer_webhook_and_thread_edges` |
 | `roll code review-apps update` | `--required`, `--event`, `--active`, `--url`, `--repo` | `roll-cli/tests/code.rs::reviews_threads_and_review_apps`, `roll-cli/tests/code.rs::reviewer_webhook_and_thread_edges` |
