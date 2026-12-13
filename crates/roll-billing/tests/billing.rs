@@ -306,6 +306,7 @@ impl World {
                 handle: "ada".into(),
                 admin: false,
                 code_owner: None,
+                fresh_until: 0,
                 session: "ses_1".into(),
             });
         }

@@ -1,4 +1,5 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
+import * as router from "@tanstack/react-router";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Blame } from "@/lib/code-api";
@@ -21,7 +22,7 @@ function threeRuns(over: Partial<Blame> = {}): Blame {
   return blame({
     lines: 6,
     ranges: [
-      blameRange({ changeset: "cs_bbbbbbbbbbbbbbbb", start: 3, end: 3, author: { name: "grace", email: "g@x.dev", time: t - 2 * DAY }, time: t - 2 * DAY, message: "Tune gamma\n\nbody" }),
+      blameRange({ changeset: "cs_bbbbbbbbbbbbbbbb", start: 3, end: 3, author: { name: "grace", email: "g@x.dev", time: t - 2 * DAY }, time: t - 2 * DAY, message: "Tune gamma\n\nbody", before: "cs_parent" }),
       blameRange({ changeset: "cs_aaaaaaaaaaaaaaaa", start: 1, end: 2, author: { name: "ada", email: "a@x.dev", time: t - 3 * DAY }, time: t - 3 * DAY, message: "Start" }),
       blameRange({ changeset: "cs_aaaaaaaaaaaaaaaa", start: 4, end: 5, author: { name: "ada", email: "a@x.dev", time: t - 3 * DAY }, time: t - 3 * DAY, message: "Start" }),
     ],
@@ -68,14 +69,17 @@ describe("CodeLines: the blame gutter", () => {
       "",
       "", // line 6: no range covers it
     ]);
-    // One link per run, to its changeset, titled with the message's first line and the author.
+    // One link per run, to its changeset, titled with the message's first line and the author; and
+    // where the file was there before it, a link to its blame just before (cs_a added the file).
     const links = cells.flatMap((td) => [...td.querySelectorAll("a")]);
     expect(links.map((a) => a.getAttribute("href"))).toEqual([
       "/acme/web/changeset/cs_aaaaaaaaaaaaaaaa",
       "/acme/web/changeset/cs_bbbbbbbbbbbbbbbb",
+      "/acme/web/blob/cs_parent/src/app.ts?blame=1",
       "/acme/web/changeset/cs_aaaaaaaaaaaaaaaa",
     ]);
     expect(links[1]).toHaveAttribute("title", "Tune gamma\ngrace · cs_bbbbbbbbbbbb");
+    expect(links[2]).toHaveAccessibleName("Blame before cs_bbbbbbbbbbbb");
     // Runs alternate bands and get a divider (but not above the first line).
     expect(cells.map((td) => td.hasAttribute("data-band"))).toEqual([false, false, true, false, false, true]);
     expect(cells.map((td) => td.hasAttribute("data-run"))).toEqual([false, false, true, true, false, true]);
@@ -84,6 +88,17 @@ describe("CodeLines: the blame gutter", () => {
     expect(screen.queryByText(/History is long|binary files/)).toBeNull();
   });
 
+  it("opens on from an address with ?blame=1", async () => {
+    vi.spyOn(router, "useLocation").mockImplementation(((o?: { select?: (l: object) => unknown }) => {
+      const l = { pathname: "/acme/web/blob/main/src/app.ts", search: { blame: "1" }, hash: "" };
+      return o?.select ? o.select(l) : l;
+    }) as typeof router.useLocation);
+    api.blame.mockResolvedValue(threeRuns());
+    render(<CodeLines tokens={null} text={TEXT} permalink={null} blame={SRC} />);
+    expect(screen.getByRole("button", { name: /Blame/ })).toHaveAttribute("aria-pressed", "true");
+    await waitFor(() => expect(gutter()[0].textContent).toBe("cs_aaaaaaaaaaaaada3d ago"));
+    vi.restoreAllMocks();
+  });
 });
 
 describe("CodeLines: selecting lines", () => {
@@ -111,5 +126,38 @@ describe("CodeLines: selecting lines", () => {
     await u.keyboard("{Escape}");
     expect(window.location.hash).toBe("");
     expect(screen.queryByRole("toolbar", { name: "Selected lines" })).toBeNull();
+  });
+
+  it("makes the numbers one tab stop the arrows move along, shift extending the selection", async () => {
+    const u = userEvent.setup();
+    render(<CodeLines tokens={null} text={TEXT} permalink={null} />);
+    const number = (n: number) => lineCell(n).querySelector<HTMLElement>("td[data-n] a")!;
+    expect([1, 2, 3, 4, 5, 6].filter((n) => number(n).tabIndex === 0)).toEqual([1]);
+    number(1).focus();
+    await u.keyboard("{ArrowDown}{ArrowDown}");
+    expect(number(3)).toHaveFocus();
+    expect(window.location.hash).toBe("");
+    await u.keyboard("{Shift>}{ArrowDown}{ArrowDown}{/Shift}");
+    expect(number(5)).toHaveFocus();
+    expect(window.location.hash).toBe("#L3-L5");
+    await u.keyboard("{End}");
+    expect(number(6)).toHaveFocus();
+    expect([1, 2, 3, 4, 5, 6].filter((n) => number(n).tabIndex === 0)).toEqual([6]);
+    // The selection's bar comes before the lines for Tab.
+    const bar = screen.getByRole("toolbar", { name: "Selected lines" });
+    expect(bar.compareDocumentPosition(number(1)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("goes to the line or range asked for with l, and the keyboard goes on from there", async () => {
+    const u = userEvent.setup();
+    render(<CodeLines tokens={null} text={TEXT} permalink={null} />);
+    await u.keyboard("l");
+    const box = screen.getByRole("textbox", { name: "Line, 1 to 6" });
+    expect(box).toHaveFocus();
+    await u.type(box, "5-3{Enter}");
+    expect(window.location.hash).toBe("#L3-L5");
+    expect(screen.queryByRole("dialog", { name: "Go to line" })).toBeNull();
+    expect(lineCell(3).querySelector("td[data-n] a")).toHaveFocus();
+    expect([2, 3, 4, 5, 6].map((n) => lineCell(n).hasAttribute("data-selected"))).toEqual([false, true, true, true, false]);
   });
 });

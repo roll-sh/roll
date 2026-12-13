@@ -733,20 +733,20 @@ impl Accounts {
         let now = self.db.now_ms()?;
         let row = self.db.read(|c| {
             c.query_row(
-                "SELECT s.id, s.user_id, s.level, s.seen_at, s.expires_at, u.handle, u.admin, u.disabled, u.code_owner_id, s.created_at, u.email
+                "SELECT s.id, s.user_id, s.level, s.seen_at, s.expires_at, u.handle, u.admin, u.disabled, u.code_owner_id, s.created_at, u.email, COALESCE(s.verified_at, s.created_at)
                  FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?",
                 [hash.as_str()],
                 |r| {
                     Ok((
                         (r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?),
-                        (r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(9)?),
+                        (r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(9)?, r.get::<_, i64>(11)?),
                         (r.get::<_, String>(5)?, r.get::<_, bool>(6)?, r.get::<_, bool>(7)?, r.get::<_, Option<String>>(8)?, r.get::<_, String>(10)?),
                     ))
                 },
             )
             .optional()
         })?;
-        let Some(((id, user, level), (seen_at, expires_at, created_at), (handle, admin, disabled, code_owner, email))) = row else { return Ok(None) };
+        let Some(((id, user, level), (seen_at, expires_at, created_at, proved_at), (handle, admin, disabled, code_owner, email))) = row else { return Ok(None) };
         // An address outside the allowed domains is as a disabled account while the list stands.
         let disabled = disabled || !self.domain_policy()?.allows(&email);
         let full = level == "full";
@@ -765,7 +765,10 @@ impl Accounts {
                 c.execute("UPDATE users SET last_active_at = ? WHERE id = ?", params![now, user])
             })?;
         }
-        Ok(Some(roll_auth::Session::Full(roll_auth::SignedIn { user, handle, admin, code_owner, session: id })))
+        // Sudo mode's window, read with the session (as `fresh_until` in sudo.rs decides it):
+        // products that ask for a recent proof (roll secrets' step-up) read it from here.
+        let fresh_until = proved_at + self.sudo_ms();
+        Ok(Some(roll_auth::Session::Full(roll_auth::SignedIn { user, handle, admin, code_owner, fresh_until, session: id })))
     }
 
     /// Whether session `id` (`ses_…`, not its token) still signs `user` in, as [`Accounts::resolve`]
@@ -808,7 +811,7 @@ impl Accounts {
         if !self.domain_policy()?.allows(&email) {
             return Ok(None);
         }
-        Ok(Some(roll_auth::SignedIn { user: user.to_string(), handle, admin, code_owner, session: String::new() }))
+        Ok(Some(roll_auth::SignedIn { user: user.to_string(), handle, admin, code_owner, fresh_until: 0, session: String::new() }))
     }
 
     /// A new session for `user`: full, or owing a second factor when they have one on. Refused

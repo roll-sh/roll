@@ -9181,6 +9181,47 @@ no way for an elevation to approve its own escalations. These are Infisical's ac
 Akeyless's and Vault's control groups' defaults, or stricter. Each one can be loosened later
 without a migration.
 
+### Step-up
+
+A protected environment's protection can ask a signed-in person's session for a **recent sign-in**
+before the riskiest things, as AWS's `aws:MultiFactorAuthAge`, Vault's step-up MFA on paths and
+GitHub's sudo mode do: `PUT …/environments/{env}/policy {"protected": true, "step_up": true}`
+(absent keeps it; off by default, so nothing changes for an existing project; `roll secrets envs
+protect production --step-up`, the environment's "Recent sign-in" switch in the dashboard). Recent
+is roll accounts' sudo mode (docs/accounts.md, "Sudo mode"): the session's sign-in, or a
+confirmation since with a passkey, an authenticator app or an email code, in the last two hours.
+rolld's gate resolves the session on every request and carries until when it's fresh
+(`roll_auth::SignedIn::fresh_until`); nothing caches it. roll secrets' policy's
+`step_up_protected` ("Guardrails") asks it of every protected environment.
+
+- **What asks for it there:** every reveal (a value, a folder's values, a version's, a TOTP code,
+  a resolve, a diff, a change request's values, a share made from it, an export, a promote or a
+  reference reading from it, and a value another folder imports from it); a backup of the project
+  and anything else that reveals over the whole project (a transit key's decrypt and data keys, an
+  SSH user certificate, a whole-project share), when any of its environments asks; applying a
+  change request or a rollback without approval; purging a key's history; deleting the
+  environment; a workload identity's rules that would reveal there; and turning step-up off or
+  unprotecting the environment, so a stale cookie can't loosen it first. roll-access asks roll
+  secrets before a session changes a token's rules, lifetime or `ask_otherwise`, consents to a
+  connection (a device's too) or approves an OAuth step-up whose rules could reveal there
+  (`Access::step_up_for`, answering 403 `reauth_required` as making a token does: making one from a
+  session asks for a recent sign-in whatever its rules).
+- **Who it asks:** a person's session, theirs or an admin account's (which acts as the operator).
+  Never anything without a session: the operator's token, a roll-access token (`rlt_…`, a project's
+  token, `roll login`'s connection), a workload identity's login, roll's runtimes. A token was
+  made or widened from a fresh session (above), and an `ask` on a protected environment already
+  takes a fresh second factor from whoever approves it (docs/permissions.md, "A fresh second
+  factor").
+- **The refusal:** 403 `step_up_required`, saying what was asked and to confirm it's them
+  (`GET /v1/accounts/me/reauth` says how); never a value. The dashboard opens its "Confirm it's
+  you" dialog and runs the call once more when it's confirmed (`withReauth` in `lib/reauth.ts`,
+  which every secrets call goes through). The CLI says to do it in the dashboard: roll has no
+  reauth in the CLI, and the CLI's own login isn't asked.
+- Setting it takes what setting the protection takes (a standing admin's session, or the
+  operator), is audited with it (`environment.policy`, "step-up on" or "step-up off"), comes back
+  with a restore, and under `step_up_protected` it can't be turned off (403 naming the policy).
+  `Environment.step_up` says whether it's asked there now, by the protection or the policy.
+
 ### Guardrails
 
 Every floor above is a project's own, and each project's admin can lower it. **Guardrails** are
@@ -9223,6 +9264,9 @@ replaces it, and a floor left out has none:
 - `no_breakglass: true`: no project lets a push past its pre-receive hooks ("On the git server: a
   pre-receive hook"). Setting a project's `breakglass` list to anyone is refused, and so is every
   `git push -o breakglass` (audited), whatever a list made before the policy says.
+- `step_up_protected: true`: every protected environment asks a person's session for a recent
+  sign-in, as its protection's `step_up` does ("Step-up"); a protection can't turn it off.
+  Turning the floor off asks the session that does it for a recent sign-in too.
 
 Each write the policy covers reads it in its own transaction, on the request as parsed. A write
 that would go, or stay, below a floor answers 403 naming the policy and the floor: `roll secrets'
@@ -9673,7 +9717,9 @@ with signed digests, so such a change shows:
 
 ## HTTP API
 
-Bodies are JSON and every error is `{"error": string, "code"?: string}`. Paths below are under
+Bodies are JSON and every error is `{"error": string, "code"?: string}`. A signed-in session that
+hasn't confirmed it's them lately gets 403 `step_up_required` from any route below that reveals,
+backs up, bypasses, purges or deletes where an environment asks for it ("Step-up"). Paths below are under
 `/v1/secrets/projects/{project}`. `{env}` is an environment slug, `{key}` a secret key, and the folder
 is the `path` query parameter (default `/`). `{project}` is a workspace project id; a project that
 isn't in the workspace is 404.
@@ -9695,7 +9741,7 @@ isn't in the workspace is 404.
 | `DELETE /environments/{env}?confirm=` | | 204 for an ephemeral one; 200 `{environment, deleted_at, purge_at}` for a standard one, kept for the window; 202 `{request}` when its policy asks for approvals (409 `confirm_required`, naming what breaks, until `confirm` repeats the slug of a protected or referenced one) |
 | `GET /environments/{env}/deletion` | | `{environment, secrets, window_days, confirm, needs_request, approvals, breaks: {project?, environment, path, key?, via: "reference" \| "import" \| "service" \| "sandbox" \| "sync" \| "identity" \| "token", name?, id?}[]}` (`delete`; `name`: the service, sandbox, identity or token's, or a sync's `kind target`; an identity's or token's `name` and `id` only for a project admin) |
 | `POST /environments/{env}/recover` | | `{project, environment, recovered_at, rotated, rotation_failed: string[]}`: a deleted environment back within its window (`admin`; audited as `environment.recover`) |
-| `PUT /environments/{env}/policy` | `{protected, approvals?, approvers?, notify_url?, approval_ttl_days?, bypass?}` | `Environment` (`approval_ttl_days` 1–30; `bypass` people, `group:<id>` or `role:X`, at most 50. Both kept when absent, as `notify_url` is; `null` resets them: 7 days, the standing admins. A standing admin's signed-in session or the operator; any other token, or a call through roll's MCP server, 403 `needs_session`) |
+| `PUT /environments/{env}/policy` | `{protected, approvals?, approvers?, notify_url?, approval_ttl_days?, bypass?, step_up?}` | `Environment` (`approval_ttl_days` 1–30; `bypass` people, `group:<id>` or `role:X`, at most 50. Both kept when absent, as `notify_url` is; `null` resets them: 7 days, the standing admins. `step_up` ("Step-up"): kept when absent, only with `protected` (400 otherwise; unprotecting ends it), 403 naming the policy when it's off under `step_up_protected`; turning it off or unprotecting where it's asked is 403 `step_up_required` for a stale session. A standing admin's signed-in session or the operator; any other token, or a call through roll's MCP server, 403 `needs_session`) |
 | `GET /environments/{env}/folder-policies` | | `FolderPolicy[]` |
 | `PUT /environments/{env}/folder-policies?path=` | `{approvals?, approvers?, approval_ttl_days?}` | `FolderPolicy` (`admin`: a standing admin's signed-in session or the operator, any other token or a call through roll's MCP server 403 `needs_session`; `approval_ttl_days` 1–30, kept when absent, 7 for a new policy) |
 | `DELETE /environments/{env}/folder-policies?path=` | | 204; 404 when the folder has none (`admin`, as `PUT`) |
@@ -9873,9 +9919,9 @@ isn't in the workspace is 404.
 | `DELETE /github-apps/{id}` | | 204; 409 while a key links to it or a lease holds a token (`admin`) |
 | `GET /v1/secrets/oidc/.well-known/openid-configuration` | | roll's issuer's discovery document (public) |
 | `GET /v1/secrets/oidc/jwks` | | roll's issuer's public keys (public; served without clouds too, for the audit log's legacy digests): the key signing, the next one before it signs, the one it replaced until that one's tokens expire |
-| `GET /v1/secrets/policy` | | `Guardrails` (the operator's, or an admin account's): `{production_approvals: number \| null, leaks_rotate: "managed" \| null, sync_kinds: string[] \| null, no_stored_cloud_keys: boolean, max_token_days: number \| null, no_breakglass: boolean, updated_at: number \| null, updated_by: string \| null}` ("Guardrails") |
+| `GET /v1/secrets/policy` | | `Guardrails` (the operator's, or an admin account's): `{production_approvals: number \| null, leaks_rotate: "managed" \| null, sync_kinds: string[] \| null, no_stored_cloud_keys: boolean, max_token_days: number \| null, no_breakglass: boolean, step_up_protected: boolean, updated_at: number \| null, updated_by: string \| null}` ("Guardrails") |
 | `GET /v1/secrets/policy/report` | | `{policy: Guardrails, projects: [{project, project_name, findings: Finding[]}], grants: [{id, name, kind: "token" \| "oauth", user: string \| null, created_at, expires_at: number \| null}]}` (the operator's, or an admin account's): each project below a floor (its `off_policy` findings), and grants with a secrets rule that outlive `max_token_days` ("Guardrails") |
-| `PUT /v1/secrets/policy` | `{production_approvals?, leaks_rotate?, sync_kinds?, no_stored_cloud_keys?, max_token_days?, no_breakglass?}` | `Guardrails` (the operator's, or an admin account's): replaces the policy, a field left out having no floor; 400 for an unknown sync kind or a number out of range; audited in every project as `policy.set`. A write below a floor anywhere else answers 403 naming it |
+| `PUT /v1/secrets/policy` | `{production_approvals?, leaks_rotate?, sync_kinds?, no_stored_cloud_keys?, max_token_days?, no_breakglass?, step_up_protected?}` | `Guardrails` (the operator's, or an admin account's): replaces the policy, a field left out having no floor; 400 for an unknown sync kind or a number out of range; audited in every project as `policy.set`. A write below a floor anywhere else answers 403 naming it |
 | `POST /v1/secrets/issuer/rotate` | `{now?, retire?}` | `{kid, signs_from, pulled}` (the operator's): the next issuer key, published now, signing two days later; the one already waiting, if any. `{now: true, retire: kid}` (both or neither): a new key signs now and `kid` leaves the JWKS at once (`pulled`), and the digest keys' `legacy` list. A `kid` the schedule retired already is only pulled (`kid` and `signs_from` null): off the `legacy` list. 404 for a kid that isn't roll's, 409 for one pulled already |
 | `GET /v1/secrets/audit/jwks` | | `{keys, legacy, pulled}` (public): the audit log's digest keys (Ed25519 JWKs, retired ones too, never pulled ones), the issuer keys whose legacy digests count (RSA JWKs), and `[{kid, pulled_at}]` for keys pulled in an emergency, either kind. What `audit verify --file` takes |
 | `POST /v1/secrets/audit/key/rotate` | `{now?, retire?}` | `{kid, pulled, signed}` (the operator's): a new digest key signs now and the previous one retires. `{now: true, retire: kid}` (both or neither): `kid` is pulled too, and every project's chain is signed under the new key before the answer (`signed`, how many); 404 for a kid not roll's or pulled already |

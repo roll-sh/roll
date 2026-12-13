@@ -1090,6 +1090,18 @@ impl Secrets {
             let env = envs::by_slug(c, project, slug)?;
             view_in(c, &env, path, owner, &through, pass, caller.grants.untrusted(), ROW_COLUMNS, only, 0, &mut HashSet::new(), &dead)
         })?;
+        // Every value a reveal hands out comes from here: a session's step-up is asked of the
+        // folder's environment and of each one a value shows through from (an import, the base,
+        // another project's share, a reference's folder), so none reveals a guarded value.
+        if action == Action::Reveal {
+            caller.need_fresh(project, Some(slug), "revealing values")?;
+            let mut from: Vec<(&str, &str)> = entries.iter().map(|e| (e.row.project_id.as_str(), e.env.as_str())).filter(|&(p, e)| (p, e) != (project, slug)).collect();
+            from.sort_unstable();
+            from.dedup();
+            for (p, e) in from {
+                caller.need_fresh(p, Some(e), "revealing values that come from another environment")?;
+            }
+        }
         if !caller.grants.limits_keys() {
             return Ok(entries);
         }

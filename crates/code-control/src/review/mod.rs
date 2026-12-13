@@ -503,6 +503,13 @@ impl Code {
     /// `Config::merge_base_walk` of the branch's own commits ([`MergeBase::TooFar`] past that).
     pub fn merge_base_of(&self, r: &RepoRow, head: &ChangesetId) -> Result<MergeBase> {
         let Some(main) = self.head(r)? else { return Ok(MergeBase::Unrelated) };
+        self.merge_base_with(r, &main, head)
+    }
+
+    /// Where `head` left `main` (any revision; [`Code::merge_base_of`] takes the default branch's
+    /// head), walking at most `Config::merge_base_walk` of `head`'s own commits.
+    pub fn merge_base_with(&self, r: &RepoRow, main: &ChangesetId, head: &ChangesetId) -> Result<MergeBase> {
+        let main = *main;
         // Every path back from `head`, stopping at the first commit on each that the default
         // branch has: those are the candidates, the rest are the branch's own.
         // Only the branch's own count towards the walk; the candidates are at most their parents.
