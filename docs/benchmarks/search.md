@@ -1049,20 +1049,25 @@ arm passes `--merge-threads 0`: the node lends no merge thread, so the shard mer
 thread only, at nice 10, while three writes run. The harness records each sample's
 `is_throttled` and `throttle_time_in_millis` since this change; a second loop read `_stats` once
 a second. Code `6ba3e02c6e`, release build. One run of the default budget and two of the starved
-one, each about 80 s:
+one, each about 80 s. "Throttled, of 60 s" is how far `throttle_time_in_millis` moved between
+the once-a-second reads inside the flood; the rates by second are from the same reads:
 
 | run | flood docs/s | throttled, of 60 s | first throttled | throttle periods | docs/s in throttled / unthrottled seconds | segments (flood) | after the flood | t1's top-10 p50 / p99 ms | foreign | load |
 | --- | ---: | ---: | ---: | ---: | --- | --- | --- | --- | ---: | --- |
-| starved 1 | 63,407 | 37.9 s | at 20.3 s | 6 | 54,700 / 78,300 | 38-108 | off 3.4 s after; 41.1 s in all | 14.7 / 72.5 | **2.70** | 35-38 |
-| starved 2 | 74,752 | 34.8 s | at 18.6 s | 20 | 62,200 / 87,800 | 23-115 | still on 5 s after; 39.8 s by then | 12.4 / 79.4 | **1.98** | 29-37 |
+| starved 1 | 63,407 | 37.0 s | at 20.3 s | 6 | 54,700 / 78,300 | 38-108 | off 3.4 s after; 41.1 s in all | 14.7 / 72.5 | **2.70** | 35-38 |
+| starved 2 | 74,752 | 34.2 s | at 18.6 s | 20 | 62,200 / 87,800 | 23-115 | still on 5 s after; 39.8 s by then | 12.4 / 79.4 | **1.98** | 29-37 |
 | default budget | 81,752 | 0.9 s | (two short periods) | 2 | - / 82,700 | 24-90 | off; 0.9 s in all | 12.9 / 49.4 | 0.54 | 29-43 |
 
 - **It engages when merges starve.** On one merge thread the shard's segments grew by 3.5-4.2 a
   second (13 to 80 in 19 s, 2 to 78 in 18 s). After 19-20 s more than `max_merge_count` (9)
-  merges were in flight and the throttle came on, for 35-38 s of the 40 that were left.
+  merges were in flight and the throttle came on, for 34-37 s of the 40 that were left.
 - **What it does.** Writes run one at a time: 54,700-62,200 docs/s in the seconds that were
   throttled throughout, against 78,300-87,800 in the same run's unthrottled seconds, about 30%
-  less. The segment count stopped climbing: it stayed between 77 and 118 for those 40 s. It
+  less. That is an upper bound on the throttle's own cost: the unthrottled seconds are the
+  first 18-20 s of each flood, at 13-80 segments, and the throttled ones the rest, at 77-118,
+  so the 30% is the throttle and the pile-up together. The default run, never throttled then,
+  also fell to 44,000-66,000 docs/s in the seconds it had 69-86 segments, against its 82,700.
+  The segment count stopped climbing: it stayed between 77 and 118 for those 40 s. It
   didn't come down during the flood, though: one writer still outruns one merge thread (which
   keeps up at 20,000 docs/s: the summary table's "sustained indexing"), so the throttle bounds
   the pile-up and doesn't end it.

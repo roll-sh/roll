@@ -1857,7 +1857,7 @@ error, and the dashboard said the upload failed.
   with the same key answers the file it stored. The dashboard and `roll code release` both send one.
   (Parts were safe to send again already: a part sent again replaces itself.)
 
-## The tag picker leaves out released tags (#TAG_RELEASED)
+## The tag picker leaves out released tags (#2663)
 
 The tag field offered every tag, including those with a release already; picking one was a 409
 `release_exists` on save. It now leaves out the tags of the newest hundred releases.

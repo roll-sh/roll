@@ -698,6 +698,7 @@ impl Db {
             crate::trackers::SCHEMA,
             crate::profile::SCHEMA,
             crate::stars::SCHEMA,
+            crate::reads::SCHEMA,
             crate::inbox::SCHEMA,
             crate::reactions::SCHEMA,
             crate::releases::SCHEMA,
@@ -1198,6 +1199,7 @@ impl Db {
             c.execute("DELETE FROM ci_results WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM ci_history WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM ci_counters WHERE repo_id = ?", [id])?;
+            c.execute("DELETE FROM repo_summaries WHERE repo_id = ?", [id])?;
             crate::ci_runners::store::forget_repo(c, id)?;
             Db::delete_repo_ci_runs(c, id)?;
             c.execute("DELETE FROM reviews WHERE repo_id = ?", [id])?;
