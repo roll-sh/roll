@@ -34,9 +34,10 @@ GET /v1/code → {storage, git_url /* the base of clone URLs: the web app's addr
                 reseal: {key /* the current deployment key's id: a hash, never the key */,
                          resealed: "all" | number | null, unopened: number, finished_at: number | null}:
                 after a key rotation (docs/secrets.md, "Key rotation") what roll code keeps sealed is
-                sealed again with the new key (`src/reseal.rs`); "all" once a pass under the current key
-                finished with every value opened, so roll code no longer needs the previous key; else how
-                many it sealed again so far. `unopened`: values no key opens (a key dropped too soon).
+                sealed again with the new key (`src/reseal.rs`): its database's, and what the sandbox
+                backend keeps outside it (Fargate's kept envs in S3); "all" once a pass under the current
+                key finished over both with every value opened, so roll code no longer needs the previous
+                key; else how many it sealed again so far. `unopened`: values no key opens (a key dropped too soon).
                 null without ROLL_SECRET_KEY.
 
 GET /v1/code/names/{owner}/{repo} → same shape, for a repo name within an owner
@@ -334,10 +335,18 @@ POST   /releases/{id}/assets?name= <the file's bytes> → 201 Asset (writers, ne
        the repo's release files together; 422 `too_many_assets` past 100 (each checked again as it's stored); 429 past
        the caller's stream slots (an upload takes one); a download's `Content-Disposition` carries `filename*` (UTF-8)
 GET    /releases/{id}/assets/{asset} → the file (a download: `Content-Disposition`; a draft's only for writers);
-       each one served counts in `downloads`
+       each one served from its first byte counts in `downloads`. `ETag` is its SHA-256 (its id for a file kept before
+       roll took one): `If-None-Match` → 304; one `Range: bytes=` → 206 with `Content-Range` (416 past the end; several
+       ranges, or an `If-Range` naming another file, → the whole file), so a broken download resumes. A file's row comes before its bytes ('uploading', holding its name and
+       its place in the limits) and goes after them ('deleting'); one left so an hour (a dropped upload, a crash) is
+       swept with its object at the repo's next upload, so no object outlives its row
+GET    /releases/download/{tag}/{name} → the file named `name` of the release tagged `tag` (GitHub's link that stays
+       the same; a tag may hold `/`, a name never does), served as above; 404 for none (a draft's, for a reader)
+GET    /releases/latest/download/{name} → the latest release's file named `name`, served as above; 404 for none
 DELETE /releases/{id}/assets/{asset} → 204 (writers, never a bot)
 
-Asset = {id /* ras_… */, name, size, content_type, downloads, created_at}
+Asset = {id /* ras_… */, name, size, content_type, downloads, created_at,
+         digest: "sha256:<hex>" | null /* the bytes' SHA-256, taken as they came; null for one kept before */}
 Release = {id /* rel_… */, tag, name /* the tag when it has no title */, body /* markdown */, draft,
            prerelease, latest: bool, author: {name, display_name} | null /* who made it */,
            changeset: string | null /* its tag's now; null once the tag is gone, or a draft's before it's made */,

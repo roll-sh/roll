@@ -107,14 +107,17 @@ export function CopyButton({
   text,
   copied,
   onCopy,
+  label = "Copy",
 }: {
   id: string;
   text: string;
   copied: string | null;
   onCopy: (key: string, text: string) => void;
+  /** What it copies, for a reader and the tooltip ("Copy SHA-256"). */
+  label?: string;
 }) {
   return (
-    <button onClick={() => onCopy(id, text)} className="inline-flex size-6 shrink-0 items-center justify-center text-subtle hover:text-fg" title="Copy" aria-label="Copy">
+    <button type="button" onClick={() => onCopy(id, text)} className="inline-flex size-6 shrink-0 items-center justify-center text-subtle hover:text-fg" title={label} aria-label={label}>
       {copied === id ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
     </button>
   );

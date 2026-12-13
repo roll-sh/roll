@@ -32,12 +32,16 @@
 // There too, every request the page made as its browser timed it (`{k: "res"}`, Resource Timing:
 // a browser's network tab), its own origin's and other hosts': its own origin's as its path,
 // another's as its origin and path, never a query, a fragment, a header or a body, and what its
-// person typed dots in it as in a line; what made it, its status and transfer size where the
-// browser says, and its phases where the browser gives them (`p`, each [from, ms] after its
-// start: redirect, DNS, connect, TLS, request to first byte, download). Another host's without
-// `Timing-Allow-Origin` comes with them zeroed and goes without any: none is made up. At most
-// RES_SEG a segment and RES_BYTES of them; past either the oldest go, counted (`res_dropped`).
-// roll joins each to its proxy's line of the same request (recording.rs, `session_log`).
+// person typed dots in it as in a line; a host not the preview's has each segment of its path that
+// looks like a credential as `…` (`withoutCredentials`, recording.rs `without_credentials`'s
+// rule). What made it, its status and transfer size where the browser says, and its phases where
+// the browser gives them (`p`, each [from, ms] after its start: redirect, DNS, connect, TLS,
+// request to first byte, download). Another host's without `Timing-Allow-Origin` comes with them
+// zeroed and goes without any: none is made up. At most RES_SEG a segment and RES_BYTES of them;
+// past either the oldest go, counted (`res_dropped`). roll's proxy names each answer it served by
+// its line's id (`Server-Timing: roll;desc="<id>"`, readable from the preview's other hosts by
+// their `Timing-Allow-Origin`): kept as `r`, it's how roll joins the request to its line
+// (recording.rs, `session_log`), and what says a host is one of the preview's.
 //
 // A click, typing into a field and Enter, Escape or Tab name their element by a stable selector
 // (`selectorOf`) so a flow can do the same again (docs/previews.md, "Flows"): which field was
@@ -845,6 +849,33 @@
   // A phase from `a` to `b`, as [from, ms] after the request's start `s`; [0, 0] where the browser
   // gave none (0: not timed, or another host's without Timing-Allow-Origin).
   const span = (a, b, s) => (a > 0 && b >= a ? [Math.max(0, Math.round(a - s)), Math.round(b - a)] : [0, 0]);
+  // roll's id of a request's line, where its answer's Server-Timing names one.
+  const LINE_ID = /^[0-9a-f]{16}$/;
+  const lineId = (r) => {
+    for (const t of r.serverTiming || []) if (t.name === "roll" && LINE_ID.test(t.description)) return t.description;
+    return "";
+  };
+  // A segment of another host's path that looks like a credential (recording.rs, `credential_like`).
+  const B64URL = /^[A-Za-z0-9_-]+$/;
+  const credentialLike = (seg) => {
+    const digit = /[0-9]/.test(seg), upper = /[A-Z]/.test(seg), lower = /[a-z]/.test(seg);
+    const parts = seg.split(".");
+    return (seg.length >= 16 && B64URL.test(seg) && digit && (upper || lower))
+      || seg.includes("--")
+      || (parts.length === 3 && parts.every((p) => B64URL.test(p)) && parts[0].length >= 8 && parts[1].length >= 8)
+      || (seg.length >= 12 && /^[0-9A-Fa-f]+$/.test(seg))
+      || (seg.length >= 20 && /^[A-Za-z0-9+=_-]+$/.test(seg) && (digit || (upper && lower) || /[+=]/.test(seg)));
+  };
+  // Another host's path with each such segment as `…`, the last keeping its file extension.
+  const withoutCredentials = (path) => {
+    const segs = path.split("/");
+    return segs.map((seg, n) => {
+      if (credentialLike(seg)) return "…";
+      const dot = seg.lastIndexOf(".");
+      if (n === segs.length - 1 && dot > 0 && /^[A-Za-z0-9]{1,8}$/.test(seg.slice(dot + 1)) && credentialLike(seg.slice(0, dot))) return "…" + seg.slice(dot);
+      return seg;
+    }).join("/");
+  };
   const heardTimed = (entries) => {
     if (dead) return;
     let values = null;
@@ -856,10 +887,13 @@
       // roll's own (its toolbar's, this recording's upload) are no part of the page.
       if (own && u.pathname.startsWith("/__roll/")) continue;
       values ??= unsaid();
-      let path = u.pathname.slice(0, 1000);
+      const id = lineId(r);
+      // Another host's path, unless roll's proxy served it (one of the preview's own).
+      let path = own || id ? u.pathname.slice(0, 1000) : withoutCredentials(u.pathname.slice(0, 1000));
       for (const v of values) if (v.length >= 3) for (const w of new Set([v, encodeURIComponent(v)])) if (path.includes(w)) path = path.split(w).join(mask(w));
       const s = r.startTime;
       const e = { k: "res", t: Math.max(0, Math.round(s)), ms: Math.max(0, Math.round(r.duration)), u: (own ? "" : u.origin) + path, i: r.entryType === "navigation" ? "navigation" : String(r.initiatorType || "other").slice(0, 32) };
+      if (id) e.r = id;
       if (r.responseStatus > 0) e.s = r.responseStatus;
       if (r.transferSize > 0) e.z = Math.round(r.transferSize);
       if (r.requestStart > 0 && r.responseStart > 0) {
