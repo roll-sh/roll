@@ -1727,12 +1727,53 @@ Mute: to follow a pull request you had to comment on it.
   comment after the conversation's people, within the same 100, and of a pull request landing or
   closing as `subscribed` ("A pull request you subscribe to landed").
 
+## The fifteenth review (#2631)
+
+A read-only review of release files in parts, the release CLI, generated notes, watching
+releases, reviews in the inbox and subscriptions found no authorization leak. It did find these,
+fixed here:
+
+- A part retried while its first try was still arriving could land after the file was finished and
+  delete a part of it, leaving a listed file whose download broke midway. Finishing now marks the
+  file 'completing' and waits while any part is going up (409 `parts_in_flight`), and a part only
+  ever deletes its bytes when the file is gone. The count of a file's requests going on was a set,
+  so two parts at once let the first to finish clear the other's hold; it's a count now.
+- A part sent twice, or two at once, could leave a digest of bytes that aren't the stored ones; one
+  that failed threw the carried hash away, so finishing read 2 GiB again inside Cloudflare's 100
+  seconds. Such parts now taint the carried hash (finishing reads the parts once), and a failed
+  part leaves it as it was.
+- Generated notes started at the newest release by date. A hotfix released from a branch isn't in
+  main's history, so the notes listed up to 1,000 changesets and said the hotfix was "further
+  back". They start at the nearest release in the tag's own history; asking for one outside it is
+  a 422.
+- A release deleted or made a draft again left its watchers' inbox rows: the badge counted rows
+  the list hid. They go with it now.
+- The 1,000 watchers told were the newest 1,000 watch rows, read access checked after: watchers
+  past them, or ones who lost access, crowded out readers. Watchers are paged until 1,000 readers.
+- A release file named `D:evil.exe`, `CON` or `file:stream` was accepted; on Windows a download
+  saved under it could land outside its folder or on a device. Such names are refused.
+- Subscribers heard nothing of comments on the diff (the diff's own thread people did); a person
+  asked for a review heard nothing more after the request. Both hear now: diff comments reach
+  subscribers, and asking subscribes the reviewer unless they muted it.
+
+## Release clients that finish what they start (#2633)
+
+The fifteenth review's client half:
+
+- `roll code release create` with files makes a draft, uploads, then publishes, so watchers,
+  webhooks and `latest/download/<name>` see the release only once its files are there. A failed
+  upload leaves a draft (the error says how to finish it), not a release a rerun can't make.
+  `--generate-notes` puts generated notes after any given, and `roll code release publish`
+  publishes a draft.
+- An upload answered 429, 502, 503 or 504, or that never got an answer, is sent again up to three
+  times, waiting longer each time (`Retry-After` honoured in the CLI), in the dashboard and the
+  CLI, a part or a whole file alike. One busy answer no longer loses a 2 GiB upload.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The fourteenth review's rest**, most harmful first:
-   - Completeness: MCP tools for files; replacing or renaming a file.
+1. **The fourteenth review's rest**: MCP tools for files; replacing or renaming a file.
 2. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
    - Completeness: a tag picker; the inbox live while it's open (it
@@ -1747,7 +1788,10 @@ Ranked by what a person notices first. The top item is in progress.
 4. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-5. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+5. Left as they are, with the reasons: a published release's watchers are told inside the
+   publishing write (at most 1,000 rows, each a select and an upsert: bounded, and the rows can't
+   miss the release); a release published, made a draft and published again tells its watchers
+   again (its rows went when it became a draft); secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks

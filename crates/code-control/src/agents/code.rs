@@ -2,9 +2,9 @@
 //! the same place.
 //!
 //! - **Grants.** A daemon gets git access to one of its owner's repos only inside the command
-//!   that needs it (`project.add` with `clone`, `thread.publish`): the relay mints a grant
+//!   that needs it (clone, fetch for a worktree or pull, publish): the relay mints a grant
 //!   (`rlg_…`, stored as sha256) for that repo, that machine and that command's sender's rights
-//!   (`write` only when the sender may write), for ten minutes. It opens git and nothing else,
+//!   (`write` only when the sender may write), for ten minutes. It opens git and the clone snapshot,
 //!   as `agent:<machine name>`, and is looked up on every request, so revoking the machine ends
 //!   it at once.
 //! - **Publishing.** The daemon pushes the thread's branch with its grant; roll code's git
@@ -289,7 +289,9 @@ pub(crate) async fn grant_for(code: &Code, caller: &Caller, m: &MachineRow, comm
     };
     let (asked, branch) = match command {
         Command::ProjectAdd { clone: Some(repo), .. } => (repo.clone(), None),
-        Command::ProjectPull { project } | Command::ProjectUpdate { project, settings: Some(agent_proto::ProjectSettings { auto_pull: true, .. }), .. } => {
+        Command::ThreadCreate { project, worktree: true, .. }
+        | Command::BotStart { project: Some(project), thread: None, lead: false, .. }
+        | Command::ProjectPull { project } | Command::ProjectUpdate { project, settings: Some(agent_proto::ProjectSettings { auto_pull: true, .. }), .. } => {
             match project_repo(project)? {
                 Some(repo) => (repo, None),
                 None => return Ok(None),

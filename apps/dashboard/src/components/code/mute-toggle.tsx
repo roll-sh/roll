@@ -7,7 +7,7 @@ type Level = "participating" | "all" | "mentions";
 /** The three ways a person hears of a pull request or issue, and what each one means. */
 const LEVELS: readonly (readonly [Level, string, string])[] = [
   ["participating", "Participating", "Mentions, replies where you took part, and what happens to it reach your inbox."],
-  ["all", "All activity", "Every comment here, and its landing or closing, reaches your inbox."],
+  ["all", "All activity", "Every comment here, and a pull request's landing or closing, reaches your inbox."],
   ["mentions", "Mentions only", "Only a mention of you reaches your inbox from here."],
 ];
 

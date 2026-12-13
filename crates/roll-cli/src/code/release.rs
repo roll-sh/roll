@@ -51,9 +51,14 @@ pub enum ReleaseCmd {
         draft: bool,
         #[arg(long)]
         prerelease: bool,
-        /// Files to upload to it.
+        /// Notes as GitHub generates them (what landed since the previous release), after any given.
+        #[arg(long)]
+        generate_notes: bool,
+        /// Files to upload to it. It's published only once they're all up.
         files: Vec<PathBuf>,
     },
+    /// Publish a draft release (its tag is made then, if it doesn't exist).
+    Publish { repo: String, tag: String },
     /// Upload files to a release (by tag).
     Upload {
         repo: String,
@@ -115,32 +120,59 @@ pub(super) async fn release(c: &Client<'_>, json_out: bool, cmd: ReleaseCmd) -> 
             }
             Ok(())
         }
-        ReleaseCmd::Create { repo, tag, title, notes, notes_file, target, draft, prerelease, files } => {
+        ReleaseCmd::Create { repo, tag, title, notes, notes_file, target, draft, prerelease, generate_notes, files } => {
             let spec = Spec::parse(&repo)?;
             for f in &files {
                 std::fs::metadata(f).with_context(|| format!("{}", f.display()))?;
             }
-            let body = match (notes, notes_file) {
+            let mut body = match (notes, notes_file) {
                 (Some(n), _) => n,
                 (None, Some(p)) if p.as_os_str() == "-" => super::read_stdin()?,
                 (None, Some(p)) => std::fs::read_to_string(&p).with_context(|| format!("{}", p.display()))?,
                 (None, None) => String::new(),
             };
-            let mut req = json!({ "tag": tag, "body": body, "draft": draft, "prerelease": prerelease });
+            if generate_notes {
+                let mut ask = json!({ "tag": tag });
+                if let Some(t) = &target {
+                    ask["target"] = json!(t);
+                }
+                let generated = c.post(&format!("{}/releases/notes", spec.path()), ask).await?;
+                body = if body.trim().is_empty() { s(&generated["body"]) } else { format!("{}\n\n{}", body.trim_end(), s(&generated["body"])) };
+            }
+            // A draft while its files go up: published (watchers told, `latest` moved) only once
+            // they're all there, and a failed upload leaves a draft to finish, not a release.
+            let staged = draft || !files.is_empty();
+            let mut req = json!({ "tag": tag, "body": body, "draft": staged, "prerelease": prerelease });
             if let Some(t) = title {
                 req["name"] = json!(t);
             }
             if let Some(t) = target {
                 req["target"] = json!(t);
             }
-            let r = c.post(&format!("{}/releases", spec.path()), req).await?;
-            let uploaded = upload_all(c, &spec, &s(&r["id"]), &files).await?;
+            let mut r = c.post(&format!("{}/releases", spec.path()), req).await?;
+            let id = s(&r["id"]);
+            let uploaded = upload_all(c, &spec, &id, &files).await.with_context(|| format!("the release {tag} is still a draft; `roll code release upload` the rest, then `roll code release publish`"))?;
+            if staged && !draft {
+                r = c.patch(&format!("{}/releases/{}", spec.path(), enc(&id)), json!({ "draft": false })).await?;
+            }
             if json_out {
-                let mut r = r;
                 r["assets"] = Value::Array(uploaded);
                 return pretty(&r);
             }
             println!("{} {} ({} files)", if draft { "drafted" } else { "released" }, s(&r["tag"]), files.len());
+            Ok(())
+        }
+        ReleaseCmd::Publish { repo, tag } => {
+            let spec = Spec::parse(&repo)?;
+            let r = by_tag(c, &spec, &tag).await?;
+            if r["draft"] != json!(true) {
+                bail!("{tag} is published already");
+            }
+            let r = c.patch(&format!("{}/releases/{}", spec.path(), enc(&s(&r["id"]))), json!({ "draft": false })).await?;
+            if json_out {
+                return pretty(&r);
+            }
+            println!("released {tag}");
             Ok(())
         }
         ReleaseCmd::Upload { repo, tag, files } => {
@@ -260,6 +292,32 @@ async fn upload_all(c: &Client<'_>, spec: &Spec, release: &str, files: &[PathBuf
     Ok(out)
 }
 
+/// Whether an answer is worth sending again: roll was busy (429) or its edge couldn't reach it.
+fn busy(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 502 | 503 | 504)
+}
+
+/// A request built by `make`, sent again up to three times when roll couldn't be reached or was
+/// busy (waiting what `Retry-After` asks, else 1 s, 2 s, 4 s, at most 10 s); then its answer.
+async fn sent_again(make: impl Fn() -> anyhow::Result<reqwest::RequestBuilder>) -> anyhow::Result<reqwest::Response> {
+    let base_ms = std::env::var("ROLL_CODE_RETRY_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1000);
+    let mut wait = std::time::Duration::from_millis(base_ms);
+    for attempt in 0.. {
+        let last = attempt >= 3;
+        match make()?.send().await {
+            Ok(res) if busy(res.status()) && !last => {
+                let after = res.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
+                tokio::time::sleep(after.map(std::time::Duration::from_secs).unwrap_or(wait).min(std::time::Duration::from_secs(10))).await;
+            }
+            Ok(res) => return Ok(res),
+            Err(e) if !last && (e.is_connect() || e.is_timeout() || e.is_request()) => tokio::time::sleep(wait).await,
+            Err(e) => return Err(e.into()),
+        }
+        wait = (wait * 2).min(std::time::Duration::from_secs(10));
+    }
+    unreachable!("the loop returns by its fourth try")
+}
+
 /// The answer's JSON, or its error.
 async fn answer(res: reqwest::Response) -> anyhow::Result<Value> {
     let status = res.status();
@@ -271,8 +329,8 @@ async fn answer(res: reqwest::Response) -> anyhow::Result<Value> {
     Ok(v)
 }
 
-/// One file: its bytes as one request's body (streamed), or in parts past [`part`], each sent again
-/// twice if roll couldn't be reached. A file that failed in parts is deleted.
+/// One file: its bytes as one request's body, or in parts past [`part`], each sent again when roll
+/// couldn't be reached or was busy ([`sent_again`]). A file that failed in parts is deleted.
 async fn upload(c: &Client<'_>, spec: &Spec, release: &str, file: &Path) -> anyhow::Result<Value> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     let name = file.file_name().and_then(|n| n.to_str()).with_context(|| format!("{} has no file name", file.display()))?;
@@ -280,15 +338,16 @@ async fn upload(c: &Client<'_>, spec: &Spec, release: &str, file: &Path) -> anyh
     let assets = format!("{}/releases/{}/assets", spec.path(), enc(release));
     let part = part();
     if size <= part {
-        let f = tokio::fs::File::open(file).await?;
-        let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(f));
-        let res = c
-            .request(Method::POST, &format!("{assets}?name={}", enc(name)))
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .header(reqwest::header::CONTENT_LENGTH, size)
-            .body(body)
-            .send()
-            .await?;
+        // Read again for each try: a streamed body goes once.
+        let bytes = bytes::Bytes::from(tokio::fs::read(file).await?);
+        let path = format!("{assets}?name={}", enc(name));
+        let res = sent_again(|| {
+            Ok(c.request(Method::POST, &path)
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .header(reqwest::header::CONTENT_LENGTH, size)
+                .body(bytes.clone()))
+        })
+        .await?;
         return answer(res).await;
     }
     let begun = c.post(&format!("{assets}/uploads?name={}&size={size}&part_size={part}", enc(name)), json!({})).await?;
@@ -303,17 +362,7 @@ async fn upload(c: &Client<'_>, spec: &Spec, release: &str, file: &Path) -> anyh
             f.read_exact(&mut buf).await?;
             let buf = bytes::Bytes::from(buf);
             let path = format!("{assets}/{}/parts/{n}", enc(&id));
-            let mut attempt = 0;
-            loop {
-                match c.request(Method::PUT, &path).body(buf.clone()).send().await {
-                    Ok(res) => {
-                        answer(res).await?;
-                        break;
-                    }
-                    Err(e) if attempt < 2 && (e.is_connect() || e.is_timeout() || e.is_request()) => attempt += 1,
-                    Err(e) => return Err(e.into()),
-                }
-            }
+            answer(sent_again(|| Ok(c.request(Method::PUT, &path).body(buf.clone()))).await?).await?;
         }
         c.post(&format!("{assets}/{}/complete", enc(&id)), json!({})).await
     }
