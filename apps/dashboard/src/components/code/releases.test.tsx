@@ -162,3 +162,14 @@ it("offers the tags there are, and asks where only for a new one", () => {
   fireEvent.change(tag, { target: { value: "v2.0.0" } });
   expect(screen.getByRole("combobox", { name: "Made at, when new" })).toBeInTheDocument();
 });
+
+/** A release of a tag there is already asks no branch of the server (one behind main would be refused). */
+it("sends no target for a tag there is already", async () => {
+  const fetched = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ ...release, tag: "v1.1.0" }, { status: 201 }));
+  render(<ReleaseForm repo="acme/x" defaultBranch="main" branches={["main"]} tags={["v1.1.0"]} onCancel={() => {}} onSaved={() => {}} />);
+  fireEvent.change(screen.getByRole("combobox", { name: "Tag" }), { target: { value: "v1.1.0" } });
+  fireEvent.click(screen.getByRole("button", { name: "Publish release" }));
+  await vi.waitFor(() => expect(fetched).toHaveBeenCalled());
+  expect(JSON.parse(String(fetched.mock.calls[0][1]?.body)).target).toBeUndefined();
+  fetched.mockRestore();
+});

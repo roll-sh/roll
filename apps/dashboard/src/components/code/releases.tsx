@@ -360,13 +360,15 @@ export function ReleaseForm({
   const [preview, setPreview] = useState(false);
   const [busy, setBusy] = useState(false);
   const [generating, setGenerating] = useState(false);
+  // Where a new tag is made; a tag there is already stays where it is, so none is sent for it.
+  const target = tags.includes(draft.tag.trim()) ? undefined : draft.target || undefined;
   const [error, setError] = useState<string | null>(null);
   // GitHub's Generate release notes: what landed since the previous release, after what's written.
   const generate = async () => {
     setGenerating(true);
     setError(null);
     try {
-      const n = await releasesApi.notes(repo, { tag: draft.tag.trim(), target: release ? undefined : draft.target || undefined });
+      const n = await releasesApi.notes(repo, { tag: draft.tag.trim(), target: release ? undefined : target });
       setDraft((d) => ({ ...d, body: d.body.trim() ? `${d.body.trimEnd()}\n\n${n.body}` : n.body }));
       setPreview(false);
     } catch (e) {
@@ -388,7 +390,7 @@ export function ReleaseForm({
     try {
       const r = release
         ? await releasesApi.update(repo, release.id, { name: draft.name.trim(), body: draft.body, prerelease: draft.prerelease })
-        : await releasesApi.create(repo, { tag: draft.tag.trim(), target: draft.target || undefined, name: draft.name.trim(), body: draft.body, prerelease: draft.prerelease, draft: asDraft } satisfies NewRelease);
+        : await releasesApi.create(repo, { tag: draft.tag.trim(), target, name: draft.name.trim(), body: draft.body, prerelease: draft.prerelease, draft: asDraft } satisfies NewRelease);
       // Published or saved: a new release's form starts empty next time.
       done();
       onSaved(r);
