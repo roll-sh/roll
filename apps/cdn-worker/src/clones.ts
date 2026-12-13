@@ -41,7 +41,7 @@ export default {
         (end + 1 === start + chunk || contentRange.endsWith(`/${end + 1}`)) &&
         !origin.headers.has("Content-Encoding")) {
       const copy = new Response(origin.clone().body, { headers: {
-        "Cache-Control": "public, max-age=31536000, immutable",
+        "Cache-Control": "public, max-age=86400",
         "ETag": etag,
         "X-Range": contentRange,
       } });

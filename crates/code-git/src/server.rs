@@ -883,7 +883,8 @@ fn stream_pack(
                     objects.clear();
                     compact = Some(file);
                 }
-                Ok(Ok(None)) | Err(_) => {}
+                Ok(Ok(None)) => {}
+                Err(_) => tracing::info!(objects = objects.len(), "packing live objects took over 2 s, using streaming writer"),
                 Ok(Err(e)) => tracing::warn!(error = %e, "packing live objects, using streaming writer"),
             }
         }
