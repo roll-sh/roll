@@ -1634,7 +1634,7 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
                             Some(s) => s,
                             None => {
                                 let mut b = [0u8; 24];
-                                getrandom::fill(&mut b).context("randomness")?;
+                                roll_crypto::random(&mut b);
                                 let s: String = b.iter().map(|x| format!("{x:02x}")).collect();
                                 made = Some(s.clone());
                                 s

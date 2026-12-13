@@ -4757,21 +4757,30 @@ async fn a_rotated_key_reseals_what_apps_keeps_so_the_previous_key_can_go() {
         let db = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
         Store::new(db, Sealer::with_keys(&keys).unwrap()).unwrap()
     };
-    // A node a fleet hasn't moved yet (the new key only as its next): it reseals nothing.
+    // A node a fleet hasn't moved yet (the new key only as its next): it reseals nothing, but its
+    // heartbeat says it seals with the old key.
     let unmoved = open(DeploymentKeys::new(zeroize::Zeroizing::new(old.into()), None, Some(zeroize::Zeroizing::new(new.into()))).unwrap());
     assert!(!unmoved.reseal_page().unwrap(), "never seals back under the key about to be the previous one");
     let rotated = open(DeploymentKeys::new(zeroize::Zeroizing::new(new.into()), Some(zeroize::Zeroizing::new(old.into())), None).unwrap());
     assert!(!rotated.resealed().unwrap().all, "not yet");
-    // The nodes on the old key (this world's, the unmoved one) stopped a while ago.
+    // A pass finishes, but the nodes on the old key (this world's, the unmoved one), none of them
+    // rotating, may still be sealing with it: not "all", and no pass again while they're live.
+    while rotated.reseal_page().unwrap() {}
+    assert!(!rotated.resealed().unwrap().all, "the nodes on the old key may still be sealing with it");
+    assert!(!rotated.reseal_page().unwrap(), "no pass while they may be live");
+    // The unmoved node seals a new login with the old key; then they stop, and a while later a
+    // pass after them moves it.
+    unmoved.set_registry(&id, "ghcr.io", "me", "registry-pw-2", None).unwrap();
+    drop(unmoved);
     rotated.backdate_reseal_heartbeats().unwrap();
     while rotated.reseal_page().unwrap() {}
     let r = rotated.resealed().unwrap();
-    assert!(r.all && r.resealed >= 3 && r.unopened == 0, "{r:?}");
+    assert!(r.all && r.resealed >= 1 && r.unopened == 0, "{r:?}");
     // The previous key gone: all of it still opens.
     let after = open(DeploymentKeys::from(new));
     assert_eq!(after.variables(&id, "production").unwrap()["API_KEY"], "sk-1");
     assert_eq!(after.snapshot(&dep).unwrap().expect("its snapshot").vars["API_KEY"], "sk-1", "a rollback to it still restores its variables");
-    assert_eq!(after.registry_login(&id).unwrap().unwrap().1, "registry-pw");
+    assert_eq!(after.registry_login(&id).unwrap().unwrap().1, "registry-pw-2");
     assert!(after.resealed().unwrap().all);
 }
 

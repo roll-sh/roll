@@ -726,8 +726,6 @@ pub struct Apps {
     scaling: std::sync::atomic::AtomicBool,
     /// Instances' traffic counters are being read ([`flows`], on their own task).
     sampling_flows: std::sync::atomic::AtomicBool,
-    /// The App's queued events are being run on this node.
-    github_running: std::sync::atomic::AtomicBool,
     /// Web services' answers a shared cache may keep, per environment (`resp_cache`).
     pub(crate) responses: resp_cache::ResponseCache,
     /// Images made by `/__roll/image` on this node ([`images::ImageCache`]).
@@ -1194,7 +1192,6 @@ impl Apps {
             secret_watches: Mutex::new(std::collections::HashSet::new()),
             scaling: std::sync::atomic::AtomicBool::new(false),
             sampling_flows: std::sync::atomic::AtomicBool::new(false),
-            github_running: std::sync::atomic::AtomicBool::new(false),
             responses: resp_cache::ResponseCache::default(),
             images: images::ImageCache::default(),
             sites: Mutex::new(HashMap::new()),
@@ -1809,15 +1806,20 @@ impl Apps {
     }
 
     /// Run the queued App events of the services this node owns (each claimed before it runs).
-    pub(crate) async fn run_github_events(self: &Arc<Self>) {
-        // An hour unrun (a service that's gone, an owner that never came): dropped.
-        let _ = self.db(|s| s.expire_github_events(code_sql::now_ms() - 3_600_000)).await;
-        let _ = self.db(|s| s.expire_visits(code_sql::now_ms())).await;
+    pub(crate) async fn run_github_events(self: &Arc<Self>) -> bool {
         // Each service this node owns, its own oldest first: one nobody owns yet (asleep; the
         // keeper gives it an owner) never holds up the rest.
-        let Ok(waiting) = self.db(|s| s.github_event_services()).await else { return };
+        let Ok(waiting) = self.db(|s| s.github_event_services()).await else { return true };
+        let pending = !waiting.is_empty();
         let mut queued = Vec::new();
-        for service in waiting.into_iter().filter(|s| self.owns(s)) {
+        for service in waiting {
+            if !self.owns(&service) {
+                let key = lease_key(&service);
+                if self.deps.cluster.preferred(&key).is_some_and(|n| n.id == self.deps.cluster.node_id()) {
+                    let _ = self.deps.cluster.lease(&key).await;
+                }
+                if !self.owns(&service) { continue; }
+            }
             if let Ok(rows) = self.db(move |s| s.github_events_of(&service)).await {
                 queued.extend(rows);
             }
@@ -1838,6 +1840,7 @@ impl Apps {
                 Err(e) => self.logs.sink(format!("env:{service}/production"), crate::logs::Stream::System).line(format!("GitHub: {e}")),
             }
         }
+        pending
     }
 
     /// `POST …/cache/purge {paths?, tags?}`: the environment's kept answers for those paths (a

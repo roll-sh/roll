@@ -135,7 +135,8 @@ impl Code {
     /// Tests: every node's heartbeat as if it stopped a window ago.
     #[doc(hidden)]
     pub fn backdate_reseal_heartbeats(&self) -> Result<()> {
-        Ok(self.db.sql().write(|c| roll_keyring::reseal::backdate_heartbeats(c, "reseal_cursors", "code:reseal"))?)
+        let now = self.db.sql().now_ms()?;
+        Ok(self.db.sql().write(|c| roll_keyring::reseal::backdate_heartbeats(c, "reseal_cursors", "code:reseal", now))?)
     }
 
     /// One page of the reseal: `false` once a pass under the current key is finished (or none is
@@ -158,22 +159,10 @@ impl Code {
         let fresh = || KeptCursor { started_at: now, opening: opening.clone(), ..Default::default() };
         let mut cur = read.as_deref().and_then(|v| serde_json::from_str::<KeptCursor>(v).ok()).unwrap_or_else(fresh);
         if cur.finished_at.is_some() {
-            // As the database's: a node on the old key may have sealed after the pass began (wait
-            // while it may be live, then once more); values no key opened, and a key here no pass
-            // had, once more.
-            let new: Vec<&String> = opening.iter().filter(|k| !cur.opening.contains(k)).collect();
-            if let Some(until) = live_until.filter(|l| *l >= cur.started_at) {
-                if now <= until {
-                    return Ok(false);
-                }
-                cur = KeptCursor { opening: cur.opening.clone(), ..fresh() };
-            } else if cur.unopened > 0 && !new.is_empty() {
-                let mut had = cur.opening.clone();
-                had.extend(new.into_iter().cloned());
-                had.sort();
-                cur = KeptCursor { opening: had, ..fresh() };
-            } else {
-                return Ok(false);
+            // As the database's: wait while a node on the old key may be live, then once more.
+            match roll_keyring::reseal::again(cur.started_at, &cur.opening, cur.unopened, &opening, live_until, now) {
+                Some(had) => cur = KeptCursor { opening: had, ..fresh() },
+                None => return Ok(false),
             }
         }
         let page = match &self.sandboxes.backend {

@@ -1597,7 +1597,7 @@ fn name_taken(name: &str, deleted: Option<i64>) -> String {
         Some(_) => format!("a deleted service named {name} holds the name: restore it, or delete it again to delete it for good"),
     }
 }
-const ENV_COLS: &str = "service, name, branch, ephemeral, active, slug, port, created_at, wait_for_ci, run, hook_hash, follow_tag, tag_seen, feedback, maintenance, allow_ips, rate_limit, tcp_port, firewall, pages, redeploy_on_secrets, secrets_seen, headers, paused, held_by, egress, vitals, routes, report, checks, heartbeats, split, freeze, mirror, pause_schedule, snippets, log_retention_days, approvals, badge, egress_by, redirects, keep_days, hsts, csp_reports";
+const ENV_COLS: &str = "service, name, branch, ephemeral, active, slug, port, created_at, wait_for_ci, run, hook_hash, follow_tag, tag_seen, feedback, maintenance, allow_ips, rate_limit, tcp_port, firewall, pages, redeploy_on_secrets, secrets_seen, headers, paused, held_by, egress, vitals, routes, report, checks, heartbeats, split, \"freeze\", mirror, pause_schedule, snippets, log_retention_days, approvals, badge, egress_by, redirects, keep_days, hsts, csp_reports";
 /// A deployment [`Store::prune_deployments`] pruned, with its image when nothing else names it.
 pub struct Pruned {
     pub id: String,
@@ -6621,8 +6621,16 @@ impl Store {
 
     /// An App event queued for a service's owner (`github_events`).
     pub fn queue_github_event(&self, service: &str, event: &str, body: &str) -> Result<()> {
-        self.execute("INSERT INTO github_events (id, service, event, body, created_at) VALUES (?, ?, ?, ?, ?)", params![random(16), service, event, body, self.now()?])?;
-        Ok(())
+        let (id, now) = (random(16), self.now()?);
+        self.write(|c| {
+            c.execute("INSERT INTO github_events (id, service, event, body, created_at) VALUES (?, ?, ?, ?, ?)", params![id, service, event, body, now])?;
+            c.wake("roll_apps_github");
+            Ok(())
+        })
+    }
+
+    pub(crate) fn github_worker(&self) -> code_sql::Worker {
+        self.db.worker("roll_apps_github")
     }
 
     /// The services with App events queued.
@@ -7189,7 +7197,7 @@ impl Store {
 
     pub fn set_freeze(&self, service: &str, env: &str, freeze: Option<&crate::freeze::Freeze>) -> Result<()> {
         let j = freeze.map(|f| serde_json::to_string(f).expect("a freeze serializes"));
-        self.execute("UPDATE environments SET freeze = ? WHERE service = ? AND name = ?", params![j, service, env])?;
+        self.execute("UPDATE environments SET \"freeze\" = ? WHERE service = ? AND name = ?", params![j, service, env])?;
         Ok(())
     }
 
@@ -8023,12 +8031,17 @@ impl Store {
         let now = self.now()?;
         self.write(|c| {
             c.execute("DELETE FROM ci_waits WHERE service = ? AND env = ?", params![w.service, w.env])?;
+            c.wake("roll_apps_ci_waits");
             c.execute(
                 "INSERT INTO ci_waits (service, env, landing, sha, message, author, since, pusher) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 params![w.service, w.env, w.landing, w.sha, w.message, w.author, now, w.pusher.map(|p| p as i64)],
             )?;
             Ok(())
         })
+    }
+
+    pub(crate) fn ci_worker(&self) -> code_sql::Worker {
+        self.db.worker("roll_apps_ci_waits")
     }
 
     pub fn ci_waits(&self) -> Result<Vec<(CiWait, i64)>> {

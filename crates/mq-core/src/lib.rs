@@ -37,6 +37,6 @@ pub fn now_ms() -> u64 {
 /// A random u64 (ids, salts, sampling).
 pub fn rand_u64() -> u64 {
     let mut b = [0u8; 8];
-    getrandom::fill(&mut b).expect("random");
+    roll_crypto::random(&mut b);
     u64::from_le_bytes(b)
 }

@@ -283,6 +283,10 @@ fn append(c: &Conn<'_>, mac: &Keyring, project: &str, entries: &[New], start: Op
         })
         .collect();
     let keyed = linked.iter().flat_map(|(e, ..)| e.keys.iter().map(move |k| vec![Text(project), Text(k.as_str()), Int(e.seq.unwrap_or(0))])).collect();
+    c.wake("roll_secrets_sinks");
+    if event_seq.is_some() {
+        c.wake("roll_secrets_notifications");
+    }
     c.execute_pipeline(&[
         ("INSERT INTO audit (project_id, seq, hash, at, actor, action, env, path, keys, summary, ip, approval, digest, event, event_data, personal_of, as_operator) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows),
         ("INSERT INTO audit_key_rows (project_id, key, row_seq) VALUES (?, ?, ?) ON CONFLICT (project_id, key, row_seq) DO NOTHING", keyed),

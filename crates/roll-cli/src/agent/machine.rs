@@ -343,7 +343,8 @@ async fn up(api: &str) -> anyhow::Result<()> {
         }
         None => load()?,
     };
-    let config = agent_host::config::Config::load()?;
+    let mut config = agent_host::config::Config::load()?;
+    config.code_api = Some(saved.api.clone());
     let home = config.home.clone();
     let providers = match fake_providers() {
         Some(fake) => {

@@ -1022,6 +1022,7 @@ impl Secrets {
             if count >= PER_PROJECT {
                 return Err(Error::Conflict("conflict", format!("a project has at most {PER_PROJECT} syncs")));
             }
+            c.wake("roll_secrets_syncs");
             c.execute(
                 "INSERT INTO syncs (id, project_id, env_id, path, kind, target, keys, prefix, secret, status, error, last_digest, state, last_synced_at, running_until, retry_at, created_at, created_by, urls, template, keep_removed, made, cred_pins)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, '{}', NULL, 0, 0, ?, ?, ?, ?, ?, '[]', ?)",
@@ -1223,6 +1224,7 @@ impl Secrets {
                     "paused"
                 }
                 false => {
+                    c.wake("roll_secrets_syncs");
                     c.execute(
                         "UPDATE syncs SET paused_at = NULL, paused_why = NULL, checked_at = NULL, retry_at = 0, failures = 0, failing_since = NULL, cred_pins = ?, created_by = CASE WHEN created_by = '' THEN ? ELSE created_by END WHERE id = ?",
                         params![pins.as_ref().map(json), maker, id],
@@ -1249,6 +1251,7 @@ impl Secrets {
         }
         let now = self.db.now_ms()?;
         self.db.write(|c| {
+            c.wake("roll_secrets_syncs");
             c.execute("UPDATE syncs SET forced = 1, checked_at = NULL, retry_at = 0 WHERE id = ?", [id])?;
             audit::record(c, self.keys()?, project, caller, "sync.run", Some(&r.info.environment), Some(&r.info.path), &[], &format!("queued a push of every key of {} sync {id}", r.info.kind), now)
         })?;
@@ -1332,6 +1335,7 @@ impl Secrets {
                 }
                 c.execute("UPDATE syncs SET made = '[]', state = '{}', notes = NULL, remote_id = NULL, last_digest = NULL WHERE id = ?", [id])?;
             }
+            c.wake("roll_secrets_syncs");
             c.execute(
                 "UPDATE syncs SET target = ?, keys = ?, prefix = ?, template = ?, keep_removed = ?, urls = ?, cred_pins = ?, created_by = ?, checked_at = NULL, retry_at = 0, failures = 0, failing_since = NULL WHERE id = ?",
                 params![json(&stored), keys.as_ref().map(json), prefix, template, i64::from(n.keep_removed), urls, json(&pins), by, id],
@@ -1392,9 +1396,8 @@ impl Secrets {
         })
     }
 
-    /// A pass over the syncs only when a change marked some due (`checked_at` NULL): what rolld
-    /// runs every couple of seconds, so a change reaches its targets in seconds, however many
-    /// syncs there are. One indexed read when nothing changed.
+    /// Only the syncs a change marked due (`checked_at` NULL). The write wakes this
+    /// worker so changes needn't wait for the full sweep.
     pub fn sweep_due_syncs(&self) -> Result<(usize, usize)> {
         let now = self.db.now_ms()?;
         let due = self.db.read(|c| c.query_row("SELECT 1 FROM syncs WHERE checked_at IS NULL AND paused_at IS NULL AND retry_at <= ? AND running_until <= ? LIMIT 1", params![now, now], |_| Ok(())).optional())?;
@@ -1426,9 +1429,8 @@ impl Secrets {
         let live = crate::deleted::live("s.project_id");
         let (mut pushed, mut failed) = (0, 0);
         // A digest of a large folder takes a tenth of a second: a sweep checks for so long, and
-        // the next one goes on from the least recently checked. Every node sweeps: each claims a
-        // few at a time (marking them checked before it reads their digests), so nodes check
-        // different syncs instead of all the same oldest ones.
+        // the next one goes on from the least recently checked. Claim a few at a time so the
+        // immediate and periodic sweeps can run together without checking the same syncs.
         let started = std::time::Instant::now();
         // Claimed but not reached: their turn is given back.
         let mut unreached: Vec<(String, Option<i64>)> = vec![];
@@ -1614,6 +1616,7 @@ impl Secrets {
                         params![error, retry, failures, since, id, claim.generation],
                     )?;
                     if n == 1 && force {
+                        c.wake("roll_secrets_syncs");
                         c.execute("UPDATE syncs SET forced = 1 WHERE id = ? AND generation = ?", params![id, claim.generation])?;
                     }
                     if let Some(why) = pause.as_ref().filter(|_| n == 1) {
@@ -1627,6 +1630,7 @@ impl Secrets {
             // the newer push's, but its values may have reached the target after the newer one's.
             // The next push sends every key again, and the sync is due for it now.
             if !ours && outcome.as_ref().map_or(true, |o| !o.keys.is_empty()) {
+                c.wake("roll_secrets_syncs");
                 c.execute("UPDATE syncs SET lost = lost + 1, checked_at = NULL WHERE id = ?", [id])?;
             }
             // The audit row whether or not the hold was still ours: values went out either way.
@@ -2048,8 +2052,10 @@ fn managed_pki(e: &crate::read::Entry, kind: &str) -> Result<()> {
 /// digests next (in the transaction that records the change).
 pub(crate) fn due_for_source(c: &code_sql::Conn<'_>, kind: &str, r#ref: &str) -> code_sql::Result<usize> {
     // The projects linked to it, by key (link_refs), in the caller's one write.
-    c.execute(
+    let n = c.execute(
         "UPDATE syncs SET checked_at = NULL WHERE checked_at IS NOT NULL AND project_id IN (SELECT project_id FROM link_refs WHERE link_kind = ? AND link_ref = ?)",
         params![kind, r#ref],
-    )
+    )?;
+    if n > 0 { c.wake("roll_secrets_syncs"); }
+    Ok(n)
 }

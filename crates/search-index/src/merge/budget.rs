@@ -256,6 +256,17 @@ impl MergeBudget {
         self.tree.lock().forcing
     }
 
+    /// Takes every own thread the node has free and keeps them until the guard is dropped, as
+    /// that many shards with a merge running would: no shard starts a merge meanwhile (each
+    /// waits its turn, its merges queued), and the drop wakes them. For a test of what a shard
+    /// does while its merges are held up; nothing in the node calls it.
+    pub fn hold_own_threads(self: &Arc<Self>) -> OwnThreads {
+        let mut t = self.tree.lock();
+        let held = self.limits.own.saturating_sub(t.root.merging);
+        t.root.merging += held;
+        OwnThreads { budget: self.clone(), held }
+    }
+
     /// A shard's place in the tree, `[payer, tenant, cluster, shard]` (any depth works; each key
     /// is unique among its siblings).
     pub fn share(self: &Arc<Self>, path: impl IntoIterator<Item = impl Into<Arc<str>>>) -> MergeShare {
@@ -279,6 +290,22 @@ impl MergeBudget {
             if wake() {
                 return;
             }
+        }
+    }
+}
+
+/// The node's free own threads, held ([`MergeBudget::hold_own_threads`]).
+pub struct OwnThreads {
+    budget: Arc<MergeBudget>,
+    held: usize,
+}
+
+impl Drop for OwnThreads {
+    fn drop(&mut self) {
+        self.budget.tree.lock().root.merging -= self.held;
+        // One waiter a free thread.
+        for _ in 0..self.held {
+            self.budget.wake_waiters();
         }
     }
 }

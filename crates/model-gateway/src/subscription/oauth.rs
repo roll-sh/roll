@@ -5,7 +5,6 @@
 
 use crate::net::Net;
 use base64::Engine;
-use rand::RngCore;
 use serde_json::Value;
 use roll_crypto::sha2::{Digest, Sha256};
 use std::time::Duration;
@@ -77,21 +76,21 @@ impl Hosts {
 /// 32 random bytes, base64url.
 pub fn random_token() -> String {
     let mut b = Zeroizing::new([0u8; 32]);
-    rand::rngs::OsRng.fill_bytes(b.as_mut());
+    roll_crypto::random(b.as_mut());
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(*b)
 }
 
 /// `<prefix>` + 8 random bytes, hex.
 pub fn random_id(prefix: &str) -> String {
     let mut b = [0u8; 8];
-    rand::rngs::OsRng.fill_bytes(&mut b);
+    roll_crypto::random(&mut b);
     format!("{prefix}{}", hex::encode(b))
 }
 
 /// A random UUID (v4), for a provider that wants a device id: one per account, roll's own.
 pub fn random_uuid() -> String {
     let mut b = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut b);
+    roll_crypto::random(&mut b);
     uuid_of(b)
 }
 

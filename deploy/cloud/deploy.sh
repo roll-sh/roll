@@ -412,23 +412,19 @@ release_scaling() {
 
 # Why task definition $1 can't swap to image tag $2 (printed), or nothing (status 1) when it can.
 swap_blocker() {
-  local td=$1 tag=$2 image s n max mine theirs why
+  local td=$1 tag=$2 image mine theirs why
   [ "${SWAP:-auto}" != never ] || { echo "SWAP=never"; return 0; }
   swaps_on "$td" || { echo "the task definition runs no supervisor (a stack from before swaps)"; return 0; }
   image=$(tag_of "$td")
-  # Both processes of every node hold their database connections for the moment of a swap: keep
-  # them inside what the stack is sized for, (MaxNodes + 2) × ROLL_SYSTEM_DB_CONNECTIONS.
-  s=$(service "$SERVICE")
-  n=$(jq -r '.desiredCount' <<<"$s")
-  max=$(aws cloudformation describe-stacks --stack-name "$STACK" --query "Stacks[0].Parameters[?ParameterKey=='MaxNodes'].ParameterValue | [0]" --output text)
-  [[ "$max" =~ ^[0-9]+$ ]] || max=4
-  (( 2 * n <= max + 2 )) || { echo "$n nodes twice over would hold more database connections than $((max + 2)) nodes' worth (MaxNodes $max + 2)"; return 0; }
   # The tasks keep their image: it must stay pullable for as long as they run on it.
   why=$(image_expiring "$image") && { echo "$why"; return 0; }
   # What runs under the supervisor must be built on the image's base, for its protocol.
   mine=$(ensure_release "$image" "$3") || { echo "couldn't make a release of $image"; return 0; }
   theirs=$(ensure_release "$tag" "$4") || { echo "couldn't make a release of $tag"; return 0; }
-  [ -n "$(jq -r '.protocol' <<<"$mine")" ] || { echo "the nodes' image ($image) has no supervisor"; return 0; }
+  # Only protocol 2 and later share a node's budget. A manual deploy
+  # selecting two older releases must also take the replacement path.
+  [[ "$(jq -r '.protocol' <<<"$mine")" =~ ^roll-swap-protocol-([2-9]|[1-9][0-9]+)$ ]] ||
+    { echo "the nodes' image ($image) doesn't share its database budget during swaps"; return 0; }
   [ "$(jq -r '.protocol' <<<"$theirs")" = "$(jq -r '.protocol' <<<"$mine")" ] ||
     { echo "$tag speaks $(jq -r '.protocol // "no swap protocol"' <<<"$theirs"), the nodes' supervisor $(jq -r '.protocol' <<<"$mine")"; return 0; }
   [ "$(jq -r '.base' <<<"$theirs")" = "$(jq -r '.base' <<<"$mine")" ] ||
@@ -545,10 +541,56 @@ wait_nodes() (
   done
 )
 
+# Follow task identities even when a replacement is already running by the next poll.
+# Describe the previous set too: RUNNING lists omit a task as soon as ECS wants it
+# stopped. Only an explicit external stop can excuse a lost task.
+watch_swap() {
+  local image=$1 tag=$2 tracked current tasks states bad s until=$((SECONDS + WATCH_SECONDS)) short='' count
+  tracked=$(awk 'NF {print $2}' <<<"$3" | jq -Rsc 'split("\n") - [""]') || die "couldn't read the swapped tasks"
+  while :; do
+    bad=$(alarming) || die "couldn't read the alarms"
+    [ -z "$bad" ] || die "in ALARM after the swap: $bad"
+    s=$(service "$SERVICE") || die "couldn't read $SERVICE"
+    count=$(jq -er '.desiredCount | select(. > 0)' <<<"$s") || die "no desired nodes after the swap"
+    current=$(aws ecs list-tasks --cluster "$CLUSTER" --service-name "$SERVICE" --desired-status RUNNING --output json) || die "couldn't list $SERVICE tasks"
+    tasks=$(jq -er --argjson old "$tracked" '(.taskArns + $old | unique) | select(length > 0) | join(" ")' <<<"$current") || die "no tasks after the swap"
+    # shellcheck disable=SC2086 # one ARN per word
+    states=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks $tasks --output json) || die "couldn't check the swapped tasks"
+    jq -e --arg ids "$tasks" '(.tasks | map(.taskArn) | sort) == ($ids | split(" ") | sort)' <<<"$states" >/dev/null ||
+      die "ECS didn't account for every swapped task"
+    bad=$(jq -r '
+      def external:
+        .stopCode == "SpotInterruption" or .stopCode == "TerminationNotice" or .stopCode == "UserInitiated"
+        or (.stopCode == "ServiceSchedulerInitiated" and ((.stoppedReason // "") | test("draining|scaling activity|rebalanc"; "i")));
+      def failed:
+        .healthStatus == "UNHEALTHY" or ((.stoppedReason // "") | test("health check"; "i"))
+        or any(.containers[]?; .healthStatus == "UNHEALTHY" or ((.reason // "") | test("OutOfMemory"; "i")));
+      .tasks[] | select(.desiredStatus == "STOPPED" or .lastStatus == "STOPPED") |
+      select(failed or (external | not)) | "\(.taskArn) \(.stopCode) \(.stoppedReason)"' <<<"$states") || die "couldn't classify stopped tasks"
+    [ -z "$bad" ] || die "a node failed after the swap: $bad"
+    tracked=$(jq -c '[.tasks[] | select(.desiredStatus == "RUNNING") | .taskArn]' <<<"$states") || die "couldn't track the swapped tasks"
+    if jq -e --argjson n "$count" '[.tasks[] | select(.desiredStatus == "RUNNING" and .lastStatus == "RUNNING" and .healthStatus == "HEALTHY")] | length >= $n' <<<"$states" >/dev/null; then
+      if (( SECONDS >= until )); then
+        wait_nodes "$image" "$tag" -1 serving && return 0
+      else
+        short=''
+        sleep "$POLL"
+        continue
+      fi
+    fi
+    if [ -z "$short" ]; then
+      short=$SECONDS
+      log "swap: waiting for $count healthy nodes serving $tag"
+    fi
+    (( SECONDS - short < SWAP_TIMEOUT )) || die "the fleet didn't recover after the swap"
+    sleep "$POLL"
+  done
+}
+
 # Deploys build $2 onto the nodes of image build $1 without replacing them: every node starts
 # it, held, beside the one it serves; then the nodes switch to it one at a time, FLIP_GAP apart,
 # each once the last has handed its leases over; then the alarms are watched for WATCH_SECONDS
-# (any one in ALARM, or a node gone, swaps back). Scaling is held still throughout.
+# (any one in ALARM, or a failed node, swaps back). Scaling is held still throughout.
 # Status 3: a node hasn't the memory for a second process, or scaling can't be held (nothing
 # changed; replace the tasks). Called as `deploy_swap … || rc=$?`, so `set -e` is off inside:
 # every step checks itself.
@@ -566,7 +608,8 @@ deploy_swap() {
     return 3
   fi
   (( rc == 0 )) || die "the new build didn't start on every node"
-  nodes=$(fleet_nodes)
+  nodes=$(fleet_nodes) || die "couldn't read the staged tasks"
+  [ -n "$nodes" ] || die "no staged tasks"
   log "swap: $tag ready on every node after $(( SECONDS - started ))s; switching them one at a time"
   while read -r node task <&3; do
     [ -n "$node" ] || continue
@@ -584,14 +627,9 @@ deploy_swap() {
   write_record "$image" "$tag" || die "couldn't write fleet/release.json"
   wait_nodes "$image" "$tag" "$SWAP_TIMEOUT" serving || die "the nodes didn't all serve $tag"
   log "swap: every node serves $tag ($(( SECONDS - started ))s); watching for ${WATCH_SECONDS}s: $ALARMS"
-  local until=$(( SECONDS + WATCH_SECONDS )) bad s
-  while (( SECONDS < until )); do
-    bad=$(alarming) || die "couldn't read the alarms"
-    [ -z "$bad" ] || die "in ALARM after the swap: $bad"
-    s=$(service "$SERVICE") || die "couldn't read $SERVICE"
-    [ "$(jq -r '.runningCount' <<<"$s")" = "$(jq -r '.desiredCount' <<<"$s")" ] || die "a node stopped after the swap"
-    sleep "$POLL"
-  done
+  if (( WATCH_SECONDS > 0 )); then
+    watch_swap "$image" "$tag" "$nodes"
+  fi
   release_scaling
   prune_releases || log "couldn't prune old releases"
 }
@@ -804,8 +842,6 @@ cmd_push() {
   docker buildx build "${BUILDER[@]}" "${jobs[@]}" "${history[@]}" "${stage[@]}" --platform linux/arm64 \
     -f "$root/deploy/cloud/Dockerfile" \
     --build-arg "ROLL_COMMIT=$tag" --build-arg "ROLL_COMMITTED_AT=$made" \
-    --cache-from "type=registry,ref=$CACHE:main" \
-    --cache-to "type=registry,ref=$CACHE:main,mode=max,image-manifest=true,oci-mediatypes=true" \
     --label "org.opencontainers.image.revision=$tag" \
     -t "$REPO:$tag" -t "$REPO:$key" --push "$root"
   log "pushed $REPO:$tag"
@@ -821,7 +857,6 @@ cmd_push() {
   # its layers come from the build above.
   docker buildx build "${BUILDER[@]}" "${jobs[@]}" "${stage[@]}" --platform linux/arm64 \
     -f "$root/deploy/cloud/Dockerfile" --target fetch \
-    --cache-from "type=registry,ref=$CACHE:main" \
     --label "org.opencontainers.image.revision=$tag" \
     -t "$REPO:fetch-$tag" -t "$REPO:fetch-$key" --push "$root" &
   fetch_pid=$!
@@ -838,7 +873,6 @@ cmd_push() {
   # pushed: a build that failed never drops the last builds' assets.
   docker buildx build "${BUILDER[@]}" "${jobs[@]}" "${history[@]}" --platform linux/arm64 \
     -f "$root/deploy/cloud/Dockerfile" --target dashboard-assets \
-    --cache-from "type=registry,ref=$CACHE:main" \
     --build-arg "ROLL_COMMIT=$tag" \
     -t "$CACHE:dashboard-assets" --push "$root"
   log "pushed $CACHE:dashboard-assets"

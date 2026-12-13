@@ -9,6 +9,5 @@ publish.workspace = true
 [dependencies]
 roll-crypto.workspace = true
 base64.workspace = true
-getrandom.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true

@@ -491,6 +491,9 @@ impl Code {
             r.default_branch = names::branch(b).map_err(Error::Invalid)?;
         }
         self.db.update_repo(&r, topics.as_deref())?;
+        if s("visibility").is_some() || s("default_branch").is_some() {
+            self.schedule_checkout(&r.id);
+        }
         self.repo_by_id(&r.id)
     }
 
@@ -565,11 +568,10 @@ impl Code {
             None => (None, 0),
         };
         let (languages, readme, contributors) = match &head {
-            Some(h) => (
-                (*self.languages_at(r, h).await?).clone(),
-                self.readme_path(r, h)?,
-                self.contributors_at(r, h).await?,
-            ),
+            Some(h) => {
+                let (languages, contributors) = self.repo_summary(r, h).await?;
+                ((*languages).clone(), self.readme_path(r, h)?, contributors)
+            }
             None => (BTreeMap::new(), None, 0),
         };
         let mut stats = self.repo_stats(r)?;

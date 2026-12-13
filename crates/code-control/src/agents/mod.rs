@@ -70,6 +70,7 @@ pub struct Agents {
     following: std::sync::atomic::AtomicBool,
     /// How often it looks, in ms (0: [`code::FOLLOW_EVERY`]).
     follow_ms: AtomicU64,
+    follow_wake: Arc<Notify>,
     /// When each thread whose claim is kept alive was last seen working, by (machine, thread):
     /// this node's clock, never the daemon's.
     working: Mutex<HashMap<(String, String), std::time::Instant>>,
@@ -313,6 +314,7 @@ impl Agents {
             }
         }
         self.linked.notify_waiters();
+        self.follow_wake.notify_one();
         Attached { conn, rx, streams, public, close }
     }
 

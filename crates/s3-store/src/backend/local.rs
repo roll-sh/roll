@@ -28,7 +28,7 @@ pub struct LocalBackend {
 
 fn random_hex(n: usize) -> String {
     let mut b = vec![0u8; n.div_ceil(2)];
-    getrandom::fill(&mut b).expect("os randomness");
+    roll_crypto::random(&mut b);
     b.iter().map(|x| format!("{x:02x}")).collect::<String>()[..n].to_string()
 }
 

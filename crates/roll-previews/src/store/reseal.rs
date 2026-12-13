@@ -227,7 +227,8 @@ impl Store {
     /// Tests: every node's heartbeat as if it stopped a window ago.
     #[doc(hidden)]
     pub fn backdate_reseal_heartbeats(&self) -> Result<()> {
-        Ok(self.db.write(|c| roll_keyring::reseal::backdate_heartbeats(c, TABLE, PREFIX))?)
+        let now = self.db.now_ms()?;
+        Ok(self.db.write(|c| roll_keyring::reseal::backdate_heartbeats(c, TABLE, PREFIX, now))?)
     }
 
     /// The reseal under the current deployment key; none without one.

@@ -11,6 +11,10 @@ What runs them (README, [Tests](README.md#tests)):
 
 - `pnpm test:search` (`scripts/test-search.sh`) runs every search crate's tests, `rolld`'s and
   `roll-cli`'s, the dashboard's search tests, and the YAML REST suites against `search-dev`.
+- `pnpm test:search --docker` also runs search-control's suites (its unit tests, `cluster.rs` and
+  `control.rs`) on Postgres, a fleet's catalog: a throwaway `postgres:18-alpine` container and
+  `ROLL_CODE_TEST_DATABASE` for that run. The `control.rs` and `cluster.rs` tests in the rows
+  below then run on both catalogs. Without it they run on SQLite only.
 - `pnpm --filter dashboard test` runs the dashboard's vitest suite, the search component tests
   (`apps/dashboard/src/components/search/*.test.tsx`) and logic tests (`src/lib/search-*.test.ts`)
   among it. CI runs it on every pull request.
@@ -399,6 +403,7 @@ no slot") is behaviour every tenant relies on, so its flows are listed here. Pat
 | Writes waiting on their endpoints hold no slot; a third tenant's writes go through | `fairness.rs::writes_waiting_on_endpoints_hold_no_slot` |
 | A `_bulk` whose client goes mid-wait completes, every item applied, as in Elasticsearch, and leaves nothing held | `fairness.rs::a_dropped_bulk_completes_and_gives_everything_back` |
 | A single-document write whose client goes mid-embedding lands, as in Elasticsearch, keeps its cluster loaded until it ends, and leaves nothing held | `fairness.rs::a_dropped_doc_write_completes_and_gives_everything_back` |
+| A shard whose merges fall behind reports `indexing.is_throttled` and a growing `throttle_time_in_millis` on itself and every total (index, `_all`, `_nodes/stats`); both stop when the merges catch up, and the time survives an unload | `search-server/tests/persist.rs::a_throttled_shard_reports_its_indexing_throttle` (the mechanism: `search-index/src/shard/mod.rs::tests::indexing_is_throttled_while_merges_fall_behind`) |
 | A disconnect stops searches and other reads, and every write, inference call and scroll, point-in-time or SQL cursor close completes; across every route, no `PUT`, `DELETE`, data write or `_flush` stops | `search-es/src/rest/tests.rs::what_a_disconnect_stops` |
 | Async results are saved one save at a time: when the saving request's client goes away mid-save, the request waiting behind it stores both results before it answers, and they survive an unload and a wake | `search-server/tests/durability.rs::results_another_request_was_saving_survive_its_client_going` |
 | A request whose async result change another request's save took isn't acknowledged before that save stored it | `search-es/src/xpack/async_results.rs::a_request_whose_change_another_save_took_waits_for_it` |

@@ -39,6 +39,7 @@ serde_json.workspace = true
 # Skills' SKILL.md frontmatter (`provider/acp/cursor.rs`).
 serde_yaml_ng.workspace = true
 tar.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
@@ -55,7 +56,6 @@ zip.workspace = true
 code-control.workspace = true
 parking_lot.workspace = true
 pg-storage.workspace = true
-tempfile.workspace = true
 tower.workspace = true
 
 # Its own fake `claude` (see the file): it runs its tests from `main`.
