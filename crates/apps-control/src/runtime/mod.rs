@@ -674,10 +674,12 @@ pub struct ExecOutput {
 /// What [`Runtime::exec_stream_env`] runs: its stdout as it comes, then how it ended.
 pub struct ExecStream {
     pub stdout: VolumeStream,
-    /// Its exit code (none: killed at its timeout) and stderr (its first 64 KiB), once stdout
-    /// has ended.
-    pub ended: std::pin::Pin<Box<dyn std::future::Future<Output = (Option<i32>, Vec<u8>)> + Send>>,
+    pub ended: ExecEnded,
 }
+
+/// An [`ExecStream`]'s exit code (none: killed at its timeout) and stderr (its first 64 KiB), once
+/// its stdout has ended.
+pub type ExecEnded = std::pin::Pin<Box<dyn std::future::Future<Output = (Option<i32>, Vec<u8>)> + Send>>;
 
 pub struct Shell {
     /// What [`Runtime::resize_shell`] takes.

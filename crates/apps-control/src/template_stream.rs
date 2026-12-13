@@ -177,6 +177,7 @@ impl Apps {
     /// bytes read before it answers. Audited as [`Apps::run_query`]'s are, once it ends (a stream's
     /// rows counted as sent). `hold` lives as long as the run does, whether or not anyone still
     /// reads it (a link's one-at-a-time slot).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn stream_query(self: &Arc<Self>, service: &str, env: &str, query: &str, limit: usize, head: usize, actor: Option<String>, more: Vec<(&'static str, Value)>, hold: Box<dyn Send>) -> Result<Download> {
         if !(1..=STREAM_ROWS).contains(&limit) {
             return Err(Error::BadRequest(format!("limit is 1–{STREAM_ROWS} for a download")));
