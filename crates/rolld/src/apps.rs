@@ -2022,8 +2022,8 @@ impl apps_control::integrations::Visitors for AccountsVisitors {
 }
 
 /// Whether a saved query's link's maker may still make it: roll-access decides it as it would the
-/// maker's own request to list that query's links now (`admin` on the service there), on every
-/// read of the link, never cached. A revoked or expired token, a person who can't sign in, or rules
+/// maker's own request to make a link to that query now (`admin` on the service there, and
+/// `reveal` before it's made, as making one needs), on every read of the link, never cached. A revoked or expired token, a person who can't sign in, or rules
 /// that don't allow it outright any more end the link. Without roll-access, only the operator's.
 struct LinkMakers(Arc<std::sync::OnceLock<Arc<roll_access::Access>>>);
 
@@ -2040,7 +2040,7 @@ impl apps_control::integrations::LinkMakers for LinkMakers {
         let Some(access) = self.0.get().cloned() else { return false };
         // Ids and environment names are path-safe (`svc_…`, a slug, `sq_…`), as roll apps made them.
         let path = format!("/v1/apps/services/{service}/environments/{env}/template/queries/{saved}/links");
-        access.acting_may(acting, agent, "GET", &path, None).await
+        access.acting_may(acting, agent, "POST", &path, None).await
     }
 }
 

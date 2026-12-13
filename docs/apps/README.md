@@ -7591,8 +7591,9 @@ proxy` reaches its management UI.
 - **A link acts at its maker's rights now** (review 26, finding 1; as roll secrets'
   `maker_reaches`): it keeps who made it (the operator, a token's grant, or a signed-in person),
   and every read asks again, through `integrations::LinkMakers`, which rolld answers with
-  roll-access's evaluator as it would that maker's own request to list the query's links: they
-  must still exist and be allowed `admin` on the service there, outright. A revoked or expired
+  roll-access's evaluator as it would that maker's own request to make a link to the query now:
+  they must still exist and be allowed `admin` on the service there, and `reveal` (as making one
+  needs), outright. A revoked or expired
   token, a person who can't sign in or lost the role, ends every link they made at once, with the
   same 404 as an unknown link. Never cached. A link made before makers were kept reads for nobody.
 - **Seeing and revoking links.** In the Data tab, a loaded saved query shows its live links (who
