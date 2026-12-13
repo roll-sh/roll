@@ -1756,7 +1756,7 @@ fixed here:
   asked for a review heard nothing more after the request. Both hear now: diff comments reach
   subscribers, and asking subscribes the reviewer unless they muted it.
 
-## Release clients that finish what they start (#CLIENTS)
+## Release clients that finish what they start (#2633)
 
 The fifteenth review's client half:
 
