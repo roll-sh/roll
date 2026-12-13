@@ -19,6 +19,9 @@ pub enum Template {
     Rabbitmq,
 }
 
+/// The account the data tab reads as ([`Template::reader`]).
+pub const READER: &str = "roll_read";
+
 /// The volume's mount: the official image's data directory.
 const MYSQL_DATA: &str = "/var/lib/mysql";
 /// A consistent dump, written beside the data files before each volume backup.
@@ -143,8 +146,8 @@ impl Template {
     /// get back a password the server no longer takes.
     pub fn server_held(self) -> &'static [&'static str] {
         match self {
-            Template::Mysql => &["MYSQL_ROOT_PASSWORD", "MYSQL_DATABASE", "MYSQL_USER", "MYSQL_PASSWORD"],
-            Template::Mongodb => &["MONGO_INITDB_ROOT_USERNAME", "MONGO_INITDB_ROOT_PASSWORD", "MONGO_INITDB_DATABASE", "MONGO_APP_USERNAME", "MONGO_APP_PASSWORD"],
+            Template::Mysql => &["MYSQL_ROOT_PASSWORD", "MYSQL_DATABASE", "MYSQL_USER", "MYSQL_PASSWORD", "MYSQL_READ_PASSWORD"],
+            Template::Mongodb => &["MONGO_INITDB_ROOT_USERNAME", "MONGO_INITDB_ROOT_PASSWORD", "MONGO_INITDB_DATABASE", "MONGO_APP_USERNAME", "MONGO_APP_PASSWORD", "MONGO_READ_PASSWORD"],
             Template::Rabbitmq => &["RABBITMQ_DEFAULT_USER", "RABBITMQ_DEFAULT_PASS", "RABBITMQ_DEFAULT_VHOST", "RABBITMQ_NODENAME", "RABBITMQ_APP_USERNAME", "RABBITMQ_APP_PASSWORD"],
         }
     }
@@ -271,6 +274,37 @@ impl Template {
             Template::Mysql => (None, "MYSQL_ROOT_PASSWORD"),
             Template::Mongodb => (Some("MONGO_INITDB_ROOT_USERNAME"), "MONGO_INITDB_ROOT_PASSWORD"),
             Template::Rabbitmq => (Some("RABBITMQ_DEFAULT_USER"), "RABBITMQ_DEFAULT_PASS"),
+        }
+    }
+
+    /// The variable holding the password of [`READER`], the account the data tab reads as
+    /// (`template_data.rs`); RabbitMQ has no data tab query, and no reader.
+    pub fn reader_password(self) -> Option<&'static str> {
+        match self {
+            Template::Mysql => Some("MYSQL_READ_PASSWORD"),
+            Template::Mongodb => Some("MONGO_READ_PASSWORD"),
+            Template::Rabbitmq => None,
+        }
+    }
+
+    /// Run in the running instance as its administrator (the instance's own environment's
+    /// password, as [`Template::grant`]'s), with `ROLL_READ_PASSWORD` (MySQL's SQL-quoted in
+    /// `ROLL_READ_QUOTED`) in its environment: [`READER`] made, or given that password again, with
+    /// nothing but reads, whatever it had before. MySQL's is `'roll_read'@'localhost'` (the
+    /// instance's own socket only) with `SELECT, SHOW VIEW` on every schema and at most five
+    /// connections (a query that outlives its client can't take the app's): no write, `FILE`, `PROCESS`, `SUPER` or any other
+    /// administrative privilege, so a statement the data tab's checks miss still only reads.
+    /// MongoDB's is in `admin` with `readAnyDatabase` alone, from 127.0.0.1 only. Run again, it
+    /// changes nothing.
+    pub fn reader(self) -> Option<&'static str> {
+        match self {
+            Template::Mysql => Some(concat!(
+                "printf \"CREATE USER IF NOT EXISTS 'roll_read'@'localhost' IDENTIFIED BY '%s'; ALTER USER 'roll_read'@'localhost' IDENTIFIED BY '%s' WITH MAX_USER_CONNECTIONS 5; ",
+                "REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'roll_read'@'localhost'; GRANT SELECT, SHOW VIEW ON *.* TO 'roll_read'@'localhost';\\n\" \"$ROLL_READ_QUOTED\" \"$ROLL_READ_QUOTED\" ",
+                "| MYSQL_PWD=\"$MYSQL_ROOT_PASSWORD\" mysql -uroot",
+            )),
+            Template::Mongodb => Some(MONGODB_READER),
+            Template::Rabbitmq => None,
         }
     }
 
@@ -431,6 +465,14 @@ if (d.getUser(e.ROLL_USER)) d.updateUser(e.ROLL_USER, { pwd: e.ROLL_PASSWORD });
 else d.createUser({ user: e.ROLL_USER, pwd: e.ROLL_PASSWORD, roles: was ? was.roles : [{ role: \"readWrite\", db: e.ROLL_DB }] });
 }
 '";
+
+const MONGODB_READER: &str = mongosh!(
+    "const a = db.getSiblingDB(\"admin\");
+const spec = { pwd: e.ROLL_READ_PASSWORD, roles: [{ role: \"readAnyDatabase\", db: \"admin\" }], authenticationRestrictions: [{ clientSource: [\"127.0.0.1\", \"::1\"] }] };
+if (a.getUser(\"roll_read\")) a.updateUser(\"roll_read\", spec);
+else a.createUser({ user: \"roll_read\", ...spec });
+"
+);
 
 const MONGODB_DROP: &str = mongosh!("if (e.ROLL_DROP_USER && d.getUser(e.ROLL_DROP_USER)) d.dropUser(e.ROLL_DROP_USER);\n");
 

@@ -828,20 +828,22 @@ POST  /v1/code/changes/{id}/suggestions/apply {threads: (string | {thread, comme
 POST  /v1/code/threads/{id}/apply {comment?} → {change: Change, thread: Thread}
       writers; applies the comment's (default: the latest) suggestion as a new revision and resolves the thread.
       409 when its lines changed since (outdated, or for an older revision); 422 without a suggestion or on the old side
-GET   /v1/code/inbox?all=&done=&unread=&reason=&repo=&before=&before_id=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "landed" | "closed" | "failed", read: bool, done: bool,
+GET   /v1/code/inbox?all=&done=&unread=&reason=&repo=&before=&before_id=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "review_requested" | "reviewed" | "landed" | "closed" | "failed", read: bool, done: bool,
       updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work", id, number, title, state}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
       comment: string | null, muted: bool}]
       a signed-in person's inbox (GitHub's Notifications): one row per pull request or issue, written with what caused it
       (a comment @mentioning them; a comment on a pull request or issue they opened, where they commented before, or on an
       issue assigned to them; roll's own
       comments on a pull request's diff, to the thread's people and whoever opened it (a host's synced ones aren't); an issue
-      assigned to them by someone else; a pull request they opened landing, closing, or a check of it turning to failure,
+      assigned to them by someone else; a review of a pull request asked of them (`review_requested`, never by themselves;
+      a person who reads the repo); a review given on roll of a pull request they opened (`reviewed`; a host's synced ones
+      told them there); a pull request they opened landing, closing, or a check of it turning to failure,
       `actor` roll), back unread with the newest cause. Newest first, `limit` 1-100 (50); `before` and `before_id`:
       the last row's `cursor` and `id` (the next page; rows of one millisecond are never skipped); `unread=true` only
       unread rows, `reason` only rows of these reasons (comma-separated; 400 for another word), `repo` only one repo's
       (`owner/name`, one the caller reads: 404 otherwise); `all=true` keeps done rows, `done=true` lists only them. A mention
       reaches only people who read the repo when it's written, a reply never overwrites an unread mention, issue
-      given to them or failed check, and a pull request's outcome never reaches the person who did it (closing their
+      given to them, review asked of them or failed check, and a pull request's outcome never reaches the person who did it (closing their
       own) nor comes twice (closing a closed one). Only rows in repos the caller
       reads now; anyone else (an agent's or the operator's token) has none ([])
 GET   /v1/code/{changes|work}/{id}/reactions → {subject: Reaction[], comments: {[comment id]: Reaction[]}}    readers;

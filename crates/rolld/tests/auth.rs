@@ -2279,3 +2279,34 @@ async fn a_wrapped_deployment_key_reaches_apps_and_accounts_through_a_restart_an
     let (_d, api) = start(vec![("ROLL_SECRET_KEY_VAULT_TRANSIT", wrapped_new)]).await;
     assert_ne!(variable(api).await.0, 200, "the variable opened without the previous key");
 }
+
+/// A CDN in front of rolld caches by file extension when the origin sends no `Cache-Control`, with
+/// a key that holds no cookie: an answer read with a session must never be kept for anyone else.
+/// rolld adds `private, no-cache` to every `/v1` answer that sets none (src/cache.rs); a product
+/// that sets its own keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_sets_no_cache_control_comes_back_private() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![("ROLL_ADMIN_TOKEN", TOKEN.to_string()), ("ROLL_PRODUCTS", "apps".to_string())];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let began = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(began.elapsed() < Duration::from_secs(60), "rolld didn't answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // A product's answer (apps' list sets no Cache-Control), a refusal, and a path a person named.
+    for (path, token) in [("/v1/apps/services", Some(TOKEN)), ("/v1/apps/services", None), ("/v1/apps/services/svc_nope/files/report.zip", Some(TOKEN))] {
+        let mut req = http.get(format!("{api}{path}"));
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        let r = req.send().await.unwrap();
+        let cc = r.headers().get(reqwest::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).map(str::to_string);
+        assert_eq!(cc.as_deref(), Some("private, no-cache"), "{path} ({}) answered {cc:?}", r.status());
+    }
+}

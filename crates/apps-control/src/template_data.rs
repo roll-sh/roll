@@ -3,17 +3,24 @@
 //! collections or a RabbitMQ's queues, and `POST …/template/query` runs one read in the
 //! environment's live instance, as its backups' dumps run there ([`crate::template`]).
 //!
-//! Nothing goes on a command line: the server's password is the instance's own environment's
-//! (`MYSQL_PWD="$MYSQL_ROOT_PASSWORD"`, mongosh signing in from `process.env`), and the query is
-//! in the exec's environment (a 0600 env file, [`crate::runtime::Runtime::exec_output_env`]), on
-//! one line, and reaches the client on its stdin (MySQL's, through the shell's own `printf`) or
+//! Every read signs in as [`READER`], an account that can only read ([`Template::reader`]: MySQL's
+//! `SELECT, SHOW VIEW`, MongoDB's `readAnyDatabase`), never as root: what keeps the data tab
+//! read-only is the server's own grants, and the checks here are layers before them (review 25,
+//! finding 1: the `mysql` client and MySQL's lexer disagreed on a comment). An environment
+//! without it yet is a 409, never root.
+//!
+//! Nothing goes on a command line: the reader's password and the query are in the exec's
+//! environment (a 0600 env file, [`crate::runtime::Runtime::exec_output_env`]), the query on
+//! one line, reaching the client on its stdin (MySQL's, through the shell's own `printf`) or
 //! in its script's environment (mongosh's). Reads only: MySQL takes one statement that reads, in a session that is
-//! `READ ONLY`; MongoDB a `find` or an `aggregate` with no `$out` or `$merge`. An answer holds
+//! `READ ONLY`; MongoDB a `find` or an `aggregate` with no `$out` or `$merge`; neither takes a
+//! control character. Both end in the server at [`TIMEOUT`] too (`max_execution_time`,
+//! `maxTimeMS`), not only by the client's kill. An answer holds
 //! at most [`MAX_ROWS`] rows and [`MAX_BYTES`] of the client's output, and says what was cut; the
 //! output is cut in the instance (`head -c`), so a big table stops streaming there, and parsed
 //! only as far as it goes.
 
-use crate::template::Template;
+use crate::template::{READER, Template};
 use crate::{Apps, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -25,8 +32,10 @@ pub const MAX_ROWS: usize = 500;
 pub const DEFAULT_ROWS: usize = 100;
 /// The most of the client's output read: the rows up to it are the answer.
 pub const MAX_BYTES: usize = 1 << 20;
-/// A query is stopped (killed in the instance) after this.
+/// A query is stopped after this: by the server (MySQL's `max_execution_time`, MongoDB's
+/// `maxTimeMS`, in [`MYSQL`] and [`MONGO_QUERY`]), and its client killed in the instance.
 pub const TIMEOUT: Duration = Duration::from_secs(15);
+const _: () = assert!(TIMEOUT.as_secs() == 15, "MYSQL's and MONGO_QUERY's 15000 ms");
 /// The longest query taken (escaped, it stays under Linux's 128 KiB for one variable).
 pub const MAX_QUERY: usize = 16 << 10;
 /// The most tables (collections, queues) listed.
@@ -83,40 +92,43 @@ pub struct Table {
     pub rows: Option<u64>,
 }
 
-/// mysql as root on the instance's own password, reading its statement from stdin (`--binary-mode`:
-/// none of the client's own commands but `delimiter`, which [`mysql_statement`] refuses), in a
-/// session that only reads (set again on a reconnect, which is off anyway). XML keeps a NULL
+/// mysql as [`READER`] (its password from the exec's environment), reading its statement from
+/// stdin (`--binary-mode`: none of the client's own commands but `delimiter`, which
+/// [`mysql_statement`] refuses), in a session that only reads and whose statements end at
+/// [`TIMEOUT`] in the server (set again on a reconnect, which is off anyway). XML keeps a NULL
 /// apart from the string `NULL`.
 const MYSQL: &str = concat!(
-    "r() { MYSQL_PWD=\"$MYSQL_ROOT_PASSWORD\" mysql -uroot --xml --quick --binary-mode --binary-as-hex --skip-reconnect ",
-    "--init-command='SET SESSION TRANSACTION READ ONLY' ${MYSQL_DATABASE:+-D\"$MYSQL_DATABASE\"}; }; ",
+    "r() { MYSQL_PWD=\"$ROLL_READ_PASSWORD\" mysql -uroll_read --xml --quick --binary-mode --binary-as-hex --skip-reconnect ",
+    "--init-command='SET SESSION transaction_read_only = ON, max_execution_time = 15000' ${MYSQL_DATABASE:+-D\"$MYSQL_DATABASE\"}; }; ",
     "{ printf '%b' \"$ROLL_QUERY\" | r; echo \"roll-exit $?\" >&2; } | head -c \"$ROLL_MAX\"",
 );
 
-/// mongosh as root, signed in from its script (the instance's own `MONGO_INITDB_ROOT_*`), the
-/// query decoded there; one relaxed Extended JSON document a line.
+/// mongosh as [`READER`], signed in from its script (its password from the exec's environment),
+/// the query decoded there, ended by the server at [`TIMEOUT`]; one relaxed Extended JSON document
+/// a line.
 const MONGO_QUERY: &str = "{ mongosh --quiet --norc mongodb://127.0.0.1:27017/admin --eval '
 const e = process.env;
-db.getSiblingDB(\"admin\").auth(e.MONGO_INITDB_ROOT_USERNAME, e.MONGO_INITDB_ROOT_PASSWORD);
+db.getSiblingDB(\"admin\").auth(\"roll_read\", e.ROLL_READ_PASSWORD);
 const q = EJSON.parse(e.ROLL_QUERY);
 const n = Number(e.ROLL_LIMIT) + 1;
 const d = db.getSiblingDB(q.database || e.MONGO_INITDB_DATABASE || \"app\");
 let c;
 if (q.find !== undefined) {
-  c = d.getCollection(q.find).find(q.filter || {}, q.projection || {});
+  c = d.getCollection(q.find).find(q.filter || {}, q.projection || {}).maxTimeMS(15000);
   if (q.sort) c = c.sort(q.sort);
   if (q.skip) c = c.skip(q.skip);
   c = c.limit(Math.min(q.limit || n, n));
 } else {
-  c = d.getCollection(q.aggregate).aggregate([...q.pipeline, { $limit: n }]);
+  c = d.getCollection(q.aggregate).aggregate([...q.pipeline, { $limit: n }], { maxTimeMS: 15000 });
 }
 while (c.hasNext()) print(EJSON.stringify(c.next(), { relaxed: true }));
 '; echo \"roll-exit $?\" >&2; } | head -c \"$ROLL_MAX\"";
 
-/// Every database's collections but MongoDB's own (`admin`, `config`, `local`, `system.*`).
+/// Every database's collections but MongoDB's own (`admin`, `config`, `local`, `system.*`), as
+/// [`READER`].
 const MONGO_TABLES: &str = "{ mongosh --quiet --norc mongodb://127.0.0.1:27017/admin --eval '
 const e = process.env;
-db.getSiblingDB(\"admin\").auth(e.MONGO_INITDB_ROOT_USERNAME, e.MONGO_INITDB_ROOT_PASSWORD);
+db.getSiblingDB(\"admin\").auth(\"roll_read\", e.ROLL_READ_PASSWORD);
 let k = 0;
 all: for (const x of db.adminCommand({ listDatabases: 1, nameOnly: true }).databases) {
   if ([\"admin\", \"config\", \"local\"].includes(x.name)) continue;
@@ -147,13 +159,14 @@ impl Apps {
     /// `GET …/template/tables`.
     pub async fn template_tables(self: &Arc<Self>, service: &str, env: &str) -> Result<Tables> {
         let t = self.template_of(service).await?;
+        let reader = self.reader(service, env, t).await?;
         let target = self.data_target(service, env).await?;
         let (command, query) = match t {
             Template::Mysql => (MYSQL, one_line(MYSQL_TABLES)),
             Template::Mongodb => (MONGO_TABLES, String::new()),
             Template::Rabbitmq => (RABBITMQ_TABLES, String::new()),
         };
-        let ran = self.run_data(&target.instance, command, &query, MAX_TABLES).await?;
+        let ran = self.run_data(&target.instance, command, &query, MAX_TABLES, &reader).await?;
         let mut tables = match t {
             Template::Mysql => {
                 let (cols, rows, _) = mysql_xml(&ran.out, MAX_TABLES + 1);
@@ -191,8 +204,10 @@ impl Apps {
         Ok(Tables { template: t.name(), tables, cut })
     }
 
-    /// `POST …/template/query`.
-    pub async fn template_query(self: &Arc<Self>, service: &str, env: &str, ask: QueryAsk) -> Result<Answer> {
+    /// `POST …/template/query`. Every run that reached the server is audited as
+    /// `template.queried` by `actor`, whether it answered or failed (`failed`), never with the
+    /// query or the server's words (they can echo it); one refused before it runs isn't.
+    pub async fn template_query(self: &Arc<Self>, service: &str, env: &str, ask: QueryAsk, actor: Option<String>) -> Result<Answer> {
         let limit = ask.limit.unwrap_or(DEFAULT_ROWS);
         if !(1..=MAX_ROWS).contains(&limit) {
             return Err(Error::BadRequest(format!("limit is 1–{MAX_ROWS}")));
@@ -207,9 +222,17 @@ impl Apps {
             Template::Mongodb => mongo_query(&ask.query)?,
             Template::Rabbitmq => return Err(Error::BadRequest("RabbitMQ holds messages, not rows: …/template/tables lists its queues, and `roll apps proxy` reaches its management UI".into())),
         };
+        let reader = self.reader(service, env, t).await?;
         let target = self.data_target(service, env).await?;
         let began = Instant::now();
-        let ran = self.run_data(&target.instance, if t == Template::Mysql { MYSQL } else { MONGO_QUERY }, &query, limit).await?;
+        let ran = self.run_data(&target.instance, if t == Template::Mysql { MYSQL } else { MONGO_QUERY }, &query, limit, &reader).await;
+        let ran = match ran {
+            Ok(ran) => ran,
+            Err(e) => {
+                self.audit("template.queried", service, env, actor, serde_json::json!({ "template": t.name(), "failed": true })).await;
+                return Err(e);
+            }
+        };
         let (columns, mut rows, more) = match t {
             Template::Mysql => mysql_xml(&ran.out, limit + 1),
             _ => mongo_rows(&ran, limit + 1),
@@ -220,6 +243,7 @@ impl Apps {
             _ => None,
         };
         rows.truncate(limit);
+        self.audit("template.queried", service, env, actor, serde_json::json!({ "template": t.name(), "rows": rows.len(), "cut": cut, "failed": false })).await;
         Ok(Answer { template: t.name(), columns, rows, cut, limit, took_ms: began.elapsed().as_millis() as u64 })
     }
 
@@ -233,6 +257,16 @@ impl Apps {
         }
     }
 
+    /// [`READER`]'s password in `env` (a sealed variable [`Apps::template_reader`] makes), or the 409
+    /// saying it isn't there yet: never root in its place. RabbitMQ's tables need none
+    /// (`rabbitmqctl` signs in with the Erlang cookie, and lists only).
+    async fn reader(self: &Arc<Self>, service: &str, env: &str, t: Template) -> Result<String> {
+        let Some(var) = t.reader_password() else { return Ok(String::new()) };
+        let (svc, row) = self.service_env(service, env).await?;
+        let (own, ..) = self.own_values(&svc, Some(&row)).await.map_err(|e| Error::Internal(format!("{}'s variables: {e:#}", svc.name)))?;
+        own.get(var).filter(|v| !v.is_empty()).cloned().ok_or_else(|| Error::Conflict(no_reader(&svc.name, env)))
+    }
+
     /// The template's instance running in `env`, woken first (as a shell's is), held until the
     /// target goes.
     async fn data_target(self: &Arc<Self>, service: &str, env: &str) -> Result<crate::shell::Target> {
@@ -243,9 +277,9 @@ impl Apps {
     /// `command` in `instance` with the query (one line) and the limits in its environment,
     /// killed at [`TIMEOUT`]. The client's own error (the query's: a syntax error, a
     /// write refused) is a 400 with its words.
-    async fn run_data(self: &Arc<Self>, instance: &str, command: &str, query: &str, limit: usize) -> Result<Ran> {
+    async fn run_data(self: &Arc<Self>, instance: &str, command: &str, query: &str, limit: usize, reader: &str) -> Result<Ran> {
         let (limit, max) = (limit.to_string(), (MAX_BYTES + 1).to_string());
-        let env = [("ROLL_QUERY", query), ("ROLL_LIMIT", limit.as_str()), ("ROLL_MAX", max.as_str())];
+        let env = [("ROLL_QUERY", query), ("ROLL_LIMIT", limit.as_str()), ("ROLL_MAX", max.as_str()), ("ROLL_READ_PASSWORD", reader)];
         let o = self.deps.runtime.exec_output_env(instance, command, &env, TIMEOUT, MAX_BYTES + 1).await.map_err(|e| Error::Conflict(format!("the query didn't run: {e:#}")))?;
         let Some(code) = o.code else {
             return Err(Error::Conflict(format!("the query ran past {} s and was stopped", TIMEOUT.as_secs())));
@@ -256,6 +290,11 @@ impl Apps {
         let client = stderr.lines().rev().find_map(|l| l.strip_prefix("roll-exit ")).and_then(|c| c.trim().parse::<i32>().ok()).unwrap_or(code);
         let over = o.stdout.len() > MAX_BYTES;
         if code != 0 || !(client == 0 || over) {
+            // The reader refused at sign-in (MySQL's 1045, mongosh's): not in the server yet, or
+            // its password was set anew since the last deploy.
+            if stderr.contains("ERROR 1045 (28000)") || stderr.contains("Authentication failed") {
+                return Err(Error::Conflict(format!("{READER}, the account the data tab reads as, didn't sign in: roll sets it in the server when a deployment goes live, and the server hasn't it yet or its password changed since: redeploy, then try again")));
+            }
             let why: String = stderr.lines().filter(|l| !l.starts_with("roll-exit ") && !l.contains("[Warning]")).collect::<Vec<_>>().join("\n").trim().chars().take(1000).collect();
             return Err(Error::BadRequest(if why.is_empty() { format!("the query failed (exit {client})") } else { why }));
         }
@@ -265,11 +304,27 @@ impl Apps {
     }
 }
 
+/// Why the data tab can't read `env` of `name` yet: [`READER`] isn't there.
+fn no_reader(name: &str, env: &str) -> String {
+    format!("the data tab reads as {READER}, an account that can only read, which roll makes in the server when a deployment goes live, and {env} of {name} hasn't one yet (or its password changed since): redeploy it, then try again")
+}
+
 /// `q` as `printf '%b'` gives it back, on one line: `\`, a line feed and a carriage return as
-/// octal escapes (`\0134`, `\012`, `\015`), which bash's and dash's `printf` both take. (MongoDB's
-/// compact JSON has none of the last two, and its script reads it as it is.)
+/// octal escapes of three digits after `\0` (`\0134`, `\0012`, `\0015`), which bash's and dash's
+/// `printf` both take, so a digit after one is never read as part of it (review 25, finding 4).
+/// (MongoDB's compact JSON has none of the last two, and its script reads it as it is.)
 fn one_line(q: &str) -> String {
-    q.replace('\\', "\\0134").replace('\n', "\\012").replace('\r', "\\015")
+    q.replace('\\', "\\0134").replace('\n', "\\0012").replace('\r', "\\0015")
+}
+
+/// The 400 for a control character in a query (anything below U+0020 but a tab, line feed or
+/// carriage return, and DEL): the `mysql` client and the server disagree on what one ends
+/// (review 25, finding 1), and no query needs one.
+fn refuse_control(q: &str) -> Result<()> {
+    match q.chars().find(|c| c.is_ascii_control() && !matches!(c, '\t' | '\n' | '\r')) {
+        Some(c) => Err(Error::BadRequest(format!("a control character (U+{:04X}) in the query: write it as an escape inside a string", c as u32))),
+        None => Ok(()),
+    }
 }
 
 /// Its whole lines (a line cut at [`MAX_BYTES`] left out).
@@ -399,9 +454,7 @@ const READS: [&str; 8] = ["SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN
 /// `;` goes.
 pub fn mysql_statement(q: &str) -> Result<String> {
     let bad = |why: &str| Err(Error::BadRequest(format!("{why}: the data tab runs one statement that reads (SELECT, SHOW, DESCRIBE, EXPLAIN, WITH … SELECT); `roll apps proxy` reaches the server for anything else")));
-    if q.contains('\0') {
-        return bad("a NUL in the query");
-    }
+    refuse_control(q)?;
     let b = q.as_bytes();
     let (mut i, mut first, mut end) = (0, None::<String>, None::<usize>);
     // Only spaces since the line's start (a word there could be the client's `delimiter`).
@@ -434,7 +487,9 @@ pub fn mysql_statement(q: &str) -> Result<String> {
                 i = j + 1;
             }
             b'#' => i = b[i..].iter().position(|&x| x == b'\n').map_or(b.len(), |n| i + n),
-            b'-' if b.get(i + 1) == Some(&b'-') && b.get(i + 2).is_none_or(|x| x.is_ascii_whitespace() || x.is_ascii_control()) => {
+            // The client's rule (`my_isspace` after `--`; the control characters it'd disagree on
+            // with the server are refused above).
+            b'-' if b.get(i + 1) == Some(&b'-') && b.get(i + 2).is_none_or(|x| matches!(x, b' ' | b'\t' | b'\n' | b'\r')) => {
                 i = b[i..].iter().position(|&x| x == b'\n').map_or(b.len(), |n| i + n);
             }
             b'/' if b.get(i + 1) == Some(&b'*') => {
@@ -503,6 +558,7 @@ const AGGREGATE_KEYS: [&str; 3] = ["aggregate", "pipeline", "database"];
 /// (with `pipeline`), and optionally its `database`; no `$out` or `$merge` anywhere in it.
 /// Values may be relaxed Extended JSON (`{"$oid": …}`, `{"$date": …}`).
 pub fn mongo_query(q: &str) -> Result<String> {
+    refuse_control(q)?;
     let bad = |why: String| Err(Error::BadRequest(format!("{why}: a MongoDB query is {{\"find\": \"<collection>\", \"filter\": {{…}}, \"projection\": {{…}}, \"sort\": {{…}}, \"skip\": n, \"limit\": n}} or {{\"aggregate\": \"<collection>\", \"pipeline\": […]}}, with \"database\" if it isn't the app's")));
     let v: Value = match serde_json::from_str(q) {
         Ok(v) => v,
@@ -558,6 +614,9 @@ mod tests {
             "select 1 into outfile '/tmp/x'",
             "select 1\n\\! ls",
             "select 1\ndelimiter //",
+            "SELECT 1 --\u{1} ;SET SESSION TRANSACTION READ WRITE;DROP DATABASE app;",
+            "select 1 --\u{7f} ; drop table t",
+            "select '\u{b}'",
             "select 'unclosed",
             "-- nothing",
             "/* x */ insert into t values (1)",
@@ -589,5 +648,6 @@ mod tests {
         assert!(mysql_xml(out, 1).2);
         assert!(mongo_query(r#"{"aggregate": "t", "pipeline": [{"$match": {}}, {"$out": "x"}]}"#).is_err());
         assert!(mongo_query(r#"{"find": "t", "filter": {"_id": {"$oid": "65a000000000000000000000"}}}"#).is_ok());
+        assert!(mongo_query("{\"find\": \"t\",\u{1}\"filter\": {}}").is_err());
     }
 }
