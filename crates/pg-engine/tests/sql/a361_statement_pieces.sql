@@ -28,7 +28,7 @@ SELECT count(*) FROM a361p_t WHERE id > 4000;
 -- The string is one transaction until a statement of it ends one. (A string whose later statement fails
 -- after earlier ones answered is in tests/wire.rs, `a_failing_statement_of_several`: a session without a
 -- connection returns the error alone.)
-INSERT INTO a361p_t VALUES (5002, 1, 'kept') \; COMMIT \; INSERT INTO a361p_t VALUES (5003, 1, 'too') \; SELECT count(*) FROM a361p_t WHERE id > 5000;
+BEGIN \; INSERT INTO a361p_t VALUES (5002, 1, 'kept') \; COMMIT \; INSERT INTO a361p_t VALUES (5003, 1, 'too') \; SELECT count(*) FROM a361p_t WHERE id > 5000;
 BEGIN \; INSERT INTO a361p_t VALUES (5004, 1, 'undone') \; ROLLBACK \; SELECT count(*) FROM a361p_t WHERE id > 5003;
 BEGIN \; INSERT INTO a361p_t VALUES (5005, 1, 'open');
 SELECT count(*) FROM a361p_t WHERE id > 5003;

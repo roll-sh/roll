@@ -238,8 +238,9 @@ pub fn scan(sql: &str) -> Option<Scan> {
 /// The statements of a query string of several, as the grammar's RawStmts place them: each
 /// from just after the `;` before it (the first from 0) up to its own `;` (the last to the
 /// end, when no `;` closes it), the ones of only blanks and comments left out. None for a
-/// string of one statement, and for anything this scanner doesn't read as the grammar's does
-/// (what `scan` refuses: dollar quotes, escape / bit / Unicode strings), a `;` inside
+/// string of one statement with at most its own `;`, and for anything this scanner doesn't
+/// read as the grammar's does (what `scan` refuses: dollar quotes, escape / bit / Unicode
+/// strings), a `;` inside
 /// parentheses (a rule's actions; or a syntax error), and a later statement that starts right
 /// after its `;` (each is parsed on its own and placed by `nodewalk::shift_locations`, which
 /// takes a position of 0 for one never set). Whether each piece is a statement on its own is
@@ -255,6 +256,7 @@ pub fn split(sql: &str) -> Option<Vec<std::ops::Range<usize>>> {
     // Where the statement being read starts, and whether a token of it was seen.
     let (mut from, mut any) = (0, false);
     let mut depth = 0usize;
+    let mut semicolons = 0;
     let mut i = 0;
     while i < s.len() {
         let b = s[i];
@@ -266,6 +268,7 @@ pub fn split(sql: &str) -> Option<Vec<std::ops::Range<usize>>> {
                 if depth != 0 {
                     return None;
                 }
+                semicolons += 1;
                 if any {
                     out.push(from..i);
                 }
@@ -335,7 +338,9 @@ pub fn split(sql: &str) -> Option<Vec<std::ops::Range<usize>>> {
         }
         out.push(from..s.len());
     }
-    (out.len() > 1).then_some(out)
+    // (One statement beside empty ones, `SELECT 1 ;\n;`: read as its piece too, where the
+    // string as a whole has no template for its second `;`.)
+    (out.len() > 1 || out.len() == 1 && semicolons > 1).then_some(out)
 }
 
 /// Longer query strings aren't split.

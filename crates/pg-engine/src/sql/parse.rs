@@ -547,6 +547,9 @@ mod tests {
             "SELECT \";\" FROM t; SELECT ARRAY[1, 2][1]; SELECT $1 + 1",
             "  SELECT 1;\n\tSELECT 'é', 2;\nVALUES (1), (2)",
             "SELECT 1; SELECT 2 INTO x FROM t; CREATE TABLE y (a int)",
+            // One statement beside empty ones.
+            "SELECT 1 ;\n;",
+            ";; SELECT 2;",
         ];
         for sql in split {
             assert!(parse_pieces(sql).is_some(), "{sql:?} is read a statement at a time");
