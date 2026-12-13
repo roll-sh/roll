@@ -118,11 +118,19 @@ pub fn may_gather(plan: &Plan, rels: &[(u32, crate::txn::locks::LockMode)], ctx:
         }
         found || crate::sql::explain::plan_inputs(p).into_iter().any(|c| has_append(c))
     }
+    // (A statement that writes has no parallel plan, standard_planner: the tree's own first
+    // test, `explain::tree_total_gathers`, whatever debug_parallel_query says.)
+    if matches!(plan, Plan::Insert(_) | Plan::Update(_) | Plan::Delete(_) | Plan::Merge(_)) {
+        return false;
+    }
     if debug_parallel_query(ctx) {
         return true;
     }
     let cfg = ParCfg::read(ctx);
     if cfg.max_workers == 0 {
+        return false;
+    }
+    if serial_by_shape(plan, &cfg, ctx) {
         return false;
     }
     if has_append(plan) {
@@ -144,6 +152,79 @@ pub fn may_gather(plan: &Plan, rels: &[(u32, crate::txn::locks::LockMode)], ctx:
             false
         }
     })
+}
+
+/// Whether `plan` is one row read through a unique index and cheap enough that no Gather can
+/// be part of it, by its shape alone: projections over an index scan with `=` on every key
+/// column of a valid unique btree index, no sub-select in its expressions. A Gather or Gather
+/// Merge costs at least parallel_setup_cost, so a plan whose every node costs less serially
+/// has none (`explain::tree_total_gathers`' serial bound, which builds the serial tree to
+/// know); here the node costs are bounded from the shape: the index's and the heap's page
+/// (a random page each, taken four times over), the descent and the row's CPU, and the
+/// expressions' own cost (`costs::qual_cost`, taken four times over) for the one row. The point selects and
+/// single-row lookups a statement bound afresh would otherwise build its EXPLAIN tree for.
+fn serial_by_shape(plan: &Plan, cfg: &ParCfg, ctx: &ExecCtx) -> bool {
+    fn cheap(e: &Expr, cost: &mut f64) -> bool {
+        let mut sub = false;
+        e.walk(&mut |x| sub |= matches!(x, Expr::Subquery(_)));
+        *cost += costs::qual_cost(e);
+        !sub
+    }
+    let mut exprs = 0.0;
+    let mut p = plan;
+    let scan = loop {
+        match p {
+            Plan::Project { input, exprs: es } => {
+                if !es.iter().all(|e| cheap(e, &mut exprs)) {
+                    return false;
+                }
+                p = input;
+            }
+            Plan::Scan(s) => break s,
+            _ => return false,
+        }
+    };
+    let (Some((ix, b)), Access::Index { quals, .. }) = (&scan.index, &scan.access) else {
+        return false;
+    };
+    // (`=` itself on every key column: btcostestimate takes one index tuple for it. Not IS
+    // NULL, which a unique index holds any number of.)
+    if quals.len() != ix.columns.len()
+        || !quals.iter().all(|q| !q.lossy && matches!(&q.expr, Expr::Call(d, ..) if d.name == "="))
+    {
+        return false;
+    }
+    if ix.method != "btree"
+        || !ix.unique
+        || !ix.valid
+        || ix.not_ready
+        || ix.predicate.is_some()
+        || b.eq.len() != ix.columns.len()
+        || b.any.is_some()
+        || b.skip.is_some()
+        || b.lower.is_some()
+        || b.upper.is_some()
+        || scan.mark.is_some()
+        || scan.current_of.is_some()
+        || scan.sample.is_some()
+        || !b.eq.iter().chain(scan.filter.iter()).all(|e| cheap(e, &mut exprs))
+    {
+        return false;
+    }
+    // (A page at the dearest of what any costing charges for one: the settings the planner's
+    // paths read, and the constants the EXPLAIN tree's index costing has, `costs::index_scan_cost`.)
+    let g = Gucs::read(ctx);
+    let page = g.random_page_cost.max(g.seq_page_cost).max(costs::RANDOM_PAGE_COST).max(costs::SEQ_PAGE_COST);
+    let pages = 4.0 * page;
+    let bound = pages + 2.0 + 4.0 * exprs;
+    let serial = bound * 1.02 < cfg.setup_cost;
+    // (Checked builds: the tree with partial paths considered has no Gather.)
+    #[cfg(debug_assertions)]
+    if serial {
+        let found = crate::sql::explain::gathers(&Arc::new(plan.clone()), ctx);
+        assert!(found.is_empty(), "serial by shape, with a Gather: {plan:?}");
+    }
+    serial
 }
 
 /// A table's `parallel_workers` storage parameter.

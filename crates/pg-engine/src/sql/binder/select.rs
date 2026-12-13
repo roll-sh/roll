@@ -221,25 +221,15 @@ impl Binder<'_, '_> {
 
     /// Before binding statement `stmt`'s WITH: how often it names each relation without a
     /// schema (its items' cterefcount).
-    ///
-    /// Every node of the statement is looked at (`nodewalk::any`): pg_query's own walk skips
-    /// most of an expression's children, and a WITH query read only inside `ARRAY[(SELECT
-    /// ...)]`, a CASE's argument or LIMIT's sub-select counted as unread, one read there and
-    /// once more as read once. A relation a statement writes to is no reference (it is no
-    /// node of its own in the tree): `WITH w AS (...) INSERT INTO w SELECT ... FROM w`.
     pub(crate) fn count_cte_refs(&mut self, stmt: NodeEnum) {
         let mut out = std::collections::HashMap::new();
-        let stmt = Node { node: Some(stmt) };
-        crate::stack::with_tree_headroom(|| {
-            crate::sql::nodewalk::any(&stmt, &mut |n| {
-                if let Some(NodeEnum::RangeVar(rv)) = inner(n)
-                    && rv.schemaname.is_empty()
-                {
-                    *out.entry(rv.relname.clone()).or_insert(0usize) += 1;
-                }
-                false
-            })
-        });
+        for (n, ..) in stmt.nodes() {
+            if let pg_query::NodeRef::RangeVar(rv) = n
+                && rv.schemaname.is_empty()
+            {
+                *out.entry(rv.relname.clone()).or_insert(0usize) += 1;
+            }
+        }
         self.cte_refs = Some(out);
     }
 
