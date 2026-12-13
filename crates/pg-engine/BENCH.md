@@ -5401,6 +5401,31 @@ TPC-B (`pgbench -M prepared`, scale 32, 32 clients, `-c enable_seqscan=off`, 160
 A): 304,630 / 309,764 -> 310,191 / 304,090 user instructions a transaction, level. TPC-H SF1's 22 (lane C, hashes
 equal): 65.144 / 65.122 G -> 65.121 / 65.124 G, level.
 
+## A plain DISTINCT over its keys' order: the plain dist pair (2026-12-13, agent 352)
+
+HANDOFF "A plain DISTINCT over its keys' order reads through the parts path" has what changed. Plain dist builds
+(`tools/dist.sh`): **b122f** = origin `fe60677f35` (lever 1 on `921700c821`), **n122** = cand/a352-30's code on the
+same origin (`8908aa0baf`). Agent 361's repro (`~/.cache/a352/ios.sh`, lane A, 300,000 rows, an index on each column),
+no parallel workers, user instructions a run (10 counted), B N N B B N N B (dm was noisy before: eight passes),
+means of four with ranges:
+
+| cell | b122f | n122 | |
+|---|---:|---:|---:|
+| dm idx: `SELECT DISTINCT m FROM t` (Unique over t_m's IOS) | 784.3 M [783.8–784.9] | 375.6 M [375.6–375.7] | -52.1% |
+| dm seq | 763.5 M | 763.7 M | +0.03% |
+| gm idx: `SELECT m, count(*) FROM t GROUP BY m` | 411.0 M | 410.8 M | -0.05% |
+| gm seq | 304.0 M | 304.0 M | level |
+| gn idx: `SELECT m FROM t GROUP BY m` (Group over t_m's IOS) | 374.5 M | 374.5 M | level |
+| gn seq | 281.8 M | 281.8 M | level |
+
+Peak anon+shmem is 77–81 MB on both arms in every cell. DISTINCT over the index now costs what its Group plan does.
+
+TPC-B (`pgbench -M prepared`, scale 32, 32 clients, `-c enable_seqscan=off`, 160,000 warmed and 480,000 counted, lane
+A): 304,712 / 310,194 -> 315,548 / 306,404 user instructions a transaction (the ranges overlap), level. TPC-H SF1's 22
+(lane C, hashes equal): 65.097 / 65.074 G -> 65.084 / 65.125 G, level.
+
+(A first pair against `16224a83b8` is void: that commit already held the change's first version.)
+
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds
