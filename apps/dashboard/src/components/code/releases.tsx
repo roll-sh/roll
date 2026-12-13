@@ -67,14 +67,10 @@ export function ReleaseCard({
     if (names.length) setClash({ files, names });
     else void upload(files);
   };
-  /** One file in place of the release's of its name: it goes up under a name of its own while the
-   *  old one stays downloadable, then the old one goes and it takes the name. */
-  const replace = async (f: File, old: string, signal: AbortSignal, onProgress: (loaded: number, total: number) => void) => {
-    const staged = new File([f], `.${f.name}.${Date.now().toString(16)}`, { type: f.type });
-    const up = await releasesApi.uploadAsset(repo, r.id, staged, { signal, onProgress });
-    await releasesApi.removeAsset(repo, r.id, old);
-    await releasesApi.renameAsset(repo, r.id, up.id, f.name);
-  };
+  /** One file in place of the release's of its name: the old one stays downloadable while it goes
+   *  up, and the server swaps them in one write once it's in (nothing in between, nothing left). */
+  const replace = (f: File, old: string, signal: AbortSignal, onProgress: (loaded: number, total: number) => void) =>
+    releasesApi.uploadAsset(repo, r.id, f, { signal, onProgress, replaces: old });
   const upload = async (files: File[], replacing = false) => {
     const ctl = new AbortController();
     stop.current = ctl;
@@ -338,6 +334,7 @@ export function ReleaseForm({
   release,
   initialTag = "",
   branches = [],
+  tags = [],
   defaultBranch = "",
   onCancel,
   onSaved,
@@ -347,6 +344,8 @@ export function ReleaseForm({
   initialTag?: string;
   /** Where a new tag can be made. */
   branches?: string[];
+  /** The tags there are: offered as you type one (a release of one keeps it where it is). */
+  tags?: string[];
   defaultBranch?: string;
   onCancel: () => void;
   onSaved: (r: Release) => void;
@@ -357,13 +356,15 @@ export function ReleaseForm({
   const [preview, setPreview] = useState(false);
   const [busy, setBusy] = useState(false);
   const [generating, setGenerating] = useState(false);
+  // Where a new tag is made; a tag there is already stays where it is, so none is sent for it.
+  const target = tags.includes(draft.tag.trim()) ? undefined : draft.target || undefined;
   const [error, setError] = useState<string | null>(null);
   // GitHub's Generate release notes: what landed since the previous release, after what's written.
   const generate = async () => {
     setGenerating(true);
     setError(null);
     try {
-      const n = await releasesApi.notes(repo, { tag: draft.tag.trim(), target: release ? undefined : draft.target || undefined });
+      const n = await releasesApi.notes(repo, { tag: draft.tag.trim(), target: release ? undefined : target });
       setDraft((d) => ({ ...d, body: d.body.trim() ? `${d.body.trimEnd()}\n\n${n.body}` : n.body }));
       setPreview(false);
     } catch (e) {
@@ -385,7 +386,7 @@ export function ReleaseForm({
     try {
       const r = release
         ? await releasesApi.update(repo, release.id, { name: draft.name.trim(), body: draft.body, prerelease: draft.prerelease })
-        : await releasesApi.create(repo, { tag: draft.tag.trim(), target: draft.target || undefined, name: draft.name.trim(), body: draft.body, prerelease: draft.prerelease, draft: asDraft } satisfies NewRelease);
+        : await releasesApi.create(repo, { tag: draft.tag.trim(), target, name: draft.name.trim(), body: draft.body, prerelease: draft.prerelease, draft: asDraft } satisfies NewRelease);
       // Published or saved: a new release's form starts empty next time.
       done();
       onSaved(r);
@@ -412,13 +413,21 @@ export function ReleaseForm({
             value={draft.tag}
             onChange={(e) => set({ tag: e.target.value })}
             placeholder="v1.0.0"
+            list={!release && tags.length ? `release-tags-${repo}` : undefined}
             disabled={!!release}
             required
             autoFocus={!release && !initialTag}
             spellCheck={false}
           />
         </label>
-        {!release && branches.length > 0 && (
+        {!release && tags.length > 0 && (
+          <datalist id={`release-tags-${repo}`}>
+            {tags.map((t) => (
+              <option key={t} value={t} />
+            ))}
+          </datalist>
+        )}
+        {!release && branches.length > 0 && !tags.includes(draft.tag.trim()) && (
           <label className="flex min-w-40 flex-col gap-1 text-[12px] text-muted">
             Made at, when new
             <select className={input} value={draft.target} onChange={(e) => set({ target: e.target.value })}>

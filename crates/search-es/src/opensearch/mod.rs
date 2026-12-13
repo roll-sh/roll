@@ -196,7 +196,7 @@ pub fn add_search_extras(out: &crate::search::SearchOutcome, req: &crate::search
 
 /// `UUID.randomUUID().toString()`.
 pub(crate) fn random_uuid() -> String {
-    let mut b: [u8; 16] = rand::random();
+    let mut b: [u8; 16] = roll_crypto::random_array();
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h: String = b.iter().map(|x| format!("{x:02x}")).collect();

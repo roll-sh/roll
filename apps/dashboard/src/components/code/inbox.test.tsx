@@ -9,9 +9,9 @@ vi.mock("@/lib/home-waiting", async (orig) => ({
   ...(await orig()),
   useReviewAsks: () => [{ repo: "acme/web", change: "chg_1", number: 7, title: "Retry the upload", required: true, requested_at: 1 }],
 }));
-// The sidebar's unread count, as the test sets it.
-let unreadNow = 0;
-vi.mock("@/lib/inbox-count", () => ({ refreshInboxCount: vi.fn(), useInboxCount: () => unreadNow }));
+// When the newest row moved, as the test sets it.
+let latestNow = 0;
+vi.mock("@/lib/inbox-count", () => ({ refreshInboxCount: vi.fn(), useInboxCount: () => 0, useInboxLatest: () => latestNow }));
 
 const row = (id: string, over: Partial<InboxItem>): InboxItem => ({
   id,
@@ -107,15 +107,15 @@ it("shows a release you watch", async () => {
   expect(screen.queryByRole("button", { name: /^Mute/ })).toBeNull();
 });
 
-/** Live while it's open: a new row (the unread count rising) reads the list again. */
+/** Live while it's open: a newer row (a new one, or a reply on one unread already) reads the list again. */
 it("reads the list again when something new comes in", async () => {
-  unreadNow = 1;
+  latestNow = 1_000;
   api.inbox.mockResolvedValue([row("ibx_1", {})]);
   const { rerender } = render(<CodeInbox />);
   await screen.findByText("Fix the login");
   api.inbox.mockResolvedValue([row("ibx_2", { subject: { kind: "change", id: "chg_3", number: 13, title: "Speed up the build", state: "open" } }), row("ibx_1", {})]);
-  unreadNow = 2;
+  latestNow = 2_000;
   rerender(<CodeInbox />);
   expect(await screen.findByText("Speed up the build")).toBeInTheDocument();
-  unreadNow = 0;
+  latestNow = 0;
 });

@@ -32,6 +32,19 @@ digest_of() {
     *) return 1 ;;
   esac
 }
+(
+  FLEET_PUSHED_AT=1800000000
+  fixture_time=1800000710
+  date() { echo "$fixture_time"; }
+  sleep() { [[ $1 == 10 ]] || exit 1; fixture_time=$((fixture_time + $1)); }
+  image_exists() { [[ $1 == "$GITHUB_SHA" && $fixture_time == 1800000720 ]]; }
+  cmd_plan | grep -qx reuse=true
+  image_exists() { return 1; }
+  wait_for_builder "$GITHUB_SHA" && exit 1
+  saved=none
+  cmd_plan | grep -qx build=true
+  [[ $fixture_time == 1800000720 ]]
+)
 saved=none
 plan=$(cmd_plan)
 grep -qx build=true <<<"$plan"
@@ -72,6 +85,17 @@ RUSTFLAGS=-Copt-level=1 cmd_plan | grep -qx build=true
     grep -qx "$GITHUB_SHA rust-$saved" tags
     grep -qx "fetch-$GITHUB_SHA fetch-rust-$saved" tags
     rm -rf "$PREBUILT" tags
+  )
+  # A late VM can win both immutable tags while the hosted push is running.
+  (
+    image_exists() { [[ -f published && ( $1 == "$GITHUB_SHA" || $1 == "fetch-$GITHUB_SHA" ) ]]; }
+    docker() {
+      [[ $2 == inspect || $* == *"--target dashboard-assets"* ]] && return 0
+      touch published
+      return 1
+    }
+    cmd_push "$GITHUB_SHA"
+    [[ -f published ]]
   )
   for FAIL in fetch assets; do
     : >builds
@@ -176,6 +200,18 @@ cmd_plan | grep -qx build=true
   if ensure_release alias wrong; then exit 1; fi
 )
 
+# The first deploy needs a supervisor that can enforce the shared cap.
+(
+  swaps_on() { return 0; }
+  tag_of() { echo base; }
+  image_expiring() { return 1; }
+  ensure_release() { printf '{"protocol":"roll-swap-protocol-%s","base":"same"}\n' "$2"; }
+  swap_blocker task new 1 1 | grep -q 'database budget'
+  swap_blocker task new 1 2 | grep -q 'database budget'
+  swap_blocker task new 2 1 | grep -q 'speaks'
+  if swap_blocker task new 2 2; then exit 1; fi
+)
+
 # Each component must acknowledge the right record, image and task.
 RECORD_ID=current
 node_report() {
@@ -237,4 +273,40 @@ alarming() { echo alarm; }
 RECORD_ID=0
 if (WATCH_SECONDS=300 deploy_swap base new) 2>alarm.log; then exit 1; fi
 grep -q 'in ALARM after the swap' alarm.log
+# Even a replacement between polls can't hide a failed task. A drained
+# instance can be replaced while the watch continues through a shortfall.
+(
+  CLUSTER=fixture
+  WATCH_SECONDS=0
+  service() { echo '{"desiredCount":2}'; }
+  alarming() { :; }
+  aws() {
+    case "$2" in
+      list-tasks)
+        if [[ -f replaced ]]; then echo '{"taskArns":["one","three"]}'
+        else echo '{"taskArns":["one"]}'; fi ;;
+      describe-tasks)
+        jq -nc --arg ids "$*" --arg code "$code" --arg why "$why" '
+          {tasks: ([{taskArn:"one",desiredStatus:"RUNNING",lastStatus:"RUNNING",healthStatus:"HEALTHY"}]
+          + (if ($ids | contains("three")) then [{taskArn:"three",desiredStatus:"RUNNING",lastStatus:"RUNNING",healthStatus:"HEALTHY"}] else [] end)
+          + (if ($ids | contains("two")) then [{taskArn:"two",desiredStatus:"STOPPED",stopCode:$code,stoppedReason:$why}] else [] end))}' ;;
+      *) return 1 ;;
+    esac
+  }
+  sleep() { [[ ! -f replaced ]] || die "unexpected retry"; touch replaced; }
+  wait_nodes() { [[ -f replaced && $2 == new && $4 == serving ]]; }
+  code=ServiceSchedulerInitiated why="instance draining"
+  watch_swap base new "$(fleet_nodes)"
+  for code in EssentialContainerExited ServiceSchedulerInitiated unknown; do
+    why="unexplained stop"
+    if [[ $code == ServiceSchedulerInitiated ]]; then why="scaling activity after failed container health checks"; fi
+    if (watch_swap base new "$(fleet_nodes)") 2>failure; then exit 1; fi
+    grep -q 'failed after the swap: two' failure
+  done
+  code=SpotInterruption why="Spot interruption"
+  watch_swap base new "$(fleet_nodes)"
+  rm replaced
+  if (SWAP_TIMEOUT=0 watch_swap base new "$(fleet_nodes)") 2>failure; then exit 1; fi
+  grep -q "didn't recover" failure
+)
 echo "deploy checks passed"

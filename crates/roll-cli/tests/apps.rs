@@ -71,6 +71,8 @@ impl T {
             .env_remove("ROLL_API_KEY")
             // A credential of roll's in the caller's shell, which `exec`'s command never gets.
             .env("ROLL_FAKE_TOKEN", "fake-inherited-token")
+            // pnpm's global virtual store puts a resolver hook in its scripts' NODE_OPTIONS.
+            .env_remove("NODE_OPTIONS")
             .stdin(Stdio::null())
             .output()
             .await
@@ -362,6 +364,8 @@ async fn dev_runs_a_command_here_with_the_environments_values() {
         .env("ROLL_DEPLOY_SECRET", "tok-xyz")
         .env_remove("ROLL_API_KEY")
         .env_remove("PORT")
+        // pnpm's global virtual store puts a resolver hook in its scripts' NODE_OPTIONS.
+        .env_remove("NODE_OPTIONS")
         .stdin(Stdio::null())
         .output()
         .await

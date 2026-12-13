@@ -107,7 +107,7 @@ fn part(content_type: &str, body: &[u8], extra: &str) -> String {
 }
 
 fn boundary() -> String {
-    format!("----=_roll_{:032x}", rand::random::<u128>())
+    format!("----=_roll_{:032x}", u128::from_be_bytes(roll_crypto::random_array()))
 }
 
 fn multipart(kind: &str, parts: &[String]) -> String {
