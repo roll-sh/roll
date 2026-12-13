@@ -291,13 +291,23 @@ impl Code {
         for x in &b.ranges {
             if let std::collections::hash_map::Entry::Vacant(e) = infos.entry(x.changeset) {
                 let v = match self.store.info(&r.id, &x.changeset)? {
-                    Some(i) => json!({
-                        "git_commit": i.git_commit.map(|g| g.hex()),
-                        "author": i.author,
-                        "time": i.author.time(),
-                        "message": i.summary,
-                    }),
-                    None => json!({ "git_commit": null, "author": null, "time": null, "message": null }),
+                    Some(i) => {
+                        // Where to blame the lines before this changeset: its first parent, when the
+                        // file was there (not where this changeset added it).
+                        let parent = i.parents.first().copied();
+                        let before = match parent {
+                            Some(p) if self.store.entry(&r.id, &p, &path)?.is_some_and(|e| e.file_mode().is_some()) => Some(cs_id(&p)),
+                            _ => None,
+                        };
+                        json!({
+                            "git_commit": i.git_commit.map(|g| g.hex()),
+                            "author": i.author,
+                            "time": i.author.time(),
+                            "message": i.summary,
+                            "before": before,
+                        })
+                    }
+                    None => json!({ "git_commit": null, "author": null, "time": null, "message": null, "before": null }),
                 };
                 e.insert(v);
             }
@@ -310,6 +320,7 @@ impl Code {
                 "author": i["author"],
                 "time": i["time"],
                 "message": i["message"],
+                "before": i["before"],
             }));
         }
         let v = json!({

@@ -366,6 +366,13 @@ async fn blame_matches_git() {
         }
     }
     assert_eq!(ours, want);
+    // Each range says where to blame the lines before it: nowhere for the changeset that added the
+    // file, and for "two" its parent, where line 3 is still "one"'s.
+    let by = |m: &str| b["ranges"].as_array().unwrap().iter().find(|r| r["message"] == m).unwrap().clone();
+    assert_eq!(by("one")["before"], serde_json::Value::Null);
+    let before = by("two")["before"].as_str().unwrap().to_string();
+    let prev = a.ok("GET", &format!("/v1/code/repos/acme/web/blame/{before}/f.txt"), None).await;
+    assert!(prev["ranges"].as_array().unwrap().iter().all(|r| r["message"] == "one"), "{prev}");
     // Cached answers are the same; a revision name is echoed back.
     let again = a.ok("GET", &format!("/v1/code/repos/acme/web/blame/{}/f.txt", b["changeset"].as_str().unwrap()), None).await;
     assert_eq!(again["ranges"], b["ranges"]);
