@@ -751,7 +751,20 @@ to install. An app moves between it and the Lambda extension unchanged:
   it keeps the folder, to learn it), the agent renews them at two thirds of the soonest one's life
   left (["Renewing leases"](#renewing-leases)), and stops keeping the folder when a renewal fails
   or a fifth of the soonest lease's life is left. Nothing is written to disk
-  but the token file.
+  but the token file, unless `--fallback` asks.
+- **Through an outage.** A folder already kept is answered from memory until its TTL. `--fallback
+  FILE` (`ROLL_AGENT_FALLBACK`; opt-in) also keeps each folder's last good read in `FILE`, encrypted
+  and keyed as `roll run --fallback`'s (["Running through an outage"](#running-through-an-outage):
+  `ROLL_FALLBACK_KEY`, else `roll login`'s kept secret, else `ROLL_TOKEN`; a workload identity
+  needs `ROLL_FALLBACK_KEY`, or the agent refuses to start), rewritten 0600 after each read in which
+  every key resolved. When roll gives no answer (a network error, a 5xx, or nothing in 10 s), a
+  folder not in memory is answered from the file, and the agent says so on stderr; that includes
+  an agent restarted while roll is down (a sidecar, a VM's unit), whose project lookup uses the
+  file's own project too. A folder answered from the file is followed like any other, so the first
+  digest roll answers confirms it or reads it again. A refusal never falls back, and a folder roll
+  refuses leaves the file at once; a folder older than `--fallback-max-age` (7 days) isn't
+  answered. It's off by default because a file on disk outlives a revocation until roll is reached
+  again. Not with `--install-service` yet.
 - **Logs** go to stderr: a line per request without its query string (`GET /secrets/DATABASE_URL 200
   1ms`), folders that changed, lease ids and roll's error messages, never a value.
 
@@ -905,6 +918,7 @@ machine credential.
 
 Tests: `crates/roll-cli/tests/secrets.rs` (`the_local_agent_answers_only_requests_that_carry_its_token`,
 with a change through the digest, `a_revoked_logins_local_agent_answers_a_refusal_within_one_poll`,
+`the_local_agent_answers_through_an_outage_from_memory_then_from_its_fallback`,
 `the_local_agent_on_a_gce_vm_logs_in_with_the_metadata_servers_identity_token`,
 `a_bootstrap_token_becomes_a_machine_credential_kept_on_disk_and_replaced_at_half_life`); the
 identity login's renewal is `relogin_tests` in `crates/roll-cli/src/secrets.rs`, which the agent
@@ -5522,8 +5536,16 @@ the file, saying how old it is. A refusal (a revoked token, a 403, an environmen
 exist) never falls back, and neither does a file older than `--fallback-max-age` (default 7 days).
 - The file is AES-256-GCM, with a key derived (HKDF-SHA256, the file's own salt, info
   `roll-fallback-v1`) from `ROLL_FALLBACK_KEY` (at least 32 characters: a copied file can be tried
-  offline), else from the token. A workload identity's tokens change at every login, so it needs
-  `ROLL_FALLBACK_KEY`, and a login that gets no answer goes on to the file.
+  offline), which wins over everything else; else, under `roll login`'s credential, from a
+  secret kept in the login (`fallback_key` in the 0600 `logins.json`, 32 random bytes made at
+  login, or the first time a fallback needs it for a login from before). The login's access token
+  lasts an hour and its refresh needs roll, so a file keyed with it wouldn't open an hour into an
+  outage; the login's secret lasts as long as the login, across refreshes, and `roll logout`
+  forgets it (and with it, what the file holds). A file written under the access token (before
+  this) still opens while that token is valid, and the next good fetch writes it under the
+  login's secret. Else, from the token (`ROLL_TOKEN`). A workload identity's tokens change at
+  every login, so it needs `ROLL_FALLBACK_KEY`, and a login that gets no answer goes on to the
+  file. The secret is never printed, put in an error or passed on a command line.
 - "Can't be reached" is a network error or a 5xx, from the login, the project's lookup or the
   values; a 4xx (a revoked token, a customer's key that refused: 423), a redirect, or an answer
   that isn't roll's never falls back. The 503s of a node with the wrong deployment key
@@ -5539,6 +5561,20 @@ exist) never falls back, and neither does a file older than `--fallback-max-age`
 - When the project can only be found by asking rolld (a name, or the token's own), the file's own
   project is used, and checked again when it's opened. `--watch` started from a fallback reloads
   the command once rolld answers.
+- `roll secrets setup -p shop -e production --fallback [FILE]` remembers the fallback for the
+  directory with its project and environment (`--fallback` alone adds it to the directory's own
+  setup): `roll run` there then keeps and uses it without the flag. With no `FILE` it's a file of
+  the directory's own under your config (`~/.config/roll/fallback/`, never the repo). It applies
+  only when the run's project, environment and folder are all the setup's (a file is one
+  folder's); `--fallback` or `ROLL_FALLBACK` names another, and `roll run --no-fallback` uses none
+  for one run.
+- `roll secrets agent --fallback FILE` keeps one too ("A local agent").
+
+Tests: `roll_run_injects_an_environments_secrets_and_refuses_unresolved_references` (a fallback
+under `ROLL_FALLBACK_KEY`, with env files) and
+`a_logins_fallback_outlives_its_access_token_and_setup_remembers_it` (`roll login`'s secret through
+an ended access token, the setup's fallback, `--no-fallback`) in `crates/roll-cli/tests/secrets.rs`;
+the file's format is `fallback.rs`'s unit test.
 
 ### The shell
 
