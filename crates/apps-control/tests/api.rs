@@ -3199,6 +3199,17 @@ async fn a_template_databases_rows_are_read_in_its_instance_and_cut_at_the_limit
     let id = db["id"].as_str().unwrap().to_string();
     settled(&w, &id, "production", db["environments"][0]["latest"]["id"].as_str().unwrap()).await;
     let base = format!("/v1/apps/services/{id}/environments/production/template");
+    // The data tab reads as roll_read, which the deploy going live made (its password sealed).
+    let mut reader = String::new();
+    for _ in 0..200 {
+        let (_, v) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/variables/values"), None).await;
+        reader = v["MYSQL_READ_PASSWORD"].as_str().unwrap_or_default().to_string();
+        if !reader.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!reader.is_empty(), "the reader's password was made");
     // The fake's client answers as `mysql --xml` does.
     let xml = |rows: &[&[(&str, Option<&str>)]]| {
         let mut s = String::from("<?xml version=\"1.0\"?>\n<resultset statement=\"q\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n");
@@ -3214,7 +3225,7 @@ async fn a_template_databases_rows_are_read_in_its_instance_and_cut_at_the_limit
         }
         s + "</resultset>\n"
     };
-    let answer = |out: String| vec![("mysql -uroot".to_string(), apps_control::runtime::ExecOutput { code: Some(0), stdout: out.into_bytes(), stderr: b"roll-exit 0\n".to_vec(), truncated: false })];
+    let answer = |out: String| vec![("mysql -uroll_read".to_string(), apps_control::runtime::ExecOutput { code: Some(0), stdout: out.into_bytes(), stderr: b"roll-exit 0\n".to_vec(), truncated: false })];
     *w.fake.exec_answers.lock() = answer(xml(&[&[("database", Some("app")), ("name", Some("users")), ("kind", Some("BASE TABLE")), ("rows", Some("3"))]]));
     let (st, t) = call(&w.api, "GET", &format!("{base}/tables"), None).await;
     assert_eq!((st, &t["tables"]), (StatusCode::OK, &json!([{ "database": "app", "name": "users", "kind": "table", "rows": 3 }])), "{t}");
@@ -3224,15 +3235,25 @@ async fn a_template_databases_rows_are_read_in_its_instance_and_cut_at_the_limit
     assert_eq!((&q["columns"], &q["rows"], &q["cut"]), (&json!(["id", "note"]), &json!([["1", null], ["2", "NULL"]]), &json!("rows")), "{q}");
     let (_, command, env) = w.fake.commands_env.lock().last().cloned().unwrap();
     let sent = env.iter().find(|(k, _)| k == "ROLL_QUERY").map(|(_, v)| v.clone());
-    assert_eq!(sent.as_deref(), Some("SELECT * FROM users WHERE note <> 'hunter2'\\012"), "on one line, for printf '%b'");
-    assert!(command.contains("READ ONLY") && !command.contains("hunter2"), "{command}");
-    // A write never reaches the server.
+    assert_eq!(sent.as_deref(), Some("SELECT * FROM users WHERE note <> 'hunter2'\\0012"), "on one line, for printf '%b'");
+    assert!(command.contains("-uroll_read") && !command.contains("-uroot") && command.contains("transaction_read_only = ON") && !command.contains("hunter2"), "{command}");
+    assert!(env.iter().any(|(k, v)| k == "ROLL_READ_PASSWORD" && *v == reader), "the reader's password in the exec's environment");
+    // A write, or a control character (review 25: the client read `--\x01` as no comment), never
+    // reaches the server.
     let before = w.fake.commands_env.lock().len();
-    for query in ["DELETE FROM users", "SELECT 1; DROP TABLE users"] {
+    for query in ["DELETE FROM users", "SELECT 1; DROP TABLE users", "SELECT 1 --\u{1} ;SET SESSION TRANSACTION READ WRITE;DROP DATABASE app;", "{\"find\": \"users\",\u{1}\"filter\": {}}"] {
         let (st, e) = call(&w.api, "POST", &format!("{base}/query"), Some(json!({ "query": query }))).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{query}: {e}");
     }
     assert_eq!(w.fake.commands_env.lock().len(), before);
+    // A run the server failed is audited too, never with its words or the query.
+    *w.fake.exec_answers.lock() = vec![("mysql -uroll_read".to_string(), apps_control::runtime::ExecOutput { code: Some(0), stdout: Vec::new(), stderr: b"ERROR 1054 (42S22): Unknown column 'hunter3'\nroll-exit 1\n".to_vec(), truncated: false })];
+    let (st, e) = call(&w.api, "POST", &format!("{base}/query"), Some(json!({ "query": "SELECT hunter3 FROM users" }))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    let (_, act) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
+    let queried: Vec<&Value> = act.as_array().unwrap().iter().filter(|e| e["kind"] == "audit.template.queried").collect();
+    assert_eq!((queried.len(), &queried[0]["data"]["failed"]), (2, &json!(true)), "{act}");
+    assert!(!act.to_string().contains("hunter"), "{act}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
