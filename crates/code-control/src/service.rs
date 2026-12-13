@@ -568,11 +568,10 @@ impl Code {
             None => (None, 0),
         };
         let (languages, readme, contributors) = match &head {
-            Some(h) => (
-                (*self.languages_at(r, h).await?).clone(),
-                self.readme_path(r, h)?,
-                self.contributors_at(r, h).await?,
-            ),
+            Some(h) => {
+                let (languages, contributors) = self.repo_summary(r, h).await?;
+                ((*languages).clone(), self.readme_path(r, h)?, contributors)
+            }
             None => (BTreeMap::new(), None, 0),
         };
         let mut stats = self.repo_stats(r)?;

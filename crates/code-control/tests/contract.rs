@@ -419,6 +419,21 @@ async fn stats_languages_and_contributors() {
     assert_eq!(r["stats"]["open_work"], 1);
     assert_eq!(r["stats"]["open_changes"], 1);
     assert_eq!(r["generation"], 4);
+
+    // A new head answers with the last counts at once and recounts in the background, joining the
+    // new changesets' authors onto the last count's.
+    a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "d", "author": { "name": "Dee", "email": "dee@x.dev" }, "files": { "src/d.rs": { "content": "fn d() {}\n" } } }))).await;
+    let mut seen = Value::Null;
+    for _ in 0..100 {
+        let r = a.ok("GET", p, None).await;
+        if r["stats"]["contributors"] == 4 {
+            seen = r;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(seen["stats"]["contributors"], 4, "Dee joins Ada, Bob and Cy");
+    assert_eq!(seen["languages"], json!({ "Rust": 30, "TypeScript": 10 }));
 }
 
 /// A preview backend that hands out a URL and records deletes.
