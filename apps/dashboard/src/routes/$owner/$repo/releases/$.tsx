@@ -8,6 +8,7 @@ import { branchesHref, newReleaseHref, releaseHref, releasesHref } from "@/compo
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { Connecting, primary } from "@/components/ui";
 import { codeApi, type Release } from "@/lib/code-api";
+import { releasesApi } from "@/lib/releases-api";
 import { excerpt, repoHead } from "@/lib/code-meta";
 import { RELEASES_PAGE } from "@/lib/repo-read";
 import { canChange, useViewer } from "@/lib/viewer";
@@ -138,7 +139,14 @@ function New() {
         const names = refs.map((r) => r.name).filter((n) => !n.startsWith("refs/"));
         if (!live) return;
         setBranches([repo.default_branch, ...names.filter((n) => n !== repo.default_branch)]);
-        setTags(refs.map((r) => r.name).flatMap((n) => (n.startsWith("refs/tags/") ? [n.slice("refs/tags/".length)] : [])));
+        const all = refs.map((r) => r.name).flatMap((n) => (n.startsWith("refs/tags/") ? [n.slice("refs/tags/".length)] : []));
+        setTags(all);
+        // A tag with a release already isn't one to pick (a second release of it is refused): the
+        // newest hundred releases' tags are left out.
+        releasesApi.list(full, { limit: 100 }).then(
+          (rs) => live && setTags(all.filter((t) => !rs.some((r) => r.tag === t))),
+          () => {},
+        );
       })
       .catch(() => {});
     return () => {

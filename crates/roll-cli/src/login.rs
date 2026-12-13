@@ -55,6 +55,41 @@ struct Saved {
     /// answers bearer tokens, and none is kept).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dpop_key: Option<String>,
+    /// What `roll run --fallback` and `roll secrets agent --fallback` key their file with under
+    /// this login (32 random bytes, base64url): unlike the access token, it outlives an hour, and
+    /// a refresh, so the file opens in an outage that stops the login refreshing. Made at login,
+    /// or the first time a fallback needs it (a login from before); gone with the login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fallback_key: Option<String>,
+}
+
+/// The API whose login is this run's credential, once [`token`] was asked for it (even when it
+/// couldn't refresh it: a fallback file still opens with the login's own secret).
+static IN_USE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The secret a fallback file is keyed with under `api`'s login, made and kept with it when it has
+/// none; `None` when this run's credential isn't `api`'s login. Never printed.
+pub fn fallback_secret(api: &str) -> Option<anyhow::Result<String>> {
+    if IN_USE.lock().unwrap_or_else(|e| e.into_inner()).as_deref() != Some(api) {
+        return None;
+    }
+    let made = || {
+        if let Some(k) = load()?.get(api).and_then(|s| s.fallback_key.clone()) {
+            return Ok(k);
+        }
+        // Made under the lock a refresh takes, so two runs never keep two.
+        let _lock = Lock::take()?;
+        let mut all = load()?;
+        let s = all.get_mut(api).context("your roll login is gone: run `roll login`")?;
+        if let Some(k) = &s.fallback_key {
+            return Ok(k.clone());
+        }
+        let k = random(32);
+        s.fallback_key = Some(k.clone());
+        save(&all)?;
+        Ok(k)
+    };
+    Some(made())
 }
 
 /// This run's login token and the key it's bound to, once [`token`] handed it out: a request
@@ -303,8 +338,12 @@ pub async fn token(api: &str) -> Option<String> {
     };
     match load() {
         Ok(all) => match all.get(api) {
-            Some(s) if fresh(s) => return kept(s, s.access_token.clone()),
-            Some(_) => {}
+            Some(s) => {
+                *IN_USE.lock().unwrap_or_else(|e| e.into_inner()) = Some(api.to_string());
+                if fresh(s) {
+                    return kept(s, s.access_token.clone());
+                }
+            }
             None => return None,
         },
         Err(e) => {
@@ -323,9 +362,12 @@ pub async fn token(api: &str) -> Option<String> {
         let fields = [("grant_type", "refresh_token"), ("refresh_token", s.refresh_token.as_str()), ("client_id", s.client_id.as_str())];
         let key = s.dpop_key.as_deref().map(roll_auth::dpop::Key::from_pkcs8).transpose().map_err(anyhow::Error::msg).context("your roll login's DPoP key: run `roll login`")?;
         let res = proven(form(http.post(&s.token_endpoint), &fields), key.as_ref(), &s.token_endpoint).send().await.with_context(|| format!("can't reach {api} to refresh your login"))?;
-        let ok = res.status().is_success();
+        let status = res.status();
         let v: Value = res.json().await.unwrap_or(Value::Null);
-        if !ok {
+        if status.is_server_error() {
+            bail!("can't refresh your roll login for {api}: it answered {status}");
+        }
+        if !status.is_success() {
             bail!("your roll login for {api} ended ({}): run `roll login`", v["error_description"].as_str().or(v["error"].as_str()).unwrap_or("refused"));
         }
         let next = Saved { access_token: str_of(&v, "access_token")?, refresh_token: str_of(&v, "refresh_token")?, expires_at: now_ms() + v["expires_in"].as_i64().unwrap_or(3600) * 1000, ..s };
@@ -486,6 +528,7 @@ fn saved(v: &Value, client_id: String, server: &Server, key: &roll_auth::dpop::K
         token_endpoint: server.token.clone(),
         revocation_endpoint: server.revocation.clone(),
         used_at: now_ms(),
+        fallback_key: Some(random(32)),
     })
 }
 

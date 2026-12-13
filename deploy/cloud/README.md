@@ -459,8 +459,10 @@ finish first; mail itself turns on with `MailFrom`.
 
 One reserved x86_64 VM polls the public GitHub main ref every ten seconds.
 It has no GitHub credentials, webhook or job queue. It fetches only main,
-keeps Cargo's target directory across checkouts and checks main again after
-compiling. A newer head supersedes the old one. The fleet profile builds
+keeps Cargo's target directory across checkouts and builds the newest head,
+publishing every build it finishes even when main has moved on: a deploy may
+be waiting for it. It runs main's copy of its own scripts, so a change to them
+reaches it with the next merge. The fleet profile builds
 rolld and roll-fetch for arm64. Both must run under QEMU and require at most
 trixie's glibc 2.41. BuildKit runs Vite natively and packages the arm64
 dependencies. It pushes `fetch-<sha>` before `<sha>`, then updates dashboard
@@ -468,10 +470,17 @@ asset history. The VM has no deployment permissions.
 
 Set the repository variable `FLEET_BUILDER=true` to let main pushes wait for
 the SHA in ECR for up to twelve minutes from the push, including queue time.
-Existing images win immediately. Manual runs and missing timestamps skip the
+Existing images win immediately. With merges minutes apart the builder may skip
+a commit, so a deploy waiting for one ships the newest later main commit that
+has an image instead: it includes the waited-for commit, and that commit's own
+run then finds nothing to deploy. Manual runs and missing timestamps skip the
 wait. On timeout Actions builds as usual. If both builders push, the first
 immutable tag wins. Unset the variable to skip waiting. Stop the VM as well
 to return all publication to Actions.
+
+To put the scripts and a fresh push key on the running builder by hand (its
+disk and Cargo's target stay), run `bash deploy/cloud/builder/provision.sh
+reload <id>`. It stops the VM, starts it with them and deletes the old key.
 
 #### Recreate the builder
 
