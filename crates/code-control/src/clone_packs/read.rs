@@ -18,9 +18,20 @@ impl Code {
         let Some(data) = self.objects.get(&format!("{root}/current")).await? else { return Ok(None) };
         let g: Generation = serde_json::from_slice(&data)?;
         // A lazy checkout usually wants just the tip's blobs.
-        let (name, pack) =
-            if req.depth == Some(1) || req.wants.len() == objects.len() { ("snapshot", g.snapshot) } else { ("full", g.full) };
-        if pack.count > MAX_IDS || objects.len() < pack.count / 8 {
+        let (name, pack) = if req.depth == Some(1) || req.wants.len() == objects.len() {
+            ("snapshot", g.snapshot)
+        } else if let Some(main) = g.default
+            && req.wants.iter().all(|id| Some(id) == req.wants.first())
+            && g.tips.first().is_some_and(|head| objects.contains(&ObjectId(head.0)))
+        {
+            ("default", main)
+        } else {
+            ("full", g.full)
+        };
+        // Metadata-only plans occupy a small contiguous prefix even when
+        // almost all of the pack is blobs.
+        let metadata = matches!(req.filter, Some(code_git::Filter::BlobNone | code_git::Filter::TreeNone));
+        if pack.count > MAX_IDS || (!metadata && objects.len() < pack.count / 8) {
             return Ok(None);
         }
         let key = format!("{root}/{}/{name}", g.id);
@@ -93,7 +104,7 @@ impl Code {
 
     /// A slow downstream can outlive the S3 client's whole-request timeout.
     /// Finish each GET independently of the reader, with just one window ahead.
-    async fn pack_range(
+    pub(super) async fn pack_range(
         &self,
         key: String,
         range: Range<u64>,
@@ -139,5 +150,45 @@ impl Code {
             rx.recv().await.map(|item| (item, (rx, ahead)))
         });
         Ok(Some(futures::stream::once(async move { Ok(first) }).chain(rest).boxed()))
+    }
+}
+
+impl Code {
+    /// Never sign a pack after a rewrite that may have removed history.
+    pub(crate) async fn clone_snapshot(self: &Arc<Self>, repo: &crate::model::RepoRow) -> anyhow::Result<Option<serde_json::Value>> {
+        let root = prefix(&repo.id);
+        let Some(data) = self.objects.get(&format!("{root}/current")).await? else {
+            self.schedule_pack(&repo.id);
+            return Ok(None);
+        };
+        let g: Generation = serde_json::from_slice(&data)?;
+        let (name, pack) = match g.default {
+            Some(pack) => ("default", pack),
+            None if g.tips.len() == 1 => ("full", g.full),
+            None => { self.schedule_pack(&repo.id); return Ok(None) }
+        };
+        let (Some(download), Some(head)) = (pack.download, g.tips.first()) else {
+            self.schedule_pack(&repo.id);
+            return Ok(None);
+        };
+        if g.branch.as_ref() != Some(&repo.default_branch) {
+            self.schedule_pack(&repo.id);
+            return Ok(None);
+        }
+        let Some(live) = self.head(repo)? else { return Ok(None) };
+        let Some(old) = self.store.changeset_of_git(&repo.id, head)? else { return Ok(None) };
+        if !self.store.is_fp_ancestor(&repo.id, &old, &live)? {
+            return Ok(None);
+        }
+        let key = format!("{root}/{}/{name}", g.id);
+        let ttl = std::time::Duration::from_secs(300);
+        let Some(pack_url) = self.objects.signed_get(&format!("{key}.pack"), ttl).await? else { return Ok(None) };
+        let Some(idx) = self.objects.signed_get(&format!("{key}.idx"), ttl).await? else { return Ok(None) };
+        Ok(Some(serde_json::json!({
+            "generation": g.id, "head": head, "default_branch": repo.default_branch,
+            "hash": download.hash,
+            "pack": { "url": pack_url, "bytes": pack.bytes, "sha256": download.sha256 },
+            "idx": { "url": idx, "bytes": download.idx_bytes, "sha256": download.idx_sha256 },
+        })))
     }
 }

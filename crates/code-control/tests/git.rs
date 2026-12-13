@@ -161,11 +161,11 @@ async fn wait_for_pack(a: &common::App, seconds: u64) -> std::path::PathBuf {
     pointer.parent().unwrap().join(generation["id"].as_str().unwrap())
 }
 
-fn pack_deltas(home: &std::path::Path, dir: &std::path::Path) -> usize {
+fn blob_deltas(home: &std::path::Path, dir: &std::path::Path) -> usize {
     std::fs::read_dir(dir.join(".git/objects/pack")).unwrap().flatten()
         .map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "idx"))
         .map(|p| git(home, dir, &["verify-pack", "-v", p.to_str().unwrap()])
-            .lines().filter(|l| l.split_whitespace().count() == 7).count()).sum()
+            .lines().filter(|l| l.split_whitespace().nth(1) == Some("blob") && l.split_whitespace().count() == 7).count()).sum()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -189,7 +189,7 @@ async fn clones_reuse_only_wanted_deltas_after_refs_move() {
         if n == 0 {
             // Cross a storage window even after compression.
             let mut large = vec![0; 9 << 20];
-            getrandom::fill(&mut large).unwrap();
+            roll_crypto::random(&mut large);
             writeln!(input, "M 100644 inline large\ndata {}", large.len()).unwrap();
             input.write_all(&large).unwrap();
             writeln!(input).unwrap();
@@ -205,13 +205,21 @@ async fn clones_reuse_only_wanted_deltas_after_refs_move() {
     git(home, &source, &["commit", "-qm", "side"]);
     let excluded = git(home, &source, &["rev-parse", "HEAD:excluded"]);
     git(home, &source, &["push", "-q", &url, "main", "side"]);
+    // A cold request still finds internal runs in versions changed at both ends.
+    git(home, home, &["clone", "-q", "--single-branch", &url, "cold"]);
+    assert!(blob_deltas(home, &home.join("cold")) > 50);
     let generation = wait_for_pack(&a, 45).await;
+    git(home, home, &["clone", "-q", "--single-branch", &url, "main-only"]);
+    let received = std::fs::read_dir(home.join("main-only/.git/objects/pack")).unwrap().flatten()
+        .map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "pack")).unwrap();
+    assert!(std::fs::read(received).unwrap() == std::fs::read(generation.join("default.pack")).unwrap());
+    git(home, home, &["verify-pack", generation.join("default.idx").to_str().unwrap()]);
 
     git(home, home, &["clone", "-q", &url, "full"]);
     let received = std::fs::read_dir(home.join("full/.git/objects/pack")).unwrap().flatten()
         .map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "pack")).unwrap();
     assert!(std::fs::read(received).unwrap() == std::fs::read(generation.join("full.pack")).unwrap());
-    assert!(pack_deltas(home, &home.join("full")) > 50);
+    assert!(blob_deltas(home, &home.join("full")) > 50);
     git(home, &source, &["checkout", "-q", "main"]);
     write(&source, "file", "a new tip\n");
     git(home, &source, &["commit", "-qam", "move past the pack"]);
@@ -231,7 +239,7 @@ async fn clones_reuse_only_wanted_deltas_after_refs_move() {
             assert!(!git_raw(home, &dir, &["cat-file", "-e", excluded.trim()]).status.success());
         }
         if name == "short" { assert_eq!(git(home, &dir, &["rev-list", "--count", "HEAD"]).trim(), "1"); }
-        if name == "later" { assert!(pack_deltas(home, &dir) > 50); }
+        if name == "later" { assert!(blob_deltas(home, &dir) > 50); }
         assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "a new tip\n");
         git(home, &dir, &["fsck", "--strict"]);
     }
@@ -321,18 +329,27 @@ async fn clone_benchmark() {
         git(home, &source, &["push", "-q", &url, "HEAD:refs/heads/main"]);
     }
     eprintln!("import {:?}", start.elapsed());
-    let start = Instant::now();
-    wait_for_pack(&a, 1800).await;
-    eprintln!("background pack {:?}", start.elapsed());
-    let fetch = format!("0012command=fetch\n00010032want {}\n0009done\n0000", head.trim());
-    let start = Instant::now();
-    let mut response = reqwest::Client::new().post(format!("{url}/git-upload-pack")).header("git-protocol", "version=2").body(fetch).send().await.unwrap();
-    let chunk = response.chunk().await.unwrap().unwrap();
-    eprintln!("first body bytes {:?}", start.elapsed());
-    assert!(String::from_utf8_lossy(&chunk).contains("packfile"));
-    drop(response);
     let no_checkout = std::env::var_os("ROLL_CLONE_NO_CHECKOUT").is_some();
-    for (name, flags) in [("full", vec![]), ("repeat", vec![]), ("blobless", vec!["--filter=blob:none"]), ("shallow", vec!["--depth=1"])] {
+    for (name, flags) in [
+        ("cold-single", vec!["--single-branch"]),
+        ("full", vec![]),
+        ("repeat", vec![]),
+        ("single", vec!["--single-branch"]),
+        ("blobless", vec!["--filter=blob:none"]),
+        ("shallow", vec!["--depth=1"]),
+    ] {
+        if name == "full" {
+            let start = Instant::now();
+            wait_for_pack(&a, 1800).await;
+            eprintln!("background pack {:?}", start.elapsed());
+            let fetch = format!("0012command=fetch\n00010032want {}\n0009done\n0000", head.trim());
+            let start = Instant::now();
+            let mut response = reqwest::Client::new().post(format!("{url}/git-upload-pack")).header("git-protocol", "version=2").body(fetch).send().await.unwrap();
+            let chunk = response.chunk().await.unwrap().unwrap();
+            eprintln!("first body bytes {:?}", start.elapsed());
+            assert!(String::from_utf8_lossy(&chunk).contains("packfile"));
+            drop(response);
+        }
         let health = format!("{base}/v1/code/health");
         let (stop, mut end) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
@@ -366,8 +383,8 @@ async fn clone_benchmark() {
         let bytes: u64 = std::fs::read_dir(dir.join(".git/objects/pack")).unwrap().flatten()
             .filter(|f| f.path().extension().is_some_and(|e| e == "pack"))
             .map(|f| f.metadata().unwrap().len()).sum();
-        let deltas = pack_deltas(home, &dir);
+        let deltas = blob_deltas(home, &dir);
         let mode = if no_checkout { "no-checkout" } else { "checkout" };
-        eprintln!("{name} {mode} {elapsed:?}, {bytes} pack bytes, {deltas} deltas");
+        eprintln!("{name} {mode} {elapsed:?}, {bytes} pack bytes, {deltas} blob deltas");
     }
 }
