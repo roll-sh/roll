@@ -1972,7 +1972,7 @@ to three dots had taken the interdiff (two dots) from MCP's `compare` and review
   `path#L12-L20`.
 - Escape from Go to line gives the keyboard back to where it was.
 
-## A compare says how far behind, and leads on (#CMPACT)
+## A compare says how far behind, and leads on (#2689)
 
 - The compare API counts base's changesets head lacks (`behind`, from the same walk: no extra
   reads), and the page says so ("main has 3 changesets it doesn't").
