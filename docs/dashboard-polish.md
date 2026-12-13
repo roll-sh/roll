@@ -1690,7 +1690,7 @@ had to call the API with curl, and nothing checked a download's bytes.
   against the release's `digest` before it's renamed into place, and never writes over a file
   without `--clobber`.
 
-## Generated release notes (#NOTES)
+## Generated release notes (#2607)
 
 GitHub's release form has Generate release notes: the pull requests merged since the previous
 release, who made each, and first-time contributors. roll's form left the notes to be typed.
