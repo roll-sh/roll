@@ -19,6 +19,7 @@
 //!   most: nothing else it says is passed on.
 
 use crate::sso::{Connection, Endpoints};
+use crate::twofactor::Sealer;
 use crate::{Accounts, Error, Result};
 use code_sql::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -253,9 +254,15 @@ impl Accounts {
         if status != 200 {
             let code = error_code(&answer);
             if code == "invalid_grant" {
-                // Withdrawn at the provider: what was kept goes, and the person signs in again.
-                let (id, s) = (session.to_string(), sealed.to_string());
-                let _ = blocking(self, move |a| Ok(a.db.write(|c| c.execute("UPDATE sessions SET sso_grant = NULL WHERE id = ? AND sso_grant = ?", [id.as_str(), s.as_str()]))?)).await;
+                // Withdrawn at the provider: what was kept goes (resealed meanwhile or not), and the
+                // person signs in again.
+                let started = zeroize::Zeroizing::new(grant.text());
+                let (id, u, c, old) = (session.to_string(), user.to_string(), conn.id.clone(), sealed.to_string());
+                let _ = blocking(self, move |a| {
+                    let sealer = a.sso_grant_sealer()?;
+                    Ok(a.db.write(|db| swap_grant(db, &sealer, &grant_bound(&id, &u, &c), &id, &old, &started, None))?)
+                })
+                .await;
             }
             return Err(IdJagError::Refused(format!("the identity provider refused to renew your sign-in ({})", if code.is_empty() { format!("HTTP {status}") } else { code })));
         }
@@ -281,18 +288,9 @@ impl Accounts {
             let sealer = a.sso_grant_sealer()?;
             let bound = grant_bound(&id, &u, &c);
             let new = sealer.seal(&bound, &renewed.text());
-            Ok(a.db.write(|db| {
-                let swap = |was: &str| db.execute("UPDATE sessions SET sso_grant = ? WHERE id = ? AND sso_grant = ?", params![new, id, was]);
-                if swap(&old)? == 1 {
-                    return Ok::<_, code_sql::Error>(true);
-                }
-                // A key rotation's reseal may have sealed the same grant again meanwhile: the
-                // renewal still replaces it (the provider just retired the refresh token it holds).
-                // Anything else is another renewal's, which won.
-                let Some(now) = db.query_row("SELECT sso_grant FROM sessions WHERE id = ?", [id.as_str()], |r| r.get::<_, Option<String>>(0)).optional()?.flatten() else { return Ok(false) };
-                let same = now != old && sealer.open(&bound, &now).and_then(|t| SsoGrant::parse(&t)).is_some_and(|g| g.text() == *started);
-                Ok(same && swap(&now)? == 1)
-            })?)
+            // The provider just retired the refresh token the kept grant holds: the renewal
+            // replaces it even when a reseal sealed it again meanwhile.
+            Ok(a.db.write(|db| swap_grant(db, &sealer, &bound, &id, &old, &started, Some(new.as_str())))?)
         })
         .await;
         match kept {
@@ -343,6 +341,19 @@ impl Accounts {
         let assertion = answer["access_token"].as_str().filter(|t| token_shaped(t)).ok_or_else(|| IdJagError::Unreachable("the identity provider answered no usable ID-JAG".into()))?;
         Ok(IdJag { assertion: zeroize::Zeroizing::new(assertion.to_string()), session: session.clone() })
     }
+}
+
+/// Replace session `id`'s kept grant `old` (sealed to `bound`) with `new` (none: clear it), inside
+/// a write: while it's still `old`, or the same grant (`started`, its text) that a key rotation's
+/// reseal sealed again meanwhile. Anything else is another renewal's, which won: `false`.
+fn swap_grant(db: &code_sql::Conn<'_>, sealer: &Sealer, bound: &str, id: &str, old: &str, started: &str, new: Option<&str>) -> code_sql::Result<bool> {
+    let swap = |was: &str| db.execute("UPDATE sessions SET sso_grant = ? WHERE id = ? AND sso_grant = ?", params![new, id, was]);
+    if swap(old)? == 1 {
+        return Ok(true);
+    }
+    let Some(now) = db.query_row("SELECT sso_grant FROM sessions WHERE id = ?", [id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten() else { return Ok(false) };
+    let same = now != old && sealer.open(bound, &now).and_then(|t| SsoGrant::parse(&t)).is_some_and(|g| g.text() == started);
+    Ok(same && swap(&now)? == 1)
 }
 
 async fn blocking<T: Send + 'static>(a: &Arc<Accounts>, f: impl FnOnce(&Accounts) -> Result<T> + Send + 'static) -> Result<T> {

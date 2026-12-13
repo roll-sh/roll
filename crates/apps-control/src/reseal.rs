@@ -92,7 +92,8 @@ impl Store {
     /// Tests: every node's heartbeat as if it stopped a window ago.
     #[doc(hidden)]
     pub fn backdate_reseal_heartbeats(&self) -> Result<()> {
-        self.write(|c| Ok(roll_keyring::reseal::backdate_heartbeats(c, "state", "apps:reseal")?))
+        let now = self.db.now_ms()?;
+        self.write(|c| Ok(roll_keyring::reseal::backdate_heartbeats(c, "state", "apps:reseal", now)?))
     }
 
     /// The reseal's state under the current key.
