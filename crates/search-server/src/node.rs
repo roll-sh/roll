@@ -2030,10 +2030,22 @@ impl Node {
     /// since it loaded or in flight, and no work keeping it (a task, a job, a sync, a run). For a
     /// load roll made for its own work, which must never end anyone's. Whether it unloaded.
     pub async fn unload_if_unused(&self, l: &Arc<Loaded>) -> bool {
-        if l.requests() > 0 || l.in_flight() > 0 || l.pinned() {
-            return false;
+        for _ in 0..20 {
+            if l.requests() > 0 || l.in_flight() > 0 || l.pinned() {
+                return false;
+            }
+            if self.unload_inner(&l.name, true, Some(l), search_es::tasks::USER_CANCEL_REASON, true).await {
+                return true;
+            }
+            // Unloaded or loaded again meanwhile: nothing of this instance's to do.
+            if !self.get_loaded(&l.name).is_some_and(|x| Arc::ptr_eq(&x, l)) {
+                return false;
+            }
+            // Held for a moment (the load's reconcile, a metering pass): again shortly. An opener
+            // still holding it counts a request once it's in.
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        self.unload_inner(&l.name, true, Some(l), search_es::tasks::USER_CANCEL_REASON, true).await
+        false
     }
 
     /// Whether a cluster can wake now without unloading another to stay within the node's memory

@@ -259,8 +259,10 @@ impl Meter {
         c.output_tokens = c.output_tokens.saturating_add(output.min(i64::MAX as u64) as i64);
     }
 
+    /// Whether the cluster is loaded as the meter saw it (roll's own unbilled loads too).
     pub fn is_loaded(&self, cluster: &str) -> bool {
-        self.state.lock().loaded.contains_key(cluster)
+        let st = self.state.lock();
+        st.loaded.contains_key(cluster) || matches!(st.exempt.get(cluster), Some(Exempt::Loaded(_)))
     }
 
     /// The next load of `cluster` is roll's own (the reseal after a key rotation): it accrues no
