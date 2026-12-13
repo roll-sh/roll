@@ -615,7 +615,11 @@ async fn release_notes_list_what_landed_since_the_last_release() {
     a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "x", "visibility": "public" })), root).await;
     let p = "/v1/code/repos/acme/x";
     a.req("POST", &format!("{p}/land"), Some(json!({ "message": "before v1", "files": { "a.txt": { "content": "1" } } })), root).await;
-    assert_eq!(a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v1" })), root).await.0, StatusCode::CREATED);
+    let v1 = a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v1" })), root).await.1;
+    // A hotfix released from a branch off v1: newer, but not in main's history.
+    let fix = a.req("POST", &format!("{p}/changesets"), Some(json!({ "base": v1["changeset"], "message": "hotfix", "files": { "h.txt": { "content": "h" } } })), root).await.1;
+    let (s, v) = a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v1.0.1", "target": fix["id"] })), root).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
     for (title, file) in [("Add b", "b.txt"), ("Add c", "c.txt")] {
         let (s, c) = a.req("POST", &format!("{p}/changes"), Some(json!({ "title": title, "message": title, "files": { file: { "content": "x" } } })), root).await;
         assert_eq!(s, StatusCode::CREATED, "{c}");
@@ -630,7 +634,10 @@ async fn release_notes_list_what_landed_since_the_last_release() {
     let (c, b) = (body.find("- Add c by @").unwrap(), body.find("- Add b by @").unwrap());
     assert!(c < b && body.contains("in #2") && body.contains("in #1"), "newest first: {body}");
     assert!(body.contains("## Landed without a pull request") && body.contains("- direct fix ("), "{body}");
-    assert!(!body.contains("before v1") && body.contains("**Full changelog**: v1...v2"), "{body}");
+    assert!(!body.contains("before v1") && body.contains("**Full changelog**: v1...v2"), "the nearest release in its history: {body}");
+    assert!(!body.contains("Only the newest") && !body.contains("hotfix"), "{body}");
+    let (s, v) = a.req("POST", &format!("{p}/releases/notes"), Some(json!({ "tag": "v2", "previous": "v1.0.1" })), root).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("not_an_ancestor")), "{v}");
     // A previous tag that isn't one is a 404; a reader can't ask.
     assert_eq!(a.req("POST", &format!("{p}/releases/notes"), Some(json!({ "tag": "v2", "previous": "v0" })), root).await.0, StatusCode::NOT_FOUND);
     assert_eq!(a.req("POST", &format!("{p}/releases/notes"), Some(json!({ "tag": "v2" })), None).await.0, StatusCode::UNAUTHORIZED);
@@ -684,6 +691,26 @@ async fn a_release_file_goes_up_in_parts() {
     }
     let done = a.req("POST", &format!("{p}/releases/{id}/assets/{later}/complete"), None, root).await.1;
     assert_eq!(done["digest"].as_str(), Some("sha256:36bbe50ed96841d10443bcb670d6554f0a34b761be67ec9c4a8ad2c0c44ca42c"), "{done}");
+    // Finishing waits while a part is still going up (a retry racing its first try): nothing of a
+    // finished file is overwritten or deleted after it's ready.
+    let held = a.req("POST", &format!("{p}/releases/{id}/assets/uploads?name=held.bin&size=4&part_size=4"), None, root).await.1;
+    let hid = held["id"].as_str().unwrap().to_string();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(1);
+    let stream = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|c| (c, rx)) });
+    let going = a.send(Request::put(format!("{p}/releases/{id}/assets/{hid}/parts/0")).header("authorization", "Bearer root").body(Body::from_stream(stream)).unwrap());
+    let finish_path = format!("{p}/releases/{id}/assets/{hid}/complete");
+    let (put, early) = tokio::join!(going, async {
+        tx.send(Ok(axum::body::Bytes::from_static(b"ab"))).await.unwrap();
+        // Taken only once the part's handler read the first: it's going up now.
+        tx.send(Ok(axum::body::Bytes::from_static(b"cd"))).await.unwrap();
+        let early = a.req("POST", &finish_path, None, root).await;
+        drop(tx);
+        early
+    });
+    assert_eq!((early.0, early.1["code"].as_str()), (StatusCode::CONFLICT, Some("parts_in_flight")), "{}", early.1);
+    assert_eq!(put.status(), StatusCode::NO_CONTENT);
+    assert_eq!(a.req("POST", &finish_path, None, root).await.0, StatusCode::CREATED);
+    assert_eq!(a.raw("GET", &format!("{p}/releases/download/v1/held.bin"), None, None).await, (StatusCode::OK, b"abcd".to_vec()));
     // Past a file's limit, or too many parts: refused before a byte.
     assert_eq!(a.req("POST", &format!("{p}/releases/{id}/assets/uploads?name=huge.iso&size={}", 3u64 << 30), None, root).await.0, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(a.req("POST", &format!("{p}/releases/{id}/assets/uploads?name=tiny.bin&size=20000&part_size=1"), None, root).await.0, StatusCode::BAD_REQUEST);
