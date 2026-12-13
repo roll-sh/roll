@@ -11083,8 +11083,8 @@ async fn a_capped_cluster_woken_for_its_reseal_runs_no_job() {
     });
     let up = until("the reseal wakes the capped cluster", || r.node.get_loaded("lifted").map(|l| l.cluster.clone())).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(due(&up).is_some_and(|d| d <= woken_from), "its due watch ran at its cap: next due {:?}, woken from {woken_from}", due(&up));
     assert!(up.jobs.held(), "at its cap, its scheduler is held");
-    assert!(due(&up).is_some_and(|d| d <= woken_from), "its due watch didn't run: next due {:?}, woken from {woken_from}", due(&up));
 
     // The owner raises the cap while the reseal's instance is up: its jobs run there.
     let lifted_at = now_ms();
