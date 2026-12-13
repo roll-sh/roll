@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS inbox_mutes (
 "#;
 
 /// The reasons a row is written for, the list's `reason` filter's words.
-const REASONS: [&str; 8] = ["mention", "reply", "assigned", "review_requested", "reviewed", "landed", "closed", "failed"];
+const REASONS: [&str; 9] = ["mention", "reply", "assigned", "review_requested", "reviewed", "released", "landed", "closed", "failed"];
 
 /// Most people one comment tells besides those it mentions (a long conversation's people).
 const REPLY_MAX: usize = 100;
@@ -413,13 +413,29 @@ async fn list(State(code): S, caller: Caller, Query(q): Query<ListQuery>) -> Res
                 break;
             }
             let Some(Some(r)) = repos.get(&row.repo) else { continue };
-            let table = if row.kind == "work" { "work_items" } else { "changes" };
-            let subject: Option<(i64, String, String)> = code
-                .db
-                .sql()
-                .query(&format!("SELECT number, title, state FROM {table} WHERE id = ?"), [row.subject.as_str()], |s| Ok((s.get(0)?, s.get(1)?, s.get(2)?)))?
-                .into_iter()
-                .next();
+            // A release: its tag (its title shows; one made a draft again, or deleted, has nothing to open).
+            let mut tag = None;
+            let subject: Option<(i64, String, String)> = if row.kind == "release" {
+                code.db
+                    .sql()
+                    .query("SELECT tag, name, prerelease FROM releases WHERE id = ? AND draft = 0", [row.subject.as_str()], |s| {
+                        Ok((s.get::<_, String>(0)?, s.get::<_, String>(1)?, s.get::<_, bool>(2)?))
+                    })?
+                    .into_iter()
+                    .next()
+                    .map(|(t, name, pre)| {
+                        let title = if name.is_empty() { t.clone() } else { name };
+                        tag = Some(t);
+                        (0, title, if pre { "prerelease" } else { "published" }.to_string())
+                    })
+            } else {
+                let table = if row.kind == "work" { "work_items" } else { "changes" };
+                code.db
+                    .sql()
+                    .query(&format!("SELECT number, title, state FROM {table} WHERE id = ?"), [row.subject.as_str()], |s| Ok((s.get(0)?, s.get(1)?, s.get(2)?)))?
+                    .into_iter()
+                    .next()
+            };
             // A subject deleted since (a repo's issue removed): nothing to open.
             let Some((number, title, state)) = subject else { continue };
             out.push(json!({
@@ -430,7 +446,7 @@ async fn list(State(code): S, caller: Caller, Query(q): Query<ListQuery>) -> Res
                 "updated_at": row.at / 1000,
                 "cursor": row.at,
                 "repo": r.full_name(),
-                "subject": { "kind": row.kind, "id": row.subject, "number": number, "title": title, "state": state },
+                "subject": { "kind": row.kind, "id": row.subject, "number": number, "title": title, "state": state, "tag": tag },
                 "actor": crate::bots::comments::author_json(&code, &row.actor),
                 "comment": row.comment,
                 "muted": !code.db.sql().query("SELECT 1 FROM inbox_mutes WHERE owner_id = ? AND subject_kind = ? AND subject_id = ?", params![me, row.kind, row.subject], |r| r.get::<_, i64>(0))?.is_empty(),

@@ -66,6 +66,9 @@ export function createReleasesApi(base: string, token?: string | (() => string |
       return call<Release[]>("GET", `${rp(repo)}${s ? `?${s}` : ""}`);
     },
     latest: (repo: string) => call<Release>("GET", `${rp(repo)}/latest`),
+    /** Whether the signed-in person watches the repo's releases (into their inbox). */
+    watching: (repo: string) => call<{ watching: boolean }>("GET", `${rp(repo)}/watch`),
+    setWatching: (repo: string, on: boolean) => call<null>(on ? "PUT" : "DELETE", `${rp(repo)}/watch`),
     byTag: (repo: string, tag: string) => call<Release>("GET", `${rp(repo)}/tags/${tagPath(tag)}`),
     create: (repo: string, r: NewRelease) => call<Release>("POST", rp(repo), r),
     update: (repo: string, id: string, patch: Partial<Pick<Release, "name" | "body" | "draft" | "prerelease">>) => call<Release>("PATCH", `${rp(repo)}/${enc(id)}`, patch),
