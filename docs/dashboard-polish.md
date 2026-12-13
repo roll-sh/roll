@@ -1847,7 +1847,7 @@ the MCP tools, the live inbox, the inbox scan and the tag picker. Fixed here:
 - A release of a tag behind main from the form was refused (it sent the default branch as where
   to make it), fixed in #2648 before it landed.
 
-## A file sent again after its answer was lost (#UPLOAD_KEY)
+## A file sent again after its answer was lost (#2661)
 
 The clients send a whole file again when roll didn't answer, or answered 504; when the first try
 had been stored, the second got 409 `asset_exists`: `create` stopped at a draft with a misleading

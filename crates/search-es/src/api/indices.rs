@@ -1366,8 +1366,9 @@ fn index_ops(ctx: &Ctx, idx: &IndexMeta) -> crate::cluster::OpCounts {
 /// Adds an open index's engine figures to a stats block from [`stats_block_in`]: docs, store,
 /// indexing, get, search, segments, merges and translog per shard (`ShardEngine::stats_into`),
 /// plus its flush and refresh counts. `shard` limits it to one shard. Blocks accumulate, so a
-/// node-level block takes every index in turn.
-pub fn add_index_stats(cluster: &crate::Cluster, idx: &IndexMeta, block: &mut Value, shard: Option<u32>) {
+/// node-level block takes every index in turn. `throttle`: the response's readings of the
+/// indexing throttle, the same for every block of it.
+pub fn add_index_stats(cluster: &crate::Cluster, idx: &IndexMeta, block: &mut Value, shard: Option<u32>, throttle: &crate::engine::ThrottleReadings) {
     if idx.is_closed() {
         return;
     }
@@ -1381,7 +1382,7 @@ pub fn add_index_stats(cluster: &crate::Cluster, idx: &IndexMeta, block: &mut Va
     add_ops(block, ops);
     let (Some(e), Value::Obj(bm)) = (cluster.engine.loaded(&idx.uuid), block) else { return };
     for s in e.shards.iter().filter(|s| shard.is_none_or(|x| x == s.id)) {
-        s.stats_into(bm);
+        s.stats_into(bm, throttle);
     }
 }
 
@@ -1459,6 +1460,8 @@ fn stats_inner(ctx: &Ctx) -> EsResult<Reply> {
     let mut field_all: std::collections::BTreeMap<(String, String, String, String), i64> = std::collections::BTreeMap::new();
     // `indexing.is_throttled` of `_all`: any index's (`IndexingStats.Stats.add`).
     let mut all_throttled = false;
+    // Each shard's throttle clock is read once for the whole response.
+    let throttle = crate::engine::ThrottleReadings::default();
     let groups = ctx.list_param("groups").unwrap_or_default();
     // `fields` applies to both; `fielddata_fields` / `completion_fields` to one each.
     let both = ctx.list_param("fields").unwrap_or_default();
@@ -1520,7 +1523,7 @@ fn stats_inner(ctx: &Ctx) -> EsResult<Reply> {
                     }
                 }
                 for s in &e.shards {
-                    s.stats_into(bm);
+                    s.stats_into(bm, &throttle);
                     e.field_stats_into(s, bm, &fd_fields, &cp_fields);
                     s.group_stats_into(bm, &groups);
                     if bm.contains_key("dense_vector") || bm.contains_key("sparse_vector") {
@@ -1607,7 +1610,7 @@ fn stats_inner(ctx: &Ctx) -> EsResult<Reply> {
             m.insert(k.into(), b);
         }
         if level == "shards" {
-            m.insert("shards".into(), shard_stats(ctx, idx, &metrics));
+            m.insert("shards".into(), shard_stats(ctx, idx, &metrics, &throttle));
         }
         per_index.insert(idx.name.clone(), Value::Obj(m));
     }
@@ -1812,7 +1815,7 @@ fn derived_id(idx: &IndexMeta, shard: u32, purpose: &str, len: usize, url_safe: 
 }
 
 /// `level=shards`: each started copy (the primaries; replicas stay unassigned on one node).
-fn shard_stats(ctx: &Ctx, idx: &IndexMeta, metrics: &[String]) -> Value {
+fn shard_stats(ctx: &Ctx, idx: &IndexMeta, metrics: &[String], throttle: &crate::engine::ThrottleReadings) -> Value {
     let node = &ctx.cluster.node;
     let os = ctx.cluster.dialect == crate::cluster::Dialect::OpenSearch;
     let mut shards = Map::new();
@@ -1825,7 +1828,7 @@ fn shard_stats(ctx: &Ctx, idx: &IndexMeta, metrics: &[String]) -> Value {
             if let Some(e) = ctx.cluster.engine.loaded(&idx.uuid)
                 && let Value::Obj(b) = &mut block
             {
-                e.shard(shard).stats_into(b);
+                e.shard(shard).stats_into(b, throttle);
                 if os {
                     os_prune(b, ctx.cluster.dialect);
                 }

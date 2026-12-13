@@ -867,6 +867,8 @@ fn node_indices_stats(ctx: &Ctx) -> EsResult<Value> {
     let d = ctx.cluster.dialect;
     let os = d == crate::cluster::Dialect::OpenSearch;
     let mut idx = crate::api::indices::stats_block_in(d, &wanted, shards);
+    // Each shard's throttle clock is read once for the node's block and the levels under it.
+    let throttle = crate::engine::ThrottleReadings::default();
     let all = wanted.is_empty() || wanted.iter().any(|w| w == "_all");
     // Vector statistics per index (`DenseVectorStats`, `SparseVectorStats`).
     let mut per_index_vectors: Vec<(String, crate::engine::VectorStats)> = Vec::new();
@@ -896,7 +898,7 @@ fn node_indices_stats(ctx: &Ctx) -> EsResult<Value> {
     };
     put_vectors(&mut idx, &node_vectors);
     for i in &open {
-        crate::api::indices::add_index_stats(ctx.cluster, i, &mut idx, None);
+        crate::api::indices::add_index_stats(ctx.cluster, i, &mut idx, None, &throttle);
     }
     // The most the cluster's request cache may hold: its own cap, within the node's cache
     // budget (Elasticsearch's node cache holds `indices.requests.cache.size`). What it holds is
@@ -922,7 +924,7 @@ fn node_indices_stats(ctx: &Ctx) -> EsResult<Value> {
                 let mut per = Map::new();
                 for i in &open {
                     let mut b = crate::api::indices::stats_block_in(d, &wanted, i.number_of_shards() as u64);
-                    crate::api::indices::add_index_stats(ctx.cluster, i, &mut b, None);
+                    crate::api::indices::add_index_stats(ctx.cluster, i, &mut b, None, &throttle);
                     if let Some((_, vs)) = per_index_vectors.iter().find(|(n, _)| *n == i.name) {
                         put_vectors(&mut b, vs);
                     }
@@ -939,7 +941,7 @@ fn node_indices_stats(ctx: &Ctx) -> EsResult<Value> {
                     let list: Vec<Value> = (0..i.number_of_shards())
                         .map(|s| {
                             let mut b = crate::api::indices::stats_block_in(d, &wanted, 1);
-                            crate::api::indices::add_index_stats(ctx.cluster, i, &mut b, Some(s));
+                            crate::api::indices::add_index_stats(ctx.cluster, i, &mut b, Some(s), &throttle);
                             if let Some(bo) = b.as_object_mut() {
                                 bo.shift_remove("shard_stats");
                             }
