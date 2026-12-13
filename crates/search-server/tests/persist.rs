@@ -551,9 +551,9 @@ async fn a_throttled_shard_reports_its_indexing_throttle() {
     tokio::time::sleep(Duration::from_millis(30)).await;
     let v = stats("/_stats/indexing?level=shards").await;
     let by_shard = shards(&v);
-    let (on, off): (Vec<(bool, u64)>, Vec<(bool, u64)>) = by_shard.iter().partition(|s| s.0);
-    assert_eq!((on.len(), &off[..]), (1, &[(false, 0)][..]), "one shard throttled, the one nobody wrote to not: {by_shard:?}");
-    let t1 = on[0].1;
+    let times = |throttled: bool| -> Vec<u64> { by_shard.iter().filter(|s| s.0 == throttled).map(|s| s.1).collect() };
+    assert_eq!((times(true).len(), times(false)), (1, vec![0]), "one shard throttled, the one nobody wrote to not: {by_shard:?}");
+    let t1 = times(true)[0];
     assert!(t1 >= 30, "throttled for 30 ms at least: {by_shard:?}");
     // Totals: throttled when any shard is, with its time (each block reads the clock itself).
     for block in [&v["indices"]["logs"]["primaries"], &v["indices"]["logs"]["total"], &v["_all"]["primaries"], &v["_all"]["total"]] {
