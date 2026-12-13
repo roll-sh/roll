@@ -148,11 +148,11 @@ machine only"); every other endpoint is behind "Custom endpoint" there.
     - Move to › A new sandbox from a sandbox whose roll is behind is the same update.
   - They're connected in one place: the popup's Accounts and the Gateway settings ("Your
     accounts", the picker). The gateway's canvas card lists the connected ones ("Claude · 2
-    accounts" with Manage), then the others' marks and Connect. A machine that sends a provider
-    through the gateway with nothing there to serve it (`accountsNeeded`) says so in one quiet line
-    on its card: the providers' marks and "Connect an account", which opens the popup's Accounts;
-    the launcher, where the person is about to use it, offers the same picker in a popover. An empty
-    state is a row of marks and one "Connect an account", never a sentence naming providers.
+    accounts" with Manage), then the others' marks and Connect. A machine offers
+    "Connect an account" only when the gateway has no connected providers. The launcher
+    checks the provider of the selected model against the same accounts, keys and upstreams
+    (`gatewayProviders`, `served`). If it needs access, the picker opens in place. While the
+    host is offline its last known accounts can still show, and both prompts stay hidden.
 - **A gateway already: "Use roll gateway on <machine>".** It joins that one machine.
 - **A new sandbox** joins on its first `hello` while `new_sandboxes` is on, so its card says it's
   joining instead of asking for a sign-in.
