@@ -295,16 +295,14 @@ impl Apps {
     /// call reads it (past its gates; run on the owner): `{status, url, headers, body, truncated}`,
     /// the body as text, at most 256 KiB.
     pub async fn fetch_page(self: &Arc<Self>, service: &str, env: &str, path: &str, head: bool, deployment: Option<&str>) -> Result<serde_json::Value> {
-        if !path.starts_with('/') || path.starts_with("//") || path.len() > 2048 || path.bytes().any(|b| b.is_ascii_control()) {
-            return Err(Error::BadRequest("path is a path on the environment (/…), at most 2048 characters".into()));
-        }
+        check_path(path)?;
         if let Some(d) = deployment {
             self.deployment(service, env, d).await?;
         }
-        let (sid, e) = (service.to_string(), env.to_string());
-        let row = self.db(move |s| s.environment(&sid, &e)).await?;
-        let host = format!("{}.{}", row.slug, self.cfg.domain);
-        let (status, headers, body, truncated) = crate::public::call_fetch(self.clone(), service, env, &host, path, head, deployment, 256 * 1024).await.map_err(Error::Unavailable)?;
+        let host = self.env_host(service, env).await?;
+        let method = if head { axum::http::Method::HEAD } else { axum::http::Method::GET };
+        let req = axum::http::Request::builder().method(method).uri(path).header("user-agent", "roll-fetch/1.0").header("accept", "text/html,*/*").body(axum::body::Body::empty()).map_err(|e| Error::BadRequest(e.to_string()))?;
+        let (status, headers, body, truncated) = crate::public::call_fetch(self.clone(), service, env, &host, req, deployment, FETCH_MAX).await.map_err(Error::Unavailable)?;
         let mut shown = serde_json::Map::new();
         for h in ["content-type", "content-length", "location", "cache-control", "x-roll-by"] {
             if let Some(v) = headers.get(h).and_then(|v| v.to_str().ok()) {
@@ -312,6 +310,65 @@ impl Apps {
             }
         }
         Ok(serde_json::json!({ "status": status, "url": format!("{}{path}", self.origin(&host)), "headers": shown, "body": String::from_utf8_lossy(&body), "truncated": truncated }))
+    }
+
+    /// `POST …/environments/{env}/fetch`: a request of the caller's own to the environment
+    /// (Cloud Run's Testing tab, Lambda's test events; a function's "Send a request"), sent as
+    /// `GET …/fetch` reads a page: through its own proxy in process, past its gates, on the owner.
+    /// Only a path is taken, never a host, so it reaches nothing but the environment. The answer's
+    /// status, every header (bounded) and at most 256 KiB of its body as text.
+    pub async fn send_request(self: &Arc<Self>, service: &str, env: &str, ask: SendAsk) -> Result<serde_json::Value> {
+        let path = ask.path.as_deref().unwrap_or("/");
+        check_path(path)?;
+        let method = ask.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
+        if !SEND_METHODS.contains(&method.as_str()) {
+            return Err(Error::BadRequest(format!("method is one of {}", SEND_METHODS.join(", "))));
+        }
+        let body = ask.body.unwrap_or_default();
+        if !body.is_empty() && matches!(method.as_str(), "GET" | "HEAD") {
+            return Err(Error::BadRequest(format!("a {method} has no body")));
+        }
+        if body.len() > SEND_BODY_MAX {
+            return Err(Error::TooLarge(format!("a request's body is at most {} KiB", SEND_BODY_MAX >> 10)));
+        }
+        let headers = ask.headers.unwrap_or_default();
+        if headers.len() > SEND_HEADERS_MAX {
+            return Err(Error::BadRequest(format!("a request has at most {SEND_HEADERS_MAX} headers")));
+        }
+        let mut req = axum::http::Request::builder().method(method.as_str()).uri(path);
+        for (name, value) in &headers {
+            let n = name.to_ascii_lowercase();
+            if crate::public::HOP.contains(&n.as_str()) || n.starts_with("x-roll-") {
+                return Err(Error::BadRequest(format!("{name} is set by roll or the connection, not a request")));
+            }
+            let (Ok(n), Ok(v)) = (axum::http::HeaderName::from_bytes(n.as_bytes()), axum::http::HeaderValue::from_str(value)) else {
+                return Err(Error::BadRequest(format!("{name}: a header's name is a token and its value printable text")));
+            };
+            if v.len() > 8192 {
+                return Err(Error::BadRequest(format!("{name}'s value is at most 8 KiB")));
+            }
+            req = req.header(n, v);
+        }
+        if !headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
+            req = req.header("user-agent", "roll-fetch/1.0");
+        }
+        let req = req.body(axum::body::Body::from(body)).map_err(|e| Error::BadRequest(e.to_string()))?;
+        let host = self.env_host(service, env).await?;
+        let started = std::time::Instant::now();
+        let (status, got, body, truncated) = crate::public::call_fetch(self.clone(), service, env, &host, req, None, FETCH_MAX).await.map_err(Error::Unavailable)?;
+        let mut shown = serde_json::Map::new();
+        for name in got.keys().take(SEND_HEADERS_MAX) {
+            let all: Vec<String> = got.get_all(name).iter().map(|v| String::from_utf8_lossy(v.as_bytes()).chars().take(4096).collect()).collect();
+            shown.insert(name.as_str().into(), serde_json::json!(all.join(", ")));
+        }
+        Ok(serde_json::json!({ "status": status, "url": format!("{}{path}", self.origin(&host)), "headers": shown, "body": String::from_utf8_lossy(&body), "truncated": truncated, "took_ms": started.elapsed().as_millis() as u64 }))
+    }
+
+    /// The environment's generated hostname here (`<slug>.<domain>`), which its proxy answers.
+    async fn env_host(self: &Arc<Self>, service: &str, env: &str) -> Result<String> {
+        let (sid, e) = (service.to_string(), env.to_string());
+        let row = self.db(move |s| s.environment(&sid, &e)).await?;
+        Ok(format!("{}.{}", row.slug, self.cfg.domain))
     }
 
     /// The audience another service asks roll's token for to call this environment
@@ -448,4 +505,30 @@ mod tests {
         assert_eq!(super::local_path("\t/evil.example"), "/%09/evil.example");
         assert_eq!(super::local_path("/\r\nSet-Cookie: x=1"), "/%0D%0ASet-Cookie: x=1");
     }
+}
+
+/// The most of an answer's body `…/fetch` reads.
+const FETCH_MAX: usize = 256 * 1024;
+/// What `POST …/fetch` sends: these methods, at most this many headers (and shows of the answer's),
+/// and a body of at most this many bytes.
+const SEND_METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+const SEND_HEADERS_MAX: usize = 50;
+const SEND_BODY_MAX: usize = 1 << 20;
+
+/// `POST …/environments/{env}/fetch`'s body: `{method?, path?, headers?, body?}` (GET `/` by default).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendAsk {
+    pub method: Option<String>,
+    pub path: Option<String>,
+    pub headers: Option<std::collections::BTreeMap<String, String>>,
+    pub body: Option<String>,
+}
+
+/// A path on the environment (`/…`, never `//host`), at most 2048 characters.
+fn check_path(path: &str) -> Result<()> {
+    if !path.starts_with('/') || path.starts_with("//") || path.len() > 2048 || path.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return Err(Error::BadRequest("path is a path on the environment (/…), at most 2048 characters".into()));
+    }
+    Ok(())
 }
