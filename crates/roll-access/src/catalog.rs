@@ -2459,7 +2459,9 @@ static ROWS: &[Row] = &[
     // A function from the dashboard's files (index.ts and the few beside it), for its editor: the
     // service's own code as typed into roll, read as its settings are (its keys go in its
     // variables, which the editor says); a folder upload's whole tree above stays reveal.
-    row("GET", "/v1/apps/services/{id}/environments/{env}/function", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
+    // reveal, as …/source: a key can be pasted into its files, and a service turned into a function
+    // reads its older uploads here (review 25, finding 2).
+    row("GET", "/v1/apps/services/{id}/environments/{env}/function", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
     // Its image's layers can hold what its build had: reveal, as its source.
     row("GET", "/v1/apps/services/{id}/environments/{env}/deploys/{dep}/image", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
     // A static build's files as served (what anyone can fetch from its URL, unless it's gated).

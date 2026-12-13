@@ -80,8 +80,8 @@ it("filters by unread and reason", async () => {
   render(<CodeInbox />);
   await screen.findByText("Ana mentioned you");
   fireEvent.click(screen.getByRole("button", { name: "Unread only" }));
-  fireEvent.change(screen.getByRole("combobox", { name: "Reason" }), { target: { value: "landed,closed,failed" } });
-  await vi.waitFor(() => expect(api.inbox).toHaveBeenLastCalledWith({ done: false, unread: true, reason: "landed,closed,failed", limit: 50 }));
+  fireEvent.change(screen.getByRole("combobox", { name: "Reason" }), { target: { value: "reviewed,landed,closed,failed" } });
+  await vi.waitFor(() => expect(api.inbox).toHaveBeenLastCalledWith({ done: false, unread: true, reason: "reviewed,landed,closed,failed", limit: 50 }));
 });
 
 /** Your own open pull requests across repos, a view of the inbox (GitHub's Pull requests page). */

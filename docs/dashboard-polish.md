@@ -1606,12 +1606,68 @@ sign of how far it was.
   serve token readers alone (sessions stream natively through the plain link). The save logic
   stays a static import: a lazy chunk makes every page heavier on the weight check, not lighter.
 
+## A private repo's bytes stay out of shared caches (#2592, #2594)
+
+The fourteenth review found it. Cloudflare sits in front of api.roll.sh and caches by a URL's
+extension, with no cookie in its key. roll code's answers mostly set no `Cache-Control`, and a blob
+at a full changeset id said `public, max-age=31536000, immutable` whatever the repo. So a private
+repo's `…/archive/v1.zip`, `…/blame/main/app.js`, release file or immutable blob, read once with a
+session, could be served from the edge to anyone asking the same URL.
+
+- Every roll code answer without its own `Cache-Control` now says `private, no-cache` (one layer
+  on the router, so a new route can't forget it).
+- A private repo's blob at a full changeset id is `private, max-age=31536000, immutable`; only a
+  public repo's is `public`.
+- The dashboard's own pages had it too, and that one was live (the watchdog saw a `HIT` on
+  roll.sh): `start.ts` now gives every page and server function `private, no-cache` (#2594). A
+  cached page held no private file: server rendering reads repos anonymously, and a private
+  repo's pages read in the browser. What leaked was the shell, a signed-in hint and the CSP nonce.
+- Other products behind api.roll.sh have the same exposure where a path ends in a name a person
+  chose (a bucket's object through the control plane, for one). That's their threads' to fix, and
+  the watchdog was told.
+
+## The fourteenth review's bugs in release files (#2596)
+
+- The sweep took any upload still streaming after an hour (a 2 GiB file on a slow line) when
+  another upload to the repo ran it: the file failed at its last byte. An upload is live on its
+  node while its bytes come, and the sweep leaves it alone.
+- A delete whose object delete failed kept the file's name and its place in the limits, so the
+  same name couldn't go up again, and nothing tried the delete again unless an hour passed and
+  someone uploaded. A 'deleting' row now gives up its name and place at once, and the next upload
+  finishes it.
+- A HEAD (`curl -I`) and a request for one byte each counted as a download and opened the object.
+  Only a download of the whole file counts, and a HEAD opens nothing.
+- A file too big was refused only after its bytes came (a 3 GiB file uploaded for minutes, then
+  failed as a network error). `Content-Length` is checked first, against the file's limit and the
+  repo's room, and the page refuses a file over 2 GiB before sending it.
+- One refused file stopped the rest of a batch, and the error didn't say which. Each file goes on
+  its own now, and the error names each one that failed. Edit and Delete wait while files go up.
+- Checked and not a bug: the inbox's unread count can't count a row whose subject is gone, as
+  changes and issues are only deleted with their repo, which deletes its inbox rows.
+
+## Reviews in the inbox (#2602)
+
+The fourteenth review's first completeness gap: GitHub's inbox is where "review requested" and a
+reviewer's verdict arrive, and roll's inbox had neither (the inbox page lists the pull requests
+waiting on you at its top, but nothing counted or kept them).
+
+- Asking a person for a review writes their row (`review_requested`, from whoever asked; never
+  for asking yourself, and only for a person who reads the repo), in the request's own write.
+- A review given on roll of a pull request you opened writes your row (`reviewed`, from the
+  reviewer: a person, a bot, or roll's own reviewer). A review synced from GitHub or another host
+  told you there, so it writes none.
+- An unread review request isn't overwritten by a later reply. The filter has Review requests, and
+  Your pull requests takes reviews too.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **A fourteenth review** of releases (files, links, uploads), the inbox and downloads, against
-   GitHub's and the best of the category.
+1. **The fourteenth review's rest**, most harmful first:
+   - On roll cloud an upload past 100 MB stops at Cloudflare's request limit, so a release file's
+     2 GiB is out of reach: upload in parts, or through a host Cloudflare doesn't proxy.
+   - Completeness: subscribing to a thread, watching a
+     repo's releases; `roll code release …` and MCP tools for files; replacing or renaming a file.
 2. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
    - Completeness: generated release notes, a tag picker; the inbox live while it's open (it
