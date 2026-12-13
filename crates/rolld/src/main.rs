@@ -380,7 +380,7 @@ struct Args {
     /// ROLL_PRODUCTS, ROLL_ADMIN_TOKEN, ROLL_SECRET_KEY or --home (docs/secrets/getting-started.md).
     #[arg(long, value_name = "DIR", conflicts_with_all = ["home", "secret_key_sealed"])]
     eval: Option<PathBuf>,
-    /// What `--eval` set up (`eval::prepare`): its directory and operator token.
+    /// What `--eval` set up (`eval::open`): its directory and operator token.
     #[arg(skip)]
     evaluation: Option<eval::Eval>,
 }
@@ -491,12 +491,17 @@ fn default_git_url(web_url: &str, web_url_set: bool, code_public: &str) -> Strin
 }
 
 async fn run_with(mut args: Args) -> anyhow::Result<()> {
-    // `--eval DIR`: its home, key and token, and loopback only, before any listener is reserved.
-    if let Some(dir) = args.eval.clone() {
-        eval::prepare(&mut args, &dir)?;
+    // `--eval DIR`: loopback only before any listener is reserved, and nothing written until the
+    // rest of the start's settings are known to be fine.
+    if args.eval.is_some() {
+        eval::check(&args)?;
     }
     // Port-0 listeners get their ports before anything reads the flags (the edge's Kafka move too).
     listen::reserve(&mut args)?;
+    // `--eval DIR`'s home, key and token, before anything reads them.
+    if let Some(dir) = args.eval.clone() {
+        eval::open(&mut args, &dir)?;
+    }
     // From here on a stop (or the supervisor's handover) is heard, however far the start has got:
     // it runs once the node is up, rather than end the process with the signal's default action.
     let mut signals = StopSignals::listen()?;

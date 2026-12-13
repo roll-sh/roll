@@ -35,9 +35,9 @@ impl Eval {
     }
 }
 
-/// Set `args` up for `--eval`: refuse what conflicts, make or reuse the directory, and take its key
-/// and token. Runs before any listener is reserved and before anything reads the home.
-pub fn prepare(args: &mut Args, dir: &Path) -> anyhow::Result<()> {
+/// Refuse what conflicts with `--eval`, before anything is written or bound; from here on no
+/// listener goes off loopback.
+pub fn check(args: &Args) -> anyhow::Result<()> {
     let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
     anyhow::ensure!(!set("ROLL_ADMIN_TOKEN"), "--eval makes its own operator token: unset ROLL_ADMIN_TOKEN");
     anyhow::ensure!(
@@ -46,8 +46,14 @@ pub fn prepare(args: &mut Args, dir: &Path) -> anyhow::Result<()> {
     );
     anyhow::ensure!(!args.edge.enabled, "--eval runs on this machine alone: unset ROLL_EDGE");
     anyhow::ensure!(args.api.ip().is_loopback(), "--eval listens on loopback only: --api {} isn't (use 127.0.0.1:<port>)", args.api);
+    args.products()?;
     crate::listen::loopback_only();
+    Ok(())
+}
 
+/// Make or reuse the directory and take its key and token, once [`check`] passed and the
+/// listeners are reserved; before anything reads the home.
+pub fn open(args: &mut Args, dir: &Path) -> anyhow::Result<()> {
     let dir = std::path::absolute(dir)?;
     let reused = make_dir(&dir)?;
     let key = file(&dir, KEY, reused)?;
