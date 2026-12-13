@@ -277,7 +277,8 @@ async fn temporary_machines_expire_keep_or_wait() {
     let (gone, gone_machine) = (made["sandbox"]["id"].as_str().unwrap().to_string(), made["machine"]["id"].as_str().unwrap().to_string());
     assert_eq!(made["machine"]["appearance"], json!({ "color": "lime", "role": "temporary" }));
     assert!(made["machine"]["temporary"]["expires_at"].as_u64().is_some(), "{made}");
-    let kept = w.create(json!({ "name": "kept", "temporary": soon() })).await;
+    // Made outside the warn window (an hour), so no notice is due before it's kept.
+    let kept = w.create(json!({ "name": "kept", "temporary": { "at": code_sql::now_ms() + 3_660_000 } })).await;
     let (kept, kept_machine) = (kept["sandbox"]["id"].as_str().unwrap().to_string(), kept["machine"]["id"].as_str().unwrap().to_string());
     let (s, v) = w.req("PATCH", &format!("/v1/code/agents/acme/machines/{kept_machine}"), Some(json!({ "temporary": null }))).await;
     assert_eq!((s, v.get("temporary")), (StatusCode::OK, None), "Keep: {v}");

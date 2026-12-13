@@ -1101,19 +1101,8 @@ async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &s
     };
     let (st, tables) = data("tables", None).await;
     assert!(st == StatusCode::OK && tables["tables"].as_array().unwrap().iter().any(|x| x["name"] == "t"), "{tables}");
-    match template {
-        "mysql" => {
-            let (st, q) = data("query", Some(json!({ "query": "SELECT v, NULL AS n, 'NULL' AS s FROM t\nUNION ALL SELECT 7, NULL, 'x' -- two", "limit": 1 }))).await;
-            assert_eq!((st, &q["columns"], &q["rows"], &q["cut"]), (StatusCode::OK, &json!(["v", "n", "s"]), &json!([["42", null, "NULL"]]), &json!("rows")), "{q}");
-            let (st, e) = data("query", Some(json!({ "query": "WITH x AS (SELECT 1) DELETE FROM t" }))).await;
-            assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("READ ONLY"), "{st}: {e}");
-        }
-        "mongodb" => {
-            let (st, q) = data("query", Some(json!({ "query": r#"{"find": "t", "projection": {"_id": 0}}"# }))).await;
-            assert_eq!((st, &q["columns"], &q["rows"][0]), (StatusCode::OK, &json!(["v"]), &json!([42])), "{q}");
-        }
-        _ => assert_eq!(data("query", Some(json!({ "query": "x" }))).await.0, StatusCode::BAD_REQUEST),
-    }
+    // Queries are off until they run as a read-only account (review 25).
+    assert_eq!(data("query", Some(json!({ "query": "SELECT 1" }))).await.0, StatusCode::SERVICE_UNAVAILABLE);
     // Never on the host's public side: no port of its own, only its private name.
     let (_, e) = call(&w.api, "GET", &env, None, "application/json", None).await;
     assert!(e["url"].is_null() && e["tcp"].is_null(), "{e}");

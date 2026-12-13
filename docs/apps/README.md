@@ -7468,6 +7468,10 @@ back through `AMQP_URL`, and a backup's export.
 
 ## Data tab
 
+**Queries are off for now** (`POST …/template/query` answers 503): review 25 found a comment the
+`mysql` client and the server read differently, which let a query past the read-only check and run
+as root. They come back running as a read-only database account. Listing tables still works.
+
 A template database's rows without a client (Railway's Data tab, Heroku's Dataclips): a MySQL's or
 MongoDB's **Data** tab on its service page lists its tables or collections with their sizes, opens
 one on its first 100 rows in a plain table, and runs one read of your own from a small query box.
