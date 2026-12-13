@@ -2062,6 +2062,37 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## The pages record kept with every commit, built and parked (2026-12-13, agent 351)
+
+HANDOFF "Tables past the model: the pages record kept with every commit, built and parked" has what it
+means. Plain dist builds, same day; b43 = origin `bdbdc94b59`; n83 = `17197a2f89` (parts with a trailer,
+in the commit's first record); n84 = `bb22c8fab4` (no trailer, compact rows and xids, the record that
+folds last, fewer whole records); n85 = `b6809c0607` (n84 and a free space map's cursor alone).
+
+**TPC-B-like, 32 clients, 480,000 seeded** (`bench/tpcb.sh`; WHOLE=1: the server cgroup's user
+instructions from the counted window's start to a quiet point after the drain, which came at once each
+time; cmp: compactions into L1 by then):
+
+| pair | b43 whole / cmp | change whole / cmp | |
+|---|---|---|---|
+| m169, n84 | 380.8 / 3, 379.5 / 3, 382.7 / 3, 388.0 / 3 k | 398.9 / 4, 385.3 / 3, 406.7 / 4, 406.3 / 4 k | +16.6k (+4.3%) |
+| m170, n85 | 388.0 / 3, 377.9 / 3, 383.1 / 3, 388.7 / 3 k | 405.6 / 4, 409.2 / 4, 398.8 / 4, 391.1 / 3 k | +16.8k (+4.4%) |
+
+The first two pairs (m167, m168, n83, window only): connection threads +4.5k (+1.7%), flush thread
++11.4k, total +14.8k (+3.8%), bytes written +384 a transaction. From the window's own samples (5M period),
+connection threads: `take_part` 438, `Record::encode` 396, its zstd 292, `take_shard` +333 a transaction;
+zstd decompression +2.3k (the extra compaction's cold blocks).
+
+**The diagnostic runs** (m170, not counted). n85's close: 258,160 parts, 17,809,108 bytes; 2 whole free
+space maps; 31 whole records, 9,851,241 bytes. L0 / L1 of accounts' database every second from its
+MANIFEST (`bench/l0watch.py`), after warm-up: b43's three flushes reach 17.4 MB of files (13.9 MB counted)
+beside a 51.2 MB L1 and merge; n85's reach 22.0 MB beside 40.6 MB and compact; then b43 merges three times
+more before its run ends, n85 compacts twice.
+
+**The bulk script**, B/N/N/B (n85): update_half 9.757 -> 9.803 G (+0.47%), delete_quarter 3.823 -> 3.850
+(+0.71%), vacuum +0.35%, drop_table +12 M (its whole record), the rest level; copy_pk wrote 51.7 -> 87.6
+MB at level instructions.
+
 ## Heap order for UPDATE, DELETE and filtered scans past the model (2026-12-13, agent 351)
 
 HANDOFF "Tables past the model: UPDATE, DELETE and filtered scans in heap order" has the change.

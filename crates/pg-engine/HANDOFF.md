@@ -10724,7 +10724,8 @@ Verification:
   (`sizes_and_heap_order_past_the_model`, `change_records_restored_after_a_crash`) compare a
   crash's UPDATE with a clean restart's without the record (`kept::with_kept_pages_dropped`), and
   the clean restart's with an engine that never restarted. The fix is a record kept with every
-  commit (the next item);
+  commit (the next item); (Since then: built and parked at +4.4% on TPC-B, HANDOFF "Tables past
+  the model: the pages record kept with every commit, built and parked".)
 - writes into space a VACUUM freed past the model stay unplaced;
 - a second UPDATE's versions are placed in key order;
 - the page record's 16,384 pages are short of a big table's pages;
@@ -10976,6 +10977,62 @@ last, its new versions at the end, are the multiples of 350.
 and `start_parallel`'s past-the-model condition and comment: nine lines from `3028e9f42f`
 (2026-11-15) and three from `d456b93c0a` (agents 352 and 362, 2026-12-06; cleared with 362);
 `models_kept`'s crash-branch expectation (mine, cand/a351-41b).
+
+## Tables past the model: the pages record kept with every commit, built and parked (agent 351)
+
+`cand/a351-47`: this section and BENCH's, no code. The code is on branch `wip/a351-47` (`b6809c0607`,
+on origin `bdbdc94b59`), not for landing. Parked by the coordinator's bar: TPC-B's whole-run
+instructions a transaction must stay within about +1.5%; the build costs +4.4%.
+
+**The aim.** After a crash `estpages::Record` (HANDOFF "Tables past the model: the pages updates changed
+kept across a clean restart") starts empty, so an update past the model whose page a prune made room on
+goes to another page where 18.6 keeps it. A record durable with every commit makes the crash's
+placements 18.6's.
+
+**Why not from the WAL.** Replay (`storage/mod.rs`) refills memtables and runs no executor code. The
+record needs EstHeap's fill and tail, horizons, execution order and aborted transactions, so it has to be
+written by the commits themselves.
+
+**What was built** (all in `exec/sizing/{estpages,estkeep,kept}.rs`):
+- each commit writes the record's changes since the last commit (`Record::take_part`): changed page
+  slots field by field against a last-sent copy, changed row slots, the free space maps; one sequence
+  for the database;
+- the part rides in an estkeep record the commit writes anyway (a flag in its first byte, then a varint
+  length), the record of the table that folds last, else a key of its own (`[0;7]+0x2d`);
+- a whole record (`[0;7]+0x2c`) only when an estkeep fold or a DROP deletes records holding parts it
+  doesn't cover; estkeep's fold rule doesn't count part bytes;
+- `kept::open` after a crash: the whole record, then the parts in seq order; empty on any gap or bad part.
+
+Tests, all green: `models_kept`'s crash branch at 18.6's values; a fold after the last whole record, then
+a crash; a DROP of an estimated table mid-run, then a crash; `big_tables`' two crash tests compared with
+a clean restart (`kept::with_kept_pages_dropped` removed). Mutants: dropping the restore fails all three
+pages tests; parts applied in reverse fail the fold and DROP crash tests; not tracking which records
+carry parts (a fold skips the whole record) fails the fold crash test.
+
+**What it costs, and why** (BENCH has the runs). TPC-B 32 clients, 480,000 seeded, whole run to a quiet
+point after the drain: +16.6k (+4.3%) and +16.8k (+4.4%) instructions a transaction over two builds, each
+two B/N/N/B pairs. The bulk script is level except update_half +0.5% and delete_quarter +0.7%.
+- Not the encoding. Connection threads pay about +1.5k for `take_part`, `Record::encode` and their
+  compression. The rest is compactions: over a whole run the change compacts into L1 four times where
+  origin compacts three (in 7 of 8 runs; the one with three read +0.7%).
+- The mechanism is live L0 bytes against `merge_l0`'s decline (L0 x `L0_MERGE_RATIO` >= L1 bytes). After
+  three flushes origin's L0 holds about 14 MB beside a 34 MB L1 and merges; the change's 17-22 MB doesn't,
+  and goes to L1. Sampled from the MANIFESTs every second in one run each (BENCH).
+- The diagnostic run's own count (debug line at the close): 258,160 parts, 17.8 MB (69 B each, about 28
+  B a transaction over the warm-up and the run), and 31 whole records, 9.85 MB (318 KB each). TPC-B's own writes compress so well
+  that this is about a quarter more live L0. Cutting the part bytes (no trailer, compact rows and xids,
+  the part in the record that folds last, fewer whole records, a free space map's cursor alone instead of
+  the whole map) moved +4.3% to +4.4%: the step to a fourth compaction doesn't scale with the bytes saved.
+
+**What would make it pay** (not tried):
+- far fewer bytes a commit: most of a part's bytes are the row slots and page fields estkeep's own change
+  record already implies (the moved list); a part that only names what estkeep can't rebuild might be
+  ~20 B;
+- or let `merge_l0` weigh what a key range's live versions are, not its bytes;
+- or keep the record at a checkpoint-like interval and accept placements after a crash that match 18.6
+  only up to it.
+
+**Lines replaced:** none (no code lands).
 
 ## The flush thread: fewer compactions by letting L0's merge go further, probed and dropped (agent 351)
 
