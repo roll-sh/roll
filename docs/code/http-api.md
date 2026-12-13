@@ -288,7 +288,8 @@ GET /tree/{rev}/{*path} → {rev, changeset, path,
       entries: [{name, path, kind: "file" | "dir" | "symlink" | "submodule", mode /* "100644" */, size: number | null,
                  last_change: null | {changeset, message, time}}]}
 GET /paths/{rev} → {changeset, paths: string[] /* every file path, for the file finder */, truncated: bool /* capped at 50k */}
-GET /blob/{rev}/{*path} → raw bytes (Content-Type sniffed; X-Roll-Changeset header)
+GET /blob/{rev}/{*path} → raw bytes (Content-Type sniffed; X-Roll-Changeset header). `HEAD` answers the same headers
+    without reading the file (Content-Length its size, Content-Type by its name): the dashboard asks before it downloads
 GET /archive/{rev}.zip | /archive/{rev}.tar.gz → the files at rev under `<repo>-<rev>/` (a download: Content-Disposition;
      streamed as it's built; submodules have no files, symlinks stay symlinks, a path with an empty, `.` or `..` part
      is left out); past 100,000 files or 2 GiB, 413 `archive_too_large` (clone it); 404 for a rev that isn't one;

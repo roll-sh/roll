@@ -1884,14 +1884,21 @@ the outline and tags in the picker are there. Fixed here:
 The tag field offered every tag, including those with a release already; picking one was a 409
 `release_exists` on save. It now leaves out the tags of the newest hundred releases.
 
+## Opening a file asks what it is first (#2670)
+
+Opening a file downloaded all of it before deciding how to show it: a 1 GB binary on a public repo
+was a gigabyte through the dashboard's server for each anonymous view (in the browser for a private
+one), and an image was fetched twice (once to decide, once to show).
+
+- `HEAD /blob/{rev}/{path}` answers a file's size, type and changeset from its tree entry, reading
+  no bytes. The file page asks it first: an image shows from its raw address and a file over the
+  2 MB it shows is only said to be large, neither downloaded; only a file it will show is read.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The seventeenth review's rest**, most harmful first:
-   - Opening a file downloads all of it before deciding how to show it (a 1 GB binary on a public
-     repo is a gigabyte through the dashboard's server per anonymous view): read its size and kind
-     from its folder's listing, or a Range or HEAD read.
    - No compare page (`/compare/base...head`): the API and client have it, `DiffViewer` could show
      it; the branches page has no ahead and behind or Compare link.
    - Blame has no link to the line's previous revision and no address of its own (`?blame=1`).
