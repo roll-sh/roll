@@ -558,6 +558,7 @@ const filterCount = (f: ViewFilter) => (f.machines?.length ?? 0) + (f.roles?.len
 
 const HIDE_LABEL: Record<Hideable, { label: string; hint: string }> = {
   idle: { label: "Idle threads", hint: "Not working, not waiting, nothing new" },
+  emptyProjects: { label: "Projects without threads", hint: "Keep projects on the canvas even before their first thread" },
   terminals: { label: "Terminals", hint: "Shells and logins on the canvas" },
 };
 
@@ -639,10 +640,6 @@ function DisplayMenu({ display, phone, onChange }: { display: Display; phone: bo
               />
             </label>
           ))}
-          <label className="flex h-8 cursor-pointer items-center gap-2" title="Projects with no thread on the canvas get a card too (otherwise their machine lists them)">
-            <span className="min-w-0 flex-1 truncate text-fg">Projects without threads</span>
-            <Switch size="sm" aria-label="Projects without threads" checked={display.projects === "all"} onCheckedChange={(on) => set({ projects: on ? "all" : undefined })} />
-          </label>
         </div>
         </>
         )}

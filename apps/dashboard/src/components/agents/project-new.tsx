@@ -1,6 +1,6 @@
 /**
  * Adding a project (docs/code/agents.md, "Projects"): one dialog wherever it starts (a machine
- * card's +, a machine's folded projects, ⌘K, the launcher, the empty states), T3's add-project
+ * card's +, ⌘K, the launcher, the empty states), T3's add-project
  * feel (`CommandPaletteAddProject.tsx`, `AddProjectToMachineDialog.tsx`): it grows out of what
  * opened it, picks the machine when there's a choice, and puts everything in one searchable list:
  * the owner's roll code repos (cloned: `project.add` with `clone`), the person's own GitHub repos

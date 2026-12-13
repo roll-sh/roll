@@ -1714,13 +1714,25 @@ follow a tool they depend on. roll had nothing that told anyone of a release.
 - The inbox shows a release by its tag, opens its page, and has a Releases filter. A release row
   has no mute: unwatching is that.
 
+## Subscribing to a pull request or issue (#2617)
+
+GitHub's sidebar lets anyone Subscribe to a thread they haven't taken part in. roll's only had
+Mute: to follow a pull request you had to comment on it.
+
+- A pull request's and an issue's Notifications are three choices: Participating (the default:
+  mentions, replies where you took part, what happens to it), All activity (subscribed: every
+  comment there, and its landing or closing), Mentions only (muted). Subscribing unmutes and
+  muting unsubscribes.
+- `PUT|DELETE …/subscription`, and `GET …/mute` answers `subscribed` too. A subscriber hears of a
+  comment after the conversation's people, within the same 100, and of a pull request landing or
+  closing as `subscribed` ("A pull request you subscribe to landed").
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The fourteenth review's rest**, most harmful first:
-   - Completeness: subscribing to a thread without commenting; MCP tools for files; replacing or
-     renaming a file.
+   - Completeness: MCP tools for files; replacing or renaming a file.
 2. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
    - Completeness: a tag picker; the inbox live while it's open (it

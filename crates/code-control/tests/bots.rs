@@ -2984,6 +2984,42 @@ async fn a_manager_runs_its_team_from_its_chat() {
 /// reaches the people already in the conversation, an assignment reaches the assignee, never the
 /// one who did it. One row per subject comes back unread with its newest cause; read and done are
 /// the person's own, and a repo they can no longer read drops out of the list and the count.
+/// Subscribing to a pull request without taking part (GitHub's Subscribe): every comment there
+/// reaches the subscriber, and its closing too; muting unsubscribes, and subscribing unmutes.
+#[tokio::test]
+async fn a_subscriber_hears_of_a_pull_request() {
+    let w = world().await;
+    let (s, c) = w.as_person("ana", "POST", "/v1/code/repos/acme/web/changes", Some(json!({ "title": "fix", "message": "fix", "files": { "f.txt": { "content": "f\n" } } }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    let change = c["id"].as_str().unwrap().to_string();
+    let state = |who: &'static str| {
+        let (w, change) = (&w, change.clone());
+        async move { w.as_person(who, "GET", &format!("/v1/code/changes/{change}/mute"), None).await.1 }
+    };
+    let rows = |who: &'static str| {
+        let w = &w;
+        async move { w.as_person(who, "GET", "/v1/code/inbox", None).await.1.as_array().cloned().unwrap_or_default() }
+    };
+    assert_eq!(w.as_person("bo", "PUT", &format!("/v1/code/changes/{change}/subscription"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(state("bo").await, json!({ "muted": false, "subscribed": true }));
+    w.as_person("ana", "POST", &format!("/v1/code/changes/{change}/comments"), Some(json!({ "body": "an update" }))).await;
+    let bo = rows("bo").await;
+    assert_eq!((bo.len(), bo[0]["reason"].as_str()), (1, Some("reply")), "{bo:?}");
+    // Its closing reaches the subscriber (and whoever opened it closing it hears nothing of it).
+    w.as_person("bo", "POST", "/v1/code/inbox/read", Some(json!({}))).await;
+    assert_eq!(w.as_person("ana", "POST", &format!("/v1/code/changes/{change}/close"), None).await.0, StatusCode::OK);
+    let bo = rows("bo").await;
+    assert_eq!((bo[0]["reason"].as_str(), bo[0]["read"].as_bool(), bo[0]["subject"]["state"].as_str()), (Some("subscribed"), Some(false), Some("closed")), "{bo:?}");
+    // Muting unsubscribes; subscribing again unmutes.
+    w.as_person("bo", "PUT", &format!("/v1/code/changes/{change}/mute"), None).await;
+    assert_eq!(state("bo").await, json!({ "muted": true, "subscribed": false }));
+    w.as_person("bo", "PUT", &format!("/v1/code/changes/{change}/subscription"), None).await;
+    assert_eq!(state("bo").await, json!({ "muted": false, "subscribed": true }));
+    assert_eq!(w.as_person("bo", "DELETE", &format!("/v1/code/changes/{change}/subscription"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(state("bo").await["subscribed"], json!(false));
+    assert_eq!(w.a.req("PUT", &format!("/v1/code/changes/{change}/subscription"), None, A).await.0, StatusCode::FORBIDDEN, "only a person subscribes");
+}
+
 /// Watching a repo's releases (GitHub's Watch → Releases): each release published reaches a
 /// watcher's inbox (a draft only once it's published), never the person who published it; one who
 /// stops watching hears no more; only a signed-in person watches.
