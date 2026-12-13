@@ -532,6 +532,56 @@ pub fn stmt_text<'a>(sql: &'a str, s: &RawStmt) -> &'a str {
 mod tests {
     use super::*;
 
+    /// A string of several statements read a statement at a time gives the parser's trees of
+    /// the string (in debug builds `parse_templated` checks every one it reads so; here the
+    /// forms are named, with which are read so and which are left to the whole parse).
+    #[test]
+    fn pieces_are_the_strings_statements() {
+        let split = [
+            "SELECT 1; SELECT 2",
+            "SELECT a FROM t WHERE id = 7; UPDATE t SET a = a + 1 WHERE id = 8;",
+            "BEGIN; INSERT INTO t VALUES (1, 'a;b'); END",
+            "SELECT 1 ; ; SELECT 2 ;; ",
+            "SELECT 1; -- one; two\n SELECT 2 /* ; */; /* c */ SELECT 3",
+            "WITH w AS (SELECT 1) SELECT * FROM w; WITH v AS (SELECT 2) SELECT * FROM v",
+            "SELECT \";\" FROM t; SELECT ARRAY[1, 2][1]; SELECT $1 + 1",
+            "  SELECT 1;\n\tSELECT 'é', 2;\nVALUES (1), (2)",
+            "SELECT 1; SELECT 2 INTO x FROM t; CREATE TABLE y (a int)",
+        ];
+        for sql in split {
+            assert!(parse_pieces(sql).is_some(), "{sql:?} is read a statement at a time");
+            let (text, trees) = parse_live(sql).unwrap();
+            assert_eq!(text, sql);
+            assert!(parse_uncached(sql, 0).ok().as_ref() == Some(&trees), "{sql:?}");
+        }
+        let whole = [
+            // One statement.
+            "SELECT 1",
+            "SELECT 1;",
+            "SELECT 'a;b'",
+            // A later statement right after its `;`.
+            "SELECT 1;SELECT 2",
+            // What the scanner leaves to the grammar's.
+            "SELECT $$a;b$$; SELECT 2",
+            "SELECT E'a\\';'; SELECT 2",
+            "SELECT U&'a'; SELECT 2",
+            // Statements inside a statement.
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END",
+            "CREATE RULE r AS ON INSERT TO t DO ALSO (INSERT INTO u VALUES (1); INSERT INTO u VALUES (2))",
+        ];
+        for sql in whole {
+            assert!(parse_pieces(sql).is_none(), "{sql:?} is parsed whole");
+            let (_, trees) = parse_live(sql).unwrap();
+            assert!(parse_uncached(sql, 0).ok().as_ref() == Some(&trees), "{sql:?}");
+        }
+        // A syntax error anywhere is the string's, with its position in the string.
+        for sql in ["SELECT 1; SELEC 2", "SELECT 1 FRM t; SELECT 2", "SELECT 1; SELECT (2; SELECT 3"] {
+            assert!(parse_pieces(sql).is_none(), "{sql:?}");
+            let (e, w) = (parse_live(sql).unwrap_err(), parse_uncached(sql, 0).unwrap_err());
+            assert_eq!((e.message, e.position), (w.message, w.position), "{sql:?}");
+        }
+    }
+
     #[test]
     fn syntax_error_position() {
         let e = parse("SELECT 1 FRM t").unwrap_err();

@@ -246,7 +246,9 @@ pub fn scan(sql: &str) -> Option<Scan> {
 /// the parser's to say (`parse::parse_pieces`): a `BEGIN ATOMIC` body's statements are not.
 pub fn split(sql: &str) -> Option<Vec<std::ops::Range<usize>>> {
     let s = sql.as_bytes();
-    if s.len() > MAX_SPLIT || !s.contains(&b';') {
+    // (One statement with its `;`, or none at all: nothing to read.)
+    let first = s.iter().position(|&b| b == b';')?;
+    if s.len() > MAX_SPLIT || s[first + 1..].iter().all(u8::is_ascii_whitespace) {
         return None;
     }
     let mut out: Vec<std::ops::Range<usize>> = Vec::new();
