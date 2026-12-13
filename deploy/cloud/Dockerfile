@@ -73,23 +73,26 @@ COPY --link --from=fetch-bin /usr/local/bin/roll-fetch /usr/local/bin/roll-fetch
 CMD ["roll-fetch"]
 
 # ── the dashboard ──
-FROM ${NODE_IMAGE} AS dashboard-deps
-WORKDIR /src
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-# The pnpm version the repository pins (`packageManager`).
-RUN npm install -g "$(node -p 'require("./package.json").packageManager')"
-COPY packages packages
-COPY apps/dashboard/package.json apps/dashboard/package.json
-# A standalone deploy must carry all its dependencies outside the build container.
-ENV pnpm_config_enable_global_virtual_store=false
-RUN pnpm install --frozen-lockfile --filter dashboard...
+# Vite runs natively on the builder. Package production dependencies for
+# the target, since they include native libraries such as resvg. BuildKit
+# shares the install on native arm64 builds.
+FROM scratch AS dashboard-inputs
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml /
+COPY packages /packages
+COPY apps/dashboard/package.json /apps/dashboard/package.json
 
-# Package dependencies in parallel with Vite. Keep them in their own image
-# layer so a route edit doesn't repack or upload node_modules.
-FROM dashboard-deps AS dashboard-runtime
+FROM ${NODE_IMAGE} AS dashboard-runtime
+WORKDIR /src
+COPY --from=dashboard-inputs / ./
+ENV pnpm_config_enable_global_virtual_store=false
+RUN npm install -g "$(node -p 'require("./package.json").packageManager')" && pnpm install --frozen-lockfile --filter dashboard...
 RUN pnpm --filter dashboard deploy --prod --legacy /out
 
-FROM dashboard-deps AS dashboard
+FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS dashboard
+WORKDIR /src
+COPY --from=dashboard-inputs / ./
+ENV pnpm_config_enable_global_virtual_store=false
+RUN npm install -g "$(node -p 'require("./package.json").packageManager')" && pnpm install --frozen-lockfile --filter dashboard...
 COPY apps/dashboard apps/dashboard
 # The API as browsers reach it, built into the client. The server reaches rolld at ROLL_API_URL.
 ARG VITE_ROLL_API=https://api.roll.sh

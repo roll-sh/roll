@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS release_watches (
 );
 -- A release's uploaded files (GitHub's release assets): the bytes are one object under
 -- `object_key`, never rewritten; `downloads` counts the ones served. `created_ms` in unix
--- milliseconds. `replaces`/`takes_name`: a file going up in place of another of the release's
+-- milliseconds. `upload_key`: the key a client sent with a whole file, so the same request sent
+-- again (its answer lost) gets the file back, not a 409. `replaces`/`takes_name`: a file going up in place of another of the release's
 -- (named by its own id meanwhile): once ready it takes `takes_name` and the other goes, in one
 -- write. `part_size`: set when the bytes came in parts, each its own object
 -- (`<object_key>.p<n>`, `part_size` each, the last what's left); none for one object. `sha256`: the bytes' hex SHA-256, taken as they streamed in (none on rows from
@@ -70,6 +71,7 @@ CREATE TABLE IF NOT EXISTS release_assets (
     part_size INTEGER,
     replaces TEXT,
     takes_name TEXT,
+    upload_key TEXT,
     UNIQUE (release_id, name)
 );
 "#;
@@ -776,6 +778,10 @@ struct AssetName {
     /// The release's file (its id) this one takes the place of once its bytes are in.
     #[serde(default)]
     replaces: Option<String>,
+    /// The client's own key for this upload (1-100 letters, digits, `-` or `_`): sending it again
+    /// with the same key answers the file it stored.
+    #[serde(default)]
+    key: Option<String>,
 }
 
 /// The release `id` of the repo as `caller` reads it: a draft's only for its writers.
@@ -807,6 +813,28 @@ async fn upload_asset(
         Ok(p) => p,
         Err(resp) => return Err(Error::Coded(429, "too_many_streams", resp_text(*resp).await)),
     };
+    let key = q.key.as_deref().map(str::trim).filter(|k| !k.is_empty());
+    if let Some(k) = key {
+        if k.len() > 100 || !k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+            return Err(Error::Invalid("key is 1-100 letters, digits, - or _".into()));
+        }
+        // Sent again (its answer lost): the file this key stored, not a 409.
+        let stored: Option<Value> = code
+            .db
+            .sql()
+            .query_row(
+                "SELECT id, name, size, content_type, downloads, created_ms, sha256 FROM release_assets WHERE release_id = ? AND upload_key = ? AND name = ? AND state = 'ready'",
+                params![x.id, k, name],
+                |a| {
+                    Ok(json!({ "id": a.get::<_, String>(0)?, "name": a.get::<_, String>(1)?, "size": a.get::<_, i64>(2)?, "content_type": a.get::<_, String>(3)?,
+                        "downloads": a.get::<_, i64>(4)?, "created_at": a.get::<_, i64>(5)? / 1000, "digest": digest(a.get(6)?) }))
+                },
+            )
+            .optional()?;
+        if let Some(stored) = stored {
+            return Ok((StatusCode::CREATED, Json(stored)));
+        }
+    }
     // What earlier uploads or deletions of this repo left half done goes first.
     sweep(&code, &r.id).await;
     let content_type = content_type_of(&headers);
@@ -817,7 +845,7 @@ async fn upload_asset(
         return Err(too_big());
     }
     let by = code.credit(&caller).map(|c| c.owner_id);
-    let (asset, key, now) = reserve(&code, &r, &x, &name, &content_type, declared, None, by.as_deref(), q.replaces.as_deref())?;
+    let (asset, object, now) = reserve(&code, &r, &x, &name, &content_type, declared, None, by.as_deref(), q.replaces.as_deref(), key)?;
     // Live on this node while its bytes come: the sweep never takes it, however long it takes.
     let _live = Live::hold(&asset);
     // Counted and hashed as it streams: past the limit the upload stops, never buffers the rest.
@@ -833,7 +861,7 @@ async fn upload_asset(
         hashing.lock().unwrap_or_else(|e| e.into_inner()).update(&chunk);
         Ok::<_, std::io::Error>(chunk)
     });
-    let uploaded = code.objects.upload(&key, tokio_util::io::StreamReader::new(counted)).await;
+    let uploaded = code.objects.upload(&object, tokio_util::io::StreamReader::new(counted)).await;
     let sha256 = hex::encode(std::mem::take(&mut *hasher.lock().unwrap_or_else(|e| e.into_inner())).finalize());
     let done = match uploaded {
         Ok(size) => code.db.sql().write(|c| {
@@ -867,7 +895,7 @@ async fn upload_asset(
         }
         Err(e) => {
             // Not stored: the object, then its row (a crash in between is the sweep's).
-            let _ = code.objects.delete(&key).await;
+            let _ = code.objects.delete(&object).await;
             let _ = code.db.sql().write(|c| Ok::<_, Error>(c.execute("DELETE FROM release_assets WHERE id = ?", params![asset])?));
             Err(e)
         }
@@ -933,6 +961,7 @@ fn reserve(
     part_size: Option<u64>,
     by: Option<&str>,
     replaces: Option<&str>,
+    upload_key: Option<&str>,
 ) -> Result<(String, String, i64)> {
     let asset = new_id("ras");
     let key = format!("{}{asset}", assets_prefix(&r.id));
@@ -975,9 +1004,9 @@ fn reserve(
         // A replacement is named by its own id until it takes the other's place.
         let (row_name, takes) = if replaces.is_some() { (asset.as_str(), Some(name)) } else { (name, None) };
         c.execute(
-            "INSERT INTO release_assets (id, release_id, repo_id, name, size, content_type, object_key, uploaded_by, created_ms, state, part_size, replaces, takes_name) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'uploading', ?, ?, ?)",
-            params![asset, x.id, r.id, row_name, held_size, content_type, key, by, now, part_size.map(|p| p as i64), replaces, takes],
+            "INSERT INTO release_assets (id, release_id, repo_id, name, size, content_type, object_key, uploaded_by, created_ms, state, part_size, replaces, takes_name, upload_key) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'uploading', ?, ?, ?, ?)",
+            params![asset, x.id, r.id, row_name, held_size, content_type, key, by, now, part_size.map(|p| p as i64), replaces, takes, upload_key],
         )?;
         Ok(())
     })?;
@@ -1104,7 +1133,7 @@ async fn begin_upload(
     sweep(&code, &r.id).await;
     let by = code.credit(&caller).map(|c| c.owner_id);
     let content_type = q.content_type.filter(|t| !t.is_empty() && t.len() <= 200).unwrap_or_else(|| content_type_of(&headers));
-    let (asset, _, _) = reserve(&code, &r, &x, &name, &content_type, Some(q.size), Some(part_size), by.as_deref(), q.replaces.as_deref())?;
+    let (asset, _, _) = reserve(&code, &r, &x, &name, &content_type, Some(q.size), Some(part_size), by.as_deref(), q.replaces.as_deref(), None)?;
     Ok((StatusCode::CREATED, Json(json!({ "id": asset, "name": name, "size": q.size, "part_size": part_size, "parts": part_count(q.size, part_size) }))))
 }
 
