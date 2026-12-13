@@ -25,6 +25,18 @@ const MAX_PATCH_FILES: usize = 300;
 /// Changesets touching a file that blame diffs before it stops (and says so).
 const BLAME_MAX_CHANGESETS: usize = 2_000;
 
+pub(crate) const SCHEMA: &str = r#"
+-- Each repo's last summary ([`Summaries`]), so a node that just started answers a repo's list or
+-- page at once and recounts in the background. `head` is hex, `languages` a JSON object of bytes
+-- per language, `contributors` a JSON list of lowercase emails.
+CREATE TABLE IF NOT EXISTS repo_summaries (
+    repo_id TEXT PRIMARY KEY,
+    head TEXT NOT NULL,
+    languages TEXT NOT NULL,
+    contributors TEXT NOT NULL
+);
+"#;
+
 /// Each repo's newest languages and contributors and the head they're of ([`Code::repo_summary`]).
 #[derive(Default)]
 pub(crate) struct Summaries {
@@ -63,30 +75,60 @@ impl Summaries {
         }
     }
 
-    fn refresh(&self, store: &Store, repo: &str, head: ChangesetId) -> anyhow::Result<Summary> {
+    fn refresh(&self, store: &Store, sql: &code_sql::Db, repo: &str, head: ChangesetId) -> anyhow::Result<Summary> {
         let before = self.latest.lock().get(repo).map(|(s, _)| s.clone());
         let done = summarize(store, repo, head, before.as_ref());
-        let mut m = self.latest.lock();
-        match &done {
-            Ok(s) => {
-                if m.len() >= SUMMARIES && !m.contains_key(repo) {
-                    m.clear();
+        {
+            let mut m = self.latest.lock();
+            match &done {
+                Ok(s) => {
+                    if m.len() >= SUMMARIES && !m.contains_key(repo) {
+                        m.clear();
+                    }
+                    m.insert(repo.to_owned(), (s.clone(), false));
                 }
-                m.insert(repo.to_owned(), (s.clone(), false));
-            }
-            Err(_) => {
-                if let Some((_, running)) = m.get_mut(repo) {
-                    *running = false;
+                Err(_) => {
+                    if let Some((_, running)) = m.get_mut(repo) {
+                        *running = false;
+                    }
                 }
             }
         }
+        if let Ok(s) = &done
+            && let Err(e) = save(sql, repo, s)
+        {
+            tracing::warn!(repo, error = %e, "saving a repo's summary");
+        }
         done
+    }
+
+    /// Take `repo`'s saved summary when this node has none: whether there was one.
+    fn load(&self, sql: &code_sql::Db, repo: &str) -> anyhow::Result<bool> {
+        let rows: Vec<(String, String, String)> =
+            sql.query("SELECT head, languages, contributors FROM repo_summaries WHERE repo_id = ?", [repo], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let Some((head, languages, contributors)) = rows.into_iter().next() else { return Ok(false) };
+        let s = Summary { head: head.parse()?, languages: Arc::new(serde_json::from_str(&languages)?), contributors: Arc::new(serde_json::from_str(&contributors)?) };
+        let mut m = self.latest.lock();
+        if m.len() >= SUMMARIES && !m.contains_key(repo) {
+            m.clear();
+        }
+        m.entry(repo.to_owned()).or_insert((s, false));
+        Ok(true)
     }
 
     /// Forget `repo`'s summary (another node took it over).
     pub(crate) fn forget(&self, repo: &str) {
         self.latest.lock().remove(repo);
     }
+}
+
+fn save(sql: &code_sql::Db, repo: &str, s: &Summary) -> anyhow::Result<()> {
+    sql.execute(
+        "INSERT INTO repo_summaries (repo_id, head, languages, contributors) VALUES (?, ?, ?, ?) \
+         ON CONFLICT (repo_id) DO UPDATE SET head = excluded.head, languages = excluded.languages, contributors = excluded.contributors",
+        [repo.to_owned(), s.head.hex(), serde_json::to_string(&*s.languages)?, serde_json::to_string(&*s.contributors)?],
+    )?;
+    Ok(())
 }
 
 /// `repo`'s languages at `head`, and its contributors: the first-parent changesets down to the
@@ -429,15 +471,25 @@ impl Code {
     /// `r`'s languages and contributor count at `head`. Once a repo has a summary, a list or page
     /// never waits on a walk: a newer head answers with the last summary while one computation per
     /// repo works out the new one. A repo that lands often moved its head before most loads, and
-    /// each load walked the whole tree and up to [`CONTRIBUTOR_SCAN`] changesets.
+    /// each load walked the whole tree and up to [`CONTRIBUTOR_SCAN`] changesets. A node that just
+    /// started (every deploy) begins from the summary the last one saved.
     pub(crate) async fn repo_summary(&self, r: &RepoRow, head: &ChangesetId) -> Result<(Arc<BTreeMap<String, u64>>, u64)> {
-        let s = match self.summaries.lookup(&r.id, head) {
+        let mut lookup = self.summaries.lookup(&r.id, head);
+        if let Lookup::None = lookup {
+            let (sql, summaries, repo) = (self.db.sql().clone(), self.summaries.clone(), r.id.clone());
+            match tokio::task::spawn_blocking(move || summaries.load(&sql, &repo)).await.map_err(|e| Error::Internal(e.into()))? {
+                Ok(true) => lookup = self.summaries.lookup(&r.id, head),
+                Ok(false) => {}
+                Err(e) => tracing::warn!(repo = r.id, error = %e, "reading a repo's saved summary"),
+            }
+        }
+        let s = match lookup {
             Lookup::Fresh(s) => s,
             Lookup::Stale(s, start) => {
                 if start {
-                    let (store, summaries, repo, head) = (self.store.clone(), self.summaries.clone(), r.id.clone(), *head);
+                    let (store, sql, summaries, repo, head) = (self.store.clone(), self.db.sql().clone(), self.summaries.clone(), r.id.clone(), *head);
                     tokio::task::spawn_blocking(move || {
-                        if let Err(e) = summaries.refresh(&store, &repo, head) {
+                        if let Err(e) = summaries.refresh(&store, &sql, &repo, head) {
                             tracing::warn!(repo, error = %e, "summarizing a repo");
                         }
                     });
@@ -445,8 +497,8 @@ impl Code {
                 s
             }
             Lookup::None => {
-                let (store, summaries, repo, head) = (self.store.clone(), self.summaries.clone(), r.id.clone(), *head);
-                tokio::task::spawn_blocking(move || summaries.refresh(&store, &repo, head)).await.map_err(|e| Error::Internal(e.into()))??
+                let (store, sql, summaries, repo, head) = (self.store.clone(), self.db.sql().clone(), self.summaries.clone(), r.id.clone(), *head);
+                tokio::task::spawn_blocking(move || summaries.refresh(&store, &sql, &repo, head)).await.map_err(|e| Error::Internal(e.into()))??
             }
         };
         Ok((s.languages, s.contributors.len() as u64))
