@@ -514,8 +514,15 @@ export interface Changeset extends ChangesetSummary {
 export interface Compare {
   base: string;
   head: string;
-  /** Where head left base: `files` are against it (null: no common history, base's tree). */
+  /** Where head left base: `files` are against it (null: base's tree, for `merge_base_missing`). */
   merge_base: string | null;
+  /** Why there's no merge base: no shared history, or too far apart for the walk to find it. */
+  merge_base_missing: "unrelated" | "too_far" | null;
+  /** More changesets than the answer lists (250). */
+  changesets_truncated: boolean;
+  /** Every file that differs; `files` holds the first 1,000. */
+  files_total: number;
+  files_truncated: boolean;
   changesets: ChangesetSummary[];
   files: FileDiff[];
 }
