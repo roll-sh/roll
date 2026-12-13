@@ -4524,17 +4524,35 @@ impl Cursor {
         // (On past the head, pushed already: `push_head_col`.)
         b.step(pos);
         let (whole, end) = (*whole, end.as_slice());
-        let (mut n, mut last) = (0, 0);
         // (The rows after the head a run at a time up to another source's head (`bound`, below the
         // end) or, in a block the end falls in, the end, as `run_into`'s `Block::run_rows` takes
         // them; no stop where every key of the block is below the other sources' heads. Without
         // one, a source over the block (an L0 file, the memtable) put each row through here.)
         let below = bound.is_some_and(|x| b.last_key().is_some_and(|l| sst::short_cmp(l, x).is_lt()));
-        let stop = match bound {
-            Some(x) if !below => Some(x),
-            _ if !whole && !end.is_empty() => Some(end),
-            _ => None,
-        };
+        match bound {
+            Some(x) if !below => Self::cols_run_to(b, pos, whole, end, ts, bound, batch, max, lazy, x),
+            _ if !whole && !end.is_empty() => Self::cols_run_to(b, pos, whole, end, ts, bound, batch, max, lazy, end),
+            _ => Self::cols_run::<false>(b, pos, whole, end, ts, bound, batch, max, lazy, &[]),
+        }
+    }
+
+    /// `cols_run` with a stop, out of line: a stop (a slice) live through the loop that runs
+    /// without one kept the block's bytes and the key's lengths out of registers there, a reload
+    /// a byte of each entry's head (format 5's TPC-H q12 +2.9%, q01 +2.1% in exact counts).
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn cols_run_to(b: &Arc<sst::Block>, pos: &mut sst::BlockPos, whole: bool, end: &[u8], ts: u64, bound: Option<&[u8]>, batch: &mut batch::RowBatch, max: usize, lazy: &mut batch::LazyRows, stop: &[u8]) -> (usize, u64) {
+        Self::cols_run::<true>(b, pos, whole, end, ts, bound, batch, max, lazy, stop)
+    }
+
+    /// A column block's rows after the head, as `run_into_cols` takes them: a run at a time
+    /// (`Block::run_rows_col`, with `STOP` up to `stop`: `Block::run_rows_col_to`), a row at a
+    /// time where a run stops.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn cols_run<const STOP: bool>(b: &Arc<sst::Block>, pos: &mut sst::BlockPos, whole: bool, end: &[u8], ts: u64, bound: Option<&[u8]>, batch: &mut batch::RowBatch, max: usize, lazy: &mut batch::LazyRows, stop: &[u8]) -> (usize, u64) {
+        let (mut n, mut last) = (0, 0);
         let buf = lazy.buf_of(batch, b);
         while n < max && pos.index() < b.len() {
             let k = pos.key();
@@ -4551,12 +4569,12 @@ impl Cursor {
             n += 1;
             last = kts;
             if n < max {
-                let (m, ver) = match stop {
-                    None => b.run_rows_col(pos, ts, max - n, batch, buf, lazy),
-                    Some(s) => b.run_rows_col_to(pos, ts, max - n, batch, buf, lazy, s),
+                let (m, ver) = match STOP {
+                    false => b.run_rows_col(pos, ts, max - n, batch, buf, lazy),
+                    true => b.run_rows_col_to(pos, ts, max - n, batch, buf, lazy, stop),
                 };
                 #[cfg(test)]
-                COL_RUN_WITH_STOP.fetch_add((stop.is_some() && m > 0) as u64, std::sync::atomic::Ordering::Relaxed);
+                COL_RUN_WITH_STOP.fetch_add((STOP && m > 0) as u64, std::sync::atomic::Ordering::Relaxed);
                 if m > 0 {
                     n += m;
                     last = ver;
