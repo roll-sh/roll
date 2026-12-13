@@ -358,7 +358,7 @@ node that dies mid-way leaves nothing behind that the others can't finish.
   its row that's renewed while it runs. GitHub gets 2xx only once every part is handled or
   recorded: handled in time, 200; the handler failed on a live owner, the delivery's rows and its
   id are forgotten and GitHub gets the error (its redelivery runs it all again); the owner
-  couldn't be reached or died mid-way, 202, and the parts stay; still running after 8 s, 202. The
+  couldn't be reached or died mid-way, 202, and the parts stay; still running after 1 s, 202 (it finishes in the background, retried like the rest). The
   owner of a repo handles its recorded parts on taking it over, when kicked, and every 5 s
   (failures again with backoff, given up after 8 attempts). A node that dies holding a part
   leaves it due when its claim (20 s) lapses. Parts run at least once: one handled by a node that

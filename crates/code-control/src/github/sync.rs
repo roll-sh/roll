@@ -15,8 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// How long a webhook delivery is processed before GitHub gets a 202 and it finishes in the
-/// background (GitHub gives up after 10 s).
-const WEBHOOK_BUDGET: Duration = Duration::from_secs(8);
+/// background, retried from the inbox if it fails. Short: GitHub's wait is a request's latency
+/// on roll's own alarms, and an import's push can take seconds.
+const WEBHOOK_BUDGET: Duration = Duration::from_secs(1);
 
 fn gh(e: code_github::Error) -> Error {
     Error::Internal(e.into())
