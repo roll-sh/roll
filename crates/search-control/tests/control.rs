@@ -187,6 +187,16 @@ impl Env {
     }
 }
 
+/// A node's catalog and the key that seals its passwords, copied to another home: a node that
+/// starts on another machine. On Postgres the catalog is the schema `Db::open_or_test` named
+/// next to the SQLite path (`search.db.pg-schema`), so that goes too: without it the new node
+/// opens an empty catalog.
+fn copy_catalog(from: &std::path::Path, to: &std::path::Path) {
+    for f in ["search.db", "search.db-wal", "search.db-shm", "search.db.pg-schema", "key"] {
+        let _ = std::fs::copy(from.join(f), to.join(f));
+    }
+}
+
 fn creds(v: &Value) -> (String, String) {
     (v["username"].as_str().unwrap().to_string(), v["password"].as_str().unwrap().to_string())
 }
@@ -867,9 +877,7 @@ async fn an_export_pushes_metrics_slow_logs_and_audit_over_otlp() {
     let mut cfg = e.cfg.clone();
     cfg.home = e.home.with_extension("restarted");
     std::fs::create_dir_all(&cfg.home).unwrap();
-    for f in ["search.db", "search.db-wal", "search.db-shm", "key"] {
-        let _ = std::fs::copy(e.home.join(f), cfg.home.join(f));
-    }
+    copy_catalog(&e.home, &cfg.home);
     let restarted_home = cfg.home.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     cfg.http_port = listener.local_addr().unwrap().port();
@@ -1184,19 +1192,21 @@ async fn an_export_set_before_targets_is_the_default_target() {
     let mut cfg = e.cfg.clone();
     cfg.home = e.home.with_extension("upgraded");
     std::fs::create_dir_all(&cfg.home).unwrap();
-    for f in ["search.db", "search.db-wal", "search.db-shm", "search.db.pg-schema", "key"] {
-        let _ = std::fs::copy(e.home.join(f), cfg.home.join(f));
-    }
+    copy_catalog(&e.home, &cfg.home);
     // Sealed as the version before sealed it (kind `search export headers <cluster id>`), so the
     // test fails if the default target's sealing kind ever moves.
     let sealed = e.control.store.seal_secret(&format!("search export headers {id}"), r#"[["authorization","Bearer legacy-key"]]"#);
     assert!(!sealed.contains("legacy-key"));
     let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(cfg.home.join("search.db")), "search").unwrap();
+    // Made as the version before made them, through `ensure_schema`: it gives Postgres SQLite's
+    // types (INTEGER is 64 bits). `Conn::execute_batch` runs a statement as written, and there
+    // Postgres's INTEGER holds 32.
+    db.ensure_schema(
+        "CREATE TABLE search_exports (cluster_id TEXT PRIMARY KEY, url TEXT NOT NULL, headers TEXT, header_names TEXT NOT NULL, streams TEXT NOT NULL, made_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, test_asked INTEGER, test TEXT, paused TEXT);
+         CREATE TABLE search_export_streams (cluster_id TEXT NOT NULL, signal TEXT NOT NULL, cursor TEXT NOT NULL, state TEXT NOT NULL, error TEXT, error_at INTEGER, delivered_at INTEGER, failures INTEGER NOT NULL, retry_at INTEGER NOT NULL, running_until INTEGER NOT NULL, records INTEGER NOT NULL, bytes INTEGER NOT NULL, rejected INTEGER NOT NULL, held_cursor TEXT, held_records INTEGER, batch_limit INTEGER, PRIMARY KEY (cluster_id, signal))",
+    )
+    .unwrap();
     db.write(|x| {
-        x.execute_batch(
-            "CREATE TABLE search_exports (cluster_id TEXT PRIMARY KEY, url TEXT NOT NULL, headers TEXT, header_names TEXT NOT NULL, streams TEXT NOT NULL, made_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, test_asked INTEGER, test TEXT, paused TEXT);
-             CREATE TABLE search_export_streams (cluster_id TEXT NOT NULL, signal TEXT NOT NULL, cursor TEXT NOT NULL, state TEXT NOT NULL, error TEXT, error_at INTEGER, delivered_at INTEGER, failures INTEGER NOT NULL, retry_at INTEGER NOT NULL, running_until INTEGER NOT NULL, records INTEGER NOT NULL, bytes INTEGER NOT NULL, rejected INTEGER NOT NULL, held_cursor TEXT, held_records INTEGER, batch_limit INTEGER, PRIMARY KEY (cluster_id, signal))",
-        )?;
         let row: i64 = x.query_row("SELECT MAX(rowid) FROM search_slowlog WHERE cluster_id = ?1", code_sql::params![id], |r| r.get(0))?;
         x.execute(
             "INSERT INTO search_exports (cluster_id, url, headers, header_names, streams, made_by, created_at, updated_at) VALUES (?1, ?2, ?3, '[\"authorization\"]', '[\"slowlog\"]', 'operator', 1, 1)",
@@ -3782,10 +3792,7 @@ async fn documents() {
         cfg.http_port = listener.local_addr().unwrap().port();
         cfg.home = e.home.with_extension("restarted");
         std::fs::create_dir_all(&cfg.home).unwrap();
-        // The catalog and the node's key that seals its passwords.
-        for f in ["search.db", "search.db-wal", "search.db-shm", "key"] {
-            let _ = std::fs::copy(e.home.join(f), cfg.home.join(f));
-        }
+        copy_catalog(&e.home, &cfg.home);
         let restarted_home = cfg.home.clone();
         let control = Control::new(cfg, e.objects.clone()).await.unwrap();
         tokio::spawn(search_server::serve(listener, control.node.clone(), search_server::ListenOptions::default()));
@@ -4558,10 +4565,7 @@ async fn always_on_clusters_load_without_a_request() {
     let mut cfg = e.cfg.clone();
     cfg.home = e.home.with_extension("restarted");
     std::fs::create_dir_all(&cfg.home).unwrap();
-    // The catalog and the node's key that seals its passwords.
-    for f in ["search.db", "search.db-wal", "search.db-shm", "key"] {
-        let _ = std::fs::copy(e.home.join(f), cfg.home.join(f));
-    }
+    copy_catalog(&e.home, &cfg.home);
     let restarted_home = cfg.home.clone();
     let control = Control::new(cfg, e.objects.clone()).await.unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
