@@ -8522,7 +8522,7 @@ async fn a_roll_persons_session_is_kept_through_previews_and_nobody_elses() {
         async fn session_days(&self, _service: &str, _env: &str) -> Option<u32> {
             Some(3)
         }
-        async fn keep_session(&self, _service: &str, env: &str, user: &str, visitor: &str, why: &str, bytes: Vec<u8>) -> Result<Option<String>, (u16, String)> {
+        async fn keep_session(&self, _service: &str, env: &str, user: &str, visitor: &str, why: &str, bytes: Vec<u8>, _lines: apps_control::integrations::RequestLines) -> Result<Option<String>, (u16, String)> {
             self.0.lock().push((env.into(), user.into(), visitor.into(), why.into(), bytes.len()));
             Ok(Some("pvs_1".into()))
         }
@@ -8553,6 +8553,82 @@ async fn a_roll_persons_session_is_kept_through_previews_and_nobody_elses() {
     assert_eq!(send("pv-team", "POST", "/__roll/session?why=error", &linked, Body::from("{}")).await.unwrap().status(), StatusCode::NOT_FOUND);
     assert_eq!(send("pv-open", "POST", "/__roll/session?why=error", "", Body::from("{}")).await.unwrap().status(), StatusCode::NOT_FOUND);
     assert_eq!(kept.0.lock().len(), 1, "only hers");
+}
+
+/// A waterfall for a session kept on a preview environment: a session-keeping visitor's answers
+/// there (a roll person let in by their own roll login) carry roll's request line id in
+/// `Server-Timing`, after the app's own, and `Timing-Allow-Origin` naming only the preview's own
+/// hosts, after the app's; their session's upload hands previews those lines, each with the id
+/// its answer named. A link's visitor, anyone on an open preview, and roll's own answers carry
+/// neither, and their requests are in nobody's session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_keepers_answers_on_a_preview_name_rolls_line_for_the_waterfall() {
+    use apps_control::integrations::{FeedbackNotes, Note, RequestLines};
+    let w = world_with(|c| c.web_url = Some("https://roll.test".into())).await;
+    let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let link = "t".repeat(32);
+    let mut hosts = BTreeMap::new();
+    for (env, access) in [("pv-team", json!({"token": link, "signed_in": true})), ("pv-open", Value::Null)] {
+        let base = format!("/v1/apps/services/{id}/environments/{env}");
+        let (st, e) = call(&w.api, "PUT", &base, Some(json!({"ephemeral": true, "access": access, "feedback": true}))).await;
+        assert_eq!(st, StatusCode::OK, "{e}");
+        let (_, d) = call(&w.api, "POST", &format!("{base}/deploys"), Some(json!({}))).await;
+        settled(&w, &id, env, d["id"].as_str().unwrap()).await;
+        hosts.insert(env, host(&call(&w.api, "GET", &base, None).await.1["url"]));
+    }
+    let visit = "v".repeat(40);
+    w.apps.store.put_visit_session(&apps_control::public::token_hash(&visit), &id, "pv-team", "usr_ada", "ses_1", code_sql::now_ms() + 3_600_000).unwrap();
+    struct Kept(Mutex<Vec<RequestLines>>);
+    #[async_trait]
+    impl FeedbackNotes for Kept {
+        async fn notes(&self, _service: &str, _env: &str, _path: &str) -> anyhow::Result<Vec<Note>> {
+            Ok(Vec::new())
+        }
+        fn keeps_recordings(&self) -> bool {
+            true
+        }
+        async fn keep_recording(&self, _service: &str, _env: &str, _visitor: &str, _bytes: Vec<u8>) -> Result<Option<String>, (u16, String)> {
+            Ok(None)
+        }
+        async fn session_days(&self, _service: &str, _env: &str) -> Option<u32> {
+            Some(3)
+        }
+        async fn keep_session(&self, _service: &str, _env: &str, _user: &str, _visitor: &str, _why: &str, _bytes: Vec<u8>, lines: RequestLines) -> Result<Option<String>, (u16, String)> {
+            self.0.lock().push(lines);
+            Ok(Some("pvs_1".into()))
+        }
+    }
+    let kept = Arc::new(Kept(Mutex::new(Vec::new())));
+    w.apps.set_feedback_notes(kept.clone());
+    let send = |env: &'static str, method: &'static str, path: &'static str, cookie: &str| {
+        let h = &hosts[env];
+        let req = Request::builder().method(method).uri(path).header("host", h).header("origin", format!("http://{h}")).header("cookie", cookie).body(Body::from("{}")).unwrap();
+        w.public.clone().oneshot(req)
+    };
+    let said = |r: &axum::response::Response, name: &str| r.headers().get_all(name).iter().map(|v| v.to_str().unwrap().to_string()).collect::<Vec<_>>();
+    let ada = format!("roll_visit_pv-team={visit}");
+    let r = send("pv-team", "GET", "/timed", &ada).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let timing = said(&r, "server-timing");
+    assert_eq!(timing.len(), 2, "{timing:?}");
+    assert_eq!(timing[0], "db;dur=3", "the app's own stays first, as it sent it");
+    let line = timing[1].strip_prefix("roll;desc=\"").and_then(|t| t.strip_suffix('"')).unwrap_or_default().to_string();
+    assert!(line.len() == 16 && line.bytes().all(|b| b.is_ascii_hexdigit()), "{timing:?}");
+    assert_eq!(said(&r, "timing-allow-origin"), ["https://partner.example".to_string(), format!("http://{}", hosts["pv-team"])], "the app's own, then the preview's own hosts, never *");
+    // Anyone else, and roll's own answers: neither.
+    let linked = format!("roll_access_pv-team={link}");
+    for (env, cookie, path) in [("pv-team", linked.as_str(), "/timed"), ("pv-open", "", "/timed"), ("pv-team", ada.as_str(), "/__roll/feedback.js")] {
+        let r = send(env, "GET", path, cookie).await.unwrap();
+        assert!(said(&r, "server-timing").iter().all(|t| !t.contains("roll;")), "{env} {path}: {:?}", said(&r, "server-timing"));
+        assert!(said(&r, "timing-allow-origin").iter().all(|o| !o.contains(&hosts["pv-team"])), "{env} {path}");
+    }
+    // Her session's upload hands previews her lines, by the id each answer named.
+    assert_eq!(send("pv-team", "POST", "/__roll/session?why=error", &ada).await.unwrap().status(), StatusCode::CREATED);
+    let lines = kept.0.lock().pop().unwrap();
+    let own: Vec<_> = lines.own.iter().map(|l| (l.id.as_str(), l.service.as_str(), l.method.as_str(), l.path.as_str(), l.status)).collect();
+    assert_eq!(own, [(line.as_str(), id.as_str(), "GET", "/timed", 200)], "hers only, never roll's own nor the link visitor's: {lines:?}");
+    assert!(lines.named.is_empty() && lines.received >= lines.own[0].at, "{lines:?}");
 }
 
 /// A worker that follows its work: its instances follow a stream group's lag within its bounds,

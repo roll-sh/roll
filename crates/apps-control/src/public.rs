@@ -2039,8 +2039,9 @@ fn strip_roll_headers(h: &mut axum::http::HeaderMap) {
 pub(crate) async fn proxy(apps: Arc<Apps>, service: &str, env: &str, deployment: Option<&str>, req: Request) -> Response {
     let (began, seen) = (Instant::now(), Seen::of(&req));
     let path = crate::model::normal_path(&seen.path);
-    let mut passed = false;
-    let r = proxy_inner(apps.clone(), service, env, deployment, req, &mut passed).await;
+    let (method, raw_path) = (req.method().to_string(), req.uri().path().chars().take(300).collect::<String>());
+    let (mut passed, mut keeper) = (false, None);
+    let r = proxy_inner(apps.clone(), service, env, deployment, req, &mut passed, &mut keeper).await;
     // roll's own answer: anything before the gate let the request in (an allow list's, the
     // firewall's, the gate's 401s and redirects), on `/__roll/`, or a page of roll's.
     let rolls = !passed || seen.path.starts_with("/__roll/") || r.extensions().get::<By>().is_some() || r.extensions().get::<RollPage>().is_some();
@@ -2141,6 +2142,21 @@ pub(crate) async fn proxy(apps: Arc<Apps>, service: &str, env: &str, deployment:
     {
         r.headers_mut().append(header::CONTENT_SECURITY_POLICY, csp);
     }
+    // A session-keeping visitor's answer on a preview's host, never roll's own: its request line
+    // kept here for their session's waterfall, named in the answer (roll previews' proxy's
+    // `Server-Timing` id and `Timing-Allow-Origin`; docs/apps/README.md, "A waterfall").
+    if !rolls
+        && let Some(visit) = keeper
+        && let Some(hosts) = apps.preview_hosts(service, env).await
+    {
+        let id = hex::encode(roll_crypto::random_array::<8>());
+        let mut own: Vec<String> = hosts.origins().map(str::to_string).collect();
+        own.sort();
+        own.dedup();
+        crate::feedback::timed_by_roll(r.headers_mut(), &id, &own);
+        let line = crate::integrations::RequestLine { at: code_sql::now_ms(), service: service.to_string(), method, path: raw_path, status: r.status().as_u16(), ms: began.elapsed().as_millis() as u64, id };
+        apps.request_log.keep(env, &visit, line);
+    }
     r
 }
 
@@ -2149,7 +2165,9 @@ pub(crate) async fn proxy(apps: Arc<Apps>, service: &str, env: &str, deployment:
 const NOT_ON_ROLLS: [&str; 7] = ["refresh", "referrer-policy", "location", "nel", "report-to", "reporting-endpoints", "content-security-policy"];
 
 /// `passed`: set once the request is past the private environment's gate (or there's none).
-async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Option<&str>, mut req: Request, passed: &mut bool) -> Response {
+/// `keeper`: the visit of a roll person whose sessions previews may keep on a `pv-` host
+/// ([`crate::feedback::session`]'s rule), once the gate let them in.
+async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Option<&str>, mut req: Request, passed: &mut bool, keeper: &mut Option<String>) -> Response {
     let began = Instant::now();
     // Came in through roll: the private environment's access cookie (checked just below).
     let cookie = format!("{}=", host_only(&apps, format!("roll_access_{env}")));
@@ -2358,8 +2376,14 @@ async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Opti
         (Some(visit), Some(RollPerson(user))) => Some((user.clone(), visit.clone())),
         _ => None,
     };
+    if env.starts_with("pv-") {
+        *keeper = person.as_ref().map(|(_, visit)| visit.clone());
+    }
     if env.starts_with("pv-") && req.uri().path() == crate::feedback::SESSION {
-        return crate::feedback::session(apps.feedback_notes(), service, env, person.as_ref().map(|(u, v)| (u.as_str(), v.as_str())), req).await;
+        // Their requests here, as near as roll can say to when the page sent it: before its
+        // body's trip.
+        let lines = person.as_ref().map(|(_, visit)| apps.request_log.lines(env, visit, code_sql::now_ms())).unwrap_or_default();
+        return crate::feedback::session(apps.feedback_notes(), service, env, person.as_ref().map(|(u, v)| (u.as_str(), v.as_str())), lines, req).await;
     }
     if let Some(t) = &target
         && req.uri().path() == crate::feedback::PATH

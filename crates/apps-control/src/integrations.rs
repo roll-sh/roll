@@ -486,10 +486,46 @@ pub trait FeedbackNotes: Send + Sync {
     /// [`crate::feedback::RECORDING_MAX`] bytes, kept by roll previews as its own proxy keeps one
     /// (`Engine::keep_session`): `user` the roll person (`usr_…`) roll apps let in by their
     /// session, `visitor` their visit (counted as a note's uploads are), `why` the page's word.
-    /// The session's id, `None` where nothing is kept, or why not (an HTTP status and a line).
-    async fn keep_session(&self, _service: &str, _env: &str, _user: &str, _visitor: &str, _why: &str, _bytes: Vec<u8>) -> Result<Option<String>, (u16, String)> {
+    /// `lines`: the requests apps' proxy answered on the preview's hosts in the last
+    /// [`crate::feedback::REQUEST_LINES_MS`] (for its waterfall, joined by the id each answer's
+    /// `Server-Timing` named). The session's id, `None` where nothing is kept, or why not (an
+    /// HTTP status and a line).
+    #[allow(clippy::too_many_arguments)]
+    async fn keep_session(&self, _service: &str, _env: &str, _user: &str, _visitor: &str, _why: &str, _bytes: Vec<u8>, _lines: RequestLines) -> Result<Option<String>, (u16, String)> {
         Err((404, "roll previews keeps no sessions here".into()))
     }
+}
+
+/// One answer apps' proxy gave a session-keeping visitor on a `pv-` host (docs/apps/README.md,
+/// "A waterfall"), as roll previews' proxy keeps its request lines: never a query, a header or a
+/// body, only in this node's memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestLine {
+    /// When it was answered (ms since the epoch).
+    pub at: i64,
+    /// The roll apps service whose host it came to.
+    pub service: String,
+    pub method: String,
+    /// Its path as it came (at most 300 characters; previews masks it), never its query.
+    pub path: String,
+    pub status: u16,
+    /// How long until its answer's head (ms).
+    pub ms: u64,
+    /// Its id, said to the browser in the answer's `Server-Timing: roll;desc="<id>"` (16 random
+    /// hex digits): what a kept session joins the browser's timing of it by.
+    pub id: String,
+}
+
+/// A session's requests through apps' proxy, handed to roll previews with its upload.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RequestLines {
+    /// The uploading visitor's own, newest first.
+    pub own: Vec<RequestLine>,
+    /// The preview's others then (another team member's, on any of its services), newest first:
+    /// kept only where the page's browser names one by its id.
+    pub named: Vec<RequestLine>,
+    /// When apps got the upload (ms since the epoch), before its body's trip.
+    pub received: i64,
 }
 
 /// roll previews' share links (someone outside the team, until the link ends) for a preview
