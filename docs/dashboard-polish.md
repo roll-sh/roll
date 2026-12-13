@@ -1562,7 +1562,7 @@ progress, cancel and a leave guard; a token reader's large private download held
 A release file's row now comes before its bytes and goes after them (`state`: uploading, ready,
 deleting): a dropped upload or a crash leaves a row, which the repo's next upload sweeps with its
 object after an hour, never an object no row names. Two uploads of one name no longer both store
-their bytes before one loses (#ASSET_STATES).
+their bytes before one loses (#2584).
 
 ## Next
 
