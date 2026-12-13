@@ -1908,7 +1908,7 @@ a branch would bring before opening a change, as GitHub's Compare page shows.
   `git diff base...head` and GitHub do) and names it (`merge_base`); with no common history it's
   base's tree, said on the page.
 
-## Blame goes back, and has an address (#BLAME)
+## Blame goes back, and has an address (#BLAMEPR)
 
 Blame named who last changed each line and stopped there: a line touched by a reformat couldn't be
 followed to the change before it, and blame couldn't be linked to or survive a reload.

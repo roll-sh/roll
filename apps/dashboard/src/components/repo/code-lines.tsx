@@ -439,12 +439,12 @@ export function BlameCell({ row, repo, path, now, first }: { row: BlameRow | und
               href={`${blobHref(repo, row.range.before, path)}?blame=1`}
               aria-label={`Blame before ${shortId(row.range.changeset)}`}
               title={`Blame the file before ${shortId(row.range.changeset)}`}
-              className="grid size-[18px] shrink-0 place-items-center rounded text-subtle hover:bg-fg/[0.06] hover:text-fg"
+              className="grid size-5 shrink-0 place-items-center rounded text-subtle hover:bg-fg/[0.06] hover:text-fg"
             >
-              <StepBack className="size-3" strokeWidth={1.5} />
+              <StepBack className="size-3.5" strokeWidth={1.5} />
             </Link>
           ) : (
-            <span className="size-[18px] shrink-0" />
+            <span className="size-5 shrink-0" />
           )}
         </span>
       ) : null}
