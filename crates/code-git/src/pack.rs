@@ -815,8 +815,11 @@ impl Writer {
             let old = &a[prefix..a.len() - suffix];
             let new = &b[prefix..b.len() - suffix];
             let mid = new.len() / 2;
+            // Repeated lines can also match near the start. Prefer the
+            // aligned copy so both halves can reuse their unchanged runs.
             if depth > 0 && new.len() >= 1024 && old.len() >= 128
-                && let Some(at) = memchr::memmem::find(old, &new[mid..mid + 128])
+                && let Some(at) = (old.get(mid..mid + 128) == Some(&new[mid..mid + 128]))
+                    .then_some(mid).or_else(|| memchr::memmem::find(old, &new[mid..mid + 128]))
             {
                 edits(out, offset + prefix, &old[..at], &new[..mid], depth - 1)?;
                 copy(out, offset + prefix + at, 128)?;

@@ -332,8 +332,8 @@ async fn cold_fetch_streams_the_plan_when_delta_search_stalls() {
     let mem = Mem::with_repo("r");
     let mut body = pkt("command=fetch\n") + "0001";
     // Every revision changes both ends. Streaming should still reuse the
-    // unchanged interior and every object must resolve to its requested id.
-    let middle: Vec<_> = (0..4096u32).flat_map(u32::to_be_bytes).collect();
+    // unchanged interior even when the same lines repeat throughout it.
+    let middle = b"a long line of shared content\n".repeat(512);
     let mut ids = std::collections::HashSet::new();
     for i in 0..64 {
         let data = [&[i][..], &middle, &[i]].concat();
@@ -354,7 +354,7 @@ async fn cold_fetch_streams_the_plan_when_delta_search_stalls() {
     assert_eq!(reader.expect_pkt().unwrap().text(), Some(b"packfile".as_slice()));
     let pack = code_git::pktline::demux(&mut reader, 2 << 20).unwrap().data;
     let limits = Limits::default();
-    assert!(code_git::pack::parse(&pack, &limits).unwrap().stats().ref_deltas > 0);
+    assert!(code_git::pack::parse(&pack, &limits).unwrap().stats().ref_deltas > 50);
     for o in code_git::pack::read(&pack, &limits).unwrap() {
         assert!(ids.remove(&o.id));
     }

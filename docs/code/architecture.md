@@ -849,7 +849,8 @@ on loopback took 247.8 s with whole-plan Git packing, 205.4 s streaming with
 only prefix and suffix matches, and 81.1 s with the bounded middle search and
 full path grouping. The pack sizes were 79.4, 810.1 and 230.3 MiB respectively.
 The final checkout passed `git fsck --strict`. These are single runs of a
-development build with SQLite, filesystem objects and Git 2.54 on a shared Mac.
+development build with SQLite, filesystem objects and Git 2.54 on a shared Mac,
+before the writer began preferring aligned matches for repeated lines.
 To repeat, point `ROLL_CLONE_SOURCE` at a main-only clone and run
 `cargo test -p code-control --test git clone_benchmark -- --ignored --nocapture`.
 Large plans skip Git's live search entirely. The two-second deadline for smaller
