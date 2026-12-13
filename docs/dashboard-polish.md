@@ -1857,6 +1857,16 @@ error, and the dashboard said the upload failed.
   with the same key answers the file it stored. The dashboard and `roll code release` both send one.
   (Parts were safe to send again already: a part sent again replaces itself.)
 
+## Opening a file asks what it is first (#BLOB_HEAD)
+
+Opening a file downloaded all of it before deciding how to show it: a 1 GB binary on a public repo
+was a gigabyte through the dashboard's server for each anonymous view (in the browser for a private
+one), and an image was fetched twice (once to decide, once to show).
+
+- `HEAD /blob/{rev}/{path}` answers a file's size, type and changeset from its tree entry, reading
+  no bytes. The file page asks it first: an image shows from its raw address and a file over the
+  2 MB it shows is only said to be large, neither downloaded; only a file it will show is read.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
