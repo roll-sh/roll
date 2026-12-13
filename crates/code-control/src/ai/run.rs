@@ -33,12 +33,12 @@ impl Code {
         let limit = self.config.review.concurrency.max(1);
         let slots = Arc::new(tokio::sync::Semaphore::new(limit));
         let me_id = self.node_name();
-        let mut lapsed_at = std::time::Instant::now();
+        let mut work = self.db.sql().worker("roll_ai_jobs");
         loop {
+            let round_started = crate::db::now_ms();
             // In a cluster, a job whose node stopped renewing its claim (it died, or lost the
             // database) goes back in line for the repo's owner.
-            if self.cluster().is_some() && lapsed_at.elapsed() >= Duration::from_secs(5) {
-                lapsed_at = std::time::Instant::now();
+            if self.cluster().is_some() && self.db.lapsed_ai_job().unwrap_or(false) {
                 match self.requeue_lapsed_ai_jobs_here() {
                     Ok(0) => {}
                     Ok(n) => tracing::info!(jobs = n, "restarting reviews whose node stopped running them"),
@@ -60,7 +60,16 @@ impl Code {
                             };
                             match self.db.claim_ai_job_as(&j.id, &me_id) {
                                 Ok(true) => {}
-                                _ => continue,
+                                Ok(false) => {
+                                    // Another worker took this slot in the page. A coalesced
+                                    // wake may cover more jobs than we read.
+                                    self.ai.wake.notify_one();
+                                    continue;
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "claiming a reviewer job");
+                                    continue;
+                                }
                             }
                             let Ok(permit) = slots.clone().acquire_owned().await else { return };
                             let me = self.clone();
@@ -105,9 +114,10 @@ impl Code {
                     Err(e) => tracing::warn!(error = %e, "listing reviewer jobs"),
                 }
             }
+            let delay = self.db.ai_delay(round_started).unwrap_or(Duration::from_secs(1));
             tokio::select! {
                 _ = self.ai.wake.notified() => {}
-                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                _ = work.wait(delay) => {}
             }
         }
     }

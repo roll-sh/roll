@@ -95,7 +95,7 @@ const STATES: [&str; 4] = ["pending", "success", "failure", "error"];
 const LAND_PAGE: usize = 500;
 /// How often the land log is read when no landing wakes the reader (and how soon a node that
 /// becomes the forwarder starts).
-const LAND_POLL: std::time::Duration = std::time::Duration::from_secs(5);
+const LAND_POLL: std::time::Duration = OUTBOX_GRACE;
 /// The cluster-wide worker that forwards landings to webhooks.
 pub const LAND_FORWARDER: &str = "land-forwarder";
 /// How old an outbox row must be before the land forwarder's node delivers it in place of the
@@ -336,6 +336,9 @@ impl Promises {
     /// webhooks are read in this transaction, so one created concurrently either comes after
     /// this state change or is seen here.
     pub(crate) fn promise(&mut self, c: &Conn<'_>, repo_id: &str, kind: &'static str, subject: &str, data: Option<&Value>) -> code_sql::Result<()> {
+        if matches!(kind, "change" | "check" | "landed" | "queue" | "review") {
+            c.wake("roll_agent_links");
+        }
         self.covered.push(kind);
         if !hooked_on(c, repo_id, kind)? {
             return Ok(());
@@ -394,6 +397,7 @@ fn insert_hook_deliveries(c: &Conn<'_>, r: &RepoRow, kind: &str, data: &Value, e
         })
         .collect();
     if !rows.is_empty() {
+        c.wake("roll_deliveries");
         c.execute_many(crate::review::store::INSERT_DELIVERY, rows.iter())?;
     }
     Ok(rows.len() + crate::github::outbox::queue(c, r, kind, data)? + crate::hosts::outbox::queue(c, r, kind, data)?)
@@ -784,6 +788,7 @@ impl Code {
                 }
             }
             if !rows.is_empty() {
+                c.wake("roll_deliveries");
                 c.execute_many(crate::review::store::INSERT_DELIVERY, rows.iter())?;
             }
             if faults.load(Ordering::SeqCst) > 0 {

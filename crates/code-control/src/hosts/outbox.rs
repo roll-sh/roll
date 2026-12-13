@@ -192,6 +192,7 @@ fn queue_job(c: &Conn<'_>, repo_id: &str, job: &Job) -> code_sql::Result<usize> 
     if waiting {
         return Ok(0);
     }
+    c.wake("roll_deliveries");
     c.execute(crate::review::store::INSERT_DELIVERY, params![new_id("dl"), target, format!("host.{}", job.name()), payload, now, crate::db::now()])?;
     Ok(1)
 }

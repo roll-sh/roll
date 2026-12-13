@@ -283,6 +283,7 @@ async fn create(State(code): S, caller: Caller, Path((owner, handle)): Path<(Str
             super::manage::receipt(c, a, "routine.created", &id, &routine_text(if once { "Made a one-off routine" } else { "Made a routine" }, &message), &json!({}))?;
         }
         let ms = crate::db::now_ms();
+        c.wake("roll_automations");
         c.execute(
             "INSERT INTO automations (id, owner_id, spec, enabled, source, revision, cursor, created_at, updated_at, created_by, next_at) VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?, 'roll', ?)",
             params![automation_of(&id), bot.owner_id, spec(&bot.handle, &cron, &timezone).to_string(), enabled as i64, BOT_SOURCE, ms, ms, enabled.then_some(next)],
@@ -325,6 +326,7 @@ async fn edit(State(code): S, caller: Caller, Path((owner, handle, id)): Path<(S
             let verb = if !enabled && s.enabled { "Paused a routine" } else { "Changed a routine" };
             super::manage::receipt(c, a, "routine.updated", &s.id, &routine_text(verb, &message), &undo)?;
         }
+        c.wake("roll_automations");
         c.execute(
             "UPDATE automations SET spec = ?, enabled = ?, next_at = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",
             params![spec(&bot.handle, &cron, &timezone).to_string(), enabled as i64, enabled.then_some(next), crate::db::now_ms(), automation_of(&s.id)],
@@ -536,6 +538,7 @@ pub(crate) fn undo(code: &Code, kind: &str, id: &str, undo: &Value) -> Result<()
             "UPDATE bot_schedules SET message = ?, once = ?, only_if = ?, updated_at = ? WHERE id = ?",
             params![undo["message"].as_str().unwrap_or(&s.message), undo["once"].as_bool().unwrap_or(s.once) as i64, undo["only_if"].as_str(), now(), s.id],
         )?;
+        c.wake("roll_automations");
         c.execute(
             "UPDATE automations SET spec = ?, enabled = ?, next_at = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",
             params![spec(&bot.handle, &cron, &timezone).to_string(), enabled as i64, next.filter(|_| enabled), crate::db::now_ms(), automation_of(&s.id)],

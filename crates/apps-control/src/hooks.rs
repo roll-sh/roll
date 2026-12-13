@@ -30,9 +30,15 @@ impl Apps {
     }
 
     /// A hook token found where it shouldn't be (roll-access's leak scanning, `Access::on_leaked`):
-    /// the hook stops working at once. Says which hook it was, or `None` when no live hook has it.
+    /// the hook stops working at once, or the saved query's link that has it (`rlk_` too). Says
+    /// which it was, or `None` when nothing live has it.
     pub fn revoke_leaked_hook(&self, token: &str) -> Option<String> {
-        let row = self.store.environment_by_hook(&crate::public::token_hash(token)).ok()??;
+        let hash = crate::public::token_hash(token);
+        if let Some((service, env)) = self.store.drop_query_link_by_hash(&hash).ok()? {
+            tracing::warn!(service = %service, env = %env, "apps: a leaked saved query's link was revoked");
+            return Some(format!("{service}'s {env} saved query's link"));
+        }
+        let row = self.store.environment_by_hook(&hash).ok()??;
         self.store.set_hook(&row.service, &row.name, None).ok()?;
         tracing::warn!(service = %row.service, env = %row.name, "apps: a leaked deploy hook was revoked");
         Some(format!("{}'s {} deploy hook", row.service, row.name))
@@ -589,7 +595,7 @@ fn pull_of(w: &Webhook) -> Option<Push> {
 /// A hook's token: `rlk_`, 34 random characters of lowercase base32 and 6 of CRC-32, as roll's
 /// other secrets (`roll_access::new_secret`), so secret scanning can find a leaked hook URL
 /// and tell it from look-alike text.
-fn new_token() -> String {
+pub(crate) fn new_token() -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let body = format!("rlk_{}", random(34));
     let c = crc32fast::hash(body.as_bytes()) >> 2;

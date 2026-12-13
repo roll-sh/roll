@@ -9,7 +9,7 @@ use roll_crypto::sha2::Digest;
 use std::collections::BTreeMap;
 
 /// File mode, as git knows it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     Regular,
