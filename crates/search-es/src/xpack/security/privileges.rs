@@ -319,18 +319,20 @@ pub fn listed_action(api: &str) -> Option<(Scope, String)> {
         // data stream is authorized there, as any write's.
         "roll.otlp.logs" | "roll.otlp.traces" | "roll.otlp.metrics" => Some((Any, "indices:data/write/bulk")),
         "sql.query" | "sql.translate" => Some((Any, "indices:data/read/sql")),
-        // Async results, a query's status and a cursor: the handlers check the caller opened
-        // them (`async_results::get_own`/`remove_own`, else `cancel_task` to remove), so these
-        // only need to be known; roll's own names, as before they were listed.
-        "esql.async_query_get" => Some((Cluster, "cluster:monitor/xpack/esql/async_query_get")),
-        "esql.async_query_stop" => Some((Cluster, "cluster:monitor/xpack/esql/async_query_stop")),
-        "esql.async_query_delete" => Some((Cluster, "cluster:monitor/xpack/esql/async_query_delete")),
+        // Async results and a cursor: any authenticated caller, as on Elasticsearch, because the
+        // handlers check the caller opened them (`async_results::get_own`/`remove_own`, else
+        // `cancel_task` to remove); an owner with only an index's `read` reaches its own. A
+        // running query's status (`get_query`) checks no owner: `monitor`, as on Elasticsearch.
+        // roll's own action names.
+        "esql.async_query_get" => Some((Any, "cluster:monitor/xpack/esql/async_query_get")),
+        "esql.async_query_stop" => Some((Any, "cluster:monitor/xpack/esql/async_query_stop")),
+        "esql.async_query_delete" => Some((Any, "cluster:monitor/xpack/esql/async_query_delete")),
         "esql.get_query" => Some((Cluster, "cluster:monitor/xpack/esql/get_query")),
-        "sql.get_async" => Some((Cluster, "cluster:monitor/xpack/sql/get_async")),
-        "sql.delete_async" => Some((Cluster, "cluster:monitor/xpack/sql/delete_async")),
-        "sql.clear_cursor" => Some((Cluster, "cluster:monitor/xpack/sql/clear_cursor")),
-        "eql.get" => Some((Cluster, "cluster:monitor/xpack/eql/get")),
-        "eql.delete" => Some((Cluster, "cluster:monitor/xpack/eql/delete")),
+        "sql.get_async" => Some((Any, "cluster:monitor/xpack/sql/get_async")),
+        "sql.delete_async" => Some((Any, "cluster:monitor/xpack/sql/delete_async")),
+        "sql.clear_cursor" => Some((Any, "cluster:monitor/xpack/sql/clear_cursor")),
+        "eql.get" => Some((Any, "cluster:monitor/xpack/eql/get")),
+        "eql.delete" => Some((Any, "cluster:monitor/xpack/eql/delete")),
         "index" | "create" => Some((Index, "indices:data/write/index")),
         "update" => Some((Index, "indices:data/write/update")),
         "delete" => Some((Index, "indices:data/write/delete")),
@@ -531,9 +533,6 @@ fn guessed_action(api: &str) -> (Scope, String) {
         "logstash" => format!("cluster:admin/logstash/pipeline/{name}"),
         "text_structure" => format!("cluster:monitor/text_structure/{name}"),
         "inference" => format!("cluster:admin/xpack/inference/{name}"),
-        // An unlisted one that isn't named as a read needs `manage`: the federation APIs got
-        // through as `monitor` here before they were listed.
-        "esql" | "sql" | "eql" => format!("cluster:{kind}/xpack/{family}/{name}"),
         _ => format!("cluster:{kind}/xpack/{family}/{name}"),
     };
     (Cluster, action)

@@ -287,27 +287,95 @@ async fn serve(l: Arc<tokio::net::TcpListener>, root: PathBuf) {
 
 // ── S3: an in-process store, or MinIO ──
 
-type Objects = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
+#[derive(Default)]
+struct Bucket {
+    objects: BTreeMap<String, Vec<u8>>,
+    /// Once this key is read, it holds these bytes instead: a write between a read and the
+    /// reader's own write.
+    after_get: Option<(String, Vec<u8>)>,
+}
+
+type Objects = Arc<Mutex<Bucket>>;
+
+/// An object's ETag: its content's hash, as S3's changes with every write.
+fn etag(data: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut h);
+    format!("\"{:016x}\"", h.finish())
+}
+
+fn query_param(query: &str, name: &str) -> Option<String> {
+    let v = query.split('&').find_map(|p| p.strip_prefix(name)?.strip_prefix('='))?;
+    let (mut out, b) = (Vec::new(), v.as_bytes());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            out.push(u8::from_str_radix(&v[i + 1..i + 3], 16).unwrap());
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    Some(String::from_utf8(out).unwrap())
+}
 
 async fn s3(State(o): State<Objects>, req: Request<Body>) -> Response {
     let key = req.uri().path().trim_start_matches('/').to_string();
-    let bulk_delete = req.uri().query().is_some_and(|q| q.split('&').any(|p| p == "delete" || p == "delete="));
+    let query = req.uri().query().unwrap_or_default().to_string();
+    let bulk_delete = query.split('&').any(|p| p == "delete" || p == "delete=");
+    let if_match = req.headers().get("if-match").map(|v| v.to_str().unwrap().to_string());
     let method = req.method().clone();
     let body = axum::body::to_bytes(req.into_body(), 1 << 30).await.unwrap();
-    let meta = |len: usize| {
-        [("etag", "\"e\"".to_string()), ("last-modified", "Mon, 09 Nov 2026 00:00:00 GMT".to_string()), ("content-length", len.to_string())]
+    let meta = |data: &[u8]| {
+        [("etag", etag(data)), ("last-modified", "Mon, 09 Nov 2026 00:00:00 GMT".to_string()), ("content-length", data.len().to_string())]
     };
     match method {
         Method::PUT => {
-            o.lock().insert(key, body.to_vec());
-            (StatusCode::OK, [("etag", "\"e\"")]).into_response()
+            let mut b = o.lock();
+            if let Some(want) = if_match
+                && b.objects.get(&key).is_none_or(|d| etag(d) != want)
+            {
+                return (StatusCode::PRECONDITION_FAILED, "<Error><Code>PreconditionFailed</Code><Message>no</Message></Error>").into_response();
+            }
+            let tag = etag(&body);
+            b.objects.insert(key, body.to_vec());
+            (StatusCode::OK, [("etag", tag)]).into_response()
         }
-        Method::GET | Method::HEAD => match o.lock().get(&key).cloned() {
-            Some(data) => (StatusCode::OK, meta(data.len()), if method == Method::GET { data } else { Vec::new() }).into_response(),
-            None => (StatusCode::NOT_FOUND, "<Error><Code>NoSuchKey</Code><Message>no</Message></Error>").into_response(),
-        },
+        // ListObjectsV2: one page holds them all.
+        Method::GET if query.split('&').any(|p| p == "list-type=2") => {
+            let prefix = format!("{key}/{}", query_param(&query, "prefix").unwrap_or_default());
+            let after = query_param(&query, "start-after").map(|a| format!("{key}/{a}"));
+            let mut contents = String::new();
+            for (k, data) in o.lock().objects.iter().filter(|(k, _)| k.starts_with(&prefix) && after.as_ref().is_none_or(|a| *k > a)) {
+                let name = k.strip_prefix(&format!("{key}/")).unwrap();
+                contents.push_str(&format!(
+                    "<Contents><Key>{name}</Key><LastModified>2026-11-09T00:00:00.000Z</LastModified><ETag>{}</ETag><Size>{}</Size></Contents>",
+                    etag(data).replace('"', "&quot;"),
+                    data.len()
+                ));
+            }
+            (StatusCode::OK, format!("<ListBucketResult><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>")).into_response()
+        }
+        Method::GET | Method::HEAD => {
+            let mut b = o.lock();
+            match b.objects.get(&key).cloned() {
+                Some(data) => {
+                    if method == Method::GET
+                        && let Some((k, _)) = &b.after_get
+                        && *k == key
+                    {
+                        let (k, v) = b.after_get.take().unwrap();
+                        b.objects.insert(k, v);
+                    }
+                    (StatusCode::OK, meta(&data), if method == Method::GET { data } else { Vec::new() }).into_response()
+                }
+                None => (StatusCode::NOT_FOUND, "<Error><Code>NoSuchKey</Code><Message>no</Message></Error>").into_response(),
+            }
+        }
         Method::DELETE => {
-            o.lock().remove(&key);
+            o.lock().objects.remove(&key);
             StatusCode::NO_CONTENT.into_response()
         }
         // DeleteObjects: `<Key>…</Key>` for each.
@@ -316,7 +384,7 @@ async fn s3(State(o): State<Objects>, req: Request<Body>) -> Response {
             let mut deleted = String::new();
             for part in text.split("<Key>").skip(1) {
                 let k = part.split("</Key>").next().unwrap_or_default();
-                o.lock().remove(&format!("{key}/{k}"));
+                o.lock().objects.remove(&format!("{key}/{k}"));
                 deleted.push_str(&format!("<Deleted><Key>{k}</Key></Deleted>"));
             }
             (StatusCode::OK, format!("<DeleteResult>{deleted}</DeleteResult>")).into_response()
@@ -345,7 +413,7 @@ impl Store {
     /// The keys under `prefix`.
     async fn keys(&self, prefix: &str) -> Vec<String> {
         match &self.objects {
-            Some(o) => o.lock().keys().filter_map(|k| k.strip_prefix(&format!("{BUCKET}/"))).filter(|k| k.starts_with(prefix)).map(str::to_string).collect(),
+            Some(o) => o.lock().objects.keys().filter_map(|k| k.strip_prefix(&format!("{BUCKET}/"))).filter(|k| k.starts_with(prefix)).map(str::to_string).collect(),
             None => {
                 use futures::StreamExt;
                 use object_store::ObjectStore;
@@ -642,7 +710,7 @@ async fn sandboxes_are_tasks_that_start_again_with_their_sealed_env() {
     let kept = e.store.keys("code/sandboxes/").await;
     assert_eq!(kept, ["code/sandboxes/sbx_t1.sealed"]);
     if let Some(o) = &e.store.objects {
-        let sealed = o.lock().get(&format!("{BUCKET}/{}", kept[0])).cloned().unwrap();
+        let sealed = o.lock().objects.get(&format!("{BUCKET}/{}", kept[0])).cloned().unwrap();
         assert!(!String::from_utf8_lossy(&sealed).contains("rlm_s3cr3t"));
     }
 
@@ -650,6 +718,84 @@ async fn sandboxes_are_tasks_that_start_again_with_their_sealed_env() {
     b.delete(&id).await.unwrap();
     assert_eq!(b.status(&id).await.unwrap(), BackendState::Stopped);
     until("nothing left in the bucket", 10, async || e.store.keys("code/").await.is_empty().then_some(())).await;
+}
+
+/// After a deployment-key rotation roll code's reseal seals what each stopped sandbox starts with
+/// again with the new key, so the old key can go; one a start wrote meanwhile keeps the start's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotation_reseals_what_stopped_sandboxes_start_with() {
+    use code_control::agents::sandbox::{BackendConfig, ExternalBackend};
+    use code_preview::sandbox::task_name;
+    let e = env().await;
+    let (a, b) = ("fake-deployment-key-a-0123456789abcdef", "fake-deployment-key-b-0123456789abcdef");
+    let keys = |current: &str, previous: Option<&str>| {
+        roll_keyring::DeploymentKeys::new(zeroize::Zeroizing::new(current.into()), previous.map(|p| zeroize::Zeroizing::new(p.into())), None).unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let open = |keys: &roll_keyring::DeploymentKeys| {
+        let backend = Arc::new(FargateSandboxes::new(e.fargate.clone(), keys, None).unwrap());
+        let mut cfg = Config::local(dir.path().to_path_buf());
+        cfg.review.secret_key = Some(keys.clone());
+        cfg.sandboxes.backend = Some(BackendConfig::External(ExternalBackend(backend.clone())));
+        let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+        (Code::open(cfg, objects).unwrap(), backend)
+    };
+    // Two sandboxes made under A, asleep.
+    let under_a = FargateSandboxes::new(e.fargate.clone(), &keys(a, None), None).unwrap();
+    for id in ["sbx_r1", "sbx_r2"] {
+        let spec = SandboxSpec {
+            id: id.into(),
+            name: "box".into(),
+            size: default_sizes()[0].clone(),
+            env: [("ROLL_AGENT_TOKEN".to_string(), format!("rlm_{id}_old"))].into(),
+            account: String::new(),
+        };
+        let backend_id = under_a.create(&spec).await.unwrap();
+        under_a.stop(&backend_id).await.unwrap();
+    }
+
+    // Rotated: B seals and A still opens. A start on another node keeps sbx_r2's env again, under
+    // B with its token read again, between the reseal's read of it and its write.
+    let (code, _) = open(&keys(b, Some(a)));
+    assert_eq!(code.resealed().unwrap().unwrap().json()["resealed"], 0, "not yet");
+    let r2 = format!("{BUCKET}/code/sandboxes/sbx_r2.sealed");
+    let started = code_review::secret::Sealer::new(b)
+        .unwrap()
+        .seal("fargate-sandbox:sbx_r2", &json!({ "env": { "ROLL_AGENT_TOKEN": "rlm_sbx_r2_new" }, "cpu": 2, "memory_gb": 4, "disk_gb": 20 }).to_string());
+    let raced = e.store.objects.as_ref().map(|o| o.lock().after_get = Some((r2.clone(), started.clone().into_bytes()))).is_some();
+    while code.reseal_page().unwrap() {}
+    while code.reseal_kept_page().await.unwrap() {}
+    let st = code.resealed().unwrap().unwrap();
+    assert_eq!((&st.json()["resealed"], st.unopened), (&json!("all"), 0), "{:?}", st.json());
+    assert_eq!(st.resealed, if raced { 1 } else { 2 }, "only what was still the object read");
+    if let Some(o) = &e.store.objects {
+        assert_eq!(o.lock().objects[&r2], started.as_bytes(), "the start's write stood");
+    }
+    let old = Arc::downgrade(&code);
+    drop(code);
+    for _ in 0..500 {
+        if old.upgrade().is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(old.upgrade().is_none(), "the rotated process is still there");
+
+    // A gone: done, and each starts again with B alone, with its own env.
+    let (code, backend) = open(&keys(b, None));
+    assert_eq!(code.resealed().unwrap().unwrap().json()["resealed"], "all");
+    let r2_token = if raced { "rlm_sbx_r2_new" } else { "rlm_sbx_r2_old" };
+    e.fake.0.lock().envs.clear();
+    for id in ["sbx_r1", "sbx_r2"] {
+        backend.start(&task_name(id)).await.unwrap();
+    }
+    for token in ["rlm_sbx_r1_old", r2_token] {
+        let want = format!("export ROLL_AGENT_TOKEN='{token}'\n");
+        until("it to start with its env", 10, async || e.fake.0.lock().envs.values().any(|v| *v == want).then_some(())).await;
+    }
+    for id in ["sbx_r1", "sbx_r2"] {
+        backend.delete(&task_name(id)).await.unwrap();
+    }
 }
 
 /// A check's whole output is read from CloudWatch, a page at a time from its start, however many

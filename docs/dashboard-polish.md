@@ -1535,11 +1535,57 @@ the body to object storage as it comes (2 GiB a file, 100 a release, one name ea
 counted, a draft's files are its writers', and deleting the release takes them. The release's card
 lists them above its source code, with an upload for its writers (#2577).
 
+## The thirteenth review (#2580)
+
+A Fable subagent read what landed after the twelfth (release files, releases' fixes, the inbox's
+mutes, filters and triage, archives, cards, token downloads). It found no reader seeing what they
+shouldn't. Fixed here:
+- An archive left a pushed tree's `a/x` in beside a symlink `a`: an extractor that follows the
+  link writes outside its folder. Nothing under a file or symlink goes in now
+  (`archive.rs::nothing_under_a_file_or_symlink`).
+- Deleting a repo left its releases and their files (rows and bytes) for good, and people's mutes:
+  they go with it now.
+- Uploads at once each passed the 100-files check, and a repo's files had no ceiling: both are
+  checked again in the insert's write (10 GiB a repo), and an upload takes a stream slot.
+- "Mark all read" marked rows the filter on screen hid: read and done take the list's filters.
+  Done has an Undo (`POST /v1/code/inbox/undone`).
+- Enter on a focused button opened the selected row instead; the triage keys acted in the other
+  views; the selection was a position a re-read moved. Enter is the focused control's, the keys
+  are the inbox's and Done's, and the selection is the row's id.
+- A release's file went in one click: it asks first. A non-ASCII name came down dashed: the
+  download carries `filename*`. Mark unread shows at phone width.
+
+Left, ranked on Next: a sweep of release files left by a dropped upload or crash; a stable download
+by tag and name (`/releases/download/<tag>/<name>`, `latest`), `Range` and a checksum; uploads with
+progress, cancel and a leave guard; a token reader's large private download held in memory.
+
+A release file's row now comes before its bytes and goes after them (`state`: uploading, ready,
+deleting): a dropped upload or a crash leaves a row, which the repo's next upload sweeps with its
+object after an hour, never an object no row names. Two uploads of one name no longer both store
+their bytes before one loses (#2584).
+
+## Release files: links that stay, resumes and a checksum (#2587)
+
+GitHub's release files have a link that never changes (`/releases/download/<tag>/<name>`, and
+`/releases/latest/download/<name>` for whatever is newest), a SHA-256 beside each one, and
+downloads that resume. roll's had none of the three: a file's link held its id, so an install
+script had to look the release up first, and a download that broke started over.
+
+- `GET /releases/download/{tag}/{name}` and `/releases/latest/download/{name}` serve a release's
+  file by its tag (which may hold `/`) and name; a draft's only for its writers. The release card
+  links each file that way, so a copied link keeps working.
+- Each file keeps the SHA-256 of its bytes, hashed as they stream in (`digest`, as GitHub names
+  it), shown with a copy button beside the file.
+- Downloads answer one `Range` (206, 416 past the end), `If-Range`, and `If-None-Match` (304)
+  against an ETag that is the file's SHA-256. Only downloads from the first byte count.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The twelfth review's rest**, most harmful first:
+1. **The thirteenth review's rest**: upload progress, cancel and a leave guard; a token reader's
+   large private download streamed, not held in memory.
+2. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
    - Completeness: generated release notes, a tag picker; the inbox live while it's open (it
      reads again on coming back to the tab); cards for scripts Geist lacks.

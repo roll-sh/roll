@@ -232,6 +232,8 @@ GET /v1/code/me/changes                                                         
 GET /v1/code/me/work                                                            a person's own open issues across repos, read by the dashboard; an agent claims work per repo
 GET /v1/code/repos/{owner}/{repo}/archive/{*spec}                               a download for a browser (zip or tar.gz); an agent reads files with read_file or clones
 GET /v1/code/repos/{owner}/{repo}/releases/latest                               the release page's "Latest"; list_releases marks it
+GET /v1/code/repos/{owner}/{repo}/releases/latest/download/{name}               the latest release's file, a link for a browser or curl
+GET /v1/code/repos/{owner}/{repo}/releases/download/{*path}                     a release's file by tag and name, a link for a browser or curl
 GET /v1/code/repos/{owner}/{repo}/releases/tags/{*tag}                          one release's page, in the dashboard; list_releases has each one whole
 PATCH /v1/code/repos/{owner}/{repo}/releases/{id}                               a person editing or publishing a release, in the dashboard
 DELETE /v1/code/repos/{owner}/{repo}/releases/{id}                              a person deleting a release, in the dashboard
@@ -253,6 +255,7 @@ GET /v1/code/inbox/count                                                        
 POST /v1/code/inbox/read                                                        a person marking their own inbox read, in the dashboard
 POST /v1/code/inbox/done                                                        a person marking their own inbox done, in the dashboard
 POST /v1/code/inbox/unread                                                      a person marking rows of their own inbox unread, in the dashboard
+POST /v1/code/inbox/undone                                                      a person undoing Done on rows of their own inbox, in the dashboard
 GET /v1/code/changes/{id}/mute                                                  whether a person muted it, read by the dashboard
 PUT /v1/code/changes/{id}/mute                                                  a person muting a thread of their own inbox, in the dashboard
 DELETE /v1/code/changes/{id}/mute                                               a person unmuting a thread of their own inbox, in the dashboard

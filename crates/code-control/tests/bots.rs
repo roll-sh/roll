@@ -3088,6 +3088,17 @@ async fn mentions_replies_and_assignments_reach_the_inbox() {
     assert!(only("?unread=true").await.as_array().unwrap().iter().all(|r| r["read"] == false));
     assert_eq!(only("?all=true&repo=acme/web").await, only("?all=true").await);
     assert_eq!(w.as_person("bo", "GET", "/v1/code/inbox?reason=bogus", None).await.0, StatusCode::BAD_REQUEST);
+    // "Mark all read" under a filter marks only what the filter shows (GitHub's): the assignment stays unread.
+    let assigned_unread = |v: &Value| v.as_array().unwrap().iter().any(|r| r["reason"] == "assigned" && r["read"] == false);
+    assert!(assigned_unread(&only("?all=true").await));
+    w.as_person("bo", "POST", "/v1/code/inbox/read", Some(json!({ "reason": "mention" }))).await;
+    assert!(assigned_unread(&only("?all=true").await), "a mention filter left the assignment unread");
+    // Done, then undone: back in the list.
+    let a_row = only("?reason=assigned").await[0]["id"].as_str().unwrap().to_string();
+    w.as_person("bo", "POST", "/v1/code/inbox/done", Some(json!({ "ids": [a_row] }))).await;
+    assert!(only("?reason=assigned").await.as_array().unwrap().is_empty());
+    assert_eq!(w.as_person("bo", "POST", "/v1/code/inbox/undone", Some(json!({ "ids": [a_row] }))).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(only("?reason=assigned").await[0]["id"].as_str(), Some(a_row.as_str()));
 
     // bo loses the org's repos: nothing of acme/web is shown or counted.
     w.reach.by_user.lock().unwrap().remove("usr_bo");
