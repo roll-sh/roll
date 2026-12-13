@@ -750,8 +750,13 @@ PATCH  /v1/code/repos/{owner}/{repo}/ci/runners {fallback: bool} → RepoRunners
 PUT    /v1/code/repos/{owner}/{repo}/ci/runners/{runner} {environments?: string[]} → RepoRunners
                                     the repo's managers; one of the owner's runners; environments: the secrets
                                     environments it may receive for the repo's checks (default none; at most 20);
-                                    a protected environment never reaches a check, a runner's included. 404 for a
-                                    runner that isn't the owner's. Audited `ci_runner_enabled`
+                                    a protected environment never reaches a check, a runner's included. Each is
+                                    registered with roll secrets as the sender (the person behind a session or a
+                                    person's own token; a roll code owner token is no one to roll secrets), who must
+                                    be able to reveal it (403 otherwise; 422 without roll secrets or a project
+                                    holding the repo); the runner receives it only while they still may, asked at
+                                    every start (docs/code/ci-runners.md, "Secrets"). 404 for a runner that isn't
+                                    the owner's. Audited `ci_runner_enabled` (with `secrets_by`)
 DELETE /v1/code/repos/{owner}/{repo}/ci/runners/{runner} → 204
                                     the repo's managers; its passes in the repo are void, and what it runs for the
                                     repo now is lost. 404 when it isn't enabled. Audited `ci_runner_disabled`

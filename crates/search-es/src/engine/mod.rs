@@ -200,6 +200,9 @@ pub struct ShardCounters {
     pub delete_total: AtomicU64,
     pub delete_time_nanos: AtomicU64,
     pub noop_update_total: AtomicU64,
+    /// Milliseconds indexing was throttled in earlier instances of the shard (this one's:
+    /// `Shard::indexing_throttle`; both: [`ShardEngine::indexing_throttle`]).
+    pub throttle_time_millis: AtomicU64,
     pub get_total: AtomicU64,
     pub get_time_nanos: AtomicU64,
     pub get_exists: AtomicU64,
@@ -592,6 +595,14 @@ impl ShardEngine {
         self.counters.request_cache_evictions.load(Ordering::Relaxed) + self.request_cache.evictions()
     }
 
+    /// `indexing.is_throttled` and `throttle_time_in_millis`: whether the shard's indexing is
+    /// throttled now (its merges are behind, so it takes one write at a time), and the
+    /// milliseconds it has been since the shard first opened.
+    pub fn indexing_throttle(&self) -> (bool, u64) {
+        let (on, time) = self.shard.indexing_throttle();
+        (on, self.counters.throttle_time_millis.load(Ordering::Relaxed) + time.as_millis() as u64)
+    }
+
     /// Makes writes visible that a scheduled refresh would have published by now; see the
     /// module documentation. `interval_ms < 0` disables periodic refreshes.
     ///
@@ -715,6 +726,8 @@ impl ShardEngine {
         add("indexing", "delete_total", ld(&c.delete_total));
         add("indexing", "delete_time_in_millis", ms(&c.delete_time_nanos));
         add("indexing", "noop_update_total", ld(&c.noop_update_total));
+        let (throttled, throttle_ms) = self.indexing_throttle();
+        add("indexing", "throttle_time_in_millis", throttle_ms as i64);
         add("get", "total", ld(&c.get_total));
         add("get", "time_in_millis", ms(&c.get_time_nanos));
         add("get", "exists_total", ld(&c.get_exists));
@@ -771,6 +784,10 @@ impl ShardEngine {
         }
         if let (Some(e), Some(Value::Obj(m))) = (&st.merges_last_failure, block.get_mut("merges")) {
             m.insert("last_failure".into(), Value::from(e.clone()));
+        }
+        // `IndexingStats.Stats.add`: a block is throttled when any shard in it is.
+        if throttled && let Some(Value::Obj(m)) = block.get_mut("indexing") {
+            m.insert("is_throttled".into(), Value::from(true));
         }
     }
 

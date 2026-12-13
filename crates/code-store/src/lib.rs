@@ -25,6 +25,7 @@ mod lru;
 mod merge;
 pub mod model;
 pub mod path;
+pub mod prepared;
 mod read;
 mod tree;
 
@@ -142,6 +143,7 @@ pub struct Store {
     all_events: broadcast::Sender<Landed>,
     /// Every repo's branches set outside a landing.
     ref_events: broadcast::Sender<RefMoved>,
+    checkout_wake: std::sync::OnceLock<prepared::Wake>,
     /// Test-only: make the lander's next batch commit report `CommitUnknown`.
     pub(crate) commit_fault: Mutex<Option<CommitFault>>,
 }
@@ -181,6 +183,7 @@ impl Store {
             events: Mutex::new(HashMap::new()),
             all_events: broadcast::channel(4096).0,
             ref_events: broadcast::channel(1024).0,
+            checkout_wake: Default::default(),
             commit_fault: Mutex::new(None),
         }))
     }
@@ -717,10 +720,12 @@ impl Store {
     }
 
     pub(crate) fn publish_ref(&self, ev: RefMoved) {
+        if let Some(wake) = self.checkout_wake.get() { wake(&ev.repo); }
         let _ = self.ref_events.send(ev);
     }
 
     pub(crate) fn publish(&self, ev: Landed) {
+        if let Some(wake) = self.checkout_wake.get() { wake(&ev.repo); }
         let _ = self.all_events.send(ev.clone());
         if let Some(tx) = self.events.lock().get(&ev.repo) {
             let _ = tx.send(ev);

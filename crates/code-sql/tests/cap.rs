@@ -13,7 +13,16 @@ fn pools_to_one_server_share_its_connection_cap() {
     // More pools than the cap, each allowed more than the cap on its own.
     let pools: Vec<Db> = (0..5).map(|i| Db::connect(&url, &format!("{prefix}_{i}"), code_sql::PgOptions { max_connections: 4, ..Default::default() }).unwrap()).collect();
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-    let _listening = rt.block_on(async { pools[0].listen("cap_test").unwrap() });
+    // More channels and schemas than slots. All must listen and leave room for writes.
+    let mut listeners: Vec<_> = pools.iter().enumerate().map(|(i, db)| db.listen(&format!("cap_test_{i}")).unwrap()).collect();
+    rt.block_on(async {
+        for rx in &mut listeners {
+            tokio::time::timeout(std::time::Duration::from_secs(5), rx.changed()).await.unwrap().unwrap();
+        }
+        pools[0].write(|c| c.execute_batch("NOTIFY cap_test_4")).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), listeners[4].changed()).await.unwrap().unwrap();
+        assert!(!listeners[0].has_changed().unwrap());
+    });
     for db in &pools {
         db.ensure_schema("CREATE TABLE IF NOT EXISTS n (k INTEGER PRIMARY KEY, v INTEGER NOT NULL)").unwrap();
         db.execute("INSERT INTO n (k, v) VALUES (1, 0)", ()).unwrap();

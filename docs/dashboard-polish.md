@@ -1813,7 +1813,7 @@ an empty or short inbox, whatever was behind them.
   list, from an index on owner and repo), and reads only rows in those. Rows in a repo they left
   are never read, so no number of them hides the rest.
 
-## Picking a tag for a release (#TAG_PICKER)
+## Picking a tag for a release (#2648)
 
 GitHub's release form picks an existing tag or makes a new one. roll's tag field was free text:
 nothing showed which tags there were, and "Made at, when new" asked where to make a tag that

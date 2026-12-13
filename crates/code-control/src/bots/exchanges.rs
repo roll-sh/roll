@@ -290,6 +290,7 @@ pub(crate) async fn send(State(code): S, caller: Caller, Path((owner, handle)): 
             "INSERT INTO bot_exchanges (id, root_turn, from_turn, from_bot, to_bot, mode, message, hash, state, turn, progress_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'sent', ?, ?, ?)",
             params![id, root, t.id, me.id, to.id, mode, message, hash, made_turn, at, at],
         )?;
+        c.wake("roll_automations");
         c.execute(
             "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'exchange', ?, ?) ON CONFLICT (key) DO NOTHING",
             params![to.owner_id, to.id, format!("exchange:{id}"), json!({ "session": session, "turn": made_turn }).to_string(), at],
@@ -386,6 +387,7 @@ pub(crate) fn cascade(c: &Conn<'_>, promised: &mut Promises, kept: &mut Vec<Kept
         } else {
             let n = c.execute(&format!("UPDATE bot_turns SET state = 'stopping', stopped_by = ? WHERE id = ? AND state IN ({UNDER_WAY})"), params![by, t])?;
             if n == 1 {
+                c.wake("roll_automations");
                 c.execute(
                     "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'stop', ?, ?) ON CONFLICT (key) DO NOTHING",
                     params![owner_id, bot_id, format!("stop:{t}"), json!({ "session": session, "turn": t }).to_string(), at],
@@ -459,6 +461,7 @@ fn resume(c: &Conn<'_>, promised: &mut Promises, kept: &mut Vec<Kept>, from: &st
         c.execute("UPDATE bot_exchanges SET delivered = 1 WHERE id = ?", [id.as_str()])?;
     }
     let owner_id: String = c.query_row("SELECT owner_id FROM bots WHERE id = ?", [bot_id.as_str()], |r| r.get(0))?;
+    c.wake("roll_automations");
     c.execute(
         "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'exchange', ?, ?) ON CONFLICT (key) DO NOTHING",
         params![owner_id, bot_id, format!("replies:{from}"), json!({ "session": session, "turn": next }).to_string(), at],

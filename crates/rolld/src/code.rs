@@ -41,6 +41,9 @@ pub struct CodeArgs {
     pub code_drain_timeout_s: Option<u64>,
     #[command(flatten)]
     pub cluster: crate::cluster::ClusterArgs,
+    /// Prepare signed default-branch checkout roots in shadow mode.
+    #[arg(long = "code-checkout-roots", env = "ROLL_CODE_CHECKOUT_ROOTS")]
+    pub code_checkout_roots: bool,
     /// Memory every git request together may hold, in MiB.
     #[arg(long = "code-git-memory-budget", env = "ROLL_CODE_GIT_MEMORY_BUDGET", default_value_t = 1024)]
     pub code_git_memory_budget_mb: u64,
@@ -55,6 +58,9 @@ pub struct CodeArgs {
 impl CodeArgs {
     /// Apply these flags to roll code's configuration.
     pub fn apply(&self, config: &mut code_control::Config, public_host: &str, api: SocketAddr) -> anyhow::Result<()> {
+        if self.code_checkout_roots {
+            config.checkout_roots = Some(crate::logs::checkout_root);
+        }
         config.git_memory_budget_bytes = self.code_git_memory_budget_mb.max(1) << 20;
         config.git_max_request_memory_bytes = self.code_git_max_request_memory_mb.map(|m| m.max(1) << 20);
         config.git_memory_wait = Duration::from_secs(self.code_git_memory_wait_s);
