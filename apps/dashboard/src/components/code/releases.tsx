@@ -1,5 +1,6 @@
-import { FileArchive, Tag } from "lucide-react";
+import { FileArchive, Package, Tag, Upload, X } from "lucide-react";
 import { useState } from "react";
+import { DownloadLink } from "@/components/code/download-link";
 import { Markdown } from "@/components/code/markdown";
 import { Link } from "@/components/link";
 import { releaseHref, treeHref } from "@/components/repo/paths";
@@ -7,7 +8,7 @@ import { btn, Confirm, ErrorNote, input, primary } from "@/components/ui";
 import type { NewRelease, Release } from "@/lib/code-api";
 import { releasesApi } from "@/lib/releases-api";
 import { forgetDrafts, useDraft, useLeaveGuard } from "@/lib/drafts";
-import { ROLL_API } from "@/lib/roll-api";
+import { formatBytes, ROLL_API } from "@/lib/roll-api";
 import { ago } from "@/lib/time";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -23,8 +24,27 @@ function Badge({ children, strong = false }: { children: string; strong?: boolea
  * One release (GitHub's): its title, what it is (latest, a prerelease, a draft), who published
  * it when, its notes and its source archives. Its writers edit, publish or delete it here.
  */
-export function ReleaseCard({ repo, release: r, now, writer, linked, onChanged }: { repo: string; release: Release; now: number; writer: boolean; linked: boolean; onChanged: (r: Release | null) => void }) {
+export function ReleaseCard({
+  repo,
+  open,
+  release: r,
+  now,
+  writer,
+  linked,
+  onChanged,
+}: {
+  repo: string;
+  /** The repo is public: its downloads are plain links (`DownloadLink`). */
+  open: boolean;
+  release: Release;
+  now: number;
+  writer: boolean;
+  linked: boolean;
+  onChanged: (r: Release | null) => void;
+}) {
   const [mode, setMode] = useState<"view" | "edit" | "delete">("view");
+  // A file asked about before it goes (GitHub's): its id while the question is open.
+  const [dropping, setDropping] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const act = async (f: () => Promise<Release | null>) => {
@@ -96,7 +116,7 @@ export function ReleaseCard({ repo, release: r, now, writer, linked, onChanged }
       {mode === "delete" && (
         <div className="px-5 pt-4">
           <Confirm word={r.tag} action="Delete release" busy={busy} onConfirm={() => void act(async () => (await releasesApi.remove(repo, r.id), null))} onCancel={() => setMode("view")}>
-            Delete the release {r.name}? Its tag stays, with its files.
+            Delete the release {r.name} and its uploaded files? Its tag stays, with the code at it.
           </Confirm>
         </div>
       )}
@@ -104,18 +124,73 @@ export function ReleaseCard({ repo, release: r, now, writer, linked, onChanged }
         {r.body.trim() ? <Markdown source={r.body} repo={repo} className="text-[14px]" /> : <p className="text-[13px] text-subtle">No notes.</p>}
         <ErrorNote error={error} />
       </div>
-      {r.changeset !== null && (
+      {(r.changeset !== null || r.assets.length > 0 || writer) && (
         <footer className="border-t border-line px-5 py-3">
           <h3 className="text-[12px] font-medium text-muted">Assets</h3>
-          <ul className="mt-1.5 flex flex-wrap gap-x-5 gap-y-1 text-[13px]">
-            {(["zip", "tar.gz"] as const).map((ext) => (
-              <li key={ext}>
-                <a href={archive(repo, r.tag, ext)} download className="inline-flex items-center gap-1.5 text-accent hover:underline">
-                  <FileArchive className="size-3.5" strokeWidth={1.5} /> Source code ({ext})
-                </a>
-              </li>
-            ))}
-          </ul>
+          {r.assets.length > 0 && (
+            <ul className="mt-1.5 divide-y divide-line text-[13px]">
+              {r.assets.map((a) => (
+                <li key={a.id} className="flex items-center gap-3 py-1.5">
+                  <DownloadLink href={releasesApi.assetUrl(repo, r.id, a.id)} open={open} className="inline-flex min-w-0 items-center gap-1.5 text-accent hover:underline">
+                    <Package className="size-3.5 shrink-0" strokeWidth={1.5} /> <span className="truncate">{a.name}</span>
+                  </DownloadLink>
+                  <span className="ml-auto shrink-0 font-mono text-[11.5px] text-subtle tabular-nums">
+                    {formatBytes(a.size)} · {a.downloads} {a.downloads === 1 ? "download" : "downloads"}
+                  </span>
+                  {writer &&
+                    (dropping === a.id ? (
+                      <span className="flex shrink-0 items-center gap-1.5 text-[12px]">
+                        <span className="text-muted">Delete it?</span>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void act(async () => (await releasesApi.removeAsset(repo, r.id, a.id), setDropping(null), r))}
+                          className="inline-flex h-6 items-center rounded-md px-2 text-danger hover:bg-danger/10"
+                        >
+                          Delete
+                        </button>
+                        <button type="button" onClick={() => setDropping(null)} className="inline-flex h-6 items-center rounded-md px-2 text-muted hover:text-fg">
+                          Keep
+                        </button>
+                      </span>
+                    ) : (
+                      <button type="button" aria-label={`Delete ${a.name}`} title="Delete" disabled={busy} onClick={() => setDropping(a.id)} className="grid size-6 shrink-0 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg">
+                        <X className="size-3.5" strokeWidth={1.5} />
+                      </button>
+                    ))}
+                </li>
+              ))}
+            </ul>
+          )}
+          {r.changeset !== null && (
+            <ul className="mt-1.5 flex flex-wrap gap-x-5 gap-y-1 text-[13px]">
+              {(["zip", "tar.gz"] as const).map((ext) => (
+                <li key={ext}>
+                  <DownloadLink href={archive(repo, r.tag, ext)} open={open} className="inline-flex items-center gap-1.5 text-accent hover:underline">
+                    <FileArchive className="size-3.5" strokeWidth={1.5} /> Source code ({ext})
+                  </DownloadLink>
+                </li>
+              ))}
+            </ul>
+          )}
+          {writer && (
+            <label className={`${btn} mt-2.5 cursor-pointer ${busy ? "pointer-events-none opacity-40" : ""}`}>
+              <Upload className="size-3.5" strokeWidth={1.5} /> {busy ? "Uploading…" : "Upload files"}
+              <input
+                type="file"
+                multiple
+                className="sr-only"
+                onChange={(e) => {
+                  const files = [...(e.target.files ?? [])];
+                  e.target.value = "";
+                  if (files.length) void act(async () => {
+                    for (const f of files) await releasesApi.uploadAsset(repo, r.id, f);
+                    return r;
+                  });
+                }}
+              />
+            </label>
+          )}
         </footer>
       )}
     </article>

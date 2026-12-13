@@ -26,8 +26,22 @@
 // page's own call first, as it was; devtools names this file as their caller), their arguments
 // said as one line the same way (an object as `{…}`, never read into), at most CONSOLE_SEG a
 // segment; put back when it stops. Nothing else of the page's is wrapped for it (`fetch`: roll's
-// proxy says what its requests were). And where the page is (`{k: "nav"}`, its path, never its
-// query): at each segment's start and when its address changes.
+// proxy says what its requests were, and the browser how long each took: below). And where the
+// page is (`{k: "nav"}`, its path, never its query): at each segment's start and when its address
+// changes.
+// There too, every request the page made as its browser timed it (`{k: "res"}`, Resource Timing:
+// a browser's network tab), its own origin's and other hosts': its own origin's as its path,
+// another's as its origin and path, never a query, a fragment, a header or a body, and what its
+// person typed dots in it as in a line; a host not the preview's has each segment of its path that
+// looks like a credential as `…` (`withoutCredentials`, recording.rs `without_credentials`'s
+// rule). What made it, its status and transfer size where the browser says, and its phases where
+// the browser gives them (`p`, each [from, ms] after its start: redirect, DNS, connect, TLS,
+// request to first byte, download). Another host's without `Timing-Allow-Origin` comes with them
+// zeroed and goes without any: none is made up. At most RES_SEG a segment and RES_BYTES of them;
+// past either the oldest go, counted (`res_dropped`). roll's proxy names each answer it served by
+// its line's id (`Server-Timing: roll;desc="<id>"`, readable from the preview's other hosts by
+// their `Timing-Allow-Origin`): kept as `r`, it's how roll joins the request to its line
+// (recording.rs, `session_log`), and what says a host is one of the preview's.
 //
 // A click, typing into a field and Enter, Escape or Tab name their element by a stable selector
 // (`selectorOf`) so a flow can do the same again (docs/previews.md, "Flows"): which field was
@@ -75,8 +89,9 @@
   const SVG = "http://www.w3.org/2000/svg";
   const enc = new TextEncoder();
   const bytes = (s) => enc.encode(s).length;
-  const t0 = performance.now();
-  const now = () => Math.round(performance.now() - t0);
+  // The page's own clock (from its navigation), so a request its browser timed before this ran
+  // (the page's load) has its place on it too.
+  const now = () => Math.round(performance.now());
   const ids = new WeakMap();
   let next = 1;
   const idOf = (n) => {
@@ -564,8 +579,9 @@
     const size = snap ? bytes(snap) : Infinity;
     // A page too big to keep whole isn't recorded.
     if (size > SNAP_MAX) return stop();
-    // `bytes`: its events' (the snapshot's are counted against SNAP_MAX); `canvas`: its canvases'.
-    segs.push({ t: now(), snap, events: [], bytes: 0, canvas: 0 });
+    // `bytes`: its events' (the snapshot's are counted against SNAP_MAX); `canvas`: its canvases';
+    // `res`: the requests timed while it's the last (the first takes those timed before it).
+    segs.push({ t: now(), snap, events: [], bytes: 0, canvas: 0, res: segs.length ? { list: [], bytes: 0, gone: 0 } : early });
     if (segs.length > 2) segs.shift();
     // Each segment says where it starts: the one before it may be dropped.
     where = null;
@@ -826,6 +842,87 @@
       console[l] = w;
       consoles.push([l, f, w]);
     }
+  // The requests the page made, as its browser timed them (above), for the replay's network tab.
+  const RES_SEG = 150, RES_BYTES = 32 << 10;
+  // Those timed before the first segment starts (the page's load): the first segment's.
+  const early = { list: [], bytes: 0, gone: 0 };
+  // A phase from `a` to `b`, as [from, ms] after the request's start `s`; [0, 0] where the browser
+  // gave none (0: not timed, or another host's without Timing-Allow-Origin).
+  const span = (a, b, s) => (a > 0 && b >= a ? [Math.max(0, Math.round(a - s)), Math.round(b - a)] : [0, 0]);
+  // roll's id of a request's line, where its answer's Server-Timing names one.
+  const LINE_ID = /^[0-9a-f]{16}$/;
+  const lineId = (r) => {
+    for (const t of r.serverTiming || []) if (t.name === "roll" && LINE_ID.test(t.description)) return t.description;
+    return "";
+  };
+  // A segment of another host's path that looks like a credential (recording.rs, `credential_like`).
+  const B64URL = /^[A-Za-z0-9_-]+$/;
+  const credentialLike = (seg) => {
+    const digit = /[0-9]/.test(seg), upper = /[A-Z]/.test(seg), lower = /[a-z]/.test(seg);
+    const parts = seg.split(".");
+    return (seg.length >= 16 && B64URL.test(seg) && digit && (upper || lower))
+      || seg.includes("--")
+      || (parts.length === 3 && parts.every((p) => B64URL.test(p)) && parts[0].length >= 8 && parts[1].length >= 8)
+      || (seg.length >= 12 && /^[0-9A-Fa-f]+$/.test(seg))
+      || (seg.length >= 20 && /^[A-Za-z0-9+=_-]+$/.test(seg) && (digit || (upper && lower) || /[+=]/.test(seg)));
+  };
+  // Another host's path with each such segment as `…`, the last keeping its file extension.
+  const withoutCredentials = (path) => {
+    const segs = path.split("/");
+    return segs.map((seg, n) => {
+      if (credentialLike(seg)) return "…";
+      const dot = seg.lastIndexOf(".");
+      if (n === segs.length - 1 && dot > 0 && /^[A-Za-z0-9]{1,8}$/.test(seg.slice(dot + 1)) && credentialLike(seg.slice(0, dot))) return "…" + seg.slice(dot);
+      return seg;
+    }).join("/");
+  };
+  const heardTimed = (entries) => {
+    if (dead) return;
+    let values = null;
+    for (const r of entries) {
+      let u;
+      try { u = new URL(r.name); } catch { continue; }
+      if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+      const own = u.origin === location.origin;
+      // roll's own (its toolbar's, this recording's upload) are no part of the page.
+      if (own && u.pathname.startsWith("/__roll/")) continue;
+      values ??= unsaid();
+      const id = lineId(r);
+      // Another host's path, unless roll's proxy served it (one of the preview's own).
+      let path = own || id ? u.pathname.slice(0, 1000) : withoutCredentials(u.pathname.slice(0, 1000));
+      for (const v of values) if (v.length >= 3) for (const w of new Set([v, encodeURIComponent(v)])) if (path.includes(w)) path = path.split(w).join(mask(w));
+      const s = r.startTime;
+      const e = { k: "res", t: Math.max(0, Math.round(s)), ms: Math.max(0, Math.round(r.duration)), u: (own ? "" : u.origin) + path, i: r.entryType === "navigation" ? "navigation" : String(r.initiatorType || "other").slice(0, 32) };
+      if (id) e.r = id;
+      if (r.responseStatus > 0) e.s = r.responseStatus;
+      if (r.transferSize > 0) e.z = Math.round(r.transferSize);
+      if (r.requestStart > 0 && r.responseStart > 0) {
+        const tls = r.secureConnectionStart > 0;
+        e.p = [
+          span(r.redirectStart, r.redirectEnd, s),
+          span(r.domainLookupStart, r.domainLookupEnd, s),
+          span(r.connectStart, tls ? r.secureConnectionStart : r.connectEnd, s),
+          tls ? span(r.secureConnectionStart, r.connectEnd, s) : [0, 0],
+          span(r.requestStart, r.responseStart, s),
+          span(r.responseStart, r.responseEnd, s),
+        ];
+      }
+      const json = JSON.stringify(e);
+      const into = segs.length ? segs[segs.length - 1].res : early;
+      into.list.push({ json, n: bytes(json) + 1 });
+      into.bytes += bytes(json) + 1;
+      while (into.list.length > RES_SEG || into.bytes > RES_BYTES) {
+        into.bytes -= into.list.shift().n;
+        into.gone++;
+      }
+    }
+  };
+  let timing = null;
+  if (logs && typeof PerformanceObserver === "function")
+    try {
+      timing = new PerformanceObserver((l) => { try { heardTimed(l.getEntries()); } catch {} });
+      for (const type of ["navigation", "resource"]) try { timing.observe({ type, buffered: true }); } catch {}
+    } catch { timing = null; }
   // A field changed: how much is in it now, as dots (a password field says nothing).
   const onInput = (e) => {
     const el = e.target;
@@ -1027,6 +1124,7 @@
     setters.length = 0;
     for (const [l, f, w] of consoles) if (console[l] === w) console[l] = f;
     consoles.length = 0;
+    if (timing) timing.disconnect();
   }
   observer.observe(document, { childList: true, subtree: true, attributes: true, characterData: true });
   listen(true);
@@ -1044,10 +1142,17 @@
       if (dead || !segs.length) return null;
       try { flush(observer.takeRecords()); } catch { return null; }
       const at = now();
+      // The requests the browser timed go after the rest (roll puts them in time), with how many
+      // of them the segments' caps dropped.
       const body = (from) => {
-        const events = [];
-        for (const s of segs.slice(from)) for (const e of s.events) if (e.t >= at - PAST_MS || (e.k !== "move" && e.k !== "click")) events.push(e.json);
-        return `{"v":1,"path":${JSON.stringify(String(path).split(/[?#]/)[0])},"at":${at},"events":[${[segs[from].snap, ...events].join(",")}]}`;
+        const events = [], timed = [];
+        let gone = 0;
+        for (const s of segs.slice(from)) {
+          for (const e of s.events) if (e.t >= at - PAST_MS || (e.k !== "move" && e.k !== "click")) events.push(e.json);
+          for (const r of s.res.list) timed.push(r.json);
+          gone += s.res.gone;
+        }
+        return `{"v":1,"path":${JSON.stringify(String(path).split(/[?#]/)[0])},"at":${at},${gone ? `"res_dropped":${gone},` : ""}"events":[${[segs[from].snap, ...events, ...timed].join(",")}]}`;
       };
       for (let from = 0; from < segs.length; from++) {
         const json = body(from);

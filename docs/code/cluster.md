@@ -416,6 +416,8 @@ Add `--cluster-backend dynamodb --cluster-table roll-cluster` (with AWS credenti
   `SET search_path` need session state.
 - Every node must use the same object storage, the same `ROLL_SECRET_KEY` (sealed owner keys, and
   webhooks' and review apps' URLs and signing secrets) and the same `ROLL_ADMIN_TOKEN` (and `ROLL_CODE_TOKEN`, if set).
+  After a key rotation one node at a time (the singleton `reseal`) seals those again with the new
+  key (`src/reseal.rs`).
 
 ## Limits
 

@@ -157,6 +157,13 @@ export interface CodeInfo {
       orgs?: Record<string, { repos: "read" | "write" | "admin" | null; manages: boolean }>;
     };
   };
+  /** The admin's only: the reseal after a deployment-key rotation (docs/secrets.md, "Key rotation"). */
+  reseal?: {
+    key?: string;
+    resealed: "all" | number | null;
+    unopened?: number;
+    finished_at?: number | null;
+  };
 }
 
 export interface RepoStats extends CodeStats {
@@ -403,10 +410,23 @@ export interface Release {
   changeset: string | null;
   /** A draft's: the changeset its tag is made at when it's published (the tag doesn't exist yet). */
   target: string | null;
+  /** Its uploaded files, oldest first. */
+  assets: ReleaseAsset[];
   git: string | null;
   created_at: number;
   /** Null for a draft. */
   published_at: number | null;
+}
+
+/** A file uploaded to a release (GitHub's release assets). */
+export interface ReleaseAsset {
+  id: string;
+  name: string;
+  size: number;
+  content_type: string;
+  /** How many times it was downloaded. */
+  downloads: number;
+  created_at: number;
 }
 
 export interface NewRelease {
@@ -1359,6 +1379,8 @@ export interface InboxItem {
   subject: { kind: "change" | "work"; id: string; number: number; title: string; state: string };
   actor: { kind: "person"; user: string; name: string } | { kind: "bot"; bot: string; handle: string; owner: string };
   comment: string | null;
+  /** The person muted this pull request or issue: only a mention writes its row now. */
+  muted: boolean;
 }
 
 export interface ReviewRequest {
@@ -2215,8 +2237,15 @@ export function createCodeApi(
     applySuggestions: (change: string, threads: { thread: string; comment?: string }[]) =>
       call<{ change: Change; threads: Thread[] }>("POST", `${ch(change)}/suggestions/apply`, { threads }),
     /** The caller's inbox, newest first; `all`: done rows too; `before` and `before_id`: the last row's `cursor` and `id` (the next page). */
-    inbox: (q: { all?: boolean; done?: boolean; before?: number; before_id?: string; limit?: number } = {}) =>
-      call<InboxItem[]>("GET", `/v1/code/inbox${qs({ all: q.all ? "true" : undefined, done: q.done ? "true" : undefined, before: q.before, before_id: q.before_id, limit: q.limit })}`),
+    inbox: (q: { all?: boolean; done?: boolean; unread?: boolean; reason?: string; repo?: string; before?: number; before_id?: string; limit?: number } = {}) =>
+      call<InboxItem[]>(
+        "GET",
+        `/v1/code/inbox${qs({ all: q.all ? "true" : undefined, done: q.done ? "true" : undefined, unread: q.unread ? "true" : undefined, reason: q.reason, repo: q.repo, before: q.before, before_id: q.before_id, limit: q.limit })}`,
+      ),
+    /** Whether the signed-in person muted a pull request or issue (false for anyone else). */
+    muted: (kind: "change" | "work", id: string) => call<{ muted: boolean }>("GET", `/v1/code/${kind === "work" ? "work" : "changes"}/${enc(id)}/mute`),
+    /** Mute (`on`) or unmute a pull request or issue in the person's own inbox (GitHub's Unsubscribe): only a mention reaches them there while muted. */
+    setMuted: (kind: "change" | "work", id: string, on: boolean) => call<null>(on ? "PUT" : "DELETE", `/v1/code/${kind === "work" ? "work" : "changes"}/${enc(id)}/mute`),
     /** What people reacted on a pull request or an issue (`kind`) and on its comments, by comment id. */
     reactions: (kind: "change" | "work", id: string) =>
       call<{ subject: Reaction[]; comments: Record<string, Reaction[]> }>("GET", `/v1/code/${kind === "work" ? "work" : "changes"}/${enc(id)}/reactions`),
@@ -2228,9 +2257,13 @@ export function createCodeApi(
     /** The open issues given to the caller across the repos they read. */
     myWork: () => call<WorkItem[]>("GET", "/v1/code/me/work"),
     /** Marks the caller's rows read: `ids`, or every one up to `upto` (the newest row's `cursor` they saw). */
-    inboxRead: (mark: { ids: string[] } | { upto: number }) => call<null>("POST", "/v1/code/inbox/read", mark),
+    inboxRead: (mark: { ids: string[] } | { upto: number; unread?: boolean; reason?: string; repo?: string }) => call<null>("POST", "/v1/code/inbox/read", mark),
     /** Marks the caller's rows done: out of the list until something new happens there. */
-    inboxDone: (mark: { ids: string[] } | { upto: number }) => call<null>("POST", "/v1/code/inbox/done", mark),
+    inboxDone: (mark: { ids: string[] } | { upto: number; unread?: boolean; reason?: string; repo?: string }) => call<null>("POST", "/v1/code/inbox/done", mark),
+    /** Done rows back in the list (an undo of Done). */
+    inboxUndone: (ids: string[]) => call<null>("POST", "/v1/code/inbox/undone", { ids }),
+    /** Rows back to unread (GitHub's Mark as unread). */
+    inboxUnread: (ids: string[]) => call<null>("POST", "/v1/code/inbox/unread", { ids }),
     reviewRequests: (id: string) => call<ReviewRequest[]>("GET", `${ch(id)}/review-requests`),
     /** `@name`, `agent:name`, `app:name` or `roll`. */
     requestReview: (id: string, reviewer: string, required?: boolean) =>

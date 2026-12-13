@@ -130,6 +130,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/deploys/{{dep}}/approve"), post(approve_deploy))
         .route(&format!("{env}/deploys/{{dep}}/pin"), post(pin_deploy).delete(unpin_deploy))
         .route(&format!("{env}/deploys/{{dep}}/source"), get(deploy_source))
+        .route(&format!("{env}/function"), get(function_files))
         .route(&format!("{env}/deploys/{{dep}}/output"), get(deploy_output))
         .route(&format!("{env}/deploys/{{dep}}/rollback"), post(rollback))
         .route(&format!("{env}/views/{{name}}"), get(get_view).put(put_view).delete(delete_view))
@@ -140,6 +141,8 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/redeploy"), post(redeploy))
         .route(&format!("{env}/config/rotate"), post(rotate_config))
         .route(&format!("{env}/template/rotate"), post(rotate_template))
+        .route(&format!("{env}/template/tables"), get(template_tables))
+        .route(&format!("{env}/template/query"), post(template_query))
         .route(&format!("{env}/push"), get(push_states))
         .route(&format!("{env}/promote"), post(promote))
         .route(&format!("{env}/hook"), post(put_hook).delete(delete_hook))
@@ -765,6 +768,30 @@ async fn rotate_template(State(apps): S, Path((id, env)): Path<(String, String)>
     Ok((if rot.live { StatusCode::OK } else { StatusCode::ACCEPTED }, Json(rot)).into_response())
 }
 
+/// `GET …/template/tables`: a template database's tables (MySQL), collections (MongoDB) or
+/// queues (RabbitMQ), read in its live instance (`template_data.rs`).
+async fn template_tables(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
+    ok(apps.template_tables(&id, &env).await?)
+}
+
+/// The data tab's queries refuse (503) until they run as a read-only account (review 25).
+const QUERIES_OFF: bool = true;
+
+/// `POST …/template/query {query, limit}`: one read run in a MySQL or MongoDB template's live
+/// instance, its rows cut at the limit and 1 MiB. Rows are data: audited as
+/// `audit.template.queried` (how many came back, never the query, which can hold a value).
+async fn template_query(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
+    // Off until queries run as a read-only database account (review 25, finding 1: a comment the
+    // client and the server read differently let a query past the read-only check, as root).
+    if QUERIES_OFF {
+        return Err(Error::Unavailable("the data tab's queries are off until they run as a read-only database account; listing tables still works".into()));
+    }
+    let ask: crate::template_data::QueryAsk = serde_json::from_slice(&b).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
+    let a = apps.template_query(&id, &env, ask).await?;
+    apps.audit("template.queried", &id, &env, actor(&ext), json!({ "template": a.template, "rows": a.rows.len(), "cut": a.cut })).await;
+    ok(a)
+}
+
 /// A new credential for the link, its environments redeployed with it, the old one revoked once
 /// nothing runs with it (`rotate.rs`). 202 while a redeploy is still going.
 async fn rotate_link(State(apps): S, Path((id, kind, r)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
@@ -1308,6 +1335,11 @@ struct SourceQuery {
 
 async fn deploy_source(State(apps): S, Path((id, env, dep)): Path<(String, String, String)>, Query(q): Query<SourceQuery>) -> R {
     ok(apps.deployment_source(&id, &env, &dep, q.path.as_deref()).await?)
+}
+
+/// `GET …/function`: a function's files as its newest upload has them, for the dashboard's editor.
+async fn function_files(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
+    ok(apps.function_files(&id, &env).await?)
 }
 
 async fn deploy_output(State(apps): S, Path((id, env, dep)): Path<(String, String, String)>, Query(q): Query<SourceQuery>) -> R {

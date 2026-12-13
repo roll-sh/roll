@@ -637,6 +637,65 @@ async fn clear_webhooks_are_sealed_and_erased_and_none_is_made_without_a_key() {
     assert_eq!(left_in_files(), Vec::<String>::new(), "nor after a ping");
 }
 
+/// A rotated deployment key (docs/secrets.md, "Key rotation"): what roll code sealed with the old
+/// key (here a webhook's URL and signing secret, and a review app's) is sealed again with the new
+/// one, so the old key can go: the webhook still gets its pings at its whole URL, signed with the
+/// secret it had, and the operator reads `"resealed": "all"` in `GET /v1/code`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotated_key_reseals_what_code_keeps_so_the_previous_key_can_go() {
+    let rx = receiver().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (old_key, new_key) = (common::HARNESS_SECRET_KEY, "fake-rotated-deployment-key-0123456789");
+    let keys = |current: &str, previous: Option<&str>| {
+        Some(roll_keyring::DeploymentKeys::new(zeroize::Zeroizing::new(current.into()), previous.map(|p| zeroize::Zeroizing::new(p.into())), None).unwrap())
+    };
+    // Ends the process before the next one opens the same home.
+    async fn gone(code: std::sync::Weak<code_control::Code>) {
+        for _ in 0..500 {
+            if code.upgrade().is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the old process is still there");
+    }
+    let open = |current: &str, previous: Option<&str>| {
+        let k = keys(current, previous);
+        let code = common::open_in(dir.path(), move |c| c.review.secret_key = k);
+        App { router: code_control::api::router(code.clone()), code, dir: tempfile::tempdir().unwrap() }
+    };
+    let (hook, secret, old) = {
+        let a = open(old_key, None);
+        a.repo("acme", "api").await;
+        let created = a.ok("POST", &format!("{P}/webhooks"), Some(json!({ "url": format!("{}/rotated", rx.url) }))).await;
+        a.ok("POST", "/v1/code/owners/acme/review-apps", Some(json!({ "name": "bot", "webhook_url": "https://hooks.example.invalid/T0FAKE/rotated" }))).await;
+        assert_eq!(a.ok("GET", "/v1/code", None).await["reseal"]["resealed"], "all", "one key: nothing to reseal");
+        (created["webhook"]["id"].as_str().unwrap().to_string(), created["secret"].as_str().unwrap().to_string(), Arc::downgrade(&a.code))
+    };
+    gone(old).await;
+    // Rotated: the new key seals, the old one still opens, and the sweep moves what it sealed.
+    let rotated = {
+        let a = open(new_key, Some(old_key));
+        assert_eq!(a.ok("GET", "/v1/code", None).await["reseal"]["resealed"], 0, "not yet");
+        while a.code.reseal_page().unwrap() {}
+        while a.code.reseal_kept_page().await.unwrap() {}
+        let r = a.ok("GET", "/v1/code", None).await["reseal"].clone();
+        assert_eq!((&r["resealed"], &r["unopened"]), (&json!("all"), &json!(0)), "{r}");
+        Arc::downgrade(&a.code)
+    };
+    gone(rotated).await;
+    // The old key gone: everything still opens.
+    let a = open(new_key, None);
+    assert_eq!(a.ok("GET", "/v1/code/owners/acme/review-apps", None).await[0]["webhook_url"], json!("https://hooks.example.invalid"));
+    let ping = a.ok("POST", &format!("{P}/webhooks/{hook}/ping"), None).await;
+    a.code.start_webhooks();
+    let g = rx.wait("ping", |g| g.body["delivery"] == ping["id"]).await;
+    assert_eq!(g.path, "/hook/rotated", "delivered to the whole URL");
+    let ts: i64 = g.headers["x-roll-timestamp"].to_str().unwrap().parse().unwrap();
+    assert_eq!(g.headers["x-roll-signature-256"].to_str().unwrap(), code_control::review::apps::signature(&secret, ts, &g.raw));
+    assert_eq!(a.ok("GET", "/v1/code", None).await["reseal"]["resealed"], "all");
+}
+
 /// A delivery queued by a process that stopped before sending it goes out once the next process
 /// starts its webhooks, without waiting for an event of its own to wake the delivery worker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -927,7 +986,8 @@ fn sorted(mut k: Vec<&str>) -> Vec<&str> {
 }
 
 /// A draft release is its writers' until it's published: a reader's stream of a public repo never
-/// carries its events (saved, edited or deleted), only the published one's.
+/// carries its events (saved, edited or deleted), only the published one's, and the `push` of the
+/// tag it made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_readers_stream_never_carries_a_draft_release() {
     let a = app(Some("root"));
@@ -945,6 +1005,9 @@ async fn a_readers_stream_never_carries_a_draft_release() {
     a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v1.0.0" })), root).await;
     let got = ev.next("release").await;
     assert_eq!((got["action"].as_str(), got["release"]["tag"].as_str()), (Some("published"), Some("v1.0.0")), "{got}");
+    // The published release made its tag, said as a git push of it is; the draft made none.
+    let push = ev.next("push").await;
+    assert_eq!((push["ref"].as_str(), push["before"].is_null(), push["after"].is_string(), push["accepted"].as_bool()), (Some("refs/tags/v1.0.0"), true, true, Some(true)), "{push}");
 }
 
 /// Every event kind on `GET …/events`, with the shape docs/code/http-api.md gives it, and the
@@ -1056,7 +1119,7 @@ async fn every_event_is_the_same_on_the_stream_and_in_webhooks() {
     assert_eq!((got["action"].as_str(), &got["release"], &got["release"]["latest"]), (Some("published"), &rel, &json!(true)));
     assert_eq!(
         keys(&got["release"]),
-        sorted(vec!["id", "tag", "name", "body", "draft", "prerelease", "latest", "author", "changeset", "git", "target", "created_at", "published_at"])
+        sorted(vec!["id", "tag", "name", "body", "draft", "prerelease", "latest", "author", "changeset", "git", "target", "assets", "created_at", "published_at"])
     );
     let draft = a.ok("POST", &format!("{P}/releases"), Some(json!({ "tag": "v2.0.0", "draft": true }))).await;
     assert_eq!((ev.next("release").await["action"].as_str(), draft["latest"].as_bool()), (Some("created"), Some(false)));
@@ -1066,6 +1129,10 @@ async fn every_event_is_the_same_on_the_stream_and_in_webhooks() {
     assert_eq!((got["action"].as_str(), &got["release"], published["latest"].as_bool()), (Some("published"), &published, Some(true)));
     a.ok("PATCH", &format!("{P}/releases/{rid}"), Some(json!({ "body": "two" }))).await;
     assert_eq!(ev.next("release").await["action"], "edited");
+    // Each published release made its tag, as a git push of it would: v1.0.0, then v2.0.0 on publishing.
+    for tag in ["refs/tags/v1.0.0", "refs/tags/v2.0.0"] {
+        assert_eq!(ev.next("push").await["ref"].as_str(), Some(tag));
+    }
     assert_eq!(a.req("DELETE", &format!("{P}/releases/{rid}"), None, None).await.0, StatusCode::NO_CONTENT);
     let got = ev.next("release").await;
     assert_eq!((got["action"].as_str(), got["release"]["id"].as_str(), got["release"]["body"].as_str()), (Some("deleted"), Some(rid.as_str()), Some("two")));

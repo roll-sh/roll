@@ -710,3 +710,55 @@ async fn releases_tag_publish_and_stay_tagged() {
     let refs = a.req("GET", &format!("{p}/refs"), None, root).await.1;
     assert!(refs.as_array().unwrap().iter().any(|r| r["name"] == "refs/tags/v2.0.0"), "{refs}");
 }
+
+/// A release's files (GitHub's release assets): uploaded as a body of bytes and streamed back,
+/// counted when served; one name a release, writers only; deleting the file, or the release,
+/// takes its bytes.
+#[tokio::test]
+async fn release_assets_upload_download_and_go_with_their_release() {
+    let a = app(Some("root"));
+    let root = Some("root");
+    a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), root).await;
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "x", "visibility": "public" })), root).await;
+    let p = "/v1/code/repos/acme/x";
+    a.req("POST", &format!("{p}/land"), Some(json!({ "message": "one", "files": { "a.txt": { "content": "1" } } })), root).await;
+    let rel = a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v1.0.0" })), root).await.1;
+    let id = rel["id"].as_str().unwrap();
+    let upload = |name: &str, bytes: &'static [u8], token: Option<&str>| {
+        let mut b = Request::builder().method("POST").uri(format!("{p}/releases/{id}/assets?name={name}")).header("content-type", "application/zip");
+        if let Some(t) = token {
+            b = b.header("authorization", format!("Bearer {t}"));
+        }
+        a.send(b.body(Body::from(bytes)).unwrap())
+    };
+    let res = upload("tool-linux.zip", b"zip bytes", root).await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let asset: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert_eq!((asset["name"].as_str(), asset["size"].as_u64(), asset["content_type"].as_str()), (Some("tool-linux.zip"), Some(9), Some("application/zip")), "{asset}");
+    // A reader downloads it (anonymous, a public repo); each download counts.
+    let aid = asset["id"].as_str().unwrap();
+    let (s, bytes) = a.raw("GET", &format!("{p}/releases/{id}/assets/{aid}"), None, None).await;
+    assert_eq!((s, bytes.as_slice()), (StatusCode::OK, &b"zip bytes"[..]));
+    let shown = a.req("GET", &format!("{p}/releases/tags/v1.0.0"), None, None).await.1;
+    assert_eq!((shown["assets"][0]["name"].as_str(), shown["assets"][0]["downloads"].as_u64()), (Some("tool-linux.zip"), Some(1)), "{shown}");
+    // One name a release; only writers upload; a name with a slash is no file name.
+    assert_eq!(upload("tool-linux.zip", b"again", root).await.status(), StatusCode::CONFLICT);
+    assert_eq!(upload("other.zip", b"x", None).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(upload("a%2Fb.zip", b"x", root).await.status(), StatusCode::BAD_REQUEST);
+    // Deleted, its download is gone.
+    assert_eq!(a.req("DELETE", &format!("{p}/releases/{id}/assets/{aid}"), None, root).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(a.raw("GET", &format!("{p}/releases/{id}/assets/{aid}"), None, None).await.0, StatusCode::NOT_FOUND);
+    // Its name is free again once it's gone.
+    assert_eq!(upload("tool-linux.zip", b"new", root).await.status(), StatusCode::CREATED);
+    // A draft's files are its writers': a reader gets a 404.
+    let draft = a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v2.0.0", "draft": true })), root).await.1;
+    let did = draft["id"].as_str().unwrap().to_string();
+    let res = a.send(Request::builder().method("POST").uri(format!("{p}/releases/{did}/assets?name=secret.bin")).header("authorization", "Bearer root").body(Body::from(&b"s"[..])).unwrap()).await;
+    let secret: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert_eq!(a.raw("GET", &format!("{p}/releases/{did}/assets/{}", secret["id"].as_str().unwrap()), None, None).await.0, StatusCode::NOT_FOUND);
+    // A release deleted takes its files.
+    let res = upload("notes.txt", b"n", root).await;
+    let kept: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert_eq!(a.req("DELETE", &format!("{p}/releases/{id}"), None, root).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(a.raw("GET", &format!("{p}/releases/{id}/assets/{}", kept["id"].as_str().unwrap()), None, None).await.0, StatusCode::NOT_FOUND);
+}

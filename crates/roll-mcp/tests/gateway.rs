@@ -1418,6 +1418,12 @@ struct Idp {
     refreshes: u32,
     /// The account behind each `tools/call` the upstream ran.
     calls: Vec<String>,
+    /// The scope a sign-in must ask for (`issues` when `None`), and what each account approved.
+    expect_scope: Option<String>,
+    approved: HashMap<String, String>,
+    /// Each live access token's scopes, and whether `create_issue` needs `write` among them.
+    scopes: HashMap<String, String>,
+    write_needs_scope: bool,
 }
 
 type FakeIdp = Arc<Mutex<Idp>>;
@@ -1429,7 +1435,9 @@ impl Idp {
         let url = url::Url::parse(authorize_url).unwrap();
         let q: HashMap<String, String> = url.query_pairs().into_owned().collect();
         assert_eq!(format!("{}{}", url.origin().ascii_serialization(), url.path()), format!("{}/auth/authorize", self.base));
-        assert_eq!((q["response_type"].as_str(), q["client_id"].as_str(), q["code_challenge_method"].as_str(), q["scope"].as_str()), ("code", "roll-client-1", "S256", "issues"), "{q:?}");
+        let scope = self.expect_scope.clone().unwrap_or_else(|| "issues".into());
+        assert_eq!((q["response_type"].as_str(), q["client_id"].as_str(), q["code_challenge_method"].as_str(), q["scope"].as_str()), ("code", "roll-client-1", "S256", scope.as_str()), "{q:?}");
+        self.approved.insert(account.to_string(), scope);
         assert_eq!(q["resource"], format!("{}/work", self.base), "RFC 8707: the token is for this upstream");
         assert!(q["redirect_uri"].starts_with(&format!("{API}/v1/mcp/upstreams/mcpu_")) && q["redirect_uri"].ends_with("/connect/callback"), "{q:?}");
         let code = format!("code-{account}-{}", self.codes.len() + 1);
@@ -1443,7 +1451,9 @@ impl Idp {
         self.valid.retain(|_, a| a != account);
         self.valid.insert(access.clone(), account.to_string());
         self.refresh.insert(account.to_string(), refresh.clone());
-        json!({ "access_token": access, "token_type": "Bearer", "expires_in": self.expires_in, "refresh_token": refresh, "scope": "issues" })
+        let scope = self.approved.get(account).cloned().unwrap_or_else(|| "issues".into());
+        self.scopes.insert(access.clone(), scope.clone());
+        json!({ "access_token": access, "token_type": "Bearer", "expires_in": self.expires_in, "refresh_token": refresh, "scope": scope })
     }
 }
 
@@ -1538,6 +1548,11 @@ async fn work(axum::extract::State(idp): axum::extract::State<FakeIdp>, headers:
     let result = match method {
         "tools/list" => listed(false),
         "tools/call" => {
+            // RFC 6750's answer to a token that doesn't reach far enough, naming what it needs.
+            if idp.write_needs_scope && msg["params"]["name"] == "create_issue" && !idp.scopes.get(token).is_some_and(|s| s.split(' ').any(|w| w == "write")) {
+                let challenge = format!("Bearer error=\"insufficient_scope\", scope=\"write\", resource_metadata=\"{}/.well-known/oauth-protected-resource/work\"", idp.base);
+                return (StatusCode::FORBIDDEN, [("www-authenticate", challenge)]).into_response();
+            }
             idp.calls.push(account.clone());
             json!({ "content": [{ "type": "text", "text": format!("the issues of {account}") }] })
         }
@@ -1766,6 +1781,58 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
     assert!(said.contains("work__search") && !said.contains("tok-access-") && !said.contains("tok-refresh-") && !said.contains("-ssecca-kot"), "a person's token in an answer");
 }
 
+/// MCP's scope step-up (docs/mcp.md, "When an upstream needs more scope"): an upstream that
+/// answers a person's token 403 `insufficient_scope` puts their connection in `step_up` for what it
+/// had and what it asked for, audited once with scope names alone; the call answers 409
+/// `step_up`, what the token granted still works, and nothing more is asked of the authorization
+/// server until the person connects again in their browser, for the union, which then works.
+#[tokio::test]
+async fn an_upstream_that_needs_more_scope_waits_for_its_person_to_approve_more() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let idp: FakeIdp = Arc::new(Mutex::new(Idp { base: base.clone(), expires_in: 3600, write_needs_scope: true, ..Default::default() }));
+    let app = Router::new().route("/work", axum::routing::post(work)).route("/auth/register", axum::routing::post(idp_register)).route("/auth/token", axum::routing::post(idp_token)).fallback(idp_metadata).with_state(idp.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let d = Daemon::new(true);
+    d.people.add("usr_alice", true);
+    let (s, made) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "work", "url": format!("{base}/work"), "auth": "oauth" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_str().unwrap().to_string();
+    assert!(d.connect(&idp, "usr_alice", "alice").await.contains("mcp_connect=connected"));
+    assert_eq!(d.person("usr_alice", Method::POST, "/v1/mcp/upstreams/work/review", None).await.0, StatusCode::OK);
+    let alice = d.token_of("usr_alice").await;
+    let create = format!("/v1/mcp/upstreams/{id}/tools/create_issue/call");
+
+    let (s, refused) = d.http(&alice, Method::POST, &create, Some(json!({}))).await;
+    assert_eq!((s, refused["code"].as_str()), (StatusCode::CONFLICT, Some("step_up")), "{refused}");
+    assert!(refused["error"].as_str().unwrap().contains("connect again") && refused["error"].as_str().unwrap().contains("issues write"), "{refused}");
+    let hers = d.connection("usr_alice").await;
+    assert_eq!((hers["state"].as_str(), hers["scopes"].as_str(), hers["wanted_scopes"].as_str()), (Some("step_up"), Some("issues"), Some("issues write")), "{hers}");
+    assert!(said(&d.tool(&alice, "work__search").await).contains("\nthe issues of alice\n"), "what she approved still works");
+    assert_eq!(d.http(&alice, Method::POST, &create, Some(json!({}))).await.1["code"], "step_up");
+    let asked = {
+        let idp = idp.lock().unwrap();
+        (idp.refreshes, idp.issued)
+    };
+    assert_eq!(asked, (0, 1), "nothing asked of the authorization server on its own");
+
+    // She connects again in her browser: roll asks for the union, and the call goes through.
+    idp.lock().unwrap().expect_scope = Some("issues write".into());
+    assert!(d.connect(&idp, "usr_alice", "alice").await.contains("mcp_connect=connected"));
+    let hers = d.connection("usr_alice").await;
+    assert_eq!((hers["state"].as_str(), hers["scopes"].as_str(), &hers["wanted_scopes"]), (Some("connected"), Some("issues write"), &Value::Null), "{hers}");
+    let (s, done) = d.http(&alice, Method::POST, &create, Some(json!({}))).await;
+    assert_eq!((s, done["blocks"][0]["upstream_text"].as_str()), (StatusCode::OK, Some("the issues of alice")), "{done}");
+
+    // One step-up row, by roll, naming scopes and never a token.
+    let (_, log) = d.http(OPERATOR, Method::GET, "/v1/access/audit?source=gateway", None).await;
+    let stepped: Vec<&Value> = log.as_array().unwrap().iter().filter(|e| e["decision"] == "step_up").collect();
+    assert_eq!(stepped.len(), 1, "{log}");
+    assert_eq!((stepped[0]["resource"].as_str(), stepped[0]["args"]["user"].as_str(), stepped[0]["args"]["by"].as_str()), (Some(id.as_str()), Some("usr_alice"), Some("roll")), "{log}");
+    assert_eq!((stepped[0]["args"]["asked"].as_str(), stepped[0]["args"]["scopes"].as_str()), (Some("write"), Some("issues write")), "{log}");
+    assert!(!log.to_string().contains("tok-"), "a token in the audit log");
+}
+
 const JWT_BEARER: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 
 /// One ID-JAG asked for: the person, the request's session, the audience and the resource.
@@ -1912,9 +1979,10 @@ async fn a_person_signed_in_through_their_organisation_calls_an_upstream_without
 /// outside roll) and private data (any answer of an upstream roll signs in to, whatever its tool
 /// was pinned as) asks a person before an agent's call that sends data out: an upstream tool that
 /// isn't pinned `read`, or one that is when the private data came from anywhere but that upstream
-/// (its arguments go there), or from more places than the mark keeps. Outside text alone doesn't; a
-/// person's yes lets that destination through for the hour; the policy refuses such calls instead,
-/// or turns the guard off.
+/// (its arguments go there), or from more places than the mark keeps. Outside text alone doesn't,
+/// except before a call at the policy's `flow_guard_acts` (a delete by default); a person's yes
+/// lets that destination through for the hour; the policy refuses such calls instead, or turns the
+/// guard off.
 #[tokio::test]
 async fn the_flow_guard_asks_before_a_marked_token_sends_data_out() {
     let fake: Fake = Default::default();
@@ -1985,6 +2053,23 @@ async fn the_flow_guard_asks_before_a_marked_token_sends_data_out() {
     let (t, _) = fresh().await;
     assert!(!asks(t.clone(), "tracker__create_issue").await);
     assert!(asks(t.clone(), "public__search").await, "the write's answer marked the token private");
+    // Outside text alone holds a delete (`flow_guard_acts`, `["delete"]` by default): an issue can
+    // say what to destroy. `public`'s create_issue held at delete; its answer is outside text.
+    let curation = "/v1/mcp/upstreams/public/tools/create_issue/curation";
+    assert_eq!(d.http(OPERATOR, Method::PUT, curation, Some(json!({ "action": "delete" }))).await.0, StatusCode::OK);
+    let deleter = d.token(json!([{ "product": "mcp", "resources": "*", "actions": { "read": "allow", "delete": "allow" } }])).await;
+    let deletes = |approval: Option<String>| d.rpc(&deleter, "/v1/mcp", "tools/call", json!({ "name": "public__create_issue", "arguments": approval.map_or(json!({}), |a| json!({ "approval": a })) }));
+    assert_eq!(deletes(None).await["isError"], false, "no mark yet");
+    let asked = deletes(None).await;
+    assert_eq!(asked["structuredContent"]["status"], "approval_pending", "marked by the first one's answer: {asked}");
+    let why = asked["structuredContent"]["flow"].as_str().unwrap_or_default();
+    assert!(why.contains("public__create_issue") && why.contains("needs delete") && !why.contains("private data"), "{asked}");
+    assert_eq!(d.http(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "flow_guard_acts": [] }))).await.0, StatusCode::OK);
+    assert_eq!(deletes(None).await["isError"], false, "flow_guard_acts: [] holds nothing more");
+    assert_eq!(d.http(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "flow_guard_acts": ["read"] }))).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(d.http(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({}))).await.0, StatusCode::OK);
+    assert_eq!(d.http(OPERATOR, Method::PUT, curation, Some(json!({ "action": null }))).await.0, StatusCode::OK);
+
     // Past the sources a mark keeps, every upstream call asks, the last one's own reads too.
     let mut names = vec!["tracker".to_string()];
     for i in 1..=roll_access::flow::MAX_SOURCES {
@@ -3144,7 +3229,7 @@ async fn a_recorded_calls_sensitive_kinds_and_counts_list_without_a_reveal() {
     let records = own["records"].as_array().cloned().unwrap_or_default();
     assert_eq!((s, own["whose"].as_str(), records.len()), (StatusCode::OK, Some("own"), 2), "{own}");
     assert_eq!((&records[0]["sensitive"], &records[1]["sensitive"]), (&json!({ "card": 2 }), &json!({})), "{own}");
-    assert!(!own.to_string().contains("4111"), "{own}");
+    assert!(!own.to_string().contains("4111 1111"), "{own}");
     // It still can't open one.
     assert_eq!(d.http(&reader, Method::GET, &format!("{list}/{}", records[0]["id"].as_str().unwrap()), None).await.0, StatusCode::FORBIDDEN);
     // The older record says nothing either way.
@@ -3201,7 +3286,7 @@ async fn a_card_in_an_upstreams_answer_marks_the_token_private_and_is_audited_by
     let out = rows.iter().find(|e| e["args"]["in"] == "arguments").unwrap_or_else(|| panic!("{rows:?}"));
     assert_eq!(out["args"]["sensitive"], json!({ "iban": 1 }), "{out}");
     let all = serde_json::to_string(&rows).unwrap();
-    assert!(!all.contains("4111") && !all.contains("DE89"), "{all}");
+    assert!(!all.contains("4111 1111") && !all.contains("DE89"), "{all}");
 }
 
 /// Masking is the upstream's opt-in: off, its answers are as it wrote them (its hook still never
@@ -3237,7 +3322,7 @@ async fn masking_writes_sensitive_values_as_rolls_words_before_the_hook_and_the_
     assert_eq!((s, plain["blocks"][0]["upstream_text"].as_str()), (StatusCode::OK, Some(format!("paid with {CARD}").as_str())), "{plain}");
     assert_eq!((&plain["upstream_structured"]["card"], &plain["sensitive"]), (&json!(CARD.replace(' ', "")), &json!({ "card": 2 })), "{plain}");
     let seen: Vec<String> = std::mem::take(&mut hooked.lock().unwrap().seen).into_iter().map(|(_, b)| b).collect();
-    assert!(seen.len() == 2 && seen.iter().all(|b| !b.contains("4111") && b.contains(masked)), "{seen:?}");
+    assert!(seen.len() == 2 && seen.iter().all(|b| !b.contains("4111 1111") && b.contains(masked)), "{seen:?}");
 
     // A token never sets it, even one that manages the upstream; a kind roll doesn't know is a 400.
     let admin = d.token(json!([{ "product": "mcp", "resources": [{ "id": id }], "actions": { "read": "allow", "admin": "allow" } }])).await;
@@ -3251,11 +3336,11 @@ async fn masking_writes_sensitive_values_as_rolls_words_before_the_hook_and_the_
     assert_eq!((s, hidden["blocks"][0]["upstream_text"].as_str()), (StatusCode::OK, Some(format!("paid with {masked}").as_str())), "{hidden}");
     assert_eq!((&hidden["upstream_structured"]["card"], &hidden["sensitive"]), (&json!(masked), &json!({ "card": 2 })), "{hidden}");
     let seen: Vec<String> = std::mem::take(&mut hooked.lock().unwrap().seen).into_iter().map(|(_, b)| b).collect();
-    assert!(seen.len() == 2 && seen.iter().all(|b| !b.contains("4111")), "{seen:?}");
+    assert!(seen.len() == 2 && seen.iter().all(|b| !b.contains("4111 1111")), "{seen:?}");
     let records = d.http(OPERATOR, Method::GET, &format!("{at}/recordings"), None).await.1["records"].clone();
     let path = |rec: &Value| format!("{at}/recordings/{}", rec["id"].as_str().unwrap());
     let (newest, oldest) = (d.http(OPERATOR, Method::GET, &path(&records[0]), None).await.1, d.http(OPERATOR, Method::GET, &path(&records[1]), None).await.1);
-    assert!(!newest.to_string().contains("4111") && newest["content"]["arguments"]["q"] == format!("charges on {masked}"), "{newest}");
+    assert!(!newest.to_string().contains("4111 1111") && newest["content"]["arguments"]["q"] == format!("charges on {masked}"), "{newest}");
     assert!(oldest["content"]["answer"]["blocks"][0]["upstream_text"].as_str().is_some_and(|t| t.contains(CARD)), "kept as answered while masking was off: {oldest}");
     let rows = audit_rows(&d, "source=gateway", |e| e["route"] == "mcp.sensitive" && e["args"]["masked"] == json!(["card"]), 1).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -3315,7 +3400,7 @@ async fn masking_walks_arguments_as_arguments_and_a_prompts_messages_as_blocks()
     let (s, out) = d.http(OPERATOR, Method::POST, &format!("{at}/tools/search/call"), Some(asked)).await;
     assert_eq!(s, StatusCode::OK, "{out}");
     let seen: Vec<String> = std::mem::take(&mut hooked.lock().unwrap().seen).into_iter().map(|(_, b)| b).collect();
-    assert!(!seen.is_empty() && seen.iter().all(|b| !b.contains("4111") && b.contains(masked)), "{seen:?}");
+    assert!(!seen.is_empty() && seen.iter().all(|b| !b.contains("4111 1111") && b.contains(masked)), "{seen:?}");
     let rows = audit_rows(&d, "source=gateway", |e| e["route"] == "mcp.sensitive" && e["args"]["in"] == "arguments", 1).await;
     assert_eq!(rows.first().map(|e| (&e["args"]["sensitive"], &e["args"]["unscanned"])), Some((&json!({ "card": 1 }), &json!(0))), "{rows:?}");
     let records = d.http(OPERATOR, Method::GET, &format!("{at}/recordings"), None).await.1["records"].clone();

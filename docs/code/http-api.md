@@ -30,6 +30,15 @@ GET /v1/code → {storage, git_url /* the base of clone URLs: the web app's addr
                                            with the request's X-Roll-Agent / X-Roll-User; null when anonymous or invalid */}}}
                 The caller is whoever the request's Bearer token is; the dashboard checks a token with it, and
                 compares `reviewer` with a thread's or review's author to know which are the viewer's.
+                To the admin (the operator's token, an admin's session; never a scoped token) also
+                reseal: {key /* the current deployment key's id: a hash, never the key */,
+                         resealed: "all" | number | null, unopened: number, finished_at: number | null}:
+                after a key rotation (docs/secrets.md, "Key rotation") what roll code keeps sealed is
+                sealed again with the new key (`src/reseal.rs`): its database's, and what the sandbox
+                backend keeps outside it (Fargate's kept envs in S3); "all" once a pass under the current
+                key finished over both with every value opened, so roll code no longer needs the previous
+                key; else how many it sealed again so far. `unopened`: values no key opens (a key dropped too soon).
+                null without ROLL_SECRET_KEY.
 
 GET /v1/code/names/{owner}/{repo} → same shape, for a repo name within an owner
 GET /v1/code/names/{name} → {name, available: bool, reason: null | "taken" | "reserved" | "invalid", message: string | null}
@@ -301,7 +310,7 @@ its downloads are the archives of its tag (`/archive/{tag}.zip`, `.tar.gz`). Any
 repo reads published releases; its writers also read drafts, and make, change and delete releases
 (a bot never does: `403 bot_release`, as it pushes no tag). Deleting a release keeps its tag. A
 draft makes no tag: it remembers where (`target`) and makes it when it's published, so a draft
-announces nothing. MCP: `list_releases`, `create_release`.
+announces nothing. A tag a release makes (or takes back) is a `push` event, as a git push of it is. MCP: `list_releases`, `create_release`.
 
 ```
 GET    /releases?before=&limit= → Release[] newest first (made); drafts for writers only; `before` the
@@ -318,12 +327,25 @@ PATCH  /releases/{id} {name?, body?, draft?, prerelease?} → Release (writers);
        it (`published_at`) and makes its tag at its `target` when the tag still doesn't exist; making
        one a draft again undates it. Read and written in one transaction: 404 for a release deleted
        meanwhile
-DELETE /releases/{id} → 204 (writers): the release, never its tag
+DELETE /releases/{id} → 204 (writers): the release and its files, never its tag
+POST   /releases/{id}/assets?name= <the file's bytes> → 201 Asset (writers, never a bot): a file of the release
+       (GitHub's release assets), streamed to object storage as it comes, its `Content-Type` kept (else
+       application/octet-stream); 400 for a name with `/`, `\`, a control character or past 255; 409
+       `asset_exists` for a name the release has; 413 `asset_too_large` past 2 GiB, `repo_assets_full` past 10 GiB of
+       the repo's release files together; 422 `too_many_assets` past 100 (each checked again as it's stored); 429 past
+       the caller's stream slots (an upload takes one); a download's `Content-Disposition` carries `filename*` (UTF-8)
+GET    /releases/{id}/assets/{asset} → the file (a download: `Content-Disposition`; a draft's only for writers);
+       each one served counts in `downloads`. A file's row comes before its bytes ('uploading', holding its name and
+       its place in the limits) and goes after them ('deleting'); one left so an hour (a dropped upload, a crash) is
+       swept with its object at the repo's next upload, so no object outlives its row
+DELETE /releases/{id}/assets/{asset} → 204 (writers, never a bot)
 
+Asset = {id /* ras_… */, name, size, content_type, downloads, created_at}
 Release = {id /* rel_… */, tag, name /* the tag when it has no title */, body /* markdown */, draft,
            prerelease, latest: bool, author: {name, display_name} | null /* who made it */,
            changeset: string | null /* its tag's now; null once the tag is gone, or a draft's before it's made */,
            git: sha | null, target: string | null /* a draft's: where its tag is made when published */,
+           assets: Asset[] /* oldest first */,
            created_at, published_at: number | null /* null for a draft */}
 ```
 
@@ -783,16 +805,18 @@ POST  /v1/code/changes/{id}/suggestions/apply {threads: (string | {thread, comme
 POST  /v1/code/threads/{id}/apply {comment?} → {change: Change, thread: Thread}
       writers; applies the comment's (default: the latest) suggestion as a new revision and resolves the thread.
       409 when its lines changed since (outdated, or for an older revision); 422 without a suggestion or on the old side
-GET   /v1/code/inbox?all=&done=&before=&before_id=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "landed" | "closed" | "failed", read: bool, done: bool,
+GET   /v1/code/inbox?all=&done=&unread=&reason=&repo=&before=&before_id=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "landed" | "closed" | "failed", read: bool, done: bool,
       updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work", id, number, title, state}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
-      comment: string | null}]
+      comment: string | null, muted: bool}]
       a signed-in person's inbox (GitHub's Notifications): one row per pull request or issue, written with what caused it
       (a comment @mentioning them; a comment on a pull request or issue they opened, where they commented before, or on an
       issue assigned to them; roll's own
       comments on a pull request's diff, to the thread's people and whoever opened it (a host's synced ones aren't); an issue
       assigned to them by someone else; a pull request they opened landing, closing, or a check of it turning to failure,
       `actor` roll), back unread with the newest cause. Newest first, `limit` 1-100 (50); `before` and `before_id`:
-      the last row's `cursor` and `id` (the next page; rows of one millisecond are never skipped); `all=true` keeps done rows, `done=true` lists only them. A mention
+      the last row's `cursor` and `id` (the next page; rows of one millisecond are never skipped); `unread=true` only
+      unread rows, `reason` only rows of these reasons (comma-separated; 400 for another word), `repo` only one repo's
+      (`owner/name`, one the caller reads: 404 otherwise); `all=true` keeps done rows, `done=true` lists only them. A mention
       reaches only people who read the repo when it's written, a reply never overwrites an unread mention, issue
       given to them or failed check, and a pull request's outcome never reaches the person who did it (closing their
       own) nor comes twice (closing a closed one). Only rows in repos the caller
@@ -807,8 +831,15 @@ GET   /v1/code/me/changes → Change[]    a signed-in person's open pull request
       100 at most (GitHub's Pull requests page); anyone else (an agent's or the operator's token) has none ([])
 GET   /v1/code/me/work → WorkItem[]    the same for the open issues assigned to them (open, claimed or in review; Linear's
       My issues)
+GET|PUT|DELETE /v1/code/{changes|work}/{id}/mute → {muted} | 204    a person's own mute of a pull request or issue (GitHub's
+      Unsubscribe): while muted only a mention of them writes their row there; their row stays as it was. Readers of the
+      repo; anyone else (an agent's token) gets `{muted: false}` and 403 on a write
 GET   /v1/code/inbox/count → {unread}    the same rows, unread and not done
-POST  /v1/code/inbox/read {ids?: string[], upto?: number} · /done {…} → 204    the caller's rows: `ids` (at most 200), or
+POST  /v1/code/inbox/undone {ids: string[]} → 204    done rows back in the list (an undo of Done; at most 200)
+POST  /v1/code/inbox/unread {ids: string[]} → 204    the caller's rows back to unread (GitHub's Mark as unread; at
+      most 200; done rows stay done)
+POST  /v1/code/inbox/read {ids?: string[], upto?: number, unread?, reason?, repo?} · /done {…} → 204    without
+      `ids`, only the rows the list's same filters show    the caller's rows: `ids` (at most 200), or
       without them every row up to `upto` (the newest `cursor` they saw; none: all of them); done marks read too and leaves the list until something new happens there; ids that
       aren't the caller's change nothing. 403 for a caller with no inbox
 GET   /v1/code/review-requests → [{repo: "owner/name", change, number, title, required, requested_at}]    what waits on the caller's review (GitHub's review-requested:@me): open changes asking the person (an agent token: its agent) about their current head, newest request first, 100 at most, only in repos the caller reads; nobody else waits on anything ([])

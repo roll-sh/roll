@@ -4,7 +4,7 @@ import { ArrowLeft, GitBranch, RotateCcw } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { Suspense, useCallback, useEffect, useState } from "react";
 import { Link } from "@/components/link";
-import { formatCount } from "@/lib/redis-api";
+import { formatCount } from "@/lib/format-count";
 import { formatBytes } from "@/lib/roll-api";
 import {
   agoMs,

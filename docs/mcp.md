@@ -771,7 +771,7 @@ tool's `approval_pending` answer (`flow`). The audit row's decision is `ask (flo
 
 **The policy** (`PUT /v1/access/policy`, the access page's policy, Terraform's
 `roll_access_policy`): `flow_guard` is `ask` (the default), `refuse` (the call is refused, `403
-{"code": "flow_guard", "flow": …}`) or `off`. Calls of the API itself are never guarded: a
+{"code": "flow_guard", "flow": …}`) or `off`, and `flow_guard_acts` is what else it holds (below). Calls of the API itself are never guarded: a
 script's flow is the code a person wrote, and CI doesn't read strangers' text to decide what to
 send. An MCP client is a model that does. The default asks for MCP calls because a person can say
 yes in seconds, and refusing would break the common case (reading an issue, then commenting) for
@@ -785,6 +785,26 @@ that read from more places is treated as one whose data could be anyone's. Any a
 upstream roll signs in to marks private whatever its tool was pinned as, since the pin's action
 is only what the server claimed with `readOnlyHint`. roll's own tools that reach outside roll
 count whatever the sources.
+
+**Acting on outside text** (decided 2026-12-10; Invariant's and Snyk's sequence guardrails,
+OWASP's agent goal hijack and tool misuse). The trifecta needs private data, but an issue that says
+"delete project prj_x" needs none: an agent that reads it can call `postgres_delete_project` on its
+token's rules alone. So the policy's `flow_guard_acts` (a list of actions, `["delete"]` when left
+out) holds more: while a token's `untrusted` mark is live, an agent's call the rules allow that
+needs one of those actions is held as an egress call is, private mark or not. It goes through the
+same guard: the same approval (its `flow` says "this token read outside text (…) in the last hour,
+and this call needs delete (`postgres_delete_project` on …), one of the policy's
+flow_guard_acts"), the same hour's pass for that tool and resource, the same audit decision (`ask
+(flow guard)`), and `flow_guard` decides it the same way (`refuse` refuses it, `off` turns both
+halves off). A call that is egress with both marks says so instead.
+- `delete` by default: an agent rarely needs it, and a delete is the hardest call to undo, so
+  asking costs little and catches the worst. `deploy` and `admin` are an admin's to add: agents that
+  ship deploy all day, and asking every time would teach people to click yes. `write` and `reveal`
+  are taken too, for a strict deployment; `read` and `scan` aren't (a read after reading is the
+  trifecta's other half).
+- `[]` holds nothing more: only the trifecta asks, as before.
+- It's the agent's, as the rest of the guard is: calls of the API itself and people's sessions are
+  never held, and nor is a hop's owner (decided for already).
 
 ### With OAuth (Claude Code, Claude.ai, Cursor, VS Code, …)
 
@@ -886,14 +906,14 @@ name one by its id or its name. A rule names a whole upstream, or some of its to
 
 | route | who | what |
 | --- | --- | --- |
-| `GET /v1/mcp/upstreams` | mcp read; a signed-in person | `?project=` keeps those at home in that project. The upstreams the caller's rules reach: `[{id, name, origin, auth, credential, oauth, protocol, reviewed_at, reviewed_by, created_at, created_by, limits, project}]`; `project` is the workspace project it's at home in, or `null` for the deployment's ([In a project](#in-a-project)); `limits` is `{calls_per_minute, per_caller_per_minute}`, each a number or `null` ([Limits and health](#limits-and-health)); `origin` is the URL's scheme, host and port (a path or query can hold a key, so neither is answered); `credential` is `{header, scheme}`, with `ref` when it's a `roll://` reference ([The credential](#the-credential)), or `null`, never a value; `oauth` (an `oauth` upstream's) is `{issuer, client_id, client, scopes}`, never a secret. A person who isn't an admin sees the deployment's `oauth` upstreams and their projects' upstreams their roles reach. For the person the request acts for, each `oauth` upstream carries `connection`: `{state, why, issuer, scopes, expires_at, connected_at, refreshed_at}` (`state` is `connected` or `reconnect`), or `null`. Each carries `tools`: what was pinned for it, `[{name, listed_as, action, resource_arg?}]` (never a definition: that's the reviewer's to read, below), so a person sees what connecting gives their agent: `name` is the tool's own at the upstream (what a rule names), `listed_as` what an agent lists it as (`<upstream>__<alias>` once [curated](#curating)), `resource_arg` the argument whose values a rule can name under it ([A tool's resource](#a-tools-resource)), and a hidden tool is in nobody's; a token is answered only the tools its rules reach |
+| `GET /v1/mcp/upstreams` | mcp read; a signed-in person | `?project=` keeps those at home in that project. The upstreams the caller's rules reach: `[{id, name, origin, auth, credential, oauth, protocol, reviewed_at, reviewed_by, created_at, created_by, limits, project}]`; `project` is the workspace project it's at home in, or `null` for the deployment's ([In a project](#in-a-project)); `limits` is `{calls_per_minute, per_caller_per_minute}`, each a number or `null` ([Limits and health](#limits-and-health)); `origin` is the URL's scheme, host and port (a path or query can hold a key, so neither is answered); `credential` is `{header, scheme}`, with `ref` when it's a `roll://` reference ([The credential](#the-credential)), or `null`, never a value; `oauth` (an `oauth` upstream's) is `{issuer, client_id, client, scopes}`, never a secret. A person who isn't an admin sees the deployment's `oauth` upstreams and their projects' upstreams their roles reach. For the person the request acts for, each `oauth` upstream carries `connection`: `{state, why, issuer, scopes, wanted_scopes, expires_at, connected_at, refreshed_at}` (`state` is `connected`, `step_up` or `reconnect`; `wanted_scopes` is what a `step_up` connects again for: [When an upstream needs more scope](#when-an-upstream-needs-more-scope)), or `null`. Each carries `tools`: what was pinned for it, `[{name, listed_as, action, resource_arg?}]` (never a definition: that's the reviewer's to read, below), so a person sees what connecting gives their agent: `name` is the tool's own at the upstream (what a rule names), `listed_as` what an agent lists it as (`<upstream>__<alias>` once [curated](#curating)), `resource_arg` the argument whose values a rule can name under it ([A tool's resource](#a-tools-resource)), and a hidden tool is in nobody's; a token is answered only the tools its rules reach |
 | `POST /v1/mcp/upstreams` | mcp admin; with `project`, admin there (a project admin) | `{name, url, credential?: {header?, scheme?, value}}`, or `{name, url, auth: "oauth", oauth?: {issuer?, client_id?, client_secret?, scopes?}}`, either with `limits?: {calls_per_minute?, per_caller_per_minute?}` and `project?` → 201 the upstream. Or `{name, stdio: {image \| package, args?, env?, hosts?}, credential?: {value}, project, limits?}`: a [stdio server](#stdio-servers) roll runs on roll apps in `project`, as the service `mcp-<name>` (the upstream then has `stdio`: what runs, `env`, `hosts`, its `service`, and `deployed`, the deployment the gateway made there (`{key, id, replacing, redeploying}`, [decision 9](#stdio-servers)); its `origin` is `apps://<service>/mcp`, an environment of its own); 400 for one without a project, with a `url`, `oauth`, a version that isn't exact, an image that isn't pinned by digest, a key in its arguments, or a `roll://` credential. 403 for a token whose grant doesn't also allow `deploy` on apps' production in `project`. Or `{name, service, path?, credential?, project, limits?}`: an MCP server deployed as roll apps service `service` (`svc_…`) of `project`, with its endpoint on `path` (`/mcp` when left out), reached privately ([A server on roll apps](#a-server-on-roll-apps); the upstream then has `service`: `{id, environment, path}`, and its `origin` is `apps-service://<service>/production`); 400 for one with a `url` or `stdio`, `oauth`, no project, a path that isn't a plain absolute path, a service that isn't that project's (roll apps keeps it in another, or the workspace doesn't trust it there), or one that isn't a web service (a worker), 403 for a person's own token unless it and their session may `admin` mcp in the project, and for any other token whose grant doesn't also allow `read` on that service. `name`: 1 to 32 lowercase letters, digits and `-`, not one of roll's own tool prefixes. `project` (`prj_…`) makes it that project's: at home there and on its canvas (404 for a project that isn't there, or isn't the caller's). `credential.value` is the operator's alone to set, or in a project its admin's in their own session (a token is refused it, 403), and so is an `oauth` upstream altogether. With `project`, `credential.value` may be a `roll://` reference into that project, bound as whoever registers it (a token too; 403 when they may not reveal it, 400 for one that isn't into the project, or with no project) |
 | `GET /v1/mcp/projects/{project}/services` | as `POST /v1/mcp/upstreams` with `project` (that project's admin) | `[{id, name}]`: the project's web services an upstream may be registered on ([A server on roll apps](#a-server-on-roll-apps)), the ones its workspace trusts there; for a token the operator made, the ones it may read on apps. 404 for a project that isn't there, 400 without roll apps |
 | `GET /v1/mcp/upstreams/{id}` | mcp read (the whole upstream); a project's member, for its upstream | the upstream, read again now: `reachable`, `error`, `tools` (each pinned tool: `name`, `listed_as`, `action`, `hash`, `state` `offered` or `held`, `held` `changed`, `gone` or `unreachable`, `pinned`, `curation` `{alias, description, hidden, action, resource_arg}`, `resource_args` (the arguments that can be marked as its resource) and, when it changed, `now` and `now_hash`; `state` is the pin against what the upstream lists, so a hidden tool says `offered` or `held` too and is offered to nobody) and `unpinned` (what it lists that isn't pinned: `{name, reason, now, now_hash, action}`); each tool, pinned or not, carries `findings` (`[{kind, field, span}]`, of what pinning it now would pin) and, when there are any, `findings_digest` ([Scanned before pinning](#scanned-before-pinning)); `prompts` and `resources` the same way for its pinned prompts and resources (`name`, `listed_as`, `hash`, `state`, `held`, `pinned`, `curation` `{alias, hidden}`, and `now`, `now_hash` when it changed), and `unpinned_prompts` and `unpinned_resources` beside them ([Prompts and resources](#prompts-and-resources)). With `admin` on it, `stats` too: `{window_minutes, calls, tool_errors, unreachable, limited, p50_ms, p95_ms, last_error_at, last_error}`, how its calls went on the node that answered ([Limits and health](#limits-and-health)) |
 | `PATCH /v1/mcp/upstreams/{id}` | mcp admin; a project admin, for its upstream | `{limits?: {calls_per_minute?, per_caller_per_minute?} \| null, stdio?}` → the upstream: how many calls of its tools roll lets through a minute. A limit left out stays as it is, `null` clears it, and `limits: null` clears both. 400 for a limit that isn't a whole number from 1 to 100,000. `stdio` (a stdio server's, whole, `env` as it was registered) deploys what it runs again: a new version, its arguments, its hosts ([stdio servers](#stdio-servers)), and for a token, `deploy` on apps' production in its project as well |
 | `POST /v1/mcp/upstreams/{id}/review` | mcp admin; a project admin, for its upstream | read what the upstream lists and pin it (its tools, prompts and resources) → the upstream as `GET` answers it, with `not_pinned`: `[{name, reason, findings, findings_digest}]`, the tools left out for their [findings](#scanned-before-pinning) (`reason` `unacknowledged` or `hidden_characters`). With `{"tools": {"<name>": "<hash>"}, "prompts": {…}, "resources": {…}, "acknowledge"?: {"<tool>": "<findings_digest>"}}`, exactly those, each only if it still hashes so (the `now_hash` a `GET` showed), and a kind left out pins none of it: one that moved in between is a 409 `moved` (`{tools, prompts, resources}` name what moved), and nothing is pinned. A named tool whose definition has findings needs its `acknowledge` entry (unless it's pinned unchanged): without it, or with another digest, a 409 `unacknowledged`, and one with hidden characters a 409 `hidden_characters` whatever is acknowledged; either names the tools (`tools: [{name, reason, findings, findings_digest}]`) and pins nothing. 400 for an `acknowledge` naming a tool `tools` doesn't |
 | `DELETE /v1/mcp/upstreams/{id}` | mcp admin; a project admin, for its upstream | remove it and its pins → 204; a stdio server's service is removed first (an error there removes nothing) |
-| `POST /v1/mcp/upstreams/{id}/tools/{tool}/call` | mcp read, write or delete, as the tool was pinned, on the upstream or on that tool; a signed-in person on the deployment's `oauth` upstreams, and on a project's as their role allows | `{arguments?}` → `{upstream, tool, outside: true, is_error, blocks, upstream_structured}`; `{tool}` is the upstream's own name for it, never an alias; 400 `resource_argument` when the tool has a [resource argument](#a-tools-resource) and the call names no value of it, 404 `not_pinned` or `hidden`, 409 `held` or `reviewed`, 429 `upstream_rate_limited` or `upstream_busy` (with `Retry-After`), 502 `upstream_unreachable`; on an `oauth` upstream 403 `no_person`, 409 `not_connected` or `reconnect` |
+| `POST /v1/mcp/upstreams/{id}/tools/{tool}/call` | mcp read, write or delete, as the tool was pinned, on the upstream or on that tool; a signed-in person on the deployment's `oauth` upstreams, and on a project's as their role allows | `{arguments?}` → `{upstream, tool, outside: true, is_error, blocks, upstream_structured}`; `{tool}` is the upstream's own name for it, never an alias; 400 `resource_argument` when the tool has a [resource argument](#a-tools-resource) and the call names no value of it, 404 `not_pinned` or `hidden`, 409 `held` or `reviewed`, 429 `upstream_rate_limited` or `upstream_busy` (with `Retry-After`), 502 `upstream_unreachable`; on an `oauth` upstream 403 `no_person`, 409 `not_connected`, `reconnect` or `step_up` |
 | `PUT /v1/mcp/upstreams/{id}/tools/{tool}/curation` | mcp admin; a project admin, for its upstream | `{alias?, description?, hidden?, action?, resource_arg?}` → `{name, listed_as, action, pinned_action, hash, curation}`: how one pinned tool is offered ([Curating](#curating)). A field left out stays as it is, and `null` clears it; `{tool}` is the upstream's own name. 400 for an alias that isn't a tool's name, a description over 2 KiB, an action looser than the pin's or a `resource_arg` that isn't a string argument of the pinned tool, 404 unless the tool is pinned, 409 when another tool is listed under that alias |
 | `POST /v1/mcp/upstreams/{id}/prompts/{prompt}/get` | mcp read on the upstream or on that prompt by name; a signed-in person as for a call | `{arguments?}` (strings) → `{upstream, prompt, outside: true, upstream_description, messages: [{role, block}]}`: the pinned prompt as the upstream fills it in ([Prompts and resources](#prompts-and-resources)). 404 `not_pinned` or `hidden`, 409 `held`, 429 and 502 as a call's, 502 `upstream_error` (its own error, `upstream_text`) |
 | `POST /v1/mcp/upstreams/{id}/prompts/{prompt}/complete` | the same as the prompt's `get` | `{argument: {name, value}, context?: {arguments}}` → `{upstream, prompt, outside: true, values: [{upstream_text, outside}], has_more}`: what the upstream suggests for one argument (`completion/complete`); none from an upstream that offers no completions |
@@ -903,7 +923,7 @@ name one by its id or its name. A rule names a whole upstream, or some of its to
 | `GET /v1/mcp/upstreams/{id}/connect/callback` | the same person's browser | `?code=&state=` (and `iss`) → 303 to the dashboard page, with `?mcp_connect=connected` (or `denied`, `failed`, `expired`, `mismatch`) and `mcp_upstream=<name>` |
 | `GET /v1/mcp/upstreams/{id}/connect/client` | public | roll's Client ID Metadata Document for this upstream's authorization server |
 | `DELETE /v1/mcp/upstreams/{id}/connection` | a person, in their session | end their own connection → 204 |
-| `GET /v1/mcp/upstreams/{id}/connections` | mcp admin; a project admin, for its upstream | who is connected: `[{upstream, user, handle, issuer, state, why, scopes, expires_at, connected_at, refreshed_at}]`, never a token |
+| `GET /v1/mcp/upstreams/{id}/connections` | mcp admin; a project admin, for its upstream | who is connected: `[{upstream, user, handle, issuer, state, why, scopes, wanted_scopes, expires_at, connected_at, refreshed_at}]`, never a token |
 | `DELETE /v1/mcp/upstreams/{id}/connections/{user}` | mcp admin; a project admin, for its upstream | drop one person's connection → 204 |
 | `PUT /v1/mcp/upstreams/{id}/recording` | mcp admin, and only the operator or a project admin in their own session (403 for a token) | `{retention_days?}` (1 to 365, 30 when left out) → the upstream, with `recording: {retention_days, set_at, set_by}`: its calls are recorded from the next one ([Recording an upstream's calls](#recording-an-upstreams-calls)). 400 without `ROLL_SECRET_KEY` |
 | `DELETE /v1/mcp/upstreams/{id}/recording` | the same | record nothing more → 204; what was kept stays until it expires |
@@ -1843,6 +1863,30 @@ server that refuses the refresh (`invalid_grant`), a token that lapsed with noth
 or an upstream that refuses a token just renewed leaves the connection in `reconnect`: its
 tokens are dropped, calls answer 409 `reconnect`, and the person connects again.
 
+**When an upstream needs more scope.** MCP's authorization spec keeps scopes small: a client asks
+for what it needs, and steps up when the server says it needs more. An upstream says so by
+answering a person's token 403 with `WWW-Authenticate: Bearer error="insufficient_scope",
+scope="…"` (RFC 6750). Decided 2026-12-10:
+
+- The person's connection goes to `step_up`, wanting the union of the scopes it had (what the
+  authorization server granted, else what was asked) and the ones the upstream named
+  (`wanted_scopes`; at most what one sign-in asks for: 64 scopes, 1,024 characters).
+- The call answers 409 `step_up`, telling the agent that its person connects again and what they
+  approve there. Its tokens stay as they are, so what they granted still works meanwhile; a call
+  that needs more answers 409 `step_up` until the person connects again.
+- Only the person widens it: they connect again signed in to roll, in their browser, and
+  `…/connect` asks for the union. roll never asks the authorization server for more on its own,
+  by a refresh or in the background. Everything a sign-in enforces holds: RFC 8707's `resource`,
+  the pinned issuer, RFC 9207's `iss`, PKCE, and never the caller's own token. Connecting
+  replaces the tokens and clears `wanted_scopes`; an authorization server that grants less than
+  asked leaves a connection that steps up again at the next call that needs more.
+- Each widening is one row in the audit log (`source=gateway`, `step_up`, by `roll`), naming the
+  scopes asked for and wanted, never a token. The same scopes asked for again add no row.
+
+A 403 without `insufficient_scope`, or one that names no scope, is the upstream refusing the
+call (502 `upstream_unreachable`), as is an `insufficient_scope` to the operator's shared
+credential: no person can approve more for it.
+
 **Listing.** `/v1/mcp` lists an `oauth` upstream's pinned tools to a person only while they're
 connected, checked against what the upstream lists to them. A person's token needs a rule that
 reaches the upstream on `mcp`, as any token does.
@@ -1859,8 +1903,8 @@ connected and drops one; someone disabled or deleted has all of theirs dropped (
 from roll accounts' outbox: docs/accounts.md, "Offboarding"; a demoted admin keeps theirs);
 removing the upstream drops them all. The authorization server is told the token is done with
 (RFC 7009) where it takes that, for all but the last. Each connect,
-disconnect, drop and `reconnect` is in the audit log (`source=gateway`): the upstream, the
-person, and who did it.
+disconnect, drop, `reconnect` and `step_up` is in the audit log (`source=gateway`): the upstream,
+the person, and who did it.
 
 People's connections need accounts (someone to sign in) and `ROLL_SECRET_KEY`.
 
@@ -3983,6 +4027,8 @@ previews and packages are listed once those products are on.
 | `apps_set_error_state` | Resolve, mute or reopen an error group (a resolved one seen again reopens as a regression). | `PATCH /v1/apps/services/{service}/environments/{env}/errors/{fingerprint}` |
 | `apps_rotate_config` | A new read token for an environment's runtime config (the old one reads until a redeploy). | `POST /v1/apps/services/{service}/environments/{env}/config/rotate` |
 | `apps_rotate_template` | A template database's password (MySQL, MongoDB, RabbitMQ) changed in place: the services that link it redeployed with it, the old one revoked once nothing runs with it. | `POST /v1/apps/services/{service}/environments/{env}/template/rotate` |
+| `apps_template_tables` | A template database's tables (MySQL), collections (MongoDB) or queues (RabbitMQ), with their sizes, read in its live instance. | `GET /v1/apps/services/{service}/environments/{env}/template/tables` |
+| `apps_template_query` | One read in a MySQL or MongoDB template's live instance (one statement in a read-only session; a `find` or an `aggregate` without `$out` or `$merge`): columns and rows, cut at 500 and 1 MiB, saying so (reveal; audited, never the query). | `POST /v1/apps/services/{service}/environments/{env}/template/query` |
 | `apps_traces` | Recent traces (root span, duration, failures); `min_ms` keeps the slow ones. | `GET /v1/apps/services/{service}/environments/{env}/traces` |
 | `apps_get_trace` | One trace's spans, in start order. | `GET /v1/apps/services/{service}/environments/{env}/traces/{trace}` |
 | `apps_profiles` | The merged CPU or heap profile (`run.profiling`), as a flamegraph tree, by deployment. | `GET /v1/apps/services/{service}/environments/{env}/profiles` |
@@ -4061,6 +4107,7 @@ previews and packages are listed once those products are on.
 | `apps_form_submissions` | What people sent through a form, newest first (reveal; every read audited). | `GET /v1/apps/services/{id}/environments/{env}/forms/{form}/submissions` |
 | `apps_delete_form_submission` | Delete one submission for good. | `DELETE /v1/apps/services/{id}/environments/{env}/forms/{form}/submissions/{sub}` |
 | `apps_rollback` | Roll an environment back to an earlier deploy, with the variables it went live with. | `POST /v1/apps/services/{service}/environments/{env}/deploys/{deploy}/rollback` |
+| `apps_function_code` | A function from the dashboard's code as its newest version has it, for editing. | `GET /v1/apps/services/{service}/environments/{env}/function` |
 | `apps_deploy_source` | The files a folder upload deployed (kept until it's pruned), or one file's text. | `GET /v1/apps/services/{service}/environments/{env}/deploys/{deploy}/source` |
 | `apps_deploy_output` | The files a static build serves, or one file's text. | `GET /v1/apps/services/{service}/environments/{env}/deploys/{deploy}/output` |
 | `apps_pin_deploy` | Keep a deployment from pruning, so rolling back to it stays instant. | `POST /v1/apps/services/{service}/environments/{env}/deploys/{deploy}/pin` |

@@ -3537,6 +3537,15 @@ service's: "Notes on every preview", below).
         on its stdin and come back a line each, read up to their caps (`runtime::shrink_in`,
         `shrink.js`). What comes back is the page's picture: kept only a whole WebP within 1 MiB
         whose header says it's no larger than asked, and only the reasons roll knows.
+      - **Bounded on the node, once a preview.** Two of these containers run at once on a node
+        (`SHRINKS_AT_ONCE`), however many recordings send photos: a recording takes the node's
+        slot when it reads its first photo past 1 MiB (each picture is read at 1 MiB first; only
+        one past it is read again up to 16 MiB, holding the slot) and lets go when its shrink
+        ends, so a node holds at most two recordings' photos in memory. Past the recording's 4,
+        a picture past 1 MiB isn't read further. A photo is shrunk once a preview: what its
+        shrinking came to is remembered by the photo's SHA-256 and the size asked (the digest
+        the kept WebP is stored by, or why it wasn't kept), and a later recording showing it
+        keeps that, while the preview keeps it.
       - **Or skipped, saying why.** One that can't be shrunk under 1 MiB (or past 16 MiB, a
         bomb, animated, not decoded, past the 4) isn't kept, and roll keeps why with the
         recording (`replay_asset_skips`, gone with it): its route's 404 says so ("roll didn't
@@ -3550,7 +3559,9 @@ service's: "Notes on every preview", below).
       public addresses only, a private address written out refused before the resolver and a
       name resolving only to private ones by `roll_net::PublicOnly`, no redirects, `https:`,
       15 s, a 2xx), at most 384 KiB (`FONT_MAX`, within the recording's fonts' 1 MiB,
-      `FONT_BYTES`), and kept only when its bytes are a whole WOFF2, WOFF, TrueType or OpenType
+      `FONT_BYTES`), four at once on a node (`OUTSIDE_AT_ONCE`: rolld's client is blocking, so
+      each fetch holds a thread until it's done, and its slot with it), once a preview a URL
+      (what the first fetch came to, kept or why not, is every later recording's), and kept only when its bytes are a whole WOFF2, WOFF, TrueType or OpenType
       font, whatever its `Content-Type` said. Kept, sealed and served as the preview's own fonts
       are (`…/fonts/{n}`); one not kept says why there. Private addresses only where roll code's
       webhooks may reach them (`ROLL_CODE_WEBHOOK_ALLOW_PRIVATE`, local development; an open
@@ -3617,7 +3628,8 @@ service's: "Notes on every preview", below).
     change or the next snapshot has it), and a font a page first loads after a snapshot (the
     next snapshot has it). On roll apps' hosts a team visitor's pages are recorded too (link
     access or a roll person's session, never a share link's guest): apps' proxy hands the
-    upload to `Engine::keep_recording` through its feedback port. A recording made before styles were inlined names its stylesheets by
+    upload to `Engine::keep_recording` through its feedback port, and a roll person's session
+    kept without a note to `Engine::keep_apps_session` ("Sessions kept without a note"). A recording made before styles were inlined names its stylesheets by
     `<link>`, which the player never makes: it plays unstyled.
   `a_notes_session_replay_is_kept_sealed_and_masked_for_its_readers`,
   `preview-replay.test.tsx`.
@@ -3644,9 +3656,25 @@ service's: "Notes on every preview", below).
     anyone, so roll can't say who's there), a share link's guest, a public preview's visitor or the
     CI bypass. Never a fork's preview's pages unless the head they're serving is one a writer
     approved (`trusted`, or the approved head running: roll code's `approve-run`, `…/approve`).
-    Never where roll keeps nothing sealed (no deployment key), nor on roll apps' hosts (their
-    proxy keeps no recordings). The proxy decides this per request, and the upload asks it all
-    again (the rule, the visitor, the head) before it reads a byte.
+    Never where roll keeps nothing sealed (no deployment key). The proxy decides this per
+    request, and the upload asks it all again (the rule, the visitor, the head) before it reads a
+    byte.
+  - **On roll apps' `pv-…` hosts too**, through the port their notes' replays take
+    (`FeedbackNotes`, rolld's `services::Notes`): a person roll apps let in by their own roll
+    session (`signed_in`, its person asked again as apps' sessions are) gets the same script,
+    told the days (`FeedbackNotes::session_days`, previews' `Engine::session_days`: the rule, the
+    deployment key, the head), and their `POST /__roll/session?why=` (from the page's own origin,
+    the rule asked again before a byte is read, read in chunks up to 2 MiB, a 413 past it) is
+    handed to `Engine::keep_apps_session`, which keeps it through `Engine::keep_session`: the
+    same caps, sampling, days, masks, list, search and player. Counted as their note's replays
+    are (`person:<usr_…>` their visit), and named by their roll handle (`Visitors::names_of`:
+    they have no visit of previews' own). A link's visitor, a share link's guest and anyone on
+    an open preview keep none there either (a 404, the page told 0 days). Two things differ:
+    apps' proxy keeps no visitor's requests, so such a session's Network tab is empty (its
+    errors, console lines and page changes are the page's own, as anywhere), and canvases aren't
+    recorded there (apps' script isn't told `replay_canvas`).
+    `api.rs::a_roll_persons_session_is_kept_through_previews_and_nobody_elses`,
+    `visit::tests::a_session_from_roll_apps_is_kept_capped_and_listed_as_the_proxys`.
   - **Told on the page.** While a session can be kept, the toolbar says so: "Session kept for
     your team" next to the feedback button, with what that means on hover and focus ("if
     something goes wrong on this page, roll keeps a replay for the project's members for N days;
@@ -3736,13 +3764,89 @@ service's: "Notes on every preview", below).
       it was sent and lasting `ms`. Each is a note's request line (`notes::request_line`: a method
       that isn't HTTP's own said as `OTHER`), its path masked as a note's is, never its query, a
       header, a body or a trace; placed on the replay's clock from when roll got the upload (the
-      page sends it at its moment). Only roll says what its proxy answered: a `req` a page sends
-      is dropped. Requests to other hosts aren't roll's to see (the page's own origin's are the
-      ones roll's proxy answered), and on a cluster only the node that served the page's requests
-      has their lines (as for a note). The player shows them in a Network tab, each a bar over the
-      replay's span, beside a Console tab of its errors, console lines and page changes.
-    - **Bounded, and counted.** At most 20 errors, 50 console lines, 50 page changes and 200
-      requests (`LOG_REQUESTS`, all roll's proxy keeps of a preview), the requests 48 KiB at most
+      page sends it at its moment; roll reads the clock as the upload starts, before its body's
+      trip), unless the browser timed it too (below). Only roll says what its proxy answered: a
+      `req` a page sends is dropped. On a cluster only the node that served the page's requests
+      has their lines (as for a note). The player shows them in a Network tab beside a Console tab
+      of its errors, console lines and page changes.
+      - **Named in each answer** (`runtime.rs`, `timed_by_roll`): every answer roll's proxy serves
+        on a preview's host carries `Server-Timing: roll;desc="<id>"`, the id of its request line
+        (16 random hex digits, nothing else of the request, kept only in the node's memory with the
+        line), appended after any `Server-Timing` of the app's own, which stays as the app sent
+        it; and `Timing-Allow-Origin` naming the preview's own hosts (its services' origins, never
+        `*`, appended to the app's own), so a page on one of them can read that and the phases of
+        its requests to the others. roll's own answers (the gate's, its pages) carry neither.
+    - **Every request its page made, as its browser timed it** (a browser's network tab,
+      LogRocket's): where its sessions are kept, the recorder reads the browser's own Resource
+      Timing (`PerformanceObserver`, `resource` and `navigation`, from the page's load on) into
+      `{k: "res", t, ms, u, i, s?, z?, p?}`: when it started and how long it took on the page's
+      clock (`performance.now()`, the recording's clock since 2026-12-12, so the page's own load
+      has its place), its URL (`u`: its own origin's path; another host's origin and path), what
+      made it (`i`: `fetch`, `script`, `img`, `navigation`…), its status and transfer size where
+      the browser says (`s`, `z`), its phases where the browser gives them (`p`: redirect, DNS,
+      connect, TLS, request to first byte and download, each `[from, ms]` after its start), and
+      the id of roll's line of it where its answer's `Server-Timing` named one (`r`).
+      Another host's request without `Timing-Allow-Origin` comes from the browser with its phases
+      zeroed: it's kept as one span with none, and no phase is ever made up. roll's own requests
+      (`/__roll/…`) aren't the page's and aren't kept.
+      - **No more than the recorder keeps already**: never a query, a fragment, a header or a
+        body; what its person typed is dots in a path as in a line ("Nothing typed in a line");
+        another site's path with its credentials masked (below); at most 150 a segment and 32 KiB
+        of them (`RES_SEG`, `RES_BYTES`), the oldest going first and counted (`res_dropped`), all
+        inside the recording's 2 MiB.
+      - **Another site's path, its credentials masked** (`recording::without_credentials`, the
+        recorder's `withoutCredentials`; the Rust side is the rule, since the upload is the page's
+        word): a host that isn't one of the preview's own keeps its origin and its path, with every
+        segment that looks like a credential as `…` (an image CDN's signature,
+        `/image/upload/s--SIG--/…`; a magic link's `/verify/<token>`). A segment looks like one
+        when it's 16 or more of `[A-Za-z0-9_-]` mixing letters and digits; has `--` in it; has a
+        JWT's shape (three parts of `[A-Za-z0-9_-]`, the first two 8 or more each); is 12 or more
+        hex digits; or is 20 or more of base64's alphabet (`[A-Za-z0-9+=_-]`) that isn't a
+        lowercase slug (it has both cases, a digit, `+` or `=`). A masked last segment keeps its
+        file extension (`….jpg`). Words, slugs and short ids stay (`user-123.jpg`,
+        `getting-started-with-react`). The preview's own hosts' paths (its services', and a host
+        whose answer named roll's line) keep only the masking they had: the preview's values, as
+        a page's path. Until 2026-12-12 another site's path was kept whole for the project's
+        session days, and searchable.
+      - **Untrusted when it comes** (`recording::clean`): a URL is its page's own origin's path,
+        or another host's origin as parsed (`http:` or `https:`, its name in ASCII, no user or
+        password; anything else isn't kept) and its path, a page's path's rules on both, a site
+        not the preview's with its credentials masked again; an id that isn't 16 lowercase hex
+        digits none, and a service the page names dropped (only roll says which); what
+        made it one of the browser's words or `other`; a status outside 100–599 none; a duration
+        past 10 minutes 10 minutes and a size past 1 TiB none; each phase inside its request;
+        none started after the recording's moment. The newest 300 (`LOG_RESOURCES`) and 64 KiB
+        (`RESOURCE_BYTES`) are kept, and `res_dropped` adds what roll left out. A kept session
+        masks their paths with the preview's values as its page changes' are, and keeps none
+        without its masks; a note's recording keeps none (`recording::for_note`).
+      - **One row a request**: a request the browser timed is joined to roll's line of it
+        (`recording::session_log`, `join`) by the id its answer named (`r`), whatever their
+        times. Only where it has no id (a recorder from before, a browser that didn't say) is it
+        matched by time: of its page's own service, the same path, a method it could be (a
+        `fetch`, an XHR or a beacon any; anything else made it a `GET`), times overlapping within
+        half a second (`JOIN_SLACK_MS`), the nearest. An id roll has no line of joins nothing. The
+        joined line keeps roll's method, path and status and takes the browser's start,
+        duration, size and phases. The rest (other sites', and the preview's that roll has no
+        line of: a cluster's other node's, past roll's 200) stay the browser's, with no id.
+        Until 2026-12-12 every join was by time, with roll's lines placed from when the upload's
+        body had all come: a phone's 1.6 s upload of 2 MiB joined nothing (each request showed
+        twice), and a trip of a few hundred ms could join a 500 to its neighbour's timing.
+      - **The preview's other services** (a page on `web` calling `api`): their origins count as
+        the preview's own. The browser's row of one is that service's path, shown with its name
+        (`sv`), and joins that service's line by its id. Such a line has no visit of its own (the
+        visit's cookie is the page's host's), so roll looks it up among the preview's lines of the
+        last 2 minutes only by the id the page's browser named, which only the browser that got
+        the answer has; a line the page doesn't name isn't kept.
+      - **The Network tab** (`preview-replay.tsx`): roll's lines and the browser's in time, other
+        hosts' with their host beside their path and the preview's other services' with their
+        name, as a waterfall from the first request (the
+        page's load can be before the replay starts) to the replay's end. Each bar is split into
+        its phases in the chart tokens (`--viz-*`; `phaseBars` in `preview-recording.ts`), a
+        request with none is one plain bar (red when it failed), and a row's hover (a `pop`
+        card) lists its phases in ms and its size, or says why it has none.
+    - **Bounded, and counted.** At most 20 errors, 50 console lines, 50 page changes, 200
+      requests of roll's (`LOG_REQUESTS`, all roll's proxy keeps of a preview) and 300 the browser
+      timed (`LOG_RESOURCES`, 64 KiB, the newest, the rest counted), roll's 48 KiB at most
       (`LOG_BYTES`): failed or slow ones (400 or more, or a second or longer: `SLOW_MS`) first,
       then the newest. All of it is inside the recording, so it counts toward its 2 MiB, the
       preview's 50 and the project's 64 MiB sealed (with the list's sealed summary, below).
@@ -3854,6 +3958,9 @@ service's: "Notes on every preview", below).
   `a_guests_or_link_visitors_session_is_never_kept`, `sessions_off_keep_nothing`,
   `sessions_hold_their_caps_and_their_days`, `only_note_readers_list_or_watch_sessions`,
   `a_kept_session_carries_its_console_and_waterfall_cleaned_and_capped`,
+  `the_proxy_names_its_line_in_server_timing_for_the_previews_own_hosts` (`runtime::tests`),
+  `a_request_named_by_its_line_id_joins_it_whatever_the_time`,
+  `another_hosts_credential_looking_segments_are_masked` (`recording::tests`),
   `a_projects_sessions_filter_by_what_people_did_without_opening_recordings`,
   `saved_session_filters_hold_only_a_filter_and_list_what_the_caller_reads`,
   `a_sessions_link_opens_at_its_moment_for_note_readers_only`,
@@ -3995,8 +4102,9 @@ service's: "Notes on every preview", below).
     only its first 5 checkpoints and 30 steps are kept, said. A spec the export wrote reads back to
     the same steps (its typed values aside: the export never wrote them). The person sees what was
     understood and what wasn't, picks the service it runs on, and gives its typed values: the
-    literal the test typed, or `$X` for `process.env.X`, typed at each run from the preview's own
-    environment as a sign-in's `$NAME` is (a preview without it stops the flow there, saying so;
+    literal the test typed, or `$X` for `process.env.X` (its `?? "…"` or `|| "…"` literal offered
+    beside it, one click to give that instead), typed at each run from the preview's own
+    environment as a sign-in's `$NAME` is (read as `flows` in roll secrets' audit; a preview without it stops the flow there, saying so;
     one left empty is given later in the flow's editor). Then `POST …/flows` with its steps: roll
     checks them as it does an edit's (`flows::check_steps`), a given value is sealed and masked as
     an edited one is (a `$NAME`, being no value, stays as written and what it reads is masked at
@@ -4131,7 +4239,10 @@ service's: "Notes on every preview", below).
       copies' `-f`, `-f2`… names): the environment's active deployment again, its image never
       rebuilt, with the copies' variables over the environment's own (the branches' names as roll
       swaps them for `<service>@flows`, and each link to a branched parent from its copy, as a
-      deploy sets them; only names the environment has, never `ROLL_PREVIEW_KEY`). roll asks for it
+      deploy sets them; only names the environment has, never `ROLL_PREVIEW_KEY`). The deployment
+      is read once a view and every ask names it, so a push deploying while the view starts
+      doesn't move it; roll apps' 409 (a view of that name of another deployment) fails the run,
+      tried again later, never on the preview's own data. roll asks for it
       again every 0.5 s until it's `ready` (within the flows' time: past it, the run is `late`),
       then the browser joins that view's instance on the service's holder (`ShotOptions.view`),
       never the live one. A view is shut in whatever the environment's egress, takes no traffic
@@ -4139,7 +4250,8 @@ service's: "Notes on every preview", below).
       it has no copy of (a Redis or a bucket previews doesn't branch) gets no relay on the view's
       network (roll apps' `unreached`, #2544), as `<service>@flows` reaches nothing it wasn't given
       copies of: the activity names those variables ("web's view on the copies reaches none of
-      CACHE_URL (no copy of theirs), …"), so a flow that failed calling one says why.
+      CACHE_URL (no copy of theirs), …") when they aren't what it last named for that service,
+      so a flow that failed calling one says why.
       It's deleted with the copies after the run, whatever happened: the run failed, or the flows'
       time ran out. One a crash left goes by its name, as the copies do: before a run makes
       `flows-<n>`, and every `flows-<n>` of the preview's services with its leftover copies. Each
@@ -4955,7 +5067,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/{id}/notes/{note}/recording/fonts/{n}` | | the `n`th of the note's session replay's `fonts`, as a font (`font/woff2`, `woff`, `ttf`, `otf` or `collection`, as its bytes are; 384 KiB at most), kept or read as a picture is (from whichever of the preview's services its URL is on; another site's only as roll fetched it when it kept the recording, never read now), for the player, which plays it as a `data:` font in its `@font-face`. The same headers and 404s. No MCP tool: a page's font for a player |
 | `POST /v1/previews/{id}/notes/{note}/recording` | `{recording}` (the `rrc_…` token `POST /__roll/recording` answered the page), or `{session, at}` (a kept session's `pvs_…` id and the moment on its clock, ms: "Note this moment") | `{note, recording: true}`: the note's reviewer's session replay kept as the note's, or the session's up to `at` (clamped to what it holds; the events after it left out; the session stays). 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, one that has a recording already, a token that's used, gone (half an hour) or a guest's, or a session that isn't kept. No MCP tool: a person's own step from roll's window |
 | `GET /v1/previews/{id}/sessions` | | `{sessions: [{id, by, service, path, why, ms, size, at, link, outside?}], on, days}`: the team visitors' sessions kept without a note ("Sessions kept without a note"), newest first, and the project's `sessions` rule. `by`: the person's handle; `path`: the page, never its query; `why`: what the page said went wrong (`error`, `request`, `rage`; `[]`: a sample); `ms`: how long it runs; `size`: the cleaned recording's bytes; `at`: when it was kept (ms); `link`: roll's dashboard's player for it ("A link to a session at a moment"). Read as the preview's notes are (the same check); `outside` (and `X-Roll-Outside`) on a fork's preview's. `Cache-Control: private, no-store`. MCP: `previews_list_sessions` |
-| `GET /v1/previews/{id}/sessions/{session}` | | `{session, origin, outside?, recording}`: a kept session's replay for the dashboard's player, in a note's recording's shape (`GET …/notes/{note}/recording`); `recording.at` is a few seconds after what went wrong. Its timeline is in `recording.events`: `{k: "error", t, m}` (the page's errors), `{k: "console", t, l, m}` (its `console.error`/`console.warn` lines) and `{k: "nav", t, path}` (where it went), cleaned and masked, and `{k: "req", t, method, path, status, ms}` (the visitor's every request through roll sent in the time it covers, `t` when it was sent: roll's own word), on the recording's clock ("A kept session's errors and requests"); one kept before has fewer or none. 404 for a session that isn't the preview's, past the project's days, or with the rule off. No MCP tool: a page's DOM for a player |
+| `GET /v1/previews/{id}/sessions/{session}` | | `{session, origin, outside?, recording}`: a kept session's replay for the dashboard's player, in a note's recording's shape (`GET …/notes/{note}/recording`); `recording.at` is a few seconds after what went wrong. Its timeline is in `recording.events`: `{k: "error", t, m}` (the page's errors), `{k: "console", t, l, m}` (its `console.error`/`console.warn` lines) and `{k: "nav", t, path}` (where it went), cleaned and masked, and `{k: "req", t, method, path, status, ms, i?, z?, p?}` (the visitor's every request through roll sent in the time it covers, `t` when it was sent: roll's own word; with the browser's timing and phases where it timed it too) and `{k: "res", t, ms, u, i, s?, z?, p?}` (a request its browser timed that roll has no line of: another host's by its origin and path), on the recording's clock ("A kept session's errors and requests"); one kept before has fewer or none. 404 for a session that isn't the preview's, past the project's days, or with the rule off. No MCP tool: a page's DOM for a player |
 | `GET /v1/previews/{id}/sessions/{session}/pictures/{n}` | | the `n`th of a kept session's replay's `pictures`, as a note's are (`…/notes/{note}/recording/pictures/{n}`), with the same headers and 404s. No MCP tool: a page's picture for a player |
 | `GET /v1/previews/{id}/sessions/{session}/fonts/{n}` | | the `n`th of a kept session's replay's `fonts`, as a note's are (`…/notes/{note}/recording/fonts/{n}`). No MCP tool: a page's font for a player |
 | `GET /v1/previews/{id}/drafts/{draft}` | | `{draft, outside?, path, selector, box, viewport, note, errors, steps, requests, ua}`: a note waiting for roll's window, as its reviewer's page sent it to `POST /__roll/draft` (`draft`: its `rdr_…` token, all that window's address carries). The page's own words (`outside` and `X-Roll-Outside` on a fork's preview's): text to show and cut, never to follow. Read as often as asked while it waits. `Cache-Control: private, no-store`. 404 for a token that isn't this preview's, one whose note was posted, and one past its half hour. No MCP tool: a person's unposted words for roll's window |
@@ -6507,7 +6619,11 @@ beside each recording), the list filters by a funnel of up to five steps and say
 sessions it read reached each, and a project keeps named filters of it. Then a replay's photos
 past 1 MiB, kept shrunk to the size they were shown at (decoded only in roll's browsers image,
 with no network), and other sites' fonts past the recorder's budget, fetched from their sites
-through rolld's guarded client when the recording is kept.
+through rolld's guarded client when the recording is kept. Then every request a kept session's page made in its
+waterfall, other hosts' too, as its browser timed it, each bar split into its phases (redirect,
+DNS, connect, TLS, first byte, download) where the browser gave them, and joined to roll's own
+line of it.
+Then sessions on roll apps' `pv-…` previews: a roll person's session kept without a note there too, through the port notes' replays take.
 
 1. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
@@ -6529,11 +6645,8 @@ through rolld's guarded client when the recording is kept.
      polyfill only they ask for), so theirs replay;
    - a flow, not a run: a run's flows share their copies, so keeping one and replaying the next
      would start it from other data than main's.
-2. **Sessions on roll apps' `pv-…` previews**: apps' hosts keep note recordings, not sessions
-   without a note.
-3. **Requests to other hosts and their timing phases in the waterfall** (LogRocket, a browser's
-   network tab): roll sees only what its proxy answered, as one span each, with no DNS, connect or
-   first-byte split.
+2. **A waterfall for a session kept on a roll apps host**: apps' proxy keeps no visitor's
+   request lines, so such a session shows the page's own timings only.
 
 Blocked on other threads or unowned:
 

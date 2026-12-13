@@ -368,6 +368,7 @@ dependencies = [
  "parking_lot",
  "percent-encoding",
  "pg-storage",
+ "quick-xml",
  "rcgen",
  "reqwest",
  "roll-auth",
@@ -2183,6 +2184,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "tokio-util",
  "toml",
  "tower",
  "tower-http 0.7.1",
@@ -2316,6 +2318,7 @@ dependencies = [
  "toml",
  "tower",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -8615,6 +8618,7 @@ dependencies = [
  "tower",
  "tracing",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
@@ -8672,6 +8676,9 @@ dependencies = [
 name = "roll-keyring"
 version = "0.1.0"
 dependencies = [
+ "code-sql",
+ "serde",
+ "serde_json",
  "zeroize",
 ]
 

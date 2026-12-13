@@ -5,8 +5,9 @@
 //! It streams as it's built: a blocking task walks the tree, reads each blob and writes the archive
 //! into a small channel the response reads, so a large repo never sits in memory. A tree past
 //! [`MAX_FILES`] or [`MAX_BYTES`] is a 413 before anything is read (clone it instead). Pushed trees
-//! are hostile: a path with an empty, `.` or `..` part is left out, submodules have no files here,
-//! and a symlink is a symlink entry (never followed).
+//! are hostile: a path with an empty, `.` or `..` part, a `\` or NUL, or a drive letter (`C:`) is
+//! left out (an extractor on Windows reads them as directories), a path the tree repeats is there
+//! once, submodules have no files here, and a symlink is a symlink entry (never followed).
 //!
 //! Each archive holds a blocking thread while it's built, so they're bounded: at most
 //! [`MAX_BUILDING`] at once on a node, and each takes one of its caller's stream slots (the event
@@ -65,9 +66,16 @@ fn parse(spec: &str) -> Option<(&str, Format)> {
     spec.strip_suffix(".tar.gz").map(|rev| (rev, Format::TarGz))
 }
 
-/// A path an archive may hold: relative, no empty, `.` or `..` part.
+/// Whether a folder `path` sits in is itself one of the archive's files or symlinks.
+fn under_a_leaf(path: &str, leaves: &std::collections::HashSet<String>) -> bool {
+    path.match_indices('/').any(|(at, _)| leaves.contains(&path[..at]))
+}
+
+/// A path an archive may hold: relative, no empty, `.` or `..` part, no `\` or NUL (Windows'
+/// separator, a C string's end), and no drive letter to start it.
 fn safe(path: &str) -> bool {
-    !path.is_empty() && path.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
+    let drive = path.as_bytes().get(1) == Some(&b':') && path.as_bytes()[0].is_ascii_alphabetic();
+    !path.is_empty() && !drive && !path.contains(['\\', '\0']) && path.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
 }
 
 async fn archive(State(code): S, caller: Caller, parts: axum::http::request::Parts, Path((owner, repo, spec)): Path<(String, String, String)>) -> Result<Response> {
@@ -152,6 +160,13 @@ fn list(store: &code_store::Store, repo: &str, cs: &ChangesetId) -> Result<Vec<I
         ));
     }
     items.sort_by(|a, b| a.path.cmp(&b.path));
+    // A pushed tree can repeat a name: each path once (a zip refuses a second entry of a name).
+    items.dedup_by(|a, b| a.path == b.path);
+    // Nothing under a file or a symlink: a tree holding `a` as a symlink and `a/x` too would let an
+    // extractor that follows the link write `x` outside its folder (`Store::materialize` refuses
+    // the same tree).
+    let leaves: std::collections::HashSet<String> = items.iter().map(|i| i.path.clone()).collect();
+    items.retain(|i| !under_a_leaf(&i.path, &leaves));
     Ok(items)
 }
 
@@ -222,6 +237,31 @@ impl Write for Chunks {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) => Err(std::io::Error::other("the download was closed")),
             Err(_) => Err(std::io::Error::other("the download stalled")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{safe, under_a_leaf};
+
+    /// A symlink `a` and a file `a/x` from one hostile tree: `a/x` stays out, so no extractor
+    /// writes through the link.
+    #[test]
+    fn nothing_under_a_file_or_symlink() {
+        let leaves = ["a", "b/c", "a/x", "b/c/d", "e/f"].iter().map(|s| s.to_string()).collect();
+        let kept: Vec<&str> = ["a", "b/c", "a/x", "b/c/d", "e/f"].into_iter().filter(|p| !under_a_leaf(p, &leaves)).collect();
+        assert_eq!(kept, ["a", "b/c", "e/f"]);
+    }
+
+    /// What an extractor could write outside its folder, or read as one, stays out.
+    #[test]
+    fn hostile_paths_stay_out() {
+        for ok in ["a.txt", "src/lib.rs", "a/b.c/d", ".github/x.yml", "C"] {
+            assert!(safe(ok), "{ok}");
+        }
+        for bad in ["", "/a", "a//b", "a/./b", "../x", "a/..", "..\\..\\x", "a\\b", "C:\\x", "c:x", "a\0b"] {
+            assert!(!safe(bad), "{bad:?}");
         }
     }
 }

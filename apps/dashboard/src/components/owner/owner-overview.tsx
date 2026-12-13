@@ -13,7 +13,7 @@ import { PAGE } from "@/components/repo/public-header";
 import type { Owner, OwnerProfile, Repo } from "@/lib/code-api";
 import { firstLine } from "@/lib/code-names";
 import { filterRepos, mergesDaily, topRepos } from "@/lib/owner-page";
-import { formatCount } from "@/lib/redis-api";
+import { formatCount } from "@/lib/format-count";
 import type { OwnerLanding } from "@/lib/repo-read";
 import { ago } from "@/lib/time";
 import { useViewer } from "@/lib/viewer";

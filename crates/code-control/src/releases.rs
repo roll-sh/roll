@@ -36,6 +36,25 @@ CREATE TABLE IF NOT EXISTS releases (
     UNIQUE (repo_id, tag)
 );
 CREATE INDEX IF NOT EXISTS releases_repo ON releases (repo_id, created_ms);
+-- A release's uploaded files (GitHub's release assets): the bytes are one object under
+-- `object_key`, never rewritten; `downloads` counts the ones served. `created_ms` in unix
+-- milliseconds. `state`: 'uploading' (the row comes first and holds the name and the limits while
+-- the bytes come), 'ready' (shown and served), 'deleting' (its object goes, then the row): a row
+-- left 'uploading' or 'deleting' an hour is swept with its object, so no object outlives its row.
+CREATE TABLE IF NOT EXISTS release_assets (
+    id TEXT PRIMARY KEY,
+    release_id TEXT NOT NULL,
+    repo_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    content_type TEXT NOT NULL,
+    object_key TEXT NOT NULL,
+    uploaded_by TEXT,
+    downloads INTEGER NOT NULL DEFAULT 0,
+    created_ms INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'ready',
+    UNIQUE (release_id, name)
+);
 "#;
 
 /// Most releases an answer holds.
@@ -51,6 +70,8 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/repos/{owner}/{repo}/releases/latest", get(latest))
         .route("/v1/code/repos/{owner}/{repo}/releases/tags/{*tag}", get(by_tag))
         .route("/v1/code/repos/{owner}/{repo}/releases/{id}", axum::routing::patch(update).delete(remove))
+        .route("/v1/code/repos/{owner}/{repo}/releases/{id}/assets", axum::routing::post(upload_asset))
+        .route("/v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}", get(download_asset).delete(remove_asset))
 }
 
 struct Row {
@@ -114,6 +135,8 @@ struct Seen {
     changeset: Option<String>,
     git: Option<String>,
     author: Option<Value>,
+    /// Its uploaded files, oldest first.
+    assets: Vec<Value>,
 }
 
 fn seen(code: &Code, r: &crate::model::RepoRow, x: &Row) -> Result<Seen> {
@@ -126,7 +149,15 @@ fn seen(code: &Code, r: &crate::model::RepoRow, x: &Row) -> Result<Seen> {
         Some(id) => code.db.owner_by_id(id)?.map(|o| json!({ "name": o.name, "display_name": o.display_name })),
         None => None,
     };
-    Ok(Seen { changeset: cs.as_ref().map(cs_id), git, author })
+    let assets = code.db.sql().query(
+        "SELECT id, name, size, content_type, downloads, created_ms FROM release_assets WHERE release_id = ? AND state = 'ready' ORDER BY created_ms, id",
+        params![x.id],
+        |a| {
+            Ok(json!({ "id": a.get::<_, String>(0)?, "name": a.get::<_, String>(1)?, "size": a.get::<_, i64>(2)?,
+                "content_type": a.get::<_, String>(3)?, "downloads": a.get::<_, i64>(4)?, "created_at": a.get::<_, i64>(5)? / 1000 }))
+        },
+    )?;
+    Ok(Seen { changeset: cs.as_ref().map(cs_id), git, author, assets })
 }
 
 /// A release as the API answers it.
@@ -142,6 +173,7 @@ fn shape(x: &Row, s: &Seen, latest: bool) -> Value {
         "author": s.author,
         "changeset": s.changeset,
         "git": s.git,
+        "assets": s.assets,
         "target": if x.draft { x.target.clone() } else { None },
         "created_at": x.created_ms / 1000,
         "published_at": x.published_ms.map(|m| m / 1000),
@@ -182,18 +214,29 @@ fn one_in(c: &code_sql::Conn<'_>, repo: &str, id: &str) -> code_sql::Result<Opti
     c.query_row(&format!("SELECT {COLS} FROM releases WHERE repo_id = ? AND id = ?"), params![repo, id], row).optional()
 }
 
-/// Make `tag` at `cs` (it didn't exist). The caller removes it again with [`unmake_tag`] when
-/// the release it was made for isn't stored.
-async fn make_tag(code: &Code, r: &crate::model::RepoRow, tag: &str, cs: code_store::ChangesetId) -> Result<()> {
-    code.store
-        .update_ref(&r.id, &format!("refs/tags/{tag}"), Expect::Absent, Some(cs))
-        .await
-        .map_err(|e| Error::Conflict(format!("the tag {tag} couldn't be made: {e:#}")))
+/// Make `tag` at `cs` (it didn't exist), and say so as a git push of it would (a `push` event:
+/// webhooks and automations keyed on tags hear of a release's too). The caller removes it again
+/// with [`unmake_tag`] when the release it was made for isn't stored.
+async fn make_tag(code: &Code, r: &crate::model::RepoRow, tag: &str, cs: code_store::ChangesetId, by: Option<&str>) -> Result<()> {
+    let name = format!("refs/tags/{tag}");
+    code.store.update_ref(&r.id, &name, Expect::Absent, Some(cs)).await.map_err(|e| Error::Conflict(format!("the tag {tag} couldn't be made: {e:#}")))?;
+    let after = code.store.info(&r.id, &cs)?.and_then(|i| i.git_commit).map(|g| g.hex());
+    code.emit(&r.id, "push", json!({ "ref": name, "before": null, "after": after, "pusher": by, "accepted": true, "reason": null }));
+    Ok(())
 }
 
-/// Take back a tag this request made, if it's still where it was made.
-async fn unmake_tag(code: &Code, r: &crate::model::RepoRow, tag: &str, cs: code_store::ChangesetId) {
-    let _ = code.store.update_ref(&r.id, &format!("refs/tags/{tag}"), Expect::Is(cs), None).await;
+/// Take back a tag this request made, if it's still where it was made (a `push` deleting it).
+async fn unmake_tag(code: &Code, r: &crate::model::RepoRow, tag: &str, cs: code_store::ChangesetId, by: Option<&str>) {
+    let name = format!("refs/tags/{tag}");
+    if code.store.update_ref(&r.id, &name, Expect::Is(cs), None).await.is_ok() {
+        let before = code.store.info(&r.id, &cs).ok().flatten().and_then(|i| i.git_commit).map(|g| g.hex());
+        code.emit(&r.id, "push", json!({ "ref": name, "before": before, "after": null, "pusher": by, "accepted": true, "reason": null }));
+    }
+}
+
+/// Who a release's tag is pushed by, as a git push names its pusher: the caller's owner name.
+fn pusher(code: &Code, caller: &Caller) -> Option<String> {
+    code.credit(caller).and_then(|c| code.db.owner_by_id(&c.owner_id).ok().flatten()).map(|o| o.name)
 }
 
 #[derive(Deserialize)]
@@ -300,7 +343,7 @@ async fn create(State(code): S, caller: Caller, Path((owner, repo)): Path<(Strin
             if n.draft {
                 target = Some(cs_id(&cs));
             } else {
-                make_tag(&code, &r, &tag, cs).await?;
+                make_tag(&code, &r, &tag, cs, pusher(&code, &caller).as_deref()).await?;
                 made = Some(cs);
             }
         }
@@ -335,7 +378,7 @@ async fn create(State(code): S, caller: Caller, Path((owner, repo)): Path<(Strin
     // Another request's release of the tag won the race, or the write failed: the tag this one
     // made goes again.
     if let (false, Some(cs)) = (matches!(stored, Ok(Some(_))), made) {
-        unmake_tag(&code, &r, &x.tag, cs).await;
+        unmake_tag(&code, &r, &x.tag, cs, pusher(&code, &caller).as_deref()).await;
     }
     let (mut promised, ev) = stored?.ok_or_else(|| Error::Coded(409, "release_exists", format!("{} has a release already", x.tag)))?;
     let shown = ev["release"].clone();
@@ -390,7 +433,7 @@ async fn update(State(code): S, caller: Caller, Path((owner, repo, id)): Path<(S
     if before.draft && p.draft == Some(false) && code.store.get_ref(&r.id, &format!("refs/tags/{}", before.tag))?.is_none() {
         let at = before.target.as_deref().unwrap_or(&r.default_branch);
         let cs = code.resolve_rev(&r, at)?;
-        make_tag(&code, &r, &before.tag, cs).await?;
+        make_tag(&code, &r, &before.tag, cs, pusher(&code, &caller).as_deref()).await?;
         made = Some(cs);
     }
     let s = seen(&code, &r, &before)?;
@@ -409,7 +452,7 @@ async fn update(State(code): S, caller: Caller, Path((owner, repo, id)): Path<(S
         Ok(Some((promised, ev)))
     });
     if let (false, Some(cs)) = (matches!(written, Ok(Some(_))), made) {
-        unmake_tag(&code, &r, &before.tag, cs).await;
+        unmake_tag(&code, &r, &before.tag, cs, pusher(&code, &caller).as_deref()).await;
     }
     let (mut promised, ev) = written?.ok_or_else(|| Error::NotFound(format!("release {id}")))?;
     let shown = ev["release"].clone();
@@ -428,12 +471,240 @@ async fn remove(State(code): S, caller: Caller, Path((owner, repo, id)): Path<(S
         // As it was when it went (read in the same write), and never the latest any more.
         let Some(was) = one_in(c, &r.id, &id)? else { return Ok::<_, Error>(None) };
         c.execute("DELETE FROM releases WHERE id = ? AND repo_id = ?", params![id, r.id])?;
+        // Its files go with it: marked 'deleting' here, then each object and its row once this is
+        // in (a crash between leaves rows the sweep finishes, never an object nothing names).
+        let keys: Vec<(String, String)> = c.query("SELECT id, object_key FROM release_assets WHERE release_id = ?", params![id], |a| Ok((a.get(0)?, a.get(1)?)))?;
+        c.execute("UPDATE release_assets SET state = 'deleting', created_ms = ? WHERE release_id = ?", params![code_store::now_ms(), id])?;
         let ev = event("deleted", shape(&was, &s, false));
         promised.promise(c, &r.id, "release", &id, Some(&ev))?;
-        Ok(Some((promised, ev)))
+        Ok(Some((promised, ev, keys)))
     })?;
-    let Some((mut promised, ev)) = gone else { return Err(Error::NotFound(format!("release {id}"))) };
+    let Some((mut promised, ev, keys)) = gone else { return Err(Error::NotFound(format!("release {id}"))) };
+    for (asset, key) in keys {
+        if code.objects.delete(&key).await.is_ok() {
+            let _ = code.db.sql().write(|c| Ok::<_, Error>(c.execute("DELETE FROM release_assets WHERE id = ?", params![asset])?));
+        }
+    }
     code.emit_kept(&mut promised, &r.id, "release", ev);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The largest file a release holds (GitHub's is 2 GiB).
+pub const MAX_ASSET: u64 = 2 << 30;
+/// The most files one release holds.
+const MAX_ASSETS: i64 = 100;
+/// The most bytes of release files one repo holds, all its releases together.
+pub const MAX_REPO_ASSET_BYTES: i64 = 10 << 30;
+
+/// Where a repo's release files live in object storage: theirs alone (keys carry roll's own ids).
+pub(crate) fn assets_prefix(repo: &str) -> String {
+    format!("code/release-assets/{repo}/")
+}
+const TOO_BIG: &str = "over a release asset's limit";
+
+/// A file name a release may hold: 1–255 characters, no `/`, `\`, NUL or control character, not
+/// `.` or `..` (it's a download's name too).
+fn valid_asset_name(n: &str) -> bool {
+    !n.is_empty() && n.chars().count() <= 255 && n != "." && n != ".." && !n.chars().any(|c| c.is_control() || matches!(c, '/' | '\\'))
+}
+
+#[derive(Deserialize)]
+struct AssetName {
+    name: String,
+}
+
+/// The release `id` of the repo as `caller` reads it: a draft's only for its writers.
+fn visible(code: &Code, caller: &Caller, r: &crate::model::RepoRow, id: &str) -> Result<Row> {
+    one(code, &r.id, "id", id)?.filter(|x| !x.draft || code.check_write(caller, r).is_ok()).ok_or_else(|| Error::NotFound(format!("release {id}")))
+}
+
+/// `POST /releases/{id}/assets?name=`: a file for the release, its bytes the request's body,
+/// streamed to object storage (never held whole); 413 past [`MAX_ASSET`], 409 for a name the
+/// release has. Writers, never a bot.
+async fn upload_asset(
+    State(code): S,
+    caller: Caller,
+    parts: axum::http::request::Parts,
+    Path((owner, repo, id)): Path<(String, String, String)>,
+    Query(q): Query<AssetName>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Body,
+) -> Result<(StatusCode, Json<Value>)> {
+    let r = code.writable(&caller, &owner, &repo)?;
+    refuse_bot(&caller)?;
+    let x = one(&code, &r.id, "id", &id)?.ok_or_else(|| Error::NotFound(format!("release {id}")))?;
+    let name = q.name.trim().to_string();
+    if !valid_asset_name(&name) {
+        return Err(Error::Invalid(format!("{name:?} isn't a file name a release holds")));
+    }
+    // One of the caller's stream slots while the bytes come (the event streams' and archives' limits).
+    let _slot = match code.stream_permit(crate::api::stream_key(&code, &caller, &parts)) {
+        Ok(p) => p,
+        Err(resp) => return Err(Error::Coded(429, "too_many_streams", resp_text(*resp).await)),
+    };
+    // What earlier uploads or deletions of this repo left half done goes first.
+    sweep(&code, &r.id).await;
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty() && v.len() <= 200)
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let asset = new_id("ras");
+    let key = format!("{}{asset}", assets_prefix(&r.id));
+    let now = code_store::now_ms();
+    let by = code.credit(&caller).map(|c| c.owner_id);
+    // The row first, 'uploading': it holds the name and a place in the limits, and if the bytes
+    // never finish (a disconnect, a crash) the sweep finds it and takes its object.
+    code.db.sql().write(|c| {
+        if one_in(c, &r.id, &x.id)?.is_none() {
+            return Err(Error::NotFound(format!("release {id}")));
+        }
+        let (count, taken, held): (i64, i64, i64) = c.query_row(
+            "SELECT (SELECT COUNT(*) FROM release_assets WHERE release_id = ?), \
+                    (SELECT COUNT(*) FROM release_assets WHERE release_id = ? AND name = ?), \
+                    (SELECT COALESCE(SUM(size), 0) FROM release_assets WHERE repo_id = ?)",
+            params![x.id, x.id, name, r.id],
+            |a| Ok((a.get(0)?, a.get(1)?, a.get(2)?)),
+        )?;
+        if taken > 0 {
+            return Err(Error::Coded(409, "asset_exists", format!("{} has a file named {name}", x.tag)));
+        }
+        if count >= MAX_ASSETS {
+            return Err(Error::Coded(422, "too_many_assets", format!("a release holds at most {MAX_ASSETS} files")));
+        }
+        if held >= MAX_REPO_ASSET_BYTES {
+            return Err(repo_full());
+        }
+        c.execute(
+            "INSERT INTO release_assets (id, release_id, repo_id, name, size, content_type, object_key, uploaded_by, created_ms, state) \
+             VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, 'uploading')",
+            params![asset, x.id, r.id, name, content_type, key, by, now],
+        )?;
+        Ok(())
+    })?;
+    // Counted as it streams: past the limit the upload stops, never buffers the rest.
+    let mut seen = 0u64;
+    let counted = futures::StreamExt::map(body.into_data_stream(), move |chunk| {
+        let chunk = chunk.map_err(std::io::Error::other)?;
+        seen += chunk.len() as u64;
+        if seen > MAX_ASSET {
+            return Err(std::io::Error::other(TOO_BIG));
+        }
+        Ok::<_, std::io::Error>(chunk)
+    });
+    let uploaded = code.objects.upload(&key, tokio_util::io::StreamReader::new(counted)).await;
+    let done = match uploaded {
+        Ok(size) => code.db.sql().write(|c| {
+            // The release (and so this row) may have gone meanwhile; the repo's bytes are counted
+            // again with this file's real size.
+            let held: i64 = c.query_row("SELECT COALESCE(SUM(size), 0) FROM release_assets WHERE repo_id = ? AND id <> ?", params![r.id, asset], |a| a.get(0))?;
+            if held + size as i64 > MAX_REPO_ASSET_BYTES {
+                return Err(repo_full());
+            }
+            let n = c.execute("UPDATE release_assets SET size = ?, state = 'ready' WHERE id = ? AND state = 'uploading'", params![size as i64, asset])?;
+            if n == 0 {
+                return Err(Error::Coded(409, "asset_exists", format!("{} is gone", x.tag)));
+            }
+            Ok(size)
+        }),
+        Err(e) => Err(if format!("{e:#}").contains(TOO_BIG) {
+            Error::Coded(413, "asset_too_large", format!("a release's file is at most {} GiB", MAX_ASSET >> 30))
+        } else {
+            Error::Internal(e)
+        }),
+    };
+    match done {
+        Ok(size) => Ok((StatusCode::CREATED, Json(json!({ "id": asset, "name": name, "size": size, "content_type": content_type, "downloads": 0, "created_at": now / 1000 })))),
+        Err(e) => {
+            // Not stored: the object, then its row (a crash in between is the sweep's).
+            let _ = code.objects.delete(&key).await;
+            let _ = code.db.sql().write(|c| Ok::<_, Error>(c.execute("DELETE FROM release_assets WHERE id = ?", params![asset])?));
+            Err(e)
+        }
+    }
+}
+
+/// How long a file may stay half uploaded or half deleted before the sweep takes it.
+const HALF_DONE_MS: i64 = 60 * 60 * 1000;
+
+/// Take what a repo's uploads or deletions left half done (an hour or more): each row's object,
+/// then the row. Runs at an upload, on the repo's owner; a repo's deletion takes the rest.
+async fn sweep(code: &Code, repo: &str) {
+    let cutoff = code_store::now_ms() - HALF_DONE_MS;
+    let stale: Vec<(String, String)> = code
+        .db
+        .sql()
+        .query("SELECT id, object_key FROM release_assets WHERE repo_id = ? AND state IN ('uploading', 'deleting') AND created_ms < ?", params![repo, cutoff], |a| {
+            Ok((a.get(0)?, a.get(1)?))
+        })
+        .unwrap_or_default();
+    for (id, key) in stale {
+        if code.objects.delete(&key).await.is_ok() {
+            let _ = code.db.sql().write(|c| Ok::<_, Error>(c.execute("DELETE FROM release_assets WHERE id = ?", params![id])?));
+        }
+    }
+}
+
+fn repo_full() -> Error {
+    Error::Coded(413, "repo_assets_full", format!("a repo's release files are at most {} GiB together", MAX_REPO_ASSET_BYTES >> 30))
+}
+
+/// A refusal's words (a 429's JSON `error`), for a coded error of our own.
+async fn resp_text(resp: axum::response::Response) -> String {
+    let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap_or_default();
+    serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| v["error"].as_str().map(str::to_string)).unwrap_or_else(|| "too many streams open; try again shortly".into())
+}
+
+/// `GET /releases/{id}/assets/{asset}`: the file, streamed (a download: `Content-Disposition`).
+/// Readers of the repo; a draft's only its writers. Each one served counts.
+async fn download_asset(State(code): S, caller: Caller, Path((owner, repo, id, asset)): Path<(String, String, String, String)>) -> Result<axum::response::Response> {
+    use axum::response::IntoResponse;
+    let r = code.readable(&caller, &owner, &repo)?;
+    let x = visible(&code, &caller, &r, &id)?;
+    let (name, content_type, key): (String, String, String) = code
+        .db
+        .sql()
+        .query_row("SELECT name, content_type, object_key FROM release_assets WHERE id = ? AND release_id = ? AND state = 'ready'", params![asset, x.id], |a| Ok((a.get(0)?, a.get(1)?, a.get(2)?)))
+        .optional()?
+        .ok_or_else(|| Error::NotFound(format!("asset {asset}")))?;
+    let (stream, size) = code.objects.get_stream(&key, None).await.map_err(Error::Internal)?.ok_or_else(|| Error::NotFound(format!("asset {asset}")))?;
+    let _ = code.db.sql().write(|c| Ok::<_, Error>(c.execute("UPDATE release_assets SET downloads = downloads + 1 WHERE id = ?", params![asset])?));
+    let mut res = axum::body::Body::from_stream(futures::StreamExt::map(stream, |b| b.map_err(std::io::Error::other))).into_response();
+    let h = res.headers_mut();
+    if let Ok(v) = axum::http::HeaderValue::from_str(&content_type) {
+        h.insert(axum::http::header::CONTENT_TYPE, v);
+    }
+    h.insert(axum::http::header::CONTENT_LENGTH, axum::http::HeaderValue::from(size));
+    // The name as given, quotes and odd characters dashed in the header's plain form.
+    let plain: String = name.chars().map(|c| if c.is_ascii_graphic() && c != '"' && c != '\\' || c == ' ' { c } else { '-' }).collect();
+    // The name itself too, percent-encoded (RFC 6266's `filename*`): a browser shows `发布说明.pdf`.
+    let utf8: String = name.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    if let Ok(v) = axum::http::HeaderValue::from_str(&format!("attachment; filename=\"{plain}\"; filename*=UTF-8''{utf8}")) {
+        h.insert(axum::http::header::CONTENT_DISPOSITION, v);
+    }
+    Ok(res)
+}
+
+/// `DELETE /releases/{id}/assets/{asset}`: the file goes (its object once its row is gone).
+async fn remove_asset(State(code): S, caller: Caller, Path((owner, repo, id, asset)): Path<(String, String, String, String)>) -> Result<StatusCode> {
+    let r = code.writable(&caller, &owner, &repo)?;
+    refuse_bot(&caller)?;
+    // Marked 'deleting' (gone from view at once), then its object, then its row: a crash between
+    // leaves a row the sweep finishes, never an object nothing names.
+    let key: Option<String> = code.db.sql().write(|c| {
+        let key: Option<String> = c
+            .query_row("SELECT object_key FROM release_assets WHERE id = ? AND release_id = ? AND repo_id = ? AND state = 'ready'", params![asset, id, r.id], |a| a.get(0))
+            .optional()?;
+        if key.is_some() {
+            c.execute("UPDATE release_assets SET state = 'deleting', created_ms = ? WHERE id = ?", params![code_store::now_ms(), asset])?;
+        }
+        Ok::<_, Error>(key)
+    })?;
+    let key = key.ok_or_else(|| Error::NotFound(format!("asset {asset}")))?;
+    if code.objects.delete(&key).await.is_ok() {
+        code.db.sql().write(|c| Ok::<_, Error>(c.execute("DELETE FROM release_assets WHERE id = ?", params![asset])?))?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

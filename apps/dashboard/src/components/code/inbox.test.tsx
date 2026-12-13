@@ -22,6 +22,7 @@ const row = (id: string, over: Partial<InboxItem>): InboxItem => ({
   subject: { kind: "change", id: "chg_2", number: 12, title: "Fix the login", state: "open" },
   actor: { kind: "person", user: "ana", name: "Ana" },
   comment: "cmt_1",
+  muted: false,
   ...over,
 });
 
@@ -42,6 +43,12 @@ it("lists what needs you and marks it done or read", async () => {
   expect(screen.getByText("Bo assigned it to you").closest("a")?.getAttribute("href")).toBe("/acme/web/work/3");
   expect(screen.getByText("Ana mentioned you").closest("a")?.getAttribute("href")).toBe("/acme/web/changes/12#cmt_1");
 
+  // Muted (GitHub's Unsubscribe): said at once, and to the server.
+  api.setMuted.mockResolvedValue(null);
+  fireEvent.click(screen.getByRole("button", { name: "Mute: acme/web#12" }));
+  expect(api.setMuted).toHaveBeenCalledWith("change", "chg_2", true);
+  expect(screen.getByRole("button", { name: "Unmute: acme/web#12" })).toHaveAttribute("aria-pressed", "true");
+
   fireEvent.click(screen.getByRole("button", { name: "Done: acme/web#12" }));
   expect(api.inboxDone).toHaveBeenCalledWith({ ids: ["ibx_1"] });
   expect(screen.queryByText("Ana mentioned you")).toBeNull();
@@ -49,6 +56,32 @@ it("lists what needs you and marks it done or read", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Mark all read" }));
   expect(api.inboxRead).toHaveBeenCalledWith({ upto: 100_000 });
   expect(screen.queryByRole("button", { name: "Mark all read" })).toBeNull();
+});
+
+/** Keyboard triage (GitHub's, Linear's): j moves to a row, u reads it, u again makes it unread, e is Done. */
+it("triages from the keyboard", async () => {
+  api.inbox.mockResolvedValue([row("ibx_1", {}), row("ibx_2", { subject: { kind: "change", id: "chg_3", number: 13, title: "Second", state: "open" } })]);
+  api.inboxUnread.mockResolvedValue(null);
+  render(<CodeInbox />);
+  await screen.findByText("Fix the login");
+  fireEvent.keyDown(window, { key: "j" });
+  expect(document.querySelector('[data-inbox-row="0"]')).toHaveAttribute("aria-current", "true");
+  fireEvent.keyDown(window, { key: "u" });
+  expect(api.inboxRead).toHaveBeenCalledWith({ ids: ["ibx_1"] });
+  fireEvent.keyDown(window, { key: "u" });
+  expect(api.inboxUnread).toHaveBeenCalledWith(["ibx_1"]);
+  fireEvent.keyDown(window, { key: "e" });
+  expect(api.inboxDone).toHaveBeenCalledWith({ ids: ["ibx_1"] });
+});
+
+/** Filters (GitHub's): only unread rows, and one kind of cause, asked of the server. */
+it("filters by unread and reason", async () => {
+  api.inbox.mockResolvedValue([row("ibx_1", {})]);
+  render(<CodeInbox />);
+  await screen.findByText("Ana mentioned you");
+  fireEvent.click(screen.getByRole("button", { name: "Unread only" }));
+  fireEvent.change(screen.getByRole("combobox", { name: "Reason" }), { target: { value: "landed,closed,failed" } });
+  await vi.waitFor(() => expect(api.inbox).toHaveBeenLastCalledWith({ done: false, unread: true, reason: "landed,closed,failed", limit: 50 }));
 });
 
 /** Your own open pull requests across repos, a view of the inbox (GitHub's Pull requests page). */

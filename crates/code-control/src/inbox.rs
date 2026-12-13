@@ -46,7 +46,19 @@ CREATE TABLE IF NOT EXISTS inbox (
     UNIQUE (owner_id, subject_kind, subject_id)
 );
 CREATE INDEX IF NOT EXISTS inbox_owner ON inbox (owner_id, updated_at);
+-- The pull requests and issues a person muted (GitHub's Unsubscribe): only a mention of them
+-- writes their row there now. `at` in unix seconds.
+CREATE TABLE IF NOT EXISTS inbox_mutes (
+    owner_id TEXT NOT NULL,
+    subject_kind TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (owner_id, subject_kind, subject_id)
+);
 "#;
+
+/// The reasons a row is written for, the list's `reason` filter's words.
+const REASONS: [&str; 6] = ["mention", "reply", "assigned", "landed", "closed", "failed"];
 
 /// Most people one comment tells besides those it mentions (a long conversation's people).
 const REPLY_MAX: usize = 100;
@@ -66,6 +78,10 @@ const KEEP: &str = "inbox.read_at IS NULL AND inbox.done_at IS NULL AND excluded
 /// Writes (or brings back as unread) `to`'s row for a subject, inside the write that caused it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn put(c: &Conn<'_>, to: &str, reason: &str, kind: &str, subject: &str, repo: &str, actor: &str, comment: Option<&str>) -> code_sql::Result<()> {
+    // Muted: only a mention still reaches them (GitHub's: unsubscribed, but you were named).
+    if reason != "mention" && !c.query("SELECT 1 FROM inbox_mutes WHERE owner_id = ? AND subject_kind = ? AND subject_id = ?", params![to, kind, subject], |r| r.get::<_, i64>(0))?.is_empty() {
+        return Ok(());
+    }
     let t = code_store::now_ms();
     c.execute(
         "INSERT INTO inbox (id, owner_id, subject_kind, subject_id, repo_id, reason, actor, comment_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
@@ -193,6 +209,64 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/inbox/count", get(count))
         .route("/v1/code/inbox/read", post(read))
         .route("/v1/code/inbox/done", post(done))
+        .route("/v1/code/inbox/unread", post(unread))
+        .route("/v1/code/inbox/undone", post(undone))
+        .route("/v1/code/changes/{id}/mute", get(muted_change).put(mute_change).delete(unmute_change))
+        .route("/v1/code/work/{id}/mute", get(muted_work).put(mute_work).delete(unmute_work))
+}
+
+/// The change or issue `id` as `caller` reads it, as the inbox names it.
+fn subject(code: &Code, caller: &Caller, kind: &'static str, id: &str) -> Result<String> {
+    Ok(match kind {
+        "change" => code.readable_change(caller, id)?.1.id,
+        _ => code.readable_work(caller, id)?.1.id,
+    })
+}
+
+/// `GET …/mute`: whether the signed-in person muted this pull request or issue.
+fn is_muted(code: &Code, caller: &Caller, kind: &'static str, id: &str) -> Result<Json<Value>> {
+    let sid = subject(code, caller, kind, id)?;
+    let Some(me) = person(code, caller)? else { return Ok(Json(json!({ "muted": false }))) };
+    let found: Vec<i64> = code.db.sql().query("SELECT 1 FROM inbox_mutes WHERE owner_id = ? AND subject_kind = ? AND subject_id = ?", params![me, kind, sid], |r| r.get(0))?;
+    Ok(Json(json!({ "muted": !found.is_empty() })))
+}
+
+/// `PUT` (`on`) or `DELETE …/mute`: a person's own, idempotent both ways. Muting leaves their row
+/// as it is (read, done or not): it only stops new ones but a mention.
+fn set_muted(code: &Code, caller: &Caller, kind: &'static str, id: &str, on: bool) -> Result<StatusCode> {
+    let sid = subject(code, caller, kind, id)?;
+    let Some(me) = person(code, caller)? else { return Err(Error::Forbidden("muting is a signed-in person's".into())) };
+    code.db.sql().write(|c| {
+        if on {
+            c.execute(
+                "INSERT INTO inbox_mutes (owner_id, subject_kind, subject_id, at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                params![me, kind, sid, now()],
+            )?;
+        } else {
+            c.execute("DELETE FROM inbox_mutes WHERE owner_id = ? AND subject_kind = ? AND subject_id = ?", params![me, kind, sid])?;
+        }
+        Ok::<_, Error>(())
+    })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn muted_change(State(code): S, caller: Caller, axum::extract::Path(id): axum::extract::Path<String>) -> Result<Json<Value>> {
+    is_muted(&code, &caller, "change", &id)
+}
+async fn muted_work(State(code): S, caller: Caller, axum::extract::Path(id): axum::extract::Path<String>) -> Result<Json<Value>> {
+    is_muted(&code, &caller, "work", &id)
+}
+async fn mute_change(State(code): S, caller: Caller, axum::extract::Path(id): axum::extract::Path<String>) -> Result<StatusCode> {
+    set_muted(&code, &caller, "change", &id, true)
+}
+async fn unmute_change(State(code): S, caller: Caller, axum::extract::Path(id): axum::extract::Path<String>) -> Result<StatusCode> {
+    set_muted(&code, &caller, "change", &id, false)
+}
+async fn mute_work(State(code): S, caller: Caller, axum::extract::Path(id): axum::extract::Path<String>) -> Result<StatusCode> {
+    set_muted(&code, &caller, "work", &id, true)
+}
+async fn unmute_work(State(code): S, caller: Caller, axum::extract::Path(id): axum::extract::Path<String>) -> Result<StatusCode> {
+    set_muted(&code, &caller, "work", &id, false)
 }
 
 /// The signed-in person's owner id, or none (an agent's or the operator's token has no inbox).
@@ -233,6 +307,12 @@ struct ListQuery {
     /// The last row's `id` with `before`: rows of the same millisecond after it come next, never skipped.
     before_id: Option<String>,
     limit: Option<usize>,
+    /// Only unread rows.
+    unread: Option<bool>,
+    /// Only rows for these reasons, comma-separated ([`REASONS`]).
+    reason: Option<String>,
+    /// Only rows of this repo (`owner/name`, one the caller reads).
+    repo: Option<String>,
 }
 
 struct Row {
@@ -246,6 +326,29 @@ struct Row {
     at: i64,
     read: bool,
     done: bool,
+}
+
+/// The list's filters as SQL (`AND …`): only unread rows, these reasons (comma-separated), one
+/// repo the caller reads. Their words are checked against fixed sets and the repo's id is roll's
+/// own, so they're written into the SQL as is; the marks take the same ones.
+fn filter_sql(code: &Code, caller: &Caller, unread: bool, reason: Option<&str>, repo: Option<&str>) -> Result<String> {
+    let mut filters = String::new();
+    if unread {
+        filters.push_str(" AND read_at IS NULL");
+    }
+    if let Some(rs) = reason.filter(|r| !r.is_empty()) {
+        let rs: Vec<&str> = rs.split(',').map(str::trim).collect();
+        if let Some(bad) = rs.iter().find(|r| !REASONS.contains(r)) {
+            return Err(Error::Invalid(format!("reason {bad:?} isn't one of {}", REASONS.join(", "))));
+        }
+        filters.push_str(&format!(" AND reason IN ({})", rs.iter().map(|r| format!("'{r}'")).collect::<Vec<_>>().join(", ")));
+    }
+    if let Some(full) = repo.filter(|r| !r.is_empty()) {
+        let (o, n) = full.split_once('/').ok_or_else(|| Error::Invalid("repo is owner/name".into()))?;
+        let r = code.readable(caller, o, n)?;
+        filters.push_str(&format!(" AND repo_id = '{}'", r.id.replace('\'', "")));
+    }
+    Ok(filters)
 }
 
 /// `GET /v1/code/inbox`: the caller's rows, newest first, in repos they read now.
@@ -262,6 +365,8 @@ async fn list(State(code): S, caller: Caller, Query(q): Query<ListQuery>) -> Res
     } else {
         "AND done_at IS NULL"
     };
+    let filters = filter_sql(&code, &caller, q.unread.unwrap_or(false), q.reason.as_deref(), q.repo.as_deref())?;
+    let which = format!("{which}{filters}");
     let sql = format!(
         "SELECT id, subject_kind, subject_id, repo_id, reason, actor, comment_id, updated_at, read_at, done_at FROM inbox \
          WHERE owner_id = ? AND (updated_at < ? OR (updated_at = ? AND id < ?)) {which} ORDER BY updated_at DESC, id DESC LIMIT ?"
@@ -321,6 +426,7 @@ async fn list(State(code): S, caller: Caller, Query(q): Query<ListQuery>) -> Res
                 "subject": { "kind": row.kind, "id": row.subject, "number": number, "title": title, "state": state },
                 "actor": crate::bots::comments::author_json(&code, &row.actor),
                 "comment": row.comment,
+                "muted": !code.db.sql().query("SELECT 1 FROM inbox_mutes WHERE owner_id = ? AND subject_kind = ? AND subject_id = ?", params![me, row.kind, row.subject], |r| r.get::<_, i64>(0))?.is_empty(),
             }));
         }
         if out.len() >= limit || page < SCAN {
@@ -350,6 +456,11 @@ struct Mark {
     /// Without `ids`: rows up to this `cursor` only (the newest the caller had seen), so rows that
     /// came after it aren't marked unseen.
     upto: Option<i64>,
+    /// Without `ids`: only the rows the list's filters show (GitHub marks what the filter shows).
+    #[serde(default)]
+    unread: bool,
+    reason: Option<String>,
+    repo: Option<String>,
 }
 
 /// `POST /v1/code/inbox/read`: rows read (they stay in the list).
@@ -362,6 +473,42 @@ async fn done(State(code): S, caller: Caller, Json(m): Json<Mark>) -> Result<Sta
     mark(&code, &caller, m, "UPDATE inbox SET done_at = ?, read_at = COALESCE(read_at, ?) WHERE owner_id = ? AND done_at IS NULL")
 }
 
+#[derive(Deserialize)]
+struct Unread {
+    ids: Vec<String>,
+}
+
+/// `POST /v1/code/inbox/unread`: rows back to unread (GitHub's Mark as unread), by id only; done
+/// rows stay done. Ids that aren't the caller's change nothing.
+async fn unread(State(code): S, caller: Caller, Json(u): Json<Unread>) -> Result<StatusCode> {
+    let Some(me) = person(&code, &caller)? else { return Err(Error::Forbidden("an inbox is a signed-in person's".into())) };
+    if u.ids.len() > IDS_MAX {
+        return Err(Error::Invalid(format!("at most {IDS_MAX} ids at once")));
+    }
+    code.db.sql().write(|c| {
+        for id in &u.ids {
+            c.execute("UPDATE inbox SET read_at = NULL WHERE owner_id = ? AND id = ?", params![me, id])?;
+        }
+        Ok::<_, Error>(())
+    })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /v1/code/inbox/undone`: done rows back in the list (an undo of Done), by id only.
+async fn undone(State(code): S, caller: Caller, Json(u): Json<Unread>) -> Result<StatusCode> {
+    let Some(me) = person(&code, &caller)? else { return Err(Error::Forbidden("an inbox is a signed-in person's".into())) };
+    if u.ids.len() > IDS_MAX {
+        return Err(Error::Invalid(format!("at most {IDS_MAX} ids at once")));
+    }
+    code.db.sql().write(|c| {
+        for id in &u.ids {
+            c.execute("UPDATE inbox SET done_at = NULL WHERE owner_id = ? AND id = ?", params![me, id])?;
+        }
+        Ok::<_, Error>(())
+    })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// One of the marks over the caller's own rows: `sql` takes the time (twice for done), the owner,
 /// and gets `AND id = ?` for each id named. Ids that aren't the caller's change nothing.
 fn mark(code: &Code, caller: &Caller, m: Mark, sql: &str) -> Result<StatusCode> {
@@ -371,12 +518,13 @@ fn mark(code: &Code, caller: &Caller, m: Mark, sql: &str) -> Result<StatusCode> 
     }
     let twice = sql.contains("COALESCE");
     let upto = m.upto.unwrap_or(i64::MAX);
+    let filters = if m.ids.is_none() { filter_sql(code, caller, m.unread, m.reason.as_deref(), m.repo.as_deref())? } else { String::new() };
     code.db.sql().write(|c| {
         let t = now();
         let run = |id: Option<&str>| -> code_sql::Result<usize> {
             match (twice, id) {
-                (false, None) => c.execute(&format!("{sql} AND updated_at <= ?"), params![t, me, upto]),
-                (true, None) => c.execute(&format!("{sql} AND updated_at <= ?"), params![t, t, me, upto]),
+                (false, None) => c.execute(&format!("{sql} AND updated_at <= ?{filters}"), params![t, me, upto]),
+                (true, None) => c.execute(&format!("{sql} AND updated_at <= ?{filters}"), params![t, t, me, upto]),
                 (false, Some(id)) => c.execute(&format!("{sql} AND id = ?"), params![t, me, id]),
                 (true, Some(id)) => c.execute(&format!("{sql} AND id = ?"), params![t, t, me, id]),
             }

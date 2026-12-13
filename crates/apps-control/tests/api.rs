@@ -3188,6 +3188,45 @@ async fn a_template_password_rotates_in_place_and_the_old_one_goes_after_the_swi
     }
 }
 
+/// A template database's rows without a client (README, "Data tab"): its tables listed and one
+/// read answered in its live instance, the query in the exec's environment (never its command);
+/// a write refused before anything runs; rows cut at the limit, and the answer says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_template_databases_rows_are_read_in_its_instance_and_cut_at_the_limit() {
+    let w = world().await;
+    let (st, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{db}");
+    let id = db["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", db["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let base = format!("/v1/apps/services/{id}/environments/production/template");
+    // The fake's client answers as `mysql --xml` does.
+    let xml = |rows: &[&[(&str, Option<&str>)]]| {
+        let mut s = String::from("<?xml version=\"1.0\"?>\n<resultset statement=\"q\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n");
+        for r in rows {
+            s.push_str("  <row>\n");
+            for (k, v) in r.iter() {
+                s.push_str(&match v {
+                    Some(v) => format!("\t<field name=\"{k}\">{v}</field>\n"),
+                    None => format!("\t<field name=\"{k}\" xsi:nil=\"true\" />\n"),
+                });
+            }
+            s.push_str("  </row>\n");
+        }
+        s + "</resultset>\n"
+    };
+    let out = xml(&[&[("database", Some("app")), ("name", Some("users")), ("kind", Some("BASE TABLE")), ("rows", Some("3"))]]);
+    *w.fake.exec_answers.lock() = vec![("mysql -uroot".to_string(), apps_control::runtime::ExecOutput { code: Some(0), stdout: out.into_bytes(), stderr: b"roll-exit 0\n".to_vec(), truncated: false })];
+    let (st, t) = call(&w.api, "GET", &format!("{base}/tables"), None).await;
+    assert_eq!((st, &t["tables"]), (StatusCode::OK, &json!([{ "database": "app", "name": "users", "kind": "table", "rows": 3 }])), "{t}");
+    // Queries are off until they run as a read-only account (review 25): refused, nothing runs.
+    let before = w.fake.commands_env.lock().len();
+    for query in ["SELECT * FROM users", "SELECT 1 --\u{1} ;DROP DATABASE app;"] {
+        let (st, e) = call(&w.api, "POST", &format!("{base}/query"), Some(json!({ "query": query }))).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{query}: {e}");
+    }
+    assert_eq!(w.fake.commands_env.lock().len(), before);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_puts_its_variables_in_the_instances() {
     let w = world().await;
@@ -5616,6 +5655,68 @@ async fn a_preview_environment_answers_under_its_projects_preview_domain() {
     // Gone: its names answer nothing.
     assert_eq!(call(&w.api, "DELETE", &base, None).await.0, StatusCode::NO_CONTENT);
     assert_eq!(visit(&w, "web-pr1-shop.preview.acme.dev", "/").await.0, StatusCode::NOT_FOUND);
+}
+
+/// A function from the dashboard (README "Functions from the dashboard"): one file uploaded as
+/// the editor and `roll apps function` upload it becomes a service that answers, the editor reads
+/// it back, an edit deploys a new version, and an upload past its bounds is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_function_from_one_file_answers_and_an_edit_deploys_it_again() {
+    let w = world().await;
+    let mut made = json!({ "project": w.project, "name": "hello", "source": {"kind": "upload", "function": true} });
+    assert_eq!(call(&w.api, "POST", "/v1/apps/services", Some(made.clone())).await.0, StatusCode::BAD_REQUEST, "a function is built by the functions builder");
+    made["build"] = json!({ "builder": "functions" });
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(made)).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    assert_eq!(call(&w.api, "GET", &format!("{base}/function"), None).await.1, json!({ "files": [], "deployment": null }));
+    let upload = |files: Vec<(String, String)>| {
+        let (api, base) = (w.api.clone(), base.clone());
+        async move {
+            let tree = tempfile::tempdir().unwrap();
+            for (path, text) in &files {
+                let f = tree.path().join(path);
+                std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                std::fs::write(f, text).unwrap();
+            }
+            let mut bundle = Vec::new();
+            roll_fetch::pack(&mut bundle, &Default::default(), Some(tree.path()), roll_fetch::Limits::default()).unwrap();
+            let req = Request::post(format!("{base}/deploys")).header("content-type", "application/gzip").body(Body::from(bundle)).unwrap();
+            let resp = api.oneshot(req).await.unwrap();
+            (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap())
+        }
+    };
+    let v1 = "export default () => new Response('one')";
+    let (st, d) = upload(vec![("index.ts".into(), v1.into())]).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+    let d = settled(&w, &id, "production", d["id"].as_str().unwrap()).await;
+    assert_eq!((d["status"].as_str(), d["plan"]["provider"].as_str()), (Some("active"), Some("functions")), "{d}");
+    assert!(d["plan"]["dockerfile"].as_str().unwrap().contains("ENV ROLL_FUNCTION=/app/index.ts"), "{d}");
+    let h = host(&call(&w.api, "GET", &base, None).await.1["url"]);
+    assert_eq!(visit_deployment(&w, &h, d["id"].as_str().unwrap()).await.0, StatusCode::OK, "it answers");
+    // The editor reads it back, and a save is an upload: a new version, live.
+    assert_eq!(call(&w.api, "GET", &format!("{base}/function"), None).await.1, json!({ "files": [{ "path": "index.ts", "text": v1 }], "deployment": d["id"] }));
+    let v2 = vec![("index.ts".to_string(), "import { hi } from './lib/hi.ts';\nexport default () => new Response(hi)".to_string()), ("lib/hi.ts".into(), "export const hi = 'two';".into())];
+    let (_, d2) = upload(v2.clone()).await;
+    let d2 = settled(&w, &id, "production", d2["id"].as_str().unwrap()).await;
+    assert_eq!(d2["status"], "active", "{d2}");
+    assert_ne!(d2["image"], d["image"], "a new version is built");
+    assert_eq!(visit_deployment(&w, &h, d2["id"].as_str().unwrap()).await.1["deployment"], d2["id"]);
+    let files: Vec<Value> = v2.iter().map(|(p, t)| json!({ "path": p, "text": t })).collect();
+    assert_eq!(call(&w.api, "GET", &format!("{base}/function"), None).await.1["files"], json!(files));
+    // Past its bounds, or not a function's tree: refused before anything is stored or built.
+    let many: Vec<(String, String)> = std::iter::once(("index.ts".to_string(), v1.to_string())).chain((0..20).map(|i| (format!("f{i}.ts"), String::new()))).collect();
+    for (files, why) in [
+        (many, "21 files"),
+        (vec![("index.ts".into(), "x".repeat(256 * 1024 + 1))], "a file over 256 KiB"),
+        (vec![("index.ts".into(), v1.into()), (".env".into(), "KEY=1".into())], "a secret's file"),
+        (vec![("main.ts".into(), v1.into())], "no index"),
+    ] {
+        let (st, r) = upload(files).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{why}: {r}");
+    }
+    assert_eq!(call(&w.api, "GET", &format!("{base}/function"), None).await.1["deployment"], d2["id"], "nothing new was kept");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8302,6 +8403,79 @@ async fn a_team_visitors_note_carries_a_session_replay() {
         seen.push(kept.0.lock().last().unwrap().1.clone());
     }
     assert!(seen[0] != seen[1] && !seen.contains(&kept.0.lock()[0].1), "{seen:?}");
+}
+
+/// A roll person's session on a preview environment is kept without a note where roll previews
+/// keeps the project's sessions, as on previews' own proxy: their page is told the days, and
+/// `POST /__roll/session` goes to previews through the port with who they are, their visit and
+/// why, read up to 2 MiB. A link's visitor and anyone on an open preview keep none (a 404, and a
+/// page told 0), as on previews' proxy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_roll_persons_session_is_kept_through_previews_and_nobody_elses() {
+    use apps_control::integrations::{FeedbackNotes, Note};
+    let w = world_with(|c| c.web_url = Some("https://roll.test".into())).await;
+    let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let link = "t".repeat(32);
+    let mut hosts = BTreeMap::new();
+    for (env, access) in [("pv-team", json!({"token": link, "signed_in": true})), ("pv-open", Value::Null)] {
+        let base = format!("/v1/apps/services/{id}/environments/{env}");
+        let (st, e) = call(&w.api, "PUT", &base, Some(json!({"ephemeral": true, "access": access, "feedback": true}))).await;
+        assert_eq!(st, StatusCode::OK, "{e}");
+        let (_, d) = call(&w.api, "POST", &format!("{base}/deploys"), Some(json!({}))).await;
+        settled(&w, &id, env, d["id"].as_str().unwrap()).await;
+        hosts.insert(env, host(&call(&w.api, "GET", &base, None).await.1["url"]));
+    }
+    // Ada signed in to roll there: her session of the environment.
+    let visit = "v".repeat(40);
+    w.apps.store.put_visit_session(&apps_control::public::token_hash(&visit), &id, "pv-team", "usr_ada", "ses_1", code_sql::now_ms() + 3_600_000).unwrap();
+    type Session = (String, String, String, String, usize);
+    struct Kept(Mutex<Vec<Session>>);
+    #[async_trait]
+    impl FeedbackNotes for Kept {
+        async fn notes(&self, _service: &str, _env: &str, _path: &str) -> anyhow::Result<Vec<Note>> {
+            Ok(Vec::new())
+        }
+        fn keeps_recordings(&self) -> bool {
+            true
+        }
+        async fn keep_recording(&self, _service: &str, _env: &str, _visitor: &str, _bytes: Vec<u8>) -> Result<Option<String>, (u16, String)> {
+            Ok(None)
+        }
+        async fn session_days(&self, _service: &str, _env: &str) -> Option<u32> {
+            Some(3)
+        }
+        async fn keep_session(&self, _service: &str, env: &str, user: &str, visitor: &str, why: &str, bytes: Vec<u8>) -> Result<Option<String>, (u16, String)> {
+            self.0.lock().push((env.into(), user.into(), visitor.into(), why.into(), bytes.len()));
+            Ok(Some("pvs_1".into()))
+        }
+    }
+    let kept = Arc::new(Kept(Mutex::new(Vec::new())));
+    w.apps.set_feedback_notes(kept.clone());
+    let send = |env: &'static str, method: &'static str, path: &'static str, cookie: &str, body: Body| {
+        let h = &hosts[env];
+        let req = Request::builder().method(method).uri(path).header("host", h).header("origin", format!("http://{h}")).header("cookie", cookie).body(body).unwrap();
+        w.public.clone().oneshot(req)
+    };
+    let text = |r: axum::response::Response| async move { String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap() };
+    let days_said = |js: String| js.split("const SESSIONS = (typeof ").nth(1).and_then(|r| r.split_whitespace().next()).map(str::to_string);
+    let ada = format!("roll_visit_pv-team={visit}");
+    let js = text(send("pv-team", "GET", "/__roll/feedback.js", &ada, Body::empty()).await.unwrap()).await;
+    assert_eq!(days_said(js).as_deref(), Some("3"), "her page says her sessions are kept, for how long");
+    let r = send("pv-team", "POST", "/__roll/session?why=error%2Crage", &ada, Body::from(r#"{"events":[]}"#)).await.unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    assert_eq!(serde_json::from_str::<Value>(&text(r).await).unwrap(), json!({"session": "pvs_1"}));
+    assert_eq!(*kept.0.lock(), vec![("pv-team".to_string(), "usr_ada".to_string(), "person:usr_ada".to_string(), "error,rage".to_string(), 13)]);
+    assert_eq!(send("pv-team", "GET", "/__roll/session", &ada, Body::empty()).await.unwrap().status(), StatusCode::NOT_FOUND, "nothing of one goes out");
+    // Past 2 MiB, in chunks with no length said: refused, nothing handed on.
+    let chunks = futures::stream::iter((0..33).map(|_| Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b' '; 64 << 10]))));
+    assert_eq!(send("pv-team", "POST", "/__roll/session?why=error", &ada, Body::from_stream(chunks)).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+    // The link's visitor (anyone it was passed to), and anyone on an open preview: none kept.
+    let linked = format!("roll_access_pv-team={link}");
+    assert_eq!(days_said(text(send("pv-team", "GET", "/__roll/feedback.js", &linked, Body::empty()).await.unwrap()).await).as_deref(), Some("0"));
+    assert_eq!(send("pv-team", "POST", "/__roll/session?why=error", &linked, Body::from("{}")).await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(send("pv-open", "POST", "/__roll/session?why=error", "", Body::from("{}")).await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(kept.0.lock().len(), 1, "only hers");
 }
 
 /// A worker that follows its work: its instances follow a stream group's lag within its bounds,
