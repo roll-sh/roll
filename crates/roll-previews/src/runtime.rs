@@ -2492,8 +2492,9 @@ fn shrink_for(photos: usize) -> Duration {
 }
 
 /// The reasons `shrink.js` gives that roll repeats (what the sandbox writes is the page's picture's
-/// doing: anything else is said as the last).
-const SHRINK_WHYS: [&str; 3] = ["it doesn't decode", "still past 1 MiB", "it couldn't be drawn"];
+/// doing: anything else is said as the last, which is no verdict on the photo: asked again later).
+const SHRINK_WHYS: [&str; 3] = ["it doesn't decode", "still past 1 MiB", SHRINK_BROKE];
+pub(crate) const SHRINK_BROKE: &str = "it couldn't be drawn";
 
 /// A replay's photos past 1 MiB (docs/previews.md, "Its pictures and fonts, from roll"), shrunk in
 /// `image` (roll's browsers image, [`BROWSERS_IMAGE`]) by Chromium, which decodes pages' pictures

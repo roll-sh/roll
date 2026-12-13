@@ -305,15 +305,17 @@ pub struct Engine {
     /// site. Unset, those aren't kept.
     pub outside: std::sync::OnceLock<Arc<dyn roll_oidc::Fetch + Send + Sync>>,
     /// The node's shrinks of replays' photos at once ([`requests::SHRINKS_AT_ONCE`]: each is a
-    /// sandbox of 1 GiB), held by a recording from reading its first photo past 1 MiB to its
-    /// shrink's end, and its fetches of other sites' fonts at once
-    /// ([`requests::OUTSIDE_AT_ONCE`]: each holds a blocking thread until rolld's client gives up).
-    shrinks: Arc<tokio::sync::Semaphore>,
-    outside_fetches: Arc<tokio::sync::Semaphore>,
+    /// sandbox of 1 GiB), held by a recording around reading its photos past 1 MiB again and their
+    /// shrink, and its fetches of other sites' fonts at once ([`requests::OUTSIDE_AT_ONCE`]: each
+    /// holds a blocking thread until rolld's client gives up); of each, a project holds at most
+    /// [`requests::SHRINKS_A_PROJECT`] and [`requests::OUTSIDE_A_PROJECT`].
+    shrinks: requests::Fair,
+    outside_fetches: requests::Fair,
     /// What each replay's source came to in a preview, by (preview, source: a photo's SHA-256
     /// and the size asked, another site's font's URL): the digest of what was kept of it, or why
-    /// nothing was. A source is shrunk or fetched once a preview (while what it made is kept).
-    kept_from: Mutex<HashMap<(String, String), std::result::Result<String, String>>>,
+    /// nothing was. A source is shrunk or fetched once a preview (while what it made is kept), or
+    /// again after a failure not of its bytes ([`requests::CameTo::Failed`]).
+    kept_from: Mutex<HashMap<(String, String), requests::CameTo>>,
     /// The link variables each preview's service's flows' view last said it reaches none of.
     views_unreached: Mutex<HashMap<(String, String), Vec<String>>>,
     /// Who may name another environment's keys in the project's rules (rolld: roll secrets);
@@ -508,8 +510,8 @@ impl Engine {
             span_reader: std::sync::OnceLock::new(),
             shrinker: std::sync::OnceLock::new(),
             outside: std::sync::OnceLock::new(),
-            shrinks: Arc::new(tokio::sync::Semaphore::new(requests::SHRINKS_AT_ONCE)),
-            outside_fetches: Arc::new(tokio::sync::Semaphore::new(requests::OUTSIDE_AT_ONCE)),
+            shrinks: requests::Fair::new(requests::SHRINKS_AT_ONCE, requests::SHRINKS_A_PROJECT),
+            outside_fetches: requests::Fair::new(requests::OUTSIDE_AT_ONCE, requests::OUTSIDE_A_PROJECT),
             kept_from: Mutex::new(HashMap::new()),
             views_unreached: Mutex::new(HashMap::new()),
             reveal: std::sync::OnceLock::new(),
