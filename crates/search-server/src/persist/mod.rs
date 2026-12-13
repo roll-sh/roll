@@ -506,7 +506,11 @@ pub struct ClusterData {
     /// Tests: holds the next append of pending operations between taking them and appending
     /// them (both barriers: reached, then released).
     #[cfg(test)]
-    append_hold: Mutex<Option<Arc<(std::sync::Barrier, std::sync::Barrier)>>>,
+    append_hold: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    /// Tests: holds a full commit after its early append and its signal (in its uploads) while
+    /// set, counting the commits waiting.
+    #[cfg(test)]
+    upload_hold: Mutex<Option<(tokio::sync::watch::Receiver<bool>, Arc<AtomicU64>)>>,
     /// Some shard crossed a commit-check mark.
     check_wanted: AtomicBool,
     /// Some shard was flushed by a request ([`ShardLog::flush_requested`])…
@@ -654,6 +658,8 @@ impl ClusterData {
             attach_hold: Mutex::new(None),
             #[cfg(test)]
             append_hold: Mutex::new(None),
+            #[cfg(test)]
+            upload_hold: Mutex::new(None),
             check_wanted: AtomicBool::new(false),
             flush_wanted: AtomicBool::new(false),
             flush_commit: tokio::sync::Mutex::new(()),
@@ -1248,7 +1254,6 @@ impl ClusterData {
         }
     }
 
-    /// Appends every shard's pending operations.
     /// Drains the pending operations ([`ClusterData::drain_all`]), one drain at a time. A caller
     /// that finds a drain running waits for it, even when nothing is pending any more: that drain
     /// may hold the caller's own write, without an LSN until it appends. With nothing queued and
@@ -1342,7 +1347,7 @@ impl ClusterData {
     /// Appends the shard's pending operations, holding `pending`'s lock from taking them until
     /// they have their LSN: whoever looks at `pending` meanwhile (a drain, an unload) waits, and
     /// then sees them either still queued or in the WAL, never taken without an LSN. A failure
-    /// queues them again, ahead of later ones, and says so (`QUEUED`).
+    /// queues them again and says so (`QUEUED`).
     fn append_pending(&self, st: &ShardState) -> Result<(), PersistError> {
         let mut pending = st.pending.lock();
         let ops = std::mem::take(&mut *pending);
@@ -1351,10 +1356,11 @@ impl ClusterData {
         }
         #[cfg(test)]
         {
+            // Says it took them, then waits for its release (or for the test to drop it).
             let hold = self.append_hold.lock().take();
-            if let Some(h) = hold {
-                h.0.wait();
-                h.1.wait();
+            if let Some((reached, release)) = hold {
+                let _ = reached.send(());
+                let _ = release.recv();
             }
         }
         let g = st.wal.read();
@@ -1367,8 +1373,8 @@ impl ClusterData {
             }
             Err(e) => {
                 drop(g);
-                let later = std::mem::replace(&mut *pending, ops);
-                pending.extend(later);
+                // Nothing was queued meanwhile: the lock is held since the take.
+                *pending = ops;
                 self.wal_queue.fetch_or(QUEUED, Ordering::SeqCst);
                 drop(pending);
                 Err(self.classify(e))
@@ -1569,6 +1575,17 @@ impl ClusterData {
             st.appended.notify_waiters();
             if let Err(e) = appended {
                 anyhow::bail!("logging the pending operations of shard {}: {}", st.id, e.to_es(&self.cluster).reason());
+            }
+            #[cfg(test)]
+            {
+                let hold = self.upload_hold.lock().clone();
+                if let Some((mut held, waiting)) = hold
+                    && *held.borrow()
+                {
+                    waiting.fetch_add(1, Ordering::SeqCst);
+                    let _ = held.wait_for(|h| !*h).await;
+                    waiting.fetch_sub(1, Ordering::SeqCst);
+                }
             }
         }
         let numbers = ie.field_numbers();
@@ -2335,13 +2352,16 @@ mod tests {
         let (_node, data, cluster) = new_index("persist-commit-append").await;
         write(&cluster, "1").await;
         assert_eq!(data.last_lsn.load(Ordering::SeqCst), 0);
-        let h = Arc::new((std::sync::Barrier::new(2), std::sync::Barrier::new(2)));
-        *data.append_hold.lock() = Some(h.clone());
+        // Channels, not barriers: whatever fails, dropping `release` lets the commit go, so a
+        // failure is a failed test, not a hung runtime.
+        let (reached_tx, reached) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        *data.append_hold.lock() = Some((reached_tx, release_rx));
         let (ie, n, st) = data.engines_and_states(&cluster, None).into_iter().next().unwrap();
         let d = data.clone();
         let commit = tokio::spawn(async move { d.full_commit(&ie, n, &st, true).await });
-        let reached = h.clone();
-        tokio::time::timeout(Duration::from_secs(20), tokio::task::spawn_blocking(move || reached.0.wait())).await.expect("the commit took the write").unwrap();
+        let took = tokio::task::spawn_blocking(move || reached.recv_timeout(Duration::from_secs(20))).await.unwrap();
+        assert!(took.is_ok(), "the commit took the write");
         // The commit holds the write between taking it and appending it: the request ends now.
         let (d2, c2) = (data.clone(), cluster.clone());
         let request = tokio::spawn(async move {
@@ -2349,11 +2369,52 @@ mod tests {
             (r.is_ok(), d2.last_lsn.load(Ordering::SeqCst))
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!request.is_finished(), "acknowledged while a commit held its write without an LSN");
-        let release = h.clone();
-        tokio::task::spawn_blocking(move || release.1.wait()).await.unwrap();
+        let early = request.is_finished();
+        drop(release);
+        assert!(!early, "acknowledged while a commit held its write without an LSN");
         commit.await.unwrap().unwrap();
         let (ok, lsn) = request.await.unwrap();
         assert!(ok && lsn > 0, "acknowledged with its write's LSN: ok={ok}, last_lsn={lsn}");
+    }
+
+    /// A request whose drain waits behind a full commit of the shard (the commit holds the
+    /// shard's commit lock) goes on as soon as the commit appended the queued write, while the
+    /// commit is still uploading: it doesn't wait for the uploads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_drain_goes_on_once_a_commit_appended() {
+        let (_node, data, cluster) = new_index("persist-drain-signal").await;
+        let (attach_held, arx) = tokio::sync::watch::channel(true);
+        let attaching = Arc::new(AtomicU64::new(0));
+        *data.attach_hold.lock() = Some((arx, attaching.clone()));
+        let (upload_held, urx) = tokio::sync::watch::channel(true);
+        let uploading = Arc::new(AtomicU64::new(0));
+        *data.upload_hold.lock() = Some((urx, uploading.clone()));
+        write(&cluster, "1").await;
+        let (ie, n, st) = data.engines_and_states(&cluster, None).into_iter().next().unwrap();
+        let d = data.clone();
+        let commit = tokio::spawn(async move { d.full_commit(&ie, n, &st, true).await });
+        let until = async |what: &str, f: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !f() {
+                assert!(Instant::now() < deadline, "{what}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        until("the commit reached its attach", &|| attaching.load(Ordering::SeqCst) == 1).await;
+        let (d2, c2) = (data.clone(), cluster.clone());
+        let mut request = tokio::spawn(async move {
+            let r = d2.after_request(&c2).await;
+            (r.is_ok(), d2.last_lsn.load(Ordering::SeqCst))
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!request.is_finished(), "acknowledged while the commit was attaching (no LSN)");
+        attach_held.send_replace(false);
+        until("the commit reached its uploads", &|| uploading.load(Ordering::SeqCst) == 1).await;
+        let answered = tokio::time::timeout(Duration::from_secs(5), &mut request).await;
+        let commit_running = !commit.is_finished();
+        upload_held.send_replace(false);
+        assert!(matches!(answered, Ok(Ok((true, lsn))) if lsn > 0), "not answered while the commit uploads: {answered:?}");
+        assert!(commit_running, "the commit was still uploading when the request was answered");
+        commit.await.unwrap().unwrap();
     }
 }
