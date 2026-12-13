@@ -2883,7 +2883,7 @@ async fn a_branch_previews_notes_are_its_own() {
         async fn prepare(&self, _: &dyn code_preview::isolation::Isolation, _: &code_preview::isolation::Job, _: &str, _: &str) -> anyhow::Result<()> {
             anyhow::bail!("not in this test")
         }
-        async fn run(&self, _: &Arc<dyn code_preview::isolation::Isolation>, _: &code_preview::config::CheckSpec, _: &str, _: &str, _: &[(String, String)], _: Option<code_preview::isolation::Network>) -> anyhow::Result<code_preview::runner::RunOutput> {
+        async fn run(&self, _: &Arc<dyn code_preview::isolation::Isolation>, _: &code_preview::config::CheckSpec, _: &str, _: &str, _: &[(String, String)], _: Option<code_preview::isolation::Network>, _: Option<code_preview::docker::Watch>) -> anyhow::Result<code_preview::runner::RunOutput> {
             anyhow::bail!("not in this test")
         }
     }
@@ -4466,4 +4466,150 @@ async fn a_flow_flaky_on_main_is_quarantined_in_that_engine_until_a_clean_streak
     passes_until(&e, "the change's next Firefox result", || shot_at(&e, &id, "cs_qt3") && result("cs_qt3", Some("firefox")).is_some()).await;
     assert_eq!(result("cs_qt3", Some("firefox")).unwrap().quarantined, None);
     assert!(review().pages.iter().any(|p| p.path == "flow:checkout.1@firefox") && review().state == VisualState::Changed, "it holds again: {:?}", review());
+}
+
+/// A start that fails leaves its container's whole output behind, past the container (it's
+/// removed): kept under its head and attempt, masked as its logs are, its end cut to 1 MiB at a
+/// line, and read through the logs route.
+#[tokio::test]
+async fn a_failed_starts_output_is_kept_masked_after_its_container_and_capped() {
+    use code_preview::isolation::{Isolation, Job, Kind as JobKind};
+    use roll_previews::ports::Apps;
+    use tower::ServiceExt;
+    /// A container that starts and exits at once, having printed 2 MiB ending with a secret.
+    #[derive(Default)]
+    struct Exits {
+        gone: parking_lot::Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl Isolation for Exits {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        async fn prepare(&self, _: &Job, _: &std::path::Path) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn attach(&self, _: &str, _: Arc<parking_lot::Mutex<code_preview::docker::Tail>>) -> anyhow::Result<i32> {
+            anyhow::bail!("not in this test")
+        }
+        async fn start(&self, _: &str, _: u16) -> anyhow::Result<std::net::SocketAddr> {
+            Ok("127.0.0.1:9".parse().unwrap())
+        }
+        async fn running(&self, _: &str) -> bool {
+            false
+        }
+        async fn logs_tail(&self, name: &str, lines: usize) -> String {
+            if self.gone.lock().iter().any(|g| g == name) {
+                return String::new();
+            }
+            let all: Vec<String> = (0..30_000).map(|i| format!("line {i:05} {}", "x".repeat(60))).chain(["boom: STRIPE_KEY=sk_test_51Hx9 rejected".to_string()]).collect();
+            all[all.len().saturating_sub(lines)..].join("\n")
+        }
+        async fn remove(&self, name: &str) {
+            self.gone.lock().push(name.to_string());
+        }
+        async fn release(&self, name: &str) {
+            self.gone.lock().push(name.to_string());
+        }
+        async fn remove_leftovers(&self, _: JobKind) {}
+        fn reach(&self, url: &str) -> String {
+            url.to_string()
+        }
+    }
+    struct Trees;
+    #[async_trait::async_trait]
+    impl roll_previews::runtime::Trees for Trees {
+        async fn prepare(&self, _: &dyn Isolation, _: &Job, _: &str, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn run(&self, _: &Arc<dyn Isolation>, _: &code_preview::config::CheckSpec, _: &str, _: &str, _: &[(String, String)], _: Option<code_preview::isolation::Network>, _: Option<code_preview::docker::Watch>) -> anyhow::Result<code_preview::runner::RunOutput> {
+            anyhow::bail!("not in this test")
+        }
+    }
+    let e = env(json!({ "enabled": true }));
+    e.secrets.values.lock().push(("STRIPE_KEY".into(), "sk_test_51Hx9".into()));
+    e.code.open(change("chg_fs", 7));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_fs").unwrap().unwrap();
+    let iso = Arc::new(Exits::default());
+    let rt = roll_previews::runtime::Runtime::new(roll_previews::runtime::RuntimeConfig { domain: "preview.test".into(), ..Default::default() }, iso.clone(), Arc::new(Trees), e.engine.store.clone());
+    rt.attach(&e.engine);
+    assert!(rt.wake(&p.id, "web").await.is_err(), "its command exited");
+    let name = iso.gone.lock().last().cloned().unwrap();
+    assert!(iso.logs_tail(&name, 10).await.is_empty(), "its container, and its output there, are gone");
+
+    let get = |path: String| {
+        let router = roll_previews::api::router(e.engine.clone());
+        async move {
+            let resp = router.oneshot(axum::http::Request::builder().uri(path).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+            let status = resp.status().as_u16();
+            (status, serde_json::from_slice::<serde_json::Value>(&axum::body::to_bytes(resp.into_body(), 4 << 20).await.unwrap()).unwrap_or_default())
+        }
+    };
+    let (status, listed) = get(format!("/v1/previews/{}/logs?service=web&lines=5", p.id)).await;
+    assert_eq!(status, 200, "{listed}");
+    let k = &listed["kept"][0];
+    assert!(k["what"] == "service:web" && k["head"] == p.build() && k["attempt"] == 1 && k["ok"] == false && k["cut"] == true, "{listed}");
+    let (status, read) = get(format!("/v1/previews/{}/logs?service=web&head={}&attempt=1", p.id, p.build())).await;
+    assert_eq!(status, 200, "{read}");
+    let lines: Vec<&str> = read["lines"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+    assert_eq!(lines.last().copied(), Some("boom: STRIPE_KEY=*** rejected"), "masked as its logs are");
+    assert!(!read.to_string().contains("sk_test_51Hx9"));
+    let chars: usize = lines.iter().map(|l| l.len() + 1).sum();
+    assert!(chars <= roll_previews::store::KEPT_OUTPUT_BYTES && chars > roll_previews::store::KEPT_OUTPUT_BYTES - 100, "its last MiB: {chars}");
+    assert!(lines[0].starts_with("line ") && lines[0].len() == "line 00000 ".len() + 60, "cut at a line: {}", lines[0]);
+    assert_eq!(get(format!("/v1/previews/{}/logs?job=release&head={}", p.id, p.build())).await.0, 404, "no release ran");
+}
+
+/// A preview keeps its starts' and jobs' output for its newest three heads: a fourth push drops
+/// the first's.
+#[tokio::test]
+async fn only_the_last_three_heads_output_is_kept() {
+    let e = env(json!({ "enabled": true, "release": { "image": "node:22", "run": "npm run migrate" } }));
+    e.code.open(change("chg_kh", 7));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_kh").unwrap().unwrap();
+    let mut heads = vec![p.head.clone()];
+    for h in ["cs_kh2", "cs_kh3", "cs_kh4"] {
+        e.code.edit("chg_kh", |c| c.head = h.into());
+        e.engine.pass().await.unwrap();
+        heads.push(h.to_string());
+    }
+    let kept = e.engine.kept_outputs(&p.id).unwrap();
+    let kept_heads: Vec<&str> = kept.iter().map(|k| k.head.as_str()).collect();
+    assert_eq!(kept_heads, ["cs_kh4", "cs_kh3", "cs_kh2"], "{kept:?}");
+    assert!(kept.iter().all(|k| k.what == "release" && k.ok && k.attempt == 1), "{kept:?}");
+    let (_, lines) = e.engine.kept_lines(&p.id, "cs_kh4", None, "release").unwrap();
+    assert_eq!(lines, ["seed output"]);
+}
+
+/// A failed preview says how many tries failed in a row and when the next is, on the backoff:
+/// 15 s after the first failure, 30 s after the second.
+#[tokio::test]
+async fn attempts_and_next_at_follow_the_backoff() {
+    let e = env(json!({ "enabled": true, "seed": { "image": "postgres:18-alpine", "run": "./seed.sh" } }));
+    e.apps.seed_exit.store(3, Ordering::SeqCst);
+    e.code.open(change("chg_bo", 9));
+    let view = |id: &str| e.engine.store.view(e.engine.store.row(id).unwrap()).unwrap();
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_bo").unwrap().unwrap();
+    let now = e.engine.store.now_ms().unwrap();
+    let v = view(&p.id);
+    assert_eq!((v.state, v.attempts), (State::Failed, 1));
+    let due = v.next_at.expect("its next try") - now;
+    assert!((13_000..=15_000).contains(&due), "{due}");
+    // Due: tried again, and failed again.
+    e.engine.store.update(&p.id, |r| r.next_at = 1).unwrap();
+    e.engine.pass().await.unwrap();
+    let now = e.engine.store.now_ms().unwrap();
+    let v = view(&p.id);
+    assert_eq!(v.attempts, 2);
+    let due = v.next_at.expect("its next try") - now;
+    assert!((28_000..=30_000).contains(&due), "{due}");
+    // Working again: nothing left to say.
+    e.apps.seed_exit.store(0, Ordering::SeqCst);
+    e.engine.store.update(&p.id, |r| r.next_at = 1).unwrap();
+    e.engine.pass().await.unwrap();
+    let v = view(&p.id);
+    assert_eq!((v.state, v.attempts, v.next_at), (State::Ready, 0, None));
 }

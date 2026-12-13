@@ -113,6 +113,10 @@ export interface Preview {
   desired: "active" | "deleted";
   state: PreviewState;
   error: string | null;
+  /** Converges that failed in a row (0 once one works); the next is attempt `attempts + 1`. */
+  attempts?: number;
+  /** A failed preview's next try on the backoff (ms); null while it's being tried, or otherwise. */
+  next_at?: number | null;
   /** The first service's URL. */
   url: string | null;
   /** `url` with the access token, when the project's previews need a link. */
@@ -1351,7 +1355,10 @@ export const previewsApi = {
   /** One trace's spans, oldest first, masked. */
   trace: (id: string, trace: string) => call<{ trace: string; spans: TraceSpan[]; repeated?: Repeated | null }>("GET", `${one(id)}/traces/${encodeURIComponent(trace)}`),
   logs: (id: string, opts: { service?: string; lines?: number } = {}) =>
-    call<{ service: string; lines: string[] }>("GET", `${one(id)}/logs${query(opts)}`),
+    call<{ service: string; lines: string[]; kept?: KeptOutput[] }>("GET", `${one(id)}/logs${query(opts)}`),
+  /** One kept start's or job's output (`kept` in `logs` lists them): at the head's newest attempt when `attempt` isn't given. */
+  keptLogs: (id: string, k: { head: string; attempt?: number; what: string }) =>
+    call<{ kept: KeptOutput; lines: string[] }>("GET", `${one(id)}/logs${query({ head: k.head, attempt: k.attempt, ...logTarget(k.what) })}`),
   /** Newest first. */
   activity: (id: string) => call<PreviewActivity[]>("GET", `${one(id)}/activity`),
   visitors: (id: string) => call<PreviewVisitor[]>("GET", `${one(id)}/visitors`),
@@ -1440,11 +1447,31 @@ export type TraceSpan = { trace: string; span: string; parent?: string; name: st
  * and its trace where the project keeps traces (on a note: only one the preview still keeps). `outside`: its path is a fork's code's or a guest's words. */
 export type RequestLine = { at: number; service: string; method: string; path: string; status: number; ms: number; trace?: string; outside?: boolean };
 
-/** A service's last `lines`, then its output as it comes (`…/logs?follow=1`, read with the
- * operator's headers, which EventSource can't send). Resolves when the stream ends or `signal`
- * aborts it. */
-export async function followLogs(id: string, service: string, lines: number, onLine: (l: string, stderr: boolean) => void, signal: AbortSignal): Promise<void> {
-  const res = await fetch(apiUrl(`${one(id)}/logs${query({ service, lines, follow: 1 })}`), withSession({ headers: apiHeaders(), cache: "no-store", signal }));
+/** A start's or a job's output a preview keeps, past its container: `what` is `service:<name>`,
+ * `release`, `seed`, `rehearsal` or `teardown`; `attempt` the converge's at `head` (1 on). */
+export type KeptOutput = { head: string; attempt: number; what: string; at: number; ok: boolean; cut: boolean; chars: number };
+
+/** The jobs whose output a preview keeps and follows live (`…/logs?job=`). */
+export const LOG_JOBS = ["release", "seed", "rehearsal", "teardown"] as const;
+
+/** `service:<name>` or a job, as the logs route's query names it. */
+export const logTarget = (what: string): { service: string } | { job: string } => (what.startsWith("service:") ? { service: what.slice("service:".length) } : { job: what });
+
+/** A failed preview's retry in words: "attempt 3, next try in 2 min" (the attempt that's next),
+ * "attempt 3, trying now" once it's due or under way; null while nothing has failed. */
+export function retryWords(p: Pick<Preview, "state" | "attempts" | "next_at">, now: number): string | null {
+  if (p.state !== "failed" || !p.attempts) return null;
+  const next = `attempt ${p.attempts + 1}`;
+  if (p.next_at == null || p.next_at <= now) return `${next}, trying now`;
+  const s = Math.ceil((p.next_at - now) / 1000);
+  return `${next}, next try in ${s < 60 ? `${s} s` : `${Math.ceil(s / 60)} min`}`;
+}
+
+/** A service's (`{service}`) or a running job's (`{job}`) last `lines`, then its output as it
+ * comes (`…/logs?follow=1`, read with the operator's headers, which EventSource can't send).
+ * Resolves when the stream ends or `signal` aborts it. */
+export async function followLogs(id: string, target: { service: string } | { job: string }, lines: number, onLine: (l: string, stderr: boolean) => void, signal: AbortSignal): Promise<void> {
+  const res = await fetch(apiUrl(`${one(id)}/logs${query({ ...target, lines, follow: 1 })}`), withSession({ headers: apiHeaders(), cache: "no-store", signal }));
   onApiStatus(res.status);
   if (!res.ok || !res.body) {
     const data = await res.json().catch(() => null);

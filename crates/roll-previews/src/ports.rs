@@ -1316,6 +1316,9 @@ pub struct SeedJob {
     /// migrations run with its branched data, so they're held to it too.
     pub egress: crate::settings::EgressRule,
     pub egress_hosts: Vec<String>,
+    /// Takes its whole output as it comes (followed live and kept, `…/logs?job=`), where the
+    /// backend can give it; `seed`'s answer is only the output's tail.
+    pub watch: Option<code_preview::docker::Watch>,
 }
 
 /// A service in a project's catalog (roll apps): a repo's (built at a revision) or an image's.

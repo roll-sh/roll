@@ -651,6 +651,17 @@ CREATE TABLE IF NOT EXISTS restore_points (
     mask TEXT NOT NULL,
     PRIMARY KEY (preview_id, point, kind, parent)
 );
+CREATE TABLE IF NOT EXISTS kept_output (
+    preview_id TEXT NOT NULL,
+    head TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    what TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    ok INTEGER NOT NULL,
+    cut INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    PRIMARY KEY (preview_id, head, attempt, what)
+);
 ";
 
 /// A page against the baseline's at its path: how much differs (basis points), the change's
@@ -1012,6 +1023,12 @@ pub const MAIL_BYTES: i64 = 10 << 20;
 pub const WRITE_BODY_MAX: usize = 64 << 10;
 /// How many writes a preview keeps, and their bodies' bytes in all (the oldest go first).
 const WRITES_KEPT: i64 = 20;
+/// The most of one start's or job's output kept (its end: where it failed).
+pub const KEPT_OUTPUT_BYTES: usize = 1 << 20;
+/// The heads a preview keeps its starts' and jobs' output for (the newest).
+pub const KEPT_HEADS: usize = 3;
+/// The attempts a head keeps them for (the newest).
+pub const KEPT_ATTEMPTS: usize = 5;
 const WRITES_BYTES: i64 = 256 << 10;
 
 /// A write a trusted preview's service took (`replay_writes`), as it's replayed: never its other
@@ -2371,7 +2388,7 @@ impl Store {
             if let Some((project, change, head)) = gone {
                 emit(c, now, "deleted", &project, id, change.as_deref(), &serde_json::json!({ "head": head }))?;
             }
-            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "sessions", "replay_asset_uses", "replay_assets", "replay_asset_keys", "replay_asset_skips", "note_drafts", "own_notes", "page_uploads", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
+            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "sessions", "replay_asset_uses", "replay_assets", "replay_asset_keys", "replay_asset_skips", "note_drafts", "own_notes", "page_uploads", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "kept_output", "previews"] {
                 let col = if t == "previews" { "id" } else { "preview_id" };
                 c.execute(&format!("DELETE FROM {t} WHERE {col} = ?"), [id])?;
             }
@@ -2485,6 +2502,64 @@ impl Store {
             append(c, id, now, message)?;
             Ok::<_, Error>(())
         })
+    }
+
+    /// A start's or a job's output (`what`: `service:<name>`, `release`, `seed`, `rehearsal`,
+    /// `teardown`), masked by the caller as its logs are, kept for `head` and `attempt` (the same
+    /// one again replaces it): its end, [`KEPT_OUTPUT_BYTES`] at most, for the newest
+    /// [`KEPT_HEADS`] heads and each head's newest [`KEPT_ATTEMPTS`] attempts. It goes with its
+    /// preview (`cut`: the caller cut its start already).
+    pub fn keep_output(&self, id: &str, head: &str, attempt: i64, what: &str, ok: bool, cut: bool, text: &str) -> Result<()> {
+        let (text, cut_here) = output_end(text);
+        let cut = cut || cut_here;
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            // A preview removed meanwhile keeps nothing.
+            if c.query_row("SELECT 1 FROM previews WHERE id = ?", [id], |r| r.get::<_, i64>(0)).optional()?.is_none() {
+                return Ok(());
+            }
+            // Later than any it keeps, whatever the clock: which heads are the newest.
+            let last: Option<i64> = c.query_row("SELECT MAX(at) FROM kept_output WHERE preview_id = ?", [id], |r| r.get(0))?;
+            let now = last.map_or(now, |l| now.max(l + 1));
+            c.execute(
+                "INSERT INTO kept_output (preview_id, head, attempt, what, at, ok, cut, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (preview_id, head, attempt, what) DO UPDATE SET at = excluded.at, ok = excluded.ok, cut = excluded.cut, text = excluded.text",
+                params![id, head, attempt, what, now, ok as i64, cut as i64, text],
+            )?;
+            let heads: Vec<String> = c.query("SELECT head FROM kept_output WHERE preview_id = ? GROUP BY head ORDER BY MAX(at) DESC", [id], |r| r.get(0))?;
+            for old in heads.iter().skip(KEPT_HEADS) {
+                c.execute("DELETE FROM kept_output WHERE preview_id = ? AND head = ?", [id, old.as_str()])?;
+            }
+            let attempts: Vec<i64> = c.query("SELECT DISTINCT attempt FROM kept_output WHERE preview_id = ? AND head = ? ORDER BY attempt DESC", [id, head], |r| r.get(0))?;
+            for old in attempts.iter().skip(KEPT_ATTEMPTS) {
+                c.execute("DELETE FROM kept_output WHERE preview_id = ? AND head = ? AND attempt = ?", params![id, head, old])?;
+            }
+            Ok::<_, Error>(())
+        })
+    }
+
+    /// What the preview keeps of its starts' and jobs' output, newest first (without the text).
+    pub fn kept_outputs(&self, id: &str) -> Result<Vec<crate::KeptOutput>> {
+        Ok(self.db.read(|c| {
+            c.query(
+                "SELECT head, attempt, what, at, ok, cut, LENGTH(text) FROM kept_output WHERE preview_id = ? ORDER BY at DESC, attempt DESC, what",
+                [id],
+                |r| Ok(crate::KeptOutput { head: r.get(0)?, attempt: r.get(1)?, what: r.get(2)?, at: r.get(3)?, ok: r.get::<_, i64>(4)? != 0, cut: r.get::<_, i64>(5)? != 0, chars: r.get(6)? }),
+            )
+        })?)
+    }
+
+    /// One kept output and its text: `attempt` the head's newest with `what` when not given.
+    pub fn kept_output(&self, id: &str, head: &str, attempt: Option<i64>, what: &str) -> Result<Option<(crate::KeptOutput, String)>> {
+        Ok(self.db.read(|c| {
+            c.query_row(
+                "SELECT head, attempt, what, at, ok, cut, LENGTH(text), text FROM kept_output WHERE preview_id = ? AND head = ? AND what = ? \
+                 AND (CAST(? AS INTEGER) IS NULL OR attempt = ?) ORDER BY attempt DESC LIMIT 1",
+                params![id, head, what, attempt, attempt],
+                |r| Ok((crate::KeptOutput { head: r.get(0)?, attempt: r.get(1)?, what: r.get(2)?, at: r.get(3)?, ok: r.get::<_, i64>(4)? != 0, cut: r.get::<_, i64>(5)? != 0, chars: r.get(6)? }, r.get(7)?)),
+            )
+            .optional()
+        })?)
     }
 
     pub fn activity(&self, id: &str) -> Result<Vec<Activity>> {
@@ -6291,6 +6366,7 @@ impl Store {
                 crate::Gone { service, revision, at, startable }
             })
             .collect();
+        let next_at = retry_at(&r);
         Ok(Preview {
             id: r.id,
             project: r.project_id,
@@ -6307,6 +6383,8 @@ impl Store {
             trusted: r.trusted,
             outside: !r.trusted,
             desired: r.desired,
+            next_at,
+            attempts: r.attempts,
             state: r.state,
             error: r.error,
             url,
@@ -6529,6 +6607,28 @@ impl Store {
             })
             .unwrap()
     }
+}
+
+/// A failed preview's next try on the backoff: none while it's being tried (its `next_at` is
+/// then the converge's lease, set 5 minutes on when it was last written, which no backoff step
+/// is: 15 s × 2ⁿ is 240 s, then 480 s), none once it's asked for now (0) or settled.
+fn retry_at(r: &Row) -> Option<i64> {
+    let ahead = r.next_at - r.updated_at;
+    let leased = (crate::engine::CONVERGE_LEASE_MS - 5_000..=crate::engine::CONVERGE_LEASE_MS).contains(&ahead);
+    (r.state == State::Failed && r.attempts > 0 && r.next_at > 0 && r.next_at < crate::engine::SETTLED && !leased).then_some(r.next_at)
+}
+
+/// `text`'s end within [`KEPT_OUTPUT_BYTES`], from a line's start, and whether its start was cut.
+pub(crate) fn output_end(text: &str) -> (&str, bool) {
+    if text.len() <= KEPT_OUTPUT_BYTES {
+        return (text, false);
+    }
+    let mut from = text.len() - KEPT_OUTPUT_BYTES;
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    let rest = &text[from..];
+    (rest.split_once('\n').map_or(rest, |(_, after)| after), true)
 }
 
 #[cfg(test)]
@@ -6887,3 +6987,4 @@ mod tests {
         assert!(total <= PROJECT_BYTES, "{total}");
     }
 }
+

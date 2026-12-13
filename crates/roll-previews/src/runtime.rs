@@ -33,8 +33,9 @@ pub trait Trees: Send + Sync {
     async fn prepare(&self, iso: &dyn Isolation, job: &Job, repo: &str, revision: &str) -> anyhow::Result<()>;
     /// Run a check-like job on a revision's tree (seeds): a pooled work tree, leased while the
     /// job's container is made.
-    /// On `network` (the preview's own) when one is given.
-    async fn run(&self, iso: &Arc<dyn Isolation>, spec: &code_preview::config::CheckSpec, repo: &str, revision: &str, env: &[(String, String)], network: Option<code_preview::isolation::Network>) -> anyhow::Result<code_preview::runner::RunOutput>;
+    /// On `network` (the preview's own) when one is given; its whole output to `watch` as it
+    /// comes, when one is given.
+    async fn run(&self, iso: &Arc<dyn Isolation>, spec: &code_preview::config::CheckSpec, repo: &str, revision: &str, env: &[(String, String)], network: Option<code_preview::isolation::Network>, watch: Option<code_preview::docker::Watch>) -> anyhow::Result<code_preview::runner::RunOutput>;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -55,6 +56,9 @@ struct Live {
     /// Bumped by every stop: a start that began before it must not leave a container running.
     stops: std::sync::atomic::AtomicU64,
     container: Mutex<Option<String>>,
+    /// The preview's head its container was started at: what its output is kept under when the
+    /// container goes ([`Runtime::keep_output`]).
+    head: Mutex<Option<String>>,
     last_request: Mutex<Instant>,
     started: Mutex<Option<Instant>>,
     sleep_after: Mutex<Duration>,
@@ -71,6 +75,9 @@ struct Live {
 
 /// The cold starts a service's usual time to wake is read from.
 const WAKES_KEPT: usize = 5;
+/// The most lines of a container's output read to keep when it goes (cut again to
+/// [`crate::store::KEPT_OUTPUT_BYTES`]).
+const KEEP_LINES: usize = 20_000;
 
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
@@ -469,6 +476,7 @@ impl Runtime {
                     phase: watch::channel(Phase::Stopped).0,
                     stops: std::sync::atomic::AtomicU64::new(0),
                     container: Mutex::new(None),
+                    head: Mutex::new(None),
                     last_request: Mutex::new(Instant::now()),
                     started: Mutex::new(None),
                     sleep_after: Mutex::new(Duration::from_secs(600)),
@@ -491,12 +499,29 @@ impl Runtime {
         }
     }
 
+    /// A container's output as it goes, kept by the engine (masked) under the head it started at.
+    async fn keep_output(&self, preview: &str, service: &str, live: &Live, ok: bool, output: &str) {
+        let head = live.head.lock().take();
+        if let (Some(head), Ok(e)) = (head, self.engine()) {
+            e.keep_start(preview, service, &head, ok, output).await;
+        }
+    }
+
     async fn stop(&self, preview: &str, service: &str, live: &Live, why: Option<String>) {
         live.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _turn = live.lifecycle.lock().await;
         let name = live.container.lock().take();
-        if let Some(name) = name {
-            self.iso.release(&name).await;
+        let output = match name {
+            Some(name) => {
+                // Its output goes with its container: kept first (a sleep, a redeploy).
+                let out = self.iso.logs_tail(&name, KEEP_LINES).await;
+                self.iso.release(&name).await;
+                Some(out)
+            }
+            None => None,
+        };
+        if let Some(out) = output {
+            self.keep_output(preview, service, live, true, &out).await;
         }
         let ran = live.started.lock().take().map(|t| t.elapsed().as_millis() as i64).unwrap_or(0);
         let was_running = matches!(*live.phase.borrow(), Phase::Running { .. } | Phase::Starting);
@@ -709,15 +734,17 @@ impl Runtime {
                     Ok(Err(e)) => format!("{e:#}"),
                     _ => format!("didn't answer within {}s", self.cfg.start_timeout.as_secs()),
                 };
-                let container = live.container.lock().clone();
-                let tail = match container {
-                    Some(name) => self.iso.logs_tail(&name, 30).await,
-                    None => String::new(),
-                };
                 let name = live.container.lock().take();
-                if let Some(name) = name {
-                    self.iso.release(&name).await;
-                }
+                // Its whole output (kept, below) and its last 30 lines (the error).
+                let (output, tail) = match name {
+                    Some(name) => {
+                        let out = (self.iso.logs_tail(&name, KEEP_LINES).await, self.iso.logs_tail(&name, 30).await);
+                        self.iso.release(&name).await;
+                        out
+                    }
+                    None => Default::default(),
+                };
+                self.keep_output(preview, service, live, false, &output).await;
                 live.started.lock().take();
                 let error = if tail.trim().is_empty() { e.clone() } else { format!("{e}\n\n{}", tail.trim_end()) };
                 // Its output's tail is its code's words: masked as its logs are before it's kept
@@ -744,6 +771,7 @@ impl Runtime {
         let name = container_name(&t.host);
         self.iso.remove(&name).await;
         *live.container.lock() = Some(name.clone());
+        *live.head.lock() = self.store.row(preview).ok().map(|r| r.build().to_string());
         let reach = |v: &str| reach_local(&self.iso.reach(v), self.iso.name() == "docker");
         let job = Job {
             kind: JobKind::Preview,
@@ -3814,7 +3842,7 @@ impl Runtime {
                 env.push((k.into(), "host.docker.internal,localhost,127.0.0.1".into()));
             }
         }
-        let out = self.trees.run(&self.iso, &spec, &job.repo, &job.revision, &env, network).await?;
+        let out = self.trees.run(&self.iso, &spec, &job.repo, &job.revision, &env, network, job.watch.clone()).await?;
         match out.result {
             Outcome::Exited(code) => Ok((code, out.log)),
             Outcome::TimedOut => Ok((124, format!("timed out after {}s\n{}", job.seed.timeout_s, out.log))),
@@ -4641,7 +4669,7 @@ mod tests {
         async fn prepare(&self, _: &dyn Isolation, _: &Job, _: &str, _: &str) -> anyhow::Result<()> {
             anyhow::bail!("not in this test")
         }
-        async fn run(&self, _: &Arc<dyn Isolation>, _: &code_preview::config::CheckSpec, _: &str, _: &str, _: &[(String, String)], _: Option<code_preview::isolation::Network>) -> anyhow::Result<code_preview::runner::RunOutput> {
+        async fn run(&self, _: &Arc<dyn Isolation>, _: &code_preview::config::CheckSpec, _: &str, _: &str, _: &[(String, String)], _: Option<code_preview::isolation::Network>, _: Option<code_preview::docker::Watch>) -> anyhow::Result<code_preview::runner::RunOutput> {
             anyhow::bail!("not in this test")
         }
     }

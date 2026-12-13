@@ -445,6 +445,11 @@ pub struct Preview {
     pub desired: Desired,
     pub state: State,
     pub error: Option<String>,
+    /// Its converges that failed in a row (0 once one works): the next is attempt `attempts + 1`.
+    pub attempts: i64,
+    /// A failed preview's next try, on the backoff (15 s × 2ⁿ, at most 10 minutes), ms; `None`
+    /// otherwise.
+    pub next_at: Option<i64>,
     pub url: Option<String>,
     /// `url` as roll hands it out: with the access token when the project's previews need a
     /// link (`access: "link"`).
@@ -2120,6 +2125,27 @@ pub struct ProjectSession {
 pub struct Activity {
     pub at: i64,
     pub message: String,
+}
+
+/// A start's or a job's output a preview keeps (`GET …/logs`' `kept`; its lines at
+/// `…/logs?head=&attempt=&service=|job=`): masked as its logs are, its end at most
+/// [`store::KEPT_OUTPUT_BYTES`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct KeptOutput {
+    /// The preview's head it ran at.
+    pub head: String,
+    /// The converge's attempt at that head (1 on; a retry after a failure is the next).
+    pub attempt: i64,
+    /// `service:<name>` (a start: the service's output until its container went), `release`,
+    /// `seed`, `rehearsal` or `teardown`.
+    pub what: String,
+    /// When it was kept (its end), ms.
+    pub at: i64,
+    /// A start that came up, or a job that exited 0.
+    pub ok: bool,
+    /// Its start was cut (it holds the end of a longer output).
+    pub cut: bool,
+    pub chars: i64,
 }
 
 /// Whether `web@<tag>` runs on a copy of its preview's data (`main`: main's code on a change's

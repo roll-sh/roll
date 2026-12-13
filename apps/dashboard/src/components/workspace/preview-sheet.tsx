@@ -1,16 +1,15 @@
 import { copyOrSay } from "@/lib/notice";
 import { HorizonMark } from "@roll/brand";
 import { Check, Copy, ExternalLink, Eye, Moon, Pin, RefreshCw, RotateCcw, Search, Smartphone, SquareTerminal, Sun, Trash2, X } from "lucide-react";
-import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { appsApi, followShell as followAppsShell } from "@/lib/apps-api";
 import { codeApi, type PreviewRead } from "@/lib/code-api";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Confirm } from "@/components/ui";
 import { TerminalScreen } from "@/components/terminal-screen";
-import { type RestorePoint, a11yWords, checkSummary, seoWords, duration, followLogs, followShell, downloadFiles, openUrl, pageGroup, pageLabel, previewsApi, noteCropUrl, screenshotUrl, resourceId, thanMain, type CaughtMail, type PageCheck, type Preview, type PreviewActivity, type PreviewVisitor, type PreviewKind, type PreviewShare, type PreviewWebhook, type RequestLine, type ServiceMetrics, type ErrorGroup, type TraceSummary, type TraceSpan, type RouteTime, type Repeated, UNTAKEN_STORIES } from "@/lib/previews-api";
+import { type RestorePoint, a11yWords, checkSummary, seoWords, duration, followShell, downloadFiles, openUrl, pageGroup, pageLabel, previewsApi, noteCropUrl, retryWords, screenshotUrl, resourceId, thanMain, type CaughtMail, type PageCheck, type Preview, type PreviewActivity, type PreviewVisitor, type PreviewKind, type PreviewShare, type PreviewWebhook, type RequestLine, type ServiceMetrics, type ErrorGroup, type TraceSummary, type TraceSpan, type RouteTime, type Repeated, UNTAKEN_STORIES } from "@/lib/previews-api";
 import { workFromError } from "@/lib/preview-work";
 import { verdict, type VerdictTarget } from "@/lib/preview-verdict";
-import { isProblem, logFilter, logLevel } from "@/lib/preview-logs";
 import { formatBytes } from "@/lib/roll-api";
 import { Head, Label, Rows, Stat, Tabs } from "./inspector";
 import { FeedbackForm, type PreviewFeedback } from "./preview-feedback";
@@ -20,7 +19,8 @@ import { ApiBreaking, Endpoints, PhoneCode, PREVIEW_KIND_ICON, TextAgainst } fro
 import { MentionText, MentionTextarea } from "./preview-mentions";
 import { NoteReplay } from "./preview-replay";
 import { Sessions } from "./preview-sessions";
-import { errorText, host, money, previewOf, since, STATE_LABEL, StateDot } from "./previews-common";
+import { errorText, host, money, previewOf, since, STATE_LABEL, StateDot, useVisible } from "./previews-common";
+import { Logs } from "./preview-logs";
 import { Connecting } from "../ui";
 import { copyPlain } from "@/lib/clipboard";
 
@@ -787,6 +787,7 @@ export function PreviewSheet({
             <button className={small} disabled={busy !== null} onClick={() => run("refresh", () => previewsApi.refresh(p.id))} title="Redeploy its services now">
               <RefreshCw className="size-3.5" /> Refresh
             </button>
+            {retryWords(p, Date.now()) && <span className="font-mono text-[11px] text-subtle">{retryWords(p, Date.now())}</span>}
             {p.resources.length > 0 && (
               <button className={small} disabled={busy !== null} onClick={() => void resetAll()} title="Branch every resource again from its parent">
                 <RotateCcw className="size-3.5" /> Reset data
@@ -1131,17 +1132,6 @@ function ActivityList({ id, updated }: { id: string; updated: number }) {
       )}
     </>
   );
-}
-
-/** Whether the page is in view (a hidden tab follows no logs). */
-function useVisible() {
-  const [visible, setVisible] = useState(() => typeof document === "undefined" || document.visibilityState === "visible");
-  useEffect(() => {
-    const on = () => setVisible(document.visibilityState === "visible");
-    document.addEventListener("visibilitychange", on);
-    return () => document.removeEventListener("visibilitychange", on);
-  }, []);
-  return visible;
 }
 
 /** The first service's page as the preview's last push left it. */
@@ -1866,9 +1856,6 @@ function CopyConnection({ previewId, kind, parent, name }: { previewId: string; 
 
 /** A service's link, with the preview's access, as a QR code to scan (Vercel's toolbar): fetched
  * when asked, released when closed. */
-/** Lines a followed log keeps. */
-const LOG_KEEP = 2000;
-
 /** What its running services use, read again every 15 s while one runs and the sheet is in view. */
 function useServiceMetrics(p: Preview): Map<string, ServiceMetrics> {
   const [m, setM] = useState<Map<string, ServiceMetrics>>(new Map());
@@ -2607,137 +2594,6 @@ function FilesAndPorts({ preview: p, service, apps, env }: { preview: Preview; s
         )}
       </p>
     </div>
-  );
-}
-
-function Logs({ preview: p }: { preview: Preview }) {
-  const [service, setService] = useState(p.services[0]?.name ?? "");
-  // Each line, and whether it came on stderr (known while it's followed; a tail read once doesn't say).
-  const [lines, setLines] = useState<{ text: string; stderr: boolean }[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [n, setN] = useState(0);
-  // A filter over what's shown (text, or `/regex/`), warnings-and-worse only and stderr only: in
-  // the browser, on the masked lines, never sent anywhere.
-  const [q, setQ] = useState("");
-  const [problems, setProblems] = useState(false);
-  const [stderrOnly, setStderrOnly] = useState(false);
-  // A running service's log follows as it comes (pushed) while the page is in view; any other
-  // is read once.
-  const running = p.services.some((x) => x.name === service && x.state === "running");
-  const visible = useVisible();
-  useEffect(() => {
-    if (!service || !visible) return;
-    let live = true;
-    setError(null);
-    if (!running) {
-      previewsApi.logs(p.id, { service, lines: 300 }).then(
-        (l) => live && setLines(l.lines.map((text) => ({ text, stderr: false }))),
-        (e) => live && setError(errorText(e)),
-      );
-      return () => {
-        live = false;
-      };
-    }
-    const abort = new AbortController();
-    let got: { text: string; stderr: boolean }[] = [];
-    setLines(null);
-    followLogs(
-      p.id,
-      service,
-      300,
-      (text, stderr) => {
-        got = [...got.slice(-(LOG_KEEP - 1)), { text, stderr }];
-        if (live) setLines(got);
-      },
-      abort.signal,
-    ).then(
-      () => live && setLines(got),
-      (e) => live && !abort.signal.aborted && setError(errorText(e)),
-    );
-    return () => {
-      live = false;
-      abort.abort();
-    };
-  }, [p.id, service, running, visible, n]);
-  // It follows the newest line, as a log view does, unless its person scrolled up to read.
-  const box = useRef<HTMLPreElement>(null);
-  const stuck = useRef(true);
-  useLayoutEffect(() => {
-    if (stuck.current && box.current) box.current.scrollTop = box.current.scrollHeight;
-  }, [lines]);
-  const filter = logFilter(q);
-  const shown = (lines ?? []).map(({ text, stderr }) => ({ line: text, stderr, level: logLevel(text) })).filter((l) => (filter ? filter(l.line) : true) && (!problems || isProblem(l.level)) && (!stderrOnly || l.stderr));
-  if (!p.services.length) return <p className="text-[11.5px] text-subtle">No services, so no logs.</p>;
-  return (
-    <>
-      <div className="mb-2 flex items-center gap-2">
-        <select
-          aria-label="Service"
-          value={service}
-          onChange={(e) => setService(e.target.value)}
-          className="h-7 min-w-0 flex-1 rounded-md border border-line-2 bg-canvas px-2 font-mono text-[11.5px] outline-none focus:border-accent/60"
-        >
-          {p.services.map((s) => (
-            <option key={s.name} value={s.name}>
-              {s.name}
-            </option>
-          ))}
-        </select>
-        <button onClick={() => setN((x) => x + 1)} aria-label="Read the logs again" className="grid size-7 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg">
-          <RefreshCw className="size-3.5" />
-        </button>
-      </div>
-      <div className="mb-2 flex items-center gap-2">
-        <input
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-          placeholder="Filter (text or /regex/)"
-          aria-label="Filter the log"
-          className={`h-7 min-w-0 flex-1 rounded-md border bg-canvas px-2 font-mono text-[11.5px] outline-none focus:border-accent/60 ${filter ? "border-line-2" : "border-danger/60"}`}
-        />
-        <label className="flex shrink-0 items-center gap-1.5 text-[11.5px] text-soft">
-          <input type="checkbox" checked={problems} onChange={(e) => setProblems(e.target.checked)} className="accent-[var(--color-accent)]" />
-          Problems only
-        </label>
-        {running && (
-          <label className="flex shrink-0 items-center gap-1.5 text-[11.5px] text-soft">
-            <input type="checkbox" checked={stderrOnly} onChange={(e) => setStderrOnly(e.target.checked)} className="accent-[var(--color-accent)]" />
-            stderr
-          </label>
-        )}
-      </div>
-      {error ? (
-        <p className="text-[11.5px] text-danger">{error}</p>
-      ) : !lines ? (
-        <div className="text-[11.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
-      ) : (
-        <>
-          {(q.trim() || problems || stderrOnly) && lines.length > 0 && (
-            <p className="mb-1.5 font-mono text-[10.5px] text-subtle">
-              {filter ? `${shown.length} of ${lines.length} lines` : "That regex doesn't read: fix it to filter."}
-            </p>
-          )}
-          <pre
-            ref={box}
-            onScroll={(e) => {
-              const el = e.currentTarget;
-              stuck.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
-            }}
-            className="max-h-[60vh] overflow-auto rounded-lg border border-line-2 bg-canvas p-2.5 font-mono text-[10.5px] leading-relaxed whitespace-pre-wrap text-soft [scrollbar-width:thin]">
-            {!lines.length
-              ? "No output yet."
-              : !shown.length
-                ? "No lines match."
-                : shown.map(({ line, level, stderr }, i) => (
-                    <span key={i} title={stderr ? "stderr" : undefined} className={level === "error" || level === "fatal" ? "text-danger" : level === "warn" || stderr ? "text-fg" : undefined}>
-                      {line}
-                      {"\n"}
-                    </span>
-                  ))}
-          </pre>
-        </>
-      )}
-    </>
   );
 }
 

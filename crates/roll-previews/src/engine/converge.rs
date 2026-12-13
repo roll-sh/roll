@@ -1897,6 +1897,9 @@ impl Engine {
         set(&mut env, "ROLL_PREVIEW", r.id.clone());
         set(&mut env, "ROLL_REPO", r.repo.clone());
         set(&mut env, "ROLL_CHANGESET", r.build().to_string());
+        self.store.log(&r.id, &format!("{what}: {}", job.run.lines().next().unwrap_or("")))?;
+        // Followed while it runs and kept once it ends (`kept.rs`), masked as logs are.
+        let (live, watch) = self.job_started(&r.id, what);
         let run = crate::ports::SeedJob {
             preview: r.id.clone(),
             repo: r.repo.clone(),
@@ -1905,10 +1908,15 @@ impl Engine {
             env,
             egress: s.egress_for(r.trusted),
             egress_hosts: s.egress_hosts.clone(),
+            watch: Some(watch),
         };
-        self.store.log(&r.id, &format!("{what}: {}", job.run.lines().next().unwrap_or("")))?;
         let started = std::time::Instant::now();
         let ran = self.apps.seed(&run).await;
+        drop(run);
+        match &ran {
+            Ok((code, tail)) => self.job_ended(r, what, &live, *code == 0, tail).await,
+            Err(e) => self.job_ended(r, what, &live, false, &format!("{e:#}")).await,
+        }
         // Its container's time, at its memory: the preview's cost (`max_usd_month` caps it).
         if let Err(e) = self.store.add_run_usage(&r.id, job.memory_mb as f64 / 1024.0, started.elapsed().as_millis() as i64) {
             warn!(preview = %r.id, error = %e, "previews: a job's cost");

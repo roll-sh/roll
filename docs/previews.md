@@ -521,7 +521,9 @@ state. A pass of the reconciler:
    so a delete or reset that lands mid-converge is never lost. A branch the product made whose
    id never got recorded (a crash, a timeout) is found by its name when the preview is deleted.
 3. A step that fails records its error on the preview (`failed`) and is retried with backoff
-   (15 s × 2ⁿ, at most 10 minutes). Nothing else is undone.
+   (15 s × 2ⁿ, at most 10 minutes). Nothing else is undone. The preview says how many failed in a
+   row (`attempts`) and when it's tried next (`next_at`; none while it's being tried), and the
+   sheet says it beside Refresh ("attempt 3, next try in 2 min").
 4. A preview that goes (landed, closed, stale, deleted) first runs the project's `teardown`
    once, the way the seed runs, before its services, secrets environment and branches are
    removed, like Heroku's `pr-predestroy`: what the preview's code made outside roll with its
@@ -606,6 +608,31 @@ node reads the previews that are due, and converges only the ones it holds. The 
 forward its hosts, and its `sleep`, `wake` and `logs`, to that holder, and a node that loses a
 preview's lease stops its containers. Only the reconciler writes a preview's resources and
 services. The API writes only the desired state (and asks the reconciler to run).
+
+### Kept output
+
+A failed build or start used to leave its last 30 lines in the error, and a service's logs went
+with its container (Vercel and Render keep each deployment's build log). Now each start's and
+each job's output is kept per head and attempt (`kept_output`, `engine/kept.rs`):
+
+- **A start**: everything a `roll.toml` service's container printed, read as the container goes
+  (a start that failed, a sleep, a redeploy, a removal; `docker logs --tail 20000`), under the
+  head the container started at. `ok` is false for a start that never came up.
+- **A job**: the project's `release`, `seed`, a rehearsal and `teardown` (gone with its preview),
+  its whole output as it comes (code-preview's `Tail::watching`), not only the tail the error
+  quotes. roll apps' `run.preview_seed` runs in roll apps, whose deployment logs keep it.
+- **Masked** as the preview's logs are, with the same masks, in the engine before it's stored
+  (nothing is kept when they can't be read), and stored as the preview's error is (its tail was
+  already there).
+- **Bounded**: a start's or job's end, 1 MiB at most (cut at a line, `cut`), for the newest 3
+  heads, and each head's newest 5 attempts (`store::KEPT_*`). The attempt is the preview's
+  `attempts` plus one when it ran (a retry after a failure is the next); the same start or job at
+  the same attempt again replaces it (a sleep after a wake). It goes with its preview.
+- **Read** through the logs route: `kept` lists them, `?head=&attempt=&service=|job=` reads one,
+  and a running job is followed live with `?job=release&follow=1` (the same server-sent events
+  as a service's logs, masked line by line). The sheet's Logs tab has a head and attempt picker,
+  newest first. `a_failed_starts_output_is_kept_masked_after_its_container_and_capped`,
+  `only_the_last_three_heads_output_is_kept`, `attempts_and_next_at_follow_the_backoff`.
 
 ### Seeds
 
@@ -5075,6 +5102,11 @@ replay_asset_uses(preview_id TEXT NOT NULL, rec TEXT NOT NULL,   -- a note's rec
                   slot TEXT NOT NULL, digest TEXT NOT NULL,      -- `p3`: its pictures[3]; `f0`: its fonts[0]
                   PRIMARY KEY (preview_id, rec, slot))           -- an asset goes in the write that drops its last use
 replay_asset_keys(preview_id TEXT PRIMARY KEY, sealed TEXT NOT NULL)   -- the preview's digest key, sealed
+kept_output(preview_id TEXT NOT NULL, head TEXT NOT NULL, attempt INTEGER NOT NULL,
+            what TEXT NOT NULL,            -- service:<name> | release | seed | rehearsal | teardown
+            at INTEGER NOT NULL, ok INTEGER NOT NULL, cut INTEGER NOT NULL,
+            text TEXT NOT NULL,            -- masked as its logs are, its end, 1 MiB at most
+            PRIMARY KEY (preview_id, head, attempt, what))   -- the newest 3 heads, 5 attempts each
 ```
 
 - A preview id is `pv_` followed by 12 random characters of lowercase base32. Times are unix
@@ -5165,8 +5197,8 @@ every route rolld serves under `/v1/previews` with one.
 | `POST /v1/previews/{id}/regressions/accept` | `{head?}` (the push looked at; a newer one is a 409) | `Preview`: its regressions against main accepted at its head (`regressions_accepted`), the change reported again. Not by the change's author; a `required` rule's only by a person (403 for a token). 400 for a branch's preview. Admin on the preview's project |
 | `POST /v1/previews/{id}/visual/accept` | `{head?, path?, group?}` (the screenshot's looked at, `visual_review.head`; `path`: that page only, `""` the first; `group`: every page changed the same way, `visual_review.pages[].group`; `stories:untaken`: the stories the change touched its run didn't take, accepted as not taken; else every page and those) | `Preview`: how a change's pages look at its latest screenshot is accepted (`visual_review`, `roll/visual`); 404 for a page it has no screenshot of; 409 with no screenshot yet, 400 for a branch's preview, 403 from the change's author (under any name they go by) or from a token or the operator's token when the review is required, 409 when the change's author isn't known or `head` isn't the latest screenshot's (a newer one came in) |
 | `POST /v1/previews/{id}/visual/refuse` | `{head?, path?, group?, reason?}` (as accept's; `reason`: why, one line of 200 characters at most) | `Preview`: how a change's pages look at its latest screenshot is refused (`visual_review.state` `refused`, `roll/visual` fails) until a new head or an accept; 400 for a longer reason, 404 for a page it has no screenshot of, 409 when a newer screenshot came in (`head`) |
-| `GET /v1/previews/{id}/logs?service=&lines=` | | `{service, lines: string[]}`, masked: every value the preview got from roll secrets, the project's `env` and the preview's own variables, and its branches' credentials (a password, key or token, a URL's password) are `***`, as checks' output is (each line of 6 characters or more). A preview's code, a fork's too, can print what it was given, and anyone who reads the preview reads its logs. 409 when what they must hide can't be read. A seed's, release's or teardown's output (the preview's error, a teardown's in the pull request's comment), what its page said in a screenshot run (its errors and failed requests, broken links, words, markup and API operations: the comment's "What went wrong") and the hosts its egress proxy refused (a name is its code's to choose) are masked the same way (a picture can't be: a page that renders a secret shows it). Masking matches values as written, so code that prints a secret encoded (base64, hex) gets it through, as with every log masker (GitHub Actions' too). It hides what a preview shows, not what its code sends: with egress open (the default) its code reaches the internet, DNS included. Under "Roll only" it can't: the preview's network is `--internal`, where Docker's embedded DNS doesn't forward outside names (SERVFAIL; checked on Docker 29.9) and no resolver is reachable, and the egress proxy checks a name against `egress_hosts` before it resolves it, so `<secret>.attacker.example` is never looked up; on roll apps, every variable previews sets in the `pv-` environment is sealed, so apps' own logs hide it and its API never returns it (`…/connect` and `…/env` reveal them) |
-| `GET /v1/previews/{id}/logs?service=&lines=&follow=1` | | `text/event-stream`: `event: service` (its name), then one event per line, the last `lines` first and then as they come; a line the service wrote on stderr is `event: stderr` (a stdout one the default event; `roll preview logs -f` writes them to its own stderr and stdout). `docker logs -f` for `roll.toml` services; for others the tail is read every 2 s (2,000 lines wide after the first read) and only new lines are sent, with a line saying so when some were missed. Runs on the preview's holder; the stream ends when the client goes |
+| `GET /v1/previews/{id}/logs?service=&lines=&job=&head=&attempt=` | | `{service, lines: string[], kept: KeptOutput[]}`, `kept` what it keeps of its starts' and jobs' output, newest first (`type KeptOutput = {head, attempt, what, at, ok, cut, chars}`: `what` `service:<name>`, `release`, `seed`, `rehearsal` or `teardown`; "Kept output"). With `head`, one kept output instead: `{kept: KeptOutput, lines}`, a start's (`service`, the first by default) or a job's (`job`), at `attempt` (the head's newest by default); 404 when none is kept, 400 for an unknown `job`, both `service` and `job`, or `attempt` without `head`. The lines, live or kept, are masked: every value the preview got from roll secrets, the project's `env` and the preview's own variables, and its branches' credentials (a password, key or token, a URL's password) are `***`, as checks' output is (each line of 6 characters or more). A preview's code, a fork's too, can print what it was given, and anyone who reads the preview reads its logs. 409 when what they must hide can't be read. A seed's, release's or teardown's output (the preview's error, a teardown's in the pull request's comment), what its page said in a screenshot run (its errors and failed requests, broken links, words, markup and API operations: the comment's "What went wrong") and the hosts its egress proxy refused (a name is its code's to choose) are masked the same way (a picture can't be: a page that renders a secret shows it). Masking matches values as written, so code that prints a secret encoded (base64, hex) gets it through, as with every log masker (GitHub Actions' too). It hides what a preview shows, not what its code sends: with egress open (the default) its code reaches the internet, DNS included. Under "Roll only" it can't: the preview's network is `--internal`, where Docker's embedded DNS doesn't forward outside names (SERVFAIL; checked on Docker 29.9) and no resolver is reachable, and the egress proxy checks a name against `egress_hosts` before it resolves it, so `<secret>.attacker.example` is never looked up; on roll apps, every variable previews sets in the `pv-` environment is sealed, so apps' own logs hide it and its API never returns it (`…/connect` and `…/env` reveal them) |
+| `GET /v1/previews/{id}/logs?service=&lines=&follow=1` | | `text/event-stream`: `event: service` (its name), then one event per line (with `job` in `service`'s place, a running `release`'s, `seed`'s, `rehearsal`'s or `teardown`'s output, `event: job` first; 404 when none runs, 400 with `head`), the last `lines` first and then as they come; a line the service wrote on stderr is `event: stderr` (a stdout one the default event; `roll preview logs -f` writes them to its own stderr and stdout). `docker logs -f` for `roll.toml` services; for others the tail is read every 2 s (2,000 lines wide after the first read) and only new lines are sent, with a line saying so when some were missed. Runs on the preview's holder; the stream ends when the client goes |
 | `POST /v1/previews/{id}/shell/sessions` | `{ service?, cols?, rows? }` (the preview's first service without one; 120×32) | 201 `{ id }`: a login shell (bash where the image has it, else sh) in the running `roll.toml` service's container, started or thawed if it sleeps (up to 60 s), kept awake while the shell is open, its opener in the activity ("ana opened a shell in web"). At most 4 a preview (409); a roll apps service's is 409 (its own shell is on its `pv-` environment in roll apps). Runs on the preview's holder. A terminal isn't masked: it's an admin's, as roll apps' shells are, and reaches what the service does (the preview's branches and variables, never a parent's) |
 | `GET /v1/previews/{id}/shell/sessions/{sh}/screen` | | `text/event-stream`: base64 chunks (the scrollback first, at most 256 KiB), then `event: closed` when the shell ends (its `exit`, a close, the preview going, a minute with nobody watching: a closed tab gives its place back) |
 | `POST /v1/previews/{id}/shell/sessions/{sh}/keys` | `{ data }` (base64, at most 64 KiB) | 204; 404 once it's closed |
@@ -5236,6 +5268,8 @@ type Preview = {
   desired: "active" | "deleted";
   state: "queued" | "awaiting_approval" | "creating" | "ready" | "sleeping" | "updating" | "failed" | "deleting";
   error: string | null;
+  attempts: number;                   // converges that failed in a row (0 once one works)
+  next_at: number | null;             // a failed one's next try on the backoff (ms); null while it's tried, or otherwise
   url: string | null;                 // the first service's URL
   share_url: string | null;           // url with its access token (link access; plain otherwise): the one to hand out
   services: Service[]; resources: Resource[];
@@ -6014,7 +6048,9 @@ type Settings = {
   its services wrote in the last hour, how many notes are open on its pages (in the accent while
   one has no answer), logs, and open, sleep, wake, reset and delete actions. Its Notes button
   shows the project's open notes in the list's place (`components/workspace/preview-notes.tsx`),
-  each opening its preview's sheet at that note's thread. A preview's sheet has its Overview, Activity, Logs (live while a service runs; a filter
+  each opening its preview's sheet at that note's thread. A preview's sheet has its Overview, Activity, Logs (live while a service runs; a picker of
+  what's kept, by head and attempt, newest first, each start's and job's output ("Kept output"),
+  a running job's followed live; a filter
   box, text or `/regex/`, and "Problems only", warnings and worse read as roll apps reads a line's
   level, `lib/preview-logs.ts`; "stderr" while it follows, the lines the service wrote there; errors
   in red; all in the browser on the masked lines), Shell

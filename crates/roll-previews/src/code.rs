@@ -758,11 +758,11 @@ impl Trees for CodeSource {
         iso.prepare(job, tree.path()).await
     }
 
-    async fn run(&self, iso: &Arc<dyn Isolation>, spec: &code_preview::config::CheckSpec, repo: &str, revision: &str, env: &[(String, String)], network: Option<code_preview::isolation::Network>) -> anyhow::Result<code_preview::runner::RunOutput> {
+    async fn run(&self, iso: &Arc<dyn Isolation>, spec: &code_preview::config::CheckSpec, repo: &str, revision: &str, env: &[(String, String)], network: Option<code_preview::isolation::Network>, watch: Option<code_preview::docker::Watch>) -> anyhow::Result<code_preview::runner::RunOutput> {
         let r = self.repo(repo)?;
         let cs = self.code.store.resolve_or_404(&r.id, revision)?;
         // Leased only while the container's copy is made, not while the seed runs.
-        Ok(code_preview::runner::run_check_on(iso, spec, self.code.checkout(&r.id, &cs), env, network).await)
+        Ok(code_preview::runner::run_check_on(iso, spec, self.code.checkout(&r.id, &cs), env, network, watch).await)
     }
 }
 

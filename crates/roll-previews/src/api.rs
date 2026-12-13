@@ -1552,7 +1552,17 @@ struct LogsQuery {
     lines: Option<usize>,
     /// `1` or `true`: keep the response open and send lines as they come (server-sent events).
     follow: Option<String>,
+    /// A job's output (`release`, `seed`, `rehearsal`, `teardown`) instead of a service's: a
+    /// running one's followed, a kept one's read with `head`.
+    job: Option<String>,
+    /// A kept output's head (`kept` in the answer lists them), and its attempt there (the head's
+    /// newest when not given).
+    head: Option<String>,
+    attempt: Option<i64>,
 }
+
+/// The jobs whose output is kept and followed (`…/logs?job=`).
+const LOG_JOBS: [&str; 4] = ["release", "seed", "rehearsal", "teardown"];
 
 /// What its running services use (`{services: [...]}`; 404 for no such preview).
 async fn metrics(AxState(e): S, Path(id): Path<String>) -> crate::Result<Json<Value>> {
@@ -2004,15 +2014,49 @@ async fn close_shell(AxState(e): S, Path((id, sh)): Path<(String, String)>) -> c
 async fn logs(AxState(e): S, Path(id): Path<String>, Query(q): Query<LogsQuery>) -> crate::Result<Response> {
     check_id(&id)?;
     let lines = q.lines.unwrap_or(200).clamp(1, 2000);
-    if !matches!(q.follow.as_deref(), Some("1" | "true" | "yes")) {
+    let follow = matches!(q.follow.as_deref(), Some("1" | "true" | "yes"));
+    if let Some(job) = q.job.as_deref().filter(|j| !LOG_JOBS.contains(j)) {
+        return Err(Error::BadRequest(format!("job: {job} isn't one of {}", LOG_JOBS.join(", "))));
+    }
+    if q.job.is_some() && q.service.is_some() {
+        return Err(Error::BadRequest("name a service or a job, not both".into()));
+    }
+    if q.head.is_none() && q.attempt.is_some() {
+        return Err(Error::BadRequest("attempt needs head".into()));
+    }
+    if let Some(head) = q.head.as_deref() {
+        if follow {
+            return Err(Error::BadRequest("a kept output isn't followed: it ended".into()));
+        }
+        // A kept start's (the first service's when none is named) or job's output.
+        let what = match (q.job.as_deref(), q.service.as_deref()) {
+            (Some(job), _) => job.to_string(),
+            (None, Some(svc)) => format!("service:{svc}"),
+            (None, None) => format!("service:{}", e.store.services(&id)?.into_iter().next().ok_or_else(|| Error::NotFound("the preview has no services".into()))?.name),
+        };
+        let (kept, lines) = e.kept_lines(&id, head, q.attempt, &what)?;
+        let mut v = json!({ "kept": kept, "lines": lines });
+        mark_outside(&e, &id, &mut v, None);
+        return Ok(Json(v).into_response());
+    }
+    if !follow {
+        if let Some(job) = q.job.as_deref() {
+            return Err(Error::BadRequest(format!("a {job}'s output is followed (follow=1) while it runs, or read from what's kept (head=)")));
+        }
         let (service, lines) = e.logs(&id, q.service.as_deref(), lines).await?;
-        let mut v = json!({ "service": service, "lines": lines });
+        let mut v = json!({ "service": service, "lines": lines, "kept": e.kept_outputs(&id)? });
         mark_outside(&e, &id, &mut v, None);
         return Ok(Json(v).into_response());
     }
     use axum::response::sse::{Event, KeepAlive, Sse};
-    let (service, rx) = e.follow(&id, q.service.as_deref(), lines).await?;
-    let first = futures::stream::once(async move { Ok::<_, std::convert::Infallible>(Event::default().event("service").data(service)) });
+    let (first_event, data, rx) = match q.job.as_deref() {
+        Some(job) => ("job", job.to_string(), e.follow_job(&id, job, lines).await?),
+        None => {
+            let (service, rx) = e.follow(&id, q.service.as_deref(), lines).await?;
+            ("service", service, rx)
+        }
+    };
+    let first = futures::stream::once(async move { Ok::<_, std::convert::Infallible>(Event::default().event(first_event).data(data)) });
     // A stderr line is `event: stderr`; a stdout one the default event, as before.
     let rest = futures::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|(stderr, l)| {
