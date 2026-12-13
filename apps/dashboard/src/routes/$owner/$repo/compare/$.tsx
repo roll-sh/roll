@@ -3,7 +3,7 @@ import { ArrowLeftRight, GitCommitHorizontal } from "lucide-react";
 import { useEffect, useState } from "react";
 import { DiffViewer } from "@/components/code/diff";
 import { Link } from "@/components/link";
-import { changesetHref, compareHref, compareSpec } from "@/components/repo/paths";
+import { changesetHref, compareHref } from "@/components/repo/paths";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { btn, input } from "@/components/ui";
 import { codeApi } from "@/lib/code-api";
@@ -17,6 +17,7 @@ import { ago } from "@/lib/time";
  */
 export const Route = createFileRoute("/$owner/$repo/compare/$")({
   loader: async ({ context: { repo }, params: { _splat = "" } }) => {
+    const { compareSpec } = await import("@/components/repo/paths");
     const spec = compareSpec(_splat);
     if (!spec) return { base: repo.default_branch, head: _splat.replace(/\.+$/, ""), cmp: null, now: 0, asked: false };
     const data = await import("@/lib/repo-data");

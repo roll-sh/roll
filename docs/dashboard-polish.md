@@ -1894,7 +1894,7 @@ one), and an image was fetched twice (once to decide, once to show).
   no bytes. The file page asks it first: an image shows from its raw address and a file over the
   2 MB it shows is only said to be large, neither downloaded; only a file it will show is read.
 
-## Two revisions compared (#COMPARE)
+## Two revisions compared (#2675)
 
 The API had a compare (`/compare/base...head`) and nothing showed it: there was no way to see what
 a branch would bring before opening a change, as GitHub's Compare page shows.
