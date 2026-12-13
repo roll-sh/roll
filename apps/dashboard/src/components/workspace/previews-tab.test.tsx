@@ -24,7 +24,7 @@ vi.mock("@/components/terminal-screen", () => ({ TerminalScreen: ({ session }: {
 
 vi.mock("@/lib/code-api", async (orig) => {
   const real = await orig<typeof import("@/lib/code-api")>();
-  return { ...real, codeApi: { ...real.codeApi, submitReview: vi.fn(), reviews: vi.fn() } };
+  return { ...real, codeApi: { ...real.codeApi, submitReview: vi.fn(), reviews: vi.fn(), blob: vi.fn(), createChange: vi.fn() } };
 });
 
 const api = vi.mocked(previewsApi);
@@ -90,6 +90,7 @@ beforeEach(() => {
   api.errors.mockResolvedValue({ minutes: 60, groups: [] });
   api.errorCount.mockResolvedValue({ minutes: 60, count: 0 });
   api.hooks.mockResolvedValue({ hooks: [] });
+  api.suggest.mockResolvedValue({ repos: [], why: null });
   // The sheet's full view: the list's item stands in where a test doesn't give one.
   api.get.mockRejectedValue(new Error("not in this test"));
   vi.mocked(appsApi.services).mockResolvedValue([]);
@@ -124,6 +125,25 @@ describe("the Previews tab", () => {
     await u.click(confirm);
     expect(api.remove).toHaveBeenCalledWith("pv_abc");
     expect(await within(list).findByRole("button", { name: "Checkout redesign: Deleting" })).toBeInTheDocument();
+  });
+
+  it("offers a repo's suggested [preview] in the empty state, and opens a change that adds it as you", async () => {
+    const u = userEvent.setup({ delay: null });
+    const toml = '[preview]\nimage = "node:22-slim"\nrun = "npm ci && npm start"\nport = 3000\n';
+    api.list.mockResolvedValue([]);
+    api.suggest.mockResolvedValue({ repos: [{ repo: "acme/web", toml, why: "next (node)", base: "cs_1" }], why: null });
+    vi.mocked(codeApi.blob).mockResolvedValue({ bytes: new TextEncoder().encode("[checks.test]\nimage = \"node:22\"\nrun = \"npm test\"\n"), changeset: "cs_1" });
+    vi.mocked(codeApi.createChange).mockResolvedValue({ number: 5 } as never);
+    view();
+    expect(await screen.findByText(/run = "npm ci && npm start"/)).toBeInTheDocument();
+    await u.click(screen.getByRole("button", { name: "Add this to roll.toml" }));
+    expect(codeApi.blob).toHaveBeenCalledWith("acme/web", "cs_1", "roll.toml");
+    expect(codeApi.createChange).toHaveBeenCalledWith("acme/web", expect.objectContaining({
+      title: "Add a preview to roll.toml",
+      base: "cs_1",
+      files: { "roll.toml": { content: `[checks.test]\nimage = "node:22"\nrun = "npm test"\n\n${toml}` } },
+    }));
+    expect(await screen.findByRole("link", { name: /Change #5 opened/ })).toHaveAttribute("href", "/acme/web/changes/5");
   });
 
   it("promotes a roll apps service's build to production after its name is typed", async () => {
