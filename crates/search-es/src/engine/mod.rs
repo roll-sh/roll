@@ -1216,7 +1216,7 @@ impl Engine {
                             request_cache: request_cache::ShardCache::new(cluster.request_cache.clone()),
                             log: self.storage.log(&idx.uuid, i),
                             follower: std::sync::atomic::AtomicBool::new(crate::xpack::ccr::is_follower(st, idx)),
-                            instance: rand::random(),
+                            instance: u64::from_be_bytes(roll_crypto::random_array()),
                             opened_seq: shard.max_seq_no(),
                             shard,
                         }));

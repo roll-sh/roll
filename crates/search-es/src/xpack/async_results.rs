@@ -176,7 +176,7 @@ impl Inner {
 /// random bytes in the same alphabet.
 pub fn new_id() -> String {
     use base64::Engine;
-    let bytes: [u8; 30] = rand::random();
+    let bytes: [u8; 30] = roll_crypto::random_array();
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
@@ -186,7 +186,7 @@ pub fn async_id(node_id: &str) -> String {
     use base64::Engine;
     use std::sync::atomic::{AtomicU64, Ordering};
     static TASK: AtomicU64 = AtomicU64::new(1);
-    let doc_bytes: [u8; 16] = rand::random();
+    let doc_bytes: [u8; 16] = roll_crypto::random_array();
     let doc = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(doc_bytes);
     let task = format!("{node_id}:{}", TASK.fetch_add(1, Ordering::Relaxed));
     let mut raw = Vec::with_capacity(doc.len() + task.len() + 4);

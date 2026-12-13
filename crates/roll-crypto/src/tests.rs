@@ -124,6 +124,25 @@ fn md5_and_sha1_only_through_legacy() {
 }
 
 
+/// roll search's files (under `crates/search-es/src`) that keep `rand`, and what they draw: nothing
+/// there is a credential or names something only its holder may reach. Sampling and scoring draw
+/// per row or per document, where a call into the module each time would cost what a userspace
+/// generator doesn't. A file that starts making a secret leaves this list.
+const SEARCH_NOT_SECRETS: &[(&str, &str)] = &[
+    ("meta/names.rs", "index, cluster and node UUIDs, and the id of every document indexed without one"),
+    ("search/extra.rs", "random_score's seed when the request gives none"),
+    ("xpack/esql/exec.rs", "ES|QL's SAMPLE command, a draw per row"),
+    ("xpack/esql/value.rs", "ES|QL's SAMPLE aggregation: reservoirs and their order"),
+    ("xpack/ml/dfa.rs", "data frame analytics' randomize_seed when the request gives none"),
+    ("xpack/ml/jobs.rs", "a datafeed's default query_delay, random between one and two minutes as Elasticsearch's is"),
+    ("xpack/ilm_targets.rs", "the four characters ILM puts in a shrunk or downsampled index's name"),
+    ("xpack/inference/services/test.rs", "the YAML suites' test inference services: made-up scores and embeddings"),
+    ("opensearch/ism_run.rs", "the job scheduler's jitter"),
+    ("opensearch/ppl/func.rs", "PPL's rand()"),
+    ("opensearch/srw.rs", "which queries a query set samples"),
+    ("engine/source.rs", "a test's documents, from a seeded generator"),
+];
+
 /// The packages a manifest depends on outside tests: every `…dependencies` table (a target's too) but
 /// `dev-dependencies`, and `[dependencies.<name>]` headers.
 fn dependencies(manifest: &str) -> Vec<String> {
@@ -177,8 +196,9 @@ fn production(text: &str) -> (&str, &str) {
 /// (`roll_crypto::random`): keys, seeds, nonces, passwords and tokens alike, in every crate and
 /// file that is roll secrets', roll apps' control plane (its templates' passwords), roll's grant
 /// secrets (`rlt_`), roll-access, roll accounts, roll code, roll packages, roll previews, S3,
-/// roll Postgres's control plane, roll MCP, Redis, the queue, the CLI and the model gateway's
-/// sign-ins. What still takes the system's is listed in docs/secrets.md, "A FIPS build".
+/// roll Postgres's control plane, roll MCP, Redis, the queue, the CLI, the model gateway's
+/// sign-ins and roll search's REST layer (search-es's `src`, but [`SEARCH_NOT_SECRETS`]). What
+/// still takes the system's is listed in docs/secrets.md, "A FIPS build".
 ///
 /// Their tests (`tests/` and test modules) take `roll_crypto::random` too: most of these crates
 /// don't depend on `getrandom` or `rand`'s `OsRng` any more, so a test naming one breaks the
@@ -213,6 +233,18 @@ fn secrets_randomness_through_roll_crypto() {
     const ANY: &[&str] = &["getrandom::", "OsRng", "thread_rng", "rand::random", "rand::rng"];
     const IN_TESTS: &[&str] = &["getrandom::", "OsRng", "rand::rng"];
     let mut found = Vec::new();
+    // roll search's REST layer: its tokens, API key and service token secrets, signing secrets,
+    // password and secret salts, and the ids that are all that names a search someone left open
+    // (async search, scroll, point in time). Every file of its `src` but the ones listed as
+    // making nothing that protects anything; a line there that no longer applies fails too.
+    let search = crates.join("search-es/src");
+    files.extend(sources(&search).into_iter().filter(|f| !SEARCH_NOT_SECRETS.iter().any(|(file, _)| *f == search.join(file))).map(|f| (f, false)));
+    for (file, _) in SEARCH_NOT_SECRETS {
+        let text = std::fs::read_to_string(search.join(file)).unwrap_or_default();
+        if !ANY.iter().any(|p| text.contains(p)) {
+            found.push(format!("search-es/src/{file}: listed in SEARCH_NOT_SECRETS, but takes no randomness of its own"));
+        }
+    }
     for (path, test) in files {
         let text = std::fs::read_to_string(&path).unwrap();
         let (code, tests) = if test { ("", text.as_str()) } else { production(&text) };

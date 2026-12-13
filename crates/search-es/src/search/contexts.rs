@@ -216,8 +216,7 @@ fn new_id(n: u64, pit: bool) -> String {
     let mut b = Vec::with_capacity(32);
     b.extend_from_slice(kind);
     b.extend_from_slice(&n.to_be_bytes());
-    let r: u64 = rand::random();
-    b.extend_from_slice(&r.to_be_bytes());
+    b.extend_from_slice(&roll_crypto::random_array::<8>());
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
 }
 

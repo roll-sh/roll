@@ -109,7 +109,7 @@ impl Engine {
             let shard = self.storage.open(&idx.uuid, i, table.schema.clone())?;
             shards.push(Arc::new(ShardEngine {
                 id: i,
-                instance: rand::random(),
+                instance: u64::from_be_bytes(roll_crypto::random_array()),
                 opened_seq: shard.max_seq_no(),
                 shard,
                 counters: ShardCounters::default(),
@@ -150,7 +150,7 @@ impl Engine {
             shards.push(Arc::new(ShardEngine {
                 id: i,
                 // A new instance, as a reload's is: it opens on another commit point.
-                instance: rand::random(),
+                instance: u64::from_be_bytes(roll_crypto::random_array()),
                 opened_seq: shard.max_seq_no(),
                 shard,
                 counters: ShardCounters::default(),
