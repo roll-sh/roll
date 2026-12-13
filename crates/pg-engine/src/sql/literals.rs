@@ -235,6 +235,110 @@ pub fn scan(sql: &str) -> Option<Scan> {
     Some(Scan { key: text(key)?, shape: text(shape)?, lits })
 }
 
+/// The statements of a query string of several, as the grammar's RawStmts place them: each
+/// from just after the `;` before it (the first from 0) up to its own `;` (the last to the
+/// end, when no `;` closes it), the ones of only blanks and comments left out. None for a
+/// string of one statement, and for anything this scanner doesn't read as the grammar's does
+/// (what `scan` refuses: dollar quotes, escape / bit / Unicode strings), a `;` inside
+/// parentheses (a rule's actions; or a syntax error), and a later statement that starts right
+/// after its `;` (each is parsed on its own and placed by `nodewalk::shift_locations`, which
+/// takes a position of 0 for one never set). Whether each piece is a statement on its own is
+/// the parser's to say (`parse::parse_pieces`): a `BEGIN ATOMIC` body's statements are not.
+pub fn split(sql: &str) -> Option<Vec<std::ops::Range<usize>>> {
+    let s = sql.as_bytes();
+    if s.len() > MAX_SPLIT || !s.contains(&b';') {
+        return None;
+    }
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    // Where the statement being read starts, and whether a token of it was seen.
+    let (mut from, mut any) = (0, false);
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < s.len() {
+        let b = s[i];
+        match b {
+            _ if b.is_ascii_whitespace() => i += 1,
+            b'-' if s.get(i + 1) == Some(&b'-') => i = line_comment_end(s, i),
+            b'/' if s.get(i + 1) == Some(&b'*') => i = block_comment_end(s, i)?,
+            b';' => {
+                if depth != 0 {
+                    return None;
+                }
+                if any {
+                    out.push(from..i);
+                }
+                (from, any) = (i + 1, false);
+                i += 1;
+            }
+            _ => {
+                // (A statement after the first starts with a blank.)
+                if !any && from > 0 && i == from {
+                    return None;
+                }
+                any = true;
+                match b {
+                    b'\'' => {
+                        if i > 0 && (ident_byte(s[i - 1]) || s[i - 1] == b'&') {
+                            return None;
+                        }
+                        i += 1;
+                        loop {
+                            match s.get(i)? {
+                                b'\'' if s.get(i + 1) == Some(&b'\'') => i += 2,
+                                b'\'' => break,
+                                _ => i += 1,
+                            }
+                        }
+                        i += 1;
+                    }
+                    b'"' => {
+                        i += 1;
+                        loop {
+                            match s.get(i)? {
+                                b'"' if s.get(i + 1) == Some(&b'"') => i += 2,
+                                b'"' => break,
+                                _ => i += 1,
+                            }
+                        }
+                        i += 1;
+                    }
+                    b'$' => {
+                        // A parameter; anything else here starts a dollar quote.
+                        if !s.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                            return None;
+                        }
+                        i += 1;
+                    }
+                    b'(' | b'[' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b')' | b']' => {
+                        depth = depth.checked_sub(1)?;
+                        i += 1;
+                    }
+                    _ if ident_byte(b) => {
+                        while s.get(i).is_some_and(|&c| ident_byte(c)) {
+                            i += 1;
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+        }
+    }
+    if any {
+        if depth != 0 {
+            return None;
+        }
+        out.push(from..s.len());
+    }
+    (out.len() > 1).then_some(out)
+}
+
+/// Longer query strings aren't split.
+const MAX_SPLIT: usize = 1 << 20;
+
 /// The value literal `l` of `sql` gives its A_Const (negated by unary minus signs or not).
 pub fn lit_val(sql: &str, l: &Lit, neg: bool) -> Val {
     let text = &sql[l.start..l.end];
@@ -341,6 +445,46 @@ pub(crate) fn set_templates_bytes(bytes: usize) {
 pub enum Stmts {
     Trees(Vec<RawStmt>),
     Template(Scan, Arc<Template>),
+    /// A query string of several statements, each read on its own (`split`,
+    /// `parse::parse_pieces`): through its template or the parse tree cache, as a query of
+    /// that one statement is.
+    Pieces(Vec<Piece>),
+}
+
+/// One statement of a query string of several, parsed from its own text.
+pub struct Piece {
+    /// Where its text starts in the string (the RawStmt's stmt_location: just after the `;`
+    /// before it) and ends (its own `;`, or the string's end).
+    pub at: usize,
+    pub end: usize,
+    /// The RawStmt's stmt_len: `end - at`, 0 for a last statement no `;` closes.
+    pub len: usize,
+    /// Its one statement, positions counted from `at`: `Trees` of one, or `Template`.
+    pub stmts: Stmts,
+}
+
+impl Piece {
+    /// Its statement as the grammar reads it in the whole string `sql`: its positions counted
+    /// from the string's start.
+    pub fn tree(&self, sql: &str) -> RawStmt {
+        let text = &sql[self.at..self.end];
+        let mut s = match &self.stmts {
+            Stmts::Trees(t) => t[0].clone(),
+            Stmts::Template(sc, t) => instantiate(t, text, sc).swap_remove(0),
+            Stmts::Pieces(_) => unreachable!("a piece is one statement"),
+        };
+        self.place(&mut s);
+        s
+    }
+
+    /// `s`, parsed from the piece's own text, placed where the piece stands.
+    pub fn place(&self, s: &mut RawStmt) {
+        if self.at > 0 {
+            nodewalk::shift_raw_stmt(s, self.at as i32);
+        }
+        s.stmt_location = self.at as i32;
+        s.stmt_len = self.len as i32;
+    }
 }
 
 impl Stmts {
@@ -351,6 +495,9 @@ impl Stmts {
             Stmts::Template(sc, t) => {
                 crate::stack::with_headroom(crate::stack::tree_headroom(sql.len()), || instantiate(&t, sql, &sc))
             }
+            Stmts::Pieces(ps) => crate::stack::with_headroom(crate::stack::tree_headroom(sql.len()), || {
+                ps.iter().map(|p| p.tree(sql)).collect()
+            }),
         }
     }
 }

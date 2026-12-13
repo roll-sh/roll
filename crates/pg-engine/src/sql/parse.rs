@@ -134,8 +134,51 @@ fn parse_scanned(sql: &str, o: super::scs::LexOpts) -> Result<(std::borrow::Cow<
     }
 }
 
-/// `parse`, through the query's template when it has literals (`literals`).
+/// A query string of several statements read a statement at a time, each as a query of that
+/// one statement is (`parse_one`: its template, or the parse tree cache by its own text), so
+/// that the statements of a string sent again with other constants are parsed, and planned
+/// (`session::litplan`), once. PostgreSQL parses the whole string before it runs any of it:
+/// None unless every piece `literals::split` finds parses on its own as exactly one
+/// statement, and the string is then parsed whole as before (its syntax error, with its
+/// position; a `BEGIN ATOMIC` body, whose statements are no pieces).
+fn parse_pieces(sql: &str) -> Option<super::literals::Stmts> {
+    use super::literals::{Piece, Stmts};
+    let ranges = super::literals::split(sql)?;
+    let last = ranges.len() - 1;
+    let mut out = Vec::with_capacity(ranges.len());
+    for (i, r) in ranges.into_iter().enumerate() {
+        let stmts = parse_one(&sql[r.clone()]).ok()?;
+        match &stmts {
+            Stmts::Trees(t) if t.len() == 1 && t[0].stmt.is_some() => {}
+            Stmts::Template(_, t) if t.stmts.len() == 1 => {}
+            _ => return None,
+        }
+        // (The grammar's stmt_len: 0 for a last statement that runs to the string's end.)
+        let len = if i == last && r.end == sql.len() { 0 } else { r.end - r.start };
+        out.push(Piece { at: r.start, end: r.end, len, stmts });
+    }
+    Some(Stmts::Pieces(out))
+}
+
+/// `parse`, through the query's template when it has literals (`literals`); a string of
+/// several statements, through each statement's (`parse_pieces`).
 fn parse_templated(sql: &str) -> Result<super::literals::Stmts> {
+    if let Some(pieces) = parse_pieces(sql) {
+        // (Debug builds: the statements read one at a time are the parser's of the string.)
+        #[cfg(debug_assertions)]
+        if let super::literals::Stmts::Pieces(ps) = &pieces {
+            crate::stack::with_headroom(crate::stack::tree_headroom(sql.len()), || {
+                let made: Vec<RawStmt> = ps.iter().map(|p| p.tree(sql)).collect();
+                assert!(parse_uncached(sql, 0).ok().as_ref() == Some(&made), "piecewise parse of {sql:?} differs");
+            });
+        }
+        return Ok(pieces);
+    }
+    parse_one(sql)
+}
+
+/// `parse_templated` of a string read as it is.
+fn parse_one(sql: &str) -> Result<super::literals::Stmts> {
     use super::literals::Stmts;
     let Some(sc) = super::literals::scan(sql) else {
         return parse(sql).map(Stmts::Trees);
@@ -148,6 +191,7 @@ fn parse_templated(sql: &str) -> Result<super::literals::Stmts> {
             let made = match s {
                 Stmts::Trees(t) => t.clone(),
                 Stmts::Template(sc, t) => super::literals::instantiate(t, sql, sc),
+                Stmts::Pieces(_) => unreachable!("one string read as it is"),
             };
             assert!(parse_uncached(sql, 0).ok().as_ref() == Some(&made), "template parse of {sql:?} differs");
         });
