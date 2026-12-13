@@ -1940,7 +1940,7 @@ came after the table), meant tabbing through 3,000 numbers on a long file.
 - The selection's bar (Copy lines, Copy permalink, Clear) stays at the window's foot but comes
   right after the toolbar for Tab.
 
-## Compare, bounded (#COMPAREB)
+## Compare, bounded (#2684)
 
 The eighteenth review (of #2675-#2677) found the compare page's API doing quadratic work for anyone:
 where two revisions meet was found by an ancestry walk per commit of head's own (each walking base's
