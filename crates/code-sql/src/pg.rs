@@ -87,7 +87,7 @@ fn redact(url: &str) -> String {
     }
 }
 
-fn quote_ident(s: &str) -> String {
+pub(crate) fn quote_ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
@@ -161,7 +161,7 @@ struct PoolInner {
     url: String,
     state: Mutex<PoolState>,
     freed: Condvar,
-    listeners: Mutex<HashMap<String, tokio::sync::watch::Sender<u64>>>,
+    listeners: Arc<Listeners>,
     /// The process's cap on connections to this server, shared with every other pool to it
     /// ([`limit_connections`]).
     cap: Option<Arc<Cap>>,
@@ -176,7 +176,7 @@ struct PoolState {
 }
 
 impl Pool {
-    pub(crate) fn connect(url: &str, schema: &str, opts: PgOptions) -> Result<Pool> {
+    pub(crate) fn connect(url: &str, schema: &str, opts: PgOptions, membership: bool) -> Result<Pool> {
         let (mut config, tls) = pg_config(url, opts.ca.as_deref())?;
         config
             .connect_timeout(Duration::from_secs(10))
@@ -190,7 +190,11 @@ impl Pool {
         }
         // Which schema a connection serves shows in pg_stat_activity.
         config.application_name(format!("roll-code {schema}"));
-        let cap = cap_for(&config);
+        let mut cap = cap_for(&config);
+        if membership && let Some(shared) = &cap {
+            cap = Some(shared.membership()?);
+        }
+        let listeners = Listeners::shared(&config);
         let pool = Pool {
             inner: Arc::new(PoolInner {
                 config,
@@ -200,7 +204,7 @@ impl Pool {
                 url: redact(url),
                 state: Mutex::new(PoolState { idle: Vec::new(), open: 0, generation: 0 }),
                 freed: Condvar::new(),
-                listeners: Mutex::new(HashMap::new()),
+                listeners,
                 cap,
             }),
         };
@@ -269,7 +273,26 @@ impl Pool {
         }
     }
 
-    pub(crate) fn read<T, E: From<Error>>(&self, mut f: impl FnMut(&PgConn) -> Result<T, E>) -> Result<T, E> {
+    // A synchronous checkout or statement can take seconds. Hand the Tokio
+    // worker back while it waits, so unrelated work (in particular /healthz
+    // and the supervisor's readiness signals) can still be polled.
+    fn blocking<T>(&self, f: impl FnOnce() -> T) -> T {
+        if self.inner.cap.is_some() && tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread) {
+            tokio::task::block_in_place(f)
+        } else {
+            f()
+        }
+    }
+
+    pub(crate) fn read<T, E: From<Error>>(&self, f: impl FnMut(&PgConn) -> Result<T, E>) -> Result<T, E> {
+        self.blocking(|| self.read_sync(f))
+    }
+
+    pub(crate) fn write<T, E: From<Error>>(&self, iso: Isolation, f: impl FnMut(&PgConn) -> Result<T, E>) -> Result<T, E> {
+        self.blocking(|| self.write_sync(iso, f))
+    }
+
+    fn read_sync<T, E: From<Error>>(&self, mut f: impl FnMut(&PgConn) -> Result<T, E>) -> Result<T, E> {
         let mut attempt = 0;
         loop {
             let lease = match self.lease(&mut attempt) {
@@ -294,7 +317,7 @@ impl Pool {
         }
     }
 
-    pub(crate) fn write<T, E: From<Error>>(&self, iso: Isolation, mut f: impl FnMut(&PgConn) -> Result<T, E>) -> Result<T, E> {
+    fn write_sync<T, E: From<Error>>(&self, iso: Isolation, mut f: impl FnMut(&PgConn) -> Result<T, E>) -> Result<T, E> {
         let begin = match iso {
             Isolation::Serializable => "BEGIN ISOLATION LEVEL SERIALIZABLE",
             Isolation::ReadCommitted => "BEGIN ISOLATION LEVEL READ COMMITTED",
@@ -371,7 +394,7 @@ impl Pool {
                     drop(v);
                     Err(Error::Other(format!("a statement failed inside the transaction, so nothing was written: {first}")))
                 }
-                Ok(v) => match wait(c.client.batch_execute("COMMIT")) {
+                Ok(v) => match c.commit() {
                     Ok(()) => {
                         c.in_tx.set(false);
                         return Ok(v);
@@ -492,37 +515,74 @@ impl Pool {
         })
     }
 
+    pub(crate) fn worker(&self, queue: &str) -> tokio::sync::watch::Receiver<u64> {
+        self.listen(&worker_channel(schema_lock_key(self.schema()) as u64, queue))
+    }
+
     pub(crate) fn listen(&self, channel: &str) -> tokio::sync::watch::Receiver<u64> {
-        let mut listeners = self.inner.listeners.lock();
-        if let Some(tx) = listeners.get(channel)
-            && !tx.is_closed()
-        {
+        let inner = &self.inner;
+        let mut channels = inner.listeners.channels.lock();
+        if let Some(tx) = channels.get(channel) {
             return tx.subscribe();
         }
-        let (tx, rx) = tokio::sync::watch::channel(0u64);
-        listeners.insert(channel.to_string(), tx.clone());
-        let (config, tls, url, channel, cap) = (self.inner.config.clone(), self.inner.tls.clone(), self.inner.url.clone(), channel.to_string(), self.inner.cap.clone());
-        rt().spawn(listen_loop(config, tls, url, channel, tx, cap));
+        let (tx, rx) = tokio::sync::watch::channel(0);
+        if channels.is_empty() {
+            rt().spawn(listen_loop(inner.config.clone(), inner.tls.clone(), inner.url.clone(), inner.listeners.clone(), inner.cap.clone()));
+        }
+        channels.insert(channel.to_owned(), tx);
+        inner.listeners.added.notify_one();
         rx
     }
 }
 
-/// Keep a connection listening on `channel`, bumping `tx` on every notification and after every
-/// reconnect, until nobody holds a receiver.
-async fn listen_loop(config: tokio_postgres::Config, tls: Option<MakeRustlsConnect>, url: String, channel: String, tx: tokio::sync::watch::Sender<u64>, cap: Option<Arc<Cap>>) {
+/// All pools on the same database (including other products' schemas) share one session.
+#[derive(Default)]
+struct Listeners {
+    channels: Mutex<HashMap<String, tokio::sync::watch::Sender<u64>>>,
+    added: tokio::sync::Notify,
+}
+
+impl Listeners {
+    fn shared(config: &tokio_postgres::Config) -> Arc<Self> {
+        static ALL: OnceLock<Mutex<HashMap<String, std::sync::Weak<Listeners>>>> = OnceLock::new();
+        let mut all = ALL.get_or_init(Default::default).lock();
+        all.retain(|_, v| v.strong_count() > 0);
+        let entry = all.entry(server_key(config)).or_default();
+        if let Some(l) = entry.upgrade() {
+            return l;
+        }
+        let l = Arc::new(Self::default());
+        *entry = Arc::downgrade(&l);
+        l
+    }
+
+    fn bump(&self, channel: &str) {
+        if let Some(tx) = self.channels.lock().get(channel) {
+            tx.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+
+    // Only the loop removes the last channel. A concurrent subscriber either joins
+    // this loop or sees the empty map under the same lock and starts a fresh one.
+    fn finished(&self) -> bool {
+        let mut channels = self.channels.lock();
+        channels.retain(|_, tx| !tx.is_closed());
+        channels.is_empty()
+    }
+}
+
+async fn listen_loop(config: tokio_postgres::Config, tls: Option<MakeRustlsConnect>, url: String, listeners: Arc<Listeners>, cap: Option<Arc<Cap>>) {
     use futures::StreamExt;
-    let bump = |tx: &tokio::sync::watch::Sender<u64>| tx.send_modify(|n| *n = n.wrapping_add(1));
     loop {
-        if tx.is_closed() {
+        if listeners.finished() {
             return;
         }
-        let listen = format!("LISTEN {}", quote_ident(&channel));
         // The listening connection counts against the cap for as long as it's open.
         let _slot = match cap.clone() {
             Some(cap) => match tokio::task::spawn_blocking(move || cap.slot(Duration::from_secs(30))).await {
                 Ok(Ok(slot)) => Some(slot),
                 Ok(Err(e)) => {
-                    tracing::warn!(db = %url, channel = %channel, error = %e, "no connection free to LISTEN on; retrying");
+                    tracing::warn!(db = %url, error = %e, "no connection free to LISTEN on; retrying");
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 }
@@ -543,38 +603,49 @@ async fn listen_loop(config: tokio_postgres::Config, tls: Option<MakeRustlsConne
             };
             // The connection only makes progress while its messages are polled.
             let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
-            let tx2 = tx.clone();
+            let dispatch = listeners.clone();
             let pump = tokio::spawn(async move {
                 while let Some(m) = messages.next().await {
                     match m {
-                        Ok(tokio_postgres::AsyncMessage::Notification(_)) => bump(&tx2),
+                        Ok(tokio_postgres::AsyncMessage::Notification(n)) => dispatch.bump(n.channel()),
                         Ok(_) => {}
                         Err(_) => break,
                     }
                 }
                 let _ = done_tx.send(());
             });
-            client.batch_execute(&listen).await?;
-            // Anything sent while we weren't listening was missed: wake everyone to look.
-            bump(&tx);
-            loop {
-                tokio::select! {
-                    _ = &mut done_rx => break,
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                        if tx.is_closed() {
-                            pump.abort();
-                            return Ok::<bool, tokio_postgres::Error>(true);
+            let drive = async {
+                let mut listening = std::collections::HashSet::new();
+                loop {
+                    let added: Vec<_> = listeners.channels.lock().keys().filter(|c| !listening.contains(*c)).cloned().collect();
+                    if !added.is_empty() {
+                        let sql: String = added.iter().map(|c| format!("LISTEN {};", quote_ident(c))).collect();
+                        client.batch_execute(&sql).await?;
+                        // Close the gap between the initial read and LISTEN, including reconnects.
+                        for channel in added {
+                            listeners.bump(&channel);
+                            listening.insert(channel);
+                        }
+                    }
+                    tokio::select! {
+                        _ = &mut done_rx => return Ok::<bool, tokio_postgres::Error>(false),
+                        _ = listeners.added.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                            if listeners.finished() {
+                                return Ok(true);
+                            }
                         }
                     }
                 }
-            }
-            drop(client);
-            Ok(false)
+            };
+            let result = drive.await;
+            pump.abort();
+            result
         };
         match session.await {
             Ok(true) => return,
-            Ok(false) => tracing::warn!(db = %url, channel = %channel, "lost the LISTEN connection; reconnecting"),
-            Err(e) => tracing::warn!(db = %url, channel = %channel, error = %describe(&e), "LISTEN failed; retrying"),
+            Ok(false) => tracing::warn!(db = %url, "lost the LISTEN connection; reconnecting"),
+            Err(e) => tracing::warn!(db = %url, error = %describe(&e), "LISTEN failed; retrying"),
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -582,6 +653,12 @@ async fn listen_loop(config: tokio_postgres::Config, tls: Option<MakeRustlsConne
 
 fn schema_lock_key(schema: &str) -> i64 {
     fnv1a(fnv1a(FNV_OFFSET, b"roll-code-schema:"), schema.as_bytes()) as i64
+}
+
+/// NOTIFY is database-wide. A queue belongs to one schema, including on a server
+/// running several installations or test fixtures. Keep the name well under 63 bytes.
+fn worker_channel(salt: u64, queue: &str) -> String {
+    format!("roll_work_{:016x}", fnv1a(salt, queue.as_bytes()))
 }
 
 /// FNV-1a, 64-bit: advisory lock keys, stable across builds and nodes (unlike `Hash`). Hashing
@@ -627,21 +704,19 @@ impl PoolInner {
             let client = match tls {
                 Some(t) => {
                     let (client, conn) = config.connect(t).await?;
-                    tokio::spawn(watch(conn, url));
+                    tokio::spawn(watch(conn, url, slot));
                     client
                 }
                 None => {
                     let (client, conn) = config.connect(NoTls).await?;
-                    tokio::spawn(watch(conn, url));
+                    tokio::spawn(watch(conn, url, slot));
                     client
                 }
             };
             client.batch_execute(&setup).await?;
             Ok::<_, tokio_postgres::Error>(client)
         })?;
-        let mut conn = PgConn::new(client, generation, &self.schema);
-        conn._slot = slot;
-        Ok(conn)
+        Ok(PgConn::new(client, generation, &self.schema))
     }
 
     /// Close this pool's longest-idle connection, for another pool under the same cap. `false`
@@ -664,9 +739,14 @@ impl PoolInner {
 /// LISTEN connection to it, whichever product opened them: rolld's `ROLL_SYSTEM_DB_CONNECTIONS`.
 /// A connection that would go over it closes another pool's longest-idle connection first, or
 /// waits for one (up to the pool's `acquire_timeout`).
-struct Cap {
+struct Capacity {
+    membership: Option<Arc<Cap>>,
     limit: usize,
-    open: Mutex<usize>,
+    open: usize,
+}
+
+struct Cap {
+    state: Mutex<Capacity>,
     freed: Condvar,
     pools: Mutex<Vec<std::sync::Weak<PoolInner>>>,
 }
@@ -676,7 +756,7 @@ struct Slot(Arc<Cap>);
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        *self.0.open.lock() -= 1;
+        self.0.state.lock().open -= 1;
         self.0.freed.notify_all();
     }
 }
@@ -697,38 +777,85 @@ fn cap_for(config: &tokio_postgres::Config) -> Option<Arc<Cap>> {
 
 /// Cap the connections this process opens to the server and database of `url` at `limit`,
 /// across every pool (and LISTEN) to it. Takes effect for pools connected after the call.
-pub fn limit_connections(url: &str, limit: usize) -> Result<()> {
+pub fn limit_connections(url: &str, limit: usize) -> Result<ConnectionLimit> {
     let (config, _) = pg_config(url, None)?;
-    let cap = Arc::new(Cap { limit: limit.max(1), open: Mutex::new(0), freed: Condvar::new(), pools: Mutex::new(Vec::new()) });
-    caps().lock().insert(server_key(&config), cap);
-    Ok(())
+    let cap = Cap::new(limit);
+    caps().lock().insert(server_key(&config), cap.clone());
+    Ok(ConnectionLimit(cap))
+}
+
+/// Controls the same cap even for pools that are already open.
+pub struct ConnectionLimit(Arc<Cap>);
+
+impl ConnectionLimit {
+    /// Stop new opens above the new limit immediately. Wait for excess leases to
+    /// return and their sockets to close before another process can use the space.
+    pub fn resize(&self, limit: usize) {
+        let cap = &self.0;
+        let mut state = cap.state.lock();
+        state.limit = limit.saturating_sub(usize::from(state.membership.is_some())).max(1);
+        cap.trim(state);
+    }
 }
 
 impl Cap {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self { state: Mutex::new(Capacity { membership: None, limit: limit.max(1), open: 0 }), freed: Condvar::new(), pools: Mutex::new(Vec::new()) })
+    }
+
+    // Only the Postgres membership backend takes this slot. Register before
+    // opening the first client, while the other pools may already have idles.
+    fn membership(&self) -> Result<Arc<Self>> {
+        let mut state = self.state.lock();
+        if let Some(cap) = &state.membership {
+            return Ok(cap.clone());
+        }
+        if state.limit < 3 {
+            return Err(Error::Other("need three connections for cluster membership, LISTEN and SQL".into()));
+        }
+        let cap = Self::new(1);
+        state.membership = Some(cap.clone());
+        state.limit -= 1;
+        self.trim(state);
+        Ok(cap)
+    }
+
+    fn trim<'a>(&'a self, mut state: parking_lot::MutexGuard<'a, Capacity>) {
+        self.freed.notify_all();
+        while state.open > state.limit {
+            drop(state);
+            self.close_idle();
+            state = self.state.lock();
+            if state.open > state.limit {
+                self.freed.wait_for(&mut state, Duration::from_millis(20));
+            }
+        }
+    }
+
+    fn close_idle(&self) -> bool {
+        let pools: Vec<Arc<PoolInner>> = {
+            let mut pools = self.pools.lock();
+            pools.retain(|p| p.strong_count() > 0);
+            pools.iter().filter_map(std::sync::Weak::upgrade).collect()
+        };
+        pools.iter().any(|p| p.close_idle())
+    }
+
     fn slot(self: &Arc<Self>, timeout: Duration) -> Result<Slot> {
         let deadline = Instant::now() + timeout;
         loop {
             {
-                let mut open = self.open.lock();
-                if *open < self.limit {
-                    *open += 1;
+                let mut state = self.state.lock();
+                if state.open < state.limit {
+                    state.open += 1;
                     return Ok(Slot(self.clone()));
                 }
             }
             // Full: close another pool's idle connection. No lock held: closing one gives its
             // slot back, and a pool dropped here closes all of its own.
-            let pools: Vec<Arc<PoolInner>> = {
-                let mut pools = self.pools.lock();
-                pools.retain(|p| p.strong_count() > 0);
-                pools.iter().filter_map(std::sync::Weak::upgrade).collect()
-            };
-            let closed = pools.iter().any(|p| p.close_idle());
-            drop(pools);
-            if closed {
-                continue;
-            }
-            let mut open = self.open.lock();
-            if *open < self.limit {
+            let closed = self.close_idle();
+            let mut state = self.state.lock();
+            if state.open < state.limit {
                 continue;
             }
             let now = Instant::now();
@@ -737,12 +864,15 @@ impl Cap {
             }
             // Woken when a slot frees or a connection goes idle; and look again now and then,
             // in case one went idle while nothing was waiting.
-            self.freed.wait_until(&mut open, deadline.min(now + Duration::from_millis(100)));
+            let retry = if closed { 5 } else { 100 };
+            self.freed.wait_until(&mut state, deadline.min(now + Duration::from_millis(retry)));
         }
     }
 }
 
-async fn watch<F: Future<Output = Result<(), tokio_postgres::Error>>>(conn: F, url: String) {
+// Dropping the Client only queues a disconnect. Keep its slot until the driver
+// actually closes the socket, including on setup failure and during a handoff.
+async fn watch<F: Future<Output = Result<(), tokio_postgres::Error>>>(conn: F, url: String, _slot: Option<Slot>) {
     if let Err(e) = conn.await {
         tracing::warn!(db = %url, error = %describe(&e), "database connection lost");
     }
@@ -777,7 +907,10 @@ impl Drop for Lease<'_> {
         if c.broken.get() || c.client.is_closed() {
             st.open -= 1;
             st.generation = st.generation.max(c.generation + 1);
-        } else if c.in_tx.get() {
+        } else if c.in_tx.get() || self.pool.cap.as_ref().is_some_and(|cap| {
+            let state = cap.state.lock();
+            state.open > state.limit
+        }) {
             st.open -= 1;
         } else {
             st.idle.push(c);
@@ -810,10 +943,10 @@ pub(crate) struct PgConn {
     read_committed: Cell<bool>,
     /// Keys the current serializable attempt claimed.
     claims: RefCell<Vec<i64>>,
+    worker_salt: u64,
+    pub(crate) wakes: crate::Wakes,
     /// Session advisory locks this write holds (taken before its BEGIN).
     held: RefCell<Vec<i64>>,
-    /// Its place under the process's cap on connections to the server, if there is one.
-    _slot: Option<Slot>,
 }
 
 impl PgConn {
@@ -829,8 +962,9 @@ impl PgConn {
             salt: fnv1a(fnv1a(fnv1a(FNV_OFFSET, b"roll-code-claim:"), schema.as_bytes()), b"\0"),
             read_committed: Cell::new(false),
             claims: RefCell::new(Vec::new()),
+            worker_salt: schema_lock_key(schema) as u64,
+            wakes: RefCell::new(Vec::new()),
             held: RefCell::new(Vec::new()),
-            _slot: None,
         }
     }
 
@@ -848,7 +982,19 @@ impl PgConn {
         Ok(())
     }
 
+    // Send the hints in the commit round trip. Postgres delivers them only on commit.
+    fn commit(&self) -> std::result::Result<(), tokio_postgres::Error> {
+        let wakes = self.wakes.borrow();
+        if wakes.is_empty() {
+            return wait(self.client.batch_execute("COMMIT"));
+        }
+        let mut batch: String = wakes.iter().map(|c| format!("NOTIFY {};", worker_channel(self.worker_salt, c))).collect();
+        batch.push_str("COMMIT");
+        wait(self.client.batch_execute(&batch))
+    }
+
     fn reset_flags(&self) {
+        self.wakes.borrow_mut().clear();
         self.conflict.set(false);
         *self.failed.borrow_mut() = None;
     }

@@ -944,7 +944,7 @@ async fn measure_a_node_build() {
     println!("{:?}", c.pool.counts());
 }
 
-/// roll secrets with one environment, `staging`.
+/// roll secrets with one environment, `staging`, which `usr_ada` lets runners receive.
 struct StagingSecrets;
 
 #[async_trait::async_trait]
@@ -958,6 +958,12 @@ impl code_control::SecretEnv for StagingSecrets {
     }
     async fn leaks(&self, _: &str, _: Vec<String>) -> anyhow::Result<Vec<code_control::FoundLeak>> {
         Ok(Vec::new())
+    }
+    async fn enable_for_runner(&self, _: &str, _: &str, _: &code_control::SecretsAsker) -> code_control::Result<String> {
+        Ok("usr_ada".into())
+    }
+    async fn enabler_reveals(&self, _: &str, _: &str, _: &str) -> anyhow::Result<()> {
+        Ok(())
     }
 }
 
@@ -980,6 +986,7 @@ async fn a_runner_on_this_machines_docker_runs_a_changes_checks() {
     let api = format!("http://{}", listener.local_addr().unwrap());
     let router = code_control::api::router(code.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    code.set_secret_env(Arc::new(StagingSecrets));
     code.create_owner(&Caller::Admin, "acme", OwnerKind::Org, None).unwrap();
     let repo = code.create_repo(&Caller::Admin, &json!({ "owner": "acme", "name": "web" })).await.unwrap();
     let toml = format!(

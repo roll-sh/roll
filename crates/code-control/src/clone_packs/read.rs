@@ -154,41 +154,47 @@ impl Code {
 }
 
 impl Code {
-    /// Never sign a pack after a rewrite that may have removed history.
-    pub(crate) async fn clone_snapshot(self: &Arc<Self>, repo: &crate::model::RepoRow) -> anyhow::Result<Option<serde_json::Value>> {
+    /// One proof for clone URLs and prepared roots. Only the exact default
+    /// history is eligible, even if a multi-tip pack happens to contain it.
+    pub(crate) async fn indexed_default(&self, repo: &crate::model::RepoRow, live: &code_store::ChangesetId)
+        -> anyhow::Result<Option<(String, String, code_store::Oid, u64, super::Download)>> {
         let root = prefix(&repo.id);
         let Some(data) = self.objects.get(&format!("{root}/current")).await? else {
-            self.schedule_pack(&repo.id);
             return Ok(None);
         };
         let g: Generation = serde_json::from_slice(&data)?;
         let (name, pack) = match g.default {
             Some(pack) => ("default", pack),
             None if g.tips.len() == 1 => ("full", g.full),
-            None => { self.schedule_pack(&repo.id); return Ok(None) }
+            None => { return Ok(None) }
         };
         let (Some(download), Some(head)) = (pack.download, g.tips.first()) else {
-            self.schedule_pack(&repo.id);
             return Ok(None);
         };
         if g.branch.as_ref() != Some(&repo.default_branch) {
-            self.schedule_pack(&repo.id);
             return Ok(None);
         }
-        let Some(live) = self.head(repo)? else { return Ok(None) };
         let Some(old) = self.store.changeset_of_git(&repo.id, head)? else { return Ok(None) };
-        if !self.store.is_fp_ancestor(&repo.id, &old, &live)? {
+        if !self.store.is_fp_ancestor(&repo.id, &old, live)? {
             return Ok(None);
         }
         let key = format!("{root}/{}/{name}", g.id);
-        let ttl = std::time::Duration::from_secs(300);
-        let Some(pack_url) = self.objects.signed_get(&format!("{key}.pack"), ttl).await? else { return Ok(None) };
-        let Some(idx) = self.objects.signed_get(&format!("{key}.idx"), ttl).await? else { return Ok(None) };
+        Ok(Some((key, g.id, *head, pack.bytes, download)))
+    }
+
+    /// Only issue paths for a default branch pack still in the live history.
+    pub(crate) async fn clone_snapshot(self: &Arc<Self>, repo: &crate::model::RepoRow) -> anyhow::Result<Option<serde_json::Value>> {
+        let Some(live) = self.head(repo)? else { return Ok(None) };
+        let Some((_, generation, head, bytes, download)) = self.indexed_default(repo, &live).await? else {
+            self.schedule_pack(&repo.id);
+            return Ok(None);
+        };
+        let base = format!("/v1/code/clone-files/{}/{generation}", repo.full_name());
         Ok(Some(serde_json::json!({
-            "generation": g.id, "head": head, "default_branch": repo.default_branch,
+            "generation": generation, "head": head, "default_branch": repo.default_branch,
             "hash": download.hash,
-            "pack": { "url": pack_url, "bytes": pack.bytes, "sha256": download.sha256 },
-            "idx": { "url": idx, "bytes": download.idx_bytes, "sha256": download.idx_sha256 },
+            "pack": { "url": format!("{base}/pack"), "bytes": bytes, "sha256": download.sha256 },
+            "idx": { "url": format!("{base}/idx"), "bytes": download.idx_bytes, "sha256": download.idx_sha256 },
         })))
     }
 }

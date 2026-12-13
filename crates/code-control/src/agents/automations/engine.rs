@@ -28,7 +28,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// How often the engine looks when nothing wakes it.
-pub const TICK: Duration = Duration::from_secs(1);
+pub const TICK: Duration = code_sql::Worker::SAFETY;
 /// How long a claim on a run lasts without being renewed, and how often it's renewed.
 pub const CLAIM: Duration = Duration::from_secs(60);
 const RENEW: Duration = Duration::from_secs(20);
@@ -251,6 +251,9 @@ fn save_on(c: &Conn<'_>, r: &RunRow, claim: Option<(&str, Hold)>) -> code_sql::R
     if n == 0 {
         return Ok(None);
     }
+    if !matches!(claim, Some((_, Hold::Keep))) && r.next_at.is_some() {
+        c.wake("roll_automations");
+    }
     if matches!(claim, Some((_, Hold::Wait))) {
         c.execute("UPDATE automation_runs SET next_at = ? WHERE id = ? AND woken = 1", params![now, run.id.as_str()])?;
     }
@@ -374,6 +377,7 @@ fn new_run(c: &Conn<'_>, a: &AutomationRow, e: &AutomationEvent, summary: &str, 
     };
     let private = Private { spec: Some(a.spec.clone()), owner: owner.to_string(), run_as: a.spec.run_as.clone(), ..Private::default() };
     let next_at = (status == RunState::Running).then_some(now);
+    c.wake("roll_automations");
     let n = c.execute(
         "INSERT INTO automation_runs (id, owner_id, automation_id, event_id, status, json, private, cursor, created_at, updated_at, next_at) \
          VALUES (?, ?, ?, ?, ?, '{}', '{}', 0, ?, ?, ?) ON CONFLICT (automation_id, event_id) DO NOTHING",
@@ -448,6 +452,7 @@ impl Code {
         super::steps::register_built_ins(&me);
         super::register_integrations(&me);
         let weak = Arc::downgrade(&me);
+        let mut work = me.db.sql().worker("roll_automations");
         drop(me);
         tokio::spawn(async move {
             loop {
@@ -457,9 +462,12 @@ impl Code {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 code.automation_round().await;
-                let tick = code.automations.tick();
+                let tick = code.automations.tick().min(code.automation_delay());
                 drop(code);
-                let _ = tokio::time::timeout(tick, notified).await;
+                tokio::select! {
+                    _ = notified => {}
+                    _ = work.wait(tick) => {}
+                }
             }
         });
     }
@@ -496,6 +504,21 @@ impl Code {
                     self.kick_owner(&format!("{}{o}", crate::cluster::AGENTS_KEY));
                 }
             }
+        }
+    }
+
+    // A parked run cannot run before both its timer and its claim have expired.
+    fn automation_delay(&self) -> Duration {
+        let next = self.db.sql().query_row(
+            "SELECT MIN(due) FROM (
+                SELECT MIN(next_at) AS due FROM automations WHERE enabled = 1 AND deleted_at IS NULL
+                UNION ALL SELECT MIN(CASE WHEN claimed_until >= next_at THEN claimed_until + 1 ELSE next_at END)
+                  FROM automation_runs WHERE next_at IS NOT NULL
+                UNION ALL SELECT MIN(COALESCE((swept_at + ?) * 1000, 0)) FROM bot_goals WHERE state IN ('approved', 'running')
+            ) timers", [crate::bots::goals::SWEEP_S], |r| r.get(0));
+        match next {
+            Ok(at) => code_sql::Worker::delay(at, ms_now()),
+            Err(_) => Duration::from_secs(1),
         }
     }
 
@@ -582,6 +605,10 @@ impl Code {
         )?;
         if events.is_empty() {
             return Ok(());
+        }
+        // A single hint can cover more than one page, even if no event matches a run.
+        if events.len() == PAGE as usize {
+            self.automations.wake.notify_one();
         }
         let owner = crate::agents::store::owner_name(self.db.sql(), owner_id)?.unwrap_or_default();
         let hub = self.agents.hub(owner_id);
@@ -670,7 +697,7 @@ impl Code {
         if let Err(e) = self.advance(r, &claim).await {
             tracing::warn!(run = %id, error = %e, "automations: working on a run");
             // Let it go: the next round tries again.
-            let _ = self.db.sql().execute("UPDATE automation_runs SET claim = NULL, claimed_until = NULL, next_at = ? WHERE id = ? AND claim = ?", params![ms_now() + 5000, id, &claim]);
+            let _ = self.db.sql().execute_waking("roll_automations", "UPDATE automation_runs SET claim = NULL, claimed_until = NULL, next_at = ? WHERE id = ? AND claim = ?", params![ms_now() + 5000, id, &claim]);
         }
     }
 
@@ -1017,12 +1044,14 @@ impl Code {
     /// see. Once marked, more records don't write the run again.
     pub(crate) fn nudge_runs_of_thread(c: &Conn<'_>, machine_id: &str, thread: &str) -> code_sql::Result<usize> {
         let now = ms_now();
-        c.execute(
+        let n = c.execute(
             "UPDATE automation_runs SET next_at = CASE WHEN next_at IS NULL OR next_at > ? THEN ? ELSE next_at END, woken = 1 \
              WHERE status IN ('running', 'waiting') AND (woken = 0 OR next_at IS NULL OR next_at > ?) \
              AND id IN (SELECT run_id FROM automation_threads WHERE machine_id = ? AND thread = ?)",
             params![now, now, now, machine_id, thread],
-        )
+        )?;
+        if n > 0 { c.wake("roll_automations"); }
+        Ok(n)
     }
 }
 

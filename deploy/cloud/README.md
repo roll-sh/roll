@@ -73,12 +73,11 @@
   without logging a warning (code's p99 183 s at 09:03), ECS started a replacement, the watch saw a
   node gone and swapped back, and the build before couldn't start on a node (`exited with 1 before
   it served`). `diagnose`'s node warnings (#2625) say why that start failed: the replacement got
-  `postgres 53300: remaining connection slots are reserved` (09:05:33). Each rolld process may hold
-  `SystemDbConnections` (7); a swap runs two per node, so three nodes hold 42, the whole budget (50
-  less the superuser reserve and PlanetScale's own), and a replacement or a fourth node goes over.
-  Room needs the user: `SystemDbConnections=6` (its minimum, a stack update: 36 during a swap,
-  room for one more process) or a larger `max_connections` at PlanetScale. Why the node went unhealthy first is roll code's to find (requests forwarded to its
-  owner for repo_3pcmtpfrkyc30t, the large repository of 2026-12-11, filled the other nodes' logs).
+  `postgres 53300: remaining connection slots are reserved` (09:05:33). At the time, each process could hold
+  seven connections. Six processes could fill all 42 available slots and leave no room for a
+  replacement. Swap protocol 2 shares those seven across both processes on a node (see "Swaps").
+  The connection error explains the failed replacement. The original health failure remains
+  unconfirmed.
 - **A node unhealthy after a swap** (2026-12-13, be099b2b4, issue #2620). It changed only roll
   apps (#2613; apps isn't among roll.sh's products), swapped (08:10 UTC), and then one node failed
   its health checks (healthy-nodes 2 of 3 from 08:11, code's p99 30 s at 08:14): ECS started a
@@ -371,7 +370,13 @@ In GitHub, set the `production` environment's variable `AWS_DEPLOY_ROLE_ARN` to 
    cd apps/cdn-worker
    pnpm exec wrangler secret put ROLL_CDN_ORIGIN_SECRET --env production   # and the others
    pnpm exec wrangler deploy --env production
+   pnpm exec wrangler deploy --config clones.toml
    ```
+
+   The second command deploys the separate clone Worker on
+   `api.roll.sh/v1/code/clone-files/*`. It needs no secrets. Keep the zone's API
+   cache bypass. The Worker uses a named cache and revalidates every hit with
+   rolld. Without the Worker, downloads stream directly through the API.
 
 2. Plan the zones. This reads Cloudflare and the stack's outputs and changes nothing:
 
@@ -536,7 +541,7 @@ for the capacity provider's spare instance, then a minute a node). A swap keeps 
    (checked against the manifest), and starts it beside the one serving, on the same sockets, in a
    slot of its own (rolld: its own home, node id `<instance>-b` and cluster port 7071 to 7073),
    **held**: it joins the cluster held (a member no node places a key on, owning nothing) and
-   takes no connection; its cluster port listens from its first moment, so a forward to it is
+   accepts no shared traffic. Its cluster port listens from its first moment, so a forward to it is
    never refused. A spare (staged, or handing over) has a higher OOM score than the process
    serving, so the kernel kills it first. Each node reports to
    `fleet/nodes/<instance>/<component>.json`, naming the record (`id`) and its ECS task; a node whose
@@ -550,14 +555,34 @@ for the capacity provider's spare instance, then a minute a node). A swap keeps 
    or reset. `deploy.sh` moves on once that node's old processes are gone (its leases moved), then
    waits `FLIP_GAP` (5 s): Kafka, CQL, AMQP and MQTT clients of one node reconnect and its keys
    move before the next node's do, as in a roll, but in seconds.
-4. `deploy.sh` watches the deploy alarms for `WATCH_SECONDS` (300), then lets scaling go. Any
-   alarm, a stopped node or a failure on the way swaps back the same way: the build before starts
-   beside the new one on every node that switched (from disk; a rollback isn't held to the memory
-   check), held, then those nodes switch back one at a time, `ROLLBACK_GAP` (2 s) apart, in
-   seconds; past `ROLLBACK_STAGE_TIMEOUT` (60 s), each of the rest switches back once it's ready. A
-   node never runs a third rolld (the system database's connections are sized for two per node): on
-   a node still handing over, the build before starts once the old process is gone. A deploy
-   given up before any switch drops the held builds, which took nothing.
+4. `deploy.sh` watches alarms and task ARNs for `WATCH_SECONDS` (300). It describes the previous
+   tasks as well as the current ones, so even a replacement between polls has a stop reason.
+   Health-check failures, crashes, unknown stops and alarms roll back. An operator stop, Spot
+   interruption, termination notice or scheduler drain, rebalance or scaling event gives ECS up
+   to `SWAP_TIMEOUT` (300 s) to restore healthy capacity. The watch checks alarms throughout
+   recovery and verifies the supervisors serve the build before releasing scaling.
+5. On failure, every node that switched starts the previous build from disk, held beside the new
+   one. Rollback skips the memory check. Nodes switch back one at a time, `ROLLBACK_GAP` (2 s)
+   apart. Past `ROLLBACK_STAGE_TIMEOUT` (60 s), each remaining node switches back once ready.
+   A node still handing over waits for the old process to exit before starting another. A deploy
+   given up before any switch drops the held builds and restores the original connection budget.
+
+**Database handoff.** The first deploy from protocol 1 to 2 replaces tasks so every supervisor
+and child understands the shared budget. From then on a node with `SystemDbConnections=7` keeps
+four connections for the serving process and lends three to the incoming one. Before the new
+process opens a session it requests its share under the supervisor's `swap/` directory. The old
+process lowers its cap, closes idle sessions and waits for excess leases and their drivers to
+finish before releasing the file lock. The survivor reclaims the other share on process exit,
+including a cancelled start, crash or rollback. The overlap ends on each node before the watch.
+
+Three nodes therefore have a ceiling of 21 direct sessions during a swap. Size for
+`(MaxNodes + 2) × SystemDbConnections` for the separate canary and task replacement path.
+See [the system database](../../docs/cloud/README.md#shared-state-the-system-database) for
+the split. To exercise it on an **empty disposable** Postgres 18 database, run
+`ROLL_SWAP_TEST_DATABASE='postgres://…/swap?sslmode=disable' cargo test -p rolld --test swap three_swapping -- --ignored --nocapture`.
+The test starts three supervisors with the fleet product list and in-memory membership, stages
+three more processes, blocks repository listings while probing health and another control read,
+then flips the nodes in sequence.
 
 A build is named by the commit its image was built from (`ROLL_COMMIT`, which `/v1/info`
 reports), not the tag: a commit that changed nothing the image is built from gets the last
@@ -581,8 +606,7 @@ old.
 
 A deploy replaces the tasks instead when the new image's base differs from the tasks' (OS
 packages, node, `entrypoint.sh`, `health.sh`, the image's environment), when its swap protocol
-does (`supervise::PROTOCOL`), when twice the nodes' database connections wouldn't fit (`2 × nodes
-≤ MaxNodes + 2`), when a node hasn't the memory for a second process (`ROLL_SWAP_MIN_MEMORY_MB`,
+does (`supervise::PROTOCOL`), when a node hasn't the memory for a second process (`ROLL_SWAP_MIN_MEMORY_MB`,
 and at least what the serving one holds, of what's free under the container's limit or on the
 instance), when scaling can't be held, with `SWAP=never`, or on a stack from before swaps. Changes
 to the task definition or the stack go through stack updates, as before. `deploy.sh status` shows

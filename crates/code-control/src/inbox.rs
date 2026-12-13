@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS inbox (
     UNIQUE (owner_id, subject_kind, subject_id)
 );
 CREATE INDEX IF NOT EXISTS inbox_owner ON inbox (owner_id, updated_at);
+CREATE INDEX IF NOT EXISTS inbox_owner_repo ON inbox (owner_id, repo_id);
 -- The pull requests and issues a person muted (GitHub's Unsubscribe): only a mention of them
 -- writes their row there now. `at` in unix seconds.
 CREATE TABLE IF NOT EXISTS inbox_mutes (
@@ -427,7 +428,8 @@ fn filter_sql(code: &Code, caller: &Caller, unread: bool, reason: Option<&str>, 
     Ok(filters)
 }
 
-/// `GET /v1/code/inbox`: the caller's rows, newest first, in repos they read now.
+/// `GET /v1/code/inbox`: the caller's rows, newest first, in repos they read now (the rest are
+/// never read, so they can't crowd out a page).
 async fn list(State(code): S, caller: Caller, Query(q): Query<ListQuery>) -> Result<Json<Vec<Value>>> {
     let Some(me) = person(&code, &caller)? else { return Ok(Json(Vec::new())) };
     let limit = q.limit.unwrap_or(50).clamp(1, LIST_MAX);
@@ -442,7 +444,17 @@ async fn list(State(code): S, caller: Caller, Query(q): Query<ListQuery>) -> Res
         "AND done_at IS NULL"
     };
     let filters = filter_sql(&code, &caller, q.unread.unwrap_or(false), q.reason.as_deref(), q.repo.as_deref())?;
-    let which = format!("{which}{filters}");
+    // Only the repos the caller reads now, worked out first: rows in a repo they left, however
+    // many, never take the place of the ones after them. Repo ids are roll's own, so they're
+    // written into the SQL as is.
+    let theirs: Vec<String> =
+        code.db.sql().query("SELECT repo_id FROM inbox WHERE owner_id = ? GROUP BY repo_id ORDER BY MAX(updated_at) DESC LIMIT ?", params![me, SCAN as i64], |r| r.get(0))?;
+    let reads = readable(&code, &caller, theirs)?;
+    if reads.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+    let only = reads.keys().map(|id| format!("'{}'", id.replace('\'', ""))).collect::<Vec<_>>().join(", ");
+    let which = format!("{which}{filters} AND repo_id IN ({only})");
     let sql = format!(
         "SELECT id, subject_kind, subject_id, repo_id, reason, actor, comment_id, updated_at, read_at, done_at FROM inbox \
          WHERE owner_id = ? AND (updated_at < ? OR (updated_at = ? AND id < ?)) {which} ORDER BY updated_at DESC, id DESC LIMIT ?"
@@ -450,7 +462,7 @@ async fn list(State(code): S, caller: Caller, Query(q): Query<ListQuery>) -> Res
     // Pages of rows until the answer is full: rows in repos the caller can't read now (a repo they
     // left) are skipped, and must never hide the ones after them.
     let mut cursor = (before, before_id);
-    let mut repos: HashMap<String, Option<RepoRow>> = HashMap::new();
+    let mut repos: HashMap<String, Option<RepoRow>> = reads.into_iter().map(|(id, r)| (id, Some(r))).collect();
     let mut out = Vec::new();
     for _ in 0..PAGES {
         let rows: Vec<Row> = code.db.sql().query(&sql, params![me, cursor.0, cursor.0, cursor.1, SCAN as i64], |r| {
@@ -528,17 +540,22 @@ async fn list(State(code): S, caller: Caller, Query(q): Query<ListQuery>) -> Res
     Ok(Json(out))
 }
 
-/// `GET /v1/code/inbox/count`: the caller's unread rows in repos they read now (the sidebar's count).
+/// `GET /v1/code/inbox/count` → `{unread, latest}`: the caller's unread rows in repos they read now
+/// (the sidebar's count), from the same newest 1,000 repos the list reads, and when the newest row
+/// that isn't done changed (unix ms; an open inbox reads again when it moves).
 async fn count(State(code): S, caller: Caller) -> Result<Json<Value>> {
-    let Some(me) = person(&code, &caller)? else { return Ok(Json(json!({ "unread": 0 }))) };
-    let by_repo: Vec<(String, i64)> = code.db.sql().query(
-        "SELECT repo_id, COUNT(*) FROM inbox WHERE owner_id = ? AND read_at IS NULL AND done_at IS NULL GROUP BY repo_id LIMIT ?",
+    let Some(me) = person(&code, &caller)? else { return Ok(Json(json!({ "unread": 0, "latest": 0 }))) };
+    let by_repo: Vec<(String, i64, i64)> = code.db.sql().query(
+        "SELECT repo_id, SUM(CASE WHEN read_at IS NULL THEN 1 ELSE 0 END), MAX(updated_at) FROM inbox WHERE owner_id = ? AND done_at IS NULL \
+         GROUP BY repo_id ORDER BY MAX(updated_at) DESC LIMIT ?",
         params![me, SCAN as i64],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let repos = readable(&code, &caller, by_repo.iter().map(|(r, _)| r.clone()))?;
-    let unread: i64 = by_repo.iter().filter(|(r, _)| repos.contains_key(r)).map(|(_, n)| n).sum();
-    Ok(Json(json!({ "unread": unread })))
+    let repos = readable(&code, &caller, by_repo.iter().map(|(r, ..)| r.clone()))?;
+    let theirs = by_repo.iter().filter(|(r, ..)| repos.contains_key(r));
+    let unread: i64 = theirs.clone().map(|(_, n, _)| n).sum();
+    let latest: i64 = theirs.map(|(.., at)| *at).max().unwrap_or(0);
+    Ok(Json(json!({ "unread": unread, "latest": latest })))
 }
 
 #[derive(Deserialize)]

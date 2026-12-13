@@ -521,6 +521,8 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("release_assets", "state", "TEXT NOT NULL DEFAULT 'ready'"),
     ("release_assets", "sha256", "TEXT"),
     ("release_assets", "part_size", "INTEGER"),
+    ("release_assets", "replaces", "TEXT"),
+    ("release_assets", "takes_name", "TEXT"),
     // Databases from before changes had labels (a GitHub pull request's, or set in roll).
     ("changes", "labels", "TEXT NOT NULL DEFAULT '[]'"),
     // Databases from before a previews rule held a change without a preview.
@@ -637,6 +639,9 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("ci_runs", "runner", "TEXT"),
     ("ci_runs", "runner_name", "TEXT"),
     ("ci_runners", "link_id", "TEXT"),
+    // From before a runner's environments were bound to who let it receive them: such a row's
+    // environments go nowhere until a manager who may reveal them enables it again.
+    ("ci_runner_repos", "secrets_by", "TEXT"),
     // Host connections from before roll noticed a refused token and a token could be replaced.
     ("host_connections", "refused_at", "INTEGER"),
     ("host_connections", "replaced_at", "INTEGER"),
@@ -692,6 +697,7 @@ impl Db {
             crate::trackers::SCHEMA,
             crate::profile::SCHEMA,
             crate::stars::SCHEMA,
+            crate::reads::SCHEMA,
             crate::inbox::SCHEMA,
             crate::reactions::SCHEMA,
             crate::releases::SCHEMA,
@@ -1192,6 +1198,7 @@ impl Db {
             c.execute("DELETE FROM ci_results WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM ci_history WHERE repo_id = ?", [id])?;
             c.execute("DELETE FROM ci_counters WHERE repo_id = ?", [id])?;
+            c.execute("DELETE FROM repo_summaries WHERE repo_id = ?", [id])?;
             crate::ci_runners::store::forget_repo(c, id)?;
             Db::delete_repo_ci_runs(c, id)?;
             c.execute("DELETE FROM reviews WHERE repo_id = ?", [id])?;

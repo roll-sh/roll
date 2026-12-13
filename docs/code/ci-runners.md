@@ -139,7 +139,19 @@ A runner is untrusted by roll: roll checks every claim it makes against its own 
 - **Secrets.** A job's secret values go only to the job attempt they are for, over the runner's
   connection, to a machine the owner chose to trust with them. They're read by roll when that
   attempt is about to start, never earlier, and only for a secrets environment the repository's
-  managers let this runner receive (`--env`; **none by default**). They travel **sealed** to the
+  managers let this runner receive (`--env`; **none by default**), and only while whoever let it
+  receive that environment may still reveal it. Letting a runner receive environments registers
+  them with roll secrets as their sender, as every registration there works (docs/secrets.md,
+  "What a person made acts later only at their rights as they are now"): the sender must be able to
+  reveal each one then, roll keeps who they are (the person, never their token:
+  `ci_runner_repos.secrets_by`), and each attempt's start asks roll secrets again
+  (`registration_reaches`, reveal on that environment) before anything is read. An enabler removed
+  from the project, demoted, or unable to sign in stops the runner receiving it at once: the run
+  fails as the table's (`couldnt run`, secrets) and its summary names the runner, the environment
+  and who may no longer reveal it, never a value; a manager who may enables it again. An
+  enablement from before roll kept its enabler receives nothing until then. roll secrets is still
+  read as the repo's checks (never a protected environment): the enabler only decides whether the
+  runner may receive it. They travel **sealed** to the
   runner's process: it makes an X25519 key pair when it starts, keeps it in memory only, and
   sends the public half with each claim; roll seals that attempt's values to the key in the claim
   it answers (`roll-seal-v1`, the box roll code agents use for endpoint keys, bound to that job
