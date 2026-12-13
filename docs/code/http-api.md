@@ -11,6 +11,10 @@ are listed in [architecture.md](architecture.md#http-api-v1code).
   character where the database is Postgres.
 - Writes without a token answer 401 (the dashboard's sign-in prompt), with a token that may not
   do it 403; reads of what the caller can't see answer 404.
+- Every answer carries `Cache-Control: private, no-cache` unless its route says otherwise: a CDN in
+  front caches by a URL's extension and keys on no cookie, so nothing a session reads may be a
+  shared cache's. A public repo's blob at a full changeset id is `public, max-age=31536000,
+  immutable` (a private repo's `private, …`).
 
 ## Info and names
 

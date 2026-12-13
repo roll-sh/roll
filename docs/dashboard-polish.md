@@ -1606,12 +1606,40 @@ sign of how far it was.
   serve token readers alone (sessions stream natively through the plain link). The save logic
   stays a static import: a lazy chunk makes every page heavier on the weight check, not lighter.
 
+## A private repo's bytes stay out of shared caches (#2592, #2594)
+
+The fourteenth review found it. Cloudflare sits in front of api.roll.sh and caches by a URL's
+extension, with no cookie in its key. roll code's answers mostly set no `Cache-Control`, and a blob
+at a full changeset id said `public, max-age=31536000, immutable` whatever the repo. So a private
+repo's `…/archive/v1.zip`, `…/blame/main/app.js`, release file or immutable blob, read once with a
+session, could be served from the edge to anyone asking the same URL.
+
+- Every roll code answer without its own `Cache-Control` now says `private, no-cache` (one layer
+  on the router, so a new route can't forget it).
+- A private repo's blob at a full changeset id is `private, max-age=31536000, immutable`; only a
+  public repo's is `public`.
+- The dashboard's own pages had it too, and that one was live (the watchdog saw a `HIT` on
+  roll.sh): `start.ts` now gives every page and server function `private, no-cache` (#2594). A
+  cached page held no private file: server rendering reads repos anonymously, and a private
+  repo's pages read in the browser. What leaked was the shell, a signed-in hint and the CSP nonce.
+- Other products behind api.roll.sh have the same exposure where a path ends in a name a person
+  chose (a bucket's object through the control plane, for one). That's their threads' to fix, and
+  the watchdog was told.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **A fourteenth review** of releases (files, links, uploads), the inbox and downloads, against
-   GitHub's and the best of the category.
+1. **The fourteenth review's rest**, most harmful first:
+   - On roll cloud an upload past 100 MB stops at Cloudflare's request limit, so a release file's
+     2 GiB is out of reach: upload in parts, or through a host Cloudflare doesn't proxy.
+   - The sweep takes an upload still streaming after an hour; a failed object delete leaves the
+     file's name and room taken; HEAD and `bytes=0-0` count as downloads; a file too big is refused
+     only after its bytes came (`Content-Length` and the file's size first); Edit and Delete stay
+     enabled while files go up; one failed file stops the rest without naming it; the inbox's
+     unread count counts rows whose subject is gone.
+   - Completeness: review requests and verdicts in the inbox; subscribing to a thread, watching a
+     repo's releases; `roll code release …` and MCP tools for files; replacing or renaming a file.
 2. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
    - Completeness: generated release notes, a tag picker; the inbox live while it's open (it
