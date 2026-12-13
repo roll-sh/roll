@@ -62,8 +62,9 @@ pub enum MergeBase {
     At(ChangesetId),
     /// No common history (or no default branch yet): the branch's own commits are all it has.
     Unrelated,
-    /// The walk passed `Config::merge_base_walk` of the branch's own commits before it found
-    /// either: what the change changes isn't known, and nothing may act as if it were.
+    /// The walk read `Config::merge_base_walk` of the branch's own commits (ones the default
+    /// branch doesn't have) before it found either: what the change changes isn't known, and
+    /// nothing may act as if it were. An unrelated history longer than the walk is this too.
     TooFar,
 }
 
@@ -78,7 +79,7 @@ impl MergeBase {
 }
 
 /// The blocker of a change whose paths aren't known ([`MergeBase::TooFar`]).
-pub(crate) const PATHS_UNKNOWN: &str = "this change is too far from the default branch for roll to know what it changes; merge the default branch into it";
+pub(crate) const PATHS_UNKNOWN: &str = "roll can't tell what this change changes: it's too far from the default branch, or shares no history with it that roll can find. Merging the default branch into it fixes the first";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -504,20 +505,22 @@ impl Code {
         let Some(main) = self.head(r)? else { return Ok(MergeBase::Unrelated) };
         // Every path back from `head`, stopping at the first commit on each that the default
         // branch has: those are the candidates, the rest are the branch's own.
-        let (mut queue, mut seen, mut bases) = (std::collections::VecDeque::from([*head]), std::collections::HashSet::new(), Vec::<(u64, ChangesetId)>::new());
+        // Only the branch's own count towards the walk; the candidates are at most their parents.
+        let (mut queue, mut seen, mut bases, mut own) = (std::collections::VecDeque::from([*head]), std::collections::HashSet::new(), Vec::<(u64, ChangesetId)>::new(), 0);
         while let Some(id) = queue.pop_front() {
             if !seen.insert(id) {
                 continue;
             }
-            if seen.len() > self.config.merge_base_walk {
-                return Ok(MergeBase::TooFar);
-            }
             let Some(meta) = self.store.meta(&r.id, &id)? else { continue };
             if self.store.is_ancestor(&r.id, &id, &main)? {
                 bases.push((meta.generation, id));
-            } else {
-                queue.extend(meta.cs.parents.iter().copied());
+                continue;
             }
+            own += 1;
+            if own > self.config.merge_base_walk {
+                return Ok(MergeBase::TooFar);
+            }
+            queue.extend(meta.cs.parents.iter().copied());
         }
         // The best is the newest: a commit's descendants all have higher generations, so no other
         // candidate comes after it (ties, a criss-cross, take the smaller id, to be stable).

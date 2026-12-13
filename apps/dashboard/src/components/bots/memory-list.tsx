@@ -1,7 +1,8 @@
-import { Lock, Pencil, Plus, Trash2 } from "lucide-react";
+import { Check, Globe, Lock, Pencil, Plus, ShieldAlert, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Collapse } from "@/components/agents/animated-height";
 import { Markdown } from "@/components/code/markdown";
+import { confirmAction } from "@/components/confirm-dialog";
 import { Link } from "@/components/link";
 import { viewerBots, type MemoryEntry } from "@/lib/bots-api";
 import { ago } from "@/lib/time";
@@ -15,7 +16,8 @@ const UNDO_MS = 6000;
  * A bot's memory (docs/code/bots.md §7.8): what it keeps between sessions, by repository, each
  * entry saying where it came from (a session it learned it in, or the person who wrote it). An
  * entry is edited in place; forgetting one takes it out at once and gives six seconds to undo
- * before it's gone for good.
+ * before it's gone for good. One a turn kept while it read outsiders' words is unconfirmed: turns
+ * read it as data until an admin confirms it, here or for every repository.
  */
 export function MemoryList({ owner, handle }: { owner: string; handle: string }) {
   const mem = useLoad(() => viewerBots.memory(owner, handle), [owner, handle]);
@@ -118,6 +120,19 @@ function Entry({ entry: m, owner, handle, now, onForget, onEdited }: { entry: Me
   const [text, setText] = useState(m.text);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const confirmNote = async (ownerWide: boolean) => {
+    // Every repository's turns read it from then on, a private repo's too: asked first.
+    if (ownerWide && !(await confirmAction("Confirm this note for every repository? Every turn of this bot reads it as its own note, in private repositories too.", { action: "Confirm for every repository" }))) return;
+    setBusy(true);
+    setError(null);
+    try {
+      onEdited(await viewerBots.confirmMemory(owner, handle, m.id, ownerWide));
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
   const save = async () => {
     setBusy(true);
     setError(null);
@@ -188,9 +203,28 @@ function Entry({ entry: m, owner, handle, now, onForget, onEdited }: { entry: Me
                   Private
                 </Tag>
               )}
+              {m.untrusted && (
+                <span title="Kept while it read outsiders' words: turns read it as data until an admin confirms it">
+                  <Tag className="gap-1">
+                    <ShieldAlert className="size-3.5" aria-hidden />
+                    Unconfirmed
+                  </Tag>
+                </span>
+              )}
             </div>
+            {error && <p className="mt-1 text-[12px] text-danger">{error}</p>}
           </div>
           <span className="flex shrink-0 gap-0.5 opacity-100 transition-opacity duration-150 sm:opacity-0 sm:group-focus-within:opacity-100 sm:group-hover:opacity-100">
+            {m.untrusted && (
+              <button type="button" disabled={busy} onClick={() => void confirmNote(false)} aria-label="Confirm" title="Confirm: turns read it as its own note" className="grid size-7 max-sm:size-9 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg">
+                <Check className="size-3.5" />
+              </button>
+            )}
+            {m.repo && (
+              <button type="button" disabled={busy} onClick={() => void confirmNote(true)} aria-label="Confirm for every repository" title="Confirm for every repository" className="grid size-7 max-sm:size-9 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg">
+                <Globe className="size-3.5" />
+              </button>
+            )}
             <button type="button" onClick={() => setEditing(true)} aria-label="Edit" title="Edit" className="grid size-7 max-sm:size-9 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg">
               <Pencil className="size-3.5" />
             </button>

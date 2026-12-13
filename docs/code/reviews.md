@@ -122,12 +122,14 @@ repo (409).
   trailing docs commit can't hide a code change. The merge base is the newest commit both have
   (`git merge-base`): a branch that merged the default branch is compared with what it merged,
   never with where it was first cut.
-  - Looking for it reads at most 5,000 of the branch's own commits. Past that, the paths aren't
-    known and nothing decides on a part of them: no auto-approval applies, and while code owners
-    or auto-approval rules are on, a `paths_unknown` blocker tells the author to merge the default
-    branch into the change. A branch with no history in common with the default branch counts
-    every file its first-parent line adds, when that line is within the walk (`paths_unknown`
-    otherwise). roll secrets' credential check of such a change is unread the same way.
+  - Looking for it reads at most 5,000 of the branch's own commits: those the default branch
+    doesn't have, every parent's line (merges' second parents too), not just the first-parent
+    line. Past that, the paths aren't known and nothing decides on a part of them: no
+    auto-approval applies, and while code owners or auto-approval rules are on, a
+    `paths_unknown` blocker says roll can't tell what the change changes. A branch with no
+    history in common with the default branch has no commits but its own, so one longer than
+    the walk is unknown the same way (and merging the default branch doesn't help it). One within
+    the walk counts every file its first-parent line adds. roll secrets' credential check of such a change is unread the same way.
 - **CODEOWNERS** is GitHub's syntax, read from the first of `CODEOWNERS`, `.roll/CODEOWNERS`,
   `.github/CODEOWNERS` and `docs/CODEOWNERS`.
   - The last matching line wins, and a line without owners un-owns its paths.

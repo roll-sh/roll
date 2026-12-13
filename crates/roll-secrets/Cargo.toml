@@ -21,7 +21,6 @@ axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
 code-sql.workspace = true
-getrandom.workspace = true
 ipnet.workspace = true
 memchr.workspace = true
 rand.workspace = true

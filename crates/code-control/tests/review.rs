@@ -336,7 +336,7 @@ async fn threads_suggestions_and_carry_forward() {
 
 /// A change too far from the default branch to find its merge base (here a walk of 3 commits):
 /// its paths aren't known, so a docs-only auto-approval can't pass a code change hidden behind
-/// docs commits, and the author is told to merge the default branch.
+/// docs commits, and the author is told merging the default branch fixes it.
 #[tokio::test]
 async fn a_change_too_far_from_main_has_unknown_paths_and_is_blocked() {
     let t = setup_with(|c| c.merge_base_walk = 3).await;
@@ -352,7 +352,7 @@ async fn a_change_too_far_from_main_has_unknown_paths_and_is_blocked() {
     let st = ok(&t.a, "GET", &format!("/v1/code/changes/{id}/review-status"), None, Some(ROOT), &[]).await;
     assert!(st["auto_approved"].is_null(), "{st}");
     let unknown = st["blockers"].as_array().unwrap().iter().find(|b| b["kind"] == "paths_unknown").unwrap_or_else(|| panic!("{st}"));
-    assert!(unknown["message"].as_str().unwrap().contains("merge the default branch into it"), "{unknown}");
+    assert!(unknown["message"].as_str().unwrap().contains("Merging the default branch into it"), "{unknown}");
     assert!(kinds(&get_change(&t, id).await).contains(&"paths_unknown".to_string()));
 }
 

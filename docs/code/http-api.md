@@ -483,7 +483,7 @@ Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, tit
            created_at, updated_at}
 Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "settings" /* queue repos: the default branch's roll.toml can't be used, the queue holds */
                    | "ci" /* queue repos: roll couldn't run the queue's checks lately; holds the queue, keeps no change out of line */ | "needs_approval" | "needs_codeowner"
-                   | "paths_unknown" /* too far from the default branch (5,000 of its own commits) to know its paths, while code owners or auto-approval are on: merge the default branch into it */ | "changes_requested"
+                   | "paths_unknown" /* its paths aren't known (no merge base within 5,000 of its own commits: too far from the default branch, or an unrelated history that long), while code owners or auto-approval are on; merging the default branch fixes the first */ | "changes_requested"
                    | "unresolved_threads" | "review_pending" | "review_required"
                    | "visual" /* its preview's pages differ from main's, or a flow failed where main's didn't, and nobody accepted them (visual_review = "required") */
                    | "bot_authored" /* a bot wrote a changeset of it: a person with write access approves it at its current revision (Bots) */
@@ -1211,7 +1211,8 @@ Exchange  = {id /* bex_… */, bot /* the receiver's handle */, owner, from /* t
 Instructions = {rev /* 0: none */, text, edited_by, created_at, revisions: {rev, edited_by, created_at}[] /* newest first, 100 */}
 InstructionsRevision = {rev, text, edited_by, created_at}
 MemoryEntry = {id /* bmm_… */, repo: string | null, text, private, source: {kind: "turn", turn, session} | {kind: "person", user},
-               edited_by: string | null, created_at, updated_at}
+               edited_by: string | null, untrusted /* a turn wrote it while it held untrusted text: loads fenced */,
+               confirmed_by: string | null /* the admin who vouched for it */, created_at, updated_at}
 
 GET    /v1/code/agents/{owner}/bots → Bot[]                     member; 404 others (401 anonymous)
 POST   /v1/code/agents/{owner}/bots BotCreate → 201 Bot          admin (403 others); a bot's turn (bots.md §4.4): its access at most
@@ -1242,10 +1243,15 @@ PUT    /v1/code/agents/{owner}/bots/{handle}/instructions {text, base_rev} → I
        admin, a bot's turn: a new revision when `base_rev` is the latest (409 `stale_rev` otherwise; the same text adds none). 413 `too_large` (64 KiB).
 GET    /v1/code/agents/{owner}/bots/{handle}/memory?repo= → MemoryEntry[]             member; newest first (500 at most); `repo` ("owner/name"): that repo's only
 POST   /v1/code/agents/{owner}/bots/{handle}/memory {text, repo: string | null} → 201 MemoryEntry
-       the bot itself with a turn's token (its source is that turn), or an admin (its source is them). `repo` is one the
-       bot has access to (400 otherwise), null for everywhere. Private when it names a private repo, or the bot learned it
-       in one (its turn's subject) or in a chat of a members-only bot. 413 `too_large` (2 KiB), 429 `memory_full` (500).
+       the bot itself with a turn's token (its source is that turn), or an admin (its source is them). An admin's `repo` is
+       one the bot has access to (400 otherwise), null for everywhere; a turn's is always its turn's repo (null or that repo;
+       400 any other), and `untrusted` when the turn held anything untrusted (bots.md §7.8). Private when it names a private
+       repo, or the bot learned it in one (its turn's subject) or in a chat of a members-only bot. 413 `too_large` (2 KiB),
+       429 `memory_full` (500). The audit row (`memory.add`) says whether it's `untrusted`.
 PATCH  /v1/code/agents/{owner}/bots/{handle}/memory/{id} {text} → MemoryEntry         admin; `edited_by` is them
+POST   /v1/code/agents/{owner}/bots/{handle}/memory/{id}/confirm {owner_wide?: boolean} → MemoryEntry
+       admin: no longer `untrusted` (`confirmed_by` is them), and with `owner_wide` for every repo (`repo: null`). 400 a
+       non-boolean `owner_wide`, 404.
 DELETE /v1/code/agents/{owner}/bots/{handle}/memory/{id} → 204                        admin
 GET    /v1/code/agents/{owner}/bots/{handle}/schedules → ScheduledAsk[]               member; oldest first
 POST   /v1/code/agents/{owner}/bots/{handle}/schedules ScheduledAskInput → 201 ScheduledAsk
@@ -2297,7 +2303,7 @@ old image with `image_failed` and `update_available` true. Image names and diges
 
 A `failed` sandbox stays until it's deleted (a refused create isn't tried again). One that stopped on
 its own while it should run is started again. A running one goes to sleep (desired "asleep", status
-"stopped", stopped_reason "idle") once its machine has done nothing for ROLL_SANDBOX_IDLE_STOP (5 min;
+"stopped", stopped_reason "idle") once its machine has done nothing for ROLL_SANDBOX_IDLE_STOP (30 min;
 `0` keeps sandboxes up): no thread on it starting or running (a thread waiting on its user is idle),
 no command for it and no terminal output. "starting" is a stopped sandbox on its way up again (a wake,
 or start); its machine comes online once its daemon connects. Asleep, it's billed only its stopped rate.
