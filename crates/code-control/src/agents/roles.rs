@@ -39,7 +39,7 @@ fn busy_threads_on(c: &Conn<'_>, owner_id: &str, machine: Option<&str>) -> code_
     let busy = ["starting", "running", "waiting"];
     let like: Vec<String> = busy.iter().map(|s| format!("%\"status\":\"{s}\"%")).collect();
     let rows: Vec<(String, String)> = c.query(
-        "SELECT machine_id, json FROM agent_entities WHERE owner_id = ?1 AND kind = 'thread' AND (?2 IS NULL OR machine_id = ?2) AND (json LIKE ?3 OR json LIKE ?4 OR json LIKE ?5)",
+        "SELECT machine_id, json FROM agent_entities WHERE owner_id = ?1 AND kind = 'thread' AND (CAST(?2 AS TEXT) IS NULL OR machine_id = ?2) AND (json LIKE ?3 OR json LIKE ?4 OR json LIKE ?5)",
         code_sql::params![owner_id, machine, like[0], like[1], like[2]],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
