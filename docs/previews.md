@@ -4436,7 +4436,14 @@ service's: "Notes on every preview", below).
       all, so their runs replay. Its scripts may be missing from the files the flows name, not only
       from their lines, and a file no flow names could otherwise be kept as another run's code.
 
-    Measured on ai-server (2026-12-13, interleaved runs, medians): OVERHEAD_SAID. What a flow that passed ran is kept per flow and per revision of its service main ran
+    Measured on ai-server (2026-12-13, under a load of 36 to 53 from other work; the run of 8 flows
+    and 24 checkpoints the lines' overhead was measured on (#2500), its 300-file map carrying its
+    content; 3 interleaved runs each, medians; `~/.cache/rpv/cw/measure`): with a dedicated worker
+    running the 4,000-function script at every click, the run took 46.1 s and said all 300 files'
+    lines, where main's took 45.7 s and said none (+0.4 s, under 1%); with no worker, 45.7 s
+    against 45.5 s (within the runs' spread).
+
+    What a flow that passed ran is kept per flow and per revision of its service main ran
     (`flow_coverage`, keyed by its steps' digest): file names, digests and line states only, never
     a script's source, bounded ("Bounds").
 
