@@ -73,59 +73,69 @@ impl Accounts {
         Some(Sealers { totp: self.sealer().ok()?, sso: self.sso_sealer().ok()?, grant: self.sso_grant_sealer().ok()? })
     }
 
-    fn sweep<'a>(s: &'a Sealers) -> Sweep<'a, Sealers> {
-        Sweep { sealer: s, columns: COLUMNS, table: "reseal_cursors", prefix: "accounts:reseal" }
+    fn sweep<'a>(&self, s: &'a Sealers) -> Sweep<'a, Sealers> {
+        let live_ms = self.reseal_live_ms.load(std::sync::atomic::Ordering::Relaxed);
+        Sweep { sealer: s, columns: COLUMNS, table: "reseal_cursors", prefix: "accounts:reseal", live_ms }
+    }
+
+    /// Tests: how long a node's heartbeat counts it as live ([`roll_keyring::reseal::LIVE_MS`]).
+    #[doc(hidden)]
+    pub fn set_reseal_live_ms(&self, ms: i64) {
+        self.reseal_live_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The reseal under the current deployment key; none without one.
     pub fn resealed(&self) -> Result<Option<Status>> {
         let Some(s) = self.sealers() else { return Ok(None) };
-        Ok(Some(self.db.read(|c| Accounts::sweep(&s).status(c))?))
+        let now = self.db.now_ms()?;
+        Ok(Some(self.db.read(|c| self.sweep(&s).status(c, now))?))
     }
 
-    /// At this node's start: a pass that began before it begins again ([`Sweep::restart_if_before`]),
-    /// so "all" counts only once every node of a fleet seals with the new key.
-    pub(crate) fn restart_reseal(&self) -> Result<()> {
-        let Some(s) = self.sealers().filter(|s| s.totp.rotating()) else { return Ok(()) };
-        let since = self.db.now_ms()?;
-        Ok(self.db.write(|c| Accounts::sweep(&s).restart_if_before(c, since))?)
+    /// This node's heartbeat (`node`: random per process), which says which key it seals with:
+    /// every node, each minute ([`Accounts::start_reseal`]).
+    pub fn reseal_heartbeat(&self, node: &str) -> Result<()> {
+        let Some(s) = self.sealers() else { return Ok(()) };
+        let now = self.db.now_ms()?;
+        Ok(self.db.write(|c| self.sweep(&s).heartbeat(c, node, now))?)
     }
 
     /// One page of the reseal: `false` once a pass under the current key is finished (or none is
-    /// needed). Every node may call it; each page is one write.
+    /// needed, or one waits for nodes on the old key). Every node may call it; each page is one
+    /// write.
     pub fn reseal_page(&self) -> Result<bool> {
         let Some(s) = self.sealers().filter(|s| s.totp.rotating()) else { return Ok(false) };
         let now = self.db.now_ms()?;
-        Ok(self.db.write(|c| Accounts::sweep(&s).page(c, now))?)
+        Ok(self.db.write(|c| self.sweep(&s).page(c, now))?)
     }
 
-    /// The reseal, a few pages a minute while a rotation leaves values under another key.
+    /// Each minute on every node: its heartbeat, then a few pages while a rotation leaves values
+    /// under another key.
     pub fn start_reseal(self: &Arc<Self>) {
-        if !self.sealers().is_some_and(|s| s.totp.rotating()) {
+        if self.sealers().is_none() {
             return;
         }
+        let node = hex::encode(crate::random::<8>());
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
                 let Some(a) = weak.upgrade() else { return };
-                let more = tokio::task::spawn_blocking(move || {
+                let node = node.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(e) = a.reseal_heartbeat(&node) {
+                        tracing::warn!(error = %e, "accounts: the reseal's heartbeat");
+                    }
                     for _ in 0..8 {
                         match a.reseal_page() {
                             Ok(true) => {}
-                            Ok(false) => return false,
+                            Ok(false) => return,
                             Err(e) => {
                                 tracing::warn!(error = %e, "accounts: resealing under the current deployment key");
-                                return true;
+                                return;
                             }
                         }
                     }
-                    true
                 })
-                .await
-                .unwrap_or(true);
-                if !more {
-                    return;
-                }
+                .await;
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
         });

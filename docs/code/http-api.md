@@ -36,9 +36,9 @@ GET /v1/code → {storage, git_url /* the base of clone URLs: the web app's addr
                 after a key rotation (docs/secrets.md, "Key rotation") what roll code keeps sealed is
                 sealed again with the new key (`src/reseal.rs`); "all" once a pass under the current key
                 finished with every value opened, so roll code no longer needs the previous key; else how
-                many it sealed again so far. Every node's start begins a pass that began before it again
-                (a node not yet restarted seals with the old key): on a cluster, read "all" once the last
-                node restarted with the new key. `unopened`: values no key opens (a key dropped too soon).
+                many it sealed again so far. Every node writes a heartbeat each minute saying which key
+                it seals with, and "all" needs a pass that started after every node on the old key
+                stopped being live (5 minutes after its last heartbeat; docs/secrets.md, "Key rotation"). `unopened`: values no key opens (a key dropped too soon).
                 null without ROLL_SECRET_KEY.
 
 GET /v1/code/names/{owner}/{repo} → same shape, for a repo name within an owner

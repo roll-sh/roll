@@ -67,7 +67,8 @@ struct Env {
     owners: Arc<FakeOwners>,
     seen: Arc<Mutex<Seen>>,
     google_issuer: String,
-    _dir: tempfile::TempDir,
+    /// Shared by every node on this database.
+    _dir: Arc<tempfile::TempDir>,
 }
 
 /// A browser: its cookies, and the CSRF token its last session answer carried.
@@ -132,11 +133,11 @@ async fn fake_providers(seen: Arc<Mutex<Seen>>) -> String {
 
 impl Env {
     async fn new() -> Env {
-        Env::on(tempfile::tempdir().unwrap(), "0123456789abcdef0123456789abcdef".into()).await
+        Env::on(Arc::new(tempfile::tempdir().unwrap()), "0123456789abcdef0123456789abcdef".into()).await
     }
 
     /// Accounts on `dir`'s database (another node, or the same after a restart), with `keys`.
-    async fn on(dir: tempfile::TempDir, keys: roll_keyring::DeploymentKeys) -> Env {
+    async fn on(dir: Arc<tempfile::TempDir>, keys: roll_keyring::DeploymentKeys) -> Env {
         let seen = Arc::new(Mutex::new(Seen::default()));
         let fake = fake_providers(seen.clone()).await;
         let app = |id: &str| OAuthApp { client_id: id.into(), client_secret: Secret::new("shh") };
@@ -645,19 +646,19 @@ async fn a_rotated_key_reseals_seeds_and_sso_secrets_so_the_previous_key_can_go(
     assert_eq!((&r["resealed"], &r["unopened"]), (&json!("all"), &json!(0)), "{r}");
 
     // A fleet restarts one node at a time (docs/secrets.md, "Rotating a fleet"): one not yet
-    // restarted (the old key current, the new one next) still seals with the old key. Grace's seed
-    // is newer than the pass, so "all" waits for a pass that starts once the last node restarted.
+    // restarted (the old key current, the new one next) still seals with the old key, and says so
+    // in its heartbeat. Grace's seed is newer than the pass, so "all" waits until that node can't
+    // be live any more, and for a pass that starts after.
     let Env { _dir: dir, .. } = rotated;
     let unmoved = Env::on(dir, roll_keyring::DeploymentKeys::new(z(old), None, Some(z(new))).unwrap()).await;
-    let mut g = Browser::default();
-    unmoved.email_sign_in(&mut g, "grace@example.com", Some(&unmoved.invite("grace@example.com").await)).await;
-    let a = unmoved.call(&mut g, Method::POST, "/v1/accounts/me/totp", None).await;
-    let grace = roll_auth::totp::base32_decode(a.json["secret"].as_str().unwrap()).unwrap();
-    let grace_code = |s: i64| format!("{:06}", roll_auth::totp::totp(&grace, s));
-    assert_eq!(unmoved.call(&mut g, Method::POST, "/v1/accounts/me/totp/confirm", Some(json!({ "code": grace_code(step) }))).await.status, StatusCode::OK);
+    let grace = enrol_totp(&unmoved, "grace@example.com", step).await;
+    unmoved.accounts.reseal_heartbeat("unmoved").unwrap();
     let Env { _dir: dir, .. } = unmoved;
     let last = Env::on(dir, keys(new, Some(old))).await;
-    assert_ne!(reseal(&last).await["resealed"], "all", "the last node's start begins the pass again");
+    last.accounts.set_reseal_live_ms(1500);
+    assert_ne!(reseal(&last).await["resealed"], "all", "the unmoved node may still be sealing with the old key");
+    assert!(!last.accounts.reseal_page().unwrap(), "no pass while it may be live");
+    tokio::time::sleep(Duration::from_millis(1600)).await;
     while last.accounts.reseal_page().unwrap() {}
     let r = reseal(&last).await;
     assert_eq!((&r["resealed"], &r["unopened"]), (&json!("all"), &json!(0)), "{r}");
@@ -665,17 +666,68 @@ async fn a_rotated_key_reseals_seeds_and_sso_secrets_so_the_previous_key_can_go(
     // The old key gone: Ada's and Grace's authenticators and the provider's client secret still work.
     let Env { _dir: dir, .. } = last;
     let after = Env::on(dir, keys(new, None)).await;
+    after.accounts.set_reseal_live_ms(1500);
     let mut b = Browser::default();
     assert_eq!(after.email_sign_in(&mut b, "ada@example.com", None).await.json["status"], "mfa_required");
     let a = after.call(&mut b, Method::POST, "/v1/accounts/signin/totp", Some(json!({ "code": code(step + 1) }))).await;
     assert_eq!(a.json["status"], "signed_in", "{}", a.json);
-    let mut g = Browser::default();
-    assert_eq!(after.email_sign_in(&mut g, "grace@example.com", None).await.json["status"], "mfa_required");
-    let a = after.call(&mut g, Method::POST, "/v1/accounts/signin/totp", Some(json!({ "code": grace_code(step + 1) }))).await;
-    assert_eq!(a.json["status"], "signed_in", "{}", a.json);
+    totp_signs_in(&after, "grace@example.com", &grace, step + 1).await;
     let mut bob = Browser::default();
     assert_eq!(location(&after.sso(&idp, &mut bob, "bob@acme.test", json!({ "sub": "00u-bob", "email": "bob@acme.test" })).await), "https://roll.test/dashboard");
     assert_eq!(reseal(&after).await["resealed"], "all");
+}
+
+/// A blue/green rotation (docs/secrets.md, "Key rotation"): new nodes on the new key start while
+/// the old ones, on the old key and with no next key, keep serving until they drain. What an old
+/// node seals after the new nodes' pass finished is under the old key, so "all" waits until no old
+/// node can be live, and for a pass that starts after; then the old key can go.
+#[tokio::test]
+async fn a_blue_green_rotation_waits_for_the_old_nodes_before_all() {
+    let (old, new) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+    let z = |k: &str| zeroize::Zeroizing::new(k.to_string());
+    let step = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 / roll_auth::totp::STEP_S;
+    let blue = Env::new().await;
+    let green = Env::on(blue._dir.clone(), roll_keyring::DeploymentKeys::new(z(new), Some(z(old)), None).unwrap()).await;
+    green.accounts.set_reseal_live_ms(1500);
+    blue.accounts.reseal_heartbeat("blue").unwrap();
+    green.accounts.reseal_heartbeat("green").unwrap();
+    while green.accounts.reseal_page().unwrap() {}
+
+    // Blue still serves: Ada's seed is sealed with the old key after the pass.
+    let ada = enrol_totp(&blue, "ada@example.com", step).await;
+    blue.accounts.reseal_heartbeat("blue").unwrap();
+    assert_ne!(reseal(&green).await["resealed"], "all", "blue may still be sealing with the old key");
+    assert!(!green.accounts.reseal_page().unwrap(), "no pass while blue may be live");
+
+    // Blue drained: once it can't be live, a new pass moves Ada's seed, and the old key can go.
+    let dir = blue._dir.clone();
+    drop(blue);
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    while green.accounts.reseal_page().unwrap() {}
+    let r = reseal(&green).await;
+    assert_eq!((&r["resealed"], &r["unopened"]), (&json!("all"), &json!(0)), "{r}");
+    drop(green);
+    let after = Env::on(dir, roll_keyring::DeploymentKeys::new(z(new), None, None).unwrap()).await;
+    totp_signs_in(&after, "ada@example.com", &ada, step + 1).await;
+}
+
+/// Invite `email`, sign them in and turn on an authenticator app: its seed.
+async fn enrol_totp(env: &Env, email: &str, step: i64) -> Vec<u8> {
+    let mut b = Browser::default();
+    env.email_sign_in(&mut b, email, Some(&env.invite(email).await)).await;
+    let a = env.call(&mut b, Method::POST, "/v1/accounts/me/totp", None).await;
+    let seed = roll_auth::totp::base32_decode(a.json["secret"].as_str().unwrap()).unwrap();
+    let code = format!("{:06}", roll_auth::totp::totp(&seed, step));
+    assert_eq!(env.call(&mut b, Method::POST, "/v1/accounts/me/totp/confirm", Some(json!({ "code": code }))).await.status, StatusCode::OK);
+    seed
+}
+
+/// `email` signs in with a code from `seed` at `step`.
+async fn totp_signs_in(env: &Env, email: &str, seed: &[u8], step: i64) {
+    let mut b = Browser::default();
+    assert_eq!(env.email_sign_in(&mut b, email, None).await.json["status"], "mfa_required");
+    let a = env.call(&mut b, Method::POST, "/v1/accounts/signin/totp", Some(json!({ "code": format!("{:06}", roll_auth::totp::totp(seed, step)) }))).await;
+    assert_eq!(a.json["status"], "signed_in", "{}", a.json);
 }
 
 #[tokio::test]

@@ -78,28 +78,33 @@ impl roll_keyring::Resealer for Sealer {
     }
 }
 
+/// This process's node id for the reseal's heartbeats: random per process.
+fn node() -> &'static str {
+    static NODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NODE.get_or_init(|| hex::encode(roll_crypto::random_array::<8>()))
+}
+
 impl Store {
     fn sweep(&self) -> Sweep<'_, Sealer> {
-        Sweep { sealer: &self.sealer, columns: COLUMNS, table: "state", prefix: "apps:reseal" }
+        Sweep { sealer: &self.sealer, columns: COLUMNS, table: "state", prefix: "apps:reseal", live_ms: roll_keyring::reseal::LIVE_MS }
     }
 
     /// The reseal's state under the current key.
     pub fn resealed(&self) -> Result<Resealed> {
-        Ok(self.db.read(|c| self.sweep().status(c))?)
+        let now = self.db.now_ms()?;
+        Ok(self.db.read(|c| self.sweep().status(c, now))?)
     }
 
-    /// At this node's start: a pass that began before it begins again ([`Sweep::restart_if_before`]),
-    /// so "all" counts only once every node of a fleet seals with the new key.
-    pub(crate) fn restart_reseal(&self) -> Result<()> {
-        if !self.sealer.rotating() {
-            return Ok(());
-        }
-        let since = self.db.now_ms()?;
-        self.write(|c| Ok(self.sweep().restart_if_before(c, since)?))
+    /// This node's heartbeat, which says which key it seals with: every node, each minute
+    /// (`deploy.rs`'s tick), rotating or not.
+    pub fn reseal_heartbeat(&self) -> Result<()> {
+        let now = self.db.now_ms()?;
+        self.write(|c| Ok(self.sweep().heartbeat(c, node(), now)?))
     }
 
     /// One page of the reseal: `false` once a pass under the current key is finished (or none
-    /// is needed). Every node may call it; each page is one write.
+    /// is needed, or one waits for nodes on the old key). Every node may call it; each page is one
+    /// write.
     pub fn reseal_page(&self) -> Result<bool> {
         if !self.sealer.rotating() {
             return Ok(false);

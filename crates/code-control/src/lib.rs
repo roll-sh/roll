@@ -721,9 +721,6 @@ impl Code {
         let (events, _) = broadcast::channel(4096);
         let ai = ai::Ai::new(&config);
         kept::seal_at_rest(&db, ai.sealer.as_ref())?;
-        // A reseal pass under the current key that began before this node started begins again
-        // (every node, not only the `reseal` singleton's holder: `reseal.rs`).
-        reseal::restart(&db, ai.sealer.as_ref())?;
         let git_budget = code_git::ServerConfig {
             memory_budget_bytes: config.git_memory_budget_bytes,
             max_request_memory_bytes: config.git_max_request_memory_bytes,

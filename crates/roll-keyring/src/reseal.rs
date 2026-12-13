@@ -17,15 +17,41 @@
 //! again when a node opens with a key no pass under the current key had (a key put back, or
 //! another node's former key file), with every key the passes had between them: nodes that open
 //! with different former keys each add theirs once, never restarting each other's pass for good.
-//! A fleet restarts one node at a time, and nodes still on the old key seal with it until they
-//! restart: every node calls [`Sweep::restart_if_before`] when it starts, so "all" counts from a
-//! pass that began after the last node restarted. Cursors' times are the database's clock.
+//!
+//! **Nodes still on the old key.** During a rotation some nodes may still seal with the old key: a
+//! fleet restarted one node at a time, or a blue/green replacement whose old nodes keep running
+//! (with or without the next key) until they drain. What they seal after a pass started is never
+//! resealed by it. So every node, rotating or not, writes a heartbeat each minute
+//! ([`Sweep::heartbeat`]): `<prefix>:node:<node id>` → `{key: <its sealing key's id>, at}` in the
+//! cursor table, the node id random per process. A node counts as live for [`LIVE_MS`] (five of
+//! its minute ticks) after its last heartbeat, and may have sealed until then: a node beats once a
+//! minute, so it can write for up to a minute after its last word. "All" ([`Sweep::status`])
+//! needs a finished pass with every value opened that started after every node on another key
+//! stopped being live (its newest heartbeat plus the window). A finished pass that started
+//! earlier waits ([`Sweep::page`] does nothing) while such a node is live, and once none is,
+//! begins again: after everything they sealed. Heartbeats a day old go in the same writes. This
+//! sees only nodes that write heartbeats: deploy a build that has them before rotating (and a node
+//! whose heartbeat fails for longer than the window while it still seals isn't seen either).
+//! Times are the database's clock.
 
 use crate::{Reseal, Resealer};
 use code_sql::OptionalExtension as _;
 
 /// Rows a page reads, of one column.
 pub const PAGE: i64 = 250;
+
+/// How long a node's heartbeat counts it as live: five of its ticks (one a minute).
+pub const LIVE_MS: i64 = 5 * 60_000;
+
+/// Heartbeats older than this are deleted.
+const PRUNE_MS: i64 = 86_400_000;
+
+/// A node's heartbeat: which key it seals with, and when it last said so.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Beat {
+    key: String,
+    at: i64,
+}
 
 /// A sealed column: its table, the keys a page walks in order, the other columns its associated
 /// data names, and that data from the keys' values then the others'.
@@ -111,6 +137,8 @@ pub struct Sweep<'a, R: Resealer> {
     pub table: &'static str,
     /// The cursor's key before the key id (`apps:reseal`).
     pub prefix: &'static str,
+    /// How long a heartbeat counts its node as live: [`LIVE_MS`] (tests shorten it).
+    pub live_ms: i64,
 }
 
 impl<R: Resealer> Sweep<'_, R> {
@@ -118,35 +146,55 @@ impl<R: Resealer> Sweep<'_, R> {
         format!("{}:{key}", self.prefix)
     }
 
-    /// The reseal's state under the current key. With nothing but it to open with and no pass
-    /// recorded, there's nothing another key could open: all.
-    pub fn status(&self, c: &code_sql::Conn<'_>) -> code_sql::Result<Status> {
+    /// The reseal's state under the current key at `now`. With nothing but it to open with and no
+    /// pass recorded, there's nothing another key could open: all. Either way, never while a node
+    /// that seals with another key is live, nor from a pass older than such a node's last word.
+    pub fn status(&self, c: &code_sql::Conn<'_>, now: i64) -> code_sql::Result<Status> {
         let key = self.sealer.key_id();
         let kept: Option<String> = c.query_row(&format!("SELECT value FROM {} WHERE key = ?", self.table), [self.cursor_key(&key).as_str()], |r| r.get(0)).optional()?;
+        let live_until = self.others_live_until(c, &key)?;
         Ok(match kept.and_then(|v| serde_json::from_str::<Cursor>(&v).ok()) {
-            Some(c) => Status { all: c.finished_at.is_some() && c.unopened == 0, key, resealed: c.resealed, unopened: c.unopened, finished_at: c.finished_at },
-            None => Status { all: !self.sealer.rotating(), key, resealed: 0, unopened: 0, finished_at: None },
+            // Begun once every node on another key had stopped (so none is live now either).
+            Some(c) => {
+                let after = live_until.is_none_or(|l| c.started_at > l);
+                Status { all: c.finished_at.is_some() && c.unopened == 0 && after, key, resealed: c.resealed, unopened: c.unopened, finished_at: c.finished_at }
+            }
+            None => Status { all: !self.sealer.rotating() && live_until.is_none_or(|l| now > l), key, resealed: 0, unopened: 0, finished_at: None },
         })
     }
 
-    /// At a node's start, inside the caller's write: a pass under the current key that started
-    /// before `since` (the database's clock when this process started) begins again, keeping the
-    /// keys its passes had. Every node calls it once when it starts rotating, so the last node of
-    /// a fleet to restart with the new key starts a pass after the last node that sealed with the
-    /// old one stopped: until then, nodes not yet restarted still seal new values with the old key,
-    /// which an earlier pass never saw ("all" would let the operator drop the key they need). A
-    /// pass still running restarts too: it may have walked past rows written behind it.
-    pub fn restart_if_before(&self, c: &code_sql::Conn<'_>, since: i64) -> code_sql::Result<()> {
-        if !self.sealer.rotating() {
-            return Ok(());
+    /// This node's heartbeat at `now` (each minute, on every node, rotating or not), inside the
+    /// caller's write; heartbeats a day old go. `node` is random per process.
+    pub fn heartbeat(&self, c: &code_sql::Conn<'_>, node: &str, now: i64) -> code_sql::Result<()> {
+        let beat = serde_json::to_string(&Beat { key: self.sealer.key_id(), at: now }).expect("serializes");
+        let at = format!("{}{node}", self.node_prefix());
+        c.execute(&format!("INSERT INTO {} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", self.table), [at.as_str(), beat.as_str()])?;
+        for (k, b) in self.beats(c)? {
+            if b.is_none_or(|b| b.at < now - PRUNE_MS) {
+                c.execute(&format!("DELETE FROM {} WHERE key = ?", self.table), [k.as_str()])?;
+            }
         }
-        let at = self.cursor_key(&self.sealer.key_id());
-        let kept: Option<String> = c.query_row(&format!("SELECT value FROM {} WHERE key = ?", self.table), [at.as_str()], |r| r.get(0)).optional()?;
-        let Some(cur) = kept.as_deref().and_then(|v| serde_json::from_str::<Cursor>(v).ok()) else { return Ok(()) };
-        if cur.started_at >= since {
-            return Ok(());
-        }
-        self.put(c, &at, &Cursor { key: cur.key, started_at: since, opening: cur.opening, ..Default::default() })
+        Ok(())
+    }
+
+    fn node_prefix(&self) -> String {
+        format!("{}:node:", self.prefix)
+    }
+
+    /// Every heartbeat row: its key, and the beat (none: one that doesn't read).
+    fn beats(&self, c: &code_sql::Conn<'_>) -> code_sql::Result<Vec<(String, Option<Beat>)>> {
+        let p = self.node_prefix();
+        // The prefix's length is ours, never a caller's: in the SQL, as Postgres's substr wants an
+        // integer.
+        let sql = format!("SELECT key, value FROM {} WHERE substr(key, 1, {}) = ?", self.table, p.len());
+        let rows = c.query(&sql, [p.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        Ok(rows.into_iter().map(|(k, v)| (k, serde_json::from_str(&v).ok())).collect())
+    }
+
+    /// Until when a node that seals with a key other than `key` may still be live (and sealing):
+    /// the newest such heartbeat plus the window. None: there's none.
+    fn others_live_until(&self, c: &code_sql::Conn<'_>, key: &str) -> code_sql::Result<Option<i64>> {
+        Ok(self.beats(c)?.into_iter().filter_map(|(_, b)| b).filter(|b| b.key != key).map(|b| b.at + self.live_ms).max())
     }
 
     /// One page, inside the caller's write: `false` once a pass under the current key is finished
@@ -161,16 +209,25 @@ impl<R: Resealer> Sweep<'_, R> {
         let fresh = || Cursor { key: key.clone(), started_at: now, opening: opening.clone(), ..Default::default() };
         let mut cur = kept.as_deref().and_then(|v| serde_json::from_str::<Cursor>(v).ok()).unwrap_or_else(fresh);
         if cur.finished_at.is_some() {
-            // Values no key opened, and a key here no pass had (put back, or this node's own
-            // former key file): once more, counting every key the passes had.
+            let live_until = self.others_live_until(c, &key)?;
             let new: Vec<&String> = opening.iter().filter(|k| !cur.opening.contains(k)).collect();
-            if cur.unopened == 0 || new.is_empty() {
+            if let Some(until) = live_until.filter(|l| *l >= cur.started_at) {
+                // A node on another key may have sealed after the pass began, under the old key.
+                // Wait while it may be live; then once more, after it stopped.
+                if now <= until {
+                    return Ok(false);
+                }
+                cur = Cursor { opening: cur.opening, ..fresh() };
+            } else if cur.unopened > 0 && !new.is_empty() {
+                // Values no key opened, and a key here no pass had (put back, or this node's own
+                // former key file): once more, counting every key the passes had.
+                let mut had = cur.opening.clone();
+                had.extend(new.into_iter().cloned());
+                had.sort();
+                cur = Cursor { opening: had, ..fresh() };
+            } else {
                 return Ok(false);
             }
-            let mut had = cur.opening.clone();
-            had.extend(new.into_iter().cloned());
-            had.sort();
-            cur = Cursor { opening: had, ..fresh() };
         }
         let Some(column) = self.columns.get(cur.column) else {
             cur.finished_at = Some(now);

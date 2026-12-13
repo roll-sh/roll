@@ -135,10 +135,11 @@ one write that replaces a value only while it's still the one it read, with its 
 /v1/accounts` answers the operator and admins `reseal: {key, resealed, unopened, finished_at}`:
 `resealed` is `"all"` once a pass under the current key (`key`, its id: a hash, never the key)
 finished with every value opened, else how many it sealed again so far; `unopened` counts values no
-key opens (a key dropped too soon), `null` without a deployment key. Each node's start begins a
-pass that began before it again, since a node not yet restarted still seals with the old key: on a
-fleet, read `"all"` once the last node restarted with the new key. From then on, accounts no
-longer needs the previous key.
+key opens (a key dropped too soon), `null` without a deployment key. Every node also writes a
+heartbeat each minute saying which key it seals with; a node on the old key (not yet restarted, or
+an old blue/green node still serving) counts as live for 5 minutes after its last one, and `"all"`
+needs a pass that started after every such node stopped being live (docs/secrets.md, "Key
+rotation"). From `"all"` on, accounts no longer needs the previous key.
 
 ## Sessions
 

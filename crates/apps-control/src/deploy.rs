@@ -3450,10 +3450,17 @@ impl Apps {
                 tokio::spawn(async move { this.cut_offs_pass().await });
             }
             // A rotated deployment key: what only the previous one opens, sealed again with the
-            // current one, a few pages a minute on whichever nodes run (`reseal.rs`).
-            if n.is_multiple_of(60) && self.store.sealer_rotating() {
+            // current one, a few pages a minute on whichever nodes run (`reseal.rs`). Every node
+            // says which key it seals with first, rotating or not.
+            if n.is_multiple_of(60) {
                 let this = self.clone();
                 tokio::spawn(async move {
+                    if let Err(e) = this.db(|s| s.reseal_heartbeat()).await {
+                        tracing::warn!(error = %e, "apps: the reseal's heartbeat");
+                    }
+                    if !this.store.sealer_rotating() {
+                        return;
+                    }
                     for _ in 0..8 {
                         match this.db(|s| s.reseal_page()).await {
                             Ok(true) => {}

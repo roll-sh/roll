@@ -1162,11 +1162,18 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   current key, on a node that seals with the new key (one with `ROLL_SECRET_KEY_NEXT` still set
   reseals nothing). Each reports `"resealed": "all"` with the current key's id (a hash, never the
   key) once a pass under it finished and every value opened; before that, how many were sealed
-  again, and `unopened`, how many no key opens. Every node's start begins a pass under the current
-  key again when one began before that node started (`Sweep::restart_if_before`, on every node,
-  roll code's too): on a fleet, nodes not yet restarted still seal with the old key, so `"all"`
-  counts only once the last node restarted with the new key and the pass that start began
-  finished. Read it then, never mid-way through step 2 of "Rotating a fleet":
+  again, and `unopened`, how many no key opens. Nodes still on the old key (a fleet restarted one
+  at a time, or a blue/green replacement whose old nodes keep serving, with or without the next
+  key, until they drain) seal new values with it, which a pass that already started never sees.
+  So every node, rotating or not and roll code's singleton or not, writes a heartbeat each minute
+  saying which key it seals with (`<product>:reseal:node:<random id>` in the product's cursor
+  table), and a node counts as live for 5 minutes after its last one (`LIVE_MS`: five ticks; it
+  may seal until then). `"all"` needs a finished pass, every value opened, that started after
+  every node on another key stopped being live; a finished pass that started earlier waits while
+  such a node is live, then runs again. After the last old node stops, `"all"` comes a little
+  over 5 minutes later (the window, then a pass). Only nodes that write heartbeats are seen:
+  **deploy a build that has them on every node before rotating** (an older binary's writes are
+  invisible to it). Heartbeats a day old are deleted:
   - **roll apps** (`crates/apps-control/src/reseal.rs`, every node): variables, every kept
     deployment's copy of its variables (what a rollback restores), registry and Git logins,
     notification and drain targets, link credentials, branch and copy sources, tokens, provenance
@@ -1214,8 +1221,9 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
      `ROLL_SECRET_KEY_NEXT`; restart them one by one. A node already moved seals with the new key,
      which the nodes not yet moved open as their next key; they seal with the old one, which the
      moved nodes open as their previous key. Audit heads MACed on either side check on both.
-  3. Once the last node restarted, wait for health to say `"resealed": "all"` again (that
-     node's start began a new pass), then drop `ROLL_SECRET_KEY_PREVIOUS` as "Key rotation" says.
+  3. Once the last node restarted, wait for roll apps', accounts' and code's `"resealed": "all"`
+     (about 5 minutes after the last node on the old key stopped, then a pass), then drop
+     `ROLL_SECRET_KEY_PREVIOUS` as "Key rotation" says.
 
   With a key service, `_KMS_NEXT` (`_GCP_KMS_NEXT`, …) holds the next key wrapped. A sealed start
   takes no previous or next key: finish a rotation before starting sealed.
