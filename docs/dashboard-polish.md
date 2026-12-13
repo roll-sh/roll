@@ -1591,7 +1591,22 @@ sign of how far it was, there was no way to stop it, and closing the tab dropped
 - The upload goes through XHR, which reports progress (fetch can't), with the same session, token
   and CSRF header as before.
 
-## A private repo's bytes stay out of shared caches (#PRIVATE_CACHE)
+## A token reader's download, written as it comes (#2591)
+
+A plain link carries a session's cookie, never a token, so a browser that reads a private repo with
+a token fetched the file itself and held all of it in memory before saving (up to 2 GiB), with no
+sign of how far it was.
+
+- Where the browser can write a file as its bytes come (Chromium's save picker), the download asks
+  where to save it and writes it there as it streams, never held whole. Other browsers still save
+  from memory. The answer comes first, so a refusal (401, 404) never makes a file; closing the
+  picker cancels, and one that fails midway is discarded.
+- The link shows a percentage while it goes, from the answer's length.
+- A signed download link (GitHub's way) was weighed and left: it's a new credential in URLs to
+  serve token readers alone (sessions stream natively through the plain link). The save logic
+  stays a static import: a lazy chunk makes every page heavier on the weight check, not lighter.
+
+## A private repo's bytes stay out of shared caches (#2592, #2594)
 
 The fourteenth review found it. Cloudflare sits in front of api.roll.sh and caches by a URL's
 extension, with no cookie in its key. roll code's answers mostly set no `Cache-Control`, and a blob
@@ -1603,6 +1618,10 @@ session, could be served from the edge to anyone asking the same URL.
   on the router, so a new route can't forget it).
 - A private repo's blob at a full changeset id is `private, max-age=31536000, immutable`; only a
   public repo's is `public`.
+- The dashboard's own pages had it too, and that one was live (the watchdog saw a `HIT` on
+  roll.sh): `start.ts` now gives every page and server function `private, no-cache` (#2594). A
+  cached page held no private file: server rendering reads repos anonymously, and a private
+  repo's pages read in the browser. What leaked was the shell, a signed-in hint and the CSP nonce.
 - Other products behind api.roll.sh have the same exposure where a path ends in a name a person
   chose (a bucket's object through the control plane, for one). That's their threads' to fix, and
   the watchdog was told.
