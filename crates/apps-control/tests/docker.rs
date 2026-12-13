@@ -1126,8 +1126,9 @@ async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &s
                 assert_eq!(st, StatusCode::BAD_REQUEST, "{query}: {e}");
             }
             let reader = w.apps.store.variables(&id, "production").unwrap().remove("MYSQL_READ_PASSWORD").expect("the reader's password, sealed");
-            let db = docker(&["ps", "-q", "--filter", &format!("label=sh.roll.apps={id}")]).await.unwrap();
-            let db = db.lines().next().expect("the database runs").to_string();
+            // The instance (`roll-apps-<service>-production-<deployment>-<n>`), not a helper beside it.
+            let db = docker(&["ps", "--format", "{{.Names}}", "--filter", &format!("label=sh.roll.apps={id}")]).await.unwrap();
+            let db = db.lines().find(|n| n.contains("-production-") && n.rsplit_once('-').is_some_and(|(_, i)| i.parse::<u32>().is_ok())).unwrap_or_else(|| panic!("the database runs: {db}")).to_string();
             let as_reader = |sql: &str| {
                 let o = std::process::Command::new("docker").args(["exec", "-e", "MYSQL_PWD", &db, "mysql", "-uroll_read", "-N", "-e", sql, "app"]).env("MYSQL_PWD", &reader).output().unwrap();
                 (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
