@@ -6538,6 +6538,87 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
 
+## A projection moves distinct columns in place in any order (2026-12-12, agent 360)
+
+HANDOFF "A projection moves distinct columns in place in any order" has what it means.
+- **Plain dist builds:** **c32b** = origin `fe60677f35`, **c32n** = + `project_moving`'s permutation.
+- **The probes:** agent 361's window probes (`pi-wperm`, `pi-wplain`, `pi-wmem`, `pi-wtape`; `pi-wpermt` and
+  `pi-wplaint` the first two at `work_mem = 4MB`), two statements each over his `a361g_t` (1M rows, `k = i % 40`),
+  through `bench/pi.sh` on `pi/dataw` (`bench/mkdataw.sh`: `pi/data361` and the table).
+
+### Agent 361's window probes (M user instructions a statement; c32b / c32n / c32n / c32b; outputs hashed, one hash a probe)
+
+| probe | output | work_mem | c32b runs | c32n runs | change |
+|---|---|---|---:|---:|---:|
+| wperm | `id, r, k` | 256MB | 5489.86 / 5490.54 | 5236.04 / 5235.65 | -4.63% |
+| wplain | `id, k, r` | 256MB | 5235.76 / 5235.98 | 5232.49 / 5232.62 | -0.06% |
+| wpermt | `id, r, k` | 4MB | 8428.25 / 8428.33 | 8171.73 / 8171.69 | -3.04% |
+| wplaint | `id, k, r` | 4MB | 7123.79 / 7123.81 | 7120.80 / 7120.79 | -0.04% |
+| wmem | `id, r` | 256MB | 5158.96 / 5159.52 | 5157.48 / 5158.15 | -0.03% |
+| wtape | `id, r` | 4MB | 6950.77 / 6950.77 | 6948.76 / 6948.79 | -0.03% |
+
+### Agent 361's join probes (M user instructions a statement; c32b / c32n / c32n / c32b)
+
+| probe | c32b runs | c32n runs | change |
+|---|---:|---:|---:|
+| chain of nine | 176.43 / 176.42 | 176.43 / 176.43 | +0.00% |
+| chain of twelve | 465.65 / 465.64 | 465.64 / 465.65 | +0.00% |
+| snowflake of seven | 85.71 / 85.70 | 85.71 / 85.70 | +0.00% |
+
+### TPC-H SF1, the 22, serial tree (lane C, both orders; hashes equal in every pass)
+
+| | c32b -> c32n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9125 -> 5.9123 (-0.00%) | 2 / 2 |
+| q02 | 1.5331 -> 1.5322 (-0.06%) | 2 / 2 |
+| q03 | 3.2217 -> 3.2181 (-0.11%) | 2 / 2 |
+| q04 | 0.9190 -> 0.9190 (+0.00%) | 2 / 2 |
+| q05 | 1.7800 -> 1.7800 (-0.00%) | 2 / 2 |
+| q06 | 2.6919 -> 2.6919 (-0.00%) | 2 / 2 |
+| q07 | 2.1701 -> 2.1706 (+0.02%) | 2 / 2 |
+| q08 | 0.9969 -> 0.9964 (-0.05%) | 2 / 2 |
+| q09 | 6.7804 -> 6.7815 (+0.02%) | 2 / 2 |
+| q10 | 4.2375 -> 4.2152 (-0.53%) | 2 / 2 |
+| q11 | 0.4766 -> 0.4755 (-0.23%) | 2 / 2 |
+| q12 | 5.7029 -> 5.7035 (+0.01%) | 2 / 2 |
+| q13 | 3.4978 -> 3.5083 (+0.30%) | 2 / 2 |
+| q14 | 0.9672 -> 0.9675 (+0.03%) | 2 / 2 |
+| q15 | 1.0539 -> 1.0541 (+0.02%) | 2 / 2 |
+| q16 | 1.9618 -> 1.9627 (+0.05%) | 2 / 2 |
+| q17 | 1.3174 -> 1.3181 (+0.06%) | 2 / 2 |
+| q18 | 13.8491 -> 13.8611 (+0.09%) | 2 / 2 |
+| q19 | 0.3595 -> 0.3596 (+0.03%) | 2 / 2 |
+| q20 | 0.5361 -> 0.5362 (+0.01%) | 2 / 2 |
+| q21 | 4.6700 -> 4.6705 (+0.01%) | 2 / 2 |
+| q22 | 0.4452 -> 0.4453 (+0.02%) | 2 / 2 |
+| sum | 65.081 -> 65.080 (-0.00%) | |
+
+q10 (-0.53%) selects `revenue` between its grouping columns, in another order than its GROUP BY's; q13
+(+0.30%) is inside its spread (stage 2A's six windows).
+
+### TPC-B (`bench/oltp.sh` T8; user instructions a transaction, runs c32b / c32n / c32n / c32b)
+
+| run | c32b | c32n | c32n | c32b |
+|---|---:|---:|---:|---:|
+| iu | 457140 | 387237 | 386994 | 388255 |
+| tps | 5151 | 4730 | 3782 | 7936 |
+
+The first c32b run is the plan mix's other mode (BENCH's TPC-B notes); the other three are its usual one (388,255
+against 387,237 and 386,994, -0.3%). TPC-B has no window function.
+
+### The tape difference (c32n, `perf record -c 4000003`, both statements of each probe; samples)
+
+| symbol | `id, r, k` | `id, k, r` | difference |
+|---|---:|---:|---:|
+| `extsort::Merge::next_entry` | 201 | 60 | +141 |
+| `extsort::Merge::pack` | 289 | 186 | +103 |
+| `spill::decode_spilled` | 266 | 181 | +85 |
+| `row::encode_value` | 204 | 133 | +71 |
+| `extsort::ExtSort::finish` | 70 | 0 | +70 |
+| `spill::put_row` | 89 | 40 | +49 |
+| `extsort::TapeSim::read_tuple` | 40 | 0 | +40 |
+| top 60 symbols | 4,025 | 3,498 | +527 |
+
 ## Joins under count(*), stage 2C: a hash join's step keeps which inner rows matched only where it is read, and starts once (2026-12-12, agent 360)
 
 HANDOFF "Joins under count(*), stage 2C" has what it means.

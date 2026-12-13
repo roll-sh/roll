@@ -31425,6 +31425,62 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
 
+## A projection moves distinct columns in place in any order (agent 360)
+
+BENCH "A projection moves distinct columns in place in any order" has the tables. Measured on origin `fe60677f35`
+(stage 2C and agent 352's lever 1 landed), handed in as `cand/a360-21` on `238347b13c`. Between them landed agent
+361's system columns anywhere in a statement (the binder, `nodewalk.rs`), agent 356's format 5 bare count
+(`storage/`, `parscan.rs`) and agent 362's string min / max (`agg.rs`); none of them changes `exec/nodes.rs`. The
+coordinator's item, from agent 361's measurement: his window-junk candidate is held until it lands.
+
+**The cost.** `project_moving` took a projection's columns out of its input's row in place only when their sources
+increased (`moves[i - 1] < m`); otherwise it made a new row for each input row and dropped the old one. A window
+function's result between two columns (`SELECT id, row_number() OVER (...) r, k`: `#0, #4, #1` over the WindowAgg's
+`id, k, ..., r`) is such a projection, and so is every `SELECT a, wf, b`: agent 361 measured +7% on 1M rows (6,185
+against 5,788 M, a verify build) against `id, k, r`.
+
+**The change** (`exec/nodes.rs`, `project_moving`). Any outputs that are all columns of the row move in place, in any
+order: each is swapped into its place, a permutation applied cycle by cycle; an output whose column an earlier swap
+moved (its source below its place) follows the earlier outputs' sources to where it went, which takes as many steps as
+outputs before it at most. The sources are distinct because `project_moves` moves a column only when one output reads
+it (a `debug_assert` says so). A computed or repeated output, or a row more than three times as wide as the output
+(the bound on retained storage, unchanged), still makes a new row. Increasing sources take the same swaps as before.
+
+**Measured** (plain dist builds, base / new / new / base; outputs hashed, equal in every pass), agent 361's window
+probes over his `a361g_t` (1M rows, 40 partitions), M user instructions a statement:
+
+- `id, r, k` in memory (256MB) 5,490.2 -> 5,235.8 (-4.63%), level with `id, k, r` (5,235.9 -> 5,232.6);
+- `id, r, k` on tape (4MB) 8,428.3 -> 8,171.7 (-3.04%); `id, k, r` on tape 7,123.8 -> 7,120.8;
+- `id, r` (already increasing) level in memory and on tape; 361's join chains level; the 22 level (65.081 -> 65.080 G,
+  both orders; q10 -0.53%, its select list in another order than its GROUP BY; q13 +0.30%, inside its spread); TPC-B level (388,255 against 387,237 / 386,994 in the plan
+  mix's usual mode).
+
+**What is left on tape.** `id, r, k` still costs 1,051 M a statement more than `id, k, r` on tape (+14.8%); none of
+it is the projection. In a profile of the two (`perf record`, c32n) the difference is the top Sort's external sort:
+`Merge::next_entry` +141 samples, `Merge::pack` +103, `decode_spilled` +85, `encode_value` +71, `put_row` +49, and
+`ExtSort::finish` (70) and the tape simulation's `read_tuple` (40) only in `id, r, k`'s, that is a merge pass more.
+The likely reason (not checked against 18.6): the sort's tuple `(int4, int8, int4)` is aligned with 4 bytes of padding
+before the `int8`, `(int4, int4, int8)` with none, so the wider tuples make more runs at 4MB; PostgreSQL 18.6 would
+then pay the same.
+
+**Correctness.**
+
+- *Unit test* `distinct_columns_in_any_order_move_in_place`: every choice of up to 4 of a row's up to 6 values in every
+  order, each output its column; the row's storage reused in all 790 cases where the bound allows.
+- *Golden* `a360_project_perm`, recorded from PostgreSQL 18.6: window functions' results between columns, the columns
+  reversed, a cycle of five with text, over a wide table (rows of 13: its three-column outputs fall back to a new row)
+  and a narrow one (in memory and on tape); a column read twice, a computed output, a sort's rows reordered above it;
+  each as ordered rows and a hash of all.
+- *Mutant*: each output swapped with its source, no cycle followed. It fails the unit test (`[1, 0]` gives `c0, c1`)
+  and the existing `fallback_preserves_duplicates_reordering_expressions_and_missing_columns` (its `col(2), col(0)`
+  now in place), and the golden on the cycle of five. The narrow table's queries didn't differ under it: their outputs
+  are right on the mutant too, and why (another path for a top-N Sort's or a hashed subquery's rows, or an order the
+  mutant's swaps happen to get right) isn't established; the unit test covers every order.
+- `QC_CHECKED=1` on this head: see the hand-in report.
+
+**Left.** Agent 361's window-junk candidate (held until this lands). The tape difference above, if 18.6 shows it too,
+is PostgreSQL's.
+
 ## Joins under count(*), stage 2C: a hash join's step keeps which inner rows matched only where it is read, and starts once (agent 360)
 
 BENCH "Joins under count(*), stage 2C" has the tables. Measured on origin `d99ce8510a` (`cand/a360-19` landed),
