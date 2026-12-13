@@ -1457,6 +1457,8 @@ fn stats_inner(ctx: &Ctx) -> EsResult<Reply> {
     let mut engine_all: std::collections::HashMap<(String, String, String), i64> = std::collections::HashMap::new();
     let mut all_vectors: std::collections::HashMap<String, crate::engine::VectorStats> = std::collections::HashMap::new();
     let mut field_all: std::collections::BTreeMap<(String, String, String, String), i64> = std::collections::BTreeMap::new();
+    // `indexing.is_throttled` of `_all`: any index's (`IndexingStats.Stats.add`).
+    let mut all_throttled = false;
     let groups = ctx.list_param("groups").unwrap_or_default();
     // `fields` applies to both; `fielddata_fields` / `completion_fields` to one each.
     let both = ctx.list_param("fields").unwrap_or_default();
@@ -1532,6 +1534,7 @@ fn stats_inner(ctx: &Ctx) -> EsResult<Reply> {
                     sv.insert("value_count".into(), Value::from(vs.sparse_count as i64));
                 }
                 all_vectors.entry(k.to_string()).or_default().add(&vs);
+                all_throttled |= bm.get("indexing").and_then(|i| i.get("is_throttled")).and_then(Value::as_bool) == Some(true);
                 for (ak, av) in bm.iter() {
                     if matches!(ak.as_str(), "refresh" | "flush" | "shard_stats") {
                         continue;
@@ -1625,6 +1628,9 @@ fn stats_inner(ctx: &Ctx) -> EsResult<Reply> {
                     let _ = cur;
                     sm.insert(key.clone(), Value::from(*n));
                 }
+            }
+            if all_throttled && let Some(Value::Obj(im)) = bm.get_mut("indexing") {
+                im.insert("is_throttled".into(), Value::from(true));
             }
         }
         if let Value::Obj(bm) = &mut b {
