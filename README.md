@@ -50,8 +50,93 @@ deploy/aws/         roll tasks on AWS: Dockerfile + CloudFormation
 pnpm install
 pnpm dev            # http://localhost:3000
 pnpm typecheck
+pnpm test:web       # typecheck, dashboard and desktop tests
 pnpm build
 ```
+
+### Keeping development lightweight
+
+pnpm shares installed dependencies across local checkouts. For a dashboard-only checkout,
+`pnpm install --frozen-lockfile --filter dashboard...` installs the dashboard and its dependencies.
+Use a full install for workspace checks. Typechecking runs two packages at a time with two Go
+threads per compiler (`ROLL_TYPECHECK_JOBS` and `GOMAXPROCS`). Dashboard and desktop Vitest runs
+use at most four workers each.
+
+For Rust, keep one `target/` per checkout. During an edit, select a crate or a family
+of crates by its prefix. Run the full product gate before finishing.
+
+```sh
+pnpm dev:check pg-storage              # typecheck one crate without linking
+pnpm dev:test pg                       # unit tests for every pg-* crate
+pnpm dev:test redis-engine             # one crate, no daemon or CLI
+pnpm test:pg --e2e-only proxy_speaks_postgres  # one live Docker test
+pnpm dev:rolld --warm                  # optional build without starting services
+pnpm dev:rolld postgres,redis          # run just these services
+```
+
+`dev:check` and `dev:test` accept any workspace crate or family (including `nosql`,
+`stream`, `mq`, `s3` and `search`). Use `cargo test -p <crate> --test <name>` for one
+integration binary. Focused runs never mark a full product gate green.
+
+Run `pnpm dev:rolld postgres,redis` from any worktree. It builds the full daemon
+on demand and starts the selected products with this checkout's data. No separate
+warm-up or web install is required. The launcher checks source files, vendored code,
+manifests, Cargo configuration, compiler version and build flags. After changing a
+native library, use `pnpm dev:rolld --refresh postgres` to recheck the build.
+
+- **With nightly installed**, the launcher shares compiled libraries and the daemon
+  across worktrees. It keeps one private copy of Rust inputs (including local edits
+  and new, non-ignored files) and one Cargo target under `~/.cache/roll-dev/` per
+  repository. Builds wait for each other. A matching daemon can start immediately
+  while another branch builds. Cargo checks file contents when switching branches.
+- **Without nightly**, the launcher uses the current toolchain and local `target/`.
+  Worktrees with matching inputs can reuse a finished daemon under Git's common
+  directory in `roll-dev/`. Set `ROLL_DEV_COMPACT=0` to force this mode, for example
+  if your build depends on Cargo configuration in the checkout's parent directory.
+
+The launcher never installs Rust. To enable shared compilation on a new machine,
+run `rustup toolchain install nightly --profile minimal` once. To select a dated
+nightly set `ROLL_COMPACT_TOOLCHAIN`. Compact builds keep assertions and overflow
+checks but sacrifice readable backtraces. They store metadata once and shorten
+Rust symbols. Use the usual toolchain for debugging, release builds and product gates.
+
+The shared builder keeps incremental data for `rolld`, `pg-control`, `code-preview`
+and `roll-previews` (about 940 MiB total on Linux). Use `ROLL_COMPACT_INCREMENTAL=0`
+before the first build to save that space. On nightly's per-crate layout it removes
+superseded libraries and daemon variants after a successful build, preserving all
+feature sets in use. Switching dependencies can require recompilation.
+
+The launcher defaults to two Tokio workers and learns Postgres image responses on
+demand. Set `TOKIO_WORKER_THREADS` or `ROLL_PG_LEARN_AT_START=1` to override those
+defaults. Plain Cargo commands still use the local target. `cargo roll-build` builds
+the daemon with the product gates' dependency features.
+
+For explicit nightly use, `pnpm dev:compact warm` and `pnpm dev:compact run postgres`
+require the shared builder. `pnpm dev:compact check -p pg-storage` and
+`pnpm dev:compact test -p pg-control --lib` use the checkout's local target.
+Avoid mixing toolchains in that target. It keeps artifacts from both.
+
+- Cargo defaults to four build jobs and four test threads. Override with `CARGO_BUILD_JOBS`
+  and `RUST_TEST_THREADS`. The shared Rust test runner defaults to two binaries
+  (`ROLL_TEST_JOBS`) with two test threads each.
+- Dev and test builds keep assertions and overflow checks. To get source locations in
+  backtraces, set `CARGO_PROFILE_DEV_DEBUG=line-tables-only`. The daemon and CLI also
+  strip symbol names. To debug the daemon use
+  `cargo --config 'profile.dev.package.rolld.strip="none"' run -p rolld` with that
+  environment variable (substitute `roll-cli` for the CLI). For faster repeated edits
+  at the cost of disk space, set `CARGO_INCREMENTAL=1`. Switching settings rebuilds artifacts.
+- `pnpm dev:space` reports Cargo output across worktrees, including compiled libraries and
+  compiler metadata. Add `--target-dir /path/to/cache` for each external Cargo target.
+  External caches, `.test-build/target`, profiles other than debug and Cargo's newer
+  per-crate build directory layout are report-only.
+  `pnpm dev:space --clean` clears Cargo output under `target/debug` and `target-*/debug` idle
+  for at least 24 hours, including in the main checkout. It checks Cargo locks and open files,
+  leaves release builds and local state alone, and requires Python 3 and `lsof`. The next
+  build in a cleared checkout starts cold. A `.hold*`, `.keep*` or `keepalive` marker
+  in the target directory protects a build.
+- On macOS with APFS, `brew install afsctool` enables `pnpm dev:space --compress`.
+  This spends CPU once to compress large debug libraries and metadata in this checkout,
+  verifies their contents and keeps them usable by Cargo. Linux ext4 lacks this feature.
 
 ### The control-plane API's token
 
@@ -119,7 +204,7 @@ Serverless Postgres: real, unmodified Postgres (16, 17 or 18) as the compute eng
 extension, driver and ORM works. The serverless layer around it is written in Rust.
 
 ```sh
-cargo run -p rolld                      # API on :7070, Postgres proxy on :55432 (needs Docker)
+pnpm dev:rolld postgres                      # API on :7070, Postgres proxy on :55432 (needs Docker)
 cargo run -p roll-cli -- db create shop # prints a connection string
 psql "$(cargo run -q -p roll-cli -- db url shop)"
 cargo run -p roll-cli -- db branch shop dev
@@ -164,7 +249,9 @@ against real Postgres 16/17/18 computes in Docker. The suite covers the wire pro
 scale to zero, live resize, branching, PITR, restore in place, eviction, disk loss, replicas, retention,
 metering and the HTTP API. It only runs when a Postgres crate, `Cargo.toml`/`Cargo.lock`, the script
 or the workflow changed since the last green run. Pass `--force` to run anyway, or `--unit` to skip Docker.
-CI (`.github/workflows/postgres.yml`) is path-filtered the same way. It also repeats the storage tests
+For Docker alone, `pnpm test:pg --e2e-only [filter]` skips the daemon, CLI, clippy and unit
+tests. Docker tests run two at a time by default (`ROLL_E2E_THREADS`).
+CI (`.github/workflows/postgres.yml`) also repeats the storage tests
 against S3 (SeaweedFS). To point the e2e tests at S3 locally, set `ROLL_E2E_S3_BUCKET` and
 `ROLL_E2E_S3_ENDPOINT`.
 
@@ -200,7 +287,7 @@ or TLS, and also has an Upstash-compatible REST API, so serverless and edge func
 Data is durable in object storage (S3), so a database that nobody uses costs nothing but storage.
 
 ```sh
-cargo run -p rolld                                # RESP on :56380, REST on :58080
+pnpm dev:rolld redis                                # RESP on :56380, REST on :58080
 cargo run -p roll-cli -- redis create cache --memory 256
 redis-cli -u "$(cargo run -q -p roll-cli -- redis url cache)"
 cargo run -p roll-cli -- redis rest cache         # UPSTASH_REDIS_REST_URL / _TOKEN
@@ -296,7 +383,7 @@ branch of any size is ready instantly. The main use is a copy of a production cl
 request, developer or CI run (`docs/nosql/preview-environments.md`).
 
 ```sh
-cargo run -p rolld                                   # CQL on :59042, Alternator on :58000, REST on :59100
+pnpm dev:rolld nosql                                   # CQL on :59042, Alternator on :58000, REST on :59100
 cargo run -p roll-cli -- nosql create app --dialect scylla --datacenter us-east-1
 cargo run -p roll-cli -- nosql cqlsh app             # built-in cqlsh, same output as the real one
 cargo run -p roll-cli -- nosql import app --from cql://reader:pw@prod:9042 --keyspaces shop
@@ -352,7 +439,7 @@ fsynced locally and uploaded to object storage (local directory or S3), and idle
 cost nothing but their objects.
 
 ```sh
-cargo run -p rolld                                        # Kafka on :9092, HTTP API on :7070
+pnpm dev:rolld streams                                        # Kafka on :9092, HTTP API on :7070
 cargo run -p roll-cli -- stream create shop               # bootstrap address, SASL key, client properties
 cargo run -p roll-cli -- stream topic create shop orders -p 6
 echo '{"id":1}' | cargo run -q -p roll-cli -- stream produce shop orders -k user-1
@@ -466,7 +553,7 @@ Lambda function URL or a Network Load Balancer fronts a small Fargate cell (a le
 standby), which can host many tenants.
 
 ```sh
-cargo run -p rolld                                          # serves /v1/tasks too (SQLite in .roll/)
+pnpm dev:rolld tasks                                          # serves /v1/tasks too (SQLite in .roll/)
 cargo run -p tasks --bin roll-tasks                         # or standalone on :7071
 roll tasks publish https://example.com/hook -b '{"hi":1}' --delay 30s --retries 5
 roll tasks schedules create '0 9 * * MON-FRI' --url https://example.com/report --tz Europe/Budapest
@@ -644,7 +731,7 @@ CI is `.github/workflows/tasks.yml` (through `ci.yml` for pull requests and the 
   git as a derived interop format.
 
 ```sh
-cargo run -p rolld                                             # API + git on :7070
+pnpm dev:rolld code                                             # API + git on :7070
 cargo run -p roll-cli -- code owners create acme --org
 cargo run -p roll-cli -- code create acme/web -d "Storefront"
 git push http://127.0.0.1:7070/git/acme/web.git main           # pushing to main lands
@@ -736,7 +823,7 @@ buckets** (an instant copy-on-write copy of a bucket) and a **recovery window** 
 overwritten objects stay restorable for 7 days by default). Prices are S3 Standard list prices.
 
 ```sh
-cargo run -p rolld                                        # S3 API on :59000, roll API on :7070
+pnpm dev:rolld storage                                        # S3 API on :59000, roll API on :7070
 roll storage create assets
 roll storage keys create laptop --permission write        # AWS_ACCESS_KEY_ID / _SECRET / AWS_ENDPOINT_URL
 aws s3 cp ./logo.png s3://assets/img/logo.png

@@ -5745,6 +5745,17 @@ async fn a_function_from_one_file_answers_and_an_edit_deploys_it_again() {
     assert_eq!(visit_deployment(&w, &h, d2["id"].as_str().unwrap()).await.1["deployment"], d2["id"]);
     let files: Vec<Value> = v2.iter().map(|(p, t)| json!({ "path": p, "text": t })).collect();
     assert_eq!(call(&w.api, "GET", &format!("{base}/function"), None).await.1["files"], json!(files));
+    // "Send a request": its method, path, headers and body reach it through its own proxy, and the
+    // answer comes back whole; only a path on it is taken, never a host or roll's headers.
+    let ask = json!({ "method": "put", "path": "/echo?a=1", "headers": { "X-Test": "yes" }, "body": "{\"n\":1}" });
+    let (st, a) = call(&w.api, "POST", &format!("{base}/fetch"), Some(ask)).await;
+    assert_eq!((st, a["status"].as_u64(), a["headers"]["x-echo"].as_str()), (StatusCode::OK, Some(201), Some("1")), "{a}");
+    let echoed: Value = serde_json::from_str(a["body"].as_str().unwrap()).unwrap();
+    assert_eq!(echoed, json!({ "method": "PUT", "query": "a=1", "x_test": "yes", "body": "{\"n\":1}" }));
+    for ask in [json!({ "path": "//elsewhere.example/" }), json!({ "path": "http://169.254.169.254/" }), json!({ "headers": { "Host": "elsewhere.example" } }), json!({ "headers": { "x-roll-check": "t" } }), json!({ "method": "GET", "body": "x" }), json!({ "url": "http://elsewhere.example/" })] {
+        let (st, r) = call(&w.api, "POST", &format!("{base}/fetch"), Some(ask.clone())).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{ask}: {r}");
+    }
     // Past its bounds, or not a function's tree: refused before anything is stored or built.
     let many: Vec<(String, String)> = std::iter::once(("index.ts".to_string(), v1.to_string())).chain((0..20).map(|i| (format!("f{i}.ts"), String::new()))).collect();
     for (files, why) in [
@@ -5757,6 +5768,41 @@ async fn a_function_from_one_file_answers_and_an_edit_deploys_it_again() {
         assert_eq!(st, StatusCode::BAD_REQUEST, "{why}: {r}");
     }
     assert_eq!(call(&w.api, "GET", &format!("{base}/function"), None).await.1["deployment"], d2["id"], "nothing new was kept");
+}
+
+/// New → Function → On a schedule: a function made as a cron service, whose runs call its
+/// handler once and end; and a function deploys its files, never an image, named or uploaded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_function_on_a_schedule_is_a_cron_and_takes_no_image() {
+    let w = world().await;
+    let made = json!({ "project": w.project, "name": "nightly", "source": {"kind": "upload", "function": true}, "build": {"builder": "functions"}, "run": {"type": "cron", "schedule": "0 3 * * *"} });
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(made)).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    assert_eq!((svc["run"]["type"].as_str(), svc["run"]["schedule"].as_str()), (Some("cron"), Some("0 3 * * *")), "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("index.ts"), "export default () => new Response('swept')").unwrap();
+    let mut bundle = Vec::new();
+    roll_fetch::pack(&mut bundle, &Default::default(), Some(tree.path()), roll_fetch::Limits::default()).unwrap();
+    let req = Request::post(format!("{base}/deploys")).header("content-type", "application/gzip").body(Body::from(bundle)).unwrap();
+    let resp = w.api.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let d: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let d = settled(&w, &id, "production", d["id"].as_str().unwrap()).await;
+    assert_eq!((d["status"].as_str(), d["plan"]["provider"].as_str()), (Some("active"), Some("functions")), "{d}");
+    // A run calls the handler once and ends (`ROLL_FUNCTION_ONCE`), where a web function serves.
+    let (st, run) = call(&w.api, "POST", &format!("{base}/runs"), None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{run}");
+    let run = get_until(&w.api, &format!("{base}/runs/{}", run["id"].as_str().unwrap()), |r| r["status"] != "running").await;
+    assert_eq!((run["status"].as_str(), run["exit_code"].as_i64()), (Some("succeeded"), Some(0)), "{run}");
+    // An image, named or uploaded, is refused before anything is queued.
+    let (st, r) = call(&w.api, "POST", &format!("{base}/deploys"), Some(json!({ "image": "nginx:1.27" }))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{r}");
+    assert!(r.to_string().contains("not an image"), "{r}");
+    let req = Request::post(format!("{base}/deploys")).header("content-type", "application/x-docker-image").body(Body::from("fake image")).unwrap();
+    assert_eq!(w.api.clone().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    assert_eq!(call(&w.api, "GET", &format!("{base}/deploys"), None).await.1.as_array().unwrap().len(), 1, "nothing queued");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

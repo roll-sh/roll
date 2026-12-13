@@ -98,6 +98,8 @@ export interface CanvasShape {
    * gateway runs on, take the left-most spot), so their lines cross no card.
    */
   left?: boolean;
+  /** Additional machine → project edges. Each project still occupies just one lane. */
+  shared?: readonly { from: string; to: string }[];
 }
 
 /**
@@ -543,7 +545,7 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
       return b.w * b.h;
     };
     let open = spots.filter(clear);
-    if (shape.left) {
+    if (shape.left || shape.shared?.length) {
       const least = Math.min(...open.map((p) => p.x));
       open = open.filter((p) => p.x <= least + 0.5);
     }
@@ -552,6 +554,17 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
   }
   for (const [k, p] of all.at) out.positions.set(k, p);
   for (const [k, pts] of all.routes) out.routes.set(k, pts);
+  // planWraps keeps a clear channel between the machine and project columns. On a
+  // top-down list the same route runs outside the list, clear of the projects' indents.
+  for (const { from, to } of shape.shared ?? []) {
+    const a = out.positions.get(from);
+    const b = out.positions.get(to);
+    if (!a || !b) continue;
+    const start = { x: horizontal ? a.x + size(from).w : a.x, y: a.y + ANCHOR(size(from).h) };
+    const end = { x: b.x, y: b.y + ANCHOR(size(to).h) };
+    const x = horizontal ? end.x - g.depth / 3 : -20;
+    out.routes.set(`${from}>${to}`, simplify([start, { x, y: start.y }, { x, y: end.y }, end]));
+  }
   return out;
 }
 
@@ -746,13 +759,15 @@ const LINES = [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16];
  * must earn 2 %, turning 10 %, and a grid that leaves one card alone on its last row loses 3 %.
  */
 export function planWraps(tree: TreeLike, size: (key: string) => Size, shape: CanvasShape, room: Room, important?: (key: string) => boolean): Wraps {
+  // Extra project links need a clear gap between columns (or outside one top-down list).
+  const shared = !!shape.shared?.length;
   // Fit again lays out for everything at its zoom; one that isn't any smaller than Fit's shows
   // nothing more, so Fit's own layout stays (and nothing moves).
   if (room.overview) {
     const first = planWraps(tree, size, shape, { ...room, overview: false }, important);
     // A phone's: two columns of titles (one was a long strip of bars down the middle), a machine
     // beside its one project if that leaves no empty corner.
-    if (room.w < 640) {
+    if (room.w < 640 && !shared) {
       const two = { ...first, lines: Math.max(2, first.lines) };
       const band = { ...two, band: true };
       const q = (w: Wraps) => judge(tree, shape, layoutCanvas(tree, size, shape, w).positions, size, room, important);
@@ -768,7 +783,10 @@ export function planWraps(tree: TreeLike, size: (key: string) => Size, shape: Ca
   const phone = room.w < 640;
   const machines = new Set(tree.roots).size;
   const any = machines < 2 ? [0] : [0, 1, 2, 3].filter((r) => r < machines);
-  const turns = phone ? [true] : shape.direction === "horizontal" ? [false, true] : [false];
+  // Keep the project column beside the machines on a wide canvas even before a
+  // project's first thread. A stacked layout would put an empty project below its machine.
+  const beside = shared || tree.roots.some((r) => shape.level(r) === "lanes" && tree.nodes.get(r)?.children.some((k) => shape.level(k) === "items" && !tree.nodes.get(k)?.children.length));
+  const turns = phone ? [true] : shape.direction === "horizontal" && !beside ? [false, true] : [false];
   // A machine with one project (or one drilled into): the band is worth trying.
   const chain = tree.roots.some((r) => tree.nodes.get(r)?.children.filter((c) => tree.nodes.has(c)).length === 1);
   let best: Wraps = phone ? { ...NO_WRAPS, turn: true } : NO_WRAPS;
@@ -778,16 +796,16 @@ export function planWraps(tree: TreeLike, size: (key: string) => Size, shape: Ca
     const down = turn || shape.direction === "vertical";
     // Lines to the access column leave every machine leftward: machines in one column (growing
     // right) or one to a row (growing down), never beside another's projects.
-    const roots = shape.left && machines > 1 ? [down ? 1 : 0] : any;
+    const roots = (shape.left || shared) && machines > 1 ? [down ? 1 : 0] : any;
     // Simplest first (a plain column), so a wrap that doesn't earn its keep loses the tie.
     const lines = [...new Set([0, ...LINES.filter((c, i) => c <= most || LINES[i - 1] < most)])].sort((a, b) => a - b);
     // Growing down, projects all side by side, listed, or 2–6 to a row (no more than a machine has).
     let widest = 1;
     for (const [k, n] of tree.nodes) if (shape.level(k) === "lanes") widest = Math.max(widest, n.children.length);
-    const lanes: number[] = turn ? [1] : shape.direction === "vertical" ? [0, 1, ...[2, 3, 4, 5, 6].filter((n) => n < widest)] : [0];
-    const stacks = turn || down ? [false] : [false, true];
+    const lanes: number[] = turn || (shared && down) ? [1] : shape.direction === "vertical" ? [0, 1, ...[2, 3, 4, 5, 6].filter((n) => n < widest)] : [0];
+    const stacks = beside || down ? [false] : [false, true];
     // …and listed down the screen, a machine beside its first project.
-    const bands = chain || down ? [false, true] : [false];
+    const bands = !shared && (chain || down) ? [false, true] : [false];
     for (const bd of bands)
     for (const st of stacks)
     for (const r of roots)

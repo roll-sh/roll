@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# Offline build and swap checks. All external services are fixtures.
+set -euo pipefail
+# shellcheck source=deploy/cloud/deploy.sh
+source "$(dirname "$0")/deploy.sh"
+ROOT=$(mktemp -d)
+trap 'rm -rf "$ROOT"' EXIT
+cd "$ROOT"
+git init -q
+mkdir -p crates .cargo apps/dashboard
+touch Cargo.toml Cargo.lock crates/main.rs .cargo/config.toml apps/dashboard/server.mjs
+commit() {
+  git add .
+  git -c user.email=fixture@example.org -c user.name=Fixture commit -qm fixture
+  GITHUB_SHA=$(git rev-parse HEAD)
+}
+commit
+GITHUB_ACTIONS=true
+REPO=registry.example.org/roll
+CACHE=registry.example.org/cache
+SERVICE=fixture
+PREBUILT=$ROOT/prebuilt
+outputs() { :; }
+image_exists() { return 1; }
+task_def_of() { echo task; }
+ecr_login() { :; }
+aws() { return 1; }
+digest_of() {
+  case "$1" in
+    "rust-$saved") printf 'sha256:%064d\n' 1 ;;
+    "fetch-rust-$saved") printf 'sha256:%064d\n' 2 ;;
+    *) return 1 ;;
+  esac
+}
+saved=none
+plan=$(cmd_plan)
+grep -qx build=true <<<"$plan"
+saved=$(sed -n 's/^key=//p' <<<"$plan")
+[[ $saved =~ ^[0-9a-f]{64}$ ]]
+echo edit >apps/dashboard/server.mjs
+commit
+plan=$(cmd_plan)
+grep -qx build=false <<<"$plan"
+FLEET_KEY=$saved
+FLEET_ROLLD=$(sed -n 's/^rolld=//p' <<<"$plan")
+FLEET_FETCH=$(sed -n 's/^fetch=//p' <<<"$plan")
+(
+  digest_of() { [[ $1 == rust-* ]] && printf 'sha256:%064d\n' 1; }
+  cmd_plan | grep -qx build=true
+)
+RUSTFLAGS=-Copt-level=1 cmd_plan | grep -qx build=true
+(
+  docker() {
+    [[ $2 == inspect ]] && return 0
+    echo "$*" >>builds
+    [[ $* != *"--target fetch"* || ${FAIL:-} != fetch ]]
+  }
+  ensure_push_release() { return 1; }
+  ensure_assets() { [[ ${FAIL:-} != assets ]]; }
+  cmd_push "$GITHUB_SHA"
+  grep -Fq "ROLLD_STAGE=$REPO@$FLEET_ROLLD" builds
+  grep -Fq "FETCH_STAGE=$REPO@$FLEET_FETCH" builds
+  grep -q -- '--target dashboard-assets' builds
+  (
+    unset FLEET_ROLLD FLEET_FETCH
+    mkdir "$PREBUILT"
+    touch "$PREBUILT/rolld" "$PREBUILT/roll-fetch"
+    chmod +x "$PREBUILT/rolld" "$PREBUILT/roll-fetch"
+    tag_image() { echo "$1 $2" >>tags; }
+    cmd_push "$GITHUB_SHA"
+    grep -q 'ROLLD_STAGE=rolld-prebuilt' builds
+    grep -qx "$GITHUB_SHA rust-$saved" tags
+    grep -qx "fetch-$GITHUB_SHA fetch-rust-$saved" tags
+    rm -rf "$PREBUILT" tags
+  )
+  for FAIL in fetch assets; do
+    : >builds
+    if (cmd_push "$GITHUB_SHA"); then exit 1; fi
+    if grep -q -- '--target dashboard-assets' builds; then exit 1; fi
+  done
+  rm builds
+)
+echo edit >crates/main.rs
+if (cmd_plan); then exit 1; fi
+commit
+cmd_plan | grep -qx build=true
+saved=$(fleet_key)
+echo edit >.cargo/config.toml
+commit
+cmd_plan | grep -qx build=true
+
+# Image aliases use the build that is actually serving, and only after the watch.
+(
+  image_exists() { return 0; }
+  cmd_plan | grep -qx reuse=true
+  CANARY=canary
+  service() { echo '{"desiredCount":0}'; }
+  aws() {
+    [[ $2 == describe-task-definition ]] || return 1
+    jq -nc '{taskDefinition:{containerDefinitions:[
+      {name:"rolld",image:"registry/roll:base",environment:[{name:"ROLL_SWAP_SOURCE"}]},
+      {name:"dashboard",environment:[{name:"ROLL_SWAP_SOURCE"}]}]}}'
+  }
+  digest_of() { case "$1" in alias|current) echo same ;; *) echo other ;; esac; }
+  build_of() { echo base; }
+  scaling_held() { echo "${HELD:-False}"; }
+  record() { echo "$fixture_record"; }
+  fixture_record='{"image":"base","serve":"current"}'
+  cmd_unchanged alias
+  if HELD=True cmd_unchanged alias; then exit 1; fi
+  for fixture_record in '' '{"image":"base","serve":"current","next":"new"}' \
+      '{"image":"base","serve":"current","nodes":{"a":"new"}}' \
+      '{"image":"base","serve":"old"}' '{"image":"other","serve":"current"}'; do
+    if cmd_unchanged alias; then exit 1; fi
+  done
+)
+
+# Upload only the original build's files, including a partial final batch.
+(
+  BUCKET=fixture
+  assets_wanted() { return 0; }
+  bounded() {
+    grep -q '^FROM registry.example.org/roll:alias AS image'
+    local dest="${*: -2:1}" i
+    dest=${dest#type=local,dest=}
+    mkdir -p "$dest/assets" "$dest/builds"
+    touch "$dest/assets/old"
+    for ((i=0; i<257; i++)); do
+      : >"$dest/assets/$i"
+      echo "$i" >>"$dest/builds/current"
+    done
+  }
+  aws() {
+    case "$1" in
+      s3api)
+        [[ $* == *'--key dashboard/builds/current '* && -e uploaded ]] || return 1
+        jq -nc '{LastModified:(now | todateiso8601)}' ;;
+      s3)
+        if [[ $* == *--recursive* ]]; then
+          [[ ! -e "$5/old" && -e "$5/256" ]]
+        else
+          [[ $5 == s3://fixture/dashboard/builds/current && ! -e uploaded ]]
+          cp "$4" uploaded
+        fi ;;
+      *) return 1 ;;
+    esac
+  }
+  ensure_assets alias task current
+  [[ $(wc -l <uploaded) -eq 257 ]]
+  ensure_assets alias task current
+)
+
+# Skip unused secrets, wait for the last batch, and fail closed on API errors.
+(
+  SUPPLIED=a,b,c,d,e,unused
+  aws() {
+    [[ $1 == secretsmanager && $2 == list-secret-version-ids ]] || return 1
+    echo "$4" >>checked
+    case "$4" in
+      unused) return 1 ;;
+      b) echo "${VERSIONS:-2}" ;;
+      e) [[ -z ${UNAVAILABLE:-} ]] || return 1; echo 2 ;;
+      *) echo 2 ;;
+    esac
+  }
+  check_supplied_secrets a,b,c,d,e
+  [[ $(sort checked | paste -sd, -) == a,b,c,d,e ]]
+  if VERSIONS=1 check_supplied_secrets a,b,c,d,e; then exit 1; fi
+  if UNAVAILABLE=1 check_supplied_secrets a,b,c,d,e; then exit 1; fi
+)
+(
+  BUCKET=fixture
+  image_env() { return 1; }
+  aws() { echo '{"tag":"already-resolved"}'; }
+  ensure_release alias already-resolved | jq -e '.tag == "already-resolved"' >/dev/null
+  if ensure_release alias wrong; then exit 1; fi
+)
+
+# Each component must acknowledge the right record, image and task.
+RECORD_ID=current
+node_report() {
+  if [[ $1 == b && $2 == dashboard ]]; then
+    case "$report" in
+      stale) echo '{"record":"old","image":"base","task":"two","staged":"new","staged_ready":true}'; return ;;
+      memory) echo '{"record":"current","image":"base","task":"two","failed":"new","error":"memory available"}'; return ;;
+      failed) echo '{"record":"current","image":"base","task":"two","failed":"new"}'; return ;;
+    esac
+  fi
+  local id=one
+  [[ $1 == a ]] || id=two
+  printf '{"record":"current","image":"base","task":"%s","staged":"new","staged_ready":true}\n' "$id"
+}
+for report in ready stale memory failed; do
+  rc=0
+  wait_nodes base new -1 staged "a one" "b two" || rc=$?
+  case "$report" in
+    ready) (( rc == 0 )) ;;
+    memory) (( rc == 3 )) ;;
+    *) (( rc == 1 )) ;;
+  esac
+done
+# A switch waits for both components of each node, with one gap between
+# nodes. An alarm after the switch must still fail the deploy.
+record() { echo '{"image":"base","serve":"old"}'; }
+fleet_nodes() { printf 'a one\nb two\n'; }
+hold_scaling() { echo "hold $1" >>events; }
+release_scaling() { echo release >>events; }
+prune_releases() { :; }
+put_record() {
+  RECORD_ID=$(( RECORD_ID + 1 ))
+  echo "$1" | jq -c '[.image, .serve, .next, (.nodes // {} | keys)]' >>events
+}
+node_report() {
+  local task=one
+  [[ $1 == a ]] || task=two
+  echo "$RECORD_ID $1 $2" >>reports.log
+  jq -nc --arg id "$RECORD_ID" --arg task "$task" \
+    '{record:$id,task:$task,image:"base"} + (if $id == "1" then {staged:"new", staged_ready:true}
+    else {serving:"new", serving_ready:true, retiring:0} end)'
+}
+sleep() { echo "sleep $1" >>events; }
+ALARMS=alarm
+RECORD_ID=0
+FLIP_GAP=5
+WATCH_SECONDS=0 deploy_swap base new
+diff -u - events <<'EXPECTED'
+hold true
+["base","old","new",[]]
+["base","old","new",["a"]]
+sleep 5
+["base","old","new",["a","b"]]
+["base","new",null,[]]
+release
+EXPECTED
+[[ $(sort -u reports.log | wc -l) -eq 12 ]]
+alarming() { echo alarm; }
+RECORD_ID=0
+if (WATCH_SECONDS=300 deploy_swap base new) 2>alarm.log; then exit 1; fi
+grep -q 'in ALARM after the swap' alarm.log
+echo "deploy checks passed"

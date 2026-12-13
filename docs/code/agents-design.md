@@ -1,12 +1,11 @@
 # roll code agents: design system
 
-The visual system of the agents surface: the popup over every dashboard page, `/dashboard/agents`,
-and the desktop app's Agents window. Everything else in the dashboard follows AGENTS.md's
+The visual system of the agents surface: the dashboard page at `/dashboard/agents` and the desktop app's Agents window. Everything else in the dashboard follows AGENTS.md's
 "Aesthetics" (quiet, flat, no shadows). The agents surface is the one place that has depth,
 because the user asked for it: "better designed than Linear", with T3 Code's look and motion.
 
 The tokens are in `apps/dashboard/src/globals.css`. The surface is scoped by `[data-agents]`
-(on the popup's dialog and on the full-window page). Inside the scope, the shared tokens (`--bg`,
+(on the dashboard page and in the desktop window). Inside the scope, the shared tokens (`--bg`,
 `--panel`, `--line`, `--muted`…) take the agents values, so a plain `bg-panel` or `border-line`
 in an agents component already sits on the right layer. The agents-only tokens are on `:root` too,
 because Base UI popups portal to `<body>`.
@@ -176,10 +175,10 @@ punch out the edge ports. `refreshColors()` reruns on a theme change (the canvas
   title), and, while a sandbox starts, "Stop" as a small
   text button at the end. The canvas toolbar shows the same beside "+ Add", and the gateway's card
   once it's there. A failure is the error in `danger` with "Try again" and "Dismiss" as quiet links.
-- **What a machine needs:** on its card, one quiet 11.5px line in `text-subtle` ("No Claude account
-  yet · Connect", Connect an accent text link that brings the gateway's card into view): the
-  accounts are connected in one place. Over the launcher's composer (`AccountNeeded`), a hairline
-  panel with one line and a small secondary "Connect Claude" per provider, never a primary.
+- **What a machine needs.** When the gateway reports no connected accounts, a quiet line
+  on the machine offers "Connect an account". The launcher checks the chosen model's provider
+  and names it in a secondary prompt only when access is missing. An offline host can show
+  its last known accounts without prompting for missing ones.
 - **The chooser** (`ConnectProvider`): a `PopoverPopup` (glass), 320px. Its title ("Connect
   Claude", "Your Claude accounts", "Add another Claude account"), then rows of a 22px tile, a name
   in 510 and a line in `text-subtle`: the subscription first with a hairline "Recommended" chip,
@@ -326,12 +325,10 @@ state, or draw a project's logo inline (only in an `<img>`).
   `bg-fg/[0.07]` with its restore button in place of the time, and an 11px key hint footer (not on
   phones). The list's height animates (`AnimatedHeight`) as tabs and searches change it.
   Settled and archived conversations never sit on a card.
-- **A machine's folded projects:** one 11.5px subtle line at the foot of the machine card (up to
-  three 14px tiles overlapping by 4px, each on a 1px `bg-panel` rim, the count, a chevron),
-  `fg/4%` on hover. It opens a 300px popover to the card's right (`openOnHover`, 250 ms in,
-  180 ms out): an 11px header, 2-line rows (20px tile, the name at 12.5px, the path or repo in
-  10.5px mono), the row's tools (+, pin, gear) fading in on hover or focus (always on touch),
-  "Add a project" under a hairline. No empty project cards on the canvas.
+- **Projects on the canvas.** Each project gets a card to its machine's right in the horizontal
+  layout. An empty card shows the project tile, name and a muted thread count in its header,
+  with a secondary "Start an agent" button when it can run. Shared projects have one card
+  with an edge from each machine. The extra lines run in the gap between columns.
 - **Keyboard focus on the canvas:** a focused card gets the 2px accent outline offset by 2px,
   like any focus; the focus-a-project chip is a raised chip (`bg-panel-2`, highlight) in the
   views bar with the project's name and an ×.
@@ -455,7 +452,6 @@ docs/dashboard-polish.md, "Accessibility"). Faint is for disabled text only, whi
 
 | What | How |
 |---|---|
-| popup opening and closing | `PopupFrame` (agents-control.tsx, presence): translateY 10px, scale 0.985 → 1, fade, 260ms on `--ease-drawer`; out the same way over 170ms (`POP_OUT`) however it closes, inert, then unmounts |
 | chrome settling | `.chrome-in`: translateY −4px, fade, 300ms on the drawer curve, 50ms after the sheet |
 | the right sheet (conversation, settings, automations) | one frame (`RightDock`, right-dock.tsx): an in-flow gap grows to the sheet's width with the sheet pinned to its left edge, so the sheet slides in from the window's edge and the canvas narrows in step; 260ms on the drawer curve, the sheet fading in over 200ms. Closing is the same backwards over 260ms on `EASE_LEAVE` (the standard ease-in-out: on an ease-out a closing sheet covered most of the way in 100 ms and read as gone at once), holding its opacity for 100ms before fading, inert meanwhile, then it unmounts |
 | switching what the right sheet shows | the frame stays put; the new pane fades in (and 8px across) over the old one fading out, 200ms on `--ease-out-soft`. Never a second sheet, never an empty frame |

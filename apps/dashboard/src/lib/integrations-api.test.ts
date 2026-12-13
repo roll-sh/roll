@@ -83,12 +83,12 @@ describe("parseIntegrationsLink", () => {
 
   it("reads a connection from the search params of either kind", () => {
     const want = { platform: "slack", connected: "Acme Inc", error: null };
-    expect(parseIntegrationsLink(new URLSearchParams("owner=acme&settings=integrations&integration=slack&connected=Acme%20Inc"))).toEqual(want);
-    expect(parseIntegrationsLink({ owner: "acme", settings: ["integrations"], integration: "slack", connected: "Acme Inc" })).toEqual(want);
+    expect(parseIntegrationsLink(new URLSearchParams("owner=acme&integration=slack&connected=Acme%20Inc"))).toEqual(want);
+    expect(parseIntegrationsLink({ owner: "acme", integration: "slack", connected: "Acme Inc" })).toEqual(want);
   });
 
   it("ignores an unknown platform and bounds what it shows", () => {
-    const got = parseIntegrationsLink({ settings: "integrations", integration: "irc", connected: "x".repeat(500) })!;
+    const got = parseIntegrationsLink({ integration: "irc", connected: "x".repeat(500) })!;
     expect(got.platform).toBeNull();
     expect(got.connected).toHaveLength(200);
   });

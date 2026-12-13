@@ -47,10 +47,11 @@ export function deepLinkPath(link: DeepLink): string {
     case "agents":
       return "/dashboard/agents";
     case "thread":
-      // The canvas focuses (and opens) a node from `?focus=t:<thread>`.
-      return `/dashboard/agents?focus=${encodeURIComponent(`t:${link.thread}`)}`;
+      return `/dashboard/agents/${encodeURIComponent(link.thread)}`;
     case "new":
-      return "/dashboard/agents?new";
+      return "/dashboard/agents/new";
+    case "settings":
+      return "/dashboard/agents/settings/owner";
     case "connect":
       return `/dashboard/agents/connect?code=${encodeURIComponent(link.code)}`;
   }

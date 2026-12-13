@@ -11,8 +11,7 @@
  *   then a custom endpoint. Several accounts of one provider take turns. Every provider shows
  *   whatever the host reports: one its roll can't sign in to says "Needs a gateway update", and its
  *   subscription row carries the update (`UpdateGateway`); the API key stays.
- * - **What a machine needs** (`AccountNeeded`): a machine that sends a provider through the gateway
- *   with nothing there to serve it gets "Connect <provider>" on its card and in the launcher.
+ * - **What a model needs** (`AccountNeeded`): the launcher checks the picked provider only.
  *
  * Nothing here holds a key or a sign-in's code: a key is sealed to the gateway in this browser, a
  * pasted callback address too, and both fields empty before anything is sent. The host is how the
@@ -22,7 +21,7 @@
 import { Cable, Check, ChevronLeft, ClipboardCopy, ExternalLink, KeyRound, LogIn, Plus, Sparkles } from "lucide-react";
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactElement } from "react";
 import { flushSync } from "react-dom";
-import { GATEWAY_PORT, reachable, type GatewayAccount, type GatewayPlan, type GatewaySignin, type Machine, type MachineId } from "@/lib/agents-api";
+import { GATEWAY_PORT, reachable, type GatewayAccount, type GatewaySignin, type Machine, type MachineId, type ProviderId } from "@/lib/agents-api";
 import { accessChanged } from "@/lib/agents-access";
 import { gatewayOn, joinProviders, joinUrl, KIND_PRESETS, reachLine } from "@/lib/agents-gateway";
 import {
@@ -962,20 +961,17 @@ function ApiKey({ host, kind }: { host: Machine; kind: "anthropic" | "openai" })
 
 // ── what a machine needs ──
 
-/**
- * A machine whose agents go through the gateway for a provider it has nothing for: every
- * provider's mark and one "Connect an account" (the picker, here, so the launcher stays). Nothing
- * otherwise. It names no provider: any account the gateway can route there will do.
- */
-export function AccountNeeded({ machine, plan, host, className }: { machine: Machine; plan: GatewayPlan | null | undefined; host: Machine | undefined; className?: string }) {
+/** Keep the launcher open while connecting an account for the picked model. */
+export function AccountNeeded({ machine, provider }: { machine: Machine; provider: ProviderId }) {
   const { readOnly } = useAgents();
-  const needs = host ? accountsNeeded(machine, plan, host) : [];
-  if (readOnly || !host || !needs.length) return null;
+  const { plan, host } = useGatewayPlan();
+  const [needed] = accountsNeeded(machine, plan, host, provider);
+  if (readOnly || !host || !needed) return null;
   return (
-    <div data-nodrag role="group" aria-label="Connect an account" className={cn("flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-line-2 px-3 py-2", className)}>
-      <ProviderMarks />
+    <div data-nodrag role="group" aria-label="Connect an account" className="mx-3 mb-2 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-line-2 px-3 py-2">
+      <AccountLogo provider={needed.id} className="size-3.5 text-muted" />
       <p data-line className="min-w-0 flex-1 text-[12px] text-muted">
-        Your gateway has no account yet.
+        This model needs {needed.name} access on your gateway.
       </p>
       <ConnectAccount
         host={host}
@@ -987,10 +983,4 @@ export function AccountNeeded({ machine, plan, host, className }: { machine: Mac
       />
     </div>
   );
-}
-
-/** `AccountNeeded` where there's no canvas (the launcher): reads the plan itself. */
-export function AccountNeededHere({ machine, className }: { machine: Machine; className?: string }) {
-  const g = useGatewayPlan();
-  return <AccountNeeded machine={machine} plan={g.plan} host={g.host} className={className} />;
 }

@@ -1202,13 +1202,25 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
     with `key`, `resealed` and `unopened`, a warning when no key there opens it (`deploy.sh
     diagnose` shows warnings).
 
+  - **roll search** (`crates/search-control/src/reseal.rs`, every node; docs/search/architecture.md,
+    "Key rotation"): clusters' passwords, remotes' credentials, export targets' headers and alert
+    rules' webhook secrets in the catalog, on the shared sweep; and everything a cluster seals
+    into its own state in object storage (watches, connector, Fleet and inference secrets, ML
+    Commons credentials, notification channels and secure settings, realms, browser keys' signing
+    secrets, connectors' configuration, repositories' credentials). Only the cluster's owner may
+    write that state, so every load on a rotating node reseals it and records the cluster, and
+    each node wakes the sleeping clusters placed on it, unbilled, a few a minute
+    (`--search-reseal-wakes-per-minute`). A cluster's record counts by the heartbeats' rule too
+    (made after the last node on another key stopped being live). `GET /v1/search`'s `reseal`, to
+    the operator and admins: `"all"` once the catalog's pass is done and every cluster (deleted
+    ones kept for restoring too) has a record that counts, with every value opened.
+
   Other products reseal only what they write again: the edge's certificates at renewal,
   roll-access's audit chain head at its next row, its digest and MCP Events keys at their
-  scheduled rotation (90 days); the rest (search
-  cluster secrets, roll-access's audit sinks, MCP Events' webhooks and the MCP gateway's upstream
-  credentials, previews' variables) stay sealed with the previous key until they're set again. So keep
-  `ROLL_SECRET_KEY_PREVIOUS` set after roll secrets, apps, accounts and code report `"resealed":
-  all`: drop it only once each of those was written again, or when losing what wasn't is the point,
+  scheduled rotation (90 days); the rest (roll-access's audit sinks, MCP Events' webhooks and the
+  MCP gateway's upstream credentials, previews' variables) stay sealed with the previous key until
+  they're set again. So keep `ROLL_SECRET_KEY_PREVIOUS` set after roll secrets, apps, accounts,
+  code and search report `"resealed": all`: drop it only once each of those was written again, or when losing what wasn't is the point,
   as after a leak. One-click unsubscribe links in mail sent before the rotation are signed, not
   sealed: they stop working when the previous key goes (each new mail carries a new one).
 - **A wrong key serves nothing.** A deployment key that opens none of the store's data keys (a
@@ -2236,6 +2248,10 @@ work; `key` is its id, `environment` and `path` empty, the detail the claims to 
 domain, whose domains name one, `com`, `github.io` or a single label such as `internal`; it keeps
 signing; `key` is its name, `environment` and `path` empty, the detail the domains; make a CA for a
 domain of your own and move to it),
+`ca_key_unopened` (a warning: a CA whose older key, kept by a renewal while its certificate lasts,
+doesn't open, from a damaged row or a data-key rotation that missed it; the CA still signs with its current
+key, and that key's leaves get a 503 for their CRL; `key` is its name, `environment` and `path` empty,
+the detail which key; renew the CA with a new key and reissue what the older one signed),
 `stale`, then `unread` (nobody revealed, exported, resolved or synced it in 90 days,
 and it's older than that: its row's `last_read_at`, as Insights read it, so a read through an
 import, a shared folder or an ephemeral environment's base counts for the key read; keys read in
@@ -9943,7 +9959,7 @@ type Insights = { path: string; max_age_days: number | null; reads_since: number
 type Required = { key: string; path: string; comment: string; type?: "url" | "int" | "port" | "bool" | "json" | "email"; pattern?: string; owner?: string /* who supplies it */; password?: { length: number; classes?: ("lower" | "upper" | "digit" | "symbol")[]; symbols?: string } };
 type Sink = { id: string; url: string; status: "new" | "ok" | "error" | "paused" | "closing"; error: string | null; failing_since: number | null; retry_at: number | null; cursor: number; delivered_at: number | null; created_at: number; created_by: string };
 type ProjectFindings = { project: string; project_name: string; findings: Finding[] };
-type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "identity_any_ref" | "ca_public_domain" | "sink_failing" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; adopt?: string }; // adopt: on an operator_made finding a standing admin may adopt (POST /adopt); decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
+type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "identity_any_ref" | "ca_public_domain" | "ca_key_unopened" | "sink_failing" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; adopt?: string }; // adopt: on an operator_made finding a standing admin may adopt (POST /adopt); decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
 type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null };
 type Rotator = { id: string; name: string; host: string; test: boolean; created_at: number; created_by: string }; // test: each value it issues is tested (`{"action": "test"}`) before it's served
 type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle" | "cognito"; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };

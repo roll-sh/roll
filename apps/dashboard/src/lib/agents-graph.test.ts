@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { collapseUnused, deriveGraph, foldQuiet, groupByStatus, keyOf, rolling, SHOWN_THREADS } from "./agents-graph";
+import { absorbChildren, deriveGraph, foldQuiet, groupByStatus, keyOf, rolling, sharedProjectEdges, SHOWN_THREADS } from "./agents-graph";
 import { arrange, bounds, dropIndex, fitPlan, fitView, fitZoom, layoutCanvas, mergeOrder, moveTo, nextCard, NO_WRAPS, planWraps, roomFor, ROOTS, withOrder, zoomAt, type Level, type Point, type Rect, type Room, type Size, type Wraps } from "./agents-layout";
+import { applyDisplay, applyView, focusOn } from "./agents-views";
 import { applyEvents, emptyData, follow, stranded } from "./agents-store";
 import { inbox } from "./agents-inbox";
 import { threadPill } from "@/components/agents/thread-status";
@@ -300,7 +301,7 @@ describe("agents layout", () => {
   });
 });
 
-describe("projects without a card", () => {
+describe("projects without threads", () => {
   // ada-mbp: roll (a thread), docs (nothing), cli (a terminal); build-box: web (nothing).
   function world() {
     return applyEvents(emptyData(), [
@@ -315,34 +316,42 @@ describe("projects without a card", () => {
     ]);
   }
 
-  it("folds a project with nothing on the canvas into its machine's list, in name order", () => {
-    const { graph, unused } = collapseUnused(deriveGraph(world()), () => false);
-    expect(graph.nodes.get("m:mch_1")!.children).toEqual(["p:prj_cli", "p:prj_1"]);
-    expect(graph.nodes.has("p:prj_docs")).toBe(false);
-    expect(graph.edges.some((e) => e.to === "p:prj_docs")).toBe(false);
-    // A project with only a terminal on the canvas keeps its card.
-    expect(graph.nodes.has("p:prj_cli")).toBe(true);
-    expect(unused.get("mch_1")).toEqual(["prj_docs"]);
-    // A machine with no project card still shows, listing them.
-    expect(graph.roots).toEqual(["m:mch_1", "m:mch_2"]);
-    expect(graph.nodes.get("m:mch_2")!.children).toEqual([]);
-    expect(unused.get("mch_2")).toEqual(["prj_2"]);
+  it("gives even empty projects their own edges unless hidden, and respects pins and focus", () => {
+    const g = deriveGraph(world());
+    const opts = { idle: () => false };
+    const all = applyDisplay(g, {}, opts);
+    expect(all.nodes.get("m:mch_1")!.children).toEqual(["p:prj_cli", "p:prj_docs", "p:prj_1"]);
+    expect(all.edges).toContainEqual(expect.objectContaining({ from: "m:mch_2", to: "p:prj_2" }));
+    const hidden = applyDisplay(g, { hide: ["emptyProjects"] }, opts);
+    expect(hidden.nodes.has("p:prj_docs")).toBe(false);
+    expect(hidden.nodes.get("m:mch_2")!.children).toEqual([]);
+    expect(hidden.nodes.has("p:prj_cli")).toBe(true); // terminal
+    const kept = applyDisplay(g, { hide: ["emptyProjects"], keep: ["prj_docs"] }, { ...opts, keepProject: (p) => p === "prj_2" });
+    expect(kept.nodes.has("p:prj_docs")).toBe(true);
+    expect([...focusOn(kept, "p:prj_2").nodes.keys()]).toEqual(["m:mch_2", "p:prj_2"]);
   });
 
-  it("keeps what it's told to (pinned, focused, filtered on), and a project's first thread brings its card back", () => {
-    const { graph, unused } = collapseUnused(deriveGraph(world()), (p) => p === "prj_docs");
-    expect(graph.nodes.has("p:prj_docs")).toBe(true);
-    expect(unused.has("mch_1")).toBe(false);
-    const more = applyEvents(world(), [ev("thread", thread({ id: "thr_d", project: "prj_2", title: "Docs" }), 9, "mch_2")]);
-    expect(collapseUnused(deriveGraph(more), () => false).graph.nodes.get("p:prj_2")!.children).toEqual(["t:thr_d"]);
-  });
-
-  it("leaves the graph as it is when every project has something, and projects as anchors alone", () => {
-    const g = deriveGraph(sample());
-    // Its only empty project (web) kept: nothing to fold.
-    expect(collapseUnused(g, (p) => p === "prj_2").graph).toBe(g);
-    const byProject = { ...g, roots: ["p:prj_2"], nodes: new Map([["p:prj_2", { ...g.nodes.get("p:prj_2")!, parent: null, children: [] }]]) };
-    expect(collapseUnused(byProject, () => false).graph).toBe(byProject);
+  it("draws one shared project with a line from each machine, also when focused", () => {
+    const data = applyEvents(world(), [
+      ev("thread", thread({ id: "thr_a" }), 9, "mch_2"),
+      ev("thread", thread({ id: "thr_b" }), 10, "mch_2"),
+    ]);
+    const graph = deriveGraph(data);
+    const filtered = applyView(graph, data, { filter: { projects: ["prj_1"] }, pins: [] }, 0);
+    for (const g of [graph, focusOn(filtered, "p:prj_1")]) {
+      const shown = absorbChildren(g).graph;
+      const edges = shown.edges.filter((e) => e.to === "p:prj_1");
+      expect(edges.map((e) => e.from).sort()).toEqual(["m:mch_1", "m:mch_2"]);
+      const size = () => ({ w: 272, h: 120 });
+      const level = (k: string): Level | null => k.startsWith("m:") ? "lanes" : k.startsWith("p:") ? "items" : null;
+      const shape = { direction: "horizontal" as const, level, shared: sharedProjectEdges(shown) };
+      const { positions, routes } = layoutCanvas(shown, size, shape, planWraps(shown, size, shape, roomFor(1400, 900)));
+      expect(positions.size).toBe(shown.nodes.size);
+      for (const { from, to } of edges) {
+        expect(positions.get(to)!.x).toBeGreaterThan(positions.get(from)!.x + size().w);
+        expect(routes.has(`${from}>${to}`)).toBe(true);
+      }
+    }
   });
 });
 

@@ -5,7 +5,7 @@
  * more threads", stacked. Hovering its summary peeks at the list (a row opens that conversation,
  * whose card comes back while it's open); a click goes into the project's space, where its threads
  * sit under status headers (`StatusHeader`) and only a long Done or Quiet group folds, its card
- * expanding the group in place. Like the machine's "3 more projects" (`machine-projects.tsx`), T3's
+ * expanding the group in place. Like T3's
  * sidebar (a project's newest threads, the rest a click away) and Linear's board columns.
  */
 

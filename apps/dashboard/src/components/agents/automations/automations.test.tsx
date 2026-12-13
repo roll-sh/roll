@@ -105,7 +105,7 @@ describe("Automation runs", () => {
   it("lists the notices a person missed, new ones marked, each opening its thread or its run (A12)", async () => {
     localStorage.clear();
     const api = fakeApi([automation()], [automationRun()]);
-    const note = (id: string, title: string, at: number) => ({ id, title, level: "success" as const, link: null, automation: "aut_1", run: "arn_1", at });
+    const note = (id: string, title: string, at: number) => ({ id, title, level: "success" as const, link: "/dashboard/agents/settings/m:mch_1?owner=acme", automation: "aut_1", run: "arn_1", at });
     api.notices = vi.fn(async () => [note("ntc_2", "Main is green again", T + 2), note("ntc_1", "Triage done", T + 1)]);
     const h = harness(api);
     renderAgents(<AutomationsView view={{ kind: "automations", list: "notices" }} phone={false} />, h);
@@ -114,6 +114,8 @@ describe("Automation runs", () => {
     // Seen now, on this device; the marks stay while the list is open.
     expect(Number(localStorage.getItem("roll:agents:notices-seen:acme"))).toBe(T + 2);
     const first = within(list).getAllByRole("listitem")[0];
+    await userEvent.click(within(first).getByRole("button", { name: "Open" }));
+    expect(agentsSurface.get().view).toEqual({ kind: "settings", target: "m:mch_1" });
     await userEvent.click(within(first).getByRole("button", { name: "Open the thread" }));
     expect(h.openThread).toHaveBeenCalledWith("thr_1");
     await userEvent.click(within(first).getByRole("button", { name: "View the run" }));

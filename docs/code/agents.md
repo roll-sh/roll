@@ -36,7 +36,7 @@ sidebar app.
 - **`crates/code-control/src/agents/`**: the relay and the `/v1/code/agents` API, machines and
   machine tokens, device login, sandboxes and shares.
 - **`apps/dashboard`**: the agents as a row in the sidebar's nav on every page (how many are live,
-  "New agent"), opening as a popup over the page; the same surface fills the window at `/dashboard/agents`;
+  "New agent") and a page at `/dashboard/agents`, with
   public shares at `/agents/s/<id>` (listed, to copy or revoke, in the agents settings' "Shared links") (`src/routes/agents/s/$id`, replayed by `lib/agents-replay.ts`).
 - **`apps/desktop`**: the desktop app (Electron): roll in a main window and the canvas in its own
   Agents window, plus this machine's daemon, a tray and notifications (see "Desktop app").
@@ -1617,7 +1617,7 @@ document per owner, kept by roll beside the canvas's (`GET`/`PUT /v1/code/agents
 `agents/docs.rs`): opaque JSON of at most 32 KiB, saved over a revision, and announced on the event
 stream as `settings`, so open devices load it again. `lib/owner-settings.ts` is its schema (keys it
 doesn't know are kept). Agent tokens read it but never change it. It opens beside the canvas
-(`#agents/settings/owner`) from the agents header's gear and ⌘, (T3's desktop menu shortcut; on
+(`/dashboard/agents/settings/owner`) from the agents header's gear and ⌘, (T3's desktop menu shortcut; on
 every page), and links to each machine's settings.
 
 **Every T3 setting, and where it lives in roll.** Machine: in the daemon (above). Owner: in the
@@ -1674,7 +1674,20 @@ work: it sleeps when idle and wakes when an agent needs it ("Sleep and wake" bel
 from the first time its daemon connects: a sandbox that never reaches roll is never billed. Code:
 `code-control/src/agents/sandbox/`; routes: docs/code/http-api.md, "Sandboxes".
 
-- **Backends** implement `SandboxBackend` (create, find by roll's id, status, start, stop, sleep,
+- **Updating a sandbox.** A stopped sandbox takes the current image automatically on its next
+  cold start. A running or sleeping one keeps its image until you choose **Update** in its
+  settings or its ⋯ menu, or run `roll agent machine --owner acme update <name-or-id>`.
+  This stops running processes and restarts the sandbox and any gateway it hosts. A sleeping
+  sandbox loses its saved memory and boots fresh on the next wake. Home and disk volumes,
+  machine identity, size and settings stay. Changes to the root filesystem, files in `/tmp`
+  and a VM's scratch disk are lost. Asking again for the same image does nothing.
+  The reconciler records the image reported by the backend in `agent_sandboxes.image`, including
+  for older sandboxes. While `image_pending` is true the reported image is the requested one.
+  roll remembers that target until a host boots it, even across a server restart. If a pull
+  fails, machines clears the pending flag and restores the old image when it emits `image_failed`.
+  roll detects that fallback from the machine view and offers **Update** again. The sandbox
+  keeps running on the old image. An older host may leave an update pending until it upgrades.
+- **Backends** implement `SandboxBackend` (create, find by roll's id, status, start, stop, sleep, update,
   delete; all idempotent; `sleep` is a stop unless the backend has something that wakes faster):
   - **machines** (the hosted product, `sandbox/machines.rs`): machines on roll's own fleet through
     the machines service's API (`ROLL_MACHINES_URL`, default `https://machines.roll.sh`), the default
@@ -1702,8 +1715,13 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
       (`roll-agent`, the stack's `AgentImageRepo`), which machines pull anonymously. It runs on a
       change to `deploy/agent/` and by hand (`gh workflow run agent-image.yml`); its summary
       prints `MachinesImage=public.ecr.aws/<alias>/roll-agent@sha256:<digest>`, the value for the
-      stack's `MachinesImage` (`ROLL_MACHINES_IMAGE`). A new image is a new digest and a config
-      change; machines already made keep theirs.
+      stack's `MachinesImage` (`ROLL_MACHINES_IMAGE`). On startup each server checks
+      `GET /v1/images/warm` in the background and sends
+      `PUT /v1/images/warm` with the current digest first and the previous one while sandboxes
+      still use it. Every host can pull ahead of the first create. Failures retry with exponential
+      backoff up to a minute between attempts. Updating a machine sends only the configured
+      image to `POST /v1/machines/{id}/image`. A running sandbox with copied secrets stops first
+      so its cold start can refresh them as the copier.
     - **Tiers**: a size is `shared` (gVisor, a shared kernel; every backend) or `vm` (a microVM with
       its own kernel, so Docker runs natively; this backend only). With it the default sizes are
       `standard` (2 vCPU, 4 GB, 8 GB disk), `large` (4, 8, 16) and `xlarge` (4, 16, 32), shared, and
@@ -1714,7 +1732,9 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
   - **docker** (self-hosted and development): the `docker` CLI; no new privileges, every capability
     dropped, memory (no swap), CPU and process limits, an init, a named volume for `/home/roll`, no
     Docker socket, `runsc` (gVisor) when Docker has it (`ROLL_SANDBOX_RUNTIME`). The env goes in
-    through a 0600 env file removed after `docker run`.
+    through a 0600 env file removed after `docker run`. Change `ROLL_SANDBOX_IMAGE` to a new
+    reference to offer an update. The replacement uses the same named home volume and env.
+    Files outside the home volume belong to the old container's writable layer.
     - Network: a bridge of their own, `roll-sandboxes`, made on first use with traffic between
       its containers off (`enable_icc=false`), so sandboxes can't reach each other; or the
       operator's `ROLL_SANDBOX_DOCKER_NETWORK` (never `host` or another container's).
@@ -1919,16 +1939,16 @@ settle with them before this is marketed; API keys have no such question.
 
 ## Canvas
 
-Agents are a row in the dashboard's nav (Home, Agents; repositories are on their project's
-canvas, and MCP & access is in the account menu), not a page of their own: the row shows how many are live (accent when one waits on you) and a "+" for a new agent, and
-either opens the agents as a popup over the page, beside the sidebar (⌘J toggles it; `#agents`,
-`#agents/new` and `#agents/<thread>` open it from a link, and the popup keeps the URL in step).
-While the popup is open the Agents row is the nav's current one, not the page's under it. Under
-the projects the sidebar lists the live threads (waiting on you, working, failed; at most four,
-then "n more"), each opening its conversation over the page; with nothing live that list isn't
-there. In the desktop app's main window the same control opens the Agents window instead,
-which shows `/dashboard/agents`: the same surface, filling the window. `lib/agents-surface.ts`
-holds what's open, so the header, the popup, the window and deep links agree.
+The Agents row in the dashboard sidebar opens `/dashboard/agents` and stays highlighted on
+every agents view. It shows how many are live (accent when one waits on you). The "+" opens
+`/dashboard/agents/new`. Under the projects, the sidebar lists up to four live threads, then
+"n more". Each opens its conversation at `/dashboard/agents/<thread>`. The teammate panel
+docks beside the page as it does elsewhere in the dashboard.
+
+Back and Forward walk the views. The header's × and ⌘J return to the page that opened the
+agents, or to `/dashboard` for a direct link. The dashboard and the desktop app's dedicated
+Agents window share the route and the history in `lib/agents-surface.ts`. Only the dedicated
+window hides the dashboard frame.
 
 The surface has three views:
 
@@ -2007,7 +2027,7 @@ The surface has three views:
   view, so it never changes what a view picks.
 
   **A project's actions** (`projectActions` in `project-actions.tsx`) are one list wherever the
-  project shows: its card's ⋯, its row under a machine's folded projects, its group's header in
+  project shows: its card's ⋯, its group's header in
   the sidebar, and ⌘K "Project: roll" (which starts with "Show on the canvas"). In order: New agent
   here, Run on another machine or a sandbox…, Focus on this project only, Pin to the canvas (on
   the canvas), Pull (a notice says what it did), Open in roll code, Settings, Settled and archived
@@ -2032,8 +2052,7 @@ The surface has three views:
   says so in a toast. A viewer gets Settings alone.
 
   **Adding a project** (`AddProjectDialog` in `project-new.tsx`) is one dialog wherever it starts:
-  a machine card's + (and its "Add a project" when it has none), the foot of its folded
-  projects, ⌘K "Add project…", the launcher's project picker and its "No project yet", the
+  a machine card's + (and its "Add a project" when it has none), ⌘K "Add project…", the launcher's project picker and its "No project yet", the
   prompt bar's chip. Nothing grows inside a card. It picks the machine when there are several it
   can reach: connected ones, and sandboxes asleep or stopped (adding a project wakes one; the
   dialog says so). One that's offline is never swapped for another: the dialog says it's offline
@@ -2060,8 +2079,8 @@ The surface has three views:
   Providers with "Add agent" open, or at Endpoints), or check again after doing it elsewhere;
   "Add a project" stays, no longer the primary button. Its projects' + and "Start an agent" say
   why not ("No agent provider on ada-mbp yet. Set one up"), their actions disable "New agent
-  here" and offer "Set up a provider on ada-mbp…" (or "Log in to a provider…") under it, a
-  folded project's row opens its settings instead of starting, and the launcher shows the same
+  here" and offer "Set up a provider on ada-mbp…" (or "Log in to a provider…") under it, an
+  empty project's card opens its settings, and the launcher shows the same
   steps in place of the composer.
 
   **Display** (Linear's display options; `DisplayMenu` in `views.tsx`, `applyDisplay` in
@@ -2077,7 +2096,7 @@ The surface has three views:
   - **Show:** idle threads (not working, not waiting, nothing unseen; an idle thread stays while
     a fork under it works, or while a card of it is pinned) and terminals. Leaving idle threads
     off makes the canvas the work in flight, the thing an owner checks most. **Projects without
-    threads** (off by default) gives every project a card again.
+    threads** is on by default. Switch it off to hide empty projects.
   - "Reset to default" when anything differs (projects pinned onto the view stay pinned).
 
   **A machine's card stays short.** Its system line (OS, architecture, roll version) and a
@@ -2086,17 +2105,14 @@ The surface has three views:
   in its tooltip; a click opens the machine's Providers settings); one waiting for a login or
   still being probed always keeps its chip.
 
-  **Projects without a card** (`collapseUnused` in `lib/agents-graph.ts`, `machine-projects.tsx`).
-  A project with nothing on the canvas in this view (no thread, terminal or pin, after the
-  filters and the display) isn't drawn. Its machine says so in one line, "3 more projects" (or
-  "3 projects" when none of its projects has a card) with their tiles stacked, which opens on
-  hover (250 ms) or a click into a list beside the card, scaling from the line: a row starts an
-  agent there, its pin keeps the project's card on this view (`Display.keep`, unpinned from the
-  card's ⋯ menu), its ⋯ has the project's actions, and "Add a project" (the dialog) is at the foot. A
-  project gets its card back with its first thread; projects focused or named by the view's
-  filter always keep theirs, and so do projects grouped as the anchors. Focusing a folded project
-  (a deep link, a palette pick) frames its machine. Linear folds empty groups the same way; T3's
-  sidebar shows every project but only those with threads take room.
+  **Project cards.** Each project has a card next to its machine, including before the first
+  thread. Click an empty card to start an agent there, or to open settings when the machine
+  can't run one. The checkout determines which machine owns the card. Other machines with
+  work on that project ID connect to the same card, including in the focused view. Separate
+  checkouts of the same repo are separate projects.
+  A view can hide projects with no thread, terminal or pin left after filtering
+  (`Display.hide` includes `emptyProjects`). Projects pinned to the view, focused, cloning,
+  named by a project filter or grouped as anchors keep their cards.
 
   **At scale** (`foldQuiet`, `groupByStatus`, `absorbChildren` in `lib/agents-graph.ts`;
   `planWraps` in `lib/agents-layout.ts`; `folded-threads.tsx`, `minimap.tsx`). One busy project (25 threads, or
@@ -2111,8 +2127,8 @@ The surface has three views:
     all. The project's card sums it up: a hairline status strip in proportion (needs you and
     running in the accent, failed red, done green, the rest the line colour) over "38 threads · 1
     need you · 1 failed · 11 done".
-  - **A project's space.** A click on a project's card or its fold card (or F, or ⌘K "Focus a
-    project…") drills in: the canvas is that project, its machine above it, and its threads under
+  - **A project's space.** A click on a project with threads or its fold card (or F, or ⌘K "Focus a
+    project…") drills in: the canvas shows the project, its machines and its threads under
     status headers, Needs you · Running · Failed · Done · Quiet, only those with threads, in that
     order: rows growing right, columns growing down (Linear's board). Done and Quiet show their 12
     most recent and fold the rest into a card that expands the group in place (and folds it
@@ -2268,12 +2284,12 @@ The surface has three views:
   at most 12 per view, sizes remembered per view.
 - **Automations.** ⚡ in the header, A on the canvas, or ⌘K "Automations" slides the automations
   sheet in beside the canvas, in the conversation's frame (one right sheet: opening a conversation
-  from the canvas replaces it). It is a stack, kept in the URL (`#agents/automations/<id>/runs/<run>/<thread>`,
+  from the canvas replaces it). It is a stack, kept in the URL (`/dashboard/agents/automations/<id>/runs/<run>/<thread>`,
   lib/automations-nav.ts): the list, an automation's overview, its builder (which can maximize over
   the canvas) or runs, one run (its threads' cards highlighted on the canvas), and a conversation
   that run started, with Back to the run. Back and Escape go up one level, from the list Escape,
   ⚡ and A close it. docs/code/automations-ui.md has the details.
-- **A conversation.** Clicking a thread opens it in a panel docked beside the canvas (resizable, remembered; on a phone it covers the canvas), its card selected on the canvas. A machine's or project's settings open in the same panel (`#agents/settings/<key>`, from its card), and so do the owner's (`#agents/settings/owner`, the header's gear or ⌘,; "Machine settings", "Owner settings"). Unsaved project settings hold the panel: closing it, or opening anything else (a card, a row, ⌘K), says "Save or discard your changes first" and keeps the edit; Discard throws the edit away and goes on (where the held move was going, else the panel closes), with focus back on what opened the settings. Finished subagents (a done provider subagent, a delegated thread that's done) leave the canvas; their results stay in the parent's transcript, and an orchestrator's chip (on its card and in its header) is a menu of every agent it started, each opening its conversation. The conversation is T3's chat
+- **A conversation.** Clicking a thread opens it in a panel docked beside the canvas (resizable, remembered; on a phone it covers the canvas), its card selected on the canvas. A machine's or project's settings open in the same panel (`/dashboard/agents/settings/<key>`, from its card), and so do the owner's (`/dashboard/agents/settings/owner`, the header's gear or ⌘,; "Machine settings", "Owner settings"). Unsaved project settings hold the panel: closing it, or opening anything else (a card, a row, ⌘K, Back or a dashboard link), says "Save or discard your changes first" and keeps the edit; Discard throws the edit away and goes on (where the held move was going, else the panel closes), with focus back on what opened the settings. Finished subagents (a done provider subagent, a delegated thread that's done) leave the canvas; their results stay in the parent's transcript, and an orchestrator's chip (on its card and in its header) is a menu of every agent it started, each opening its conversation. The conversation is T3's chat
   view (`session.tsx`, `transcript.tsx`, `work-log.tsx`, `composer.tsx`; the grouping is
   `lib/agents-worklog.ts`): a header that is a breadcrumb (the project, the title, T3's status
   pill) with Diff, Terminal and Share and the rest under More; the transcript in a 46 rem column
@@ -2298,7 +2314,7 @@ The surface has three views:
   last used; adding a project is right there), the model picker, permissions, plan and worktree
   from the project's defaults. Enter starts it: the popup closes and the new thread opens in the
   side panel, selected on the canvas. It opens from "New agent" (the surface's header and the
-  header pill), ⌘N or ⌘⇧O (T3's `chat.new` bindings; not in a terminal), `#agents/new`, the + on
+  header pill), ⌘N or ⌘⇧O (T3's `chat.new` bindings; not in a terminal), `/dashboard/agents/new`, the + on
   a machine card (preset to that machine) or a project card (preset to that project). **Drag to
   launch:** the same + is a handle: dragged out of the card it draws a calm dashed accent line
   to the pointer ("New agent here"), and dropped on empty canvas it opens the launcher there for
@@ -2330,7 +2346,7 @@ The surface has three views:
   and honour reduced motion; highlights are a neutral fill and only an "on" state is accent.
 - **The command palette** (T3's CommandPalette; `components/agents/command-palette.tsx`, its
   logic in `command-palette.logic.ts`, T3's ranking in `lib/palette-search.ts`). ⌘K (Ctrl+K)
-  while the agents are showing, in the popup, at `/dashboard/agents` and in the desktop app's
+  while the agents are showing, at `/dashboard/agents` and in the desktop app's
   Agents window, or the search button in their bar. It comes before the dashboard's own ⌘K ("Ask
   roll"), which stays on every page while the agents are closed (⌘J opens them, then ⌘K); a
   terminal keeps Ctrl+K. Before typing: actions ("Orchestrate…", new agent, new agent in a
@@ -2408,7 +2424,7 @@ The surface has three views:
   outside a worktree is offered a fork into one first, and new threads in a roll code project
   start in a worktree (a repository with no commits yet has nothing to branch from: its threads work
   in the project folder until there's a commit).
-- **Phones.** Below 640 px the popup is the whole screen; a conversation's actions fold into its
+- **Phones.** Below 640 px a conversation's actions fold into its
   menu and the diff or a terminal takes the transcript's place; the oldest waiting request sits at
   the bottom of the canvas, answerable with one tap (it folds to one line; the zoom bar moves to the
   top while it shows); a tapped card shows its tools at a finger's size; fitting the canvas keeps cards readable (at
@@ -2487,22 +2503,22 @@ the shell never talks to the relay itself:
 rollDesktop.window                    // "main" | "agents": the window this page is in
 rollDesktop.setStatus({ running, pending: [{ thread, title, request, kind, summary? }], machines? })
 rollDesktop.notify({ title, body?, thread? })
-rollDesktop.onDeepLink((link) => …)   // { kind: "agents" | "thread" | "new" | "connect", … }; returns unsubscribe
-rollDesktop.openAgents(target)        // { kind: "canvas" } | { kind: "thread", thread } | { kind: "new" }
+rollDesktop.onDeepLink((link) => …)   // { kind: "agents" | "thread" | "new" | "settings" | "connect", … }; returns unsubscribe
+rollDesktop.openAgents(target)        // { kind: "canvas" } | { kind: "thread", thread } | { kind: "new" } | { kind: "settings" }
 ```
 
 `apps/dashboard/src/lib/desktop.ts` has the same types (a test keeps them identical). Its
 `useDesktop(data, focus)` is the canvas's one call: it sends the status from the agents store
 whenever the status changes, and opens thread links with `focus("t:<id>")`. Its
 `openAgentsWindow(target)` opens the Agents window from the main window and returns true; in a
-browser, in the Agents window or in an older app it returns false, so the header control shows
-its in-page popup instead. In a browser every helper does nothing.
+browser, in the Agents window or in an older app it returns false, so the control navigates
+to the corresponding agents path. In a browser every helper does nothing.
 
 **Deep links.** `roll://agents`, `roll://agents/thread/<id>`, `roll://agents/new` and
 `roll://agents/connect?code=<user code>` are registered at install (macOS `Info.plist`, Linux
 `x-scheme-handler/roll`, Windows NSIS) and at runtime. They reach the running instance (one
 instance at a time). Agents, thread and new links (and `openAgents`) go to the Agents window. If
-it is closed, it opens on `/dashboard/agents`, `?focus=t:<id>` or `?new`. If it is open, it comes
+it is closed, it opens on `/dashboard/agents`, `/dashboard/agents/<id>`, `/dashboard/agents/settings/owner` or `/dashboard/agents/new`. If it is open, it comes
 to the front and its page gets the link through `onDeepLink` without a reload. While the page is
 still loading, the link waits until the page listens. A page that never listens (one that isn't
 the canvas) gets the link's URL loaded 3 s after it finishes loading. Connect links load the

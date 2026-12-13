@@ -12,7 +12,7 @@ import { useAgents, useAgentsSnapshot } from "./use-agents";
 
 /**
  * Settings in the side panel beside the canvas (`{ kind: "settings", target }`,
- * `#agents/settings/<target>`): the owner's (`owner`, from the agents header and ⌘,), a machine's
+ * `/dashboard/agents/settings/<target>`): the owner's (`owner`, from the agents header and ⌘,), a machine's
  * (`m:<id>`, from its card's gear) or a project's (`p:<id>`, from its card's menu). The card stays
  * on the canvas, selected, while its settings are open.
  */

@@ -1,7 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Release } from "@/lib/code-api";
-import { ReleaseCard } from "./releases";
+import { ReleaseCard, ReleaseForm } from "./releases";
 
 /** The requests the card sends, held open until the test answers them. */
 class FakeXhr {
@@ -97,4 +97,17 @@ it("goes on past a refused file and names it", async () => {
   second.answer(201, { id: "ras_b", name: "b.zip", size: 4, content_type: "application/zip", downloads: 0, created_at: 1, digest: null });
   expect(await screen.findByRole("alert")).toHaveTextContent("a.zip: v1.0.0 has a file named a.zip");
   expect(changed).toHaveBeenCalledTimes(1);
+});
+
+/** Generate notes (GitHub's): what landed since the last release, after what's written. */
+it("generates notes after what's written", async () => {
+  const fetched = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ name: "v2", body: "## What's changed\n\n- Add b by @ana in #1\n" }));
+  render(<ReleaseForm repo="acme/x" initialTag="v2" defaultBranch="main" branches={["main"]} onCancel={() => {}} onSaved={() => {}} />);
+  fireEvent.change(screen.getByLabelText("Release notes"), { target: { value: "Intro" } });
+  fireEvent.click(screen.getByRole("button", { name: "Generate notes" }));
+  await vi.waitFor(() => expect((screen.getByLabelText("Release notes") as HTMLTextAreaElement).value).toBe("Intro\n\n## What's changed\n\n- Add b by @ana in #1\n"));
+  const [url, init] = fetched.mock.calls[0];
+  expect(String(url)).toContain("/v1/code/repos/acme/x/releases/notes");
+  expect(JSON.parse(String(init?.body))).toEqual({ tag: "v2", target: "main" });
+  fetched.mockRestore();
 });

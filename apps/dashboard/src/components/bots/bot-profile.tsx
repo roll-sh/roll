@@ -116,7 +116,7 @@ function Fact({ icon: Icon, children }: { icon: typeof Cpu; children: ReactNode 
 
 /**
  * Ask @rev: a bot is asked where the work is, so this says how (mention it, hand it an issue, ask
- * for its review) and copies the mention. A chat of its own comes with the agents popup.
+ * for its review) and copies the mention. A chat of its own comes with the agents page.
  */
 function AskButton({ bot: b }: { bot: PublicBot }) {
   const [open, setOpen] = useState(false);

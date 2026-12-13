@@ -60,7 +60,9 @@ struct Log(Option<std::fs::File>);
 impl Log {
     fn write(&mut self, v: Value) {
         if let Some(f) = &mut self.0 {
-            writeln!(f, "{v}").unwrap();
+            // The parent can read the replay log as soon as it gets a reply.
+            // Append a whole record in one write instead of one syscall per JSON token.
+            f.write_all(format!("{v}\n").as_bytes()).unwrap();
         }
     }
 }
@@ -238,7 +240,7 @@ impl Replay {
                     {
                         frame["id"] = actual.clone();
                     }
-                    writeln!(self.out, "{frame}").map_err(|e| e.to_string())?;
+                    self.out.write_all(format!("{frame}\n").as_bytes()).map_err(|e| e.to_string())?;
                     self.out.flush().map_err(|e| e.to_string())?;
                 }
                 Some("runtime_exit") => {

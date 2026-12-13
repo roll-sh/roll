@@ -899,7 +899,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
           ) : tab === "deployments" && data.deploysError ? (
             <LoadError what="deployments" error={data.deploysError} onRetry={refresh} className="" />
           ) : tab === "code" && isFunction ? (
-            <FunctionCode service={service.id} env={envName} latest={data.deploys?.[0] ?? null} onSaved={refresh} />
+            <FunctionCode service={service.id} env={envName} latest={data.deploys?.[0] ?? null} scheduled={service.run.type === "cron"} onSaved={refresh} />
           ) : tab === "deployments" || tab === "code" ? (
             <Deployments service={service.id} name={service.name} env={env!} deploys={data.deploys} runner={runner} own={service.run.type === "web" && !(service.run.volume && !service.run.volume.shared)} upload={service.source.kind === "upload"} explains={service.source.kind === "repo"} />
           ) : tab === "data" ? (

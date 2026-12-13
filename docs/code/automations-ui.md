@@ -14,7 +14,7 @@ Code: `apps/dashboard/src/components/agents/automations/` (views), `lib/automati
 - **Entry points.** The ⚡ button in the agents header and A on the canvas (both toggle the sheet),
   "Automations", "New automation" and "Run automation…" in ⌘K, the automation chip on a thread's
   canvas card, a notice's "View the run", and links:
-  `#agents/automations`, `…/runs`, `…/templates`, `…/new[/<template>]`, `…/<id>` (its overview),
+  `/dashboard/agents/automations`, `…/runs`, `…/templates`, `…/new[/<template>]`, `…/<id>` (its overview),
   `…/<id>/edit`, `…/<id>/settings`, `…/<id>/runs[/<run>[/<thread>]]`.
 - **A sheet beside the canvas, not a page.** Automations open in the right sheet the conversation
   uses (`SidePanel`: the same width, resize handle and slide in; it slides back out when it closes),
@@ -217,7 +217,7 @@ last list (auto-core's note): `lastRunOf` takes the newest run the store has.
 ## Notices
 
 - A `notify` step's `notice` is a toast: glass, 360px, the level's icon, the title at 13/510, up to
-  three lines of body, and "Open" for its link (`#agents/…` links navigate the surface; http(s)
+  three lines of body, and "Open" for its link (`/dashboard/agents/…` links navigate the surface; http(s)
   links open a new tab), "Open the thread" (the newest thread its run started, else the thread its
   agent event was about) and "View the run".
 - A notice from a waiting event (`thread.waiting`, `request.opened`; `Notice.about` carries the
@@ -225,7 +225,7 @@ last list (auto-core's note): `lastRunOf` takes the newest run the store has.
   (no dot, no count) and leaves the toasts: a phone check-in read "X waits on you" as current.
   Answered: its request isn't pending, or its thread has no pending request from then.
 - The server keeps them (the newest 200 per owner, `GET …/automations/notices`), so a notice nobody
-  saw isn't gone: the sheet's **Notices** list (`#agents/automations/notices`, ⌘K "Notices") has
+  saw isn't gone: the sheet's **Notices** list (`/dashboard/agents/automations/notices`, ⌘K "Notices") has
   them newest first with the same actions, "Older notices" for more. Ones newer than this device
   last saw the list are new: a count on the Notices segment, an accent dot on the header's
   automations button (it opens the list then; A too) and on each new row while the list is open.

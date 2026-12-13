@@ -1,10 +1,10 @@
 //! `/v1/code/agents/{owner}/sandboxes` (docs/code/http-api.md, "Sandboxes"): list, create, start,
-//! stop and delete an owner's sandboxes, and what they were charged. Every route needs
+//! stop, update and delete an owner's sandboxes, and what they were charged. Every route needs
 //! `Code::manages` (the owner or admin, not its agents): sandboxes cost money.
 
 use super::reconcile::seal_scope;
 use super::store::{self, Created, NewSandbox, SandboxRow};
-use super::{Desired, Size};
+use super::{BackendError, BackendState, Desired, Size};
 use crate::pricing::usd;
 use crate::agents::api::{machine_name, manageable, new_machine_token};
 use crate::api::{Body, Q};
@@ -33,11 +33,14 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/agents/{owner}/sandboxes/{id}", delete(remove))
         .route("/v1/code/agents/{owner}/sandboxes/{id}/start", post(start))
         .route("/v1/code/agents/{owner}/sandboxes/{id}/stop", post(stop))
+        .route("/v1/code/agents/{owner}/sandboxes/{id}/update", post(update))
 }
 
 /// A sandbox as the API shows it. Its env never leaves the server, nor does where it runs (the
 /// backend) or what it costs roll: only its price.
-pub fn sandbox_json(s: &SandboxRow) -> Value {
+fn sandbox_json(code: &Code, s: &SandboxRow) -> Value {
+    let backend = code.sandboxes.backend.as_deref();
+    let update_available = backend.is_some_and(|b| s.update_available(b));
     json!({
         "id": s.id,
         "name": s.name,
@@ -46,6 +49,9 @@ pub fn sandbox_json(s: &SandboxRow) -> Value {
         "hourly": s.rates.map(|r| r.info()),
         "status": store::status_str(s.status),
         "desired": s.desired,
+        "update_available": update_available,
+        "image_pending": s.image_pending(),
+        "image_failed": update_available && s.image_target.as_deref() == backend.and_then(|b| b.image()),
         "stopped_reason": s.stopped_reason(),
         "error": shown_error(s),
         "created_at": s.created_at,
@@ -119,7 +125,7 @@ async fn list(State(code): S, caller: Caller, Path(owner): Path<String>) -> Resu
     let rows = store::live(code.db.sql(), &o.id)?;
     let max = code.sandbox_max(&o.id);
     Ok(Json(json!({
-        "sandboxes": rows.iter().map(sandbox_json).collect::<Vec<_>>(),
+        "sandboxes": rows.iter().map(|s| sandbox_json(&code, s)).collect::<Vec<_>>(),
         "sizes": code.sandboxes.sizes().iter().map(|s| size_json(&code, s)).collect::<Vec<_>>(),
         "max": max,
         // roll's own (roll billing's `internal`): no limit to show, past what an owner may have of machines.
@@ -247,7 +253,7 @@ async fn create(State(code): S, caller: Caller, ext: axum::http::Extensions, Pat
     if m.temporary.is_some() {
         code.start_machine_expiry();
     }
-    Ok((StatusCode::CREATED, Json(json!({ "sandbox": sandbox_json(&s), "machine": code.machine_json(&m) }))))
+    Ok((StatusCode::CREATED, Json(json!({ "sandbox": sandbox_json(&code, &s), "machine": code.machine_json(&m) }))))
 }
 
 /// The owner's live sandbox `id`.
@@ -285,13 +291,61 @@ async fn stop(State(code): S, caller: Caller, Path((owner, id)): Path<(String, S
     lifecycle(&code, &o.id, &id, Desired::Stopped).await
 }
 
+/// The owner explicitly accepts losing the running processes or sleep checkpoint. Never
+/// queue that consent for a later image. Serialize with sleep, wake and delete.
+async fn update(State(code): S, caller: Caller, Path((owner, id)): Path<(String, String)>) -> Result<Json<Value>> {
+    let o = manageable(&code, &caller, &owner)?;
+    let lock = code.sandboxes.lock(&id);
+    let _one = lock.lock().await;
+    let mut s = find(&code, &o.id, &id)?;
+    let b = code.sandboxes.backend.as_deref().ok_or_else(|| Error::Unavailable("sandboxes aren't set up on this server".into()))?;
+    let image = b.image().filter(|_| b.name() == s.backend).ok_or_else(|| Error::Conflict("This sandbox can't change images.".into()))?;
+    let busy = || Error::Conflict("Wait until the sandbox finishes changing state.".into());
+    let backend_id = s.backend_id.as_deref().filter(|_| s.desired != Desired::Deleted).ok_or_else(busy)?;
+    let failed = |e| match e {
+        BackendError::Ours(why) => Error::Conflict(why),
+        BackendError::Limited(limit, _) => Error::PlanLimited(Box::new(limit)),
+        e => {
+            tracing::warn!(sandbox = %id, error = %e, "updating a sandbox");
+            Error::Unavailable("Couldn't update the sandbox. Try again later.".into())
+        }
+    };
+    let (state, actual) = b.inspect(backend_id).await.map_err(failed)?;
+    if state == BackendState::Gone {
+        return Err(Error::Conflict("This sandbox is no longer available.".into()));
+    }
+    let mut actual = actual.ok_or_else(busy)?;
+    if actual.name != image {
+        let running = match state {
+            BackendState::Running if s.desired == Desired::Running => true,
+            BackendState::Stopped | BackendState::Sleeping if s.desired.is_stopped() => false,
+            _ => return Err(busy()),
+        };
+        // A running machine's image change reboots with its existing env. Copied variables
+        // must instead go through the ordinary cold start, which checks the copier again.
+        let refresh = running && s.secrets_by.is_some() && s.secrets_dropped.is_none();
+        if refresh {
+            b.stop(backend_id).await.map_err(failed)?;
+        }
+        actual = b.update_image(backend_id, &s.spec(), running && !refresh).await.map_err(failed)?;
+        if running {
+            code.agents.touch(&s.machine_id);
+        }
+    }
+    if s.image.as_ref() != Some(&actual.name) || s.image_pending() != actual.pending {
+        code.save_sandbox_image(&mut s, actual).await?;
+    }
+    code.kick_sandbox(&o.id, &id);
+    Ok(Json(sandbox_json(&code, &find(&code, &o.id, &id)?)))
+}
+
 async fn lifecycle(code: &Code, owner_id: &str, id: &str, desired: Desired) -> Result<Json<Value>> {
     let s = find(code, owner_id, id)?;
     if s.desired == Desired::Deleted {
         return Err(Error::Conflict(format!("sandbox {id} is being deleted")));
     }
     let s = want(code, owner_id, id, desired).await?.ok_or_else(|| Error::NotFound(format!("sandbox {id}")))?;
-    Ok(Json(sandbox_json(&s)))
+    Ok(Json(sandbox_json(code, &s)))
 }
 
 /// `DELETE …/sandboxes/{id}`: the backend deletes it and its data, and its machine goes. 204 once
@@ -300,7 +354,7 @@ async fn remove(State(code): S, caller: Caller, Path((owner, id)): Path<(String,
     let o = manageable(&code, &caller, &owner)?;
     find(&code, &o.id, &id)?;
     match want(&code, &o.id, &id, Desired::Deleted).await? {
-        Some(s) if s.deleted_at.is_none() => Ok((StatusCode::ACCEPTED, Json(sandbox_json(&s))).into_response()),
+        Some(s) if s.deleted_at.is_none() => Ok((StatusCode::ACCEPTED, Json(sandbox_json(&code, &s))).into_response()),
         _ => Ok(StatusCode::NO_CONTENT.into_response()),
     }
 }

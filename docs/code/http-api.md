@@ -324,6 +324,18 @@ GET    /releases?before=&limit= → Release[] newest first (made); drafts for wr
        last release seen (its id; 400 for one that isn't the repo's), `limit` 1-100 (30)
 GET    /releases/latest → Release: the newest published that isn't a prerelease; 404 when none
 GET    /releases/tags/{*tag} → Release; 404 for none (a draft, for a reader)
+POST   /releases/notes {tag, target?, previous?} → {name, body} (writers; nothing stored): notes as GitHub generates
+       them, in markdown: the pull requests landed in first-parent history from the tag (or where it would be made,
+       `target`, the default branch) back to `previous`'s tag (the nearest published release in that history other
+       than `tag`'s, so a hotfix branch's release isn't taken; 404 for a tag that isn't one, 422 `not_an_ancestor` for
+       one outside the history), newest first with who landed each; then what landed without one (at most 50
+       named); the people whose first pull request it is; the range. At most 1,000 changesets, saying so when no
+       earlier release is among them
+GET    /releases/watch → {watching} · PUT → 204 · DELETE → 204: the signed-in person watching the repo's releases
+       (GitHub's Watch → Releases; anyone who reads the repo; 403 `not_a_person` for a token that isn't a person's).
+       Each release published (made so, or a draft published) writes a `released` inbox row, its subject the
+       release, to each watcher who reads the repo then, never to whoever published it: the 1,000 newest who do (one
+       who no longer reads it takes no one's place). Deleting the release, or making it a draft again, takes the rows
 POST   /releases {tag, target?: rev /* where a new tag is made: the default branch */, name?, body?,
        draft?, prerelease?} → 201 Release (writers). A tag that doesn't exist is made at `target`
        (404 for a target that isn't one; a draft only remembers it); one that does stays where it is
@@ -337,7 +349,8 @@ PATCH  /releases/{id} {name?, body?, draft?, prerelease?} → Release (writers);
 DELETE /releases/{id} → 204 (writers): the release and its files, never its tag
 POST   /releases/{id}/assets?name= <the file's bytes> → 201 Asset (writers, never a bot): a file of the release
        (GitHub's release assets), streamed to object storage as it comes, its `Content-Type` kept (else
-       application/octet-stream); 400 for a name with `/`, `\`, a control character or past 255; 409
+       application/octet-stream); 400 for a name with `/`, `\`, `:`, a control character, past 255, a Windows device name
+       (`CON`, `nul.txt`) or ending in a dot or space (a download is saved under it); 409
        `asset_exists` for a name the release has; 413 `asset_too_large` past 2 GiB (refused before the bytes when
        `Content-Length` says so, as is a `repo_assets_full` it would cause), `repo_assets_full` past 10 GiB of
        the repo's release files together; 422 `too_many_assets` past 100 (each checked again as it's stored); 429 past
@@ -360,8 +373,10 @@ PUT    /releases/{id}/assets/{asset}/parts/{n} <the part's bytes> → 204: part 
        (the last what's left; 400 for another length or a part past the last); sending one again replaces it. Each
        renews the file's hour before the sweep may take it; 404 for a file no longer going up (deleted meanwhile)
 POST   /releases/{id}/assets/{asset}/complete → 201 Asset: every part there at its length (409 `parts_missing` naming
-       the rest), its SHA-256 taken (carried part to part when they came in order), and it's listed and served (whole,
-       or a range across its parts)
+       the rest), none still going up (409 `parts_in_flight`: a part's retry racing its first try), its SHA-256 taken
+       (carried part to part when they came in order and one at a time; read once otherwise), and it's listed and
+       served (whole, or a range across its parts). It's 'completing' meanwhile, so no part is stored once it's
+       ready; a refusal puts it back to going up
 DELETE /releases/{id}/assets/{asset} → 204 (writers, never a bot); a file still going up may go too (an upload
        cancelled: its name is free at once)
 
@@ -832,8 +847,8 @@ POST  /v1/code/changes/{id}/suggestions/apply {threads: (string | {thread, comme
 POST  /v1/code/threads/{id}/apply {comment?} → {change: Change, thread: Thread}
       writers; applies the comment's (default: the latest) suggestion as a new revision and resolves the thread.
       409 when its lines changed since (outdated, or for an older revision); 422 without a suggestion or on the old side
-GET   /v1/code/inbox?all=&done=&unread=&reason=&repo=&before=&before_id=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "review_requested" | "reviewed" | "landed" | "closed" | "failed", read: bool, done: bool,
-      updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work", id, number, title, state}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
+GET   /v1/code/inbox?all=&done=&unread=&reason=&repo=&before=&before_id=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "review_requested" | "reviewed" | "released" | "subscribed" | "landed" | "closed" | "failed", read: bool, done: bool,
+      updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work" | "release", id, number /* 0 for a release */, title, state, tag /* a release's */}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
       comment: string | null, muted: bool}]
       a signed-in person's inbox (GitHub's Notifications): one row per pull request or issue, written with what caused it
       (a comment @mentioning them; a comment on a pull request or issue they opened, where they commented before, or on an
@@ -860,9 +875,15 @@ GET   /v1/code/me/changes → Change[]    a signed-in person's open pull request
       100 at most (GitHub's Pull requests page); anyone else (an agent's or the operator's token) has none ([])
 GET   /v1/code/me/work → WorkItem[]    the same for the open issues assigned to them (open, claimed or in review; Linear's
       My issues)
-GET|PUT|DELETE /v1/code/{changes|work}/{id}/mute → {muted} | 204    a person's own mute of a pull request or issue (GitHub's
-      Unsubscribe): while muted only a mention of them writes their row there; their row stays as it was. Readers of the
-      repo; anyone else (an agent's token) gets `{muted: false}` and 403 on a write
+GET|PUT|DELETE /v1/code/{changes|work}/{id}/mute → {muted, subscribed} | 204    a person's own mute of a pull request or
+      issue (GitHub's Unsubscribe): while muted only a mention of them writes their row there; their row stays as it was;
+      muting unsubscribes. Readers of the repo; anyone else (an agent's token) gets `{muted: false, subscribed: false}`
+      and 403 on a write
+PUT|DELETE /v1/code/{changes|work}/{id}/subscription → 204    a person subscribing to a pull request or issue they read
+      without taking part (GitHub's Subscribe): every comment there, on its diff too, writes their row (`reply`, after
+      the conversation's people, within the same 100), and a pull request landing or closing (`subscribed`; the row's
+      state says which). A person asked for a review is subscribed to it, unless they muted it.
+      Subscribing unmutes; 403 for a token that isn't a person's
 GET   /v1/code/inbox/count → {unread}    the same rows, unread and not done
 POST  /v1/code/inbox/undone {ids: string[]} → 204    done rows back in the list (an undo of Done; at most 200)
 POST  /v1/code/inbox/unread {ids: string[]} → 204    the caller's rows back to unread (GitHub's Mark as unread; at
@@ -2214,6 +2235,11 @@ POST   /v1/code/agents/{owner}/sandboxes/{id}/start → Sandbox   desired "runni
        409 while it's being deleted
 POST   /v1/code/agents/{owner}/sandboxes/{id}/stop  → Sandbox   desired "stopped" (billed from then at its stopped
        rate, for keeping its disk, if anything; a command to it starts it again)
+POST   /v1/code/agents/{owner}/sandboxes/{id}/update → Sandbox   no body. Use the server's current image.
+       A running sandbox restarts. An asleep one loses its memory snapshot and stays asleep until it wakes.
+       Home, disk volumes and machine id stay. The writable root, /tmp and VM scratch disk are lost.
+       Already current is a no-op. 404 unknown, 409 changing state or unsupported,
+       503 unavailable. Only an owner or admin can request this (agents:admin for scoped access).
 DELETE /v1/code/agents/{owner}/sandboxes/{id} → 204 the backend deleted it and its data, and its machine is
        revoked (machine_removed); 202 Sandbox ("deleting") while the backend is still at it (retried).
        Removing a sandbox's machine (DELETE …/machines/{machine}, or `roll agent logout` in it) deletes the
@@ -2228,6 +2254,9 @@ GET    /v1/code/agents/{owner}/sandboxes/usage?month=YYYY-MM (default: this UTC 
 
 Sandbox = {id /* sbx_… */, name, machine /* mch_… */, size: Size, hourly?: SandboxPrice /* as of the last look */,
            status: "creating" | "starting" | "running" | "stopped" | "failed" | "deleting" /* = Machine.sandbox.status */,
+           update_available: boolean /* the last reported image differs from the configured one */,
+           image_pending: boolean /* the host has yet to boot the requested image */,
+           image_failed: boolean /* the host fell back to the previous image. Update retries */,
            desired: "running" | "stopped" | "asleep" | "deleted" /* asleep: the reconciler stopped it while idle */,
            stopped_reason?: "idle" | "owner" /* while stopped: asleep, or the owner's stop */,
            error?: string /* what went wrong last, in roll's words (the host's own go to the server's log) */,
@@ -2251,6 +2280,12 @@ SandboxPrice = {running: {price_usd /* an hour running */},
                 stopped: {price_usd} /* an hour stopped or asleep: keeping its disk, or 0 */}
                /* dollars to the micro-dollar; unset for one look after an upgrade from roll's own prices */
 ```
+
+A stopped sandbox automatically takes the current image before its next cold start, including a start
+triggered by a command. An ordinary wake keeps its checkpoint and image. Only an explicit update
+discards saved memory to change images. The update route returns 200 when accepted. A pending
+image can wait for the next start or for a host upgrade. A failed pull leaves the sandbox on its
+old image with `image_failed` and `update_available` true. Image names and digests stay on the server.
 
 A `failed` sandbox stays until it's deleted (a refused create isn't tried again). One that stopped on
 its own while it should run is started again. A running one goes to sleep (desired "asleep", status
@@ -2370,7 +2405,7 @@ DELETE /v1/code/agents/{owner}/linear → 204 /* revokes roll's OAuth token, or 
 POST   /v1/code/agents/{owner}/linear/oauth {return_to?} → {url}
        Linear's authorize URL (scopes read,write,issues:create,comments:create,app:assignable,app:mentionable,
        actor=app, PKCE S256, a state good for 15 minutes and once). `return_to`: a dashboard path (default
-       /dashboard). 400 not a path; 422 no OAuth app on the server, or no ROLL_SECRET_KEY.
+       /dashboard/agents/settings/owner). 400 not a path; 422 no OAuth app on the server, or no ROLL_SECRET_KEY.
 GET    /v1/code/linear/oauth/callback?code&state[&error]  (no token: the state is the credential)
        → 303 to {web_url}{return_to}?linear=connected, or ?linear=error&reason=… (a used or expired state,
        Linear refused, the workspace is another owner's). Installs the "Linear agent" automation once.
@@ -2492,7 +2527,7 @@ its platform isn't configured, and 401 on a missing, wrong or stale signature (m
 minutes off).
 
 ```
-GET  /v1/code/chat/slack/oauth?code&state      → 303 to {web}/dashboard/agents?owner=…&settings=integrations&integration=slack&connected=<team>
+GET  /v1/code/chat/slack/oauth?code&state      → 303 to {web}/dashboard/agents/settings/owner?owner=…&integration=slack&connected=<team>
                                                   (or &error=expired | <why>, e.g. the workspace belongs to another owner)
 GET  /v1/code/chat/discord/oauth?code&state     → the same for Discord (the guild from the token exchange, not the query)
 POST /v1/code/chat/slack/events                 Events API: {challenge} for url_verification; else 200, recorded once per event_id
