@@ -2869,6 +2869,7 @@ static ROWS: &[Row] = &[
     // ── agents (roll code agents, under /v1/code/agents/{owner}) ──
     row("*", "/v1/code/agents/{owner}/", "agents", M, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/machines/{machine}/commands", "agents", Act::Body(agent_command_action), one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/sandboxes/{id}/update", "agents", ADMIN, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/login/approve", "agents", ADMIN, one(&["owner"], "owner")),
     // Adding a machine mints its long-lived machine token, as approving a login does. The token
     // (`rlm_…`) is a credential: redacted unless the grant may reveal (`CREDENTIAL_ANSWERS`).

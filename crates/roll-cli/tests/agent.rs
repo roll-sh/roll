@@ -643,6 +643,28 @@ async fn machine_set_marks_a_machine() {
     assert_eq!(listed[0]["appearance"]["role"], "development");
 }
 
+/// An update resolves the machine to its sandbox and reports acceptance without
+/// claiming the host has booted it. A duplicate display name is never enough.
+#[tokio::test]
+async fn machine_update_targets_one_sandbox() {
+    use axum::{Json, Router, routing::{get, post}};
+    let mut e = env().await;
+    let router = Router::new()
+        .route("/v1/code/agents/acme/machines", get(|| async { Json(json!([{"id":"mch_a","name":"box"}, {"id":"mch_b","name":"box"}])) }))
+        .route("/v1/code/agents/acme/sandboxes", get(|| async { Json(json!({"sandboxes":[{"id":"sbx_b","machine":"mch_b"}]})) }))
+        .route("/v1/code/agents/acme/sandboxes/sbx_b/update", post(|| async { Json(json!({"status":"running","image_pending":true,"update_available":false})) }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    e.api = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let args = ["agent", "machine", "--owner", "acme", "update"];
+    let ambiguous = e.run(&[&args[..], &["box"]].concat()).await;
+    assert!(!ambiguous.status.success());
+    assert!(String::from_utf8_lossy(&ambiguous.stderr).contains("several machines"));
+    let out = e.run(&[&args[..], &["mch_b"]].concat()).await;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("updating"));
+}
+
 /// `roll agent automation …` drives the automation routes: create from a file, list, get,
 /// disable and enable, run (waiting for the run, exit 1 unless it succeeded), runs, show,
 /// test, catalog, delete; an unknown automation name fails with exit 1.

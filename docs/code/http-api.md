@@ -329,6 +329,10 @@ POST   /releases/notes {tag, target?, previous?} → {name, body} (writers; noth
        `target`, the default branch) back to `previous`'s tag (the latest published release's other than `tag`'s;
        404 for a tag that isn't one), newest first with who landed each; then what landed without one (at most 50
        named); the people whose first pull request it is; the range. At most 1,000 changesets, saying so past them
+GET    /releases/watch → {watching} · PUT → 204 · DELETE → 204: the signed-in person watching the repo's releases
+       (GitHub's Watch → Releases; anyone who reads the repo; 403 `not_a_person` for a token that isn't a person's).
+       Each release published (made so, or a draft published) writes a `released` inbox row, its subject the
+       release, to each watcher who reads the repo then, never to whoever published it: the 1,000 newest watchers
 POST   /releases {tag, target?: rev /* where a new tag is made: the default branch */, name?, body?,
        draft?, prerelease?} → 201 Release (writers). A tag that doesn't exist is made at `target`
        (404 for a target that isn't one; a draft only remembers it); one that does stays where it is
@@ -837,8 +841,8 @@ POST  /v1/code/changes/{id}/suggestions/apply {threads: (string | {thread, comme
 POST  /v1/code/threads/{id}/apply {comment?} → {change: Change, thread: Thread}
       writers; applies the comment's (default: the latest) suggestion as a new revision and resolves the thread.
       409 when its lines changed since (outdated, or for an older revision); 422 without a suggestion or on the old side
-GET   /v1/code/inbox?all=&done=&unread=&reason=&repo=&before=&before_id=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "review_requested" | "reviewed" | "landed" | "closed" | "failed", read: bool, done: bool,
-      updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work", id, number, title, state}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
+GET   /v1/code/inbox?all=&done=&unread=&reason=&repo=&before=&before_id=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "review_requested" | "reviewed" | "released" | "landed" | "closed" | "failed", read: bool, done: bool,
+      updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work" | "release", id, number /* 0 for a release */, title, state, tag /* a release's */}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
       comment: string | null, muted: bool}]
       a signed-in person's inbox (GitHub's Notifications): one row per pull request or issue, written with what caused it
       (a comment @mentioning them; a comment on a pull request or issue they opened, where they commented before, or on an
@@ -2219,6 +2223,11 @@ POST   /v1/code/agents/{owner}/sandboxes/{id}/start → Sandbox   desired "runni
        409 while it's being deleted
 POST   /v1/code/agents/{owner}/sandboxes/{id}/stop  → Sandbox   desired "stopped" (billed from then at its stopped
        rate, for keeping its disk, if anything; a command to it starts it again)
+POST   /v1/code/agents/{owner}/sandboxes/{id}/update → Sandbox   no body. Use the server's current image.
+       A running sandbox restarts. An asleep one loses its memory snapshot and stays asleep until it wakes.
+       Home, disk volumes and machine id stay. The writable root, /tmp and VM scratch disk are lost.
+       Already current is a no-op. 404 unknown, 409 changing state or unsupported,
+       503 unavailable. Only an owner or admin can request this (agents:admin for scoped access).
 DELETE /v1/code/agents/{owner}/sandboxes/{id} → 204 the backend deleted it and its data, and its machine is
        revoked (machine_removed); 202 Sandbox ("deleting") while the backend is still at it (retried).
        Removing a sandbox's machine (DELETE …/machines/{machine}, or `roll agent logout` in it) deletes the
@@ -2233,6 +2242,9 @@ GET    /v1/code/agents/{owner}/sandboxes/usage?month=YYYY-MM (default: this UTC 
 
 Sandbox = {id /* sbx_… */, name, machine /* mch_… */, size: Size, hourly?: SandboxPrice /* as of the last look */,
            status: "creating" | "starting" | "running" | "stopped" | "failed" | "deleting" /* = Machine.sandbox.status */,
+           update_available: boolean /* the last reported image differs from the configured one */,
+           image_pending: boolean /* the host has yet to boot the requested image */,
+           image_failed: boolean /* the host fell back to the previous image. Update retries */,
            desired: "running" | "stopped" | "asleep" | "deleted" /* asleep: the reconciler stopped it while idle */,
            stopped_reason?: "idle" | "owner" /* while stopped: asleep, or the owner's stop */,
            error?: string /* what went wrong last, in roll's words (the host's own go to the server's log) */,
@@ -2256,6 +2268,12 @@ SandboxPrice = {running: {price_usd /* an hour running */},
                 stopped: {price_usd} /* an hour stopped or asleep: keeping its disk, or 0 */}
                /* dollars to the micro-dollar; unset for one look after an upgrade from roll's own prices */
 ```
+
+A stopped sandbox automatically takes the current image before its next cold start, including a start
+triggered by a command. An ordinary wake keeps its checkpoint and image. Only an explicit update
+discards saved memory to change images. The update route returns 200 when accepted. A pending
+image can wait for the next start or for a host upgrade. A failed pull leaves the sandbox on its
+old image with `image_failed` and `update_available` true. Image names and digests stay on the server.
 
 A `failed` sandbox stays until it's deleted (a refused create isn't tried again). One that stopped on
 its own while it should run is started again. A running one goes to sleep (desired "asleep", status
