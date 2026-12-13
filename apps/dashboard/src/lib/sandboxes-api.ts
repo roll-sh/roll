@@ -4,7 +4,7 @@
  *
  * A sandbox is also a machine: it shows up in the agents state and stream with `Machine.sandbox`
  * set, and its status changes arrive there as `machine` events. This client lists, creates,
- * starts, stops and deletes sandboxes and reads what they were charged. A price is one number:
+ * starts, stops, updates and deletes sandboxes and reads what they were charged. A price is one number:
  * never where a sandbox runs, what it costs roll or a markup. The env given at create (provider
  * keys) is sent once and never comes back. On roll's machines a sandbox is billed to its namespace's account and held to that
  * account's plan: a refusal by the plan is a `PlanLimit`, named with a link to the account's billing.
@@ -48,6 +48,9 @@ export interface Sandbox {
   /** The same as its machine's `sandbox.status`. */
   status: SandboxStatus;
   desired: SandboxDesired;
+  update_available: boolean;
+  image_pending: boolean;
+  image_failed: boolean;
   /** Why a `stopped` one is stopped: asleep (`idle`) or its owner's stop. */
   stopped_reason: StopReason | null;
   /** What went wrong last, in roll's words (a capacity error being retried, why it failed). */
@@ -167,6 +170,9 @@ export const sandboxD = obj<Sandbox>({
   size: sizeD,
   hourly: withDefault(nullable(sandboxPriceD), () => null),
   status: literal("creating", "starting", "running", "stopped", "failed", "deleting"),
+  update_available: withDefault(bool, () => false),
+  image_pending: withDefault(bool, () => false),
+  image_failed: withDefault(bool, () => false),
   desired: literal("running", "stopped", "asleep", "deleted"),
   stopped_reason: withDefault(nullable(literal("idle", "owner")), () => null),
   error: withDefault(nullable(str), () => null),
@@ -296,6 +302,20 @@ export const canStart = (s: Sandbox) => s.desired !== "deleted" && s.status === 
 /** A sandbox the owner can stop (an asleep one already is). */
 export const canStop = (s: Sandbox) => s.desired === "running" && (s.status === "running" || s.status === "creating" || s.status === "starting");
 
+export function sandboxUpdateNote(s: Sandbox): string | null {
+  if (!s.update_available) return null;
+  if (s.status === "running" && s.desired === "running") return "Restarts the sandbox and gateway. Processes stop. Files in home and on disk volumes stay. Temporary files are lost.";
+  if (s.status === "stopped" && s.desired === "asleep") return "Discards saved memory and temporary files. The sandbox and gateway restart on wake. Files in home and on disk volumes stay.";
+  if (s.status === "stopped" && s.desired === "stopped") return "Updates on the next start. Files in home and on disk volumes stay. Temporary files are lost.";
+  return null;
+}
+
+export function sandboxUpdateStatus(s: Sandbox): string | null {
+  if (s.image_failed) return "Update failed. The sandbox kept its previous image.";
+  if (s.image_pending) return s.status === "stopped" ? "Updating on next start" : "Updating…";
+  return s.update_available ? "Update available" : null;
+}
+
 const enc = encodeURIComponent;
 const base = (owner: string) => `/v1/code/agents/${enc(owner)}/sandboxes`;
 
@@ -341,6 +361,7 @@ export function createSandboxesApi(
      */
     create: async (owner: string, req: NewSandbox = {}) => (await call(createdD, "POST", base(owner), req))!,
     start: async (owner: string, id: string) => (await call(sandboxD, "POST", `${base(owner)}/${enc(id)}/start`))!,
+    update: async (owner: string, id: string) => (await call(sandboxD, "POST", `${base(owner)}/${enc(id)}/update`))!,
     stop: async (owner: string, id: string) => (await call(sandboxD, "POST", `${base(owner)}/${enc(id)}/stop`))!,
     /** `null` once it's gone (204); the sandbox, `deleting`, while the backend is still at it (202). */
     remove: (owner: string, id: string) => call(sandboxD, "DELETE", `${base(owner)}/${enc(id)}`),

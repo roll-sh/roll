@@ -109,7 +109,7 @@ fn observed(s: &SandboxRow, state: BackendState) -> (SandboxStatus, Option<Fault
     match state {
         BackendState::Creating => (SandboxStatus::Creating, None),
         BackendState::Running => (SandboxStatus::Running, None),
-        BackendState::Stopped => (SandboxStatus::Stopped, None),
+        BackendState::Stopped | BackendState::Sleeping => (SandboxStatus::Stopped, None),
         BackendState::Busy => (s.status, s.error.clone().map(|message| Fault { message, limit: s.plan_limit.clone(), detail: None })),
         BackendState::Failed(why) => (SandboxStatus::Failed, Some(Fault { message: super::FAILED.into(), limit: None, detail: Some(why) })),
         BackendState::Gone => (SandboxStatus::Failed, Some(Fault { message: super::FAILED.into(), limit: None, detail: Some("the backend no longer has it".into()) })),
@@ -141,6 +141,22 @@ impl Code {
         let (Some(me), Ok(rt)) = (self.me.upgrade(), tokio::runtime::Handle::try_current()) else { return };
         if self.sandboxes.sweeping.swap(true, Ordering::SeqCst) {
             return;
+        }
+        // Once per server, including nodes without the sweep lease. A rolling deployment
+        // mustn't wait on the fleet, or on a slow first pull.
+        if let Some(backend) = self.sandboxes.backend.clone() {
+            let weak = Arc::downgrade(&me);
+            rt.spawn(async move {
+                let mut delay = 1;
+                while weak.strong_count() > 0 {
+                    match backend.warm_images().await {
+                        Ok(()) => break,
+                        Err(e) => tracing::warn!(error = %e, delay, "warming sandbox images"),
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                    delay = (delay * 2).min(60);
+                }
+            });
         }
         let weak = Arc::downgrade(&me);
         drop(me);
@@ -380,10 +396,17 @@ impl Code {
                 None => return,
             },
         };
-        let (mut status, mut error) = match b.status(&backend_id).await {
-            Ok(state) => observed(&s, state),
+        let (state, image) = match b.inspect(&backend_id).await {
+            Ok(view) => view,
             Err(e) => return self.note(&s, s.status, Some(Fault::from(e).on(account.as_deref())), None, false).await,
         };
+        if let Some(image) = image {
+            s.observe_image(image);
+        }
+        // Only a confirmed cold start is safe. The public status combines sleep and stop,
+        // and a busy machine may still show its previous status.
+        let cold = state == BackendState::Stopped;
+        let (mut status, mut error) = observed(&s, state);
         // Its project moved into another namespace (or it's from before accounts): its machine
         // moves to the account that pays now, before it's started there.
         let moved = match &account {
@@ -404,7 +427,7 @@ impl Code {
                 error = s.error.clone().map(|message| Fault { message, limit: s.plan_limit.clone(), detail: None });
                 None
             }
-            (Desired::Running, SandboxStatus::Stopped) => Some(self.start_sandbox(b, &s, &backend_id).await),
+            (Desired::Running, SandboxStatus::Stopped) => Some(self.start_sandbox(b, &mut s, &backend_id, cold).await),
             (desired, SandboxStatus::Running | SandboxStatus::Creating | SandboxStatus::Starting) if desired.is_stopped() => {
                 // The daemon on that link is on its way down: a wake waits for the next one.
                 self.sandboxes.stopped_links.lock().insert(s.machine_id.clone(), self.agents.link_conn(&s.machine_id));
@@ -422,8 +445,13 @@ impl Code {
             _ => None,
         };
         match acted {
-            Some(Ok(())) => match b.status(&backend_id).await {
-                Ok(state) => (status, error) = observed(&s, state),
+            Some(Ok(())) => match b.inspect(&backend_id).await {
+                Ok((state, image)) => {
+                    if let Some(image) = image {
+                        s.observe_image(image);
+                    }
+                    (status, error) = observed(&s, state);
+                }
                 Err(e) => error = Some(Fault::from(e).on(account.as_deref())),
             },
             Some(Err(e)) => {
@@ -596,11 +624,25 @@ impl Code {
         }
     }
 
+    pub(super) async fn save_sandbox_image(&self, s: &mut SandboxRow, image: super::BackendImage) -> crate::Result<()> {
+        s.observe_image(image);
+        let hub = self.agents.hub(&s.owner_id);
+        let _order = hub.order.lock().await;
+        if let Some(m) = store::set_image(self.db.sql(), s)? {
+            self.publish_machine(&m);
+        }
+        Ok(())
+    }
+
     /// Start it with its copied secrets as their copier reads them now, or without them once they
     /// may no longer reveal them. A sandbox whose backend can't change what it made starts as it
     /// was made while its copier may, and isn't started once they may not; nor is one that doesn't
     /// say which variables they are (made before that was kept).
-    async fn start_sandbox(&self, b: &dyn SandboxBackend, s: &SandboxRow, backend_id: &str) -> Result<(), BackendError> {
+    async fn start_sandbox(&self, b: &dyn SandboxBackend, s: &mut SandboxRow, backend_id: &str, cold: bool) -> Result<(), BackendError> {
+        if cold && s.update_available(b) {
+            let image = b.update_image(backend_id, &s.spec(), false).await?;
+            self.save_sandbox_image(s, image).await.map_err(|e| BackendError::Transient(e.to_string()))?;
+        }
         let (change, why, unresolved) = match self.copied(s).await {
             Copied::Keep => return b.start(backend_id).await,
             Copied::Unsure(why) => return Err(BackendError::Ours(why)),
@@ -610,7 +652,7 @@ impl Code {
                 return Err(BackendError::Ours(format!("{why}; it was made before roll kept which variables they are, so it isn't started: delete it and make another")));
             }
         };
-        let spec = SandboxSpec { id: s.id.clone(), name: s.name.clone(), size: s.size.clone(), env: BTreeMap::new(), account: s.account.clone().unwrap_or_default() };
+        let spec = s.spec();
         if b.start_with(backend_id, &spec, &change).await? {
             match why {
                 Some(why) => self.secrets_taken_out(s, &why),
@@ -705,6 +747,8 @@ impl Code {
             error: error.as_ref().map(|f| f.message.as_str()),
             plan_limit: error.as_ref().and_then(|f| f.limit.as_ref()),
             backend_id,
+            image: s.image.as_deref(),
+            image_target: s.image_target.as_deref(),
             unseal,
         };
         match store::observe(self.db.sql(), &s.id, &o, self.sandboxes.rates(&s.size), code_sql::now_ms()) {

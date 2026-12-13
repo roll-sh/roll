@@ -284,25 +284,45 @@ async fn push_options_and_pusher_reach_the_backend() {
     assert_eq!(mem.pushes.lock().unwrap()[1].1.as_deref(), Some("deploy-bot"), "the authorized identity is the pusher");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn clone_streams_before_the_history_walk_finishes() {
-    let (mem, url, _tmp) = populated().await;
-    let main = mem.ref_of("acme/app", "refs/heads/main").unwrap();
-    let resume = std::sync::Arc::new(tokio::sync::Notify::new());
-    *mem.pause_plan.lock().unwrap() = Some(resume.clone());
-    let body = pkt("command=fetch\n") + "0001" + &pkt(&format!("want {main}\n")) + &pkt("done\n") + "0000";
-    let mut response = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        let mut r = reqwest::Client::new().post(format!("{url}/acme/app.git/git-upload-pack"))
-            .header("git-protocol", "version=2").body(body).send().await.unwrap();
+    // One runtime thread. Even with both pack workers stuck in synchronous
+    // storage calls the HTTP server must send progress and answer health checks.
+    let mem = Mem::with_repo("r");
+    let blob = code_git::Object::new(code_git::Kind::Blob, vec![1; 1 << 20]);
+    let id = blob.id;
+    mem.update("r", |r| { r.objects.insert(id, blob); });
+    let app = code_git::router(mem.clone(), ServerConfig::default())
+        .route("/healthz", axum::routing::get(|| async { "ok" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let body = pkt("command=fetch\n") + "0001" + &pkt(&format!("want {id}\n")) + &pkt("done\n") + "0000";
+    let client = reqwest::Client::new();
+    let fetch = || client.post(format!("{base}/git/r.git/git-upload-pack"))
+        .header("git-protocol", "version=2").body(body.clone()).send();
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let (resume, pause) = std::sync::mpsc::channel();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        *mem.pause_plan.lock().unwrap() = Some((started, pause));
+        let mut r = fetch().await.unwrap();
         let mut bytes = Vec::new();
         while !bytes.contains(&2) {
             bytes.extend_from_slice(&r.chunk().await.unwrap().unwrap());
         }
         assert!(bytes.starts_with(pkt("packfile\n").as_bytes()));
-        r
-    }).await.expect("progress while the planner is blocked");
-    resume.notify_one();
-    let mut pack = Vec::new();
-    while let Some(b) = response.chunk().await.unwrap() { pack.extend_from_slice(&b); }
-    assert!(pack.windows(4).any(|w| w == b"PACK") && pack.ends_with(b"0000"));
+        waiting.await.unwrap();
+        held.push((resume, r));
+    }
+    assert_eq!(get(&format!("{base}/healthz"), false).await.status(), 200);
+    let busy = fetch().await.unwrap();
+    assert_eq!(busy.status(), 503);
+    assert!(busy.headers().contains_key("retry-after"));
+    for (resume, r) in held {
+        resume.send(()).unwrap();
+        let pack = r.bytes().await.unwrap();
+        assert!(pack.windows(4).any(|w| w == b"PACK") && pack.ends_with(b"0000"));
+    }
 }

@@ -65,7 +65,11 @@ CREATE TABLE IF NOT EXISTS agent_sandboxes (
     project TEXT,
     -- The plan limit that refused its last create, start or move, with its error (JSON:
     -- {code, limit, account, retry_after}).
-    plan_limit TEXT
+    plan_limit TEXT,
+    -- Last image reported by the backend. NULL until first observed.
+    image TEXT,
+    -- Digest requested while pending. Retained on fallback until a successful boot or retry.
+    image_target TEXT
 );
 CREATE INDEX IF NOT EXISTS agent_sandboxes_owner ON agent_sandboxes (owner_id, deleted_at);
 CREATE INDEX IF NOT EXISTS agent_sandboxes_machine ON agent_sandboxes (machine_id);
@@ -95,6 +99,8 @@ pub struct SandboxRow {
     pub name: String,
     pub backend: String,
     pub backend_id: Option<String>,
+    pub image: Option<String>,
+    pub image_target: Option<String>,
     pub size: Size,
     /// What it's charged an hour, as of the last look.
     pub rates: Option<SandboxRates>,
@@ -129,6 +135,29 @@ pub struct SecretsFrom {
 }
 
 impl SandboxRow {
+    /// A failed pull clears image_pending and restores the old image in the same fleet
+    /// transaction as image_failed. This survives restarts and gaps in the tenant event feed.
+    pub fn observe_image(&mut self, image: super::BackendImage) {
+        if image.pending {
+            self.image_target = Some(image.name.clone());
+        } else if self.image_target.as_ref() == Some(&image.name) {
+            self.image_target = None;
+        }
+        self.image = Some(image.name);
+    }
+
+    pub fn image_pending(&self) -> bool {
+        self.image_target.is_some() && self.image_target == self.image
+    }
+
+    pub fn update_available(&self, backend: &dyn super::SandboxBackend) -> bool {
+        self.backend == backend.name() && self.image.as_deref().zip(backend.image()).is_some_and(|(image, current)| image != current)
+    }
+
+    pub fn spec(&self) -> super::SandboxSpec {
+        super::SandboxSpec { id: self.id.clone(), name: self.name.clone(), size: self.size.clone(), env: Default::default(), account: self.account.clone().unwrap_or_default() }
+    }
+
     pub fn info(&self) -> SandboxInfo {
         SandboxInfo {
             local: self.backend == "docker",
@@ -152,7 +181,7 @@ impl SandboxRow {
 
 const COLS: &str = "id, owner_id, machine_id, name, backend, backend_id, size, cpu, memory_gb, disk_gb, status, desired, sealed, error, \
                     created_at, updated_at, metered_at, deleted_at, last_active_at, secrets_by, secrets_from, secrets_dropped, secrets_unset, \
-                    running_cost_nanos, stopped_cost_nanos, markup_percent, tier, account, project, plan_limit";
+                    running_cost_nanos, stopped_cost_nanos, markup_percent, tier, account, project, plan_limit, image, image_target";
 
 pub(crate) fn status_str(s: SandboxStatus) -> &'static str {
     match s {
@@ -203,6 +232,8 @@ fn row(r: &Row<'_>) -> code_sql::Result<SandboxRow> {
             (Some(running), Some(stopped), Some(markup)) => Some(SandboxRates { cost: HourlyCost { running, stopped }, markup: Markup(markup.clamp(0, u32::MAX as i64) as u32) }),
             _ => None,
         },
+        image: r.get(30)?,
+        image_target: r.get(31)?,
         account: r.get(27)?,
         project: r.get(28)?,
         plan_limit: r.get::<_, Option<String>>(29)?.and_then(|j| serde_json::from_str(&j).ok()),
@@ -255,6 +286,15 @@ pub fn set_account(db: &code_sql::Db, id: &str, account: &str) -> code_sql::Resu
     Ok(())
 }
 
+/// Record acceptance before starting the machine. A boot can fail before the next look.
+pub fn set_image(db: &code_sql::Db, s: &SandboxRow) -> code_sql::Result<Option<MachineRow>> {
+    db.write(|c| {
+        c.execute("UPDATE agent_sandboxes SET image = ?, image_target = ?, updated_at = ? WHERE id = ?", params![s.image, s.image_target, code_sql::now_ms(), s.id])?;
+        let Some(row) = get(c, &s.id)? else { return Ok(None) };
+        sync_machine(c, &row)
+    })
+}
+
 /// Point the machine's `sandbox` column at the sandbox's state under a new cursor.
 fn sync_machine(c: &Conn<'_>, s: &SandboxRow) -> code_sql::Result<Option<MachineRow>> {
     let cursor = machines::take_cursors(c, &s.owner_id, 1)?;
@@ -302,7 +342,7 @@ pub fn create(db: &code_sql::Db, n: &NewSandbox<'_>) -> code_sql::Result<Created
             return Ok(Created::TooManyMachines);
         }
         c.execute(
-            &format!("INSERT INTO agent_sandboxes ({COLS}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'creating', 'running', ?, NULL, ?, ?, NULL, NULL, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, ?, NULL)"),
+            &format!("INSERT INTO agent_sandboxes ({COLS}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'creating', 'running', ?, NULL, ?, ?, NULL, NULL, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL)"),
             params![
                 n.id,
                 n.owner_id,
@@ -370,6 +410,8 @@ pub struct Observed<'a> {
     pub plan_limit: Option<&'a PlanLimit>,
     /// The backend's id, when it was just learned.
     pub backend_id: Option<&'a str>,
+    pub image: Option<&'a str>,
+    pub image_target: Option<&'a str>,
     /// The sealed secrets went to the backend (or never will): drop them.
     pub unseal: bool,
 }
@@ -391,13 +433,13 @@ pub fn observe(db: &code_sql::Db, id: &str, o: &Observed<'_>, rates: SandboxRate
             meter(c, &s, Some(rates), from, now)?;
         }
         let metered_at = matches!(status, SandboxStatus::Running | SandboxStatus::Stopped).then_some(now.max(s.metered_at.unwrap_or(0)));
-        let changed = status != s.status || o.error != s.error.as_deref() || o.plan_limit != s.plan_limit.as_ref() || s.rates != Some(rates);
+        let changed = o.image != s.image.as_deref() || o.image_target != s.image_target.as_deref() || status != s.status || o.error != s.error.as_deref() || o.plan_limit != s.plan_limit.as_ref() || s.rates != Some(rates);
         let plan_limit = o.plan_limit.map(|l| serde_json::to_string(l).unwrap_or_default());
         // Coming up is activity: its idle window starts once it runs, however long it took.
         let active = if status == SandboxStatus::Running && s.status != SandboxStatus::Running { Some(now.max(s.last_active_at.unwrap_or(0))) } else { s.last_active_at };
         c.execute(
             "UPDATE agent_sandboxes SET status = ?, error = ?, metered_at = ?, updated_at = ?, backend_id = COALESCE(?, backend_id), \
-             sealed = CASE WHEN ? THEN NULL ELSE sealed END, last_active_at = ?, running_cost_nanos = ?, stopped_cost_nanos = ?, markup_percent = ?, plan_limit = ? WHERE id = ?",
+             sealed = CASE WHEN ? THEN NULL ELSE sealed END, last_active_at = ?, running_cost_nanos = ?, stopped_cost_nanos = ?, markup_percent = ?, plan_limit = ?, image = ?, image_target = ? WHERE id = ?",
             params![
                 status_str(status),
                 o.error,
@@ -410,6 +452,8 @@ pub fn observe(db: &code_sql::Db, id: &str, o: &Observed<'_>, rates: SandboxRate
                 rates.cost.stopped,
                 rates.markup.0 as i64,
                 plan_limit,
+                o.image,
+                o.image_target,
                 id
             ],
         )?;

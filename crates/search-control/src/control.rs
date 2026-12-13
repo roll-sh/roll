@@ -129,6 +129,9 @@ pub struct SearchConfig {
     /// How often the node wakes sleeping clusters whose background jobs came due
     /// ([`Control::start_job_wakes`]; `None`: never).
     pub job_wake_interval: Option<Duration>,
+    /// Sleeping clusters this node wakes a minute to reseal their secrets after a deployment-key
+    /// rotation, one after the other (`crate::reseal`; rolld's `--search-reseal-wakes-per-minute`).
+    pub reseal_wakes_per_minute: usize,
     /// How often, at most, a sleeping cluster's linked stream topic is looked at, and the first
     /// step of a failing or unproductive link's backoff (to an hour; `crate::streams`). One minute.
     pub stream_wake_look: Duration,
@@ -224,6 +227,7 @@ impl SearchConfig {
             deleted_retention: Duration::from_secs(7 * 86_400),
             purge_interval: Some(Duration::from_secs(600)),
             job_wake_interval: Some(Duration::from_secs(15)),
+            reseal_wakes_per_minute: crate::reseal::WAKES_PER_PASS,
             stream_wake_look: Duration::from_secs(60),
             metering_interval: Duration::from_secs(60),
             alerts_allow_private: false,
@@ -1053,6 +1057,8 @@ pub struct Control {
     /// Clusters (by catalog id) a delete or a reset is running on: one at a time ([`Operation`]).
     operations: Mutex<HashMap<String, Ops>>,
     reloader: AtomicBool,
+    /// This node's reseal heartbeat, held until it shuts down (`crate::reseal`).
+    reseal_beat: Mutex<Option<roll_keyring::reseal::Heartbeat>>,
     pub(crate) me: OnceLock<Weak<Control>>,
     /// Health alerts' chat way out, HTTP client and worker flag (`crate::alerts`).
     pub(crate) alerts: crate::alerts::Alerts,
@@ -1108,6 +1114,7 @@ impl Control {
 
     async fn open_with(cfg: SearchConfig, objects: Objects, wal_objects: Option<Objects>, catalog: Option<Arc<Store>>) -> anyhow::Result<Arc<Self>> {
         search_es::search::check_max_time(&cfg.node_settings)?;
+        anyhow::ensure!(cfg.reseal_wakes_per_minute > 0, "search's reseal wakes per minute must be at least 1");
         std::fs::create_dir_all(&cfg.home)?;
         let store = match (catalog, &cfg.catalog) {
             (Some(c), _) => c,
@@ -1184,6 +1191,15 @@ impl Control {
         let alerts = crate::alerts::Alerts::new(cfg.alerts_allow_private);
         let exports = crate::exports::Exports::new(cfg.exports_allow_private);
         let history_windows = (cfg.history_retention.as_secs() as i64, cfg.history_max.max(cfg.history_retention).as_secs() as i64);
+        // Every node, rotating or not, says which key it seals with (`crate::reseal`); first, the
+        // cluster records a node on another key superseded go, before this node's first heartbeat
+        // prunes heartbeats a day old.
+        if let Some(s) = &cfg.sealer
+            && let Err(e) = crate::reseal::forget_superseded(&store, &s.key_id())
+        {
+            tracing::warn!(error = %e, "dropping search clusters' superseded reseal records failed");
+        }
+        let reseal_beat = Mutex::new(Some(crate::reseal::start_heartbeat(&store)));
         let control = Arc::new(Self {
             cfg,
             store,
@@ -1197,6 +1213,7 @@ impl Control {
             reloads: Mutex::new(HashSet::new()),
             operations: Mutex::new(HashMap::new()),
             reloader: AtomicBool::new(false),
+            reseal_beat,
             me: OnceLock::new(),
             alerts,
             exports,
@@ -1237,6 +1254,7 @@ impl Control {
         control.start_always_on();
         control.start_job_wakes();
         control.start_site_rechecks();
+        control.start_reseal();
         Ok(control)
     }
 
@@ -1415,6 +1433,8 @@ impl Control {
 
     pub async fn shutdown_within(&self, timeout: Duration) -> anyhow::Result<()> {
         let r = self.node.shutdown(timeout).await;
+        // Unloaded everything and loads nothing more: it seals nothing from now on.
+        self.reseal_beat.lock().take();
         if let Err(e) = self.sample().await {
             tracing::warn!(error = %e, "search metering failed");
         }

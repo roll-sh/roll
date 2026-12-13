@@ -37,9 +37,16 @@ fn prefix(repo: &str) -> String {
     format!("code/{repo}/clone/v1")
 }
 
-#[derive(Default)]
 pub(super) struct Jobs {
     pending: Mutex<HashSet<String>>,
+    pub(super) negotiations: Arc<Semaphore>,
+}
+
+impl Default for Jobs {
+    fn default() -> Self {
+        // Leave half the default 16-connection SQL pool for other work.
+        Self { pending: Mutex::default(), negotiations: Arc::new(Semaphore::new(8)) }
+    }
 }
 
 pub(super) fn start(code: &Arc<Code>) {
@@ -92,9 +99,21 @@ impl Code {
         });
     }
 
-    async fn refresh_pack(&self, repo: &str) -> anyhow::Result<Option<Duration>> {
+    async fn refresh_pack(self: &Arc<Self>, repo: &str) -> anyhow::Result<Option<Duration>> {
         static BUILDER: Semaphore = Semaphore::const_new(1);
-        let _slot = BUILDER.acquire().await?;
+        let slot = BUILDER.acquire().await?;
+        if self.git_budget.fetching() {
+            return Ok(Some(Duration::from_secs(5)));
+        }
+        let code = self.clone();
+        let repo = repo.to_owned();
+        code_git::server::offload(async move {
+            let _slot = slot;
+            code.refresh_when_owned(&repo).await
+        }).await?
+    }
+
+    async fn refresh_when_owned(&self, repo: &str) -> anyhow::Result<Option<Duration>> {
         if !self.owns_repo(repo) {
             return Ok(None);
         }
@@ -139,13 +158,14 @@ impl Code {
                 && self.db.repo_by_id(repo)?.is_some()
                 && self.objects.put_if(&key, serde_json::to_vec(&g)?.into(), current.as_ref().map(|(_, v)| v)).await?.is_some()
             {
-                // In-flight readers have an open GET. Leave a grace period for readers
-                // between the pointer and the GET, and collect interrupted builds too.
+                // Readers can still be fetching windows from the previous generation.
+                // Keep it through the next refresh even if it was built long ago.
                 for (file, _) in self.objects.list(&root).await? {
                     let Some(name) = file.strip_prefix(&format!("{root}/")).and_then(|s| s.split_once('/')).map(|x| x.0) else {
                         continue;
                     };
                     if name != g.id
+                        && old.as_ref().is_none_or(|previous| previous.id != name)
                         && name
                             .split_once('_')
                             .and_then(|(s, _)| s.parse::<i64>().ok())

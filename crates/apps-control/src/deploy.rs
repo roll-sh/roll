@@ -158,6 +158,7 @@ impl Apps {
         let (revision, image, trigger) = match (&svc.source, upload.is_some(), image) {
             // An upload from a git checkout names its commit (for the list; nothing reads it).
             (_, true, _) => (revision.clone(), None, Trigger::Upload),
+            (Source::Upload { function: true }, false, Some(_)) => return Err(Error::BadRequest(crate::function::NOT_AN_IMAGE.into())),
             (_, false, Some(img)) => {
                 Source::Image { image: img.clone() }.check_for(self.roll_registry_host().as_deref())?;
                 (None, Some(img), trigger)

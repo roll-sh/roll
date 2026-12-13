@@ -637,14 +637,14 @@ pub(crate) async fn call_check(apps: Arc<Apps>, service: &str, env: &str, host: 
     .map_err(|_| format!("it didn't answer within {} s", timeout.as_secs()))
 }
 
-/// A page of an environment read for its owner's API (`GET …/fetch`; Vercel MCP's
-/// `web_fetch_vercel_url`): through its own proxy, as `host` asks, past its gates as a schedule's
-/// call goes (an agent checking what it deployed behind a sign-in), with `deployment` that
-/// deployment's own answer. The status, the headers worth reading, and at most `max` bytes.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn call_fetch(apps: Arc<Apps>, service: &str, env: &str, host: &str, path: &str, head: bool, deployment: Option<&str>, max: usize) -> std::result::Result<(u16, axum::http::HeaderMap, Vec<u8>, bool), String> {
-    let method = if head { axum::http::Method::HEAD } else { axum::http::Method::GET };
-    let mut req = Request::builder().method(method).uri(path).header(header::HOST, host).header(header::USER_AGENT, "roll-fetch/1.0").header(header::ACCEPT, "text/html,*/*").body(Body::empty()).map_err(|e| e.to_string())?;
+/// A request to an environment for its owner's API (`…/fetch`; Vercel MCP's
+/// `web_fetch_vercel_url`, Cloud Run's Testing tab): `req` (a path on it, never a host) through
+/// its own proxy in process, as `host` asks, past its gates as a schedule's call goes (an agent
+/// checking what it deployed behind a sign-in), with `deployment` that deployment's own answer.
+/// Nothing is dialled: it can only ever reach the environment. The status, the headers, and at
+/// most `max` bytes.
+pub(crate) async fn call_fetch(apps: Arc<Apps>, service: &str, env: &str, host: &str, mut req: Request, deployment: Option<&str>, max: usize) -> std::result::Result<(u16, axum::http::HeaderMap, Vec<u8>, bool), String> {
+    req.headers_mut().insert(header::HOST, HeaderValue::from_str(host).map_err(|e| e.to_string())?);
     req.extensions_mut().insert(Scheduled);
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         let r = proxy(apps, service, env, deployment, req).await;
@@ -780,7 +780,7 @@ const EXTERNAL_BODY: usize = 10 << 20;
 const EXTERNAL_ANSWER: usize = 20 << 20;
 
 /// Headers that are one connection's, not the request's or the answer's.
-const HOP: [&str; 9] = ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer", "upgrade", "host", "content-length"];
+pub(crate) const HOP: [&str; 9] = ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer", "upgrade", "host", "content-length"];
 
 /// A static site's proxy rewrite to another site (`/api/* https://api.example.com/:splat 200`):
 /// fetched as any URL a tenant chose is (public addresses only, no redirects followed: a 3xx

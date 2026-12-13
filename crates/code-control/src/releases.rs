@@ -37,6 +37,14 @@ CREATE TABLE IF NOT EXISTS releases (
     UNIQUE (repo_id, tag)
 );
 CREATE INDEX IF NOT EXISTS releases_repo ON releases (repo_id, created_ms);
+-- The people watching a repo's releases (GitHub's Watch → Releases): each one published reaches
+-- their inbox. `at` in unix milliseconds.
+CREATE TABLE IF NOT EXISTS release_watches (
+    owner_id TEXT NOT NULL,
+    repo_id TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (repo_id, owner_id)
+);
 -- A release's uploaded files (GitHub's release assets): the bytes are one object under
 -- `object_key`, never rewritten; `downloads` counts the ones served. `created_ms` in unix
 -- milliseconds. `part_size`: set when the bytes came in parts, each its own object
@@ -74,6 +82,7 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/repos/{owner}/{repo}/releases", get(list).post(create))
         .route("/v1/code/repos/{owner}/{repo}/releases/latest", get(latest))
         .route("/v1/code/repos/{owner}/{repo}/releases/notes", axum::routing::post(generate_notes))
+        .route("/v1/code/repos/{owner}/{repo}/releases/watch", get(watching).put(watch).delete(unwatch))
         .route("/v1/code/repos/{owner}/{repo}/releases/latest/download/{name}", get(download_latest))
         .route("/v1/code/repos/{owner}/{repo}/releases/download/{*path}", get(download_named))
         .route("/v1/code/repos/{owner}/{repo}/releases/tags/{*tag}", get(by_tag))
@@ -375,6 +384,7 @@ async fn create(State(code): S, caller: Caller, Path((owner, repo)): Path<(Strin
     };
     let s = seen(&code, &r, &x)?;
     let action = if x.draft { "created" } else { "published" };
+    let told = if x.draft { Vec::new() } else { watchers(&code, &r, x.created_by.as_deref())? };
     let stored = code.db.sql().write(|c| {
         let mut promised = crate::webhooks::Promises::default();
         let n = c.execute(
@@ -384,6 +394,7 @@ async fn create(State(code): S, caller: Caller, Path((owner, repo)): Path<(Strin
         if n == 0 {
             return Ok::<_, Error>(None);
         }
+        tell_watchers(c, &told, &r.id, &x.id, x.created_by.as_deref())?;
         let ev = promise(c, &mut promised, &r.id, &x, &s, action)?;
         Ok(Some((promised, ev)))
     });
@@ -450,6 +461,8 @@ async fn update(State(code): S, caller: Caller, Path((owner, repo, id)): Path<(S
     }
     let s = seen(&code, &r, &before)?;
     let now = code_store::now_ms();
+    let by = code.credit(&caller).map(|c| c.owner_id);
+    let told = if before.draft && p.draft == Some(false) { watchers(&code, &r, by.as_deref())? } else { Vec::new() };
     let written = code.db.sql().write(|c| {
         let mut promised = crate::webhooks::Promises::default();
         let Some(was) = one_in(c, &r.id, &id)? else { return Ok::<_, Error>(None) };
@@ -460,6 +473,9 @@ async fn update(State(code): S, caller: Caller, Path((owner, repo, id)): Path<(S
             params![x.name, x.body, x.draft as i64, x.prerelease as i64, x.published_ms, x.id, r.id],
         )?;
         let action = if was_draft && !x.draft { "published" } else { "edited" };
+        if action == "published" {
+            tell_watchers(c, &told, &r.id, &x.id, by.as_deref())?;
+        }
         let ev = promise(c, &mut promised, &r.id, &x, &s, action)?;
         Ok(Some((promised, ev)))
     });
@@ -626,6 +642,63 @@ async fn generate_notes(State(code): S, caller: Caller, Path((owner, repo)): Pat
         body.push_str(&format!("\n**Full changelog**: {p}...{tag}\n"));
     }
     Ok(Json(json!({ "name": tag, "body": body })))
+}
+
+/// Most watchers one published release tells (the newest to watch first).
+const WATCH_FANOUT: i64 = 1000;
+
+/// Who a release published now tells: the people watching the repo's releases who read it now,
+/// never `by` (who published it). Read before the publishing write.
+fn watchers(code: &Code, r: &crate::model::RepoRow, by: Option<&str>) -> Result<Vec<String>> {
+    let ids: Vec<String> = code.db.sql().query("SELECT owner_id FROM release_watches WHERE repo_id = ? ORDER BY at DESC LIMIT ?", params![r.id, WATCH_FANOUT], |a| a.get(0))?;
+    let mut out = Vec::new();
+    for id in ids {
+        if Some(id.as_str()) != by && code.person_caller(&id)?.is_some_and(|c| Code::can_read(&c, r)) {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+/// Each of `to`'s inbox rows for a release published, in the publishing write.
+fn tell_watchers(c: &code_sql::Conn<'_>, to: &[String], repo: &str, release: &str, by: Option<&str>) -> code_sql::Result<()> {
+    for id in to {
+        crate::inbox::put(c, id, "released", "release", release, repo, by.unwrap_or("roll"), None)?;
+    }
+    Ok(())
+}
+
+/// `GET /releases/watch` → `{watching}`: whether the signed-in caller watches the repo's releases.
+async fn watching(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Value>> {
+    let r = code.readable(&caller, &owner, &repo)?;
+    let on = match crate::inbox::person(&code, &caller)? {
+        Some(me) => !code.db.sql().query("SELECT 1 FROM release_watches WHERE repo_id = ? AND owner_id = ?", params![r.id, me], |a| a.get::<_, i64>(0))?.is_empty(),
+        None => false,
+    };
+    Ok(Json(json!({ "watching": on })))
+}
+
+/// The signed-in person (only a person has an inbox to watch into).
+fn watcher(code: &Code, caller: &Caller) -> Result<String> {
+    crate::inbox::person(code, caller)?.ok_or_else(|| Error::Coded(403, "not_a_person", "only a signed-in person watches a repo's releases".into()))
+}
+
+/// `PUT /releases/watch` → 204: the caller watches the repo's releases (anyone who reads it).
+async fn watch(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<StatusCode> {
+    let r = code.readable(&caller, &owner, &repo)?;
+    let me = watcher(&code, &caller)?;
+    code.db.sql().write(|c| {
+        Ok::<_, Error>(c.execute("INSERT INTO release_watches (owner_id, repo_id, at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING", params![me, r.id, code_store::now_ms()])?)
+    })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /releases/watch` → 204: no longer.
+async fn unwatch(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<StatusCode> {
+    let r = code.readable(&caller, &owner, &repo)?;
+    let me = watcher(&code, &caller)?;
+    code.db.sql().write(|c| Ok::<_, Error>(c.execute("DELETE FROM release_watches WHERE repo_id = ? AND owner_id = ?", params![r.id, me])?))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// The largest file a release holds (GitHub's is 2 GiB).

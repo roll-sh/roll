@@ -1702,13 +1702,37 @@ release, who made each, and first-time contributors. roll's form left the notes 
   looks back at most 1,000 changesets and says so when it stops short. Nothing is stored.
 - The form's Generate notes button puts them after whatever is written already.
 
+## Watching a repo's releases (#2610)
+
+GitHub's Watch → Releases puts each new release of a repo in your notifications, the way people
+follow a tool they depend on. roll had nothing that told anyone of a release.
+
+- Watch releases on a repo's Releases page (anyone signed in who reads it). Each release
+  published (made so, or a draft published) writes a `released` row to each watcher's inbox, in
+  the publishing write, never to whoever published it; a watcher who no longer reads the repo
+  gets none. The newest 1,000 watchers are told.
+- The inbox shows a release by its tag, opens its page, and has a Releases filter. A release row
+  has no mute: unwatching is that.
+
+## Subscribing to a pull request or issue (#2617)
+
+GitHub's sidebar lets anyone Subscribe to a thread they haven't taken part in. roll's only had
+Mute: to follow a pull request you had to comment on it.
+
+- A pull request's and an issue's Notifications are three choices: Participating (the default:
+  mentions, replies where you took part, what happens to it), All activity (subscribed: every
+  comment there, and its landing or closing), Mentions only (muted). Subscribing unmutes and
+  muting unsubscribes.
+- `PUT|DELETE …/subscription`, and `GET …/mute` answers `subscribed` too. A subscriber hears of a
+  comment after the conversation's people, within the same 100, and of a pull request landing or
+  closing as `subscribed` ("A pull request you subscribe to landed").
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The fourteenth review's rest**, most harmful first:
-   - Completeness: subscribing to a thread, watching a
-     repo's releases; MCP tools for files; replacing or renaming a file.
+   - Completeness: MCP tools for files; replacing or renaming a file.
 2. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
    - Completeness: a tag picker; the inbox live while it's open (it
