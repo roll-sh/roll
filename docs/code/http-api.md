@@ -2219,6 +2219,11 @@ POST   /v1/code/agents/{owner}/sandboxes/{id}/start → Sandbox   desired "runni
        409 while it's being deleted
 POST   /v1/code/agents/{owner}/sandboxes/{id}/stop  → Sandbox   desired "stopped" (billed from then at its stopped
        rate, for keeping its disk, if anything; a command to it starts it again)
+POST   /v1/code/agents/{owner}/sandboxes/{id}/update → Sandbox   no body. Use the server's current image.
+       A running sandbox restarts. An asleep one loses its memory snapshot and stays asleep until it wakes.
+       Home, disk volumes and machine id stay. The writable root, /tmp and VM scratch disk are lost.
+       Already current is a no-op. 404 unknown, 409 changing state or unsupported,
+       503 unavailable. Only an owner or admin can request this (agents:admin for scoped access).
 DELETE /v1/code/agents/{owner}/sandboxes/{id} → 204 the backend deleted it and its data, and its machine is
        revoked (machine_removed); 202 Sandbox ("deleting") while the backend is still at it (retried).
        Removing a sandbox's machine (DELETE …/machines/{machine}, or `roll agent logout` in it) deletes the
@@ -2233,6 +2238,9 @@ GET    /v1/code/agents/{owner}/sandboxes/usage?month=YYYY-MM (default: this UTC 
 
 Sandbox = {id /* sbx_… */, name, machine /* mch_… */, size: Size, hourly?: SandboxPrice /* as of the last look */,
            status: "creating" | "starting" | "running" | "stopped" | "failed" | "deleting" /* = Machine.sandbox.status */,
+           update_available: boolean /* the last reported image differs from the configured one */,
+           image_pending: boolean /* the host has yet to boot the requested image */,
+           image_failed: boolean /* the host fell back to the previous image. Update retries */,
            desired: "running" | "stopped" | "asleep" | "deleted" /* asleep: the reconciler stopped it while idle */,
            stopped_reason?: "idle" | "owner" /* while stopped: asleep, or the owner's stop */,
            error?: string /* what went wrong last, in roll's words (the host's own go to the server's log) */,
@@ -2256,6 +2264,12 @@ SandboxPrice = {running: {price_usd /* an hour running */},
                 stopped: {price_usd} /* an hour stopped or asleep: keeping its disk, or 0 */}
                /* dollars to the micro-dollar; unset for one look after an upgrade from roll's own prices */
 ```
+
+A stopped sandbox automatically takes the current image before its next cold start, including a start
+triggered by a command. An ordinary wake keeps its checkpoint and image. Only an explicit update
+discards saved memory to change images. The update route returns 200 when accepted. A pending
+image can wait for the next start or for a host upgrade. A failed pull leaves the sandbox on its
+old image with `image_failed` and `update_available` true. Image names and digests stay on the server.
 
 A `failed` sandbox stays until it's deleted (a refused create isn't tried again). One that stopped on
 its own while it should run is started again. A running one goes to sleep (desired "asleep", status
