@@ -1095,6 +1095,15 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
         }
         return Err(denied(p, CHANGE, None));
     }
+    // An async search's status: its cluster action, or a role that lets its holder submit an
+    // async search on some index (`read`, `all`, or the submit action itself), as Elasticsearch
+    // 9.5.5 lets in. Whose status the caller then reads is the handler's
+    // (`async_results::get_for_status`). An OpenSearch-flavor cluster has no such API.
+    if ctx.api.name() == "async_search.status" {
+        const STATUS: &str = crate::xpack::async_results::STATUS_ACTION;
+        const SUBMIT: &str = "indices:data/read/async_search/submit";
+        return if eff.allows_cluster(STATUS) || eff.allows_index_action(SUBMIT) { Ok(None) } else { Err(denied(p, STATUS, None)) };
+    }
     if p.os().is_some() {
         // A scroll's next page and its clearing are the plugin's cluster actions
         // (`isClusterPerm`): a role's index permissions don't grant them. A linked cluster's
