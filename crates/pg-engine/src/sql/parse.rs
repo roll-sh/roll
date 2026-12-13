@@ -163,6 +163,17 @@ fn parse_pieces(sql: &str) -> Option<super::literals::Stmts> {
 /// `parse`, through the query's template when it has literals (`literals`); a string of
 /// several statements, through each statement's (`parse_pieces`).
 fn parse_templated(sql: &str) -> Result<super::literals::Stmts> {
+    use super::literals::{NoScan, Stmts};
+    // (The one scan a query of one statement had before tells which it is: a templated
+    // statement, or one without a literal, a pipelined Parse's, is never looked at a second
+    // time for a `;`. That look cost a pipelined point select 130 to 220 instructions.)
+    let mut why = NoScan::Refused;
+    let sc = super::literals::scan_why(sql, &mut why);
+    match (sc, why) {
+        (Some(sc), _) => return parse_scanned_one(sql, sc),
+        (None, NoScan::Plain) => return parse(sql).map(Stmts::Trees),
+        (None, _) => {}
+    }
     if let Some(pieces) = parse_pieces(sql) {
         // (Debug builds: the statements read one at a time are the parser's of the string.)
         #[cfg(debug_assertions)]
@@ -174,15 +185,21 @@ fn parse_templated(sql: &str) -> Result<super::literals::Stmts> {
         }
         return Ok(pieces);
     }
-    parse_one(sql)
+    parse(sql).map(Stmts::Trees)
 }
 
-/// `parse_templated` of a string read as it is.
+/// `parse_templated` of a string read as it is: one of a query string's statements.
 fn parse_one(sql: &str) -> Result<super::literals::Stmts> {
     use super::literals::Stmts;
-    let Some(sc) = super::literals::scan(sql) else {
-        return parse(sql).map(Stmts::Trees);
-    };
+    match super::literals::scan(sql) {
+        Some(sc) => parse_scanned_one(sql, sc),
+        None => parse(sql).map(Stmts::Trees),
+    }
+}
+
+/// `sql`, one statement whose literals `sc` holds, through its template.
+fn parse_scanned_one(sql: &str, sc: super::literals::Scan) -> Result<super::literals::Stmts> {
+    use super::literals::Stmts;
     let r = super::literals::parse(sql, sc, || parse_opts(sql, 0));
     // (Debug builds: the tree the template makes is the parser's.)
     #[cfg(debug_assertions)]
@@ -581,7 +598,7 @@ mod tests {
         for sql in ["SELECT 1; SELEC 2", "SELECT 1 FRM t; SELECT 2", "SELECT 1; SELECT (2; SELECT 3"] {
             assert!(parse_pieces(sql).is_none(), "{sql:?}");
             let (e, w) = (parse_live(sql).unwrap_err(), parse_uncached(sql, 0).unwrap_err());
-            assert_eq!((e.message, e.position), (w.message, w.position), "{sql:?}");
+            assert_eq!((&e.message, e.position), (&w.message, w.position), "{sql:?}");
         }
     }
 

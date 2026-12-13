@@ -115,6 +115,24 @@ fn quote_follows(s: &[u8], mut i: usize) -> bool {
 /// anything the template doesn't handle (dollar quotes, escape / bit / Unicode strings,
 /// exponents, non-decimal or underscored numbers, several statements).
 pub fn scan(sql: &str) -> Option<Scan> {
+    scan_why(sql, &mut NoScan::Refused)
+}
+
+/// Why `scan` gave nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoScan {
+    /// One statement, read to its end, with no literal.
+    Plain,
+    /// Something after its first statement's `;`.
+    More,
+    /// Given up before either was known.
+    Refused,
+}
+
+/// `scan`, with why it gave nothing in `why` (a string that may hold several statements, `More`
+/// or `Refused`, is one `split` reads; one that is `Plain` needs no second look).
+pub fn scan_why(sql: &str, why: &mut NoScan) -> Option<Scan> {
+    *why = NoScan::Refused;
     let s = sql.as_bytes();
     // (The class bytes stand for literals only: a text with such a byte of its own isn't
     // templated.)
@@ -133,6 +151,7 @@ pub fn scan(sql: &str) -> Option<Scan> {
         let b = s[i];
         let start = i;
         if ended && !b.is_ascii_whitespace() {
+            *why = NoScan::More;
             return None;
         }
         match b {
@@ -227,6 +246,7 @@ pub fn scan(sql: &str) -> Option<Scan> {
         }
     }
     if lits.is_empty() {
+        *why = NoScan::Plain;
         return None;
     }
     key.extend_from_slice(&s[copied..]);
@@ -247,9 +267,7 @@ pub fn scan(sql: &str) -> Option<Scan> {
 /// the parser's to say (`parse::parse_pieces`): a `BEGIN ATOMIC` body's statements are not.
 pub fn split(sql: &str) -> Option<Vec<std::ops::Range<usize>>> {
     let s = sql.as_bytes();
-    // (One statement with its `;`, or none at all: nothing to read. Asked of every query
-    // string and every Parse: a byte at a time it cost a pipelined point select 219
-    // instructions.)
+    // (One statement with its `;`, or none at all: nothing to read.)
     let first = memchr::memchr(b';', s)?;
     if s.len() > MAX_SPLIT || s[first + 1..].iter().all(u8::is_ascii_whitespace) {
         return None;
