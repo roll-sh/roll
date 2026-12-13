@@ -2019,6 +2019,9 @@ on the watchdog's machine, are folded in):
   other write after it; compatibility.md lists the rules;
   `fairness.rs::a_dropped_bulk_completes_and_gives_everything_back`,
   `::a_dropped_doc_write_completes_and_gives_everything_back`);
+- a role with cluster `monitor` reads anyone's async status in Elasticsearch
+  (`GET _sql/async/status/{id}`, `_eql/search/status/{id}`, `_async_search/status/{id}` → 200);
+  roll answers 404 to anyone but the opener (review 1 of #2574);
 - what roll streams into search (#2063, gap 11) leaves: grants narrowed to one topic once roll
   streams names topics as resources; reads metered to the stream's owner (waking a sleeping
   cluster, the `search_link_stream` tool and the fleet and rolld tests are built);

@@ -4,7 +4,17 @@ import { noticeFailed } from "@/lib/notice";
 
 /** The file name the server gave (`Content-Disposition`), else the URL's last part. */
 function fileName(res: Response, url: string): string {
-  const named = /filename="?([^";]+)"?/i.exec(res.headers.get("content-disposition") ?? "")?.[1];
+  const cd = res.headers.get("content-disposition") ?? "";
+  // The UTF-8 name first (RFC 6266's `filename*`), then the plain one.
+  const utf8 = /filename\*=UTF-8''([^;]+)/i.exec(cd)?.[1];
+  if (utf8) {
+    try {
+      return decodeURIComponent(utf8);
+    } catch {
+      // A malformed one: the plain name below.
+    }
+  }
+  const named = /filename="?([^";]+)"?/i.exec(cd)?.[1];
   return named ?? decodeURIComponent(new URL(url).pathname.split("/").pop() ?? "download");
 }
 

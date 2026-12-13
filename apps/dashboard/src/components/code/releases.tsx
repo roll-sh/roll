@@ -43,6 +43,8 @@ export function ReleaseCard({
   onChanged: (r: Release | null) => void;
 }) {
   const [mode, setMode] = useState<"view" | "edit" | "delete">("view");
+  // A file asked about before it goes (GitHub's): its id while the question is open.
+  const [dropping, setDropping] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const act = async (f: () => Promise<Release | null>) => {
@@ -135,11 +137,27 @@ export function ReleaseCard({
                   <span className="ml-auto shrink-0 font-mono text-[11.5px] text-subtle tabular-nums">
                     {formatBytes(a.size)} · {a.downloads} {a.downloads === 1 ? "download" : "downloads"}
                   </span>
-                  {writer && (
-                    <button type="button" aria-label={`Delete ${a.name}`} title="Delete" disabled={busy} onClick={() => void act(async () => (await releasesApi.removeAsset(repo, r.id, a.id), r))} className="grid size-6 shrink-0 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg">
-                      <X className="size-3.5" strokeWidth={1.5} />
-                    </button>
-                  )}
+                  {writer &&
+                    (dropping === a.id ? (
+                      <span className="flex shrink-0 items-center gap-1.5 text-[12px]">
+                        <span className="text-muted">Delete it?</span>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void act(async () => (await releasesApi.removeAsset(repo, r.id, a.id), setDropping(null), r))}
+                          className="inline-flex h-6 items-center rounded-md px-2 text-danger hover:bg-danger/10"
+                        >
+                          Delete
+                        </button>
+                        <button type="button" onClick={() => setDropping(null)} className="inline-flex h-6 items-center rounded-md px-2 text-muted hover:text-fg">
+                          Keep
+                        </button>
+                      </span>
+                    ) : (
+                      <button type="button" aria-label={`Delete ${a.name}`} title="Delete" disabled={busy} onClick={() => setDropping(a.id)} className="grid size-6 shrink-0 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg">
+                        <X className="size-3.5" strokeWidth={1.5} />
+                      </button>
+                    ))}
                 </li>
               ))}
             </ul>

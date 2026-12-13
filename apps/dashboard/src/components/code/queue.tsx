@@ -1,7 +1,7 @@
 import { ArrowUpToLine, CircleX, GitMerge, Pause, Play, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
-import { formatCount } from "@/lib/redis-api";
+import { formatCount } from "@/lib/format-count";
 import { codeApi, type CodeInfo, type Queue, type QueueEntry, type Repo } from "@/lib/code-api";
 import { shortId } from "@/lib/code-names";
 import { batchSegments, canWrite, formatWait, queueBusy, queueHeadline, queueLanes, waitSeconds } from "@/lib/queue";

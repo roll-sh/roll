@@ -4352,6 +4352,43 @@
         "x-roll-action": "delete"
       }
     },
+    "/v1/apps/services/{id}/environments/{env}/function": {
+      "get": {
+        "description": "Answers `{files: {path, text}[], deployment: string | null}`: a function's files as the environment's newest upload has them (one still building, else the newest that built; none before its first), for the dashboard's editor, which saves by uploading them to `…/deploys`; 400 for a service that isn't a function.",
+        "operationId": "getServicesIdEnvironmentsEnvFunction",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`{files: {path, text}[], deployment: string | null}`: a function's files as the environment's newest upload has them (one still building, else the newest that built; none before its first), for the dashboard's editor, which saves by uploading them to `…/deploys`; 400 for a service that isn't a function"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get function",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "read"
+      }
+    },
     "/v1/apps/services/{id}/environments/{env}/hook": {
       "delete": {
         "description": "Answers 204.",

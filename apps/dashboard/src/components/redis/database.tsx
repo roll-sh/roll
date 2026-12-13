@@ -7,20 +7,8 @@ import { useCallback, useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { formatBytes, formatUsd } from "@/lib/roll-api";
 
-import {
-  formatCount,
-  formatDuration,
-  formatElapsed,
-  formatMb,
-  maskRedisUrl,
-  maskToken,
-  redisApi,
-  type RedisDb,
-  type RedisInfo,
-  type RedisReplica,
-  type RedisSettings,
-  type RedisUsage,
-} from "@/lib/redis-api";
+import { formatDuration, formatElapsed, formatMb, maskRedisUrl, maskToken, redisApi, type RedisDb, type RedisInfo, type RedisReplica, type RedisSettings, type RedisUsage } from "@/lib/redis-api";
+import { formatCount } from "@/lib/format-count";
 import { AppShell } from "../app-shell";
 import {
   ago,

@@ -358,11 +358,19 @@ image_expiring() {
 # counts nodes: no node is added or taken away from the swap's start to the watch's end.
 SCALING_HELD=0
 hold_scaling() {
-  local on=$1
-  aws application-autoscaling register-scalable-target --service-namespace ecs --scalable-dimension ecs:service:DesiredCount \
-    --resource-id "service/$CLUSTER/$SERVICE" \
-    --suspended-state "DynamicScalingInSuspended=$on,DynamicScalingOutSuspended=$on,ScheduledScalingSuspended=$on" >/dev/null || return 1
-  if [ "$on" = true ]; then SCALING_HELD=1; else SCALING_HELD=0; fi
+  local on=$1 try
+  # "ConcurrentUpdateException: You already have a pending update": an update a moment before
+  # (bfc2822aa's rollback, 2026-12-12) is still applying. Three tries, 5 s apart.
+  for try in 1 2 3; do
+    if aws application-autoscaling register-scalable-target --service-namespace ecs --scalable-dimension ecs:service:DesiredCount \
+      --resource-id "service/$CLUSTER/$SERVICE" \
+      --suspended-state "DynamicScalingInSuspended=$on,DynamicScalingOutSuspended=$on,ScheduledScalingSuspended=$on" >/dev/null; then
+      if [ "$on" = true ]; then SCALING_HELD=1; else SCALING_HELD=0; fi
+      return 0
+    fi
+    (( try < 3 )) && sleep 5
+  done
+  return 1
 }
 
 # Lets scaling go, if a deploy (this one, or one that died) held it.
@@ -1281,6 +1289,18 @@ errors_by_product() {
     jq -r '.MetricDataResults[] | select(any(.Values[]; . > 0)) | "  \(.Label): \([.Values[]] | add) in \([.Values[] | select(. > 0)] | length) minute(s), last at \(.Timestamps[[.Values[]] | to_entries | map(select(.value > 0)) | last.key][0:16])"'
 }
 
+# The products whose p99 time to the response head (the latency alarm's metric) passed
+# LATENCY_P99_MS (the stack's LatencyP99Ms, 2000) in a minute since epoch $1, with those minutes:
+# which product a latency alarm is (bfc2822aa's, 2026-12-12, didn't say).
+latency_by_product() {
+  local queries
+  queries='[{"Id":"l","Expression":"SEARCH('"'"'{RollCloud,product} MetricName=\"Latency\"'"'"', '"'"'p99'"'"', 60)","Period":60,"ReturnData":true}]'
+  aws cloudwatch get-metric-data --metric-data-queries "$queries" \
+    --start-time "$(iso "$1")" --end-time "$(iso "$(date -u +%s)")" --scan-by TimestampAscending --output json |
+    jq -r --argjson max "${LATENCY_P99_MS:-2000}" '.MetricDataResults[] | [range(0; .Values | length) as $i | {t: .Timestamps[$i], v: .Values[$i]} | select(.v > $max)] as $over
+      | select($over | length > 0) | "  \(.Label): \($over | map("\(.t[11:16]) \(.v | floor) ms") | join(", "))"'
+}
+
 # Every series a CloudWatch SEARCH $1 finds, summed (or $2: Average, Maximum…) over 5 minutes
 # since epoch $3: one line per series and hour, oldest first, a value per 5 minutes.
 series() {
@@ -1362,6 +1382,8 @@ explain() {
   breaches "$since"
   log "5xx by product:"
   errors_by_product "$since"
+  log "p99 latency by product (minutes over ${LATENCY_P99_MS:-2000} ms):"
+  latency_by_product "$since"
   log "resets and load balancer hosts (per 5 minutes):"
   resets "$since"
   log "service events:"

@@ -37,10 +37,11 @@ import { onDemand, useWarm } from "../on-demand";
 import { absent, clock, DeployBadge, deployLabel, message, RunnerError, since, StateBadge, SureButton, until, useRunner, type Runner } from "./shared";
 import { RedeployBanner, VariablesTab } from "./variables";
 
-export const SERVICE_TABS = ["deployments", "data", "logs", "metrics", "events", "variables", "jobs", "shell", "domains", "usage", "settings"] as const;
+export const SERVICE_TABS = ["code", "deployments", "data", "logs", "metrics", "events", "variables", "jobs", "shell", "domains", "usage", "settings"] as const;
 export type ServiceTab = (typeof SERVICE_TABS)[number];
 
 const TAB_LABEL: Record<ServiceTab, string> = {
+  code: "Code",
   deployments: "Deployments",
   data: "Data",
   logs: "Logs",
@@ -470,8 +471,9 @@ const RuntimeLogs = onDemand(() => import("./logs").then((m) => m.RuntimeLogs));
 const SettingsTab = onDemand(() => import("./settings").then((m) => m.SettingsTab));
 const UsageTab = onDemand(() => import("./usage").then((m) => m.UsageTab));
 const EventsTab = onDemand(() => import("./activity").then((m) => m.EventsTab));
+const FunctionCode = onDemand(() => import("./function-code").then((m) => m.FunctionCode));
 const DataTab = onDemand(() => import("./data").then((m) => m.DataTab));
-const TAB_CODE = [JobsTab, ShellTab, FormsPanel, RuntimeLogs, SettingsTab, UsageTab, EventsTab, DataTab];
+const TAB_CODE = [FunctionCode, JobsTab, ShellTab, FormsPanel, RuntimeLogs, SettingsTab, UsageTab, EventsTab, DataTab];
 
 export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBack }: { id: string; env?: string; tab?: string; logQuery?: string; logBack?: string }) {
   const navigate = useNavigate();
@@ -582,6 +584,8 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
 
   const redeploy = () => runner.run("redeploy", () => appsApi.redeploy(service.id, envName));
   const upload = service.source.kind === "upload";
+  // A function from the dashboard: its files on the Code tab, each save a deploy.
+  const isFunction = service.source.kind === "upload" && !!service.source.function;
   // What a crash's "Roll back" goes to: the newest deployment that was live before this one.
   const previous = data.deploys?.find((d) => d.status === "inactive" && d.id !== env?.active?.id && d.image && !d.pruned_at) ?? null;
   const busy = runner.busy !== null;
@@ -618,7 +622,11 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
           <SureButton className={`${btn} shrink-0`} disabled={busy || !env?.active} sure="Sure? Restart" onSure={() => runner.run("restart", () => appsApi.restart(service.id, envName))} title="Replace the instances with fresh ones">
             <RotateCw className="size-3.5" /> <span className="max-sm:sr-only">Restart</span>
           </SureButton>
-          {upload && !env?.active ? (
+          {isFunction && !env?.active ? (
+            <button className={`${primary} !py-1 !text-[12px]`} disabled={busy} onClick={() => go({ tab: "code" })} title="Edit its files and save: each save deploys">
+              <Rocket className="size-3.5" /> Edit the code
+            </button>
+          ) : upload && !env?.active ? (
             // Nothing to redeploy yet: its first deploy is a folder (or `roll up`).
             <button className={`${primary} !py-1 !text-[12px]`} disabled={busy} onClick={() => go({ tab: "deployments" })} title="Drop a folder on Deployments, or run roll up in its directory">
               <Rocket className="size-3.5" /> Deploy a folder
@@ -860,7 +868,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
       {tab !== "deployments" && <DeployStrip latest={data.deploys?.[0] ?? null} live={env?.active?.id ?? null} onOpen={() => go({ tab: "deployments" })} />}
 
       <nav className="mt-6 flex gap-1 overflow-x-auto scroll-fade-x border-b border-line [scrollbar-width:none]" aria-label="Service">
-        {SERVICE_TABS.filter((t) => t !== "data" || service.template).map((t) => (
+        {SERVICE_TABS.filter((t) => (t !== "code" || isFunction) && (t !== "data" || service.template)).map((t) => (
           <button
             key={t}
             onClick={() => go({ tab: t })}
@@ -890,7 +898,9 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
             </p>
           ) : tab === "deployments" && data.deploysError ? (
             <LoadError what="deployments" error={data.deploysError} onRetry={refresh} className="" />
-          ) : tab === "deployments" ? (
+          ) : tab === "code" && isFunction ? (
+            <FunctionCode service={service.id} env={envName} latest={data.deploys?.[0] ?? null} onSaved={refresh} />
+          ) : tab === "deployments" || tab === "code" ? (
             <Deployments service={service.id} name={service.name} env={env!} deploys={data.deploys} runner={runner} own={service.run.type === "web" && !(service.run.volume && !service.run.volume.shared)} upload={service.source.kind === "upload"} explains={service.source.kind === "repo"} />
           ) : tab === "data" ? (
             service.template ? <DataTab service={service.id} env={envName} template={service.template} /> : <p className="text-[13px] text-muted">Only a database made from a template has a Data tab: its rows are its own app's to show.</p>
