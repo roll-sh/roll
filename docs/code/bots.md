@@ -57,7 +57,7 @@ You talk to it where you work:
 - `@rev can you fix the flaky test?` in a change or an issue,
 - **Delegate** on an issue,
 - **Request review** from it,
-- a chat in the agents popup,
+- a chat in the agents page,
 - the command palette, a schedule, a webhook, or Slack and Discord.
 
 It answers in under two seconds with an acknowledgement. Then it keeps one comment up to date
@@ -2422,7 +2422,7 @@ There's no tool for these routes, and each gets a line in `no-tool.txt` saying w
 The public pages (a bot's profile, the Bots tab, comments on changes and issues) follow the
 dashboard's rules: monochrome, hairlines, flat panels, accent only for busy and active states.
 What floats is `pop`. The agents surface and the dashboard's frame (the sidebar's Bots section,
-the teammate panel and its expanded pages under `/dashboard/bots/…`, the agents popup) follow
+the teammate panel and its expanded pages under `/dashboard/bots/…`, the agents page) follow
 `docs/code/agents-design.md`.
 
 Everywhere:
@@ -2660,7 +2660,7 @@ below Projects; the phone's drawer has it too)
 - The header has:
   - the avatar at 64px, the name (600, `-0.04em`), `@owner/handle`, "bot" and the role,
   - a line: "Made by @ana · runs on its own sandbox · claude-opus-5-5",
-  - for writers in its repos, **Ask @rev**, which opens a chat in the agents popup.
+  - for writers in its repos, **Ask @rev**, which opens a chat in the agents page.
 - Its body is activity: public sessions newest first, each a row with the subject, the state
   glyph, the verb in the past tense ("opened !214", "reviewed !209", "fixed `test` on !201")
   and a mono relative time. The calendar is `components/owner/profile-calendar.tsx`, coloured

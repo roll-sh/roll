@@ -231,7 +231,7 @@ An account whose token the old machine renews in the seconds of a move may need 
 
 Clicking the gateway card on the canvas opens its popup (`components/agents/gateway/popup.tsx`);
 the card itself stays small. The popup is the whole window's: portaled to the page's body, its scrim
-over the dashboard's sidebar and header and the agents popup alike, sized to the viewport. Its header says what it is and where it runs (state, computer,
+over the dashboard's sidebar and header and the agents page alike, sized to the viewport. Its header says what it is and where it runs (state, computer,
 accounts, machines and keys, Public), with Move to…, the card's "…" (`gatewayEntries`) and close.
 A nav on the left picks one pane, and its foot says THE NOTICE once: requests go out from the
 gateway's computer.

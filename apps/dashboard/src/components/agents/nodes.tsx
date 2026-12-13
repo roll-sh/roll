@@ -4,7 +4,7 @@ import { useToolsArmed } from "./card-tools";
 import { cloneLabel, coming, isBusy, isRunning, machineState, osName, reachable, type Machine, type Node, type Project, type ProviderInfo, type Request, type Run, type Thread } from "@/lib/agents-api";
 import { newestRuns, projectStats, type ProjectStats } from "@/lib/agents-graph";
 import { providersFor, waitingOnYou, type AgentsData } from "@/lib/agents-store";
-import { hideAgents, setAgentsView } from "@/lib/agents-surface";
+import { setAgentsView } from "@/lib/agents-surface";
 import { btn } from "../ui";
 import { AutomationChip, useThreadOrigin } from "./automations/chip";
 import { ChangeChip, changeStatusLabel, WorkChip } from "./change";
@@ -412,7 +412,6 @@ export function ProjectNode({ project, machine }: { project: Project; machine: M
         <Link
           data-nodrag
           href={`/dashboard/projects/${home.id}`}
-          onClick={() => hideAgents()}
           title={`Open ${home.name}'s page`}
           className="mx-3 -mt-1 mb-2.5 flex w-fit max-w-[calc(100%-1.5rem)] items-center gap-1.5 rounded-md text-[11.5px] text-muted transition-colors hover:text-fg"
         >

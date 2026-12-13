@@ -49,7 +49,7 @@ Monorepo for roll, serverless infrastructure. Use pnpm for the web side (`apps/*
   highlight and a soft deep shadow, arriving from its trigger with `pop-in`. Never a floating panel
   in `bg-panel` with a plain border: over a panel it reads as part of it. Rows inside one hover
   with `bg-fg/[0.06]`, not `bg-panel-2` (that's the surface's own colour).
-- **Exception: the agents surface and the dashboard's frame** (popup, `/dashboard/agents`, desktop
+- **Exception: the agents surface and the dashboard's frame** (`/dashboard/agents`, desktop
   Agents window; the dashboard shell, its projects sidebar and Bots section, the teammate panel and the project canvas). At the user's
   request they have layered surfaces, soft shadows on floating things, glass popovers and
   Linear-style weights. Their rules are in `docs/code/agents-design.md`. Everything else above still
@@ -571,8 +571,8 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     orchestrator MCP, the relay link, and the providers in `provider/{codex,claude,acp}`).
     `crates/code-control/src/agents/` is the relay and `/v1/code/agents` (machines, device login,
     the mirror, SSE, commands, grants, sandboxes, shares). `apps/dashboard` has them as a
-    row in the sidebar's nav on every page, opening as a popup (canvas, conversations, new agent;
-    no page of their own in the shell), and filling the window at `/dashboard/agents`; `apps/desktop` is the Electron shell (roll in its
+    row in the sidebar's nav on every page. The canvas, conversations, settings, launcher and
+    automations have paths under `/dashboard/agents` in the dashboard shell. `apps/desktop` is the Electron shell (roll in its
     main window, the agents in an Agents window).
   - The daemon owns the truth for its machine; the relay only mirrors full records (upserts keyed
     by id, newest `seq` wins) and forwards commands. Never make the relay decide thread state.

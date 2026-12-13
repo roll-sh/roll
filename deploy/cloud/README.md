@@ -68,6 +68,17 @@
   until set. The fleet rolled onto `roll-cloud:480` with no canary, 3/3 healthy, every alarm OK.
   With the new alarm the preflight turns zone rebalancing back on (#1815), and deploys no longer
   wait out instances without a node or settle the canary first.
+- **Swaps leave the system database no room** (2026-12-13, 82791e48b, after be099b2b4: the same
+  failure twice). The swap went out (09:00 UTC); at 09:02 one node failed its health checks
+  without logging a warning (code's p99 183 s at 09:03), ECS started a replacement, the watch saw a
+  node gone and swapped back, and the build before couldn't start on a node (`exited with 1 before
+  it served`). `diagnose`'s node warnings (#2625) say why that start failed: the replacement got
+  `postgres 53300: remaining connection slots are reserved` (09:05:33). Each rolld process may hold
+  `SystemDbConnections` (7); a swap runs two per node, so three nodes hold 42, the whole budget (50
+  less the superuser reserve and PlanetScale's own), and a replacement or a fourth node goes over.
+  Room needs the user: `SystemDbConnections=6` (its minimum, a stack update: 36 during a swap,
+  room for one more process) or a larger `max_connections` at PlanetScale. Why the node went unhealthy first is roll code's to find (requests forwarded to its
+  owner for repo_3pcmtpfrkyc30t, the large repository of 2026-12-11, filled the other nodes' logs).
 - **A node unhealthy after a swap** (2026-12-13, be099b2b4, issue #2620). It changed only roll
   apps (#2613; apps isn't among roll.sh's products), swapped (08:10 UTC), and then one node failed
   its health checks (healthy-nodes 2 of 3 from 08:11, code's p99 30 s at 08:14): ECS started a
