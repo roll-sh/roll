@@ -23,8 +23,8 @@ FROM a360_pp ORDER BY id LIMIT 10;
 SELECT count(*), md5(string_agg(v || ':' || rk || ':' || id || ':' || s || ':' || k, ',' ORDER BY id))
 FROM (SELECT v, rank() OVER (PARTITION BY w ORDER BY k, id) rk, id, sum(id) OVER (PARTITION BY w ORDER BY k, id) s, k FROM a360_pp) t;
 
--- a narrow table (a window's row of 5 values: under three times a 2- or 3-column output, so these move in place;
--- a360_pp's rows of 13 are too wide for its 3-column outputs): every order of id, r, k, and in memory and on tape
+-- a narrow table (a360_pp's rows of 13 are too wide for its 3-column outputs to move in place): every order of
+-- id, r, k, in memory and on tape
 CREATE TABLE a360_pq (id int, k int, t text, f float8) WITH (autovacuum_enabled = off);
 INSERT INTO a360_pq SELECT i, i % 40, 'v' || i, i / 3.0 FROM generate_series(1, 4000) i;
 ANALYZE a360_pq;

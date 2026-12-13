@@ -1,0 +1,563 @@
+> CREATE TABLE a362_sm (id int, k int, t text, v varchar(12), b bytea, c bpchar, u text COLLATE "en-x-icu", nd text, f float8)
+-- CREATE TABLE
+
+> INSERT INTO a362_sm SELECT i, i % 40, 'k' || (i * 7919 % 9973), 'v' || (i % 50), convert_to('b' || (i % 97), 'UTF8'),
+>   CASE (i / 40) % 3 WHEN 0 THEN 'ab  ' WHEN 1 THEN 'ab' ELSE 'zz' END,
+>   (ARRAY['apple', 'Banana', 'cherry', 'Zed', 'a', 'B'])[1 + (i / 40) % 6],
+>   (ARRAY['abc', 'ABC', 'Abc', 'abd'])[1 + (i / 40) % 4], CASE WHEN i % 500 = 0 THEN float8 '-0' WHEN i % 499 = 0 THEN 0 ELSE i END
+>   FROM generate_series(1, 4000) i
+-- INSERT 0 4000
+
+> ANALYZE a362_sm
+-- ANALYZE
+
+> SET enable_hashagg = off
+-- SET
+
+> SELECT k, min(t), max(t) FROM a362_sm GROUP BY k
+k:int4 | min:text | max:text
+0 | k1283 | k9942
+1 | k1136 | k9795
+10 | k1189 | k9848
+11 | k1011 | k9670
+12 | k1333 | k9961
+13 | k1186 | k9845
+14 | k101 | k9698
+15 | k1361 | k9958
+16 | k1183 | k9873
+17 | k1036 | k98
+18 | k1013 | k9955
+19 | k1211 | k9870
+2 | k1020 | k989
+20 | k1064 | k9723
+21 | k10 | k9952
+22 | k1208 | k9898
+23 | k1061 | k9720
+24 | k1007 | k9949
+25 | k1236 | k9895
+26 | k1089 | k9748
+27 | k1004 | k9946
+28 | k1233 | k9923
+29 | k1086 | k9745
+3 | k1311 | k9970
+30 | k1 | k970
+31 | k1261 | k9920
+32 | k1114 | k9773
+33 | k1029 | k998
+34 | k1258 | k9948
+35 | k1111 | k9770
+36 | k1026 | k9968
+37 | k1286 | k9945
+38 | k1139 | k9798
+39 | k1023 | k992
+4 | k1164 | k9823
+5 | k1017 | k986
+6 | k1308 | k9967
+7 | k1161 | k9820
+8 | k1014 | k9673
+9 | k1336 | k9964
+-- SELECT 40
+
+> SELECT k, max(v), min(v), min(b), max(b), count(*) FROM a362_sm GROUP BY k
+k:int4 | max:text | min:text | min:bytea | max:bytea | count:int8
+0 | v40 | v0 | \x6230 | \x623936 | 100
+1 | v41 | v1 | \x6230 | \x623936 | 100
+10 | v40 | v0 | \x6230 | \x623936 | 100
+11 | v41 | v1 | \x6230 | \x623936 | 100
+12 | v42 | v12 | \x6230 | \x623936 | 100
+13 | v43 | v13 | \x6230 | \x623936 | 100
+14 | v44 | v14 | \x6230 | \x623936 | 100
+15 | v5 | v15 | \x6230 | \x623936 | 100
+16 | v6 | v16 | \x6230 | \x623936 | 100
+17 | v7 | v17 | \x6230 | \x623936 | 100
+18 | v8 | v18 | \x6230 | \x623936 | 100
+19 | v9 | v19 | \x6230 | \x623936 | 100
+2 | v42 | v12 | \x6230 | \x623936 | 100
+20 | v40 | v0 | \x6230 | \x623936 | 100
+21 | v41 | v1 | \x6230 | \x623936 | 100
+22 | v42 | v12 | \x6230 | \x623936 | 100
+23 | v43 | v13 | \x6230 | \x623936 | 100
+24 | v44 | v14 | \x6230 | \x623936 | 100
+25 | v5 | v15 | \x6230 | \x623936 | 100
+26 | v6 | v16 | \x6230 | \x623936 | 100
+27 | v7 | v17 | \x6230 | \x623936 | 100
+28 | v8 | v18 | \x6230 | \x623936 | 100
+29 | v9 | v19 | \x6230 | \x623936 | 100
+3 | v43 | v13 | \x6230 | \x623936 | 100
+30 | v40 | v0 | \x6230 | \x623936 | 100
+31 | v41 | v1 | \x6230 | \x623936 | 100
+32 | v42 | v12 | \x6230 | \x623936 | 100
+33 | v43 | v13 | \x6230 | \x623936 | 100
+34 | v44 | v14 | \x6230 | \x623936 | 100
+35 | v5 | v15 | \x6230 | \x623936 | 100
+36 | v6 | v16 | \x6230 | \x623936 | 100
+37 | v7 | v17 | \x6230 | \x623936 | 100
+38 | v8 | v18 | \x6230 | \x623936 | 100
+39 | v9 | v19 | \x6230 | \x623936 | 100
+4 | v44 | v14 | \x6230 | \x623936 | 100
+5 | v5 | v15 | \x6230 | \x623936 | 100
+6 | v6 | v16 | \x6230 | \x623936 | 100
+7 | v7 | v17 | \x6230 | \x623936 | 100
+8 | v8 | v18 | \x6230 | \x623936 | 100
+9 | v9 | v19 | \x6230 | \x623936 | 100
+-- SELECT 40
+
+> SELECT k, min(t), sum(id), avg(id), count(t) FROM a362_sm WHERE id % 7 <> 0 GROUP BY k
+k:int4 | min:text | sum:int8 | avg:numeric | count:int8
+0 | k1283 | 172600 | 2006.9767441860465116 | 86
+1 | k1136 | 170366 | 1981.0000000000000000 | 86
+10 | k1189 | 170580 | 1983.4883720930232558 | 86
+11 | k1011 | 172346 | 2004.0232558139534884 | 86
+12 | k1333 | 170192 | 1978.9767441860465116 | 86
+13 | k1186 | 171958 | 1999.5116279069767442 | 86
+14 | k101 | 169790 | 1997.5294117647058824 | 85
+15 | k1361 | 171570 | 1995.0000000000000000 | 86
+16 | k1683 | 169360 | 1992.4705882352941176 | 85
+17 | k1036 | 171182 | 1990.4883720930232558 | 86
+18 | k1013 | 172948 | 2011.0232558139534884 | 86
+19 | k1211 | 170794 | 1985.9767441860465116 | 86
+2 | k1020 | 168170 | 1978.4705882352941176 | 85
+20 | k1064 | 172560 | 2006.5116279069767442 | 86
+21 | k1010 | 170385 | 2004.5294117647058824 | 85
+22 | k1208 | 172172 | 2002.0000000000000000 | 86
+23 | k1061 | 169955 | 1999.4705882352941176 | 85
+24 | k1007 | 171784 | 1997.4883720930232558 | 86
+25 | k1236 | 173550 | 2018.0232558139534884 | 86
+26 | k1089 | 171396 | 1992.9767441860465116 | 86
+27 | k1004 | 173162 | 2013.5116279069767442 | 86
+28 | k1233 | 170980 | 2011.5294117647058824 | 85
+29 | k1086 | 172774 | 2009.0000000000000000 | 86
+3 | k1311 | 169978 | 1976.4883720930232558 | 86
+30 | k1 | 170550 | 2006.4705882352941176 | 85
+31 | k1261 | 172386 | 2004.4883720930232558 | 86
+32 | k1114 | 174152 | 2025.0232558139534884 | 86
+33 | k122 | 171998 | 1999.9767441860465116 | 86
+34 | k1258 | 173764 | 2020.5116279069767442 | 86
+35 | k1580 | 171575 | 2018.5294117647058824 | 85
+36 | k1026 | 173376 | 2016.0000000000000000 | 86
+37 | k1755 | 171145 | 2013.4705882352941176 | 85
+38 | k1139 | 172988 | 2011.4883720930232558 | 86
+39 | k1023 | 174754 | 2032.0232558139534884 | 86
+4 | k1164 | 171744 | 1997.0232558139534884 | 86
+5 | k1017 | 169590 | 1971.9767441860465116 | 86
+6 | k1308 | 171356 | 1992.5116279069767442 | 86
+7 | k1161 | 169195 | 1990.5294117647058824 | 85
+8 | k1014 | 170968 | 1988.0000000000000000 | 86
+9 | k1336 | 168765 | 1985.4705882352941176 | 85
+-- SELECT 40
+
+> SELECT k % 5, k, min(t), max(v) FROM a362_sm GROUP BY 1, 2 ORDER BY 2 DESC, 1 LIMIT 9
+?column?:int4 | k:int4 | min:text | max:text
+4 | 39 | k1023 | v9
+3 | 38 | k1139 | v8
+2 | 37 | k1286 | v7
+1 | 36 | k1026 | v6
+0 | 35 | k1111 | v5
+4 | 34 | k1258 | v44
+3 | 33 | k1029 | v43
+2 | 32 | k1114 | v42
+1 | 31 | k1261 | v41
+-- SELECT 9
+
+> SELECT k, min(t) FROM a362_sm GROUP BY k HAVING max(t) > 'k998' ORDER BY k
+k:int4 | min:text
+-- SELECT 0
+
+> SELECT v, min(t), max(t), count(*) FROM a362_sm GROUP BY v ORDER BY v LIMIT 12
+v:varchar | min:text | max:text | count:int8
+v0 | k1063 | k9786 | 80
+v1 | k104 | k9858 | 80
+v10 | k1126 | k9849 | 80
+v11 | k1011 | k9921 | 80
+v12 | k1051 | k9961 | 80
+v13 | k1123 | k9846 | 80
+v14 | k1163 | k9886 | 80
+v15 | k1048 | k9958 | 80
+v16 | k1088 | k9811 | 80
+v17 | k1160 | k9883 | 80
+v18 | k1013 | k9955 | 80
+v19 | k1085 | k9808 | 80
+-- SELECT 12
+
+> SELECT k, min(t::name), max(t::name) FROM a362_sm WHERE k < 6 GROUP BY k
+k:int4 | min:text | max:text
+0 | k1283 | k9942
+1 | k1136 | k9795
+2 | k1020 | k989
+3 | k1311 | k9970
+4 | k1164 | k9823
+5 | k1017 | k986
+-- SELECT 6
+
+> SELECT k, min(c), octet_length(min(c)), max(c), octet_length(max(c)) FROM a362_sm GROUP BY k
+k:int4 | min:bpchar | octet_length:int4 | max:bpchar | octet_length:int4
+0 | ab   | 4 | zz | 2
+1 | ab | 2 | zz | 2
+10 | ab | 2 | zz | 2
+11 | ab   | 4 | zz | 2
+12 | ab   | 4 | zz | 2
+13 | ab   | 4 | zz | 2
+14 | ab | 2 | zz | 2
+15 | ab | 2 | zz | 2
+16 | ab   | 4 | zz | 2
+17 | ab   | 4 | zz | 2
+18 | ab   | 4 | zz | 2
+19 | ab   | 4 | zz | 2
+2 | ab   | 4 | zz | 2
+20 | ab   | 4 | zz | 2
+21 | ab   | 4 | zz | 2
+22 | ab | 2 | zz | 2
+23 | ab   | 4 | zz | 2
+24 | ab   | 4 | zz | 2
+25 | ab | 2 | zz | 2
+26 | ab   | 4 | zz | 2
+27 | ab | 2 | zz | 2
+28 | ab   | 4 | zz | 2
+29 | ab   | 4 | zz | 2
+3 | ab | 2 | zz | 2
+30 | ab | 2 | zz | 2
+31 | ab   | 4 | zz | 2
+32 | ab   | 4 | zz | 2
+33 | ab | 2 | zz | 2
+34 | ab   | 4 | zz | 2
+35 | ab | 2 | zz | 2
+36 | ab   | 4 | zz | 2
+37 | ab   | 4 | zz | 2
+38 | ab | 2 | zz | 2
+39 | ab | 2 | zz | 2
+4 | ab   | 4 | zz | 2
+5 | ab   | 4 | zz | 2
+6 | ab | 2 | zz | 2
+7 | ab | 2 | zz | 2
+8 | ab | 2 | zz | 2
+9 | ab   | 4 | zz | 2
+-- SELECT 40
+
+> SELECT k, min(t), min(c), octet_length(min(c)) FROM a362_sm WHERE k < 12 GROUP BY k
+k:int4 | min:text | min:bpchar | octet_length:int4
+0 | k1283 | ab | 2
+1 | k1136 | ab   | 4
+10 | k1189 | ab | 2
+11 | k1011 | ab | 2
+2 | k1020 | ab   | 4
+3 | k1311 | ab   | 4
+4 | k1164 | ab | 2
+5 | k1017 | ab   | 4
+6 | k1308 | ab | 2
+7 | k1161 | ab   | 4
+8 | k1014 | ab | 2
+9 | k1336 | ab | 2
+-- SELECT 12
+
+> SELECT k, min(u), max(u) FROM a362_sm WHERE k < 12 GROUP BY k
+k:int4 | min:text | max:text
+0 | a | Zed
+1 | a | Zed
+10 | a | Zed
+11 | a | Zed
+2 | a | Zed
+3 | a | Zed
+4 | a | Zed
+5 | a | Zed
+6 | a | Zed
+7 | a | Zed
+8 | a | Zed
+9 | a | Zed
+-- SELECT 12
+
+> SELECT k, min(t COLLATE "en-x-icu"), max(t COLLATE "C") FROM a362_sm WHERE k < 12 GROUP BY k
+k:int4 | min:text | max:text
+0 | k1283 | k9942
+1 | k1136 | k9795
+10 | k1189 | k9848
+11 | k1011 | k9670
+2 | k1020 | k989
+3 | k1311 | k9970
+4 | k1164 | k9823
+5 | k1017 | k986
+6 | k1308 | k9967
+7 | k1161 | k9820
+8 | k1014 | k9673
+9 | k1336 | k9964
+-- SELECT 12
+
+> SELECT k, min(u COLLATE "C"), max(u COLLATE "C") FROM a362_sm WHERE k < 12 GROUP BY k
+k:int4 | min:text | max:text
+0 | B | cherry
+1 | B | cherry
+10 | B | cherry
+11 | B | cherry
+2 | B | cherry
+3 | B | cherry
+4 | B | cherry
+5 | B | cherry
+6 | B | cherry
+7 | B | cherry
+8 | B | cherry
+9 | B | cherry
+-- SELECT 12
+
+> SELECT k, min(u), max(u COLLATE "C"), min(t COLLATE "C") FROM a362_sm WHERE k < 12 GROUP BY k
+k:int4 | min:text | max:text | min:text
+0 | a | cherry | k1283
+1 | a | cherry | k1136
+10 | a | cherry | k1189
+11 | a | cherry | k1011
+2 | a | cherry | k1020
+3 | a | cherry | k1311
+4 | a | cherry | k1164
+5 | a | cherry | k1017
+6 | a | cherry | k1308
+7 | a | cherry | k1161
+8 | a | cherry | k1014
+9 | a | cherry | k1336
+-- SELECT 12
+
+> SELECT k, min(u COLLATE "C"), max(u COLLATE "C"), count(*) FROM a362_sm GROUP BY k
+k:int4 | min:text | max:text | count:int8
+0 | B | cherry | 100
+1 | B | cherry | 100
+10 | B | cherry | 100
+11 | B | cherry | 100
+12 | B | cherry | 100
+13 | B | cherry | 100
+14 | B | cherry | 100
+15 | B | cherry | 100
+16 | B | cherry | 100
+17 | B | cherry | 100
+18 | B | cherry | 100
+19 | B | cherry | 100
+2 | B | cherry | 100
+20 | B | cherry | 100
+21 | B | cherry | 100
+22 | B | cherry | 100
+23 | B | cherry | 100
+24 | B | cherry | 100
+25 | B | cherry | 100
+26 | B | cherry | 100
+27 | B | cherry | 100
+28 | B | cherry | 100
+29 | B | cherry | 100
+3 | B | cherry | 100
+30 | B | cherry | 100
+31 | B | cherry | 100
+32 | B | cherry | 100
+33 | B | cherry | 100
+34 | B | cherry | 100
+35 | B | cherry | 100
+36 | B | cherry | 100
+37 | B | cherry | 100
+38 | B | cherry | 100
+39 | B | cherry | 100
+4 | B | cherry | 100
+5 | B | cherry | 100
+6 | B | cherry | 100
+7 | B | cherry | 100
+8 | B | cherry | 100
+9 | B | cherry | 100
+-- SELECT 40
+
+> CREATE COLLATION a362_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> SELECT k, min(nd COLLATE a362_ci), max(nd COLLATE a362_ci) FROM a362_sm WHERE k < 12 GROUP BY k
+k:int4 | min:text | max:text
+0 | Abc | abd
+1 | Abc | abd
+10 | abc | abd
+11 | Abc | abd
+2 | ABC | abd
+3 | ABC | abd
+4 | abc | abd
+5 | ABC | abd
+6 | ABC | abd
+7 | abc | abd
+8 | abc | abd
+9 | abc | abd
+-- SELECT 12
+
+> SELECT k, min(t), sum(f), max(f) FROM a362_sm WHERE k < 12 GROUP BY k
+k:int4 | min:text | sum:float8 | max:float8
+0 | k1283 | 192000 | 3960
+1 | k1136 | 198100 | 3961
+10 | k1189 | 199000 | 3970
+11 | k1011 | 199100 | 3971
+2 | k1020 | 198200 | 3962
+3 | k1311 | 198300 | 3963
+4 | k1164 | 198400 | 3964
+5 | k1017 | 198500 | 3965
+6 | k1308 | 198600 | 3966
+7 | k1161 | 198700 | 3967
+8 | k1014 | 198800 | 3968
+9 | k1336 | 198900 | 3969
+-- SELECT 12
+
+> SELECT k, min(t), array_agg(id) FROM a362_sm WHERE id <= 200 AND k < 4 GROUP BY k
+k:int4 | min:text | array_agg:int4[]
+0 | k2845 | {120,80,160,40,200}
+1 | k3167 | {1,41,81,121,161}
+2 | k1113 | {122,2,42,162,82}
+3 | k1435 | {3,163,123,83,43}
+-- SELECT 4
+
+> SELECT k, min(t), string_agg(v, ',' ORDER BY id DESC) FROM a362_sm WHERE id <= 200 AND k < 4 GROUP BY k
+k:int4 | min:text | string_agg:text
+0 | k2845 | v0,v10,v20,v30,v40
+1 | k3167 | v11,v21,v31,v41,v1
+2 | k1113 | v12,v22,v32,v42,v2
+3 | k1435 | v13,v23,v33,v43,v3
+-- SELECT 4
+
+> SELECT k, count(DISTINCT v), min(t) FROM a362_sm WHERE k < 12 GROUP BY k
+k:int4 | count:int8 | min:text
+0 | 5 | k1283
+1 | 5 | k1136
+10 | 5 | k1189
+11 | 5 | k1011
+2 | 5 | k1020
+3 | 5 | k1311
+4 | 5 | k1164
+5 | 5 | k1017
+6 | 5 | k1308
+7 | 5 | k1161
+8 | 5 | k1014
+9 | 5 | k1336
+-- SELECT 12
+
+> SET work_mem = '64kB'
+-- SET
+
+> SELECT k, min(t), max(t), min(v) FROM a362_sm GROUP BY k
+k:int4 | min:text | max:text | min:text
+0 | k1283 | k9942 | v0
+1 | k1136 | k9795 | v1
+10 | k1189 | k9848 | v0
+11 | k1011 | k9670 | v1
+12 | k1333 | k9961 | v12
+13 | k1186 | k9845 | v13
+14 | k101 | k9698 | v14
+15 | k1361 | k9958 | v15
+16 | k1183 | k9873 | v16
+17 | k1036 | k98 | v17
+18 | k1013 | k9955 | v18
+19 | k1211 | k9870 | v19
+2 | k1020 | k989 | v12
+20 | k1064 | k9723 | v0
+21 | k10 | k9952 | v1
+22 | k1208 | k9898 | v12
+23 | k1061 | k9720 | v13
+24 | k1007 | k9949 | v14
+25 | k1236 | k9895 | v15
+26 | k1089 | k9748 | v16
+27 | k1004 | k9946 | v17
+28 | k1233 | k9923 | v18
+29 | k1086 | k9745 | v19
+3 | k1311 | k9970 | v13
+30 | k1 | k970 | v0
+31 | k1261 | k9920 | v1
+32 | k1114 | k9773 | v12
+33 | k1029 | k998 | v13
+34 | k1258 | k9948 | v14
+35 | k1111 | k9770 | v15
+36 | k1026 | k9968 | v16
+37 | k1286 | k9945 | v17
+38 | k1139 | k9798 | v18
+39 | k1023 | k992 | v19
+4 | k1164 | k9823 | v14
+5 | k1017 | k986 | v15
+6 | k1308 | k9967 | v16
+7 | k1161 | k9820 | v17
+8 | k1014 | k9673 | v18
+9 | k1336 | k9964 | v19
+-- SELECT 40
+
+> RESET work_mem
+-- RESET
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SELECT k, min(t), max(v), min(b) FROM a362_sm GROUP BY k
+k:int4 | min:text | max:text | min:bytea
+0 | k1283 | v40 | \x6230
+1 | k1136 | v41 | \x6230
+10 | k1189 | v40 | \x6230
+11 | k1011 | v41 | \x6230
+12 | k1333 | v42 | \x6230
+13 | k1186 | v43 | \x6230
+14 | k101 | v44 | \x6230
+15 | k1361 | v5 | \x6230
+16 | k1183 | v6 | \x6230
+17 | k1036 | v7 | \x6230
+18 | k1013 | v8 | \x6230
+19 | k1211 | v9 | \x6230
+2 | k1020 | v42 | \x6230
+20 | k1064 | v40 | \x6230
+21 | k10 | v41 | \x6230
+22 | k1208 | v42 | \x6230
+23 | k1061 | v43 | \x6230
+24 | k1007 | v44 | \x6230
+25 | k1236 | v5 | \x6230
+26 | k1089 | v6 | \x6230
+27 | k1004 | v7 | \x6230
+28 | k1233 | v8 | \x6230
+29 | k1086 | v9 | \x6230
+3 | k1311 | v43 | \x6230
+30 | k1 | v40 | \x6230
+31 | k1261 | v41 | \x6230
+32 | k1114 | v42 | \x6230
+33 | k1029 | v43 | \x6230
+34 | k1258 | v44 | \x6230
+35 | k1111 | v5 | \x6230
+36 | k1026 | v6 | \x6230
+37 | k1286 | v7 | \x6230
+38 | k1139 | v8 | \x6230
+39 | k1023 | v9 | \x6230
+4 | k1164 | v44 | \x6230
+5 | k1017 | v5 | \x6230
+6 | k1308 | v6 | \x6230
+7 | k1161 | v7 | \x6230
+8 | k1014 | v8 | \x6230
+9 | k1336 | v9 | \x6230
+-- SELECT 40
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> EXPLAIN (COSTS OFF) SELECT k, min(t), max(t) FROM a362_sm GROUP BY k
+QUERY PLAN:text
+GroupAggregate
+  Group Key: k
+  ->  Sort
+        Sort Key: k
+        ->  Seq Scan on a362_sm
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT k, min(t), max(t) FROM a362_sm GROUP BY k
+QUERY PLAN:text
+GroupAggregate (actual rows=40.00 loops=1)
+  Group Key: k
+  ->  Sort (actual rows=4000.00 loops=1)
+        Sort Key: k
+        Sort Method: quicksort  Memory: 221kB
+        ->  Seq Scan on a362_sm (actual rows=4000.00 loops=1)
+-- EXPLAIN
+
+> RESET enable_hashagg
+-- RESET
+
+> SELECT k, min(t), max(t) FROM a362_sm GROUP BY k ORDER BY k LIMIT 5
+k:int4 | min:text | max:text
+0 | k1283 | k9942
+1 | k1136 | k9795
+2 | k1020 | k989
+3 | k1311 | k9970
+4 | k1164 | k9823
+-- SELECT 5
+
+> DROP TABLE a362_sm
+-- DROP TABLE
+
+> DROP COLLATION a362_ci
+-- DROP COLLATION
+

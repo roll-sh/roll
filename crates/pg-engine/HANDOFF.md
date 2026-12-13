@@ -27187,6 +27187,125 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A system column anywhere in a statement: the walk that looks for one sees every node (agent 361)
+
+Agent 351's find (`count(*) FILTER (WHERE (ctid::text::point)[0] >= 88)` fails with `column "ctid" does not
+exist`), and what it was one case of: cand/a361-27.
+
+**What it was.** A table's scan carries ctid, xmin, cmin, xmax and cmax only when the statement names one
+(`Binder::want_sys`), and `binder/mod.rs` `mentions_sys_column` decided that by walking the parse tree with
+pg_query's `nodes()`. That walk is made for the tables a statement names: of an expression it follows the
+operators, function arguments, CASE branches, casts, rows and sub-selects, and nothing else. A system column
+in any other place was not seen, the scans went without, and the binder then answered `column "ctid" does
+not exist` with the detail "There is a column named "ctid" in table ..., but it cannot be referenced from
+this part of the query". Five children had been added by hand as they were met (RETURNING, COLLATE, an
+indirection's argument, an aggregate's ORDER BY, a window's keys). Probed against PostgreSQL 18.6
+(`~/.cache/a361/s2.sql`, `s3.sql`), roll refused and 18.6 ran a system column in:
+
+- an aggregate's FILTER (plain, ordered-set, a window's, JSON_ARRAYAGG's and JSON_OBJECTAGG's);
+- `ARRAY[ctid]`, a subscript and a slice bound, a CASE's argument (`CASE ctid WHEN`), a sub-select's test
+  expression (`ctid IN (SELECT ...)`, `= ANY (SELECT ...)`), a named argument;
+- GROUPING SETS, ROLLUP, CUBE, GROUPING(), DISTINCT ON with an indirection;
+- a sub-select in LIMIT, OFFSET, a window frame's offset or TABLESAMPLE's REPEATABLE;
+- VALUES rows: alone, LATERAL, and an INSERT's;
+- xmlforest, xmlattributes, XMLTABLE's arguments and column defaults; every SQL/JSON constructor and query
+  function, IS JSON, JSON_TABLE;
+- `UPDATE ... SET (a, b) = (SELECT ...)`, an assigned subscript, a MERGE action's SET;
+- and any of these inside EXPLAIN, PREPARE, CREATE TABLE AS, a view's query, DECLARE CURSOR, COPY (query), a
+  WITH query.
+
+**What changed.**
+
+- `tools/gen_nodewalk.py` and what it generates, `sql/nodewalk.rs`: the tree had a complete walk of a parse
+  tree already, made from pg_query's types (every message type that can hold a node gets a function over
+  those fields), which the statement templates use to find every A_Const; it was mutable only. The generator
+  now makes a search by shared reference beside it, `nodewalk::any(node, test)`: pre-order, stopping at the
+  first node the test holds for. +1,816 generated lines.
+- `binder/mod.rs` `mentions_sys_column` is that search for a ColumnRef whose last field is a system column's
+  name. The five hand-added children are gone with the old walk. The search recurses as deep as the tree
+  goes, so it runs under `stack::with_tree_headroom`, and for a tree that isn't the running statement's (a
+  view's query, a policy's expression: `binder/select.rs`, `binder/rls.rs`) with the headroom of its own
+  text's length.
+- Dropped on the way: a hand-written child list (`ast::raw_children`, the list of PostgreSQL's
+  `raw_expression_tree_walker`, 300 lines), the first form, built and tested before the generated walk was
+  found. The generated one can't leave a field out.
+- ON CONFLICT DO UPDATE's SET and WHERE over the existing row (`u.ctid`, `u.xmin`, ...), which the walk alone
+  didn't reach: the action's expressions are evaluated over the existing row followed by EXCLUDED's, with no
+  system columns of the existing row. `binder/dml.rs` `bind_on_conflict` gives the target's entry its system
+  columns after EXCLUDED's columns (EXCLUDED has none: `excluded.ctid` is 18.6's error too); `exec/dml.rs`
+  `InsertNode::on_conflict` (agent 351's recent lines, its OK) appends them to that row: the values it
+  already made for RETURNING old, made before the action's WHERE instead of after it. Only for a statement
+  that names a system column (`InsertPlan::sys`).
+
+**Measured.** BENCH "The walk for a system column: what looking at every node costs a statement". The walk
+runs once for each statement the binder binds, so the pair is of statements that are bound: verify builds
+(the coordinator's call for this change), v15 the old walk and v16 the candidate on the same tree, lane a,
+user instructions a statement:
+
+- Point selects by primary key, the value in the text, fifty a Query message: 342,388 to 343,268 ->
+  341,417 to 342,548 (two server starts each; one reading a start is 345,000 to 347,600 in both).
+- TPC-B's transactions (BEGIN, its five statements, END), the values in the text, eight a message: 217,584
+  to 218,066 -> 217,004 to 217,503.
+
+Level, the generated walk 0.2% under the old one: it recurses over the tree where pg_query's builds a queue
+and a list of every node it reaches with its depth and context. (The first form, the hand-written list, read
+the same: 342,822 to 343,576 -> 342,153 to 343,080 and 217,716 to 218,169 -> 217,271 to 218,077.)
+
+What the pair doesn't show, and why it is made this way: a statement sent one a message, and a prepared or
+pipelined one, goes through the statement templates and is not bound again; there both builds read the same
+count to the instruction (52,534 a pipelined point select). See Left.
+
+**Tests.** `tests/sql/a361_sys_columns.sql`, recorded from PostgreSQL 18.6: 82 statements, one or more a
+form above, agent 351's first; with the two places 18.6 refuses (`excluded.ctid`, a MERGE WHEN condition)
+and the tables' contents after the writes. On origin's code 60 of them fail with `column ... does not
+exist`. Two mutants, each failing the golden: the old walk (origin's `mentions_sys_column` and its call
+sites) and the existing row without its system columns in ON CONFLICT DO UPDATE (`bind_on_conflict`'s
+`sys_col` off: its five statements).
+
+**Gates.** Quick-check on ef84c5d073 (the code commit, on origin 28a63405ea): all ok. Clippy: none new in
+the changed files; tests: 164 passed in 9 binaries, and on the checked build; regress: 51148/51150 units
+match, 0 newly differing; isolation: 1647/1648 permutations; pg_dump: 14609 passed. `crash-binary` was not
+run: left to the train (no dist build was made for this candidate). On a27213481c's tree (the same code
+before its commits were made one, on origin 759ea99385): the golden recorded from PostgreSQL 18.6 and equal
+on the first run; the whole golden suite (3 passed, 0 failed); the two mutants; the pair. Rebased onto origin
+fe60677f35 (four commits, the executor's and their docs, landed meanwhile; no conflict, the same patch) as
+48d9406260: nothing run again there.
+
+**Whose lines.** `exec/dml.rs` `InsertNode::on_conflict`: agent 351's recent commits, its OK for these lines
+(nothing of its open work crosses them). The rest is the binder's and the generator's.
+
+**Left.**
+
+- The other callers of pg_query's `nodes()` see the same part of a statement. Shown against 18.6
+  (`~/.cache/a361/n1.sql`, `n1.pg`, `n1.won`):
+  - `binder/select.rs` `count_cte_refs`: a WITH query read inside `ARRAY[(SELECT ...)]`, a CASE's argument
+    or LIMIT's sub-select isn't counted. Read twice, once of them there: 18.6 scans the CTE twice (CTE Scan),
+    roll inlines both. Read once, there: 18.6 inlines it, roll keeps `CTE w`.
+  - `session/ddl/trigger.rs` `check_when_refs`: `CREATE TRIGGER ... BEFORE INSERT ... WHEN (ARRAY[OLD.id] IS
+    NOT NULL)` is created (18.6: "INSERT trigger's WHEN condition cannot reference OLD values");
+    `WHEN (CASE OLD.ctid WHEN ...)` on a BEFORE UPDATE trigger is refused (18.6 creates it); `ARRAY[NEW.ctid]`
+    gets another error's text.
+  - `session/ddl/objects.rs` `mentions_system_column`, `session/ddl/stats.rs`, a generated column:
+    `CREATE INDEX ... ((ARRAY[ctid]))`, `CREATE STATISTICS ... ON (ARRAY[ctid]), id`, `GENERATED ALWAYS AS
+    ((ARRAY[ctid::text])[1])` answer `column "ctid" does not exist` for 18.6's "index creation on system
+    columns is not supported", "statistics creation on system columns is not supported", "cannot use system
+    column "ctid" in column generation expression".
+  - No difference shown for `binder/unread.rs` (a kept subquery's outputs read only inside such a child),
+    `binder/views.rs` (dropping a column a view reads there) and the row-level-security test of
+    `bind_statement_inner`.
+  `nodewalk::any` is there for them.
+- Unowned, a cost: a Query message of several statements doesn't go through the statement templates
+  (`sql/literals.rs`: "a query of one statement"), so each of its statements is parsed, bound and planned.
+  On the verify builds of this candidate's pair, user instructions a point select by primary key: one a
+  message 61,000 (60,400 to 64,700), prepared or pipelined 52,534, several a message 343,000 (345,000 at 10
+  a message, 343,000 at 50 and at 200), 5.6 times. TPC-B's statements, eight transactions a message: 218,000
+  a statement. Why that path binds each statement where a single one is templated was not looked into.
+- `JSON_VALUE(j, '$.b' DEFAULT (ctid::text::point)[1]::int ON EMPTY)`: 18.6 answers "DEFAULT expression must
+  not contain column references" at the expression's start; roll "can only specify a constant, non-aggregate
+  function, or operator expression for DEFAULT" at the cast. `binder/sqljson.rs` `behavior_default` looks
+  through every cast, PostgreSQL's ValidJsonBehaviorDefaultExpr only through the I/O and relabel ones (a cast
+  by a function is a FuncExpr and passes). Not this change's.
+
 ## CREATE TABLE AS, SELECT INTO and a materialized view's query start their Gathers (agent 361)
 
 The Left item "CREATE TABLE AS ... runs its query without the Gather's bookkeeping" of the sections below:
@@ -31150,6 +31269,62 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
 
+## A projection moves distinct columns in place in any order (agent 360)
+
+BENCH "A projection moves distinct columns in place in any order" has the tables. Measured on origin `fe60677f35`
+(stage 2C and agent 352's lever 1 landed), handed in as `cand/a360-21` on `238347b13c`. Between them landed agent
+361's system columns anywhere in a statement (the binder, `nodewalk.rs`), agent 356's format 5 bare count
+(`storage/`, `parscan.rs`) and agent 362's string min / max (`agg.rs`); none of them changes `exec/nodes.rs`. The
+coordinator's item, from agent 361's measurement: his window-junk candidate is held until it lands.
+
+**The cost.** `project_moving` took a projection's columns out of its input's row in place only when their sources
+increased (`moves[i - 1] < m`); otherwise it made a new row for each input row and dropped the old one. A window
+function's result between two columns (`SELECT id, row_number() OVER (...) r, k`: `#0, #4, #1` over the WindowAgg's
+`id, k, ..., r`) is such a projection, and so is every `SELECT a, wf, b`: agent 361 measured +7% on 1M rows (6,185
+against 5,788 M, a verify build) against `id, k, r`.
+
+**The change** (`exec/nodes.rs`, `project_moving`). Any outputs that are all columns of the row move in place, in any
+order: each is swapped into its place, a permutation applied cycle by cycle; an output whose column an earlier swap
+moved (its source below its place) follows the earlier outputs' sources to where it went, which takes as many steps as
+outputs before it at most. The sources are distinct because `project_moves` moves a column only when one output reads
+it (a `debug_assert` says so). A computed or repeated output, or a row more than three times as wide as the output
+(the bound on retained storage, unchanged), still makes a new row. Increasing sources take the same swaps as before.
+
+**Measured** (plain dist builds, base / new / new / base; outputs hashed, equal in every pass), agent 361's window
+probes over his `a361g_t` (1M rows, 40 partitions), M user instructions a statement:
+
+- `id, r, k` in memory (256MB) 5,490.2 -> 5,235.8 (-4.63%), level with `id, k, r` (5,235.9 -> 5,232.6);
+- `id, r, k` on tape (4MB) 8,428.3 -> 8,171.7 (-3.04%); `id, k, r` on tape 7,123.8 -> 7,120.8;
+- `id, r` (already increasing) level in memory and on tape; 361's join chains level; the 22 level (65.081 -> 65.080 G,
+  both orders; q10 -0.53%, its select list in another order than its GROUP BY; q13 +0.30%, inside its spread); TPC-B level (388,255 against 387,237 / 386,994 in the plan
+  mix's usual mode).
+
+**What is left on tape.** `id, r, k` still costs 1,051 M a statement more than `id, k, r` on tape (+14.8%); none of
+it is the projection. In a profile of the two (`perf record`, c32n) the difference is the top Sort's external sort:
+`Merge::next_entry` +141 samples, `Merge::pack` +103, `decode_spilled` +85, `encode_value` +71, `put_row` +49, and
+`ExtSort::finish` (70) and the tape simulation's `read_tuple` (40) only in `id, r, k`'s, that is a merge pass more.
+The likely reason (not checked against 18.6): the sort's tuple `(int4, int8, int4)` is aligned with 4 bytes of padding
+before the `int8`, `(int4, int4, int8)` with none, so the wider tuples make more runs at 4MB; PostgreSQL 18.6 would
+then pay the same.
+
+**Correctness.**
+
+- *Unit test* `distinct_columns_in_any_order_move_in_place`: every choice of up to 4 of a row's up to 6 values in every
+  order, each output its column; the row's storage reused in all 790 cases where the bound allows.
+- *Golden* `a360_project_perm`, recorded from PostgreSQL 18.6: window functions' results between columns, the columns
+  reversed, a cycle of five with text, over a wide table (rows of 13: its three-column outputs fall back to a new row)
+  and a narrow one (in memory and on tape); a column read twice, a computed output, a sort's rows reordered above it;
+  each as ordered rows and a hash of all.
+- *Mutant*: each output swapped with its source, no cycle followed. It fails the unit test (`[1, 0]` gives `c0, c1`)
+  and the existing `fallback_preserves_duplicates_reordering_expressions_and_missing_columns` (its `col(2), col(0)`
+  now in place), and the golden on the cycle of five. The narrow table's queries didn't differ under it: their outputs
+  are right on the mutant too, and why (another path for a top-N Sort's or a hashed subquery's rows, or an order the
+  mutant's swaps happen to get right) isn't established; the unit test covers every order.
+- `QC_CHECKED=1` on this head: see the hand-in report.
+
+**Left.** Agent 361's window-junk candidate (held until this lands). The tape difference above, if 18.6 shows it too,
+is PostgreSQL's.
+
 ## Joins under count(*), stage 2C: a hash join's step keeps which inner rows matched only where it is read, and starts once (agent 360)
 
 BENCH "Joins under count(*), stage 2C" has the tables. Measured on origin `d99ce8510a` (`cand/a360-19` landed),
@@ -32518,6 +32693,109 @@ part's processes each run once were not measured on PostgreSQL and are not count
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
 
+## Sorts and groupings, round 42: a string's min / max doesn't pre-sort a sorted grouping (`cand/a362-36`, agent 362)
+
+`cand/a362-36`: one code commit (five lines of `exec/agg.rs`), its tests, and this section;
+BENCH "Sorts and groupings, round 42" has the tables. Round 40 found it while sizing
+something else: a grouping PostgreSQL runs sorted took 769 to 1,052 ms with a `min(b)` over
+text where its `count(*), sum(a)` twin took 110.
+
+**What was there.** Where PostgreSQL's plan is a GroupAggregate over a Sort, `AggNode::run`
+doesn't run that sort unless something shows the rows' order: a key whose equal values look
+different, or an aggregate whose result depends on the order its rows come in. It then
+groups by hashing and puts the groups out in the keys' order, and its scan below aggregates
+in parts. `agg::order_insensitive` says which aggregates don't care: counts, exact sums and
+averages, and a min / max over an integer, a date, a timestamp, an oid or a boolean. No
+string's: so one `min(b)` had the whole input sorted first, every row made and held.
+
+**What changed** (`order_insensitive` alone). A min / max over text or bytea (a varchar's
+and a name's argument is text by then) is order-insensitive when the call has no ordering
+operator of its own (`AggCall::cmp` is None): it compares bytes, and equal strings are the same bytes, so which of them a group
+keeps can't be seen. The binder gives a min / max that operator under any collation that
+doesn't sort by bytes (a column's, an explicit COLLATE, the database's default), and those
+keep the sort; so does a bpchar's, where `'ab'` and `'ab  '` are equal and the group shows
+the first. Each call is decided on its own: `min(u), max(u COLLATE "C")` over an ICU column
+is sorted first for its `min`. The same function decides for the streamed grouping
+(`sorted_stream`), which follows.
+
+**What the scan then does.** Text and varchar have a batch kernel (round 39), so the scan
+aggregates whole batches. A bytea's min / max has none: its rows go through the parts' row
+path, not sorted but not batched (330 -> 213 ms where text went 334 -> 147). A table past
+the model whose rows an UPDATE displaced still refuses a serial grouped min / max its
+parts (round 40: only an ungrouped one is "unordered"), so with workers off it saves the
+sort and not the row path: 6.690 -> 4.335 G where the loaded-once table reads 1.951. That
+is round 40's Left 1, way (A).
+
+**Checks.** `tests/parallel_scan.rs::a_sorted_grouping_takes_a_string_min_max_in_parts`
+(`enable_hashagg = off`, a table past the model's size loaded once, workers off): whole
+batches asserted (`RUN_ROWS`) for `min(t), max(t)`, a varchar's beside a count, a filtered
+one, and an ICU column's under `COLLATE "C"`, whose first group must read `Banana` and
+`cherry` (the bytes' order); every result against the row path and the serial plan. A
+bytea's and a `%`-filtered one by their results (no batch kernel takes either). For
+the ones that stay sorted first (a bpchar's min, an ICU column's, a text's beside a
+bpchar's, an ICU `min` beside a `COLLATE "C"` max, `apple` and `cherry`) the test checks
+results and a quiet run of the batch counter in fifty; that counter is quiet for them
+whether the sort ran or not (none has a batch kernel), so it is the golden that holds the
+sort: see the mutants.
+Golden `a362_sorted_minmax`, recorded from PostgreSQL 18.6, 30 statements under
+`enable_hashagg = off`: text, varchar, bytea and name; a bpchar's with its octet length; ICU
+columns and expressions both ways, a nondeterministic collation; beside a float sum, an
+`array_agg`, an ordered `string_agg` and a `count(DISTINCT)`; HAVING, ORDER BY and LIMIT
+above; `work_mem` 64 kB; workers off; EXPLAIN and EXPLAIN ANALYZE (unchanged: under ANALYZE
+the Sort runs, for its figures).
+Checked quick-check on `7e1639599e` (the two commits on origin `a53fbac8ba`, where they
+are): all ok (475 tests in 10 binaries, the same under `verify-checked`; clippy with none new
+in the changed files; regress 51148/51150 with none newly differing; isolation 1647/1648;
+pg_dump 14609). The measurement is of the commit before the rule lost its `Varchar` arm
+(below: an arm no call reaches), on origin `28a63405ea`, three landings earlier.
+
+Mutants. A bpchar's min / max order-insensitive too: failing the golden (`ab` where 18.6
+keeps `ab  ` in sixteen groups of forty, and the reverse); it had passed the integration
+test, whose check of it can't tell (above). A collated string's too: failing the golden
+under the nondeterministic collation (`abc` where 18.6 keeps `Abc`). No string's, the
+behaviour before: failing the integration test (no batch). A varchar's not: it survived,
+and showed the arm was dead: a varchar's and a name's min / max has a text argument by the
+time the rule reads it (`max((v)::text)`), so the arm was taken out and the rule is `Text |
+Bytea`. A bytea's not: not run; no counter shows it (no batch kernel) and its results are
+the same either way.
+
+**Measured** (BENCH; plain dist b51 = origin `28a63405ea` against n51; 1.2M rows of 1,000
+groups). `max(a), min(b)` 4.650 -> 1.951 G (-58.0%) with workers off and -46.8% with them
+on; `max(b), min(b)` -42.5% and -29.4%; at 4 MB of work_mem, where the sort went to tape,
+-72.7%. The server's peak falls from 755-767 MB to 565 (the sort's rows no longer held).
+The updated table: -35.2% and -28.8% with workers off (the row path, above), -63.1% and
+-53.2% with them on. 300,000 groups of two rows: -22.2% with workers off; with two workers
+-7.3% and the peak up 20 MB (665-676 -> 689-691: each worker holds its groups' strings
+where the sort held rows); at 4 MB, PostgreSQL's external sort and the streamed grouping
+over it, level. Level too: the count twins, the hashed twins, the int twin, the 100,000
+groups, groups by text, `count(DISTINCT b)`, the text sort. TPC-H SF1's 22 65.102 -> 65.131
+G (+0.04%) with every hash equal, no query past 0.3% (q10 +0.25%).
+
+**The test took three builds.** Two batch assertions were wrong about the scan, not the
+change: a bytea's min / max and a `%` filter have no batch kernel. A wall-time probe of each
+statement on both builds would have said so before the first compile; it does now.
+
+**Round 41's mutants, closed** (the section below says two were owed). Both ran on the
+landed code and survive the golden, as expected: an aggregate sharing another's state fed
+too (its own state is overwritten by the other's at the end, `copy_shared`: wasted work
+only), and the group not told its aggregate's input is sorted (the aggregate sorts its
+rows itself, to the same result). Final count for `cand/a362-34`: six mutants, three killed
+(the first row not fed, a batch's first row not fed, the path taken when the input comes in
+parts) and three that no result, EXPLAIN line or error can show (those two, and narrow rows
+fed to the node's own aggregates).
+
+**Left.**
+1. A bytea's min / max in batches (`vector::AggPlan::compile`'s `Best` arm takes text and
+   varchar).
+2. A grouped min / max over an updated table past the model with workers off: the row
+   path, 4.335 G against 1.951. Round 40's Left 1 (way (A), written; it waits for agent
+   351's `cand/a351-46` on the lines they share).
+3. A string under a deterministic collation that doesn't sort by bytes (an ICU locale's):
+   equal values are identical there too, so its min / max could be order-insensitive as
+   well; kept out by the coordinator's rule ("only where the comparison really is
+   bytewise"), and the aggregate isn't computed in parts under such a collation anyway.
+4. Two workers at 300,000 groups: +20 MB of peak.
+
 ## Sorts and groupings, round 41: an aggregate without GROUP BY feeds its one group's states (`cand/a362-34`, agent 362)
 
 `cand/a362-34`: one code commit (`exec/agg.rs`, 75 lines), its golden, and this section;
@@ -32593,8 +32871,8 @@ and not `NarrowIn`'s. A scan's rows of the columns read alone always come as fla
 (`parscan::makes_flat`: a projection, no spec, no stage); narrow rows that are not flat are
 rows of every column of the table, where `NarrowIn`'s aggregates are the node's own. The
 loop keeps `NarrowIn`'s all the same.
-Two more are written and not yet run (the disk was under the builds' floor), their results
-owed to the coordinator; neither is expected to show, by the code: an aggregate sharing
+Two more ran after the hand-in and survive, as expected (round 42 has the final count:
+six mutants, three killed, three that nothing can show): an aggregate sharing
 another's state fed too (its own state is overwritten by the other's at the end,
 `copy_shared`), and the group not told its aggregate's input is sorted (the aggregate then
 sorts its rows itself, to the same result).
@@ -35896,6 +36174,17 @@ check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALY
   table only read is never. Format 5's gains and costs apply to tables written through the
   memtable and compacted.
 
+**`cand/a356-21`** (plain dist, **r54** on `7f4085a617`; a bare count reads a column block's rows from
+its entries):
+- Format 5's `count(*)` over a 1M-row table in column blocks is -5.35%, now +0.58% against format 4
+  (was +6.22%).
+- **Left, a gap for the flip table:** `count(*)` over a modelled heap with displaced rows (agent 362's
+  scout table: +8.1% against format 4). Its chunks read through `DisplacedFill`, whose `fill_count` is
+  the trait's default and makes the rows.
+- The next lever there is a counting path for `DisplacedFill`: the inner source's count, less the
+  displaced rows passed over in the chunk, plus those put in it. It applies to both formats.
+- The default stays off.
+
 **`cand/a356-20`** (plain dist, **r52** on `817aad1e89`; an aggregating scan's row path reads a
 column block's row from its columns): on the row path format 5 is now under format 4, the wide scan
 -10.4%, the LIKE-filtered one -8.4% and agent 362's mm_filter -1.2% (they were +8.8%, +11.6% and
@@ -36204,6 +36493,67 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## Storage format 5: a bare count reads a column block's rows from its entries (`cand/a356-21`, agent 356)
+
+Builds, plain dist: **h29** origin's `7f4085a617`, **r54** this candidate on it (`1e37b4d07c`). BENCH
+"Storage format 5, cand/a356-21" has every cell. Agent 352 agreed the storage lines (`storage/mod.rs`,
+`sst.rs`, `batch.rs`) and agent 351 the `txn/mod.rs` one.
+
+**Where it was.** Agent 352's `f044cf93ed` counts a row block's rows without making them
+(`Scan::fill_count`, `Block::run_count`). A reader of column blocks never counted:
+- `Reader::can_count` asked for no lazy rows;
+- `Scan::fill_count` returned to `fill_batch` when the scan had column blocks (`merge.cols`).
+
+So format 5's bare `count(*)` made every row: +6.2% against format 4 over a 1M-row table in column
+blocks, and +66% on gate2's count steps before (B) (now level, those read row blocks since).
+
+**What changed:**
+- `Scan::fill_count_cols` (`fill_count`'s copy for a scan with column blocks):
+  - heads found as `fill_batch_lazy` finds them (`position::<true>`, no row made);
+  - a block's rows after its head counted from its entries (`Block::run_count`: a column block keeps a
+    row block's entries, restarts and trailer, and holds no deletion and no value stored out of line);
+  - any other row filled into rows dropped unmade and counted.
+- `fill_count` keeps format 4's loop as it was.
+- `Block::run_count`'s assertion no longer refuses a column block.
+- `Reader::can_count` takes a reader of column blocks once its batch is taken (the lazy rows still note
+  the taken batch until the next fill; `next_count` clears them), from a source that may count after its
+  lazy fills: `FillRows::counts_after_lazy`, true for the store's `Scan`, `TxnScan` and `BulkFill` over
+  them, false by default.
+
+**A worker panic on the way.**
+- The first form let any lazy reader count.
+- A modelled heap's chunks with displaced rows read through `DisplacedFill`, whose `fill_count` is the
+  trait's default: it fills again over rows it holds from the lazy fills. With format 5,
+  `SELECT count(*) FROM wide` (agent 362's scout table) stopped its workers (`RowBatch::get`, an index
+  into an emptied buffer).
+- `counts_after_lazy` keeps `DisplacedFill` (and `KeyedFill`, `ListFill`, `IndexChunk`) on today's path.
+- **Mutant:** `counts_after_lazy` true on `DisplacedFill` fails `counts_over_column_blocks_match_serial`'s
+  wide table: the workers panic at batch.rs:669, and the count comes back as "a parallel scan worker
+  stopped".
+
+**Measured** (r54 against h29, exact counts, user instructions a query; results equal in every arm):
+- Format 5's `count(*)` over a 1M-row table in column blocks: **-5.35%** (104.9 -> 99.3 M). Against
+  format 4: +0.58% (h29: +6.22%).
+- Format 5's `count(*)` over the wide table (200,000 rows, 50 columns): level. Its chunks read
+  through `DisplacedFill`; against format 4 it stays +8.1%.
+- Every other cell level both ways (within 0.08%).
+- gate2: the bulk script, the TPC-H-data reads and the 22 level both ways (format 5's 22 +0.06 /
+  +0.05%). q11 and q13 moved past 0.3% in gate2 and were counted exactly: within their run-to-run
+  spread, on paths the change doesn't reach (neither is a bare count; BENCH has the counts).
+
+**Tests:**
+- `storage::column_blocks_count_their_rows` counts a table's column blocks in fills of every size
+  against a plain scan's rows:
+  - the column blocks alone;
+  - with newer versions and deletions in the memtable and in an L0 file;
+  - at an older snapshot;
+  - several versions kept in the blocks;
+  - a range cut inside blocks.
+- `parallel_scan::counts_over_column_blocks_match_serial` checks a table loaded by inserts (so it
+  reaches column blocks) and the wide table, serial, parallel and without vectors. It covers deletions
+  and updates and a snapshot from before them, and with the switch on asserts the rows counted over
+  column blocks.
 
 ## Storage format 5: an aggregating scan's row path reads a column block's row from its columns (`cand/a356-20`, agent 356)
 

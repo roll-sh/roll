@@ -904,6 +904,82 @@ fn col_rows_aggregate_as_made_rows_inner() {
 }
 
 #[test]
+fn counts_over_column_blocks_match_serial() {
+    on_session_thread(counts_over_column_blocks_match_serial_inner);
+}
+
+/// A parallel bare `count(*)` over a table a compaction put in column blocks counts its rows
+/// from the blocks' entries (`Scan::fill_count_cols`, storage format 5): the serial scan's
+/// counts, after deletions and updates (older versions beside the newer ones), and in a snapshot
+/// taken before them, with and without the column batches. (A chunk over files of row blocks
+/// alone counts as format 4 does; the rows counted over column blocks are asserted.)
+fn counts_over_column_blocks_match_serial_inner() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let mut w = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    // (Loaded by inserts of 25,000 rows, not one: one commit's run goes to the last level as it
+    // was written, in row blocks; these go through the memtable and its flushes, and the
+    // compaction writes the table as column blocks in a store writing them.)
+    s.query("CREATE TABLE cnt (id int, k int, t text)").unwrap();
+    for c in 0..12 {
+        s.query(&format!("INSERT INTO cnt SELECT i, i % 977, 't' || (i % 31) FROM generate_series({}, {}) i", c * 25_000 + 1, (c + 1) * 25_000)).unwrap();
+    }
+    last_level_only(&s);
+    s.query("ANALYZE cnt").unwrap();
+    const COUNTS: &[&str] = &["SELECT count(*) FROM cnt", "SELECT count(*), count(*) + 1 FROM cnt"];
+    let run = |s: &mut Session| -> Vec<Vec<String>> { COUNTS.iter().map(|q| out(s, q)).collect() };
+    let both = |s: &mut Session, what: &str| {
+        s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+        let serial = run(s);
+        s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+        let parallel = run(s);
+        let rows = pg_engine::exec::parscan::without_vectors(|| run(s));
+        for (((q, a), b), c) in COUNTS.iter().zip(&serial).zip(&parallel).zip(&rows) {
+            assert_eq!(a, b, "{what}: {q}");
+            assert_eq!(a, c, "{what}: {q}, row by row");
+        }
+        serial[0][0].clone()
+    };
+    let (before, c0) = (pg_engine::exec::parscan::started(), pg_engine::storage::COUNT_COLS.load(Relaxed));
+    assert!(both(&mut s, "column blocks alone").contains("Int8(300000)"));
+    // (A snapshot from before the deletions and updates, held while another session writes.)
+    s.query("BEGIN ISOLATION LEVEL REPEATABLE READ").unwrap();
+    assert!(out(&mut s, COUNTS[0])[0].contains("Int8(300000)"));
+    w.query("DELETE FROM cnt WHERE id % 13 = 0; UPDATE cnt SET k = k + 1 WHERE id % 7 = 1").unwrap();
+    assert!(both(&mut s, "a snapshot before the writes").contains("Int8(300000)"));
+    s.query("COMMIT").unwrap();
+    let after = both(&mut s, "after the writes");
+    assert!(after.contains(&format!("Int8({})", 300000 - 300000 / 13)), "{after}");
+    last_level_only(&s);
+    assert_eq!(both(&mut s, "compacted again"), after);
+    assert!(pg_engine::exec::parscan::started() > before, "the scans ran in parallel");
+    if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
+        let c = pg_engine::storage::COUNT_COLS.load(Relaxed) - c0;
+        assert!(c > 300_000, "rows counted over column blocks: {c}");
+    }
+    // (A wide table loaded by inserts, as agent 362's scout's: its chunks read through the
+    // modelled heap's displaced rows (`DisplacedFill`), which counts as it fills, not after
+    // the lazy fills a count starts from; a worker panicked there, `FillRows::counts_after_lazy`.)
+    let cols: Vec<String> = (1..=24).map(|i| if i % 2 == 1 { format!("g % {} AS c{i}", i * 7 + 3) } else { format!("'v' || (g % {}) AS c{i}", i * 13 + 5) }).collect();
+    s.query(&format!("CREATE TABLE cw AS SELECT {} FROM generate_series(1, 0) g", cols.join(", "))).unwrap();
+    for c in 0..8 {
+        s.query(&format!("INSERT INTO cw SELECT {} FROM generate_series({}, {}) g", cols.join(", "), c * 25_000 + 1, (c + 1) * 25_000)).unwrap();
+    }
+    last_level_only(&s);
+    s.query("ANALYZE cw").unwrap();
+    for q in ["SELECT count(*) FROM cw", "SELECT count(*), count(*) + 1 FROM cw"] {
+        s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+        let serial = out(&mut s, q);
+        s.query("SET max_parallel_workers_per_gather = 2").unwrap();
+        assert_eq!(out(&mut s, q), serial, "{q}");
+        assert_eq!(pg_engine::exec::parscan::without_vectors(|| out(&mut s, q)), serial, "{q}, row by row");
+        assert!(serial[0].contains("Int8(200000)"), "{serial:?}");
+    }
+}
+
+#[test]
 fn split_keys_cover_in_order() {
     use pg_engine::exec::parscan::split_keys;
     let lo = vec![0, 0, 0, 7, 1, 2, 3];
@@ -1954,6 +2030,87 @@ fn min_max_after_updates_body() {
         let batched = out(&mut s, q);
         assert!(RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed) > before, "{q}: aggregated a batch at a time");
         assert_eq!(batched, without_vectors(|| out(&mut s, q)), "{q}");
+    }
+}
+
+/// A grouping PostgreSQL runs sorted (a GroupAggregate over a Sort) with a min / max over a
+/// string in its bytes' order isn't pre-sorted whole: equal strings are the same bytes, so
+/// the rows' order can't be seen (`agg::order_insensitive`), and the scan below aggregates
+/// in parts as it does for a count. A bpchar's, whose equal values differ, and a string's
+/// under a collation that doesn't sort by bytes keep the sort.
+#[test]
+fn a_sorted_grouping_takes_a_string_min_max_in_parts() {
+    on_session_thread(|| pg_engine::exec::sizing::with_max_versions(10_000, sorted_string_min_max_body));
+}
+
+fn sorted_string_min_max_body() {
+    use pg_engine::exec::parscan::{RUN_ROWS, without_serial_inline, without_vectors};
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("CREATE TABLE g (id int, k int, t text, v varchar(12), b bytea, c bpchar, u text COLLATE \"en-x-icu\")").unwrap();
+    s.query(
+        "INSERT INTO g SELECT i, i % 3000, 'k' || (i * 7919 % 9973), 'v' || (i % 50), convert_to('b' || (i % 97), 'UTF8'), \
+         CASE (i / 3000) % 3 WHEN 0 THEN 'ab  ' WHEN 1 THEN 'ab' ELSE 'zz' END, (ARRAY['apple', 'Banana', 'cherry', 'Zed'])[1 + (i / 3000) % 4] \
+         FROM generate_series(1, 30000) i",
+    )
+    .unwrap();
+    last_level_only(&s);
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    s.query("SET enable_hashagg = off").unwrap();
+    s.query("SET work_mem = '64MB'").unwrap();
+    // (Byte-ordered strings: in parts, the groups in the keys' order.)
+    for q in [
+        "SELECT k, min(t), max(t) FROM g GROUP BY k",
+        "SELECT k, max(v), min(v), count(*) FROM g GROUP BY k",
+        "SELECT k, min(t), sum(id) FROM g WHERE id <= 27000 GROUP BY k",
+        // (An ICU column compared by its bytes, said so: COLLATE "C".)
+        "SELECT k, min(u COLLATE \"C\"), max(u COLLATE \"C\") FROM g GROUP BY k",
+    ] {
+        let before = RUN_ROWS.load(Relaxed);
+        let rows = out(&mut s, q);
+        assert!(RUN_ROWS.load(Relaxed) > before, "{q}: aggregated a batch at a time");
+        assert_eq!(rows.len(), 3000, "{q}");
+        if q.contains("COLLATE") {
+            assert_eq!(rows[0], "[Int4(0), Text(\"Banana\"), Text(\"cherry\")]", "{q}: by bytes");
+        }
+        assert_eq!(rows, without_vectors(|| out(&mut s, q)), "{q}");
+        assert_eq!(rows, without_serial_inline(|| out(&mut s, q)), "{q}: serial");
+    }
+    // (A bytea's too is not sorted first; no batch kernel takes its min / max, so its parts
+    // are the row path's and the counter doesn't show them: by its results.)
+    // (And a filter no kernel takes: its rows go one by one.)
+    for q in [
+        "SELECT k, min(b), max(b) FROM g GROUP BY k",
+        "SELECT k, max(b), min(t), count(*) FROM g GROUP BY k",
+        "SELECT k, min(t), sum(id) FROM g WHERE id % 7 <> 0 GROUP BY k",
+    ] {
+        let rows = out(&mut s, q);
+        assert_eq!(rows.len(), 3000, "{q}");
+        assert_eq!(rows, without_vectors(|| out(&mut s, q)), "{q}");
+        assert_eq!(rows, without_serial_inline(|| out(&mut s, q)), "{q}: serial");
+    }
+    // (Equal values that differ, and an order that isn't the bytes': sorted first, no batch.
+    // The counter is every test's and others can only add to it: one quiet run in fifty.)
+    for q in [
+        "SELECT k, min(c), octet_length(min(c)), max(c) FROM g GROUP BY k",
+        "SELECT k, min(u), max(u) FROM g GROUP BY k",
+        "SELECT k, min(t), min(c) FROM g GROUP BY k",
+        // (Each min / max by its own call's order: one of them the column's ICU order.)
+        "SELECT k, min(u), max(u COLLATE \"C\") FROM g GROUP BY k",
+    ] {
+        let rows = out(&mut s, q);
+        if q.contains("COLLATE") {
+            assert_eq!(rows[0], "[Int4(0), Text(\"apple\"), Text(\"cherry\")]", "{q}: ICU's min, the bytes' max");
+        }
+        let quiet = (0..50).any(|_| {
+            let before = RUN_ROWS.load(Relaxed);
+            assert_eq!(out(&mut s, q), rows, "{q}");
+            RUN_ROWS.load(Relaxed) == before
+        });
+        assert!(quiet, "{q}: sorted first, a row at a time");
+        assert_eq!(rows, without_serial_inline(|| out(&mut s, q)), "{q}: serial");
     }
 }
 
