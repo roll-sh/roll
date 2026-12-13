@@ -748,6 +748,8 @@ async fn release_assets_upload_download_and_go_with_their_release() {
     // Deleted, its download is gone.
     assert_eq!(a.req("DELETE", &format!("{p}/releases/{id}/assets/{aid}"), None, root).await.0, StatusCode::NO_CONTENT);
     assert_eq!(a.raw("GET", &format!("{p}/releases/{id}/assets/{aid}"), None, None).await.0, StatusCode::NOT_FOUND);
+    // Its name is free again once it's gone.
+    assert_eq!(upload("tool-linux.zip", b"new", root).await.status(), StatusCode::CREATED);
     // A draft's files are its writers': a reader gets a 404.
     let draft = a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v2.0.0", "draft": true })), root).await.1;
     let did = draft["id"].as_str().unwrap().to_string();

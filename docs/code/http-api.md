@@ -34,9 +34,10 @@ GET /v1/code → {storage, git_url /* the base of clone URLs: the web app's addr
                 reseal: {key /* the current deployment key's id: a hash, never the key */,
                          resealed: "all" | number | null, unopened: number, finished_at: number | null}:
                 after a key rotation (docs/secrets.md, "Key rotation") what roll code keeps sealed is
-                sealed again with the new key (`src/reseal.rs`); "all" once a pass under the current key
-                finished with every value opened, so roll code no longer needs the previous key; else how
-                many it sealed again so far. `unopened`: values no key opens (a key dropped too soon).
+                sealed again with the new key (`src/reseal.rs`): its database's, and what the sandbox
+                backend keeps outside it (Fargate's kept envs in S3); "all" once a pass under the current
+                key finished over both with every value opened, so roll code no longer needs the previous
+                key; else how many it sealed again so far. `unopened`: values no key opens (a key dropped too soon).
                 null without ROLL_SECRET_KEY.
 
 GET /v1/code/names/{owner}/{repo} → same shape, for a repo name within an owner
@@ -334,7 +335,9 @@ POST   /releases/{id}/assets?name= <the file's bytes> → 201 Asset (writers, ne
        the repo's release files together; 422 `too_many_assets` past 100 (each checked again as it's stored); 429 past
        the caller's stream slots (an upload takes one); a download's `Content-Disposition` carries `filename*` (UTF-8)
 GET    /releases/{id}/assets/{asset} → the file (a download: `Content-Disposition`; a draft's only for writers);
-       each one served counts in `downloads`
+       each one served counts in `downloads`. A file's row comes before its bytes ('uploading', holding its name and
+       its place in the limits) and goes after them ('deleting'); one left so an hour (a dropped upload, a crash) is
+       swept with its object at the repo's next upload, so no object outlives its row
 DELETE /releases/{id}/assets/{asset} → 204 (writers, never a bot)
 
 Asset = {id /* ras_… */, name, size, content_type, downloads, created_at}

@@ -1009,6 +1009,10 @@ pub fn on_disconnect(dialect: Dialect, method: &str, uri: &str) -> OnDisconnect 
         if matches!(name, "indices.analyze" | "ml.preview_datafeed") || name.starts_with("security.query_") {
             return true;
         }
+        // Closing a cursor frees it, as a scroll's or a point in time's clear does: it completes.
+        if name == "sql.clear_cursor" {
+            return false;
+        }
         crate::xpack::security::privileges::listed_action(name)
             .is_some_and(|(_, action)| ["indices:data/read/", "indices:monitor/", "cluster:monitor/"].iter().any(|p| action.starts_with(p)))
     };
