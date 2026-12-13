@@ -75,7 +75,7 @@
   the build before `exited with 1 before it served`, so the rollback replaced its task (08:19).
   Neither is a task failure, so `explain` read no node's log and the cause isn't in the issue. It
   now prints every node's warnings and errors over the window, running or stopped since
-  (#PR_NUMBER). roll code's slowness after #2614 is the code thread's.
+  (#2625). roll code's slowness after #2614 is the code thread's.
 - **Latency rollbacks were roll code's** (2026-12-13, b8ba8539a and ae7f642bf, issue #2612). Both
   swapped and were rolled back by `roll-cloud-latency` in the watch; "p99 latency by product"
   (#2581) named code both times (6.5 s from the swap's minute, then 17-23 s). Its GitHub webhook
