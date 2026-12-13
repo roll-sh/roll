@@ -55,13 +55,13 @@ impl Code {
         ensure!(start + 20 == pack.bytes, "invalid clone pack length");
         let Some(last) = runs.last() else { return Ok(None) };
         let range = runs[0].start..last.end;
-        let Some((stream, len)) = self.objects.get_stream(&format!("{key}.pack"), Some(range.clone())).await? else {
+        let key = format!("{key}.pack");
+        let Some(stream) = self.pack_range(key, range.clone(), pack.bytes, lease).await? else {
             return Ok(None);
         };
-        ensure!(len == pack.bytes, "incomplete clone pack");
         objects.retain(|id| wanted.contains(id));
-        // A single ranged GET, even with holes. Never pass bytes between runs
-        // to the pack writer. Keep the stream's memory reservation until EOF.
+        // Never pass bytes between runs to the pack writer. Keep the
+        // stream's memory reservation until EOF.
         let state = (held, runs.into_iter().peekable(), stream, Bytes::new(), range.start);
         Ok(Some(
             futures::stream::try_unfold(state, |(held, mut runs, mut stream, mut chunk, mut pos)| async move {
@@ -89,5 +89,55 @@ impl Code {
             })
             .boxed(),
         ))
+    }
+
+    /// A slow downstream can outlive the S3 client's whole-request timeout.
+    /// Finish each GET independently of the reader, with just one window ahead.
+    async fn pack_range(
+        &self,
+        key: String,
+        range: Range<u64>,
+        bytes: u64,
+        lease: &Arc<Lease>,
+    ) -> anyhow::Result<Option<BoxStream<'static, anyhow::Result<Bytes>>>> {
+        const WINDOW: u64 = 8 << 20;
+        // The current window, the next one and scratch while collecting it.
+        // On a tight budget keep streaming a single GET without read-ahead.
+        let ahead = (range.end - range.start > WINDOW).then(|| Charge::spare(lease, 3 * WINDOW, 0)).flatten();
+        let Some(ahead) = ahead else {
+            let Some((stream, len)) = self.objects.get_stream(&key, Some(range)).await? else { return Ok(None) };
+            ensure!(len == bytes, "incomplete clone pack");
+            return Ok(Some(stream));
+        };
+        let objects = self.objects.clone();
+        let ahead = Arc::new(ahead);
+        let reservation = ahead.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            let _reservation = reservation;
+            let mut start = range.start;
+            while start < range.end {
+                let Ok(slot) = tx.reserve().await else { break };
+                let end = start.saturating_add(WINDOW).min(range.end);
+                let result = tokio::select! {
+                    _ = tx.closed() => break,
+                    result = objects.get_range_sized(&key, start..end) => result.and_then(|part| {
+                        let (data, len) = part.context("missing clone pack")?;
+                        ensure!(len == bytes && data.len() as u64 == end - start, "incomplete clone pack");
+                        Ok(data)
+                    }),
+                };
+                let failed = result.is_err();
+                slot.send(result);
+                if failed { break; }
+                start = end;
+            }
+        });
+        // Do not change the live plan until the first read has succeeded.
+        let first = rx.recv().await.context("clone reader stopped")??;
+        let rest = futures::stream::unfold((rx, ahead), |(mut rx, ahead)| async move {
+            rx.recv().await.map(|item| (item, (rx, ahead)))
+        });
+        Ok(Some(futures::stream::once(async move { Ok(first) }).chain(rest).boxed()))
     }
 }

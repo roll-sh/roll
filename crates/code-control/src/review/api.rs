@@ -126,7 +126,7 @@ async fn request(State(code): S, caller: Caller, Path(id): Path<String>, B(b): B
     };
     // A bot reviewer opens its session in the same write as the request (bots.md §5.4).
     if code.request_bot_review(&caller, &r, &c, &reviewer, required)?.is_none() {
-        code.request_review(&r, &c, &reviewer, required)?;
+        code.request_review(&r, &c, &reviewer, required, code.credit(&caller).map(|c| c.owner_id).as_deref())?;
     }
     Ok((StatusCode::CREATED, Json(code.review_requests_view(&c)?)))
 }

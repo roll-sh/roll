@@ -11,6 +11,10 @@ are listed in [architecture.md](architecture.md#http-api-v1code).
   character where the database is Postgres.
 - Writes without a token answer 401 (the dashboard's sign-in prompt), with a token that may not
   do it 403; reads of what the caller can't see answer 404.
+- Every answer carries `Cache-Control: private, no-cache` unless its route says otherwise: a CDN in
+  front caches by a URL's extension and keys on no cookie, so nothing a session reads may be a
+  shared cache's. A public repo's blob at a full changeset id is `public, max-age=31536000,
+  immutable` (a private repo's `private, …`).
 
 ## Info and names
 
@@ -37,7 +41,10 @@ GET /v1/code → {storage, git_url /* the base of clone URLs: the web app's addr
                 sealed again with the new key (`src/reseal.rs`): its database's, and what the sandbox
                 backend keeps outside it (Fargate's kept envs in S3); "all" once a pass under the current
                 key finished over both with every value opened, so roll code no longer needs the previous
-                key; else how many it sealed again so far. `unopened`: values no key opens (a key dropped too soon).
+                key; else how many it sealed again so far. Every node writes a heartbeat each minute
+                saying which key it seals with, and "all" needs passes that started after every node on
+                the old key stopped being live (5 minutes after its last heartbeat; docs/secrets.md, "Key
+                rotation"). `unopened`: values no key opens (a key dropped too soon).
                 null without ROLL_SECRET_KEY.
 
 GET /v1/code/names/{owner}/{repo} → same shape, for a repo name within an owner
@@ -317,6 +324,15 @@ GET    /releases?before=&limit= → Release[] newest first (made); drafts for wr
        last release seen (its id; 400 for one that isn't the repo's), `limit` 1-100 (30)
 GET    /releases/latest → Release: the newest published that isn't a prerelease; 404 when none
 GET    /releases/tags/{*tag} → Release; 404 for none (a draft, for a reader)
+POST   /releases/notes {tag, target?, previous?} → {name, body} (writers; nothing stored): notes as GitHub generates
+       them, in markdown: the pull requests landed in first-parent history from the tag (or where it would be made,
+       `target`, the default branch) back to `previous`'s tag (the latest published release's other than `tag`'s;
+       404 for a tag that isn't one), newest first with who landed each; then what landed without one (at most 50
+       named); the people whose first pull request it is; the range. At most 1,000 changesets, saying so past them
+GET    /releases/watch → {watching} · PUT → 204 · DELETE → 204: the signed-in person watching the repo's releases
+       (GitHub's Watch → Releases; anyone who reads the repo; 403 `not_a_person` for a token that isn't a person's).
+       Each release published (made so, or a draft published) writes a `released` inbox row, its subject the
+       release, to each watcher who reads the repo then, never to whoever published it: the 1,000 newest watchers
 POST   /releases {tag, target?: rev /* where a new tag is made: the default branch */, name?, body?,
        draft?, prerelease?} → 201 Release (writers). A tag that doesn't exist is made at `target`
        (404 for a target that isn't one; a draft only remembers it); one that does stays where it is
@@ -331,16 +347,35 @@ DELETE /releases/{id} → 204 (writers): the release and its files, never its ta
 POST   /releases/{id}/assets?name= <the file's bytes> → 201 Asset (writers, never a bot): a file of the release
        (GitHub's release assets), streamed to object storage as it comes, its `Content-Type` kept (else
        application/octet-stream); 400 for a name with `/`, `\`, a control character or past 255; 409
-       `asset_exists` for a name the release has; 413 `asset_too_large` past 2 GiB, `repo_assets_full` past 10 GiB of
+       `asset_exists` for a name the release has; 413 `asset_too_large` past 2 GiB (refused before the bytes when
+       `Content-Length` says so, as is a `repo_assets_full` it would cause), `repo_assets_full` past 10 GiB of
        the repo's release files together; 422 `too_many_assets` past 100 (each checked again as it's stored); 429 past
        the caller's stream slots (an upload takes one); a download's `Content-Disposition` carries `filename*` (UTF-8)
 GET    /releases/{id}/assets/{asset} → the file (a download: `Content-Disposition`; a draft's only for writers);
-       each one served counts in `downloads`. A file's row comes before its bytes ('uploading', holding its name and
-       its place in the limits) and goes after them ('deleting'); one left so an hour (a dropped upload, a crash) is
-       swept with its object at the repo's next upload, so no object outlives its row
-DELETE /releases/{id}/assets/{asset} → 204 (writers, never a bot)
+       each one served whole counts in `downloads` (never a HEAD, which answers the headers alone, or a part). `ETag` is its SHA-256 (its id for a file kept before
+       roll took one): `If-None-Match` → 304; one `Range: bytes=` → 206 with `Content-Range` (416 past the end; several
+       ranges, or an `If-Range` naming another file, → the whole file), so a broken download resumes. A file's row comes before its bytes ('uploading', holding its name and
+       its place in the limits) and goes after them ('deleting', its name and place freed at once); at the repo's
+       next upload the sweep finishes every 'deleting' row (a delete that failed is tried again) and takes an
+       'uploading' one an hour old whose upload isn't live, each with its object, so no object outlives its row
+GET    /releases/download/{tag}/{name} → the file named `name` of the release tagged `tag` (GitHub's link that stays
+       the same; a tag may hold `/`, a name never does), served as above; 404 for none (a draft's, for a reader)
+GET    /releases/latest/download/{name} → the latest release's file named `name`, served as above; 404 for none
+POST   /releases/{id}/assets/uploads?name=&size=&part_size=&content_type= → 201 {id, name, size, part_size, parts} (writers, never a
+       bot): a file whose bytes come in parts, each its own request (api.roll.sh sits behind Cloudflare's 100 MB request
+       limit), its type `content_type` (else the request's). Its row is made at once, holding the name and `size` in the limits (the same refusals as an upload's);
+       `part_size` at most 64 MiB (the default), at most 10,000 parts; 400 otherwise
+PUT    /releases/{id}/assets/{asset}/parts/{n} <the part's bytes> → 204: part `n` (from 0), exactly `part_size` bytes
+       (the last what's left; 400 for another length or a part past the last); sending one again replaces it. Each
+       renews the file's hour before the sweep may take it; 404 for a file no longer going up (deleted meanwhile)
+POST   /releases/{id}/assets/{asset}/complete → 201 Asset: every part there at its length (409 `parts_missing` naming
+       the rest), its SHA-256 taken (carried part to part when they came in order), and it's listed and served (whole,
+       or a range across its parts)
+DELETE /releases/{id}/assets/{asset} → 204 (writers, never a bot); a file still going up may go too (an upload
+       cancelled: its name is free at once)
 
-Asset = {id /* ras_… */, name, size, content_type, downloads, created_at}
+Asset = {id /* ras_… */, name, size, content_type, downloads, created_at,
+         digest: "sha256:<hex>" | null /* the bytes' SHA-256, taken as they came; null for one kept before */}
 Release = {id /* rel_… */, tag, name /* the tag when it has no title */, body /* markdown */, draft,
            prerelease, latest: bool, author: {name, display_name} | null /* who made it */,
            changeset: string | null /* its tag's now; null once the tag is gone, or a draft's before it's made */,
@@ -434,7 +469,8 @@ Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, tit
            review: ReviewSummary /* see Reviews */,
            created_at, updated_at}
 Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "settings" /* queue repos: the default branch's roll.toml can't be used, the queue holds */
-                   | "ci" /* queue repos: roll couldn't run the queue's checks lately; holds the queue, keeps no change out of line */ | "needs_approval" | "needs_codeowner" | "changes_requested"
+                   | "ci" /* queue repos: roll couldn't run the queue's checks lately; holds the queue, keeps no change out of line */ | "needs_approval" | "needs_codeowner"
+                   | "paths_unknown" /* too far from the default branch (5,000 of its own commits) to know its paths, while code owners or auto-approval are on: merge the default branch into it */ | "changes_requested"
                    | "unresolved_threads" | "review_pending" | "review_required"
                    | "visual" /* its preview's pages differ from main's, or a flow failed where main's didn't, and nobody accepted them (visual_review = "required") */
                    | "bot_authored" /* a bot wrote a changeset of it: a person with write access approves it at its current revision (Bots) */
@@ -805,20 +841,22 @@ POST  /v1/code/changes/{id}/suggestions/apply {threads: (string | {thread, comme
 POST  /v1/code/threads/{id}/apply {comment?} → {change: Change, thread: Thread}
       writers; applies the comment's (default: the latest) suggestion as a new revision and resolves the thread.
       409 when its lines changed since (outdated, or for an older revision); 422 without a suggestion or on the old side
-GET   /v1/code/inbox?all=&done=&unread=&reason=&repo=&before=&before_id=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "landed" | "closed" | "failed", read: bool, done: bool,
-      updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work", id, number, title, state}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
+GET   /v1/code/inbox?all=&done=&unread=&reason=&repo=&before=&before_id=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "review_requested" | "reviewed" | "released" | "landed" | "closed" | "failed", read: bool, done: bool,
+      updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work" | "release", id, number /* 0 for a release */, title, state, tag /* a release's */}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
       comment: string | null, muted: bool}]
       a signed-in person's inbox (GitHub's Notifications): one row per pull request or issue, written with what caused it
       (a comment @mentioning them; a comment on a pull request or issue they opened, where they commented before, or on an
       issue assigned to them; roll's own
       comments on a pull request's diff, to the thread's people and whoever opened it (a host's synced ones aren't); an issue
-      assigned to them by someone else; a pull request they opened landing, closing, or a check of it turning to failure,
+      assigned to them by someone else; a review of a pull request asked of them (`review_requested`, never by themselves;
+      a person who reads the repo); a review given on roll of a pull request they opened (`reviewed`; a host's synced ones
+      told them there); a pull request they opened landing, closing, or a check of it turning to failure,
       `actor` roll), back unread with the newest cause. Newest first, `limit` 1-100 (50); `before` and `before_id`:
       the last row's `cursor` and `id` (the next page; rows of one millisecond are never skipped); `unread=true` only
       unread rows, `reason` only rows of these reasons (comma-separated; 400 for another word), `repo` only one repo's
       (`owner/name`, one the caller reads: 404 otherwise); `all=true` keeps done rows, `done=true` lists only them. A mention
       reaches only people who read the repo when it's written, a reply never overwrites an unread mention, issue
-      given to them or failed check, and a pull request's outcome never reaches the person who did it (closing their
+      given to them, review asked of them or failed check, and a pull request's outcome never reaches the person who did it (closing their
       own) nor comes twice (closing a closed one). Only rows in repos the caller
       reads now; anyone else (an agent's or the operator's token) has none ([])
 GET   /v1/code/{changes|work}/{id}/reactions → {subject: Reaction[], comments: {[comment id]: Reaction[]}}    readers;
@@ -2185,6 +2223,11 @@ POST   /v1/code/agents/{owner}/sandboxes/{id}/start → Sandbox   desired "runni
        409 while it's being deleted
 POST   /v1/code/agents/{owner}/sandboxes/{id}/stop  → Sandbox   desired "stopped" (billed from then at its stopped
        rate, for keeping its disk, if anything; a command to it starts it again)
+POST   /v1/code/agents/{owner}/sandboxes/{id}/update → Sandbox   no body. Use the server's current image.
+       A running sandbox restarts. An asleep one loses its memory snapshot and stays asleep until it wakes.
+       Home, disk volumes and machine id stay. The writable root, /tmp and VM scratch disk are lost.
+       Already current is a no-op. 404 unknown, 409 changing state or unsupported,
+       503 unavailable. Only an owner or admin can request this (agents:admin for scoped access).
 DELETE /v1/code/agents/{owner}/sandboxes/{id} → 204 the backend deleted it and its data, and its machine is
        revoked (machine_removed); 202 Sandbox ("deleting") while the backend is still at it (retried).
        Removing a sandbox's machine (DELETE …/machines/{machine}, or `roll agent logout` in it) deletes the
@@ -2199,6 +2242,9 @@ GET    /v1/code/agents/{owner}/sandboxes/usage?month=YYYY-MM (default: this UTC 
 
 Sandbox = {id /* sbx_… */, name, machine /* mch_… */, size: Size, hourly?: SandboxPrice /* as of the last look */,
            status: "creating" | "starting" | "running" | "stopped" | "failed" | "deleting" /* = Machine.sandbox.status */,
+           update_available: boolean /* the last reported image differs from the configured one */,
+           image_pending: boolean /* the host has yet to boot the requested image */,
+           image_failed: boolean /* the host fell back to the previous image. Update retries */,
            desired: "running" | "stopped" | "asleep" | "deleted" /* asleep: the reconciler stopped it while idle */,
            stopped_reason?: "idle" | "owner" /* while stopped: asleep, or the owner's stop */,
            error?: string /* what went wrong last, in roll's words (the host's own go to the server's log) */,
@@ -2222,6 +2268,12 @@ SandboxPrice = {running: {price_usd /* an hour running */},
                 stopped: {price_usd} /* an hour stopped or asleep: keeping its disk, or 0 */}
                /* dollars to the micro-dollar; unset for one look after an upgrade from roll's own prices */
 ```
+
+A stopped sandbox automatically takes the current image before its next cold start, including a start
+triggered by a command. An ordinary wake keeps its checkpoint and image. Only an explicit update
+discards saved memory to change images. The update route returns 200 when accepted. A pending
+image can wait for the next start or for a host upgrade. A failed pull leaves the sandbox on its
+old image with `image_failed` and `update_available` true. Image names and digests stay on the server.
 
 A `failed` sandbox stays until it's deleted (a refused create isn't tried again). One that stopped on
 its own while it should run is started again. A running one goes to sleep (desired "asleep", status

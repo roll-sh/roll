@@ -6,12 +6,12 @@
  * once more). What fails says so in a toast.
  */
 
-import { FolderPlus, Pencil, Play, Plus, Settings2, Square, Trash2, Unplug } from "lucide-react";
+import { ArrowUpCircle, FolderPlus, Pencil, Play, Plus, Settings2, Square, Trash2, Unplug } from "lucide-react";
 import { useState } from "react";
 import { reachable, type Machine } from "@/lib/agents-api";
 import { closeProjectDialog, openProjectDialog } from "@/lib/agents-project-dialogs";
 import { setAgentsView } from "@/lib/agents-surface";
-import { canStart, canStop } from "@/lib/sandboxes-api";
+import { canStart, canStop, sandboxUpdateNote, sandboxUpdateStatus } from "@/lib/sandboxes-api";
 import { input, primary, btn } from "../ui";
 import type { MenuItem } from "./menu";
 import { showInboxToast } from "./threads-sidebar";
@@ -38,6 +38,7 @@ export function machineActions(env: MachineActionsEnv, machine: Machine, opts: {
   const { owner, startNew, services, sandboxes, readOnly } = env;
   if (readOnly) return [{ label: "Settings", icon: <Settings2 />, onSelect: () => setAgentsView({ kind: "settings", target: `m:${machine.id}` }) }];
   const sb = machine.sandbox ? sandboxes?.byMachine.get(machine.id) : undefined;
+  const update = sb && sandboxUpdateNote(sb);
   const up = reachable(machine);
   const reload = () => sandboxes?.reload();
   const gone = () => {
@@ -57,6 +58,20 @@ export function machineActions(env: MachineActionsEnv, machine: Machine, opts: {
       label: "Stop",
       icon: <Square />,
       onSelect: () => void attempt(`stop ${machine.name}`, () => services.sandboxes.stop(owner, sb.id), reload),
+    },
+    !!sb && sb.image_pending && !update && {
+      label: sandboxUpdateStatus(sb)!,
+      icon: <ArrowUpCircle />,
+      disabled: true,
+      onSelect: () => {},
+    },
+    !!sb && !!services && !!update && {
+      label: "Update",
+      icon: <ArrowUpCircle />,
+      line: sandboxUpdateStatus(sb) ?? undefined,
+      confirm: "Update now?",
+      note: update,
+      onSelect: () => void attempt(`update ${machine.name}`, () => services.sandboxes.update(owner, sb.id), reload),
     },
     !!services && { label: "Rename…", icon: <Pencil />, onSelect: () => openProjectDialog({ kind: "rename", machine: machine.id }) },
     { label: "Settings", icon: <Settings2 />, onSelect: () => setAgentsView({ kind: "settings", target: `m:${machine.id}` }) },

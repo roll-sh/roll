@@ -4054,7 +4054,7 @@ impl Store {
             return Ok(k.clone());
         }
         let mut raw = [0u8; 32];
-        getrandom::fill(&mut raw).expect("system randomness");
+        roll_crypto::random(&mut raw);
         let fresh = hex::encode(raw);
         let Some(sealer) = self.sealer.get() else {
             // A key from before in the clear goes.
@@ -5182,7 +5182,7 @@ impl Store {
             Some(s) => s,
             None => {
                 let mut key = [0u8; 32];
-                getrandom::fill(&mut key).map_err(|e| Error::Internal(e.to_string()))?;
+                roll_crypto::random(&mut key);
                 let fresh = sealer.seal(&replay_asset_key_aad(id), &base64::engine::general_purpose::STANDARD.encode(key));
                 self.db.write(|c| c.execute("INSERT INTO replay_asset_keys (preview_id, sealed) VALUES (?, ?) ON CONFLICT (preview_id) DO NOTHING", params![id, fresh]).map_err(Error::from))?;
                 read()?.ok_or_else(|| Error::Internal("no replay asset key".into()))?
@@ -6364,7 +6364,7 @@ fn team_access(c: &code_sql::Conn<'_>, project: &str) -> Result<bool> {
 pub(crate) fn new_token() -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut b = [0u8; 24];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     b.iter().map(|x| ALPHABET[(x & 31) as usize] as char).collect()
 }
 

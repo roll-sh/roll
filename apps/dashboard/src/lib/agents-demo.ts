@@ -1198,7 +1198,7 @@ export class DemoOwner implements AgentsTransport {
           const sid = id("sbx_");
           const mid = id("mch_");
           const name = req.name?.trim() || `sandbox-${owner.sandboxes.size + 1}`;
-          const s: Sandbox = { id: sid, name, machine: mid, size, hourly, status: "creating", desired: "running", stopped_reason: null, error: null, created_at: now(), updated_at: now(), last_active_at: now(), project: null, account: "usr_demo", plan_limit: null };
+          const s: Sandbox = { id: sid, name, machine: mid, size, hourly, status: "creating", desired: "running", stopped_reason: null, error: null, created_at: now(), updated_at: now(), last_active_at: now(), project: null, account: "usr_demo", update_available: false, image_pending: false, image_failed: false, plan_limit: null };
           owner.sandboxes.set(sid, s);
           const t = req.temporary;
           owner.machines.set(mid, {
@@ -1243,6 +1243,10 @@ export class DemoOwner implements AgentsTransport {
           owner.lastBusy.set(sandbox(sid).machine, now());
           owner.after(1500, () => owner.setSandbox(sid, {}, { online: true, last_seen: now() }));
           return owner.setSandbox(sid, { status: "running", desired: "running", stopped_reason: null, last_active_at: now() })!;
+        },
+        async update(_o, sid) {
+          sandbox(sid);
+          return owner.setSandbox(sid, { update_available: false, image_pending: false, image_failed: false })!;
         },
         async stop(_o, sid) {
           sandbox(sid);
@@ -1453,6 +1457,9 @@ export class DemoOwner implements AgentsTransport {
       last_active_at: t0,
       project: null,
       account: null,
+      update_available: false,
+      image_pending: false,
+      image_failed: false,
       plan_limit: null,
     });
     // An always-on server that runs the model gateway; the laptop's Claude Code and Codex and the
@@ -1497,6 +1504,9 @@ export class DemoOwner implements AgentsTransport {
       last_active_at: t0,
       project: null,
       account: null,
+      update_available: false,
+      image_pending: false,
+      image_failed: false,
       plan_limit: null,
     });
     // The org's pool, on a sandbox of its own (its image carries the proxy).
@@ -1525,6 +1535,9 @@ export class DemoOwner implements AgentsTransport {
       last_active_at: t0,
       project: null,
       account: null,
+      update_available: false,
+      image_pending: false,
+      image_failed: false,
       plan_limit: null,
     });
     // Claude Code on build-box isn't signed in: it goes through the CLIProxyAPI too, and its Codex

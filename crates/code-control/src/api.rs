@@ -242,11 +242,18 @@ pub fn router(code: Arc<Code>) -> Router {
         }
         crate::profile::GIT_PERSON.scope(person, next.run(req)).await
     }));
-    let mut all = api.merge(git);
-    // In a cluster every repo-scoped request runs on the repo's owner (crate::cluster).
-    if code.cluster().is_some() {
-        all = all.layer(axum::middleware::from_fn_with_state(code.clone(), crate::cluster::route));
-    }
+    // Include cluster routing in the read worker: even looking up a repo's
+    // owner can wait synchronously for a database connection. Pushes keep
+    // their existing caller context and streaming unpacker.
+    let routed = |router: Router| {
+        if code.cluster().is_some() {
+            router.layer(axum::middleware::from_fn_with_state(code.clone(), crate::cluster::route))
+        } else {
+            router
+        }
+    };
+    let git = routed(git).layer(axum::middleware::from_fn_with_state(code.clone(), crate::git::serve_read));
+    let all = routed(api).merge(git);
     // The agents relay calls the rest of the API on a caller's behalf, like MCP tools. It's a
     // request extension on the outer router, so `all` itself never holds it (no cycle).
     let calls = crate::agents::ApiRouter(all.clone(), code.relay_api.clone());
@@ -262,7 +269,14 @@ pub fn router(code: Arc<Code>) -> Router {
             // Requests from other nodes are verified (and their client address kept).
             .layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::accept_forwarded));
     }
-    out
+    // Nothing roll code answers is a shared cache's unless its handler says so. A CDN in front
+    // (Cloudflare on api.roll.sh) caches by the URL's extension and keeps no cookie in its key, so
+    // a private repo's `…/archive/v1.zip`, `…/blame/main/app.js` or release file read with a
+    // session would otherwise be served to anyone who asks the same URL.
+    out.layer(axum::middleware::map_response(|mut res: Response| async move {
+        res.headers_mut().entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("private, no-cache"));
+        res
+    }))
 }
 
 /// `GET /v1/code/health`: 200 while this node can serve (for load balancers), else 503.
@@ -617,11 +631,18 @@ async fn blob(
     if let Ok(v) = HeaderValue::from_str(&file.oid.hex()) {
         h.insert(header::ETAG, v);
     }
-    // A full changeset id never changes what it points at.
+    // A full changeset id never changes what it points at. A private repo's bytes are only ever
+    // the reader's browser's to keep, never a shared cache's (a CDN's key holds no cookie).
     let immutable = rev.trim_start_matches("cs_").len() == 64;
+    let public = r.visibility == crate::model::Visibility::Public;
     h.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static(if immutable { "public, max-age=31536000, immutable" } else { "no-cache" }),
+        HeaderValue::from_static(match (public, immutable) {
+            (true, true) => "public, max-age=31536000, immutable",
+            (true, false) => "no-cache",
+            (false, true) => "private, max-age=31536000, immutable",
+            (false, false) => "private, no-cache",
+        }),
     );
     Ok(resp)
 }

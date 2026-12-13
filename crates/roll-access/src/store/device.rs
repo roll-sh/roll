@@ -42,7 +42,7 @@ fn new_user_code() -> String {
     let mut code = String::with_capacity(USER_CODE_LEN);
     while code.len() < USER_CODE_LEN {
         let mut b = [0u8; 16];
-        getrandom::fill(&mut b).expect("the system's random source");
+        roll_crypto::random(&mut b);
         // Bytes below 240 (12 x 20) only: every letter equally likely.
         code.extend(b.iter().filter(|x| **x < 240).map(|x| ALPHABET[*x as usize % ALPHABET.len()] as char).take(USER_CODE_LEN - code.len()));
     }

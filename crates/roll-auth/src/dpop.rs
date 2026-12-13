@@ -95,7 +95,7 @@ impl Key {
 
 fn random_jti() -> String {
     let mut b = [0u8; 16];
-    getrandom::fill(&mut b).expect("the system's random source");
+    roll_crypto::random(&mut b);
     b64(&b)
 }
 

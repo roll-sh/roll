@@ -21,6 +21,9 @@ const sandbox = (over: Partial<Sandbox> = {}): Sandbox => ({
   last_active_at: 2,
   project: null,
   account: null,
+  update_available: false,
+  image_pending: false,
+  image_failed: false,
   plan_limit: null,
   ...over,
 });
@@ -38,7 +41,7 @@ function fakeFetch(answers: Record<string, [number, unknown]>) {
 }
 
 describe("sandboxes api", () => {
-  it("lists, creates, starts, stops, deletes and reads usage on the documented routes", async () => {
+  it("lists, creates, starts, stops, updates, deletes and reads usage on the documented routes", async () => {
     const s = sandbox();
     const machine = { id: "mch_1", name: "box", online: false, sandbox: { size: "standard", status: "creating", hourly }, created_at: 1 };
     // An hour of it, as the usage route answers it.
@@ -48,6 +51,7 @@ describe("sandboxes api", () => {
       "POST https://api/v1/code/agents/acme/sandboxes": [201, { sandbox: { ...s, status: "creating" }, machine }],
       "POST https://api/v1/code/agents/acme/sandboxes/sbx_1/stop": [200, { ...s, status: "stopped", desired: "stopped" }],
       "POST https://api/v1/code/agents/acme/sandboxes/sbx_1/start": [200, s],
+      "POST https://api/v1/code/agents/acme/sandboxes/sbx_1/update": [200, s],
       "DELETE https://api/v1/code/agents/acme/sandboxes/sbx_1": [204, null],
       "DELETE https://api/v1/code/agents/acme/sandboxes/sbx_2": [202, { ...s, id: "sbx_2", status: "deleting", desired: "deleted" }],
       "GET https://api/v1/code/agents/acme/sandboxes/usage?month=2026-11": [
@@ -67,6 +71,7 @@ describe("sandboxes api", () => {
     expect(asked[1].auth).toBe("Bearer rlc_tok");
     expect((await api.stop("acme", "sbx_1")).desired).toBe("stopped");
     expect((await api.start("acme", "sbx_1")).status).toBe("running");
+    expect((await api.update("acme", "sbx_1")).update_available).toBe(false);
     expect(await api.remove("acme", "sbx_1")).toBeNull();
     expect((await api.remove("acme", "sbx_2"))?.status).toBe("deleting");
     expect((await api.usage("acme", "2026-11")).totals.running_hours).toBe(1);

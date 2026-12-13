@@ -27,6 +27,9 @@ const sb = (over: Partial<Sandbox> = {}): Sandbox => ({
   last_active_at: T0,
   project: null,
   account: null,
+  update_available: false,
+  image_pending: false,
+  image_failed: false,
   plan_limit: null,
   ...over,
 });
@@ -66,6 +69,16 @@ describe("a sandbox machine on the canvas", () => {
     await userEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Stop" }));
     expect(stop).toHaveBeenCalledWith("acme", "sbx_1");
     await waitFor(() => expect(st.reload).toHaveBeenCalled());
+
+    // A restart needs an explicit choice after seeing what the update will do.
+    const update = vi.fn(async () => sb());
+    h.ctx.services = fakeServices({ sandboxes: { update } });
+    h.ctx.sandboxes = state(sb({ update_available: true }));
+    rerender(<MachineNode machine={sandboxMachine("running")} />);
+    await userEvent.click(within(await menu()).getByRole("menuitem", { name: "Update" }));
+    expect(update).not.toHaveBeenCalled();
+    await userEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: /^Update now/ }));
+    expect(update).toHaveBeenCalledWith("acme", "sbx_1");
 
     // Stopped: start it again.
     const start = vi.fn(async () => sb());

@@ -176,7 +176,7 @@ pub(crate) fn machine_patch(b: &Value) -> Result<store::MachinePatch> {
 
 pub(crate) fn random_hex(bytes: usize) -> String {
     let mut b = vec![0u8; bytes];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     hex::encode(b)
 }
 
@@ -189,7 +189,7 @@ pub(crate) fn new_machine_token() -> String {
 fn new_user_code() -> String {
     const ALPHABET: &[u8] = b"BCDFGHJKLMNPQRSTVWXZ";
     let mut b = [0u8; 8];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     let s: String = b.iter().map(|x| ALPHABET[(*x as usize) % ALPHABET.len()] as char).collect();
     format!("{}-{}", &s[..4], &s[4..])
 }
