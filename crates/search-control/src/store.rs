@@ -421,7 +421,7 @@ pub struct Store {
 
 /// What a cluster's sealed password is bound to: its row, so a password can't be moved into
 /// another cluster's.
-fn password_kind(id: &str) -> String {
+pub(crate) fn password_kind(id: &str) -> String {
     format!("search_cluster_password:{id}")
 }
 
@@ -962,6 +962,16 @@ impl Store {
             c.execute("DELETE FROM search_site_crawls WHERE owner = '(no owner)'", params![])?;
             Ok(())
         })?;
+        // The reseal after a deployment-key rotation (`crate::reseal`): the catalog's cursor per
+        // key, and which clusters' states were resealed under which key.
+        db.ensure_schema("CREATE TABLE IF NOT EXISTS search_reseal (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?;
+        db.ensure_schema(
+            "CREATE TABLE IF NOT EXISTS search_reseal_clusters (cluster_id TEXT NOT NULL, key TEXT NOT NULL, resealed INTEGER NOT NULL, unopened INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (cluster_id, key))",
+        )?;
+        // Clusters whose reseal failed, and when each is tried next (backing off).
+        db.ensure_schema(
+            "CREATE TABLE IF NOT EXISTS search_reseal_failures (cluster_id TEXT NOT NULL, key TEXT NOT NULL, attempts INTEGER NOT NULL, retry_at INTEGER NOT NULL, PRIMARY KEY (cluster_id, key))",
+        )?;
         // Catalogs written before `code-sql` lack nothing but may lack the index on parents
         // (created above); their extra columns (`seq`) and tables (`search_tombstones`) are unused.
         let store = Self { db, sealer, former, rollup_from };
@@ -1503,6 +1513,30 @@ impl Store {
         Ok(())
     }
 
+    /// The store's key and the former one (a node's own, on a single node given the deployment's
+    /// since), for the reseal (`crate::reseal`).
+    pub(crate) fn sealers(&self) -> (&Sealer, Option<&Sealer>) {
+        (&self.sealer, self.former.as_deref())
+    }
+
+    /// Up to `limit` live clusters with no record under key `key` made after `counts_after`
+    /// (`crate::reseal`), by id after `after`, leaving out those backing off after a failure
+    /// until `now`. Their passwords are as their rows keep them: [`Store::reveal_one`] opens one.
+    pub(crate) async fn reseal_pending(&self, key: &str, after: &str, limit: i64, now: i64, counts_after: i64) -> anyhow::Result<Vec<SearchCluster>> {
+        let sql = format!(
+            "SELECT {READ_COLS} FROM search_clusters c WHERE {LIVE} AND id > ?2 \
+             AND NOT EXISTS (SELECT 1 FROM search_reseal_clusters r WHERE r.cluster_id = c.id AND r.key = ?1 AND r.at > ?5) \
+             AND NOT EXISTS (SELECT 1 FROM search_reseal_failures f WHERE f.cluster_id = c.id AND f.key = ?1 AND f.retry_at > ?4) ORDER BY id LIMIT ?3"
+        );
+        Ok(self.db.read(|x| x.query(&sql, params![key, after, limit, now, counts_after], row))?)
+    }
+
+    /// Opens the password of a cluster [`Store::reseal_pending`] listed; an error (naming the
+    /// cluster, never the value) when no key here opens it.
+    pub(crate) fn reveal_one(&self, c: &mut SearchCluster) -> anyhow::Result<()> {
+        self.reveal(std::iter::once(c))
+    }
+
     /// Sleeping clusters with a background job due by `now_ms`.
     pub async fn due_wakes(&self, now_ms: i64) -> anyhow::Result<Vec<SearchCluster>> {
         let sql = format!("SELECT {READ_COLS} FROM search_clusters WHERE {LIVE} AND wake_at IS NOT NULL AND wake_at <= ?1 ORDER BY wake_at");
@@ -1661,6 +1695,8 @@ impl Store {
             // Past the longest usage window (`GET /v1/search/usage?days=366`) they count for nothing.
             x.execute("DELETE FROM search_purged WHERE purged_at < ?1", params![now - PURGED_KEPT_S])?;
             x.execute("DELETE FROM search_revokes WHERE cluster_id = ?1", params![id])?;
+            x.execute("DELETE FROM search_reseal_clusters WHERE cluster_id = ?1", params![id])?;
+            x.execute("DELETE FROM search_reseal_failures WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_remotes WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_follow_grants WHERE leader_id = ?1 OR follower_id = ?1", params![id])?;
             x.execute("DELETE FROM search_metrics WHERE cluster_id = ?1", params![id])?;
@@ -1885,6 +1921,8 @@ impl Store {
             x.execute("DELETE FROM search_experiments WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_suggestions WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_stream_wakes WHERE cluster_id = ?1", params![id])?;
+            x.execute("DELETE FROM search_reseal_clusters WHERE cluster_id = ?1", params![id])?;
+            x.execute("DELETE FROM search_reseal_failures WHERE cluster_id = ?1", params![id])?;
             x.execute("INSERT INTO search_storage (cluster_id, at, bytes) VALUES (?1, ?2, 0)", params![id, now])?;
             x.execute("DELETE FROM search_remotes WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_follow_grants WHERE leader_id = ?1 OR follower_id = ?1", params![id])?;

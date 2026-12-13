@@ -58,7 +58,7 @@ pub use analyze::analyze_repository;
 pub use elastic::decode_id as decode_elasticsearch_id;
 pub use elastic_restore::{ShardView as RestoringShard, resume as resume_elasticsearch_restores};
 pub use s3::ALLOW_PRIVATE as S3_ALLOW_PRIVATE;
-pub(crate) use cloud::{AZURE_CONTAINER, seal_stored_secrets};
+pub(crate) use cloud::{AZURE_CONTAINER, seal_stored_secrets, secret_kind};
 
 /// The settings of repository type `ty` that are credentials (`s3`'s `access_key`, …): any of
 /// them may be a roll secrets reference, set only through roll's control plane.

@@ -79,6 +79,20 @@ export interface SearchInfo {
   storage?: string;
   loaded?: number;
   cache?: { used_bytes: number; budget_bytes: number };
+  /** The operator's (and admins') only: the reseal after a deployment-key rotation
+   * (docs/search/architecture.md, "Key rotation"), about the key in `key`. `"all"` once the
+   * catalog's pass and every cluster were resealed after the last node on another key stopped,
+   * with every value opened; otherwise a count. */
+  reseal?: {
+    key: string;
+    resealed: "all" | number;
+    unopened: number;
+    finished_at: number | null;
+    clusters: { pending: number; deleted_pending: number; failing: number };
+    /** While a node on another key may still be live: when it stops counting as live unless it
+     * beats again (ms). Until then `pending` stands still. */
+    waiting_until?: number;
+  };
 }
 
 /** Loaded in memory, or asleep (scaled to zero; wakes on the next request). */

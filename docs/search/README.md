@@ -51,6 +51,7 @@ pnpm dev                                # dashboard: /dashboard/search
 | `--search-max-time` (`ROLL_SEARCH_MAX_TIME`) | `60`, none on an open daemon | seconds one request that searches may run, all its shards and phases together (node setting `roll.search.max_time`; 0: no cap; compatibility.md "Operations") |
 | `--search-max-clusters-per-person` (`ROLL_SEARCH_MAX_CLUSTERS_PER_PERSON`) | `50` | clusters a signed-in person may own, branches included (0: no cap; the operator and admins aren't capped) |
 | `--search-max-always-on-per-person` (`ROLL_SEARCH_MAX_ALWAYS_ON_PER_PERSON`) | `2` | of those, always-on ones (`idle_timeout_s` 0) (0: no cap) |
+| `--search-reseal-wakes-per-minute` (`ROLL_SEARCH_RESEAL_WAKES_PER_MINUTE`) | `6` | sleeping clusters this node wakes a minute (at least 1), one after the other, to seal their secrets again after a deployment-key rotation (unbilled; architecture.md, "Key rotation") |
 | `--search-audit-retention-days` (`ROLL_SEARCH_AUDIT_RETENTION_DAYS`) | `7` | how long each cluster's security audit log keeps its entries |
 | `--search-audit-max-mb` (`ROLL_SEARCH_AUDIT_MAX_MB`) | `32` | audit entries kept per cluster, compressed MiB; past it the oldest go |
 | `--search-embed-model` (`ROLL_SEARCH_EMBED_MODEL`) | `e5`              | `off`: the E5 endpoint answers as Elasticsearch without ML nodes (429), and no weights are fetched |
@@ -2063,6 +2064,21 @@ on the watchdog's machine, are folded in):
 - what the actions (#1619) leave: health alerts' PagerDuty and email targets, `roll://`
   references for the accounts' secrets through roll's API, `http` and `reporting` email
   attachments, Jira actions, SNS channels and SES accounts;
+- what the reseal after a key rotation leaves ([architecture, "Key rotation"](architecture.md#key-rotation)):
+  - a capped cluster woken for its reseal runs its due jobs (watches, ISM, connector syncs) until
+    it's put back to sleep: load it with its scheduler held, or skip capped clusters and report
+    them;
+  - `wake_fits` asks for 1 MiB of room, not the woken cluster's size: use its last measured
+    resident size;
+  - deleted clusters kept for restoring are resealed only once restored, so they hold `resealed`
+    back from `all` for up to the deleted-retention window. Resealing their saved state without
+    restoring them needs a claim like restore's and purge's;
+  - a restore into a loaded always-on cluster (`include_global_state`) drops its reseal records,
+    so old-key values it brings back are resealed;
+  - a cold start on a rotating node does the reseal walk before the cluster serves: run it after
+    the instance is published, under the same state lock;
+  - crawler site verification tokens checked under the previous key too while it's set, so a
+    rotation doesn't unverify sites until their new tokens are published;
 - the review LOWs left open: #1299's L-3 and L-8, #1354's H2, a pattern in
   `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote, #1551's
   LOW-5 (a drop recorded in the index's metadata), #1632's mapping cache rebuilt on every state
