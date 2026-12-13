@@ -1073,9 +1073,8 @@ that change (checks, reviews, the merge queue, landing) shows on the thread. The
   `checking`, `failing`, `blocked`, `ready`, `queued`, `landed`, `conflict`, `closed`.
   - **Following.** The node serving an owner's agents re-reads every unsettled linked change from
     the changes table, the durable record that checks, statuses, reviews, the merge queue and
-    landings all write: every second, sooner when the event feed mentions a change, check, queue,
-    review or landing (only a hint; a dropped event loses nothing), and before every `/state`
-    snapshot. A changed status re-stamps the thread record under a new cursor, so it reaches
+    landings all write. Commits and the event feed wake the follower. It also checks every
+    45 seconds, every second while keeping a claim alive, and before each `/state` snapshot. A changed status re-stamps the thread record under a new cursor, so it reaches
     streams like any other change. Landed and closed changes stop being followed.
 - **Work items.** `POST /v1/code/agents/{owner}/threads/{thread}/work {work? | repo, labels?,
   lease_s?, agent?}`: the thread takes `work` (`wi_…` or `owner/repo#N`, read through the API),

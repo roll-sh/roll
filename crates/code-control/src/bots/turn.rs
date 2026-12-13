@@ -688,6 +688,7 @@ impl Code {
             // answers, and a stopped sender's receivers stop.
             let moved = super::exchanges::turn_ended(c, &mut promised, &mut kept, &t.id, t.stopped_by.as_deref())?;
             c.execute("UPDATE bot_sessions SET updated_at = ? WHERE id = ?", params![at, s.id])?;
+            c.wake("roll_automations");
             c.execute(
                 "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'next', ?, ?) ON CONFLICT (key) DO NOTHING",
                 params![bot.owner_id, bot.id, format!("next:{}", t.id), json!({ "session": s.id, "after": t.id }).to_string(), at],
@@ -1689,6 +1690,7 @@ pub(crate) fn stop_on(c: &Conn<'_>, promised: &mut Promises, kept: &mut Vec<Kept
     if let Some(turn) = &active {
         c.execute("UPDATE bot_turns SET state = 'stopping', stopped_by = ? WHERE id = ?", params![by, turn])?;
         super::exchanges::cascade(c, promised, kept, turn, by)?;
+        c.wake("roll_automations");
         c.execute(
             "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'stop', ?, ?) ON CONFLICT (key) DO NOTHING",
             params![owner_id, bot_id, format!("stop:{turn}"), json!({ "session": session, "turn": turn }).to_string(), at],

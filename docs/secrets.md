@@ -1009,8 +1009,11 @@ roll secrets is always on, like workspace projects: it is not a product in `ROLL
   share it without leases: every read-then-write is one `code_sql` write transaction, and write
   closures only touch the database (audit rows are written in the same transaction; anything
   outside the database, such as revoking a credential, happens after `write` returns).
-- Background work (expiring ephemeral environments and leases, due rotations) runs on every node,
-  and each item is claimed in a write before it is acted on, so two nodes never act on one item.
+- Each background queue runs on its lease holder. A committed write wakes the worker locally
+  on SQLite or through the shared Postgres listener. Workers check the durable rows at the next
+  deadline and at least every 45 seconds if a wake is lost. Each item is still claimed in a write
+  before its provider is called, so a change of lease holder cannot send two nodes after it.
+  Expiry, scheduled rotations and other periodic maintenance run every 30 seconds.
 
 ## Encryption
 
@@ -2477,7 +2480,7 @@ A link is `{kind, ref, field, mode, options}`:
     before that; the ceiling is for a provider that doesn't. A claim lapses 20 minutes after its
     node went quiet, or after those 45 minutes: it stopped between asking the product and
     recording the answer, or the product never answered, so the credential may have changed. The sweeper for these
-    (every 5 s; it never waits on a product), or the next rotation that takes the claim over,
+    (every 30 seconds, independent of product calls), or the next rotation that takes the claim over,
     records it in the write that lets it go: a `secrets.rotate` row as whoever asked it, "the
     rotation started at … didn't finish (its node stopped midway)", with `rotation.failed`, as for
     a product that failed after the swap, and the key it was asked for is failing on health
@@ -4739,9 +4742,9 @@ the names with dns-01, renews them, and keys link to the result.
     Google ask for.
   - The answer is `status: "pending"`. Nothing is ordered during the request.
 - **Orders run in the background.** ACME orders are slow: DNS has to spread
-  (`ROLL_SECRETS_ACME_PROPAGATION_S`, 20 s unless set), then the CA checks. So a job orders, every
-  5 seconds on each node. It claims a due certificate in a write, so only one node orders it, and
-  orders outside any transaction.
+  (`ROLL_SECRETS_ACME_PROPAGATION_S`, 20 s unless set), then the CA checks. New orders and renewals wake
+  the worker on the lease holder. It claims a due certificate in a write and orders outside
+  the transaction.
   - It writes an `_acme-challenge` TXT record per name, asks the CA, takes the records down again,
     and keeps the certificate, its chain and its key sealed with the project's data key.
   - The project has one ACME account per CA. It's made on the first order (with the EAB, where
@@ -5836,7 +5839,7 @@ webhook design do.
     rotated by the sweeper within seconds, each claimed in a write first: its product can take
     minutes (roll apps redeploys for up to 15), and what found the leak (a change's read, the
     merge queue, a land, a push scan) never waits for it. The queue goes oldest first, four at a
-    time on each node, and a project has at most one in flight across the fleet, so one project's
+    time on the lease holder, and a project has at most one in flight across the fleet, so one project's
     slow redeploys hold up no other's (nor one resource linked from two projects: it rotates in
     one, and the other then finds it rotated). The claim checks that the key still holds the leaked
     credential: one whose resource was rotated since (by hand, say) rotates nothing (`outcome`:
@@ -7428,10 +7431,9 @@ certificate):
   values never sync, and neither do dynamic links (a short-lived credential would expire at the
   target): a dynamic key, or a reference that can't resolve, is left out and named in `error`.
 - **When.** A change marks its project's syncs due in the same transaction (as does roll rotating
-  a live link's resource), and every node looks for due syncs every 2 seconds (one indexed read
-  when there are none), so a change reaches its targets in seconds however many syncs there are,
-  as Doppler's and Infisical's do. The sweeper (every node, every 30 s) still goes through the
-  rest, least recently checked first, each node claiming a batch of its own. Either compares the
+  a live link's resource). Commit wakes the sync worker, which checks marked syncs and sleeps
+  until the next retry or new work. A separate sweep checks the rest every 30 seconds, least
+  recently checked first. Both compare the
   sync's environment `digest` (the hash `roll run --watch` polls) with the sync's
   `last_digest`. A sync whose digest moved is claimed with a compare-and-swap on its
   `running_until` (5 minutes), so two nodes never push one sync at once. The push renews its hold
@@ -7443,10 +7445,10 @@ certificate):
   reached the target after the newer one's, so it counts as `lost`, the sync is due at once, and
   the next push sends every key again. A new sync first pushes
   within seconds. `POST …/syncs/{id}/run` queues a push of every key, whatever the digest says,
-  and answers at once (202, the sync with `queued: true`): the 2-second pass pushes it on any node,
+  and answers at once (202, the sync with `queued: true`). The sync worker pushes it,
   so a slow target never holds the request, and `GET …/syncs` shows it `queued` until then, and
   `last_synced_at` or `error` after. It ends a failing sync's wait too. The
-  2-second pass takes only the syncs a change marked; a credential changed where roll doesn't see
+  worker takes only the syncs a change marked. A credential changed where roll doesn't see
   it (SQL, a product's own automation) reaches syncs at the next 30 s sweep, through the digest.
 - **Only what changed.** A sync remembers a stamp per name it pushed (the secret's id, version,
   fingerprint and link: no value). A push carries the values of every synced key and says which
@@ -9261,7 +9263,7 @@ days, and each project's rows are a hash chain roll signs hourly ("Tamper eviden
   sealed). Each sink keeps a cursor; the sweeper claims a sink in a write before delivering, so no
   two nodes send one batch. Deliveries go through the same `PublicOnly` client as syncs. At most 10
   sinks a project.
-- **Delivery.** Sinks have tasks of their own in rolld (four on each node, every 5 s), apart from
+- **Delivery.** Sinks have tasks of their own in rolld (four on the lease holder), apart from
   notices, syncs and backups, so a slow SIEM holds up nothing else and one tenant's endpoint holds
   up one task for at most its timeout. Each pass takes the due sinks longest-waiting first, and
   drains a sink that's behind batch after batch for up to 5 s (the pass for up to 20 s), renewing
@@ -9354,7 +9356,7 @@ caller's own (every one in the project for an admin of it), and `DELETE …/noti
 removes one of theirs (an admin, any). Creating and removing one is in the audit log.
 
 Delivery follows the feed as any follower does. A subscription keeps a cursor, starting at the
-head when it's made. One worker on each node (`Secrets::sweep_notifications`, every 5 s) takes up
+head when it's made. The lease holder wakes on new events and retries. Its worker takes up
 to 200 subscriptions with new events (the project's newest row with an event, `audit_heads.event_seq`,
 past the cursor: reads move the audit head but carry no event, so they make none due; one behind only
 by rows without an event is taken at most every 15 minutes), the longest waiting first (`due_at`: when each was last taken,

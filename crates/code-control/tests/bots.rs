@@ -683,7 +683,6 @@ impl World {
 async fn a_mention_runs_a_turn_on_the_fake_provider_and_reports() {
     let w = world().await;
     let mut feed = w.a.code.subscribe();
-    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
     let url = w.a.serve().await;
     let home = Home::start(&w, &url).await;
     let change = w.change("acme/web").await;

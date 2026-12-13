@@ -1250,13 +1250,7 @@ async fn a_slack_mention_of_a_bot_starts_a_turn() {
     let t = turns(&session);
     assert_eq!((t[0].0.as_deref(), t[0].1.contains("@bot look at the login page")), (Some(ada.as_str()), true), "asked as ada: {t:?}");
     let reported = || w.mock.calls_to("chat.postMessage").into_iter().filter(|m| m["thread_ts"] == "1.3").collect::<Vec<_>>();
-    for _ in 0..300 {
-        if !reported().is_empty() {
-            break;
-        }
-        chatops::poll_once(&w.a.code).await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    until("the bot’s report", || !reported().is_empty()).await;
     let report = reported().remove(0);
     let text = report["text"].as_str().unwrap();
     assert!(text.starts_with("*@bot*: ") && text.ends_with("/dashboard/bots/acme/bot"), "{text}");

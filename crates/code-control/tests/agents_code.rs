@@ -67,7 +67,6 @@ async fn world_with_git(gate: Option<Arc<tokio::sync::Semaphore>>) -> World {
         }
     }));
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    a.code.agents.set_follow_every(Duration::from_millis(50));
 
     let (s, v) = a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), Some(ADMIN)).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
