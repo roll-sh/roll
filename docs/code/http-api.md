@@ -334,7 +334,9 @@ POST   /releases/{id}/assets?name= <the file's bytes> → 201 Asset (writers, ne
        the repo's release files together; 422 `too_many_assets` past 100 (each checked again as it's stored); 429 past
        the caller's stream slots (an upload takes one); a download's `Content-Disposition` carries `filename*` (UTF-8)
 GET    /releases/{id}/assets/{asset} → the file (a download: `Content-Disposition`; a draft's only for writers);
-       each one served counts in `downloads`
+       each one served counts in `downloads`. A file's row comes before its bytes ('uploading', holding its name and
+       its place in the limits) and goes after them ('deleting'); one left so an hour (a dropped upload, a crash) is
+       swept with its object at the repo's next upload, so no object outlives its row
 DELETE /releases/{id}/assets/{asset} → 204 (writers, never a bot)
 
 Asset = {id /* ras_… */, name, size, content_type, downloads, created_at}

@@ -1559,11 +1559,16 @@ Left, ranked on Next: a sweep of release files left by a dropped upload or crash
 by tag and name (`/releases/download/<tag>/<name>`, `latest`), `Range` and a checksum; uploads with
 progress, cancel and a leave guard; a token reader's large private download held in memory.
 
+A release file's row now comes before its bytes and goes after them (`state`: uploading, ready,
+deleting): a dropped upload or a crash leaves a row, which the repo's next upload sweeps with its
+object after an hour, never an object no row names. Two uploads of one name no longer both store
+their bytes before one loses (#ASSET_STATES).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The thirteenth review's rest**: release files' orphan sweep; downloads by tag and name with
+1. **The thirteenth review's rest**: downloads by tag and name with
    `Range` and a checksum; upload progress and cancel; large private downloads by token streamed.
 2. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
