@@ -163,6 +163,9 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
         audit_key: args.deployment_key().and_then(roll_access::audit_chain::AuditKey::with_keys),
         // MCP Events' webhook signing key (`v1a,`), sealed the same way; its own key.
         events_key: args.deployment_key().and_then(roll_access::events_key::EventsKey::with_keys),
+        // What seals sinks', MCP Events webhooks' and the gateway's secrets (`sinks`, `event_hooks`,
+        // `mcp_gateway` below): the reseal after a key rotation moves them with it.
+        sealer: args.deployment_key().and_then(|k| code_review::secret::Sealer::with_keys(k).ok()),
         ..Default::default()
     };
     if config.audit_key.is_none() {
@@ -210,6 +213,9 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
             }
         }
     });
+    // A rotated deployment key: what only the previous one opens, sealed again with the current one
+    // (roll_access::reseal), a few pages a minute on every node.
+    access.start_reseal();
     // The evaluator, and the audit log products' own events go to (`roll_auth::Audit::on(&ext).record(…)`).
     auth.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())), Arc::new(roll_access::audit::Products(access.clone())));
     // People's sessions from allowed networks only: the same client address the evaluator reads.
@@ -302,7 +308,7 @@ pub fn sinks(access: &Arc<Access>, keys: Option<&roll_keyring::DeploymentKeys>, 
         b = b.dns_resolver(roll_net::PublicOnly);
     }
     let Ok(client) = b.build() else { return };
-    let _ = access.sinks.set(Arc::new(SinkPost { client, sealer, allow_private, aad: "roll-access:sink" }));
+    let _ = access.sinks.set(Arc::new(SinkPost { client, sealer, allow_private, aad: roll_access::reseal::SINK }));
     let a = access.clone();
     tokio::spawn(async move {
         let mut work = a.sink_worker();
@@ -328,11 +334,6 @@ struct SinkPost {
     aad: &'static str,
 }
 
-/// What a secret is sealed to: it opens only as its own row's.
-fn sink_aad(prefix: &str, id: &str) -> String {
-    format!("{prefix}:{id}")
-}
-
 /// MCP Events' webhook callbacks (roll_access::event_subs): a transport of their own, as audit
 /// sinks' is, since an agent chooses these URLs and an admin a sink's. `ROLL_MCP_EVENTS_ALLOW_PRIVATE`
 /// lets a callback be plain http on a private address (local development only).
@@ -347,7 +348,7 @@ pub fn event_hooks(access: &Arc<Access>, keys: Option<&roll_keyring::DeploymentK
         b = b.dns_resolver(roll_net::PublicOnly);
     }
     let Ok(client) = b.build() else { return };
-    let _ = access.event_hooks.set(Arc::new(SinkPost { client, sealer, allow_private, aad: "roll-access:mcp-event-sub" }));
+    let _ = access.event_hooks.set(Arc::new(SinkPost { client, sealer, allow_private, aad: roll_access::reseal::EVENT_SUB }));
 }
 
 impl roll_access::sinks::SinkTransport for SinkPost {
@@ -358,11 +359,11 @@ impl roll_access::sinks::SinkTransport for SinkPost {
     }
 
     fn seal(&self, id: &str, secret: &str) -> Result<String, String> {
-        Ok(self.sealer.seal(&sink_aad(self.aad, id), secret))
+        Ok(self.sealer.seal(&roll_access::reseal::aad(self.aad, id), secret))
     }
 
     fn open(&self, id: &str, sealed: &str) -> Result<String, String> {
-        self.sealer.open(&sink_aad(self.aad, id), sealed).map_err(|e| e.to_string())
+        self.sealer.open(&roll_access::reseal::aad(self.aad, id), sealed).map_err(|e| e.to_string())
     }
 
     fn post(&self, url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> futures::future::BoxFuture<'static, Result<Vec<u8>, String>> {
@@ -498,11 +499,11 @@ impl roll_mcp::gateway::Seal for UpstreamSeal {
     // `bound` is the upstream's id for its shared credential, and for a person's tokens the
     // person, the upstream and their issuer (roll_mcp::gateway's `connect`): the associated data.
     fn seal(&self, bound: &str, value: &str) -> Result<String, String> {
-        Ok(self.0.seal(&sink_aad("roll-mcp:upstream", bound), value))
+        Ok(self.0.seal(&roll_access::reseal::aad(roll_access::reseal::UPSTREAM, bound), value))
     }
 
     fn open(&self, bound: &str, sealed: &str) -> Result<String, String> {
-        self.0.open(&sink_aad("roll-mcp:upstream", bound), sealed).map_err(|e| e.to_string())
+        self.0.open(&roll_access::reseal::aad(roll_access::reseal::UPSTREAM, bound), sealed).map_err(|e| e.to_string())
     }
 }
 
