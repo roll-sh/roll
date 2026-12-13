@@ -176,10 +176,10 @@ punch out the edge ports. `refreshColors()` reruns on a theme change (the canvas
   title), and, while a sandbox starts, "Stop" as a small
   text button at the end. The canvas toolbar shows the same beside "+ Add", and the gateway's card
   once it's there. A failure is the error in `danger` with "Try again" and "Dismiss" as quiet links.
-- **What a machine needs:** on its card, one quiet 11.5px line in `text-subtle` ("No Claude account
-  yet · Connect", Connect an accent text link that brings the gateway's card into view): the
-  accounts are connected in one place. Over the launcher's composer (`AccountNeeded`), a hairline
-  panel with one line and a small secondary "Connect Claude" per provider, never a primary.
+- **What a machine needs.** When the gateway reports no connected accounts, a quiet line
+  on the machine offers "Connect an account". The launcher checks the chosen model's provider
+  and names it in a secondary prompt only when access is missing. An offline host can show
+  its last known accounts without prompting for missing ones.
 - **The chooser** (`ConnectProvider`): a `PopoverPopup` (glass), 320px. Its title ("Connect
   Claude", "Your Claude accounts", "Add another Claude account"), then rows of a 22px tile, a name
   in 510 and a line in `text-subtle`: the subscription first with a hairline "Recommended" chip,
@@ -326,12 +326,10 @@ state, or draw a project's logo inline (only in an `<img>`).
   `bg-fg/[0.07]` with its restore button in place of the time, and an 11px key hint footer (not on
   phones). The list's height animates (`AnimatedHeight`) as tabs and searches change it.
   Settled and archived conversations never sit on a card.
-- **A machine's folded projects:** one 11.5px subtle line at the foot of the machine card (up to
-  three 14px tiles overlapping by 4px, each on a 1px `bg-panel` rim, the count, a chevron),
-  `fg/4%` on hover. It opens a 300px popover to the card's right (`openOnHover`, 250 ms in,
-  180 ms out): an 11px header, 2-line rows (20px tile, the name at 12.5px, the path or repo in
-  10.5px mono), the row's tools (+, pin, gear) fading in on hover or focus (always on touch),
-  "Add a project" under a hairline. No empty project cards on the canvas.
+- **Projects on the canvas.** Each project gets a card to its machine's right in the horizontal
+  layout. An empty card shows the project tile, name and a muted thread count in its header,
+  with a secondary "Start an agent" button when it can run. Shared projects have one card
+  with an edge from each machine. The extra lines run in the gap between columns.
 - **Keyboard focus on the canvas:** a focused card gets the 2px accent outline offset by 2px,
   like any focus; the focus-a-project chip is a raised chip (`bg-panel-2`, highlight) in the
   views bar with the project's name and an ×.

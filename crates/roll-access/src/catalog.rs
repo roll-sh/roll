@@ -2547,6 +2547,9 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/apps/services/{id}/environments/{env}/variables/values", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
     // A page past the environment's gates: what its visitors' data shows.
     row("GET", "/v1/apps/services/{id}/environments/{env}/fetch", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
+    // A request of the caller's own past its gates: its answer is read as GET's is, and it can
+    // change what the app holds, as a visitor past them could.
+    row("POST", "/v1/apps/services/{id}/environments/{env}/fetch", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
     // A static site's forms: what people sent through them is theirs to see only with reveal.
     row("GET", "/v1/apps/services/{id}/environments/{env}/forms", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/forms/{form}/submissions", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
@@ -2870,6 +2873,7 @@ static ROWS: &[Row] = &[
     // ── agents (roll code agents, under /v1/code/agents/{owner}) ──
     row("*", "/v1/code/agents/{owner}/", "agents", M, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/machines/{machine}/commands", "agents", Act::Body(agent_command_action), one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/sandboxes/{id}/update", "agents", ADMIN, one(&["owner"], "owner")),
     row("POST", "/v1/code/agents/{owner}/login/approve", "agents", ADMIN, one(&["owner"], "owner")),
     // Adding a machine mints its long-lived machine token, as approving a login does. The token
     // (`rlm_…`) is a credential: redacted unless the grant may reveal (`CREDENTIAL_ANSWERS`).

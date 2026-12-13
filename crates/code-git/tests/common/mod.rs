@@ -18,12 +18,14 @@ pub struct MemRepo {
     pub password: Option<String>,
 }
 
+type PlannerPause = (tokio::sync::oneshot::Sender<()>, std::sync::mpsc::Receiver<()>);
+
 /// An in-memory backend: repos by name, last fetch plan sizes, pushes.
 #[derive(Default)]
 pub struct Mem {
     pub repos: Mutex<HashMap<String, MemRepo>>,
     pub plans: Mutex<Vec<usize>>,
-    pub pause_plan: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    pub pause_plan: Mutex<Option<PlannerPause>>,
     /// Each push's options and pusher.
     pub pushes: Mutex<Vec<(Vec<String>, Option<String>)>>,
 }
@@ -83,8 +85,12 @@ impl GitBackend for Mem {
     }
 
     async fn plan_fetch(&self, repo: &str, req: &FetchRequest) -> GitResult<FetchPlan> {
-        let pause = self.pause_plan.lock().unwrap().clone();
-        if let Some(pause) = pause { pause.notified().await; }
+        let pause = self.pause_plan.lock().unwrap().take();
+        if let Some((started, pause)) = pause {
+            started.send(()).unwrap();
+            // Model a synchronous SQL call, with a deadline so a regression fails instead of hanging.
+            pause.recv_timeout(std::time::Duration::from_secs(5)).expect("planner was never released");
+        }
         let plan = code_git::walk::plan_fetch(self, repo, req).await?;
         self.plans.lock().unwrap().push(plan.objects.len());
         Ok(plan)

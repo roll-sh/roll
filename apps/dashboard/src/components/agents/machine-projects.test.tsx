@@ -1,53 +1,29 @@
-import { screen, within } from "@testing-library/react";
+import { screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { agentsSurface, resetAgentsSurface } from "@/lib/agents-surface";
-import { CanvasProjectsProvider, type CanvasProjects } from "./machine-projects";
 import { MachineNode, ProjectNode } from "./nodes";
 import { machine, mirrored, project } from "@/test/agents";
 import { agentsHarness, renderAgents } from "@/test/agents-render";
 
-const DOCS = project({ id: "prj_docs", name: "handbook", path: "/Users/ada/handbook" });
-const CLI = project({ id: "prj_cli", name: "cli", path: "/Users/ada/cli", repo: { owner: "acme", repo: "cli" } });
-
-function setup(unused: string[], over: Partial<CanvasProjects> = {}) {
-  const startNew = vi.fn();
-  const h = agentsHarness({
-    entities: [mirrored("project", project(), 1), mirrored("project", DOCS, 2), mirrored("project", CLI, 3)],
-    ctx: { startNew },
-  });
-  const keep = vi.fn();
-  const value: CanvasProjects = { unused: new Map([[machine().id, unused]]), kept: () => false, keep, ...over };
-  renderAgents(
-    <CanvasProjectsProvider value={value}>
-      <MachineNode machine={machine()} />
-      <ProjectNode project={project()} machine={machine()} />
-    </CanvasProjectsProvider>,
-    h,
-  );
-  return { h, startNew, keep };
-}
-
 afterEach(() => resetAgentsSurface());
 
-describe("a machine's projects without a card", () => {
-  it("opens on a click into rows: the row starts an agent there (and closes it), the pin keeps it on the view, its ⋯ has the project's actions (settings)", async () => {
-    const { startNew, keep } = setup(["prj_cli", "prj_docs"]);
-    const line = screen.getByRole("button", { name: "2 more projects: cli, handbook" });
-    await userEvent.click(line);
-    const list = await screen.findByRole("dialog", { name: "Projects on ada-mbp" });
-    const rows = within(list).getAllByRole("listitem");
-    expect(rows.map((r) => r.textContent)).toEqual([expect.stringContaining("acme/cli"), expect.stringContaining("~/handbook")]);
-    await userEvent.click(within(rows[0]).getByRole("button", { name: /^cli/ }));
-    expect(startNew).toHaveBeenCalledWith("prj_cli");
-
-    await userEvent.click(line);
-    const again = await screen.findByRole("dialog", { name: "Projects on ada-mbp" });
-    await userEvent.click(within(again).getAllByRole("button", { name: "Show on the canvas" })[1]);
-    expect(keep).toHaveBeenCalledWith("prj_docs", true);
-    await userEvent.click(within(again).getByRole("button", { name: "More for cli" }));
-    await userEvent.click(await screen.findByRole("menuitem", { name: "Settings" }));
+describe("a project before its first thread", () => {
+  it("opens a new agent in the clicked project, or its settings if the machine can't run one", async () => {
+    const cli = project({ id: "prj_cli", name: "cli" });
+    const startNew = vi.fn();
+    const h = agentsHarness({ entities: [mirrored("project", project(), 1), mirrored("project", cli, 2)], ctx: { startNew } });
+    const { rerender } = renderAgents(
+      <>
+        <MachineNode machine={machine()} />
+        <ProjectNode project={cli} machine={machine()} />
+      </>,
+      h,
+    );
+    await userEvent.click(screen.getByText("cli"));
+    expect(startNew).toHaveBeenCalledWith(cli.id);
+    rerender(<ProjectNode project={cli} machine={machine({ online: false })} />);
+    await userEvent.click(screen.getByText("cli"));
     expect(agentsSurface.get().view).toEqual({ kind: "settings", target: "p:prj_cli" });
   });
-
 });

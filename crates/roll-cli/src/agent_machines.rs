@@ -24,6 +24,8 @@ pub struct Machines {
 enum Cmd {
     /// List the machines: each one's role, colour, tags and when a temporary one goes.
     List,
+    /// Update a sandbox by machine name or id. Restarts the sandbox and gateway. Keeps home and disk volumes, discards memory and temporary files.
+    Update { machine: String },
     /// Set a machine's role, colour, tags or lifetime (by name or id).
     Set {
         machine: String,
@@ -150,6 +152,43 @@ pub async fn run(base: &str, json_out: bool, m: Machines) -> anyhow::Result<()> 
                 return Ok(());
             }
             all
+        }
+        Cmd::Update { machine } => {
+            let machines = all.as_array().context("missing machines")?;
+            let found = match machines.iter().find(|x| x["id"] == machine) {
+                Some(x) => x,
+                None => {
+                    let mut matches = machines.iter().filter(|x| x["name"] == machine);
+                    let x = matches.next().with_context(|| format!("no machine {machine:?}"))?;
+                    if matches.next().is_some() {
+                        bail!("several machines named {machine:?}, use the machine id");
+                    }
+                    x
+                }
+            };
+            let root = format!("/v1/code/agents/{}/sandboxes", enc(&m.owner));
+            let list = call(Method::GET, root.clone(), None).await?;
+            let sandbox = list["sandboxes"].as_array().into_iter().flatten().find(|s| s["machine"] == found["id"])
+                .with_context(|| format!("{machine:?} isn't a sandbox"))?;
+            let id = sandbox["id"].as_str().context("missing sandbox id")?;
+            let v = call(Method::POST, format!("{root}/{}/update", enc(id)), None).await?;
+            if !json_out {
+                if let Some(e) = v["error"].as_str() {
+                    bail!("{e}");
+                }
+                let status = if v["image_failed"] == true {
+                    bail!("{machine}: update failed, the sandbox kept its previous image");
+                } else if v["image_pending"] == true {
+                    if v["status"] == "stopped" { "updating on next start" } else { "updating" }
+                } else if v["update_available"] == true {
+                    "update available"
+                } else {
+                    "up to date"
+                };
+                println!("{machine}: {status}");
+                return Ok(());
+            }
+            v
         }
         Cmd::Set { machine, role, color, tags, no_tags, expires, keep } => {
             let body = patch(role, color, tags, no_tags, expires, keep)?;

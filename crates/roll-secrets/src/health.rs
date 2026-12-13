@@ -144,6 +144,12 @@ pub enum Issue {
     /// `key` is the CA's name, `environment` and `path` empty, `detail` the domains: make a CA for
     /// a domain of your own and move to it.
     CaPublicDomain,
+    /// A CA whose older key (a renewal kept it while its certificate lasts) doesn't open: a damaged
+    /// row, or one a data-key rotation missed. The CA still signs with its current key; that older
+    /// key's leaves get no CRL (503) and no OCSP answer from it. A warning. `key` is the CA's name,
+    /// `environment` and `path` empty, `detail` which of its keys: renew the CA with a new key
+    /// (`POST …/cas/{id}/renew {rekey: true}`) and reissue what the older key signed.
+    CaKeyUnopened,
     /// Its value stops working outside roll within two weeks (a credential a vendor ends by
     /// itself, such as a GitLab token, that roll hasn't rotated by then), or a SaaS rotator's
     /// registered credential does (`credential_expires_at`; `key` its name, `environment` empty).
@@ -1011,8 +1017,14 @@ impl Secrets {
         for (id, detail) in self.identities_any_ref(project)? {
             out.push(whole(found(Issue::IdentityAnyRef, "", "", id, detail)));
         }
-        let cas: Vec<(String, String)> = self.db.read(|c| c.query("SELECT name, policy FROM cas WHERE project_id = ? ORDER BY name", [project], |r| Ok((r.get(0)?, r.get(1)?))))?;
-        for (name, policy) in cas {
+        let cas: Vec<(String, String, String)> = self.db.read(|c| c.query("SELECT id, name, policy FROM cas WHERE project_id = ? ORDER BY name", [project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))?;
+        let pki = self.pki().ok();
+        for (id, name, policy) in cas {
+            // Opened as signing opens it: an older key that doesn't open is left out there, and said here.
+            if let Some(unopened) = pki.as_ref().and_then(|p| p.open(&id).ok()).map(|o| o.unopened).filter(|u| !u.is_empty()) {
+                let keys: Vec<String> = unopened.iter().map(|g| format!("key {g}")).collect();
+                out.push(whole(found(Issue::CaKeyUnopened, "", "", name.clone(), format!("its older {} doesn't open: the certificates it signed get no CRL or OCSP answer. Renew the CA with a new key and reissue them", keys.join(", ")))));
+            }
             let public: Vec<String> = serde_json::from_str::<crate::pki::Policy>(&policy).map(|p| p.domains.into_iter().filter(|d| crate::ssh::public_domain(d)).collect()).unwrap_or_default();
             if !public.is_empty() {
                 out.push(whole(found(Issue::CaPublicDomain, "", "", name, format!("signs for {}, a top-level or public domain: make a CA for a domain of your own and move to it", public.join(", ")))));

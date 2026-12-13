@@ -4426,6 +4426,11 @@ impl Apps {
         for (k, v) in roll {
             vars.insert(k.to_string(), (v, "roll"));
         }
+        // A function on a schedule: each run calls its handler once and ends with its answer
+        // (README, "Functions from the dashboard"), where a web function serves until it sleeps.
+        if matches!(svc.source, Source::Upload { function: true }) && run.kind == RunType::Cron {
+            vars.insert("ROLL_FUNCTION_ONCE".into(), ("1".into(), "roll"));
+        }
         // What a repo's deployment was built from (Railway's `RAILWAY_GIT_*`, Render's
         // `RENDER_GIT_*`): an error tracker's release, a log's version.
         if let (Source::Repo { repo, .. }, Some(sources)) = (&svc.source, self.deps.sources.as_ref()) {

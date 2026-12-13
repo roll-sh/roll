@@ -9901,6 +9901,7 @@ dependencies = [
  "roll-auth",
  "roll-cluster",
  "roll-crypto",
+ "roll-keyring",
  "roll-net",
  "roll-otlp",
  "roll-secrets",
@@ -9924,6 +9925,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "urlencoding",
+ "zeroize",
 ]
 
 [[package]]

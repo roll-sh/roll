@@ -32,7 +32,7 @@ import {
   type PoolSummary,
 } from "@/lib/agents-access";
 import { joinProviders, joinUrl, listNames, reachLine } from "@/lib/agents-gateway";
-import { accountsNeeded, ONE_CLICK_LINE } from "@/lib/model-access";
+import { accountsNeeded, gatewayProviders, ONE_CLICK_LINE, served } from "@/lib/model-access";
 import type { CanvasLink } from "./agents-canvas";
 import { endpointsLocked, setEndpointOn, specOf } from "./endpoint-settings";
 import { GatewayMenu, ManageLine } from "./gateway/manage";
@@ -455,7 +455,7 @@ export function AccessNode({ cardKey }: { cardKey: string }) {
 function GatewayAccounts({ host: hostId, editable }: { host: MachineId; editable: boolean }) {
   const a = useCanvasAccess();
   const host = a?.gatewayHost?.id === hostId ? a.gatewayHost : undefined;
-  if (!host?.info?.settings?.gateway) return null;
+  if (!host?.info?.settings?.gateway || (!host.online && !gatewayProviders(host).some(served))) return null;
   return (
     <div data-line className="space-y-1 border-t border-line pt-2 [[data-density=compact]_&]:hidden">
       <p className="text-[11px] font-medium text-subtle">Your accounts</p>
@@ -465,9 +465,8 @@ function GatewayAccounts({ host: hostId, editable }: { host: MachineId; editable
 }
 
 /**
- * A machine card's one quiet line when it goes through the gateway with nothing there for what it
- * sends: every provider's mark and "Connect an account", which opens the gateway's Accounts. The
- * accounts are the gateway's, connected in one place.
+ * Show the general setup prompt only for a known empty gateway. The launcher checks
+ * the particular provider picked there.
  */
 export function CardAccountNeeded({ machine }: { machine: Machine }) {
   const a = useCanvasAccess();

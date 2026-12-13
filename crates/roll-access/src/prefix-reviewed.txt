@@ -169,6 +169,10 @@ GET /v1/code/repos/{owner}/{repo}/refs
 GET /v1/code/repos/{owner}/{repo}/releases
 POST /v1/code/repos/{owner}/{repo}/releases
 GET /v1/code/repos/{owner}/{repo}/releases/latest
+POST /v1/code/repos/{owner}/{repo}/releases/notes
+GET /v1/code/repos/{owner}/{repo}/releases/watch
+PUT /v1/code/repos/{owner}/{repo}/releases/watch
+DELETE /v1/code/repos/{owner}/{repo}/releases/watch
 GET /v1/code/repos/{owner}/{repo}/releases/latest/download/{name}
 GET /v1/code/repos/{owner}/{repo}/releases/download/{*path}
 GET /v1/code/repos/{owner}/{repo}/releases/tags/{*tag}
@@ -355,6 +359,10 @@ DELETE /v1/code/changes/{id}/mute
 GET /v1/code/work/{id}/mute
 PUT /v1/code/work/{id}/mute
 DELETE /v1/code/work/{id}/mute
+PUT /v1/code/changes/{id}/subscription
+DELETE /v1/code/changes/{id}/subscription
+PUT /v1/code/work/{id}/subscription
+DELETE /v1/code/work/{id}/subscription
 GET /v1/code/changes/{id}/reactions
 PUT /v1/code/changes/{id}/reactions/{emoji}
 DELETE /v1/code/changes/{id}/reactions/{emoji}
