@@ -3256,6 +3256,83 @@ async fn a_template_databases_rows_are_read_in_its_instance_and_cut_at_the_limit
     assert!(!act.to_string().contains("hunter"), "{act}");
 }
 
+/// The data tab's saved queries (README, "Data tab"; Heroku's Dataclips): one kept sealed, run by
+/// its id as roll_read and audited by it, downloaded as CSV with a formula cell neutralised, and a
+/// link that runs it and nothing else until it's revoked or expires.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() {
+    let w = world().await;
+    let (st, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{db}");
+    let id = db["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", db["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    for _ in 0..200 {
+        if w.apps.store.variables(&id, "production").unwrap().get("MYSQL_READ_PASSWORD").is_some_and(|p| !p.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let base = format!("/v1/apps/services/{id}/environments/production/template");
+    // Kept only once it passes the run's checks; its text sealed.
+    assert_eq!(call(&w.api, "POST", &format!("{base}/queries"), Some(json!({ "name": "oops", "query": "DELETE FROM users" }))).await.0, StatusCode::BAD_REQUEST);
+    let text = "SELECT email, note FROM users WHERE note <> 'hunter2'";
+    let (st, q) = call(&w.api, "POST", &format!("{base}/queries"), Some(json!({ "name": "Signups", "query": text }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{q}");
+    let sq = q["id"].as_str().unwrap().to_string();
+    let raw = [std::fs::read(w.apps.cfg.home.join("apps.db")).unwrap(), std::fs::read(w.apps.cfg.home.join("apps.db-wal")).unwrap_or_default()].concat();
+    assert!(!raw.windows(7).any(|x| x == b"hunter2"), "sealed at rest");
+    let (_, q) = call(&w.api, "PATCH", &format!("{base}/queries/{sq}"), Some(json!({ "name": "Sign-ups" }))).await;
+    assert_eq!(q["name"], "Sign-ups", "{q}");
+    let (_, list) = call(&w.api, "GET", &format!("{base}/queries"), None).await;
+    assert_eq!((list[0]["id"].as_str(), &list[0]["query"]), (Some(sq.as_str()), &json!(text)), "{list}");
+    // Run by its id: as roll_read, its text in the exec's environment, downloaded as CSV.
+    let xml = "<?xml version=\"1.0\"?>\n<resultset statement=\"q\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <row>\n\t<field name=\"email\">=HYPERLINK(\"http://x\")</field>\n\t<field name=\"note\" xsi:nil=\"true\" />\n  </row>\n  <row>\n\t<field name=\"email\">a@b.c</field>\n\t<field name=\"note\">say \"hi\", then go</field>\n  </row>\n</resultset>\n";
+    let answer = || vec![("mysql -uroll_read".to_string(), apps_control::runtime::ExecOutput { code: Some(0), stdout: xml.as_bytes().to_vec(), stderr: b"roll-exit 0\n".to_vec(), truncated: false })];
+    *w.fake.exec_answers.lock() = answer();
+    let req = Request::builder().method("POST").uri(format!("{base}/query")).header("content-type", "application/json").body(Body::from(json!({ "saved": sq, "format": "csv", "limit": 1 }).to_string())).unwrap();
+    let resp = w.api.clone().oneshot(req).await.unwrap();
+    assert_eq!((resp.status(), resp.headers().get("x-roll-cut").map(|v| v.to_str().unwrap().to_string())), (StatusCode::OK, Some("rows".into())));
+    assert!(resp.headers()["content-type"].to_str().unwrap().starts_with("text/csv") && resp.headers()["cache-control"] == "private, no-store");
+    let csv = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert_eq!(csv, "\"email\",\"note\"\r\n\"'=HYPERLINK(\"\"http://x\"\")\",\r\n", "a formula cell starts with ', quotes doubled, a null empty");
+    let (_, command, env) = w.fake.commands_env.lock().last().cloned().unwrap();
+    assert!(command.contains("-uroll_read") && !command.contains("-uroot") && !command.contains("hunter2"), "{command}");
+    assert_eq!(env.iter().find(|(k, _)| k == "ROLL_QUERY").map(|(_, v)| v.clone()), Some(format!("{text}\\0012")), "the saved text, on one line");
+    // A link runs that saved query for whoever holds it, and no other.
+    let (st, link) = call(&w.api, "POST", &format!("{base}/queries/{sq}/links"), Some(json!({}))).await;
+    assert_eq!(st, StatusCode::CREATED, "{link}");
+    let path = link["path"].as_str().unwrap().to_string();
+    assert!(path.contains("/rlk_") && (link["expires_at"].as_i64().unwrap() - link["created_at"].as_i64().unwrap()) == 7 * 86_400_000, "{link}");
+    *w.fake.exec_answers.lock() = answer();
+    let (st, rows) = call(&w.api, "GET", &path, None).await;
+    assert_eq!((st, &rows["rows"][1]), (StatusCode::OK, &json!(["a@b.c", "say \"hi\", then go"])), "{rows}");
+    let ran = w.fake.commands_env.lock().len();
+    for other in ["?query=DROP%20TABLE%20users", "?saved=sq_other", "?limit=1&format=csv"] {
+        assert_eq!(call(&w.api, "GET", &format!("{path}{other}"), None).await.0, StatusCode::BAD_REQUEST, "{other}");
+    }
+    let forged = format!("{}{}", &path[..path.len() - 1], if path.ends_with('a') { 'b' } else { 'a' });
+    assert_eq!(call(&w.api, "GET", &forged, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(w.fake.commands_env.lock().len(), ran, "nothing else ran");
+    let (_, act) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
+    let queried: Vec<&Value> = act.as_array().unwrap().iter().filter(|e| e["kind"] == "audit.template.queried").collect();
+    assert!(queried.len() == 2 && queried.iter().all(|e| e["data"]["saved"] == sq.as_str()) && queried[0]["data"]["link"] == link["id"], "audited by its id and the link's: {act}");
+    assert!(!act.to_string().contains("hunter2"), "{act}");
+    // Revoked, or expired, it reads nothing; deleting the query takes its links with it.
+    let lid = link["id"].as_str().unwrap();
+    assert_eq!(call(&w.api, "DELETE", &format!("{base}/queries/{sq}/links/{lid}"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(call(&w.api, "GET", &path, None).await.0, StatusCode::NOT_FOUND);
+    let (_, link) = call(&w.api, "POST", &format!("{base}/queries/{sq}/links"), Some(json!({ "days": 1 }))).await;
+    let sqlite = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 256 }).unwrap();
+    sqlite.write(|c| -> code_sql::Result<()> { c.execute("UPDATE query_links SET expires_at = 1", ())?; Ok(()) }).unwrap();
+    let (st, e) = call(&w.api, "GET", link["path"].as_str().unwrap(), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{e}");
+    assert_eq!(call(&w.api, "DELETE", &format!("{base}/queries/{sq}"), None).await.0, StatusCode::NO_CONTENT);
+    let (_, list) = call(&w.api, "GET", &format!("{base}/queries"), None).await;
+    assert_eq!(list, json!([]));
+    assert_eq!(call(&w.api, "POST", &format!("{base}/query"), Some(json!({ "saved": sq }))).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(w.fake.commands_env.lock().len(), ran, "nothing ran after the link's read");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_puts_its_variables_in_the_instances() {
     let w = world().await;
@@ -8531,7 +8608,7 @@ async fn a_roll_persons_session_is_kept_through_previews_and_nobody_elses() {
         async fn session_days(&self, _service: &str, _env: &str) -> Option<u32> {
             Some(3)
         }
-        async fn keep_session(&self, _service: &str, env: &str, user: &str, visitor: &str, why: &str, bytes: Vec<u8>) -> Result<Option<String>, (u16, String)> {
+        async fn keep_session(&self, _service: &str, env: &str, user: &str, visitor: &str, why: &str, bytes: Vec<u8>, _lines: apps_control::integrations::RequestLines) -> Result<Option<String>, (u16, String)> {
             self.0.lock().push((env.into(), user.into(), visitor.into(), why.into(), bytes.len()));
             Ok(Some("pvs_1".into()))
         }
@@ -8562,6 +8639,84 @@ async fn a_roll_persons_session_is_kept_through_previews_and_nobody_elses() {
     assert_eq!(send("pv-team", "POST", "/__roll/session?why=error", &linked, Body::from("{}")).await.unwrap().status(), StatusCode::NOT_FOUND);
     assert_eq!(send("pv-open", "POST", "/__roll/session?why=error", "", Body::from("{}")).await.unwrap().status(), StatusCode::NOT_FOUND);
     assert_eq!(kept.0.lock().len(), 1, "only hers");
+}
+
+/// A waterfall for a session kept on a preview environment: a session-keeping visitor's answers
+/// there (a roll person let in by their own roll login) carry roll's request line id in
+/// `Server-Timing`, after the app's own, and `Timing-Allow-Origin` naming only the preview's own
+/// hosts, after the app's; their session's upload hands previews those lines, each with the id
+/// its answer named. A link's visitor, anyone on an open preview, and roll's own answers carry
+/// neither, and their requests are in nobody's session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_keepers_answers_on_a_preview_name_rolls_line_for_the_waterfall() {
+    use apps_control::integrations::{FeedbackNotes, Note, RequestLines};
+    let w = world_with(|c| c.web_url = Some("https://roll.test".into())).await;
+    let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let link = "t".repeat(32);
+    let (mut hosts, mut origins) = (BTreeMap::new(), BTreeMap::new());
+    for (env, access) in [("pv-team", json!({"token": link, "signed_in": true})), ("pv-open", Value::Null)] {
+        let base = format!("/v1/apps/services/{id}/environments/{env}");
+        let (st, e) = call(&w.api, "PUT", &base, Some(json!({"ephemeral": true, "access": access, "feedback": true}))).await;
+        assert_eq!(st, StatusCode::OK, "{e}");
+        let (_, d) = call(&w.api, "POST", &format!("{base}/deploys"), Some(json!({}))).await;
+        settled(&w, &id, env, d["id"].as_str().unwrap()).await;
+        let url = call(&w.api, "GET", &base, None).await.1["url"].clone();
+        origins.insert(env, url::Url::parse(url.as_str().unwrap()).unwrap().origin().ascii_serialization());
+        hosts.insert(env, host(&url));
+    }
+    let visit = "v".repeat(40);
+    w.apps.store.put_visit_session(&apps_control::public::token_hash(&visit), &id, "pv-team", "usr_ada", "ses_1", code_sql::now_ms() + 3_600_000).unwrap();
+    struct Kept(Mutex<Vec<RequestLines>>);
+    #[async_trait]
+    impl FeedbackNotes for Kept {
+        async fn notes(&self, _service: &str, _env: &str, _path: &str) -> anyhow::Result<Vec<Note>> {
+            Ok(Vec::new())
+        }
+        fn keeps_recordings(&self) -> bool {
+            true
+        }
+        async fn keep_recording(&self, _service: &str, _env: &str, _visitor: &str, _bytes: Vec<u8>) -> Result<Option<String>, (u16, String)> {
+            Ok(None)
+        }
+        async fn session_days(&self, _service: &str, _env: &str) -> Option<u32> {
+            Some(3)
+        }
+        async fn keep_session(&self, _service: &str, _env: &str, _user: &str, _visitor: &str, _why: &str, _bytes: Vec<u8>, lines: RequestLines) -> Result<Option<String>, (u16, String)> {
+            self.0.lock().push(lines);
+            Ok(Some("pvs_1".into()))
+        }
+    }
+    let kept = Arc::new(Kept(Mutex::new(Vec::new())));
+    w.apps.set_feedback_notes(kept.clone());
+    let send = |env: &'static str, method: &'static str, path: &'static str, cookie: &str| {
+        let h = &hosts[env];
+        let req = Request::builder().method(method).uri(path).header("host", h).header("origin", format!("http://{h}")).header("cookie", cookie).body(Body::from("{}")).unwrap();
+        w.public.clone().oneshot(req)
+    };
+    let said = |r: &axum::response::Response, name: &str| r.headers().get_all(name).iter().map(|v| v.to_str().unwrap().to_string()).collect::<Vec<_>>();
+    let ada = format!("roll_visit_pv-team={visit}");
+    let r = send("pv-team", "GET", "/timed", &ada).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let timing = said(&r, "server-timing");
+    assert_eq!(timing.len(), 2, "{timing:?}");
+    assert_eq!(timing[0], "db;dur=3", "the app's own stays first, as it sent it");
+    let line = timing[1].strip_prefix("roll;desc=\"").and_then(|t| t.strip_suffix('"')).unwrap_or_default().to_string();
+    assert!(line.len() == 16 && line.bytes().all(|b| b.is_ascii_hexdigit()), "{timing:?}");
+    assert_eq!(said(&r, "timing-allow-origin"), ["https://partner.example".to_string(), origins["pv-team"].clone()], "the app's own, then the preview's own hosts, never *");
+    // Anyone else, and roll's own answers: neither.
+    let linked = format!("roll_access_pv-team={link}");
+    for (env, cookie, path) in [("pv-team", linked.as_str(), "/timed"), ("pv-open", "", "/timed"), ("pv-team", ada.as_str(), "/__roll/feedback.js")] {
+        let r = send(env, "GET", path, cookie).await.unwrap();
+        assert!(said(&r, "server-timing").iter().all(|t| !t.contains("roll;")), "{env} {path}: {:?}", said(&r, "server-timing"));
+        assert!(said(&r, "timing-allow-origin").iter().all(|o| !o.contains(&origins["pv-team"])), "{env} {path}");
+    }
+    // Her session's upload hands previews her lines, by the id each answer named.
+    assert_eq!(send("pv-team", "POST", "/__roll/session?why=error", &ada).await.unwrap().status(), StatusCode::CREATED);
+    let lines = kept.0.lock().pop().unwrap();
+    let own: Vec<_> = lines.own.iter().map(|l| (l.id.as_str(), l.service.as_str(), l.method.as_str(), l.path.as_str(), l.status)).collect();
+    assert_eq!(own, [(line.as_str(), id.as_str(), "GET", "/timed", 200)], "hers only, never roll's own nor the link visitor's: {lines:?}");
+    assert!(lines.named.is_empty() && lines.received >= lines.own[0].at, "{lines:?}");
 }
 
 /// A worker that follows its work: its instances follow a stream group's lag within its bounds,
