@@ -88,6 +88,7 @@ pub(crate) fn plan(tree: &dyn Tree, o: &Overrides) -> Result<Plan, Error> {
     let mut notes: Vec<String> = found.iter().map(|d| format!("{d}/: its functions, answered at {}", DIRS.iter().find(|(x, _)| x == d).map(|(_, r)| *r).unwrap_or(""))).collect();
     notes.extend(edge.iter().map(|f| format!("{}: an edge function on {}, on Deno", f.file, f.paths.join(", "))));
     notes.extend(one.map(|f| format!("{f}: a function, answering every path")));
+    notes.extend(written_imports(tree).map(|names| format!("package.json: written by the editor for the imports it found ({names}), each at its latest; edit it to pin versions")));
     Ok(Plan {
         provider: Provider::Functions,
         framework: None,
@@ -111,6 +112,17 @@ pub(crate) fn plan(tree: &dyn Tree, o: &Overrides) -> Result<Plan, Error> {
         next_cache: false,
         source_maps: false,
     })
+}
+
+/// A function's `package.json` the dashboard's editor wrote (`"roll": {"written": "imports"}`: it
+/// had imports and no package.json): the packages it names, to say so in the build log.
+fn written_imports(tree: &dyn Tree) -> Option<String> {
+    let pkg: serde_json::Value = serde_json::from_slice(&tree.read("package.json")?).ok()?;
+    if pkg["roll"]["written"] != "imports" {
+        return None;
+    }
+    let names: Vec<&str> = pkg["dependencies"].as_object()?.keys().map(String::as_str).collect();
+    Some(names.join(", "))
 }
 
 /// The functions' server: Node's own HTTP, each function imported once, a body at most 6 MiB.
@@ -181,7 +193,7 @@ async function edge(req, res) {
   r.headers.forEach((v, k) => { if (k !== 'content-encoding' && k !== 'content-length' && k !== 'transfer-encoding') res.setHeader(k, v); });
   res.end(Buffer.from(await r.arrayBuffer()));
 }
-http.createServer(async (req, res) => {
+const server = http.createServer(async (req, res) => {
   try {
     const u = new URL(req.url, 'http://localhost');
     if (EDGE && u.pathname.startsWith('/.roll/edge/')) return await edge(req, res);
@@ -227,7 +239,21 @@ http.createServer(async (req, res) => {
       res.end(e.status === 413 ? 'The request is over 6 MiB.' : 'The function failed.');
     }
   }
-}).listen(Number(process.env.PORT ?? 8080), '0.0.0.0');"#;
+});
+server.listen(Number(process.env.PORT ?? 8080), '0.0.0.0');
+// A function on a schedule (a cron service's run, ROLL_FUNCTION_ONCE): its handler called once,
+// GET /, and the run ends with its answer (a 4xx or 5xx, or none, fails it).
+if (ONE && process.env.ROLL_FUNCTION_ONCE) server.on('listening', async () => {
+  let code = 1;
+  try {
+    const r = await fetch(`http://127.0.0.1:${server.address().port}/`, { headers: { 'user-agent': 'roll-cron/1.0' }, redirect: 'manual' });
+    console.log(`GET / answered ${r.status}`);
+    if (r.status < 400) code = 0;
+  } catch (e) {
+    console.error(e);
+  }
+  process.exit(code);
+});"#;
 
 /// Edge functions' server, on Deno: Netlify's `(request, context)` with `context.next()`,
 /// `geo`, `ip`, `cookies`, `rewrite` and `Netlify.env`; Vercel's middleware `(request)`, its

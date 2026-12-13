@@ -224,6 +224,25 @@ export interface MetricAlert {
   sum?: boolean;
 }
 
+/** `POST …/fetch`'s body: a request to the environment (GET / by default). */
+export interface SendAsk {
+  method?: string;
+  /** On the environment, with its query. */
+  path?: string;
+  headers?: Record<string, string>;
+  body?: string;
+}
+
+/** Its answer: every header (repeated ones joined), the body as text, at most 256 KiB. */
+export interface SentAnswer {
+  status: number;
+  url: string;
+  headers: Record<string, string>;
+  body: string;
+  truncated: boolean;
+  took_ms: number;
+}
+
 export interface Run {
   type: ServiceType;
   port?: number;
@@ -2404,6 +2423,8 @@ export const appsApi = {
   source: (id: string, e: string, d: string) => call<{ files: { path: string; bytes: number; link?: string }[]; truncated: boolean }>("GET", `${dep(id, e, d)}/source`),
   /** A function's files as its newest upload in `e` has them (`GET …/function`), for its editor. */
   functionFiles: (id: string, e: string) => call<{ files: { path: string; text: string }[]; deployment: string | null }>("GET", `${env(id, e)}/function`),
+  /** A request of your own to the environment, through roll past its gates (a function's "Send a request"; a path, never a host). */
+  sendRequest: (id: string, e: string, ask: SendAsk) => call<SentAnswer>("POST", `${env(id, e)}/fetch`, ask),
   /** One of them: its text when it's UTF-8 and at most 1 MiB. */
   sourceFile: (id: string, e: string, d: string, path: string) => call<{ path: string; bytes: number; text?: string }>("GET", `${dep(id, e, d)}/source${qs({ path })}`),
   /** A static build's files as served, or one of them (`path`). */
