@@ -87,7 +87,7 @@ fn redact(url: &str) -> String {
     }
 }
 
-fn quote_ident(s: &str) -> String {
+pub(crate) fn quote_ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
@@ -161,7 +161,7 @@ struct PoolInner {
     url: String,
     state: Mutex<PoolState>,
     freed: Condvar,
-    listeners: Mutex<HashMap<String, tokio::sync::watch::Sender<u64>>>,
+    listeners: Arc<Listeners>,
     /// The process's cap on connections to this server, shared with every other pool to it
     /// ([`limit_connections`]).
     cap: Option<Arc<Cap>>,
@@ -191,6 +191,7 @@ impl Pool {
         // Which schema a connection serves shows in pg_stat_activity.
         config.application_name(format!("roll-code {schema}"));
         let cap = cap_for(&config);
+        let listeners = Listeners::shared(&config);
         let pool = Pool {
             inner: Arc::new(PoolInner {
                 config,
@@ -200,7 +201,7 @@ impl Pool {
                 url: redact(url),
                 state: Mutex::new(PoolState { idle: Vec::new(), open: 0, generation: 0 }),
                 freed: Condvar::new(),
-                listeners: Mutex::new(HashMap::new()),
+                listeners,
                 cap,
             }),
         };
@@ -371,7 +372,7 @@ impl Pool {
                     drop(v);
                     Err(Error::Other(format!("a statement failed inside the transaction, so nothing was written: {first}")))
                 }
-                Ok(v) => match wait(c.client.batch_execute("COMMIT")) {
+                Ok(v) => match c.commit() {
                     Ok(()) => {
                         c.in_tx.set(false);
                         return Ok(v);
@@ -492,37 +493,74 @@ impl Pool {
         })
     }
 
+    pub(crate) fn worker(&self, queue: &str) -> tokio::sync::watch::Receiver<u64> {
+        self.listen(&worker_channel(schema_lock_key(self.schema()) as u64, queue))
+    }
+
     pub(crate) fn listen(&self, channel: &str) -> tokio::sync::watch::Receiver<u64> {
-        let mut listeners = self.inner.listeners.lock();
-        if let Some(tx) = listeners.get(channel)
-            && !tx.is_closed()
-        {
+        let inner = &self.inner;
+        let mut channels = inner.listeners.channels.lock();
+        if let Some(tx) = channels.get(channel) {
             return tx.subscribe();
         }
-        let (tx, rx) = tokio::sync::watch::channel(0u64);
-        listeners.insert(channel.to_string(), tx.clone());
-        let (config, tls, url, channel, cap) = (self.inner.config.clone(), self.inner.tls.clone(), self.inner.url.clone(), channel.to_string(), self.inner.cap.clone());
-        rt().spawn(listen_loop(config, tls, url, channel, tx, cap));
+        let (tx, rx) = tokio::sync::watch::channel(0);
+        if channels.is_empty() {
+            rt().spawn(listen_loop(inner.config.clone(), inner.tls.clone(), inner.url.clone(), inner.listeners.clone(), inner.cap.clone()));
+        }
+        channels.insert(channel.to_owned(), tx);
+        inner.listeners.added.notify_one();
         rx
     }
 }
 
-/// Keep a connection listening on `channel`, bumping `tx` on every notification and after every
-/// reconnect, until nobody holds a receiver.
-async fn listen_loop(config: tokio_postgres::Config, tls: Option<MakeRustlsConnect>, url: String, channel: String, tx: tokio::sync::watch::Sender<u64>, cap: Option<Arc<Cap>>) {
+/// All pools on the same database (including other products' schemas) share one session.
+#[derive(Default)]
+struct Listeners {
+    channels: Mutex<HashMap<String, tokio::sync::watch::Sender<u64>>>,
+    added: tokio::sync::Notify,
+}
+
+impl Listeners {
+    fn shared(config: &tokio_postgres::Config) -> Arc<Self> {
+        static ALL: OnceLock<Mutex<HashMap<String, std::sync::Weak<Listeners>>>> = OnceLock::new();
+        let mut all = ALL.get_or_init(Default::default).lock();
+        all.retain(|_, v| v.strong_count() > 0);
+        let entry = all.entry(server_key(config)).or_default();
+        if let Some(l) = entry.upgrade() {
+            return l;
+        }
+        let l = Arc::new(Self::default());
+        *entry = Arc::downgrade(&l);
+        l
+    }
+
+    fn bump(&self, channel: &str) {
+        if let Some(tx) = self.channels.lock().get(channel) {
+            tx.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+
+    // Only the loop removes the last channel. A concurrent subscriber either joins
+    // this loop or sees the empty map under the same lock and starts a fresh one.
+    fn finished(&self) -> bool {
+        let mut channels = self.channels.lock();
+        channels.retain(|_, tx| !tx.is_closed());
+        channels.is_empty()
+    }
+}
+
+async fn listen_loop(config: tokio_postgres::Config, tls: Option<MakeRustlsConnect>, url: String, listeners: Arc<Listeners>, cap: Option<Arc<Cap>>) {
     use futures::StreamExt;
-    let bump = |tx: &tokio::sync::watch::Sender<u64>| tx.send_modify(|n| *n = n.wrapping_add(1));
     loop {
-        if tx.is_closed() {
+        if listeners.finished() {
             return;
         }
-        let listen = format!("LISTEN {}", quote_ident(&channel));
         // The listening connection counts against the cap for as long as it's open.
         let _slot = match cap.clone() {
             Some(cap) => match tokio::task::spawn_blocking(move || cap.slot(Duration::from_secs(30))).await {
                 Ok(Ok(slot)) => Some(slot),
                 Ok(Err(e)) => {
-                    tracing::warn!(db = %url, channel = %channel, error = %e, "no connection free to LISTEN on; retrying");
+                    tracing::warn!(db = %url, error = %e, "no connection free to LISTEN on; retrying");
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 }
@@ -543,38 +581,49 @@ async fn listen_loop(config: tokio_postgres::Config, tls: Option<MakeRustlsConne
             };
             // The connection only makes progress while its messages are polled.
             let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
-            let tx2 = tx.clone();
+            let dispatch = listeners.clone();
             let pump = tokio::spawn(async move {
                 while let Some(m) = messages.next().await {
                     match m {
-                        Ok(tokio_postgres::AsyncMessage::Notification(_)) => bump(&tx2),
+                        Ok(tokio_postgres::AsyncMessage::Notification(n)) => dispatch.bump(n.channel()),
                         Ok(_) => {}
                         Err(_) => break,
                     }
                 }
                 let _ = done_tx.send(());
             });
-            client.batch_execute(&listen).await?;
-            // Anything sent while we weren't listening was missed: wake everyone to look.
-            bump(&tx);
-            loop {
-                tokio::select! {
-                    _ = &mut done_rx => break,
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                        if tx.is_closed() {
-                            pump.abort();
-                            return Ok::<bool, tokio_postgres::Error>(true);
+            let drive = async {
+                let mut listening = std::collections::HashSet::new();
+                loop {
+                    let added: Vec<_> = listeners.channels.lock().keys().filter(|c| !listening.contains(*c)).cloned().collect();
+                    if !added.is_empty() {
+                        let sql: String = added.iter().map(|c| format!("LISTEN {};", quote_ident(c))).collect();
+                        client.batch_execute(&sql).await?;
+                        // Close the gap between the initial read and LISTEN, including reconnects.
+                        for channel in added {
+                            listeners.bump(&channel);
+                            listening.insert(channel);
+                        }
+                    }
+                    tokio::select! {
+                        _ = &mut done_rx => return Ok::<bool, tokio_postgres::Error>(false),
+                        _ = listeners.added.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                            if listeners.finished() {
+                                return Ok(true);
+                            }
                         }
                     }
                 }
-            }
-            drop(client);
-            Ok(false)
+            };
+            let result = drive.await;
+            pump.abort();
+            result
         };
         match session.await {
             Ok(true) => return,
-            Ok(false) => tracing::warn!(db = %url, channel = %channel, "lost the LISTEN connection; reconnecting"),
-            Err(e) => tracing::warn!(db = %url, channel = %channel, error = %describe(&e), "LISTEN failed; retrying"),
+            Ok(false) => tracing::warn!(db = %url, "lost the LISTEN connection; reconnecting"),
+            Err(e) => tracing::warn!(db = %url, error = %describe(&e), "LISTEN failed; retrying"),
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -582,6 +631,12 @@ async fn listen_loop(config: tokio_postgres::Config, tls: Option<MakeRustlsConne
 
 fn schema_lock_key(schema: &str) -> i64 {
     fnv1a(fnv1a(FNV_OFFSET, b"roll-code-schema:"), schema.as_bytes()) as i64
+}
+
+/// NOTIFY is database-wide. A queue belongs to one schema, including on a server
+/// running several installations or test fixtures. Keep the name well under 63 bytes.
+fn worker_channel(salt: u64, queue: &str) -> String {
+    format!("roll_work_{:016x}", fnv1a(salt, queue.as_bytes()))
 }
 
 /// FNV-1a, 64-bit: advisory lock keys, stable across builds and nodes (unlike `Hash`). Hashing
@@ -810,6 +865,8 @@ pub(crate) struct PgConn {
     read_committed: Cell<bool>,
     /// Keys the current serializable attempt claimed.
     claims: RefCell<Vec<i64>>,
+    worker_salt: u64,
+    pub(crate) wakes: crate::Wakes,
     /// Session advisory locks this write holds (taken before its BEGIN).
     held: RefCell<Vec<i64>>,
     /// Its place under the process's cap on connections to the server, if there is one.
@@ -829,6 +886,8 @@ impl PgConn {
             salt: fnv1a(fnv1a(fnv1a(FNV_OFFSET, b"roll-code-claim:"), schema.as_bytes()), b"\0"),
             read_committed: Cell::new(false),
             claims: RefCell::new(Vec::new()),
+            worker_salt: schema_lock_key(schema) as u64,
+            wakes: RefCell::new(Vec::new()),
             held: RefCell::new(Vec::new()),
             _slot: None,
         }
@@ -848,7 +907,19 @@ impl PgConn {
         Ok(())
     }
 
+    // Send the hints in the commit round trip. Postgres delivers them only on commit.
+    fn commit(&self) -> std::result::Result<(), tokio_postgres::Error> {
+        let wakes = self.wakes.borrow();
+        if wakes.is_empty() {
+            return wait(self.client.batch_execute("COMMIT"));
+        }
+        let mut batch: String = wakes.iter().map(|c| format!("NOTIFY {};", worker_channel(self.worker_salt, c))).collect();
+        batch.push_str("COMMIT");
+        wait(self.client.batch_execute(&batch))
+    }
+
     fn reset_flags(&self) {
+        self.wakes.borrow_mut().clear();
         self.conflict.set(false);
         *self.failed.borrow_mut() = None;
     }

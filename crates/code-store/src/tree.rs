@@ -312,7 +312,9 @@ impl Store {
         let amap: HashMap<&[u8], &TreeEntry> = a.iter().map(|e| (e.name.as_ref(), e)).collect();
         for e in b.iter() {
             let prev = amap.get(e.name.as_ref()).copied();
-            if prev.is_some_and(|p| p.oid == e.oid) {
+            // A gitlink names a foreign object. Unlike an ordinary file,
+            // it does not prove that the receiver already has these bytes.
+            if prev.is_some_and(|p| p.oid == e.oid && p.file_mode() != Some(Mode::Gitlink)) {
                 continue;
             }
             if e.is_tree() {

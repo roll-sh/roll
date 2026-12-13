@@ -200,6 +200,7 @@ pub(crate) fn open_session(code: &Code, o: &Opening<'_>) -> Result<(String, bool
             "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, created_at) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
             params![turn, session, o.key, o.origin, o.asked_by, o.principal, o.attended as i64, o.message, o.model, t],
         )?;
+        c.wake("roll_automations");
         c.execute(
             "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'chat', ?, ?) ON CONFLICT (key) DO NOTHING",
             params![bot.owner_id, bot.id, o.key, json!({ "session": session, "turn": turn }).to_string(), t],
@@ -263,6 +264,7 @@ fn steer_on(c: &code_sql::Conn<'_>, bot: &BotRow, session: &str, by: &str, messa
         list.push(json!({ "text": message, "by": by, "at": t, "key": key }));
         c.execute("UPDATE bot_turns SET steers = ? WHERE id = ?", params![Value::Array(list).to_string(), turn])?;
     }
+    c.wake("roll_automations");
     c.execute(
         "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'steer', ?, ?) ON CONFLICT (key) DO NOTHING",
         params![bot.owner_id, bot.id, format!("steer:{key}"), json!({ "session": session, "turn": turn }).to_string(), t],
@@ -306,6 +308,7 @@ pub(crate) async fn message(State(code): S, caller: Caller, Path((owner, handle,
             "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, created_at) VALUES (?, ?, ?, ?, 'chat', ?, ?, ?, ?, ?, 'queued', ?)",
             params![new_turn, s.id, seq, turn_key, a.by, a.principal, a.attended as i64, message, model, t],
         )?;
+        c.wake("roll_automations");
         c.execute(
             "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'message', ?, ?) ON CONFLICT (key) DO NOTHING",
             params![bot.owner_id, bot.id, turn_key, json!({ "session": s.id, "turn": new_turn }).to_string(), t],
@@ -389,6 +392,7 @@ pub(crate) fn chat_send(code: &Code, a: &ChatAsk<'_>) -> Result<Sent> {
             "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
             params![queued, session, seq, a.key, a.origin, a.asked_by, a.principal, a.attended as i64, a.message, a.model, t],
         )?;
+        c.wake("roll_automations");
         c.execute(
             "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'chat', ?, ?) ON CONFLICT (key) DO NOTHING",
             params![a.bot.owner_id, a.bot.id, a.key, json!({ "session": session, "turn": queued }).to_string(), t],

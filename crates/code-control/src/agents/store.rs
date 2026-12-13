@@ -1128,6 +1128,7 @@ pub fn update_link(db: &code_sql::Db, owner_id: &str, machine_id: &str, thread: 
         if !live(c, owner_id, machine_id)? {
             return Ok(None);
         }
+        c.wake("roll_agent_links");
         c.execute("INSERT INTO agent_links (owner_id, machine_id, thread) VALUES (?, ?, ?) ON CONFLICT (machine_id, thread) DO NOTHING", [owner_id, machine_id, thread])?;
         match update {
             LinkUpdate::Change { .. } => c.execute(sql, params![value, extra.0, extra.1, machine_id, thread])?,

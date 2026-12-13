@@ -1975,9 +1975,12 @@ async fn the_audit_log_keeps_changes_for_its_days_and_streams_them() {
             connection: None,
             rule: None,
         };
+        let mut worker = d.access.sink_worker();
         for n in 0..3 {
             d.access.store.audit(&row(n));
         }
+        tokio::time::timeout(std::time::Duration::from_secs(2), worker.wait(code_sql::Worker::SAFETY)).await.expect("audit wakes the sink worker");
+        assert!(d.access.sink_delay().unwrap() < std::time::Duration::from_secs(1));
         fake.fail.store(true, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(d.access.sweep_sinks().await.unwrap(), (0, 1));
         let (_, list) = d.call(OPERATOR, Method::GET, "/v1/access/audit/sinks", None).await;

@@ -2326,7 +2326,8 @@ A sink's `kind` is `webhook` (the default) or `otlp`.
   unchained rows it hasn't yet, then moves onto the chain just before the first chained row past
   its old cursor (a row it already had may come again; none is lost). Decided 2026-12-05 (gap
   review 6).
-- Every node sweeps every 10 seconds, sending batches until a sink has no full one waiting (up to
+- The lease holder wakes on committed audit rows, retries and the end of settlement waits. It
+  sends batches until a sink has no full one waiting (up to
   5,000 rows a sink a sweep). A node claims a sink's batch in the store before sending it (a
   compare-and-swap on its cursor), and claims and waits are on the database's clock, so one batch
   goes from one node whatever the nodes' clocks say (a claim lasts 2 minutes). A failed batch is
