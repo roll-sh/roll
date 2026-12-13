@@ -286,15 +286,16 @@ pub fn script(target: &str, guest: bool, record: bool, sessions: u32) -> Respons
     ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8"), (header::CACHE_CONTROL, "private, max-age=300")], js).into_response()
 }
 
-/// The answers apps' proxy gave session-keeping visitors on each `pv-` environment's hosts (one
-/// environment name across the project's services: one preview), newest last, each with the visit
-/// it was of: at most [`REQUESTS_KEPT`] an environment, only in this node's memory, never older
-/// than [`REQUEST_LINES_MS`] when read ([`RequestLog::lines`]).
+/// The answers apps' proxy gave session-keeping visitors on each preview's hosts, by the preview
+/// ([`crate::preview_gate::PreviewHosts::preview_key`]: its project's `pv-` environment; the name
+/// alone repeats across projects), newest last, each with the visit it was of: at most
+/// [`REQUESTS_KEPT`] a preview, only in this node's memory, never older than [`REQUEST_LINES_MS`]
+/// when read ([`RequestLog::lines`]).
 #[derive(Default)]
 pub(crate) struct RequestLog(parking_lot::Mutex<std::collections::HashMap<String, std::collections::VecDeque<(crate::integrations::RequestLine, String)>>>);
 
 impl RequestLog {
-    /// Keeps `line`, of `visit`, on `env`.
+    /// Keeps `line`, of `visit`, on the preview `env` (its key).
     pub(crate) fn keep(&self, env: &str, visit: &str, line: crate::integrations::RequestLine) {
         let since = line.at - REQUEST_LINES_MS;
         let mut all = self.0.lock();

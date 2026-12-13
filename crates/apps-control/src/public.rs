@@ -2155,7 +2155,7 @@ pub(crate) async fn proxy(apps: Arc<Apps>, service: &str, env: &str, deployment:
         own.dedup();
         crate::feedback::timed_by_roll(r.headers_mut(), &id, &own);
         let line = crate::integrations::RequestLine { at: code_sql::now_ms(), service: service.to_string(), method, path: raw_path, status: r.status().as_u16(), ms: began.elapsed().as_millis() as u64, id };
-        apps.request_log.keep(env, &visit, line);
+        apps.request_log.keep(&hosts.preview_key(env), &visit, line);
     }
     r
 }
@@ -2382,7 +2382,11 @@ async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Opti
     if env.starts_with("pv-") && req.uri().path() == crate::feedback::SESSION {
         // Their requests here, as near as roll can say to when the page sent it: before its
         // body's trip.
-        let lines = person.as_ref().map(|(_, visit)| apps.request_log.lines(env, visit, code_sql::now_ms())).unwrap_or_default();
+        let preview = match &person {
+            Some(_) => apps.preview_hosts(service, env).await.map(|h| h.preview_key(env)),
+            None => None,
+        };
+        let lines = person.as_ref().zip(preview).map(|((_, visit), key)| apps.request_log.lines(&key, visit, code_sql::now_ms())).unwrap_or_default();
         return crate::feedback::session(apps.feedback_notes(), service, env, person.as_ref().map(|(u, v)| (u.as_str(), v.as_str())), lines, req).await;
     }
     if let Some(t) = &target

@@ -2185,7 +2185,8 @@ answer"): each answer the app gives that person on a `pv-` host (never roll's ow
 `Timing-Allow-Origin` naming only that preview's own hosts after the app's, and its request line
 is kept in the node's memory (`feedback::RequestLog`: the method, the path as it came, no query,
 the status, the time to its answer's head and the id; never a header or a body; 200 a preview a
-node, none read older than 2 minutes). Their session's upload hands their lines and the preview's
+node, the preview being its project's `pv-` environment, since the name alone repeats across
+projects; none read older than 2 minutes). Their session's upload hands their lines and the preview's
 others then to previews with it (`FeedbackNotes::keep_session`'s `RequestLines`), which masks and
 joins them by id as its own proxy's. Nobody else's answers carry either header, and nobody else's
 requests are kept
