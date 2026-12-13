@@ -1156,8 +1156,8 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   digest keys' data keys. Each seal records which deployment key made it (its id), and health
   counts those, opening nothing and writing nothing: roll secrets is done with the previous key
   once `GET /v1/secrets/health` reports `"resealed": all`. A data key written before roll recorded
-  the id counts as not resealed until the sweeper has opened it once. roll apps, roll accounts,
-  roll code and roll-access reseal their own, on one sweep (`roll_keyring::reseal`): a few pages of 250 a minute,
+  the id counts as not resealed until the sweeper has opened it once. roll apps, roll accounts and
+  roll code reseal their own, on one sweep (`roll_keyring::reseal`): a few pages of 250 a minute,
   each page one write that replaces a value only while it's the one it read, with a cursor per
   current key, on a node that seals with the new key (one with `ROLL_SECRET_KEY_NEXT` still set
   reseals nothing). Each reports `"resealed": "all"` with the current key's id (a hash, never the
@@ -1170,7 +1170,7 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   table), and a node counts as live for 5 minutes after its last one (`LIVE_MS`: five beats; it
   may seal until then). The heartbeat is roll-keyring's (`roll_keyring::reseal::Heartbeat`, its
   own thread): each product starts it unconditionally where it builds its sealer (roll apps'
-  store, roll accounts, roll code's open, roll-access's open) and keeps it while it runs, and the sweep refuses to
+  store, roll accounts, roll code's open) and keeps it while it runs, and the sweep refuses to
   page in a process where none runs, so a product can't leave it out. `"all"` needs a finished pass, every value opened, that started after
   every node on another key stopped being live; a finished pass that started earlier waits while
   such a node is live, then runs again. After the last old node stops, `"all"` comes a little
@@ -1194,11 +1194,6 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
     replaced only while it's still the one read (`If-Match` on its ETag, so a start that wrote it
     meanwhile wins), after a cursor of its own. `GET /v1/code`'s `reseal`, to the admin
     (docs/code/http-api.md): both passes' counts, `"all"` once both are done.
-  - **roll-access** (`crates/roll-access/src/reseal.rs`, every node): audit sinks' signing secrets
-    and collector headers, MCP Events webhooks' signing secrets, MCP tasks' results and the MCP
-    gateway's upstream credentials, client secrets, bridge bearers, hook secrets, people's tokens,
-    sign-ins under way and recorded calls. `GET /v1/access/checkup`'s `reseal`, to whoever sees
-    every token (docs/permissions.md, "Key rotation").
 
   - **the edge** (`crates/roll-edge/src/acme.rs`, every node with `ROLL_ACME_DIRECTORY`): the ACME
     account key, made once and never written again, at start. Its node's log says `edge: reseal`
@@ -1208,8 +1203,9 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   Other products reseal only what they write again: the edge's certificates at renewal,
   roll-access's audit chain head at its next row, its digest and MCP Events keys at their
   scheduled rotation (90 days); the rest (search
-  cluster secrets, previews' variables) stay sealed with the previous key until they're set again. So keep
-  `ROLL_SECRET_KEY_PREVIOUS` set after roll secrets, apps, accounts, code and roll-access report `"resealed":
+  cluster secrets, roll-access's audit sinks, MCP Events' webhooks and the MCP gateway's upstream
+  credentials, previews' variables) stay sealed with the previous key until they're set again. So keep
+  `ROLL_SECRET_KEY_PREVIOUS` set after roll secrets, apps, accounts and code report `"resealed":
   all`: drop it only once each of those was written again, or when losing what wasn't is the point,
   as after a leak. One-click unsubscribe links in mail sent before the rotation are signed, not
   sealed: they stop working when the previous key goes (each new mail carries a new one).
@@ -2236,6 +2232,10 @@ work; `key` is its id, `environment` and `path` empty, the detail the claims to 
 domain, whose domains name one, `com`, `github.io` or a single label such as `internal`; it keeps
 signing; `key` is its name, `environment` and `path` empty, the detail the domains; make a CA for a
 domain of your own and move to it),
+`ca_key_unopened` (a warning: a CA whose older key, kept by a renewal while its certificate lasts,
+doesn't open, from a damaged row or a data-key rotation that missed it; the CA still signs with its current
+key, and that key's leaves get a 503 for their CRL; `key` is its name, `environment` and `path` empty,
+the detail which key; renew the CA with a new key and reissue what the older one signed),
 `stale`, then `unread` (nobody revealed, exported, resolved or synced it in 90 days,
 and it's older than that: its row's `last_read_at`, as Insights read it, so a read through an
 import, a shared folder or an ephemeral environment's base counts for the key read; keys read in
@@ -9940,7 +9940,7 @@ type Insights = { path: string; max_age_days: number | null; reads_since: number
 type Required = { key: string; path: string; comment: string; type?: "url" | "int" | "port" | "bool" | "json" | "email"; pattern?: string; owner?: string /* who supplies it */; password?: { length: number; classes?: ("lower" | "upper" | "digit" | "symbol")[]; symbols?: string } };
 type Sink = { id: string; url: string; status: "new" | "ok" | "error" | "paused" | "closing"; error: string | null; failing_since: number | null; retry_at: number | null; cursor: number; delivered_at: number | null; created_at: number; created_by: string };
 type ProjectFindings = { project: string; project_name: string; findings: Finding[] };
-type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "identity_any_ref" | "ca_public_domain" | "sink_failing" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; adopt?: string }; // adopt: on an operator_made finding a standing admin may adopt (POST /adopt); decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
+type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "identity_any_ref" | "ca_public_domain" | "ca_key_unopened" | "sink_failing" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; adopt?: string }; // adopt: on an operator_made finding a standing admin may adopt (POST /adopt); decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
 type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null };
 type Rotator = { id: string; name: string; host: string; test: boolean; created_at: number; created_by: string }; // test: each value it issues is tested (`{"action": "test"}`) before it's served
 type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle" | "cognito"; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };
