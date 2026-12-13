@@ -499,7 +499,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // roll packages' owners are roll code's (docs/packages/README.md).
     anyhow::ensure!(!on.on(Product::Packages) || on.on(Product::Code), "ROLL_PRODUCTS names packages without code: roll packages' owners are roll code's; add code, or take packages out");
     info!(products = %on, "starting");
-    cluster::cap_system_db(&args.code.cluster, on)?;
+    cluster::cap_system_db(&args.code, on)?;
     let home = std::path::absolute(&args.home)?;
     // The deployment key is wrapped by one KMS at a time (`ROLL_SECRET_KEY_KMS`, `_GCP_KMS`).
     secrets::check_wrappers()?;

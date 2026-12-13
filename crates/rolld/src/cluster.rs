@@ -71,15 +71,106 @@ pub struct ClusterArgs {
     pub system_db_connections: Option<usize>,
 }
 
-/// Cap the connections this node opens to the system database at `ROLL_SYSTEM_DB_CONNECTIONS`,
-/// across every pool and LISTEN connection of every product (`code_sql::limit_connections`):
-/// one with every pool at its [`DbBudget`] share would go over it, since each pool keeps at least
-/// one. roll queues' metadata client isn't a code-sql pool, so its connection comes off the top.
-/// Before any product connects.
-pub fn cap_system_db(args: &ClusterArgs, on: crate::products::Products) -> anyhow::Result<()> {
+/// A child starts with the smaller share. Once the other process exits it
+/// takes the larger one too, and keeps that one through the next swap. The
+/// incoming child holds "request" until the serving one has shrunk and given
+/// back the small share. The kernel releases both locks on exit, even on a
+/// failed start or a killed drain. No stale ready file can grant capacity.
+struct SwapBudget {
+    small: std::fs::File,
+    large: std::fs::File,
+    request: std::fs::File,
+    held: Share,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Share {
+    Small,
+    Large,
+    Both,
+}
+
+impl Share {
+    fn connections(self, total: usize) -> usize {
+        match self {
+            Self::Small => total / 2,
+            Self::Large => total.div_ceil(2),
+            Self::Both => total,
+        }
+    }
+}
+
+impl SwapBudget {
+    fn acquire(dir: &std::path::Path) -> std::io::Result<Self> {
+        let open = |name| std::fs::File::options().create(true).truncate(false).read(true).write(true).open(dir.join(name));
+        let (small, large, request) = (open("db-small")?, open("db-large")?, open("db-request")?);
+        request.lock()?;
+        small.lock()?;
+        request.unlock()?;
+        Ok(Self { small, large, request, held: Share::Small })
+    }
+
+    fn update(&mut self, mut resize: impl FnMut(Share)) -> std::io::Result<()> {
+        use std::fs::TryLockError;
+        let take = |file: &std::fs::File| match file.try_lock() {
+            Ok(()) => Ok(true),
+            Err(TryLockError::WouldBlock) => Ok(false),
+            Err(TryLockError::Error(e)) => Err(e),
+        };
+        match self.held {
+            Share::Small if take(&self.large)? => {
+                self.held = Share::Both;
+                resize(self.held);
+            }
+            Share::Small => {}
+            _ if take(&self.request)? => {
+                if self.held == Share::Large && take(&self.small)? {
+                    self.held = Share::Both;
+                    resize(self.held);
+                }
+                self.request.unlock()?;
+            }
+            Share::Both => {
+                resize(Share::Large);
+                self.small.unlock()?;
+                self.held = Share::Large;
+            }
+            Share::Large => {}
+        }
+        Ok(())
+    }
+}
+
+/// Queues has its own persistent session. The rest, including the shared
+/// LISTEN session, is capped inside code-sql.
+pub fn cap_system_db(code: &crate::code::CodeArgs, on: crate::products::Products) -> anyhow::Result<()> {
+    let args = &code.cluster;
     let (Some(total), Some(url)) = (args.system_db_connections, args.system_database.as_deref().filter(|u| !u.is_empty())) else { return Ok(()) };
     let queues = usize::from(on.on(crate::products::Product::Queues));
-    code_sql::limit_connections(url, total.saturating_sub(queues).max(1))?;
+    if !crate::listen::supervised() {
+        anyhow::ensure!(total > queues, "ROLL_SYSTEM_DB_CONNECTIONS needs room for SQL after queues");
+        code_sql::limit_connections(url, total - queues)?;
+        return Ok(());
+    }
+    let dir = std::env::var_os("ROLL_SWAP_DB_DIR").ok_or_else(|| anyhow::anyhow!("missing supervisor database budget directory"))?;
+    let membership = args.resolve(code.code_cluster_secret.as_deref(), None, None)?.backend == BackendKind::Postgres;
+    let minimum = 2 * (queues + usize::from(membership) + 2);
+    anyhow::ensure!(total >= minimum, "ROLL_SYSTEM_DB_CONNECTIONS needs at least {minimum} to run two slots with these products and cluster backend");
+    let mut budget = SwapBudget::acquire(dir.as_ref())?;
+    let cap = code_sql::limit_connections(url, budget.held.connections(total) - queues)?;
+    let resize = move |share: Share| {
+        let limit = share.connections(total);
+        cap.resize(limit - queues);
+        tracing::info!(limit, ?share, "system database connection budget");
+    };
+    budget.update(&resize)?;
+    std::thread::Builder::new().name("db-budget".into()).spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Err(e) = budget.update(&resize) {
+            tracing::error!(error = %e, "lost the system database budget");
+            std::process::exit(1);
+        }
+    })?;
     Ok(())
 }
 
@@ -119,7 +210,9 @@ impl DbBudget {
     /// connection of its own, roll code one for `LISTEN` and one for roll previews, and workspace
     /// projects, roll secrets, accounts and billing (always mounted) one each: they come off the top. The rest
     /// is shared by weight (roll code's two pools 3 each, nosql 2, redis, streams, search, apps and
-    /// packages 1), at least one connection per pool.
+    /// packages 1). Let each code pool borrow a second connection even at a
+    /// small budget: one slow query must not serialize all the other requests.
+    /// These are ceilings. The shared cap still bounds their sum in use.
     pub fn split(total: Option<usize>, on: crate::products::Products) -> DbBudget {
         use crate::products::Product;
         let Some(total) = total else { return DbBudget::DEFAULT };
@@ -129,7 +222,7 @@ impl DbBudget {
         let sum: usize = weights.iter().sum::<usize>().max(1);
         let left = total.saturating_sub(reserved);
         let share = |w: usize| (left * w / sum).max(1);
-        DbBudget { code: share(3), nosql: share(2), redis: share(1), streams: share(1), search: share(1), workspace: 1, secrets: 1, apps: share(1), packages: share(1), accounts: 1, previews: 1, billing: 1 }
+        DbBudget { code: share(3).max(2), nosql: share(2), redis: share(1), streams: share(1), search: share(1), workspace: 1, secrets: 1, apps: share(1), packages: share(1), accounts: 1, previews: 1, billing: 1 }
     }
 }
 
@@ -240,6 +333,50 @@ mod tests {
 mod db_budget_tests {
     use super::DbBudget;
     use crate::products::{Product, Products};
+
+    #[test]
+    fn a_swap_returns_the_other_slots_share_only_after_shrinking() {
+        use super::{Share, SwapBudget};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        assert_eq!((Share::Large.connections(7), Share::Small.connections(7)), (4, 3));
+        assert_eq!(Share::Large.connections(6) + Share::Small.connections(6), 6);
+        assert_eq!(DbBudget::split(Some(7), Products::all()).code, 2);
+        let dir = tempfile::tempdir().unwrap();
+        let mut serving = SwapBudget::acquire(dir.path()).unwrap();
+        serving.update(|share| assert_eq!(share, Share::Both)).unwrap();
+        assert_eq!(serving.held, Share::Both);
+        // First cancel a staged start. Then promote a new child, letting
+        // the retiring process exit. Both paths restore the survivor.
+        for cancel in [true, false, false] {
+            let (tx, rx) = mpsc::channel();
+            let path = dir.path().to_owned();
+            let child = std::thread::spawn(move || {
+                let staged = SwapBudget::acquire(&path).unwrap();
+                tx.send(staged).unwrap();
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while serving.held == Share::Both {
+                assert!(std::time::Instant::now() < deadline);
+                serving.update(|share| {
+                    assert_eq!(share, Share::Large);
+                    assert!(rx.try_recv().is_err(), "the incoming child is still waiting");
+                }).unwrap();
+                std::thread::yield_now();
+            }
+            let mut staged = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            child.join().unwrap();
+            staged.update(|_| panic!("the old child still holds its share")).unwrap();
+            if cancel {
+                drop(staged);
+            } else {
+                serving = staged;
+            }
+            serving.update(|share| assert_eq!(share, Share::Both)).unwrap();
+            assert_eq!(serving.held, Share::Both);
+        }
+    }
 
     #[test]
     fn a_budget_is_split_between_the_pools_of_the_products_that_are_on() {

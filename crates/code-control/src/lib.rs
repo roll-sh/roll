@@ -574,8 +574,7 @@ pub struct Code {
     events: broadcast::Sender<model::Event>,
     /// Which change a landing changeset came from, for the `landed` event.
     pub(crate) landing_changes: Cache<(String, ChangesetId), String>,
-    pub(crate) languages: Cache<(String, ChangesetId), Arc<std::collections::BTreeMap<String, u64>>>,
-    pub(crate) contributors: Cache<(String, ChangesetId), u64>,
+    pub(crate) summaries: Arc<reads::Summaries>,
     pub(crate) last_changes: Cache<(String, ChangesetId, String), Arc<HashMap<String, Value>>>,
     pub(crate) readmes: Cache<(String, ChangesetId, String), Option<(String, String)>>,
     pub(crate) blames: Cache<(String, ChangesetId, String), Arc<Value>>,
@@ -688,7 +687,7 @@ impl Code {
                 let control = code_sql::Db::connect(&d.url, &d.control_schema, d.options(d.connections))?;
                 // Leases get a small pool of their own, so renewals never queue behind requests.
                 let cluster = match (&config.cluster, &config.cluster_backend) {
-                    (Some(_), ClusterBackend::Database) => Some(code_sql::Db::connect(&d.url, &d.control_schema, d.options(4))?),
+                    (Some(_), ClusterBackend::Database) => Some(code_sql::Db::connect_membership(&d.url, &d.control_schema, d.options(4))?),
                     _ => None,
                 };
                 Code::open_on(config, objects, Databases { store, control, cluster })
@@ -751,8 +750,7 @@ impl Code {
             leak_handler: Default::default(),
             product_pressers: Default::default(),
             chat_accounts: Default::default(),
-            languages: Cache::new(1024),
-            contributors: Cache::new(1024),
+            summaries: Default::default(),
             last_changes: Cache::new(4096),
             readmes: Cache::new(1024),
             blames: Cache::new(512),
