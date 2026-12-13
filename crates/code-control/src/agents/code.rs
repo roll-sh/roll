@@ -43,7 +43,7 @@ pub(crate) const GRANT_PREFIX: &str = "rlg_";
 /// How long a grant works: long enough for a big clone after the command's 30 s reply wait.
 const GRANT_TTL: Duration = Duration::from_secs(10 * 60);
 /// How often linked changes are read again when nothing hints sooner.
-pub(crate) const FOLLOW_EVERY: Duration = Duration::from_secs(1);
+pub(crate) const FOLLOW_EVERY: Duration = code_sql::Worker::SAFETY;
 /// The least time between two rounds, however often the feed hints.
 const MIN_GAP: Duration = Duration::from_millis(200);
 /// Largest API answer read on a caller's behalf.
@@ -527,10 +527,18 @@ pub(crate) fn follow(code: &Arc<Code>) {
     }
     let weak = Arc::downgrade(code);
     let mut feed = code.subscribe();
+    let mut links = code.db.sql().worker("roll_agent_links");
+    let attached = code.agents.follow_wake.clone();
+    let mut first = true;
+    let mut claimed = false;
     tokio::spawn(async move {
         loop {
             let every = match weak.upgrade() {
-                Some(code) => code.agents.follow_every(),
+                Some(code) => {
+                    let every = code.agents.follow_every();
+                    // A thread can have a one-second lease. Keep checking while there's a claim.
+                    if claimed { every.min(Duration::from_secs(1)) } else { every }
+                },
                 None => return,
             };
             // A hint, never the source: what changed is read from the changes table.
@@ -544,11 +552,21 @@ pub(crate) fn follow(code: &Arc<Code>) {
                     }
                 }
             };
-            if let Ok(false) = tokio::time::timeout(every, hinted).await {
-                return;
+            if !first {
+                tokio::select! {
+                    live = hinted => if !live { return },
+                    _ = links.wait(every) => {}
+                    _ = attached.notified() => {}
+                }
             }
+            first = false;
             let Some(code) = weak.upgrade() else { return };
             // Owners with something to follow whose agents this node serves: one query a round.
+            let hubs = code.agents.hub_owners();
+            if hubs.is_empty() {
+                claimed = false;
+                continue;
+            }
             let owners = match store::following_owners(code.db.sql()) {
                 Ok(o) => o,
                 Err(e) => {
@@ -556,12 +574,12 @@ pub(crate) fn follow(code: &Arc<Code>) {
                     Vec::new()
                 }
             };
-            let hubs = code.agents.hub_owners();
+            claimed = false;
             for owner in owners.iter().filter(|o| hubs.contains(o)) {
                 let here = code.cluster().is_none_or(|c| c.owns(&format!("{}{owner}", crate::cluster::AGENTS_KEY)));
                 if here {
                     follow_owner(&code, owner).await;
-                    keep_claims(&code, owner);
+                    claimed |= keep_claims(&code, owner);
                 }
             }
             drop(code);
@@ -615,11 +633,15 @@ async fn change_ended(code: &Code, l: &store::LinkRow, change: &str, landed: boo
 
 /// Keep the claims of an owner's working threads alive; stop following a claim once it isn't
 /// the claimant's any more (it lapsed, was released, taken over, or went to review or done).
-pub(super) fn keep_claims(code: &Code, owner_id: &str) {
+fn keep_claims(code: &Code, owner_id: &str) -> bool {
     let links = match store::claimed_links(code.db.sql(), owner_id) {
         Ok(l) => l,
-        Err(e) => return tracing::warn!(error = %e, "agents: reading kept claims"),
+        Err(e) => {
+            tracing::warn!(error = %e, "agents: reading kept claims");
+            return true;
+        }
     };
+    let claimed = !links.is_empty();
     for l in links {
         let (Some(work_id), Some(claimant)) = (&l.work_id, &l.claimant) else { continue };
         let key = (l.machine_id.clone(), l.thread.clone());
@@ -640,6 +662,7 @@ pub(super) fn keep_claims(code: &Code, owner_id: &str) {
             Err(e) => tracing::warn!(work = %work_id, error = %e, "agents: keeping a thread's claim alive"),
         }
     }
+    claimed
 }
 
 /// Whether a thread still works on its item: its machine is connected here, it isn't archived,

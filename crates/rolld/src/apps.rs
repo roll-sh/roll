@@ -312,6 +312,10 @@ fn copy_sql(c: Arc<pg_control::Control>) -> impl Fn(&str, &str) -> roll_secrets:
 
 #[async_trait]
 impl Sources for CodeSources {
+    fn listen_landings(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        self.0.store.listen_landings()
+    }
+
     async fn resolve(&self, repo: &str, branch: Option<&str>) -> anyhow::Result<Revision> {
         let (this, repo, branch) = (self.clone(), repo.to_string(), branch.map(str::to_string));
         blocking(move || {

@@ -354,6 +354,7 @@ impl Code {
             Err(e) => tracing::warn!(repo = %repo_id, error = %e, "requeueing reviews"),
         }
         self.ai.wake.notify_one();
+        self.kick_deliveries();
         crate::github::resume(self, &r);
         crate::hosts::resume(self, &r);
         if let Some(index) = &self.ai.index {
