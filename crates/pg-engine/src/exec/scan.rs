@@ -5049,8 +5049,12 @@ impl ScanNode {
                     // (A kept hot range's rows read with those the comparisons reject left
                     // where they are, counted here: none copied into the batch.)
                     let kept = early && kept_ok && self.open_kept(ctx, &mut rejected)?;
+                    // (Every row's rank handed over by `start_parallel`, which read the range
+                    // for them and found too many rows out of place for its chunks
+                    // (`est_displaced`): the pass isn't made again.)
+                    let ready = est.is_some() && !tids.is_empty();
                     // (The batch's rows read where they are.)
-                    while self.next_plain(ctx)? {
+                    while !ready && self.next_plain(ctx)? {
                         ctx.check()?;
                         loop {
                             let t = match est {
@@ -5219,6 +5223,13 @@ impl ScanNode {
                             met.push((t.unwrap_or(u64::MAX), k.to_vec(), bytes::Bytes::copy_from_slice(v)));
                         }
                     }
+                    // (The ranks are by position, one for every row of the range: the pass that
+                    // made them and this one read the same range at the same snapshot.)
+                    debug_assert!(
+                        next.is_some() || ranks.is_empty() || at == ranks.len(),
+                        "{at} rows read, {} ranks: the rank pass and this read differ in snapshot or range",
+                        ranks.len()
+                    );
                     let Stream::Merge { bits: b, early_bits: eb, pos, ready, late, ranks: rk, .. } = self.hstream.as_deref_mut().expect("a stream") else {
                         unreachable!()
                     };
@@ -5228,6 +5239,224 @@ impl ScanNode {
                 }
             }
         }
+    }
+}
+
+/// What `ScanNode::est_displaced` found of a table too big to model.
+enum EstDisplaced {
+    /// The rows outside the longest run whose places rise with their keys, each with its
+    /// place and the key of the run row after it in heap order (None: after them all): what
+    /// `sizing::displaced_inserts` lists of a modelled heap.
+    Rows(crate::catalog::heapsim::Displaced),
+    /// None is out of place, or a row has no place: the rows come as stored (the estimate is
+    /// told which, as the serial path tells it).
+    AsStored,
+    /// More than one row in `EST_DISPLACED_SHARE`: each would be read by its key. The serial
+    /// path, with every row's rank by position when the pass made them all (the heap-order
+    /// stream takes them for its own first pass, `Stream::Tids`).
+    Serial(Option<Vec<u64>>),
+}
+
+/// The share of a table's rows (one in so many) `ScanNode::est_displaced` lists at most.
+const EST_DISPLACED_SHARE: usize = 64;
+
+/// The distinct keys, among `EST_PROBE_ROWS` rows read one after another, a grouping may have
+/// for its scan's rows to be listed (`ScanNode::est_displaced`): half of them. Such a window
+/// of rows is looked at from the range's first row and again every `EST_PROBE_EVERY` rows
+/// (one row in sixteen hashed).
+const EST_WINDOW_GROUPS: usize = 2048;
+const EST_PROBE_ROWS: usize = 4096;
+const EST_PROBE_EVERY: usize = 65_536;
+
+/// A hash of the stored values of columns `cols` (ascending) of the stored row `bytes`, as
+/// they are encoded: equal for equal encodings (None: not a row read in place).
+fn stored_cols_hash(bytes: &[u8], cols: &[usize]) -> Option<u64> {
+    let data = row_data_fast(bytes)?;
+    let mut pos = 0;
+    let n = crate::storage::sst::get_varint(data, &mut pos).ok()? as usize;
+    let (mut at, mut h) = (0usize, 0xcbf2_9ce4_8422_2325u64);
+    for &c in cols {
+        if c >= n {
+            // (A column added after the row: one value for all such rows.)
+            h = (h ^ 0xff).wrapping_mul(0x0100_0000_01b3);
+            continue;
+        }
+        crate::storage::cols::skip_cols(data, &mut pos, c - at).ok()?;
+        let from = pos;
+        crate::storage::cols::skip_cols(data, &mut pos, 1).ok()?;
+        at = c + 1;
+        for &b in data.get(from..pos)? {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    Some(h)
+}
+
+/// Scans whose rows `ScanNode::est_displaced` listed (tests).
+pub static EST_DISPLACED_SCANS: crate::counter::Counter = crate::counter::Counter::new();
+
+/// Scans whose ranks `ScanNode::est_displaced` handed to the heap-order stream (tests).
+pub static EST_RANKS_HANDED: crate::counter::Counter = crate::counter::Counter::new();
+
+impl ScanNode {
+    /// The rows of the range out of their places in heap order, by the estimate of a table
+    /// too big to model (`sizing::estimated_rank`, the places `next_heap_ordered` merges by):
+    /// the range read once at the statement's snapshot for every row's place (8 bytes a
+    /// row, dropped here), and once more, when some rows are out of place, for those rows'
+    /// keys and the keys they come before.
+    ///
+    /// `probe`: a grouping's key columns. Where a window of `EST_PROBE_ROWS` rows holds more
+    /// than `EST_WINDOW_GROUPS` distinct keys (or a row that can't be read in place) the
+    /// scan is left to the serial path, with the ranks this pass goes on to make
+    /// (nothing is listed, and the heap-order stream doesn't rank again). The first rows
+    /// alone could hold few keys where the rest hold many: a window every `EST_PROBE_EVERY`.
+    fn est_displaced(&self, start: &[u8], end: &[u8], snap: &crate::txn::Snap, probe: Option<&[usize]>, ctx: &ExecCtx) -> Result<EstDisplaced> {
+        use super::heaporder::{displaced, is_set};
+        use super::sizing::EstOrder;
+        use crate::storage::batch::{FillRows, RowBatch};
+        const FILL: usize = 4096;
+        let table = &self.plan.table;
+        let Some((_, writes)) = super::sizing::estimated_order(table, ctx) else {
+            return Ok(EstDisplaced::AsStored);
+        };
+        let txn = ctx.txn.borrow();
+        let mut batch = RowBatch::default();
+        let mut ranks: Vec<u64> = Vec::new();
+        // (Where each fill began, its row's position and key: the second pass reads from
+        // the fills that hold a wanted row, not the range again.)
+        let mut fills: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut last = None;
+        // (Rows of a lesser rank than the row before. A run of L rows each of a lesser rank
+        // than the one before holds one row of the longest rising run at most: as many rows
+        // out of place as this count, at least.)
+        let (mut descents, mut before) = (0usize, 0u64);
+        // (The window of rows whose keys are being counted: a bit for each key's hash, 65,536
+        // of them (two keys in a window share one about once in thirty: the count is that
+        // much under), the bits set, its rows so far, and where the next window opens. A
+        // hash set of the keys cost 420 instructions a row hashed, 1.7% of a grouping of
+        // 1.2M rows.)
+        let mut seen: Vec<u64> = if probe.is_some() { vec![0; 1024] } else { Vec::new() };
+        let mut distinct = 0usize;
+        let (mut win, mut next_win, mut many_keys) = (0usize, 0usize, false);
+        let mut scan = txn.scan_snap(start, end, snap).raw();
+        loop {
+            ctx.check()?;
+            batch.clear();
+            scan.fill(&mut batch, FILL)?;
+            if batch.is_empty() {
+                break;
+            }
+            fills.push((ranks.len(), batch.key(0).to_vec()));
+            if let Some(cols) = probe
+                && !many_keys
+                && (win > 0 || ranks.len() >= next_win)
+            {
+                let n = batch.len().min(EST_PROBE_ROWS - win);
+                for i in 0..n {
+                    let Some(h) = stored_cols_hash(batch.get(i).1, cols) else {
+                        many_keys = true;
+                        break;
+                    };
+                    let bit = (h >> 24) as usize & 0xffff;
+                    let (word, mask) = (bit >> 6, 1u64 << (bit & 63));
+                    distinct += usize::from(seen[word] & mask == 0);
+                    seen[word] |= mask;
+                }
+                win += n;
+                if win == EST_PROBE_ROWS {
+                    many_keys |= distinct > EST_WINDOW_GROUPS;
+                    seen.fill(0);
+                    (win, next_win, distinct) = (0, next_win + EST_PROBE_EVERY, 0);
+                }
+            }
+            for i in 0..batch.len() {
+                let (k, v) = batch.get(i);
+                let Some(t) = super::sizing::estimated_rank(table, k, v, &mut last, &ctx.sess.db) else {
+                    // (A row without a place: the table's rows as stored, having no other.)
+                    super::sizing::estimated_order_found(table, EstOrder::Unplaced, writes, &ctx.sess.db);
+                    return Ok(EstDisplaced::AsStored);
+                };
+                descents += usize::from(t < before);
+                before = t;
+                ranks.push(t);
+            }
+        }
+        // (A last window cut short by the range's end, by its own rows.)
+        many_keys |= win >= 512 && distinct > win / 2;
+        // (Too many by that count alone: the longest rising run isn't looked for here, the
+        // heap-order stream that takes the ranks finds it. Half a table's rows updated:
+        // 360.4 -> 370.9 M with the run found twice.)
+        if many_keys || descents > ranks.len() / EST_DISPLACED_SHARE {
+            return Ok(EstDisplaced::Serial(Some(ranks)));
+        }
+        let (bits, _) = displaced(&ranks);
+        let n: usize = bits.iter().map(|w| w.count_ones() as usize).sum();
+        if n == 0 {
+            // (In heap order after all.)
+            super::sizing::estimated_order_found(table, EstOrder::InOrder, writes, &ctx.sess.db);
+            return Ok(EstDisplaced::AsStored);
+        }
+        if n > ranks.len() / EST_DISPLACED_SHARE {
+            // (Every row has its rank here: one without went the other way above.)
+            return Ok(EstDisplaced::Serial(Some(ranks)));
+        }
+        // The displaced rows by place, each with the position of the run row after it: the
+        // run's places rise with its positions, so one walk of both gives them.
+        let mut moved: Vec<(u64, usize, Option<usize>)> =
+            (0..ranks.len()).filter(|&i| is_set(&bits, i)).map(|i| (ranks[i], i, None)).collect();
+        moved.sort_unstable();
+        let mut m = 0;
+        for (i, &t) in ranks.iter().enumerate() {
+            if m == moved.len() {
+                break;
+            }
+            if !is_set(&bits, i) {
+                while m < moved.len() && moved[m].0 < t {
+                    moved[m].2 = Some(i);
+                    m += 1;
+                }
+            }
+        }
+        drop(ranks);
+        // The keys at those positions: the rows' own and their anchors'.
+        let mut want: Vec<usize> = moved.iter().flat_map(|&(_, i, a)| std::iter::once(i).chain(a)).collect();
+        want.sort_unstable();
+        want.dedup();
+        let mut keys: Vec<Vec<u8>> = Vec::with_capacity(want.len());
+        // (Read on from where the last wanted row was while the next is near; else from the
+        // fill it is in. The rows out of place are few: a table of 1.2M rows with twelve
+        // read 24 fills of its 293.)
+        let mut scan = txn.scan_snap(start, end, snap).raw();
+        let mut at = 0;
+        batch.clear();
+        while keys.len() < want.len() {
+            ctx.check()?;
+            let w = want[keys.len()];
+            if w < at + batch.len() {
+                keys.push(batch.key(w - at).to_vec());
+                continue;
+            }
+            at += batch.len();
+            if w >= at + 2 * FILL {
+                let f = fills.partition_point(|f| f.0 <= w) - 1;
+                scan = txn.scan_snap(&fills[f].1, end, snap).raw();
+                at = fills[f].0;
+            }
+            batch.clear();
+            scan.fill(&mut batch, FILL)?;
+            if batch.is_empty() {
+                break;
+            }
+        }
+        if keys.len() < want.len() {
+            // (The range read again gave fewer rows: not at one snapshot. The serial path.)
+            return Ok(EstDisplaced::Serial(None));
+        }
+        let key = |i: usize| keys[want.binary_search(&i).expect("a wanted position")].clone();
+        EST_DISPLACED_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // (Each one's place as its turn among them: rows of one place come in key order, as
+        // the serial path's merge gives them.)
+        Ok(EstDisplaced::Rows(moved.iter().enumerate().map(|(turn, &(_, i, a))| (key(i), turn as u64, a.map(key))).collect()))
     }
 }
 
@@ -6187,6 +6416,12 @@ impl ScanNode {
         // read here and put in heap order, as the serial scan puts them (`heap_order`), and
         // the workers take runs of them (filters, probes and lookups above in parallel).
         let mut reordered = false;
+        // (A table too big to model, its rows placed out of key order, aggregated on this
+        // thread by something that sees their order: `est_displaced` below.)
+        let mut est_ordered = false;
+        // (A grouping's key columns: `est_displaced` counts their distinct values among rows it
+        // reads.)
+        let mut est_probe: Option<Vec<usize>> = None;
         if super::sizing::heap_modelled_or_kept(&p.table, ctx) {
             // A modelled heap's rows are read so only when no page would be pruned as the
             // scan reaches it, and not by the scan that found it unmodelled (its pages unknown
@@ -6218,10 +6453,39 @@ impl ScanNode {
             let (table_pages, _) = ctx.sess.settings.borrow().hot().min_parallel_pages;
             let serial_scan = serial || super::sizing::estimated_pages(&p.table, ctx).is_some_and(|n| f64::from(n) < table_pages);
             let must_order = (serial && spec.as_ref().is_some_and(|s| !s.unordered)) || (spec.is_none() && !computed.any_order && serial_scan);
+            // (An aggregation on this thread that sees the order needn't leave its parts: the
+            // chunks read as stored with the rows out of place moved to their places,
+            // `est_displaced` below, are in heap order too. `streamed` only once the chunks
+            // are taken: the serial path decides its heap order itself, `heap_mode`.)
+            // (Only an aggregation the batches take, `AggPlan`: the rows of one they don't go
+            // through the parts' row path, which costs a grouping by a computed key more than
+            // the serial path's rows do: `a % 100, max(c), count(*)` over 100,000 rows
+            // 366.9 -> 391.1 M instructions.)
+            // (Nor a grouping whose groups are many beside its rows: a part then holds about a
+            // group a row, and costs more than the rows did. A float sum by a key of 100,000
+            // rows: 1,563 groups 380.6 -> 284.9 M, 3,125 -8.1%, 4,167 +5.8%, 6,250 +29.4% (a
+            // part keeps each group's floats in their order, a value at a time once the groups
+            // outnumber a batch's rows); an int min / max of 300,000 groups of two rows,
+            // sorted, +25.9%. Decided on the rows, not the planner's estimate (a table never
+            // analyzed has 200 groups by its default): `est_displaced` counts the keys'
+            // distinct values in windows of the rows it reads.)
+            let ordered = serial && spec.as_ref().is_some_and(|s| !s.unordered);
             if must_order && matches!(super::sizing::estimated_order(&p.table, ctx), Some((super::sizing::EstOrder::Placed, _))) {
-                return Ok(None);
+                let types: Vec<_> = p.table.columns.iter().map(|c| c.ty.clone()).collect();
+                if !ordered || super::vector::AggPlan::compile(&types, filter.as_ref(), p.filter.is_some(), spec.as_deref(), None).is_none() {
+                    return Ok(None);
+                }
+                if spec.as_ref().is_some_and(|s| !s.keys.is_empty()) {
+                    // (The batch plan's keys are plain columns.)
+                    let mut cols: Vec<usize> = spec.iter().flat_map(|s| &s.keys).filter_map(|k| if let super::kernel::K::Col(c) = k { Some(*c) } else { None }).collect();
+                    cols.sort_unstable();
+                    cols.dedup();
+                    est_probe = Some(cols);
+                }
+                est_ordered = true;
+            } else {
+                self.streamed = true;
             }
-            self.streamed = true;
         }
         // A modelled heap stored in heap order under 8 MB of pages (min_parallel_table_
         // scan_size's default, as for PostgreSQL's parallel scans) runs the workers' way of
@@ -6254,7 +6518,34 @@ impl ScanNode {
         if reordered && filtering && filter.as_ref().is_some_and(super::kernel::StoredCmps::covers) {
             return Ok(None);
         }
-        let displaced = if reordered { super::sizing::displaced_inserts(&p.table, ctx) } else { None };
+        let displaced = if reordered {
+            super::sizing::displaced_inserts(&p.table, ctx)
+        } else if est_ordered {
+            // (The estimate's places: the rows outside their longest rising run listed as a
+            // modelled heap's displaced inserts are, the chunks below reading the rest as
+            // stored. Too many of them, and the serial path's merge is the cheaper way.)
+            match self.est_displaced(&start, &end, &snap, est_probe.as_deref(), ctx)? {
+                EstDisplaced::Rows(d) => {
+                    self.streamed = true;
+                    Some(Arc::new(d))
+                }
+                EstDisplaced::AsStored => {
+                    self.streamed = true;
+                    None
+                }
+                EstDisplaced::Serial(ranks) => {
+                    // (The serial path's heap-order stream, `heap_mode` choosing it by the
+                    // test that brought the scan here, starts from these ranks.)
+                    if let Some(ranks) = ranks {
+                        EST_RANKS_HANDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.hstream = Some(Box::new(super::heaporder::Stream::Tids(ranks)));
+                    }
+                    return Ok(None);
+                }
+            }
+        } else {
+            None
+        };
         let listed = reordered && displaced.is_none();
         if listed && (inline || filtering) {
             return Ok(None);
