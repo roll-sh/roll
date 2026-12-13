@@ -41,6 +41,9 @@ GET /v1/apps/services/{id}/environments/{env}/files                            i
 PUT /v1/apps/services/{id}/environments/{env}/files                            interactive (a shell, files, a forward): an admin's, live
 DELETE /v1/apps/services/{id}/environments/{env}/hook                          answers or sets a credential (a deploy hook's secret)
 POST /v1/apps/services/{id}/environments/{env}/hook                            answers or sets a credential (a deploy hook's secret)
+GET /v1/apps/services/{id}/environments/{env}/template/queries/{q}/links       a person's call (a link hands a saved query's rows to whoever holds it: made, listed and revoked by an admin, never a token)
+POST /v1/apps/services/{id}/environments/{env}/template/queries/{q}/links      answers or sets a credential (a saved query link's secret)
+DELETE /v1/apps/services/{id}/environments/{env}/template/queries/{q}/links/{link}a person's call (a link hands a saved query's rows to whoever holds it: made, listed and revoked by an admin, never a token)
 GET /v1/apps/services/{id}/environments/{env}/shell                            interactive (a shell, files, a forward): an admin's, live
 GET /v1/apps/services/{id}/environments/{env}/exec                             interactive (a shell, files, a forward): an admin's, live (the SSH listener's ssh, scp, sftp and rsync)
 POST /v1/apps/services/{id}/environments/{env}/shell/sessions                  interactive (a shell, files, a forward): an admin's, live

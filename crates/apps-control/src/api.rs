@@ -143,6 +143,10 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/template/rotate"), post(rotate_template))
         .route(&format!("{env}/template/tables"), get(template_tables))
         .route(&format!("{env}/template/query"), post(template_query))
+        .route(&format!("{env}/template/queries"), get(saved_queries).post(save_query))
+        .route(&format!("{env}/template/queries/{{q}}"), axum::routing::patch(rename_saved_query).delete(delete_saved_query))
+        .route(&format!("{env}/template/queries/{{q}}/links"), get(query_links).post(add_query_link))
+        .route(&format!("{env}/template/queries/{{q}}/links/{{link}}"), axum::routing::delete(delete_query_link))
         .route(&format!("{env}/push"), get(push_states))
         .route(&format!("{env}/promote"), post(promote))
         .route(&format!("{env}/hook"), post(put_hook).delete(delete_hook))
@@ -774,13 +778,81 @@ async fn template_tables(State(apps): S, Path((id, env)): Path<(String, String)>
     ok(apps.template_tables(&id, &env).await?)
 }
 
-/// `POST …/template/query {query, limit}`: one read run in a MySQL or MongoDB template's live
-/// instance, its rows cut at the limit and 1 MiB. Rows are data: every run that reached the server
-/// is audited as `audit.template.queried` (how many came back, or `failed`; never the query, which
-/// can hold a value).
+/// `POST …/template/query {query | saved, limit, format?}`: one read run in a MySQL or MongoDB
+/// template's live instance, its rows cut at the limit and 1 MiB. Rows are data: every run that
+/// reached the server is audited as `audit.template.queried` (how many came back, or `failed`, and
+/// a saved query's id; never the query, which can hold a value). With `format`, the answer is a
+/// file to download.
 async fn template_query(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
     let ask: crate::template_data::QueryAsk = serde_json::from_slice(&b).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
-    ok(apps.template_query(&id, &env, ask, actor(&ext)).await?)
+    let (format, saved) = (ask.format, ask.saved.clone());
+    let answer = apps.template_query(&id, &env, ask, actor(&ext)).await?;
+    match format {
+        Some(f) => Ok(download(&answer, f, saved.as_deref().unwrap_or("query"))),
+        None => ok(answer),
+    }
+}
+
+/// An answer as a file: CSV (its cut in `X-Roll-Cut`) or the answer's JSON. Never kept by a
+/// cache on the way (rows are data; Cloudflare keeps answers by their URL's extension).
+fn download(a: &crate::template_data::Answer, f: crate::template_data::Format, name: &str) -> Response {
+    use crate::template_data::Format;
+    let name: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')).collect();
+    let (kind, ext, body) = match f {
+        Format::Csv => ("text/csv; charset=utf-8", "csv", crate::template_data::csv(a)),
+        Format::Json => ("application/json", "json", serde_json::to_string(a).expect("an answer serializes")),
+    };
+    let mut r = (
+        [
+            (header::CONTENT_TYPE, kind.to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}.{ext}\"")),
+            (header::CACHE_CONTROL, "private, no-store".to_string()),
+        ],
+        body,
+    )
+        .into_response();
+    if let Some(cut) = a.cut {
+        let cut = serde_json::to_value(cut).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+        r.headers_mut().insert("x-roll-cut", axum::http::HeaderValue::from_str(&cut).expect("a cut is a word"));
+    }
+    r
+}
+
+async fn saved_queries(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
+    ok(apps.saved_queries(&id, &env).await?)
+}
+
+/// `POST …/template/queries {name, query}`: audited by its id, never its text.
+async fn save_query(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
+    let entry = Audit::service("template.query_saved", &id, &env, actor(&ext), json!({}));
+    let saved = apps.audit_deferred(entry, apps.save_query(&id, &env, body(&b)?), |r| r.as_ref().ok().map(|s| vec![("saved", json!(s.id))])).await?;
+    Ok((StatusCode::CREATED, Json(saved)).into_response())
+}
+
+async fn rename_saved_query(State(apps): S, Path((id, env, q)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
+    ok(apps.audit_change(Audit::service("template.query_renamed", &id, &env, actor(&ext), json!({ "saved": q })), apps.rename_saved_query(&id, &env, &q, body(&b)?)).await?)
+}
+
+async fn delete_saved_query(State(apps): S, Path((id, env, q)): Path<(String, String, String)>, ext: Extensions) -> R {
+    apps.audit_change(Audit::service("template.query_deleted", &id, &env, actor(&ext), json!({ "saved": q })), apps.delete_saved_query(&id, &env, &q)).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn query_links(State(apps): S, Path((id, env, q)): Path<(String, String, String)>) -> R {
+    ok(apps.query_links(&id, &env, &q).await?)
+}
+
+/// `POST …/template/queries/{q}/links {days?}`: a link that runs the saved query for whoever
+/// holds it, its path (the token in it) answered once.
+async fn add_query_link(State(apps): S, Path((id, env, q)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
+    let entry = Audit::service("template.query_link_made", &id, &env, actor(&ext), json!({ "saved": q }));
+    let link = apps.audit_deferred(entry, apps.add_query_link(&id, &env, &q, body(&b)?, actor(&ext)), |r| r.as_ref().ok().map(|l| vec![("link", l["id"].clone()), ("expires_at", l["expires_at"].clone())])).await?;
+    Ok((StatusCode::CREATED, Json(link)).into_response())
+}
+
+async fn delete_query_link(State(apps): S, Path((id, env, q, link)): Path<(String, String, String, String)>, ext: Extensions) -> R {
+    apps.audit_change(Audit::service("template.query_link_revoked", &id, &env, actor(&ext), json!({ "saved": q, "link": link })), apps.delete_query_link(&id, &env, &q, &link)).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// A new credential for the link, its environments redeployed with it, the old one revoked once
@@ -1832,11 +1904,13 @@ struct HookQuery {
     image: Option<String>,
 }
 
-/// Deploy hooks: the URL is the secret, so rolld's gate lets them through to this check (its
-/// `RULES`), on the service's owner. Access lines log the route pattern, never the token.
+/// Deploy hooks and saved queries' links: the URL is the secret, so rolld's gate lets them
+/// through to this check (its `RULES`), on the service's owner. Access lines log the route
+/// pattern, never the token.
 fn hooks_router(apps: Arc<Apps>) -> Router {
     Router::new()
         .route("/v1/apps/hooks/{id}/{env}/{token}", post(run_hook))
+        .route("/v1/apps/query-links/{id}/{token}", get(shared_query))
 
         .route_layer(axum::middleware::from_fn_with_state(apps.clone(), hook_on_owner))
         .with_state(apps)
@@ -1845,15 +1919,43 @@ fn hooks_router(apps: Arc<Apps>) -> Router {
 /// The caller is anonymous: only an id shaped like a service's, of a service that exists, is
 /// routed to its owner (a made-up one would otherwise have this node take a lease for it).
 async fn hook_on_owner(State(apps): S, req: Request, next: Next) -> Response {
-    let raw = req.uri().path().strip_prefix("/v1/apps/hooks/").and_then(|r| r.split('/').next()).unwrap_or("");
+    let path = req.uri().path();
+    let raw = path.strip_prefix("/v1/apps/hooks/").or_else(|| path.strip_prefix("/v1/apps/query-links/")).and_then(|r| r.split('/').next()).unwrap_or("");
     let id = percent_encoding::percent_decode_str(raw).decode_utf8_lossy().into_owned();
     let shaped = id.strip_prefix("svc_").is_some_and(|r| r.len() == 12 && r.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b)));
     let sid = id.clone();
     if !shaped || apps.db(move |s| s.service(&sid)).await.is_err() {
-        return Error::NotFound("no such hook".into()).into_response();
+        let what = if req.uri().path().starts_with("/v1/apps/hooks/") { "no such hook" } else { "no such link" };
+        return Error::NotFound(what.into()).into_response();
     }
     let cluster = apps.deps.cluster.clone();
     cluster.dispatch(&lease_key(&id), req, |req, _guard| next.run(req)).await
+}
+
+/// A link's only parameter: what the rows come as (JSON by default). Anything else is a 400: the
+/// link runs its saved query as it was saved, and nothing its holder sends changes it.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinkQuery {
+    format: Option<crate::template_data::Format>,
+}
+
+/// `GET /v1/apps/query-links/{id}/{token}[?format=csv|json]`: a saved query's rows for whoever
+/// holds the link (`template_saved.rs`). Never cached on the way, never sent on as a referrer.
+async fn shared_query(State(apps): S, Path((id, token)): Path<(String, String)>, q: Result<Query<LinkQuery>, axum::extract::rejection::QueryRejection>) -> Response {
+    let Ok(Query(q)) = q else { return Error::BadRequest("a link takes only format (csv or json)".into()).into_response() };
+    let mut r = match apps.shared_query(&id, &token).await {
+        Ok((saved, a)) => match q.format {
+            Some(f) => download(&a, f, &saved),
+            None => Json(a).into_response(),
+        },
+        Err(e) => e.into_response(),
+    };
+    let h = r.headers_mut();
+    h.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("private, no-store"));
+    h.insert(header::REFERRER_POLICY, axum::http::HeaderValue::from_static("no-referrer"));
+    h.insert("x-robots-tag", axum::http::HeaderValue::from_static("noindex"));
+    r
 }
 
 async fn run_hook(State(apps): S, Path((id, env, token)): Path<(String, String, String)>, Query(q): Query<HookQuery>, ext: Extensions, headers: HeaderMap, b: Bytes) -> R {

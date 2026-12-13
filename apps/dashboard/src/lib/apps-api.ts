@@ -1453,6 +1453,30 @@ export interface TemplateQuery {
   took_ms: number;
 }
 
+/** A read kept under a name in an environment (`…/template/queries`), its text sealed at rest. */
+export interface SavedQuery {
+  id: string;
+  name: string;
+  query: string;
+  created_at: number;
+  updated_at: number;
+}
+
+/** A link that runs one saved query for whoever holds it (`…/template/queries/{q}/links`, admin); its token only in `path`, once. */
+export interface QueryLink {
+  id: string;
+  saved: string;
+  created_at: number;
+  expires_at: number;
+  created_by: string | null;
+  reads: number;
+  last_read_at: number | null;
+  path?: string;
+}
+
+/** What `POST …/template/query` runs: a query, or a saved one by its id. */
+export type QueryAsk = { query: string } | { saved: string };
+
 /** `reference`: one of its own with `${{ … }}` in it, filled in at the deploy. */
 export type VariableSource = "service" | "secret" | "link" | "roll" | "reference";
 
@@ -2429,7 +2453,21 @@ export const appsApi = {
   /** A template's password changed in its server, the services that link it redeployed with it; the old one revoked once nothing that linked it before runs. */
   rotateTemplate: (id: string, e: string) => call<TemplateRotation>("POST", `${env(id, e)}/template/rotate`),
   templateTables: (id: string, e: string) => call<TemplateTables>("GET", `${env(id, e)}/template/tables`),
-  templateQuery: (id: string, e: string, query: string, limit?: number) => call<TemplateQuery>("POST", `${env(id, e)}/template/query`, { query, limit }),
+  templateQuery: (id: string, e: string, ask: QueryAsk, limit?: number) => call<TemplateQuery>("POST", `${env(id, e)}/template/query`, { ...ask, limit }),
+  savedQueries: (id: string, e: string) => call<SavedQuery[]>("GET", `${env(id, e)}/template/queries`),
+  saveQuery: (id: string, e: string, name: string, query: string) => call<SavedQuery>("POST", `${env(id, e)}/template/queries`, { name, query }),
+  renameQuery: (id: string, e: string, q: string, name: string) => call<SavedQuery>("PATCH", `${env(id, e)}/template/queries/${enc(q)}`, { name }),
+  deleteQuery: (id: string, e: string, q: string) => call<void>("DELETE", `${env(id, e)}/template/queries/${enc(q)}`),
+  queryLinks: (id: string, e: string, q: string) => call<QueryLink[]>("GET", `${env(id, e)}/template/queries/${enc(q)}/links`),
+  addQueryLink: (id: string, e: string, q: string, days?: number) => call<QueryLink>("POST", `${env(id, e)}/template/queries/${enc(q)}/links`, { days }),
+  deleteQueryLink: (id: string, e: string, q: string, link: string) => call<void>("DELETE", `${env(id, e)}/template/queries/${enc(q)}/links/${enc(link)}`),
+  /** The answer as a file (`format`), with the same caps; a CSV's cut is its `X-Roll-Cut` header. */
+  downloadQuery: async (id: string, e: string, ask: QueryAsk, limit: number, format: "csv" | "json"): Promise<Blob> => {
+    const res = await fetch(apiUrl(`${env(id, e)}/template/query`), withSession({ method: "POST", headers: { ...apiHeaders(), "content-type": "application/json" }, body: JSON.stringify({ ...ask, limit, format }) }));
+    onApiStatus(res.status);
+    if (!res.ok) throw refusal(res, await res.json().catch(() => null));
+    return res.blob();
+  },
   /** `expect`: the deployment of `from` that was looked at; a 409 when `from` runs another now. */
   promote: (id: string, e: string, from: string, expect?: string) => call<Deployment>("POST", `${env(id, e)}/promote`, { from, ...(expect ? { expect } : {}) }),
   backups: (id: string, e: string) => call<Backup[]>("GET", `${env(id, e)}/volume/backups`),

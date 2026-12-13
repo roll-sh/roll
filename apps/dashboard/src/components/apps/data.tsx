@@ -1,7 +1,7 @@
-import { Play } from "lucide-react";
+import { Download, Pencil, Play, Save, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { appsApi, type ServiceTemplate, type TemplateQuery, type TemplateTable } from "@/lib/apps-api";
-import { input, LoadError, Panel, panel, primary } from "../ui";
+import { appsApi, type QueryAsk, type SavedQuery, type ServiceTemplate, type TemplateQuery, type TemplateTable } from "@/lib/apps-api";
+import { btn, input, LoadError, Panel, panel, primary } from "../ui";
 import { SkeletonLines } from "../loading";
 import { message } from "./shared";
 
@@ -16,6 +16,11 @@ const quoted = (name: string) => "`" + name.replaceAll("`", "``") + "`";
 export function firstRows(template: ServiceTemplate, t: TemplateTable): string {
   if (template === "mysql") return `SELECT * FROM ${quoted(t.database)}.${quoted(t.name)} LIMIT ${FIRST}`;
   return JSON.stringify({ find: t.name, database: t.database, limit: FIRST });
+}
+
+/** What running the box asks for: the saved query it holds by its id (audited as that one), or its text. */
+export function askFor(query: string, saved: SavedQuery | null | undefined): QueryAsk {
+  return saved && saved.query === query ? { saved: saved.id } : { query };
 }
 
 /** A value as the table shows it: MySQL's strings as they are, MongoDB's others as JSON; null is null. */
@@ -37,8 +42,15 @@ export function DataTab({ service, env, template }: { service: string; env: stri
   const [answer, setAnswer] = useState<TemplateQuery | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
+  const [saved, setSaved] = useState<SavedQuery[]>([]);
+  // The saved query the box was loaded from (run by its id while the text is still its own).
+  const [current, setCurrent] = useState<string | null>(null);
+  // Naming the box's query to save it (""), or renaming a saved one (its id).
+  const [naming, setNaming] = useState<{ id: string | null; name: string } | null>(null);
+  const [deleting, setDeleting] = useState<string | null>(null);
   // Only the last read's answer shows (one table opened after another).
   const last = useRef(0);
+  const chosen = saved.find((q) => q.id === current);
   const load = () =>
     appsApi.templateTables(service, env).then(
       (t) => {
@@ -49,13 +61,45 @@ export function DataTab({ service, env, template }: { service: string; env: stri
     );
   useEffect(() => {
     void load();
+    if (template !== "rabbitmq") appsApi.savedQueries(service, env).then(setSaved, () => setSaved([]));
   }, [service, env]);
-  const run = async (q: string, limit: number) => {
+  const act = async (f: () => Promise<unknown>) => {
+    setError(null);
+    try {
+      await f();
+    } catch (e) {
+      setError(message(e));
+    }
+  };
+  const name = () =>
+    naming?.name.trim() &&
+    act(async () => {
+      if (naming.id) {
+        const q = await appsApi.renameQuery(service, env, naming.id, naming.name.trim());
+        setSaved((l) => l.map((x) => (x.id === q.id ? q : x)));
+      } else {
+        const q = await appsApi.saveQuery(service, env, naming.name.trim(), query);
+        setSaved((l) => [...l, q].sort((a, b) => a.name.localeCompare(b.name)));
+        setCurrent(q.id);
+      }
+      setNaming(null);
+    });
+  const download = (format: "csv" | "json") =>
+    act(async () => {
+      const blob = await appsApi.downloadQuery(service, env, askFor(query, chosen), MOST, format);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${(chosen?.name ?? "query").replace(/[^\w-]+/g, "-")}.${format}`;
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+  const run = async (ask: QueryAsk, limit: number) => {
     const n = ++last.current;
     setRunning(true);
     setError(null);
     try {
-      const a = await appsApi.templateQuery(service, env, q, limit);
+      const a = await appsApi.templateQuery(service, env, ask, limit);
       if (n === last.current) setAnswer(a);
     } catch (e) {
       if (n === last.current) {
@@ -69,8 +113,9 @@ export function DataTab({ service, env, template }: { service: string; env: stri
   const open = (t: TemplateTable) => {
     const q = firstRows(template, t);
     setOpened(`${t.database}/${t.name}`);
+    setCurrent(null);
     setQuery(q);
-    void run(q, FIRST);
+    void run({ query: q }, FIRST);
   };
   const several = new Set(tables?.list.map((t) => t.database)).size > 1;
   const what = template === "mysql" ? "Tables" : template === "mongodb" ? "Collections" : "Queues";
@@ -128,13 +173,57 @@ export function DataTab({ service, env, template }: { service: string; env: stri
             {tables.cut && <li className="px-5 py-1.5 text-[12px] text-subtle">The first 1,000.</li>}
           </ul>
         )}
+        {saved.length > 0 && (
+          <div className="border-t border-line py-1">
+            <p className="px-5 pb-1 pt-2 text-[11px] text-subtle">Saved</p>
+            <ul>
+              {saved.map((q) => (
+                <li key={q.id} className="group flex items-center gap-1 pr-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCurrent(q.id);
+                      setOpened(null);
+                      setQuery(q.query);
+                      void run({ saved: q.id }, MOST);
+                    }}
+                    aria-current={current === q.id ? "true" : undefined}
+                    className={`min-w-0 flex-1 truncate px-5 py-1.5 text-left text-[13px] transition-colors ${current === q.id ? "text-fg" : "text-muted hover:text-fg"}`}
+                  >
+                    {q.name}
+                  </button>
+                  <button type="button" aria-label={`Rename ${q.name}`} onClick={() => setNaming({ id: q.id, name: q.name })} className="text-subtle opacity-0 transition hover:text-fg focus:opacity-100 group-hover:opacity-100">
+                    <Pencil className="size-3.5" strokeWidth={1.5} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={deleting === q.id ? `Delete ${q.name} for good` : `Delete ${q.name}`}
+                    onClick={() =>
+                      deleting === q.id
+                        ? void act(async () => {
+                            await appsApi.deleteQuery(service, env, q.id);
+                            setSaved((l) => l.filter((x) => x.id !== q.id));
+                            if (current === q.id) setCurrent(null);
+                          })
+                        : setDeleting(q.id)
+                    }
+                    onBlur={() => setDeleting(null)}
+                    className={`transition ${deleting === q.id ? "text-danger" : "text-subtle opacity-0 hover:text-fg focus:opacity-100 group-hover:opacity-100"}`}
+                  >
+                    <Trash2 className="size-3.5" strokeWidth={1.5} />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </Panel>
       <div className="min-w-0 space-y-4">
         <form
           className={`${panel} p-3`}
           onSubmit={(e) => {
             e.preventDefault();
-            if (query.trim()) void run(query, MOST);
+            if (query.trim()) void run(askFor(query, chosen), MOST);
           }}
         >
           <textarea
@@ -144,16 +233,47 @@ export function DataTab({ service, env, template }: { service: string; env: stri
             onKeyDown={(e) => {
               if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && query.trim()) {
                 e.preventDefault();
-                void run(query, MOST);
+                void run(askFor(query, chosen), MOST);
               }
             }}
             placeholder={template === "mysql" ? "SELECT * FROM users WHERE id = 1" : '{"find": "users", "filter": {"active": true}}'}
             spellCheck={false}
             aria-label="Query"
           />
-          <div className="mt-2 flex flex-wrap items-center gap-3">
-            <span className="text-[12px] text-subtle">{template === "mysql" ? "One statement that reads" : "A find or an aggregate"}, run read-only in the instance; at most {MOST} rows.</span>
-            <button type="submit" className={`${primary} ml-auto`} disabled={running || !query.trim()}>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <span className="mr-auto text-[12px] text-subtle">{template === "mysql" ? "One statement that reads" : "A find or an aggregate"}, run read-only in the instance; at most {MOST} rows.</span>
+            {naming ? (
+              <>
+                <input
+                  autoFocus
+                  className={`${input} w-48 py-1 text-[12px]`}
+                  value={naming.name}
+                  onChange={(e) => setNaming({ ...naming, name: e.target.value })}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void name();
+                    } else if (e.key === "Escape") setNaming(null);
+                  }}
+                  placeholder="Its name"
+                  aria-label={naming.id ? "New name" : "Name"}
+                  maxLength={100}
+                />
+                <button type="button" className={btn} disabled={!naming.name.trim()} onClick={() => void name()}>
+                  {naming.id ? "Rename" : "Save"}
+                </button>
+              </>
+            ) : (
+              <button type="button" className={btn} disabled={!query.trim() || !!chosen} onClick={() => setNaming({ id: null, name: "" })}>
+                <Save className="size-3.5" strokeWidth={1.5} /> Save
+              </button>
+            )}
+            {(["csv", "json"] as const).map((f) => (
+              <button key={f} type="button" className={btn} disabled={!query.trim()} onClick={() => void download(f)} aria-label={`Download as ${f.toUpperCase()}`}>
+                <Download className="size-3.5" strokeWidth={1.5} /> {f.toUpperCase()}
+              </button>
+            ))}
+            <button type="submit" className={primary} disabled={running || !query.trim()}>
               <Play className="size-3.5" strokeWidth={1.5} /> {running ? "Running…" : "Run"}
             </button>
           </div>
