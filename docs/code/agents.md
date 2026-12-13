@@ -1734,7 +1734,12 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
     task. The env is kept sealed with `ROLL_SECRET_KEY` in S3 (`code/sandboxes/<id>.sealed`) until
     the sandbox is deleted, since every start needs it again, and goes to the task in a bundle
     behind a short presigned URL, never in the `RunTask` request; `fetch` writes it to
-    `/roll/env`, which the sandbox's command removes once read. Its home is the task's storage:
+    `/roll/env`, which the sandbox's command removes once read. After a deployment-key rotation
+    roll code's reseal (`code-control/src/reseal.rs`, the cluster singleton `reseal`) seals each
+    kept env that only an older key opens again with the new one, a page of 250 after a cursor,
+    each replaced only while it's still the object read (S3's `If-Match` on its ETag), so a start
+    that wrote it meanwhile wins; a bucket without conditional puts gets none replaced and the
+    reseal never reports done (docs/secrets.md, "Key rotation"). Its home is the task's storage:
     a sleep loses it (provider logins, `agent.db`); an EFS access point per sandbox would keep it.
 - **The image** is `deploy/agent/Dockerfile`: the non-root user `roll`, the `roll` CLI built from
   this repository, git, node, ripgrep, and the codex and claude CLIs at pinned versions,

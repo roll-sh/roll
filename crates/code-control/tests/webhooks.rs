@@ -677,7 +677,10 @@ async fn a_rotated_key_reseals_what_code_keeps_so_the_previous_key_can_go() {
     let rotated = {
         let a = open(new_key, Some(old_key));
         assert_eq!(a.ok("GET", "/v1/code", None).await["reseal"]["resealed"], 0, "not yet");
+        // The process on the old key stopped a while ago.
+        a.code.backdate_reseal_heartbeats().unwrap();
         while a.code.reseal_page().unwrap() {}
+        while a.code.reseal_kept_page().await.unwrap() {}
         let r = a.ok("GET", "/v1/code", None).await["reseal"].clone();
         assert_eq!((&r["resealed"], &r["unopened"]), (&json!("all"), &json!(0)), "{r}");
         Arc::downgrade(&a.code)
@@ -1118,7 +1121,7 @@ async fn every_event_is_the_same_on_the_stream_and_in_webhooks() {
     assert_eq!((got["action"].as_str(), &got["release"], &got["release"]["latest"]), (Some("published"), &rel, &json!(true)));
     assert_eq!(
         keys(&got["release"]),
-        sorted(vec!["id", "tag", "name", "body", "draft", "prerelease", "latest", "author", "changeset", "git", "target", "created_at", "published_at"])
+        sorted(vec!["id", "tag", "name", "body", "draft", "prerelease", "latest", "author", "changeset", "git", "target", "assets", "created_at", "published_at"])
     );
     let draft = a.ok("POST", &format!("{P}/releases"), Some(json!({ "tag": "v2.0.0", "draft": true }))).await;
     assert_eq!((ev.next("release").await["action"].as_str(), draft["latest"].as_bool()), (Some("created"), Some(false)));

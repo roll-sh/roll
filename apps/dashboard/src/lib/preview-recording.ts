@@ -76,11 +76,12 @@ export type RecordedEvent =
   | { k: "nav"; t: number; path: string }
   /** A request of the visitor's that roll's proxy answered (roll's word; `t`: when it was sent): the timeline's waterfall.
    * Where the browser timed it too, `t` and `ms` are the browser's, with what it said (`i`, `z`, `p`: a `res`'s). */
-  | { k: "req"; t: number; method: string; path: string; status: number; ms: number; i?: string; z?: number; p?: RecordedPhases }
+  | { k: "req"; t: number; method: string; path: string; status: number; ms: number; sv?: string; i?: string; z?: number; p?: RecordedPhases }
   /** A request the page made as its browser timed it (the page's word, cleaned by roll): `u` its own origin's path or
    * another host's origin and path, `i` what made it, `s` its status and `z` its transfer size where the browser said,
-   * `p` its phases where it gave them (another host's without `Timing-Allow-Origin` has none). */
-  | { k: "res"; t: number; ms: number; u: string; i?: string; s?: number; z?: number; p?: RecordedPhases };
+   * `p` its phases where it gave them (another host's without `Timing-Allow-Origin` has none). `sv` (on either): the
+   * preview's other service it went to (a page on `web` calling `api`), its `u` or `path` that service's path. */
+  | { k: "res"; t: number; ms: number; u: string; sv?: string; i?: string; s?: number; z?: number; p?: RecordedPhases };
 
 /** A request's phases as the browser timed them, each `[from, ms]` after its start, in `PHASES`' order. */
 export type RecordedPhases = [number, number][];
@@ -103,9 +104,10 @@ export type TimelineEntry =
   | { kind: "error"; t: number; text: string }
   | { kind: "console"; t: number; level: "error" | "warn"; text: string }
   | { kind: "page"; t: number; path: string }
-  /** `status` 0: the browser didn't say; `host`: another host's origin (null: the preview's own); `phases`: null where
-   * the browser gave none; `method` empty where only the browser saw it (it doesn't say). */
-  | { kind: "request"; t: number; method: string; path: string; status: number; ms: number; host: string | null; phases: PhaseSpan[] | null; size: number | null };
+  /** `status` 0: the browser didn't say; `host`: another host's origin (null: the preview's own); `service`: the
+   * preview's other service it went to (null: the page's own, or another host); `phases`: null where the browser gave
+   * none; `method` empty where only the browser saw it (it doesn't say). */
+  | { kind: "request"; t: number; method: string; path: string; status: number; ms: number; host: string | null; service: string | null; phases: PhaseSpan[] | null; size: number | null };
 
 /** The most lines a timeline shows, and the longest a line's words (roll keeps 20 errors, 50
  * console lines, 50 page changes, 200 requests of its own and 300 the browser timed, 200
@@ -126,14 +128,14 @@ export function timeline(recording: Recording, from = 0): TimelineEntry[] {
     if (e.k === "res" && typeof e.u === "string" && Number.isFinite(e.ms)) {
       const at = e.u.startsWith("/") ? 0 : e.u.indexOf("/", e.u.indexOf("://") + 3);
       const host = at > 0 ? e.u.slice(0, at) : at < 0 ? e.u : null;
-      out.push({ kind: "request", t: e.t, method: "", path: (at < 0 ? "/" : e.u.slice(at)).slice(0, LINE_MAX), status: Number.isFinite(e.s) ? Number(e.s) : 0, ms: e.ms, host: host && host.slice(0, LINE_MAX), phases: phasesOf(e.p, e.ms), size: sizeOf(e.z) });
+      out.push({ kind: "request", t: e.t, method: "", path: (at < 0 ? "/" : e.u.slice(at)).slice(0, LINE_MAX), status: Number.isFinite(e.s) ? Number(e.s) : 0, ms: e.ms, host: host && host.slice(0, LINE_MAX), service: serviceOf(e.sv), phases: phasesOf(e.p, e.ms), size: sizeOf(e.z) });
     }
     if (e.t < from) continue;
     if (e.k === "error" && typeof e.m === "string") out.push({ kind: "error", t: e.t, text: e.m.slice(0, LINE_MAX) });
     else if (e.k === "console" && typeof e.m === "string" && (e.l === "error" || e.l === "warn")) out.push({ kind: "console", t: e.t, level: e.l, text: e.m.slice(0, LINE_MAX) });
     else if (e.k === "nav" && typeof e.path === "string") out.push({ kind: "page", t: e.t, path: e.path.slice(0, LINE_MAX) });
     else if (e.k === "req" && typeof e.path === "string" && Number.isFinite(e.status) && Number.isFinite(e.ms))
-      out.push({ kind: "request", t: e.t, method: String(e.method ?? "").slice(0, 10), path: e.path.slice(0, LINE_MAX), status: e.status, ms: e.ms, host: null, phases: phasesOf(e.p, e.ms), size: sizeOf(e.z) });
+      out.push({ kind: "request", t: e.t, method: String(e.method ?? "").slice(0, 10), path: e.path.slice(0, LINE_MAX), status: e.status, ms: e.ms, host: null, service: serviceOf(e.sv), phases: phasesOf(e.p, e.ms), size: sizeOf(e.z) });
     if (out.length >= TIMELINE_MAX) break;
   }
   return out.sort((a, b) => a.t - b.t);
@@ -150,6 +152,10 @@ function phasesOf(p: unknown, ms: number): PhaseSpan[] | null {
     out.push({ phase, from, ms: Math.min(Math.max(0, at[1]), ms - from) });
   });
   return out.some((s) => s.from > 0 || s.ms > 0) ? out : null;
+}
+
+function serviceOf(sv: unknown): string | null {
+  return typeof sv === "string" && sv ? sv.slice(0, 64) : null;
 }
 
 function sizeOf(z: unknown): number | null {

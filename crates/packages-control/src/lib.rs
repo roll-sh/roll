@@ -231,14 +231,14 @@ pub fn package_resource(full_name: &str) -> roll_auth::scope::Resource {
 pub(crate) fn new_id(prefix: &str, n: usize) -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut b = vec![0u8; n];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     format!("{prefix}{}", b.iter().map(|x| ALPHABET[(x & 31) as usize] as char).collect::<String>())
 }
 
 /// A fresh blob object key: `packages/b/<12 hex of ms><20 hex random>`, so its age is in its name.
 pub(crate) fn new_blob_key(now: i64) -> String {
     let mut b = [0u8; 10];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     format!("{BLOB_PREFIX}{:012x}{}", now.max(0), hex::encode(b))
 }
 

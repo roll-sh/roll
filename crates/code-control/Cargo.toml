@@ -37,10 +37,10 @@ comrak.workspace = true
 croner.workspace = true
 diffy.workspace = true
 futures.workspace = true
+tokio-util = { workspace = true, features = ["io"] }
 flate2.workspace = true
 tar.workspace = true
 zip.workspace = true
-getrandom.workspace = true
 hex.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true

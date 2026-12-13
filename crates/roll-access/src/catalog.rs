@@ -2455,6 +2455,12 @@ static ROWS: &[Row] = &[
     // A folder upload's files as deployed (never the environment a bundle carries, nor a file
     // named as a secret): source can hold credentials all the same, so it's revealed, not read.
     row("GET", "/v1/apps/services/{id}/environments/{env}/deploys/{dep}/source", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
+    // A function from the dashboard's files (index.ts and the few beside it), for its editor: the
+    // service's own code as typed into roll, read as its settings are (its keys go in its
+    // variables, which the editor says); a folder upload's whole tree above stays reveal.
+    // reveal, as …/source: a key can be pasted into its files, and a service turned into a function
+    // reads its older uploads here (review 25, finding 2).
+    row("GET", "/v1/apps/services/{id}/environments/{env}/function", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
     // Its image's layers can hold what its build had: reveal, as its source.
     row("GET", "/v1/apps/services/{id}/environments/{env}/deploys/{dep}/image", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
     // A static build's files as served (what anyone can fetch from its URL, unless it's gated).
@@ -2733,6 +2739,7 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/inbox/read", "code", W, Tgt::Product),
     row("POST", "/v1/code/inbox/done", "code", W, Tgt::Product),
     row("POST", "/v1/code/inbox/unread", "code", W, Tgt::Product),
+    row("POST", "/v1/code/inbox/undone", "code", W, Tgt::Product),
     row("GET", "/v1/code/documents/{id}", "code", R, one(PG, "document")),
     row("POST", "/v1/code/repos", "code", Act::Body(code_repo_action), create("repo", "full_name")),
     row("GET", "/v1/code/repos/{owner}/{repo}", "code", R, one(REPO, "repo")),

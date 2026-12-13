@@ -12,11 +12,25 @@
 //! values are owners' and repos' but it reads and writes the database only, and every value it
 //! writes is a compare-and-swap, so nothing about who owns an owner's agents or a repo matters:
 //! like the other sweeps across every owner, one node runs it at a time (the cluster singleton
-//! `reseal`), a few pages a minute ([`Code::start_reseal`]). On one node that's this one.
+//! `reseal`), a few pages a minute ([`Code::start_reseal`]). On one node that's this one. Every
+//! node keeps the sweep's heartbeat from when it opens, holding the singleton or not
+//! ([`start_heartbeat`]; roll-keyring's "Nodes still on the old key").
+//!
+//! Beside it, the same node has the sandbox backend reseal what it keeps sealed outside the
+//! database ([`SandboxBackend::reseal_kept`]: on Fargate each stopped sandbox's env in S3, every
+//! object replaced only while it's the one read), a page at a time after a cursor in
+//! `reseal_cursors` (`code:reseal-kept:<key id>`) as the database's are. The reseal's status is
+//! both: its counts summed, and `all` only once each pass is done. The kept pass follows the
+//! heartbeats as the sweep does: it counts as done only if it started after every node on the old
+//! key stopped being live, and begins again once they have.
+//!
+//! [`SandboxBackend::reseal_kept`]: crate::agents::sandbox::SandboxBackend::reseal_kept
 
 use crate::{Code, Result};
 use code_review::secret::Sealer;
-use roll_keyring::reseal::{Column, Status, Sweep};
+use code_sql::OptionalExtension as _;
+use roll_keyring::Resealer as _;
+use roll_keyring::reseal::{Column, Heartbeat, Status, Sweep};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -64,26 +78,131 @@ fn sweep(sealer: &Sealer) -> Sweep<'_, Sealer> {
     Sweep { sealer, columns: COLUMNS, table: "reseal_cursors", prefix: "code:reseal" }
 }
 
+/// This node's heartbeat, which says which key it seals with: started where the sealer is, on
+/// every node, holding the singleton or not (roll-keyring's "Nodes still on the old key"). None
+/// without a deployment key.
+pub(crate) fn start_heartbeat(db: &crate::db::Db, sealer: Option<&Sealer>) -> Option<Heartbeat> {
+    Some(Heartbeat::start(db.sql().clone(), "reseal_cursors", "code:reseal", sealer?))
+}
+
+/// The kept pass's cursor key before the key id.
+const KEPT: &str = "code:reseal-kept";
+
+/// Where the sandbox backend's pass is under one key, and what it did.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct KeptCursor {
+    /// The last entry a page did.
+    after: Option<String>,
+    resealed: u64,
+    unopened: u64,
+    started_at: i64,
+    finished_at: Option<i64>,
+    /// The keys the passes under this key opened with between them.
+    #[serde(default)]
+    opening: Vec<String>,
+}
+
+fn kept_cursor(c: &code_sql::Conn<'_>, at: &str) -> code_sql::Result<Option<String>> {
+    c.query_row("SELECT value FROM reseal_cursors WHERE key = ?", [at], |r| r.get(0)).optional()
+}
+
 impl Code {
-    /// The reseal under the current deployment key; none without one.
+    /// The reseal under the current deployment key, the database's and the sandbox backend's
+    /// together; none without one.
     pub fn resealed(&self) -> Result<Option<Status>> {
         let Some(sealer) = self.ai.sealer.as_ref() else { return Ok(None) };
-        Ok(Some(self.db.sql().read(|c| sweep(sealer).status(c))?))
+        let at = format!("{KEPT}:{}", sealer.key_id());
+        let now = self.db.sql().now_ms()?;
+        let (db, kept, live_until) = self.db.sql().read(|c| {
+            let s = sweep(sealer);
+            Ok::<_, code_sql::Error>((s.status_at(c, now)?, kept_cursor(c, &at)?, s.old_keys_live_until(c)?))
+        })?;
+        let kept = kept.and_then(|v| serde_json::from_str::<KeptCursor>(&v).ok());
+        Ok(Some(match kept {
+            Some(k) => Status {
+                all: db.all && k.finished_at.is_some() && k.unopened == 0 && live_until.is_none_or(|l| k.started_at > l),
+                resealed: db.resealed + k.resealed,
+                unopened: db.unopened + k.unopened,
+                finished_at: db.finished_at.zip(k.finished_at).map(|(a, b)| a.max(b)),
+                key: db.key,
+            },
+            // No pass yet: only a node that reseals has one to make.
+            None if sealer.rotating() => Status { all: false, finished_at: None, ..db },
+            None => db,
+        }))
+    }
+
+    /// Tests: every node's heartbeat as if it stopped a window ago.
+    #[doc(hidden)]
+    pub fn backdate_reseal_heartbeats(&self) -> Result<()> {
+        Ok(self.db.sql().write(|c| roll_keyring::reseal::backdate_heartbeats(c, "reseal_cursors", "code:reseal"))?)
     }
 
     /// One page of the reseal: `false` once a pass under the current key is finished (or none is
-    /// needed). Each page is one write.
+    /// needed, or one waits for nodes on the old key). Each page is one write.
     pub fn reseal_page(&self) -> Result<bool> {
-        use roll_keyring::Resealer as _;
         let Some(sealer) = self.ai.sealer.as_ref().filter(|s| s.rotating()) else { return Ok(false) };
-        let now = code_sql::now_ms();
+        let now = self.db.sql().now_ms()?;
         Ok(self.db.sql().write(|c| sweep(sealer).page(c, now))?)
     }
 
+    /// One page of the sandbox backend's reseal of what it keeps outside the database: `false`
+    /// once a pass under the current key is finished (or none is needed, or one waits for nodes on
+    /// the old key). Its cursor moves only from where this page read it.
+    pub async fn reseal_kept_page(&self) -> Result<bool> {
+        let Some(sealer) = self.ai.sealer.as_ref().filter(|s| s.rotating()) else { return Ok(false) };
+        let (key, opening) = (sealer.key_id(), sealer.opening_ids());
+        let at = format!("{KEPT}:{key}");
+        let now = self.db.sql().now_ms()?;
+        let (read, live_until) = self.db.sql().read(|c| Ok::<_, code_sql::Error>((kept_cursor(c, &at)?, sweep(sealer).old_keys_live_until(c)?)))?;
+        let fresh = || KeptCursor { started_at: now, opening: opening.clone(), ..Default::default() };
+        let mut cur = read.as_deref().and_then(|v| serde_json::from_str::<KeptCursor>(v).ok()).unwrap_or_else(fresh);
+        if cur.finished_at.is_some() {
+            // As the database's: a node on the old key may have sealed after the pass began (wait
+            // while it may be live, then once more); values no key opened, and a key here no pass
+            // had, once more.
+            let new: Vec<&String> = opening.iter().filter(|k| !cur.opening.contains(k)).collect();
+            if let Some(until) = live_until.filter(|l| *l >= cur.started_at) {
+                if now <= until {
+                    return Ok(false);
+                }
+                cur = KeptCursor { opening: cur.opening.clone(), ..fresh() };
+            } else if cur.unopened > 0 && !new.is_empty() {
+                let mut had = cur.opening.clone();
+                had.extend(new.into_iter().cloned());
+                had.sort();
+                cur = KeptCursor { opening: had, ..fresh() };
+            } else {
+                return Ok(false);
+            }
+        }
+        let page = match &self.sandboxes.backend {
+            Some(b) => b.reseal_kept(cur.after.as_deref()).await.map_err(|e| crate::Error::Internal(anyhow::anyhow!("the sandbox backend: {e}")))?,
+            None => None,
+        };
+        let page = page.unwrap_or_default();
+        cur.resealed += page.resealed;
+        cur.unopened += page.unopened;
+        cur.after = page.last;
+        if cur.after.is_none() {
+            cur.finished_at = Some(now);
+        }
+        let more = cur.finished_at.is_none();
+        let v = serde_json::to_string(&cur).expect("serializes");
+        self.db.sql().write(|c| {
+            if kept_cursor(c, &at)? != read {
+                return Ok::<_, code_sql::Error>(());
+            }
+            c.execute("INSERT INTO reseal_cursors (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [at.as_str(), v.as_str()])?;
+            Ok(())
+        })?;
+        Ok(more)
+    }
+
     /// The reseal, a few pages a minute on the node that holds the `reseal` singleton, while a
-    /// rotation leaves values under another key.
+    /// rotation leaves values under another key: the database's, then the sandbox backend's (a
+    /// pass waiting for nodes on the old key picks up again once they're gone).
     pub fn start_reseal(&self) {
-        use roll_keyring::Resealer as _;
         let (Some(me), Ok(rt)) = (self.me.upgrade(), tokio::runtime::Handle::try_current()) else { return };
         if !self.ai.sealer.as_ref().is_some_and(|s| s.rotating()) {
             return;
@@ -93,27 +212,38 @@ impl Code {
         rt.spawn(async move {
             loop {
                 let Some(code) = weak.upgrade() else { return };
-                let more = tokio::task::spawn_blocking(move || {
-                    if !code.singleton(SINGLETON) {
-                        return true;
+                let c = code.clone();
+                let held = tokio::task::spawn_blocking(move || {
+                    if !c.singleton(SINGLETON) {
+                        return false;
                     }
                     for _ in 0..8 {
-                        match code.reseal_page() {
+                        match c.reseal_page() {
                             Ok(true) => {}
-                            Ok(false) => return false,
+                            Ok(false) => break,
                             Err(e) => {
                                 tracing::warn!(error = %e, "roll code: resealing under the current deployment key");
-                                return true;
+                                break;
                             }
                         }
                     }
                     true
                 })
                 .await
-                .unwrap_or(true);
-                if !more {
-                    return;
+                .unwrap_or(false);
+                if held {
+                    for _ in 0..4 {
+                        match code.reseal_kept_page().await {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "roll code: resealing what sandboxes start with under the current deployment key");
+                                break;
+                            }
+                        }
+                    }
                 }
+                drop(code);
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
         });

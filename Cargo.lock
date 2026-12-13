@@ -2155,7 +2155,6 @@ dependencies = [
  "diffy",
  "flate2",
  "futures",
- "getrandom 0.4.3",
  "hex",
  "http-body 1.1.0",
  "http-body-util",
@@ -2184,6 +2183,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "tokio-util",
  "toml",
  "tower",
  "tower-http 0.7.1",
@@ -2317,6 +2317,7 @@ dependencies = [
  "toml",
  "tower",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -6872,7 +6873,6 @@ dependencies = [
  "chrono",
  "code-sql",
  "futures",
- "getrandom 0.4.3",
  "hex",
  "http-body-util",
  "oci-proto",
@@ -8396,7 +8396,6 @@ dependencies = [
  "chrono-tz",
  "crc32fast",
  "flate2",
- "getrandom 0.4.3",
  "qrcode",
  "roll-crypto",
  "roll-secrets-ref",
@@ -8617,6 +8616,7 @@ dependencies = [
  "tower",
  "tracing",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
@@ -8677,6 +8677,7 @@ dependencies = [
  "code-sql",
  "serde",
  "serde_json",
+ "tracing",
  "zeroize",
 ]
 
@@ -8777,7 +8778,6 @@ dependencies = [
  "diffy",
  "flate2",
  "futures",
- "getrandom 0.4.3",
  "hex",
  "humantime",
  "hyper 1.12.0",

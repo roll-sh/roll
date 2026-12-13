@@ -62,7 +62,7 @@ pub fn secret_len(prefix: &str) -> usize {
 pub fn new_secret(prefix: &str) -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut b = vec![0u8; random_len(prefix)];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     let body = format!("{prefix}{}", b.iter().map(|x| ALPHABET[(x & 31) as usize] as char).collect::<String>());
     let sum = checksum(&body);
     format!("{body}{sum}")

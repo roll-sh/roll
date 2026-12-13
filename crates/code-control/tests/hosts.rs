@@ -1108,6 +1108,7 @@ async fn informational_hosts_reviews_are_shown_but_dont_decide() {
                 external_id: Some(&format!("verdict:{who}")),
                 url: None,
                 outside: false,
+                tells_opener: None,
             })
             .unwrap();
     };

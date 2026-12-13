@@ -3199,6 +3199,17 @@ async fn a_template_databases_rows_are_read_in_its_instance_and_cut_at_the_limit
     let id = db["id"].as_str().unwrap().to_string();
     settled(&w, &id, "production", db["environments"][0]["latest"]["id"].as_str().unwrap()).await;
     let base = format!("/v1/apps/services/{id}/environments/production/template");
+    // The data tab reads as roll_read, which the deploy going live made (its password sealed, a
+    // variable of roll apps' own).
+    let mut reader = String::new();
+    for _ in 0..200 {
+        reader = w.apps.store.variables(&id, "production").unwrap().get("MYSQL_READ_PASSWORD").cloned().unwrap_or_default();
+        if !reader.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(reader.len(), 32, "the reader's password was made");
     // The fake's client answers as `mysql --xml` does.
     let xml = |rows: &[&[(&str, Option<&str>)]]| {
         let mut s = String::from("<?xml version=\"1.0\"?>\n<resultset statement=\"q\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n");
@@ -3214,7 +3225,7 @@ async fn a_template_databases_rows_are_read_in_its_instance_and_cut_at_the_limit
         }
         s + "</resultset>\n"
     };
-    let answer = |out: String| vec![("mysql -uroot".to_string(), apps_control::runtime::ExecOutput { code: Some(0), stdout: out.into_bytes(), stderr: b"roll-exit 0\n".to_vec(), truncated: false })];
+    let answer = |out: String| vec![("mysql -uroll_read".to_string(), apps_control::runtime::ExecOutput { code: Some(0), stdout: out.into_bytes(), stderr: b"roll-exit 0\n".to_vec(), truncated: false })];
     *w.fake.exec_answers.lock() = answer(xml(&[&[("database", Some("app")), ("name", Some("users")), ("kind", Some("BASE TABLE")), ("rows", Some("3"))]]));
     let (st, t) = call(&w.api, "GET", &format!("{base}/tables"), None).await;
     assert_eq!((st, &t["tables"]), (StatusCode::OK, &json!([{ "database": "app", "name": "users", "kind": "table", "rows": 3 }])), "{t}");
@@ -3224,15 +3235,25 @@ async fn a_template_databases_rows_are_read_in_its_instance_and_cut_at_the_limit
     assert_eq!((&q["columns"], &q["rows"], &q["cut"]), (&json!(["id", "note"]), &json!([["1", null], ["2", "NULL"]]), &json!("rows")), "{q}");
     let (_, command, env) = w.fake.commands_env.lock().last().cloned().unwrap();
     let sent = env.iter().find(|(k, _)| k == "ROLL_QUERY").map(|(_, v)| v.clone());
-    assert_eq!(sent.as_deref(), Some("SELECT * FROM users WHERE note <> 'hunter2'\\012"), "on one line, for printf '%b'");
-    assert!(command.contains("READ ONLY") && !command.contains("hunter2"), "{command}");
-    // A write never reaches the server.
+    assert_eq!(sent.as_deref(), Some("SELECT * FROM users WHERE note <> 'hunter2'\\0012"), "on one line, for printf '%b'");
+    assert!(command.contains("-uroll_read") && !command.contains("-uroot") && command.contains("transaction_read_only = ON") && !command.contains("hunter2"), "{command}");
+    assert!(env.iter().any(|(k, v)| k == "ROLL_READ_PASSWORD" && *v == reader), "the reader's password in the exec's environment");
+    // A write, or a control character (review 25: the client read `--\x01` as no comment), never
+    // reaches the server.
     let before = w.fake.commands_env.lock().len();
-    for query in ["DELETE FROM users", "SELECT 1; DROP TABLE users"] {
+    for query in ["DELETE FROM users", "SELECT 1; DROP TABLE users", "SELECT 1 --\u{1} ;SET SESSION TRANSACTION READ WRITE;DROP DATABASE app;", "{\"find\": \"users\",\u{1}\"filter\": {}}"] {
         let (st, e) = call(&w.api, "POST", &format!("{base}/query"), Some(json!({ "query": query }))).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{query}: {e}");
     }
     assert_eq!(w.fake.commands_env.lock().len(), before);
+    // A run the server failed is audited too, never with its words or the query.
+    *w.fake.exec_answers.lock() = vec![("mysql -uroll_read".to_string(), apps_control::runtime::ExecOutput { code: Some(0), stdout: Vec::new(), stderr: b"ERROR 1054 (42S22): Unknown column 'hunter3'\nroll-exit 1\n".to_vec(), truncated: false })];
+    let (st, e) = call(&w.api, "POST", &format!("{base}/query"), Some(json!({ "query": "SELECT hunter3 FROM users" }))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    let (_, act) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
+    let queried: Vec<&Value> = act.as_array().unwrap().iter().filter(|e| e["kind"] == "audit.template.queried").collect();
+    assert_eq!((queried.len(), &queried[0]["data"]["failed"]), (2, &json!(true)), "{act}");
+    assert!(!act.to_string().contains("hunter"), "{act}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4664,6 +4685,8 @@ async fn a_rotated_key_reseals_what_apps_keeps_so_the_previous_key_can_go() {
     assert!(!unmoved.reseal_page().unwrap(), "never seals back under the key about to be the previous one");
     let rotated = open(DeploymentKeys::new(zeroize::Zeroizing::new(new.into()), Some(zeroize::Zeroizing::new(old.into())), None).unwrap());
     assert!(!rotated.resealed().unwrap().all, "not yet");
+    // The nodes on the old key (this world's, the unmoved one) stopped a while ago.
+    rotated.backdate_reseal_heartbeats().unwrap();
     while rotated.reseal_page().unwrap() {}
     let r = rotated.resealed().unwrap();
     assert!(r.all && r.resealed >= 3 && r.unopened == 0, "{r:?}");
@@ -5663,6 +5686,68 @@ async fn a_preview_environment_answers_under_its_projects_preview_domain() {
     // Gone: its names answer nothing.
     assert_eq!(call(&w.api, "DELETE", &base, None).await.0, StatusCode::NO_CONTENT);
     assert_eq!(visit(&w, "web-pr1-shop.preview.acme.dev", "/").await.0, StatusCode::NOT_FOUND);
+}
+
+/// A function from the dashboard (README "Functions from the dashboard"): one file uploaded as
+/// the editor and `roll apps function` upload it becomes a service that answers, the editor reads
+/// it back, an edit deploys a new version, and an upload past its bounds is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_function_from_one_file_answers_and_an_edit_deploys_it_again() {
+    let w = world().await;
+    let mut made = json!({ "project": w.project, "name": "hello", "source": {"kind": "upload", "function": true} });
+    assert_eq!(call(&w.api, "POST", "/v1/apps/services", Some(made.clone())).await.0, StatusCode::BAD_REQUEST, "a function is built by the functions builder");
+    made["build"] = json!({ "builder": "functions" });
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(made)).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    assert_eq!(call(&w.api, "GET", &format!("{base}/function"), None).await.1, json!({ "files": [], "deployment": null }));
+    let upload = |files: Vec<(String, String)>| {
+        let (api, base) = (w.api.clone(), base.clone());
+        async move {
+            let tree = tempfile::tempdir().unwrap();
+            for (path, text) in &files {
+                let f = tree.path().join(path);
+                std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                std::fs::write(f, text).unwrap();
+            }
+            let mut bundle = Vec::new();
+            roll_fetch::pack(&mut bundle, &Default::default(), Some(tree.path()), roll_fetch::Limits::default()).unwrap();
+            let req = Request::post(format!("{base}/deploys")).header("content-type", "application/gzip").body(Body::from(bundle)).unwrap();
+            let resp = api.oneshot(req).await.unwrap();
+            (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap())
+        }
+    };
+    let v1 = "export default () => new Response('one')";
+    let (st, d) = upload(vec![("index.ts".into(), v1.into())]).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+    let d = settled(&w, &id, "production", d["id"].as_str().unwrap()).await;
+    assert_eq!((d["status"].as_str(), d["plan"]["provider"].as_str()), (Some("active"), Some("functions")), "{d}");
+    assert!(d["plan"]["dockerfile"].as_str().unwrap().contains("ENV ROLL_FUNCTION=/app/index.ts"), "{d}");
+    let h = host(&call(&w.api, "GET", &base, None).await.1["url"]);
+    assert_eq!(visit_deployment(&w, &h, d["id"].as_str().unwrap()).await.0, StatusCode::OK, "it answers");
+    // The editor reads it back, and a save is an upload: a new version, live.
+    assert_eq!(call(&w.api, "GET", &format!("{base}/function"), None).await.1, json!({ "files": [{ "path": "index.ts", "text": v1 }], "deployment": d["id"] }));
+    let v2 = vec![("index.ts".to_string(), "import { hi } from './lib/hi.ts';\nexport default () => new Response(hi)".to_string()), ("lib/hi.ts".into(), "export const hi = 'two';".into())];
+    let (_, d2) = upload(v2.clone()).await;
+    let d2 = settled(&w, &id, "production", d2["id"].as_str().unwrap()).await;
+    assert_eq!(d2["status"], "active", "{d2}");
+    assert_ne!(d2["image"], d["image"], "a new version is built");
+    assert_eq!(visit_deployment(&w, &h, d2["id"].as_str().unwrap()).await.1["deployment"], d2["id"]);
+    let files: Vec<Value> = v2.iter().map(|(p, t)| json!({ "path": p, "text": t })).collect();
+    assert_eq!(call(&w.api, "GET", &format!("{base}/function"), None).await.1["files"], json!(files));
+    // Past its bounds, or not a function's tree: refused before anything is stored or built.
+    let many: Vec<(String, String)> = std::iter::once(("index.ts".to_string(), v1.to_string())).chain((0..20).map(|i| (format!("f{i}.ts"), String::new()))).collect();
+    for (files, why) in [
+        (many, "21 files"),
+        (vec![("index.ts".into(), "x".repeat(256 * 1024 + 1))], "a file over 256 KiB"),
+        (vec![("index.ts".into(), v1.into()), (".env".into(), "KEY=1".into())], "a secret's file"),
+        (vec![("main.ts".into(), v1.into())], "no index"),
+    ] {
+        let (st, r) = upload(files).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{why}: {r}");
+    }
+    assert_eq!(call(&w.api, "GET", &format!("{base}/function"), None).await.1["deployment"], d2["id"], "nothing new was kept");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

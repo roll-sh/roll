@@ -114,6 +114,7 @@ pub(crate) async fn review_event(code: &Code, hub: &Hub, r: &RepoRow, e: &PullRe
                 external_id: Some(&ext),
                 url: e.review.html_url.as_deref(),
                 outside: !can_push(e.review.author_association.as_deref()),
+                tells_opener: None,
             })?;
             // Inline comments that arrived before their review get linked to it.
             code.db.sql().execute(

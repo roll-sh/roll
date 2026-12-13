@@ -97,8 +97,12 @@ Elasticsearch 9.5.5 authorizes them (checked with federation on):
   `create_dataset`, `read_dataset_metadata`, `delete_dataset`, `manage_dataset`, `manage` and
   `all` grant them, and a put also needs the cluster's
   `cluster:admin/esql/dataset/authorize_datasource` (`manage`).
-- A wildcard, or naming none, reaches only the caller's datasets. Their names are read only
-  from the path, exactly as security checks them, never from a `?name=` query parameter.
+- A wildcard, or naming none, reaches only the caller's datasets.
+- Names come from `{name}`, else a `?name=` query parameter, and are read the same way by
+  security and the handler. This applies to views too. Names are never trimmed. Trailing empty
+  names are dropped first, so `_all,` is `_all`. An empty name before another is Elasticsearch's
+  400 `invalid_index_name_exception` "expression cannot be empty". A caller the action isn't
+  granted to on any name gets the 403 first, which names the list without the empty names.
 
 Before this, a role with only `monitor` could make and delete both. A data source stores no secret
 value today: a put with one gets Elasticsearch's 503, because cluster-state encryption is missing.
@@ -1803,7 +1807,10 @@ Checked against Elasticsearch 9.5.5 (captures in
   stored result (async search, ES|QL, EQL, SQL, and SQL cursors) is its opener's (the API key, or
   the user and realm): anyone else gets 404 for it, its status and its delete (a cursor: unknown),
   except that `cancel_task` may delete it. One stored before owners were recorded is the
-  cluster's superuser's alone.
+  cluster's superuser's alone. Its owner gets, stops and deletes it whatever privileges they have,
+  as on Elasticsearch. A difference that's stricter, and safe: Elasticsearch's `POST _sql/close`
+  closes any cursor it's given (`succeeded: true`), roll only its opener's (`succeeded: false`
+  for anyone else's).
 - Slow logs: `index.search.slowlog.threshold.{query,fetch}.*` and
   `index.indexing.slowlog.threshold.index.*` log a shard's query or fetch phase, or an index
   operation on the primary, that took longer than a threshold (`took > threshold`, the highest

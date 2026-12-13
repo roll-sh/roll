@@ -21,12 +21,14 @@ const MAX_TEXT = 100;
 const FLOW_KEYS = ["Enter", "Escape", "Tab"];
 
 /** A typed step's value to give, by its step's number (1 on): what the test typed, or the variable
- *  it read (`process.env.X`), which the preview's environment can give as `$X`. */
+ *  it read (`process.env.X`), which the preview's environment can give as `$X`, and the literal
+ *  the test falls back to without it (`?? "…"`, `|| "…"`), offered in its place. */
 export interface ImportGiven {
   step: number;
   selector: string;
   variable: string | null;
   value: string | null;
+  fallback: string | null;
 }
 
 /** A statement of the test that isn't a step, and why. */
@@ -299,7 +301,8 @@ function canon(st: Token[]): { text: string; strs: string[]; tpls: (string[] | u
 
 // ── what a statement is ──
 
-type Read = { step: FlowStep; given?: { variable: string | null; value: string | null }; said?: string } | { why: string } | { page: string; said?: string };
+type Given = { variable: string | null; value: string | null; fallback: string | null };
+type Read = { step: FlowStep; given?: Given; said?: string } | { why: string } | { page: string; said?: string };
 
 const LOC = String.raw`page\.(?:locator\(\$(\d+)\)|getByTestId\(\$(\d+)\))(?:\.first\(\)|\.nth\(0\))?`;
 const VISIBLE = String.raw`\.filter\(\{visible:true\}\)`;
@@ -313,14 +316,16 @@ function selectorOf(c: ReturnType<typeof canon>, locator?: string, testId?: stri
   return selectorOk(sel) ? { sel } : { why: `its selector ${JSON.stringify(sel)} isn't ${GRAMMAR}` };
 }
 
-/** A typed value: a string, or `process.env.X` (with `?? "…"`, `|| "…"` or `!`). */
-function valueOf(c: ReturnType<typeof canon>, v: string): { variable: string | null; value: string | null } | null {
+/** A typed value: a string, or `process.env.X` (with `?? "…"`, `|| "…"` or `!`; the literal kept
+ *  as its fallback). */
+function valueOf(c: ReturnType<typeof canon>, v: string): Given | null {
   const lit = v.match(/^\$(\d+)$/);
-  if (lit) return { variable: null, value: c.strs[Number(lit[1])] };
-  const env = v.match(/^process\.env(?:\.([A-Za-z_]\w*)|\[\$(\d+)\])(?:!|\?\?\$\d+|\|\|\$\d+)?$/);
+  if (lit) return { variable: null, value: c.strs[Number(lit[1])], fallback: null };
+  const env = v.match(/^process\.env(?:\.([A-Za-z_]\w*)|\[\$(\d+)\])(?:!|(?:\?\?|\|\|)\$(\d+))?$/);
   if (!env) return null;
   const name = env[1] ?? c.strs[Number(env[2])];
-  return /^[A-Z_][A-Z0-9_]{0,63}$/.test(name) ? { variable: name, value: null } : null;
+  const or = env[3] !== undefined ? c.strs[Number(env[3])] : null;
+  return /^[A-Z_][A-Z0-9_]{0,63}$/.test(name) ? { variable: name, value: null, fallback: or || null } : null;
 }
 
 /** A URL a test goes to or checks, as a page path: a path, or a full URL's (its query dropped,

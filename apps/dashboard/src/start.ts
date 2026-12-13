@@ -16,7 +16,9 @@ const trailingSlash = createMiddleware().server(({ request, next }) => {
  * the OAuth consent screen, a secret's reveal) and steal a click. Nothing of roll's frames it either:
  * the desktop app loads it in a window, and previews' recordings play from `srcdoc`. Every answer
  * also says what it is (no sniffing a JSON body into a script) and keeps its path to itself when a
- * link leaves for another site.
+ * link leaves for another site. And none is a shared cache's unless it says so: a CDN in front
+ * (Cloudflare on roll.sh) caches by a URL's extension and keys on no cookie, so a page at
+ * `/acme/x/blob/main/app.js` would be served from the edge to anyone, its CSP nonce with it.
  */
 const headers = createMiddleware().server(async ({ next }) => {
   const result = await next();
@@ -26,6 +28,7 @@ const headers = createMiddleware().server(async ({ next }) => {
     if (!result.response.headers.has("content-security-policy")) result.response.headers.set("content-security-policy", "frame-ancestors 'none'");
     result.response.headers.set("x-content-type-options", "nosniff");
     result.response.headers.set("referrer-policy", "strict-origin-when-cross-origin");
+    if (!result.response.headers.has("cache-control")) result.response.headers.set("cache-control", "private, no-cache");
   } catch {
     // An immutable response (a redirect made elsewhere): nothing of ours to frame.
   }

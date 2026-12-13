@@ -4054,7 +4054,7 @@ impl Store {
             return Ok(k.clone());
         }
         let mut raw = [0u8; 32];
-        getrandom::fill(&mut raw).expect("system randomness");
+        roll_crypto::random(&mut raw);
         let fresh = hex::encode(raw);
         let Some(sealer) = self.sealer.get() else {
             // A key from before in the clear goes.
@@ -5088,12 +5088,8 @@ impl Store {
     /// project's [`crate::recording::PROJECT_SESSION_BYTES`] with the sessions (each asset its
     /// sessions show once), and isn't kept past it. Only while `rec` is kept, in the same write.
     pub fn keep_replay_asset(&self, id: &str, rec: &str, slot: &str, kind: &str, bytes: &[u8]) -> Result<AssetKept> {
-        use roll_crypto::hmac::Mac as _;
         let Some(sealer) = self.sealer.get() else { return Ok(AssetKept::Gone) };
-        let Some(key) = self.replay_asset_key(id)? else { return Ok(AssetKept::Gone) };
-        let mut mac = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&key).map_err(|e| Error::Internal(e.to_string()))?;
-        mac.update(bytes);
-        let digest = hex::encode(mac.finalize().into_bytes());
+        let Some(digest) = self.replay_asset_digest(id, bytes)? else { return Ok(AssetKept::Gone) };
         let aad = replay_asset_aad(id, &digest);
         let had: bool = self.db.read(|c| c.query_row("SELECT COUNT(*) FROM replay_assets WHERE preview_id = ? AND digest = ?", [id, &digest], |r| r.get::<_, i64>(0)))? > 0;
         let sealed = (!had).then(|| sealer.seal_bytes(&aad, bytes));
@@ -5137,6 +5133,25 @@ impl Store {
         })
     }
 
+    /// The digest preview `id`'s replay assets keep `bytes` by (HMAC-SHA-256 under its key):
+    /// `None` when its key doesn't open with this deployment key.
+    pub fn replay_asset_digest(&self, id: &str, bytes: &[u8]) -> Result<Option<String>> {
+        use roll_crypto::hmac::Mac as _;
+        let Some(key) = self.replay_asset_key(id)? else { return Ok(None) };
+        let mut mac = roll_crypto::hmac::Hmac::<roll_crypto::sha2::Sha256>::new_from_slice(&key).map_err(|e| Error::Internal(e.to_string()))?;
+        mac.update(bytes);
+        Ok(Some(hex::encode(mac.finalize().into_bytes())))
+    }
+
+    /// The replay asset preview `id` keeps by `digest` ([`Store::replay_asset_digest`]): its
+    /// type and bytes, or `None` when it keeps none (gone with its last recording) or it doesn't
+    /// open with this key.
+    pub fn replay_asset_by_digest(&self, id: &str, digest: &str) -> Result<Option<(String, Vec<u8>)>> {
+        let row: Option<(String, String)> = self.db.read(|c| c.query_row("SELECT kind, sealed FROM replay_assets WHERE preview_id = ? AND digest = ?", [id, digest], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
+        let (Some((kind, sealed)), Some(sealer)) = (row, self.sealer.get()) else { return Ok(None) };
+        Ok(sealer.open_bytes(&replay_asset_aad(id, digest), &sealed).map(|b| (kind, b)))
+    }
+
     /// Why recording `rec`'s picture or font at `slot` wasn't kept (`why`: a reason roll wrote,
     /// never the page's words), only while `rec` is kept, in the same write.
     pub fn skip_replay_asset(&self, id: &str, rec: &str, slot: &str, why: &str) -> Result<()> {
@@ -5167,7 +5182,7 @@ impl Store {
             Some(s) => s,
             None => {
                 let mut key = [0u8; 32];
-                getrandom::fill(&mut key).map_err(|e| Error::Internal(e.to_string()))?;
+                roll_crypto::random(&mut key);
                 let fresh = sealer.seal(&replay_asset_key_aad(id), &base64::engine::general_purpose::STANDARD.encode(key));
                 self.db.write(|c| c.execute("INSERT INTO replay_asset_keys (preview_id, sealed) VALUES (?, ?) ON CONFLICT (preview_id) DO NOTHING", params![id, fresh]).map_err(Error::from))?;
                 read()?.ok_or_else(|| Error::Internal("no replay asset key".into()))?
@@ -6349,7 +6364,7 @@ fn team_access(c: &code_sql::Conn<'_>, project: &str) -> Result<bool> {
 pub(crate) fn new_token() -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut b = [0u8; 24];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     b.iter().map(|x| ALPHABET[(x & 31) as usize] as char).collect()
 }
 

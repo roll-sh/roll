@@ -1850,6 +1850,26 @@ async fn a_push_to_github_that_adds_a_value_fails_its_check_and_reports_the_leak
     let run = check(merged.clone()).await.unwrap();
     assert_eq!((run["conclusion"].as_str(), run["output"]["title"].as_str()), (Some("success"), Some("Adds no value of roll secrets")), "{run}");
 
+    // An orphan branch shares no history with the default branch: there's no "since", so the
+    // push's own commits are what's read, and clean ones pass, saying only they were read.
+    git(home, &w, &["checkout", "-q", "--orphan", "pages"]);
+    git(home, &w, &["rm", "-rqf", "."]);
+    write(&w, "index.html", "<h1>docs</h1>\n");
+    git(home, &w, &["add", "-A"]);
+    git(home, &w, &["commit", "-qm", "pages"]);
+    git(home, &w, &["push", "-q", "origin", "pages"]);
+    let pages = rev(home, &w, "pages");
+    let pages_push = json!({
+        "ref": "refs/heads/pages", "before": ZERO, "after": pages, "created": true,
+        "repository": repo_json(&g.mock), "sender": { "login": "human", "id": 5 }, "installation": { "id": INSTALLATION },
+    });
+    assert_eq!(hook(&a, "push", "s-orphan", &pages_push, SECRET).await, StatusCode::OK);
+    until("the orphan's check run", || async { check(pages.clone()).await.is_some() }).await;
+    let run = check(pages.clone()).await.unwrap();
+    assert_eq!((run["conclusion"].as_str(), run["output"]["title"].as_str()), (Some("success"), Some("Adds no value of roll secrets")), "{run}");
+    assert!(run["output"]["summary"].as_str().unwrap().contains("shares no history with the default branch"), "{run}");
+    git(home, &w, &["checkout", "-q", "pay"]);
+
     // On no project now: a roll token pushed there is still read, and goes to be revoked.
     secrets.1.store(true, std::sync::atomic::Ordering::SeqCst);
     let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
