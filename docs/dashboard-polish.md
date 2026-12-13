@@ -1782,13 +1782,21 @@ same name was refused.
   the new one takes the name. `roll code release upload --clobber` does the same; without it a
   name the release has is refused before anything goes up.
 
+## Releases for agents (#2643)
+
+An agent preparing a release could list releases and create one through MCP, but not draft the
+notes or publish a draft: it had to write the notes itself and couldn't finish what it saved.
+
+- `generate_release_notes` (as `POST /releases/notes`) and `update_release` (as `PATCH
+  /releases/{id}`: a draft published, its title, notes or prerelease mark).
+- Generated notes quote each landed pull request's title, a fork's too: the notes route marks such
+  an answer outside, so lockdown withholds it from an agent as it does a fork's change.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The fourteenth review's rest**: MCP tools for release files (generated notes, publishing a
-   draft) for agents preparing a release.
-2. **The twelfth review's rest**, most harmful first:
+1. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
    - Completeness: a tag picker; the inbox live while it's open (it
      reads again on coming back to the tab); cards for scripts Geist lacks.

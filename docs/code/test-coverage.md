@@ -758,6 +758,8 @@ envelope `{event, delivery, webhook, repo{id, full_name, default_branch, visibil
 | `list_refs` | same JSON as `GET /refs`; auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
 | `list_releases` | same JSON as `GET /releases`; auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
 | `create_release` | as `POST /releases`; auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
+| `update_release` | as `PATCH /releases/{id}` (a draft published); auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
+| `generate_release_notes` | as `POST /releases/notes`; auth; outside when a fork's title is quoted | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route`, `mcp.rs::every_tool_says_whether_it_holds_an_outsiders_words` |
 | `create_repo` | a new repo, equal to `GET` of it; another owner's or a token-less call is refused as the route refuses it | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
 | `request_ai_review` | queued job (mode, full) visible in `GET /ai-jobs`; bad mode, malformed/unknown change; auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::tool_argument_errors`, `mcp.rs::every_tool_is_authorized_like_its_route` |
 | `list_ai_reviews` | the route's jobs (by id); auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
