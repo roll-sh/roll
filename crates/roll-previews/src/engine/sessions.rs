@@ -70,7 +70,9 @@ impl Engine {
     /// (`proxied`: the visitor's own, the preview's others the page names by id, and when the page
     /// sent it), each a note's request line ([`crate::notes::request_line`]) with its path masked
     /// as a note's is; the page's words masked too, and none of it kept when the masks can't be
-    /// read ([`crate::recording::session_log`]). Its id, or `None` where none is kept.
+    /// read ([`crate::recording::session_log`]). Its id, or `None` where none is kept. A roll apps
+    /// `pv-` host's session comes here too (rolld's `FeedbackNotes` port: apps' proxy let `user`
+    /// in by their roll session), with the lines apps' proxy kept, by the same rules.
     #[allow(clippy::too_many_arguments)]
     pub async fn keep_session(self: &Arc<Self>, id: &str, user: &str, visitor: &str, service: &str, why: &str, bytes: Vec<u8>, mut proxied: crate::recording::Proxied) -> Result<Option<String>> {
         let r = self.store.row(id)?;
@@ -127,16 +129,6 @@ impl Engine {
             self.keep_assets(&id, &sid, &service, json);
             sid
         }))
-    }
-
-    /// A team visitor's session from a roll apps `pv-` host (rolld's `FeedbackNotes` port: apps'
-    /// proxy let `user` in by their roll session and read at most [`crate::recording::MAX`]
-    /// bytes): kept by [`Engine::keep_session`] as previews' own proxy keeps one, so the rule,
-    /// the head, the caps, the masks and the list all apply unchanged. Apps' proxy keeps no
-    /// visitor's request lines, so its timeline has no waterfall.
-    pub async fn keep_apps_session(self: &Arc<Self>, id: &str, user: &str, visitor: &str, service: &str, why: &str, bytes: Vec<u8>) -> Result<Option<String>> {
-        let now = self.store.now_ms()?;
-        self.keep_session(id, user, visitor, service, why, bytes, crate::recording::Proxied { received: now, ..Default::default() }).await
     }
 
     /// The oldest a session may have been kept and still be read (ms): the project's `days` ago.

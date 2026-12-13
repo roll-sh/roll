@@ -3643,7 +3643,7 @@ service's: "Notes on every preview", below).
     next snapshot has it). On roll apps' hosts a team visitor's pages are recorded too (link
     access or a roll person's session, never a share link's guest): apps' proxy hands the
     upload to `Engine::keep_recording` through its feedback port, and a roll person's session
-    kept without a note to `Engine::keep_apps_session` ("Sessions kept without a note"). A recording made before styles were inlined names its stylesheets by
+    kept without a note to `Engine::keep_session` ("Sessions kept without a note"). A recording made before styles were inlined names its stylesheets by
     `<link>`, which the player never makes: it plays unstyled.
   `a_notes_session_replay_is_kept_sealed_and_masked_for_its_readers`,
   `preview-replay.test.tsx`.
@@ -3679,13 +3679,11 @@ service's: "Notes on every preview", below).
     told the days (`FeedbackNotes::session_days`, previews' `Engine::session_days`: the rule, the
     deployment key, the head), and their `POST /__roll/session?why=` (from the page's own origin,
     the rule asked again before a byte is read, read in chunks up to 2 MiB, a 413 past it) is
-    handed to `Engine::keep_apps_session`, which keeps it through `Engine::keep_session`: the
-    same caps, sampling, days, masks, list, search and player. Counted as their note's replays
+    handed to `Engine::keep_session` with apps' lines of their requests (below): the same caps,
+    sampling, days, masks, list, search, waterfall and player. Counted as their note's replays
     are (`person:<usr_…>` their visit), and named by their roll handle (`Visitors::names_of`:
     they have no visit of previews' own). A link's visitor, a share link's guest and anyone on
-    an open preview keep none there either (a 404, the page told 0 days). Two things differ:
-    apps' proxy keeps no visitor's requests, so such a session's Network tab is empty (its
-    errors, console lines and page changes are the page's own, as anywhere), and canvases aren't
+    an open preview keep none there either (a 404, the page told 0 days). Canvases aren't
     recorded there (apps' script isn't told `replay_canvas`).
     `api.rs::a_roll_persons_session_is_kept_through_previews_and_nobody_elses`,
     `visit::tests::a_session_from_roll_apps_is_kept_capped_and_listed_as_the_proxys`.
@@ -3790,6 +3788,27 @@ service's: "Notes on every preview", below).
         it; and `Timing-Allow-Origin` naming the preview's own hosts (its services' origins, never
         `*`, appended to the app's own), so a page on one of them can read that and the phases of
         its requests to the others. roll's own answers (the gate's, its pages) carry neither.
+      - **On roll apps' `pv-…` hosts** (`apps-control/src/feedback.rs`, `RequestLog`,
+        `timed_by_roll`): apps' proxy does the same for a visitor whose sessions previews may
+        keep there (a roll person let in by their own roll login, "On roll apps' `pv-…` hosts
+        too" under "Sessions kept without a note"), and only for them: each answer the app gave
+        them (never roll's own: the gate's, `/__roll/…`, its pages) carries `Server-Timing:
+        roll;desc="<id>"` after the app's own and `Timing-Allow-Origin` naming that preview's
+        own hosts (the `pv-` environment's names across the project's services, as a fork's CSP
+        names them; never `*`) after the app's, and its line is kept in the node's memory as
+        previews' proxy keeps one: the method, the path as it came (300 characters, no query),
+        the status, the time to its answer's head and the id, never a header or a body, 200 a
+        preview a node (`feedback::REQUESTS_KEPT`), none older than 2 minutes read
+        (`REQUEST_LINES_MS`; rolld asserts both equal previews'). The session's upload hands
+        its visitor's own lines and the preview's others then to `Engine::keep_session` through
+        the port (`FeedbackNotes::keep_session`'s `RequestLines`, the clock read before the
+        body's trip), each under the name previews knows its service by (a line of a service that
+        isn't the preview's dropped), where they're masked, joined by id and capped as previews'
+        proxy's are. A link's visitor, a share link's guest, anyone on an open preview and any
+        environment that isn't a `pv-` one get neither header, and their requests are kept for
+        nobody. As on previews' proxy, only the node that answered has its lines.
+        `api.rs::a_session_keepers_answers_on_a_preview_name_rolls_line_for_the_waterfall`,
+        `visit.rs::a_session_from_roll_apps_joins_its_requests_to_apps_lines_by_id`.
     - **Every request its page made, as its browser timed it** (a browser's network tab,
       LogRocket's): where its sessions are kept, the recorder reads the browser's own Resource
       Timing (`PerformanceObserver`, `resource` and `navigation`, from the page's load on) into
@@ -6667,7 +6686,9 @@ through rolld's guarded client when the recording is kept. Then every request a 
 waterfall, other hosts' too, as its browser timed it, each bar split into its phases (redirect,
 DNS, connect, TLS, first byte, download) where the browser gave them, and joined to roll's own
 line of it.
-Then sessions on roll apps' `pv-…` previews: a roll person's session kept without a note there too, through the port notes' replays take.
+Then sessions on roll apps' `pv-…` previews: a roll person's session kept without a note there too, through the port notes' replays take,
+and its waterfall: apps' proxy keeps a session-keeping visitor's request lines and names each in its
+answer's `Server-Timing`, as previews' own proxy does.
 
 1. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
@@ -6687,9 +6708,6 @@ Then sessions on roll apps' `pv-…` previews: a roll person's session kept with
      polyfill only they ask for), so theirs replay;
    - a flow, not a run: a run's flows share their copies, so keeping one and replaying the next
      would start it from other data than main's.
-2. **A waterfall for a session kept on a roll apps host**: apps' proxy keeps no visitor's
-   request lines, so such a session shows the page's own timings only.
-
 Blocked on other threads or unowned:
 
 1. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow

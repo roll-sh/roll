@@ -44,6 +44,9 @@ const RUNS_IN_ITS_PAGE: [&str; 9] = ["script", "style", "worker", "sharedworker"
 /// project's order (the service made first, first). Each is an origin (`scheme://host[:port]`).
 #[derive(Debug, Default)]
 pub(crate) struct PreviewHosts {
+    /// The project the preview's services are in: an environment name (`pv-1`) repeats across
+    /// projects, so the preview is the project's environment of that name.
+    project: String,
     services: Vec<PreviewService>,
 }
 
@@ -81,6 +84,12 @@ fn bare_host(raw: &str) -> String {
 }
 
 impl PreviewHosts {
+    /// The preview's key on this node (its project's environment `env`): what its request lines
+    /// are kept under ([`crate::feedback::RequestLog`]).
+    pub(crate) fn preview_key(&self, env: &str) -> String {
+        format!("{}/{env}", self.project)
+    }
+
     /// Every one of the preview's origins.
     pub(crate) fn origins(&self) -> impl Iterator<Item = &str> {
         self.services.iter().flat_map(|s| std::iter::once(s.generated.as_str()).chain(s.labelled.as_deref()).chain(s.domains.iter().map(String::as_str)))
@@ -165,7 +174,7 @@ impl Apps {
         }
         let (sid, e) = (service.to_string(), env.to_string());
         type Row = (String, String, Option<crate::model::Access>, Option<String>, Vec<String>);
-        let (wildcard, rows): (Option<String>, Vec<Row>) = self
+        let (project, wildcard, rows): (String, Option<String>, Vec<Row>) = self
             .db(move |s| {
                 let project = s.service(&sid)?.project;
                 let wildcard = s.preview_domain(&project)?.filter(|d| d.1 == crate::model::DomainStatus::Active).map(|d| d.0);
@@ -181,7 +190,7 @@ impl Apps {
                     let access = s.access(&svc.id, &e)?;
                     rows.push((svc.id, row.slug, access, label, domains));
                 }
-                Ok((wildcard, rows))
+                Ok((project, wildcard, rows))
             })
             .await
             .ok()?;
@@ -196,7 +205,7 @@ impl Apps {
                 domains: domains.iter().map(|d| self.origin(d)).collect(),
             })
             .collect();
-        let v = Arc::new(PreviewHosts { services });
+        let v = Arc::new(PreviewHosts { project, services });
         let mut seen = self.preview_hosts_seen.lock();
         if seen.len() >= 10_000 {
             seen.clear();
