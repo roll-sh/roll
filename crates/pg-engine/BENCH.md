@@ -2062,6 +2062,44 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Heap order for UPDATE, DELETE and filtered scans past the model (2026-12-13, agent 351)
+
+HANDOFF "Tables past the model: UPDATE, DELETE and filtered scans in heap order" has the change.
+The hand-in sits on origin `238347b13c`. It was measured on `fe60677f35`: the replay onto
+`238347b13c` was clean, and origin's commits since touch none of its files. Plain dist builds,
+same day, B/N/N/B:
+- **b42**: origin `fe60677f35`.
+- **n82**: `80e931555c`, the change on b42 (the code handed in).
+
+| cell | b42 | n82 | |
+|---|---|---|---|
+| TPC-B-like, 8 clients, 480,000 seeded, instructions a transaction (connection threads) | 259,405 / 258,525 | 259,572 / 260,880 | level |
+| TPC-B-like, 32 clients | 261,453 / 261,964 | 266,424 / 261,997 | level (one run high) |
+| the 22 (tpch01, G) | 11.1305 / 11.1322 | 11.1258 / 11.1240 | level, hashes equal |
+| point select over the wire, instructions an op | 44,354 / 45,805 | 44,085 / 44,141 | level |
+| the bulk script, every step (G) | | | level (delete_quarter 3.823 / 3.823 both) |
+| aggregates over an 811-page placed table past a 20,000-version model, workers on (`bench/aggcell.sh`), M | sum 85.4, grouped 306.7 | sum 85.4, grouped 306.3 | level |
+
+362's repro (420,000 rows past the model, its six steps, `probes/ouprobe.sh`) on n82: `1.2000000029395932e+18
+| 2850383383546.621 | 420996`, PostgreSQL 18.6's (before: `1.200000002939596e+18 | ...6274`).
+
+**The filtered seq scan, 1M placed rows past the model** (`bench/fscan.sh`: `SELECT id FROM fs WHERE a %
+97 = 3`, ~10,300 rows, a kernel filter), measured on the build before the aggregation half was
+deferred, b41 = `759ea99385` against n81 (the same spec-less rule as n82): workers on 1,509.3 M on both
+(wall 257 / 332 ms, foreign load ~3 cores): the table is over min_parallel_table_scan_size, so the
+workers stay. Workers off: 2,933.6 M both. A serial heap-order rule for every size would have cost
+workers-on x1.94 instructions, x2-4 wall: why the rule follows PostgreSQL's size.
+
+**The deferred half: aggregations under the size, workers on** (the same build pair, b41 against n81,
+which ordered them serially): `sum(c)` 85.4 -> 419.2 M (x4.9), wall 23 -> 151 ms; `a % 100, sum(c) GROUP
+BY 1` 306.6 -> 469.7 M (x1.5), wall 64 -> 166 ms. The serial heap-order stream, not the ordering itself,
+costs this (agent 362 measured the same with workers off on 1.2M rows: 1.133 -> 3.846 G). Back on
+today's rule in the hand-in (n82: level, above).
+
+The first `each_keyed` fix (`any_order`) on that pair: delete_quarter 3.823 -> 4.018 G (+5.10%), by its
+profile per-row `next_raw_ref` (+61.9 M), `RowBatch::peek` (+46.6 M), `next_plain` (+42.6 M),
+`heap_mode` (+23.3 M), `ExecCtx::filtered` (+15.3 M); `streamed` (n82) takes it back to 3.823.
+
 ## A DELETE's dead tuple past the model (2026-12-12, agent 351)
 
 HANDOFF "Tables past the model: a DELETE's dead tuple, and the update that prunes it and stays" has
@@ -3924,6 +3962,26 @@ within 0.2%.
 | `Scan::fill_batch_rows` (both range reads) | 10.3% |
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
+
+## A WITH query's reference count: what looking at every node costs a statement (2026-12-13, agent 361)
+
+cand/a361-28 (HANDOFF "References found wherever they stand"): `binder/select.rs` `count_cte_refs` runs once
+for each statement with a WITH that the binder binds, and is now a search of every node of the statement
+(`sql/nodewalk.rs` `any`) where it walked with pg_query's `nodes()`. The trigger check of the same candidate
+runs at CREATE TRIGGER only.
+
+Builds: verify, v15 = the candidate's tree with origin's `binder/select.rs` (the old walk), v16 = the
+candidate. Lane a (`bench/ptpipe-b.sh`, pgbench -M simple, perf stat of the server's cgroup around each rep),
+user instructions a statement, a group a server start:
+
+| statements | v15, the old walk | v16, the generated walk |
+|---|---|---|
+| `WITH w AS (SELECT abalance FROM a361b_accounts WHERE aid = N) SELECT abalance FROM w` over 100,000 rows, the value in the text, 50 a Query message, 2,000 messages a rep (`pi-with50.pgb`) | 649,276 654,133 648,719 648,351 / 649,143 654,204 648,774 649,090 | 648,137 653,012 647,651 648,118 / 648,221 653,199 647,782 647,193 |
+
+Level; the generated walk reads 0.15% under the old one. (The statement costs 648,000 where the plain point
+select of the section below costs 342,000: the WITH query is bound as a query of its own and then put in
+place. Both are messages of several statements, which are bound and planned each time: HANDOFF's Left of
+"A system column anywhere in a statement".)
 
 ## The walk for a system column: what looking at every node costs a statement (2026-12-12, agent 361)
 

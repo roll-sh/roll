@@ -1,0 +1,77 @@
+-- References found wherever they stand in a statement (agent 361). Two checks walked the parse tree with
+-- pg_query's walk for table names, which leaves most of an expression's children out: how often a statement
+-- reads each of its WITH queries (read once, it is put in place of its reference; read by nothing, it isn't
+-- planned), and a trigger WHEN condition's OLD and NEW references.
+CREATE TABLE a361r_t (id int, k int) WITH (autovacuum_enabled = off);
+INSERT INTO a361r_t SELECT i, i % 5 FROM generate_series(1, 100) i;
+ANALYZE a361r_t;
+CREATE TABLE w (id int);
+CREATE SEQUENCE a361r_s;
+-- Read twice, one of the two inside a child the walk skipped: PostgreSQL scans the CTE twice.
+EXPLAIN (COSTS OFF) WITH w AS (SELECT id FROM a361r_t) SELECT ARRAY[(SELECT count(*) FROM w)], (SELECT count(*) FROM w);
+EXPLAIN (COSTS OFF) WITH w AS (SELECT id FROM a361r_t) SELECT CASE (SELECT count(*) FROM w) WHEN 1 THEN 1 END, (SELECT max(id) FROM w);
+EXPLAIN (COSTS OFF) WITH w AS (SELECT id FROM a361r_t) SELECT (SELECT max(id) FROM w) FROM a361r_t ORDER BY id LIMIT (SELECT count(*) FROM w);
+EXPLAIN (COSTS OFF) WITH w AS (SELECT id FROM a361r_t) SELECT (SELECT max(id) FROM w) FROM a361r_t ORDER BY id OFFSET (SELECT count(*) FROM w);
+EXPLAIN (COSTS OFF) WITH w AS (SELECT id FROM a361r_t) SELECT count(*) FILTER (WHERE id < (SELECT max(id) FROM w)) FROM w;
+EXPLAIN (COSTS OFF) WITH w AS (SELECT id FROM a361r_t) SELECT count(*) FROM w GROUP BY GROUPING SETS ((id > (SELECT avg(id) FROM w)), ());
+EXPLAIN (COSTS OFF) WITH w AS (SELECT id FROM a361r_t) SELECT JSON_ARRAY(SELECT id FROM w ORDER BY id LIMIT 2), (SELECT min(id) FROM w);
+EXPLAIN (COSTS OFF) WITH w AS (SELECT id FROM a361r_t) SELECT id FROM w WHERE id = ANY (ARRAY(SELECT id FROM w WHERE id < 3));
+EXPLAIN (COSTS OFF) WITH w AS (SELECT id FROM a361r_t) VALUES ((SELECT count(*) FROM w), (SELECT max(id) FROM w));
+EXPLAIN (COSTS OFF) WITH w AS (SELECT id FROM a361r_t) SELECT (ARRAY[1, 2, 3])[(SELECT count(*) FROM w) - 99], (SELECT max(id) FROM w);
+-- Read once, there: put in place of its reference.
+EXPLAIN (COSTS OFF) WITH w AS (SELECT id FROM a361r_t) SELECT ARRAY[(SELECT count(*) FROM w)];
+EXPLAIN (COSTS OFF) WITH w AS (SELECT id FROM a361r_t) SELECT CASE (SELECT count(*) FROM w) WHEN 100 THEN 'all' END;
+EXPLAIN (COSTS OFF) WITH w AS (SELECT id FROM a361r_t) SELECT id FROM a361r_t ORDER BY id LIMIT (SELECT count(*) FROM w) - 98;
+EXPLAIN (COSTS OFF) WITH w AS (SELECT id FROM a361r_t) VALUES ((SELECT count(*) FROM w));
+-- The rows.
+WITH w AS (SELECT id FROM a361r_t) SELECT ARRAY[(SELECT count(*) FROM w)], (SELECT count(*) FROM w);
+WITH w AS (SELECT id FROM a361r_t) SELECT ARRAY[(SELECT count(*) FROM w)];
+WITH w AS (SELECT id FROM a361r_t) SELECT CASE (SELECT count(*) FROM w) WHEN 100 THEN 'all' END;
+WITH w AS (SELECT id FROM a361r_t) SELECT id FROM a361r_t ORDER BY id LIMIT (SELECT count(*) FROM w) - 98;
+WITH w AS (SELECT id FROM a361r_t) VALUES ((SELECT count(*) FROM w), (SELECT max(id) FROM w));
+WITH w AS (SELECT id FROM a361r_t) SELECT count(*) FILTER (WHERE id < (SELECT max(id) FROM w)) FROM w;
+-- A volatile query is run once however often it is read, and is never put in place.
+EXPLAIN (COSTS OFF) WITH w AS (SELECT nextval('a361r_s') AS v) SELECT ARRAY[(SELECT v FROM w)], (SELECT v FROM w);
+WITH w AS (SELECT nextval('a361r_s') AS v) SELECT ARRAY[(SELECT v FROM w)], (SELECT v FROM w);
+WITH w AS (SELECT nextval('a361r_s') AS v) SELECT ARRAY[(SELECT v FROM w)];
+WITH w AS (SELECT nextval('a361r_s') AS v) SELECT CASE (SELECT v FROM w) WHEN 3 THEN 'third' END, (SELECT v FROM w);
+SELECT nextval('a361r_s');
+WITH w AS (SELECT random() AS v) SELECT (SELECT v FROM w) = ALL (ARRAY[(SELECT v FROM w), (SELECT v FROM w)]);
+-- A data-modifying query's rows, read inside a child.
+WITH w AS (INSERT INTO a361r_t VALUES (1000, 0) RETURNING id) SELECT ARRAY[(SELECT count(*) FROM w)], (SELECT max(id) FROM w);
+-- The table a statement writes to is no reference to a WITH query of its name.
+EXPLAIN (COSTS OFF) WITH w AS (SELECT id FROM a361r_t WHERE id < 3) INSERT INTO w SELECT id FROM w;
+WITH w AS (SELECT id FROM a361r_t WHERE id < 3) INSERT INTO w SELECT id FROM w;
+SELECT id FROM w ORDER BY id;
+-- A trigger's WHEN condition: OLD and NEW wherever they stand.
+CREATE TABLE a361r_g (id int, v int, g int GENERATED ALWAYS AS (v + 1) STORED);
+INSERT INTO a361r_g VALUES (1, 1), (2, 2);
+CREATE FUNCTION a361r_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '% % fired', TG_NAME, TG_OP; RETURN COALESCE(NEW, OLD); END $$;
+CREATE TRIGGER b1 BEFORE INSERT ON a361r_g FOR EACH ROW WHEN (ARRAY[OLD.id] IS NOT NULL) EXECUTE FUNCTION a361r_f();
+CREATE TRIGGER b2 BEFORE DELETE ON a361r_g FOR EACH ROW WHEN (ARRAY[NEW.id] IS NOT NULL) EXECUTE FUNCTION a361r_f();
+CREATE TRIGGER b5 BEFORE UPDATE ON a361r_g FOR EACH ROW WHEN (ARRAY[NEW.g] IS NOT NULL) EXECUTE FUNCTION a361r_f();
+CREATE TRIGGER b6 BEFORE UPDATE ON a361r_g FOR EACH ROW WHEN (CASE NEW.g WHEN 1 THEN true ELSE false END) EXECUTE FUNCTION a361r_f();
+CREATE TRIGGER b7 BEFORE UPDATE ON a361r_g FOR EACH STATEMENT WHEN (ARRAY[OLD.id] IS NOT NULL) EXECUTE FUNCTION a361r_f();
+CREATE TRIGGER b8 BEFORE UPDATE ON a361r_g FOR EACH ROW WHEN ((ARRAY[NEW])[1] IS NOT NULL) EXECUTE FUNCTION a361r_f();
+CREATE TRIGGER b9 BEFORE INSERT ON a361r_g FOR EACH ROW WHEN (CASE OLD.id WHEN 1 THEN true END) EXECUTE FUNCTION a361r_f();
+CREATE TRIGGER c1 BEFORE INSERT ON a361r_g FOR EACH ROW WHEN (NEW.id IN (1, OLD.id)) EXECUTE FUNCTION a361r_f();
+CREATE TRIGGER c2 BEFORE INSERT ON a361r_g FOR EACH ROW WHEN ((ARRAY[1,2])[OLD.id] = 1) EXECUTE FUNCTION a361r_f();
+CREATE TRIGGER c3 BEFORE INSERT ON a361r_g FOR EACH ROW WHEN (GREATEST(NEW.id, 1) > 0 AND (OLD.id)::text COLLATE "C" = 'x') EXECUTE FUNCTION a361r_f();
+CREATE TRIGGER c4 BEFORE DELETE ON a361r_g FOR EACH ROW WHEN (JSON_ARRAY(NEW.id) IS NOT NULL) EXECUTE FUNCTION a361r_f();
+-- The first in the condition's order is the one reported.
+CREATE TRIGGER c7 BEFORE INSERT ON a361r_g FOR EACH STATEMENT WHEN (ARRAY[NEW.id] IS NOT NULL AND OLD.id = 1) EXECUTE FUNCTION a361r_f();
+CREATE TRIGGER c8 BEFORE INSERT ON a361r_g FOR EACH ROW WHEN (NEW.id = 1 AND ARRAY[OLD.id] IS NOT NULL AND OLD.v = 1) EXECUTE FUNCTION a361r_f();
+-- Allowed, and fired by them.
+CREATE TRIGGER d1 BEFORE UPDATE ON a361r_g FOR EACH ROW WHEN (ARRAY[OLD.g, NEW.v] <> ARRAY[3, 12]) EXECUTE FUNCTION a361r_f();
+CREATE TRIGGER d2 AFTER UPDATE ON a361r_g FOR EACH ROW WHEN (CASE NEW.g WHEN 12 THEN true ELSE false END) EXECUTE FUNCTION a361r_f();
+CREATE TRIGGER d3 BEFORE INSERT ON a361r_g FOR EACH ROW WHEN ((ARRAY[10, 20, 30])[NEW.id] = 30) EXECUTE FUNCTION a361r_f();
+SELECT tgname FROM pg_trigger WHERE tgrelid = 'a361r_g'::regclass ORDER BY 1;
+UPDATE a361r_g SET v = v + 10 WHERE id = 1;
+UPDATE a361r_g SET v = v + 10 WHERE id = 2;
+INSERT INTO a361r_g VALUES (3, 3), (4, 4);
+SELECT id, v, g FROM a361r_g ORDER BY id;
+DROP TABLE a361r_g;
+DROP FUNCTION a361r_f();
+DROP SEQUENCE a361r_s;
+DROP TABLE w;
+DROP TABLE a361r_t;

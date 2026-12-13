@@ -789,16 +789,18 @@ impl Ddl<'_, '_> {
     ) -> Result<()> {
         let before = timing & tt::BEFORE as i32 != 0;
         let mut refs: Vec<(i32, bool, Option<String>)> = Vec::new();
-        if let Some(ne) = w.node.as_ref() {
-            for (node, _, _, _) in ne.nodes() {
-                if let pg_query::NodeRef::ColumnRef(c) = node
+        // (Every node of the condition, `nodewalk::any`: pg_query's own walk skips most of an
+        // expression's children, and `ARRAY[OLD.a]` or `CASE OLD.a WHEN ...` went unchecked.)
+        crate::stack::with_tree_headroom(|| {
+            crate::sql::nodewalk::any(w, &mut |n| {
+                if let Some(NodeEnum::ColumnRef(c)) = inner(n)
                     && let Some(first) = names(&c.fields).first()
+                    && let Some(old) = match first.as_str() {
+                        "old" => Some(true),
+                        "new" => Some(false),
+                        _ => None,
+                    }
                 {
-                    let old = match first.as_str() {
-                        "old" => true,
-                        "new" => false,
-                        _ => continue,
-                    };
                     // `old.col`, or `old.*` / `old` (the whole row: None).
                     let col = match c.fields.get(1).and_then(inner) {
                         Some(NodeEnum::String(s)) => Some(s.sval.clone()),
@@ -806,8 +808,9 @@ impl Ddl<'_, '_> {
                     };
                     refs.push((c.location, old, col));
                 }
-            }
-        }
+                false
+            })
+        });
         refs.sort_by_key(|r| r.0);
         let err = |code: &'static str, msg: &str, at: i32| {
             Error::new(code, msg.to_string()).position(at as u32 + 1)

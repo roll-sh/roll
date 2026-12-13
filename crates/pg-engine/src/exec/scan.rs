@@ -3856,13 +3856,13 @@ impl ScanNode {
             // versions at the end) and the estimate places every row (`EstOrder::Placed`): a
             // plain scan then puts them in heap order (`next_heap_ordered`).
             if !super::sizing::heap_modelled(&self.plan.table, ctx) {
-                // (Not an UPDATE's or DELETE's scan: their rows' order isn't seen.)
+                // (An UPDATE's or DELETE's scan too: the order it takes rows in is the order
+                // their new versions are placed in, and RETURNING shows it, as PostgreSQL's.)
                 let plain = self.keys.is_none()
                     && self.only.is_none()
                     && self.sample.is_none()
                     && self.plan.index.is_none()
-                    && self.ranges.len() <= 1
-                    && !self.plan.with_key;
+                    && self.ranges.len() <= 1;
                 let placed = matches!(super::sizing::estimated_order(&self.plan.table, ctx), Some((super::sizing::EstOrder::Placed, _)));
                 if plain && placed && ctx.snapshot().is_some() {
                     self.in_order = Some(false);
@@ -6064,15 +6064,24 @@ impl ScanNode {
             self.in_order = Some(!reordered);
         } else {
             // A table too big to model whose rows went in out of key order, every one placed
-            // (`EstOrder::Placed`): aggregation on this thread that sees its rows' order (a
-            // float sum) reads them in heap order, on the serial path, as PostgreSQL's
-            // serial scan gives them. Workers read chunks as stored: a parallel scan's
-            // rows come in no fixed order in PostgreSQL either.
-            // (So do rows read for their order, `rows_only`: `heap_mode` puts the serial scan's
-            // in heap order.)
-            if ((serial && spec.as_ref().is_some_and(|s| !s.unordered)) || (rows_only && !computed.any_order))
-                && matches!(super::sizing::estimated_order(&p.table, ctx), Some((super::sizing::EstOrder::Placed, _)))
-            {
+            // (`EstOrder::Placed`): a scan whose rows' order is seen reads them in heap order,
+            // on the serial path, as PostgreSQL's serial scan gives them (`heap_mode`). Rows
+            // that leave the scan (as a filter passes them, or read for their order,
+            // `rows_only`, unless any order serves their reader) do where PostgreSQL scans
+            // serially: with workers off, or a table under min_parallel_table_scan_size (no
+            // parallel scan is considered for it). Over the size PostgreSQL plans a Gather when
+            // that costs less, its rows in no fixed order, and the workers here read chunks as
+            // stored. (Its cost decision isn't taken here: a table a little over the size that
+            // PostgreSQL still scans serially keeps the chunks' order.) An aggregation that sees
+            // the order (a float sum) does with workers off only: with workers on it keeps
+            // them, under the size too, where PostgreSQL's serial sum adds in heap order. The
+            // serial stream costs it 1.5 to 4.9 times as much there (agent 351, an 811-page
+            // table: a sum 85.4 -> 419.2 M instructions), until the parts read in heap order
+            // (agent 362's DisplacedFill route) make it cheap.
+            let (table_pages, _) = ctx.sess.settings.borrow().hot().min_parallel_pages;
+            let serial_scan = serial || super::sizing::estimated_pages(&p.table, ctx).is_some_and(|n| f64::from(n) < table_pages);
+            let must_order = (serial && spec.as_ref().is_some_and(|s| !s.unordered)) || (spec.is_none() && !computed.any_order && serial_scan);
+            if must_order && matches!(super::sizing::estimated_order(&p.table, ctx), Some((super::sizing::EstOrder::Placed, _))) {
                 return Ok(None);
             }
             self.streamed = true;
@@ -6801,6 +6810,14 @@ impl Node for ScanNode {
             return Ok(None);
         }
         self.par_tried = true;
+        // (A bulk DELETE's rows of a table past the model, its rewrite reading them as stored,
+        // streamed as `heap_mode` streams a table it doesn't put in heap order: a placed
+        // table's would otherwise come in heap order, ranked a row at a time. Nothing shows
+        // the order: a DELETE places no new versions, and one with RETURNING doesn't come
+        // here. A modelled heap's are read as before.)
+        if !super::sizing::heap_modelled(&p.table, ctx) {
+            self.streamed = true;
+        }
         let filtered = p.filter.is_some();
         // (The rows left out go to `rest` as stored when the scan reads all of the table's,
         // forward, a batch at a time from the store, `next_plain`: told once when it doesn't.)
