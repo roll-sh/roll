@@ -25,7 +25,7 @@
 
 use super::*;
 use crate::ports::Sealer;
-use roll_keyring::reseal::{Column, Status, Sweep};
+use roll_keyring::reseal::{Column, Heartbeat, Status, Sweep};
 use roll_keyring::{Reseal, Resealer};
 
 /// What [`Store::resealed`] says of the current key.
@@ -202,8 +202,12 @@ impl Sealer for code_review::secret::Sealer {
     }
 }
 
+/// The sweep's cursors and heartbeats: their table and key prefix.
+const TABLE: &str = "reseal_cursors";
+const PREFIX: &str = "previews:reseal";
+
 fn sweep<'a>(keys: &'a Keys<'a>) -> Sweep<'a, Keys<'a>> {
-    Sweep { sealer: keys, columns: COLUMNS, table: "reseal_cursors", prefix: "previews:reseal" }
+    Sweep { sealer: keys, columns: COLUMNS, table: TABLE, prefix: PREFIX }
 }
 
 impl Store {
@@ -211,17 +215,33 @@ impl Store {
         self.sealer.get().and_then(|s| s.resealer())
     }
 
+    /// This node's heartbeat, which says which key it seals with: started with the sealer, on
+    /// every node, rotating or not (roll-keyring's "Nodes still on the old key"); the sweep pages
+    /// only while one runs.
+    pub(crate) fn start_reseal_heartbeat(&self) {
+        if let Some(r) = self.resealer() {
+            let _ = self.reseal_heartbeat.set(Heartbeat::start(self.db.clone(), TABLE, PREFIX, &Keys(r)));
+        }
+    }
+
+    /// Tests: every node's heartbeat as if it stopped a window ago.
+    #[doc(hidden)]
+    pub fn backdate_reseal_heartbeats(&self) -> Result<()> {
+        Ok(self.db.write(|c| roll_keyring::reseal::backdate_heartbeats(c, TABLE, PREFIX))?)
+    }
+
     /// The reseal under the current deployment key; none without one.
     pub fn resealed(&self) -> Result<Option<Resealed>> {
         let Some(keys) = self.resealer().map(Keys) else { return Ok(None) };
-        Ok(Some(self.db.read(|c| sweep(&keys).status(c))?))
+        let now = self.db.now_ms()?;
+        Ok(Some(self.db.read(|c| sweep(&keys).status_at(c, now))?))
     }
 
     /// One page of the reseal: `false` once a pass under the current key is finished (or none is
     /// needed). Each page is one write.
     pub fn reseal_page(&self) -> Result<bool> {
         let Some(keys) = self.resealer().filter(|r| r.rotating()).map(Keys) else { return Ok(false) };
-        let now = code_sql::now_ms();
+        let now = self.db.now_ms()?;
         Ok(self.db.write(|c| sweep(&keys).page(c, now))?)
     }
 }
@@ -291,6 +311,8 @@ mod tests {
 
         // Rotated: the new key seals, the old one still opens; nothing is resealed yet.
         let rotated = keyed(&file, DeploymentKeys::new(NEW.to_string().into(), Some(OLD.to_string().into()), None).unwrap());
+        // The node on the old key (the store before, dropped) stopped a while ago.
+        rotated.backdate_reseal_heartbeats().unwrap();
         let status = rotated.resealed().unwrap().unwrap();
         assert!(!status.all && status.resealed == 0, "{status:?}");
         while rotated.reseal_page().unwrap() {}

@@ -1194,6 +1194,8 @@ pub struct Store {
     /// Bumped after a write that may have recorded an event, on this node: wakes the followers
     /// waiting on [`Store::wait_events`] at once (another node's events are read on a short timer).
     events_tick: tokio::sync::watch::Sender<u64>,
+    /// This node's reseal heartbeat (`store/reseal.rs`), started with the sealer, rotating or not.
+    reseal_heartbeat: std::sync::OnceLock<roll_keyring::reseal::Heartbeat>,
 }
 
 const COLUMNS: &str = "id, project_id, slug, repo, change_id, branch, number, title, github_pr, head, trusted, desired, state, error, attempts, \
@@ -1722,7 +1724,7 @@ impl Store {
         if !db.has_column("shares", "last_at")? {
             db.add_column("shares", "last_at", "INTEGER")?;
         }
-        let store = Store { db, rates: Rates::default(), signing: std::sync::OnceLock::new(), sealer: std::sync::OnceLock::new(), events_tick: tokio::sync::watch::channel(0).0 };
+        let store = Store { db, rates: Rates::default(), signing: std::sync::OnceLock::new(), sealer: std::sync::OnceLock::new(), events_tick: tokio::sync::watch::channel(0).0, reseal_heartbeat: std::sync::OnceLock::new() };
         // Rules stored before the column: derived once, here.
         if derive {
             store.rederive_egress_watch()?;
@@ -1828,6 +1830,7 @@ impl Store {
         if self.sealer.set(sealer).is_err() {
             return Ok(());
         }
+        self.start_reseal_heartbeat();
         let settings: Vec<(String, String)> = self.db.read(|c| c.query("SELECT project_id, json FROM settings", (), |r| Ok((r.get(0)?, r.get(1)?))))?;
         let vars: Vec<(String, String)> = self.db.read(|c| c.query("SELECT id, vars FROM previews WHERE vars IS NOT NULL AND vars NOT LIKE 'v1:%'", (), |r| Ok((r.get(0)?, r.get(1)?))))?;
         let mut rules = Vec::new();
