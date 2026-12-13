@@ -3558,7 +3558,7 @@ fn fill_vars(app: &str, vars: &std::collections::BTreeMap<String, apps_build::pr
             VarSpec::Value(v) => v.clone(),
             VarSpec::Generate(_) => {
                 let mut b = [0u8; 32];
-                getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("{e}"))?;
+                roll_crypto::random(&mut b);
                 b.iter().map(|x| format!("{x:02x}")).collect()
             }
             VarSpec::Ask(q) => {
@@ -7561,7 +7561,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
 pub(crate) fn new_token() -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut b = [0u8; 32];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     b.iter().map(|x| ALPHABET[(x & 31) as usize] as char).collect()
 }
 

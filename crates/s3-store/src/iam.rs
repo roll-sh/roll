@@ -71,7 +71,7 @@ pub const ACCOUNT: &str = "account";
 pub fn entity_id(prefix: &str) -> String {
     const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     let mut b = [0u8; 17];
-    getrandom::fill(&mut b).expect("os randomness");
+    roll_crypto::random(&mut b);
     format!("{prefix}{}", b.iter().map(|x| A[*x as usize % 32] as char).collect::<String>())
 }
 

@@ -1782,7 +1782,7 @@ same name was refused.
   the new one takes the name. `roll code release upload --clobber` does the same; without it a
   name the release has is refused before anything goes up.
 
-## Releases for agents (#RELEASE_MCP)
+## Releases for agents (#2643)
 
 An agent preparing a release could list releases and create one through MCP, but not draft the
 notes or publish a draft: it had to write the notes itself and couldn't finish what it saved.

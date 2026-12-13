@@ -135,7 +135,7 @@ impl NotificationTarget {
 
 fn random_id(prefix: &str) -> String {
     let mut b = [0u8; 12];
-    getrandom::fill(&mut b).expect("os randomness");
+    roll_crypto::random(&mut b);
     format!("{prefix}{}", hex::encode(b))
 }
 

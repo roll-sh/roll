@@ -986,8 +986,8 @@ fn every_tool() -> Vec<Value> {
         tool(
             "remember",
             "Remember",
-            "For a bot, with its turn's token (or its admins): keep a short note for its later turns (at most 2 KiB, 500 notes). With repo, it loads only in that repo; without, everywhere. Learned in a private repo, it never loads in a public one. Never a secret.",
-            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "text": s("The note"), "repo": json!({ "type": ["string", "null"], "description": "\"owner/name\" it's about, or null for everywhere" }) }),
+            "For a bot, with its turn's token (or its admins): keep a short note for its later turns (at most 2 KiB, 500 notes). A turn's note loads only in its turn's repo (naming another is refused); an admin's without repo loads everywhere. A turn that held outsiders' words keeps it untrusted: it loads fenced until an admin confirms it. Learned in a private repo, it never loads in a public one. Never a secret.",
+            json!({ "owner": s("Owner of the bot"), "bot": s("The bot's handle"), "text": s("The note"), "repo": json!({ "type": ["string", "null"], "description": "\"owner/name\" it's about (a turn's own repo), or null: a turn's repo, or everywhere for an admin" }) }),
             &["owner", "bot", "text"],
             false,
         ),

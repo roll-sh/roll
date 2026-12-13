@@ -646,9 +646,8 @@ async fn a_rotated_key_reseals_what_code_keeps_so_the_previous_key_can_go() {
     let rx = receiver().await;
     let dir = tempfile::tempdir().unwrap();
     let (old_key, new_key) = (common::HARNESS_SECRET_KEY, "fake-rotated-deployment-key-0123456789");
-    let keys = |current: &str, previous: Option<&str>| {
-        Some(roll_keyring::DeploymentKeys::new(zeroize::Zeroizing::new(current.into()), previous.map(|p| zeroize::Zeroizing::new(p.into())), None).unwrap())
-    };
+    let z = |k: &str| zeroize::Zeroizing::new(k.to_string());
+    let keys = |current: &str, previous: Option<&str>| Some(roll_keyring::DeploymentKeys::new(z(current), previous.map(z), None).unwrap());
     // Ends the process before the next one opens the same home.
     async fn gone(code: std::sync::Weak<code_control::Code>) {
         for _ in 0..500 {
@@ -659,11 +658,11 @@ async fn a_rotated_key_reseals_what_code_keeps_so_the_previous_key_can_go() {
         }
         panic!("the old process is still there");
     }
-    let open = |current: &str, previous: Option<&str>| {
-        let k = keys(current, previous);
+    let open_with = |k: Option<roll_keyring::DeploymentKeys>| {
         let code = common::open_in(dir.path(), move |c| c.review.secret_key = k);
         App { router: code_control::api::router(code.clone()), code, dir: tempfile::tempdir().unwrap() }
     };
+    let open = |current: &str, previous: Option<&str>| open_with(keys(current, previous));
     let (hook, secret, old) = {
         let a = open(old_key, None);
         a.repo("acme", "api").await;
@@ -686,8 +685,35 @@ async fn a_rotated_key_reseals_what_code_keeps_so_the_previous_key_can_go() {
         Arc::downgrade(&a.code)
     };
     gone(rotated).await;
+    // A fleet restarts one node at a time: one not restarted yet (the old key current, the new one
+    // next) reseals nothing, but its heartbeat says it seals with the old key, and it does (a new
+    // webhook). The passes finished before it, so "all" waits until it can't be live any more, and
+    // for passes that start after: the database's and the sandbox backend's alike.
+    let (later, unmoved) = {
+        let a = open_with(Some(roll_keyring::DeploymentKeys::new(z(old_key), None, Some(z(new_key))).unwrap()));
+        assert!(!a.code.reseal_page().unwrap(), "it reseals nothing");
+        let created = a.ok("POST", &format!("{P}/webhooks"), Some(json!({ "url": format!("{}/later", rx.url) }))).await;
+        (created["webhook"]["id"].as_str().unwrap().to_string(), Arc::downgrade(&a.code))
+    };
+    gone(unmoved).await;
+    let last = {
+        let a = open(new_key, Some(old_key));
+        assert_ne!(a.ok("GET", "/v1/code", None).await["reseal"]["resealed"], "all", "the unmoved node may still be sealing with the old key");
+        assert!(!a.code.reseal_page().unwrap(), "no pass while it may be live");
+        assert!(!a.code.reseal_kept_page().await.unwrap(), "nor the sandbox backend's");
+        a.code.backdate_reseal_heartbeats().unwrap();
+        while a.code.reseal_page().unwrap() {}
+        let r = a.ok("GET", "/v1/code", None).await["reseal"].clone();
+        assert_ne!(r["resealed"], "all", "the sandbox backend's pass began while the unmoved node was live: {r}");
+        while a.code.reseal_kept_page().await.unwrap() {}
+        let r = a.ok("GET", "/v1/code", None).await["reseal"].clone();
+        assert_eq!((&r["resealed"], &r["unopened"]), (&json!("all"), &json!(0)), "{r}");
+        Arc::downgrade(&a.code)
+    };
+    gone(last).await;
     // The old key gone: everything still opens.
     let a = open(new_key, None);
+    assert_eq!(a.ok("GET", &format!("{P}/webhooks/{later}"), None).await["url"], json!(rx.url.trim_end_matches("/hook")), "what the unmoved node sealed");
     assert_eq!(a.ok("GET", "/v1/code/owners/acme/review-apps", None).await[0]["webhook_url"], json!("https://hooks.example.invalid"));
     let ping = a.ok("POST", &format!("{P}/webhooks/{hook}/ping"), None).await;
     a.code.start_webhooks();

@@ -180,7 +180,7 @@ impl Store {
             return Ok(());
         }
         let mut seed = [0u8; 32];
-        getrandom::fill(&mut seed).map_err(|e| StoreError::internal(format!("randomness: {e}")))?;
+        roll_crypto::random(&mut seed);
         let id = hex::encode(seed);
         self.write(|c| {
             c.execute("INSERT INTO state (k, v) VALUES (?1, ?2) ON CONFLICT (k) DO NOTHING", params![OWNER_STATE, id])?;

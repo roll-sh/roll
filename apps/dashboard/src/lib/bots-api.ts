@@ -236,6 +236,9 @@ export interface MemoryEntry {
   private: boolean;
   source: { kind: "turn"; turn: string; session: string } | { kind: "person"; user: string };
   edited_by: string | null;
+  /** A turn wrote it while it held outsiders' words: turns load it fenced until an admin confirms it. */
+  untrusted: boolean;
+  confirmed_by: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -1023,6 +1026,7 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     remember: (owner: string, handle: string, text: string, repo: string | null) => send<MemoryEntry>("POST", `${botBase(owner, handle)}/memory`, { text, repo }),
     editMemory: (owner: string, handle: string, id: string, text: string) => send<MemoryEntry>("PATCH", `${botBase(owner, handle)}/memory/${e(id)}`, { text }),
     forget: (owner: string, handle: string, id: string) => send<null>("DELETE", `${botBase(owner, handle)}/memory/${e(id)}`),
+    confirmMemory: (owner: string, handle: string, id: string, ownerWide: boolean) => send<MemoryEntry>("POST", `${botBase(owner, handle)}/memory/${e(id)}/confirm`, { owner_wide: ownerWide }),
     access: (owner: string, handle: string) => get<BotAccess[]>(`${botBase(owner, handle)}/access`),
     setAccess: (owner: string, handle: string, access: BotAccess[]) => send<BotAccess[]>("PUT", `${botBase(owner, handle)}/access`, access),
     usage: (owner: string, handle: string, month?: string) => get<BotUsage>(`${botBase(owner, handle)}/usage${month ? `?month=${e(month)}` : ""}`),
