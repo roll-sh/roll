@@ -1626,7 +1626,7 @@ session, could be served from the edge to anyone asking the same URL.
   chose (a bucket's object through the control plane, for one). That's their threads' to fix, and
   the watchdog was told.
 
-## The fourteenth review's bugs in release files (#REVIEW14)
+## The fourteenth review's bugs in release files (#2596)
 
 - The sweep took any upload still streaming after an hour (a 2 GiB file on a slow line) when
   another upload to the repo ran it: the file failed at its last byte. An upload is live on its
