@@ -131,7 +131,7 @@ jobs:
             sdk/kubernetes-operator/go.mod
             sdk/csi-provider/go.mod
             sdk/lambda-extension/go.mod
-      - name: Go client, operator, CSI provider, Lambda extension
+      - name: Go client, operator (and its injector), CSI provider, Lambda extension
         # One go command over the four modules (a go.work made here, not committed), so a cold
         # cache compiles the race-enabled standard library and the client once, not per module.
         run: |
@@ -148,6 +148,8 @@ jobs:
         run: helm lint sdk/kubernetes-operator/chart --set roll.identity=idn_ci
       - name: The CSI provider's Helm chart
         run: helm lint sdk/csi-provider/chart
+      - name: The injector's Helm chart
+        run: helm lint sdk/kubernetes-operator/injector-chart
 
   # roll secrets' Python and Ruby clients and the Ansible collection on the Python one.
   sdk:

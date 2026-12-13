@@ -176,6 +176,12 @@ export async function readBranches(code: CodeApi, rel: ReleasesApi, repo: string
   return { refs: refs.map((r) => ({ ...r, latest: latest.get(r.name) ?? null })), released: releases.map((x) => x.tag), now: nowSeconds() };
 }
 
+/** Two revisions compared: the changesets on head since base, and the files they change; null when
+ *  either isn't a revision. */
+export async function readCompare(code: CodeApi, repo: string, base: string, head: string) {
+  return { cmp: await orNull(code.compare(repo, base, head)), now: nowSeconds() };
+}
+
 export async function readChangeset(code: CodeApi, repo: string, id: string) {
   return { cs: await orNull(code.changeset(repo, id)), now: nowSeconds() };
 }

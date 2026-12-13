@@ -54,7 +54,7 @@ pub fn owner_token(owner_id: &str, owner: &str, token: &str) -> Caller {
 }
 
 pub fn person(handle: &str) -> Caller {
-    let p = roll_auth::SignedIn { user: format!("usr_{handle}"), handle: handle.into(), admin: false, code_owner: None, session: String::new() };
+    let p = roll_auth::SignedIn { user: format!("usr_{handle}"), handle: handle.into(), admin: false, code_owner: None, fresh_until: 0, session: String::new() };
     Caller { subject: Subject::Person(p), grant: None, handle: Some(format!("person:{handle}")), internal: false }
 }
 

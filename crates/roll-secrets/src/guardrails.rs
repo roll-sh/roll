@@ -47,6 +47,10 @@ pub struct Guardrails {
     /// No project lets a push past its pre-receive hooks (`breakglass` stays empty).
     #[serde(default)]
     pub no_breakglass: bool,
+    /// Every protected environment asks a person's session for a recent proof (docs/secrets.md,
+    /// "Step-up"), as if its protection said `step_up: true`.
+    #[serde(default)]
+    pub step_up_protected: bool,
 }
 
 /// `GET`/`PUT /v1/secrets/policy`'s answer.
@@ -139,6 +143,14 @@ impl Guardrails {
         Ok(())
     }
 
+    /// An environment's protection turning `step_up` off: refused under `step_up_protected`.
+    pub(crate) fn step_up(&self, on: bool) -> Result<()> {
+        if self.step_up_protected && !on {
+            return Err(below("every protected environment asks for a recent sign-in (step_up_protected)"));
+        }
+        Ok(())
+    }
+
     /// A project's `breakglass` list naming anyone, or a push asking to break glass: refused under
     /// `no_breakglass`.
     pub(crate) fn breakglass(&self) -> Result<()> {
@@ -197,6 +209,9 @@ impl Guardrails {
         if self.no_breakglass {
             floors.push("no break glass".into());
         }
+        if self.step_up_protected {
+            floors.push("step-up on every protected environment".into());
+        }
         if floors.is_empty() { "roll secrets' policy: no floors".into() } else { format!("roll secrets' policy: {}", floors.join("; ")) }
     }
 }
@@ -240,6 +255,9 @@ impl Secrets {
             }
             kinds.sort();
             kinds.dedup();
+        }
+        if !g.step_up_protected && self.db.read(read)?.step_up_protected {
+            caller.need_fresh_now("turning off step-up for every protected environment")?;
         }
         let keys = self.keys()?;
         let now = self.db.now_ms()?;

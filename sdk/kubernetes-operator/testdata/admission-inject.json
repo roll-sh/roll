@@ -1,0 +1,38 @@
+{
+  "apiVersion": "admission.k8s.io/v1",
+  "kind": "AdmissionReview",
+  "request": {
+    "uid": "00000000-0000-4000-8000-000000000001",
+    "kind": { "group": "", "version": "v1", "kind": "Pod" },
+    "resource": { "group": "", "version": "v1", "resource": "pods" },
+    "namespace": "shop",
+    "operation": "CREATE",
+    "object": {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "generateName": "web-7d9f-",
+        "namespace": "shop",
+        "labels": { "app": "web", "secrets.roll.sh/inject": "true" },
+        "annotations": {
+          "secrets.roll.sh/identity": "idn_fakefakefake",
+          "secrets.roll.sh/environment": "production",
+          "secrets.roll.sh/path": "/api",
+          "secrets.roll.sh/write": "dotenv",
+          "secrets.roll.sh/memory-limit": "96Mi"
+        }
+      },
+      "spec": {
+        "serviceAccountName": "web",
+        "securityContext": { "runAsUser": 10001, "runAsGroup": 10001 },
+        "volumes": [ { "name": "cache", "emptyDir": {} } ],
+        "initContainers": [
+          { "name": "migrate", "image": "shop/web:fake", "args": ["migrate"], "env": [ { "name": "MODE", "value": "fake" } ] }
+        ],
+        "containers": [
+          { "name": "web", "image": "shop/web:fake", "ports": [ { "containerPort": 8080 } ], "volumeMounts": [ { "name": "cache", "mountPath": "/cache" } ] }
+        ]
+      }
+    }
+  }
+}

@@ -1152,7 +1152,7 @@ async fn a_signed_in_person_gets_into_a_gated_environment() {
     let ask = |user: Option<&str>, to: String| {
         let mut req = Request::builder().method("POST").uri(format!("{env}/visit")).header("content-type", "application/json").body(Body::from(json!({ "to": to, "state": binding }).to_string())).unwrap();
         if let Some(u) = user {
-            req.extensions_mut().insert(roll_auth::SignedIn { user: u.into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() });
+            req.extensions_mut().insert(roll_auth::SignedIn { user: u.into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_1".into() });
         }
         let api = w.api.clone();
         async move {
@@ -3256,12 +3256,25 @@ async fn a_template_databases_rows_are_read_in_its_instance_and_cut_at_the_limit
     assert!(!act.to_string().contains("hunter"), "{act}");
 }
 
+/// Whether a link's maker may still make it, as rolld asks roll-access (`LinkMakers`).
+struct Makers(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait]
+impl apps_control::integrations::LinkMakers for Makers {
+    async fn reaches(&self, maker: &apps_control::integrations::Acting, _service: &str, _env: &str, _saved: &str) -> bool {
+        *maker == apps_control::integrations::Acting::Operator && self.0.load(Ordering::SeqCst)
+    }
+}
+
 /// The data tab's saved queries (README, "Data tab"; Heroku's Dataclips): one kept sealed, run by
-/// its id as roll_read and audited by it, downloaded as CSV with a formula cell neutralised, and a
-/// link that runs it and nothing else until it's revoked or expires.
+/// its id as roll_read and audited by it, downloaded as CSV with a formula cell neutralised and a
+/// number left alone, and a link that runs it and nothing else, under its own service, while its
+/// maker may still make it, until it's revoked, leaked or expires.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() {
     let w = world().await;
+    let reaches = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    w.apps.set_link_makers(Arc::new(Makers(reaches.clone())));
     let (st, db) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "db", "template": "mysql" }))).await;
     assert_eq!(st, StatusCode::CREATED, "{db}");
     let id = db["id"].as_str().unwrap().to_string();
@@ -3286,7 +3299,7 @@ async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() 
     let (_, list) = call(&w.api, "GET", &format!("{base}/queries"), None).await;
     assert_eq!((list[0]["id"].as_str(), &list[0]["query"]), (Some(sq.as_str()), &json!(text)), "{list}");
     // Run by its id: as roll_read, its text in the exec's environment, downloaded as CSV.
-    let xml = "<?xml version=\"1.0\"?>\n<resultset statement=\"q\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <row>\n\t<field name=\"email\">=HYPERLINK(\"http://x\")</field>\n\t<field name=\"note\" xsi:nil=\"true\" />\n  </row>\n  <row>\n\t<field name=\"email\">a@b.c</field>\n\t<field name=\"note\">say \"hi\", then go</field>\n  </row>\n</resultset>\n";
+    let xml = "<?xml version=\"1.0\"?>\n<resultset statement=\"q\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <row>\n\t<field name=\"email\">=HYPERLINK(\"http://x\")</field>\n\t<field name=\"note\" xsi:nil=\"true\" />\n\t<field name=\"balance\">-5</field>\n  </row>\n  <row>\n\t<field name=\"email\">a@b.c</field>\n\t<field name=\"note\">say \"hi\", then go</field>\n\t<field name=\"balance\">7</field>\n  </row>\n</resultset>\n";
     let answer = || vec![("mysql -uroll_read".to_string(), apps_control::runtime::ExecOutput { code: Some(0), stdout: xml.as_bytes().to_vec(), stderr: b"roll-exit 0\n".to_vec(), truncated: false })];
     *w.fake.exec_answers.lock() = answer();
     let req = Request::builder().method("POST").uri(format!("{base}/query")).header("content-type", "application/json").body(Body::from(json!({ "saved": sq, "format": "csv", "limit": 1 }).to_string())).unwrap();
@@ -3294,24 +3307,41 @@ async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() 
     assert_eq!((resp.status(), resp.headers().get("x-roll-cut").map(|v| v.to_str().unwrap().to_string())), (StatusCode::OK, Some("rows".into())));
     assert!(resp.headers()["content-type"].to_str().unwrap().starts_with("text/csv") && resp.headers()["cache-control"] == "private, no-store");
     let csv = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
-    assert_eq!(csv, "\"email\",\"note\"\r\n\"'=HYPERLINK(\"\"http://x\"\")\",\r\n", "a formula cell starts with ', quotes doubled, a null empty");
+    assert_eq!(csv, "\"email\",\"note\",\"balance\"\r\n\"'=HYPERLINK(\"\"http://x\"\")\",,\"-5\"\r\n", "a formula cell starts with ', quotes doubled, a null empty, a number as it is");
     let (_, command, env) = w.fake.commands_env.lock().last().cloned().unwrap();
     assert!(command.contains("-uroll_read") && !command.contains("-uroot") && !command.contains("hunter2"), "{command}");
     assert_eq!(env.iter().find(|(k, _)| k == "ROLL_QUERY").map(|(_, v)| v.clone()), Some(format!("{text}\\0012")), "the saved text, on one line");
-    // A link runs that saved query for whoever holds it, and no other.
-    let (st, link) = call(&w.api, "POST", &format!("{base}/queries/{sq}/links"), Some(json!({}))).await;
+    // A link runs that saved query for whoever holds it, and no other. Made by the operator, as
+    // rolld's gate marks it: it reads as them.
+    let make_link = |body: Value| {
+        let mut r = Request::builder().method("POST").uri(format!("{base}/queries/{sq}/links")).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+        r.extensions_mut().insert(roll_auth::Operator);
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(r).await.unwrap();
+            (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let (st, link) = make_link(json!({})).await;
     assert_eq!(st, StatusCode::CREATED, "{link}");
     let path = link["path"].as_str().unwrap().to_string();
     assert!(path.contains("/rlk_") && (link["expires_at"].as_i64().unwrap() - link["created_at"].as_i64().unwrap()) == 7 * 86_400_000, "{link}");
     *w.fake.exec_answers.lock() = answer();
     let (st, rows) = call(&w.api, "GET", &path, None).await;
-    assert_eq!((st, &rows["rows"][1]), (StatusCode::OK, &json!(["a@b.c", "say \"hi\", then go"])), "{rows}");
+    assert_eq!((st, &rows["rows"][1]), (StatusCode::OK, &json!(["a@b.c", "say \"hi\", then go", "7"])), "{rows}");
     let ran = w.fake.commands_env.lock().len();
     for other in ["?query=DROP%20TABLE%20users", "?saved=sq_other", "?limit=1&format=csv"] {
         assert_eq!(call(&w.api, "GET", &format!("{path}{other}"), None).await.0, StatusCode::BAD_REQUEST, "{other}");
     }
     let forged = format!("{}{}", &path[..path.len() - 1], if path.ends_with('a') { 'b' } else { 'a' });
     assert_eq!(call(&w.api, "GET", &forged, None).await.0, StatusCode::NOT_FOUND);
+    // Under another service's path, it's no link.
+    let (_, other) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "other", "source": { "kind": "image", "image": "nginx:1.27" }, "run": { "port": 80 } }))).await;
+    assert_eq!(call(&w.api, "GET", &path.replace(&id, other["id"].as_str().unwrap()), None).await.0, StatusCode::NOT_FOUND);
+    // Its maker can't make it any more (a revoked token, a person who lost admin): the same 404.
+    reaches.store(false, Ordering::SeqCst);
+    assert_eq!(call(&w.api, "GET", &path, None).await.0, StatusCode::NOT_FOUND);
+    reaches.store(true, Ordering::SeqCst);
     assert_eq!(w.fake.commands_env.lock().len(), ran, "nothing else ran");
     let (_, act) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
     let queried: Vec<&Value> = act.as_array().unwrap().iter().filter(|e| e["kind"] == "audit.template.queried").collect();
@@ -3321,7 +3351,12 @@ async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() 
     let lid = link["id"].as_str().unwrap();
     assert_eq!(call(&w.api, "DELETE", &format!("{base}/queries/{sq}/links/{lid}"), None).await.0, StatusCode::NO_CONTENT);
     assert_eq!(call(&w.api, "GET", &path, None).await.0, StatusCode::NOT_FOUND);
-    let (_, link) = call(&w.api, "POST", &format!("{base}/queries/{sq}/links"), Some(json!({ "days": 1 }))).await;
+    // Leaked (secret scanning found its token), it's revoked.
+    let (_, leaked) = make_link(json!({})).await;
+    let leaked = leaked["path"].as_str().unwrap().to_string();
+    assert!(w.apps.revoke_leaked_hook(leaked.rsplit('/').next().unwrap()).is_some());
+    assert_eq!(call(&w.api, "GET", &leaked, None).await.0, StatusCode::NOT_FOUND);
+    let (_, link) = make_link(json!({ "days": 1 })).await;
     let sqlite = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 256 }).unwrap();
     sqlite.write(|c| -> code_sql::Result<()> { c.execute("UPDATE query_links SET expires_at = 1", ())?; Ok(()) }).unwrap();
     let (st, e) = call(&w.api, "GET", link["path"].as_str().unwrap(), None).await;
@@ -4975,7 +5010,7 @@ async fn a_previews_snapshot_goes_to_roll_previews_with_the_bypass() {
     // operator (roll previews, in process) makes one, by a PUT or a deploy.
     let as_person = |method: &str, path: String, body: Value| {
         let mut r = Request::builder().method(method).uri(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
-        r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, session: "ses_1".into() });
+        r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
         let api = w.api.clone();
         async move { api.oneshot(r).await.unwrap().status() }
     };
@@ -5054,7 +5089,7 @@ async fn ci_opens_a_private_preview_with_its_oidc_token() {
     let put = |body: Value, person: bool| {
         let mut r = Request::builder().method("PUT").uri(&pv).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
         if person {
-            r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() });
+            r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_1".into() });
         } else {
             r.extensions_mut().insert(roll_auth::Operator);
         }
@@ -5118,7 +5153,7 @@ async fn a_private_previews_services_reach_each_other() {
     let as_operator = |path: String, body: Value, person: bool| {
         let mut r = Request::builder().method("PUT").uri(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
         if person {
-            r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() });
+            r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_1".into() });
         } else {
             r.extensions_mut().insert(roll_auth::Operator);
         }
@@ -5285,7 +5320,7 @@ async fn a_private_previews_services_reach_each_other() {
     // the round remembered for as long as her session lasts.
     let state = "state-0123456789abcdef0123456789abcdef";
     let mut r = Request::builder().method("POST").uri(format!("/v1/apps/services/{web}/environments/pv-2/visit")).header("content-type", "application/json").body(Body::from(json!({"to": format!("{web2}/x"), "state": sha(state)}).to_string())).unwrap();
-    r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() });
+    r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_1".into() });
     let t: Value = serde_json::from_slice(&w.api.clone().oneshot(r).await.unwrap().into_body().collect().await.unwrap().to_bytes()).unwrap();
     let url = t["url"].as_str().unwrap_or_else(|| panic!("{t}"));
     let state_cookie = format!("roll_visit_state_pv-2={state}");
@@ -9035,7 +9070,7 @@ async fn a_rollback_with_its_data_rewinds_each_database_as_the_caller() {
         let api = w.api.clone();
         async move {
             let mut req = Request::builder().method("POST").uri(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
-            req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.into(), admin: false, code_owner: None, session: "ses_1".into() });
+            req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
             let resp = api.oneshot(req).await.unwrap();
             let st = resp.status();
             (st, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
@@ -9811,7 +9846,7 @@ async fn a_deploy_waits_for_another_persons_approval() {
     let as_person = |method: &'static str, path: String, user: Option<&'static str>, body: Value| {
         let mut req = Request::builder().method(method).uri(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
         if let Some(u) = user {
-            req.extensions_mut().insert(roll_auth::SignedIn { user: u.into(), handle: u.into(), admin: true, code_owner: None, session: "ses_1".into() });
+            req.extensions_mut().insert(roll_auth::SignedIn { user: u.into(), handle: u.into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_1".into() });
         }
         let api = w.api.clone();
         async move {
@@ -9893,7 +9928,7 @@ async fn a_press_in_chat_approves_a_waiting_deploy_as_the_person() {
             Box::pin(async { Ok(None) })
         }
         fn person<'a>(&'a self, user: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::SignedIn>, String>> {
-            let p = |admin| roll_auth::SignedIn { user: user.into(), handle: user.into(), admin, code_owner: None, session: String::new() };
+            let p = |admin| roll_auth::SignedIn { user: user.into(), handle: user.into(), admin, code_owner: None, fresh_until: 0, session: String::new() };
             Box::pin(async move {
                 Ok(match user {
                     "usr_ada" | "usr_grace" | "usr_keyed" => Some(p(true)),
@@ -9938,7 +9973,7 @@ async fn a_press_in_chat_approves_a_waiting_deploy_as_the_person() {
     let (st, t) = with("POST", bind, json!({"install": "chi_1", "channel": "C1"}), None).await;
     assert_eq!((st, t["kind"].as_str(), t["host"].as_str()), (StatusCode::CREATED, Some("chat"), Some("slack: Acme")), "{t}");
     // Ada deploys: it waits at ready, and the channel gets its card with Approve.
-    let ada = roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() };
+    let ada = roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_1".into() };
     let (st, d) = with("POST", format!("{env}/deploys"), json!({}), Some(ada)).await;
     assert_eq!(st, StatusCode::ACCEPTED, "{d}");
     let dep = d["id"].as_str().unwrap().to_string();
@@ -11867,7 +11902,7 @@ async fn a_failed_deploy_emails_the_projects_people_as_they_are_now() {
     let (_, test) = call(&w.api, "POST", &format!("{base}/{}/test", targets[2]), None).await;
     assert_eq!(test["ok"], true, "{test}");
     let mut req = Request::builder().method("POST").uri(format!("{base}/{}/test", targets[0])).body(Body::empty()).unwrap();
-    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_cy".into(), handle: "cy".into(), admin: false, code_owner: None, session: "ses_2".into() });
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_cy".into(), handle: "cy".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_2".into() });
     assert_eq!(w.api.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
     assert_eq!(mail.0.lock().iter().map(|(u, ..)| u.as_str()).collect::<Vec<_>>(), ["usr_ada", "usr_cy"], "the owner, then only the caller");
     // dee leaves before anything fails; bob's own deploy fails its health check.
@@ -11878,7 +11913,7 @@ async fn a_failed_deploy_emails_the_projects_people_as_they_are_now() {
     settled(&w, id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
     call(&w.api, "PATCH", &format!("/v1/apps/services/{id}/environments/production/variables"), Some(json!({"set": {"FAKE_UNHEALTHY": "1"}}))).await;
     let mut req = Request::builder().method("POST").uri(format!("/v1/apps/services/{id}/environments/production/deploys")).header("content-type", "application/json").body(Body::from("{}")).unwrap();
-    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_bob".into(), handle: "bob".into(), admin: false, code_owner: None, session: "ses_1".into() });
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_bob".into(), handle: "bob".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
     let resp = w.api.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
     let d: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
@@ -11921,7 +11956,7 @@ async fn each_person_narrows_their_own_email_and_unsubscribes_in_one_click() {
     let me = format!("{base}/me");
     let as_person = |user: &str, method: &str, body: Option<Value>| {
         let mut req = Request::builder().method(method).uri(&me).header("content-type", "application/json").body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).unwrap();
-        req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.trim_start_matches("usr_").into(), admin: false, code_owner: None, session: format!("ses_{user}") });
+        req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.trim_start_matches("usr_").into(), admin: false, code_owner: None, fresh_until: 0, session: format!("ses_{user}") });
         let api = w.api.clone();
         async move {
             let resp = api.oneshot(req).await.unwrap();
@@ -12838,7 +12873,7 @@ async fn a_private_network_reaches_the_customers_hosts_through_a_peer() {
     assert!(w.fake.peers.lock().is_empty() && call(&w.api, "GET", &url, None).await.0 == StatusCode::NOT_FOUND);
     // A closed environment's: on its closed network, out through a network of the peer's own.
     let mut req = Request::builder().method("PUT").uri(format!("/v1/apps/services/{id}/environments/staging")).header("content-type", "application/json").body(Body::from(json!({"egress": {"mode": "roll"}}).to_string())).unwrap();
-    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() });
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_1".into() });
     assert!(w.api.clone().oneshot(req).await.unwrap().status().is_success());
     let (_, d) = call(&w.api, "POST", &format!("/v1/apps/services/{id}/environments/staging/deploys"), Some(json!({}))).await;
     settled(&w, &id, "staging", d["id"].as_str().unwrap()).await;
@@ -13701,7 +13736,7 @@ async fn a_closed_environment_uses_its_keys_without_seeing_them() {
     // reveal there).
     let close = |svc: &str| {
         let mut req = Request::builder().method("PUT").uri(format!("/v1/apps/services/{svc}/environments/staging")).header("content-type", "application/json").body(Body::from(json!({"egress": {"mode": "roll", "hosts": ["api.stripe.com"]}}).to_string())).unwrap();
-        req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() });
+        req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until: 0, session: "ses_1".into() });
         let api = w.api.clone();
         async move { api.oneshot(req).await.unwrap().status() }
     };
@@ -13731,7 +13766,7 @@ async fn a_closed_environment_uses_its_keys_without_seeing_them() {
         let api = w.api.clone();
         async move { api.oneshot(req).await.unwrap().status() }
     };
-    assert_eq!(put(Some(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, session: "ses_1".into() }), false).await, StatusCode::FORBIDDEN);
+    assert_eq!(put(Some(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() }), false).await, StatusCode::FORBIDDEN);
     // No one at all on a locked daemon (an open one's caller is the operator: `AppsConfig::open`).
     assert_eq!(put(None, false).await, StatusCode::FORBIDDEN);
     // Nor a token, even one the operator made (it carries the operator marker beside its grant).
@@ -14023,7 +14058,7 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
         }
         // Ada may use roll apps (an admin); Mallory may not.
         fn person<'a>(&'a self, user: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::SignedIn>, String>> {
-            let p = |admin| roll_auth::SignedIn { user: user.into(), handle: user.into(), admin, code_owner: None, session: String::new() };
+            let p = |admin| roll_auth::SignedIn { user: user.into(), handle: user.into(), admin, code_owner: None, fresh_until: 0, session: String::new() };
             Box::pin(async move { Ok(match user { "usr_ada" => Some(p(true)), "usr_mallory" => Some(p(false)), _ => None }) })
         }
     }

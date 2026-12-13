@@ -121,7 +121,7 @@ async fn as_person(mut req: axum::extract::Request, next: axum::middleware::Next
         if admin {
             req.extensions_mut().insert(roll_auth::Operator);
         }
-        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who, admin, code_owner: None, session: "ses_test".into() });
+        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who, admin, code_owner: None, fresh_until: 0, session: "ses_test".into() });
     }
     next.run(req).await
 }
