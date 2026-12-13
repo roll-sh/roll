@@ -3926,6 +3926,18 @@ pub fn same_group(a: &Value, b: &Value) -> bool {
 
 /// Compare two sort-key values with NULL placement, direction and an optional USING operator.
 pub fn compare_values(a: &Value, b: &Value, k: &SortKey, ctx: &ExecCtx) -> Result<Ordering> {
+    let bpchar = matches!((a, b), (Value::Text(_), Value::Text(_))) && k.expr.is_bpchar();
+    compare_as(a, b, k, bpchar, ctx)
+}
+
+/// Per sort key, whether its values are bpchar's (`compare_as`), found once for a sort.
+pub fn bpchar_keys(keys: &[SortKey]) -> Vec<bool> {
+    keys.iter().map(|k| k.expr.is_bpchar()).collect()
+}
+
+/// `compare_values`, told whether the key is of type bpchar (`bpchar_keys`).
+#[inline]
+pub fn compare_as(a: &Value, b: &Value, k: &SortKey, bpchar: bool, ctx: &ExecCtx) -> Result<Ordering> {
     match (a.is_null(), b.is_null()) {
         (true, true) => return Ok(Ordering::Equal),
         (true, false) => {
@@ -3963,7 +3975,14 @@ pub fn compare_values(a: &Value, b: &Value, k: &SortKey, ctx: &ExecCtx) -> Resul
                 Ordering::Equal
             }
         }
-        None => a.cmp_total(b),
+        None => match (a, b) {
+            // (bpcharcmp: without trailing spaces. A char(n)'s values are padded alike, an
+            // unbounded bpchar's not: 'ab' and 'ab  ' are equal.)
+            (Value::Text(x), Value::Text(y)) if bpchar => {
+                crate::types::text::bpchar_trim(x).as_bytes().cmp(crate::types::text::bpchar_trim(y).as_bytes())
+            }
+            _ => a.cmp_total(b),
+        },
     };
     Ok(if k.desc { o.reverse() } else { o })
 }
@@ -3999,12 +4018,13 @@ pub fn sort_rows_bounded(
             _ => None,
         })
         .collect();
+    let bp = bpchar_keys(keys);
     if let Some(cols) = cols
         && rows.iter().all(|r| cols.iter().all(|&c| c < r.len()))
     {
         let mut f = |a: &Row, b: &Row| -> Result<Ordering> {
-            for (k, &c) in keys.iter().zip(&cols) {
-                match compare_values(&a[c], &b[c], k, ctx)? {
+            for ((k, &c), &bp) in keys.iter().zip(&cols).zip(&bp) {
+                match compare_as(&a[c], &b[c], k, bp, ctx)? {
                     Ordering::Equal => {}
                     o => return Ok(o),
                 }
@@ -4031,7 +4051,7 @@ pub fn sort_rows_bounded(
     }
     let mut f = |a: &(Vec<Value>, Row), b: &(Vec<Value>, Row)| -> Result<Ordering> {
         for (i, k) in keys.iter().enumerate() {
-            match compare_values(&a.0[i], &b.0[i], k, ctx)? {
+            match compare_as(&a.0[i], &b.0[i], k, bp[i], ctx)? {
                 Ordering::Equal => {}
                 o => return Ok(o),
             }
@@ -4112,9 +4132,10 @@ fn sort_input_bounded(
     use super::pgsort::Gone;
     // (A row's keys, the row, and what tuplesort gives back when it frees its tuple.)
     type Item = (Vec<Value>, Row, u32);
+    let bp = bpchar_keys(keys);
     let mut f = |a: &Item, b: &Item| -> Result<Ordering> {
         for (i, k) in keys.iter().enumerate() {
-            match compare_values(&a.0[i], &b.0[i], k, ctx)? {
+            match compare_as(&a.0[i], &b.0[i], k, bp[i], ctx)? {
                 Ordering::Equal => {}
                 o => return Ok(o),
             }
@@ -5048,6 +5069,7 @@ impl Node for SortNode {
                         if let Some(k) = self.keys.first()
                             && k.using.is_none()
                             && let Expr::Col(col, _) = k.expr
+                            && !k.expr.is_bpchar()
                             && (!keep_ties || self.keys.iter().all(|k| k.using.is_none() && direct_numeric_col(&k.expr)))
                         {
                             let t = super::TopK { col, desc: k.desc, nulls_first: k.nulls_first, k: b, keep_ties };

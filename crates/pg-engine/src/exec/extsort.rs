@@ -640,15 +640,17 @@ pub struct Merge {
     /// that lay whole in its buffer), the next one first.
     ahead: Vec<VecDeque<(u32, Row)>>,
     keys: Vec<SortKey>,
+    /// Per key, whether it is of type bpchar (`nodes::compare_as`).
+    bpchar: Vec<bool>,
     width: usize,
     /// Keeps the runs' file open while they're read.
     _file: Option<TempFile>,
 }
 
-fn cmp(a: &Row, b: &Row, keys: &[SortKey], ctx: &ExecCtx) -> Result<Ordering> {
-    for k in keys {
+fn cmp(a: &Row, b: &Row, keys: &[SortKey], bpchar: &[bool], ctx: &ExecCtx) -> Result<Ordering> {
+    for (k, &bp) in keys.iter().zip(bpchar) {
         let Expr::Col(c, _) = k.expr else { unreachable!() };
-        match super::nodes::compare_values(&a[c], &b[c], k, ctx)? {
+        match super::nodes::compare_as(&a[c], &b[c], k, bp, ctx)? {
             Ordering::Equal => {}
             o => return Ok(o),
         }
@@ -680,6 +682,7 @@ impl Merge {
             srcs: Vec::new(),
             ahead: Vec::new(),
             keys: Vec::new(),
+            bpchar: super::nodes::bpchar_keys(keys),
             width: usize::MAX,
             _file: None,
         };
@@ -729,7 +732,7 @@ impl Merge {
     fn cmp_at(&self, i: usize, j: usize, keys: &[SortKey], ctx: &ExecCtx) -> Result<Ordering> {
         match self.packer {
             Some(_) => Ok(self.packed[i].cmp(&self.packed[j])),
-            None => cmp(&self.heap[i].0, &self.heap[j].0, keys, ctx),
+            None => cmp(&self.heap[i].0, &self.heap[j].0, keys, &self.bpchar, ctx),
         }
     }
 
@@ -819,10 +822,10 @@ impl Merge {
             if j >= n {
                 break;
             }
-            if j + 1 < n && cmp(&self.heap[j].0, &self.heap[j + 1].0, keys, ctx)? == Ordering::Greater {
+            if j + 1 < n && cmp(&self.heap[j].0, &self.heap[j + 1].0, keys, &self.bpchar, ctx)? == Ordering::Greater {
                 j += 1;
             }
-            if cmp(&t.0, &self.heap[j].0, keys, ctx)? != Ordering::Greater {
+            if cmp(&t.0, &self.heap[j].0, keys, &self.bpchar, ctx)? != Ordering::Greater {
                 break;
             }
             self.heap.swap(i, j);
@@ -898,9 +901,10 @@ impl Packed {
         if let Some(o) = super::fastsort::order_with(n, keys, key, |a, b| self.row(a) == self.row(b), None) {
             return Ok(o);
         }
+        let bp = super::nodes::bpchar_keys(keys);
         let mut f = |a: &usize, b: &usize| -> Result<Ordering> {
             for (k, sk) in keys.iter().enumerate() {
-                match super::nodes::compare_values(key(*a, k), key(*b, k), sk, ctx)? {
+                match super::nodes::compare_as(key(*a, k), key(*b, k), sk, bp[k], ctx)? {
                     Ordering::Equal => {}
                     o => return Ok(o),
                 }

@@ -38,8 +38,9 @@ fn class(v: &Value) -> Option<Class> {
 }
 
 /// Append `v`'s order-preserving bytes (ascending; inverted for DESC; NULLs placed as
-/// `compare_values` places them whatever the direction).
-fn encode(v: &Value, desc: bool, nulls_first: bool, out: &mut Vec<u8>) {
+/// `compare_values` places them whatever the direction; `bpchar`: a text's without its
+/// trailing spaces).
+fn encode(v: &Value, desc: bool, nulls_first: bool, bpchar: bool, out: &mut Vec<u8>) {
     if v.is_null() {
         out.push(if nulls_first { 0 } else { 2 });
         return;
@@ -65,7 +66,7 @@ fn encode(v: &Value, desc: bool, nulls_first: bool, out: &mut Vec<u8>) {
             out.extend_from_slice(&((*t as u64) ^ (1 << 63)).to_be_bytes())
         }
         Value::Text(s) => {
-            out.extend_from_slice(s.as_bytes());
+            out.extend_from_slice(if bpchar { crate::types::text::bpchar_trim(s) } else { s }.as_bytes());
             out.push(0);
         }
         Value::Numeric(n) => numeric_key(n, out),
@@ -388,9 +389,10 @@ pub fn order_with<'a>(
     }
     let mut buf: Vec<u8> = Vec::with_capacity(n * 10 * keys.len());
     let mut ends: Vec<usize> = Vec::with_capacity(n);
+    let bpchar: Vec<bool> = keys.iter().map(|k| k.expr.is_bpchar()).collect();
     for i in 0..n {
         for (k, sk) in keys.iter().enumerate() {
-            encode(key(i, k), sk.desc, sk.nulls_first, &mut buf);
+            encode(key(i, k), sk.desc, sk.nulls_first, bpchar[k], &mut buf);
         }
         ends.push(buf.len());
     }
@@ -491,8 +493,8 @@ mod tests {
                     for a in &set {
                         for b in &set {
                             let (mut x, mut y) = (Vec::new(), Vec::new());
-                            encode(a, desc, nf, &mut x);
-                            encode(b, desc, nf, &mut y);
+                            encode(a, desc, nf, false, &mut x);
+                            encode(b, desc, nf, false, &mut y);
                             assert_eq!(x.cmp(&y), compare(a, b, desc, nf), "{a:?} {b:?} desc={desc} nf={nf}");
                         }
                     }
@@ -540,8 +542,8 @@ mod tests {
                         for b in 0..rows.len() {
                             let (mut x, mut y) = (Vec::new(), Vec::new());
                             for k in 0..2 {
-                                encode(&rows[a][k], keys[k].desc, keys[k].nulls_first, &mut x);
-                                encode(&rows[b][k], keys[k].desc, keys[k].nulls_first, &mut y);
+                                encode(&rows[a][k], keys[k].desc, keys[k].nulls_first, keys[k].expr.is_bpchar(), &mut x);
+                                encode(&rows[b][k], keys[k].desc, keys[k].nulls_first, keys[k].expr.is_bpchar(), &mut y);
                             }
                             // (Rows of one key's NULL and another's value differ in length: the
                             // bytes' order is still the keys' order, the marker deciding first.)

@@ -1046,7 +1046,12 @@ fn run_windows(
                 );
                 let o = match k {
                     Some(k) => cmp_need(x, y, k, ctx)?,
-                    None => x.cmp_total(y),
+                    None => match (x, y) {
+                        (Value::Text(a), Value::Text(b)) if part_exprs[i].is_bpchar() => {
+                            crate::types::text::bpchar_trim(a).cmp(crate::types::text::bpchar_trim(b))
+                        }
+                        _ => x.cmp_total(y),
+                    },
                 };
                 if o != Ordering::Equal {
                     return Ok(false);
