@@ -36548,6 +36548,18 @@ check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALY
   table only read is never. Format 5's gains and costs apply to tables written through the
   memtable and compacted.
 
+**`cand/a356-23`** (plain dist, **r57** on `a53fbac8ba`; a column block's rows run up to another
+source's head):
+- Format 5's range reads over newer versions: in an L0 file -6.81% (1,000 rows) and -4.19% (100
+  rows), now +0.54% / +1.02% against format 4 (was +7.9% / +5.5%); in the memtable -4.97% / -3.04%,
+  now +5.10% / +3.98% (was +10.6% / +7.3%). Format 4 level.
+- **Left, for the flip table:**
+  - the memtable's overlay (+5.1% / +4.0%): a column run that takes the memtable's entries in turn,
+    as `Overlay` does for row blocks;
+  - format 5's plain column scans +0.15 to +0.33% in exact counts (q12, q01, q21), cause not
+    established.
+- The default stays off.
+
 **`cand/a356-21`** (plain dist, **r54** on `7f4085a617`; a bare count reads a column block's rows from
 its entries):
 - Format 5's `count(*)` over a 1M-row table in column blocks is -5.35%, now +0.58% against format 4
@@ -36867,6 +36879,105 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## Storage format 5: a column block's rows run up to another source's head (`cand/a356-23`, agent 356)
+
+Builds, plain dist: **h30** origin's `a53fbac8ba`, **r57** this candidate on it (`86a8a8ea83`; the
+comment-only commit after it changes no code). BENCH "Storage format 5, cand/a356-23" has every cell.
+Earlier forms: r55 (`3135adc086`, both runs inline) and r56 (`fcdc4e8a5a`, the stopping run out of
+line). Agent 352 agreed the `sst.rs` lines (`Block::run_rows_col_to`: a stop with a column run is safe,
+and the stop is compared as `run_into`'s is).
+
+**Where it was.** The first of four gaps the flip table on `a53fbac8ba` (2026-12-13) left between the
+formats: format 5's range reads over newer versions in an L0 file or the memtable were +5.4% to
++10.6% against format 4.
+- `Cursor::run_into_cols` took a column block's rows a run at a time (`Block::run_rows_col`) only when
+  no other source had a head (`bound`) and the range's end wasn't in the block.
+- Any source over the table (an L0 file, the memtable) set `bound`, so every row of every block went
+  through `push_col` and `step` one at a time: `Block::read` +68k and `LazyRows::push` +50k
+  instructions a 1,000-row read (profiled on h30, `-c 4000003`, LBR).
+
+**What changed** (`storage/mod.rs`; `sst.rs` one function):
+- `run_into_cols` works out the block's stop:
+  - another source's head, unless every key of the block is below it (`below`: the block's last key
+    against `bound`);
+  - else the range's end, in the block it falls in;
+  - else none.
+- No stop: `Cursor::cols_run::<false>`, inline, the run without one as before (with no flag left in
+  its loop).
+- A stop: `Cursor::cols_run_to`, `#[cold]` and `#[inline(never)]`, which holds `cols_run::<true>`. Its
+  runs go through `Block::run_rows_col_to` (`run_rows_to::<STOP = true, COL = true>`, out of line): the
+  run stops on the first entry at or past the stop and leaves it to the merge.
+
+**The forms, and why the split** (format 5's TPC-H against h30):
+- r55, both runs inline in `run_into_cols` (gate2): q01 +1.17%, q12 +1.49 / +1.83%, q21 +1.1%. I
+  guessed the extra inlined loop.
+- r56, the stopping run out of line (exact counts from here on): worse, q12 +2.91%, q01 +2.08%, q21
+  +1.96%. The stop path wasn't the cost: `run_rows_col_to` took 6 of 2,810 samples in
+  `run_into_cols`. Uprobe call counts per q12 run were the same on both builds (158,588
+  `run_into_cols`, 29,952 batch fills), and so were the rows read. The cost was about 14 instructions
+  a row in the inlined run without a stop:
+  - `stop`, an `Option<&[u8]>` live through the loop with two call sites, kept the block's bytes out
+    of a register;
+  - every varint byte of each entry's head reloaded the pointer from the stack (6 such loads in the
+    function), and about 8 more values spilled a row.
+- r57, the loop split by `const STOP` with the stopping copy cold: no reloads before the byte loads
+  (as on h30), q12 +0.33%, q01 +0.15%, q21 +0.14%, q03 +0.06%, q13 -0.73% (noisy).
+
+**Measured** (r57 against h30, BENCH has the cells):
+- **l0probe, format 5:**
+  - newer versions in an L0 file: range1k -6.81%, range100 -4.19%;
+  - in the memtable: -4.97% and -3.04%;
+  - nothing over the table: -2.32% and -1.83% (ranges whose end falls inside a block now run up to
+    it);
+  - point selects level; the cold point selects -3.05%.
+- **l0probe, format 4:** every cell within 0.07%.
+- **Against format 4 now:** L0 +0.54% / +1.02% (was +7.9% / +5.5%), memtable +5.10% / +3.98% (was
+  +10.6% / +7.3%), nothing over the table -5.26% / -2.71% (was -3.0% / -0.9%).
+- **gate2:**
+  - switch off: the bulk script, the TPC-H-data reads and the 22 level (every query within its pair
+    spread);
+  - format 5: the 22 -0.12% / -0.14%, q18 -0.66% / -0.62%, q12 +0.29% / +0.18%, q01 +0.16% / +0.14%,
+    the bulk script within its spread.
+- **r100 / r1000** (8 clients, user instructions a read): format 5 -0.8% and -2.6%, format 4 -1.4% and
+  +0.4%, within the cells' run-to-run spread (about 2%).
+
+**Left:**
+- **The memtable's overlay, +5.10% / +3.98% against format 4.** Each row the memtable holds in a range
+  still comes through the merge one at a time, with a stop at each, and each run restarts after it.
+  That is the per-row cost a column run pays where format 4's run takes the overlay inside
+  (`run_rows`' `ov`). A column run that takes the memtable's entries in turn (as `Overlay` does for row
+  blocks) is the next step for it.
+- **A residual on plain column scans:** q12 +0.33%, q01 +0.15%, q21 +0.14% in exact counts (about 1.6
+  instructions a row on q12). A q12 profile of r57 has `run_into_cols` level with h30 within sampling
+  noise (2,497 against 2,486 samples) and no symbol past its noise. The cause isn't established.
+  `run_into_cols` is 5,973 bytes against h30's 5,366, and `cols_run_to` is 875.
+
+**Tests:**
+- `storage::column_block_runs_stop_at_other_sources`: 6,000 rows in column blocks, then over them:
+  - an L0 file with updates, deletions, and deletions of every block's last row and the next block's
+    first;
+  - then the memtable with updates at keys already updated, the other block ends deleted, and rows
+    written again after their deletion.
+
+  It checks fills of 1, 7, 256 and 4,096 rows against a plain scan's rows, over the whole table and
+  over a range cut inside blocks, at the latest snapshot and one from before the writes, and asserts
+  that runs with a stop were taken.
+- **Mutants:**
+  - (v1) the stop compared one byte past `stop` is equivalent: the compare is on a prefix, so it
+    survived;
+  - (v2) the run stopping at the next user key past the stop fails the test: "an L0 file over the
+    blocks: rows in fills of 7" on r57, 5,730 rows against 5,509 on r55.
+- clippy (`--all-targets --features powerloss`), the storage unit tests and `parallel_scan`, switch
+  off and on: pass.
+- Quick-check on `86a8a8ea83`:
+  - switch off, in two passes (the second checked): pass;
+  - with the switch on (the diagnostic commit, in three passes, the crash step alone): pass, with
+    column blocks written in regress and isolation;
+  - with the switch on, `disk_full`, the full-disk power cut with column blocks and the L0 merge's:
+    pass, with column blocks counted.
+- `tools/crash-binary.py` on r57 with `ROLL_COLBLOCKS=1`, seeds 1-5, `--power drop` seeds 1-5 and
+  `--kinds rewrite` seeds 1-5: pass.
 
 ## Storage format 5: a bare count reads a column block's rows from its entries (`cand/a356-21`, agent 356)
 
