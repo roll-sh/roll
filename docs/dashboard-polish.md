@@ -1756,21 +1756,24 @@ fixed here:
   asked for a review heard nothing more after the request. Both hear now: diff comments reach
   subscribers, and asking subscribes the reviewer unless they muted it.
 
+## Release clients that finish what they start (#CLIENTS)
+
+The fifteenth review's client half:
+
+- `roll code release create` with files makes a draft, uploads, then publishes, so watchers,
+  webhooks and `latest/download/<name>` see the release only once its files are there. A failed
+  upload leaves a draft (the error says how to finish it), not a release a rerun can't make.
+  `--generate-notes` puts generated notes after any given, and `roll code release publish`
+  publishes a draft.
+- An upload answered 429, 502, 503 or 504, or that never got an answer, is sent again up to three
+  times, waiting longer each time (`Retry-After` honoured in the CLI), in the dashboard and the
+  CLI, a part or a whole file alike. One busy answer no longer loses a 2 GiB upload.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The fifteenth review's rest**, most harmful first:
-   - `roll code release create` publishes before its files are up (watchers and webhooks fire, and
-     `latest/download/<name>` 404s meanwhile; a failed upload leaves a release a rerun can't make):
-     make a draft, upload, then publish.
-   - A part that answers 429 or 5xx is never sent again (one `too_many_streams` loses a 2 GiB
-     upload), in the dashboard and the CLI.
-   - The CLI can't publish a draft or generate notes (`--draft` is a dead end there).
-   - Kept as they are: a published release's watchers are told inside the publishing write (at most
-     1,000 rows, each a select and an upsert); a release published, made a draft and published
-     again tells its watchers again.
-2. **The fourteenth review's rest**: MCP tools for files; replacing or renaming a file.
+1. **The fourteenth review's rest**: MCP tools for files; replacing or renaming a file.
 2. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
    - Completeness: a tag picker; the inbox live while it's open (it
@@ -1785,7 +1788,10 @@ Ranked by what a person notices first. The top item is in progress.
 4. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-5. Left as they are, with the reasons: secrets' Base UI (155 KiB of its 1,090: its menus, toggle
+5. Left as they are, with the reasons: a published release's watchers are told inside the
+   publishing write (at most 1,000 rows, each a select and an upsert: bounded, and the rows can't
+   miss the release); a release published, made a draft and published again tells its watchers
+   again (its rows went when it became a draft); secrets' Base UI (155 KiB of its 1,090: its menus, toggle
    groups and dialogs show at first render; the secrets thread's UI, mid-review); storage's pages
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks

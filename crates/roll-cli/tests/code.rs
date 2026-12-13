@@ -509,6 +509,14 @@ async fn releases_and_their_files() {
     e.fails(&["code", "release", "delete", "acme/api", "v1.0.0"], 1).await;
     e.ok(&["code", "release", "delete", "acme/api", "v1.0.0", "--yes"]).await;
     e.fails(&["code", "release", "view", "acme/api", "v1.0.0"], 1).await;
+
+    // A draft with generated notes, published later.
+    let d = e.json(&["code", "release", "create", "acme/api", "v2.0.0", "--draft", "--generate-notes", "-n", "Intro"]).await;
+    assert_eq!(d["draft"], true, "{d}");
+    assert!(d["body"].as_str().is_some_and(|b| b.starts_with("Intro\n\n## What's changed")), "{d}");
+    e.ok(&["code", "release", "publish", "acme/api", "v2.0.0"]).await;
+    assert!(e.ok(&["code", "release", "list", "acme/api"]).await.contains("latest"));
+    e.fails(&["code", "release", "publish", "acme/api", "v2.0.0"], 1).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
