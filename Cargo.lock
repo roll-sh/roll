@@ -8675,6 +8675,7 @@ dependencies = [
  "code-sql",
  "serde",
  "serde_json",
+ "tracing",
  "zeroize",
 ]
 

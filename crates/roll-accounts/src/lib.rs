@@ -561,8 +561,8 @@ pub struct Accounts {
     directory: std::sync::RwLock<Option<Arc<dyn scim_groups::Directory>>>,
     /// Where visitors' sign-ins go (rolld: roll apps' `access.sso`); none: there are none.
     visit_gate: std::sync::RwLock<Option<Arc<dyn oauth::VisitGate>>>,
-    /// How long a node's reseal heartbeat counts it as live (`reseal.rs`).
-    reseal_live_ms: std::sync::atomic::AtomicI64,
+    /// This node's reseal heartbeat (`reseal.rs`), while accounts runs.
+    reseal_heartbeat: std::sync::OnceLock<roll_keyring::reseal::Heartbeat>,
 }
 
 impl Accounts {
@@ -673,7 +673,12 @@ impl Accounts {
         }
         let doh = std::env::var("ROLL_ACCOUNTS_DOH").ok().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| "https://cloudflare-dns.com/dns-query".into());
         let txt: Arc<dyn sso::TxtLookup> = Arc::new(sso::Doh { client: sso_http.clone(), url: doh });
-        Ok(Accounts { db, config, mailer, http, sso_http, sso_discovery: Default::default(), txt: std::sync::RwLock::new(txt), audit: Default::default(), owners, on_deleted: Default::default(), on_offboarded: Default::default(), on_sso_ended: Default::default(), sso_grant_locks: Default::default(), sudo_ms: std::sync::atomic::AtomicI64::new(sudo::SUDO_MS), offboarding_claim_ms: std::sync::atomic::AtomicI64::new(offboarding::CLAIM_MS), ssh_pruned: Default::default(), ssh_unverified_until: std::sync::atomic::AtomicI64::new(ssh_keys::UNVERIFIED_UNTIL_MS), directory: Default::default(), visit_gate: Default::default(), reseal_live_ms: std::sync::atomic::AtomicI64::new(roll_keyring::reseal::LIVE_MS) })
+        let accounts = Accounts { db, config, mailer, http, sso_http, sso_discovery: Default::default(), txt: std::sync::RwLock::new(txt), audit: Default::default(), owners, on_deleted: Default::default(), on_offboarded: Default::default(), on_sso_ended: Default::default(), sso_grant_locks: Default::default(), sudo_ms: std::sync::atomic::AtomicI64::new(sudo::SUDO_MS), offboarding_claim_ms: std::sync::atomic::AtomicI64::new(offboarding::CLAIM_MS), ssh_pruned: Default::default(), ssh_unverified_until: std::sync::atomic::AtomicI64::new(ssh_keys::UNVERIFIED_UNTIL_MS), directory: Default::default(), visit_gate: Default::default(), reseal_heartbeat: Default::default() };
+        // Every node says which key it seals with, rotating or not.
+        if let Some(h) = accounts.start_heartbeat() {
+            let _ = accounts.reseal_heartbeat.set(h);
+        }
+        Ok(accounts)
     }
 
     /// Where SSO domains' TXT records are read (tests answer from a table).

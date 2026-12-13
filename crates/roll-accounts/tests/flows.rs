@@ -637,9 +637,11 @@ async fn a_rotated_key_reseals_seeds_and_sso_secrets_so_the_previous_key_can_go(
     assert_eq!(reseal(&env).await["resealed"], "all", "one key: nothing to reseal");
     assert!(env.call(&mut Browser::default(), Method::GET, "/v1/accounts", None).await.json.get("reseal").is_none(), "only an admin sees it");
 
-    // Rotated: the new key seals, the old one still opens, and the sweep moves what it sealed.
+    // Rotated: the new key seals, the old one still opens, and the sweep moves what it sealed (the
+    // process on the old key stopped a while ago).
     let Env { _dir: dir, .. } = env;
     let rotated = Env::on(dir, keys(new, Some(old))).await;
+    rotated.accounts.backdate_reseal_heartbeats().unwrap();
     assert_eq!(reseal(&rotated).await["resealed"], 0, "not yet");
     while rotated.accounts.reseal_page().unwrap() {}
     let r = reseal(&rotated).await;
@@ -652,13 +654,11 @@ async fn a_rotated_key_reseals_seeds_and_sso_secrets_so_the_previous_key_can_go(
     let Env { _dir: dir, .. } = rotated;
     let unmoved = Env::on(dir, roll_keyring::DeploymentKeys::new(z(old), None, Some(z(new))).unwrap()).await;
     let grace = enrol_totp(&unmoved, "grace@example.com", step).await;
-    unmoved.accounts.reseal_heartbeat("unmoved").unwrap();
     let Env { _dir: dir, .. } = unmoved;
     let last = Env::on(dir, keys(new, Some(old))).await;
-    last.accounts.set_reseal_live_ms(1500);
     assert_ne!(reseal(&last).await["resealed"], "all", "the unmoved node may still be sealing with the old key");
     assert!(!last.accounts.reseal_page().unwrap(), "no pass while it may be live");
-    tokio::time::sleep(Duration::from_millis(1600)).await;
+    last.accounts.backdate_reseal_heartbeats().unwrap();
     while last.accounts.reseal_page().unwrap() {}
     let r = reseal(&last).await;
     assert_eq!((&r["resealed"], &r["unopened"]), (&json!("all"), &json!(0)), "{r}");
@@ -666,7 +666,6 @@ async fn a_rotated_key_reseals_seeds_and_sso_secrets_so_the_previous_key_can_go(
     // The old key gone: Ada's and Grace's authenticators and the provider's client secret still work.
     let Env { _dir: dir, .. } = last;
     let after = Env::on(dir, keys(new, None)).await;
-    after.accounts.set_reseal_live_ms(1500);
     let mut b = Browser::default();
     assert_eq!(after.email_sign_in(&mut b, "ada@example.com", None).await.json["status"], "mfa_required");
     let a = after.call(&mut b, Method::POST, "/v1/accounts/signin/totp", Some(json!({ "code": code(step + 1) }))).await;
@@ -677,32 +676,31 @@ async fn a_rotated_key_reseals_seeds_and_sso_secrets_so_the_previous_key_can_go(
     assert_eq!(reseal(&after).await["resealed"], "all");
 }
 
-/// A blue/green rotation (docs/secrets.md, "Key rotation"): new nodes on the new key start while
-/// the old ones, on the old key and with no next key, keep serving until they drain. What an old
-/// node seals after the new nodes' pass finished is under the old key, so "all" waits until no old
-/// node can be live, and for a pass that starts after; then the old key can go.
+/// A blue/green rotation, as roll cloud's deploy rolls ECS (`MinimumHealthyPercent` 100): new
+/// tasks on the new key start and become healthy while the old ones, on the old key with no next
+/// key, keep serving; only then do the old ones stop. What an old task seals after the new tasks'
+/// pass is under the old key, so "all" waits until no old task can be live, and for a pass that
+/// starts after; then the old key can go (docs/secrets.md, "Key rotation").
 #[tokio::test]
 async fn a_blue_green_rotation_waits_for_the_old_nodes_before_all() {
     let (old, new) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
     let z = |k: &str| zeroize::Zeroizing::new(k.to_string());
     let step = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 / roll_auth::totp::STEP_S;
+    // The old task serves; a new one starts beside it and finishes a pass.
     let blue = Env::new().await;
     let green = Env::on(blue._dir.clone(), roll_keyring::DeploymentKeys::new(z(new), Some(z(old)), None).unwrap()).await;
-    green.accounts.set_reseal_live_ms(1500);
-    blue.accounts.reseal_heartbeat("blue").unwrap();
-    green.accounts.reseal_heartbeat("green").unwrap();
     while green.accounts.reseal_page().unwrap() {}
 
-    // Blue still serves: Ada's seed is sealed with the old key after the pass.
+    // The old task still serves (its heartbeat says the old key): Ada's seed is sealed with it.
     let ada = enrol_totp(&blue, "ada@example.com", step).await;
-    blue.accounts.reseal_heartbeat("blue").unwrap();
-    assert_ne!(reseal(&green).await["resealed"], "all", "blue may still be sealing with the old key");
-    assert!(!green.accounts.reseal_page().unwrap(), "no pass while blue may be live");
+    assert_ne!(reseal(&green).await["resealed"], "all", "the old task may still be sealing with the old key");
+    assert!(!green.accounts.reseal_page().unwrap(), "no pass while it may be live");
 
-    // Blue drained: once it can't be live, a new pass moves Ada's seed, and the old key can go.
+    // The old task stops, and its heartbeat ages past the window: a new pass moves Ada's seed, and
+    // the old key can go.
     let dir = blue._dir.clone();
     drop(blue);
-    tokio::time::sleep(Duration::from_millis(1600)).await;
+    green.accounts.backdate_reseal_heartbeats().unwrap();
     while green.accounts.reseal_page().unwrap() {}
     let r = reseal(&green).await;
     assert_eq!((&r["resealed"], &r["unopened"]), (&json!("all"), &json!(0)), "{r}");

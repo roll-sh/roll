@@ -1167,8 +1167,11 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   key, until they drain) seal new values with it, which a pass that already started never sees.
   So every node, rotating or not and roll code's singleton or not, writes a heartbeat each minute
   saying which key it seals with (`<product>:reseal:node:<random id>` in the product's cursor
-  table), and a node counts as live for 5 minutes after its last one (`LIVE_MS`: five ticks; it
-  may seal until then). `"all"` needs a finished pass, every value opened, that started after
+  table), and a node counts as live for 5 minutes after its last one (`LIVE_MS`: five beats; it
+  may seal until then). The heartbeat is roll-keyring's (`roll_keyring::reseal::Heartbeat`, its
+  own thread): each product starts it unconditionally where it builds its sealer (roll apps'
+  store, roll accounts, roll code's open) and keeps it while it runs, and the sweep refuses to
+  page in a process where none runs, so a product can't leave it out. `"all"` needs a finished pass, every value opened, that started after
   every node on another key stopped being live; a finished pass that started earlier waits while
   such a node is live, then runs again. After the last old node stops, `"all"` comes a little
   over 5 minutes later (the window, then a pass). Only nodes that write heartbeats are seen:

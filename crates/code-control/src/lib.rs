@@ -602,6 +602,8 @@ pub struct Code {
     pub(crate) review_configs: Mutex<HashMap<String, Arc<review::ReviewConfig>>>,
     /// What review rules need to know about a change's diff, per (repo, merge base, head).
     pub(crate) review_facts: Cache<(String, review::MergeBase, ChangesetId), Arc<review::rules::Facts>>,
+    /// This node's reseal heartbeat (`reseal.rs`), while it runs.
+    _reseal_heartbeat: Option<roll_keyring::reseal::Heartbeat>,
     /// The secrets a change's added lines hold, per (repo, head), with the merge base they were
     /// found from (`leaks.rs`).
     pub(crate) leak_facts: Cache<(String, ChangesetId), (Option<ChangesetId>, secret_leaks::Leaks)>,
@@ -721,6 +723,8 @@ impl Code {
         let (events, _) = broadcast::channel(4096);
         let ai = ai::Ai::new(&config);
         kept::seal_at_rest(&db, ai.sealer.as_ref())?;
+        // Every node says which key it seals with, rotating or not.
+        let reseal_heartbeat = reseal::start_heartbeat(&db, ai.sealer.as_ref());
         let git_budget = code_git::ServerConfig {
             memory_budget_bytes: config.git_memory_budget_bytes,
             max_request_memory_bytes: config.git_max_request_memory_bytes,
@@ -761,6 +765,7 @@ impl Code {
             objects: objects.clone(),
             review_configs: Mutex::new(HashMap::new()),
             review_facts: Cache::new(16_384),
+            _reseal_heartbeat: reseal_heartbeat,
             leak_facts: Cache::new(16_384),
             env_facts: Cache::new(16_384),
             validity_facts: Arc::new(Cache::new(16_384)),

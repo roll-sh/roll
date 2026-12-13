@@ -13,12 +13,12 @@
 //! writes is a compare-and-swap, so nothing about who owns an owner's agents or a repo matters:
 //! like the other sweeps across every owner, one node runs it at a time (the cluster singleton
 //! `reseal`), a few pages a minute ([`Code::start_reseal`]). On one node that's this one. Every
-//! node writes the sweep's heartbeat each minute, holding the singleton or not (roll-keyring's
-//! "Nodes still on the old key").
+//! node keeps the sweep's heartbeat from when it opens, holding the singleton or not
+//! ([`start_heartbeat`]; roll-keyring's "Nodes still on the old key").
 
 use crate::{Code, Result};
 use code_review::secret::Sealer;
-use roll_keyring::reseal::{Column, Status, Sweep};
+use roll_keyring::reseal::{Column, Heartbeat, Status, Sweep};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -63,7 +63,14 @@ const COLUMNS: &[Column<()>] = &[
 ];
 
 fn sweep(sealer: &Sealer) -> Sweep<'_, Sealer> {
-    Sweep { sealer, columns: COLUMNS, table: "reseal_cursors", prefix: "code:reseal", live_ms: roll_keyring::reseal::LIVE_MS }
+    Sweep { sealer, columns: COLUMNS, table: "reseal_cursors", prefix: "code:reseal" }
+}
+
+/// This node's heartbeat, which says which key it seals with: started where the sealer is, on
+/// every node, holding the singleton or not (roll-keyring's "Nodes still on the old key"). None
+/// without a deployment key.
+pub(crate) fn start_heartbeat(db: &crate::db::Db, sealer: Option<&Sealer>) -> Option<Heartbeat> {
+    Some(Heartbeat::start(db.sql().clone(), "reseal_cursors", "code:reseal", sealer?))
 }
 
 impl Code {
@@ -71,15 +78,13 @@ impl Code {
     pub fn resealed(&self) -> Result<Option<Status>> {
         let Some(sealer) = self.ai.sealer.as_ref() else { return Ok(None) };
         let now = self.db.sql().now_ms()?;
-        Ok(Some(self.db.sql().read(|c| sweep(sealer).status(c, now))?))
+        Ok(Some(self.db.sql().read(|c| sweep(sealer).status_at(c, now))?))
     }
 
-    /// This node's heartbeat (`node`: random per process), which says which key it seals with:
-    /// every node, each minute, whoever holds the singleton ([`Code::start_reseal`]).
-    pub fn reseal_heartbeat(&self, node: &str) -> Result<()> {
-        let Some(sealer) = self.ai.sealer.as_ref() else { return Ok(()) };
-        let now = self.db.sql().now_ms()?;
-        Ok(self.db.sql().write(|c| sweep(sealer).heartbeat(c, node, now))?)
+    /// Tests: every node's heartbeat as if it stopped a window ago.
+    #[doc(hidden)]
+    pub fn backdate_reseal_heartbeats(&self) -> Result<()> {
+        Ok(self.db.sql().write(|c| roll_keyring::reseal::backdate_heartbeats(c, "reseal_cursors", "code:reseal"))?)
     }
 
     /// One page of the reseal: `false` once a pass under the current key is finished (or none is
@@ -91,24 +96,21 @@ impl Code {
         Ok(self.db.sql().write(|c| sweep(sealer).page(c, now))?)
     }
 
-    /// Each minute on every node: its heartbeat; then, on the node that holds the `reseal`
-    /// singleton, a few pages while a rotation leaves values under another key.
+    /// The reseal, a few pages a minute on the node that holds the `reseal` singleton, while a
+    /// rotation leaves values under another key (a pass waiting for nodes on the old key picks up
+    /// again once they're gone).
     pub fn start_reseal(&self) {
+        use roll_keyring::Resealer as _;
         let (Some(me), Ok(rt)) = (self.me.upgrade(), tokio::runtime::Handle::try_current()) else { return };
-        if self.ai.sealer.is_none() {
+        if !self.ai.sealer.as_ref().is_some_and(|s| s.rotating()) {
             return;
         }
-        let node = hex::encode(roll_crypto::random_array::<8>());
         let weak = Arc::downgrade(&me);
         drop(me);
         rt.spawn(async move {
             loop {
                 let Some(code) = weak.upgrade() else { return };
-                let node = node.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    if let Err(e) = code.reseal_heartbeat(&node) {
-                        tracing::warn!(error = %e, "roll code: the reseal's heartbeat");
-                    }
                     if !code.singleton(SINGLETON) {
                         return;
                     }

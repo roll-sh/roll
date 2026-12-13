@@ -12,7 +12,7 @@
 //! an older key opens, no next key is set).
 
 use super::*;
-use roll_keyring::reseal::{Column, Status, Sweep};
+use roll_keyring::reseal::{Column, Heartbeat, Status, Sweep};
 
 /// What [`Store::resealed`] says of the current key.
 pub type Resealed = Status;
@@ -78,28 +78,27 @@ impl roll_keyring::Resealer for Sealer {
     }
 }
 
-/// This process's node id for the reseal's heartbeats: random per process.
-fn node() -> &'static str {
-    static NODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    NODE.get_or_init(|| hex::encode(roll_crypto::random_array::<8>()))
-}
-
 impl Store {
     fn sweep(&self) -> Sweep<'_, Sealer> {
-        Sweep { sealer: &self.sealer, columns: COLUMNS, table: "state", prefix: "apps:reseal", live_ms: roll_keyring::reseal::LIVE_MS }
+        Sweep { sealer: &self.sealer, columns: COLUMNS, table: "state", prefix: "apps:reseal" }
+    }
+
+    /// This node's heartbeat, which says which key it seals with: started with the store, on
+    /// every node, rotating or not (roll-keyring's "Nodes still on the old key").
+    pub(crate) fn start_heartbeat(db: &Db, sealer: &Sealer) -> Heartbeat {
+        Heartbeat::start(db.clone(), "state", "apps:reseal", sealer)
+    }
+
+    /// Tests: every node's heartbeat as if it stopped a window ago.
+    #[doc(hidden)]
+    pub fn backdate_reseal_heartbeats(&self) -> Result<()> {
+        self.write(|c| Ok(roll_keyring::reseal::backdate_heartbeats(c, "state", "apps:reseal")?))
     }
 
     /// The reseal's state under the current key.
     pub fn resealed(&self) -> Result<Resealed> {
         let now = self.db.now_ms()?;
-        Ok(self.db.read(|c| self.sweep().status(c, now))?)
-    }
-
-    /// This node's heartbeat, which says which key it seals with: every node, each minute
-    /// (`deploy.rs`'s tick), rotating or not.
-    pub fn reseal_heartbeat(&self) -> Result<()> {
-        let now = self.db.now_ms()?;
-        self.write(|c| Ok(self.sweep().heartbeat(c, node(), now)?))
+        Ok(self.db.read(|c| self.sweep().status_at(c, now))?)
     }
 
     /// One page of the reseal: `false` once a pass under the current key is finished (or none

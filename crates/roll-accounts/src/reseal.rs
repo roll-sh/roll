@@ -8,7 +8,7 @@
 
 use crate::twofactor::Sealer;
 use crate::{Accounts, Result};
-use roll_keyring::reseal::{Column, Status, Sweep};
+use roll_keyring::reseal::{Column, Heartbeat, Status, Sweep};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -73,30 +73,29 @@ impl Accounts {
         Some(Sealers { totp: self.sealer().ok()?, sso: self.sso_sealer().ok()?, grant: self.sso_grant_sealer().ok()? })
     }
 
-    fn sweep<'a>(&self, s: &'a Sealers) -> Sweep<'a, Sealers> {
-        let live_ms = self.reseal_live_ms.load(std::sync::atomic::Ordering::Relaxed);
-        Sweep { sealer: s, columns: COLUMNS, table: "reseal_cursors", prefix: "accounts:reseal", live_ms }
+    fn sweep<'a>(s: &'a Sealers) -> Sweep<'a, Sealers> {
+        Sweep { sealer: s, columns: COLUMNS, table: "reseal_cursors", prefix: "accounts:reseal" }
     }
 
-    /// Tests: how long a node's heartbeat counts it as live ([`roll_keyring::reseal::LIVE_MS`]).
+    /// This node's heartbeat, which says which key it seals with: started where the sealers are,
+    /// on every node, rotating or not, and kept while accounts runs (roll-keyring's "Nodes still
+    /// on the old key"). None without a deployment key.
+    pub(crate) fn start_heartbeat(&self) -> Option<Heartbeat> {
+        let s = self.sealers()?;
+        Some(Heartbeat::start(self.db.clone(), "reseal_cursors", "accounts:reseal", &s))
+    }
+
+    /// Tests: every node's heartbeat as if it stopped a window ago.
     #[doc(hidden)]
-    pub fn set_reseal_live_ms(&self, ms: i64) {
-        self.reseal_live_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
+    pub fn backdate_reseal_heartbeats(&self) -> Result<()> {
+        Ok(self.db.write(|c| roll_keyring::reseal::backdate_heartbeats(c, "reseal_cursors", "accounts:reseal"))?)
     }
 
     /// The reseal under the current deployment key; none without one.
     pub fn resealed(&self) -> Result<Option<Status>> {
         let Some(s) = self.sealers() else { return Ok(None) };
         let now = self.db.now_ms()?;
-        Ok(Some(self.db.read(|c| self.sweep(&s).status(c, now))?))
-    }
-
-    /// This node's heartbeat (`node`: random per process), which says which key it seals with:
-    /// every node, each minute ([`Accounts::start_reseal`]).
-    pub fn reseal_heartbeat(&self, node: &str) -> Result<()> {
-        let Some(s) = self.sealers() else { return Ok(()) };
-        let now = self.db.now_ms()?;
-        Ok(self.db.write(|c| self.sweep(&s).heartbeat(c, node, now))?)
+        Ok(Some(self.db.read(|c| Accounts::sweep(&s).status_at(c, now))?))
     }
 
     /// One page of the reseal: `false` once a pass under the current key is finished (or none is
@@ -105,25 +104,20 @@ impl Accounts {
     pub fn reseal_page(&self) -> Result<bool> {
         let Some(s) = self.sealers().filter(|s| s.totp.rotating()) else { return Ok(false) };
         let now = self.db.now_ms()?;
-        Ok(self.db.write(|c| self.sweep(&s).page(c, now))?)
+        Ok(self.db.write(|c| Accounts::sweep(&s).page(c, now))?)
     }
 
-    /// Each minute on every node: its heartbeat, then a few pages while a rotation leaves values
-    /// under another key.
+    /// The reseal, a few pages a minute while a rotation leaves values under another key (a pass
+    /// waiting for nodes on the old key picks up again once they're gone).
     pub fn start_reseal(self: &Arc<Self>) {
-        if self.sealers().is_none() {
+        if !self.sealers().is_some_and(|s| s.totp.rotating()) {
             return;
         }
-        let node = hex::encode(crate::random::<8>());
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
                 let Some(a) = weak.upgrade() else { return };
-                let node = node.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    if let Err(e) = a.reseal_heartbeat(&node) {
-                        tracing::warn!(error = %e, "accounts: the reseal's heartbeat");
-                    }
                     for _ in 0..8 {
                         match a.reseal_page() {
                             Ok(true) => {}
