@@ -21,6 +21,8 @@ function why(i: InboxItem) {
   if (i.reason === "failed") return "A check failed on your pull request";
   if (i.reason === "mention") return `${who} mentioned you`;
   if (i.reason === "assigned") return `${who} assigned it to you`;
+  if (i.reason === "review_requested") return `${who} asked for your review`;
+  if (i.reason === "reviewed") return `${who} reviewed your pull request`;
   return `${who} replied`;
 }
 
@@ -30,7 +32,8 @@ const REASONS = [
   ["mention", "Mentions"],
   ["reply", "Replies"],
   ["assigned", "Assigned"],
-  ["landed,closed,failed", "Your pull requests"],
+  ["review_requested", "Review requests"],
+  ["reviewed,landed,closed,failed", "Your pull requests"],
 ] as const;
 
 /**
