@@ -75,7 +75,7 @@ describe("CodeLines: the blame gutter", () => {
     expect(links.map((a) => a.getAttribute("href"))).toEqual([
       "/acme/web/changeset/cs_aaaaaaaaaaaaaaaa",
       "/acme/web/changeset/cs_bbbbbbbbbbbbbbbb",
-      "/acme/web/blob/cs_parent/src/app.ts?blame=1",
+      "/acme/web/blob/cs_parent/src/app.ts?blame=1#L3",
       "/acme/web/changeset/cs_aaaaaaaaaaaaaaaa",
     ]);
     expect(links[1]).toHaveAttribute("title", "Tune gamma\ngrace · cs_bbbbbbbbbbbb");

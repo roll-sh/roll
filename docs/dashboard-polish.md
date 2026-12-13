@@ -1959,24 +1959,28 @@ to three dots had taken the interdiff (two dots) from MCP's `compare` and review
   branch, says an ambiguous prefix in place, and offers the other way round when head has nothing.
   A tag on the branches page links what landed since it (its full name where a branch shares it).
 
+## Browsing, the eighteenth review's fixes (#2687)
+
+- `?blame=1` opens a file in its code view, where blame is: a shared link to a markdown file's blame
+  and "Blame before" on one opened the preview, which has none. "Blame before" keeps the reader's
+  place (`#L` of the run) and isn't followed by crawlers.
+- The finder's `path:40` onto the file already open selects line 40: the selection follows the
+  router's address, not only a load or a typed hash (the router's hash is ahead of
+  `window.location` when it moves). A line past the end is the last line.
+- `b` and `y` with lines selected no longer scroll back to them.
+- The finder takes what people paste: `path:12:5` (the column dropped), `path:12:` (grep -n),
+  `path#L12-L20`.
+- Escape from Go to line gives the keyboard back to where it was.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
    harmful first:
-   - `?blame=1` on a markdown file opens its preview, which has no blame (a shared link, and every
-     "Blame before" on a `.md`); the Preview and Code switch drops the other parameters.
-   - The finder's `path:40` onto the file already open puts `#L40` in the address and selects
-     nothing (the selection reads the hash only on load and `hashchange`).
-   - `b` (and `y`) with lines selected scroll the page back to them (the router scrolls to a hash
-     unless told not to: `hashScrollIntoView: false`).
-   - The finder takes `path:12` but not what people paste: `path:12:5`, `path:12:` (grep -n),
-     `path#L12`.
-   - Blame's way back ends at a rename (`before` is null where the file had another name), leads to
-     a "binary" page when the older file was, and drops the reader's place (`#L` of the run).
-   - Go to line has no button (touch, discoverability); Escape leaves the keyboard on the page
-     rather than the line it was on; a line past the end selects nothing, unsaid.
+   - Blame's way back ends at a rename (`before` is null where the file had another name) and leads
+     to a "binary" page when the older file was.
+   - Go to line has no button (touch, discoverability).
    - Compare: no ahead and behind; no "Open a change" from a branch's compare; no `.diff` link (the
      API has `?format=diff`); no way in from a changeset or a release ("since the previous tag");
      the list is first-parent only (a merge of 40 reads as one).
