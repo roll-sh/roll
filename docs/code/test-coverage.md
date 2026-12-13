@@ -2932,6 +2932,8 @@ Every provider URL goes to one mock; no test reaches a real provider.
   runs only in `release-cli.yml`'s `windows-check`, on pull requests that touch roll-cli.
 - **The CLI release workflow** (`.github/workflows/release-cli.yml`) runs only on a `cli-v*` tag;
   its builds are smoke-tested in the workflow itself (`roll --version`, `roll agent --help`), and
-  the install script is tested against a local release by `pnpm test:agents`.
+  the install script is tested against a local release by `pnpm test:agents`. Its last job,
+  `release-images.yml` (the container images), runs the `roll` image read-only as two users
+  before pushing anything.
 - **Share pages in a browser**: the replay is tested in jsdom (`share.test.tsx`) and the page and
   preview image over HTTP (`pnpm test:agents`); how it looks was checked by hand.

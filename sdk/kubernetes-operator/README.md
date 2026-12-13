@@ -158,6 +158,14 @@ annotation and rule: docs/secrets.md, "A Kubernetes injector".
 It's a mode of the operator rather than a module of its own because it shares the operator's
 Kubernetes client, image and release, and needs nothing from roll's Go client.
 
+## Images
+
+Each `cli-v*` release pushes `ghcr.io/roll-sh/roll-secrets-operator` (this directory's
+`Dockerfile`, built from `sdk/`: `docker build -f kubernetes-operator/Dockerfile .`) and the
+sidecar's `ghcr.io/roll-sh/roll` (the release's own `roll`), for linux/amd64 and linux/arm64,
+tagged with its version and `latest` (`.github/workflows/release-images.yml`). The charts default to
+their `appVersion`'s images.
+
 Tests: `go test ./...` (a fake Kubernetes API and a fake rolld; the injector's AdmissionReview
 fixtures are in `testdata/`, and `ROLL_FIXTURES=write go test -run TestInjector` rewrites the
 expected patch after a deliberate change).
