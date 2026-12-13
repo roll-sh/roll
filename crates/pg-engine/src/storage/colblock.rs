@@ -193,6 +193,71 @@ fn varint_at(o: &mut [u8], p: &mut usize, mut v: u64) {
     *p += 1;
 }
 
+/// Where `ColDir::col_write` and `ColDir::header` put a row's bytes: into a buffer (`Write`,
+/// `rows_into`'s rows), or compared with the rows a section was made from (`Same`, the
+/// encoder's check). One writer for both: the check reads the section as readers do.
+trait Sink {
+    /// Byte `b` at `p` of row `r` (`r`: the row's number in the block; `Write` doesn't use it).
+    fn put(&mut self, r: usize, p: &mut usize, b: u8);
+    /// `s` at `p` of row `r`.
+    fn put_all(&mut self, r: usize, p: &mut usize, s: &[u8]);
+    /// `v` as `put_varint` writes it, at `p` of row `r`.
+    fn varint(&mut self, r: usize, p: &mut usize, v: u64);
+}
+
+/// `Sink` into a buffer sized for the rows (`rows_into`: each row's place in it known).
+struct Write<'a>(&'a mut [u8]);
+
+impl Sink for Write<'_> {
+    #[inline(always)]
+    fn put(&mut self, _: usize, p: &mut usize, b: u8) {
+        self.0[*p] = b;
+        *p += 1;
+    }
+
+    #[inline(always)]
+    fn put_all(&mut self, _: usize, p: &mut usize, s: &[u8]) {
+        self.0[*p..*p + s.len()].copy_from_slice(s);
+        *p += s.len();
+    }
+
+    #[inline(always)]
+    fn varint(&mut self, _: usize, p: &mut usize, v: u64) {
+        varint_at(self.0, p, v)
+    }
+}
+
+/// `Sink` comparing each byte with the one at its place in its row of `rows` (the rows a
+/// section was made from, by their numbers in the block): `same` false from the first byte that
+/// differs or falls past its row. Each row's place at the end must then be its length.
+struct Same<'a, 'b> {
+    rows: &'a [&'b [u8]],
+    same: bool,
+}
+
+impl Sink for Same<'_, '_> {
+    #[inline(always)]
+    fn put(&mut self, r: usize, p: &mut usize, b: u8) {
+        self.same &= self.rows[r].get(*p) == Some(&b);
+        *p += 1;
+    }
+
+    #[inline(always)]
+    fn put_all(&mut self, r: usize, p: &mut usize, s: &[u8]) {
+        self.same &= self.rows[r].get(*p..*p + s.len()) == Some(s);
+        *p += s.len();
+    }
+
+    #[inline(always)]
+    fn varint(&mut self, r: usize, p: &mut usize, mut v: u64) {
+        while v >= 0x80 {
+            self.put(r, p, v as u8 | 0x80);
+            v >>= 7;
+        }
+        self.put(r, p, v as u8);
+    }
+}
+
 /// The bytes of a numeric's unscaled value `x` as a row stores it: its shortest two's
 /// complement form (`i128_signed_le`).
 #[inline(always)]
@@ -410,7 +475,7 @@ pub fn encode_lens(vals: &[u8], lens: &[u32], keys: &[u8], kends: &[u32], vbase:
         o += *l as usize;
     }
     let ks: Vec<&[u8]> = kends.iter().scan(0usize, |a, &e| Some(&keys[std::mem::replace(a, e as usize)..e as usize])).collect();
-    encode_with(&rows, &ks, Some(&vals[..o]), vbase, out)
+    encode_with(&rows, &ks, vbase, out)
 }
 
 /// The rows (`rows`, each a stored row's bytes) as a column section appended to `out` (the block's
@@ -422,20 +487,20 @@ pub fn encode(rows: &[&[u8]], vbase: usize, out: &mut Vec<u8>) -> bool {
 /// `encode`, with the rows' keys (`keys`, ascending, one a row; empty: none) as a key column
 /// when they are of its form.
 pub fn encode_keyed(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) -> bool {
-    encode_with(rows, keys, None, vbase, out)
+    encode_with(rows, keys, vbase, out)
 }
 
-/// `encode_keyed`; `whole`: the rows one after another (`encode_lens`'), compared at once.
-fn encode_with(rows: &[&[u8]], keys: &[&[u8]], whole: Option<&[u8]>, vbase: usize, out: &mut Vec<u8>) -> bool {
+/// `encode_keyed` (`encode_lens`' too).
+fn encode_with(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) -> bool {
     let start = out.len();
-    let ok = encode_in(rows, keys, whole, vbase, out);
+    let ok = encode_in(rows, keys, vbase, out);
     if !ok {
         out.truncate(start);
     }
     ok
 }
 
-fn encode_in(rows: &[&[u8]], keys: &[&[u8]], whole: Option<&[u8]>, vbase: usize, out: &mut Vec<u8>) -> bool {
+fn encode_in(rows: &[&[u8]], keys: &[&[u8]], vbase: usize, out: &mut Vec<u8>) -> bool {
     let Some(s) = split(rows) else { return false };
     let n = rows.len();
     let vlen: usize = rows.iter().map(|r| r.len()).sum();
@@ -651,32 +716,22 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], whole: Option<&[u8]>, vbase: usize,
     out.extend_from_slice(&pay);
     out.extend_from_slice(&[0; 8]);
     out.extend_from_slice(&(vbase as u32).to_le_bytes());
-    // (Checked: every row made back from the section is the row it was, all of them a column
-    // at a time (`rows_into`), and every key the key column's at its row, the keys ascending
+    #[cfg(test)]
+    if let Some(c) = CORRUPT.with(|x| x.get()) {
+        corrupt(out, vbase, c);
+    }
+    // (Checked: every row made back from the section is the row it was, every byte of it
+    // compared where `rows_into` would write it, through `rows_into`'s own writers
+    // (`ColDir::rows_are`), and every key the key column's at its row, the keys ascending
     // there: so a seek finds each where it is.)
     let Some(d) = ColDir::parse(out, vbase, out.len()) else { return false };
     let same = CHECK.with(|c| {
-        // (The row numbers, the rows made and their ends: kept from block to block.)
-        let (all, buf, ends) = &mut *c.borrow_mut();
+        // (The row numbers and each row's place: kept from block to block.)
+        let (all, at) = &mut *c.borrow_mut();
         if all.len() < n {
             all.extend(all.len() as u32..n as u32);
         }
-        buf.clear();
-        ends.clear();
-        buf.reserve(vlen + n * 8);
-        d.rows_into(out, &all[..n], None, buf, ends);
-        let mut e = 0;
-        let same = ends.iter().zip(rows).all(|(&x, r)| {
-            e += r.len();
-            x == e
-        }) && match whole {
-            Some(w) => buf[..] == *w,
-            None => rows.iter().zip(std::iter::once(0).chain(ends.iter().copied())).all(|(r, a)| buf[a..a + r.len()] == **r),
-        };
-        if buf.capacity() > CHECK_KEEP {
-            *buf = Vec::new();
-        }
-        same
+        d.rows_are(out, rows, &all[..n], at)
     });
     if !same {
         return false;
@@ -692,12 +747,50 @@ thread_local! {
     static ROW: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// A block's buffer the encoder's check keeps between blocks, at most.
-const CHECK_KEEP: usize = 1 << 20;
-
 thread_local! {
-    /// The encoder's check's buffers (`encode_in`).
-    static CHECK: std::cell::RefCell<(Vec<u32>, Vec<u8>, Vec<usize>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+    /// The encoder's check's buffers (`encode_in`): the row numbers, each row's place.
+    static CHECK: std::cell::RefCell<(Vec<u32>, Vec<usize>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// (Tests: the column whose first value not NULL `encode_in` changes after writing the
+    /// section and before checking it, as an encoder's mistake there would: the check must
+    /// refuse the section.)
+    static CORRUPT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// (Tests, `CORRUPT`: a bit of column `c`'s first value not NULL flipped, where the column keeps
+/// it: its bytes, its string's or its dictionary entry's first byte. A column of NULLs: none.)
+#[cfg(test)]
+fn corrupt(out: &mut [u8], vbase: usize, c: usize) {
+    let d = ColDir::parse(out, vbase, out.len()).expect("a section");
+    let col = &d.cols[c];
+    let x = col.at as usize;
+    let some = |r: usize| !is_null(out, col.nulls, r);
+    let at = match col.kind {
+        Kind::Null => return,
+        Kind::Fixed { w, .. } | Kind::Num { w, .. } => match (0..d.n as usize).find(|&r| some(r)) {
+            Some(r) => x + r * w as usize,
+            None => return,
+        },
+        Kind::Bool => match (0..d.n as usize).find(|&r| some(r)) {
+            Some(r) => x + r,
+            None => return,
+        },
+        Kind::Str { ow, .. } | Kind::Raw { ow } => {
+            let span = |r: usize| (uint(out, x + r * ow as usize, ow) as usize, uint(out, x + (r + 1) * ow as usize, ow) as usize);
+            match (0..d.n as usize).find(|&r| some(r) && span(r).1 > span(r).0) {
+                Some(r) => col.aux as usize + span(r).0,
+                None => return,
+            }
+        }
+        Kind::Dict { .. } => match (0..d.n as usize).find(|&r| some(r) && d.dict_span(out, c, out[x + r]).1 > d.dict_span(out, c, out[x + r]).0) {
+            Some(r) => d.dict_span(out, c, out[x + r]).0,
+            None => return,
+        },
+    };
+    out[at] ^= 1;
 }
 
 impl ColDir {
@@ -1327,29 +1420,20 @@ impl ColDir {
             ends.push(end);
         }
         out.resize(end, 0);
-        let o = &mut out[..];
-        let first = if self.tid { ROW_HEADER_TID } else { ROW_HEADER };
+        let mut o = Write(&mut out[..]);
         for (p, &r) in at.iter_mut().zip(rows) {
-            let r = r as usize;
-            o[*p] = first;
-            *p += 1;
-            varint_at(o, p, self.xmin.get(d, r));
-            if self.tid {
-                varint_at(o, p, self.tb.get(d, r));
-                varint_at(o, p, self.to.get(d, r));
-            }
-            varint_at(o, p, self.ncols as u64);
+            self.header(d, r as usize, &mut o, p);
         }
         let mut c = 0;
         while c < self.ncols as usize {
             match unread(c) {
                 0 => {
-                    self.col_write(d, c, rows, o, &mut at);
+                    self.col_write(d, c, rows, &mut o, &mut at);
                     c += 1;
                 }
                 k => {
                     at.iter_mut().for_each(|p| {
-                        o[*p..*p + k].fill(tag::NULL);
+                        o.0[*p..*p + k].fill(tag::NULL);
                         *p += k;
                     });
                     c += k;
@@ -1357,6 +1441,41 @@ impl ColDir {
             }
         }
         debug_assert!(at.iter().zip(&ends[ends.len() - rows.len()..]).all(|(a, e)| a == e));
+    }
+
+    /// Whether every row of the section, as `rows_into` makes it, is the one of `rows` it was
+    /// made from (`rows`: all of the block's, in order; `all`: their numbers, `0..n`), compared
+    /// byte for byte where `rows_into` would write each, no row made (`Same`). `at`: a buffer.
+    fn rows_are(&self, d: &[u8], rows: &[&[u8]], all: &[u32], at: &mut Vec<usize>) -> bool {
+        if rows.len() != self.n as usize || all.len() != rows.len() {
+            return false;
+        }
+        at.clear();
+        at.resize(rows.len(), 0);
+        let mut s = Same { rows, same: true };
+        for (p, &r) in at.iter_mut().zip(all) {
+            self.header(d, r as usize, &mut s, p);
+        }
+        for c in 0..self.ncols as usize {
+            self.col_write(d, c, all, &mut s, at);
+            if !s.same {
+                return false;
+            }
+        }
+        at.iter().zip(rows).all(|(&p, r)| p == r.len())
+    }
+
+    /// Row `r`'s header as `rows_into` writes it (its first byte, xmin, TID, column count), at
+    /// `p` of `o`.
+    #[inline(always)]
+    fn header(&self, d: &[u8], r: usize, o: &mut impl Sink, p: &mut usize) {
+        o.put(r, p, if self.tid { ROW_HEADER_TID } else { ROW_HEADER });
+        o.varint(r, p, self.xmin.get(d, r));
+        if self.tid {
+            o.varint(r, p, self.tb.get(d, r));
+            o.varint(r, p, self.to.get(d, r));
+        }
+        o.varint(r, p, self.ncols as u64);
     }
 
     /// Row `r` as `rows_into` makes it, onto `out`, with no end pushed: a row taken alone (a
@@ -1450,19 +1569,18 @@ impl ColDir {
         }
     }
 
-    /// `rows_into`'s values of column `c`: each of `rows`' written at its place in `o`
-    /// (`at`, moved past it), as `value` writes it.
-    fn col_write(&self, d: &[u8], c: usize, rows: &[u32], o: &mut [u8], at: &mut [usize]) {
+    /// `rows_into`'s values of column `c`: each of `rows`' put at its place in `o` (`at`, moved
+    /// past it), as `value` writes it. (`rows_are` compares them through the same writers.)
+    fn col_write<S: Sink>(&self, d: &[u8], c: usize, rows: &[u32], o: &mut S, at: &mut [usize]) {
         let col = &self.cols[c];
         let x = col.at as usize;
         // (One loop per layout, its value's writer inlined in it.)
         #[inline(always)]
-        fn each(d: &[u8], nulls: u32, rows: &[u32], o: &mut [u8], at: &mut [usize], f: impl Fn(&mut [u8], &mut usize, usize)) {
+        fn each<S: Sink>(d: &[u8], nulls: u32, rows: &[u32], o: &mut S, at: &mut [usize], f: impl Fn(&mut S, &mut usize, usize)) {
             for (p, &r) in at.iter_mut().zip(rows) {
                 let r = r as usize;
                 if is_null(d, nulls, r) {
-                    o[*p] = tag::NULL;
-                    *p += 1;
+                    o.put(r, p, tag::NULL);
                 } else {
                     f(o, p, r);
                 }
@@ -1471,72 +1589,60 @@ impl ColDir {
         let nl = col.nulls;
         match col.kind {
             Kind::Null => {
-                for p in at.iter_mut() {
-                    o[*p] = tag::NULL;
-                    *p += 1;
+                for (p, &r) in at.iter_mut().zip(rows) {
+                    o.put(r as usize, p, tag::NULL);
                 }
             }
             Kind::Fixed { tag: t, w } => {
                 // (The usual widths' copies of a constant length: a move each, no call.)
                 #[inline(always)]
-                fn fixed<const W: usize>(d: &[u8], nl: u32, rows: &[u32], o: &mut [u8], at: &mut [usize], t: u8, x: usize) {
+                fn fixed<const W: usize, S: Sink>(d: &[u8], nl: u32, rows: &[u32], o: &mut S, at: &mut [usize], t: u8, x: usize) {
                     each(d, nl, rows, o, at, |o, p, r| {
-                        o[*p] = t;
+                        o.put(r, p, t);
                         let v: [u8; W] = d[x + r * W..x + (r + 1) * W].try_into().unwrap();
-                        o[*p + 1..*p + 1 + W].copy_from_slice(&v);
-                        *p += 1 + W;
+                        o.put_all(r, p, &v);
                     })
                 }
                 match w {
-                    2 => fixed::<2>(d, nl, rows, o, at, t, x),
-                    4 => fixed::<4>(d, nl, rows, o, at, t, x),
-                    8 => fixed::<8>(d, nl, rows, o, at, t, x),
+                    2 => fixed::<2, S>(d, nl, rows, o, at, t, x),
+                    4 => fixed::<4, S>(d, nl, rows, o, at, t, x),
+                    8 => fixed::<8, S>(d, nl, rows, o, at, t, x),
                     _ => each(d, nl, rows, o, at, |o, p, r| {
                         let w = w as usize;
-                        o[*p] = t;
-                        o[*p + 1..*p + 1 + w].copy_from_slice(&d[x + r * w..x + (r + 1) * w]);
-                        *p += 1 + w;
+                        o.put(r, p, t);
+                        o.put_all(r, p, &d[x + r * w..x + (r + 1) * w]);
                     }),
                 }
             }
-            Kind::Bool => each(d, nl, rows, o, at, |o, p, r| {
-                o[*p] = d[x + r];
-                *p += 1;
-            }),
+            Kind::Bool => each(d, nl, rows, o, at, |o, p, r| o.put(r, p, d[x + r])),
             Kind::Num { scale, w } => each(d, nl, rows, o, at, |o, p, r| {
                 let v = sint(d, x + r * w as usize, w);
                 let len = num_len(v);
-                o[*p] = tag::NUMERIC;
-                *p += 1;
-                varint_at(o, p, scale as u64);
-                o[*p] = len as u8;
-                for (i, b) in v.to_le_bytes()[..len].iter().enumerate() {
-                    o[*p + 1 + i] = *b;
+                o.put(r, p, tag::NUMERIC);
+                o.varint(r, p, scale as u64);
+                o.put(r, p, len as u8);
+                // (A byte at a time: no copy call for at most 8.)
+                for &b in &v.to_le_bytes()[..len] {
+                    o.put(r, p, b);
                 }
-                *p += 1 + len;
             }),
             Kind::Str { tag: t, ow } => each(d, nl, rows, o, at, |o, p, r| {
                 let (a, b) = (uint(d, x + r * ow as usize, ow) as usize, uint(d, x + (r + 1) * ow as usize, ow) as usize);
-                o[*p] = t;
-                *p += 1;
-                varint_at(o, p, (b - a) as u64);
+                o.put(r, p, t);
+                o.varint(r, p, (b - a) as u64);
                 let y = col.aux as usize;
-                o[*p..*p + b - a].copy_from_slice(&d[y + a..y + b]);
-                *p += b - a;
+                o.put_all(r, p, &d[y + a..y + b]);
             }),
             Kind::Dict { tag: t, .. } => each(d, nl, rows, o, at, |o, p, r| {
                 let (a, b) = self.dict_span(d, c, d[x + r]);
-                o[*p] = t;
-                *p += 1;
-                varint_at(o, p, (b - a) as u64);
-                o[*p..*p + b - a].copy_from_slice(&d[a..b]);
-                *p += b - a;
+                o.put(r, p, t);
+                o.varint(r, p, (b - a) as u64);
+                o.put_all(r, p, &d[a..b]);
             }),
             Kind::Raw { ow } => each(d, nl, rows, o, at, |o, p, r| {
                 let (a, b) = (uint(d, x + r * ow as usize, ow) as usize, uint(d, x + (r + 1) * ow as usize, ow) as usize);
                 let y = col.aux as usize;
-                o[*p..*p + b - a].copy_from_slice(&d[y + a..y + b]);
-                *p += b - a;
+                o.put_all(r, p, &d[y + a..y + b]);
             }),
         }
     }
