@@ -2059,9 +2059,6 @@ on the watchdog's machine, are folded in):
   references for the accounts' secrets through roll's API, `http` and `reporting` email
   attachments, Jira actions, SNS channels and SES accounts;
 - what the reseal after a key rotation leaves ([architecture, "Key rotation"](architecture.md#key-rotation)):
-  - when secrets' heartbeat lands in roll_keyring, switch `catalog: unverified` to the real status
-    (a cluster record counts only if its `at` is later than the newest heartbeat of any node still
-    on an older key), then drop the per-node mark and the start-up forget;
   - a capped cluster woken for its reseal runs its due jobs (watches, ISM, connector syncs) until
     it's put back to sleep: load it with its scheduler held, or skip capped clusters and report
     them;

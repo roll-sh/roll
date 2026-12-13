@@ -1519,16 +1519,16 @@ impl Store {
         (&self.sealer, self.former.as_deref())
     }
 
-    /// Up to `limit` live clusters whose state no load has resealed under key `key` yet
+    /// Up to `limit` live clusters with no record under key `key` made after `counts_after`
     /// (`crate::reseal`), by id after `after`, leaving out those backing off after a failure
     /// until `now`. Their passwords are as their rows keep them: [`Store::reveal_one`] opens one.
-    pub(crate) async fn reseal_pending(&self, key: &str, after: &str, limit: i64, now: i64) -> anyhow::Result<Vec<SearchCluster>> {
+    pub(crate) async fn reseal_pending(&self, key: &str, after: &str, limit: i64, now: i64, counts_after: i64) -> anyhow::Result<Vec<SearchCluster>> {
         let sql = format!(
             "SELECT {READ_COLS} FROM search_clusters c WHERE {LIVE} AND id > ?2 \
-             AND NOT EXISTS (SELECT 1 FROM search_reseal_clusters r WHERE r.cluster_id = c.id AND r.key = ?1) \
+             AND NOT EXISTS (SELECT 1 FROM search_reseal_clusters r WHERE r.cluster_id = c.id AND r.key = ?1 AND r.at > ?5) \
              AND NOT EXISTS (SELECT 1 FROM search_reseal_failures f WHERE f.cluster_id = c.id AND f.key = ?1 AND f.retry_at > ?4) ORDER BY id LIMIT ?3"
         );
-        Ok(self.db.read(|x| x.query(&sql, params![key, after, limit, now], row))?)
+        Ok(self.db.read(|x| x.query(&sql, params![key, after, limit, now, counts_after], row))?)
     }
 
     /// Opens the password of a cluster [`Store::reseal_pending`] listed; an error (naming the

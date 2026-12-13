@@ -329,7 +329,7 @@ impl Search {
     /// in the system database and acknowledgements once writes are in object storage.
     #[allow(clippy::too_many_arguments)]
     /// `open`: the daemon enforces no operator token (one person's own node).
-    pub async fn start(home: &Path, args: &SearchArgs, storage: &StorageConfig, public_host: &str, node: &str, cluster: &Arc<roll_cluster::Cluster>, system_database: Option<&str>, db_connections: usize, public: Option<&crate::edge::Public>, keys: Option<&roll_keyring::DeploymentKeys>, open: bool, fleet_names: &[String], stable_node: bool) -> anyhow::Result<Self> {
+    pub async fn start(home: &Path, args: &SearchArgs, storage: &StorageConfig, public_host: &str, node: &str, cluster: &Arc<roll_cluster::Cluster>, system_database: Option<&str>, db_connections: usize, public: Option<&crate::edge::Public>, keys: Option<&roll_keyring::DeploymentKeys>, open: bool, fleet_names: &[String]) -> anyhow::Result<Self> {
         let mut cfg = SearchConfig::local(home.join("search"));
         let fleet = (cluster.backend_name() != "memory").then(|| cluster.clone());
         cfg.node_name = node.to_string();
@@ -344,8 +344,6 @@ impl Search {
             cfg.sync_objects = true;
             // WAL objects are named by the node: the cluster's node id is unique per process.
             cfg.node_name = cluster.node_id().to_string();
-            // It's random each start unless ROLL_NODE_ID (or --node-id) names the node.
-            cfg.stable_node_name = stable_node;
         }
         cfg.public_host = public_host.to_string();
         cfg.http_port = args.search_http.port();

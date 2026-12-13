@@ -9,9 +9,7 @@
 //!   headers and alert rules' webhook secrets. The pass is roll-keyring's
 //!   ([`roll_keyring::reseal`]: pages of 250, one write each, a cursor per current key in
 //!   `search_reseal` as `search:reseal:<key id>`, each value replaced only while it's still the one
-//!   read). Every node may take a page. The pass can't yet tell whether a node still on an older
-//!   key wrote after it finished, so while rotating the status never says "all" and marks the
-//!   catalog `unverified` (docs/search/README.md, "Next": roll-keyring's heartbeats).
+//!   read). Every node may take a page.
 //! - **Each cluster's state** in object storage: everything a cluster's own APIs seal (watches,
 //!   connector, Fleet and inference secrets, notification channels and secure settings, realms,
 //!   browser keys' signing secrets, connectors' configuration, repositories' credentials;
@@ -27,12 +25,13 @@
 //!   resealed unless something used it meanwhile. A cluster loaded or placed elsewhere is that
 //!   node's to do; one that fails backs off (a minute, doubling, at most an hour).
 //!
-//! A record says a cluster's state holds nothing only another key opens, which stops being true
-//! once a node that isn't rotating (on the old key, or a next key set) may write it: such a node
-//! drops a cluster's records as it loads and unloads it, and a rotating node whose previous run
-//! sealed with another key (or ran a version that kept no such mark) drops every record made
-//! before it started, by the database's clock. That needs a node name that outlives the process
-//! (`ROLL_NODE_ID` on a fleet): without one, a node keeps no mark and forgets nothing at start.
+//! **Nodes still on an older key.** During a rolling or blue/green deploy, nodes not yet replaced
+//! still seal with the old key. Every node, rotating or not, runs roll-keyring's [`Heartbeat`] for
+//! search's cursor table and prefix for as long as it runs ([`start_heartbeat`]), saying which key
+//! it seals with. The catalog's pass counts as done only if it began after the newest heartbeat of
+//! a node on another key plus [`roll_keyring::reseal::LIVE_MS`] (roll-keyring's rule), and a
+//! cluster's record counts only if it was made after that too: while such a node may be live, the
+//! sleeping clusters wait, and once none is, the clusters recorded before are resealed again.
 //!
 //! Only a node that seals with the rotation's new key reseals (`Sealer::rotating`: an older key
 //! opens, no next key is set). A value no key opens is counted as unopened, never an error that
@@ -42,7 +41,7 @@
 use crate::control::Control;
 use crate::store::Store;
 use roll_keyring::Reseal;
-use roll_keyring::reseal::{Column, Status, Sweep};
+use roll_keyring::reseal::{Column, Heartbeat, Status, Sweep};
 use search_es::Cluster;
 use search_es::seal::{Resealed, Sealer};
 use serde_json::{Value, json};
@@ -61,9 +60,9 @@ const CLUSTERS_PER_PAGE: i64 = 250;
 /// A failed cluster's first wait before it's tried again, and the longest (ms).
 const RETRY_FIRST_MS: i64 = 60_000;
 const RETRY_MAX_MS: i64 = 3_600_000;
-/// How often a running node refreshes its mark, and the age past which a mark is a replaced node's.
-const MARK_TOUCH: Duration = Duration::from_secs(3600);
-const MARK_KEPT_MS: i64 = 86_400_000;
+/// Search's cursor table and the prefix of its cursors and heartbeats in it.
+const TABLE: &str = "search_reseal";
+const PREFIX: &str = "search:reseal";
 
 /// How a catalog column's value is sealed.
 #[derive(Clone, Copy)]
@@ -97,7 +96,7 @@ impl<'a> Keys<'a> {
     }
 
     fn sweep(&self) -> Sweep<'_, Keys<'a>> {
-        Sweep { sealer: self, columns: COLUMNS, table: "search_reseal", prefix: "search:reseal" }
+        Sweep { sealer: self, columns: COLUMNS, table: TABLE, prefix: PREFIX }
     }
 
     /// What one sealed value becomes; one in the clear is the store's to seal as it's read.
@@ -156,11 +155,6 @@ impl roll_keyring::Resealer for Keys<'_> {
     }
 }
 
-/// The node's own mark of the key it seals with, in `search_reseal`.
-fn node_mark(node: &str) -> String {
-    format!("search:node-key:{node}")
-}
-
 /// Under the current key: clusters to do, and what the loads that did found.
 pub(crate) struct Counts {
     pending: i64,
@@ -170,11 +164,35 @@ pub(crate) struct Counts {
     unopened: i64,
 }
 
+/// This node's reseal heartbeat (roll-keyring's "Nodes still on the old key"): started where the
+/// store's sealer is, on every node, rotating or not, and held for the node's life.
+pub(crate) fn start_heartbeat(store: &Store) -> Heartbeat {
+    Heartbeat::start(store.db().clone(), TABLE, PREFIX, &Keys::of(store))
+}
+
+/// Records made at or before this (ms) don't count: a node on another key may have written after.
+fn counts_after(live_until: Option<i64>) -> i64 {
+    live_until.unwrap_or(-1)
+}
+
 impl Store {
-    /// The catalog's reseal under the current key.
-    pub fn catalog_resealed(&self) -> anyhow::Result<Status> {
+    /// The catalog's reseal under the current key at `now` (the database's clock), and until when
+    /// a node on another key may still be live (and sealing).
+    pub fn catalog_resealed(&self, now: i64) -> anyhow::Result<(Status, Option<i64>)> {
         let keys = Keys::of(self);
-        Ok(self.db().read(|c| keys.sweep().status(c))?)
+        Ok(self.db().read(|c| Ok::<_, code_sql::Error>((keys.sweep().status_at(c, now)?, keys.sweep().old_keys_live_until(c)?)))?)
+    }
+
+    /// Until when a node on another key may still be live: the newest such heartbeat plus the window.
+    fn old_keys_live_until(&self) -> anyhow::Result<Option<i64>> {
+        let keys = Keys::of(self);
+        Ok(self.db().read(|c| keys.sweep().old_keys_live_until(c))?)
+    }
+
+    /// Tests: every node's reseal heartbeat as if it stopped a window ago.
+    #[doc(hidden)]
+    pub fn backdate_reseal_heartbeats(&self) -> anyhow::Result<()> {
+        Ok(self.db().write(|c| roll_keyring::reseal::backdate_heartbeats(c, TABLE, PREFIX))?)
     }
 
     /// One page of the catalog's reseal: `false` once a pass under the current key is finished
@@ -226,116 +244,63 @@ impl Store {
         Ok(())
     }
 
-    /// Whether cluster `cluster_id` has a record under key `key`.
-    fn has_reseal(&self, cluster_id: &str, key: &str) -> anyhow::Result<bool> {
-        let n: i64 = self.db().read(|x| x.query_row("SELECT COUNT(*) FROM search_reseal_clusters WHERE cluster_id = ?1 AND key = ?2", code_sql::params![cluster_id, key], |r| r.get(0)))?;
+    /// Whether cluster `cluster_id` has a record under key `key` that counts (made after `after`).
+    fn has_reseal(&self, cluster_id: &str, key: &str, after: i64) -> anyhow::Result<bool> {
+        let n: i64 = self.db().read(|x| x.query_row("SELECT COUNT(*) FROM search_reseal_clusters WHERE cluster_id = ?1 AND key = ?2 AND at > ?3", code_sql::params![cluster_id, key, after], |r| r.get(0)))?;
         Ok(n > 0)
     }
 
-    /// Drops cluster `cluster_id`'s records under every key (a node that isn't rotating may write
-    /// its state with an older key), reading first so a cluster without any costs no write.
-    pub(crate) fn forget_cluster_reseals(&self, cluster_id: &str) -> anyhow::Result<()> {
-        let n: i64 = self.db().read(|x| x.query_row("SELECT COUNT(*) FROM search_reseal_clusters WHERE cluster_id = ?1", code_sql::params![cluster_id], |r| r.get(0)))?;
-        if n > 0 {
-            self.db().write(|x| x.execute("DELETE FROM search_reseal_clusters WHERE cluster_id = ?1", code_sql::params![cluster_id]))?;
-        }
-        Ok(())
-    }
-
-    /// Forgets the records under key `key` made before `before` (the database's clock).
-    pub(crate) fn forget_reseals_before(&self, key: &str, before: i64) -> anyhow::Result<usize> {
-        Ok(self.db().write(|x| x.execute("DELETE FROM search_reseal_clusters WHERE key = ?1 AND at < ?2", code_sql::params![key, before]))?)
-    }
-
-    /// The key node `node` sealed with when it last started, and marks `key` (`<key>@<ms>`, the
-    /// database's clock `now`) as this run's. A running node refreshes its mark hourly
-    /// ([`Store::touch_node_key`]), so other marks over a day old, whatever key they name, are
-    /// those of nodes replaced since (a new instance has a new name): they go.
-    pub(crate) fn swap_node_key(&self, node: &str, key: &str, now: i64) -> anyhow::Result<Option<String>> {
-        let at = node_mark(node);
-        let prefix = node_mark("");
-        Ok(self.db().write(|x| {
-            let was: Option<String> = x.query("SELECT value FROM search_reseal WHERE key = ?1", code_sql::params![at], |r| r.get(0))?.into_iter().next();
-            let mark = format!("{key}@{now}");
-            x.execute("INSERT INTO search_reseal (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value", code_sql::params![at, mark])?;
-            let marks: Vec<(String, String)> = x.query("SELECT key, value FROM search_reseal WHERE key LIKE ?1", code_sql::params![format!("{prefix}%")], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            for (k, v) in marks {
-                let old = v.split_once('@').is_some_and(|(_, ms)| ms.parse::<i64>().is_ok_and(|ms| ms < now - MARK_KEPT_MS));
-                if k != at && old {
-                    x.execute("DELETE FROM search_reseal WHERE key = ?1", code_sql::params![k])?;
-                }
-            }
-            Ok::<_, code_sql::Error>(was.map(|v| v.split_once('@').map_or(v.clone(), |(k, _)| k.to_string())))
-        })?)
-    }
-
-    /// Refreshes node `node`'s mark of key `key` to `now` (the database's clock): it's running.
-    pub(crate) fn touch_node_key(&self, node: &str, key: &str, now: i64) -> anyhow::Result<()> {
-        self.db().write(|x| x.execute("UPDATE search_reseal SET value = ?2 WHERE key = ?1", code_sql::params![node_mark(node), format!("{key}@{now}")]))?;
-        Ok(())
-    }
-
-    /// Under key `key`: live clusters no load has resealed, deleted ones kept for restoring that
-    /// none had, live ones backing off after a failure, and what the loads that did resealed and
-    /// couldn't open.
-    pub(crate) fn reseal_counts(&self, key: &str) -> anyhow::Result<Counts> {
-        let none = "NOT EXISTS (SELECT 1 FROM search_reseal_clusters r WHERE r.cluster_id = c.id AND r.key = ?1)";
+    /// Under key `key`, of records made after `after`: live clusters with none, deleted ones kept
+    /// for restoring with none, live ones backing off after a failure, and what the loads that
+    /// made them resealed and couldn't open.
+    pub(crate) fn reseal_counts(&self, key: &str, after: i64) -> anyhow::Result<Counts> {
+        let none = "NOT EXISTS (SELECT 1 FROM search_reseal_clusters r WHERE r.cluster_id = c.id AND r.key = ?1 AND r.at > ?2)";
         let sql = format!(
             "SELECT (SELECT COUNT(*) FROM search_clusters c WHERE deleting = 0 AND deleted_at IS NULL AND {none}), \
              (SELECT COUNT(*) FROM search_clusters c WHERE deleting = 0 AND deleted_at IS NOT NULL AND {none}), \
              (SELECT COUNT(*) FROM search_clusters c JOIN search_reseal_failures f ON f.cluster_id = c.id AND f.key = ?1 WHERE deleting = 0 AND deleted_at IS NULL AND {none}), \
-             (SELECT COALESCE(SUM(r.resealed), 0) FROM search_reseal_clusters r JOIN search_clusters c ON c.id = r.cluster_id WHERE r.key = ?1), \
-             (SELECT COALESCE(SUM(r.unopened), 0) FROM search_reseal_clusters r JOIN search_clusters c ON c.id = r.cluster_id WHERE r.key = ?1)"
+             (SELECT COALESCE(SUM(r.resealed), 0) FROM search_reseal_clusters r JOIN search_clusters c ON c.id = r.cluster_id WHERE r.key = ?1 AND r.at > ?2), \
+             (SELECT COALESCE(SUM(r.unopened), 0) FROM search_reseal_clusters r JOIN search_clusters c ON c.id = r.cluster_id WHERE r.key = ?1 AND r.at > ?2)"
         );
         Ok(self.db().read(|x| {
-            x.query_row(&sql, code_sql::params![key], |r| Ok(Counts { pending: r.get(0)?, deleted_pending: r.get(1)?, failing: r.get(2)?, resealed: r.get(3)?, unopened: r.get(4)? }))
+            x.query_row(&sql, code_sql::params![key, after], |r| Ok(Counts { pending: r.get(0)?, deleted_pending: r.get(1)?, failing: r.get(2)?, resealed: r.get(3)?, unopened: r.get(4)? }))
         })?)
     }
 }
 
 impl Control {
     /// The reseal under the current deployment key, as `GET /v1/search` shows the operator:
-    /// `{key, resealed: "all" | count, unopened, finished_at, catalog, clusters: {pending,
-    /// deleted_pending, failing}}`. While this node is rotating, `resealed` is a count and `catalog`
-    /// is `"unverified"`: the catalog's pass can't yet see a node still on an older key writing
-    /// after it finished. `"all"` only when nothing is to be resealed. Whether the previous key can
-    /// go is docs/secrets.md's ("Key rotation"), not this answer's.
+    /// `{key, resealed: "all" | count, unopened, finished_at, clusters: {pending, deleted_pending,
+    /// failing}}`, about the key in `key`. `"all"` once the catalog's pass is done by roll-keyring's
+    /// rule (it began after every node on another key stopped being live) and every cluster has a
+    /// record made after that too, with every value opened. Whether the previous key can go is
+    /// docs/secrets.md's ("Key rotation"), not this answer's alone.
     pub fn resealed(&self) -> anyhow::Result<Value> {
-        let catalog = self.store.catalog_resealed()?;
+        let (catalog, live_until) = self.store.catalog_resealed(self.db_now()?)?;
         let rotating = self.cfg.sealer.as_ref().is_some_and(|s| s.rotating());
         let mut n = match &self.cfg.sealer {
-            Some(s) => self.store.reseal_counts(&s.key_id())?,
+            Some(s) => self.store.reseal_counts(&s.key_id(), counts_after(live_until))?,
             None => Counts { pending: 0, deleted_pending: 0, failing: 0, resealed: 0, unopened: 0 },
         };
         if !rotating {
             (n.pending, n.deleted_pending, n.failing) = (0, 0, 0);
         }
-        let all = !rotating && catalog.all && n.unopened == 0;
+        let all = catalog.all && n.pending == 0 && n.deleted_pending == 0 && n.unopened == 0;
         let count = if all { json!("all") } else { json!(catalog.resealed as i64 + n.resealed) };
-        let mut out = json!({
+        Ok(json!({
             "key": catalog.key,
             "resealed": count,
             "unopened": catalog.unopened as i64 + n.unopened,
             "finished_at": catalog.finished_at,
             "clusters": { "pending": n.pending, "deleted_pending": n.deleted_pending, "failing": n.failing },
-        });
-        if rotating {
-            out["catalog"] = json!("unverified");
-        }
-        Ok(out)
+        }))
     }
 
     /// Reseals loaded cluster `cluster`'s state under the current key and records it, on a node
-    /// that's rotating; on any other, drops the cluster's records, since it may write the state with
-    /// an older key. Run by every load and unload (the node holding its lease).
+    /// that's rotating. Run by every load (the node holding its lease).
     pub(crate) async fn reseal_loaded(&self, cluster: &Arc<Cluster>) {
         let id = crate::meter::id_of(cluster);
-        let Some(key) = cluster.config.sealer.as_ref().filter(|s| s.rotating()).map(|s| s.key_id()) else {
-            if let Err(e) = self.store.forget_cluster_reseals(id) {
-                tracing::warn!(cluster = cluster.name, error = %e, "forgetting a search cluster's reseal failed");
-            }
-            return;
-        };
+        let Some(key) = cluster.config.sealer.as_ref().filter(|s| s.rotating()).map(|s| s.key_id()) else { return };
         if self.wakes.is_deleting(&cluster.name) {
             return;
         }
@@ -344,8 +309,9 @@ impl Control {
                 if r.resealed > 0 || r.unopened > 0 {
                     tracing::info!(cluster = cluster.name, resealed = r.resealed, unopened = r.unopened, "resealed the cluster's secrets under the current deployment key");
                 }
-                // A load that found nothing to do and a record already there writes nothing.
-                let kept = r == Resealed::default() && self.store.has_reseal(id, &key).unwrap_or(false);
+                // A load that found nothing to do and a record that counts writes nothing.
+                let after = self.store.old_keys_live_until().map(counts_after);
+                let kept = r == Resealed::default() && after.and_then(|a| self.store.has_reseal(id, &key, a)).unwrap_or(false);
                 if !kept && let Err(e) = self.store.note_resealed(id, &key, &r) {
                     tracing::warn!(cluster = cluster.name, error = %e, "recording a search cluster's reseal failed");
                 }
@@ -359,60 +325,20 @@ impl Control {
         }
     }
 
-    /// Drops loaded cluster `cluster`'s records on a node that isn't rotating, as it unloads.
-    pub(crate) fn reseal_unloading(&self, cluster: &Cluster) {
-        if cluster.config.sealer.as_ref().is_some_and(|s| s.rotating()) {
-            return;
-        }
-        if let Err(e) = self.store.forget_cluster_reseals(crate::meter::id_of(cluster)) {
-            tracing::warn!(cluster = cluster.name, error = %e, "forgetting a search cluster's reseal failed");
-        }
-    }
-
-    /// At the node's start: marks the key it seals with, and when it's rotating onto a key its
-    /// previous run didn't seal with (or that run kept no mark), forgets every cluster record made
-    /// before now (the database's clock); then the reseal, every [`EVERY`] while it's rotating:
-    /// catalog pages, then the clusters no load has resealed that are this node's to.
+    /// The reseal, every [`EVERY`] while this node is rotating: catalog pages, then the clusters
+    /// no load has resealed that are this node's to. (Its heartbeat runs on every node:
+    /// [`start_heartbeat`].)
     pub(crate) fn start_reseal(&self) {
         use roll_keyring::Resealer as _;
         let Some(me) = self.me.get().cloned() else { return };
-        let rotating = self.cfg.sealer.as_ref().filter(|s| s.rotating()).map(|s| s.key_id());
-        match self.cfg.sealer.as_ref().map(|s| s.key_id()) {
-            Some(_) if !self.cfg.stable_node_name => {
-                if rotating.is_some() {
-                    tracing::info!("this search node's name is new each start (no ROLL_NODE_ID), so it keeps no mark of its key and forgets no cluster's reseal as it starts");
-                }
-            }
-            Some(key) => {
-                let forget = |before: i64| match self.store.forget_reseals_before(&key, before) {
-                    Ok(0) => {}
-                    Ok(n) => tracing::info!(clusters = n, "search clusters resealed before this node switched keys are resealed again"),
-                    Err(e) => tracing::warn!(error = %e, "forgetting search clusters' earlier reseals failed"),
-                };
-                let marked = self.db_now().and_then(|now| Ok((now, self.store.swap_node_key(&self.cfg.node_name, &key, now)?)));
-                match marked {
-                    Ok((now, was)) if rotating.is_some() && was.as_deref() != Some(key.as_str()) => forget(now),
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!(error = %e, "marking the key this search node seals with failed"),
-                }
-            }
-            None => {}
-        }
-        if !Keys::of(&self.store).rotating() && rotating.is_none() {
+        if !Keys::of(&self.store).rotating() && !self.cfg.sealer.as_ref().is_some_and(|s| s.rotating()) {
             return;
         }
-        let marked = self.cfg.stable_node_name.then(|| self.cfg.sealer.as_ref().map(|s| s.key_id())).flatten();
         tokio::spawn(async move {
-            let (mut after, mut touched) = (String::new(), std::time::Instant::now());
+            let mut after = String::new();
             loop {
                 tokio::time::sleep(EVERY).await;
                 let Some(c) = me.upgrade() else { return };
-                if let Some(key) = marked.as_deref().filter(|_| touched.elapsed() >= MARK_TOUCH) {
-                    if let Err(e) = c.db_now().and_then(|now| c.store.touch_node_key(&c.cfg.node_name, key, now)) {
-                        tracing::warn!(error = %e, "refreshing the mark of the key this search node seals with failed");
-                    }
-                    touched = std::time::Instant::now();
-                }
                 for _ in 0..PAGES_PER_PASS {
                     match c.store.reseal_page() {
                         Ok(true) => {}
@@ -434,12 +360,16 @@ impl Control {
         Ok(self.store.db().now_ms()?)
     }
 
-    /// One pass over the clusters no load has resealed under the current key, from the one after
-    /// `after` (moved on as it goes; back to the start once the catalog has no more). A cluster
-    /// whose password no key here opens is recorded with it unopened (its state can't be read).
+    /// One pass over the clusters with no record under the current key that counts, from the one
+    /// after `after` (moved on as it goes; back to the start once the catalog has no more). Nothing
+    /// while a node on another key may be live: what it seals would need doing again.
     pub async fn reseal_sleeping(&self, after: &mut String) -> anyhow::Result<()> {
         let Some(key) = self.cfg.sealer.as_ref().filter(|s| s.rotating()).map(|s| s.key_id()) else { return Ok(()) };
-        let page = self.store.reseal_pending(&key, after, CLUSTERS_PER_PAGE, self.db_now()?).await?;
+        let (now, live_until) = (self.db_now()?, self.store.old_keys_live_until()?);
+        if live_until.is_some_and(|l| now <= l) {
+            return Ok(());
+        }
+        let page = self.store.reseal_pending(&key, after, CLUSTERS_PER_PAGE, now, counts_after(live_until)).await?;
         let full = page.len() as i64 == CLUSTERS_PER_PAGE;
         let (mut woke, mut skipped) = (0, false);
         for c in &page {
@@ -498,25 +428,5 @@ impl Control {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    const DAY: i64 = 86_400_000;
-
-    /// A running node's mark outlives a day (refreshed hourly), so its restart on the same key
-    /// forgets nothing; a replaced node's mark over a day old goes, whatever key it names.
-    #[test]
-    fn a_running_node_keeps_its_mark_and_a_replaced_node_s_goes() {
-        let s = crate::store::Store::memory().unwrap();
-        assert_eq!(s.swap_node_key("a", "K", 1_000).unwrap(), None);
-        assert_eq!(s.swap_node_key("b", "K", 1_000).unwrap(), None);
-        assert_eq!(s.swap_node_key("gone", "OLD", 1_000).unwrap(), None);
-        // b runs on, refreshing its mark; two days later a deploy restarts a, then b.
-        s.touch_node_key("b", "K", 1_000 + 2 * DAY - 3_600_000).unwrap();
-        assert_eq!(s.swap_node_key("a", "K", 1_000 + 2 * DAY).unwrap().as_deref(), Some("K"));
-        assert_eq!(s.swap_node_key("b", "K", 1_000 + 2 * DAY + 60_000).unwrap().as_deref(), Some("K"), "a running node's mark is kept");
-        assert_eq!(s.swap_node_key("gone", "K", 1_000 + 2 * DAY + 120_000).unwrap(), None, "a replaced node's mark of an older key went");
     }
 }

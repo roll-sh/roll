@@ -10850,13 +10850,14 @@ async fn a_rotation_reseals_the_catalog_and_sleeping_clusters() {
     let control = start(e.home.clone(), "rotated", rotated).await;
     let before = control.resealed().unwrap();
     assert!(before["resealed"] != "all" && before["clusters"]["pending"] == 1, "{before}");
+    // The node on the old key stopped a while ago (its heartbeat's window is past).
+    control.store.backdate_reseal_heartbeats().unwrap();
     while control.store.reseal_page().unwrap() {}
     control.reseal_sleeping(&mut String::new()).await.unwrap();
     assert!(control.node.loaded().is_empty(), "asleep again");
     let after = control.resealed().unwrap();
     let key = search_control::Sealer::from_secret(new).unwrap().key_id();
-    // The catalog's pass can't yet see a node still on the old key: counted, never "all".
-    assert_eq!((&after["key"], &after["resealed"], &after["unopened"], &after["clusters"]["pending"], &after["catalog"]), (&json!(key), &json!(2), &json!(0), &json!(0), &json!("unverified")), "{after}");
+    assert_eq!((&after["key"], &after["resealed"], &after["unopened"], &after["clusters"]["pending"]), (&json!(key), &json!("all"), &json!(0), &json!(0)), "{after}");
     control.shutdown().await.unwrap();
     drop(control);
 
@@ -10906,6 +10907,7 @@ async fn a_cluster_no_key_opens_is_counted_and_the_reseal_goes_on() {
     x.shutdown().await.unwrap();
     drop(x);
     let r = start_on(&e, e.home.with_extension("p2x"), "p2r", search_control::Sealer::from_keys(&roll_keyring::DeploymentKeys::new(z(new), Some(z(old)), None).unwrap())).await;
+    r.store.backdate_reseal_heartbeats().unwrap();
     while r.store.reseal_page().unwrap() {}
     let pass = r.reseal_sleeping(&mut String::new()).await.map_err(|e| e.to_string());
     let status = r.resealed().unwrap();
@@ -10918,4 +10920,80 @@ async fn a_cluster_no_key_opens_is_counted_and_the_reseal_goes_on() {
     // that opens it.
     assert_eq!((&status["clusters"]["pending"], &status["clusters"]["failing"], &status["unopened"]), (&json!(1), &json!(1), &json!(1)), "{status}");
     assert_ne!(status["resealed"], "all");
+}
+
+/// A rolling restart: a rotated node finishes the reseal, then a node still on the old key makes a
+/// cluster (its password sealed under the old key) while a second rotated node runs its passes.
+async fn rolling_restart(e: &Env) -> (Arc<Control>, Arc<Control>) {
+    let (old, new) = ("0123456789abcdef0123456789abcdef-old", "0123456789abcdef0123456789abcdef-new");
+    let z = |k: &str| zeroize::Zeroizing::new(k.to_string());
+    let rotated = || search_control::Sealer::from_keys(&roll_keyring::DeploymentKeys::new(z(new), Some(z(old)), None).unwrap());
+    e.post("/v1/search/clusters", json!({"name": "early"})).await;
+    e.control.shutdown().await.unwrap();
+    let a = start_on(e, e.home.clone(), "rr-a", rotated()).await;
+    a.store.backdate_reseal_heartbeats().unwrap();
+    while a.store.reseal_page().unwrap() {}
+    a.reseal_sleeping(&mut String::new()).await.unwrap();
+    assert_eq!(a.resealed().unwrap()["resealed"], "all");
+    a.shutdown().await.unwrap();
+    drop(a);
+    // Still running on the old key (its heartbeat live), it makes a cluster.
+    let o = start_on(e, e.home.with_extension("rr-a"), "rr-o", search_control::Sealer::from_secret(old)).await;
+    o.create("late", Default::default(), None, search_control::store::Caps::default()).await.unwrap();
+    let b = start_on(e, e.home.with_extension("rr-o"), "rr-b", rotated()).await;
+    for _ in 0..2 {
+        while b.store.reseal_page().unwrap() {}
+        b.reseal_sleeping(&mut String::new()).await.unwrap();
+    }
+    (o, b)
+}
+
+fn old_key_test_env() -> impl std::future::Future<Output = Env> {
+    env_with(|c| {
+        c.sealer = search_control::Sealer::from_secret("0123456789abcdef0123456789abcdef-old");
+        c.unsealed_secrets = false;
+    })
+}
+
+/// While a node on the old key may still be live (its heartbeat), what it sealed after a pass
+/// finished may need the old key: `GET /v1/search` never says "all".
+#[tokio::test]
+async fn an_old_key_write_after_a_finished_reseal_never_reads_as_all() {
+    let e = old_key_test_env().await;
+    let (o, b) = rolling_restart(&e).await;
+    let status = b.resealed().unwrap();
+    for c in [&o, &b] {
+        c.shutdown().await.unwrap();
+    }
+    for h in ["rr-a", "rr-o", "rr-b"] {
+        let _ = std::fs::remove_dir_all(e.home.with_extension(h));
+    }
+    assert_ne!(status["resealed"], "all", "{status}");
+}
+
+/// Once the node on the old key stopped and its heartbeat's window passed, the next passes reseal
+/// what it sealed (the catalog's pass begins again, and its clusters are woken again): "all", and
+/// everything opens with the new key alone.
+#[tokio::test]
+async fn all_comes_once_the_old_key_node_stopped_and_a_pass_ran_after() {
+    let e = old_key_test_env().await;
+    let (o, b) = rolling_restart(&e).await;
+    o.shutdown().await.unwrap();
+    drop(o);
+    b.store.backdate_reseal_heartbeats().unwrap();
+    for _ in 0..2 {
+        while b.store.reseal_page().unwrap() {}
+        b.reseal_sleeping(&mut String::new()).await.unwrap();
+    }
+    let status = b.resealed().unwrap();
+    b.shutdown().await.unwrap();
+    drop(b);
+    let n = start_on(&e, e.home.with_extension("rr-b"), "rr-n", search_control::Sealer::from_secret("0123456789abcdef0123456789abcdef-new")).await;
+    let listed = n.list().await.map(|v| v.len());
+    n.shutdown().await.unwrap();
+    for h in ["rr-a", "rr-o", "rr-b", "rr-n"] {
+        let _ = std::fs::remove_dir_all(e.home.with_extension(h));
+    }
+    assert_eq!(status["resealed"], "all", "{status}");
+    assert_eq!(listed.map_err(|e| e.to_string()).ok(), Some(2), "everything opens with the new key alone");
 }

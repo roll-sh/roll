@@ -672,10 +672,7 @@ key is set. Search keeps sealed values in two places, and each gets a pass that 
   Each write leaves nothing of the values it replaced in the SQLite file (`write_erasing`). It
   keeps a cursor per current key in `search_reseal`. Every node may take a page. On a single node,
   values its own former key (`<home>/search/key`) sealed move onto the deployment's key the same
-  way. The pass can't yet tell whether a node still on an older key wrote a catalog value after it
-  finished: during a rolling deploy, the old nodes keep serving after their replacements started.
-  So while a node is rotating, the status never says `"all"`, and it marks the catalog
-  `"unverified"` (README, "Next": roll-keyring's heartbeats).
+  way.
 - **Each cluster's state.** Everything a cluster's own APIs seal is in its state in object
   storage: watches' HTTP secrets, connector, Fleet and inference secrets, ML Commons connectors'
   credentials, notification channels and secure settings, realms' secrets, browser keys' signing
@@ -683,10 +680,11 @@ key is set. Search keeps sealed values in two places, and each gets a pass that 
   `seal::reseal_cluster`, which lists every place). Only the cluster's owner may write that state,
   through its fenced state updates. So every load on a rotating node reseals the cluster in one
   state update, before the cluster serves, and records it in `search_reseal_clusters` under the
-  key's id. A load that finds nothing to do on a cluster already recorded writes nothing.
+  key's id. A load that finds nothing to do on a cluster with a record that counts (below) writes
+  nothing.
 - **Sleeping clusters.** A sleeping cluster's saved state is written only by its owner, so it
   can't be rewritten without loading it. Every minute each node walks the catalog's live clusters
-  that no load has recorded, by id. It reseals the ones loaded on it, and wakes the ones placed on
+  that have no record that counts, by id. It reseals the ones loaded on it, and wakes the ones placed on
   it, one after the other.
   - **Pacing.** It wakes at most `--search-reseal-wakes-per-minute` a pass (6 by default). The
     passes start a minute after the last one ended. So a node with N sleeping clusters placed on
@@ -714,33 +712,32 @@ key is set. Search keeps sealed values in two places, and each gets a pass that 
     whose password no key here opens can't be loaded: it's a failure, tried again later in case a
     key that opens it comes back. The catalog's pass counts the password unopened once.
 
-A record says a cluster's state holds nothing that only another key opens. That stops being true
-once a node that isn't rotating (on the old key, or with a next key set) may write the state:
+**Nodes still on an older key.** During a rolling deploy the old nodes keep serving after their
+replacements started, and a blue/green deploy keeps them until they drain: they still seal with the
+old key. Every node, rotating or not, runs roll-keyring's heartbeat for search's cursors
+(`search_reseal`, prefix `search:reseal`) for as long as it runs, saying which key it seals with.
+A node counts as live for five minutes after its last heartbeat (`roll_keyring::reseal::LIVE_MS`).
 
-- Such a node drops a cluster's records as it loads and as it unloads it.
-- A rotating node whose previous run sealed with another key drops every record made before it
-  started, by the database's clock. That includes a node that ran a version keeping no mark of its
-  key (the mark is in `search_reseal`, per node name). Any other restart keeps them.
-- That needs a node name that outlives the process. On a fleet it's roll-cluster's node id, which
-  is random each start unless `ROLL_NODE_ID` (or `--node-id`) names the node (roll cloud sets it
-  to the instance's id). Without one, a node keeps no mark and forgets nothing as it starts, so a
-  restart never re-wakes the fleet. A running node refreshes its mark hourly, so a mark over a
-  day old is a replaced node's, whatever key it names, and it's removed.
-- A node of a version from before this that is never restarted (a blue/green replacement drains
-  old nodes instead) can still write with the old key after a record was made. The catalog's
-  restart has the same gap.
+- The catalog's pass counts as done only if it began after every node on another key stopped being
+  live. A finished pass that began earlier waits while such a node is live, and begins again once
+  none is (roll-keyring's rule).
+- A cluster's record counts the same way: only if it was made after the newest heartbeat of a node
+  on another key, plus the window. While such a node may be live, sleeping clusters aren't woken
+  (what it seals would need doing again). Once none is, every cluster recorded before is resealed
+  again: woken, or at its next load.
+- This sees only nodes that write heartbeats: deploy a build that has them before rotating.
 
 A value that no key opens is counted as `unopened` and left as it is, never an error that stops a
 pass. That includes an SMTP credential whose account was pointed at another server since it was
 set. Each alert rule with such a webhook secret counts once.
 
 `GET /v1/search` shows the operator
-`reseal: {key, resealed: "all" | n, unopened, finished_at, catalog, clusters: {pending, deleted_pending, failing}}`.
-While the node is rotating, `resealed` is a count and `catalog` is `"unverified"`: the counts say
-how far the passes got, never that the previous key can go. That becomes the real status once
-roll-keyring's heartbeats let the catalog's pass see nodes still on an older key. `"all"` appears
-only when nothing is to be resealed. It's about the key in `key` only: a node that isn't rotating
-reports `"all"` for its own key, so compare `key` with the new key's id.
+`reseal: {key, resealed: "all" | n, unopened, finished_at, clusters: {pending, deleted_pending, failing}}`.
+`"all"` means that the catalog's pass is done by the rule above, that every cluster (deleted ones
+kept for restoring too) has a record that counts, and that every value opened. Otherwise
+`resealed` counts what the passes moved so far. It's about the key in `key` only: a node that
+isn't rotating reports `"all"` for its own key, so compare `key` with the new key's id. When the
+previous key can go is docs/secrets.md's to say.
 
 What it doesn't cover:
 
@@ -749,7 +746,7 @@ What it doesn't cover:
 - Snapshots and a cluster's older saved states (its point-in-time history) keep what they were
   taken with. A secret restored from before the rotation opens only while the previous key is
   set. A restore into a loaded always-on cluster can bring such values back while its record
-  stands.
+  counts.
 - The web crawler's site verification tokens are a MAC under the current key alone, so they
   change with it, and verified sites are unverified at their next recheck until the new token is
   published.

@@ -132,9 +132,6 @@ pub struct SearchConfig {
     /// Sleeping clusters this node wakes a minute to reseal their secrets after a deployment-key
     /// rotation, one after the other (`crate::reseal`; rolld's `--search-reseal-wakes-per-minute`).
     pub reseal_wakes_per_minute: usize,
-    /// Whether `node_name` outlives the process (a single node, or `ROLL_NODE_ID` on a fleet): the
-    /// reseal keeps a mark of the key each node seals with only then (`crate::reseal`).
-    pub stable_node_name: bool,
     /// How often, at most, a sleeping cluster's linked stream topic is looked at, and the first
     /// step of a failing or unproductive link's backoff (to an hour; `crate::streams`). One minute.
     pub stream_wake_look: Duration,
@@ -231,7 +228,6 @@ impl SearchConfig {
             purge_interval: Some(Duration::from_secs(600)),
             job_wake_interval: Some(Duration::from_secs(15)),
             reseal_wakes_per_minute: crate::reseal::WAKES_PER_PASS,
-            stable_node_name: true,
             stream_wake_look: Duration::from_secs(60),
             metering_interval: Duration::from_secs(60),
             alerts_allow_private: false,
@@ -1061,6 +1057,8 @@ pub struct Control {
     /// Clusters (by catalog id) a delete or a reset is running on: one at a time ([`Operation`]).
     operations: Mutex<HashMap<String, Ops>>,
     reloader: AtomicBool,
+    /// This node's reseal heartbeat, held for its life (`crate::reseal`).
+    _reseal_beat: roll_keyring::reseal::Heartbeat,
     pub(crate) me: OnceLock<Weak<Control>>,
     /// Health alerts' chat way out, HTTP client and worker flag (`crate::alerts`).
     pub(crate) alerts: crate::alerts::Alerts,
@@ -1193,6 +1191,8 @@ impl Control {
         let alerts = crate::alerts::Alerts::new(cfg.alerts_allow_private);
         let exports = crate::exports::Exports::new(cfg.exports_allow_private);
         let history_windows = (cfg.history_retention.as_secs() as i64, cfg.history_max.max(cfg.history_retention).as_secs() as i64);
+        // Every node, rotating or not, says which key it seals with (`crate::reseal`).
+        let reseal_beat = crate::reseal::start_heartbeat(&store);
         let control = Arc::new(Self {
             cfg,
             store,
@@ -1206,6 +1206,7 @@ impl Control {
             reloads: Mutex::new(HashSet::new()),
             operations: Mutex::new(HashMap::new()),
             reloader: AtomicBool::new(false),
+            _reseal_beat: reseal_beat,
             me: OnceLock::new(),
             alerts,
             exports,
