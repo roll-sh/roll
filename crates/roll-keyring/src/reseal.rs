@@ -173,8 +173,14 @@ impl<R: Resealer> Sweep<'_, R> {
         })
     }
 
-    /// Until when a node that seals with a key other than `key` may still be live (and sealing):
-    /// the newest such heartbeat plus the window. None: there's none.
+    /// Until when a node that seals with a key other than the current one may still be live (and
+    /// sealing): the newest such heartbeat plus the window; none when there's none. For a pass a
+    /// product keeps beside the sweep (roll code's sandbox backend's): it counts as done only if it
+    /// started after this, and begins again once it's past.
+    pub fn old_keys_live_until(&self, c: &code_sql::Conn<'_>) -> code_sql::Result<Option<i64>> {
+        self.others_live_until(c, &self.sealer.key_id())
+    }
+
     fn others_live_until(&self, c: &code_sql::Conn<'_>, key: &str) -> code_sql::Result<Option<i64>> {
         Ok(beats(c, self.table, self.prefix)?.into_iter().filter_map(|(_, b)| b).filter(|b| b.key != key).map(|b| b.at + LIVE_MS).max())
     }
