@@ -559,25 +559,54 @@ mod tests {
     /// action lets it in (an index's `read` does for async search, not for SQL or EQL); a status
     /// action without `monitor` lets its holder in and shows it nothing of anyone else's. The
     /// results themselves and their deletes stay the opener's, and a missing id answers a
-    /// `monitor` user as somebody else's answers everyone else: 404.
+    /// `monitor` user as somebody else's answers everyone else: 404. A status holds
+    /// Elasticsearch's fields and no more: never the search's error or its shards' failures. An
+    /// API key reads what its own descriptors and its owner's both allow, and a request run as
+    /// another user what that user may.
     #[tokio::test]
     async fn monitor_reads_anyones_status_and_nothing_more() {
         use base64::Engine;
         let c = crate::Cluster::in_memory("status").await;
-        let call = async |m: &str, uri: &str, body: &str, user: &str| {
+        // `who`: nobody (the cluster's superuser), `ApiKey <encoded>`, a user, or `user>target`
+        // to run as `target`.
+        let call = async |m: &str, uri: &str, body: &str, who: &str| {
             let mut req = if body.is_empty() { crate::EsRequest::new(m, uri) } else { crate::EsRequest::json(m, uri, body.to_string()) };
-            if !user.is_empty() {
+            if who.starts_with("ApiKey ") {
+                req.headers.push(("Authorization".into(), who.to_string()));
+            } else if !who.is_empty() {
+                let (user, target) = who.split_once('>').unwrap_or((who, ""));
                 req.headers.push(("Authorization".into(), format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:pw123456")))));
+                if !target.is_empty() {
+                    req.headers.push((crate::xpack::security::RUN_AS_HEADER.into(), target.to_string()));
+                }
             }
             let r = crate::rest::handle(&c, req).await;
             (r.status, String::from_utf8_lossy(&r.body).into_owned())
+        };
+        // A status body holds only what Elasticsearch's does, and `_shards` only its four counts.
+        let status_fields_only = |b: &str| {
+            let v = crate::json::parse(b.as_bytes()).unwrap().unwrap();
+            for k in v.as_object().unwrap().keys() {
+                let known = ["id", "is_running", "is_partial", "start_time_in_millis", "expiration_time_in_millis", "completion_time_in_millis", "_shards", "completion_status"];
+                assert!(known.contains(&k.as_str()), "{k} in a status: {b}");
+            }
+            if let Some(shards) = v.get("_shards") {
+                let mut counts: Vec<&str> = shards.as_object().unwrap().keys().map(String::as_str).collect();
+                counts.sort_unstable();
+                assert_eq!(counts, ["failed", "skipped", "successful", "total"], "{b}");
+            }
         };
         let field = |body: &str, k: &str| crate::json::parse(body.as_bytes()).ok().flatten().and_then(|v| v.get(k).map(|x| x.to_es_string())).unwrap_or_else(|| panic!("no {k} in {body}"));
         for (m, uri, body) in [
             ("PUT", "/i", r#"{"mappings":{"properties":{"@timestamp":{"type":"date"},"event":{"properties":{"category":{"type":"keyword"}}},"n":{"type":"long"}}}}"#),
             ("PUT", "/i/_doc/1?refresh=true", r#"{"@timestamp":"2026-01-01T00:00:00Z","event":{"category":"process"},"n":1}"#),
-            ("PUT", "/_security/role/rd", r#"{"indices":[{"names":["i"],"privileges":["read"]}]}"#),
+            ("PUT", "/j", r#"{"mappings":{"properties":{"n":{"type":"keyword"}}}}"#),
+            ("PUT", "/j/_doc/1?refresh=true", r#"{"n":"one"}"#),
+            ("PUT", "/_security/role/rd", r#"{"indices":[{"names":["i","j"],"privileges":["read"]}]}"#),
             ("PUT", "/_security/role/mon", r#"{"cluster":["monitor"]}"#),
+            ("PUT", "/_security/role/rdk", r#"{"cluster":["manage_own_api_key"],"indices":[{"names":["i"],"privileges":["read"]}]}"#),
+            ("PUT", "/_security/role/monk", r#"{"cluster":["monitor","manage_own_api_key"]}"#),
+            ("PUT", "/_security/role/ras", r#"{"cluster":["monitor"],"run_as":["plain"]}"#),
             ("PUT", "/_security/role/canc", r#"{"cluster":["cancel_task"]}"#),
             ("PUT", "/_security/role/kinds", r#"{"cluster":["cluster:monitor/xpack/sql/async/status","cluster:monitor/eql/async/status"]}"#),
             ("PUT", "/_security/role/wr", r#"{"indices":[{"names":["i"],"privileges":["write"]}]}"#),
@@ -585,7 +614,7 @@ mod tests {
             let (s, b) = call(m, uri, body, "").await;
             assert!(s < 300, "{m} {uri}: {s} {b}");
         }
-        for (user, role) in [("owner", "rd"), ("plain", "rd"), ("monu", "mon"), ("cancu", "canc"), ("kinds", "kinds"), ("writer", "wr")] {
+        for (user, role) in [("owner", "rd"), ("plain", "rd"), ("monu", "mon"), ("cancu", "canc"), ("kinds", "kinds"), ("writer", "wr"), ("rdkeys", "rdk"), ("monkeys", "monk"), ("runner", "ras")] {
             let (s, b) = call("PUT", &format!("/_security/user/{user}"), &format!(r#"{{"password":"pw123456","roles":["{role}"]}}"#), "").await;
             assert_eq!(s, 200, "{user}: {b}");
         }
@@ -602,9 +631,22 @@ mod tests {
         }
         let [search, sql, eql, esql] = [&ids[0], &ids[1], &ids[2], &ids[3]];
         let statuses = [format!("/_async_search/status/{search}"), format!("/_sql/async/status/{sql}"), format!("/_eql/search/status/{eql}")];
+        // API keys: one reads what its own descriptors and its owner's roles both allow, so
+        // `monitor` on one side alone is refused, as on Elasticsearch.
+        let mut keys = Vec::new();
+        for (user, descriptor) in [
+            ("rdkeys", r#"{"cluster":["monitor"]}"#),
+            ("monkeys", r#"{"indices":[{"names":["i"],"privileges":["read"]}]}"#),
+            ("monkeys", r#"{"cluster":["monitor"]}"#),
+        ] {
+            let (s, b) = call("POST", "/_security/api_key", &format!(r#"{{"name":"k{}","role_descriptors":{{"r":{descriptor}}}}}"#, keys.len()), user).await;
+            assert_eq!(s, 200, "{user}'s key: {b}");
+            keys.push(format!("ApiKey {}", field(&b, "encoded")));
+        }
         // The status of the owner's results, per caller: async search, SQL, EQL. The cluster's
-        // superuser ("") opened none of them and reads them all, as `elastic` does.
-        for (user, want) in [
+        // superuser ("") opened none of them and reads them all, as `elastic` does. A request
+        // run as `plain` is `plain`'s, whatever the user behind it holds.
+        for (who, want) in [
             ("monu", [200, 200, 200]),
             ("", [200, 200, 200]),
             ("owner", [200, 403, 403]),
@@ -612,14 +654,54 @@ mod tests {
             ("kinds", [403, 404, 404]),
             ("cancu", [403, 403, 403]),
             ("writer", [403, 403, 403]),
+            (keys[0].as_str(), [403, 403, 403]),
+            (keys[1].as_str(), [403, 403, 403]),
+            (keys[2].as_str(), [200, 200, 200]),
+            ("runner", [200, 200, 200]),
+            ("runner>plain", [404, 403, 403]),
         ] {
             for (uri, want) in statuses.iter().zip(want) {
-                let (s, b) = call("GET", uri, "", user).await;
-                assert_eq!(s, want, "{user:?} GET {uri}: {b}");
+                let (s, b) = call("GET", uri, "", who).await;
+                assert_eq!(s, want, "{who:?} GET {uri}: {b}");
                 if s == 200 {
                     assert_eq!(field(&b, "id"), uri.rsplit('/').next().unwrap(), "{b}");
                     assert_eq!(field(&b, "completion_status"), "200", "{b}");
+                    status_fields_only(&b);
                 }
+            }
+        }
+        // The whole body of an async search's status, as Elasticsearch's.
+        {
+            let (_, b) = call("GET", &statuses[0], "", "monu").await;
+            let v = crate::json::parse(b.as_bytes()).unwrap().unwrap();
+            let mut fields: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+            fields.sort_unstable();
+            assert_eq!(fields, ["_shards", "completion_status", "completion_time_in_millis", "expiration_time_in_millis", "id", "is_partial", "is_running", "start_time_in_millis"], "{b}");
+            assert_eq!((field(&b, "is_running"), field(&b, "is_partial")), ("false".to_string(), "false".to_string()), "{b}");
+            assert_eq!(v.get("_shards").map(|s| s.to_json()), Some(r#"{"total":1,"successful":1,"skipped":0,"failed":0}"#.to_string()), "{b}");
+        }
+        // A search that failed, and one that failed on one of its shards: the status says so
+        // (`completion_status`, the counts) and holds nothing of the error, which quotes the
+        // query, for `monitor` or for the opener.
+        {
+            let failing = r#"{"query":{"term":{"n":"SECRETVALUE_abc"}}}"#;
+            let (s, b) = call("POST", "/i/_async_search?keep_on_completion=true&wait_for_completion_timeout=10s", failing, "owner").await;
+            assert_eq!((s, b.contains("SECRETVALUE_abc")), (400, true), "{b}");
+            let failed = field(&b, "id");
+            let (s, b) = call("POST", "/i,j/_async_search?keep_on_completion=true&wait_for_completion_timeout=10s", failing, "owner").await;
+            assert_eq!((s, b.contains("\"failures\""), b.contains("SECRETVALUE_abc")), (200, true, true), "{b}");
+            let partial = field(&b, "id");
+            for who in ["monu", "owner"] {
+                let (s, b) = call("GET", &format!("/_async_search/status/{failed}"), "", who).await;
+                assert_eq!((s, field(&b, "completion_status"), field(&b, "is_partial")), (200, "400".to_string(), "true".to_string()), "{who}: {b}");
+                status_fields_only(&b);
+                assert!(!b.contains("error") && !b.contains("failures") && !b.contains("SECRETVALUE"), "{who}: {b}");
+                let (s, b) = call("GET", &format!("/_async_search/status/{partial}"), "", who).await;
+                assert_eq!((s, field(&b, "completion_status")), (200, "200".to_string()), "{who}: {b}");
+                status_fields_only(&b);
+                let v = crate::json::parse(b.as_bytes()).unwrap().unwrap();
+                assert_eq!(v.get("_shards").map(|s| s.to_json()), Some(r#"{"total":2,"successful":1,"skipped":0,"failed":1}"#.to_string()), "{who}: {b}");
+                assert!(!b.contains("failures") && !b.contains("SECRETVALUE"), "{who}: {b}");
             }
         }
         let (_, b) = call("GET", &statuses[0], "", "writer").await;

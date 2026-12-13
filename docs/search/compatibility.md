@@ -1851,6 +1851,16 @@ Checked against Elasticsearch 9.5.5 (captures in
   `_query/async/{id}` and for their deletes, as on Elasticsearch (`manage` deletes through its
   `cancel_task`).
 
+  A status holds Elasticsearch's fields and no more, since `monitor` reads anyone's: `id`,
+  `is_running`, `is_partial`, the times, `completion_status` and, for an async search, `_shards`
+  as its four counts (`total`, `successful`, `skipped`, `failed`). Never the search's `error` or
+  its shards' `failures` (they quote the query, a script's source, index names and uuids), for
+  the opener either: those are in the result, which is the opener's. An API key reads what its
+  own descriptors and its owner's roles both allow (`monitor` on one side alone is 403), and a
+  request run as another user (`es-security-runas-user`) what that user may. Differences left:
+  a failed async search's status has no `_shards` or `completion_time_in_millis` (Elasticsearch
+  has both), and SQL's has a `start_time_in_millis` Elasticsearch's hasn't.
+
   A difference that's stricter, and safe: Elasticsearch applies `keep_alive` of
   `GET _async_search/status/{id}` and `GET _async_search/{id}` before it checks who asks, so
   there any caller let in (index `read` somewhere is enough) moves the expiry of somebody

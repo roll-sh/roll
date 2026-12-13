@@ -195,11 +195,17 @@ pub fn status(ctx: &Ctx) -> EsResult<Reply> {
         }
     }
     let status = stored_status(&e);
+    // Only what Elasticsearch's status holds, since `monitor` reads anyone's: the four shard
+    // counts, never the stored `_shards` (it carries `failures`: the shards' errors, with index
+    // names and what the query said), and never the stored `error`, for the opener either.
     if let Some(shards) = r.get("response").and_then(|x| x.get("_shards")) {
-        m.insert("_shards".into(), shards.clone());
-    }
-    if let Some(err) = r.get("error") {
-        m.insert("error".into(), err.clone());
+        let mut counts = Map::new();
+        for k in ["total", "successful", "skipped", "failed"] {
+            if let Some(n) = shards.get(k).and_then(Value::as_i64) {
+                counts.insert(k.into(), n.into());
+            }
+        }
+        m.insert("_shards".into(), Value::Obj(counts));
     }
     m.insert("completion_status".into(), status.into());
     Reply::ok(Value::Obj(m))
