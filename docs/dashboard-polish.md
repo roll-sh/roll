@@ -1847,7 +1847,7 @@ the MCP tools, the live inbox, the inbox scan and the tag picker. Fixed here:
 - A release of a tag behind main from the form was refused (it sent the default branch as where
   to make it), fixed in #2648 before it landed.
 
-## A file sent again after its answer was lost (#2661)
+## A file sent again after its answer was lost (#UPLOAD_KEY)
 
 The clients send a whole file again when roll didn't answer, or answered 504; when the first try
 had been stored, the second got 409 `asset_exists`: `create` stopped at a draft with a misleading
@@ -1879,7 +1879,12 @@ the outline and tags in the picker are there. Fixed here:
 - The repo page loaded the owner's whole repository list (and what it pulls in) to draw one topic
   pill: 632 KiB, 586 now (its budget 590).
 
-## Opening a file asks what it is first (#BLOB_HEAD)
+## The tag picker leaves out released tags (#2663)
+
+The tag field offered every tag, including those with a release already; picking one was a 409
+`release_exists` on save. It now leaves out the tags of the newest hundred releases.
+
+## Opening a file asks what it is first (#2670)
 
 Opening a file downloaded all of it before deciding how to show it: a 1 GB binary on a public repo
 was a gigabyte through the dashboard's server for each anonymous view (in the browser for a private
@@ -1907,10 +1912,6 @@ Ranked by what a person notices first. The top item is in progress.
    - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
    - No definitions or references (the index has them; no route shows them), CODEOWNERS isn't
      shown on a file, and renames show as a delete and an add.
-2. **The sixteenth review's rest**, most harmful first:
-   - Generated notes saved as a release's body lose their outside mark: `list_releases` returns
-     them as a writer's text.
-   - The tag picker offers tags that have a release already (picking one is a 409 on save).
 2. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
@@ -1924,7 +1925,9 @@ Ranked by what a person notices first. The top item is in progress.
 4. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-5. Left as they are, with the reasons: a published release's watchers are told inside the
+5. Left as they are, with the reasons: generated notes saved as a release's body keep no outside
+   mark (`list_releases` returns them as a writer's text: a writer chose to publish them, as on
+   GitHub); a published release's watchers are told inside the
    publishing write (at most 1,000 rows, each a select and an upsert: bounded, and the rows can't
    miss the release); a release published, made a draft and published again tells its watchers
    again (its rows went when it became a draft); secrets' Base UI (155 KiB of its 1,090: its menus, toggle
