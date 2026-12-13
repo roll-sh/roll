@@ -1,5 +1,5 @@
 import { FileArchive, Package, Tag, Upload, X } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { DownloadLink } from "@/components/code/download-link";
 import { Markdown } from "@/components/code/markdown";
 import { Link } from "@/components/link";
@@ -12,6 +12,9 @@ import { formatBytes, ROLL_API } from "@/lib/roll-api";
 import { ago } from "@/lib/time";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** A release file's largest (the server's `MAX_ASSET`, GitHub's 2 GiB). */
+const MAX_FILE = 2 * 1024 ** 3;
 
 /** A release's source archives (`…/archive/{tag}.zip`): each part of a tag encoded (it may hold `/`). */
 const archive = (repo: string, tag: string, ext: "zip" | "tar.gz") => `${ROLL_API}/v1/code/repos/${repo}/archive/${tag.split("/").map(encodeURIComponent).join("/")}.${ext}`;
@@ -48,6 +51,38 @@ export function ReleaseCard({
   const { copied, copy } = useCopy();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The file going up (which of how many, and how far), and what stops it.
+  const [sending, setSending] = useState<{ name: string; at: number; of: number; loaded: number; total: number } | null>(null);
+  const stop = useRef<AbortController | null>(null);
+  // Closing the tab asks first; moving to another page lets it finish (it shows when you're back).
+  useLeaveGuard(sending !== null);
+  // Each file goes up in turn; one refused doesn't stop the rest, and the error names each one
+  // that failed. Cancel stops the file going up and those after it.
+  const upload = async (files: File[]) => {
+    const ctl = new AbortController();
+    stop.current = ctl;
+    setError(null);
+    let sent = 0;
+    const failed: string[] = [];
+    for (const [i, f] of files.entries()) {
+      if (ctl.signal.aborted) break;
+      if (f.size > MAX_FILE) {
+        failed.push(`${f.name}: over a release file's ${formatBytes(MAX_FILE)}`);
+        continue;
+      }
+      setSending({ name: f.name, at: i + 1, of: files.length, loaded: 0, total: f.size });
+      try {
+        await releasesApi.uploadAsset(repo, r.id, f, { signal: ctl.signal, onProgress: (loaded, total) => setSending((s) => s && { ...s, loaded, total }) });
+        sent++;
+      } catch (e) {
+        if (!ctl.signal.aborted) failed.push(`${f.name}: ${message(e)}`);
+      }
+    }
+    stop.current = null;
+    setSending(null);
+    if (failed.length) setError(failed.join(" · "));
+    if (sent) onChanged(r);
+  };
   const act = async (f: () => Promise<Release | null>) => {
     setBusy(true);
     setError(null);
@@ -84,10 +119,11 @@ export function ReleaseCard({
                 Publish
               </button>
             )}
-            <button type="button" className={btn} disabled={busy} onClick={() => setMode("edit")}>
+            {/* Not while files go up: the form would hide their progress, and deleting would drop them. */}
+            <button type="button" className={btn} disabled={busy || sending !== null} onClick={() => setMode("edit")}>
               Edit
             </button>
-            <button type="button" className={btn} disabled={busy} onClick={() => setMode("delete")}>
+            <button type="button" className={btn} disabled={busy || sending !== null} onClick={() => setMode("delete")}>
               Delete
             </button>
           </span>
@@ -175,9 +211,10 @@ export function ReleaseCard({
               ))}
             </ul>
           )}
-          {writer && (
+          {writer && sending && <UploadProgress {...sending} onCancel={() => stop.current?.abort()} />}
+          {writer && !sending && (
             <label className={`${btn} mt-2.5 cursor-pointer ${busy ? "pointer-events-none opacity-40" : ""}`}>
-              <Upload className="size-3.5" strokeWidth={1.5} /> {busy ? "Uploading…" : "Upload files"}
+              <Upload className="size-3.5" strokeWidth={1.5} /> Upload files
               <input
                 type="file"
                 multiple
@@ -185,10 +222,7 @@ export function ReleaseCard({
                 onChange={(e) => {
                   const files = [...(e.target.files ?? [])];
                   e.target.value = "";
-                  if (files.length) void act(async () => {
-                    for (const f of files) await releasesApi.uploadAsset(repo, r.id, f);
-                    return r;
-                  });
+                  if (files.length) void upload(files);
                 }}
               />
             </label>
@@ -196,6 +230,29 @@ export function ReleaseCard({
         </footer>
       )}
     </article>
+  );
+}
+
+/** A release file going up: its name (which of how many), a bar, how far, and Cancel (the files
+ *  already up stay). */
+function UploadProgress({ name, at, of, loaded, total, onCancel }: { name: string; at: number; of: number; loaded: number; total: number; onCancel: () => void }) {
+  const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+  return (
+    <div className="mt-2.5 flex items-center gap-3 text-[12.5px]">
+      <span className="min-w-0 truncate">
+        {of > 1 && <span className="text-muted">{at} of {of} · </span>}
+        {name}
+      </span>
+      <span role="progressbar" aria-label={`Uploading ${name}`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct} className="relative h-1 w-24 shrink-0 overflow-hidden rounded-full bg-line-2">
+        <span className="absolute inset-y-0 left-0 rounded-full bg-accent motion-safe:transition-[width] motion-safe:duration-200 motion-safe:ease-out" style={{ width: `${pct}%` }} />
+      </span>
+      <span className="shrink-0 font-mono text-[11.5px] text-subtle tabular-nums">
+        {formatBytes(loaded)} of {formatBytes(total)}
+      </span>
+      <button type="button" onClick={onCancel} className="ml-auto inline-flex h-6 shrink-0 items-center rounded-md px-2 text-muted hover:bg-fg/[0.06] hover:text-fg">
+        Cancel
+      </button>
+    </div>
   );
 }
 

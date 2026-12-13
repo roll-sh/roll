@@ -32,6 +32,8 @@ it("refuses framing on every answer, and holds a page to its enforced policy wit
   const page = await answer("router");
   const policy = page.headers.get("content-security-policy") ?? "";
   expect(page.headers.get("x-frame-options")).toBe("DENY");
+  // Never a shared cache's: a page (and its nonce) is this browser's alone.
+  expect(page.headers.get("cache-control")).toBe("private, no-cache");
   expect(page.headers.get("content-security-policy-report-only")).toBeNull();
   expect(page.nonce).toMatch(/^[A-Za-z0-9+/=]{20,}$/);
   for (const d of ["frame-ancestors 'none'", `script-src 'self' 'nonce-${page.nonce}' 'strict-dynamic'`, "object-src 'none'", "base-uri 'self'"]) expect(policy).toContain(d);
@@ -40,6 +42,7 @@ it("refuses framing on every answer, and holds a page to its enforced policy wit
   const fn = await answer("serverFn");
   expect(fn.headers.get("content-security-policy")).toBe("frame-ancestors 'none'");
   expect(fn.headers.get("x-frame-options")).toBe("DENY");
+  expect(fn.headers.get("cache-control")).toBe("private, no-cache");
 
   // Stepping back to reporting keeps framing refused.
   process.env.ROLL_DASHBOARD_CSP = "report-only";
