@@ -737,7 +737,7 @@ async fn a_persons_machine_works_on_their_orgs_repos() {
     // Ada, signed in.
     let as_ada = |method: &'static str, path: String, body: Option<Value>| {
         let mut req = Request::builder().method(method).uri(path).header("content-type", "application/json").body(Body::from(body.map(|b| b.to_string()).unwrap_or_default())).unwrap();
-        req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: Some(ada.clone()), session: "ses_ada".into() });
+        req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: Some(ada.clone()), fresh_until: 0, session: "ses_ada".into() });
         let a = &a;
         async move {
             let r = a.send(req).await;
@@ -816,7 +816,7 @@ async fn a_persons_machine_works_on_their_orgs_repos() {
 fn signed_in(user: &str, owner: &str, method: &str, path: &str, body: Option<Value>) -> Request<Body> {
     let mut req = Request::builder().method(method).uri(path).header("content-type", "application/json").body(Body::from(body.map(|b| b.to_string()).unwrap_or_default())).unwrap();
     let handle = user.trim_start_matches("usr_").to_string();
-    req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle, admin: false, code_owner: Some(owner.into()), session: format!("ses_{user}") });
+    req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle, admin: false, code_owner: Some(owner.into()), fresh_until: 0, session: format!("ses_{user}") });
     req
 }
 

@@ -58,7 +58,7 @@ struct Factors {
 
 impl People {
     fn add(&self, user: &str, handle: &str) {
-        let p = roll_auth::SignedIn { user: user.into(), handle: handle.into(), admin: false, code_owner: None, session: String::new() };
+        let p = roll_auth::SignedIn { user: user.into(), handle: handle.into(), admin: false, code_owner: None, fresh_until: 0, session: String::new() };
         self.0.lock().unwrap().insert(user.into(), p);
     }
     fn remove(&self, user: &str) {

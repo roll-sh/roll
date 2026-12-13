@@ -309,4 +309,25 @@ grep -q 'in ALARM after the swap' alarm.log
   if (SWAP_TIMEOUT=0 watch_swap base new "$(fleet_nodes)") 2>failure; then exit 1; fi
   grep -q "didn't recover" failure
 )
+# A deploy waiting for its commit ships a newer main commit's image instead (which includes it),
+# and waits for its own when no newer one has an image.
+(
+  first=$GITHUB_SHA
+  git remote add origin "$ROOT"
+  echo newer >newer.txt
+  commit
+  later=$GITHUB_SHA
+  git update-ref refs/heads/main "$later"
+  FLEET_PUSHED_AT=1800000000
+  fixture_time=1800000000
+  date() { echo "$fixture_time"; }
+  sleep() { fixture_time=$((fixture_time + $1)); }
+  image_exists() { return 1; }
+  aws() { [[ $* == *"batch-get-image"*"imageTag=$later"* ]] && printf '%s\n' "$later"; }
+  [[ $(wait_for_builder "$first") == "tag=$later" ]]
+  [[ $fixture_time == 1800000000 ]]
+  aws() { return 1; }
+  if wait_for_builder "$first" >/dev/null; then exit 1; fi
+  [[ $fixture_time == 1800000720 ]]
+)
 echo "deploy checks passed"

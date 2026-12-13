@@ -288,7 +288,8 @@ GET /tree/{rev}/{*path} → {rev, changeset, path,
       entries: [{name, path, kind: "file" | "dir" | "symlink" | "submodule", mode /* "100644" */, size: number | null,
                  last_change: null | {changeset, message, time}}]}
 GET /paths/{rev} → {changeset, paths: string[] /* every file path, for the file finder */, truncated: bool /* capped at 50k */}
-GET /blob/{rev}/{*path} → raw bytes (Content-Type sniffed; X-Roll-Changeset header)
+GET /blob/{rev}/{*path} → raw bytes (Content-Type sniffed; X-Roll-Changeset header). `HEAD` answers the same headers
+    without reading the file (Content-Length its size, Content-Type by its name): the dashboard asks before it downloads
 GET /archive/{rev}.zip | /archive/{rev}.tar.gz → the files at rev under `<repo>-<rev>/` (a download: Content-Disposition;
      streamed as it's built; submodules have no files, symlinks stay symlinks, a path with an empty, `.` or `..` part
      is left out); past 100,000 files or 2 GiB, 413 `archive_too_large` (clone it); 404 for a rev that isn't one;
@@ -298,12 +299,17 @@ GET /readme/{rev}?path= → {path, html /* rendered GitHub-flavoured markdown, s
 GET /log?rev=&path=&limit=&cursor= → {items: ChangesetSummary[], cursor: string | null}
 GET /blame/{rev}/{*path} → {rev /* as asked */, changeset /* resolved */, path, lines, complete: bool, binary: bool,
       ranges: [{start, end /* 1-based, inclusive */, changeset, git_commit: sha | null, author: {name, email, time},
-                time, message /* first line */}]}
-      first-parent history (`git blame --first-parent`); `complete: false` when the walk stopped early (2,000
+                time, message /* first line */, before: id | null}]}
+      first-parent history (`git blame --first-parent`); `before` is the range's changeset's first parent when
+      the file was there (blame it to see the lines before that change; null where the changeset added the file); `complete: false` when the walk stopped early (2,000
       changesets touching the file), with the remaining lines given to the oldest changeset reached; binary
       files and files over 1 MiB come back `binary: true` with no ranges; 404 for a missing file or revision.
 GET /changesets/{id} → Changeset
-GET /compare/{base}...{head} → {base, head, changesets: ChangesetSummary[], files: FileDiff[]}
+GET /compare/{base}...{head} → {base, head, merge_base: id | null, changesets: ChangesetSummary[], files: FileDiff[]}
+      what head did since it left base (GitHub's three-dot compare): `changesets` are head's first-parent
+      line down to base's history (250 at most), and `files` are head's tree against `merge_base`, the
+      newest changeset both have; with no common history (or none within 5,000 of head's own
+      changesets) `merge_base` is null and `files` are against base's tree.
 GET /compare/{base}...{head}?format=diff → text/plain: each file's unified diff after a `diff --git a/… b/…` line
 
 A read at a revision someone who can't push wrote says so for MCP's lockdown. Such a revision is

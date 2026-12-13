@@ -1045,6 +1045,11 @@ async fn update(State(a): S, ext: Extensions, Path(id): Path<String>, body: axum
     if change.rules.is_some() || change.expires_at.is_some() || change.ip_allow.is_some() || change.rate_per_minute.is_some() {
         a.meets_policy(change.rules.as_ref().unwrap_or(&target.rules), change.expires_at.unwrap_or(target.expires_at), change.rate_per_minute.unwrap_or(target.rate_per_minute))?;
     }
+    // A change that gives it (new rules, a longer life, asking instead of refusing) where a
+    // product asks for a recent sign-in takes one from a session.
+    if change.rules.is_some() || change.expires_at.is_some() || change.ask_otherwise.is_some() {
+        a.step_up_for(&ext, change.rules.as_ref().unwrap_or(&target.rules))?;
+    }
     // A person widening their own token past what the policy has an admin approve: it waits again.
     let asker = match &who_handle {
         Some(h) => h.clone(),
