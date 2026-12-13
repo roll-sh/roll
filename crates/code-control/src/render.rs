@@ -99,7 +99,9 @@ fn rewrite(url: &str, base: &LinkBase, image: bool) -> String {
         Some((p, f)) => (p, Some(f)),
         None => (u, None),
     };
-    let path = path.split('?').next().unwrap_or("");
+    // A link written encoded (`my%20file.md`) is decoded first: it's encoded once, below.
+    let path = decode(path.split('?').next().unwrap_or(""));
+    let path = path.as_str();
     let joined = if let Some(abs) = path.strip_prefix('/') { abs.to_string() } else if base.dir.is_empty() { path.to_string() } else { format!("{}/{path}", base.dir) };
     let Some(norm) = normalize(&joined) else { return "#".into() };
     let rev = encode(base.rev);
@@ -116,6 +118,29 @@ fn rewrite(url: &str, base: &LinkBase, image: bool) -> String {
         out.push_str(f);
     }
     out
+}
+
+/// `%XX` escapes as the bytes they stand for, when what they make is UTF-8 (else as written).
+fn decode(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%'
+            && let (Some(h), Some(l)) = (b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex))
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
 /// Resolve `.` and `..`; `None` when it climbs out of the repo.
@@ -246,6 +271,14 @@ pub fn opens_as_page(content_type: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoded_links_are_encoded_once() {
+        let html = markdown("[guide](my%20file.md) [notes](docs/caf%C3%A9.md#top) [odd](a%zz.md)", &base());
+        assert!(html.contains("/blob/main/my%20file.md\""), "{html}");
+        assert!(html.contains("/blob/main/docs/caf%C3%A9.md#top"), "{html}");
+        assert!(html.contains("/blob/main/a%25zz.md"), "an escape that isn't one stays as written: {html}");
+    }
 
     fn base() -> LinkBase<'static> {
         LinkBase { web: "https://roll.sh/o/r", raw: "https://api/v1/code/repos/o/r", rev: "main", dir: "" }

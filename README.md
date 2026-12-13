@@ -149,6 +149,11 @@ the header. CORS answers `ROLL_DASHBOARD_ORIGIN` (on loopback, the local dashboa
 that don't need it are listed in `crates/rolld/src/auth.rs`; docs/cloud/README.md, "Security",
 has the rest.
 
+`rolld --eval DIR` is roll secrets to try on one machine: it makes `DIR` (0700) with a random
+deployment key and operator token in it (0600), runs roll secrets and access alone on loopback, and
+prints the `export ROLL_API_URL=… ROLL_ADMIN_TOKEN=…` line for `roll`. Starting it again on the
+same `DIR` reuses them (docs/secrets/getting-started.md, step 0).
+
 ### Access and MCP
 
 Tokens, connecting MCP clients, approvals, the gateway and the audit log, step by step:

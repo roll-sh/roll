@@ -206,9 +206,12 @@ impl Auth {
 
 impl Auth {
     /// The token and origins from the environment, refusing what isn't safe: no token while
-    /// listening off loopback (or behind the edge).
+    /// listening off loopback (or behind the edge). `--eval`'s own token stands in for
+    /// `ROLL_ADMIN_TOKEN` (which it refuses); the products that read that variable themselves are
+    /// off then.
     pub fn new(args: &Args) -> anyhow::Result<Self> {
-        let token = match std::env::var("ROLL_ADMIN_TOKEN").ok().filter(|t| !t.trim().is_empty()) {
+        let given = args.evaluation.as_ref().map(|e| e.token().to_string()).or_else(|| std::env::var("ROLL_ADMIN_TOKEN").ok());
+        let token = match given.filter(|t| !t.trim().is_empty()) {
             Some(t) => Some(AdminToken::new(&t).map_err(|why| anyhow::anyhow!("ROLL_ADMIN_TOKEN {why}"))?),
             None => None,
         };
