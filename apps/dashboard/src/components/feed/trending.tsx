@@ -1,6 +1,6 @@
 import { GitMerge, TrendingUp, Users } from "lucide-react";
 import { Link } from "@/components/link";
-import { Topic } from "@/components/owner/owner-repos";
+import { Topic } from "@/components/owner/topic";
 import { Sparkline } from "@/components/repo/meta";
 import { StarButton } from "@/components/repo/star";
 import { feedHref, gained, WINDOW_LABEL, WINDOW_WORDS, WINDOWS, type FeedView, type Trending, type TrendingPeople, type TrendingRepo } from "@/lib/feed-api";

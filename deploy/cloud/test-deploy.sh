@@ -32,6 +32,19 @@ digest_of() {
     *) return 1 ;;
   esac
 }
+(
+  FLEET_PUSHED_AT=1800000000
+  fixture_time=1800000710
+  date() { echo "$fixture_time"; }
+  sleep() { [[ $1 == 10 ]] || exit 1; fixture_time=$((fixture_time + $1)); }
+  image_exists() { [[ $1 == "$GITHUB_SHA" && $fixture_time == 1800000720 ]]; }
+  cmd_plan | grep -qx reuse=true
+  image_exists() { return 1; }
+  wait_for_builder "$GITHUB_SHA" && exit 1
+  saved=none
+  cmd_plan | grep -qx build=true
+  [[ $fixture_time == 1800000720 ]]
+)
 saved=none
 plan=$(cmd_plan)
 grep -qx build=true <<<"$plan"
@@ -72,6 +85,17 @@ RUSTFLAGS=-Copt-level=1 cmd_plan | grep -qx build=true
     grep -qx "$GITHUB_SHA rust-$saved" tags
     grep -qx "fetch-$GITHUB_SHA fetch-rust-$saved" tags
     rm -rf "$PREBUILT" tags
+  )
+  # A late VM can win both immutable tags while the hosted push is running.
+  (
+    image_exists() { [[ -f published && ( $1 == "$GITHUB_SHA" || $1 == "fetch-$GITHUB_SHA" ) ]]; }
+    docker() {
+      [[ $2 == inspect || $* == *"--target dashboard-assets"* ]] && return 0
+      touch published
+      return 1
+    }
+    cmd_push "$GITHUB_SHA"
+    [[ -f published ]]
   )
   for FAIL in fetch assets; do
     : >builds
@@ -284,5 +308,26 @@ grep -q 'in ALARM after the swap' alarm.log
   rm replaced
   if (SWAP_TIMEOUT=0 watch_swap base new "$(fleet_nodes)") 2>failure; then exit 1; fi
   grep -q "didn't recover" failure
+)
+# A deploy waiting for its commit ships a newer main commit's image instead (which includes it),
+# and waits for its own when no newer one has an image.
+(
+  first=$GITHUB_SHA
+  git remote add origin "$ROOT"
+  echo newer >newer.txt
+  commit
+  later=$GITHUB_SHA
+  git update-ref refs/heads/main "$later"
+  FLEET_PUSHED_AT=1800000000
+  fixture_time=1800000000
+  date() { echo "$fixture_time"; }
+  sleep() { fixture_time=$((fixture_time + $1)); }
+  image_exists() { return 1; }
+  aws() { [[ $* == *"batch-get-image"*"imageTag=$later"* ]] && printf '%s\n' "$later"; }
+  [[ $(wait_for_builder "$first") == "tag=$later" ]]
+  [[ $fixture_time == 1800000000 ]]
+  aws() { return 1; }
+  if wait_for_builder "$first" >/dev/null; then exit 1; fi
+  [[ $fixture_time == 1800000720 ]]
 )
 echo "deploy checks passed"

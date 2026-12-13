@@ -455,6 +455,68 @@ finish first; mail itself turns on with `MailFrom`.
 
 ## Deploys
 
+### Fleet builder
+
+One reserved x86_64 VM polls the public GitHub main ref every ten seconds.
+It has no GitHub credentials, webhook or job queue. It fetches only main,
+keeps Cargo's target directory across checkouts and builds the newest head,
+publishing every build it finishes even when main has moved on: a deploy may
+be waiting for it. It runs main's copy of its own scripts, so a change to them
+reaches it with the next merge. The fleet profile builds
+rolld and roll-fetch for arm64. Both must run under QEMU and require at most
+trixie's glibc 2.41. BuildKit runs Vite natively and packages the arm64
+dependencies. It pushes `fetch-<sha>` before `<sha>`, then updates dashboard
+asset history. The VM has no deployment permissions.
+
+Set the repository variable `FLEET_BUILDER=true` to let main pushes wait for
+the SHA in ECR for up to twelve minutes from the push, including queue time.
+Existing images win immediately. With merges minutes apart the builder may skip
+a commit, so a deploy waiting for one ships the newest later main commit that
+has an image instead: it includes the waited-for commit, and that commit's own
+run then finds nothing to deploy. Manual runs and missing timestamps skip the
+wait. On timeout Actions builds as usual. If both builders push, the first
+immutable tag wins. Unset the variable to skip waiting. Stop the VM as well
+to return all publication to Actions.
+
+To put the scripts and a fresh push key on the running builder by hand (its
+disk and Cargo's target stay), run `bash deploy/cloud/builder/provision.sh
+reload <id>`. It stops the VM, starts it with them and deletes the old key.
+
+#### Recreate the builder
+
+Use Bash, jq, curl and the AWS CLI with profile `roll` in us-east-1. From
+the repo root, after retiring the previous VM and its dedicated IAM user
+`roll-main-builder` (revoke its key first), run
+
+```sh
+bash deploy/cloud/builder/provision.sh create
+```
+
+This returns the machine id. Check that machine alone on machines.roll.sh.
+Once running, stop it and wait until stopped. Then run
+
+```sh
+bash deploy/cloud/builder/provision.sh "$id"
+```
+
+The installer verifies the machine spec and creates a push user for
+roll-cloud and roll-cloud-cache. It passes the key to the controller's
+sealed, write-only boot environment over HTTPS. The boot command writes it
+to a mode 0600 file and removes it from the service environment. The
+compiler mounts that file read-only. Keep tracing off. No pull request
+checkout or runner may share the VM or its Docker socket.
+
+The pinned Alpine image in `builder/machine.json` includes the startup hook
+machined uses for Docker. To rebuild that public base with crane, run
+`AWS_PROFILE=roll AWS_REGION=us-east-1 bash deploy/cloud/builder/base.sh`
+and update the digest. The hook verifies Docker's archive on the home disk.
+That 128 GiB disk also holds Docker data, the compiler container, Cargo and
+the checkout. The VM command restarts the compiler on exit. The loop clears
+the target above 80 GiB or below 16 GiB free and prunes BuildKit to 16 GB
+after publication. Containers use host networking inside this VM.
+
+### Hosted build
+
 The build job checks ECR before installing the Rust build tools. A matching image
 can take another commit tag. When only the web side changed, `deploy.sh plan`
 looks up the `rust-<key>` and `fetch-rust-<key>` tags on two existing images.

@@ -14,7 +14,8 @@ export interface AllPaths {
   truncated: boolean;
 }
 
-/** Read once per `repo@rev`: the finder and the tree's filter ask for the same list. */
+/** Read once per `repo@rev`, `rev` the changeset a page read (a landing reads anew): the finder
+ *  and the tree's filter ask for the same list. */
 const read = new Map<string, Promise<AllPaths>>();
 export function loadPaths(repo: string, rev: string): Promise<AllPaths> {
   const key = `${repo}@${rev}`;
@@ -107,6 +108,8 @@ export function Highlighted({ text, hits }: { text: string; hits: number[] }) {
 interface Target {
   rev: string;
   permalink: string | null;
+  /** The changeset the page read `rev` as: the paths are read at it, so a landing is never stale. */
+  at?: string | null;
 }
 
 const TargetCtx = createContext<(t: Target | null) => void>(() => {});
@@ -136,6 +139,7 @@ export function RepoKeys({ repo, defaultRev, children }: { repo: string; default
   const [target, setTarget] = useState<Target | null>(null);
   const rev = target?.rev ?? defaultRev;
   const permalink = target?.permalink ?? null;
+  const at = target?.at ?? null;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -154,7 +158,8 @@ export function RepoKeys({ repo, defaultRev, children }: { repo: string; default
         // A search box on the page takes `/` itself; elsewhere it opens code search.
         if (document.querySelector("[data-repo-search]")) return;
         e.preventDefault();
-        navigate({ href: `/${repo}/search` });
+        // At the branch you're on (the default branch's search has no `rev`).
+        navigate({ href: rev === defaultRev ? `/${repo}/search` : `/${repo}/search?rev=${encodeURIComponent(rev)}` });
       } else if (e.key === "y" && permalink) {
         e.preventDefault();
         navigate({ href: `${permalink}${window.location.search}${window.location.hash}`, replace: true, resetScroll: false });
@@ -170,12 +175,12 @@ export function RepoKeys({ repo, defaultRev, children }: { repo: string; default
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("roll:finder", onOpen);
     };
-  }, [permalink, navigate, repo]);
+  }, [permalink, navigate, repo, rev, defaultRev]);
 
   return (
     <TargetCtx.Provider value={setTarget}>
       {children}
-      {open && <Finder repo={repo} rev={rev} onClose={() => setOpen(false)} />}
+      {open && <Finder repo={repo} rev={rev} at={at} onClose={() => setOpen(false)} />}
       {help && <KeysSheet onClose={() => setHelp(false)} />}
     </TargetCtx.Provider>
   );
@@ -222,13 +227,14 @@ function KeysSheet({ onClose }: { onClose: () => void }) {
   );
 }
 
-/** Renders nothing; tells <RepoKeys> which revision this page shows and its permalink. */
-export function KeysTarget({ rev, permalink = null }: { rev: string; permalink?: string | null }) {
+/** Renders nothing; tells <RepoKeys> which revision this page shows, its permalink, and the
+ *  changeset it read the revision as (`at`). */
+export function KeysTarget({ rev, permalink = null, at = null }: { rev: string; permalink?: string | null; at?: string | null }) {
   const set = useContext(TargetCtx);
   useEffect(() => {
-    set({ rev, permalink });
+    set({ rev, permalink, at });
     return () => set(null);
-  }, [set, rev, permalink]);
+  }, [set, rev, permalink, at]);
   return null;
 }
 
@@ -248,7 +254,7 @@ export function FinderButton() {
   );
 }
 
-function Finder({ repo, rev, onClose }: { repo: string; rev: string; onClose: () => void }) {
+function Finder({ repo, rev, at, onClose }: { repo: string; rev: string; at: string | null; onClose: () => void }) {
   const navigate = useNavigate();
   const [all, setAll] = useState<AllPaths | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -258,14 +264,14 @@ function Finder({ repo, rev, onClose }: { repo: string; rev: string; onClose: ()
 
   useEffect(() => {
     let alive = true;
-    loadPaths(repo, rev).then(
+    loadPaths(repo, at ?? rev).then(
       (p) => alive && setAll(p),
       (e) => alive && setError(e instanceof Error ? e.message : String(e)),
     );
     return () => {
       alive = false;
     };
-  }, [repo, rev]);
+  }, [repo, rev, at]);
 
   const results = useMemo(() => (all ? matchPaths(all.paths, q) : []), [all, q]);
 

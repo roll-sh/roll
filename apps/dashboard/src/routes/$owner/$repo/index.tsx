@@ -2,7 +2,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { GitBranch, Link2, Tag } from "lucide-react";
 import { Link } from "@/components/link";
 import { LatestLandings, LivePanel } from "@/components/repo/live";
-import { Topic } from "@/components/owner/owner-repos";
+import { Topic } from "@/components/owner/topic";
 import { Languages, Sparkline } from "@/components/repo/meta";
 import { RepoPackages } from "@/components/repo/packages";
 import { QuickStart } from "@/components/repo/quick-start";
