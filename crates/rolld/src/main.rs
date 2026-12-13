@@ -23,6 +23,7 @@ mod billing;
 mod cluster;
 mod code;
 mod edge;
+mod eval;
 mod isolation;
 mod listen;
 mod cache;
@@ -371,6 +372,17 @@ struct Args {
     /// and read the file (`listen.rs`).
     #[arg(long, env = "ROLL_ADDR_FILE")]
     addr_file: Option<PathBuf>,
+    /// Try roll secrets on this machine: DIR is the home, made 0700, with a random deployment key
+    /// (`secrets.key`) and operator token (`admin.token`) written into it 0600. Runs roll secrets
+    /// and access alone, on loopback only, and prints the API's address and an `export` line for
+    /// the CLI. Running `rolld --eval DIR` again reuses the same key, token and data; a DIR that
+    /// exists, isn't empty and isn't an earlier --eval directory is refused. Takes no
+    /// ROLL_PRODUCTS, ROLL_ADMIN_TOKEN, ROLL_SECRET_KEY or --home (docs/secrets/getting-started.md).
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["home", "secret_key_sealed"])]
+    eval: Option<PathBuf>,
+    /// What `--eval` set up (`eval::prepare`): its directory and operator token.
+    #[arg(skip)]
+    evaluation: Option<eval::Eval>,
 }
 
 impl Args {
@@ -400,6 +412,7 @@ impl Args {
             queues_only: self.queues_only,
             nosql_only: self.nosql.nosql_only,
             search_only: self.search.search_only,
+            eval: self.eval.is_some(),
         })
     }
 }
@@ -478,6 +491,10 @@ fn default_git_url(web_url: &str, web_url_set: bool, code_public: &str) -> Strin
 }
 
 async fn run_with(mut args: Args) -> anyhow::Result<()> {
+    // `--eval DIR`: its home, key and token, and loopback only, before any listener is reserved.
+    if let Some(dir) = args.eval.clone() {
+        eval::prepare(&mut args, &dir)?;
+    }
     // Port-0 listeners get their ports before anything reads the flags (the edge's Kafka move too).
     listen::reserve(&mut args)?;
     // From here on a stop (or the supervisor's handover) is heard, however far the start has got:
@@ -1369,6 +1386,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let announce = async {
         if let Some(path) = &args.addr_file {
             listen::announce(path, &listeners, false)?;
+        }
+        if let Some(e) = &args.evaluation {
+            eval::announce(e, args.api);
         }
         if listen::supervised() {
             if let Some(d) = &edge_drain {

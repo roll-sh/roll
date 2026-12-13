@@ -1011,6 +1011,17 @@ roll secrets is always on, like workspace projects: it is not a product in `ROLL
   outside the database, such as revoking a credential, happens after `write` returns).
 - Background work (expiring ephemeral environments and leases, due rotations) runs on every node,
   and each item is claimed in a write before it is acted on, so two nodes never act on one item.
+- **To try it on one's own machine**, `rolld --eval DIR` ([Getting started](secrets/getting-started.md),
+  step 0; `crates/rolld/src/eval.rs`). `DIR` is the home, made 0700. The first start writes a
+  deployment key (`secrets.key`) and an operator token (`admin.token`) into it, 0600, from
+  `roll_crypto::random`, and a later start reuses both. The node runs no product
+  (`Products::resolve`): roll secrets and roll-access are always on and need none. Every listener
+  is refused off loopback (`listen.rs`, where every socket is bound). Once the API listens, rolld
+  prints its address and `export ROLL_API_URL=… ROLL_ADMIN_TOKEN=…`. The token itself goes only to a
+  terminal; when stdout is anything else, the line reads it from `admin.token`. It refuses
+  `ROLL_ADMIN_TOKEN`, any deployment key setting, a sealed start, `--home`, `ROLL_PRODUCTS` and the
+  product switches, `ROLL_EDGE`, and a `DIR` that isn't empty and wasn't made by `--eval`.
+  Without `--eval`, none of this applies.
 
 ## Encryption
 
@@ -1033,7 +1044,7 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   product reads `ROLL_SECRET_KEY` itself. A key shorter than 32 characters, or settings in
   conflict ("One KMS at a time"), stop rolld from starting, named. Without any key, a single node
   generates a key file at `<home>/secrets.key` (mode 0600) for roll secrets alone and logs that it
-  did (roll apps and roll search keep keys of their own then, and once given the deployment key
+  did (`rolld --eval` writes one too, but as the deployment key: "Where it runs") (roll apps and roll search keep keys of their own then, and once given the deployment key
   still open what those sealed, sealing with the deployment key only; the other products go
   without). A
   node using the system database refuses to serve secrets without `ROLL_SECRET_KEY` (every route
