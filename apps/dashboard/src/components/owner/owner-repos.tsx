@@ -8,7 +8,7 @@ import { StarButton } from "@/components/repo/star";
 import type { Repo } from "@/lib/code-api";
 import { languageColor } from "@/lib/language-colors";
 import { filterQuery, mainLanguage } from "@/lib/owner-page";
-import { formatCount } from "@/lib/redis-api";
+import { formatCount } from "@/lib/format-count";
 import { ago } from "@/lib/time";
 
 /** A topic, as a link to the repositories that carry it. */

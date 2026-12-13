@@ -1535,11 +1535,126 @@ the body to object storage as it comes (2 GiB a file, 100 a release, one name ea
 counted, a draft's files are its writers', and deleting the release takes them. The release's card
 lists them above its source code, with an upload for its writers (#2577).
 
+## The thirteenth review (#2580)
+
+A Fable subagent read what landed after the twelfth (release files, releases' fixes, the inbox's
+mutes, filters and triage, archives, cards, token downloads). It found no reader seeing what they
+shouldn't. Fixed here:
+- An archive left a pushed tree's `a/x` in beside a symlink `a`: an extractor that follows the
+  link writes outside its folder. Nothing under a file or symlink goes in now
+  (`archive.rs::nothing_under_a_file_or_symlink`).
+- Deleting a repo left its releases and their files (rows and bytes) for good, and people's mutes:
+  they go with it now.
+- Uploads at once each passed the 100-files check, and a repo's files had no ceiling: both are
+  checked again in the insert's write (10 GiB a repo), and an upload takes a stream slot.
+- "Mark all read" marked rows the filter on screen hid: read and done take the list's filters.
+  Done has an Undo (`POST /v1/code/inbox/undone`).
+- Enter on a focused button opened the selected row instead; the triage keys acted in the other
+  views; the selection was a position a re-read moved. Enter is the focused control's, the keys
+  are the inbox's and Done's, and the selection is the row's id.
+- A release's file went in one click: it asks first. A non-ASCII name came down dashed: the
+  download carries `filename*`. Mark unread shows at phone width.
+
+Left, ranked on Next: a sweep of release files left by a dropped upload or crash; a stable download
+by tag and name (`/releases/download/<tag>/<name>`, `latest`), `Range` and a checksum; uploads with
+progress, cancel and a leave guard; a token reader's large private download held in memory.
+
+A release file's row now comes before its bytes and goes after them (`state`: uploading, ready,
+deleting): a dropped upload or a crash leaves a row, which the repo's next upload sweeps with its
+object after an hour, never an object no row names. Two uploads of one name no longer both store
+their bytes before one loses (#2584).
+
+## Release files: links that stay, resumes and a checksum (#2587)
+
+GitHub's release files have a link that never changes (`/releases/download/<tag>/<name>`, and
+`/releases/latest/download/<name>` for whatever is newest), a SHA-256 beside each one, and
+downloads that resume. roll's had none of the three: a file's link held its id, so an install
+script had to look the release up first, and a download that broke started over.
+
+- `GET /releases/download/{tag}/{name}` and `/releases/latest/download/{name}` serve a release's
+  file by its tag (which may hold `/`) and name; a draft's only for its writers. The release card
+  links each file that way, so a copied link keeps working.
+- Each file keeps the SHA-256 of its bytes, hashed as they stream in (`digest`, as GitHub names
+  it), shown with a copy button beside the file.
+- Downloads answer one `Range` (206, 416 past the end), `If-Range`, and `If-None-Match` (304)
+  against an ETag that is the file's SHA-256. Only downloads from the first byte count.
+
+## Uploads you can watch and stop (#2589)
+
+A release file went up with nothing but "Uploading…" on a disabled button: a 2 GiB file gave no
+sign of how far it was, there was no way to stop it, and closing the tab dropped it silently.
+
+- Each file shows its name (which of how many), a bar and how many bytes are up; Cancel stops it
+  and the files after it, and keeps the ones already up (the server drops the partial one).
+- Closing the tab while a file goes up asks first. Moving to another page in roll lets it finish:
+  it's on the release when you come back.
+- The upload goes through XHR, which reports progress (fetch can't), with the same session, token
+  and CSRF header as before.
+
+## A token reader's download, written as it comes (#2591)
+
+A plain link carries a session's cookie, never a token, so a browser that reads a private repo with
+a token fetched the file itself and held all of it in memory before saving (up to 2 GiB), with no
+sign of how far it was.
+
+- Where the browser can write a file as its bytes come (Chromium's save picker), the download asks
+  where to save it and writes it there as it streams, never held whole. Other browsers still save
+  from memory. The answer comes first, so a refusal (401, 404) never makes a file; closing the
+  picker cancels, and one that fails midway is discarded.
+- The link shows a percentage while it goes, from the answer's length.
+- A signed download link (GitHub's way) was weighed and left: it's a new credential in URLs to
+  serve token readers alone (sessions stream natively through the plain link). The save logic
+  stays a static import: a lazy chunk makes every page heavier on the weight check, not lighter.
+
+## A private repo's bytes stay out of shared caches (#2592, #2594)
+
+The fourteenth review found it. Cloudflare sits in front of api.roll.sh and caches by a URL's
+extension, with no cookie in its key. roll code's answers mostly set no `Cache-Control`, and a blob
+at a full changeset id said `public, max-age=31536000, immutable` whatever the repo. So a private
+repo's `…/archive/v1.zip`, `…/blame/main/app.js`, release file or immutable blob, read once with a
+session, could be served from the edge to anyone asking the same URL.
+
+- Every roll code answer without its own `Cache-Control` now says `private, no-cache` (one layer
+  on the router, so a new route can't forget it).
+- A private repo's blob at a full changeset id is `private, max-age=31536000, immutable`; only a
+  public repo's is `public`.
+- The dashboard's own pages had it too, and that one was live (the watchdog saw a `HIT` on
+  roll.sh): `start.ts` now gives every page and server function `private, no-cache` (#2594). A
+  cached page held no private file: server rendering reads repos anonymously, and a private
+  repo's pages read in the browser. What leaked was the shell, a signed-in hint and the CSP nonce.
+- Other products behind api.roll.sh have the same exposure where a path ends in a name a person
+  chose (a bucket's object through the control plane, for one). That's their threads' to fix, and
+  the watchdog was told.
+
+## The fourteenth review's bugs in release files (#2596)
+
+- The sweep took any upload still streaming after an hour (a 2 GiB file on a slow line) when
+  another upload to the repo ran it: the file failed at its last byte. An upload is live on its
+  node while its bytes come, and the sweep leaves it alone.
+- A delete whose object delete failed kept the file's name and its place in the limits, so the
+  same name couldn't go up again, and nothing tried the delete again unless an hour passed and
+  someone uploaded. A 'deleting' row now gives up its name and place at once, and the next upload
+  finishes it.
+- A HEAD (`curl -I`) and a request for one byte each counted as a download and opened the object.
+  Only a download of the whole file counts, and a HEAD opens nothing.
+- A file too big was refused only after its bytes came (a 3 GiB file uploaded for minutes, then
+  failed as a network error). `Content-Length` is checked first, against the file's limit and the
+  repo's room, and the page refuses a file over 2 GiB before sending it.
+- One refused file stopped the rest of a batch, and the error didn't say which. Each file goes on
+  its own now, and the error names each one that failed. Edit and Delete wait while files go up.
+- Checked and not a bug: the inbox's unread count can't count a row whose subject is gone, as
+  changes and issues are only deleted with their repo, which deletes its inbox rows.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The twelfth review's rest**, most harmful first:
+1. **The fourteenth review's rest**, most harmful first:
+   - On roll cloud an upload past 100 MB stops at Cloudflare's request limit, so a release file's
+     2 GiB is out of reach: upload in parts, or through a host Cloudflare doesn't proxy.
+   - Completeness: review requests and verdicts in the inbox; subscribing to a thread, watching a
+     repo's releases; `roll code release …` and MCP tools for files; replacing or renaming a file.
+2. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
    - Completeness: generated release notes, a tag picker; the inbox live while it's open (it
      reads again on coming back to the tab); cards for scripts Geist lacks.

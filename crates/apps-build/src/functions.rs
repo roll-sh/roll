@@ -13,6 +13,11 @@
 //! their own on 127.0.0.1 that the Node server hands `/.roll/edge/<name>` to: roll sends each
 //! request on an edge function's path there, with the visitor's path in `x-edge-path` and where
 //! `context.next()` reads the site's own answer in `x-edge-next`.
+//!
+//! A function from the dashboard (docs/apps/README.md, "Functions from the dashboard"; Railway
+//! Functions, Cloud Run's inline editor) is a tree of one `index.ts` (or `.mts`, `.js`, `.mjs`,
+//! `.cjs`) at its root and no function directories: it answers every path, as Vercel's
+//! `export default (request)` or `(req, res)`, or a `{ fetch(request) }` object (`ROLL_FUNCTION`).
 
 use crate::df::Df;
 use crate::{Commands, DEFAULT_PORT, Error, Overrides, Plan, Provider, Tree};
@@ -21,6 +26,18 @@ use crate::{Commands, DEFAULT_PORT, Error, Overrides, Plan, Provider, Tree};
 pub(crate) const DIRS: [(&str, &str); 2] = [("netlify/functions", "/.netlify/functions/*"), ("api", "/api/*")];
 /// What a function's file may be.
 const EXT: [&str; 5] = [".mjs", ".js", ".cjs", ".mts", ".ts"];
+
+/// A function from the dashboard's file: the root's `index.*`, the first of these it has.
+const ENTRY: [&str; 5] = ["index.ts", "index.mts", "index.js", "index.mjs", "index.cjs"];
+
+/// The file a function from the dashboard runs: the root's `index.*`, when the tree has no
+/// function directories and no edge functions (a site's functions service has those).
+pub fn entry(tree: &dyn Tree) -> Option<&'static str> {
+    if !dirs(tree).is_empty() || !crate::edge::find(tree).0.is_empty() {
+        return None;
+    }
+    ENTRY.into_iter().find(|f| tree.read(f).is_some())
+}
 
 /// The function directories a tree has (with at least one function in it).
 pub fn dirs(tree: &dyn Tree) -> Vec<&'static str> {
@@ -38,8 +55,9 @@ const DENO: &str = "denoland/deno:bin-2.9.8@sha256:b507583d3c68ba69f3ed2ce5969ae
 pub(crate) fn plan(tree: &dyn Tree, o: &Overrides) -> Result<Plan, Error> {
     let found = dirs(tree);
     let (edge, _) = crate::edge::find(tree);
-    if found.is_empty() && edge.is_empty() {
-        return Err(Error::Invalid { file: "netlify/functions or api".into(), reason: "the functions builder found no functions (a .js, .mjs, .cjs, .ts or .mts file, or a directory with an index, in netlify/functions/ or api/, or an edge function with its path)".into() });
+    let one = entry(tree);
+    if found.is_empty() && edge.is_empty() && one.is_none() {
+        return Err(Error::Invalid { file: "netlify/functions or api".into(), reason: "the functions builder found no functions (an index.ts or index.js at the root, a .js, .mjs, .cjs, .ts or .mts file, or a directory with an index, in netlify/functions/ or api/, or an edge function with its path)".into() });
     }
     let install = o.install.clone().unwrap_or_else(|| "if [ -f package-lock.json ]; then npm ci --omit=dev; elif [ -f package.json ]; then npm install --omit=dev; fi".into());
     let c = Commands { install: Some(&install), build: None, start: None, custom_install: o.install.is_some(), env: &o.build_env, files: &o.build_files };
@@ -60,12 +78,16 @@ pub(crate) fn plan(tree: &dyn Tree, o: &Overrides) -> Result<Plan, Error> {
         df.line(&format!("RUN deno cache --allow-import {} && chmod -R a+rX /roll/deno", files.join(" ")));
     }
     df.line("ENV NODE_ENV=production");
+    if let Some(f) = one {
+        df.line(&format!("ENV ROLL_FUNCTION=/app/{f}"));
+    }
     df.line(&format!("ENV PORT={DEFAULT_PORT}"));
     df.line(&format!("EXPOSE {DEFAULT_PORT}"));
     df.line("USER node");
     df.line("CMD [\"node\", \"--experimental-strip-types\", \"--no-warnings\", \"/roll/functions.mjs\"]");
     let mut notes: Vec<String> = found.iter().map(|d| format!("{d}/: its functions, answered at {}", DIRS.iter().find(|(x, _)| x == d).map(|(_, r)| *r).unwrap_or(""))).collect();
     notes.extend(edge.iter().map(|f| format!("{}: an edge function on {}, on Deno", f.file, f.paths.join(", "))));
+    notes.extend(one.map(|f| format!("{f}: a function, answering every path")));
     Ok(Plan {
         provider: Provider::Functions,
         framework: None,
@@ -97,6 +119,8 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 const ROOT = '/app', EXT = ['.mjs', '.js', '.cjs', '.mts', '.ts'], MAX = 6 << 20;
+// A function from the dashboard: one file that answers every path.
+const ONE = process.env.ROLL_FUNCTION;
 const loaded = new Map();
 function find(dir, name) {
   if (!/^[A-Za-z0-9_-]+$/.test(name)) return null;
@@ -162,7 +186,8 @@ http.createServer(async (req, res) => {
     const u = new URL(req.url, 'http://localhost');
     if (EDGE && u.pathname.startsWith('/.roll/edge/')) return await edge(req, res);
     let m, f, kind;
-    if ((m = u.pathname.match(/^\/\.netlify\/functions\/([^/]+)/))) [f, kind] = [find('netlify/functions', m[1]), 'netlify'];
+    if (ONE) [f, kind] = [ONE, 'vercel'];
+    else if ((m = u.pathname.match(/^\/\.netlify\/functions\/([^/]+)/))) [f, kind] = [find('netlify/functions', m[1]), 'netlify'];
     else if ((m = u.pathname.match(/^\/api\/([^/]+)/))) [f, kind] = [find('api', m[1].replace(/\.[A-Za-z]+$/, '')), 'vercel'];
     if (!f) {
       res.statusCode = 404;
@@ -178,6 +203,8 @@ http.createServer(async (req, res) => {
       for (const [k, v] of Object.entries(r.headers ?? {})) res.setHeader(k, v);
       return res.end(r.isBase64Encoded ? Buffer.from(r.body ?? '', 'base64') : (r.body ?? ''));
     }
+    // `export default { fetch(request) }`, as a Worker's or Bun's.
+    if (typeof mod.default?.fetch === 'function') return await answer(res, await mod.default.fetch(web(req, buf), process.env));
     const fn = typeof mod.default === 'function' ? mod.default : typeof mod.default?.default === 'function' ? mod.default.default : null;
     if (!fn) {
       res.statusCode = 500;

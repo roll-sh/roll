@@ -1,7 +1,7 @@
 import { Archive, KeyRound, Layers, Trash2 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { formatBytes } from "@/lib/roll-api";
-import { formatCount } from "@/lib/redis-api";
+import { formatCount } from "@/lib/format-count";
 import {
   cqlUrl,
   DRIVER_LABEL,

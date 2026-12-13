@@ -443,13 +443,15 @@ it("lays a request's bar out in its phases, and one with none as one plain bar",
       { k: "res", t: 0, ms: 400, u: "/", i: "navigation", s: 200, p: [[0, 0], [10, 20], [30, 20], [50, 20], [100, 200], [300, 100]] },
       { k: "req", t: 1100, method: "POST", path: "/api/pay", status: 502, ms: 200, i: "fetch", p: [[0, 0], [0, 0], [0, 0], [0, 0], [0, 150], [150, 50]] },
       { k: "res", t: 1500, ms: 500, u: "https://cdn.example.com/app.js", i: "script" },
+      { k: "req", t: 1600, method: "GET", path: "/v1/me", status: 200, ms: 40, sv: "api" },
     ],
   };
   const rows = timeline(recording, 1000).filter((l) => l.kind === "request");
-  expect(rows.map((r) => [r.t, r.host, r.path])).toEqual([
-    [0, null, "/"],
-    [1100, null, "/api/pay"],
-    [1500, "https://cdn.example.com", "/app.js"],
+  expect(rows.map((r) => [r.t, r.host, r.service, r.path])).toEqual([
+    [0, null, null, "/"],
+    [1100, null, null, "/api/pay"],
+    [1500, "https://cdn.example.com", null, "/app.js"],
+    [1600, null, "api", "/v1/me"],
   ]);
   const [load, pay, cdn] = rows.map((r) => phaseBars(r, 0, 2000));
   // 2,000 ms of waterfall: each phase at its start's offset, its width its own ms; none for a

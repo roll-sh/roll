@@ -427,6 +427,8 @@ export interface ReleaseAsset {
   /** How many times it was downloaded. */
   downloads: number;
   created_at: number;
+  /** `sha256:<hex>` of its bytes; null for a file kept before roll took one. */
+  digest: string | null;
 }
 
 export interface NewRelease {
@@ -2258,9 +2260,11 @@ export function createCodeApi(
     /** The open issues given to the caller across the repos they read. */
     myWork: () => call<WorkItem[]>("GET", "/v1/code/me/work"),
     /** Marks the caller's rows read: `ids`, or every one up to `upto` (the newest row's `cursor` they saw). */
-    inboxRead: (mark: { ids: string[] } | { upto: number }) => call<null>("POST", "/v1/code/inbox/read", mark),
+    inboxRead: (mark: { ids: string[] } | { upto: number; unread?: boolean; reason?: string; repo?: string }) => call<null>("POST", "/v1/code/inbox/read", mark),
     /** Marks the caller's rows done: out of the list until something new happens there. */
-    inboxDone: (mark: { ids: string[] } | { upto: number }) => call<null>("POST", "/v1/code/inbox/done", mark),
+    inboxDone: (mark: { ids: string[] } | { upto: number; unread?: boolean; reason?: string; repo?: string }) => call<null>("POST", "/v1/code/inbox/done", mark),
+    /** Done rows back in the list (an undo of Done). */
+    inboxUndone: (ids: string[]) => call<null>("POST", "/v1/code/inbox/undone", { ids }),
     /** Rows back to unread (GitHub's Mark as unread). */
     inboxUnread: (ids: string[]) => call<null>("POST", "/v1/code/inbox/unread", { ids }),
     reviewRequests: (id: string) => call<ReviewRequest[]>("GET", `${ch(id)}/review-requests`),

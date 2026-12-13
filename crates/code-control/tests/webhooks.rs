@@ -680,6 +680,7 @@ async fn a_rotated_key_reseals_what_code_keeps_so_the_previous_key_can_go() {
         // The process on the old key stopped a while ago.
         a.code.backdate_reseal_heartbeats().unwrap();
         while a.code.reseal_page().unwrap() {}
+        while a.code.reseal_kept_page().await.unwrap() {}
         let r = a.ok("GET", "/v1/code", None).await["reseal"].clone();
         assert_eq!((&r["resealed"], &r["unopened"]), (&json!("all"), &json!(0)), "{r}");
         Arc::downgrade(&a.code)

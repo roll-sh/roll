@@ -2,7 +2,7 @@ import { Bot, ChevronDown, Download, GitPullRequestCreate } from "lucide-react";
 import { lazy, Suspense, useState } from "react";
 import { useRouter } from "@tanstack/react-router";
 import { Link } from "@/components/link";
-import { formatCount } from "@/lib/redis-api";
+import { formatCount } from "@/lib/format-count";
 import { ROLL_API } from "@/lib/roll-api";
 import type { Repo } from "@/lib/code-api";
 import { remoteHost } from "@/lib/hosts";

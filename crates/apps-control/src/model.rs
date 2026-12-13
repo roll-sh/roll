@@ -32,8 +32,13 @@ pub enum Source {
     },
     /// A public image, pinned by digest at deploy time.
     Image { image: String },
-    /// `roll up`: each deploy carries its own tree.
-    Upload,
+    /// `roll up`: each deploy carries its own tree. `function`: a function from the dashboard
+    /// (docs/apps/README.md, "Functions from the dashboard"): a few files edited in roll, built
+    /// by the `functions` builder, each upload at most [`crate::function::MAX_FILES`] files.
+    Upload {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        function: bool,
+    },
     /// A public Git repository by URL (GitHub, GitLab, any smart-HTTP host), with no app
     /// installed: each deploy fetches its branch's head (`git_source`).
     Git {
@@ -77,7 +82,7 @@ impl Source {
                 }
                 Ok(())
             }
-            Source::Upload => Ok(()),
+            Source::Upload { .. } => Ok(()),
             // Its address is checked again where private ones may be allowed (`Apps::check_source`).
             Source::Git { url, root } => {
                 crate::git_source::check_url(url, true).map_err(Error::BadRequest)?;

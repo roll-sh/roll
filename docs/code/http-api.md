@@ -11,6 +11,10 @@ are listed in [architecture.md](architecture.md#http-api-v1code).
   character where the database is Postgres.
 - Writes without a token answer 401 (the dashboard's sign-in prompt), with a token that may not
   do it 403; reads of what the caller can't see answer 404.
+- Every answer carries `Cache-Control: private, no-cache` unless its route says otherwise: a CDN in
+  front caches by a URL's extension and keys on no cookie, so nothing a session reads may be a
+  shared cache's. A public repo's blob at a full changeset id is `public, max-age=31536000,
+  immutable` (a private repo's `private, …`).
 
 ## Info and names
 
@@ -34,11 +38,13 @@ GET /v1/code → {storage, git_url /* the base of clone URLs: the web app's addr
                 reseal: {key /* the current deployment key's id: a hash, never the key */,
                          resealed: "all" | number | null, unopened: number, finished_at: number | null}:
                 after a key rotation (docs/secrets.md, "Key rotation") what roll code keeps sealed is
-                sealed again with the new key (`src/reseal.rs`); "all" once a pass under the current key
-                finished with every value opened, so roll code no longer needs the previous key; else how
-                many it sealed again so far. Every node writes a heartbeat each minute saying which key
-                it seals with, and "all" needs a pass that started after every node on the old key
-                stopped being live (5 minutes after its last heartbeat; docs/secrets.md, "Key rotation"). `unopened`: values no key opens (a key dropped too soon).
+                sealed again with the new key (`src/reseal.rs`): its database's, and what the sandbox
+                backend keeps outside it (Fargate's kept envs in S3); "all" once a pass under the current
+                key finished over both with every value opened, so roll code no longer needs the previous
+                key; else how many it sealed again so far. Every node writes a heartbeat each minute
+                saying which key it seals with, and "all" needs passes that started after every node on
+                the old key stopped being live (5 minutes after its last heartbeat; docs/secrets.md, "Key
+                rotation"). `unopened`: values no key opens (a key dropped too soon).
                 null without ROLL_SECRET_KEY.
 
 GET /v1/code/names/{owner}/{repo} → same shape, for a repo name within an owner
@@ -332,12 +338,24 @@ DELETE /releases/{id} → 204 (writers): the release and its files, never its ta
 POST   /releases/{id}/assets?name= <the file's bytes> → 201 Asset (writers, never a bot): a file of the release
        (GitHub's release assets), streamed to object storage as it comes, its `Content-Type` kept (else
        application/octet-stream); 400 for a name with `/`, `\`, a control character or past 255; 409
-       `asset_exists` for a name the release has; 413 `asset_too_large` past 2 GiB; 422 `too_many_assets` past 100
+       `asset_exists` for a name the release has; 413 `asset_too_large` past 2 GiB (refused before the bytes when
+       `Content-Length` says so, as is a `repo_assets_full` it would cause), `repo_assets_full` past 10 GiB of
+       the repo's release files together; 422 `too_many_assets` past 100 (each checked again as it's stored); 429 past
+       the caller's stream slots (an upload takes one); a download's `Content-Disposition` carries `filename*` (UTF-8)
 GET    /releases/{id}/assets/{asset} → the file (a download: `Content-Disposition`; a draft's only for writers);
-       each one served counts in `downloads`
+       each one served whole counts in `downloads` (never a HEAD, which answers the headers alone, or a part). `ETag` is its SHA-256 (its id for a file kept before
+       roll took one): `If-None-Match` → 304; one `Range: bytes=` → 206 with `Content-Range` (416 past the end; several
+       ranges, or an `If-Range` naming another file, → the whole file), so a broken download resumes. A file's row comes before its bytes ('uploading', holding its name and
+       its place in the limits) and goes after them ('deleting', its name and place freed at once); at the repo's
+       next upload the sweep finishes every 'deleting' row (a delete that failed is tried again) and takes an
+       'uploading' one an hour old whose upload isn't live, each with its object, so no object outlives its row
+GET    /releases/download/{tag}/{name} → the file named `name` of the release tagged `tag` (GitHub's link that stays
+       the same; a tag may hold `/`, a name never does), served as above; 404 for none (a draft's, for a reader)
+GET    /releases/latest/download/{name} → the latest release's file named `name`, served as above; 404 for none
 DELETE /releases/{id}/assets/{asset} → 204 (writers, never a bot)
 
-Asset = {id /* ras_… */, name, size, content_type, downloads, created_at}
+Asset = {id /* ras_… */, name, size, content_type, downloads, created_at,
+         digest: "sha256:<hex>" | null /* the bytes' SHA-256, taken as they came; null for one kept before */}
 Release = {id /* rel_… */, tag, name /* the tag when it has no title */, body /* markdown */, draft,
            prerelease, latest: bool, author: {name, display_name} | null /* who made it */,
            changeset: string | null /* its tag's now; null once the tag is gone, or a draft's before it's made */,
@@ -833,9 +851,11 @@ GET|PUT|DELETE /v1/code/{changes|work}/{id}/mute → {muted} | 204    a person's
       Unsubscribe): while muted only a mention of them writes their row there; their row stays as it was. Readers of the
       repo; anyone else (an agent's token) gets `{muted: false}` and 403 on a write
 GET   /v1/code/inbox/count → {unread}    the same rows, unread and not done
+POST  /v1/code/inbox/undone {ids: string[]} → 204    done rows back in the list (an undo of Done; at most 200)
 POST  /v1/code/inbox/unread {ids: string[]} → 204    the caller's rows back to unread (GitHub's Mark as unread; at
       most 200; done rows stay done)
-POST  /v1/code/inbox/read {ids?: string[], upto?: number} · /done {…} → 204    the caller's rows: `ids` (at most 200), or
+POST  /v1/code/inbox/read {ids?: string[], upto?: number, unread?, reason?, repo?} · /done {…} → 204    without
+      `ids`, only the rows the list's same filters show    the caller's rows: `ids` (at most 200), or
       without them every row up to `upto` (the newest `cursor` they saw; none: all of them); done marks read too and leaves the list until something new happens there; ids that
       aren't the caller's change nothing. 403 for a caller with no inbox
 GET   /v1/code/review-requests → [{repo: "owner/name", change, number, title, required, requested_at}]    what waits on the caller's review (GitHub's review-requested:@me): open changes asking the person (an agent token: its agent) about their current head, newest request first, 100 at most, only in repos the caller reads; nobody else waits on anything ([])

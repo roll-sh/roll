@@ -1,7 +1,7 @@
 import { TriangleAlert } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { formatBytes, formatUsd } from "@/lib/roll-api";
-import { formatCount } from "@/lib/redis-api";
+import { formatCount } from "@/lib/format-count";
 import { formatSeconds, nosqlApi, type NosqlActivity, type NosqlDb, type NosqlInfo, type NosqlUsage } from "@/lib/nosql-api";
 import { Connecting, Panel, Stats } from "../ui";
 import { POLL_MS, Segmented } from "./shared";
