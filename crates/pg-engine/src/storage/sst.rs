@@ -3306,9 +3306,8 @@ impl Block {
     }
 
     /// `run_rows_col` up to `stop` (another source's head or the range's end, as `run_rows`
-    /// takes it: the run stops on the first entry at or past it, left to the merge). Out of
-    /// line: with this loop in it too, `Cursor::run_into_cols`' run without a stop went slower
-    /// (format 5's TPC-H q12 +1.6%, q01 +1.2%).
+    /// takes it: the run stops on the first entry at or past it, left to the merge). Called
+    /// from `Cursor::cols_run_to`, out of line as that is.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn run_rows_col_to(&self, pos: &mut BlockPos, ts: u64, max: usize, batch: &mut super::batch::RowBatch, cbuf: u32, lazy: &mut super::batch::LazyRows, stop: &[u8]) -> (usize, u64) {
