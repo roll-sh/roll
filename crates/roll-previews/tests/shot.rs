@@ -645,9 +645,10 @@ async fn covered(app: axum::Router, flows: &[(&str, Vec<FlowStep>)]) -> Vec<roll
 
 /// A dedicated worker's coverage is taken in its own isolate from before its first line, and
 /// folded into the flow that ran it by its script's map, as the page's are: its file's lines are
-/// said (in a later flow too, after roll's navigation took the first one's page and worker away),
-/// so a change inside a worker function no flow ran keeps the run, and one inside a function a
-/// flow ran replays it (docs/previews.md, "Flows picked by what a change's code reaches").
+/// said for that flow (and not for the next, which started none, though roll's navigation took
+/// the first one's page and worker away on the way), so a change inside a worker function no flow
+/// ran keeps the run, and one inside a function a flow ran replays it (docs/previews.md, "Flows
+/// picked by what a change's code reaches").
 #[tokio::test(flavor = "multi_thread")]
 async fn a_flows_coverage_says_the_lines_of_a_worker_it_started() {
     if !browser_or_skip() {
@@ -656,14 +657,13 @@ async fn a_flows_coverage_says_the_lines_of_a_worker_it_started() {
     // Minified a line each: `answer`, `never`, then the handler.
     let worker_js = "function answer(n){return n*2}\nfunction never(){console.log(\"x\")}\nonmessage=(e)=>postMessage(answer(e.data));\n//# sourceMappingURL=worker.js.map\n";
     let worker_map = json!({ "version": 3, "sources": ["webpack://shop/./src/worker.ts"], "sourcesContent": [WORKER_TS], "names": [], "mappings": "AAAA,mBACE;AAEF,iBACE;AAEF" }).to_string();
-    let go = || vec![Click("#go".into()), Text("got 42".into()), Shot];
-    let ran = covered(worker_page(worker_js, Some(worker_map)), &[("work", go()), ("again", go())]).await;
+    let ran = covered(worker_page(worker_js, Some(worker_map)), &[("work", vec![Click("#go".into()), Text("got 42".into()), Shot]), ("idle", vec![Shot])]).await;
+    let of = |flow: &str| ran.iter().find(|r| r.flow == flow).unwrap_or_else(|| panic!("{flow}: {ran:?}"));
+    assert!(of("work").whole && of("idle").whole, "{ran:?}");
     let lines = format!("{}:2r1.2m1.1r", roll_previews::coverage::digest(WORKER_TS.as_bytes()));
-    for r in &ran {
-        assert!(r.whole, "{ran:?}");
-        assert_eq!(r.covered.lines.get("src/worker.ts"), Some(&lines), "{}: {ran:?}", r.flow);
-    }
-    let work = &ran.iter().find(|r| r.flow == "work").unwrap().covered;
+    assert_eq!(of("work").covered.lines.get("src/worker.ts"), Some(&lines), "{ran:?}");
+    assert!(!of("idle").covered.sources.contains(&"src/worker.ts".to_string()), "{ran:?}");
+    let work = &of("work").covered;
     let browser: Vec<_> = ["src/**"].iter().filter_map(|p| code_control::review::pattern::Pattern::new(p)).collect();
     let pick = |to: &str| {
         let shape = roll_previews::coverage::shape("src/worker.ts", WORKER_TS.as_bytes(), &[to.as_bytes()]).unwrap();
