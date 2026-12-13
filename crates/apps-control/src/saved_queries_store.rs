@@ -71,7 +71,7 @@ impl Store {
         let now = self.now()?;
         let sealed = query.map(|q| self.sealer.seal(&aad(service, env, id), q));
         if self.execute(
-            "UPDATE saved_queries SET name = COALESCE(?, name), sealed = COALESCE(?, sealed), updated_at = ? WHERE service = ? AND env = ? AND id = ?",
+            "UPDATE saved_queries SET name = COALESCE(CAST(? AS TEXT), name), sealed = COALESCE(CAST(? AS TEXT), sealed), updated_at = ? WHERE service = ? AND env = ? AND id = ?",
             params![name, sealed, now, service, env, id],
         )? == 0
         {
