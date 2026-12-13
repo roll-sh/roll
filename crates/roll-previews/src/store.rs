@@ -2515,7 +2515,7 @@ impl Store {
         let now = self.now_ms()?;
         self.db.write(|c| {
             // A preview removed meanwhile keeps nothing.
-            if c.query_row("SELECT 1 FROM previews WHERE id = ?", [id], |r| r.get::<_, i64>(0)).optional()?.is_none() {
+            if c.query_row("SELECT id FROM previews WHERE id = ?", [id], |r| r.get::<_, String>(0)).optional()?.is_none() {
                 return Ok(());
             }
             // Later than any it keeps, whatever the clock: which heads are the newest.
@@ -2542,7 +2542,7 @@ impl Store {
     pub fn kept_outputs(&self, id: &str) -> Result<Vec<crate::KeptOutput>> {
         Ok(self.db.read(|c| {
             c.query(
-                "SELECT head, attempt, what, at, ok, cut, LENGTH(text) FROM kept_output WHERE preview_id = ? ORDER BY at DESC, attempt DESC, what",
+                "SELECT head, attempt, what, at, ok, cut, CAST(LENGTH(text) AS BIGINT) FROM kept_output WHERE preview_id = ? ORDER BY at DESC, attempt DESC, what",
                 [id],
                 |r| Ok(crate::KeptOutput { head: r.get(0)?, attempt: r.get(1)?, what: r.get(2)?, at: r.get(3)?, ok: r.get::<_, i64>(4)? != 0, cut: r.get::<_, i64>(5)? != 0, chars: r.get(6)? }),
             )
@@ -2553,8 +2553,8 @@ impl Store {
     pub fn kept_output(&self, id: &str, head: &str, attempt: Option<i64>, what: &str) -> Result<Option<(crate::KeptOutput, String)>> {
         Ok(self.db.read(|c| {
             c.query_row(
-                "SELECT head, attempt, what, at, ok, cut, LENGTH(text), text FROM kept_output WHERE preview_id = ? AND head = ? AND what = ? \
-                 AND (CAST(? AS INTEGER) IS NULL OR attempt = ?) ORDER BY attempt DESC LIMIT 1",
+                "SELECT head, attempt, what, at, ok, cut, CAST(LENGTH(text) AS BIGINT), text FROM kept_output WHERE preview_id = ? AND head = ? AND what = ? \
+                 AND (CAST(? AS BIGINT) IS NULL OR attempt = ?) ORDER BY attempt DESC LIMIT 1",
                 params![id, head, what, attempt, attempt],
                 |r| Ok((crate::KeptOutput { head: r.get(0)?, attempt: r.get(1)?, what: r.get(2)?, at: r.get(3)?, ok: r.get::<_, i64>(4)? != 0, cut: r.get::<_, i64>(5)? != 0, chars: r.get(6)? }, r.get(7)?)),
             )
