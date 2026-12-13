@@ -1857,15 +1857,16 @@ error, and the dashboard said the upload failed.
   with the same key answers the file it stored. The dashboard and `roll code release` both send one.
   (Parts were safe to send again already: a part sent again replaces itself.)
 
+## The tag picker leaves out released tags (#TAG_RELEASED)
+
+The tag field offered every tag, including those with a release already; picking one was a 409
+`release_exists` on save. It now leaves out the tags of the newest hundred releases.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The sixteenth review's rest**, most harmful first:
-   - Generated notes saved as a release's body lose their outside mark: `list_releases` returns
-     them as a writer's text.
-   - The tag picker offers tags that have a release already (picking one is a 409 on save).
-2. **The twelfth review's rest**, most harmful first:
+1. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
@@ -1878,7 +1879,9 @@ Ranked by what a person notices first. The top item is in progress.
 4. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-5. Left as they are, with the reasons: a published release's watchers are told inside the
+5. Left as they are, with the reasons: generated notes saved as a release's body keep no outside
+   mark (`list_releases` returns them as a writer's text: a writer chose to publish them, as on
+   GitHub); a published release's watchers are told inside the
    publishing write (at most 1,000 rows, each a select and an upsert: bounded, and the rows can't
    miss the release); a release published, made a draft and published again tells its watchers
    again (its rows went when it became a draft); secrets' Base UI (155 KiB of its 1,090: its menus, toggle
