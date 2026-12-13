@@ -132,6 +132,9 @@ pub struct SearchConfig {
     /// Sleeping clusters this node wakes a minute to reseal their secrets after a deployment-key
     /// rotation, one after the other (`crate::reseal`; rolld's `--search-reseal-wakes-per-minute`).
     pub reseal_wakes_per_minute: usize,
+    /// Whether `node_name` outlives the process (a single node, or `ROLL_NODE_ID` on a fleet): the
+    /// reseal keeps a mark of the key each node seals with only then (`crate::reseal`).
+    pub stable_node_name: bool,
     /// How often, at most, a sleeping cluster's linked stream topic is looked at, and the first
     /// step of a failing or unproductive link's backoff (to an hour; `crate::streams`). One minute.
     pub stream_wake_look: Duration,
@@ -228,6 +231,7 @@ impl SearchConfig {
             purge_interval: Some(Duration::from_secs(600)),
             job_wake_interval: Some(Duration::from_secs(15)),
             reseal_wakes_per_minute: crate::reseal::WAKES_PER_PASS,
+            stable_node_name: true,
             stream_wake_look: Duration::from_secs(60),
             metering_interval: Duration::from_secs(60),
             alerts_allow_private: false,
@@ -1112,6 +1116,7 @@ impl Control {
 
     async fn open_with(cfg: SearchConfig, objects: Objects, wal_objects: Option<Objects>, catalog: Option<Arc<Store>>) -> anyhow::Result<Arc<Self>> {
         search_es::search::check_max_time(&cfg.node_settings)?;
+        anyhow::ensure!(cfg.reseal_wakes_per_minute > 0, "search's reseal wakes per minute must be at least 1");
         std::fs::create_dir_all(&cfg.home)?;
         let store = match (catalog, &cfg.catalog) {
             (Some(c), _) => c,

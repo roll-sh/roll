@@ -10855,7 +10855,8 @@ async fn a_rotation_reseals_the_catalog_and_sleeping_clusters() {
     assert!(control.node.loaded().is_empty(), "asleep again");
     let after = control.resealed().unwrap();
     let key = search_control::Sealer::from_secret(new).unwrap().key_id();
-    assert_eq!((&after["key"], &after["resealed"], &after["unopened"], &after["clusters"]["pending"]), (&json!(key), &json!("all"), &json!(0), &json!(0)), "{after}");
+    // The catalog's pass can't yet see a node still on the old key: counted, never "all".
+    assert_eq!((&after["key"], &after["resealed"], &after["unopened"], &after["clusters"]["pending"], &after["catalog"]), (&json!(key), &json!(2), &json!(0), &json!(0), &json!("unverified")), "{after}");
     control.shutdown().await.unwrap();
     drop(control);
 
@@ -10888,11 +10889,11 @@ async fn start_on(e: &Env, from: std::path::PathBuf, to: &str, sealer: Option<Ar
 }
 
 /// A rolling restart: a rotated node finishes the reseal, a node still on the old key then makes
-/// a cluster (its password sealed under the old key), and the last node restarts rotated. Until
-/// that cluster's password is sealed again, `GET /v1/search` doesn't say "all".
+/// a cluster (its password sealed under the old key), and the last node restarts rotated. The
+/// catalog's pass can't see that write, so `GET /v1/search` never says "all" while rotating: the
+/// catalog is `unverified`.
 #[tokio::test]
-#[ignore = "needs roll-keyring's Sweep::restart_if_before (roll secrets' 79th review), wired in start_reseal once it's on main"]
-async fn an_old_key_write_after_a_finished_reseal_holds_back_all() {
+async fn an_old_key_write_after_a_finished_reseal_never_reads_as_all() {
     let (old, new) = ("0123456789abcdef0123456789abcdef-old", "0123456789abcdef0123456789abcdef-new");
     let z = |k: &str| zeroize::Zeroizing::new(k.to_string());
     let rotated = || search_control::Sealer::from_keys(&roll_keyring::DeploymentKeys::new(z(new), Some(z(old)), None).unwrap());
@@ -10906,7 +10907,6 @@ async fn an_old_key_write_after_a_finished_reseal_holds_back_all() {
     let a = start_on(&e, e.home.clone(), "p1a", rotated()).await;
     while a.store.reseal_page().unwrap() {}
     a.reseal_sleeping(&mut String::new()).await.unwrap();
-    assert_eq!(a.resealed().unwrap()["resealed"], "all");
     a.shutdown().await.unwrap();
     drop(a);
     let o = start_on(&e, e.home.with_extension("p1a"), "p1o", search_control::Sealer::from_secret(old)).await;
@@ -10914,23 +10914,17 @@ async fn an_old_key_write_after_a_finished_reseal_holds_back_all() {
     o.shutdown().await.unwrap();
     drop(o);
     let b = start_on(&e, e.home.with_extension("p1o"), "p1b", rotated()).await;
-    let held = b.resealed().unwrap();
     for _ in 0..3 {
         while b.store.reseal_page().unwrap() {}
         b.reseal_sleeping(&mut String::new()).await.unwrap();
     }
     let status = b.resealed().unwrap();
     b.shutdown().await.unwrap();
-    drop(b);
-    let n = start_on(&e, e.home.with_extension("p1b"), "p1n", search_control::Sealer::from_secret(new)).await;
-    let listed = n.list().await.map(|v| v.len());
-    n.shutdown().await.unwrap();
-    for h in ["p1a", "p1o", "p1b", "p1n"] {
+    for h in ["p1a", "p1o", "p1b"] {
         let _ = std::fs::remove_dir_all(e.home.with_extension(h));
     }
-    assert!(held["resealed"] != "all", "\"all\" before the old key's write was sealed again: {held}");
-    assert_eq!(status["resealed"], "all", "{status}");
-    assert_eq!(listed.map_err(|e| e.to_string()), Ok(2), "everything opens with the new key alone");
+    assert_eq!((&status["clusters"]["pending"], &status["catalog"]), (&json!(0), &json!("unverified")), "{status}");
+    assert_ne!(status["resealed"], "all", "{status}");
 }
 
 /// A cluster whose password no key here opens is counted as unopened, and the pass goes on to
@@ -10951,6 +10945,7 @@ async fn a_cluster_no_key_opens_is_counted_and_the_reseal_goes_on() {
     x.shutdown().await.unwrap();
     drop(x);
     let r = start_on(&e, e.home.with_extension("p2x"), "p2r", search_control::Sealer::from_keys(&roll_keyring::DeploymentKeys::new(z(new), Some(z(old)), None).unwrap())).await;
+    while r.store.reseal_page().unwrap() {}
     let pass = r.reseal_sleeping(&mut String::new()).await.map_err(|e| e.to_string());
     let status = r.resealed().unwrap();
     r.shutdown().await.unwrap();
@@ -10958,6 +10953,8 @@ async fn a_cluster_no_key_opens_is_counted_and_the_reseal_goes_on() {
         let _ = std::fs::remove_dir_all(e.home.with_extension(h));
     }
     assert_eq!(pass, Ok(()));
-    assert_eq!((&status["clusters"]["pending"], &status["unopened"]), (&json!(0), &json!(1)), "{status}");
+    // Counted once (the catalog's pass), and the cluster is a failure tried again later, for a key
+    // that opens it.
+    assert_eq!((&status["clusters"]["pending"], &status["clusters"]["failing"], &status["unopened"]), (&json!(1), &json!(1), &json!(1)), "{status}");
     assert_ne!(status["resealed"], "all");
 }

@@ -672,9 +672,10 @@ key is set. Search keeps sealed values in two places, and each gets a pass that 
   Each write leaves nothing of the values it replaced in the SQLite file (`write_erasing`). It
   keeps a cursor per current key in `search_reseal`. Every node may take a page. On a single node,
   values its own former key (`<home>/search/key`) sealed move onto the deployment's key the same
-  way. A finished pass doesn't start again yet when a node restarts. So during a rolling restart,
-  a catalog value that a node still on the old key writes after the pass finished isn't resealed,
-  and `all` can come too early (README, "Next": roll-keyring's restart).
+  way. The pass can't yet tell whether a node still on an older key wrote a catalog value after it
+  finished: during a rolling deploy, the old nodes keep serving after their replacements started.
+  So while a node is rotating, the status never says `"all"`, and it marks the catalog
+  `"unverified"` (README, "Next": roll-keyring's heartbeats).
 - **Each cluster's state.** Everything a cluster's own APIs seal is in its state in object
   storage: watches' HTTP secrets, connector, Fleet and inference secrets, ML Commons connectors'
   credentials, notification channels and secure settings, realms' secrets, browser keys' signing
@@ -692,17 +693,24 @@ key is set. Search keeps sealed values in two places, and each gets a pass that 
     it takes at least N / 6 minutes: about 2.8 hours for 1,000, and 2.3 days for 20,000. Slow
     loads stretch that.
   - **Room.** A node with a memory budget wakes one only while it has room for it without
-    unloading another cluster; otherwise it waits for the next pass.
-  - **Billing.** These wakes are roll's, never the tenant's: no loaded time is billed unless the
-    cluster does work of its own while it's up (a request, CPU, tokens), from then on. A
-    spend-capped cluster is woken too, as managing it is.
-  - **Sleep again.** Each woken cluster is unloaded again (the instance it woke, always-on and
-    capped ones included) when nothing used it: no request since it woke or in flight, and no
-    task, job, sync or run. Otherwise it sleeps when idle, as any cluster does.
+    unloading another cluster. When it has no room or no wakes left, the pass still reseals the
+    loaded clusters further on, and the next pass goes on from the first one it skipped. The pace
+    is at least 1.
+  - **Billing.** These wakes are roll's, never the tenant's. No loaded time is billed unless the
+    cluster does work of its own while it's up. A request, CPU or tokens are billed from the
+    metering pass that counts them, so a request that joined the reseal's load goes unbilled for
+    at most one metering interval (a minute). A task, job, sync or follower that keeps the cluster
+    loaded is billed from the reseal's end. A spend-capped cluster is woken too, as managing it is.
+  - **Sleep again.** Each woken cluster is unloaded again (the instance it woke, capped ones
+    included) when nothing used it: no request since it woke or in flight, no task, job, sync,
+    run or follower, and no one else holding it. That's checked again once it's closed. Otherwise
+    it sleeps when idle, as any cluster does. An always-on cluster under no cap is woken billed,
+    and stays loaded.
   - **Failures.** A cluster whose wake or reseal fails is tried again after a minute, doubling,
     at most an hour, and counted as `failing`.
   - **Elsewhere.** A cluster loaded or placed on another node is that node's to do. A cluster
-    whose password no key here opens can't be loaded: it's recorded with one value unopened.
+    whose password no key here opens can't be loaded: it's a failure, tried again later in case a
+    key that opens it comes back. The catalog's pass counts the password unopened once.
 
 A record says a cluster's state holds nothing that only another key opens. That stops being true
 once a node that isn't rotating (on the old key, or with a next key set) may write the state:
@@ -711,6 +719,11 @@ once a node that isn't rotating (on the old key, or with a next key set) may wri
 - A rotating node whose previous run sealed with another key drops every record made before it
   started, by the database's clock. That includes a node that ran a version keeping no mark of its
   key (the mark is in `search_reseal`, per node name). Any other restart keeps them.
+- That needs a node name that outlives the process. On a fleet it's roll-cluster's node id, which
+  is random each start unless `ROLL_NODE_ID` (or `--node-id`) names the node (roll cloud sets it
+  to the instance's id). Without one, a node keeps no mark and forgets nothing as it starts, so a
+  restart never re-wakes the fleet. The marks of nodes that were replaced are removed once they're a
+  day old.
 - A node of a version from before this that is never restarted (a blue/green replacement drains
   old nodes instead) can still write with the old key after a record was made. The catalog's
   restart has the same gap.
@@ -720,9 +733,11 @@ pass. That includes an SMTP credential whose account was pointed at another serv
 set. Each alert rule with such a webhook secret counts once.
 
 `GET /v1/search` shows the operator
-`reseal: {key, resealed: "all" | n, unopened, finished_at, clusters: {pending, deleted_pending, failing}}`.
-`all` means that the catalog's pass finished, and that every cluster's state was resealed since
-the last start of a node that switched to this key, with every value opened.
+`reseal: {key, resealed: "all" | n, unopened, finished_at, catalog, clusters: {pending, deleted_pending, failing}}`.
+While the node is rotating, `resealed` is a count and `catalog` is `"unverified"`: the counts say
+how far the passes got, never that the previous key can go. That becomes the real status once
+roll-keyring's heartbeats let the catalog's pass see nodes still on an older key. `"all"` appears
+only when nothing is to be resealed.
 
 What it doesn't cover:
 

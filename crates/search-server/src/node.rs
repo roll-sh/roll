@@ -2033,7 +2033,7 @@ impl Node {
         if l.requests() > 0 || l.in_flight() > 0 || l.pinned() {
             return false;
         }
-        self.unload_with(&l.name, true, Some(l)).await
+        self.unload_inner(&l.name, true, Some(l), search_es::tasks::USER_CANCEL_REASON, true).await
     }
 
     /// Whether a cluster can wake now without unloading another to stay within the node's memory
@@ -2065,6 +2065,12 @@ impl Node {
 
     /// [`Node::unload_with`], the running tasks reporting `why` they were cancelled.
     async fn unload_for(&self, name: &str, flush: bool, only: Option<&Arc<Loaded>>, why: &str) -> bool {
+        self.unload_inner(name, flush, only, why, false).await
+    }
+
+    /// [`Node::unload_for`]; `unused`: only if nothing has used the instance, checked again once it's
+    /// closed (a request since it loaded, work keeping it, or an opener still holding it).
+    async fn unload_inner(&self, name: &str, flush: bool, only: Option<&Arc<Loaded>>, why: &str, unused: bool) -> bool {
         let _t = self.transition(name).await;
         let loaded = {
             let mut map = self.clusters.write();
@@ -2076,6 +2082,12 @@ impl Node {
             // closed, then check in-flight (see the module docs).
             l.closed.store(true, Ordering::SeqCst);
             if flush && l.in_flight() > 0 {
+                l.closed.store(false, Ordering::SeqCst);
+                return false;
+            }
+            // Held by the map's slot, this function and the caller's `only`: anyone else (an
+            // opener that hasn't pinned yet) uses it.
+            if unused && (l.requests() > 0 || l.pinned() || Arc::strong_count(&l) > 3) {
                 l.closed.store(false, Ordering::SeqCst);
                 return false;
             }

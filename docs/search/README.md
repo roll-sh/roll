@@ -2059,9 +2059,14 @@ on the watchdog's machine, are folded in):
   references for the accounts' secrets through roll's API, `http` and `reporting` email
   attachments, Jira actions, SNS channels and SES accounts;
 - what the reseal after a key rotation leaves ([architecture, "Key rotation"](architecture.md#key-rotation)):
-  - the catalog's pass restarting when a node switches keys: call roll-keyring's
-    `Sweep::restart_if_before` (database clock) from `start_reseal` once roll secrets' 79th-review
-    fix is on main, and drop the `#[ignore]` on `control.rs::an_old_key_write_after_a_finished_reseal_holds_back_all`;
+  - when secrets' heartbeat lands in roll_keyring, switch `catalog: unverified` to the real status
+    (a cluster record counts only if its `at` is later than the newest heartbeat of any node still
+    on an older key), then drop the per-node mark and the start-up forget;
+  - a capped cluster woken for its reseal runs its due jobs (watches, ISM, connector syncs) until
+    it's put back to sleep: load it with its scheduler held, or skip capped clusters and report
+    them;
+  - `wake_fits` asks for 1 MiB of room, not the woken cluster's size: use its last measured
+    resident size;
   - deleted clusters kept for restoring are resealed only once restored, so they hold `resealed`
     back from `all` for up to the deleted-retention window. Resealing their saved state without
     restoring them needs a claim like restore's and purge's;

@@ -1695,6 +1695,8 @@ impl Store {
             // Past the longest usage window (`GET /v1/search/usage?days=366`) they count for nothing.
             x.execute("DELETE FROM search_purged WHERE purged_at < ?1", params![now - PURGED_KEPT_S])?;
             x.execute("DELETE FROM search_revokes WHERE cluster_id = ?1", params![id])?;
+            x.execute("DELETE FROM search_reseal_clusters WHERE cluster_id = ?1", params![id])?;
+            x.execute("DELETE FROM search_reseal_failures WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_remotes WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_follow_grants WHERE leader_id = ?1 OR follower_id = ?1", params![id])?;
             x.execute("DELETE FROM search_metrics WHERE cluster_id = ?1", params![id])?;
@@ -1919,6 +1921,8 @@ impl Store {
             x.execute("DELETE FROM search_experiments WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_suggestions WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_stream_wakes WHERE cluster_id = ?1", params![id])?;
+            x.execute("DELETE FROM search_reseal_clusters WHERE cluster_id = ?1", params![id])?;
+            x.execute("DELETE FROM search_reseal_failures WHERE cluster_id = ?1", params![id])?;
             x.execute("INSERT INTO search_storage (cluster_id, at, bytes) VALUES (?1, ?2, 0)", params![id, now])?;
             x.execute("DELETE FROM search_remotes WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_follow_grants WHERE leader_id = ?1 OR follower_id = ?1", params![id])?;

@@ -184,13 +184,14 @@ enum Exempt {
 }
 
 impl State {
-    /// A cluster roll loaded for itself did work of its own: billed as loaded from now on.
-    fn bill_exempt(&mut self, cluster: &str) {
+    /// A cluster roll loaded for itself did work of its own: billed as loaded from `since` (ms) on.
+    /// Work counted at a metering pass (requests, CPU, tokens) is billed from that pass, so a
+    /// request that joined roll's load goes unbilled for at most one metering interval.
+    fn bill_exempt(&mut self, cluster: &str, since: i64) {
         if !matches!(self.exempt.get(cluster), Some(Exempt::Loaded(_))) {
             return;
         }
         let Some(Exempt::Loaded(instance)) = self.exempt.remove(cluster) else { return };
-        let since = now_ms();
         self.loaded.entry(cluster.to_string()).or_insert(Resident { since, cluster: instance, bytes: None });
         self.dirty.insert(cluster.to_string());
     }
@@ -230,7 +231,7 @@ impl Meter {
 
     pub fn count_requests(&self, cluster: &str, n: i64) {
         let mut st = self.state.lock();
-        st.bill_exempt(cluster);
+        st.bill_exempt(cluster, now_ms());
         let c = st.counted.entry(cluster.to_string()).or_default();
         c.requests = c.requests.saturating_add(n);
     }
@@ -238,21 +239,21 @@ impl Meter {
     /// CPU time the node's embedding pool spent on `cluster`'s inputs.
     pub fn count_inference(&self, cluster: &str, cpu: std::time::Duration) {
         let mut st = self.state.lock();
-        st.bill_exempt(cluster);
+        st.bill_exempt(cluster, now_ms());
         st.counted.entry(cluster.to_string()).or_default().inference += cpu;
     }
 
     /// CPU time `cluster`'s requests took on the node.
     pub fn count_request_cpu(&self, cluster: &str, cpu: std::time::Duration) {
         let mut st = self.state.lock();
-        st.bill_exempt(cluster);
+        st.bill_exempt(cluster, now_ms());
         st.counted.entry(cluster.to_string()).or_default().request_cpu += cpu;
     }
 
     /// Provider tokens of `cluster`'s completions and chat answers.
     pub fn count_tokens(&self, cluster: &str, input: u64, output: u64) {
         let mut st = self.state.lock();
-        st.bill_exempt(cluster);
+        st.bill_exempt(cluster, now_ms());
         let c = st.counted.entry(cluster.to_string()).or_default();
         c.input_tokens = c.input_tokens.saturating_add(input.min(i64::MAX as u64) as i64);
         c.output_tokens = c.output_tokens.saturating_add(output.min(i64::MAX as u64) as i64);
@@ -267,6 +268,16 @@ impl Meter {
     /// CPU, tokens), from when it's billed as any load. Ended with [`Meter::end_exempt`].
     pub fn exempt_load(&self, cluster: &str) {
         self.state.lock().exempt.insert(cluster.to_string(), Exempt::Asked);
+    }
+
+    /// A load roll made for its own work stays up for the cluster's own (a task, a job, a sync, a
+    /// follower, or always on): billed as any load from now on.
+    pub fn bill_from_now(&self, cluster: &str) {
+        self.bill_from(cluster, now_ms());
+    }
+
+    fn bill_from(&self, cluster: &str, at_ms: i64) {
+        self.state.lock().bill_exempt(cluster, at_ms);
     }
 
     /// Takes back an [`Meter::exempt_load`] the load didn't use (the cluster was loaded already,
@@ -544,6 +555,22 @@ mod tests {
         m.on_loaded("srch_a", 300_000, None);
         m.count_request("srch_a");
         assert!(m.is_loaded("srch_a"));
+    }
+
+    /// A load roll made for itself that the cluster's own work keeps up (a task, a job, a sync, a
+    /// follower) is billed from when it stayed.
+    #[tokio::test]
+    async fn a_reseal_load_kept_for_the_cluster_s_work_is_billed() {
+        let (m, s) = meter().await;
+        m.exempt_load("srch_a");
+        m.on_loaded("srch_a", 0, None);
+        m.end_exempt("srch_a");
+        m.bill_from("srch_a", 60_000);
+        for t in 2..=120 {
+            m.sample(t * 60_000).await.unwrap();
+        }
+        m.on_unloading("srch_a", 7_200_000, None, None).await.unwrap();
+        assert_eq!(s.usage_since("srch_a", 0, 100_000).await.unwrap().loaded_seconds, 7_140, "from when it stayed, not the reseal's own minute");
     }
 
     #[tokio::test]

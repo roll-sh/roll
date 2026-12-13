@@ -9,9 +9,9 @@
 //!   headers and alert rules' webhook secrets. The pass is roll-keyring's
 //!   ([`roll_keyring::reseal`]: pages of 250, one write each, a cursor per current key in
 //!   `search_reseal` as `search:reseal:<key id>`, each value replaced only while it's still the one
-//!   read). Every node may take a page. A finished pass doesn't restart yet when a node restarts
-//!   (roll-keyring's restart after a rolling restart is still to land: docs/search/README.md,
-//!   "Next").
+//!   read). Every node may take a page. The pass can't yet tell whether a node still on an older
+//!   key wrote after it finished, so while rotating the status never says "all" and marks the
+//!   catalog `unverified` (docs/search/README.md, "Next": roll-keyring's heartbeats).
 //! - **Each cluster's state** in object storage: everything a cluster's own APIs seal (watches,
 //!   connector, Fleet and inference secrets, notification channels and secure settings, realms,
 //!   browser keys' signing secrets, connectors' configuration, repositories' credentials;
@@ -31,7 +31,8 @@
 //! once a node that isn't rotating (on the old key, or a next key set) may write it: such a node
 //! drops a cluster's records as it loads and unloads it, and a rotating node whose previous run
 //! sealed with another key (or ran a version that kept no such mark) drops every record made
-//! before it started, by the database's clock.
+//! before it started, by the database's clock. That needs a node name that outlives the process
+//! (`ROLL_NODE_ID` on a fleet): without one, a node keeps no mark and forgets nothing at start.
 //!
 //! Only a node that seals with the rotation's new key reseals (`Sealer::rotating`: an older key
 //! opens, no next key is set). A value no key opens is counted as unopened, never an error that
@@ -243,15 +244,24 @@ impl Store {
         Ok(self.db().write(|x| x.execute("DELETE FROM search_reseal_clusters WHERE key = ?1 AND at < ?2", code_sql::params![key, before]))?)
     }
 
-    /// The key node `node` sealed with when it last started, and marks `key` as this run's.
-    pub(crate) fn swap_node_key(&self, node: &str, key: &str) -> anyhow::Result<Option<String>> {
+    /// The key node `node` sealed with when it last started, and marks `key` (`<key>@<ms>`, the
+    /// database's clock `now`) as this run's. Other nodes' marks of the same key over a day old go:
+    /// nodes replaced since (a new instance has a new name) leave theirs behind.
+    pub(crate) fn swap_node_key(&self, node: &str, key: &str, now: i64) -> anyhow::Result<Option<String>> {
         let at = node_mark(node);
+        let prefix = node_mark("");
         Ok(self.db().write(|x| {
             let was: Option<String> = x.query("SELECT value FROM search_reseal WHERE key = ?1", code_sql::params![at], |r| r.get(0))?.into_iter().next();
-            if was.as_deref() != Some(key) {
-                x.execute("INSERT INTO search_reseal (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value", code_sql::params![at, key])?;
+            let mark = format!("{key}@{now}");
+            x.execute("INSERT INTO search_reseal (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value", code_sql::params![at, mark])?;
+            let marks: Vec<(String, String)> = x.query("SELECT key, value FROM search_reseal WHERE key LIKE ?1", code_sql::params![format!("{prefix}%")], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            for (k, v) in marks {
+                let old = v.split_once('@').is_some_and(|(kid, ms)| kid == key && ms.parse::<i64>().is_ok_and(|ms| ms < now - 86_400_000));
+                if k != at && old {
+                    x.execute("DELETE FROM search_reseal WHERE key = ?1", code_sql::params![k])?;
+                }
             }
-            Ok::<_, code_sql::Error>(was)
+            Ok::<_, code_sql::Error>(was.map(|v| v.split_once('@').map_or(v.clone(), |(k, _)| k.to_string())))
         })?)
     }
 
@@ -275,11 +285,11 @@ impl Store {
 
 impl Control {
     /// The reseal under the current deployment key, as `GET /v1/search` shows the operator:
-    /// `{key, resealed: "all" | count, unopened, finished_at, clusters: {pending, deleted_pending,
-    /// failing}}`. `all` once the catalog's pass finished and every cluster's state (deleted ones
-    /// kept for restoring too) was resealed since the last start of a node that switched to this
-    /// key, with every value opened. Whether the previous key can go is docs/secrets.md's ("Key
-    /// rotation"), not this answer's alone.
+    /// `{key, resealed: "all" | count, unopened, finished_at, catalog, clusters: {pending,
+    /// deleted_pending, failing}}`. While this node is rotating, `resealed` is a count and `catalog`
+    /// is `"unverified"`: the catalog's pass can't yet see a node still on an older key writing
+    /// after it finished. `"all"` only when nothing is to be resealed. Whether the previous key can
+    /// go is docs/secrets.md's ("Key rotation"), not this answer's.
     pub fn resealed(&self) -> anyhow::Result<Value> {
         let catalog = self.store.catalog_resealed()?;
         let rotating = self.cfg.sealer.as_ref().is_some_and(|s| s.rotating());
@@ -290,15 +300,19 @@ impl Control {
         if !rotating {
             (n.pending, n.deleted_pending, n.failing) = (0, 0, 0);
         }
-        let all = catalog.all && n.pending == 0 && n.deleted_pending == 0 && n.unopened == 0;
+        let all = !rotating && catalog.all && n.unopened == 0;
         let count = if all { json!("all") } else { json!(catalog.resealed as i64 + n.resealed) };
-        Ok(json!({
+        let mut out = json!({
             "key": catalog.key,
             "resealed": count,
             "unopened": catalog.unopened as i64 + n.unopened,
             "finished_at": catalog.finished_at,
             "clusters": { "pending": n.pending, "deleted_pending": n.deleted_pending, "failing": n.failing },
-        }))
+        });
+        if rotating {
+            out["catalog"] = json!("unverified");
+        }
+        Ok(out)
     }
 
     /// Reseals loaded cluster `cluster`'s state under the current key and records it, on a node
@@ -353,17 +367,26 @@ impl Control {
         use roll_keyring::Resealer as _;
         let Some(me) = self.me.get().cloned() else { return };
         let rotating = self.cfg.sealer.as_ref().filter(|s| s.rotating()).map(|s| s.key_id());
-        if let Some(key) = self.cfg.sealer.as_ref().map(|s| s.key_id()) {
-            let forget = |before: i64| match self.store.forget_reseals_before(&key, before) {
-                Ok(0) => {}
-                Ok(n) => tracing::info!(clusters = n, "search clusters resealed before this node switched keys are resealed again"),
-                Err(e) => tracing::warn!(error = %e, "forgetting search clusters' earlier reseals failed"),
-            };
-            match (self.db_now(), self.store.swap_node_key(&self.cfg.node_name, &key)) {
-                (Ok(now), Ok(was)) if rotating.is_some() && was.as_deref() != Some(key.as_str()) => forget(now),
-                (Ok(_), Ok(_)) => {}
-                (Err(e), _) | (_, Err(e)) => tracing::warn!(error = %e, "marking the key this search node seals with failed"),
+        match self.cfg.sealer.as_ref().map(|s| s.key_id()) {
+            Some(_) if !self.cfg.stable_node_name => {
+                if rotating.is_some() {
+                    tracing::info!("this search node's name is new each start (no ROLL_NODE_ID), so it keeps no mark of its key and forgets no cluster's reseal as it starts");
+                }
             }
+            Some(key) => {
+                let forget = |before: i64| match self.store.forget_reseals_before(&key, before) {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(clusters = n, "search clusters resealed before this node switched keys are resealed again"),
+                    Err(e) => tracing::warn!(error = %e, "forgetting search clusters' earlier reseals failed"),
+                };
+                let marked = self.db_now().and_then(|now| Ok((now, self.store.swap_node_key(&self.cfg.node_name, &key, now)?)));
+                match marked {
+                    Ok((now, was)) if rotating.is_some() && was.as_deref() != Some(key.as_str()) => forget(now),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error = %e, "marking the key this search node seals with failed"),
+                }
+            }
+            None => {}
         }
         if !Keys::of(&self.store).rotating() && rotating.is_none() {
             return;
@@ -401,43 +424,55 @@ impl Control {
         let Some(key) = self.cfg.sealer.as_ref().filter(|s| s.rotating()).map(|s| s.key_id()) else { return Ok(()) };
         let page = self.store.reseal_pending(&key, after, CLUSTERS_PER_PAGE, self.db_now()?).await?;
         let full = page.len() as i64 == CLUSTERS_PER_PAGE;
-        let mut woke = 0;
+        let (mut woke, mut skipped) = (0, false);
         for c in &page {
             if let Some(l) = self.node.get_loaded(&c.name) {
                 self.reseal_loaded(&l.cluster).await;
             } else if !self.wakes.is_deleting(&c.name) && self.wakes_here(&c.name) {
                 // Out of wakes for this pass, or no room without unloading a cluster in use: the
-                // next pass goes on from here.
+                // loaded ones further on are still done, and the next pass goes on from here.
                 if woke == self.cfg.reseal_wakes_per_minute || !self.node.wake_fits() {
-                    return Ok(());
+                    skipped = true;
+                    continue;
                 }
                 woke += 1;
                 self.reseal_wake(c.clone(), &key).await;
             }
-            after.clone_from(&c.id);
+            if !skipped {
+                after.clone_from(&c.id);
+            }
         }
-        if !full {
+        if !full && !skipped {
             after.clear();
         }
         Ok(())
     }
 
-    /// Wakes sleeping cluster `c` for its reseal (unbilled: [`crate::meter::Meter::exempt_load`];
-    /// a capped one too, as managing it is), which its load does ([`Control::reseal_loaded`]), and
-    /// puts it back to sleep unless something used it meanwhile (then it sleeps when idle).
+    /// Wakes sleeping cluster `c` for its reseal, which its load does ([`Control::reseal_loaded`]).
+    /// Unbilled ([`crate::meter::Meter::exempt_load`]; a capped one too, as managing it is) and put
+    /// back to sleep, unless something keeps it (a request, a task, a job, a sync, a follower):
+    /// then it's billed from now and sleeps when idle. An always-on cluster under no cap stays
+    /// loaded, billed as ever. A password no key here opens is a failure, tried again later (the
+    /// catalog's pass counts it unopened).
     async fn reseal_wake(&self, mut c: crate::store::SearchCluster, key: &str) {
         if self.store.reveal_one(&mut c).is_err() {
-            if let Err(e) = self.store.note_resealed(&c.id, key, &Resealed { resealed: 0, unopened: 1 }) {
-                tracing::warn!(cluster = c.name, error = %e, "recording a search cluster's reseal failed");
+            if let Err(e) = self.store.note_reseal_failed(&c.id, key) {
+                tracing::warn!(cluster = c.name, error = %e, "recording a search cluster's failed reseal failed");
             }
             return;
         }
-        self.meter.exempt_load(&c.id);
+        let always_on = c.idle_timeout_s == 0 && c.spend_capped_at.is_none();
+        if !always_on {
+            self.meter.exempt_load(&c.id);
+        }
         let opened = self.node.open(crate::control::spec_for(&c)).await;
         self.meter.end_exempt(&c.id);
         match opened {
+            Ok(_) if always_on => {}
             Ok(l) => {
-                self.node.unload_if_unused(&l).await;
+                if !self.node.unload_if_unused(&l).await {
+                    self.meter.bill_from_now(&c.id);
+                }
             }
             Err(e) => {
                 tracing::info!(cluster = c.name, error = %e, "waking a search cluster to reseal its secrets failed: tried again later");
