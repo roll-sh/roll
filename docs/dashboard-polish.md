@@ -1822,11 +1822,42 @@ already existed (it stays where it is).
 - The tag field offers the repo's tags as you type, and still takes a new name.
 - "Made at, when new" shows only for a tag that doesn't exist yet.
 
+## The sixteenth review (#REVIEW16)
+
+A read-only review of the fifteenth review's fixes, the release clients, renaming and replacing,
+the MCP tools, the live inbox, the inbox scan and the tag picker. Fixed here:
+
+- Generated notes quoting a fork's title set the outside mark, but the MCP layer dropped it for
+  every tool but `read_file`: lockdown let the title reach the model. A route's mark now reaches
+  any tool's answer, and a test sees lockdown withhold the notes.
+- Replacing a file was three requests (a staged upload, a delete, a rename): one failing midway
+  left no file of the name and a public staged one, two at once left strays, and the staged file
+  needed a slot and room of its own (a full release, or a 2 GiB file in a repo at 9 GiB, couldn't
+  be replaced). An upload now takes `replaces`: hidden under its own id while it goes up, it counts
+  for neither the name nor the limits, and takes the old one's place in its finishing write.
+- A `complete` cut off midway (the tab closed, a proxy's 100 seconds during a re-hash) left the
+  file 'completing': retries were 404s and its name held, unseen, for an hour. It goes back to
+  going up whenever finishing doesn't end.
+- The sweep could delete the bytes of a file finished just after it was read. It claims the row
+  in a write first.
+- The live inbox read again only when the unread count rose: a new reply on a row already unread
+  didn't show. The count answers `latest` too, and the inbox follows that.
+- The inbox's repo pre-scan had no bound and the count's differed from it: both take the 1,000
+  repos with the newest rows now.
+- A release of a tag behind main from the form was refused (it sent the default branch as where
+  to make it), fixed in #2648 before it landed.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The twelfth review's rest**, most harmful first:
+1. **The sixteenth review's rest**, most harmful first:
+   - A whole file whose answer was lost (a 504, a dropped connection) and sent again gets 409
+     `asset_exists` though it's stored: the clients should check the release for it.
+   - Generated notes saved as a release's body lose their outside mark: `list_releases` returns
+     them as a writer's text.
+   - The tag picker offers tags that have a release already (picking one is a 409 on save).
+2. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and

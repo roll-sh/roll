@@ -354,9 +354,11 @@ PATCH  /releases/{id} {name?, body?, draft?, prerelease?} → Release (writers);
        one a draft again undates it. Read and written in one transaction: 404 for a release deleted
        meanwhile
 DELETE /releases/{id} → 204 (writers): the release and its files, never its tag
-POST   /releases/{id}/assets?name= <the file's bytes> → 201 Asset (writers, never a bot): a file of the release
+POST   /releases/{id}/assets?name=&replaces= <the file's bytes> → 201 Asset (writers, never a bot): a file of the release
        (GitHub's release assets), streamed to object storage as it comes, its `Content-Type` kept (else
-       application/octet-stream); 400 for a name with `/`, `\`, `:`, a control character, past 255, a Windows device name
+       application/octet-stream). `replaces` (a file of the release of this name, by id): the old one stays
+       downloadable while this goes up and counts for neither the name nor the limits, then this takes its place
+       in one write and the old one's bytes go (no moment without the file, nothing left over); 400 for a name with `/`, `\`, `:`, a control character, past 255, a Windows device name
        (`CON`, `nul.txt`) or ending in a dot or space (a download is saved under it); 409
        `asset_exists` for a name the release has; 413 `asset_too_large` past 2 GiB (refused before the bytes when
        `Content-Length` says so, as is a `repo_assets_full` it would cause), `repo_assets_full` past 10 GiB of
@@ -372,7 +374,7 @@ GET    /releases/{id}/assets/{asset} → the file (a download: `Content-Disposit
 GET    /releases/download/{tag}/{name} → the file named `name` of the release tagged `tag` (GitHub's link that stays
        the same; a tag may hold `/`, a name never does), served as above; 404 for none (a draft's, for a reader)
 GET    /releases/latest/download/{name} → the latest release's file named `name`, served as above; 404 for none
-POST   /releases/{id}/assets/uploads?name=&size=&part_size=&content_type= → 201 {id, name, size, part_size, parts} (writers, never a
+POST   /releases/{id}/assets/uploads?name=&size=&part_size=&content_type=&replaces= → 201 {id, name, size, part_size, parts} (writers, never a
        bot): a file whose bytes come in parts, each its own request (api.roll.sh sits behind Cloudflare's 100 MB request
        limit), its type `content_type` (else the request's). Its row is made at once, holding the name and `size` in the limits (the same refusals as an upload's);
        `part_size` at most 64 MiB (the default), at most 10,000 parts; 400 otherwise
@@ -894,7 +896,9 @@ PUT|DELETE /v1/code/{changes|work}/{id}/subscription → 204    a person subscri
       the conversation's people, within the same 100), and a pull request landing or closing (`subscribed`; the row's
       state says which). A person asked for a review is subscribed to it, unless they muted it.
       Subscribing unmutes; 403 for a token that isn't a person's
-GET   /v1/code/inbox/count → {unread}    the same rows, unread and not done
+GET   /v1/code/inbox/count → {unread, latest}    the same rows, unread and not done, in the 1,000 repos with the newest
+      rows (as the list reads); `latest`: when the newest row that isn't done changed (unix ms), which moves for a new
+      reply on a row already unread
 POST  /v1/code/inbox/undone {ids: string[]} → 204    done rows back in the list (an undo of Done; at most 200)
 POST  /v1/code/inbox/unread {ids: string[]} → 204    the caller's rows back to unread (GitHub's Mark as unread; at
       most 200; done rows stay done)
