@@ -3,6 +3,7 @@ import { Check, Copy, History, Link2, StepBack, WrapText, X } from "lucide-react
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as KeyEvent, type PointerEvent, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { blameNote, blameRows, isBlameKey, type BlameRow } from "@/lib/blame";
+import { BLOCK, useRowWindow } from "@/components/code/diff-window";
 import { codeApi, type Blame } from "@/lib/code-api";
 import { parseLines, type Lines } from "@/lib/line-spec";
 import { firstLine, shortId } from "@/lib/code-names";
@@ -12,6 +13,11 @@ import { useCopy } from "../ui";
 import { blobHref, changesetHref } from "./paths";
 
 type Range = [number, number] | null;
+
+/** Files longer than this draw only the blocks of rows near the screen. */
+const WINDOW_FROM = 2_000;
+/** A line's height (13 px at 1.7), the window's guess for a block it hasn't measured. */
+const ROW_PX = 22;
 
 /** `#L10` or `#L10-L20` → [10, 20]. */
 function parseHash(hash: string): Range {
@@ -95,6 +101,10 @@ export function CodeLines({
   const lines = useMemo(() => (tokens ? tokens.slice(0, plain.length) : plain), [tokens, plain]);
   const [range, setRange] = useState<Range>(null);
   const latest = useRef<Range>(null);
+  // A line to scroll to and one to focus, once their rows are drawn (a long file draws only the
+  // blocks of rows near the screen, and those holding the selection or the keyboard's line).
+  const scrollTo = useRef<number | null>(null);
+  const focusTo = useRef<number | null>(null);
   const anchor = useRef<number | null>(null);
   const dragging = useRef(false);
   const { copied, copy } = useCopy();
@@ -120,7 +130,7 @@ export function CodeLines({
       if (latest.current && r && latest.current[0] === r[0] && latest.current[1] === r[1]) return;
       latest.current = r;
       setRange(r);
-      if (r && scroll) document.getElementById(`L${r[0]}`)?.scrollIntoView({ block: "center" });
+      if (r && scroll) scrollTo.current = r[0];
     };
     read(true, routed ? `#${routed}` : window.location.hash);
     const onHash = () => read(false);
@@ -177,8 +187,7 @@ export function CodeLines({
   useEffect(() => {
     if (from) setStop(from);
   }, [from]);
-  const focusLine = (n: number) => document.getElementById(`L${n}`)?.querySelector<HTMLElement>("td[data-n] a")?.focus({ preventScroll: false });
-  const onKeys = (e: KeyEvent<HTMLTableSectionElement>) => {
+  const onKeys = (e: KeyEvent<HTMLTableElement>) => {
     const cell = e.target instanceof Element ? e.target.closest<HTMLElement>("td[data-n]") : null;
     if (!cell || e.metaKey || e.ctrlKey || e.altKey) return;
     const n = Number(cell.dataset.n);
@@ -191,7 +200,9 @@ export function CodeLines({
       select(next, true);
     }
     setStop(next);
-    focusLine(next);
+    focusTo.current = next;
+    // Drawn already when it's near; otherwise once its block is (the effect below).
+    document.getElementById(`L${next}`)?.querySelector<HTMLElement>("td[data-n] a")?.focus();
   };
   const jump = useCallback(
     ([a, b]: Lines) => {
@@ -199,17 +210,42 @@ export function CodeLines({
       setStop(a);
       anchor.current = a;
       show([a, b], true);
-      const row = document.getElementById(`L${a}`);
-      row?.scrollIntoView({ block: "center" });
+      scrollTo.current = a;
       // The keyboard goes on from the line it asked for.
-      row?.querySelector<HTMLElement>("td[data-n] a")?.focus({ preventScroll: true });
+      focusTo.current = a;
     },
     [show],
   );
+  // Past WINDOW_FROM lines, only the blocks near the screen hold their rows (the diff's window).
+  const windowed = lines.length > WINDOW_FROM;
+  const r0 = range?.[0];
+  const r1 = range?.[1];
+  const forced = useMemo(() => {
+    const s = new Set<number>([Math.floor((stop - 1) / BLOCK)]);
+    if (r0 && r1) for (let b = Math.floor((r0 - 1) / BLOCK); b <= Math.floor((r1 - 1) / BLOCK) && s.size < 64; b++) s.add(b);
+    return s;
+  }, [stop, r0, r1]);
+  const win = useRowWindow(forced, ROW_PX);
+  useEffect(() => {
+    if (scrollTo.current != null) {
+      const row = document.getElementById(`L${scrollTo.current}`);
+      if (row) {
+        row.scrollIntoView({ block: "center" });
+        scrollTo.current = null;
+      }
+    }
+    if (focusTo.current != null) {
+      const a = document.getElementById(`L${focusTo.current}`)?.querySelector<HTMLElement>("td[data-n] a");
+      if (a) {
+        a.focus({ preventScroll: true });
+        focusTo.current = null;
+      }
+    }
+  });
   // Numbers that stay put matter only where lines run off, and the blame gutter is left of them.
   const pin = !wrap && !bl.rows;
 
-  const onDown = (e: PointerEvent<HTMLTableSectionElement>) => {
+  const onDown = (e: PointerEvent<HTMLTableElement>) => {
     const cell = e.target instanceof Element ? e.target.closest<HTMLElement>("td[data-n]") : null;
     if (!cell || e.button !== 0) return;
     // A drag down the numbers selects lines, not their text.
@@ -217,7 +253,7 @@ export function CodeLines({
     dragging.current = true;
     select(Number(cell.dataset.n), e.shiftKey, false);
   };
-  const onOver = (e: PointerEvent<HTMLTableSectionElement>) => {
+  const onOver = (e: PointerEvent<HTMLTableElement>) => {
     if (!dragging.current) return;
     const row = e.target instanceof Element ? e.target.closest("tr") : null;
     const n = row ? Number(row.id.slice(1)) : 0;
@@ -291,27 +327,49 @@ export function CodeLines({
           </button>
         </div>
       )}
-      <div className={`py-3 ${wrap ? "" : "overflow-x-auto"}`}>
-        <table className="code w-full border-separate border-spacing-0 font-mono text-[13px] leading-[1.7] [tab-size:4]">
-          <tbody onPointerDown={onDown} onPointerOver={onOver} onKeyDown={onKeys}>
-            {lines.map((line, i) => (
-              <Line
-                key={i}
-                n={i + 1}
-                line={line}
-                on={!!range && i + 1 >= range[0] && i + 1 <= range[1]}
-                stop={i + 1 === Math.min(stop, lines.length)}
-                wrap={wrap}
-                pin={pin}
-                blamed={!!bl.rows}
-                row={bl.rows?.[i]}
-                repo={blame?.repo ?? ""}
-                path={blame?.path ?? ""}
-                now={bl.now}
-                select={select}
-              />
-            ))}
-          </tbody>
+      <div ref={win.frame} className={`py-3 ${wrap ? "" : "overflow-x-auto"}`}>
+        <table
+          className="code w-full border-separate border-spacing-0 font-mono text-[13px] leading-[1.7] [tab-size:4]"
+          onPointerDown={onDown}
+          onPointerOver={onOver}
+          onKeyDown={onKeys}
+        >
+          {Array.from({ length: windowed ? Math.ceil(lines.length / BLOCK) : 1 }, (_, b) => {
+            const start = windowed ? b * BLOCK : 0;
+            const end = windowed ? Math.min(start + BLOCK, lines.length) : lines.length;
+            if (windowed && !win.live(b))
+              return (
+                <tbody key={b} ref={win.block(b)}>
+                  <tr aria-hidden style={{ height: win.height(b, end - start) }}>
+                    <td colSpan={bl.rows ? 3 : 2} />
+                  </tr>
+                </tbody>
+              );
+            return (
+              <tbody key={b} ref={windowed ? win.block(b) : undefined} data-live={windowed ? "1" : undefined}>
+                {lines.slice(start, end).map((line, j) => {
+                  const i = start + j;
+                  return (
+                    <Line
+                      key={i}
+                      n={i + 1}
+                      line={line}
+                      on={!!range && i + 1 >= range[0] && i + 1 <= range[1]}
+                      stop={i + 1 === Math.min(stop, lines.length)}
+                      wrap={wrap}
+                      pin={pin}
+                      blamed={!!bl.rows}
+                      row={bl.rows?.[i]}
+                      repo={blame?.repo ?? ""}
+                      path={blame?.path ?? ""}
+                      now={bl.now}
+                      select={select}
+                    />
+                  );
+                })}
+              </tbody>
+            );
+          })}
         </table>
       </div>
     </div>

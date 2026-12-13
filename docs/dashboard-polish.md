@@ -1985,6 +1985,16 @@ to three dots had taken the interdiff (two dots) from MCP's `compare` and review
   (the next card on the list; a release's own page asks for it after it shows). Three dots, so a
   release on a maintenance branch shows what it did since it left, not the main line's work.
 
+## A long file draws only what's near the screen (#2692)
+
+A file showed every row it had (up to 50,000), and each selection step went over all of them.
+
+- Past 2,000 lines, a file's rows go in blocks of 64 and only the blocks near the screen hold
+  their rows (the diff's window, `useRowWindow`): a 20,000-line file is about 200 rows in the page.
+  The blocks holding the selection and the keyboard's line are always drawn, so a deep link
+  (`#L15000`), Go to line, End and the arrows reach lines far down; scrolling and focus wait for
+  the line's block.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -1997,9 +2007,9 @@ Ranked by what a person notices first. The top item is in progress.
    - Compare: the list is first-parent only (a merge of 40 reads as one); the branches page has no ahead and behind (a
      walk per branch: wants a cached count).
 2. **The seventeenth review's rest**, most harmful first:
-   - A large text file renders every row (up to 50,000) and re-maps them on each selection step:
-     window them, as the diff does. A folder past 200 entries leaves its last-change column blank
-     without saying so.
+   - A folder past 200 entries leaves its last-change column blank without saying so.
+   - A long file (windowed past 2,000 lines) can't be searched with the browser's find past what's
+     drawn: a find of its own, as the diff has.
    - Raw and Download are plain links: a private repo read with a token can't follow them.
    - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
    - No definitions or references (the index has them; no route shows them), CODEOWNERS isn't
