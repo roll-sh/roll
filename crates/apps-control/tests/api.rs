@@ -8568,14 +8568,16 @@ async fn a_session_keepers_answers_on_a_preview_name_rolls_line_for_the_waterfal
     let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
     let id = svc["id"].as_str().unwrap().to_string();
     let link = "t".repeat(32);
-    let mut hosts = BTreeMap::new();
+    let (mut hosts, mut origins) = (BTreeMap::new(), BTreeMap::new());
     for (env, access) in [("pv-team", json!({"token": link, "signed_in": true})), ("pv-open", Value::Null)] {
         let base = format!("/v1/apps/services/{id}/environments/{env}");
         let (st, e) = call(&w.api, "PUT", &base, Some(json!({"ephemeral": true, "access": access, "feedback": true}))).await;
         assert_eq!(st, StatusCode::OK, "{e}");
         let (_, d) = call(&w.api, "POST", &format!("{base}/deploys"), Some(json!({}))).await;
         settled(&w, &id, env, d["id"].as_str().unwrap()).await;
-        hosts.insert(env, host(&call(&w.api, "GET", &base, None).await.1["url"]));
+        let url = call(&w.api, "GET", &base, None).await.1["url"].clone();
+        origins.insert(env, url::Url::parse(url.as_str().unwrap()).unwrap().origin().ascii_serialization());
+        hosts.insert(env, host(&url));
     }
     let visit = "v".repeat(40);
     w.apps.store.put_visit_session(&apps_control::public::token_hash(&visit), &id, "pv-team", "usr_ada", "ses_1", code_sql::now_ms() + 3_600_000).unwrap();
@@ -8615,13 +8617,13 @@ async fn a_session_keepers_answers_on_a_preview_name_rolls_line_for_the_waterfal
     assert_eq!(timing[0], "db;dur=3", "the app's own stays first, as it sent it");
     let line = timing[1].strip_prefix("roll;desc=\"").and_then(|t| t.strip_suffix('"')).unwrap_or_default().to_string();
     assert!(line.len() == 16 && line.bytes().all(|b| b.is_ascii_hexdigit()), "{timing:?}");
-    assert_eq!(said(&r, "timing-allow-origin"), ["https://partner.example".to_string(), format!("http://{}", hosts["pv-team"])], "the app's own, then the preview's own hosts, never *");
+    assert_eq!(said(&r, "timing-allow-origin"), ["https://partner.example".to_string(), origins["pv-team"].clone()], "the app's own, then the preview's own hosts, never *");
     // Anyone else, and roll's own answers: neither.
     let linked = format!("roll_access_pv-team={link}");
     for (env, cookie, path) in [("pv-team", linked.as_str(), "/timed"), ("pv-open", "", "/timed"), ("pv-team", ada.as_str(), "/__roll/feedback.js")] {
         let r = send(env, "GET", path, cookie).await.unwrap();
         assert!(said(&r, "server-timing").iter().all(|t| !t.contains("roll;")), "{env} {path}: {:?}", said(&r, "server-timing"));
-        assert!(said(&r, "timing-allow-origin").iter().all(|o| !o.contains(&hosts["pv-team"])), "{env} {path}");
+        assert!(said(&r, "timing-allow-origin").iter().all(|o| !o.contains(&origins["pv-team"])), "{env} {path}");
     }
     // Her session's upload hands previews her lines, by the id each answer named.
     assert_eq!(send("pv-team", "POST", "/__roll/session?why=error", &ada).await.unwrap().status(), StatusCode::CREATED);
