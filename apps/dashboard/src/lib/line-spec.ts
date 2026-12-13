@@ -16,10 +16,15 @@ export function parseLines(typed: string, max: number): Lines | null {
   return [clamp(Math.min(a, b)), clamp(Math.max(a, b))];
 }
 
-/** A finder query with its line apart: `src/app.ts:12` → `src/app.ts` and `12`. */
+/**
+ * A finder query with its line apart, as stack traces, compilers and grep write it:
+ * `src/app.ts:12`, `:12-20`, `:12:5` (a column, dropped), `:12:` (grep -n), `#L12` or `#L12-L20`.
+ */
 export function splitLine(typed: string): { query: string; lines: string | null } {
-  const m = /^(.*?):(\d+(?:-\d+)?)\s*$/.exec(typed);
-  return m && m[1].trim() ? { query: m[1], lines: m[2] } : { query: typed, lines: null };
+  const m = /^(.*?)(?::(\d+)(?:-(\d+))?(?::\d*)?|#L(\d+)(?:-L?(\d+))?)\s*$/.exec(typed);
+  if (!m || !m[1].trim()) return { query: typed, lines: null };
+  const [a, b] = m[2] ? [m[2], m[3]] : [m[4], m[5]];
+  return { query: m[1], lines: b ? `${a}-${b}` : a };
 }
 
 /** The address's hash for a range: `#L12`, `#L12-L20`. */
