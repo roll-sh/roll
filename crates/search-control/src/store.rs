@@ -1120,7 +1120,7 @@ impl Store {
             x.execute(
                 "UPDATE search_clusters SET flavor = ?2, password = ?3, idle_timeout_s = ?4, max_in_flight = ?5, max_body_mb = ?6,
                  destructive_requires_name = ?7, password_rotated_at = ?8, ip_allowlist = ?9, cors = ?10, browser_per_minute = ?11, reindex_whitelist = ?12, protected = ?13, history_s = ?14, expires_at = ?15,
-                 history_from = CASE WHEN ?16 IS NULL THEN history_from WHEN history_from IS NULL OR history_from < ?16 THEN ?16 ELSE history_from END,
+                 history_from = CASE WHEN CAST(?16 AS BIGINT) IS NULL THEN history_from WHEN history_from IS NULL OR history_from < ?16 THEN ?16 ELSE history_from END,
                  spend_cap_usd = ?17 WHERE id = ?1",
                 params![
                     c.id,
