@@ -209,6 +209,8 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/inbox/count", get(count))
         .route("/v1/code/inbox/read", post(read))
         .route("/v1/code/inbox/done", post(done))
+        .route("/v1/code/inbox/unread", post(unread))
+        .route("/v1/code/inbox/undone", post(undone))
         .route("/v1/code/changes/{id}/mute", get(muted_change).put(mute_change).delete(unmute_change))
         .route("/v1/code/work/{id}/mute", get(muted_work).put(mute_work).delete(unmute_work))
 }
@@ -326,6 +328,29 @@ struct Row {
     done: bool,
 }
 
+/// The list's filters as SQL (`AND …`): only unread rows, these reasons (comma-separated), one
+/// repo the caller reads. Their words are checked against fixed sets and the repo's id is roll's
+/// own, so they're written into the SQL as is; the marks take the same ones.
+fn filter_sql(code: &Code, caller: &Caller, unread: bool, reason: Option<&str>, repo: Option<&str>) -> Result<String> {
+    let mut filters = String::new();
+    if unread {
+        filters.push_str(" AND read_at IS NULL");
+    }
+    if let Some(rs) = reason.filter(|r| !r.is_empty()) {
+        let rs: Vec<&str> = rs.split(',').map(str::trim).collect();
+        if let Some(bad) = rs.iter().find(|r| !REASONS.contains(r)) {
+            return Err(Error::Invalid(format!("reason {bad:?} isn't one of {}", REASONS.join(", "))));
+        }
+        filters.push_str(&format!(" AND reason IN ({})", rs.iter().map(|r| format!("'{r}'")).collect::<Vec<_>>().join(", ")));
+    }
+    if let Some(full) = repo.filter(|r| !r.is_empty()) {
+        let (o, n) = full.split_once('/').ok_or_else(|| Error::Invalid("repo is owner/name".into()))?;
+        let r = code.readable(caller, o, n)?;
+        filters.push_str(&format!(" AND repo_id = '{}'", r.id.replace('\'', "")));
+    }
+    Ok(filters)
+}
+
 /// `GET /v1/code/inbox`: the caller's rows, newest first, in repos they read now.
 async fn list(State(code): S, caller: Caller, Query(q): Query<ListQuery>) -> Result<Json<Vec<Value>>> {
     let Some(me) = person(&code, &caller)? else { return Ok(Json(Vec::new())) };
@@ -340,24 +365,7 @@ async fn list(State(code): S, caller: Caller, Query(q): Query<ListQuery>) -> Res
     } else {
         "AND done_at IS NULL"
     };
-    // Filters: their words are checked against fixed sets, so they're written into the SQL as is.
-    let mut filters = String::new();
-    if q.unread.unwrap_or(false) {
-        filters.push_str(" AND read_at IS NULL");
-    }
-    if let Some(rs) = q.reason.as_deref().filter(|r| !r.is_empty()) {
-        let rs: Vec<&str> = rs.split(',').map(str::trim).collect();
-        if let Some(bad) = rs.iter().find(|r| !REASONS.contains(r)) {
-            return Err(Error::Invalid(format!("reason {bad:?} isn't one of {}", REASONS.join(", "))));
-        }
-        filters.push_str(&format!(" AND reason IN ({})", rs.iter().map(|r| format!("'{r}'")).collect::<Vec<_>>().join(", ")));
-    }
-    if let Some(full) = q.repo.as_deref().filter(|r| !r.is_empty()) {
-        let (o, n) = full.split_once('/').ok_or_else(|| Error::Invalid("repo is owner/name".into()))?;
-        let r = code.readable(&caller, o, n)?;
-        // A repo id is roll's own (`rep_…`): never a quote in it.
-        filters.push_str(&format!(" AND repo_id = '{}'", r.id.replace('\'', "")));
-    }
+    let filters = filter_sql(&code, &caller, q.unread.unwrap_or(false), q.reason.as_deref(), q.repo.as_deref())?;
     let which = format!("{which}{filters}");
     let sql = format!(
         "SELECT id, subject_kind, subject_id, repo_id, reason, actor, comment_id, updated_at, read_at, done_at FROM inbox \
@@ -448,6 +456,11 @@ struct Mark {
     /// Without `ids`: rows up to this `cursor` only (the newest the caller had seen), so rows that
     /// came after it aren't marked unseen.
     upto: Option<i64>,
+    /// Without `ids`: only the rows the list's filters show (GitHub marks what the filter shows).
+    #[serde(default)]
+    unread: bool,
+    reason: Option<String>,
+    repo: Option<String>,
 }
 
 /// `POST /v1/code/inbox/read`: rows read (they stay in the list).
@@ -460,6 +473,42 @@ async fn done(State(code): S, caller: Caller, Json(m): Json<Mark>) -> Result<Sta
     mark(&code, &caller, m, "UPDATE inbox SET done_at = ?, read_at = COALESCE(read_at, ?) WHERE owner_id = ? AND done_at IS NULL")
 }
 
+#[derive(Deserialize)]
+struct Unread {
+    ids: Vec<String>,
+}
+
+/// `POST /v1/code/inbox/unread`: rows back to unread (GitHub's Mark as unread), by id only; done
+/// rows stay done. Ids that aren't the caller's change nothing.
+async fn unread(State(code): S, caller: Caller, Json(u): Json<Unread>) -> Result<StatusCode> {
+    let Some(me) = person(&code, &caller)? else { return Err(Error::Forbidden("an inbox is a signed-in person's".into())) };
+    if u.ids.len() > IDS_MAX {
+        return Err(Error::Invalid(format!("at most {IDS_MAX} ids at once")));
+    }
+    code.db.sql().write(|c| {
+        for id in &u.ids {
+            c.execute("UPDATE inbox SET read_at = NULL WHERE owner_id = ? AND id = ?", params![me, id])?;
+        }
+        Ok::<_, Error>(())
+    })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /v1/code/inbox/undone`: done rows back in the list (an undo of Done), by id only.
+async fn undone(State(code): S, caller: Caller, Json(u): Json<Unread>) -> Result<StatusCode> {
+    let Some(me) = person(&code, &caller)? else { return Err(Error::Forbidden("an inbox is a signed-in person's".into())) };
+    if u.ids.len() > IDS_MAX {
+        return Err(Error::Invalid(format!("at most {IDS_MAX} ids at once")));
+    }
+    code.db.sql().write(|c| {
+        for id in &u.ids {
+            c.execute("UPDATE inbox SET done_at = NULL WHERE owner_id = ? AND id = ?", params![me, id])?;
+        }
+        Ok::<_, Error>(())
+    })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// One of the marks over the caller's own rows: `sql` takes the time (twice for done), the owner,
 /// and gets `AND id = ?` for each id named. Ids that aren't the caller's change nothing.
 fn mark(code: &Code, caller: &Caller, m: Mark, sql: &str) -> Result<StatusCode> {
@@ -469,12 +518,13 @@ fn mark(code: &Code, caller: &Caller, m: Mark, sql: &str) -> Result<StatusCode> 
     }
     let twice = sql.contains("COALESCE");
     let upto = m.upto.unwrap_or(i64::MAX);
+    let filters = if m.ids.is_none() { filter_sql(code, caller, m.unread, m.reason.as_deref(), m.repo.as_deref())? } else { String::new() };
     code.db.sql().write(|c| {
         let t = now();
         let run = |id: Option<&str>| -> code_sql::Result<usize> {
             match (twice, id) {
-                (false, None) => c.execute(&format!("{sql} AND updated_at <= ?"), params![t, me, upto]),
-                (true, None) => c.execute(&format!("{sql} AND updated_at <= ?"), params![t, t, me, upto]),
+                (false, None) => c.execute(&format!("{sql} AND updated_at <= ?{filters}"), params![t, me, upto]),
+                (true, None) => c.execute(&format!("{sql} AND updated_at <= ?{filters}"), params![t, t, me, upto]),
                 (false, Some(id)) => c.execute(&format!("{sql} AND id = ?"), params![t, me, id]),
                 (true, Some(id)) => c.execute(&format!("{sql} AND id = ?"), params![t, t, me, id]),
             }

@@ -1156,25 +1156,45 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   digest keys' data keys. Each seal records which deployment key made it (its id), and health
   counts those, opening nothing and writing nothing: roll secrets is done with the previous key
   once `GET /v1/secrets/health` reports `"resealed": all`. A data key written before roll recorded
-  the id counts as not resealed until the sweeper has opened it once. Other products reseal only
-  what they write again: the edge's certificates at renewal, roll-access's audit chain head at its
-  next row, its digest and MCP Events keys at their scheduled rotation (90 days), and sandboxes at
-  their next start; the rest (authenticator seeds, SSO secrets, reviewer keys, chat
-  tokens, webhooks, search cluster secrets, sinks and MCP upstream credentials, previews'
-  variables) stay sealed with the previous key until they're set again. So keep
-  `ROLL_SECRET_KEY_PREVIOUS` set after roll secrets reports `"resealed": all`: drop it only once
-  each of those was written again, or when losing what wasn't (people enrol their authenticator
-  again, owners enter their keys again) is the point, as after a leak. roll apps reseals its own:
-  its sweep (`crates/apps-control/src/reseal.rs`) seals everything it keeps under the current key
-  again, a few pages of 250 a minute, each page one write that replaces a value only while it's
-  the one it read: variables, every kept deployment's copy of its variables (what a rollback
-  restores), registry and Git logins, notification and drain targets, link credentials, branch
-  and copy sources, tokens, provenance keys, a template preview's passwords, a converge record's
-  source and the SSH host key. `GET /v1/apps/health` (`roll apps health`) reports `"resealed":
-  all` with the current key's id (a hash, never the key) once a pass under it finished and every
-  value opened; before that, how many were sealed again, and how many no key opens. One-click
-  unsubscribe links in mail sent before the rotation are signed, not sealed: they stop working
-  when the previous key goes (each new mail carries a new one).
+  the id counts as not resealed until the sweeper has opened it once. roll apps, roll accounts and
+  roll code reseal their own, on one sweep (`roll_keyring::reseal`): a few pages of 250 a minute,
+  each page one write that replaces a value only while it's the one it read, with a cursor per
+  current key, on a node that seals with the new key (one with `ROLL_SECRET_KEY_NEXT` still set
+  reseals nothing). Each reports `"resealed": "all"` with the current key's id (a hash, never the
+  key) once a pass under it finished and every value opened; before that, how many were sealed
+  again, and `unopened`, how many no key opens:
+  - **roll apps** (`crates/apps-control/src/reseal.rs`, every node): variables, every kept
+    deployment's copy of its variables (what a rollback restores), registry and Git logins,
+    notification and drain targets, link credentials, branch and copy sources, tokens, provenance
+    keys, a template preview's passwords, a converge record's source and the SSH host key. `GET
+    /v1/apps/health` (`roll apps health`).
+  - **roll accounts** (`crates/roll-accounts/src/reseal.rs`, every node): authenticator seeds, SSO
+    connections' client secrets and enterprise sign-ins' grants. `GET /v1/accounts`'s `reseal`, to
+    the operator and admins (docs/accounts.md, "Key rotation").
+  - **roll code** (`crates/code-control/src/reseal.rs`, the cluster singleton `reseal`): owners'
+    reviewer keys, webhooks' and review apps' URLs and signing secrets, chat installs' bot tokens,
+    people's GitHub authorizations, host connections' and remotes' tokens and webhook secrets,
+    automations' webhook secrets and secrets, Linear connections' tokens and secrets, and a
+    sandbox's env until its backend has it; then, on Fargate, what each sandbox starts with,
+    kept in S3 (`code/sandboxes/<id>.sealed`; docs/code/agents.md, "Sandboxes"), each object
+    replaced only while it's still the one read (`If-Match` on its ETag, so a start that wrote it
+    meanwhile wins), after a cursor of its own. `GET /v1/code`'s `reseal`, to the admin
+    (docs/code/http-api.md): both passes' counts, `"all"` once both are done.
+
+  - **the edge** (`crates/roll-edge/src/acme.rs`, every node with `ROLL_ACME_DIRECTORY`): the ACME
+    account key, made once and never written again, at start. Its node's log says `edge: reseal`
+    with `key`, `resealed` and `unopened`, a warning when no key there opens it (`deploy.sh
+    diagnose` shows warnings).
+
+  Other products reseal only what they write again: the edge's certificates at renewal,
+  roll-access's audit chain head at its next row, its digest and MCP Events keys at their
+  scheduled rotation (90 days); the rest (search
+  cluster secrets, roll-access's audit sinks, MCP Events' webhooks and the MCP gateway's upstream
+  credentials, previews' variables) stay sealed with the previous key until they're set again. So keep
+  `ROLL_SECRET_KEY_PREVIOUS` set after roll secrets, apps, accounts and code report `"resealed":
+  all`: drop it only once each of those was written again, or when losing what wasn't is the point,
+  as after a leak. One-click unsubscribe links in mail sent before the rotation are signed, not
+  sealed: they stop working when the previous key goes (each new mail carries a new one).
 - **A wrong key serves nothing.** A deployment key that opens none of the store's data keys (a
   typo, or a rotation without `ROLL_SECRET_KEY_PREVIOUS`) is refused at start: every roll secrets
   route answers 503 `wrong_key` saying so, and no digest or issuer key is made under it. Restart
@@ -1324,8 +1344,8 @@ roll secrets unseal                                   # each holder: their share
   `ROLL_SECRET_KEY_KMS`, `ROLL_SECRET_KEY_GCP_KMS`, `ROLL_SECRET_KEY_AZURE_KV`,
   `ROLL_SECRET_KEY_VAULT_TRANSIT`, `ROLL_SECRET_KEY_PKCS11` or their
   `_PREVIOUS` and `_NEXT` (nor `ROLL_SECRET_KEY_PREVIOUS` or `_NEXT`): finish a rotation (health
-  reports `"resealed": all`, and the other products' data is written again: "Encryption", "Key
-  rotation") before starting sealed, and split the new key.
+  reports `"resealed": all`, as roll apps', accounts' and code's do, and the other products' data
+  is written again: "Encryption", "Key rotation") before starting sealed, and split the new key.
 - **Unsealing.** `POST /v1/secrets/unseal {"share": "rlks_…"}` takes one share and answers the
   progress, `{"sealed": true, "have": 1, "need": 3}`; `GET` answers the same without a share. No
   answer or log carries a share. `roll secrets unseal` reads the share without echo on a terminal
@@ -4330,7 +4350,10 @@ TLS certificates for services (mTLS between them), with no CA to run.
     cross-signed certificates), and a restore checks each as a renewal made it (its root of the
     same name on that key, each cross-signature by the next key) before it takes it, so restored
     leaves keep CRL and OCSP answers signed by the key that issued them. A data key rotation
-    re-encrypts the older key with the rest.
+    re-encrypts the older key with the rest. An older key that doesn't open (a damaged row) is left
+    out, said in the log with the CA and its generation: the CA still signs with its current key,
+    and only that key's leaves go without answers. Their CRL is a 503 naming the key, never one
+    signed by another key, which a client would refuse.
   - **If you pinned the old root** (a trust store, a mesh's CA bundle, a mobile app's pin):
     1. Renew with `--rekey` well before the old root ends.
     2. Add the new certificate (`roll secrets cas cert NAME`, or the answer) to every trust store

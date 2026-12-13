@@ -3,17 +3,8 @@ import { HorizonMark } from "@roll/brand";
 import { Play, RefreshCw, Search, SquareTerminal, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatBytes } from "@/lib/roll-api";
-import {
-  bytesText,
-  dataApi,
-  formatCount,
-  quote,
-  respArray,
-  respText,
-  splitArgs,
-  type RedisDb,
-  type Resp,
-} from "@/lib/redis-api";
+import { bytesText, dataApi, quote, respArray, respText, splitArgs, type RedisDb, type Resp } from "@/lib/redis-api";
+import { formatCount } from "@/lib/format-count";
 import { useMarkActions } from "../mark-state";
 import { btn, Connecting, CopyButton, input, Panel, pressable, primary, useCopy } from "../ui";
 

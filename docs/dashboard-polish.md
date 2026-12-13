@@ -1523,15 +1523,52 @@ A person mutes a pull request or issue (GitHub's Unsubscribe; `PUT|DELETE …/{c
 while muted only a mention of them writes their row there, and their row stays as it was. The inbox
 lists only unread rows, one kind of cause (mentions, replies, assigned, or their pull requests'
 outcomes) or one repo on request, and each row says whether it's muted, with a bell to mute it there.
+A pull request's and an issue's own page has the same mute in its side column, under
+Notifications (GitHub's; #2566).
+
+The inbox is triaged from the keyboard (GitHub's and Linear's: `j`/`k` move, `o` opens, `e` done,
+`u` read or unread, `m` mute), a read row goes back to unread (`POST /v1/code/inbox/unread`, by
+id), and the list reads again when the tab comes back, unless an older page is open (#2573).
+
+A release holds uploaded files (GitHub's release assets): `POST …/releases/{id}/assets?name=` streams
+the body to object storage as it comes (2 GiB a file, 100 a release, one name each), a download is
+counted, a draft's files are its writers', and deleting the release takes them. The release's card
+lists them above its source code, with an upload for its writers (#2577).
+
+## The thirteenth review (#2580)
+
+A Fable subagent read what landed after the twelfth (release files, releases' fixes, the inbox's
+mutes, filters and triage, archives, cards, token downloads). It found no reader seeing what they
+shouldn't. Fixed here:
+- An archive left a pushed tree's `a/x` in beside a symlink `a`: an extractor that follows the
+  link writes outside its folder. Nothing under a file or symlink goes in now
+  (`archive.rs::nothing_under_a_file_or_symlink`).
+- Deleting a repo left its releases and their files (rows and bytes) for good, and people's mutes:
+  they go with it now.
+- Uploads at once each passed the 100-files check, and a repo's files had no ceiling: both are
+  checked again in the insert's write (10 GiB a repo), and an upload takes a stream slot.
+- "Mark all read" marked rows the filter on screen hid: read and done take the list's filters.
+  Done has an Undo (`POST /v1/code/inbox/undone`).
+- Enter on a focused button opened the selected row instead; the triage keys acted in the other
+  views; the selection was a position a re-read moved. Enter is the focused control's, the keys
+  are the inbox's and Done's, and the selection is the row's id.
+- A release's file went in one click: it asks first. A non-ASCII name came down dashed: the
+  download carries `filename*`. Mark unread shows at phone width.
+
+Left, ranked on Next: a sweep of release files left by a dropped upload or crash; a stable download
+by tag and name (`/releases/download/<tag>/<name>`, `latest`), `Range` and a checksum; uploads with
+progress, cancel and a leave guard; a token reader's large private download held in memory.
 
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The twelfth review's rest**, most harmful first:
+1. **The thirteenth review's rest**: release files' orphan sweep; downloads by tag and name with
+   `Range` and a checksum; upload progress and cancel; large private downloads by token streamed.
+2. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
-   - Completeness: release assets, generated notes, a tag picker; inbox mark unread, live updates,
-     keyboard triage, a mute on the pull request's and issue's own page; cards for scripts Geist lacks.
+   - Completeness: generated release notes, a tag picker; the inbox live while it's open (it
+     reads again on coming back to the tab); cards for scripts Geist lacks.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
    operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),

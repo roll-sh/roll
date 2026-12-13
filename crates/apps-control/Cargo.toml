@@ -21,7 +21,7 @@ aws-smithy-runtime-api.workspace = true
 roll-intercept.workspace = true
 # Whether a variable is a `roll://` reference: roll secrets' own parser (no I/O, no dependencies).
 roll-secrets-ref.workspace = true
-roll-keyring.workspace = true
+roll-keyring = { workspace = true, features = ["reseal"] }
 aws-sdk-cloudwatchlogs.workspace = true
 aws-sdk-codebuild.workspace = true
 aws-sdk-ecr.workspace = true
@@ -36,6 +36,7 @@ croner.workspace = true
 flate2.workspace = true
 futures.workspace = true
 libc.workspace = true
+quick-xml.workspace = true
 zeroize.workspace = true
 crc32fast.workspace = true
 hex.workspace = true

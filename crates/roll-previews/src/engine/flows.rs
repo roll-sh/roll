@@ -866,17 +866,23 @@ impl Engine {
             if let Err(e) = self.apps.delete_view(&r.id, &svc.name, name).await {
                 return couldnt(e);
             }
+            // The deployment it's of, read once: a deploy while it starts mustn't name another.
+            let deployment = match self.apps.active_deployment(&r.id, &svc.name).await {
+                Ok(Some(d)) => d,
+                Ok(None) => return Ok(Err(format!("{} has no live deployment in its preview", svc.name))),
+                Err(e) => return couldnt(e),
+            };
             loop {
-                match self.apps.view(&r.id, &svc.name, name, plain, branches).await {
+                match self.apps.view(&r.id, &svc.name, name, &deployment, plain, branches).await {
+                    // Taken by another deployment's: tried again later, never on the preview's own data.
+                    Err(e) if e.is::<crate::ports::ViewTaken>() => return Err(e),
                     Err(e) => return couldnt(e),
                     Ok(None) => return Ok(Err(format!("{} runs on roll apps, which here takes no run on a copy of the data", svc.name))),
                     Ok(Some(crate::ports::ViewStatus::Ready(unreached))) => {
                         // Links with no copy roll apps shuts out of the view (fail-closed), as roll's
-                        // runtime reaches nothing it wasn't given copies of: said, so a flow that
-                        // failed calling one says why.
-                        if !unreached.is_empty() {
-                            self.store.log(&r.id, &format!("{}'s view on the copies reaches none of {} (no copy of theirs), so a page's call through them failed there, as on main's", svc.name, unreached.join(", ")))?;
-                        }
+                        // runtime reaches nothing it wasn't given copies of: said (when they change),
+                        // so a flow that failed calling one says why.
+                        self.say_unreached(r, svc, unreached);
                         return Ok(Ok(()));
                     }
                     Ok(Some(crate::ports::ViewStatus::Failed(why))) => return Ok(Err(format!("{}'s view on a copy of the data failed: {why}", svc.name))),
@@ -896,6 +902,23 @@ impl Engine {
             warn!(preview = %r.id, error = %e, "previews: deleting a flows' view that didn't come up");
         }
         out
+    }
+
+    /// The links `svc`'s flows' view reaches none of, said in the preview's activity when they
+    /// aren't what it last said there (a failed write is only warned of: the run goes on).
+    fn say_unreached(&self, r: &Row, svc: &crate::Service, unreached: Vec<String>) {
+        let key = (r.id.clone(), svc.name.clone());
+        // Nothing said yet is as none unreached.
+        if self.views_unreached.lock().get(&key).map_or(unreached.is_empty(), |was| *was == unreached) {
+            return;
+        }
+        if !unreached.is_empty()
+            && let Err(e) = self.store.log(&r.id, &format!("{}'s view on the copies reaches none of {} (no copy of theirs), so a page's call through them failed there, as on main's", svc.name, unreached.join(", ")))
+        {
+            warn!(preview = %r.id, error = %e, "previews: saying what a flows' view reaches none of");
+            return;
+        }
+        self.views_unreached.lock().insert(key, unreached);
     }
 
     /// The copies and views flows' runs make, every share's, gone where one is left (a crash
@@ -939,7 +962,7 @@ impl Engine {
         if !ran.iter().any(|f| f.steps.iter().any(names)) {
             return ran.to_vec();
         }
-        let vars = self.login_vars(r).await.map_err(|e| format!("{e:#}"));
+        let vars = self.login_vars(r, "flows").await.map_err(|e| format!("{e:#}"));
         let mut used = Vec::new();
         let mut out = ran.to_vec();
         for f in &mut out {

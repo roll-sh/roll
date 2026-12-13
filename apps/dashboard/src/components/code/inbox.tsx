@@ -1,9 +1,10 @@
-import { Bell, BellOff, Check, CircleDot, GitPullRequest } from "lucide-react";
+import { Bell, BellOff, Check, CircleDot, GitPullRequest, Mail } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { codeApi, type Change, type InboxItem, type WorkItem } from "@/lib/code-api";
 import { useReviewAsks } from "@/lib/home-waiting";
 import { refreshInboxCount } from "@/lib/inbox-count";
+import { showNotice } from "@/lib/notice";
 import { CodeShell } from "./shell";
 import { ago, btn, Connecting, ErrorNote } from "../ui";
 
@@ -51,10 +52,20 @@ export function CodeInbox() {
   const [reason, setReason] = useState("");
   const filters = { unread: unreadOnly && !done ? true : undefined, reason: reason || undefined };
   const PAGE = 50;
+  // Read again when the tab comes back (what happened while it was away), as long as only the
+  // first page is shown: an older page read further down stays as it is.
+  const [fresh, setFresh] = useState(0);
+  useEffect(() => {
+    const back = () => document.visibilityState === "visible" && setFresh((n) => n + 1);
+    document.addEventListener("visibilitychange", back);
+    return () => document.removeEventListener("visibilitychange", back);
+  }, []);
 
   useEffect(() => {
+    // Back in the tab with an older page open: what's shown stays.
+    if (fresh > 0 && (items?.length ?? 0) > PAGE) return;
     let live = true;
-    setItems(null);
+    if (fresh === 0) setItems(null);
     codeApi.inbox({ done, unread: unreadOnly && !done ? true : undefined, reason: reason || undefined, limit: PAGE }).then(
       (list) => live && (setItems(list), setMore(list.length === PAGE), setError(null)),
       (e) => live && setError(e instanceof Error ? e.message : String(e)),
@@ -62,7 +73,9 @@ export function CodeInbox() {
     return () => {
       live = false;
     };
-  }, [done, unreadOnly, reason]);
+    // `fresh` reads again in place (no loading state); `items` is read only to know the page count.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [done, unreadOnly, reason, fresh]);
 
   const older = async () => {
     const last = items?.[items.length - 1];
@@ -81,14 +94,76 @@ export function CodeInbox() {
     const hit = (i: InboxItem) => !ids || ids.includes(i.id);
     setItems((cur) => cur && (kind === "done" && !done ? cur.filter((i) => !hit(i)) : cur.map((i) => (hit(i) ? { ...i, read: true } : i))));
     try {
-      // Without ids: only what this page has shown (its newest row and older), never rows that came since.
-      const which = ids ? { ids } : { upto: items?.[0]?.cursor ?? 0 };
+      // Without ids: only what this page has shown (its newest row and older, under its filters),
+      // never rows that came since or that the filters hide.
+      const which = ids ? { ids } : { upto: items?.[0]?.cursor ?? 0, ...filters };
       await (kind === "read" ? codeApi.inboxRead(which) : codeApi.inboxDone(which));
+      // Done is undone in one press (Linear's): back in the list, where it was.
+      if (kind === "done" && ids && !done) {
+        const gone = items?.filter((i) => ids.includes(i.id)) ?? [];
+        showNotice({
+          text: gone.length === 1 ? `Done: ${gone[0].repo}#${gone[0].subject.number}` : `${ids.length} done`,
+          action: {
+            label: "Undo",
+            run: () =>
+              void codeApi.inboxUndone(ids).then(
+                () => (setItems((cur) => cur && [...gone, ...cur].sort((a, b) => b.cursor - a.cursor || (a.id < b.id ? 1 : -1))), refreshInboxCount()),
+                (e) => setError(e instanceof Error ? e.message : String(e)),
+              ),
+          },
+        });
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
     refreshInboxCount();
   };
+
+  /** A read row back to unread (GitHub's Mark as unread): shown at once, then told. */
+  const markUnread = async (i: InboxItem) => {
+    setItems((cur) => cur && cur.map((x) => (x.id === i.id ? { ...x, read: false } : x)));
+    try {
+      await codeApi.inboxUnread([i.id]);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+    refreshInboxCount();
+  };
+
+  // Keyboard triage (GitHub's and Linear's): j/k move, o or Enter opens, e is Done, u flips
+  // read and unread, m mutes. Never while typing in a field or with a dialog open.
+  // The selected row by its id (a re-read puts new rows above it), none on a new view or filter.
+  const [atId, setAtId] = useState<string | null>(null);
+  useEffect(() => setAtId(null), [view, unreadOnly, reason]);
+  const at = items?.findIndex((i) => i.id === atId) ?? -1;
+  useEffect(() => {
+    if (!items || (view !== "inbox" && view !== "done")) return;
+    const key = (e: KeyboardEvent) => {
+      const el = e.target instanceof HTMLElement ? e.target : null;
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.closest("[role=dialog]")))) return;
+      const cur = at >= 0 ? items[at] : undefined;
+      // Enter belongs to a focused button or link: it opens the selected row only from the page.
+      const onControl = !!el?.closest("button, a, summary, [role=button], [role=menuitem], [role=tab]");
+      if (e.key === "j" || e.key === "k") {
+        e.preventDefault();
+        const next = Math.max(0, Math.min(items.length - 1, at + (e.key === "j" ? 1 : -1)));
+        setAtId(items[next]?.id ?? null);
+        document.querySelector(`[data-inbox-row="${next}"]`)?.scrollIntoView({ block: "nearest" });
+      } else if (cur && (e.key === "o" || (e.key === "Enter" && !onControl))) {
+        e.preventDefault();
+        // Its own link: marked read and opened as a click on it would.
+        document.querySelector<HTMLAnchorElement>(`[data-inbox-row="${at}"] a`)?.click();
+      } else if (cur && e.key === "e" && !cur.done) {
+        void mark("done", [cur.id]);
+      } else if (cur && e.key === "u") {
+        void (cur.read ? markUnread(cur) : mark("read", [cur.id]));
+      } else if (cur && e.key === "m") {
+        void mute(cur);
+      }
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  });
 
   /** Mute or unmute a row's pull request or issue: shown at once, said if it failed. */
   const mute = async (i: InboxItem) => {
@@ -109,7 +184,13 @@ export function CodeInbox() {
       <div className="flex flex-wrap items-end justify-between gap-x-4 gap-y-3">
         <div className="min-w-0">
           <h1 className="text-2xl font-semibold tracking-[-0.04em]">Inbox</h1>
-          <p className="mt-1 text-[13px] text-muted">Reviews asked of you, mentions, replies and issues given to you, across your repositories.</p>
+          <p className="mt-1 text-[13px] text-muted">
+            Reviews asked of you, mentions, replies and issues given to you, across your repositories.{" "}
+            <span className="text-subtle max-sm:hidden">
+              <kbd className="font-mono">j</kbd>/<kbd className="font-mono">k</kbd> move, <kbd className="font-mono">o</kbd> opens, <kbd className="font-mono">e</kbd> done,{" "}
+              <kbd className="font-mono">u</kbd> unread, <kbd className="font-mono">m</kbd> mute.
+            </span>
+          </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {view === "inbox" && unread > 0 && (
@@ -198,10 +279,10 @@ export function CodeInbox() {
       ) : (
         items && (
           <ul className={`${sheet} mt-6 divide-y divide-line`}>
-            {items.map((i) => {
+            {items.map((i, n) => {
               const Icon = i.subject.kind === "work" ? CircleDot : GitPullRequest;
               return (
-                <li key={i.id} className="group flex items-center gap-3 px-4 py-2.5">
+                <li key={i.id} data-inbox-row={n} aria-current={n === at || undefined} className={`group flex items-center gap-3 px-4 py-2.5 ${n === at ? "bg-fg/[0.04]" : ""}`}>
                   <i aria-hidden className={`size-1.5 shrink-0 rounded-full ${i.read ? "bg-transparent" : "bg-accent"}`} />
                   <Icon className="size-4 shrink-0 text-subtle" strokeWidth={1.5} />
                   <Link href={href(i)} onClick={() => !i.read && void mark("read", [i.id])} className="min-w-0 flex-1">
@@ -217,6 +298,17 @@ export function CodeInbox() {
                     </span>
                   </Link>
                   <span className="shrink-0 text-[11.5px] text-subtle">{ago(i.updated_at)}</span>
+                  {i.read && (
+                    <button
+                      type="button"
+                      onClick={() => void markUnread(i)}
+                      aria-label={`Mark unread: ${i.repo}#${i.subject.number}`}
+                      title="Mark unread"
+                      className="grid size-6 shrink-0 place-items-center rounded-md text-subtle transition-colors hover:bg-fg/[0.06] hover:text-fg sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
+                    >
+                      <Mail className="size-3.5" strokeWidth={1.5} />
+                    </button>
+                  )}
                   {/* GitHub's Unsubscribe: muted, only a mention brings it back. */}
                   <button
                     type="button"

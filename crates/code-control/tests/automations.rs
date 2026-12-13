@@ -768,12 +768,17 @@ async fn concurrency_cancel_and_retry() {
         json!({ "name": format!("delay {policy}"), "trigger": { "type": "manual" }, "concurrency": policy,
                 "steps": [{ "id": "d", "kind": "delay", "config": { "seconds": 2 } }, notify("t", "x")] })
     };
-    for (policy, second) in [("skip", "skipped"), ("queue", "queued"), ("cancel_previous", "running")] {
+    for (policy, second) in [("skip", "skipped"), ("queue", "queued"), ("cancel_previous", "waiting or running")] {
         let id = w.create(make(policy)).await["automation"]["id"].as_str().unwrap().to_string();
         let first = w.run(&id, json!({})).await["id"].as_str().unwrap().to_string();
         tokio::time::sleep(Duration::from_millis(300)).await;
         let next = w.run(&id, json!({})).await;
-        assert_eq!(next["status"], second, "{policy}: {next}");
+        if policy == "cancel_previous" {
+            // It goes ahead: whether its worker has picked it up yet is a matter of timing.
+            assert!(matches!(next["status"].as_str(), Some("waiting" | "running")), "{policy}: {next}");
+        } else {
+            assert_eq!(next["status"], second, "{policy}: {next}");
+        }
         let first_now = w.ok("GET", &format!("/v1/code/agents/acme/automations/runs/{first}"), None).await;
         if policy == "cancel_previous" {
             assert_eq!(first_now["run"]["status"], "cancelled", "{first_now}");

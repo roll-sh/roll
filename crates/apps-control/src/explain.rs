@@ -121,7 +121,7 @@ fn source_kind(s: &Source) -> &'static str {
     match s {
         Source::Repo { .. } => "a roll code repository",
         Source::Image { .. } => "a prebuilt image",
-        Source::Upload => "an uploaded tree",
+        Source::Upload { .. } => "an uploaded tree",
         Source::Git { .. } => "a Git URL",
     }
 }

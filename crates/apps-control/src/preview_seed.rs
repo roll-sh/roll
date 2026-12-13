@@ -264,7 +264,7 @@ impl Apps {
                 None => anyhow::bail!("roll code isn't on this node"),
             },
             Source::Git { url, .. } => Some(crate::git_source::head(&self.git_remote(&svc.id, url).await, None).await?.0),
-            Source::Image { .. } | Source::Upload => None,
+            Source::Image { .. } | Source::Upload { .. } => None,
         };
         let file = match &head {
             Some(sha) => self.app_config_at(svc, sha).await,

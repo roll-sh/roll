@@ -172,6 +172,9 @@ GET /v1/code/repos/{owner}/{repo}/releases/latest
 GET /v1/code/repos/{owner}/{repo}/releases/tags/{*tag}
 PATCH /v1/code/repos/{owner}/{repo}/releases/{id}
 DELETE /v1/code/repos/{owner}/{repo}/releases/{id}
+POST /v1/code/repos/{owner}/{repo}/releases/{id}/assets
+GET /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}
+DELETE /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}
 GET /v1/code/repos/{owner}/{repo}/landings
 GET /v1/code/repos/{owner}/{repo}/review-settings
 GET /v1/code/repos/{owner}/{repo}/reviewer

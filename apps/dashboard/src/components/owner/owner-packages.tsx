@@ -20,7 +20,7 @@ import {
   type PackageSort,
   type PackageSummary,
 } from "@/lib/packages-api";
-import { formatCount } from "@/lib/redis-api";
+import { formatCount } from "@/lib/format-count";
 import { formatBytes } from "@/lib/roll-api";
 import { agoMs } from "@/lib/time";
 import { Empty } from "./owner-repos";

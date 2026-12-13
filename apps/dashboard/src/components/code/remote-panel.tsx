@@ -8,7 +8,7 @@
 import { ArrowUpRight, CirclePause, PlugZap, RefreshCw, ShieldAlert, ShieldCheck, Unplug } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { codeApi, type HostConnection, type HostKind, type Remote, type Repo } from "@/lib/code-api";
-import { formatCount } from "@/lib/redis-api";
+import { formatCount } from "@/lib/format-count";
 import { connectionName, hears, HOSTS, hostLabel, hostOf, remoteHost } from "@/lib/hosts";
 import { ago, Connecting } from "../ui";
 import { field, GitRemoteForm, HostCredentials, Labelled, Problem, Submit, useConnections } from "./connect-host";

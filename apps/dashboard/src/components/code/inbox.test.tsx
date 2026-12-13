@@ -58,6 +58,22 @@ it("lists what needs you and marks it done or read", async () => {
   expect(screen.queryByRole("button", { name: "Mark all read" })).toBeNull();
 });
 
+/** Keyboard triage (GitHub's, Linear's): j moves to a row, u reads it, u again makes it unread, e is Done. */
+it("triages from the keyboard", async () => {
+  api.inbox.mockResolvedValue([row("ibx_1", {}), row("ibx_2", { subject: { kind: "change", id: "chg_3", number: 13, title: "Second", state: "open" } })]);
+  api.inboxUnread.mockResolvedValue(null);
+  render(<CodeInbox />);
+  await screen.findByText("Fix the login");
+  fireEvent.keyDown(window, { key: "j" });
+  expect(document.querySelector('[data-inbox-row="0"]')).toHaveAttribute("aria-current", "true");
+  fireEvent.keyDown(window, { key: "u" });
+  expect(api.inboxRead).toHaveBeenCalledWith({ ids: ["ibx_1"] });
+  fireEvent.keyDown(window, { key: "u" });
+  expect(api.inboxUnread).toHaveBeenCalledWith(["ibx_1"]);
+  fireEvent.keyDown(window, { key: "e" });
+  expect(api.inboxDone).toHaveBeenCalledWith({ ids: ["ibx_1"] });
+});
+
 /** Filters (GitHub's): only unread rows, and one kind of cause, asked of the server. */
 it("filters by unread and reason", async () => {
   api.inbox.mockResolvedValue([row("ibx_1", {})]);
