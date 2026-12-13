@@ -891,6 +891,34 @@ pub fn stored_tuple_len_with(
                 }
                 continue;
             }
+            // (A numeric's base-10000 digits from its stored parts (`relsize::
+            // scaled_numeric_digits`), as `relsize::varlena_payload` counts its value's: a short
+            // numeric's 2-byte header and 2 bytes a digit; NaN and the infinities have none. One
+            // past an i128 (stored by limbs, `NUMERIC_DEC`), or one whose digits are counted from
+            // its text: decoded and sized as a value.)
+            DataType::Numeric(_) if matches!(t, tag::NUMERIC | tag::NUM_NAN | tag::NUM_PINF | tag::NUM_NINF) => {
+                let digits = match t {
+                    tag::NUMERIC => {
+                        let scale = get_varint(b, &mut pos).ok()?;
+                        let len = get_varint(b, &mut pos).ok()? as usize;
+                        let v = b.get(pos..pos.checked_add(len)?)?;
+                        pos += len;
+                        if v.is_empty() || v.len() > 16 || scale > u32::MAX as u64 {
+                            return None;
+                        }
+                        // (Its bytes sign-extended, as `decode_value` makes its integer.)
+                        let mut w = [if v[v.len() - 1] & 0x80 != 0 { 0xFF } else { 0 }; 16];
+                        w[..v.len()].copy_from_slice(v);
+                        crate::catalog::relsize::scaled_numeric_digits(i128::from_le_bytes(w).unsigned_abs(), scale as u32)?
+                    }
+                    _ => 0,
+                };
+                match as_null {
+                    true => has_null = true,
+                    false => off += datum_len_at(off, ty, Some(2 + 2 * digits)),
+                }
+                continue;
+            }
             // (A fixed-size geometric value: its kind, then its floats.)
             DataType::Point | DataType::Lseg | DataType::GBox | DataType::Line | DataType::Circle if t == tag::GEO => {
                 pos += 1;

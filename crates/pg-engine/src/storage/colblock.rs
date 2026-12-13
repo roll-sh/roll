@@ -1085,7 +1085,8 @@ impl ColDir {
     /// `row::stored_tuple_len` of row `r` (the heap tuple's length its values give, the columns
     /// `null` marks taken as nulls), from the columns' layouts, where every value is of a kind
     /// sized so: a NULL, a fixed-size value of its column's own type, a boolean, ASCII text in a
-    /// text, varchar or char(n) column. None: one isn't (the row is made and sized as stored).
+    /// text, varchar or char(n) column, a numeric of one scale (`Kind::Num`). None: one isn't (the
+    /// row is made and sized as stored).
     pub fn tuple_len(&self, d: &[u8], r: usize, types: &[crate::types::DataType], null: &[bool]) -> Option<usize> {
         use crate::catalog::relsize::tuple_header;
         use crate::types::DataType as T;
@@ -1128,6 +1129,19 @@ impl ColDir {
                         T::Bpchar(m) if *m > 4 => v.len().max((*m - 4) as usize),
                         _ => v.len(),
                     };
+                    match as_null {
+                        true => has_null = true,
+                        false if payload < 127 => off += payload + 1,
+                        false => off = ((off + 3) & !3) + payload + 4,
+                    }
+                    continue;
+                }
+                // (A numeric: its digits from its parts, as `row::stored_tuple_len` counts a
+                // stored one's (`relsize::scaled_numeric_digits`); a short numeric's 2-byte header
+                // and 2 bytes a digit, a short varlena unaligned, else aligned to 4.)
+                (Kind::Num { scale, w }, T::Numeric(_)) => {
+                    let v = sint(d, at + r * w as usize, w);
+                    let payload = 2 + 2 * crate::catalog::relsize::scaled_numeric_digits(v.unsigned_abs() as u128, scale)?;
                     match as_null {
                         true => has_null = true,
                         false if payload < 127 => off += payload + 1,
@@ -1625,6 +1639,87 @@ mod tests {
         let mut c = a.clone();
         c[0] = row::ROW_HEADER_EXT;
         assert!(!encode(&[&c], 0, &mut out) && out.is_empty());
+    }
+
+    /// A row with numerics is sized from its column block (`ColDir::tuple_len`) and from its
+    /// stored bytes (`row::stored_tuple_len`) as its values size it (`relsize::heap_tuple_len`),
+    /// with and without columns taken as NULL: numerics of scales 0 to 8 at base-10000 digit
+    /// boundaries (9,999 / 10,000 and past them, in the integer part and the fraction), zero,
+    /// negative, NULL, up to i64's; and from stored bytes alone NaN, the infinities and values
+    /// past i64. Their digits are counted as from their text (`relsize::numeric_digits`).
+    #[test]
+    fn numerics_are_sized_from_their_parts() {
+        use crate::catalog::relsize;
+        use crate::types::DataType;
+        let dec = |u: i128, s: usize| {
+            let a = u.unsigned_abs().to_string();
+            let a = if a.len() <= s { "0".repeat(s + 1 - a.len()) + &a } else { a };
+            let (i, f) = a.split_at(a.len() - s);
+            let n: Numeric = format!("{}{i}{}{f}", if u < 0 { "-" } else { "" }, if s > 0 { "." } else { "" }).parse().unwrap();
+            Value::numeric(n)
+        };
+        let text = |v: &Value, _: &DataType| match v {
+            Value::Numeric(n) => n.to_string(),
+            other => panic!("{other:?}"),
+        };
+        let mags: [i128; 16] = [0, 1, 9, 10, 9_999, 10_000, 10_001, 99_999_999, 100_000_000, 100_010_000, 999_999_999_999, 1_000_000_000_000, 1_000_000_000_000_001, 999_999_999_999_999_999, 9_223_372_036_854_775_807, 5];
+        let scales = [0usize, 1, 2, 3, 4, 5, 8];
+        // (Every value's digits as its text gives them.)
+        for &s in &scales {
+            for &m in &mags {
+                for u in [m, -m] {
+                    let Value::Numeric(n) = dec(u, s) else { unreachable!() };
+                    let want = relsize::numeric_digits(&n.to_string());
+                    assert_eq!(relsize::scaled_numeric_digits(u.unsigned_abs(), s as u32), Some(want), "{u} scale {s}");
+                }
+            }
+        }
+        let mut types = vec![DataType::Int4];
+        types.extend(scales.iter().map(|_| DataType::Numeric(-1)));
+        types.extend([DataType::Numeric(-1), DataType::Text]);
+        let rows: Vec<Vec<Value>> = (0..2 * mags.len())
+            .map(|i| {
+                let sign = if i % 2 == 1 { -1 } else { 1 };
+                let mut r = vec![Value::Int4(i as i32)];
+                r.extend(scales.iter().enumerate().map(|(c, &s)| dec(sign * mags[(i / 2 + 3 * c) % mags.len()], s)));
+                r.push(if i % 4 == 0 { Value::Null } else { dec(mags[i % mags.len()], 2) });
+                r.push(Value::Text("x".repeat(i * 7).into()));
+                r
+            })
+            .collect();
+        let enc: Vec<Vec<u8>> = rows.iter().enumerate().map(|(i, r)| stored(r, false, 1000 + i as u64)).collect();
+        let refs: Vec<&[u8]> = enc.iter().map(|v| v.as_slice()).collect();
+        let mut out = Vec::new();
+        assert!(encode(&refs, 0, &mut out));
+        let d = ColDir::parse(&out, 0, out.len()).unwrap();
+        for c in 1..=scales.len() + 1 {
+            assert!(matches!(d.cols[c].kind, Kind::Num { .. }), "column {c}: {:?}", d.cols[c].kind);
+        }
+        let masks: Vec<Vec<bool>> = vec![Vec::new(), (0..types.len()).map(|c| c == 2 || c == types.len() - 1).collect()];
+        for null in &masks {
+            for (r, vals) in rows.iter().enumerate() {
+                let as_valued: Vec<Value> = vals.iter().enumerate().map(|(c, v)| if null.get(c) == Some(&true) { Value::Null } else { v.clone() }).collect();
+                let want = relsize::heap_tuple_len(&types, &as_valued, &text);
+                assert_eq!(row::stored_tuple_len(&row::encode_row(vals), &types, null), Some(want), "row {r} mask {null:?}");
+                assert_eq!(d.tuple_len(&out, r, &types, null), Some(want), "row {r} mask {null:?}");
+            }
+        }
+        // (From stored bytes: NaN and the infinities, a value past i64 within an i128; a value
+        // past an i128, and one whose digits are counted from its text, aren't sized there.)
+        let ty = [DataType::Numeric(-1)];
+        for (v, sized) in [
+            (Value::numeric(Numeric::NaN), true),
+            (Value::numeric(Numeric::PosInf), true),
+            (Value::numeric(Numeric::NegInf), true),
+            (dec(-123_456_789_012_345_678_901_234_567_890, 2), true),
+            (dec(1, 40), false),
+        ] {
+            let want = relsize::heap_tuple_len(&ty, std::slice::from_ref(&v), &text);
+            let got = row::stored_tuple_len(&row::encode_row(std::slice::from_ref(&v)), &ty, &[]);
+            assert_eq!(got, sized.then_some(want), "{v:?}");
+        }
+        let big: Numeric = format!("1{}", "0".repeat(45)).parse().unwrap();
+        assert_eq!(row::stored_tuple_len(&row::encode_row(&[Value::numeric(big)]), &ty, &[]), None);
     }
 
     /// A numeric's shortest form is told by its bits as `decint::i128_signed_le` tells it.
