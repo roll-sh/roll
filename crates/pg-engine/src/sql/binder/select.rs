@@ -2755,6 +2755,12 @@ impl Binder<'_, '_> {
         }
 
         // Window functions.
+        // (Their ORDER BY and PARTITION BY keys, over the windows' input row: resjunk entries
+        // of the level's target list where the select list lacks them, below.)
+        let window_keys: Vec<Expr> = windows
+            .iter()
+            .flat_map(|w| w.order_by.iter().map(|k| k.expr.clone()).chain(w.partition_by.iter().cloned()))
+            .collect();
         if !windows.is_empty() {
             let nin = width(&plan);
             let tx = |e: Expr| {
@@ -2868,6 +2874,40 @@ impl Binder<'_, '_> {
             }
         }
         let const_out: Vec<usize> = (0..width(&plan)).filter(|&i| output_constant(&plan, i)).collect();
+        // A window's ORDER BY and PARTITION BY keys the select list lacks are resjunk entries
+        // of the level's target list too (transformWindowDefinitions adds each window's, its
+        // ORDER BY keys before its PARTITION BY ones, after the query's own): the nodes above
+        // the windows return them, so a Sort there sorts tuples with them (its Memory and
+        // Disk) and its and a Limit's Output list them. Carried where such a node sits above
+        // the windows; the level's last projection drops them, as the sort columns.
+        // (Not with DISTINCT, whose rows are the select list's; nor where entries are computed
+        // after the sort, `postpone_targets`.)
+        if !window_keys.is_empty()
+            && !self.deparse
+            && srf_base.is_none()
+            && late_srfs.is_none()
+            && !distinct_all
+            && on_exprs.is_empty()
+            && (s.limit_count.is_some()
+                || s.limit_offset.is_some()
+                || order_cols.iter().any(|&c| {
+                    !(optimize::pseudo_constant(&proj[c])
+                        || matches!(&proj[c], Expr::Col(i, _) if fixed.contains(i) || const_out.contains(i)))
+                }))
+            && !tgt_exprs.iter().any(|e| {
+                let mut later = false;
+                e.walk(&mut |x| {
+                    later |= matches!(x, Expr::Subquery(_)) || matches!(x, Expr::Call(d, ..) if d.volatility == 'v')
+                });
+                later
+            })
+        {
+            for e in &window_keys {
+                if !optimize::pseudo_constant(e) {
+                    key_pos(e, &mut proj);
+                }
+            }
+        }
         // (A constant that failed to fold stays a key: its select-list entry is simplified,
         // and fails the statement.)
         let folds_failed = self.folds_failed();

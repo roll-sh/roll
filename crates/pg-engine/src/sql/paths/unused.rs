@@ -88,11 +88,38 @@ impl Planner<'_, '_> {
                     Plan::ProjectSet { .. } | Plan::Window { .. } | Plan::Distinct { .. } => return,
                     _ => 0,
                 };
+                // (A projection only dropping the level's resjunk columns, over its sort and
+                // LIMIT: the columns the sort orders by, and those that are keys of the
+                // level's windows, are sort / group clause entries, which stay.)
+                let mut clause_cols: Vec<usize> = Vec::new();
+                let mut q: &Plan = input;
+                loop {
+                    match q {
+                        Plan::Limit { input, .. } | Plan::LockRows { input, .. } => q = input,
+                        Plan::Sort { input, keys } => {
+                            clause_cols.extend(keys.iter().filter_map(|k| match &k.expr {
+                                Expr::Col(c, _) => Some(*c),
+                                _ => None,
+                            }));
+                            q = input;
+                        }
+                        _ => break,
+                    }
+                }
+                if let Plan::Project { input: wi, exprs: pe } = q
+                    && let Plan::Window { calls, .. } = &**wi
+                {
+                    for (j, e) in pe.iter().enumerate() {
+                        if calls.iter().any(|w| w.partition_by.iter().chain(w.order_by.iter().map(|k| &k.expr)).any(|k| k.same_as(e))) {
+                            clause_cols.push(j);
+                        }
+                    }
+                }
                 for (i, e) in exprs.iter_mut().enumerate() {
                     // (A constant too: makeNullConst replaces whatever isn't volatile or
                     // set-returning.)
                     if !needed.get(i).copied().unwrap_or(true)
-                        && (matches!(e, Expr::Col(j, _) if *j >= keys)
+                        && (matches!(e, Expr::Col(j, _) if *j >= keys && !clause_cols.contains(j))
                             || matches!(e, Expr::Const(v, _) if !matches!(v, Value::Null)))
                     {
                         *e = Expr::Const(Value::Null, e.ty());
@@ -138,8 +165,17 @@ impl Planner<'_, '_> {
                     }
                     _ => Vec::new(),
                 };
+                // (Over windows: an entry that is one of their PARTITION BY / ORDER BY keys is
+                // a sort / group clause's entry, which remove_unused_subquery_outputs keeps;
+                // a resjunk one nothing above reads is still computed and returned.)
+                let window_key = |e: &Expr| match &**input {
+                    Plan::Window { calls, .. } => {
+                        calls.iter().any(|w| w.partition_by.iter().chain(w.order_by.iter().map(|k| &k.expr)).any(|k| k.same_as(e)))
+                    }
+                    _ => false,
+                };
                 for (i, e) in exprs.iter_mut().enumerate() {
-                    if unused(i) && droppable(e) && !e.columns().iter().any(|c| srf_cols.contains(c)) {
+                    if unused(i) && droppable(e) && !e.columns().iter().any(|c| srf_cols.contains(c)) && !window_key(e) {
                         *e = Expr::Const(Value::Null, e.ty());
                     }
                 }
