@@ -4,7 +4,7 @@ import { DownloadLink } from "@/components/code/download-link";
 import { Markdown } from "@/components/code/markdown";
 import { Link } from "@/components/link";
 import { releaseHref, treeHref } from "@/components/repo/paths";
-import { btn, Confirm, ErrorNote, input, primary } from "@/components/ui";
+import { btn, Confirm, CopyButton, ErrorNote, input, primary, useCopy } from "@/components/ui";
 import type { NewRelease, Release } from "@/lib/code-api";
 import { releasesApi } from "@/lib/releases-api";
 import { forgetDrafts, useDraft, useLeaveGuard } from "@/lib/drafts";
@@ -45,6 +45,7 @@ export function ReleaseCard({
   const [mode, setMode] = useState<"view" | "edit" | "delete">("view");
   // A file asked about before it goes (GitHub's): its id while the question is open.
   const [dropping, setDropping] = useState<string | null>(null);
+  const { copied, copy } = useCopy();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const act = async (f: () => Promise<Release | null>) => {
@@ -131,12 +132,13 @@ export function ReleaseCard({
             <ul className="mt-1.5 divide-y divide-line text-[13px]">
               {r.assets.map((a) => (
                 <li key={a.id} className="flex items-center gap-3 py-1.5">
-                  <DownloadLink href={releasesApi.assetUrl(repo, r.id, a.id)} open={open} className="inline-flex min-w-0 items-center gap-1.5 text-accent hover:underline">
+                  <DownloadLink href={releasesApi.fileUrl(repo, r.tag, a.name)} open={open} className="inline-flex min-w-0 items-center gap-1.5 text-accent hover:underline">
                     <Package className="size-3.5 shrink-0" strokeWidth={1.5} /> <span className="truncate">{a.name}</span>
                   </DownloadLink>
                   <span className="ml-auto shrink-0 font-mono text-[11.5px] text-subtle tabular-nums">
                     {formatBytes(a.size)} · {a.downloads} {a.downloads === 1 ? "download" : "downloads"}
                   </span>
+                  {a.digest && <CopyButton id={a.id} text={a.digest} copied={copied} onCopy={copy} label={`Copy SHA-256 of ${a.name}: ${a.digest.slice(7, 19)}…`} />}
                   {writer &&
                     (dropping === a.id ? (
                       <span className="flex shrink-0 items-center gap-1.5 text-[12px]">
