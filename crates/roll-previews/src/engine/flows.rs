@@ -857,8 +857,10 @@ impl Engine {
 
     /// roll apps' view `name` of `svc` on the copies (`plain` and `branches`: their variables),
     /// asked for again until it's ready: `Ok(Ok(()))`. `Ok(Err(why))` where it can't be (none
-    /// here, it failed, the environment is at its views' limit): the run goes on the preview's own
-    /// data. `Err`: the flows' time was up first. Gone unless it's ready, and one of that name a
+    /// here, it failed, or roll apps refused it any way but one: the environment is at its views'
+    /// limit, the deployment's image is gone, its runtime can't shut a view in): the run goes on
+    /// the preview's own data. `Err`: the flows' time was up first, or the name is another
+    /// deployment's view ([`crate::ports::ViewTaken`], roll apps' 409 `name_taken` only). Gone unless it's ready, and one of that name a
     /// crash left goes before it's made (the same name on other copies is another view).
     async fn flows_view(&self, r: &Row, svc: &crate::Service, name: &str, plain: &[(String, String)], branches: &[crate::ports::BranchVars], until: std::time::Instant) -> anyhow::Result<std::result::Result<(), String>> {
         let couldnt = |e: anyhow::Error| -> anyhow::Result<std::result::Result<(), String>> { Ok(Err(format!("{}'s view on a copy of the data couldn't be made: {e:#}", svc.name))) };
