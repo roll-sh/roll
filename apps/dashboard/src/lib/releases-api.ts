@@ -66,6 +66,8 @@ export function createReleasesApi(base: string, token?: string | (() => string |
       return call<Release[]>("GET", `${rp(repo)}${s ? `?${s}` : ""}`);
     },
     latest: (repo: string) => call<Release>("GET", `${rp(repo)}/latest`),
+    /** Notes as GitHub generates them: what landed since the previous release (nothing stored). */
+    notes: (repo: string, q: { tag: string; target?: string; previous?: string }) => call<{ name: string; body: string }>("POST", `${rp(repo)}/notes`, q),
     /** Whether the signed-in person watches the repo's releases (into their inbox). */
     watching: (repo: string) => call<{ watching: boolean }>("GET", `${rp(repo)}/watch`),
     setWatching: (repo: string, on: boolean) => call<null>(on ? "PUT" : "DELETE", `${rp(repo)}/watch`),

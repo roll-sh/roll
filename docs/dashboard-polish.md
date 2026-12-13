@@ -1690,6 +1690,18 @@ had to call the API with curl, and nothing checked a download's bytes.
   against the release's `digest` before it's renamed into place, and never writes over a file
   without `--clobber`.
 
+## Generated release notes (#2607)
+
+GitHub's release form has Generate release notes: the pull requests merged since the previous
+release, who made each, and first-time contributors. roll's form left the notes to be typed.
+
+- `POST /releases/notes {tag, target?, previous?}` walks first-parent history from the tag (or
+  where it'd be made) back to the previous release's tag, and lists the pull requests that landed
+  there, newest first, each with who landed it and its number; then what landed without a pull
+  request (at most 50 by name); then the people whose first pull request it is, and the range. It
+  looks back at most 1,000 changesets and says so when it stops short. Nothing is stored.
+- The form's Generate notes button puts them after whatever is written already.
+
 ## Watching a repo's releases (#WATCH)
 
 GitHub's Watch → Releases puts each new release of a repo in your notifications, the way people
@@ -1711,7 +1723,7 @@ Ranked by what a person notices first. The top item is in progress.
      renaming a file.
 2. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
-   - Completeness: generated release notes, a tag picker; the inbox live while it's open (it
+   - Completeness: a tag picker; the inbox live while it's open (it
      reads again on coming back to the tab); cards for scripts Geist lacks.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the

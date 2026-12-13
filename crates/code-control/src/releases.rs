@@ -81,6 +81,7 @@ pub fn routes() -> Router<Arc<Code>> {
     Router::new()
         .route("/v1/code/repos/{owner}/{repo}/releases", get(list).post(create))
         .route("/v1/code/repos/{owner}/{repo}/releases/latest", get(latest))
+        .route("/v1/code/repos/{owner}/{repo}/releases/notes", axum::routing::post(generate_notes))
         .route("/v1/code/repos/{owner}/{repo}/releases/watch", get(watching).put(watch).delete(unwatch))
         .route("/v1/code/repos/{owner}/{repo}/releases/latest/download/{name}", get(download_latest))
         .route("/v1/code/repos/{owner}/{repo}/releases/download/{*path}", get(download_named))
@@ -515,6 +516,132 @@ async fn remove(State(code): S, caller: Caller, Path((owner, repo, id)): Path<(S
     }
     code.emit_kept(&mut promised, &r.id, "release", ev);
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Most changesets generated notes look back through.
+const NOTES_SCAN: usize = 1000;
+/// Most changesets landed without a pull request the notes list by name.
+const NOTES_DIRECT: usize = 50;
+
+#[derive(Deserialize)]
+struct NotesFor {
+    tag: String,
+    /// Where a tag that doesn't exist yet would be made (the default branch).
+    target: Option<String>,
+    /// The release to compare with (the latest published one, other than `tag`'s).
+    previous: Option<String>,
+}
+
+/// `POST /releases/notes {tag, target?, previous?}` → `{name, body}`: notes for a release, as
+/// GitHub generates them: the pull requests landed since the previous release (first-parent
+/// history from the tag, or from where it would be made, back to the previous release's tag),
+/// newest first, who landed each, the people whose first one this is, and the changesets that
+/// landed without one. Writers (it's for making a release); nothing is stored.
+async fn generate_notes(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Body(b): Body) -> Result<Json<Value>> {
+    let r = code.writable(&caller, &owner, &repo)?;
+    let q: NotesFor = parsed(b)?;
+    let tag = q.tag.trim().to_string();
+    if !valid_tag(&tag) {
+        return Err(Error::Invalid(format!("{tag:?} isn't a tag name git takes")));
+    }
+    let end = match code.store.get_ref(&r.id, &format!("refs/tags/{tag}"))? {
+        Some(cs) => cs,
+        None => code.resolve_rev(&r, q.target.as_deref().map(str::trim).filter(|t| !t.is_empty()).unwrap_or(&r.default_branch))?,
+    };
+    let previous = match q.previous.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) {
+        Some(p) => Some(p),
+        None => code
+            .db
+            .sql()
+            .query_row("SELECT tag FROM releases WHERE repo_id = ? AND draft = 0 AND tag <> ? ORDER BY published_ms DESC, id DESC LIMIT 1", params![r.id, tag], |a| a.get(0))
+            .optional()?,
+    };
+    let start = match &previous {
+        Some(p) => Some(code.store.get_ref(&r.id, &format!("refs/tags/{p}"))?.ok_or_else(|| Error::NotFound(format!("tag {p}")))?),
+        None => None,
+    };
+    let log = code.store.log(&r.id, &end, &code_store::LogQuery { limit: NOTES_SCAN, ..Default::default() })?;
+    let mut range = Vec::new();
+    let mut reached = start.is_none();
+    for info in log {
+        if Some(info.id) == start {
+            reached = true;
+            break;
+        }
+        range.push(info);
+    }
+    // Every pull request that landed as one of these changesets, by its landing.
+    let ids: Vec<String> = range.iter().map(|i| cs_id(&i.id)).collect();
+    let mut landed: std::collections::HashMap<String, (i64, String, String, Option<String>)> = std::collections::HashMap::new();
+    for chunk in ids.chunks(100) {
+        let marks = vec!["?"; chunk.len()].join(", ");
+        let mut args: Vec<code_sql::Value> = vec![code_sql::Value::Text(r.id.clone())];
+        args.extend(chunk.iter().map(|c| code_sql::Value::Text(c.clone())));
+        let rows: Vec<(String, i64, String, String, Option<String>)> = code.db.sql().query(
+            &format!("SELECT landed_as, number, title, author, opened_by FROM changes WHERE repo_id = ? AND state = 'landed' AND landed_as IN ({marks})"),
+            args,
+            |a| Ok((a.get(0)?, a.get(1)?, a.get(2)?, a.get(3)?, a.get(4)?)),
+        )?;
+        for (cs, n, title, author, by) in rows {
+            landed.insert(cs, (n, title, author, by));
+        }
+    }
+    // Who each one is: a person's name, else the author it was opened with.
+    let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut who = |author: &str, by: &Option<String>| -> String {
+        match by {
+            Some(id) => names.entry(id.clone()).or_insert_with(|| code.db.owner_by_id(id).ok().flatten().map(|o| o.name).unwrap_or_else(|| author.to_string())).clone(),
+            None => author.to_string(),
+        }
+    };
+    let mut body = String::from("## What's changed\n\n");
+    let mut direct = Vec::new();
+    let mut firsts: Vec<(String, i64)> = Vec::new();
+    let mut any = false;
+    for info in &range {
+        match landed.get(&cs_id(&info.id)) {
+            Some((n, title, author, by)) => {
+                any = true;
+                let name = who(author, by);
+                body.push_str(&format!("- {} by @{name} in #{n}\n", title.trim()));
+                // Their first pull request to land here.
+                let first: Option<i64> = match by {
+                    Some(id) => code.db.sql().query_row("SELECT MIN(number) FROM changes WHERE repo_id = ? AND state = 'landed' AND opened_by = ?", params![r.id, id], |a| a.get(0))?,
+                    None => None,
+                };
+                if first == Some(*n) && !firsts.iter().any(|(w, _)| *w == name) {
+                    firsts.push((name, *n));
+                }
+            }
+            None => direct.push(info),
+        }
+    }
+    if !any {
+        body.push_str("No pull requests landed in this range.\n");
+    }
+    if !direct.is_empty() {
+        body.push_str("\n## Landed without a pull request\n\n");
+        for info in direct.iter().take(NOTES_DIRECT) {
+            body.push_str(&format!("- {} ({})\n", info.summary.trim(), info.short));
+        }
+        if direct.len() > NOTES_DIRECT {
+            body.push_str(&format!("- and {} more\n", direct.len() - NOTES_DIRECT));
+        }
+    }
+    if !firsts.is_empty() {
+        body.push_str("\n## New contributors\n\n");
+        for (name, n) in firsts.iter().rev() {
+            body.push_str(&format!("- @{name} made their first contribution in #{n}\n"));
+        }
+    }
+    // Never cut short without saying so.
+    if !reached {
+        body.push_str(&format!("\n_Only the newest {} changesets: {} is further back._\n", range.len(), previous.as_deref().unwrap_or("the start")));
+    }
+    if let Some(p) = &previous {
+        body.push_str(&format!("\n**Full changelog**: {p}...{tag}\n"));
+    }
+    Ok(Json(json!({ "name": tag, "body": body })))
 }
 
 /// Most watchers one published release tells (the newest to watch first).

@@ -544,6 +544,65 @@ mod tests {
         Entry { kind, response: obj! { "a" => 1 }, start_ms: 0, expiration_ms: exp, bytes: 0, extra: Value::Null, owner: None }
     }
 
+    /// A cluster-state store whose saves wait while `held` is set, counting the saves waiting.
+    struct HeldSaves {
+        inner: crate::cluster::MemoryStore,
+        held: tokio::sync::watch::Receiver<bool>,
+        waiting: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::cluster::MetaStore for HeldSaves {
+        async fn load(&self) -> anyhow::Result<Option<bytes::Bytes>> {
+            crate::cluster::MetaStore::load(&self.inner).await
+        }
+        async fn save(&self, version: u64, state: bytes::Bytes) -> anyhow::Result<()> {
+            if *self.held.borrow() {
+                self.waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = self.held.clone().wait_for(|h| !*h).await;
+                self.waiting.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            crate::cluster::MetaStore::save(&self.inner, version, state).await
+        }
+    }
+
+    async fn stored(c: &crate::Cluster) -> String {
+        let _ = crate::rest::handle(c, crate::EsRequest::new("POST", "/.async-search/_refresh")).await;
+        let r = crate::rest::handle(c, crate::EsRequest::new("GET", "/.async-search/_count")).await;
+        crate::json::parse(&r.body).ok().flatten().and_then(|v| v.get("count").map(|n| n.to_json())).unwrap_or_else(|| format!("{} {}", r.status, String::from_utf8_lossy(&r.body)))
+    }
+
+    /// A request whose async result change another request's save took waits for that save
+    /// (it's never acknowledged before its result is stored): the first save takes both
+    /// changes and is held creating `.async-search`; the second, polled once, doesn't finish.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_whose_change_another_save_took_waits_for_it() {
+        use futures::FutureExt;
+        use std::sync::atomic::Ordering;
+        let (held, rx) = tokio::sync::watch::channel(false);
+        let waiting = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let cfg = crate::cluster::ClusterConfig { unsealed_secrets: true, ..crate::cluster::ClusterConfig::new("held") };
+        let store = HeldSaves { inner: crate::cluster::MemoryStore::new(), held: rx, waiting: waiting.clone() };
+        let c = std::sync::Arc::new(crate::Cluster::open(cfg, std::sync::Arc::new(store)).await.unwrap());
+        c.xpack.results.track_changes();
+        let now = crate::time::now_millis();
+        c.xpack.results.put("a".into(), entry(Kind::Eql, now + 3_600_000), now).unwrap();
+        c.xpack.results.put("b".into(), entry(Kind::Eql, now + 3_600_000), now).unwrap();
+        held.send_replace(true);
+        let c1 = c.clone();
+        let first = tokio::spawn(async move { c1.sync_async_results().await });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while waiting.load(Ordering::SeqCst) == 0 {
+            assert!(std::time::Instant::now() < deadline, "the first save started");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(c.sync_async_results().now_or_never().is_none(), "finished while another save held its change unwritten");
+        held.send_replace(false);
+        first.await.unwrap().unwrap();
+        c.sync_async_results().await.unwrap();
+        assert_eq!(stored(&c).await, "2");
+    }
+
     #[test]
     fn put_get_expire_remove() {
         let r = Results::default();

@@ -169,6 +169,7 @@ GET /v1/code/repos/{owner}/{repo}/refs
 GET /v1/code/repos/{owner}/{repo}/releases
 POST /v1/code/repos/{owner}/{repo}/releases
 GET /v1/code/repos/{owner}/{repo}/releases/latest
+POST /v1/code/repos/{owner}/{repo}/releases/notes
 GET /v1/code/repos/{owner}/{repo}/releases/watch
 PUT /v1/code/repos/{owner}/{repo}/releases/watch
 DELETE /v1/code/repos/{owner}/{repo}/releases/watch

@@ -2232,6 +2232,10 @@ work; `key` is its id, `environment` and `path` empty, the detail the claims to 
 domain, whose domains name one, `com`, `github.io` or a single label such as `internal`; it keeps
 signing; `key` is its name, `environment` and `path` empty, the detail the domains; make a CA for a
 domain of your own and move to it),
+`ca_key_unopened` (a warning: a CA whose older key, kept by a renewal while its certificate lasts,
+doesn't open, from a damaged row or a data-key rotation that missed it; the CA still signs with its current
+key, and that key's leaves get a 503 for their CRL; `key` is its name, `environment` and `path` empty,
+the detail which key; renew the CA with a new key and reissue what the older one signed),
 `stale`, then `unread` (nobody revealed, exported, resolved or synced it in 90 days,
 and it's older than that: its row's `last_read_at`, as Insights read it, so a read through an
 import, a shared folder or an ephemeral environment's base counts for the key read; keys read in
@@ -9936,7 +9940,7 @@ type Insights = { path: string; max_age_days: number | null; reads_since: number
 type Required = { key: string; path: string; comment: string; type?: "url" | "int" | "port" | "bool" | "json" | "email"; pattern?: string; owner?: string /* who supplies it */; password?: { length: number; classes?: ("lower" | "upper" | "digit" | "symbol")[]; symbols?: string } };
 type Sink = { id: string; url: string; status: "new" | "ok" | "error" | "paused" | "closing"; error: string | null; failing_since: number | null; retry_at: number | null; cursor: number; delivered_at: number | null; created_at: number; created_by: string };
 type ProjectFindings = { project: string; project_name: string; findings: Finding[] };
-type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "identity_any_ref" | "ca_public_domain" | "sink_failing" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; adopt?: string }; // adopt: on an operator_made finding a standing admin may adopt (POST /adopt); decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
+type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "identity_any_ref" | "ca_public_domain" | "ca_key_unopened" | "sink_failing" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; adopt?: string }; // adopt: on an operator_made finding a standing admin may adopt (POST /adopt); decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
 type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null };
 type Rotator = { id: string; name: string; host: string; test: boolean; created_at: number; created_by: string }; // test: each value it issues is tested (`{"action": "test"}`) before it's served
 type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle" | "cognito"; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };

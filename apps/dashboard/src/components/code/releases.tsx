@@ -284,7 +284,22 @@ export function ReleaseForm({
   const [draft, setDraft] = useDraft(key, () => (release ? { tag: release.tag, target: "", name: release.name === release.tag ? "" : release.name, body: release.body, prerelease: release.prerelease } : fresh));
   const [preview, setPreview] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [generating, setGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // GitHub's Generate release notes: what landed since the previous release, after what's written.
+  const generate = async () => {
+    setGenerating(true);
+    setError(null);
+    try {
+      const n = await releasesApi.notes(repo, { tag: draft.tag.trim(), target: release ? undefined : draft.target || undefined });
+      setDraft((d) => ({ ...d, body: d.body.trim() ? `${d.body.trimEnd()}\n\n${n.body}` : n.body }));
+      setPreview(false);
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setGenerating(false);
+    }
+  };
   const dirty = release
     ? draft.body !== release.body || draft.name !== (release.name === release.tag ? "" : release.name) || draft.prerelease !== release.prerelease
     : !!(draft.tag.trim() || draft.name.trim() || draft.body.trim());
@@ -349,17 +364,22 @@ export function ReleaseForm({
         <input className={input} value={draft.name} onChange={(e) => set({ name: e.target.value })} placeholder={draft.tag.trim() || "The tag, when empty"} maxLength={200} />
       </label>
       <div className="rounded-lg border border-line focus-within:border-line-2">
-        <div className="flex items-center gap-1 border-b border-line px-2 pt-1.5" role="tablist" aria-label="Write or preview">
-          {(
-            [
-              ["Write", false],
-              ["Preview", true],
-            ] as const
-          ).map(([label, p]) => (
-            <button key={label} type="button" role="tab" aria-selected={preview === p} onClick={() => setPreview(p)} className={`-mb-px h-7 border-b px-2 text-[12px] transition-colors ${preview === p ? "border-fg text-fg" : "border-transparent text-muted hover:text-fg"}`}>
-              {label}
-            </button>
-          ))}
+        <div className="flex items-center border-b border-line px-2 pt-1.5">
+          <div className="flex items-center gap-1" role="tablist" aria-label="Write or preview">
+            {(
+              [
+                ["Write", false],
+                ["Preview", true],
+              ] as const
+            ).map(([label, p]) => (
+              <button key={label} type="button" role="tab" aria-selected={preview === p} onClick={() => setPreview(p)} className={`-mb-px h-7 border-b px-2 text-[12px] transition-colors ${preview === p ? "border-fg text-fg" : "border-transparent text-muted hover:text-fg"}`}>
+                {label}
+              </button>
+            ))}
+          </div>
+          <button type="button" disabled={!draft.tag.trim() || generating} onClick={() => void generate()} className="-mb-px ml-auto h-7 px-2 text-[12px] text-muted hover:text-fg disabled:opacity-40">
+            {generating ? "Generating…" : "Generate notes"}
+          </button>
         </div>
         {preview ? (
           <div className="min-h-40 px-4 py-3" role="tabpanel" aria-label="Preview">
