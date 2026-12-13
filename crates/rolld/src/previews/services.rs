@@ -951,12 +951,30 @@ impl apps_control::integrations::FeedbackNotes for Notes {
         engine.session_days(&row).ok().flatten()
     }
 
-    /// Kept as previews' own proxy keeps a team visitor's session (`Engine::keep_apps_session`,
-    /// through `Engine::keep_session`), answered as it answers: a rate limit a 429.
-    async fn keep_session(&self, service: &str, env: &str, user: &str, visitor: &str, why: &str, bytes: Vec<u8>) -> Result<Option<String>, (u16, String)> {
+    /// Kept as previews' own proxy keeps a team visitor's session (`Engine::keep_session`),
+    /// answered as it answers: a rate limit a 429. Apps' lines of it (`lines`) go in as its own
+    /// proxy's would, each under the name previews knows its service by; one of a service that
+    /// isn't the preview's is dropped.
+    async fn keep_session(&self, service: &str, env: &str, user: &str, visitor: &str, why: &str, bytes: Vec<u8>, lines: apps_control::integrations::RequestLines) -> Result<Option<String>, (u16, String)> {
         let Some(engine) = self.engine.upgrade() else { return Err((503, "roll previews is stopping".into())) };
         let Some((preview, name)) = preview_service_on(&engine, &self.apps, service, env).await else { return Err((404, "this service doesn't run that preview".into())) };
-        answered(engine.keep_apps_session(&preview, user, visitor, &name, why, bytes).await)
+        let mut names = std::collections::HashMap::from([(service.to_string(), name.clone())]);
+        if lines.own.iter().chain(&lines.named).any(|l| !names.contains_key(&l.service)) {
+            for s in engine.store.services(&preview).unwrap_or_default() {
+                if let Ok(Some((id, e))) = self.apps.find(&preview, &s.name).await
+                    && e == env
+                {
+                    names.entry(id).or_insert(s.name);
+                }
+            }
+        }
+        let named = |kept: Vec<apps_control::integrations::RequestLine>| -> Vec<roll_previews::RequestLine> {
+            kept.into_iter()
+                .filter_map(|l| Some(roll_previews::RequestLine { at: l.at, service: names.get(&l.service)?.clone(), method: l.method, path: l.path, status: l.status, ms: l.ms, trace: None, id: Some(l.id) }))
+                .collect()
+        };
+        let proxied = roll_previews::recording::Proxied { own: named(lines.own), named: named(lines.named), received: lines.received, ..Default::default() };
+        answered(engine.keep_session(&preview, user, visitor, &name, why, bytes, proxied).await)
     }
 }
 
@@ -973,8 +991,11 @@ fn answered(r: roll_previews::Result<Option<String>>) -> Result<Option<String>, 
     }
 }
 
-// roll apps reads a replay up to the size roll previews takes.
+// roll apps reads a replay up to the size roll previews takes, and keeps as many request lines
+// a preview for as long as previews' proxy does.
 const _: () = assert!(apps_control::feedback::RECORDING_MAX == roll_previews::recording::MAX);
+const _: () = assert!(apps_control::feedback::REQUESTS_KEPT == roll_previews::runtime::REQUESTS_KEPT);
+const _: () = assert!(apps_control::feedback::REQUEST_LINES_MS == roll_previews::notes::NOTE_REQUESTS_MS);
 
 /// roll apps' proxy hands a team's snapshot (`POST /__roll/snapshot` on a `pv-` host, its bypass
 /// secret checked there) to the engine (`Engine::snapshot`), for a preview that runs on that

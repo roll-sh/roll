@@ -1822,11 +1822,89 @@ already existed (it stays where it is).
 - The tag field offers the repo's tags as you type, and still takes a new name.
 - "Made at, when new" shows only for a tag that doesn't exist yet.
 
+## The sixteenth review (#2655)
+
+A read-only review of the fifteenth review's fixes, the release clients, renaming and replacing,
+the MCP tools, the live inbox, the inbox scan and the tag picker. Fixed here:
+
+- Generated notes quoting a fork's title set the outside mark, but the MCP layer dropped it for
+  every tool but `read_file`: lockdown let the title reach the model. A route's mark now reaches
+  any tool's answer, and a test sees lockdown withhold the notes.
+- Replacing a file was three requests (a staged upload, a delete, a rename): one failing midway
+  left no file of the name and a public staged one, two at once left strays, and the staged file
+  needed a slot and room of its own (a full release, or a 2 GiB file in a repo at 9 GiB, couldn't
+  be replaced). An upload now takes `replaces`: hidden under its own id while it goes up, it counts
+  for neither the name nor the limits, and takes the old one's place in its finishing write.
+- A `complete` cut off midway (the tab closed, a proxy's 100 seconds during a re-hash) left the
+  file 'completing': retries were 404s and its name held, unseen, for an hour. It goes back to
+  going up whenever finishing doesn't end.
+- The sweep could delete the bytes of a file finished just after it was read. It claims the row
+  in a write first.
+- The live inbox read again only when the unread count rose: a new reply on a row already unread
+  didn't show. The count answers `latest` too, and the inbox follows that.
+- The inbox's repo pre-scan had no bound and the count's differed from it: both take the 1,000
+  repos with the newest rows now.
+- A release of a tag behind main from the form was refused (it sent the default branch as where
+  to make it), fixed in #2648 before it landed.
+
+## A file sent again after its answer was lost (#2661)
+
+The clients send a whole file again when roll didn't answer, or answered 504; when the first try
+had been stored, the second got 409 `asset_exists`: `create` stopped at a draft with a misleading
+error, and the dashboard said the upload failed.
+
+- A whole file's upload carries the client's own `key`, one for every try of it; the same request
+  with the same key answers the file it stored. The dashboard and `roll code release` both send one.
+  (Parts were safe to send again already: a part sent again replaces itself.)
+
+## The seventeenth review: browsing code (#2665)
+
+A read-only review of browsing a repo against GitHub's: the repo page, the tree, a file, a
+selection and its permalink, blame, a file's history, branches, a changeset and code search.
+Paths with spaces, `#`, `%`, unicode and branches with `/` round-trip; raw, download, copy path,
+the outline and tags in the picker are there. Fixed here:
+
+- A line selection followed you to the next file: the page is kept across paths and read the
+  address once. `b.ts` came up with `a.ts`'s lines picked, and its permalink carried them. Each
+  file's lines are its own now.
+- A README's links took you to a changeset (`/blob/cs_…/…`) instead of the branch you were on,
+  and every click after stayed on that snapshot. They stay on the branch now.
+- A README's link to a folder (`examples/`) was a 404, as was any `/blob/` address of a folder;
+  a `/tree/` address of a file was too. Each goes to the right page now.
+- A README link written encoded (`my%20file.md`) was encoded again (`my%2520file.md`): a 404.
+- The file tree and `t` never saw a landing until a full reload (they kept what they read per
+  branch name). They read at the changeset the page read, so the next page shows the new files.
+- `/` searched the default branch from any branch; it searches the branch you're on.
+- A file's history rows opened only the whole changeset; each opens the file as it was there too.
+- The repo page loaded the owner's whole repository list (and what it pulls in) to draw one topic
+  pill: 632 KiB, 586 now (its budget 590).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The twelfth review's rest**, most harmful first:
+1. **The seventeenth review's rest**, most harmful first:
+   - Opening a file downloads all of it before deciding how to show it (a 1 GB binary on a public
+     repo is a gigabyte through the dashboard's server per anonymous view): read its size and kind
+     from its folder's listing, or a Range or HEAD read.
+   - No compare page (`/compare/base...head`): the API and client have it, `DiffViewer` could show
+     it; the branches page has no ahead and behind or Compare link.
+   - Blame has no link to the line's previous revision and no address of its own (`?blame=1`).
+   - No go-to-line (`l`, or `path:123` in the finder).
+   - Every line number is a tab stop (3,000 of them on a long file) and the selection's bar comes
+     after the table: a roving tab stop, and the bar first.
+   - A large text file renders every row (up to 50,000) and re-maps them on each selection step:
+     window them, as the diff does. A folder past 200 entries leaves its last-change column blank
+     without saying so.
+   - Raw and Download are plain links: a private repo read with a token can't follow them.
+   - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
+   - No definitions or references (the index has them; no route shows them), CODEOWNERS isn't
+     shown on a file, and renames show as a delete and an add.
+2. **The sixteenth review's rest**, most harmful first:
+   - Generated notes saved as a release's body lose their outside mark: `list_releases` returns
+     them as a writer's text.
+   - The tag picker offers tags that have a release already (picking one is a 409 on save).
+2. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and

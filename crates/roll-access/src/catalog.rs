@@ -2427,7 +2427,7 @@ static ROWS: &[Row] = &[
     row("PATCH", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
     row("DELETE", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}/links", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
-    row("POST", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}/links", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")).reveals(&["path"]),
+    row("POST", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}/links", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")).reveals(&["path"]).needs_too(mints_credential),
     row("DELETE", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}/links/{link}", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     row("*", "/v1/apps/services/{id}", "apps", M, one(PG, "service")),
     // A worker scaled on a stream group's lag or a queue's depth (a roll queue's, a Redis list's) has apps read it for it, and a web service's
@@ -2758,7 +2758,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/documents/{id}", "code", R, one(PG, "document")),
     row("POST", "/v1/code/repos", "code", Act::Body(code_repo_action), create("repo", "full_name")),
     row("GET", "/v1/code/repos/{owner}/{repo}", "code", R, one(REPO, "repo")),
-    row("GET", "/v1/code/repos/{owner}/{repo}/clone-snapshot", "code", R, one(REPO, "repo")).reveals(&["url"]),
+    row("GET", "/v1/code/repos/{owner}/{repo}/clone-snapshot", "code", R, one(REPO, "repo")),
+    row("GET", "/v1/code/clone-files/{owner}/{repo}/{generation}/{file}", "code", R, one(REPO, "repo")),
     row("PATCH", "/v1/code/repos/{owner}/{repo}", "code", ADMIN, one(REPO, "repo")),
     row("DELETE", "/v1/code/repos/{owner}/{repo}", "code", D, one(REPO, "repo")),
     // A repo moves to another owner (docs/orgs.md, "Transfer"): the repo's admin, and roll code
@@ -3375,6 +3376,7 @@ mod tests {
         ("PUT", "/v1/code/agents/{owner}/automations/{id}", "webhook_secret", None),
         ("POST", "/v1/code/agents/{owner}/automations/{id}/webhook/secret", "secret", None),
         ("POST", "/v1/apps/services/{id}/environments/{env}/hook", "path", None),
+        ("POST", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}/links", "path", None),
         ("POST", "/v1/previews/projects/{project}/hooks", "path", None),
         ("POST", "/v1/secrets/projects/{project}/gateways", "token", None),
         ("POST", "/v1/access/tokens", "token", Some(BOUNDED)),

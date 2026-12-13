@@ -156,7 +156,10 @@ pub(super) async fn release(c: &Client<'_>, json_out: bool, cmd: ReleaseCmd) -> 
             let id = s(&r["id"]);
             let uploaded = upload_all(c, &spec, &id, &files).await.with_context(|| format!("the release {tag} is still a draft; `roll code release upload` the rest, then `roll code release publish`"))?;
             if staged && !draft {
-                r = c.patch(&format!("{}/releases/{}", spec.path(), enc(&id)), json!({ "draft": false })).await?;
+                r = c
+                    .patch(&format!("{}/releases/{}", spec.path(), enc(&id)), json!({ "draft": false }))
+                    .await
+                    .with_context(|| format!("the release {tag} and its files are up as a draft; `roll code release publish` it"))?;
             }
             if json_out {
                 r["assets"] = Value::Array(uploaded);
@@ -190,7 +193,7 @@ pub(super) async fn release(c: &Client<'_>, json_out: bool, cmd: ReleaseCmd) -> 
                 uploaded.push(match (old, clobber) {
                     (Some(old), true) => replace(c, &spec, &id, f, name, &old).await.with_context(|| format!("replacing {name}"))?,
                     (Some(_), false) => bail!("{tag} has a file named {name} (--clobber replaces it)"),
-                    (None, _) => upload(c, &spec, &id, f, name).await.with_context(|| format!("uploading {}", f.display()))?,
+                    (None, _) => upload(c, &spec, &id, f, name, None).await.with_context(|| format!("uploading {}", f.display()))?,
                 });
             }
             if json_out {
@@ -302,20 +305,15 @@ async fn upload_all(c: &Client<'_>, spec: &Spec, release: &str, files: &[PathBuf
     let mut out = Vec::new();
     for f in files {
         let name = f.file_name().and_then(|n| n.to_str()).with_context(|| format!("{} has no file name", f.display()))?;
-        out.push(upload(c, spec, release, f, name).await.with_context(|| format!("uploading {}", f.display()))?);
+        out.push(upload(c, spec, release, f, name, None).await.with_context(|| format!("uploading {}", f.display()))?);
     }
     Ok(out)
 }
 
-/// `file` in place of the release's file `old` of the same `name`: it goes up under a name of its
-/// own while the old one stays downloadable, then the old one goes and it takes the name.
+/// `file` in place of the release's file `old` of the same `name`: the old one stays downloadable
+/// while it goes up, and the server swaps them in one write once it's in.
 async fn replace(c: &Client<'_>, spec: &Spec, release: &str, file: &Path, name: &str, old: &str) -> anyhow::Result<Value> {
-    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let staged = format!(".{name}.{nonce:x}");
-    let new = upload(c, spec, release, file, &staged).await?;
-    let assets = format!("{}/releases/{}/assets", spec.path(), enc(release));
-    c.call(Method::DELETE, &format!("{assets}/{}", enc(old)), None).await?;
-    c.patch(&format!("{assets}/{}", enc(&s(&new["id"]))), json!({ "name": name })).await
+    upload(c, spec, release, file, name, Some(old)).await
 }
 
 /// Whether an answer is worth sending again: roll was busy (429) or its edge couldn't reach it.
@@ -357,15 +355,18 @@ async fn answer(res: reqwest::Response) -> anyhow::Result<Value> {
 
 /// One file: its bytes as one request's body, or in parts past [`part`], each sent again when roll
 /// couldn't be reached or was busy ([`sent_again`]). A file that failed in parts is deleted.
-async fn upload(c: &Client<'_>, spec: &Spec, release: &str, file: &Path, name: &str) -> anyhow::Result<Value> {
+async fn upload(c: &Client<'_>, spec: &Spec, release: &str, file: &Path, name: &str, replaces: Option<&str>) -> anyhow::Result<Value> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let instead = replaces.map(|old| format!("&replaces={}", enc(old))).unwrap_or_default();
     let size = std::fs::metadata(file)?.len();
     let assets = format!("{}/releases/{}/assets", spec.path(), enc(release));
     let part = part();
     if size <= part {
         // Read again for each try: a streamed body goes once.
         let bytes = bytes::Bytes::from(tokio::fs::read(file).await?);
-        let path = format!("{assets}?name={}", enc(name));
+        // One key for every try: one sent again after its answer was lost gets the stored file back.
+        let key: String = roll_crypto::random_array::<16>().iter().map(|b| format!("{b:02x}")).collect();
+        let path = format!("{assets}?name={}{instead}&key={key}", enc(name));
         let res = sent_again(|| {
             Ok(c.request(Method::POST, &path)
                 .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
@@ -375,7 +376,7 @@ async fn upload(c: &Client<'_>, spec: &Spec, release: &str, file: &Path, name: &
         .await?;
         return answer(res).await;
     }
-    let begun = c.post(&format!("{assets}/uploads?name={}&size={size}&part_size={part}", enc(name)), json!({})).await?;
+    let begun = c.post(&format!("{assets}/uploads?name={}&size={size}&part_size={part}{instead}", enc(name)), json!({})).await?;
     let id = s(&begun["id"]);
     let parts = begun["parts"].as_u64().unwrap_or(0);
     let sent: anyhow::Result<Value> = async {

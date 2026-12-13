@@ -1764,13 +1764,15 @@ Checked against Elasticsearch 9.5.5 (captures in
   (the index's `primaries` and `total`, `_all`, and `_nodes/stats` at every `level`).
   `indexing.throttle_time_in_millis` (`throttle_time` with `?human`) is the wall-clock time the
   shard has been throttled: it grows while the throttle is on, also when nobody writes, stays
-  where it stopped once the merges catch up, and totals are the sum of their shards'. OpenSearch
+  where it stopped once the merges catch up, and totals are the sum of their shards', also
+  inside one response while the clock runs (each shard's is read once a response). OpenSearch
   has the same two fields with the same meaning. `_cat/indices`, `_cat/shards` and `_cat/nodes`
   have no column for either in Elasticsearch, and none here.
   - **Differs:** the time is kept across an unload, as roll keeps a shard's other indexing
     counters (Elasticsearch's start over when a shard's engine does). Elasticsearch 9.1+ starts
-    throttling only once its merges' I/O rate limit is at its maximum; roll's merges have no
-    such limit, so a shard is throttled as soon as more than `max_merge_count` merges are in
+    throttling only once its merges' I/O rate limit is at its maximum, while
+    `index.merge.scheduler.auto_throttle` is true (its default; roll accepts the setting and
+    applies none of it); roll's merges have no such limit, so a shard is throttled as soon as more than `max_merge_count` merges are in
     flight. `index.merge.scheduler.max_merge_count` and `max_thread_count` are accepted and not
     applied: the count is the shard's merge threads + 5.
 - HTTP: an `Expect` other than `100-continue` gets an empty 417 and the connection closes; an

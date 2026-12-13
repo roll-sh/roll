@@ -447,7 +447,8 @@ async fn list(State(code): S, caller: Caller, Query(q): Query<ListQuery>) -> Res
     // Only the repos the caller reads now, worked out first: rows in a repo they left, however
     // many, never take the place of the ones after them. Repo ids are roll's own, so they're
     // written into the SQL as is.
-    let theirs: Vec<String> = code.db.sql().query("SELECT DISTINCT repo_id FROM inbox WHERE owner_id = ?", params![me], |r| r.get(0))?;
+    let theirs: Vec<String> =
+        code.db.sql().query("SELECT repo_id FROM inbox WHERE owner_id = ? GROUP BY repo_id ORDER BY MAX(updated_at) DESC LIMIT ?", params![me, SCAN as i64], |r| r.get(0))?;
     let reads = readable(&code, &caller, theirs)?;
     if reads.is_empty() {
         return Ok(Json(Vec::new()));
@@ -539,17 +540,22 @@ async fn list(State(code): S, caller: Caller, Query(q): Query<ListQuery>) -> Res
     Ok(Json(out))
 }
 
-/// `GET /v1/code/inbox/count`: the caller's unread rows in repos they read now (the sidebar's count).
+/// `GET /v1/code/inbox/count` → `{unread, latest}`: the caller's unread rows in repos they read now
+/// (the sidebar's count), from the same newest 1,000 repos the list reads, and when the newest row
+/// that isn't done changed (unix ms; an open inbox reads again when it moves).
 async fn count(State(code): S, caller: Caller) -> Result<Json<Value>> {
-    let Some(me) = person(&code, &caller)? else { return Ok(Json(json!({ "unread": 0 }))) };
-    let by_repo: Vec<(String, i64)> = code.db.sql().query(
-        "SELECT repo_id, COUNT(*) FROM inbox WHERE owner_id = ? AND read_at IS NULL AND done_at IS NULL GROUP BY repo_id LIMIT ?",
+    let Some(me) = person(&code, &caller)? else { return Ok(Json(json!({ "unread": 0, "latest": 0 }))) };
+    let by_repo: Vec<(String, i64, i64)> = code.db.sql().query(
+        "SELECT repo_id, SUM(CASE WHEN read_at IS NULL THEN 1 ELSE 0 END), MAX(updated_at) FROM inbox WHERE owner_id = ? AND done_at IS NULL \
+         GROUP BY repo_id ORDER BY MAX(updated_at) DESC LIMIT ?",
         params![me, SCAN as i64],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let repos = readable(&code, &caller, by_repo.iter().map(|(r, _)| r.clone()))?;
-    let unread: i64 = by_repo.iter().filter(|(r, _)| repos.contains_key(r)).map(|(_, n)| n).sum();
-    Ok(Json(json!({ "unread": unread })))
+    let repos = readable(&code, &caller, by_repo.iter().map(|(r, ..)| r.clone()))?;
+    let theirs = by_repo.iter().filter(|(r, ..)| repos.contains_key(r));
+    let unread: i64 = theirs.clone().map(|(_, n, _)| n).sum();
+    let latest: i64 = theirs.map(|(.., at)| *at).max().unwrap_or(0);
+    Ok(Json(json!({ "unread": unread, "latest": latest })))
 }
 
 #[derive(Deserialize)]

@@ -436,7 +436,7 @@ async fn clone(c: &Client<'_>, json_out: bool, a: CloneArgs) -> anyhow::Result<(
     let fast = repo["head"].is_string() && !dir.exists() && {
         use agent_host::git::{NETWORK_IDLE, snapshot};
         let request = c.request(Method::GET, &format!("{}/clone-snapshot", spec.path()));
-        snapshot::try_clone(request, &url, &dir, snapshot::Auth::Cli(&env), NETWORK_IDLE, None).await
+        snapshot::try_clone(request, &url, &dir, snapshot::Auth::Cli { env: &env, authorize: &|req| c.authorize(req) }, NETWORK_IDLE, None).await
     };
     #[cfg(not(unix))]
     let fast = false;

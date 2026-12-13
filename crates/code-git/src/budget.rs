@@ -136,11 +136,6 @@ impl MemoryBudget {
         self.inner.lock().busy
     }
 
-    /// Background builders defer to transfers already in progress.
-    pub fn fetching(&self) -> bool {
-        self.inner.fetches.available_permits() < FETCHES
-    }
-
     pub(crate) fn try_fetch(&self) -> Option<OwnedSemaphorePermit> {
         self.inner.fetches.clone().try_acquire_owned().ok()
     }
