@@ -25,6 +25,7 @@ type PlannerPause = (tokio::sync::oneshot::Sender<()>, std::sync::mpsc::Receiver
 pub struct Mem {
     pub repos: Mutex<HashMap<String, MemRepo>>,
     pub plans: Mutex<Vec<usize>>,
+    pub stall_search: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     pub pause_plan: Mutex<Option<PlannerPause>>,
     /// Each push's options and pusher.
     pub pushes: Mutex<Vec<(Vec<String>, Option<String>)>>,
@@ -94,6 +95,17 @@ impl GitBackend for Mem {
         let plan = code_git::walk::plan_fetch(self, repo, req).await?;
         self.plans.lock().unwrap().push(plan.objects.len());
         Ok(plan)
+    }
+
+    async fn compact_entries(
+        &self, _: &str, _: &[ObjectId], _: &Arc<code_git::Lease>,
+    ) -> anyhow::Result<Option<tokio::io::Take<tokio::fs::File>>> {
+        let stall = self.stall_search.lock().unwrap().take();
+        if let Some(started) = stall {
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+        }
+        Ok(None)
     }
 
     async fn receive(&self, repo: &str, req: ReceiveRequest) -> GitResult<ReceiveOutcome> {

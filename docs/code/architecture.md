@@ -759,10 +759,12 @@ from wants to haves.
 
 The owner schedules disposable clone packs on ref movement, takeover or a clone
 that misses the shared pack. A successful read schedules no work. The builder
-waits to start until transfers are idle, runs off the HTTP runtime and limits
-Git to one thread so a new clone has CPU time on a two-core node.
+runs off the HTTP runtime even during a fetch. It limits Git to one thread,
+shares the node's Git memory budget and retries after five seconds if the budget
+is busy. A steady stream of clones therefore cannot keep postponing the first build.
 A single builder per node coalesces updates for five seconds and refreshes a moving repo
-at most every 15 minutes. It seeds a private bare object database from the previous pack
+at most every 15 minutes. A generation without a downloadable index does not
+delay the first indexed build. The builder seeds a private bare object database from the previous pack
 and streams missing objects through Git's index-pack. The first build needs temporary
 disk for the inflated history. There is no checkout. Git runs without inherited config,
 templates or hooks. The roll code image includes Git. Without Git or enough space, the
@@ -789,14 +791,21 @@ the count and checksum. Commits and trees come
 first to keep blobless reads short. A missing pack falls back to live reads, with one
 SQL query per page, 32 concurrent blob reads and one prefetched batch when memory permits.
 
-For 32 to one million remaining objects, the live writer gives Git the exact plan in a
-private bare repository. It hashes tree entry names for path hints, so Git can match versions
-with edits at both ends and find bases beyond the adjacent entry. It uses the builder's Git
-limits and reserves the same memory without waiting. The input is capped at 8 GiB before
-compression. The server streams just the entries from the temporary pack, framing and
-hashing them together with any reused entries. Small fetches, tight budgets and errors
-use the streaming writer, which copies common prefixes and suffixes between adjacent
-versions with at most 16 REF_DELTA links. A router keeps up to four
+For 32 to 4,096 remaining objects, the live writer gives Git up to two seconds
+to compact the exact plan in a private bare repository. This search uses hashed
+path hints, the builder's Git limits and at most 8 GiB of input. It reserves
+memory without waiting. The server frames and hashes the entries together with
+any reused entries. A timeout drops the work, including the Git child, and
+streams the unchanged plan.
+
+Larger plans stream immediately after planning and cache lookup. Small fetches,
+tight budgets and errors use the same writer. It groups versions by a hash of
+the full path. Between adjacent blobs it copies equal ends and looks for a
+matching 128-byte span in the middle, splitting around it up to five times down
+each side. At each level it scans disjoint slices. Delta instructions must fit
+in a quarter of the target size and a chain has at most 16 REF_DELTA links.
+
+A router keeps up to four
 sets of pack entries, each up to 512 MiB and 262,144 ids, in private temporary files.
 One writer fills the cache as bytes go out. A clone of a later head can stream a cached
 set followed by new entries if every cached id is still wanted and the set covers at least
@@ -807,31 +816,51 @@ ordinary streaming path. Neither cache runs in the lander.
 ### Indexed checkouts
 
 `GET /v1/code/repos/{owner}/{repo}/clone-snapshot` checks read access on the owner
-node. It signs only the default branch pack and index, only while the recorded head
-is still on the default branch's first-parent history. No other branch or internal
-ref is included. Each response is private and uncacheable. Its two GET URLs expire
-after five minutes. A URL issued before access was revoked can still be used until
-it expires. Old generations without indexes still work for smart HTTP.
+node. It returns paths on the API origin for the pack and index under
+`/v1/code/clone-files/{owner}/{repo}/{generation}/`. Each GET repeats the read
+check (including live machine grants), looks up the current generation and checks
+that its head is still on the default branch's first-parent history. No other branch
+or internal ref is included. A generation change during a download can cause a
+miss. Old generations without indexes still work for smart HTTP.
 
-On Unix, `roll clone` and the machine daemon stream 4 MiB ranges directly from object
-storage, up to eight in flight per file. They check the ranges, sizes and SHA-256 digests
-before installing the tracking ref, fetch from origin to catch up, and check out the
-default branch with Git's parallel workers. The checkout moves into place only on success.
-Missing snapshots, local-only storage and failures use ordinary single-branch Git.
+The API streams one object range per request. All client responses are private,
+no-store. The separate Cloudflare Worker in `apps/cdn-worker/src/clones.ts` stores
+only aligned public ranges as complete chunks in a named cache, keyed by file
+URL and byte interval. On a hit it sends the caller's request to the owner with
+the cached SHA-256 ETag in `If-None-Match`. Only a public 304 matching that
+digest releases the chunk. A private repo always streams fresh bytes to readers.
+A visibility change, rewrite, revocation or deletion therefore needs no purge.
+The ordinary zone cache stays disabled for the API. Without the Worker the same
+URLs work directly through rolld.
+
+On Unix, `roll clone` and the machine daemon stream 4 MiB ranges, up to eight
+in flight per file. Only same-origin clone paths receive roll credentials.
+Absolute storage URLs from older servers still work without those headers.
+The clients check ranges, sizes and SHA-256 digests before installing the tracking
+ref, fetch from origin to catch up, and check out the default branch with Git's
+parallel workers. The checkout moves into place only on success. Missing snapshots
+and failures use ordinary single-branch Git.
 Git 2.54 disables `transfer.bundleURI` by default, so plain Git uses smart HTTP.
 
 ### Clone measurements
 
-With no shared pack, a single-branch clone of roll's main at `045ad4266` got
-83,003,348 bytes with 25,566 blob deltas. Running Git's `pack-objects` on the same
-objects with its own path hints produced 82,737,252 bytes, a difference of 0.32%.
-The installed index matched all 67,433 ids from `git rev-list --objects`.
+A cold `git clone --single-branch` of roll at `5ae3fe55c` (68,216 objects)
+on loopback took 247.8 s with whole-plan Git packing, 205.4 s streaming with
+only prefix and suffix matches, and 81.1 s with the bounded middle search and
+full path grouping. The pack sizes were 79.4, 810.1 and 230.3 MiB respectively.
+The final checkout passed `git fsck --strict`. These are single runs of a
+development build with SQLite, filesystem objects and Git 2.54 on a shared Mac.
 To repeat, point `ROLL_CLONE_SOURCE` at a main-only clone and run
 `cargo test -p code-control --test git clone_benchmark -- --ignored --nocapture`.
-This separate check uses local filesystem storage. A cold request pays for reading
-and packing the whole plan before sending the first compressed entries. In this
-heavily contended development run the cold checkout took 799 s. With the generation
-ready, the same single-branch checkout took 6.06 s.
+Large plans skip Git's live search entirely. The two-second deadline for smaller
+plans bounds that search, not planning, object reads during streaming or transfer.
+
+On 2026-12-13 the production 83,234,692-byte pack downloaded from S3 to Europe
+in 31.9 s (2.49 MiB/s) using eight concurrent 4 MiB ranges. The same SHA-256
+pack through the local API and workerd took 0.37 s on a miss and 0.24 s
+on a hit (median of three warm runs, 337 MiB/s). With the origin pack moved
+aside a warm read still passed SHA-256. These loopback measurements verify the
+cache path. Production Cloudflare throughput requires a deployed Worker.
 
 For the checkout measurements we ran development builds of rolld on loopback with
 SQLite, MinIO, a 4 GiB Git budget and Git 2.54. The fixture starts with roll's tree,

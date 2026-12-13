@@ -873,14 +873,18 @@ fn stream_pack(
         // fetch. Keep the low-memory streaming path if packing is unavailable.
         let entries = cached.map(|file| file.take(u64::MAX));
         let mut compact = None;
-        if objects.len() >= 32 {
-            match s.backend.compact_entries(&repo, &objects, &lease).await {
-                Ok(Some(file)) => {
+        // Whole-plan delta search reads everything before it emits a single
+        // entry. Leave large plans to the background builder. Even a small
+        // plan can include huge blobs or slow reads, so bound that wait too.
+        if (32..=4096).contains(&objects.len()) {
+            let search = s.backend.compact_entries(&repo, &objects, &lease);
+            match tokio::time::timeout(Duration::from_secs(2), search).await {
+                Ok(Ok(Some(file))) => {
                     objects.clear();
                     compact = Some(file);
                 }
-                Ok(None) => {}
-                Err(e) => tracing::warn!(error = %e, "packing live objects, using streaming writer"),
+                Ok(Ok(None)) | Err(_) => {}
+                Ok(Err(e)) => tracing::warn!(error = %e, "packing live objects, using streaming writer"),
             }
         }
         for mut file in entries.into_iter().chain(compact) {

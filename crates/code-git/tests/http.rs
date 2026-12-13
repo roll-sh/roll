@@ -326,3 +326,37 @@ async fn clone_streams_before_the_history_walk_finishes() {
         assert!(pack.windows(4).any(|w| w == b"PACK") && pack.ends_with(b"0000"));
     }
 }
+
+#[tokio::test]
+async fn cold_fetch_streams_the_plan_when_delta_search_stalls() {
+    let mem = Mem::with_repo("r");
+    let mut body = pkt("command=fetch\n") + "0001";
+    // Every revision changes both ends. Streaming should still reuse the
+    // unchanged interior and every object must resolve to its requested id.
+    let middle: Vec<_> = (0..4096u32).flat_map(u32::to_be_bytes).collect();
+    let mut ids = std::collections::HashSet::new();
+    for i in 0..64 {
+        let data = [&[i][..], &middle, &[i]].concat();
+        let blob = code_git::Object::new(code_git::Kind::Blob, data);
+        ids.insert(blob.id);
+        body += &pkt(&format!("want {}\n", blob.id));
+        mem.update("r", |r| { r.objects.insert(blob.id, blob); });
+    }
+    body += &(pkt("done\n") + "0000");
+    let (started, waiting) = tokio::sync::oneshot::channel();
+    *mem.stall_search.lock().unwrap() = Some(started);
+    let url = serve(mem).await;
+    let response = reqwest::Client::new().post(format!("{url}/r.git/git-upload-pack"))
+        .header("git-protocol", "version=2").body(body).send().await.unwrap();
+    let bytes = tokio::time::timeout(std::time::Duration::from_secs(6), response.bytes()).await.unwrap().unwrap();
+    waiting.await.unwrap();
+    let mut reader = code_git::pktline::Reader::new(&bytes);
+    assert_eq!(reader.expect_pkt().unwrap().text(), Some(b"packfile".as_slice()));
+    let pack = code_git::pktline::demux(&mut reader, 2 << 20).unwrap().data;
+    let limits = Limits::default();
+    assert!(code_git::pack::parse(&pack, &limits).unwrap().stats().ref_deltas > 0);
+    for o in code_git::pack::read(&pack, &limits).unwrap() {
+        assert!(ids.remove(&o.id));
+    }
+    assert!(ids.is_empty());
+}

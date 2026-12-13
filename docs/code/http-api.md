@@ -268,11 +268,17 @@ GET    /v1/code/documents/{id} → {id, title, text, url, metadata: {kind, repo,
 ```
 GET /clone-snapshot → null | {generation, default_branch, head: sha, hash: sha,
       pack: {url, bytes, sha256}, idx: {url, bytes, sha256}}
-     Read access, including a live one-repo machine grant. Private, no-store. Scoped grants need
-     reveal for the URLs. Each URL signs one GET key for five minutes and accepts byte ranges.
+     Read access, including a live one-repo machine grant. Private, no-store.
+     URLs are paths on this API origin. Authenticate every GET as for the manifest.
      hash is the Git pack name without pack- or an extension. Both SHA-256 digests are hex.
      Seed origin’s default branch at head. Fetch for subsequent changes. null means use
-     smart HTTP (including local storage, no ready generation, deleted or rewritten history).
+     smart HTTP (including no ready generation, deleted or rewritten history).
+GET /v1/code/clone-files/{owner}/{repo}/{generation}/{file} → binary pack or idx
+     Same repo read check on every request. Only the current default branch generation
+     is available. A stale generation, an unknown file or rewritten history gives 404.
+     Accept-Ranges: bytes, one range (206 with Content-Range, 416 past EOF), or 200
+     for the whole file. ETag is the quoted SHA-256. A public file with matching
+     If-None-Match returns 304. All downloads are private, no-store to clients.
 GET /refs → [{name /* "main" */, changeset, git: sha | null}]
 GET /landings?after=&limit=&latest= → {events: [/* a `landed` event's data */ & {seq, at, kind: "landed"}], next}
      what landed on the repo after a place in the land log, oldest first (`limit` 1-500, default 100);
@@ -2783,8 +2789,8 @@ exposed (`x-roll-changeset`).
   app is installed on (private ones too) and review their changes, nothing else.
 - Agent machine grants (`rlg_…`, minted by the relay inside a command; see Agents) are always
   scoped too: git for one repo, as `agent:<machine name>`, pushing at most one ref (the thread's
-  branch: never the default branch, a tag or a delete). The only API route that accepts
-  one is that repo's `GET /clone-snapshot`.
+  branch: never the default branch, a tag or a delete). The only API routes that accept
+  these grants are that repo's `GET /clone-snapshot` and the pack and index GETs it returns.
 - When `auth.required` is true, the dashboard shows a sign-in button. It keeps the token in
   localStorage, sends it as `Bearer`, and opens the prompt on any 401. The event stream uses
   `fetch`, not `EventSource`, so it can send the header too.

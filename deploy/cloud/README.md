@@ -371,7 +371,13 @@ In GitHub, set the `production` environment's variable `AWS_DEPLOY_ROLE_ARN` to 
    cd apps/cdn-worker
    pnpm exec wrangler secret put ROLL_CDN_ORIGIN_SECRET --env production   # and the others
    pnpm exec wrangler deploy --env production
+   pnpm exec wrangler deploy --config clones.toml
    ```
+
+   The second command deploys the separate clone Worker on
+   `api.roll.sh/v1/code/clone-files/*`. It needs no secrets. Keep the zone's API
+   cache bypass. The Worker uses a named cache and revalidates every hit with
+   rolld. Without the Worker, downloads stream directly through the API.
 
 2. Plan the zones. This reads Cloudflare and the stack's outputs and changes nothing:
 

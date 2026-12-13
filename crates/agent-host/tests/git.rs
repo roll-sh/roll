@@ -423,14 +423,20 @@ async fn indexed_clone_verifies_ranges_and_catches_up_the_default_branch() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let mut routes = Router::new();
+    let auth = grant(dir.to_str().unwrap());
     let mut manifest = json!({"default_branch":"main", "head":sh(dir, &["rev-parse","HEAD"]).trim(), "hash":hash});
     for ext in ["pack", "idx"] {
         let data = Arc::new(std::fs::read(pack.with_extension(ext)).unwrap());
-        manifest[ext] = json!({"url":format!("{base}/{ext}?signed"), "bytes":data.len(), "sha256":hex::encode(Sha256::digest(&*data))});
-        routes = routes.route(&format!("/{ext}"), get(move |headers: HeaderMap| {
+        // A roll range needs the grant, an old absolute storage URL must never see it.
+        let path = if ext == "pack" { "/v1/code/clone-files/acme/web/g1/pack" } else { "/idx" };
+        let url = if ext == "pack" { path.to_string() } else { format!("{base}/{ext}?signed") };
+        let expected = (ext == "pack").then(|| format!("Bearer {}", auth.token));
+        manifest[ext] = json!({"url":url, "bytes":data.len(), "sha256":hex::encode(Sha256::digest(&*data))});
+        routes = routes.route(path, get(move |headers: HeaderMap| {
             let data = data.clone();
+            let expected = expected.clone();
             async move {
-                assert!(!headers.contains_key("authorization"));
+                assert_eq!(headers.get("authorization").map(|v| v.to_str().unwrap()), expected.as_deref());
                 let range = headers["range"].to_str().unwrap().strip_prefix("bytes=").unwrap();
                 let (a,b) = range.split_once('-').unwrap();
                 let slice = &data[a.parse::<usize>().unwrap()..=b.parse::<usize>().unwrap()];
@@ -451,7 +457,6 @@ async fn indexed_clone_verifies_ranges_and_catches_up_the_default_branch() {
     let dest = home.path().join("checkout");
     let client = reqwest::Client::new();
     let url = dir.to_str().unwrap();
-    let auth = grant(url);
     for (route, ok) in [("corrupt",false), ("snapshot",true)] {
         let request = client.get(format!("{base}/{route}")).bearer_auth(&auth.token);
         assert_eq!(try_clone(request, url, &dest, Auth::Machine(&auth), git::NETWORK_IDLE, None).await, ok);
