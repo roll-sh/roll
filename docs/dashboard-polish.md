@@ -1645,13 +1645,29 @@ session, could be served from the edge to anyone asking the same URL.
 - Checked and not a bug: the inbox's unread count can't count a row whose subject is gone, as
   changes and issues are only deleted with their repo, which deletes its inbox rows.
 
+## Release files past 100 MB on roll cloud (#PARTS)
+
+Cloudflare in front of api.roll.sh refuses a request body over 100 MB, so on roll cloud a release
+file over that never went up, whatever the 2 GiB limit said: the browser saw a refusal with no
+CORS headers and showed "roll couldn't be reached".
+
+- A file over 64 MiB now goes up in parts: `POST …/assets/uploads` holds its name and size in the
+  limits, each part is its own `PUT …/parts/{n}` (any order, sent again if it failed), and
+  `POST …/complete` checks every part is there at its length and lists the file. Each part is its
+  own object; downloads stream the parts in turn, ranges across them included.
+- The dashboard sends the parts one after another, sends a part again twice when roll couldn't be
+  reached, shows the whole file's progress, and deletes a file it stopped or that failed, so the
+  name is free again (a file still going up may be deleted now).
+- The SHA-256 is carried part to part while they come in order, so finishing reads nothing again
+  inside Cloudflare's 100-second answer limit. Out of order, finishing reads the parts once.
+- Each part renews the file's hour before the sweep may take it, so a slow upload in parts is
+  safe however long it takes, as long as a part arrives each hour.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The fourteenth review's rest**, most harmful first:
-   - On roll cloud an upload past 100 MB stops at Cloudflare's request limit, so a release file's
-     2 GiB is out of reach: upload in parts, or through a host Cloudflare doesn't proxy.
    - Completeness: review requests and verdicts in the inbox; subscribing to a thread, watching a
      repo's releases; `roll code release …` and MCP tools for files; replacing or renaming a file.
 2. **The twelfth review's rest**, most harmful first:

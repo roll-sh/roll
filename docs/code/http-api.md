@@ -349,7 +349,18 @@ GET    /releases/{id}/assets/{asset} → the file (a download: `Content-Disposit
 GET    /releases/download/{tag}/{name} → the file named `name` of the release tagged `tag` (GitHub's link that stays
        the same; a tag may hold `/`, a name never does), served as above; 404 for none (a draft's, for a reader)
 GET    /releases/latest/download/{name} → the latest release's file named `name`, served as above; 404 for none
-DELETE /releases/{id}/assets/{asset} → 204 (writers, never a bot)
+POST   /releases/{id}/assets/uploads?name=&size=&part_size=&content_type= → 201 {id, name, size, part_size, parts} (writers, never a
+       bot): a file whose bytes come in parts, each its own request (api.roll.sh sits behind Cloudflare's 100 MB request
+       limit), its type `content_type` (else the request's). Its row is made at once, holding the name and `size` in the limits (the same refusals as an upload's);
+       `part_size` at most 64 MiB (the default), at most 10,000 parts; 400 otherwise
+PUT    /releases/{id}/assets/{asset}/parts/{n} <the part's bytes> → 204: part `n` (from 0), exactly `part_size` bytes
+       (the last what's left; 400 for another length or a part past the last); sending one again replaces it. Each
+       renews the file's hour before the sweep may take it; 404 for a file no longer going up (deleted meanwhile)
+POST   /releases/{id}/assets/{asset}/complete → 201 Asset: every part there at its length (409 `parts_missing` naming
+       the rest), its SHA-256 taken (carried part to part when they came in order), and it's listed and served (whole,
+       or a range across its parts)
+DELETE /releases/{id}/assets/{asset} → 204 (writers, never a bot); a file still going up may go too (an upload
+       cancelled: its name is free at once)
 
 Asset = {id /* ras_… */, name, size, content_type, downloads, created_at,
          digest: "sha256:<hex>" | null /* the bytes' SHA-256, taken as they came; null for one kept before */}
