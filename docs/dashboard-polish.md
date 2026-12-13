@@ -1714,7 +1714,7 @@ follow a tool they depend on. roll had nothing that told anyone of a release.
 - The inbox shows a release by its tag, opens its page, and has a Releases filter. A release row
   has no mute: unwatching is that.
 
-## Subscribing to a pull request or issue (#SUBSCRIBE)
+## Subscribing to a pull request or issue (#2617)
 
 GitHub's sidebar lets anyone Subscribe to a thread they haven't taken part in. roll's only had
 Mute: to follow a pull request you had to comment on it.
