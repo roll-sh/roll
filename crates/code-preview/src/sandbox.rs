@@ -11,6 +11,13 @@
 //! request. `fetch` writes it to `/roll/env` (owned by the sandbox's user, who removes it once
 //! it's read).
 //!
+//! After a deployment-key rotation roll code's reseal (`code_control::reseal`, the cluster
+//! singleton `reseal`) has this backend seal each kept env that only an older key opens again
+//! with the current one, a page of [`RESEAL_PAGE`] at a time by key ([`SandboxBackend::reseal_kept`]).
+//! Each is replaced only while it's still the object read (S3's `If-Match` on its ETag): a start
+//! that wrote it meanwhile, or a delete, wins. A bucket that can't do that (`conditional_put`
+//! disabled) has none replaced: the reseal says so in the log and never reports done.
+//!
 //! Not kept across a stop: the task's storage, so the sandbox's home (provider logins, the
 //! daemon's `agent.db`) starts empty after a sleep. docs/cloud/README.md, "Isolated work".
 //!
@@ -20,10 +27,11 @@
 
 use crate::fargate::{Fargate, Launch, container_override, fargate_size, FETCH};
 use async_trait::async_trait;
-use code_control::agents::sandbox::{BackendError, BackendState, EnvChange, HourlyCost, ResourceRates, SandboxBackend, SandboxSpec, Size, Tagged};
+use code_control::agents::sandbox::{BackendError, BackendState, EnvChange, HourlyCost, KeptPage, ResourceRates, SandboxBackend, SandboxSpec, Size, Tagged};
 use code_review::secret::Sealer;
 use object_store::path::Path as ObjPath;
-use object_store::{ObjectStoreExt, PutPayload};
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion};
+use roll_keyring::{Reseal, Resealer as _};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -37,6 +45,10 @@ pub const GROUP: &str = "roll-sandbox";
 pub const KEPT: &str = "code/sandboxes/";
 /// The sandbox image's user (`deploy/agent/Dockerfile`), who gets the env file.
 const SANDBOX_UID: u32 = 10001;
+/// Kept envs a reseal page looks at.
+pub const RESEAL_PAGE: usize = 250;
+/// The most a reseal reads of one kept env (an env is kilobytes): a bigger object stays as it is.
+const KEPT_MAX: usize = 1 << 20;
 
 pub fn task_name(sandbox_id: &str) -> String {
     format!("roll-{}", sandbox_id.replace('_', "-"))
@@ -124,6 +136,52 @@ impl FargateSandboxes {
         serde_json::from_str(&json).map_err(|_| BackendError::Permanent("unreadable".into()))
     }
 
+    /// One kept env resealed if only an older key opens it, written only over the object read.
+    async fn reseal_one(&self, at: &ObjPath, sandbox_id: &str, page: &mut KeptPage) -> Result<(), BackendError> {
+        use futures::TryStreamExt as _;
+        let s3 = self.fargate.s3();
+        let got = match s3.get_opts(at, Default::default()).await {
+            Ok(got) => got,
+            Err(object_store::Error::NotFound { .. }) => return Ok(()),
+            Err(e) => return Err(transient(e)),
+        };
+        let version = UpdateVersion { e_tag: got.meta.e_tag.clone(), version: got.meta.version.clone() };
+        if got.meta.size > KEPT_MAX as u64 {
+            page.unopened += 1;
+            return Ok(());
+        }
+        let mut stream = got.into_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.try_next().await.map_err(transient)? {
+            if bytes.len() + chunk.len() > KEPT_MAX {
+                page.unopened += 1;
+                return Ok(());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let new = match std::str::from_utf8(&bytes).map(|sealed| self.sealer.reseal((), &Self::scope(sandbox_id), sealed)) {
+            Ok(Reseal::Current) => return Ok(()),
+            Ok(Reseal::New(new)) => new,
+            Ok(Reseal::Unopened) | Err(_) => {
+                page.unopened += 1;
+                return Ok(());
+            }
+        };
+        if version.e_tag.is_none() && version.version.is_none() {
+            return Err(BackendError::Permanent(NO_SWAP.into()));
+        }
+        let opts = PutOptions { mode: PutMode::Update(version), ..Default::default() };
+        match s3.put_opts(at, PutPayload::from(new.into_bytes()), opts).await {
+            Ok(_) => page.resealed += 1,
+            // Written meanwhile (a start keeps what it starts with under the current key) or
+            // deleted: theirs stands.
+            Err(object_store::Error::Precondition { .. } | object_store::Error::NotFound { .. } | object_store::Error::AlreadyExists { .. }) => {}
+            Err(object_store::Error::NotImplemented { .. }) => return Err(BackendError::Permanent(NO_SWAP.into())),
+            Err(e) => return Err(transient(e)),
+        }
+        Ok(())
+    }
+
     /// The task of `name` that's meant to run, if any: the one started here, else what ECS lists.
     async fn task(&self, name: &str) -> Result<Option<String>, BackendError> {
         let known = self.tasks.lock().get(name).cloned();
@@ -187,6 +245,9 @@ impl FargateSandboxes {
         Ok(())
     }
 }
+
+/// Why nothing kept is resealed on a bucket that can't replace an object only while it's unchanged.
+const NO_SWAP: &str = "the sandbox bucket can't replace an object only while it's the one read (S3 If-Match; object_store's conditional_put is disabled): what sandboxes start with stays sealed with the previous deployment key";
 
 fn check(name: &str) -> Result<String, BackendError> {
     sandbox_id(name).ok_or_else(|| BackendError::Permanent(format!("{name:?} isn't a sandbox task")))
@@ -282,5 +343,31 @@ impl SandboxBackend for FargateSandboxes {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(transient(e)),
         }
+    }
+
+    /// A page of the kept envs after `after` (S3 lists keys in order), each that only an older
+    /// key opens sealed again with the current one.
+    async fn reseal_kept(&self, after: Option<&str>) -> Result<Option<KeptPage>, BackendError> {
+        use futures::{StreamExt as _, TryStreamExt as _};
+        let s3 = self.fargate.s3();
+        let prefix = ObjPath::from(KEPT.trim_end_matches('/'));
+        let listed: Vec<object_store::ObjectMeta> = match after {
+            Some(a) => s3.list_with_offset(Some(&prefix), &ObjPath::from(a)),
+            None => s3.list(Some(&prefix)),
+        }
+        .take(RESEAL_PAGE)
+        .try_collect()
+        .await
+        .map_err(transient)?;
+        let mut page = KeptPage::default();
+        for meta in &listed {
+            let name = meta.location.filename().unwrap_or_default();
+            let Some(id) = name.strip_suffix(".sealed") else { continue };
+            self.reseal_one(&meta.location, id, &mut page).await?;
+        }
+        if listed.len() == RESEAL_PAGE {
+            page.last = listed.last().map(|m| m.location.to_string());
+        }
+        Ok(Some(page))
     }
 }
