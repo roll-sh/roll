@@ -689,7 +689,7 @@ impl Host {
                     title,
                     orchestrator,
                 };
-                self.thread_create(spec, prompt, attachments).await
+                self.thread_create(spec, prompt, attachments, grant).await
             }
             Command::BotStart { project, provider, model, effort, title, prompt, thread, branch, mcp, isolated, pool, gateway, lead, agents, private_to } => {
                 let spec = threads::NewThread {
@@ -705,7 +705,7 @@ impl Host {
                     title: Some(title),
                     orchestrator: false,
                 };
-                self.bot_start(spec, prompt, thread, branch, BotPrivate { mcp, isolated, pool, gateway: gateway.map(|g| *g), agents }, lead, private_to).await
+                self.bot_start(spec, prompt, thread, branch, BotPrivate { mcp, isolated, pool, gateway: gateway.map(|g| *g), agents }, lead, private_to, grant).await
             }
             Command::ThreadConfigure { thread, title, provider, model, effort, options, runtime_mode, interaction_mode } => {
                 self.thread_configure(&thread, title, provider, model, effort, options, runtime_mode, interaction_mode).await
@@ -834,7 +834,8 @@ impl Host {
                 if Path::new(&p.path) == path && matches!(p.clone_status, Some(CloneStatus::Cloning { .. })))) {
                 return Err(Fail::Conflict("the project is still cloning".into()));
             }
-            crate::git::clone_into(&grant, &path).await.map_err(Fail::git)?;
+            crate::git::clone_checkout(&grant, &path, crate::git::NETWORK_IDLE, None, self.config.code_api.as_deref())
+                .await.map_err(Fail::git)?;
         }
         let path = tokio::fs::canonicalize(&path)
             .await

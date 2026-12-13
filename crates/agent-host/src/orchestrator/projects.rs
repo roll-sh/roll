@@ -94,7 +94,7 @@ impl Host {
 
     async fn run_clone(&self, id: &ProjectId, dest: &Path, grant: CodeGrant) -> Res<()> {
         let (tx, mut rx) = tokio::sync::watch::channel(0);
-        let clone = git::clone_checkout(&grant, dest, git::NETWORK_IDLE, Some(tx));
+        let clone = git::clone_checkout(&grant, dest, git::NETWORK_IDLE, Some(tx), self.config.code_api.as_deref());
         tokio::pin!(clone);
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

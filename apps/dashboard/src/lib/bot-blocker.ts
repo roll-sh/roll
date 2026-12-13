@@ -49,7 +49,8 @@ export function blockerOf(b: BotRow, c: BlockerContext): Blocker | null {
   if (home && home.providers.length) {
     const p = home.providers.find((x) => x.id === b.provider);
     if (!p) return say(`${providerName(b.provider)} isn't on ${home.label}.`, model);
-    if (p.auth === "missing") return say(`${p.name} isn't signed in on ${home.label}.`, model);
+    // Only a plan runs on the computer's own sign-in: the gateway, the pool and a key bring their own.
+    if (p.auth === "missing" && onSignIn(c.decision)) return say(`${p.name} isn't signed in on ${home.label}.`, model);
   }
   if (c.decision && (c.decision.kind === "refuse" || c.decision.kind === "hold")) return say(plain(c.decision.text), model);
   if (b.waiting) {
@@ -59,6 +60,12 @@ export function blockerOf(b: BotRow, c: BlockerContext): Blocker | null {
     return say(why ? plain(why.text) : "On hold.", fix, b.waiting.resume_at);
   }
   return null;
+}
+
+/** Whether the turn would run on its computer's own sign-in: a plan, or a credential not yet known. */
+function onSignIn(d: Decision | null): boolean {
+  if (d?.kind !== "run") return true;
+  return d.credential.mode === "owner_plan" || d.credential.mode === "asker_plan";
 }
 
 /** The first sentence, without a settings path: the line is short. */

@@ -397,3 +397,71 @@ async fn failed_clones_leave_nothing_and_half_made_ones_are_refused() {
     git::clone_into(&grant(empty.path().to_str().unwrap()), &fresh).await.unwrap();
     git::clone_into(&grant(empty.path().to_str().unwrap()), &fresh).await.unwrap();
 }
+
+/// A signed snapshot behind origin. A fresh git fetch must fill the gap
+/// without bringing the other branch or sending credentials to object storage.
+#[tokio::test]
+async fn indexed_clone_verifies_ranges_and_catches_up_the_default_branch() {
+    use axum::{Json, Router, http::{HeaderMap, StatusCode}, routing::get};
+    use roll_crypto::sha2::{Digest, Sha256};
+    use serde_json::json;
+    use std::sync::Arc;
+    use agent_host::git::snapshot::{Auth, try_clone};
+
+    let src = repo();
+    let dir = src.path();
+    // Two ranges even after compression.
+    let mut blob = vec![0; 5 << 20];
+    roll_crypto::random(&mut blob);
+    std::fs::write(dir.join("large"), blob).unwrap();
+    sh(dir, &["add", "large"]);
+    sh(dir, &["commit", "-qm", "snapshot"]);
+    sh(dir, &["repack", "-ad"]);
+    let pack = std::fs::read_dir(dir.join(".git/objects/pack")).unwrap().flatten()
+        .map(|x| x.path()).find(|p| p.extension().unwrap() == "pack").unwrap();
+    let hash = pack.file_stem().unwrap().to_str().unwrap().strip_prefix("pack-").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let mut routes = Router::new();
+    let mut manifest = json!({"default_branch":"main", "head":sh(dir, &["rev-parse","HEAD"]).trim(), "hash":hash});
+    for ext in ["pack", "idx"] {
+        let data = Arc::new(std::fs::read(pack.with_extension(ext)).unwrap());
+        manifest[ext] = json!({"url":format!("{base}/{ext}?signed"), "bytes":data.len(), "sha256":hex::encode(Sha256::digest(&*data))});
+        routes = routes.route(&format!("/{ext}"), get(move |headers: HeaderMap| {
+            let data = data.clone();
+            async move {
+                assert!(!headers.contains_key("authorization"));
+                let range = headers["range"].to_str().unwrap().strip_prefix("bytes=").unwrap();
+                let (a,b) = range.split_once('-').unwrap();
+                let slice = &data[a.parse::<usize>().unwrap()..=b.parse::<usize>().unwrap()];
+                (StatusCode::PARTIAL_CONTENT, [("content-range", format!("bytes {range}/{}", data.len()))], slice.to_vec())
+            }
+        }));
+    }
+    let mut corrupt = manifest.clone();
+    corrupt["idx"]["sha256"] = json!("0".repeat(64));
+    let routes = routes.route("/snapshot", get(async move || Json(manifest)))
+        .route("/corrupt", get(async move || Json(corrupt)));
+    tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    sh(dir, &["branch", "side"]);
+    std::fs::write(dir.join("new"), "arrived").unwrap();
+    sh(dir, &["add","new"]);
+    sh(dir, &["commit","-qm","next"]);
+    let home = tempfile::tempdir().unwrap();
+    let dest = home.path().join("checkout");
+    let client = reqwest::Client::new();
+    let url = dir.to_str().unwrap();
+    let auth = grant(url);
+    for (route, ok) in [("corrupt",false), ("snapshot",true)] {
+        let request = client.get(format!("{base}/{route}")).bearer_auth(&auth.token);
+        assert_eq!(try_clone(request, url, &dest, Auth::Machine(&auth), git::NETWORK_IDLE, None).await, ok);
+        assert_eq!(dest.exists(), ok);
+    }
+    assert!(dest.join(format!(".git/objects/pack/pack-{hash}.idx")).is_file());
+    assert_eq!(sh(&dest, &["rev-parse","HEAD"]), sh(dir,&["rev-parse","HEAD"]));
+    assert_eq!(sh(&dest, &["rev-parse","--abbrev-ref","@{upstream}"]).trim(), "origin/main");
+    assert!(!sh(&dest, &["branch","-r"]).contains("side"));
+    assert_eq!(std::fs::read_to_string(dest.join("new")).unwrap(), "arrived");
+    assert!(!std::fs::read_to_string(dest.join(".git/config")).unwrap().contains(&auth.token));
+    sh(&dest, &["fsck", "--strict"]);
+}

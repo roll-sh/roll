@@ -14,6 +14,8 @@
 //! Projects that aren't git repositories have no checkpoints, diffs or worktrees; everything else
 //! (runs, terminals, files) works the same.
 
+pub mod snapshot;
+
 use agent_proto::{ChangeKind, CodeGrant, Diff, DiffStat, FileChange, FileStat, GitInfo, GitStatus, Published, PullOutcome, PullSkip};
 use anyhow::{Context, bail};
 use std::ffi::OsString;
@@ -49,7 +51,7 @@ pub struct Output {
 struct Git<'a> {
     cwd: &'a Path,
     args: Vec<OsString>,
-    env: Vec<(&'static str, OsString)>,
+    env: Vec<(String, OsString)>,
     stdin: Option<Vec<u8>>,
     cap: usize,
     allow_fail: bool,
@@ -81,7 +83,7 @@ impl Git<'_> {
     }
 
     fn env(mut self, key: &'static str, value: impl Into<OsString>) -> Self {
-        self.env.push((key, value.into()));
+        self.env.push((key.into(), value.into()));
         self
     }
 
@@ -100,11 +102,15 @@ impl Git<'_> {
     /// or the command line, and the invocation runs no hooks (`core.hooksPath=/dev/null`: not the
     /// repo's, the user's or a template's) and no fsmonitor, so nothing but git and its own
     /// transport helper sees that environment.
-    fn bearer(mut self, token: &str) -> Self {
+    fn bearer(mut self, grant: &CodeGrant) -> Self {
         self.sealed = true;
-        self.env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", "http.extraHeader")
-            .env("GIT_CONFIG_VALUE_0", format!("Authorization: Bearer {token}"))
+        self.env("GIT_CONFIG_COUNT", "3")
+            .env("GIT_CONFIG_KEY_0", format!("http.{}.extraHeader", grant.url))
+            .env("GIT_CONFIG_VALUE_0", format!("Authorization: Bearer {}", grant.token))
+            .env("GIT_CONFIG_KEY_1", "http.followRedirects")
+            .env("GIT_CONFIG_VALUE_1", "false")
+            .env("GIT_CONFIG_KEY_2", "credential.helper")
+            .env("GIT_CONFIG_VALUE_2", "")
     }
 
     /// Network work: it goes on while `--progress` output comes, and ends after `idle` without.
@@ -284,6 +290,36 @@ pub async fn head(dir: &Path) -> anyhow::Result<Option<String>> {
     Ok(out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()))
 }
 
+/// Refresh remote-tracking refs only. The project checkout and other threads
+/// may have local work, and concurrent fetches must not share FETCH_HEAD.
+pub(crate) async fn refresh_for_worktree(project: &agent_proto::Project, grant: &CodeGrant, requested: Option<&str>) -> anyhow::Result<Option<String>> {
+    let dir = Path::new(&project.path);
+    if project.repo.as_ref() != Some(&grant.repo) || git(dir, &["remote", "get-url", "origin"]).text().await? != grant.url {
+        bail!("the project's origin changed");
+    }
+    let default = default_branch(dir, "origin").await?;
+    let mapping = |b: &str| format!("+refs/heads/{b}:refs/remotes/origin/{b}");
+    let mut fetch = git(dir, &["-c", "protocol.version=2", "fetch", "--progress", "--no-write-fetch-head", "--no-tags", "--", &grant.url])
+        .arg(mapping(&default));
+    // A bot can be assigned an existing change. Ask only for its branch
+    // and the default, without relying on possibly stale tracking refs.
+    let mut tracking = None;
+    if let Some(branch) = requested.filter(|b| *b != default) {
+        let name = format!("refs/heads/{branch}");
+        let listed = git(dir, &["ls-remote", "--heads", "--", &grant.url, &name])
+            .bearer(grant).patient(NETWORK_IDLE).text().await.map_err(|e| anyhow::Error::new(Network(e)))?;
+        if listed.lines().any(|line| line.split_once('\t').is_some_and(|(_, r)| r == name)) {
+            fetch = fetch.arg(mapping(branch));
+            tracking = Some(format!("refs/remotes/origin/{branch}^{{commit}}"));
+        }
+    }
+    fetch.bearer(grant).patient(NETWORK_IDLE).run().await.map_err(|e| anyhow::Error::new(Network(e)))?;
+    match tracking {
+        Some(name) => Ok(Some(git(dir, &["rev-parse", "--verify", &name]).text().await?)),
+        None => Ok(None),
+    }
+}
+
 /// Where a new worktree starts: the checkout's HEAD, or its branch's upstream as last fetched
 /// when HEAD is only behind it (an ancestor with nothing of its own: auto-pull was refused over
 /// local changes). Branching from the stale HEAD made every first publish conflict.
@@ -387,7 +423,7 @@ pub async fn worktree_add(repo: &Path, path: &Path, branch: &str, base: &str) ->
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    git(repo, &["worktree", "add", "--quiet", "-b", branch]).arg(path).arg(base).run().await?;
+    git(repo, &["-c", "checkout.workers=0", "worktree", "add", "--quiet", "-b", branch]).arg(path).arg(base).run().await?;
     Ok(())
 }
 
@@ -416,7 +452,7 @@ pub async fn worktree_checkout(repo: &Path, path: &Path, branch: &str) -> anyhow
         tokio::fs::create_dir_all(parent).await?;
     }
     git(repo, &["worktree", "prune"]).try_run().await?;
-    git(repo, &["worktree", "add", "--quiet"]).arg(path).arg(branch).run().await?;
+    git(repo, &["-c", "checkout.workers=0", "worktree", "add", "--quiet"]).arg(path).arg(branch).run().await?;
     Ok(())
 }
 
@@ -774,7 +810,7 @@ pub async fn publish_as(dir: &Path, branch: &str, remote: &str, message: &str, t
     let commit = head(dir).await?.context("nothing to publish: the branch has no commits")?;
     let refspec = format!("HEAD:refs/heads/{remote}");
     let push = match to {
-        Some(grant) => git(dir, &["push", "--progress", "--", &grant.url, &refspec]).bearer(&grant.token),
+        Some(grant) => git(dir, &["push", "--progress", "--", &grant.url, &refspec]).bearer(grant),
         None => git(dir, &["push", "--progress", "-u", "origin", &refspec]),
     };
     push.patient(NETWORK_IDLE).run().await.map_err(|e| anyhow::Error::new(Network(e)))?;
@@ -826,10 +862,12 @@ pub async fn clone_into(grant: &CodeGrant, dir: &Path) -> anyhow::Result<()> {
 /// directory next to `dir` and moved into place once it is complete, so a clone that fails or
 /// is killed leaves nothing at `dir` (and its temporary directory is removed).
 pub async fn clone_into_within(grant: &CodeGrant, dir: &Path, idle: Duration) -> anyhow::Result<()> {
-    clone_checkout(grant, dir, idle, None).await
+    clone_checkout(grant, dir, idle, None, None).await
 }
 
-pub(crate) async fn clone_checkout(grant: &CodeGrant, dir: &Path, idle: Duration, receiving: Option<tokio::sync::watch::Sender<u8>>) -> anyhow::Result<()> {
+pub(crate) async fn clone_checkout(
+    grant: &CodeGrant, dir: &Path, idle: Duration, receiving: Option<tokio::sync::watch::Sender<u8>>, api: Option<&str>,
+) -> anyhow::Result<()> {
     let what = || format!("{}/{}", grant.repo.owner, grant.repo.repo);
     match tokio::fs::read_dir(dir).await {
         Ok(mut entries) => {
@@ -849,24 +887,33 @@ pub(crate) async fn clone_checkout(grant: &CodeGrant, dir: &Path, idle: Duration
     let parent = dir.parent().context("can't clone into the root directory")?;
     let name = dir.file_name().context("can't clone into the root directory")?.to_string_lossy();
     tokio::fs::create_dir_all(parent).await.with_context(|| format!("creating {}", parent.display()))?;
+    if let Ok(url) = url::Url::parse(&grant.url)
+        && matches!(url.scheme(), "http" | "https")
+        && let Ok(client) = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()
+    {
+        let origin = url.origin().ascii_serialization();
+        let api = format!("{}/v1/code/repos/{}/{}/clone-snapshot", api.unwrap_or(&origin).trim_end_matches('/'),
+            urlencoding::encode(&grant.repo.owner), urlencoding::encode(&grant.repo.repo));
+        let request = client.get(api).bearer_auth(&grant.token);
+        if snapshot::try_clone(request, &grant.url, dir, snapshot::Auth::Machine(grant), idle, receiving.as_ref()).await {
+            return Ok(());
+        }
+    }
     let temp = parent.join(format!(".{name}.roll-clone-{:016x}", rand::random::<u64>()));
     let made = async {
-        let mut clone = git(parent, &["-c", "protocol.version=2", "clone", "--progress"]);
+        let mut clone = git(parent, &["-c", "protocol.version=2", "clone", "--progress", "--single-branch"]);
         let shallow = receiving.is_some();
         if shallow {
             clone = clone.arg("--depth=1");
         }
         clone.receiving = receiving;
         clone.arg("--").arg(&grant.url).arg(&temp)
-            .bearer(&grant.token)
+            .bearer(grant)
             .patient(idle)
             .run()
             .await
             .map_err(|e| anyhow::Error::new(Network(e)))?;
         git(&temp, &["config", "--local", CLONED_KEY, "true"]).run().await?;
-        if shallow {
-            git(&temp, &["config", "--local", "remote.origin.fetch", ALL_BRANCHES]).run().await?;
-        }
         // Over `dir` when it is an empty directory (rename replaces one), else to a new name.
         tokio::fs::rename(&temp, dir).await.with_context(|| format!("moving the clone to {}", dir.display()))
     };
@@ -877,16 +924,16 @@ pub(crate) async fn clone_checkout(grant: &CodeGrant, dir: &Path, idle: Duration
     made
 }
 
-const ALL_BRANCHES: &str = "+refs/heads/*:refs/remotes/origin/*";
-
 /// Complete history after the first checkout. Use the same one-repo grant, without
 /// depending on credentials for lazy blob reads by later, offline local operations.
 pub(crate) async fn complete_history(grant: &CodeGrant, dir: &Path) -> anyhow::Result<()> {
     if git(dir, &["rev-parse", "--is-shallow-repository"]).text().await? != "true" {
         return Ok(());
     }
-    git(dir, &["fetch", "--progress", "--unshallow", "--no-write-fetch-head", "--", &grant.url, ALL_BRANCHES])
-        .bearer(&grant.token).patient(NETWORK_IDLE).run().await?;
+    let branch = default_branch(dir, "origin").await?;
+    git(dir, &["fetch", "--progress", "--unshallow", "--no-write-fetch-head", "--", &grant.url])
+        .arg(format!("+refs/heads/{branch}:refs/remotes/origin/{branch}"))
+        .bearer(grant).patient(NETWORK_IDLE).run().await?;
     Ok(())
 }
 
@@ -955,7 +1002,7 @@ async fn try_fast_forward(dir: &Path, grant: Option<&CodeGrant>) -> anyhow::Resu
             }
             git(dir, &["fetch", "--progress", "--no-tags", "--", &grant.url])
                 .arg(format!("+refs/heads/{upstream}:{tracking}"))
-                .bearer(&grant.token)
+                .bearer(grant)
         }
         None => {
             let mut fetch = git(dir, &["fetch", "--progress", "--no-tags", "--", &remote]);
