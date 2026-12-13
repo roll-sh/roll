@@ -3305,6 +3305,16 @@ impl Block {
         self.run_rows_to::<false, true, Overlay, false>(pos, ts, max, false, batch, &[], None, cbuf, Some(lazy))
     }
 
+    /// `run_rows_col` up to `stop` (another source's head or the range's end, as `run_rows`
+    /// takes it: the run stops on the first entry at or past it, left to the merge). Called
+    /// from `Cursor::cols_run_to`, out of line as that is.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_rows_col_to(&self, pos: &mut BlockPos, ts: u64, max: usize, batch: &mut super::batch::RowBatch, cbuf: u32, lazy: &mut super::batch::LazyRows, stop: &[u8]) -> (usize, u64) {
+        debug_assert!(self.is_cols());
+        self.run_rows_to::<true, true, Overlay, false>(pos, ts, max, false, batch, stop, None, cbuf, Some(lazy))
+    }
+
     /// Rows `rows` of a column block (in that order) onto `out`, each one's end pushed onto
     /// `ends` (`ColDir::rows_into`: a column at a time; the columns `mask` doesn't mark NULL).
     pub fn rows_into(&self, rows: &[u32], mask: Option<&[bool]>, out: &mut Vec<u8>, ends: &mut Vec<usize>) {
