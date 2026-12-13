@@ -252,7 +252,8 @@ impl LifecycleHooks for ControlHooks {
             c.note_wake_at(&cluster.name, None).await;
             c.pause_stream_wakes(&cluster.name).await;
             // After a deployment-key rotation, what the cluster keeps sealed moves onto the new
-            // key here, on the node holding its lease (`crate::reseal`).
+            // key here, on the node holding its lease; a node not rotating drops its records
+            // (`crate::reseal`).
             c.reseal_loaded(cluster).await;
             // A load with `branch_of` marked what the branch inherited (or failed): no later one
             // marks again. Should this fail, the next load finds the marker and leaves it.
@@ -281,6 +282,7 @@ impl LifecycleHooks for ControlHooks {
         self.meter.unloading(cluster).await;
         if let Some(c) = self.control.get().and_then(Weak::upgrade) {
             c.note_loaded(&cluster.name, false).await;
+            c.reseal_unloading(cluster);
             let st = cluster.state();
             c.note_wake_at(&cluster.name, search_es::opensearch::jobs::next_due(cluster, &st)).await;
             c.note_suggestions(&cluster.name, &st).await;

@@ -129,6 +129,9 @@ pub struct SearchConfig {
     /// How often the node wakes sleeping clusters whose background jobs came due
     /// ([`Control::start_job_wakes`]; `None`: never).
     pub job_wake_interval: Option<Duration>,
+    /// Sleeping clusters this node wakes a minute to reseal their secrets after a deployment-key
+    /// rotation, one after the other (`crate::reseal`; rolld's `--search-reseal-wakes-per-minute`).
+    pub reseal_wakes_per_minute: usize,
     /// How often, at most, a sleeping cluster's linked stream topic is looked at, and the first
     /// step of a failing or unproductive link's backoff (to an hour; `crate::streams`). One minute.
     pub stream_wake_look: Duration,
@@ -224,6 +227,7 @@ impl SearchConfig {
             deleted_retention: Duration::from_secs(7 * 86_400),
             purge_interval: Some(Duration::from_secs(600)),
             job_wake_interval: Some(Duration::from_secs(15)),
+            reseal_wakes_per_minute: crate::reseal::WAKES_PER_PASS,
             stream_wake_look: Duration::from_secs(60),
             metering_interval: Duration::from_secs(60),
             alerts_allow_private: false,

@@ -669,9 +669,12 @@ key is set. Search keeps sealed values in two places, and each gets a pass that 
 - **The catalog.** Clusters' passwords, remotes' credentials, export targets' headers and alert
   rules' webhook secrets go through roll-keyring's shared sweep (`roll_keyring::reseal`). It takes
   pages of 250 rows in one write each, and replaces each value only while it's still the one read.
-  It keeps a cursor per current key in `search_reseal`. Every node may take a page. On a single
-  node, values its own former key (`<home>/search/key`) sealed move onto the deployment's key the
-  same way.
+  Each write leaves nothing of the values it replaced in the SQLite file (`write_erasing`). It
+  keeps a cursor per current key in `search_reseal`. Every node may take a page. On a single node,
+  values its own former key (`<home>/search/key`) sealed move onto the deployment's key the same
+  way. A finished pass doesn't start again yet when a node restarts. So during a rolling restart,
+  a catalog value that a node still on the old key writes after the pass finished isn't resealed,
+  and `all` can come too early (README, "Next": roll-keyring's restart).
 - **Each cluster's state.** Everything a cluster's own APIs seal is in its state in object
   storage: watches' HTTP secrets, connector, Fleet and inference secrets, ML Commons connectors'
   credentials, notification channels and secure settings, realms' secrets, browser keys' signing
@@ -679,26 +682,59 @@ key is set. Search keeps sealed values in two places, and each gets a pass that 
   `seal::reseal_cluster`, which lists every place). Only the cluster's owner may write that state,
   through its fenced state updates. So every load on a rotating node reseals the cluster in one
   state update, before the cluster serves, and records it in `search_reseal_clusters` under the
-  key's id.
+  key's id. A load that finds nothing to do on a cluster already recorded writes nothing.
 - **Sleeping clusters.** A sleeping cluster's saved state is written only by its owner, so it
   can't be rewritten without loading it. Every minute each node walks the catalog's live clusters
   that no load has recorded, by id. It reseals the ones loaded on it, and wakes the ones placed on
-  it, at most 6 a minute, one after the other. Each woken cluster goes back to sleep once
-  resealed, unless it's always on or a request came in. A cluster loaded or placed elsewhere is
-  that node's to do. A wake is billed as any load is (a second or two of loaded time), and a
-  spend-capped cluster is woken too.
+  it, one after the other.
+  - **Pacing.** It wakes at most `--search-reseal-wakes-per-minute` a pass (6 by default). The
+    passes start a minute after the last one ended. So a node with N sleeping clusters placed on
+    it takes at least N / 6 minutes: about 2.8 hours for 1,000, and 2.3 days for 20,000. Slow
+    loads stretch that.
+  - **Room.** A node with a memory budget wakes one only while it has room for it without
+    unloading another cluster; otherwise it waits for the next pass.
+  - **Billing.** These wakes are roll's, never the tenant's: no loaded time is billed unless the
+    cluster does work of its own while it's up (a request, CPU, tokens), from then on. A
+    spend-capped cluster is woken too, as managing it is.
+  - **Sleep again.** Each woken cluster is unloaded again (the instance it woke, always-on and
+    capped ones included) when nothing used it: no request since it woke or in flight, and no
+    task, job, sync or run. Otherwise it sleeps when idle, as any cluster does.
+  - **Failures.** A cluster whose wake or reseal fails is tried again after a minute, doubling,
+    at most an hour, and counted as `failing`.
+  - **Elsewhere.** A cluster loaded or placed on another node is that node's to do. A cluster
+    whose password no key here opens can't be loaded: it's recorded with one value unopened.
+
+A record says a cluster's state holds nothing that only another key opens. That stops being true
+once a node that isn't rotating (on the old key, or with a next key set) may write the state:
+
+- Such a node drops a cluster's records as it loads and as it unloads it.
+- A rotating node whose previous run sealed with another key drops every record made before it
+  started, by the database's clock. That includes a node that ran a version keeping no mark of its
+  key (the mark is in `search_reseal`, per node name). Any other restart keeps them.
+- A node of a version from before this that is never restarted (a blue/green replacement drains
+  old nodes instead) can still write with the old key after a record was made. The catalog's
+  restart has the same gap.
 
 A value that no key opens is counted as `unopened` and left as it is, never an error that stops a
 pass. That includes an SMTP credential whose account was pointed at another server since it was
-set. `GET /v1/search` shows the operator
-`reseal: {key, resealed: "all" | n, unopened, finished_at, clusters: {pending, deleted_pending}}`.
-`all` means that a pass over the catalog and over every cluster's state finished, with every value
-opened, since this node started. During a rolling restart, nodes not yet restarted still seal with
-the old key. So a node forgets, as it starts, the clusters resealed before it started, and they
-are resealed again (woken again if asleep). roll-keyring's catalog pass resets the same way. Deleted clusters kept for restoring aren't loaded, so they
-count as `deleted_pending` until they're restored (and loaded) or purged. Snapshots and a
-cluster's older saved states (its point-in-time history) keep what they were taken with: a secret
-restored from before the rotation opens only while the previous key is set.
+set. Each alert rule with such a webhook secret counts once.
+
+`GET /v1/search` shows the operator
+`reseal: {key, resealed: "all" | n, unopened, finished_at, clusters: {pending, deleted_pending, failing}}`.
+`all` means that the catalog's pass finished, and that every cluster's state was resealed since
+the last start of a node that switched to this key, with every value opened.
+
+What it doesn't cover:
+
+- Deleted clusters kept for restoring aren't loaded, so they count as `deleted_pending` until
+  they're restored (and loaded) or purged.
+- Snapshots and a cluster's older saved states (its point-in-time history) keep what they were
+  taken with. A secret restored from before the rotation opens only while the previous key is
+  set. A restore into a loaded always-on cluster can bring such values back while its record
+  stands.
+- The web crawler's site verification tokens are a MAC under the current key alone, so they
+  change with it, and verified sites are unverified at their next recheck until the new token is
+  published.
 
 ## Who sees a cluster
 

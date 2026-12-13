@@ -80,14 +80,15 @@ export interface SearchInfo {
   loaded?: number;
   cache?: { used_bytes: number; budget_bytes: number };
   /** The operator's (and admins') only: the reseal after a deployment-key rotation
-   * (docs/search/architecture.md, "Key rotation"): `"all"` once a pass finished with every value
-   * opened since this node started. */
+   * (docs/search/architecture.md, "Key rotation"): `"all"` once the catalog's pass finished and
+   * every cluster was resealed since the last start of a node that switched to this key, with
+   * every value opened. */
   reseal?: {
     key: string;
     resealed: "all" | number;
     unopened: number;
     finished_at: number | null;
-    clusters: { pending: number; deleted_pending: number };
+    clusters: { pending: number; deleted_pending: number; failing: number };
   };
 }
 

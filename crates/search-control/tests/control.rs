@@ -10869,3 +10869,95 @@ async fn a_rotation_reseals_the_catalog_and_sleeping_clusters() {
         let _ = std::fs::remove_dir_all(e.home.with_extension(h));
     }
 }
+
+/// A node with `sealer` on a copy of `from`'s catalog, at `<e.home>.<to>` (the node before still
+/// holds its home's cache).
+async fn start_on(e: &Env, from: std::path::PathBuf, to: &str, sealer: Option<Arc<search_control::Sealer>>) -> Arc<Control> {
+    let (mut cfg, objects) = (e.cfg.clone(), e.objects.clone());
+    cfg.home = e.home.with_extension(to);
+    std::fs::create_dir_all(&cfg.home).unwrap();
+    for f in ["search.db", "search.db-wal", "search.db-shm", "search.db.pg-schema", "key"] {
+        let _ = std::fs::copy(from.join(f), cfg.home.join(f));
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    cfg.http_port = listener.local_addr().unwrap().port();
+    cfg.sealer = sealer;
+    let control = Control::new(cfg, objects).await.unwrap();
+    tokio::spawn(search_server::serve(listener, control.node.clone(), search_server::ListenOptions::default()));
+    control
+}
+
+/// A rolling restart: a rotated node finishes the reseal, a node still on the old key then makes
+/// a cluster (its password sealed under the old key), and the last node restarts rotated. Until
+/// that cluster's password is sealed again, `GET /v1/search` doesn't say "all".
+#[tokio::test]
+#[ignore = "needs roll-keyring's Sweep::restart_if_before (roll secrets' 79th review), wired in start_reseal once it's on main"]
+async fn an_old_key_write_after_a_finished_reseal_holds_back_all() {
+    let (old, new) = ("0123456789abcdef0123456789abcdef-old", "0123456789abcdef0123456789abcdef-new");
+    let z = |k: &str| zeroize::Zeroizing::new(k.to_string());
+    let rotated = || search_control::Sealer::from_keys(&roll_keyring::DeploymentKeys::new(z(new), Some(z(old)), None).unwrap());
+    let e = env_with(|c| {
+        c.sealer = search_control::Sealer::from_secret(old);
+        c.unsealed_secrets = false;
+    })
+    .await;
+    e.post("/v1/search/clusters", json!({"name": "early"})).await;
+    e.control.shutdown().await.unwrap();
+    let a = start_on(&e, e.home.clone(), "p1a", rotated()).await;
+    while a.store.reseal_page().unwrap() {}
+    a.reseal_sleeping(&mut String::new()).await.unwrap();
+    assert_eq!(a.resealed().unwrap()["resealed"], "all");
+    a.shutdown().await.unwrap();
+    drop(a);
+    let o = start_on(&e, e.home.with_extension("p1a"), "p1o", search_control::Sealer::from_secret(old)).await;
+    o.create("late", Default::default(), None, search_control::store::Caps::default()).await.unwrap();
+    o.shutdown().await.unwrap();
+    drop(o);
+    let b = start_on(&e, e.home.with_extension("p1o"), "p1b", rotated()).await;
+    let held = b.resealed().unwrap();
+    for _ in 0..3 {
+        while b.store.reseal_page().unwrap() {}
+        b.reseal_sleeping(&mut String::new()).await.unwrap();
+    }
+    let status = b.resealed().unwrap();
+    b.shutdown().await.unwrap();
+    drop(b);
+    let n = start_on(&e, e.home.with_extension("p1b"), "p1n", search_control::Sealer::from_secret(new)).await;
+    let listed = n.list().await.map(|v| v.len());
+    n.shutdown().await.unwrap();
+    for h in ["p1a", "p1o", "p1b", "p1n"] {
+        let _ = std::fs::remove_dir_all(e.home.with_extension(h));
+    }
+    assert!(held["resealed"] != "all", "\"all\" before the old key's write was sealed again: {held}");
+    assert_eq!(status["resealed"], "all", "{status}");
+    assert_eq!(listed.map_err(|e| e.to_string()), Ok(2), "everything opens with the new key alone");
+}
+
+/// A cluster whose password no key here opens is counted as unopened, and the pass goes on to
+/// reseal the others.
+#[tokio::test]
+async fn a_cluster_no_key_opens_is_counted_and_the_reseal_goes_on() {
+    let (old, new, other) = ("0123456789abcdef0123456789abcdef-old", "0123456789abcdef0123456789abcdef-new", "0123456789abcdef0123456789abcdef-oth");
+    let z = |k: &str| zeroize::Zeroizing::new(k.to_string());
+    let e = env_with(|c| {
+        c.sealer = search_control::Sealer::from_secret(old);
+        c.unsealed_secrets = false;
+    })
+    .await;
+    e.post("/v1/search/clusters", json!({"name": "fine"})).await;
+    e.control.shutdown().await.unwrap();
+    let x = start_on(&e, e.home.clone(), "p2x", search_control::Sealer::from_secret(other)).await;
+    x.create("lost", Default::default(), None, search_control::store::Caps::default()).await.unwrap();
+    x.shutdown().await.unwrap();
+    drop(x);
+    let r = start_on(&e, e.home.with_extension("p2x"), "p2r", search_control::Sealer::from_keys(&roll_keyring::DeploymentKeys::new(z(new), Some(z(old)), None).unwrap())).await;
+    let pass = r.reseal_sleeping(&mut String::new()).await.map_err(|e| e.to_string());
+    let status = r.resealed().unwrap();
+    r.shutdown().await.unwrap();
+    for h in ["p2x", "p2r"] {
+        let _ = std::fs::remove_dir_all(e.home.with_extension(h));
+    }
+    assert_eq!(pass, Ok(()));
+    assert_eq!((&status["clusters"]["pending"], &status["unopened"]), (&json!(0), &json!(1)), "{status}");
+    assert_ne!(status["resealed"], "all");
+}

@@ -2026,6 +2026,26 @@ impl Node {
         !holds_docs
     }
 
+    /// Unloads instance `l` (not a load of its cluster since) if nothing has used it: no request
+    /// since it loaded or in flight, and no work keeping it (a task, a job, a sync, a run). For a
+    /// load roll made for its own work, which must never end anyone's. Whether it unloaded.
+    pub async fn unload_if_unused(&self, l: &Arc<Loaded>) -> bool {
+        if l.requests() > 0 || l.in_flight() > 0 || l.pinned() {
+            return false;
+        }
+        self.unload_with(&l.name, true, Some(l)).await
+    }
+
+    /// Whether a cluster can wake now without unloading another to stay within the node's memory
+    /// budget (always, without one). Roll's own wakes wait for room rather than take it from a
+    /// cluster in use.
+    pub fn wake_fits(&self) -> bool {
+        let Some(budget) = self.cfg.memory_budget else { return true };
+        let loaded: Vec<Arc<Loaded>> = self.clusters.read().values().filter_map(|s| s.get().cloned()).collect();
+        let held: u64 = loaded.iter().map(|l| persist::resident_bytes(&l.cluster) + persist::merge_bytes(&l.cluster)).sum::<u64>() + self.cfg.embedder.as_ref().map_or(0, |e| e.resident_bytes());
+        held.saturating_add(self.request_memory.used()).saturating_add(self.cache_memory.used()).saturating_add(WAKE_ROOM) <= budget
+    }
+
     /// Unloads a cluster unless requests are in flight: commits its shards, detaches them from
     /// the WAL, releases its lease and memory. Returns whether it was unloaded.
     pub async fn unload(&self, name: &str) -> bool {

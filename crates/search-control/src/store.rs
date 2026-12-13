@@ -968,6 +968,10 @@ impl Store {
         db.ensure_schema(
             "CREATE TABLE IF NOT EXISTS search_reseal_clusters (cluster_id TEXT NOT NULL, key TEXT NOT NULL, resealed INTEGER NOT NULL, unopened INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (cluster_id, key))",
         )?;
+        // Clusters whose reseal failed, and when each is tried next (backing off).
+        db.ensure_schema(
+            "CREATE TABLE IF NOT EXISTS search_reseal_failures (cluster_id TEXT NOT NULL, key TEXT NOT NULL, attempts INTEGER NOT NULL, retry_at INTEGER NOT NULL, PRIMARY KEY (cluster_id, key))",
+        )?;
         // Catalogs written before `code-sql` lack nothing but may lack the index on parents
         // (created above); their extra columns (`seq`) and tables (`search_tombstones`) are unused.
         let store = Self { db, sealer, former, rollup_from };
@@ -1516,15 +1520,21 @@ impl Store {
     }
 
     /// Up to `limit` live clusters whose state no load has resealed under key `key` yet
-    /// (`crate::reseal`), by id after `after`.
-    pub(crate) async fn reseal_pending(&self, key: &str, after: &str, limit: i64) -> anyhow::Result<Vec<SearchCluster>> {
+    /// (`crate::reseal`), by id after `after`, leaving out those backing off after a failure
+    /// until `now`. Their passwords are as their rows keep them: [`Store::reveal_one`] opens one.
+    pub(crate) async fn reseal_pending(&self, key: &str, after: &str, limit: i64, now: i64) -> anyhow::Result<Vec<SearchCluster>> {
         let sql = format!(
             "SELECT {READ_COLS} FROM search_clusters c WHERE {LIVE} AND id > ?2 \
-             AND NOT EXISTS (SELECT 1 FROM search_reseal_clusters r WHERE r.cluster_id = c.id AND r.key = ?1) ORDER BY id LIMIT ?3"
+             AND NOT EXISTS (SELECT 1 FROM search_reseal_clusters r WHERE r.cluster_id = c.id AND r.key = ?1) \
+             AND NOT EXISTS (SELECT 1 FROM search_reseal_failures f WHERE f.cluster_id = c.id AND f.key = ?1 AND f.retry_at > ?4) ORDER BY id LIMIT ?3"
         );
-        let mut v = self.db.read(|x| x.query(&sql, params![key, after, limit], row))?;
-        self.reveal(v.iter_mut())?;
-        Ok(v)
+        Ok(self.db.read(|x| x.query(&sql, params![key, after, limit, now], row))?)
+    }
+
+    /// Opens the password of a cluster [`Store::reseal_pending`] listed; an error (naming the
+    /// cluster, never the value) when no key here opens it.
+    pub(crate) fn reveal_one(&self, c: &mut SearchCluster) -> anyhow::Result<()> {
+        self.reveal(std::iter::once(c))
     }
 
     /// Sleeping clusters with a background job due by `now_ms`.
