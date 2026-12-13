@@ -175,8 +175,10 @@ fn production(text: &str) -> &str {
 
 /// roll secrets' and roll apps' randomness comes from the module in a FIPS build
 /// (`roll_crypto::random`): keys, seeds, nonces, passwords and tokens alike, in every crate and
-/// file that is roll secrets', and roll apps' control plane (its templates' passwords). Tests are
-/// out of scope.
+/// file that is roll secrets', roll apps' control plane (its templates' passwords), roll's grant
+/// secrets (`rlt_`), roll-access, roll accounts, roll code, roll packages, roll previews and S3's
+/// session tokens. What still takes the system's is listed in docs/secrets.md, "A FIPS build".
+/// Tests are out of scope.
 #[test]
 fn secrets_randomness_through_roll_crypto() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -185,16 +187,23 @@ fn secrets_randomness_through_roll_crypto() {
     for dir in ["roll-secrets/src", "roll-secrets-chain/src", "roll-secrets-wrap/src", "roll-keyshares/src", "rolld/src/secrets", "roll-cli/src/secrets"] {
         files.extend(sources(&crates.join(dir)));
     }
-    files.extend(sources(&crates.join("apps-control/src")));
-    files.extend(["rolld/src/secrets.rs", "roll-cli/src/secrets.rs", "roll-auth/src/totp.rs"].map(|f| crates.join(f)));
+    // roll apps, roll-access's grant secrets and device codes, and what the products below make
+    // credentials, keys and tokens with (docs/secrets.md, "A FIPS build").
+    for dir in ["apps-control/src", "roll-access/src", "roll-accounts/src", "code-control/src", "packages-control/src", "roll-previews/src"] {
+        files.extend(sources(&crates.join(dir)));
+    }
+    let single = ["rolld/src/secrets.rs", "roll-cli/src/secrets.rs", "roll-auth/src/totp.rs", "roll-auth/src/credentials.rs", "roll-auth/src/dpop.rs"];
+    files.extend(single.map(|f| crates.join(f)));
+    // S3's session tokens (AES-256-GCM: master keys and nonces), access keys and local SSE salts.
+    files.extend(["s3-store/src/sts.rs", "s3-store/src/ids.rs", "s3-store/src/backend/local_sse.rs"].map(|f| crates.join(f)));
     let mut found = Vec::new();
     for path in files {
         let text = std::fs::read_to_string(&path).unwrap();
         for (n, line) in production(&text).lines().enumerate() {
-            if ["getrandom::", "OsRng", "thread_rng", "rand::random"].iter().any(|p| line.contains(p)) && !line.trim_start().starts_with("//") {
+            if ["getrandom::", "OsRng", "thread_rng", "rand::random", "rand::rng"].iter().any(|p| line.contains(p)) && !line.trim_start().starts_with("//") {
                 found.push(format!("{}:{}", path.strip_prefix(crates).unwrap().display(), n + 1));
             }
         }
     }
-    assert!(found.is_empty(), "randomness outside roll_crypto::random in roll secrets or roll apps (a FIPS build takes it from the module): {found:#?}");
+    assert!(found.is_empty(), "randomness outside roll_crypto::random where a FIPS build takes it from the module: {found:#?}");
 }

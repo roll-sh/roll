@@ -41,7 +41,10 @@ GET /v1/code → {storage, git_url /* the base of clone URLs: the web app's addr
                 sealed again with the new key (`src/reseal.rs`): its database's, and what the sandbox
                 backend keeps outside it (Fargate's kept envs in S3); "all" once a pass under the current
                 key finished over both with every value opened, so roll code no longer needs the previous
-                key; else how many it sealed again so far. `unopened`: values no key opens (a key dropped too soon).
+                key; else how many it sealed again so far. Every node writes a heartbeat each minute
+                saying which key it seals with, and "all" needs passes that started after every node on
+                the old key stopped being live (5 minutes after its last heartbeat; docs/secrets.md, "Key
+                rotation"). `unopened`: values no key opens (a key dropped too soon).
                 null without ROLL_SECRET_KEY.
 
 GET /v1/code/names/{owner}/{repo} → same shape, for a repo name within an owner
@@ -321,6 +324,11 @@ GET    /releases?before=&limit= → Release[] newest first (made); drafts for wr
        last release seen (its id; 400 for one that isn't the repo's), `limit` 1-100 (30)
 GET    /releases/latest → Release: the newest published that isn't a prerelease; 404 when none
 GET    /releases/tags/{*tag} → Release; 404 for none (a draft, for a reader)
+POST   /releases/notes {tag, target?, previous?} → {name, body} (writers; nothing stored): notes as GitHub generates
+       them, in markdown: the pull requests landed in first-parent history from the tag (or where it would be made,
+       `target`, the default branch) back to `previous`'s tag (the latest published release's other than `tag`'s;
+       404 for a tag that isn't one), newest first with who landed each; then what landed without one (at most 50
+       named); the people whose first pull request it is; the range. At most 1,000 changesets, saying so past them
 POST   /releases {tag, target?: rev /* where a new tag is made: the default branch */, name?, body?,
        draft?, prerelease?} → 201 Release (writers). A tag that doesn't exist is made at `target`
        (404 for a target that isn't one; a draft only remembers it); one that does stays where it is
@@ -349,7 +357,18 @@ GET    /releases/{id}/assets/{asset} → the file (a download: `Content-Disposit
 GET    /releases/download/{tag}/{name} → the file named `name` of the release tagged `tag` (GitHub's link that stays
        the same; a tag may hold `/`, a name never does), served as above; 404 for none (a draft's, for a reader)
 GET    /releases/latest/download/{name} → the latest release's file named `name`, served as above; 404 for none
-DELETE /releases/{id}/assets/{asset} → 204 (writers, never a bot)
+POST   /releases/{id}/assets/uploads?name=&size=&part_size=&content_type= → 201 {id, name, size, part_size, parts} (writers, never a
+       bot): a file whose bytes come in parts, each its own request (api.roll.sh sits behind Cloudflare's 100 MB request
+       limit), its type `content_type` (else the request's). Its row is made at once, holding the name and `size` in the limits (the same refusals as an upload's);
+       `part_size` at most 64 MiB (the default), at most 10,000 parts; 400 otherwise
+PUT    /releases/{id}/assets/{asset}/parts/{n} <the part's bytes> → 204: part `n` (from 0), exactly `part_size` bytes
+       (the last what's left; 400 for another length or a part past the last); sending one again replaces it. Each
+       renews the file's hour before the sweep may take it; 404 for a file no longer going up (deleted meanwhile)
+POST   /releases/{id}/assets/{asset}/complete → 201 Asset: every part there at its length (409 `parts_missing` naming
+       the rest), its SHA-256 taken (carried part to part when they came in order), and it's listed and served (whole,
+       or a range across its parts)
+DELETE /releases/{id}/assets/{asset} → 204 (writers, never a bot); a file still going up may go too (an upload
+       cancelled: its name is free at once)
 
 Asset = {id /* ras_… */, name, size, content_type, downloads, created_at,
          digest: "sha256:<hex>" | null /* the bytes' SHA-256, taken as they came; null for one kept before */}
@@ -446,7 +465,8 @@ Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, tit
            review: ReviewSummary /* see Reviews */,
            created_at, updated_at}
 Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "settings" /* queue repos: the default branch's roll.toml can't be used, the queue holds */
-                   | "ci" /* queue repos: roll couldn't run the queue's checks lately; holds the queue, keeps no change out of line */ | "needs_approval" | "needs_codeowner" | "changes_requested"
+                   | "ci" /* queue repos: roll couldn't run the queue's checks lately; holds the queue, keeps no change out of line */ | "needs_approval" | "needs_codeowner"
+                   | "paths_unknown" /* too far from the default branch (5,000 of its own commits) to know its paths, while code owners or auto-approval are on: merge the default branch into it */ | "changes_requested"
                    | "unresolved_threads" | "review_pending" | "review_required"
                    | "visual" /* its preview's pages differ from main's, or a flow failed where main's didn't, and nobody accepted them (visual_review = "required") */
                    | "bot_authored" /* a bot wrote a changeset of it: a person with write access approves it at its current revision (Bots) */
@@ -817,20 +837,22 @@ POST  /v1/code/changes/{id}/suggestions/apply {threads: (string | {thread, comme
 POST  /v1/code/threads/{id}/apply {comment?} → {change: Change, thread: Thread}
       writers; applies the comment's (default: the latest) suggestion as a new revision and resolves the thread.
       409 when its lines changed since (outdated, or for an older revision); 422 without a suggestion or on the old side
-GET   /v1/code/inbox?all=&done=&unread=&reason=&repo=&before=&before_id=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "landed" | "closed" | "failed", read: bool, done: bool,
+GET   /v1/code/inbox?all=&done=&unread=&reason=&repo=&before=&before_id=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "review_requested" | "reviewed" | "landed" | "closed" | "failed", read: bool, done: bool,
       updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work", id, number, title, state}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
       comment: string | null, muted: bool}]
       a signed-in person's inbox (GitHub's Notifications): one row per pull request or issue, written with what caused it
       (a comment @mentioning them; a comment on a pull request or issue they opened, where they commented before, or on an
       issue assigned to them; roll's own
       comments on a pull request's diff, to the thread's people and whoever opened it (a host's synced ones aren't); an issue
-      assigned to them by someone else; a pull request they opened landing, closing, or a check of it turning to failure,
+      assigned to them by someone else; a review of a pull request asked of them (`review_requested`, never by themselves;
+      a person who reads the repo); a review given on roll of a pull request they opened (`reviewed`; a host's synced ones
+      told them there); a pull request they opened landing, closing, or a check of it turning to failure,
       `actor` roll), back unread with the newest cause. Newest first, `limit` 1-100 (50); `before` and `before_id`:
       the last row's `cursor` and `id` (the next page; rows of one millisecond are never skipped); `unread=true` only
       unread rows, `reason` only rows of these reasons (comma-separated; 400 for another word), `repo` only one repo's
       (`owner/name`, one the caller reads: 404 otherwise); `all=true` keeps done rows, `done=true` lists only them. A mention
       reaches only people who read the repo when it's written, a reply never overwrites an unread mention, issue
-      given to them or failed check, and a pull request's outcome never reaches the person who did it (closing their
+      given to them, review asked of them or failed check, and a pull request's outcome never reaches the person who did it (closing their
       own) nor comes twice (closing a closed one). Only rows in repos the caller
       reads now; anyone else (an agent's or the operator's token) has none ([])
 GET   /v1/code/{changes|work}/{id}/reactions → {subject: Reaction[], comments: {[comment id]: Reaction[]}}    readers;

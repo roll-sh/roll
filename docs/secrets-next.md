@@ -4,6 +4,25 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-13 07:00 CET.** The seventy-ninth review is done (#2521, #2529, #2534, #2535, #2545, #2561 and #2575 read together, plus what a FIPS build left outside the module), and every finding from it is fixed on main (#2604). Every product roll secrets owns reseals after a deployment-key rotation. Since #2537:
+- #2545: a flow test for `roll run --watch` after a refused renewal (409): it reads its folder again and restarts with the new credential (the 78th's last finding).
+- #2561: roll accounts (TOTP seeds, SSO secrets and grants) and roll code (reviewer and provider keys, webhook and review-app secrets, chat tokens, GitHub and host tokens, automations, Linear, sandboxes) reseal under the new key, through one shared sweep (`roll_keyring::reseal`, roll apps' moved out). Each reports `reseal` to admins in `GET /v1/accounts` and `GET /v1/code`.
+- #2575: a CA whose older key doesn't open still signs with its current one. That key's leaves get a 503 for their CRL, never one signed by another key.
+- #2582: Fargate sandboxes' start specs in S3 are resealed too, written back only while still the object read (`If-Match`). It's part of roll code's `reseal`.
+- #2604, the 79th's fixes:
+  - High: a reseal said `"all"` while a node still on the old key could seal (a rolling restart, ECS's `MinimumHealthyPercent 100`, blue/green). Every node now runs `roll_keyring::reseal::Heartbeat` naming its key. "all" needs a finished pass that began after the newest other-key heartbeat plus 5 minutes. `Sweep::page` refuses to run without a heartbeat. Deploy this build on every node before rotating.
+  - High: past the 5,000-commit merge-base cap, review rules saw a partial path list. `MergeBase { At, Unrelated, TooFar }`: too far means unknown paths, no auto-approve and a `paths_unknown` blocker.
+  - Medium: FIPS randomness for roll-auth's grant secrets, roll-access, S3's STS keys and nonces, access keys and SSE salts, accounts, code, packages and previews. What still uses the system's randomness is listed in "A FIPS build".
+  - Low: an SSO grant renewal and a TOTP confirm survive a reseal of their row. An orphan branch's push check reads that push's commits and passes when they're clean.
+
+In flight: nothing of roll secrets'. The other products adopting the sweep are other threads' (roll search #2583, roll previews #2590, roll MCP's sinks and upstream credentials, the edge's ACME keys).
+
+Ranked next:
+1. When the other products' reseals land, say so in "Key rotation": once every product's status says "all", with this build on every node, the previous key goes and nothing is kept for good. Check each one starts a `Heartbeat`.
+2. The eightieth review (cold, read only): #2582 and #2604 read together (the heartbeat and "live" rule, the merge-base enum and its blockers, the conditional S3 write), plus the other threads' sweeps as they land.
+3. What a FIPS build still leaves outside the module: search's credentials (`rand::random`) and the model gateway's OAuth state and PKCE values onto `roll_crypto::random`, each with its own thread's gate.
+4. A health finding for a CA whose older key doesn't open (#2575 logs it; health doesn't show it yet).
+
 **State, 2026-12-12 14:00 CET.** FIPS steps 2a and 2b have landed (#2290, #2238). The seventy-eighth review is done (FIPS 2a and 2b, #2194, #2196, #2219 and #2224, read together), and every finding but one test is fixed on main (#2534). roll's push check has a real merge base (#2535). Since #2251:
 - #2238, FIPS step 2b: a FIPS-approved sealed box (`roll-seal-v2-p256`: ECDH P-256, HKDF-SHA256, AES-256-GCM) in the server, `roll`, all six clients and agents' endpoint keys, with one test vector that every client opens.
 - #2290, FIPS step 2a: `crates/roll-crypto` gives every product its primitives (SHA-2, HMAC, HKDF, PBKDF2, AES-GCM, ECDSA, Ed25519, RSA, JWT). In an ordinary build they are the crates roll always used, byte for byte; in a FIPS build they are aws-lc's module. MD5 and SHA-1 go only through `roll_crypto::legacy`, naming the use. A FIPS build hashes new passwords with PBKDF2-HMAC-SHA256 at 600k iterations and rehashes argon2 at sign-in.

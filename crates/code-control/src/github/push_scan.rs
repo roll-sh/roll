@@ -14,7 +14,9 @@
 //!   every parent; and for such a branch, everything it adds since its merge base (the newest
 //!   commit it shares with the default branch, [`Code::merge_base`]: after merging the default
 //!   branch, what it merged), so the check stays failing while the branch still adds a value (a
-//!   later clean push doesn't hide it). A branch sharing no commit with it is named as unread.
+//!   later clean push doesn't hide it). A branch too far from it to find its merge base
+//!   ([`MergeBase::TooFar`]) is named as unread; one sharing no history with it at all
+//!   ([`MergeBase::Unrelated`]) has only the push's own commits read, and the check says so.
 //! - **Bounded as the pre-receive hook is**: [`COMMITS`] commits, [`BYTES`] read, files up to
 //!   [`FILE`], lines up to [`LINE`], [`CANDIDATES`] candidates (one call of roll secrets' scan).
 //!   What isn't read is named in the check run, and the check fails: never passed unread.
@@ -31,6 +33,7 @@
 use super::outbox::{self, Job};
 use super::{Hub, link_of, mark, set_mark};
 use crate::model::RepoRow;
+use crate::review::MergeBase;
 use crate::{Code, Error, Result};
 use code_forge::PushDraft;
 use code_github::model::{CheckConclusion, CheckOutput, CheckRunRequest, CheckStatus as GhStatus};
@@ -182,6 +185,9 @@ struct Read {
     places: Vec<Vec<Place>>,
     commits: usize,
     branch: bool,
+    /// A branch with no history in common with the default branch: only the push's own commits
+    /// were read.
+    orphan: bool,
     bytes: u64,
     kept: usize,
     unread: Vec<String>,
@@ -279,13 +285,16 @@ async fn read(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&str>, head:
     let main = if default { None } else { code.head(r)? };
     let stops: Vec<ChangesetId> = before.into_iter().chain(main).collect();
     let mut read = Read::default();
-    // The branch since its merge base first: what the check is about. A branch that shares no
-    // commit with the default branch (within the walk) has no "since": said, never read as all.
-    let mb = if default { None } else { code.merge_base(r, &head)? };
-    if !default && main.is_some() && mb.is_none() {
-        read.unread("the branch since it left the default branch: it shares no commit with it close enough to find".into());
+    // The branch since its merge base first: what the check is about. One too far from the
+    // default branch to find it has no known "since": said, never read as all. One that shares no
+    // history with it has no "since" at all: the push's own commits are what it brought.
+    let base = if default { None } else { Some(code.merge_base_of(r, &head)?) };
+    match base {
+        Some(MergeBase::TooFar) => read.unread("the branch since it left the default branch: it's too far from it to find where (merge the default branch into it)".into()),
+        Some(MergeBase::Unrelated) => read.orphan = main.is_some(),
+        _ => {}
     }
-    if let Some(mb) = mb.filter(|mb| *mb != head) {
+    if let Some(mb) = base.and_then(MergeBase::id).filter(|mb| *mb != head) {
         read.branch = true;
         for d in code.store.compare(repo, &mb, &head)? {
             if let (Some(new), Some(mode)) = (d.new_oid, d.new_mode)
@@ -391,6 +400,7 @@ async fn ask(secrets: &dyn crate::SecretEnv, repo: &str, push: &crate::PushScan,
         (n, true) => format!("{n} new commit{} and the branch since it left the default branch", if n == 1 { "" } else { "s" }),
         (n, false) => format!("{n} new commit{}", if n == 1 { "" } else { "s" }),
     };
+    let what = if read.orphan { format!("{what} (the branch shares no history with the default branch, so only what this push brought)") } else { what };
     Ok(if !lines.is_empty() {
         let keys: BTreeSet<&str> = hits.iter().map(|(_, k, _)| k.as_str()).collect();
         let mut summary = format!(

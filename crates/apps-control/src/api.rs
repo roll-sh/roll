@@ -774,22 +774,13 @@ async fn template_tables(State(apps): S, Path((id, env)): Path<(String, String)>
     ok(apps.template_tables(&id, &env).await?)
 }
 
-/// The data tab's queries refuse (503) until they run as a read-only account (review 25).
-const QUERIES_OFF: bool = true;
-
 /// `POST …/template/query {query, limit}`: one read run in a MySQL or MongoDB template's live
-/// instance, its rows cut at the limit and 1 MiB. Rows are data: audited as
-/// `audit.template.queried` (how many came back, never the query, which can hold a value).
+/// instance, its rows cut at the limit and 1 MiB. Rows are data: every run that reached the server
+/// is audited as `audit.template.queried` (how many came back, or `failed`; never the query, which
+/// can hold a value).
 async fn template_query(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
-    // Off until queries run as a read-only database account (review 25, finding 1: a comment the
-    // client and the server read differently let a query past the read-only check, as root).
-    if QUERIES_OFF {
-        return Err(Error::Unavailable("the data tab's queries are off until they run as a read-only database account; listing tables still works".into()));
-    }
     let ask: crate::template_data::QueryAsk = serde_json::from_slice(&b).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
-    let a = apps.template_query(&id, &env, ask).await?;
-    apps.audit("template.queried", &id, &env, actor(&ext), json!({ "template": a.template, "rows": a.rows.len(), "cut": a.cut })).await;
-    ok(a)
+    ok(apps.template_query(&id, &env, ask, actor(&ext)).await?)
 }
 
 /// A new credential for the link, its environments redeployed with it, the old one revoked once

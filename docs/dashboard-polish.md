@@ -1645,18 +1645,73 @@ session, could be served from the edge to anyone asking the same URL.
 - Checked and not a bug: the inbox's unread count can't count a row whose subject is gone, as
   changes and issues are only deleted with their repo, which deletes its inbox rows.
 
+## Reviews in the inbox (#2602)
+
+The fourteenth review's first completeness gap: GitHub's inbox is where "review requested" and a
+reviewer's verdict arrive, and roll's inbox had neither (the inbox page lists the pull requests
+waiting on you at its top, but nothing counted or kept them).
+
+- Asking a person for a review writes their row (`review_requested`, from whoever asked; never
+  for asking yourself, and only for a person who reads the repo), in the request's own write.
+- A review given on roll of a pull request you opened writes your row (`reviewed`, from the
+  reviewer: a person, a bot, or roll's own reviewer). A review synced from GitHub or another host
+  told you there, so it writes none.
+- An unread review request isn't overwritten by a later reply. The filter has Review requests, and
+  Your pull requests takes reviews too.
+
+## Release files past 100 MB on roll cloud (#2597)
+
+Cloudflare in front of api.roll.sh refuses a request body over 100 MB, so on roll cloud a release
+file over that never went up, whatever the 2 GiB limit said: the browser saw a refusal with no
+CORS headers and showed "roll couldn't be reached".
+
+- A file over 64 MiB now goes up in parts: `POST …/assets/uploads` holds its name and size in the
+  limits, each part is its own `PUT …/parts/{n}` (any order, sent again if it failed), and
+  `POST …/complete` checks every part is there at its length and lists the file. Each part is its
+  own object; downloads stream the parts in turn, ranges across them included.
+- The dashboard sends the parts one after another, sends a part again twice when roll couldn't be
+  reached, shows the whole file's progress, and deletes a file it stopped or that failed, so the
+  name is free again (a file still going up may be deleted now).
+- The SHA-256 is carried part to part while they come in order, so finishing reads nothing again
+  inside Cloudflare's 100-second answer limit. Out of order, finishing reads the parts once.
+- Each part renews the file's hour before the sweep may take it, so a slow upload in parts is
+  safe however long it takes, as long as a part arrives each hour.
+
+## `roll code release` (#2603)
+
+GitHub's `gh release` is how CI publishes a build: roll had no command for releases, so a script
+had to call the API with curl, and nothing checked a download's bytes.
+
+- `roll code release list|view|create|upload|download|delete|delete-file`. `create` takes the
+  notes from `-n`, a file or stdin, a target for a new tag, draft and prerelease, and files.
+- A file past 64 MiB goes up in parts (#2597), a part sent again twice when roll can't be reached;
+  one that fails is deleted so its name is free.
+- `download` takes the latest release or a tag and `--pattern` (`*`), checks each file's SHA-256
+  against the release's `digest` before it's renamed into place, and never writes over a file
+  without `--clobber`.
+
+## Generated release notes (#2607)
+
+GitHub's release form has Generate release notes: the pull requests merged since the previous
+release, who made each, and first-time contributors. roll's form left the notes to be typed.
+
+- `POST /releases/notes {tag, target?, previous?}` walks first-parent history from the tag (or
+  where it'd be made) back to the previous release's tag, and lists the pull requests that landed
+  there, newest first, each with who landed it and its number; then what landed without a pull
+  request (at most 50 by name); then the people whose first pull request it is, and the range. It
+  looks back at most 1,000 changesets and says so when it stops short. Nothing is stored.
+- The form's Generate notes button puts them after whatever is written already.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The fourteenth review's rest**, most harmful first:
-   - On roll cloud an upload past 100 MB stops at Cloudflare's request limit, so a release file's
-     2 GiB is out of reach: upload in parts, or through a host Cloudflare doesn't proxy.
-   - Completeness: review requests and verdicts in the inbox; subscribing to a thread, watching a
-     repo's releases; `roll code release …` and MCP tools for files; replacing or renaming a file.
+   - Completeness: subscribing to a thread, watching a
+     repo's releases; MCP tools for files; replacing or renaming a file.
 2. **The twelfth review's rest**, most harmful first:
    - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
-   - Completeness: generated release notes, a tag picker; the inbox live while it's open (it
+   - Completeness: a tag picker; the inbox live while it's open (it
      reads again on coming back to the tab); cards for scripts Geist lacks.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the

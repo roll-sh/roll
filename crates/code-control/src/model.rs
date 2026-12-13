@@ -1198,7 +1198,7 @@ pub struct PreviewResourceLink {
 /// Why a change can't land (or be queued) right now.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Blocker {
-    /// `state`, `draft`, `untrusted`, `checks`, `needs_approval`, `needs_codeowner`,
+    /// `state`, `draft`, `untrusted`, `checks`, `needs_approval`, `needs_codeowner`, `paths_unknown`,
     /// `changes_requested`, `unresolved_threads`, `review_pending`, `review_required` or
     /// `secret_leak` (the change adds a roll secrets value; docs/secrets.md) or `secret_unstored`
     /// (a credential roll secrets doesn't hold, when the repo's `roll.toml` blocks them; a notice

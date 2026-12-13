@@ -517,6 +517,42 @@ impl Apps {
         }
     }
 
+    /// After a MySQL or MongoDB environment's deployment went live: the data tab's reader
+    /// ([`Template::reader`]) made, or given its password again, so a database made before it had
+    /// one gets it at its next deploy. Its password is a variable of roll apps' own (sealed), made
+    /// here the first time; set anew, the next deploy gives the server it. Not under the users'
+    /// claim: no rotation touches it.
+    pub(crate) async fn template_reader(self: &Arc<Self>, service: &str, env: &str) {
+        let Ok((svc, row)) = self.service_env(service, env).await else { return };
+        let Some(t) = svc.template.as_deref().and_then(|t| Template::parse(t).ok()) else { return };
+        let Some(inst) = self.running_instance(service, env) else { return };
+        if let Err(e) = self.reader_in(&svc, &row, t, &inst).await {
+            self.logs.sink(format!("env:{service}/{env}"), crate::logs::Stream::System).line(format!("the data tab's read-only account couldn't be set in the server ({e}); tried again at the next deploy, and the data tab answers 409 until it is"));
+        }
+    }
+
+    async fn reader_in(self: &Arc<Self>, svc: &crate::store::ServiceRow, row: &crate::store::EnvRow, t: Template, inst: &str) -> Result<()> {
+        let (Some(var), Some(command)) = (t.reader_password(), t.reader()) else { return Ok(()) };
+        let (service, env) = (svc.id.as_str(), row.name.as_str());
+        let (own, ..) = self.own_values(svc, Some(row)).await.map_err(|e| Error::Internal(format!("{}'s variables: {e:#}", svc.name)))?;
+        let (password, made) = match own.get(var).filter(|v| !v.is_empty()) {
+            Some(p) => (p.clone(), false),
+            None => (crate::model::random(32), true),
+        };
+        let vars = [("ROLL_READ_PASSWORD", password.clone()), ("ROLL_READ_QUOTED", sql_quoted(&password)), ("ROLL_DB", "admin".to_string())];
+        self.run_in(inst, command, &vars, &[&password]).await.map_err(Error::Conflict)?;
+        if made {
+            let set: BTreeMap<String, String> = [(var.to_string(), password)].into();
+            let seal: BTreeSet<String> = set.keys().cloned().collect();
+            let (sid, e) = (service.to_string(), env.to_string());
+            self.db(move |s| s.change_variables_made(&sid, &e, &set, &[], &seal, &BTreeMap::new())).await?;
+            self.audit("template.reader", service, env, None, json!({ "user": crate::template::READER })).await;
+            self.logs.sink(format!("env:{service}/{env}"), crate::logs::Stream::System).line(format!("made {}, the read-only account the data tab reads as ({var}, sealed)", crate::template::READER));
+            self.changed(service);
+        }
+        Ok(())
+    }
+
     /// A template's volume restored (`from`: the environment whose backup it was): its server is
     /// set to the variables ([`Template::converge`]) once an instance runs on the restored files,
     /// by [`Apps::revoke_pass`]. Kept in the store, so a restart still does it. Called while the
@@ -619,6 +655,11 @@ impl Apps {
             self.unclaim_users(service, env, c).await;
         }
         done?;
+        // The restored files hold the backup's users: the reader as this environment's
+        // variables say, as the others.
+        if let Err(e) = self.reader_in(&svc, &row, t, &inst).await {
+            self.logs.sink(format!("env:{service}/{env}"), crate::logs::Stream::System).line(format!("after the volume's restore, the data tab's read-only account couldn't be set in the server ({e}); tried again at the next deploy"));
+        }
         self.logs.sink(format!("env:{service}/{env}"), crate::logs::Stream::System).line("the restored server's users were set to the variables: links sign in as before");
         self.audit("template.converged", service, env, None, json!({ "from": from })).await;
         Ok(true)

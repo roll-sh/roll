@@ -39,8 +39,8 @@ use std::sync::Arc;
 pub use apps::Deliveries;
 
 /// The blocker kinds reviews add (an admin can land around these with `bypass`, audited).
-pub const REVIEW_BLOCKERS: [&str; 7] =
-    ["needs_approval", "needs_codeowner", "changes_requested", "unresolved_threads", "review_pending", "review_required", "review"];
+pub const REVIEW_BLOCKERS: [&str; 8] =
+    ["needs_approval", "needs_codeowner", "paths_unknown", "changes_requested", "unresolved_threads", "review_pending", "review_required", "review"];
 
 const MAX_BODY: usize = 64 << 10;
 /// Most suggestions one revision applies.
@@ -51,8 +51,34 @@ const MAX_COMMENT_ONLY_FILES: usize = 200;
 const MAX_COMMENT_ONLY_BYTES: u64 = 1 << 20;
 /// Files a thread can be put on (larger ones can't be mapped across revisions).
 const MAX_THREAD_FILE: u64 = 4 << 20;
-/// How far back a merge base is looked for.
-const MAX_MERGE_BASE_WALK: usize = 5000;
+/// How far back a merge base is looked for: the branch's own commits a walk reads at most
+/// (`Config::merge_base_walk`).
+pub const MAX_MERGE_BASE_WALK: usize = 5000;
+
+/// Where a change's head left the default branch ([`crate::Code::merge_base_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MergeBase {
+    /// The newest commit both have.
+    At(ChangesetId),
+    /// No common history (or no default branch yet): the branch's own commits are all it has.
+    Unrelated,
+    /// The walk passed `Config::merge_base_walk` of the branch's own commits before it found
+    /// either: what the change changes isn't known, and nothing may act as if it were.
+    TooFar,
+}
+
+impl MergeBase {
+    /// The merge base's id, when there's one.
+    pub fn id(self) -> Option<ChangesetId> {
+        match self {
+            MergeBase::At(id) => Some(id),
+            MergeBase::Unrelated | MergeBase::TooFar => None,
+        }
+    }
+}
+
+/// The blocker of a change whose paths aren't known ([`MergeBase::TooFar`]).
+pub(crate) const PATHS_UNKNOWN: &str = "this change is too far from the default branch for roll to know what it changes; merge the default branch into it";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -472,10 +498,10 @@ impl Code {
     /// ancestor, as `git merge-base` and GitHub's three-dot compare take it). A branch that merged
     /// the default branch left it at what it merged, not where it was first cut: a first-parent
     /// walk went back to the cut, and counted everything the default branch did since as the
-    /// branch's (its changed paths, its review, and roll secrets' push check). `None` when they
-    /// share nothing within [`MAX_MERGE_BASE_WALK`] of the branch's own commits.
-    pub fn merge_base(&self, r: &RepoRow, head: &ChangesetId) -> Result<Option<ChangesetId>> {
-        let Some(main) = self.head(r)? else { return Ok(None) };
+    /// branch's (its changed paths, its review, and roll secrets' push check). It walks at most
+    /// `Config::merge_base_walk` of the branch's own commits ([`MergeBase::TooFar`] past that).
+    pub fn merge_base_of(&self, r: &RepoRow, head: &ChangesetId) -> Result<MergeBase> {
+        let Some(main) = self.head(r)? else { return Ok(MergeBase::Unrelated) };
         // Every path back from `head`, stopping at the first commit on each that the default
         // branch has: those are the candidates, the rest are the branch's own.
         let (mut queue, mut seen, mut bases) = (std::collections::VecDeque::from([*head]), std::collections::HashSet::new(), Vec::<(u64, ChangesetId)>::new());
@@ -483,8 +509,8 @@ impl Code {
             if !seen.insert(id) {
                 continue;
             }
-            if seen.len() > MAX_MERGE_BASE_WALK {
-                return Ok(None);
+            if seen.len() > self.config.merge_base_walk {
+                return Ok(MergeBase::TooFar);
             }
             let Some(meta) = self.store.meta(&r.id, &id)? else { continue };
             if self.store.is_ancestor(&r.id, &id, &main)? {
@@ -495,39 +521,58 @@ impl Code {
         }
         // The best is the newest: a commit's descendants all have higher generations, so no other
         // candidate comes after it (ties, a criss-cross, take the smaller id, to be stable).
-        Ok(bases.into_iter().max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1))).map(|(_, id)| id))
+        Ok(match bases.into_iter().max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1))) {
+            Some((_, id)) => MergeBase::At(id),
+            None => MergeBase::Unrelated,
+        })
     }
 
-    /// The paths `head` changes relative to its merge base (everything it adds on a branch
-    /// with no common history).
-    pub(crate) fn changed_paths(&self, r: &RepoRow, mb: Option<&ChangesetId>, head: &ChangesetId) -> Result<Vec<code_store::FileDiff>> {
+    /// [`merge_base_of`](Self::merge_base_of)'s id, for callers that only need one: `None` with no
+    /// common history or past the walk.
+    pub fn merge_base(&self, r: &RepoRow, head: &ChangesetId) -> Result<Option<ChangesetId>> {
+        Ok(self.merge_base_of(r, head)?.id())
+    }
+
+    /// The paths `head` changes relative to its merge base: on a branch with no common history,
+    /// everything its first-parent line adds back to its root (each commit's files relative to its
+    /// first parent, merges' included). `None` when that isn't known: [`MergeBase::TooFar`], or
+    /// an unrelated line longer than the walk (a partial list would hide what the rest changed).
+    pub(crate) fn changed_paths(&self, r: &RepoRow, mb: MergeBase, head: &ChangesetId) -> Result<Option<Vec<code_store::FileDiff>>> {
         Ok(match mb {
-            Some(mb) => self.store.compare(&r.id, mb, head)?,
-            None => {
+            MergeBase::At(mb) => Some(self.store.compare(&r.id, &mb, head)?),
+            MergeBase::TooFar => None,
+            MergeBase::Unrelated => {
                 let mut seen = BTreeMap::new();
                 let mut cur = Some(*head);
-                for _ in 0..MAX_MERGE_BASE_WALK {
+                for _ in 0..self.config.merge_base_walk {
                     let Some(id) = cur else { break };
                     for d in self.store.diff(&r.id, &id)? {
                         seen.entry(d.path.as_str().to_string()).or_insert(d);
                     }
                     cur = self.store.meta(&r.id, &id)?.and_then(|m| m.cs.parents.first().copied());
                 }
-                seen.into_values().collect()
+                if cur.is_some() {
+                    return Ok(None);
+                }
+                Some(seen.into_values().collect())
             }
         })
     }
 
     /// The paths and (`full`) whether the edit is comment-only, cached per merge base and head.
     pub(crate) async fn review_facts(&self, r: &RepoRow, head: &ChangesetId) -> Result<Arc<Facts>> {
-        let mb = self.merge_base(r, head)?;
+        let mb = self.merge_base_of(r, head)?;
         let key = (r.id.clone(), mb, *head);
         if let Some(f) = self.review_facts.get(&key)
             && f.comment_only.is_some()
         {
             return Ok(f);
         }
-        let diffs = self.changed_paths(r, mb.as_ref(), head)?;
+        let Some(diffs) = self.changed_paths(r, mb, head)? else {
+            let facts = Arc::new(Facts::unknown());
+            self.review_facts.put(key, facts.clone());
+            return Ok(facts);
+        };
         let mut comment_only = !diffs.is_empty() && diffs.len() <= MAX_COMMENT_ONLY_FILES;
         for d in &diffs {
             if !comment_only {
@@ -552,7 +597,7 @@ impl Code {
             };
             comment_only = comments::comment_only(d.path.as_str(), &old, &new);
         }
-        let facts = Arc::new(Facts { paths: diffs.iter().map(|d| d.path.as_str().to_string()).collect(), comment_only: Some(comment_only) });
+        let facts = Arc::new(Facts { paths: diffs.iter().map(|d| d.path.as_str().to_string()).collect(), comment_only: Some(comment_only), unknown: false });
         self.review_facts.put(key, facts.clone());
         Ok(facts)
     }
@@ -560,18 +605,21 @@ impl Code {
     /// [`review_facts`](Self::review_facts) without reading files: the cached facts, or just
     /// the paths (comment-only unknown).
     fn review_facts_sync(&self, r: &RepoRow, head: &ChangesetId) -> Result<Arc<Facts>> {
-        let mb = self.merge_base(r, head)?;
+        let mb = self.merge_base_of(r, head)?;
         if let Some(f) = self.review_facts.get(&(r.id.clone(), mb, *head)) {
             return Ok(f);
         }
-        let diffs = self.changed_paths(r, mb.as_ref(), head)?;
-        Ok(Arc::new(Facts { paths: diffs.iter().map(|d| d.path.as_str().to_string()).collect(), comment_only: None }))
+        Ok(Arc::new(match self.changed_paths(r, mb, head)? {
+            Some(diffs) => Facts { paths: diffs.iter().map(|d| d.path.as_str().to_string()).collect(), comment_only: None, unknown: false },
+            None => Facts::unknown(),
+        }))
     }
 
     /// The paths `head` changes since it left the default branch, as reviews read them (roll
-    /// previews' path filters).
-    pub fn change_paths(&self, r: &RepoRow, head: &ChangesetId) -> Result<Vec<String>> {
-        Ok(self.review_facts_sync(r, head)?.paths.clone())
+    /// previews' path filters); `None` when they aren't known ([`MergeBase::TooFar`]).
+    pub fn change_paths(&self, r: &RepoRow, head: &ChangesetId) -> Result<Option<Vec<String>>> {
+        let f = self.review_facts_sync(r, head)?;
+        Ok((!f.unknown).then(|| f.paths.clone()))
     }
 
     // ── status ──
@@ -792,6 +840,14 @@ impl Code {
             })?);
         }
         let id = new_id("rv");
+        // A review given on roll tells whoever opened the change (a host's told its people there).
+        let by = match reviewer.kind {
+            _ if origin.source != "roll" => None,
+            ReviewerKind::User => self.db.owner(&reviewer.name)?.map(|o| o.id),
+            ReviewerKind::Agent => crate::bots::bot_by_handle(self.db.sql(), &r.owner_id, &reviewer.name)?.map(|b| b.id),
+            ReviewerKind::Roll => Some("roll".to_string()),
+            ReviewerKind::App => None,
+        };
         let mut promised = self.db.insert_review(&store::NewReview {
             id: &id,
             change_id: &c.id,
@@ -805,6 +861,7 @@ impl Code {
             external_id: origin.external_id,
             url: input.get("url").and_then(Value::as_str),
             outside: origin.outside,
+            tells_opener: by.as_deref(),
         })?;
         let mut threads = Vec::new();
         for (t, p) in comments.iter().zip(placed) {
@@ -1120,8 +1177,14 @@ impl Code {
 
     /// Ask `reviewer` for a review of the change's current head. A required one adds a
     /// `review_pending` blocker until they review it (or [`finish_review_request`](Self::finish_review_request)).
-    pub fn request_review(&self, r: &RepoRow, c: &Change, reviewer: &Reviewer, required: bool) -> Result<()> {
-        self.db.request_review(&c.id, reviewer, &c.head, required)?;
+    /// A person asked (`by`, an owner id) tells the reviewer when they're a person who reads the repo.
+    pub fn request_review(&self, r: &RepoRow, c: &Change, reviewer: &Reviewer, required: bool, by: Option<&str>) -> Result<()> {
+        let to = match reviewer.kind {
+            ReviewerKind::User => crate::inbox::reader(self, r, &reviewer.name)?,
+            _ => None,
+        };
+        let tell = to.as_deref().map(|to| (to, r.id.as_str(), by.unwrap_or("roll")));
+        self.db.request_review(&c.id, reviewer, &c.head, required, tell)?;
         if reviewer.kind == ReviewerKind::App
             && let Some(app) = reviewer.app.as_deref().and_then(|id| self.db.app(id).ok().flatten())
         {
@@ -1218,7 +1281,7 @@ impl Code {
             }
             if app.required && c.state != ChangeState::Landed {
                 let reviewer = apps::app_reviewer(&app);
-                if let Err(e) = self.db.request_review(&c.id, &reviewer, &c.head, true) {
+                if let Err(e) = self.db.request_review(&c.id, &reviewer, &c.head, true, None) {
                     tracing::warn!(change = %c.id, error = %e, "requesting a review");
                 }
                 self.deliver(r, &app, "review.requested", json!({ "change": c, "required": true }));

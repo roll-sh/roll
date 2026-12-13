@@ -410,7 +410,7 @@ pub struct Forwarded {
 
 fn new_secret() -> String {
     let mut b = [0u8; 32];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     format!("rlw_{}", hex::encode(b))
 }
 
