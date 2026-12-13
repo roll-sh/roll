@@ -13,6 +13,8 @@ import {
   planLimitBilling,
   planLimitText,
   planLimitTransient,
+  sandboxUpdateNote,
+  sandboxUpdateStatus,
   tierNote,
   type PlanLimit,
   type Sandbox,
@@ -86,7 +88,7 @@ export function PlanLimitNote({ limit, className = "text-[11.5px]" }: { limit: P
 /** What the sandbox machines look like on the canvas, as one string: a change reloads the list. */
 export function sandboxSignature(data: AgentsData): string {
   const parts: string[] = [];
-  for (const r of data.machines.values()) if (r.value.sandbox) parts.push(`${r.value.id}:${r.value.sandbox.status}:${r.value.online}`);
+  for (const r of data.machines.values()) if (r.value.sandbox) parts.push(`${r.value.id}:${r.cursor}:${r.value.online}`);
   return parts.sort().join(",");
 }
 
@@ -165,6 +167,8 @@ export function SandboxPanel({ machine, controls = false }: { machine: Machine; 
   const { owner, services, sandboxes } = useAgents();
   const sb = sandboxes?.byMachine.get(machine.id);
   const info = machine.sandbox!;
+  const update = sb && sandboxUpdateNote(sb);
+  const updateStatus = sb && sandboxUpdateStatus(sb);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState(false);
@@ -238,6 +242,19 @@ export function SandboxPanel({ machine, controls = false }: { machine: Machine; 
         <p data-line className="text-[11.5px] text-subtle">Running, but it hasn't connected to roll yet, so it isn't billed. If that takes more than a few minutes, it can't reach this roll server (a network or firewall between them).</p>
       )}
       {asleep && <p data-line className="text-[11.5px] text-subtle">Wakes when an agent needs it. Asleep, {asleepCost ? `it's billed ${asleepCost} for its disk` : "it isn't billed"}.</p>}
+      {updateStatus && status !== "deleting" && (
+        <div className="text-[11.5px] text-muted">
+          <div className="flex items-center justify-between gap-2">
+            <span role="status">{updateStatus}</span>
+            {controls && update && !moving && sb && services && !confirm && (
+              <button type="button" className={small} disabled={busy !== null} onClick={() => act("update", () => services.sandboxes.update(owner, sb.id))}>
+                {busy === "update" ? "Updating…" : "Update"}
+              </button>
+            )}
+          </div>
+          {controls && update && !moving && <p className="mt-1 text-subtle">{update}</p>}
+        </div>
+      )}
       {sb?.plan_limit ? <PlanLimitNote limit={sb.plan_limit} /> : sb?.error && <p data-line className="text-[11.5px] text-danger">{sb.error}</p>}
       {controls && sb && services && status !== "deleting" && (
         <div className="flex flex-wrap items-center gap-1.5 pt-1.5">

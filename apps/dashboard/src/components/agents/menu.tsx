@@ -9,9 +9,10 @@ export interface MenuItem {
   danger?: boolean;
   /** Ask once more before `onSelect` ("Delete" → "Delete thread?"). */
   confirm?: string;
+  line?: string;
   /** A submenu of these in place of `onSelect` ("Connect to…" → each access card). */
   items?: { label: string; hint?: string; /** A second line under it: what it is, or why it's off. */ line?: string; disabled?: boolean; onSelect: () => void }[];
-  /** One quiet line under the submenu's choices, said once for all of them. */
+  /** A quiet line under the submenu's choices or the confirmation. */
   note?: string;
 }
 
@@ -84,9 +85,13 @@ export function Menu({
                 </MenuSub>
               );
             const asking = armed === i.label;
+            const label = asking ? i.confirm : i.label;
+            const line = asking ? i.note : i.line;
             return (
               <Item
                 key={i.label}
+                aria-label={line ? label : undefined}
+                aria-description={line}
                 disabled={i.disabled}
                 variant={i.danger ? "destructive" : "default"}
                 closeOnClick={!i.confirm || asking}
@@ -96,7 +101,12 @@ export function Menu({
                 }}
               >
                 <span className={`grid size-3.5 place-items-center [&>svg]:size-3.5 [&>svg]:stroke-[1.75] ${i.danger ? "" : "text-muted"}`}>{i.icon}</span>
-                {asking ? i.confirm : i.label}
+                {line ? (
+                  <span className="max-w-52 whitespace-normal">
+                    {label}
+                    <span className="block text-[11.5px] leading-snug text-subtle">{line}</span>
+                  </span>
+                ) : label}
               </Item>
             );
           })}

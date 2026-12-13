@@ -23,7 +23,7 @@ function state(over: Partial<SandboxesState> = {}): SandboxesState {
 }
 
 const booting: Machine = machine({ id: "mch_new", name: "scratch", online: false, info: null, sandbox: { local: true, size: "large", tier: "shared", status: "creating" } });
-const sandbox = { id: "sbx_1", name: "scratch", machine: "mch_new", size: LARGE, hourly: LARGE.hourly, status: "creating", desired: "running", stopped_reason: null, error: null, created_at: 0, updated_at: 0, last_active_at: 0, project: null, account: null, plan_limit: null } satisfies Sandbox;
+const sandbox = { id: "sbx_1", name: "scratch", machine: "mch_new", size: LARGE, hourly: LARGE.hourly, status: "creating", desired: "running", stopped_reason: null, error: null, created_at: 0, updated_at: 0, last_active_at: 0, project: null, account: null, update_available: false, image_pending: false, image_failed: false, plan_limit: null } satisfies Sandbox;
 
 describe("AddMachinePaths", () => {
   it("rents the chosen size, and the machine is on the canvas at once", async () => {
