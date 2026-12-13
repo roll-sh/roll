@@ -3963,6 +3963,35 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## Statements bound afresh: the EXPLAIN tree no longer built to count Gathers a shape can't have (2026-12-13, agent 361)
+
+cand/a361-29 (HANDOFF "A statement's Gathers counted without its EXPLAIN tree where its shape has none").
+`paths::parallel::may_gather` answers for a statement that writes and for one row read through a unique
+index before `explain::tree_total_gathers` builds the plan's tree.
+
+Builds: verify (the coordinator's call for this line of work), v15 = the candidate's tree with the base's
+`paths/parallel.rs` and `costs.rs` (origin bdbdc94b59), v16 = the candidate. Lane a (`bench/ptpipe-b.sh`: a
+server on a copy of the probe data, pgbench from the lane's client, perf stat of the server's cgroup around
+each rep), user instructions a statement, a group a server start. The table is 100,000 rows, 12 MB.
+
+| statements | v15, before | v16, after | |
+|---|---|---|---|
+| point selects by primary key, the value in the text, 50 a Query message (`pi-sel50.pgb`, -M simple, 2,000 messages a rep) | 342,095 347,221 341,196 / 342,023 347,379 341,274 | 225,140 225,704 229,745 / 225,086 225,706 229,897 | -34% |
+| TPC-B transactions (BEGIN, three UPDATEs, a SELECT, an INSERT, END), values in the text, 8 a message (`pi-tpcb8.pgb`, 400 messages a rep) | 217,367 217,027 217,343 / 217,409 216,995 216,999 | 180,345 179,917 180,197 / 180,326 179,966 180,177 | -17% |
+| one point select a message whose text the templates refuse (an exponent literal: `... WHERE aid = N AND 1e0 > 0`, `pi-fresh.pgb`, 10,000 a rep, six reps) | 424,530 417,302 409,022 394,595 393,669 390,003 / 445,837 410,304 404,405 394,298 390,798 388,998 | 311,155 294,241 284,073 278,634 270,150 272,426 / 365,054 293,271 284,310 277,295 269,554 269,165 | -31% at the last three reps |
+| one point select a message, templated, its plan kept (`pi-sel.pgb`, 10,000 a rep; the first rep of a start warms up) | 60,460 60,631 59,820 / 61,027 60,747 61,232 | 60,669 59,919 60,116 / 59,870 59,896 59,506 | level |
+| the same point select in extended-protocol pipelines of 50 (`bench/ptpipe-ext.sh`) | 53,068 53,065 53,066 53,067 / 52,949 52,950 52,950 52,950 52,950 | 53,036 53,038 53,036 53,036 53,034 / 53,035 53,035 53,035 53,037 53,035 | level |
+
+The refused text's figures fall rep by rep in both builds: its parse trees are kept by text, and a rep's
+10,000 random keys repeat more of the earlier reps'. The one-a-message figures carry the round trips'
+wakeups (a spread of 2%); the pipelines read to the instruction, and their two levels a start (52,950 and
+53,035 to 53,067) are in both builds' ranges.
+
+Where the 342,000 went, from the profile the change was sized on (perf record, instructions:u, LBR call
+graphs, 400 messages of 50 fresh point selects on the build before): parsing the string 16%, binding and
+planning 30%, `parallel_part::start` 36% (`explain::tree_total_gathers` 35%), running 9%. The change takes
+the third out; the first two are the next candidate's.
+
 ## A WITH query's reference count: what looking at every node costs a statement (2026-12-13, agent 361)
 
 cand/a361-28 (HANDOFF "References found wherever they stand"): `binder/select.rs` `count_cte_refs` runs once

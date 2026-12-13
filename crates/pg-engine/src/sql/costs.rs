@@ -2731,7 +2731,7 @@ fn timestamp_series_rows(args: &[Expr]) -> Option<f64> {
     Some(((finish - start + step) / step).floor().max(0.0))
 }
 
-const RANDOM_PAGE_COST: f64 = 4.0;
+pub(crate) const RANDOM_PAGE_COST: f64 = 4.0;
 const CPU_INDEX_TUPLE_COST: f64 = 0.005;
 /// effective_cache_size (4GB), in pages.
 const EFFECTIVE_CACHE_SIZE: f64 = 524288.0;
