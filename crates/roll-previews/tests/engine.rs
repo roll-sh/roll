@@ -4085,6 +4085,36 @@ async fn a_flows_run_on_roll_apps_runs_in_a_view_on_copies_and_deletes_both() {
     assert!(!e.pg.branches.lock().iter().any(|b| b.ends_with("-f")), "its copies are gone: {:?}", e.pg.branches.lock());
 }
 
+/// A push that deploys while a flows' view starts never sends the run onto the preview's own
+/// data: the view is asked of the deployment read when it was made, whatever the environment
+/// serves by the time it's ready, and one roll apps already has of another (its 409) fails the
+/// run, tried again later, never run on what the preview serves.
+#[tokio::test]
+async fn a_deploy_while_a_flows_view_starts_never_runs_its_flows_on_the_previews_own_data() {
+    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let (id, live, found) = flow_on_runtime(&e, "chg_dv").await;
+    e.apps.runtime.store(false, Ordering::SeqCst);
+    e.apps.has_views.store(true, Ordering::SeqCst);
+    // The fake's environment deploys after every read of what it serves.
+    e.code.edit("chg_dv", |c| c.head = "cs_dv2".into());
+    passes_until(&e, "the flow replayed", || shot_at(&e, &id, "cs_dv2")).await;
+    let run = e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
+    assert!(run.on_copy && run.own_data.is_none(), "{run:?}");
+    assert_eq!(*found.lock(), vec![vec!["seed".to_string()]], "it ran in the view, on the copy");
+    // roll apps has the view of another deployment: the run (a new flow's, so the flows run
+    // again) fails and is tried again.
+    e.apps.views_taken.store(true, Ordering::SeqCst);
+    let session = keep_checkout_session(&e, &id);
+    e.engine.make_flow(&e.project, &id, "checkout-again", roll_previews::engine::flows::FlowSource::Session(session), "ada").await.unwrap();
+    e.code.edit("chg_dv", |c| c.head = "cs_dv3".into());
+    let said = || e.engine.store.activity(&id).unwrap().into_iter().map(|a| a.message).collect::<Vec<String>>();
+    passes_until(&e, "the view refused", || said().iter().any(|m| m.contains("of another deployment"))).await;
+    let said = said();
+    assert!(said.iter().any(|m| m.starts_with("couldn't take a screenshot of") && m.contains("roll apps has its view flows-0 of another deployment")), "{said:?}");
+    assert!(!said.iter().any(|m| m.starts_with("its flows ran on the preview's own data")), "{said:?}");
+    assert_eq!(e.pg.rows.lock().get(&live).cloned(), Some(vec!["seed".to_string()]), "nothing reached what the preview serves");
+}
+
 /// A roll apps with views whose node holding the service predates them (its hop answers 404):
 /// the view made is deleted again, and the run goes on on the preview's own data, saying which
 /// node and why, never the view's copies taken for the live instance.

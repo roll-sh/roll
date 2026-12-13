@@ -2859,7 +2859,7 @@ impl Store {
             if let Source::Repo { repo, .. } = &source {
                 named.push(format!("its source, the roll code repo {repo} (it deploys with roll up until it's given one)"));
                 dropped.push("its source, a roll code repo of its old owner's (it deploys with roll up until it's given one)".to_string());
-                source = Source::Upload;
+                source = Source::Upload { function: false };
                 c.execute("UPDATE services SET source = ? WHERE id = ?", params![to_json(&source), service])?;
             }
 
@@ -4238,6 +4238,16 @@ impl Store {
     pub fn clear_source(&self, id: &str) -> Result<()> {
         self.execute("UPDATE deployments SET source_key = NULL WHERE id = ?", [id])?;
         Ok(())
+    }
+
+    /// An environment's newest deployment with a tree's bundle, kept or still to build:
+    /// `(deployment, key)` (a function's files, `crate::function`).
+    pub fn newest_bundle(&self, service: &str, env: &str) -> Result<Option<(String, String)>> {
+        Ok(self.db.query_row(
+            "SELECT id, COALESCE(source_key, upload) FROM deployments WHERE service = ? AND env = ? AND pruned_at IS NULL AND (source_key IS NOT NULL OR upload LIKE '%.tgz') ORDER BY created_at DESC LIMIT 1",
+            [service, env],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?)
     }
 
     pub fn deployment_source(&self, id: &str) -> Result<Option<String>> {

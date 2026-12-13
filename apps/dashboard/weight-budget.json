@@ -8,8 +8,8 @@
     "why": "the dashboard's first page: 884 KiB on 2026-12-09 (#2199); 922 on 2026-12-11 with the sidebar's Inbox row and its unread count (#2469), which every page shows"
   },
   "repo": {
-    "kib": 630,
-    "why": "a repository's page, public: 604 KiB on 2026-12-10, after the owner's Repositories tab (its Base UI filters) left it (314 \u2192 260 KiB compressed)"
+    "kib": 631,
+    "why": "a repository's page, public: 604 KiB on 2026-12-10, after the owner's Repositories tab (its Base UI filters) left it (314 \u2192 260 KiB compressed); 631 on 2026-12-13 (#2571): main sat at 630.49 KiB, and #2571 added 8 bytes of chunk-name churn there (645,624 to 645,632 bytes, the same chunks under new hashes), past the rounding edge"
   },
   "change": {
     "kib": 1120,

@@ -253,6 +253,7 @@ GET /v1/code/inbox/count                                                        
 POST /v1/code/inbox/read                                                        a person marking their own inbox read, in the dashboard
 POST /v1/code/inbox/done                                                        a person marking their own inbox done, in the dashboard
 POST /v1/code/inbox/unread                                                      a person marking rows of their own inbox unread, in the dashboard
+POST /v1/code/inbox/undone                                                      a person undoing Done on rows of their own inbox, in the dashboard
 GET /v1/code/changes/{id}/mute                                                  whether a person muted it, read by the dashboard
 PUT /v1/code/changes/{id}/mute                                                  a person muting a thread of their own inbox, in the dashboard
 DELETE /v1/code/changes/{id}/mute                                               a person unmuting a thread of their own inbox, in the dashboard

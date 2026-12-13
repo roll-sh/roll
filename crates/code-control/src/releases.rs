@@ -487,6 +487,13 @@ async fn remove(State(code): S, caller: Caller, Path((owner, repo, id)): Path<(S
 pub const MAX_ASSET: u64 = 2 << 30;
 /// The most files one release holds.
 const MAX_ASSETS: i64 = 100;
+/// The most bytes of release files one repo holds, all its releases together.
+pub const MAX_REPO_ASSET_BYTES: i64 = 10 << 30;
+
+/// Where a repo's release files live in object storage: theirs alone (keys carry roll's own ids).
+pub(crate) fn assets_prefix(repo: &str) -> String {
+    format!("code/release-assets/{repo}/")
+}
 const TOO_BIG: &str = "over a release asset's limit";
 
 /// A file name a release may hold: 1–255 characters, no `/`, `\`, NUL or control character, not
@@ -511,6 +518,7 @@ fn visible(code: &Code, caller: &Caller, r: &crate::model::RepoRow, id: &str) ->
 async fn upload_asset(
     State(code): S,
     caller: Caller,
+    parts: axum::http::request::Parts,
     Path((owner, repo, id)): Path<(String, String, String)>,
     Query(q): Query<AssetName>,
     headers: axum::http::HeaderMap,
@@ -534,6 +542,15 @@ async fn upload_asset(
     if count >= MAX_ASSETS {
         return Err(Error::Coded(422, "too_many_assets", format!("a release holds at most {MAX_ASSETS} files")));
     }
+    let held: i64 = code.db.sql().query_row("SELECT COALESCE(SUM(size), 0) FROM release_assets WHERE repo_id = ?", params![r.id], |a| a.get(0))?;
+    if held >= MAX_REPO_ASSET_BYTES {
+        return Err(repo_full());
+    }
+    // One of the caller's stream slots while the bytes come (the event streams' and archives' limits).
+    let _slot = match code.stream_permit(crate::api::stream_key(&code, &caller, &parts)) {
+        Ok(p) => p,
+        Err(resp) => return Err(Error::Coded(429, "too_many_streams", resp_text(*resp).await)),
+    };
     let content_type = headers
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -541,7 +558,7 @@ async fn upload_asset(
         .unwrap_or("application/octet-stream")
         .to_string();
     let asset = new_id("ras");
-    let key = format!("code/release-assets/{}/{asset}", r.id);
+    let key = format!("{}{asset}", assets_prefix(&r.id));
     // Counted as it streams: past the limit the upload stops, never buffers the rest.
     let mut seen = 0u64;
     let counted = futures::StreamExt::map(body.into_data_stream(), move |chunk| {
@@ -570,6 +587,18 @@ async fn upload_asset(
         if one_in(c, &r.id, &x.id)?.is_none() {
             return Ok::<_, Error>(false);
         }
+        // The limits again, as they stand now: uploads at once each passed the first look.
+        let (count, held): (i64, i64) = c.query_row(
+            "SELECT (SELECT COUNT(*) FROM release_assets WHERE release_id = ?), (SELECT COALESCE(SUM(size), 0) FROM release_assets WHERE repo_id = ?)",
+            params![x.id, r.id],
+            |a| Ok((a.get(0)?, a.get(1)?)),
+        )?;
+        if count >= MAX_ASSETS {
+            return Err(Error::Coded(422, "too_many_assets", format!("a release holds at most {MAX_ASSETS} files")));
+        }
+        if held + size as i64 > MAX_REPO_ASSET_BYTES {
+            return Err(repo_full());
+        }
         Ok(c.execute(
             "INSERT INTO release_assets (id, release_id, repo_id, name, size, content_type, object_key, uploaded_by, created_ms) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
@@ -582,6 +611,16 @@ async fn upload_asset(
         return Err(Error::Coded(409, "asset_exists", format!("{} has a file named {name}, or is gone", x.tag)));
     }
     Ok((StatusCode::CREATED, Json(json!({ "id": asset, "name": name, "size": size, "content_type": content_type, "downloads": 0, "created_at": now / 1000 }))))
+}
+
+fn repo_full() -> Error {
+    Error::Coded(413, "repo_assets_full", format!("a repo's release files are at most {} GiB together", MAX_REPO_ASSET_BYTES >> 30))
+}
+
+/// A refusal's words (a 429's JSON `error`), for a coded error of our own.
+async fn resp_text(resp: axum::response::Response) -> String {
+    let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap_or_default();
+    serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| v["error"].as_str().map(str::to_string)).unwrap_or_else(|| "too many streams open; try again shortly".into())
 }
 
 /// `GET /releases/{id}/assets/{asset}`: the file, streamed (a download: `Content-Disposition`).
@@ -606,7 +645,9 @@ async fn download_asset(State(code): S, caller: Caller, Path((owner, repo, id, a
     h.insert(axum::http::header::CONTENT_LENGTH, axum::http::HeaderValue::from(size));
     // The name as given, quotes and odd characters dashed in the header's plain form.
     let plain: String = name.chars().map(|c| if c.is_ascii_graphic() && c != '"' && c != '\\' || c == ' ' { c } else { '-' }).collect();
-    if let Ok(v) = axum::http::HeaderValue::from_str(&format!("attachment; filename=\"{plain}\"")) {
+    // The name itself too, percent-encoded (RFC 6266's `filename*`): a browser shows `发布说明.pdf`.
+    let utf8: String = name.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    if let Ok(v) = axum::http::HeaderValue::from_str(&format!("attachment; filename=\"{plain}\"; filename*=UTF-8''{utf8}")) {
         h.insert(axum::http::header::CONTENT_DISPOSITION, v);
     }
     Ok(res)

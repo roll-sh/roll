@@ -6,7 +6,7 @@ import { StarButton } from "@/components/repo/star";
 import { feedHref, gained, WINDOW_LABEL, WINDOW_WORDS, WINDOWS, type FeedView, type Trending, type TrendingPeople, type TrendingRepo } from "@/lib/feed-api";
 import { languageColor } from "@/lib/language-colors";
 import { mainLanguage } from "@/lib/owner-page";
-import { formatCount } from "@/lib/redis-api";
+import { formatCount } from "@/lib/format-count";
 import { Faces, PersonRow, RepoFacts } from "./shared";
 
 const PILL = "flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-[12.5px] outline-none transition-colors duration-150 focus-visible:bg-fg/[0.06] focus-visible:text-fg";

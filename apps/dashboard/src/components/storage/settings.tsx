@@ -1,6 +1,6 @@
 import { Lock, Plus, Trash2, X } from "lucide-react";
 import { useId, useState } from "react";
-import { formatCount } from "@/lib/redis-api";
+import { formatCount } from "@/lib/format-count";
 import { formatBytes } from "@/lib/roll-api";
 import {
   bucketTagsError,
