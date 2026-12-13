@@ -212,7 +212,7 @@ function InboxLink({ active }: { active: boolean }) {
  * It stays current on every view of the agents page.
  */
 function AgentsLink({ open }: { open: boolean }) {
-  const search = useLocation({ select: (l) => l.searchStr });
+  const search = useLocation({ select: (l) => l.searchStr ?? "" });
   const data = useAgents();
   const live = data ? liveThreads(data) : [];
   const waiting = live.filter((t) => t.status === "waiting").length;
