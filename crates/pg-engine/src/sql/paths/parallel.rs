@@ -160,8 +160,8 @@ pub fn may_gather(plan: &Plan, rels: &[(u32, crate::txn::locks::LockMode)], ctx:
 /// Merge costs at least parallel_setup_cost, so a plan whose every node costs less serially
 /// has none (`explain::tree_total_gathers`' serial bound, which builds the serial tree to
 /// know); here the node costs are bounded from the shape: the index's and the heap's page
-/// (random_page_cost each, taken four times over), the descent and the row's CPU, and the
-/// expressions' own cost (`costs::qual_cost`) for the one row. The point selects and
+/// (a random page each, taken four times over), the descent and the row's CPU, and the
+/// expressions' own cost (`costs::qual_cost`, taken four times over) for the one row. The point selects and
 /// single-row lookups a statement bound afresh would otherwise build its EXPLAIN tree for.
 fn serial_by_shape(plan: &Plan, cfg: &ParCfg, ctx: &ExecCtx) -> bool {
     fn cheap(e: &Expr, cost: &mut f64) -> bool {
@@ -211,8 +211,11 @@ fn serial_by_shape(plan: &Plan, cfg: &ParCfg, ctx: &ExecCtx) -> bool {
     {
         return false;
     }
+    // (A page at the dearest of what any costing charges for one: the settings the planner's
+    // paths read, and the constants the EXPLAIN tree's index costing has, `costs::index_scan_cost`.)
     let g = Gucs::read(ctx);
-    let pages = 4.0 * g.random_page_cost.max(g.seq_page_cost);
+    let page = g.random_page_cost.max(g.seq_page_cost).max(costs::RANDOM_PAGE_COST).max(costs::SEQ_PAGE_COST);
+    let pages = 4.0 * page;
     let bound = pages + 2.0 + 4.0 * exprs;
     let serial = bound * 1.02 < cfg.setup_cost;
     // (Checked builds: the tree with partial paths considered has no Gather.)
