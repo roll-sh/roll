@@ -144,7 +144,7 @@ impl EnvFile {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let mut b = [0u8; 12];
-        getrandom::fill(&mut b).expect("system randomness");
+        roll_crypto::random(&mut b);
         let path = std::env::temp_dir().join(format!("roll-sandbox-{}.env", hex::encode(b)));
         let mut text = String::new();
         for (k, v) in env {

@@ -639,7 +639,7 @@ fn random_label(n: usize) -> String {
     let mut out = String::with_capacity(n);
     while out.len() < n {
         let mut b = [0u8; 16];
-        getrandom::fill(&mut b).expect("system randomness");
+        roll_crypto::random(&mut b);
         // 234 = 26 × 9: no letter is likelier than another.
         out.extend(b.iter().filter(|&&x| x < 234).map(|&x| (b'a' + x % 26) as char).take(n - out.len()));
     }

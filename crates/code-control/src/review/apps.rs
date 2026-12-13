@@ -91,13 +91,13 @@ pub(crate) fn app_reviewer(a: &AppRow) -> Reviewer {
 
 fn new_secret() -> String {
     let mut b = [0u8; 32];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     format!("rls_{}", hex::encode(b))
 }
 
 fn new_app_token() -> String {
     let mut b = [0u8; 24];
-    getrandom::fill(&mut b).expect("system randomness");
+    roll_crypto::random(&mut b);
     format!("rla_{}", hex::encode(b))
 }
 
