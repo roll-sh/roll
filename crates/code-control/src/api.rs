@@ -862,8 +862,12 @@ async fn compare(
     Q(q): Q<FormatQuery>,
 ) -> Result<Response> {
     let r = code.readable(&caller, &owner, &repo)?;
-    let (base, head) = spec.split_once("...").ok_or_else(|| Error::Invalid("compare takes base...head".into()))?;
-    let mut v = code.compare_view(&r, base, head).await?;
+    // `base...head`: from where head left base (git diff's and GitHub's); `base..head`: tree to tree.
+    let (base, head, three) = match spec.split_once("...") {
+        Some((b, h)) => (b, h, true),
+        None => spec.split_once("..").map(|(b, h)| (b, h, false)).ok_or_else(|| Error::Invalid("compare takes base...head or base..head".into()))?,
+    };
+    let mut v = code.compare_view(&r, base, head, three).await?;
     // A fork's head: its patches and its own changesets' messages are its author's (MCP's lockdown).
     // Either side: a fork's head, or a fork's revision as the base (its lines come back removed).
     let (to, from) = (v["head"].as_str().map(str::to_string), v["base"].as_str().map(str::to_string));
