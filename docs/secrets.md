@@ -918,6 +918,7 @@ machine credential.
 
 Tests: `crates/roll-cli/tests/secrets.rs` (`the_local_agent_answers_only_requests_that_carry_its_token`,
 with a change through the digest, `a_revoked_logins_local_agent_answers_a_refusal_within_one_poll`,
+`the_local_agent_answers_through_an_outage_from_memory_then_from_its_fallback`,
 `the_local_agent_on_a_gce_vm_logs_in_with_the_metadata_servers_identity_token`,
 `a_bootstrap_token_becomes_a_machine_credential_kept_on_disk_and_replaced_at_half_life`); the
 identity login's renewal is `relogin_tests` in `crates/roll-cli/src/secrets.rs`, which the agent
@@ -5550,6 +5551,12 @@ exist) never falls back, and neither does a file older than `--fallback-max-age`
   folder's); `--fallback` or `ROLL_FALLBACK` names another, and `roll run --no-fallback` uses none
   for one run.
 - `roll secrets agent --fallback FILE` keeps one too ("A local agent").
+
+Tests: `roll_run_injects_an_environments_secrets_and_refuses_unresolved_references` (a fallback
+under `ROLL_FALLBACK_KEY`, with env files) and
+`a_logins_fallback_outlives_its_access_token_and_setup_remembers_it` (`roll login`'s secret through
+an ended access token, the setup's fallback, `--no-fallback`) in `crates/roll-cli/tests/secrets.rs`;
+the file's format is `fallback.rs`'s unit test.
 
 ### The shell
 
