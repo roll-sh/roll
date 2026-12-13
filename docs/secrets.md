@@ -1243,14 +1243,26 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
     the operator and admins: `"all"` once the catalog's pass is done and every cluster (deleted
     ones kept for restoring too) has a record that counts, with every value opened.
 
-  Other products reseal only what they write again: the edge's certificates at renewal,
-  roll-access's audit chain head at its next row, its digest and MCP Events keys at their
-  scheduled rotation (90 days); the rest (roll-access's audit sinks, MCP Events' webhooks and the
-  MCP gateway's upstream credentials, previews' variables) stay sealed with the previous key until
-  they're set again. So keep `ROLL_SECRET_KEY_PREVIOUS` set after roll secrets, apps, accounts,
-  code and search report `"resealed": all`: drop it only once each of those was written again, or when losing what wasn't is the point,
-  as after a leak. One-click unsubscribe links in mail sent before the rotation are signed, not
-  sealed: they stop working when the previous key goes (each new mail carries a new one).
+  - **roll previews** (`crates/roll-previews/src/store/reseal.rs`, previews' leader; docs/previews.md,
+    "Credentials at rest"): rules' pasted values, previews' variables, the screenshot links' key,
+    the credentials branches' products handed out (live, at earlier pushes and at restore points),
+    replays' writes and assets, notes, kept sessions and flows' typed values, in pages bounded by
+    bytes as well as rows (`Column::bytes`: a recording is up to 2 MiB). `GET /v1/previews/health`'s
+    `reseal`, to the operator and admins.
+
+  - **roll-access** (`crates/roll-access/src/reseal.rs`, every node): audit sinks' secrets and
+    headers, MCP Events' webhook secrets, MCP tasks' results and the MCP gateway's upstream
+    credentials. `GET /v1/access/checkup`'s `reseal`, to whoever sees every token.
+
+  What isn't swept is written again on its own, or made again: the edge's certificates at renewal
+  (one no key opens counts as missing, and is issued again), roll-access's audit chain head at its
+  next row, and its digest and MCP Events signing keys at their scheduled rotation (90 days; made
+  again at the next signing if no key opens them). So once roll secrets, apps, accounts, code,
+  search, previews and roll-access all report `"resealed": "all"` with the new key's id, and the
+  edge's log says `edge: reseal` with nothing unopened, drop `ROLL_SECRET_KEY_PREVIOUS`. Nothing
+  roll keeps is then left that only the old key opens. One-click unsubscribe links in mail sent
+  before the rotation are signed, not sealed: they stop working when the previous key goes (each
+  new mail carries a new one).
 - **A wrong key serves nothing.** A deployment key that opens none of the store's data keys (a
   typo, or a rotation without `ROLL_SECRET_KEY_PREVIOUS`) is refused at start: every roll secrets
   route answers 503 `wrong_key` saying so, and no digest or issuer key is made under it. Restart
@@ -1269,8 +1281,8 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
      `ROLL_SECRET_KEY_NEXT`; restart them one by one. A node already moved seals with the new key,
      which the nodes not yet moved open as their next key; they seal with the old one, which the
      moved nodes open as their previous key. Audit heads MACed on either side check on both.
-  3. Once the last node restarted, wait for roll apps', accounts' and code's `"resealed": "all"`
-     (about 5 minutes after the last node on the old key stopped, then a pass), then drop
+  3. Once the last node restarted, wait for every product's `"resealed": "all"` (about 5 minutes
+     after the last node on the old key stopped, then a pass), then drop
      `ROLL_SECRET_KEY_PREVIOUS` as "Key rotation" says.
 
   With a key service, `_KMS_NEXT` (`_GCP_KMS_NEXT`, …) holds the next key wrapped. A sealed start
