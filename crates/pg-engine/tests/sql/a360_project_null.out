@@ -1,0 +1,138 @@
+> CREATE TABLE a360_pn (id int PRIMARY KEY, k int, v text, w int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_pn SELECT i, i % 7, 'v' || (i % 13), i % 5 FROM generate_series(1, 3000) i
+-- INSERT 0 3000
+
+> CREATE TABLE a360_pn1 (id int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_pn1 SELECT i FROM generate_series(1, 50) i
+-- INSERT 0 50
+
+> VACUUM ANALYZE a360_pn
+-- VACUUM
+
+> ANALYZE a360_pn1
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SELECT k, NULL AS n, id FROM a360_pn WHERE id <= 6
+k:int4 | n:text | id:int4
+1 | NULL | 1
+2 | NULL | 2
+3 | NULL | 3
+4 | NULL | 4
+5 | NULL | 5
+6 | NULL | 6
+-- SELECT 6
+
+> SELECT NULL::int AS n, v, id, NULL::text AS t FROM a360_pn WHERE id <= 6
+n:int4 | v:text | id:int4 | t:text
+NULL | v1 | 1 | NULL
+NULL | v2 | 2 | NULL
+NULL | v3 | 3 | NULL
+NULL | v4 | 4 | NULL
+NULL | v5 | 5 | NULL
+NULL | v6 | 6 | NULL
+-- SELECT 6
+
+> SELECT count(*), count(n), count(t), md5(string_agg(v || ':' || id, ',' ORDER BY id))
+> FROM (SELECT NULL::int AS n, v, id, NULL::text AS t FROM a360_pn) s
+count:int8 | count:int8 | count:int8 | md5:text
+3000 | 0 | 0 | 5558a41563cf39f7fcc82843a36c4d88
+-- SELECT 1
+
+> SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) r, NULL::int AS n FROM a360_pn ORDER BY r, id LIMIT 8
+id:int4 | r:int8 | n:int4
+1 | 1 | NULL
+2 | 1 | NULL
+3 | 1 | NULL
+4 | 1 | NULL
+5 | 1 | NULL
+6 | 1 | NULL
+7 | 1 | NULL
+8 | 2 | NULL
+-- SELECT 8
+
+> SELECT NULL AS n, row_number() OVER (PARTITION BY k ORDER BY id) r, k, id FROM a360_pn ORDER BY r, id LIMIT 8
+n:text | r:int8 | k:int4 | id:int4
+NULL | 1 | 1 | 1
+NULL | 1 | 2 | 2
+NULL | 1 | 3 | 3
+NULL | 1 | 4 | 4
+NULL | 1 | 5 | 5
+NULL | 1 | 6 | 6
+NULL | 1 | 0 | 7
+NULL | 2 | 1 | 8
+-- SELECT 8
+
+> SET work_mem = '64kB'
+-- SET
+
+> SELECT id, NULL::bigint AS n, row_number() OVER (PARTITION BY k ORDER BY id) r FROM a360_pn ORDER BY r, id OFFSET 2994
+id:int4 | n:int8 | r:int8
+2995 | NULL | 428
+2996 | NULL | 428
+2997 | NULL | 429
+2998 | NULL | 429
+2999 | NULL | 429
+3000 | NULL | 429
+-- SELECT 6
+
+> SELECT count(*), count(n), md5(string_agg(id || ':' || r, ',' ORDER BY r, id))
+> FROM (SELECT id, NULL::bigint AS n, row_number() OVER (PARTITION BY k ORDER BY id) r FROM a360_pn ORDER BY r, id OFFSET 0) s
+count:int8 | count:int8 | md5:text
+3000 | 0 | 79646ced3daea20a4e4e97d6aebcfc79
+-- SELECT 1
+
+> RESET work_mem
+-- RESET
+
+> SELECT b.id, NULL AS n, a.v FROM a360_pn a JOIN a360_pn1 b ON b.id = a.id ORDER BY b.id LIMIT 6
+id:int4 | n:text | v:text
+1 | NULL | v1
+2 | NULL | v2
+3 | NULL | v3
+4 | NULL | v4
+5 | NULL | v5
+6 | NULL | v6
+-- SELECT 6
+
+> WITH c AS MATERIALIZED (SELECT id, k, v, w FROM a360_pn WHERE id <= 40)
+> SELECT v, NULL::int AS n, id FROM c ORDER BY id LIMIT 6
+v:text | n:int4 | id:int4
+v1 | NULL | 1
+v2 | NULL | 2
+v3 | NULL | 3
+v4 | NULL | 4
+v5 | NULL | 5
+v6 | NULL | 6
+-- SELECT 6
+
+> SELECT w, NULL::text AS t, id FROM (SELECT id, k, v, w FROM a360_pn ORDER BY k, id DESC LIMIT 100) s ORDER BY id LIMIT 6
+w:int4 | t:text | id:int4
+3 | NULL | 2303
+0 | NULL | 2310
+2 | NULL | 2317
+4 | NULL | 2324
+1 | NULL | 2331
+3 | NULL | 2338
+-- SELECT 6
+
+> SELECT id, NULL AS a, NULL::int AS b FROM a360_pn1 WHERE id <= 4
+id:int4 | a:text | b:int4
+1 | NULL | NULL
+2 | NULL | NULL
+3 | NULL | NULL
+4 | NULL | NULL
+-- SELECT 4
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> DROP TABLE a360_pn, a360_pn1
+-- DROP TABLE
+
