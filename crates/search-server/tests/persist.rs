@@ -520,6 +520,85 @@ async fn large_segments_open_while_downloading() {
     wake_while_downloading("progressive", objects, docs, want).await;
 }
 
+/// A shard whose merges fall behind reports its indexing throttle as Elasticsearch 9.5.5 does:
+/// `indexing.is_throttled` on the shard and on every total it is part of (its index, `_all`,
+/// the node), and `throttle_time_in_millis` counting the time the throttle has been on, writes
+/// or not. When the merges catch up the flag clears and the time stays where it stopped, also
+/// across an unload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_throttled_shard_reports_its_indexing_throttle() {
+    let objects = search_store::test_objects("server-throttle");
+    let store = open_store(objects, "n1", &cache_dir("throttle"), false).await;
+    let n = node_on(&store, NodeConfig::default());
+    // No shard gets a merge thread: every merge the policy picks stays queued.
+    let merges = n.merge_budget().hold_own_threads();
+    ok(&n, "c1", "PUT", "/logs", r#"{"settings":{"number_of_shards":2,"refresh_interval":"-1"}}"#).await;
+    ok(&n, "c1", "PUT", "/quiet/_doc/1?refresh=true", r#"{"msg":"m"}"#).await;
+    let stats = |path: &'static str| {
+        let n = n.clone();
+        async move { ok(&n, "c1", "GET", path, "").await }
+    };
+    let throttle = |v: &serde_json::Value| (v["indexing"]["is_throttled"].as_bool().unwrap(), v["indexing"]["throttle_time_in_millis"].as_u64().unwrap());
+    let shards = |v: &serde_json::Value| -> Vec<(bool, u64)> { (0..2).map(|s| throttle(&v["indices"]["logs"]["shards"][s.to_string()][0])).collect() };
+    // Segments pile up on one shard (one routing value) until more merges are queued than
+    // `max_merge_count`.
+    let mut bulks = 0u64;
+    while !throttle(&stats("/logs/_stats/indexing").await["_all"]["total"]).0 {
+        assert!(bulks < 2000, "{bulks} refreshed bulks on a shard that merges nothing never throttled it");
+        ok(&n, "c1", "POST", "/logs/_bulk?refresh=true&routing=r", &format!("{{\"index\":{{}}}}\n{{\"msg\":\"m{bulks}\"}}\n")).await;
+        bulks += 1;
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let v = stats("/_stats/indexing?level=shards").await;
+    let by_shard = shards(&v);
+    let (on, off): (Vec<(bool, u64)>, Vec<(bool, u64)>) = by_shard.iter().partition(|s| s.0);
+    assert_eq!((on.len(), &off[..]), (1, &[(false, 0)][..]), "one shard throttled, the one nobody wrote to not: {by_shard:?}");
+    let t1 = on[0].1;
+    assert!(t1 >= 30, "throttled for 30 ms at least: {by_shard:?}");
+    // Totals: throttled when any shard is, with its time (each block reads the clock itself).
+    for block in [&v["indices"]["logs"]["primaries"], &v["indices"]["logs"]["total"], &v["_all"]["primaries"], &v["_all"]["total"]] {
+        let (throttled, time) = throttle(block);
+        assert!(throttled && time >= 30, "{block}");
+    }
+    assert_eq!(throttle(&v["indices"]["quiet"]["total"]), (false, 0));
+    let nodes = stats("/_nodes/stats/indices/indexing?level=indices").await;
+    let node = nodes["nodes"].as_object().unwrap().values().next().unwrap();
+    assert!(throttle(&node["indices"]).0 && throttle(&node["indices"]["indices"]["logs"]).0, "{node}");
+    assert_eq!(throttle(&node["indices"]["indices"]["quiet"]), (false, 0));
+    // The time is the throttle's, not the writes': it grows with nobody writing, and a write
+    // still lands (one at a time).
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let t2 = throttle(&stats("/logs/_stats/indexing").await["_all"]["total"]).1;
+    assert!(t2 >= t1 + 30, "{t1} then {t2}");
+    ok(&n, "c1", "PUT", "/logs/_doc/late?routing=r&refresh=true", r#"{"msg":"late"}"#).await;
+
+    // The merges run: the throttle ends, and the time stops where it was.
+    drop(merges);
+    let t = Instant::now();
+    let after = loop {
+        let v = stats("/logs/_stats/indexing,merge?level=shards").await;
+        if !throttle(&v["_all"]["total"]).0 && v["_all"]["total"]["merges"]["current"] == 0 {
+            break v;
+        }
+        assert!(t.elapsed() < Duration::from_secs(120), "still throttled with its merges free to run: {v}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let t3 = throttle(&after["_all"]["total"]).1;
+    assert!(t3 >= t2, "{after}");
+    // The clock stopped: every total is the sum of its shards' times.
+    assert_eq!(shards(&after).iter().fold((false, 0), |a, s| (a.0 | s.0, a.1 + s.1)), (false, t3), "{after}");
+    for block in [&after["indices"]["logs"]["primaries"], &after["indices"]["logs"]["total"], &after["_all"]["primaries"]] {
+        assert_eq!(throttle(block), (false, t3), "{after}");
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(throttle(&stats("/logs/_stats/indexing").await["indices"]["logs"]["total"]), (false, t3));
+    // A wake doesn't reset it, as the shard's other indexing counters.
+    assert!(n.unload("c1").await);
+    assert_eq!(throttle(&stats("/logs/_stats/indexing").await["_all"]["total"]), (false, t3));
+    assert_eq!(count(&ok(&n, "c1", "GET", "/logs/_count", "").await), bulks + 1);
+    n.shutdown(Duration::from_secs(10)).await.unwrap();
+}
+
 async fn ok_usage(store: &search_store::Store) -> u64 {
     store.cluster_usage("c1").await.unwrap().segment_bytes
 }

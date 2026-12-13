@@ -350,7 +350,7 @@ fn async_result_entry(doc: &crate::json::Value) -> Option<crate::xpack::async_re
 /// start over.
 const PERSISTED_COUNTERS: &[&str] = &[
     "index_total", "index_time_nanos", "index_failed", "delete_total", "delete_time_nanos", "noop_update_total",
-    "get_total", "get_time_nanos", "get_exists", "get_missing", "query_total", "query_time_nanos", "fetch_total",
+    "throttle_time_millis", "get_total", "get_time_nanos", "get_exists", "get_missing", "query_total", "query_time_nanos", "fetch_total",
     "fetch_time_nanos", "scroll_total", "suggest_total", "flush_total", "refresh_external", "warmer_total",
     "request_cache_hit", "request_cache_miss", "request_cache_evictions",
 ];
@@ -364,6 +364,7 @@ impl ShardCounters {
             "delete_total" => &self.delete_total,
             "delete_time_nanos" => &self.delete_time_nanos,
             "noop_update_total" => &self.noop_update_total,
+            "throttle_time_millis" => &self.throttle_time_millis,
             "get_total" => &self.get_total,
             "get_time_nanos" => &self.get_time_nanos,
             "get_exists" => &self.get_exists,
@@ -520,6 +521,11 @@ impl IndexEngine {
         let evictions = self.shard(n).request_cache_evictions();
         if evictions > 0 {
             m.insert("request_cache_evictions".into(), Value::from(evictions as i64));
+        }
+        // This instance's throttled time with the earlier ones'.
+        let (_, throttle_ms) = self.shard(n).indexing_throttle();
+        if throttle_ms > 0 {
+            m.insert("throttle_time_millis".into(), Value::from(throttle_ms as i64));
         }
         let c = &self.shard(n).counters;
         let translog = c.translog_ops.load(Relaxed);
