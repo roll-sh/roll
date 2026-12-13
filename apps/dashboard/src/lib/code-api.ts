@@ -1371,7 +1371,7 @@ export interface Reaction {
 export interface InboxItem {
   id: string;
   /** A change's outcome (`landed`, `closed`, `failed`) is told to whoever opened it; roll is its actor. */
-  reason: "mention" | "reply" | "assigned" | "landed" | "closed" | "failed";
+  reason: "mention" | "reply" | "assigned" | "review_requested" | "reviewed" | "landed" | "closed" | "failed";
   read: boolean;
   done: boolean;
   updated_at: number;
