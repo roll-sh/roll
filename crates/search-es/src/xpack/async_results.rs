@@ -61,6 +61,23 @@ pub fn get_own(ctx: &crate::rest::Ctx, id: &str, kind: Kind) -> crate::error::Es
     Ok(ctx.cluster.kept_result(id, kind, ctx.now_ms)?.filter(|e| opened_by_caller(ctx, e)))
 }
 
+/// The cluster action of `GET _async_search/status/{id}` (`GetAsyncStatusAction`). Holding it
+/// (cluster `monitor`, `manage` or `all`, or the action itself in a role) is also what lets a
+/// caller read the status of a result somebody else opened, of every kind: Elasticsearch 9.5.5
+/// asks for this one action behind the SQL and EQL status APIs too, once their own actions let
+/// the request in.
+pub const STATUS_ACTION: &str = "cluster:monitor/async_search/status";
+
+/// Stored result `id` of `kind` for its status alone (`GET _async_search/status/{id}`,
+/// `_sql/async/status/{id}`, `_eql/search/status/{id}`): the opener's, and anyone's to a caller
+/// holding [`STATUS_ACTION`]. Everyone else finds it missing, as [`get_own`]; so does a holder
+/// when it really is missing, so the 404 tells nobody more than Elasticsearch's does. The result
+/// itself, and its delete, stay the opener's ([`get_own`], [`remove_own`]).
+pub fn get_for_status(ctx: &crate::rest::Ctx, id: &str, kind: Kind) -> crate::error::EsResult<Option<Entry>> {
+    let any = crate::xpack::security::allows_cluster_action(ctx, STATUS_ACTION);
+    Ok(ctx.cluster.kept_result(id, kind, ctx.now_ms)?.filter(|e| any || opened_by_caller(ctx, e)))
+}
+
 /// Removes stored result `id` of `kind` if the caller opened it, or may cancel tasks
 /// (`cancel_task`); `false` when it's missing to the caller.
 pub fn remove_own(ctx: &crate::rest::Ctx, id: &str, kind: Kind) -> bool {
@@ -535,6 +552,109 @@ mod tests {
             let (s, b) = call(m, &uri, "", true).await;
             assert_eq!(s, 200, "{m} {uri}: {b}");
         }
+    }
+
+    /// Who reads a stored result's status, as observed on Elasticsearch 9.5.5 with security on:
+    /// cluster `monitor` reads anyone's, of every kind; the opener its own where the status
+    /// action lets it in (an index's `read` does for async search, not for SQL or EQL); a status
+    /// action without `monitor` lets its holder in and shows it nothing of anyone else's. The
+    /// results themselves and their deletes stay the opener's, and a missing id answers a
+    /// `monitor` user as somebody else's answers everyone else: 404.
+    #[tokio::test]
+    async fn monitor_reads_anyones_status_and_nothing_more() {
+        use base64::Engine;
+        let c = crate::Cluster::in_memory("status").await;
+        let call = async |m: &str, uri: &str, body: &str, user: &str| {
+            let mut req = if body.is_empty() { crate::EsRequest::new(m, uri) } else { crate::EsRequest::json(m, uri, body.to_string()) };
+            if !user.is_empty() {
+                req.headers.push(("Authorization".into(), format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:pw123456")))));
+            }
+            let r = crate::rest::handle(&c, req).await;
+            (r.status, String::from_utf8_lossy(&r.body).into_owned())
+        };
+        let field = |body: &str, k: &str| crate::json::parse(body.as_bytes()).ok().flatten().and_then(|v| v.get(k).map(|x| x.to_es_string())).unwrap_or_else(|| panic!("no {k} in {body}"));
+        for (m, uri, body) in [
+            ("PUT", "/i", r#"{"mappings":{"properties":{"@timestamp":{"type":"date"},"event":{"properties":{"category":{"type":"keyword"}}},"n":{"type":"long"}}}}"#),
+            ("PUT", "/i/_doc/1?refresh=true", r#"{"@timestamp":"2026-01-01T00:00:00Z","event":{"category":"process"},"n":1}"#),
+            ("PUT", "/_security/role/rd", r#"{"indices":[{"names":["i"],"privileges":["read"]}]}"#),
+            ("PUT", "/_security/role/mon", r#"{"cluster":["monitor"]}"#),
+            ("PUT", "/_security/role/canc", r#"{"cluster":["cancel_task"]}"#),
+            ("PUT", "/_security/role/kinds", r#"{"cluster":["cluster:monitor/xpack/sql/async/status","cluster:monitor/eql/async/status"]}"#),
+            ("PUT", "/_security/role/wr", r#"{"indices":[{"names":["i"],"privileges":["write"]}]}"#),
+        ] {
+            let (s, b) = call(m, uri, body, "").await;
+            assert!(s < 300, "{m} {uri}: {s} {b}");
+        }
+        for (user, role) in [("owner", "rd"), ("plain", "rd"), ("monu", "mon"), ("cancu", "canc"), ("kinds", "kinds"), ("writer", "wr")] {
+            let (s, b) = call("PUT", &format!("/_security/user/{user}"), &format!(r#"{{"password":"pw123456","roles":["{role}"]}}"#), "").await;
+            assert_eq!(s, 200, "{user}: {b}");
+        }
+        let mut ids = Vec::new();
+        for (uri, body) in [
+            ("/i/_async_search?keep_on_completion=true&wait_for_completion_timeout=10s", r#"{"query":{"match_all":{}}}"#),
+            ("/_sql?format=json", r#"{"query":"SELECT n FROM i","keep_on_completion":true,"wait_for_completion_timeout":"10s"}"#),
+            ("/i/_eql/search", r#"{"query":"process where true","keep_on_completion":true,"wait_for_completion_timeout":"10s"}"#),
+            ("/_query/async", r#"{"query":"FROM i | LIMIT 1","keep_on_completion":true,"wait_for_completion_timeout":"10s"}"#),
+        ] {
+            let (s, b) = call("POST", uri, body, "owner").await;
+            assert_eq!(s, 200, "{uri}: {b}");
+            ids.push(field(&b, "id"));
+        }
+        let [search, sql, eql, esql] = [&ids[0], &ids[1], &ids[2], &ids[3]];
+        let statuses = [format!("/_async_search/status/{search}"), format!("/_sql/async/status/{sql}"), format!("/_eql/search/status/{eql}")];
+        // The status of the owner's results, per caller: async search, SQL, EQL. The cluster's
+        // superuser ("") opened none of them and reads them all, as `elastic` does.
+        for (user, want) in [
+            ("monu", [200, 200, 200]),
+            ("", [200, 200, 200]),
+            ("owner", [200, 403, 403]),
+            ("plain", [404, 403, 403]),
+            ("kinds", [403, 404, 404]),
+            ("cancu", [403, 403, 403]),
+            ("writer", [403, 403, 403]),
+        ] {
+            for (uri, want) in statuses.iter().zip(want) {
+                let (s, b) = call("GET", uri, "", user).await;
+                assert_eq!(s, want, "{user:?} GET {uri}: {b}");
+                if s == 200 {
+                    assert_eq!(field(&b, "id"), uri.rsplit('/').next().unwrap(), "{b}");
+                    assert_eq!(field(&b, "completion_status"), "200", "{b}");
+                }
+            }
+        }
+        let (_, b) = call("GET", &statuses[0], "", "writer").await;
+        assert!(b.contains("action [cluster:monitor/async_search/status] is unauthorized for user [writer] with effective roles [wr], this action is granted by the cluster privileges [monitor,manage,all]"), "{b}");
+        // ES|QL has no status API.
+        let (s, b) = call("GET", &format!("/_query/async/status/{esql}"), "", "monu").await;
+        assert_eq!((s, b.contains("no handler found")), (400, true), "{b}");
+        // An id nothing is stored under: 404 to `monitor` too, with the body somebody else's
+        // result gives a caller without it.
+        let missing = async_id("W6qZ2sOTRAub1GCZ-RsTIg");
+        for kind in ["_async_search/status", "_sql/async/status", "_eql/search/status"] {
+            let (s, b) = call("GET", &format!("/{kind}/{missing}"), "", "monu").await;
+            assert_eq!((s, field(&b, "status")), (404, "404".to_string()), "{kind}: {b}");
+            assert!(b.contains("resource_not_found_exception"), "{b}");
+        }
+        // `monitor` reads no result and deletes none, and its `keep_alive` moves no expiry.
+        let expiry = field(&call("GET", &statuses[0], "", "owner").await.1, "expiration_time_in_millis");
+        let (s, b) = call("GET", &format!("{}?keep_alive=30d", statuses[0]), "", "monu").await;
+        assert_eq!((s, field(&b, "expiration_time_in_millis")), (200, expiry.clone()), "{b}");
+        let results = [format!("/_async_search/{search}"), format!("/_sql/async/{sql}?format=json"), format!("/_eql/search/{eql}"), format!("/_query/async/{esql}")];
+        let deletes = [format!("/_async_search/{search}"), format!("/_sql/async/delete/{sql}"), format!("/_eql/search/{eql}"), format!("/_query/async/{esql}")];
+        for user in ["monu", "plain"] {
+            for (m, uri) in results.iter().map(|u| ("GET", u)).chain(deletes.iter().map(|u| ("DELETE", u))) {
+                let (s, b) = call(m, uri, "", user).await;
+                assert_eq!(s, 404, "{user} {m} {uri}: {b}");
+            }
+        }
+        // All still there, for their owner; `cancel_task` deletes one, as before.
+        for uri in &results {
+            let (s, b) = call("GET", uri, "", "owner").await;
+            assert_eq!(s, 200, "{uri}: {b}");
+        }
+        assert_eq!(field(&call("GET", &statuses[0], "", "owner").await.1, "expiration_time_in_millis"), expiry);
+        assert_eq!(call("DELETE", &deletes[1], "", "cancu").await.0, 200);
+        assert_eq!(call("GET", &statuses[1], "", "monu").await.0, 404);
     }
 
     use super::*;

@@ -323,7 +323,10 @@ pub fn listed_action(api: &str) -> Option<(Scope, String)> {
         // handlers check the caller opened them (`async_results::get_own`/`remove_own`, else
         // `cancel_task` to remove); an owner with only an index's `read` reaches its own. A
         // running query's status (`get_query`) checks no owner: `monitor`, as on Elasticsearch.
-        // roll's own action names.
+        // A stored result's status has an action of its own (`sql.get_async_status`,
+        // `eql.get_status`: Elasticsearch's, from `super::actions`; `async_search.status` is let
+        // in by `authorize_action`), and `monitor` reads anyone's
+        // (`async_results::get_for_status`). roll's own action names.
         "esql.async_query_get" => Some((Any, "cluster:monitor/xpack/esql/async_query_get")),
         "esql.async_query_stop" => Some((Any, "cluster:monitor/xpack/esql/async_query_stop")),
         "esql.async_query_delete" => Some((Any, "cluster:monitor/xpack/esql/async_query_delete")),

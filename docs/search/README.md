@@ -2043,9 +2043,10 @@ on the watchdog's machine, are folded in):
   weigh: a request that reads a just-finished async result (`GET _async_search/{id}`) during
   another request's save would answer before that result is stored, so a crash would lose a
   result the client saw (Elasticsearch stores a finished result before it serves it);
-- a role with cluster `monitor` reads anyone's async status in Elasticsearch
-  (`GET _sql/async/status/{id}`, `_eql/search/status/{id}`, `_async_search/status/{id}` → 200);
-  roll answers 404 to anyone but the opener (review 1 of #2574);
+- `keep_alive` on `GET _async_search/status/{id}` changes nothing in roll, for the opener too
+  (Elasticsearch moves the expiry to it, earlier as well as later; its `GET _async_search/{id}`
+  shortens too, roll's only extends). To build for the opener alone: Elasticsearch applies it for
+  any caller before its owner check (compatibility.md), which roll doesn't follow;
 - what roll streams into search (#2063, gap 11) leaves: grants narrowed to one topic once roll
   streams names topics as resources; reads metered to the stream's owner (waking a sleeping
   cluster, the `search_link_stream` tool and the fleet and rolld tests are built);

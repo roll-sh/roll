@@ -137,6 +137,17 @@ fn stored(ctx: &Ctx) -> EsResult<(String, Entry)> {
     }
 }
 
+/// [`stored`] for the status alone: also somebody else's, to a caller with cluster `monitor`
+/// ([`async_results::get_for_status`]).
+fn stored_for_status(ctx: &Ctx) -> EsResult<(String, Entry)> {
+    let id = ctx.path_param("id").unwrap_or_default().to_string();
+    async_results::check_id(&id)?;
+    match async_results::get_for_status(ctx, &id, Kind::Search)? {
+        Some(e) => Ok((id, e)),
+        None => Err(EsError::resource_not_found(id)),
+    }
+}
+
 /// The HTTP status the stored search answered with.
 fn stored_status(e: &Entry) -> i64 {
     e.extra.as_i64().unwrap_or(200)
@@ -170,8 +181,10 @@ pub fn get(ctx: &Ctx) -> EsResult<Reply> {
 }
 
 pub fn status(ctx: &Ctx) -> EsResult<Reply> {
+    // Read, never applied: Elasticsearch 9.5.5 moves the result's expiry to it before it checks
+    // who asks, so anyone let in ends or extends somebody else's result with it (a 404 in hand).
     keep_alive(ctx)?;
-    let (id, e) = stored(ctx)?;
+    let (id, e) = stored_for_status(ctx)?;
     let r = &e.response;
     let mut m = Map::new();
     m.insert("id".into(), id.into());
