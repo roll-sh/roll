@@ -768,12 +768,12 @@ disk for the inflated history. There is no checkout. Git runs without inherited 
 templates or hooks. The roll code image includes Git. Without Git or enough space, the
 live path still works.
 
-The full pack covers the default branch and other advertised branches (default alone
-above 4,096 tips). Git pack-objects uses path hints, a ten-object window,
-32 MiB windows and up to 50 levels of REF_DELTA. A separate depth-one snapshot has
-independent entries for lazy checkout and shallow clones. Git verifies both packs
-before publication. Each index records the object id, end offset and earlier base
-position. Immutable generation keys live under `code/<repo>/clone/v1/`. The owner
+The builder packs the default branch first. The full pack includes the other advertised
+branches (default alone above 4,096 tips). When every tip is the same these are one file.
+A depth-one pack covers lazy checkout and shallow clones. Git pack-objects uses a ten-object
+window, 32 MiB windows and up to 50 levels of REF_DELTA. Git verifies each pack before
+publication. Alongside the Git index (`.idx`), a selection table (`.ids`) records the object
+id, end offset and earlier base position. Immutable generation keys live under `code/<repo>/clone/v1/`. The owner
 conditionally swaps one pointer, keeps the preceding generation for readers in
 flight and sweeps older files on publication after a grace period.
 The builder handles 128 to one million objects, up to 100 MiB each. It reserves
@@ -789,14 +789,82 @@ the count and checksum. Commits and trees come
 first to keep blobless reads short. A missing pack falls back to live reads, with one
 SQL query per page, 32 concurrent blob reads and one prefetched batch when memory permits.
 
-The live writer compares adjacent versions of a file and copies common prefixes and suffixes
-with Git REF_DELTA instructions, with at most 16 links in a chain. A router keeps up to four
+For 32 to one million remaining objects, the live writer gives Git the exact plan in a
+private bare repository. It hashes tree entry names for path hints, so Git can match versions
+with edits at both ends and find bases beyond the adjacent entry. It uses the builder's Git
+limits and reserves the same memory without waiting. The input is capped at 8 GiB before
+compression. The server streams just the entries from the temporary pack, framing and
+hashing them together with any reused entries. Small fetches, tight budgets and errors
+use the streaming writer, which copies common prefixes and suffixes between adjacent
+versions with at most 16 REF_DELTA links. A router keeps up to four
 sets of pack entries, each up to 512 MiB and 262,144 ids, in private temporary files.
 One writer fills the cache as bytes go out. A clone of a later head can stream a cached
 set followed by new entries if every cached id is still wanted and the set covers at least
 half the plan. The header and checksum always cover the current request. Every request still passes authorization and plans the objects, including
 tags, before a matching pack can be reused. Cache misses and unwritable disks take the
 ordinary streaming path. Neither cache runs in the lander.
+
+### Indexed checkouts
+
+`GET /v1/code/repos/{owner}/{repo}/clone-snapshot` checks read access on the owner
+node. It signs only the default branch pack and index, only while the recorded head
+is still on the default branch's first-parent history. No other branch or internal
+ref is included. Each response is private and uncacheable. Its two GET URLs expire
+after five minutes. A URL issued before access was revoked can still be used until
+it expires. Old generations without indexes still work for smart HTTP.
+
+On Unix, `roll clone` and the machine daemon stream 4 MiB ranges directly from object
+storage, up to eight in flight per file. They check the ranges, sizes and SHA-256 digests
+before installing the tracking ref, fetch from origin to catch up, and check out the
+default branch with Git's parallel workers. The checkout moves into place only on success.
+Missing snapshots, local-only storage and failures use ordinary single-branch Git.
+Git 2.54 disables `transfer.bundleURI` by default, so plain Git uses smart HTTP.
+
+### Clone measurements
+
+With no shared pack, a single-branch clone of roll's main at `045ad4266` got
+83,003,348 bytes with 25,566 blob deltas. Running Git's `pack-objects` on the same
+objects with its own path hints produced 82,737,252 bytes, a difference of 0.32%.
+The installed index matched all 67,433 ids from `git rev-list --objects`.
+To repeat, point `ROLL_CLONE_SOURCE` at a main-only clone and run
+`cargo test -p code-control --test git clone_benchmark -- --ignored --nocapture`.
+This separate check uses local filesystem storage. A cold request pays for reading
+and packing the whole plan before sending the first compressed entries.
+
+For the checkout measurements we ran development builds of rolld on loopback with
+SQLite, MinIO, a 4 GiB Git budget and Git 2.54. The fixture starts with roll's tree,
+adds nine 20 MiB files and changes both ends of 1,000 files for 120 revisions before
+removing them. Main has 130,455 objects (1.17 GB inflated), with 9,271 files and
+445 MB at checkout. A side branch adds a distinct 64 MiB blob. The baseline uses
+the previous full and depth-one pack formats. The updated owner built a generation
+from that baseline in the same bucket.
+
+| Operation | Before, seconds | After, seconds | Before, MiB | After, MiB |
+| --- | ---: | ---: | ---: | ---: |
+| `git clone` | 12.73 | 19.57 | 339.96 | 234.79 |
+| `--single-branch` | 11.05 | 10.52 | 276.01 | 170.77 |
+| `--depth=1` | 6.32 | 10.88 | 157.11 | 157.05 |
+| `--filter=blob:none --no-checkout` | 0.16 | 0.39 | 3.41 | 3.01 |
+| Fetch four commits (3,011 objects) | 2.97 | 3.37 | 18.24 | 5.91 |
+| `roll clone` | — | 8.10 | — | 170.77 |
+
+Times are medians of five fresh destinations with a published generation, through
+checkout except for the metadata-only clone and fetch. Sizes count pack files.
+`roll clone` also downloaded a 3.48 MiB index. All five matched the published pack,
+passed `git fsck` and had no `index-pack` in Git's trace. Concurrent builds caused
+large timing swings (13.39–319.88 s for the updated full clone). Several plain Git
+medians regressed in this run despite the smaller packs.
+
+In a separate single run with the shared generation unavailable and no cached
+entries, `--single-branch` went from 239.24 s and 916.75 MiB to 135.45 s and
+170.77 MiB. Keepalives continue during that wait.
+
+A machine running `roll agent up` against the same local relay took 7.71 s to
+add the project from the indexed generation and 2.61 s to create its first thread
+worktree. After a one-file landing, the next thread took 2.11 s including fetch
+and checkout. Both worktrees reported the same Git common directory, and the
+second contained the landed file. These are single command timings with a test
+provider and no model call.
 
 ### git server memory
 
