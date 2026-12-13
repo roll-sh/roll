@@ -649,6 +649,12 @@ impl Code {
             "head": cs_id(&h),
             "merge_base": mb.map(|m| cs_id(&m)),
             "merge_base_missing": missing,
+            // Base's changesets head lacks (all parents'): 0 when base is on head's line; null when unknown.
+            "behind": match &meeting {
+                None => Some(0),
+                Some(m) if !m.too_far => Some(m.theirs),
+                Some(_) => None,
+            },
             "changesets": changesets,
             "changesets_truncated": truncated,
             "files": files,

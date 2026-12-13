@@ -1972,6 +1972,13 @@ to three dots had taken the interdiff (two dots) from MCP's `compare` and review
   `path#L12-L20`.
 - Escape from Go to line gives the keyboard back to where it was.
 
+## A compare says how far behind, and leads on (#CMPACT)
+
+- The compare API counts base's changesets head lacks (`behind`, from the same walk: no extra
+  reads), and the page says so ("main has 3 changesets it doesn't").
+- A Diff link gives the whole compare as one unified diff (the API's `?format=diff`), and a
+  branch with an open change links to it (pushing a branch opens one).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -1981,9 +1988,9 @@ Ranked by what a person notices first. The top item is in progress.
    - Blame's way back ends at a rename (`before` is null where the file had another name) and leads
      to a "binary" page when the older file was.
    - Go to line has no button (touch, discoverability).
-   - Compare: no ahead and behind; no "Open a change" from a branch's compare; no `.diff` link (the
-     API has `?format=diff`); no way in from a changeset or a release ("since the previous tag");
-     the list is first-parent only (a merge of 40 reads as one).
+   - Compare: no way in from a changeset or a release ("since the previous tag"); the list is
+     first-parent only (a merge of 40 reads as one); the branches page has no ahead and behind (a
+     walk per branch: wants a cached count).
 2. **The seventeenth review's rest**, most harmful first:
    - A large text file renders every row (up to 50,000) and re-maps them on each selection step:
      window them, as the diff does. A folder past 200 entries leaves its last-change column blank
@@ -1992,7 +1999,6 @@ Ranked by what a person notices first. The top item is in progress.
    - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
    - No definitions or references (the index has them; no route shows them), CODEOWNERS isn't
      shown on a file, and renames show as a delete and an add.
-   - The branches page doesn't say how far each branch is ahead of and behind the default one.
 3. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
