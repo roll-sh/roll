@@ -3817,6 +3817,18 @@ impl ForCode {
         .await?
     }
 
+    /// The project roll secrets reads repo `owner/name`'s checks from: the first with it on its
+    /// canvas that may reach it. A person's project counts only for their own repositories: anyone
+    /// may put any repository on their canvas, and its checks and previews would get their values.
+    /// [`code_control::Refused`] when there's none.
+    async fn repo_project(&self, repo: &str) -> anyhow::Result<String> {
+        let (secrets, ws) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
+        let r = repo.to_string();
+        tokio::task::spawn_blocking(move || ws.projects_of(roll_workspace::Kind::Repo.as_str(), &r).map(|ps| ps.into_iter().find(|p| secrets.counts_for_repo(p, &r))))
+            .await??
+            .ok_or_else(|| code_control::Refused(format!("{repo} isn't on a workspace project's canvas, so it has no secrets")).into())
+    }
+
     fn workspace(&self) -> anyhow::Result<Arc<roll_workspace::Workspace>> {
         Ok(self.0.get().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?.1.clone())
     }
@@ -3862,14 +3874,50 @@ impl code_control::SecretEnv for ForCode {
     }
 
     async fn for_repo(&self, repo: &str, environment: &str, consumer: &str) -> anyhow::Result<Vec<(String, String)>> {
-        let (secrets, ws) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
-        let r = repo.to_string();
-        // A person's project counts only for their own repositories: anyone may put any repository
-        // on their canvas, and its checks and previews would get their values.
-        let project = tokio::task::spawn_blocking(move || ws.projects_of(roll_workspace::Kind::Repo.as_str(), &r).map(|ps| ps.into_iter().find(|p| secrets.counts_for_repo(p, &r))))
-            .await??
-            .ok_or_else(|| code_control::Refused(format!("{repo} isn't on a workspace project's canvas, so it has no secrets")))?;
+        let project = self.repo_project(repo).await?;
         Ok(self.resolve(project, environment, consumer, None).await?.1)
+    }
+
+    /// Registered as `asker` (`Secrets::register_reveal`): they may reveal it now, and the maker
+    /// comes back (the person behind a session or a person's token).
+    async fn enable_for_runner(&self, repo: &str, environment: &str, asker: &code_control::SecretsAsker) -> code_control::Result<String> {
+        let secrets = self.secrets()?;
+        let project = self.repo_project(repo).await.map_err(|e| match e.downcast::<code_control::Refused>() {
+            Ok(r) => code_control::Error::Unprocessable(r.0),
+            Err(e) => code_control::Error::Internal(e),
+        })?;
+        let (environment, asker) = (environment.to_string(), asker.clone());
+        tokio::task::spawn_blocking(move || {
+            let caller = secrets.caller_of(asker.operator, asker.user.as_ref(), asker.grant.as_ref()).map_err(|e| match e {
+                // A roll code owner token is no one to roll secrets.
+                Error::Unauthorized(_) => code_control::Error::Forbidden("a runner's secrets environments are chosen by someone roll secrets knows: a session, the operator token or a roll token (rlt_…) that may reveal them".into()),
+                e => for_code(e),
+            })?;
+            let (slug, path) = environment.split_once(':').unwrap_or((&environment, "/"));
+            secrets.register_reveal(&caller, &project, slug, path).map_err(|e| match e {
+                // Not seeing the project is not being allowed to reveal it.
+                Error::NotFound(_) => code_control::Error::Forbidden(format!("{} may not reveal {environment}", caller.principal)),
+                e => for_code(e),
+            })
+        })
+        .await
+        .map_err(|e| code_control::Error::Internal(e.into()))?
+    }
+
+    /// As roll secrets answers that registration now (`Secrets::registration_reveals`).
+    async fn enabler_reveals(&self, repo: &str, environment: &str, enabler: &str) -> anyhow::Result<()> {
+        let (secrets, _) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
+        let project = self.repo_project(repo).await?;
+        let (environment, enabler) = (environment.to_string(), enabler.to_string());
+        tokio::task::spawn_blocking(move || {
+            let (slug, path) = environment.split_once(':').unwrap_or((&environment, "/"));
+            secrets.registration_reveals(&enabler, &project, slug, path).map_err(|e| match e {
+                Error::MakerUnreachable(_) => code_control::Refused(format!("{enabler}, who let it receive {environment}, may no longer reveal it or can no longer sign in")).into(),
+                Error::Forbidden(m) | Error::NotFound(m) | Error::BadRequest(m) => code_control::Refused(m).into(),
+                e => anyhow::Error::from(e),
+            })
+        })
+        .await?
     }
 
     async fn for_owner(&self, owner: &str, project: &str, environment: &str, consumer: &str, who: code_control::Asker<'_>) -> anyhow::Result<code_control::Revealed> {

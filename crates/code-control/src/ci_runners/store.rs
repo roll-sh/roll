@@ -34,6 +34,9 @@ CREATE TABLE IF NOT EXISTS ci_runner_repos (
     environments TEXT NOT NULL,
     enabled_by TEXT NOT NULL,
     enabled_at INTEGER NOT NULL,
+    -- Who let it receive those environments, as roll secrets keeps a registration's maker (the
+    -- person, never their token): each start checks they may still reveal them. NULL with none.
+    secrets_by TEXT,
     PRIMARY KEY (repo_id, runner_id)
 );
 CREATE INDEX IF NOT EXISTS ci_runner_repos_runner ON ci_runner_repos (runner_id);
@@ -295,6 +298,9 @@ pub struct Enabled {
     pub environments: Vec<String>,
     pub enabled_by: String,
     pub enabled_at: i64,
+    /// Who let it receive `environments` (roll secrets' maker): it receives one only while they
+    /// may reveal it. `None` with no environments.
+    pub secrets_by: Option<String>,
 }
 
 /// The live runners `repo` enabled, only ever its own owner's (a second guard behind
@@ -303,7 +309,7 @@ pub fn enabled(db: &code_sql::Db, repo_id: &str) -> code_sql::Result<Vec<Enabled
     let cols = RUNNER.split(", ").map(|c| format!("r.{c}")).collect::<Vec<_>>().join(", ");
     db.query(
         &format!(
-            "SELECT {cols}, e.environments, e.enabled_by, e.enabled_at FROM ci_runner_repos e JOIN ci_runners r ON r.id = e.runner_id \
+            "SELECT {cols}, e.environments, e.enabled_by, e.enabled_at, e.secrets_by FROM ci_runner_repos e JOIN ci_runners r ON r.id = e.runner_id \
              JOIN repos p ON p.id = e.repo_id AND p.owner_id = r.owner_id WHERE e.repo_id = ? AND r.revoked_at IS NULL ORDER BY e.enabled_at, r.id"
         ),
         [repo_id],
@@ -313,20 +319,22 @@ pub fn enabled(db: &code_sql::Db, repo_id: &str) -> code_sql::Result<Vec<Enabled
                 environments: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
                 enabled_by: r.get(10)?,
                 enabled_at: r.get(11)?,
+                secrets_by: r.get(12)?,
             })
         },
     )
 }
 
-/// Enable (or change what it may receive) a runner for a repo. A change of environments keeps
-/// its passes: what it ran is no less its own.
-pub fn enable(db: &code_sql::Db, repo_id: &str, runner_id: &str, environments: &[String], by: &str) -> code_sql::Result<()> {
+/// Enable (or change what it may receive) a runner for a repo, `secrets_by` being who let it
+/// receive `environments` (roll secrets' maker). A change of environments keeps its passes: what
+/// it ran is no less its own.
+pub fn enable(db: &code_sql::Db, repo_id: &str, runner_id: &str, environments: &[String], by: &str, secrets_by: Option<&str>) -> code_sql::Result<()> {
     let now = code_sql::now_ms();
     let envs = serde_json::to_string(environments).unwrap_or_else(|_| "[]".into());
     db.execute(
-        "INSERT INTO ci_runner_repos (repo_id, runner_id, environments, enabled_by, enabled_at) VALUES (?, ?, ?, ?, ?) \
-         ON CONFLICT (repo_id, runner_id) DO UPDATE SET environments = excluded.environments, enabled_by = excluded.enabled_by, enabled_at = excluded.enabled_at",
-        params![repo_id, runner_id, envs, by, now],
+        "INSERT INTO ci_runner_repos (repo_id, runner_id, environments, enabled_by, enabled_at, secrets_by) VALUES (?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (repo_id, runner_id) DO UPDATE SET environments = excluded.environments, enabled_by = excluded.enabled_by, enabled_at = excluded.enabled_at, secrets_by = excluded.secrets_by",
+        params![repo_id, runner_id, envs, by, now, secrets_by],
     )?;
     Ok(())
 }

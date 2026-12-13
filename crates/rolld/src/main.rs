@@ -23,6 +23,7 @@ mod billing;
 mod cluster;
 mod code;
 mod edge;
+mod eval;
 mod isolation;
 mod listen;
 mod cache;
@@ -371,6 +372,17 @@ struct Args {
     /// and read the file (`listen.rs`).
     #[arg(long, env = "ROLL_ADDR_FILE")]
     addr_file: Option<PathBuf>,
+    /// Try roll secrets on this machine: DIR is the home, made 0700, with a random deployment key
+    /// (`secrets.key`) and operator token (`admin.token`) written into it 0600. Runs roll secrets
+    /// and access alone, on loopback only, and prints the API's address and an `export` line for
+    /// the CLI. Running `rolld --eval DIR` again reuses the same key, token and data; a DIR that
+    /// exists, isn't empty and isn't an earlier --eval directory is refused. Takes no
+    /// ROLL_PRODUCTS, ROLL_ADMIN_TOKEN, ROLL_SECRET_KEY or --home (docs/secrets/getting-started.md).
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["home", "secret_key_sealed"])]
+    eval: Option<PathBuf>,
+    /// What `--eval` set up (`eval::open`): its directory and operator token.
+    #[arg(skip)]
+    evaluation: Option<eval::Eval>,
 }
 
 impl Args {
@@ -400,6 +412,7 @@ impl Args {
             queues_only: self.queues_only,
             nosql_only: self.nosql.nosql_only,
             search_only: self.search.search_only,
+            eval: self.eval.is_some(),
         })
     }
 }
@@ -478,8 +491,17 @@ fn default_git_url(web_url: &str, web_url_set: bool, code_public: &str) -> Strin
 }
 
 async fn run_with(mut args: Args) -> anyhow::Result<()> {
+    // `--eval DIR`: loopback only before any listener is reserved, and nothing written until the
+    // rest of the start's settings are known to be fine.
+    if args.eval.is_some() {
+        eval::check(&args)?;
+    }
     // Port-0 listeners get their ports before anything reads the flags (the edge's Kafka move too).
     listen::reserve(&mut args)?;
+    // `--eval DIR`'s home, key and token, before anything reads them.
+    if let Some(dir) = args.eval.clone() {
+        eval::open(&mut args, &dir)?;
+    }
     // From here on a stop (or the supervisor's handover) is heard, however far the start has got:
     // it runs once the node is up, rather than end the process with the signal's default action.
     let mut signals = StopSignals::listen()?;
@@ -499,7 +521,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // roll packages' owners are roll code's (docs/packages/README.md).
     anyhow::ensure!(!on.on(Product::Packages) || on.on(Product::Code), "ROLL_PRODUCTS names packages without code: roll packages' owners are roll code's; add code, or take packages out");
     info!(products = %on, "starting");
-    cluster::cap_system_db(&args.code.cluster, on)?;
+    cluster::cap_system_db(&args.code, on)?;
     let home = std::path::absolute(&args.home)?;
     // The deployment key is wrapped by one KMS at a time (`ROLL_SECRET_KEY_KMS`, `_GCP_KMS`).
     secrets::check_wrappers()?;
@@ -1369,6 +1391,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let announce = async {
         if let Some(path) = &args.addr_file {
             listen::announce(path, &listeners, false)?;
+        }
+        if let Some(e) = &args.evaluation {
+            eval::announce(e, args.api);
         }
         if listen::supervised() {
             if let Some(d) = &edge_drain {

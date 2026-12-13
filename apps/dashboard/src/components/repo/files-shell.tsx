@@ -47,7 +47,7 @@ const onWidth = (f: () => void) => {
  * and the path. It stays put while the page inside changes, so the tree never blinks between files.
  * What sticks under the bar reads where it ends from `--files-top`.
  */
-export function FilesWorkspace({ repo, rev, path, dir, children }: { repo: Repo; rev: string; path: string; dir: boolean; children: ReactNode }) {
+export function FilesWorkspace({ repo, rev, at, path, dir, children }: { repo: Repo; rev: string; at?: string; path: string; dir: boolean; children: ReactNode }) {
   const shown = useTreeShown();
   const [sheet, setSheet] = useState(false);
   const full = repo.full_name;
@@ -62,6 +62,7 @@ export function FilesWorkspace({ repo, rev, path, dir, children }: { repo: Repo;
           <TreePanel
             repo={full}
             rev={rev}
+            at={at}
             path={path}
             dir={dir}
             inset
@@ -95,6 +96,7 @@ export function FilesWorkspace({ repo, rev, path, dir, children }: { repo: Repo;
           <TreePanel
             repo={full}
             rev={rev}
+            at={at}
             path={path}
             dir={dir}
             className="pop sheet-in-left absolute inset-y-0 left-0 w-80 max-w-[86vw] rounded-r-xl"

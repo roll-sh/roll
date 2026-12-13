@@ -10,11 +10,15 @@
 //! so no connection is refused or reset. Every other listener of a child is given port 0, so the
 //! two never collide; nothing outside the process reaches those (the instance only admits the
 //! shared ports and the child's own `--cluster-listen`).
+//!
+//! `rolld --eval` ([`loopback_only`]) binds nothing off loopback: every socket comes through
+//! [`reserve`] or [`bind`], which refuse any other address then.
 
 use crate::Args;
 use std::net::SocketAddr;
 use std::os::fd::{FromRawFd, RawFd};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use tokio::net::{TcpListener, TcpSocket};
 
@@ -32,6 +36,21 @@ struct State {
 
 /// The addresses the supervisor handed this process (`ROLL_LISTEN_FDS`); empty when it runs alone.
 static SHARED: OnceLock<Vec<SocketAddr>> = OnceLock::new();
+
+/// `rolld --eval`: no listener off loopback ([`loopback_only`]).
+static LOOPBACK_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// From here on, [`reserve`] and [`bind`] refuse an address that isn't loopback (`rolld --eval`).
+pub fn loopback_only() {
+    LOOPBACK_ONLY.store(true, Ordering::Relaxed);
+}
+
+fn check_loopback(name: &str, addr: SocketAddr) -> std::io::Result<()> {
+    if LOOPBACK_ONLY.load(Ordering::Relaxed) && !addr.ip().is_loopback() {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{name} {addr}: rolld --eval listens on loopback only (127.0.0.1 or [::1])")));
+    }
+    Ok(())
+}
 
 /// Whether this process runs under `rolld supervise` (it was handed shared listeners).
 pub fn supervised() -> bool {
@@ -135,6 +154,9 @@ pub fn reserve(args: &mut Args) -> anyhow::Result<()> {
     let shared = SHARED.get().cloned().unwrap_or_default();
     let mut state = STATE.lock().unwrap();
     for (name, addr) in named(args) {
+        if addr.port() == 0 || name == "cluster-listen" {
+            check_loopback(name, *addr)?;
+        }
         if !shared.is_empty() && name != "cluster-listen" && !shared.contains(addr) {
             addr.set_port(0);
         }
@@ -166,6 +188,7 @@ pub fn reserve(args: &mut Args) -> anyhow::Result<()> {
 /// `--cluster-listen`, listened on) for
 /// it, else a new one (as `TcpListener::bind` makes it: SO_REUSEADDR, a backlog of 1024).
 pub fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    check_loopback("listener", addr)?;
     let inherited = {
         let mut state = STATE.lock().unwrap();
         let i = state.inherited.iter().position(|(a, _)| *a == addr);

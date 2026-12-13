@@ -7,21 +7,13 @@ import { Sparkline } from "@/components/repo/meta";
 import { StarButton } from "@/components/repo/star";
 import type { Repo } from "@/lib/code-api";
 import { languageColor } from "@/lib/language-colors";
-import { filterQuery, mainLanguage } from "@/lib/owner-page";
+import { mainLanguage } from "@/lib/owner-page";
 import { formatCount } from "@/lib/format-count";
 import { ago } from "@/lib/time";
 
-/** A topic, as a link to the repositories that carry it. */
-export function Topic({ owner, topic }: { owner: string; topic: string }) {
-  return (
-    <Link
-      href={`/${owner}${filterQuery({ q: topic, language: "", type: "all", sort: "updated" })}`}
-      className="inline-flex items-center min-h-6 rounded-full bg-accent/10 px-2.5 py-0.5 text-[12px] font-medium text-accent outline-none transition-colors duration-150 hover:bg-accent/20 focus-visible:ring-2 focus-visible:ring-accent/70"
-    >
-      {topic}
-    </Link>
-  );
-}
+import { Topic } from "./topic";
+
+export { Topic };
 
 /**
  * Repositories as open rows, one under another: the name (with its owner when the list crosses

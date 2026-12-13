@@ -17,7 +17,8 @@ Phases, each tenant with its own one-shard index of scripts/bench-search-size.py
 env: URL (http://127.0.0.1:59323), TENANTS (4), WORKERS (4 bulk clients a tenant), FLOOD_WORKERS
 (8), BULK (5000 documents a bulk), ALL_S (90), IDLE_S (10), FLOOD_S (45), PROBE_HZ (2 a tenant).
 
-Every 5 s it records each tenant's acknowledged documents and segments, the node's merge budget
+Every 5 s it records each tenant's acknowledged documents, segments and indexing throttle
+(`is_throttled`, `throttle_time_in_millis`), the node's merge budget
 (lent pool threads, shards merging, reserved bytes against its memory limit, from search-dev's
 `--stats-file`), its running slots, and the server's memory and CPU. At the end each tenant's
 `_count` is checked against its acknowledged documents.
@@ -163,9 +164,11 @@ def main(out, pid, cg, cpus, node_stats):
         cur = {t: docs[t].value for t in NAMES}
         segs = {}
         for t, c in admin.items():
-            st, b = c.req("GET", f"/{INDEX}/_stats/segments,merge,docs")
+            st, b = c.req("GET", f"/{INDEX}/_stats/segments,merge,docs,indexing")
             j = json.loads(b)["_all"]["primaries"] if st == 200 else {}
-            segs[t] = {"segs": j.get("segments", {}).get("count"), "merges": j.get("merges", {}).get("current")}
+            ix = j.get("indexing", {})
+            segs[t] = {"segs": j.get("segments", {}).get("count"), "merges": j.get("merges", {}).get("current"),
+                       "throttled": ix.get("is_throttled"), "throttle_ms": ix.get("throttle_time_in_millis")}
         ns = node.read()
         emit("sample", phase=phase["name"], docs=cur, errors={t: errs[t].value for t in NAMES}, shards=segs,
              merge=ns.get("merge"), slots=ns.get("slots"), write_slots=ns.get("write_slots"), cpu_us=ns.get("cpu_us"),
@@ -237,6 +240,11 @@ def summarize(out):
         res["anon_max_mib"] = round(max(r["cg_anon"] for r in samples) / (1 << 20))
         res["segs"] = {ph: {t: [min(s["shards"][t]["segs"] or 0 for s in samples if s["phase"] == ph), max(s["shards"][t]["segs"] or 0 for s in samples if s["phase"] == ph)] for t in NAMES}
                        for ph in ("all", "flood") if any(s["phase"] == ph for s in samples)}
+        # The indexing throttle: samples that found the tenant's shard throttled, and its
+        # `throttle_time_in_millis` at the phase's last sample (it only grows).
+        res["throttle"] = {ph: {t: {"samples_throttled": sum(1 for s in samples if s["phase"] == ph and s["shards"][t].get("throttled")),
+                                    "ms": max(s["shards"][t].get("throttle_ms") or 0 for s in samples if s["phase"] == ph)} for t in NAMES}
+                           for ph in ("all", "flood", "idle_after") if any(s["phase"] == ph for s in samples)}
         res["foreign_cores"] = {ph: round(sum(s.get("foreign_cores_on_server_cpus", 0) for s in samples if s["phase"] == ph) / max(1, sum(1 for s in samples if s["phase"] == ph)), 2) for ph in ("all", "flood")}
         res["own_cores"] = {ph: round(sum(s.get("own_cores", 0) for s in samples if s["phase"] == ph) / max(1, sum(1 for s in samples if s["phase"] == ph)), 2) for ph in ("all", "flood")}
         res["load"] = [samples[0]["load1"], samples[-1]["load1"]]

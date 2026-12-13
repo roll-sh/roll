@@ -1803,13 +1803,118 @@ while you were looking at it didn't show until you left and came back.
 - A stream per person would mean telling it from every write that writes a row, in many places;
   the count is one cheap read, and GitHub's notifications page doesn't stream either.
 
+## The inbox past rows in repos you left (#2647)
+
+The list read pages of a person's rows and skipped the ones in repos they can't read now. Five
+pages of a thousand was the budget: someone with more than 5,000 rows in repos they had left saw
+an empty or short inbox, whatever was behind them.
+
+- The list now works out first which of the repos among a person's rows they read now (a short
+  list, from an index on owner and repo), and reads only rows in those. Rows in a repo they left
+  are never read, so no number of them hides the rest.
+
+## Picking a tag for a release (#2648)
+
+GitHub's release form picks an existing tag or makes a new one. roll's tag field was free text:
+nothing showed which tags there were, and "Made at, when new" asked where to make a tag that
+already existed (it stays where it is).
+
+- The tag field offers the repo's tags as you type, and still takes a new name.
+- "Made at, when new" shows only for a tag that doesn't exist yet.
+
+## The sixteenth review (#2655)
+
+A read-only review of the fifteenth review's fixes, the release clients, renaming and replacing,
+the MCP tools, the live inbox, the inbox scan and the tag picker. Fixed here:
+
+- Generated notes quoting a fork's title set the outside mark, but the MCP layer dropped it for
+  every tool but `read_file`: lockdown let the title reach the model. A route's mark now reaches
+  any tool's answer, and a test sees lockdown withhold the notes.
+- Replacing a file was three requests (a staged upload, a delete, a rename): one failing midway
+  left no file of the name and a public staged one, two at once left strays, and the staged file
+  needed a slot and room of its own (a full release, or a 2 GiB file in a repo at 9 GiB, couldn't
+  be replaced). An upload now takes `replaces`: hidden under its own id while it goes up, it counts
+  for neither the name nor the limits, and takes the old one's place in its finishing write.
+- A `complete` cut off midway (the tab closed, a proxy's 100 seconds during a re-hash) left the
+  file 'completing': retries were 404s and its name held, unseen, for an hour. It goes back to
+  going up whenever finishing doesn't end.
+- The sweep could delete the bytes of a file finished just after it was read. It claims the row
+  in a write first.
+- The live inbox read again only when the unread count rose: a new reply on a row already unread
+  didn't show. The count answers `latest` too, and the inbox follows that.
+- The inbox's repo pre-scan had no bound and the count's differed from it: both take the 1,000
+  repos with the newest rows now.
+- A release of a tag behind main from the form was refused (it sent the default branch as where
+  to make it), fixed in #2648 before it landed.
+
+## A file sent again after its answer was lost (#UPLOAD_KEY)
+
+The clients send a whole file again when roll didn't answer, or answered 504; when the first try
+had been stored, the second got 409 `asset_exists`: `create` stopped at a draft with a misleading
+error, and the dashboard said the upload failed.
+
+- A whole file's upload carries the client's own `key`, one for every try of it; the same request
+  with the same key answers the file it stored. The dashboard and `roll code release` both send one.
+  (Parts were safe to send again already: a part sent again replaces itself.)
+
+## The seventeenth review: browsing code (#2665)
+
+A read-only review of browsing a repo against GitHub's: the repo page, the tree, a file, a
+selection and its permalink, blame, a file's history, branches, a changeset and code search.
+Paths with spaces, `#`, `%`, unicode and branches with `/` round-trip; raw, download, copy path,
+the outline and tags in the picker are there. Fixed here:
+
+- A line selection followed you to the next file: the page is kept across paths and read the
+  address once. `b.ts` came up with `a.ts`'s lines picked, and its permalink carried them. Each
+  file's lines are its own now.
+- A README's links took you to a changeset (`/blob/cs_…/…`) instead of the branch you were on,
+  and every click after stayed on that snapshot. They stay on the branch now.
+- A README's link to a folder (`examples/`) was a 404, as was any `/blob/` address of a folder;
+  a `/tree/` address of a file was too. Each goes to the right page now.
+- A README link written encoded (`my%20file.md`) was encoded again (`my%2520file.md`): a 404.
+- The file tree and `t` never saw a landing until a full reload (they kept what they read per
+  branch name). They read at the changeset the page read, so the next page shows the new files.
+- `/` searched the default branch from any branch; it searches the branch you're on.
+- A file's history rows opened only the whole changeset; each opens the file as it was there too.
+- The repo page loaded the owner's whole repository list (and what it pulls in) to draw one topic
+  pill: 632 KiB, 586 now (its budget 590).
+
+## The tag picker leaves out released tags (#2663)
+
+The tag field offered every tag, including those with a release already; picking one was a 409
+`release_exists` on save. It now leaves out the tags of the newest hundred releases.
+
+## Opening a file asks what it is first (#2670)
+
+Opening a file downloaded all of it before deciding how to show it: a 1 GB binary on a public repo
+was a gigabyte through the dashboard's server for each anonymous view (in the browser for a private
+one), and an image was fetched twice (once to decide, once to show).
+
+- `HEAD /blob/{rev}/{path}` answers a file's size, type and changeset from its tree entry, reading
+  no bytes. The file page asks it first: an image shows from its raw address and a file over the
+  2 MB it shows is only said to be large, neither downloaded; only a file it will show is read.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The twelfth review's rest**, most harmful first:
-   - Past 5,000 rows in repos a person left, the inbox's list ends (a continuation cursor).
-   - Completeness: a tag picker; cards for scripts Geist lacks.
+1. **The seventeenth review's rest**, most harmful first:
+   - No compare page (`/compare/base...head`): the API and client have it, `DiffViewer` could show
+     it; the branches page has no ahead and behind or Compare link.
+   - Blame has no link to the line's previous revision and no address of its own (`?blame=1`).
+   - No go-to-line (`l`, or `path:123` in the finder).
+   - Every line number is a tab stop (3,000 of them on a long file) and the selection's bar comes
+     after the table: a roving tab stop, and the bar first.
+   - A large text file renders every row (up to 50,000) and re-maps them on each selection step:
+     window them, as the diff does. A folder past 200 entries leaves its last-change column blank
+     without saying so.
+   - Raw and Download are plain links: a private repo read with a token can't follow them.
+   - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
+   - No definitions or references (the index has them; no route shows them), CODEOWNERS isn't
+     shown on a file, and renames show as a delete and an add.
+2. **The twelfth review's rest**, most harmful first:
+   - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
+     draw as boxes.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
    operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),
@@ -1820,7 +1925,9 @@ Ranked by what a person notices first. The top item is in progress.
 4. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-5. Left as they are, with the reasons: a published release's watchers are told inside the
+5. Left as they are, with the reasons: generated notes saved as a release's body keep no outside
+   mark (`list_releases` returns them as a writer's text: a writer chose to publish them, as on
+   GitHub); a published release's watchers are told inside the
    publishing write (at most 1,000 rows, each a select and an upsert: bounded, and the rows can't
    miss the release); a release published, made a draft and published again tells its watchers
    again (its rows went when it became a draft); secrets' Base UI (155 KiB of its 1,090: its menus, toggle

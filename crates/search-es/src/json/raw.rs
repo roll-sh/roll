@@ -21,7 +21,7 @@ use std::sync::OnceLock;
 
 fn marker() -> &'static str {
     static M: OnceLock<String> = OnceLock::new();
-    M.get_or_init(|| format!("\u{0}roll-raw-json:{:016x}{:016x}\u{0}", rand::random::<u64>(), rand::random::<u64>()))
+    M.get_or_init(|| format!("\u{0}roll-raw-json:{:032x}\u{0}", u128::from_be_bytes(roll_crypto::random_array())))
 }
 
 /// A value printing as `json` (one valid JSON value) in compact output.

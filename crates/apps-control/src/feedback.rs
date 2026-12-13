@@ -33,6 +33,15 @@ pub const RECORDING: &str = "/__roll/recording";
 pub const SESSION: &str = "/__roll/session";
 /// The biggest replay a page sends: roll previews' `recording::MAX` (rolld asserts they agree).
 pub const RECORDING_MAX: usize = 2 << 20;
+/// How many of a preview's latest answers to its session-keeping visitors this node keeps (roll
+/// previews' `REQUESTS_KEPT`, a preview's on one node; rolld asserts they agree).
+pub const REQUESTS_KEPT: usize = 200;
+/// How far back a session's upload reads them (roll previews' `NOTE_REQUESTS_MS`; rolld asserts
+/// they agree): older ones are never read, so they go.
+pub const REQUEST_LINES_MS: i64 = 120_000;
+/// The most `pv-` environments whose lines one node holds at once: past it, those with nothing
+/// newer than [`REQUEST_LINES_MS`] go.
+const REQUEST_LOG_ENVS: usize = 1024;
 const TAG: &[u8] = b"<script src=\"/__roll/feedback.js\" defer></script>";
 const SCRIPT: &str = include_str!("../../roll-previews/src/feedback.js");
 /// roll previews' session recorder, put into the script as previews' `feedback_script` does.
@@ -217,8 +226,9 @@ pub async fn recording(notes: Option<std::sync::Arc<dyn crate::integrations::Fee
 /// apps let in by their session and their visit (anyone else: a 404, as for any other method, as
 /// on previews' proxy, where a link's visitor or a share link's guest keeps none); from the page's
 /// own origin only; previews asked whether it keeps one before a byte is read, then read in chunks
-/// up to [`RECORDING_MAX`], a 413 past it.
-pub async fn session(notes: Option<std::sync::Arc<dyn crate::integrations::FeedbackNotes>>, service: &str, env: &str, person: Option<(&str, &str)>, req: axum::extract::Request) -> Response {
+/// up to [`RECORDING_MAX`], a 413 past it. `lines`: their requests through apps' proxy, read
+/// before the body's trip ([`RequestLog::lines`]), for the session's waterfall.
+pub async fn session(notes: Option<std::sync::Arc<dyn crate::integrations::FeedbackNotes>>, service: &str, env: &str, person: Option<(&str, &str)>, lines: crate::integrations::RequestLines, req: axum::extract::Request) -> Response {
     let (Some(n), Some((user, visitor))) = (notes, person) else { return (StatusCode::NOT_FOUND, "sessions are kept for the team, and read in roll").into_response() };
     if req.method() != axum::http::Method::POST {
         return (StatusCode::NOT_FOUND, "sessions are kept for the team, and read in roll").into_response();
@@ -234,7 +244,7 @@ pub async fn session(notes: Option<std::sync::Arc<dyn crate::integrations::Feedb
         return (headers, axum::Json(serde_json::json!({}))).into_response();
     }
     let Some(bytes) = read_capped(req.into_body(), RECORDING_MAX).await else { return (StatusCode::PAYLOAD_TOO_LARGE, "a session is 2 MiB at most").into_response() };
-    match n.keep_session(service, env, user, visitor, &why, bytes).await {
+    match n.keep_session(service, env, user, visitor, &why, bytes, lines).await {
         Ok(Some(id)) => (StatusCode::CREATED, headers, axum::Json(serde_json::json!({ "session": id }))).into_response(),
         Ok(None) => (headers, axum::Json(serde_json::json!({}))).into_response(),
         Err((status, why)) => (StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), axum::Json(serde_json::json!({ "error": why }))).into_response(),
@@ -274,4 +284,60 @@ pub fn script(target: &str, guest: bool, record: bool, sessions: u32) -> Respons
         // roll previews' Main (main's preview of the page) is answered by its own hosts only.
         .replace("__ROLL_MAIN__", "false");
     ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8"), (header::CACHE_CONTROL, "private, max-age=300")], js).into_response()
+}
+
+/// The answers apps' proxy gave session-keeping visitors on each preview's hosts, by the preview
+/// ([`crate::preview_gate::PreviewHosts::preview_key`]: its project's `pv-` environment; the name
+/// alone repeats across projects), newest last, each with the visit it was of: at most
+/// [`REQUESTS_KEPT`] a preview, only in this node's memory, never older than [`REQUEST_LINES_MS`]
+/// when read ([`RequestLog::lines`]).
+#[derive(Default)]
+pub(crate) struct RequestLog(parking_lot::Mutex<std::collections::HashMap<String, std::collections::VecDeque<(crate::integrations::RequestLine, String)>>>);
+
+impl RequestLog {
+    /// Keeps `line`, of `visit`, on the preview `env` (its key).
+    pub(crate) fn keep(&self, env: &str, visit: &str, line: crate::integrations::RequestLine) {
+        let since = line.at - REQUEST_LINES_MS;
+        let mut all = self.0.lock();
+        if all.len() >= REQUEST_LOG_ENVS && !all.contains_key(env) {
+            all.retain(|_, k| k.back().is_some_and(|(l, _)| l.at >= since));
+            if all.len() >= REQUEST_LOG_ENVS {
+                return;
+            }
+        }
+        let kept = all.entry(env.to_string()).or_default();
+        kept.push_back((line, visit.to_string()));
+        while kept.len() > REQUESTS_KEPT || kept.front().is_some_and(|(l, _)| l.at < since) {
+            kept.pop_front();
+        }
+    }
+
+    /// `env`'s lines of the last [`REQUEST_LINES_MS`] before `received`, newest first: `visit`'s
+    /// own, and the others (kept by previews only where the page's browser names one by its id).
+    pub(crate) fn lines(&self, env: &str, visit: &str, received: i64) -> crate::integrations::RequestLines {
+        let since = received - REQUEST_LINES_MS;
+        let mut out = crate::integrations::RequestLines { received, ..Default::default() };
+        if let Some(k) = self.0.lock().get(env) {
+            for (l, who) in k.iter().rev().filter(|(l, _)| l.at >= since) {
+                if who == visit { out.own.push(l.clone()) } else { out.named.push(l.clone()) }
+            }
+        }
+        out
+    }
+}
+
+/// roll's word on an answer apps' proxy gave a session-keeping visitor on a preview's host (roll
+/// previews' `timed_by_roll`, docs/previews.md "Named in each answer"): `Server-Timing:
+/// roll;desc="<id>"`, the id of its request line, and `Timing-Allow-Origin` naming the preview's
+/// own hosts (`own`, never `*`), so its page reads that and the phases of its requests to the
+/// others. Both appended: the app's own stay as it sent them.
+pub(crate) fn timed_by_roll(headers: &mut axum::http::HeaderMap, id: &str, own: &[String]) {
+    if let Ok(v) = HeaderValue::from_str(&format!("roll;desc=\"{id}\"")) {
+        headers.append(axum::http::HeaderName::from_static("server-timing"), v);
+    }
+    if !own.is_empty()
+        && let Ok(v) = HeaderValue::from_str(&own.join(", "))
+    {
+        headers.append(axum::http::HeaderName::from_static("timing-allow-origin"), v);
+    }
 }

@@ -147,6 +147,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route(&repo("/transfer"), post(transfer_repo))
         .route(&repo("/refs"), get(refs))
         .route(&repo("/clone-snapshot"), get(clone_snapshot))
+        .route("/v1/code/clone-files/{owner}/{repo}/{generation}/{file}", get(clone_file))
         .route(&repo("/landings"), get(landings))
         .route(&repo("/tree/{rev}"), get(tree_root))
         .route(&repo("/tree/{rev}/"), get(tree_root))
@@ -581,19 +582,33 @@ async fn landings(State(code): S, caller: Caller, Path((owner, repo)): Path<(Str
     Ok(Json(json!({ "events": events, "next": next })))
 }
 
-async fn clone_snapshot(State(code): S, Path((owner, repo)): Path<(String, String)>, mut parts: Parts) -> Result<Response> {
+async fn clone_reader(code: &Arc<Code>, owner: &str, repo: &str, parts: &mut Parts) -> Result<RepoRow> {
     // The same live, single-repo machine grant as git fetch. It opens no other API.
-    let r = if let Some(t) = token(&parts).filter(|t| t.starts_with(crate::agents::GRANT_PREFIX)) {
-        let grant = crate::agents::grant(&code, &t)?.ok_or(Error::Unauthorized)?;
+    if let Some(t) = token(parts).filter(|t| t.starts_with(crate::agents::GRANT_PREFIX)) {
+        let grant = crate::agents::grant(code, &t)?.ok_or(Error::Unauthorized)?;
         let r = code.repo_by_id(&grant.repo_id)?;
         if !r.full_name().eq_ignore_ascii_case(&format!("{owner}/{repo}")) {
             return Err(Error::NotFound(format!("repository {owner}/{repo}")));
         }
-        r
+        Ok(r)
     } else {
-        let caller = Caller::from_request_parts(&mut parts, &code).await?;
-        code.readable(&caller, &owner, &repo)?
-    };
+        let caller = Caller::from_request_parts(parts, code).await?;
+        code.readable(&caller, owner, repo)
+    }
+}
+
+async fn clone_file(
+    State(code): S,
+    Path((owner, repo, generation, file)): Path<(String, String, String, String)>,
+    mut parts: Parts,
+) -> Result<Response> {
+    let r = clone_reader(&code, &owner, &repo, &mut parts).await?;
+    code_git::server::offload(async move { code.clone_file(&r, &generation, &file, parts).await })
+        .await.map_err(anyhow::Error::from)?
+}
+
+async fn clone_snapshot(State(code): S, Path((owner, repo)): Path<(String, String)>, mut parts: Parts) -> Result<Response> {
+    let r = clone_reader(&code, &owner, &repo, &mut parts).await?;
     let snapshot = code_git::server::offload(async move { code.clone_snapshot(&r).await }).await
         .map_err(anyhow::Error::from)??;
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(snapshot)).into_response())
@@ -625,9 +640,29 @@ async fn tree(
 async fn blob(
     State(code): S,
     caller: Caller,
+    method: axum::http::Method,
     Path((owner, repo, rev, path)): Path<(String, String, String, String)>,
 ) -> Result<Response> {
     let r = code.readable(&caller, &owner, &repo)?;
+    // A HEAD says what the file is (its size, its type by name, its changeset) without reading its
+    // bytes: the dashboard asks before it downloads one too big to show.
+    if method == axum::http::Method::HEAD {
+        let cs = code.resolve_rev(&r, &rev)?;
+        let e = code.store.entry(&r.id, &cs, &path)?.filter(|e| e.file_mode().is_some()).ok_or_else(|| Error::NotFound(format!("file {path}")))?;
+        let size = code.store.blob_size(&r.id, &e.oid)?.unwrap_or(0);
+        let mut resp = StatusCode::OK.into_response();
+        let h = resp.headers_mut();
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static(render::content_type(&path, &[])));
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+        if let Ok(v) = HeaderValue::from_str(&cs_id(&cs)) {
+            h.insert("x-roll-changeset", v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&e.oid.hex()) {
+            h.insert(header::ETAG, v);
+        }
+        h.insert(header::CACHE_CONTROL, blob_cache(&r, &rev));
+        return Ok(resp);
+    }
     let (cs, file) = code.blob(&r, &rev, &path).await?;
     let mut resp = file.data.clone().into_response();
     let h = resp.headers_mut();
@@ -650,20 +685,22 @@ async fn blob(
     if let Ok(v) = HeaderValue::from_str(&file.oid.hex()) {
         h.insert(header::ETAG, v);
     }
-    // A full changeset id never changes what it points at. A private repo's bytes are only ever
-    // the reader's browser's to keep, never a shared cache's (a CDN's key holds no cookie).
+    h.insert(header::CACHE_CONTROL, blob_cache(&r, &rev));
+    Ok(resp)
+}
+
+/// A file's `Cache-Control`: a full changeset id never changes what it points at; a private repo's
+/// bytes are only ever the reader's browser's to keep, never a shared cache's (a CDN's key holds no
+/// cookie).
+fn blob_cache(r: &RepoRow, rev: &str) -> HeaderValue {
     let immutable = rev.trim_start_matches("cs_").len() == 64;
     let public = r.visibility == crate::model::Visibility::Public;
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(match (public, immutable) {
-            (true, true) => "public, max-age=31536000, immutable",
-            (true, false) => "no-cache",
-            (false, true) => "private, max-age=31536000, immutable",
-            (false, false) => "private, no-cache",
-        }),
-    );
-    Ok(resp)
+    HeaderValue::from_static(match (public, immutable) {
+        (true, true) => "public, max-age=31536000, immutable",
+        (true, false) => "no-cache",
+        (false, true) => "private, max-age=31536000, immutable",
+        (false, false) => "private, no-cache",
+    })
 }
 
 async fn blame(

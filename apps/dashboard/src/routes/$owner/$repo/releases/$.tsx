@@ -8,6 +8,7 @@ import { branchesHref, newReleaseHref, releaseHref, releasesHref } from "@/compo
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { Connecting, primary } from "@/components/ui";
 import { codeApi, type Release } from "@/lib/code-api";
+import { releasesApi } from "@/lib/releases-api";
 import { excerpt, repoHead } from "@/lib/code-meta";
 import { RELEASES_PAGE } from "@/lib/repo-read";
 import { canChange, useViewer } from "@/lib/viewer";
@@ -125,8 +126,10 @@ function New() {
   const navigate = useNavigate();
   const full = repo.full_name;
   const writer = canChange(viewer, repo);
-  // Where a new tag can be made: the branches, the default first.
+  // Where a new tag can be made: the branches, the default first. And the tags there are already
+  // (a release of one keeps it where it is).
   const [branches, setBranches] = useState<string[]>([repo.default_branch]);
+  const [tags, setTags] = useState<string[]>([]);
   useEffect(() => {
     if (!writer) return;
     let live = true;
@@ -134,7 +137,16 @@ function New() {
       .refs(full)
       .then((refs) => {
         const names = refs.map((r) => r.name).filter((n) => !n.startsWith("refs/"));
-        if (live) setBranches([repo.default_branch, ...names.filter((n) => n !== repo.default_branch)]);
+        if (!live) return;
+        setBranches([repo.default_branch, ...names.filter((n) => n !== repo.default_branch)]);
+        const all = refs.map((r) => r.name).flatMap((n) => (n.startsWith("refs/tags/") ? [n.slice("refs/tags/".length)] : []));
+        setTags(all);
+        // A tag with a release already isn't one to pick (a second release of it is refused): the
+        // newest hundred releases' tags are left out.
+        releasesApi.list(full, { limit: 100 }).then(
+          (rs) => live && setTags(all.filter((t) => !rs.some((r) => r.tag === t))),
+          () => {},
+        );
       })
       .catch(() => {});
     return () => {
@@ -162,6 +174,7 @@ function New() {
         repo={full}
         initialTag={tag}
         branches={branches}
+        tags={tags}
         defaultBranch={repo.default_branch}
         onCancel={() => void navigate({ href: releasesHref(full) })}
         onSaved={(r) => void navigate({ href: releaseHref(full, r.tag) })}

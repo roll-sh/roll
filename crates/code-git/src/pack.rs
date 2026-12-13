@@ -9,7 +9,7 @@
 //! grows (inflated entries, delta results, thin-pack bases) and released as they're freed; the
 //! git server charges its memory budget through it.
 //!
-//! The server can delta adjacent versions with one linear prefix/suffix comparison.
+//! The server can delta adjacent versions with a bounded linear comparison.
 
 use crate::object::{Kind, Object, ObjectId};
 use bytes::Bytes;
@@ -786,9 +786,8 @@ impl Writer {
         self.encode(kind.pack_type(), None, data)
     }
 
-    /// A REF_DELTA against an earlier blob in this pack. Use it only when the two copy
-    /// instructions leave little literal data. Both scratch and compressed output then
-    /// fit within the full entry's charge.
+    /// A REF_DELTA against an earlier blob in this pack. Keep the instructions
+    /// and their compressed output together within the full entry's charge.
     pub(crate) fn delta(&mut self, base: &Object, obj: &Object) -> Option<Vec<u8>> {
         fn size(out: &mut Vec<u8>, mut n: usize) {
             while n >= 128 {
@@ -797,30 +796,51 @@ impl Writer {
             }
             out.push(n as u8);
         }
-        fn copy(out: &mut Vec<u8>, offset: usize, len: usize) {
+        fn copy(out: &mut Vec<u8>, offset: usize, len: usize) -> Option<()> {
             if len > 0 {
+                if out.len() + 8 > out.capacity() { return None; }
                 out.push(0xff);
                 out.extend_from_slice(&(offset as u32).to_le_bytes());
                 out.extend_from_slice(&(len as u32).to_le_bytes()[..3]);
             }
+            Some(())
+        }
+        // Skip equal ends, then look for an unchanged middle even if both
+        // ends changed. Each level visits disjoint slices of both blobs.
+        // Fixed depth bounds work even on repetitive or unrelated input.
+        fn edits(out: &mut Vec<u8>, offset: usize, a: &[u8], b: &[u8], depth: u8) -> Option<()> {
+            let prefix = 128 * a.as_chunks::<128>().0.iter().zip(b.as_chunks::<128>().0).take_while(|(x, y)| x == y).count();
+            let suffix = 128 * a[prefix..].rchunks_exact(128).zip(b[prefix..].rchunks_exact(128)).take_while(|(x, y)| x == y).count();
+            copy(out, offset, prefix)?;
+            let old = &a[prefix..a.len() - suffix];
+            let new = &b[prefix..b.len() - suffix];
+            let mid = new.len() / 2;
+            // Repeated lines can also match near the start. Prefer the
+            // aligned copy so both halves can reuse their unchanged runs.
+            if depth > 0 && new.len() >= 1024 && old.len() >= 128
+                && let Some(at) = (old.get(mid..mid + 128) == Some(&new[mid..mid + 128]))
+                    .then_some(mid).or_else(|| memchr::memmem::find(old, &new[mid..mid + 128]))
+            {
+                edits(out, offset + prefix, &old[..at], &new[..mid], depth - 1)?;
+                copy(out, offset + prefix + at, 128)?;
+                edits(out, offset + prefix + at + 128, &old[at + 128..], &new[mid + 128..], depth - 1)?;
+            } else {
+                if out.len() + new.len() + new.len().div_ceil(127) + 8 > out.capacity() { return None; }
+                for chunk in new.chunks(127) {
+                    out.push(chunk.len() as u8);
+                    out.extend_from_slice(chunk);
+                }
+            }
+            copy(out, offset + a.len() - suffix, suffix)
         }
         let (a, b) = (&base.data[..], &obj.data[..]);
-        if obj.kind != Kind::Blob || b.len() < 1024 || b.len() > 2 << 20 {
+        if obj.kind != Kind::Blob || b.len() < 1024 || b.len() > 2 << 20 || a.len() < b.len() / 2 {
             return None;
         }
-        let prefix = 128 * a.as_chunks::<128>().0.iter().zip(b.as_chunks::<128>().0).take_while(|(x, y)| x == y).count();
-        let suffix = 128 * a[prefix..].rchunks_exact(128).zip(b[prefix..].rchunks_exact(128)).take_while(|(x, y)| x == y).count();
-        let literal = &b[prefix..b.len() - suffix];
-        if literal.len() > b.len() / 4 { return None; }
-        let mut delta = Vec::with_capacity(literal.len() + literal.len() / 127 + 32);
+        let mut delta = Vec::with_capacity(b.len() / 4);
         size(&mut delta, a.len());
         size(&mut delta, b.len());
-        copy(&mut delta, 0, prefix);
-        for chunk in literal.chunks(127) {
-            delta.push(chunk.len() as u8);
-            delta.extend_from_slice(chunk);
-        }
-        copy(&mut delta, a.len() - suffix, suffix);
+        edits(&mut delta, 0, a, b, 5)?;
         Some(self.encode(7, Some(base.id), &delta))
     }
 

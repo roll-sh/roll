@@ -101,6 +101,17 @@ fi
 
 web_tests code
 
+# The edge cache in front of clone files serves a range only on a live public 304 from rolld
+# (clone_packs/snapshot.rs): the Worker's test is that rule's guard, so it runs with roll code's.
+clones_hash=$(hash_of crates/code-control/src/clone_packs apps/cdn-worker/src/clones.ts apps/cdn-worker/test/clones.test.mjs apps/cdn-worker/clones.toml)
+if stale "$TARGET/.test-code-clones.hash" "$clones_hash"; then
+  [[ -d apps/cdn-worker/node_modules/miniflare ]] || pnpm install --frozen-lockfile --filter @roll/cdn-worker...
+  (cd apps/cdn-worker && node --test test/clones.test.mjs)
+  echo "$clones_hash" > "$TARGET/.test-code-clones.hash"
+else
+  echo "code: clone files' edge cache unchanged since its last green run; skipping it (--force to run anyway)"
+fi
+
 pg_url=""
 if [[ $docker == 1 ]]; then
   docker_hash=$(hash_of "${DOCKER_PATHS[@]}")

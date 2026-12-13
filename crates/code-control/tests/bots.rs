@@ -3051,6 +3051,31 @@ async fn a_manager_runs_its_team_from_its_chat() {
 /// reaches the people already in the conversation, an assignment reaches the assignee, never the
 /// one who did it. One row per subject comes back unread with its newest cause; read and done are
 /// the person's own, and a repo they can no longer read drops out of the list and the count.
+/// Rows in repos a person no longer reads, however many and however new, never hide the ones
+/// after them: the list reads only the repos they read now.
+#[tokio::test]
+async fn rows_in_a_repo_left_never_hide_the_rest() {
+    let w = world().await;
+    let change = w.change("acme/web").await;
+    w.as_person("ana", "POST", &format!("/v1/code/changes/{change}/comments"), Some(json!({ "body": "@bo have a look" }))).await;
+    let bo = w.a.code.db.owner("bo").unwrap().unwrap().id;
+    // 6,000 newer rows in a repo bo can't read (one gone, or left).
+    let at = code_control::db::now_ms() + 60_000;
+    for n in 0..6_000i64 {
+        w.a.code
+            .db
+            .sql()
+            .execute(
+                "INSERT INTO inbox (id, owner_id, subject_kind, subject_id, repo_id, reason, actor, comment_id, updated_at) VALUES (?, ?, 'change', ?, 'repo_gone', 'mention', 'own_x', NULL, ?)",
+                code_sql::params![format!("ibx_gone{n}"), bo, format!("chg_gone{n}"), at + n],
+            )
+            .unwrap();
+    }
+    let list = w.as_person("bo", "GET", "/v1/code/inbox", None).await.1;
+    assert_eq!(list.as_array().map(Vec::len), Some(1), "{list}");
+    assert_eq!(list[0]["reason"], "mention");
+}
+
 /// Subscribing to a pull request without taking part (GitHub's Subscribe): every comment there
 /// reaches the subscriber, and its closing too; muting unsubscribes, and subscribing unmutes.
 #[tokio::test]
