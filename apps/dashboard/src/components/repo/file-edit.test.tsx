@@ -4,7 +4,7 @@ import type { ReactNode } from "react";
 import { expect, it, vi } from "vitest";
 
 const navigate = vi.fn();
-vi.mock("@tanstack/react-router", async (orig) => ({ ...(await orig<typeof import("@tanstack/react-router")>()), useNavigate: () => navigate }));
+vi.mock("@tanstack/react-router", async (orig) => ({ ...(await orig<typeof import("@tanstack/react-router")>()), useNavigate: () => navigate, useBlocker: () => {} }));
 vi.mock("@/components/link", () => ({ Link: ({ href, children }: { href: string; children: ReactNode }) => <a href={href}>{children}</a> }));
 vi.mock("@/lib/viewer", async (orig) => ({ ...(await orig<typeof import("@/lib/viewer")>()), useViewer: () => ({ status: "signed_in" }), canChange: () => true }));
 
@@ -14,7 +14,7 @@ const { FileEdit } = await import("./file-edit");
 
 it("edits a file in the browser and lands it on its branch, keeping its mode and line endings", async () => {
   vi.spyOn(codeApi, "tree").mockResolvedValue({ rev: "main", changeset: "cs_base", path: "bin", entries: [{ name: "run.sh", path: "bin/run.sh", kind: "file", mode: "100755", size: 8, last_change: null }] });
-  const blob = vi.spyOn(codeApi, "blob").mockResolvedValue({ bytes: new TextEncoder().encode("echo a\r\n"), changeset: "cs_base" });
+  const blob = vi.spyOn(codeApi, "blob").mockResolvedValue({ bytes: new TextEncoder().encode("\ufeffecho a\r\n"), changeset: "cs_base" });
   vi.spyOn(codeApi, "refs").mockResolvedValue([{ name: "main", changeset: "cs_base", git: null }, { name: "refs/tags/main2", changeset: "cs_base", git: null }]);
   const land = vi.spyOn(codeApi, "land").mockResolvedValue({ status: "landed", changeset: "cs_new", git_commit: null, ref: "main", generation: 2 });
   render(<FileEdit repo={repo({ name: "web", full_name: "acme/web" })} rev="main" path="bin/run.sh" created={false} />);
@@ -28,7 +28,7 @@ it("edits a file in the browser and lands it on its branch, keeping its mode and
   expect(land).toHaveBeenCalledWith("acme/web", {
     base: "cs_base",
     message: "Update run.sh",
-    files: { "bin/run.sh": { content: "echo a\r\necho b\r\n", mode: "100755" } },
+    files: { "bin/run.sh": { content: "\ufeffecho a\r\necho b\r\n", mode: "100755" } },
     ref: "main",
   });
   expect(navigate).toHaveBeenCalledWith({ href: "/acme/web/blob/main/bin/run.sh" });

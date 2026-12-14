@@ -199,7 +199,7 @@ Repo = {
                            behind: number, error: string | null}},
   import: null | {state: "importing" | "done" | "error", commits, total: number | null, error: string | null},
   languages: {[name: string]: number /* bytes */},
-  readme: string | null /* path of the README at head, if any: the root's, else .github/'s, else docs/'s */,
+  readme: string | null /* path of the README at head, if any: .github/'s, else the root's, else docs/'s (GitHub's order) */,
   stats: {merges_today, merges_per_s, queue_depth, changesets, open_changes, open_work, contributors,
           merges_daily: number[] /* 30 daily counts, oldest first */,
           queue_batch: number /* changes in the merge queue's batch being tested now; 0 when none */},
@@ -297,7 +297,7 @@ GET /archive/{rev}.zip | /archive/{rev}.tar.gz → the files at rev under `<repo
      is left out); past 100,000 files or 2 GiB, 413 `archive_too_large` (clone it); 404 for a rev that isn't one;
      429 with `Retry-After` past 8 being built on a node or the caller's stream slots (each download takes one, as an
      event stream does); a client that takes nothing for 30 s ends its download
-GET /readme/{rev}?path= → {path, html /* rendered GitHub-flavoured markdown (alerts too: div.markdown-alert), sanitized (classes only markdown-alert* and a code block's language-*), relative links rewritten to roll.sh; no path: the root's README, else .github/'s, else docs/'s */}
+GET /readme/{rev}?path= → {path, html /* rendered GitHub-flavoured markdown (alerts too: div.markdown-alert), sanitized (classes only markdown-alert* and a code block's language-*), relative links rewritten to roll.sh; no path: .github/'s README, else the root's, else docs/'s (GitHub's order) */}
 GET /log?rev=&path=&author=&q=&since=&until=&follow=&limit=&cursor= → {items: (ChangesetSummary & {path?})[], cursor: string | null, cursor_path?}
      follow=1 (path a file): past the changeset that added it, the file it was renamed from (the same bytes and kind
      deleted there, git log --follow's exact renames); an item where it had another name has path, and cursor_path is
