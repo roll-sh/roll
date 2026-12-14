@@ -214,7 +214,6 @@ POST /v1/code/agents/{owner}/bots/{handle}/chat/stop                            
 POST /v1/code/agents/{owner}/bots/{handle}/chat/fresh                           a person's: starting their chat over is their call
 POST /v1/code/agents/{owner}/bots/{handle}/chat/read                            the dashboard's: what a person has seen of their chat
 GET /v1/code/changes/{id}/bot-sessions                                          no tool yet (bot_session reads one)
-GET /v1/code/changes/{id}/comments                                              no tool yet (comment_change posts)
 DELETE /v1/code/changes/{id}/comments/{cid}                                     a person's: removing a comment in the conversation
 PATCH /v1/code/changes/{id}/comments/{cid}                                      a person's: editing their comment (a bot's tracking comment is edited by roll)
 POST /v1/code/agents/{owner}/bots/{handle}/schedules/{id}/run                   a person's: Run now on the bot's page (ask_bot asks a bot)
@@ -227,7 +226,6 @@ GET /v1/code/work/{id}/plan                                                     
 POST /v1/code/work/{id}/plan/approve                                            a person's call, in their signed-in session: approving a plan is never a token's (an agent's, a bot's or their own)
 GET /v1/code/work/{id}/goal                                                     the team view's read (the dashboard); a lead's sweep turn carries the same digest
 GET /v1/code/work/{id}/bot-sessions                                             no tool yet (bot_session reads one)
-GET /v1/code/work/{id}/comments                                                 no tool yet (comment_work posts)
 DELETE /v1/code/work/{id}/comments/{cid}                                        a person's: removing a comment on an issue
 PATCH /v1/code/work/{id}/comments/{cid}                                         a person's: editing their comment (a bot's tracking comment is edited by roll)
 GET /v1/code/review-requests                                                    a person's own inbox, read by the dashboard's Home; an agent reads a change's requests through get_change

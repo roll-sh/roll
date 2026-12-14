@@ -689,12 +689,15 @@ injector](#a-kubernetes-injector) adds to the pods that ask (the steps for each:
   sealed. For clusters roll can reach and the operator can't run in.
 
 **Images.** Each `cli-v*` release publishes three to ghcr.io, for linux/amd64 and linux/arm64,
-tagged with its version (`cli-v0.3.0`: `0.3.0`) and `latest` (not for a prerelease):
+tagged with its version (`cli-v0.3.0`: `0.3.0`) and `latest` (only the release GitHub marks Latest,
+so re-publishing an older one leaves it, and never a prerelease):
 `ghcr.io/roll-sh/roll` (the release's own Linux `roll`, not rebuilt: the sidecar's),
 `ghcr.io/roll-sh/roll-secrets-operator` (the operator and the injector) and
 `ghcr.io/roll-sh/roll-secrets-csi-provider`. `.github/workflows/release-images.yml` builds them once
-the release exists, with build provenance (`gh attestation verify oci://ghcr.io/roll-sh/roll:<version>
---repo roll-sh/roll --signer-workflow roll-sh/roll/.github/workflows/release-images.yml`). The
+the release exists, from the tag's own commit (`refs/tags/<tag>`, checked against GitHub's tag) with
+its actions pinned by commit, its base images by digest and no build cache, with build provenance
+(`gh attestation verify oci://ghcr.io/roll-sh/roll:<version> --repo roll-sh/roll --signer-workflow
+roll-sh/roll/.github/workflows/release-images.yml`). The
 charts and `deploy/` manifests name their own version's images; the `roll` image runs as non-root
 (65532) on a read-only root filesystem, as any user a pod names.
 
@@ -754,8 +757,10 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   `--prefetch` and, with `write`, once its file is written, so the app's first read is answered from
   memory. An agent answering from memory while roll is unreachable is ready too (`degraded`,
   ["Ready"](#a-local-agent)); one roll refuses isn't. The injector gives it no `--fallback`, so a
-  pod started while roll is unreachable waits for roll. That needs Kubernetes 1.29 or later (native sidecars on by default; nodes' kubelets too):
-  the chart refuses an older cluster (`kubeVersion`), and the injector denies every injection there
+  pod started while roll is unreachable waits for roll. That needs Kubernetes 1.29 or later (native
+  sidecars on by default; nodes' kubelets too), and the chart and `deploy/injector.yaml` need 1.30
+  (the ValidatingAdmissionPolicy under "TLS" below): the chart refuses an older cluster
+  (`kubeVersion`), and the injector denies every injection on one without native sidecars
   with a message saying so (it asks the API server's `/version`), never letting through a pod whose
   sidecar the API server would silently make an ordinary init container that never ends. On an
   older cluster, write the sidecar by hand as an ordinary container.
@@ -781,13 +786,21 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
 - **TLS, as Vault's injector does it.** At start it makes its own CA and a serving certificate for
   its Service, in memory only, and writes the CA into its own `MutatingWebhookConfiguration`'s
   `caBundle`: its RBAC is `get` and `patch` on that one object by name, and nothing else (no pods,
-  Secrets or service accounts), and it changes only the webhooks in it that call its Service. It
+  Secrets or service accounts), and it changes only the webhooks in it that call its Service. RBAC
+  can't limit a patch to one field, so a `ValidatingAdmissionPolicy` (with its binding, in the chart
+  and `deploy/injector.yaml`) refuses any update of that object by the injector's service account
+  that changes anything but `webhooks[*].clientConfig.caBundle`: not a selector, a rule, the Service
+  or URL it calls, a webhook added, removed or renamed, nor the object's labels, annotations, owners
+  or finalizers. A stolen injector token can't widen whose pods are sent where, only change the CA
+  its own Service is checked with.
+  Its fields are compared one by one, so a field a later Kubernetes adds to a webhook isn't
+  compared until the policy names it. Anyone else's updates (an admin's, Helm's) aren't matched. It
   checks again every 30 s, so an upgrade that put an empty `caBundle` back is mended within one. Each
   start's CA replaces the last, so this mode runs one replica; until the CA is written (a few
   seconds after a start), pods that ask are refused and retried. With cert-manager
   (`certManager.enabled`, your issuer or a self-signed one) the certificate is cert-manager's,
-  reloaded when it rotates, its cainjector writes the `caBundle`, the injector needs no RBAC, and
-  it can run more replicas.
+  reloaded when it rotates, its cainjector writes the `caBundle`, the injector needs no RBAC (and
+  the chart ships no policy), and it can run more replicas.
 - **Logs** name pods, namespaces and the reason for a denial, never a value (the injector never
   sees one).
 
