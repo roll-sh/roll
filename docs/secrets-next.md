@@ -4,6 +4,30 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-14 04:30 CET.** Everything the 81st review ranked has landed, and key rotation is closed out: every product reseals after a deployment-key rotation (#2681). The eighty-second review is done (#2667 to #2704, read together), and its fixes are in flight. Since #2669:
+- #2673, step-up: a protected environment can ask a person's session for a recent sign-in (sudo mode's two hours) before its riskiest calls. `roll_auth::SignedIn` gained `fresh_until` (every thread told). Tokens aren't asked when used; they're checked when they're made or widened.
+- #2681: "Key rotation" closed out. roll-access (#2678), roll previews (#2590) and the edge's ACME account key (#2576) reseal too, so the previous key goes once every product says "all".
+- #2682: a Kubernetes injector (`operator inject`). Pods opt in with a label, and a webhook adds the agent as a native sidecar, logged in as the pod's own service account. The agent gained `--write` (a folder as a 0600 file) and `--health` (an exec probe).
+- #2685: release-images.yml, called from release-cli on a `cli-v*` tag, publishes `ghcr.io/roll-sh/roll` (built from the release's own binaries), the operator's and the CSI provider's images. Nothing is published until the first tag (it should be `cli-v0.1.0`), and the GHCR packages must be made public once.
+- #2700: the agent's `/health` is 200 `degraded` while it answers everything it serves from memory or the fallback during an outage, and 503 `refused` once roll refuses. One check runs at a time, reused for up to 5 s while nothing moved, so the tokenless endpoint can't drive roll reads.
+- #2704: EST (RFC 7030) on project CAs. Enrolment bindings (id plus password, names, end, uses) are looked up on every request, and the right password works through the wrong-password lock.
+- #2706: [multi-region design](secrets/multi-region.md). One home per deployment, read regions on a physical replica, a three-region deny ledger for a 10 s revocation bound, and one audit chain. Seven phases; its §7 has the operator's open questions.
+
+The 82nd review's findings, all fixes in flight:
+- High: step-up was bypassed by registrations that later reveal at their maker's rights (syncs, `bind_ref`, placeholders, gateways), so a stale session could send production's values out with a webhook sync.
+- Medium: EST's reenroll had no limit, and `CSR_MAX` counted revoked certificates, so one leaked device password could block a CA's issuing for 30 days.
+- Medium: release-images checked out its tag by bare name, so a branch of the same name would win.
+- Low: a dispatch could move `latest` backwards; the release's actions and base images weren't pinned; the injector's RBAC allows patching its whole webhook (a policy will fence it to `caBundle`); the agent's fallback file kept dynamic credentials past their leases.
+
+Ranked next:
+1. Land the 82nd review's fixes.
+2. Multi-region phases 1 and 2: a read region on a read-only replica that forwards writes, then reveals in the region through the audit spool. Neither needs new infrastructure: `nodes.rs` tests them on a frozen replica. Phase 3 (the deny ledger) and roll.sh's second region wait on the operator's answers in §7.
+3. EST proof of possession on reenroll: a "same key only" binding option, or a request signed with the old key, as EJBCA and step-ca require (M).
+4. The injector for containers running as different users, sharing through `fsGroup` as Vault's injector does (M); templates for `--write` (M).
+5. CLI step-up (S) and SBOMs for the images (S).
+6. SCEP and CMP beside EST, for Intune and Jamf fleets (L).
+7. The eighty-third review (cold, read only): the 82nd's fixes and multi-region phase 1.
+
 **State, 2026-12-13 19:00 CET.** The eighty-first review is done: a product review against Doppler, Infisical, Vault, AWS Secrets Manager, 1Password, GitHub environments, Vercel and Railway. Its bug and its two first-run gaps are fixed, and both fixes are landing. roll search's credentials took `roll_crypto::random` (#2654), so nothing is left outside the module from the 80th's list. Since #2642:
 - #2667, the 81st's bug: once `roll login` had run, `--fallback` sealed its file under the access token, and a refresh then left the file unopenable, so the fallback was gone when an outage came.
   - A login keeps a fallback key of its own (32 random bytes, in the 0600 `logins.json`). Files are keyed by `ROLL_FALLBACK_KEY`, else the login's key, else the token.

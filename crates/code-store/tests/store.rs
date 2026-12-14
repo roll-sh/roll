@@ -209,6 +209,14 @@ async fn where_histories_meet() {
     assert_eq!(store.meet(REPO, &b3, &m3, 100, 1000).unwrap().base, Some(m2), "either way round");
     assert_eq!(store.meet(REPO, &m1, &b3, 100, 1000).unwrap().base, Some(m1), "an ancestor is where they meet");
 
+    // A criss-cross (each side merged the other): the newer of the two common ancestors.
+    let merge = |base, other, message: &'static str| {
+        let store = store.clone();
+        async move { store.create_changeset(REPO, NewChangeset { base: Some(base), other_parents: vec![other], author: sig(), committer: None, message: message.into(), edits: vec![write("x", message)] }).await.unwrap() }
+    };
+    let (x, y) = (merge(m3, b3, "x").await, merge(b3, m3, "y").await);
+    assert_eq!(store.meet(REPO, &x, &y, 100, 1000).unwrap().base, Some(b3));
+
     let alone = commit(&store, REPO, None, "orphan", vec![write("o", "o\n")]).await;
     let m = store.meet(REPO, &m3, &alone, 100, 1000).unwrap();
     assert_eq!((m.base, m.too_far), (None, false));

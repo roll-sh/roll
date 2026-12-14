@@ -349,6 +349,9 @@ async fn a_change_too_far_from_main_has_unknown_paths_and_is_blocked() {
         let v = ok(&t.a, "POST", &format!("/v1/code/changes/{id}/revise"), Some(json!({ "base": head, "message": format!("docs {n}"), "files": { "docs/guide.md": { "content": format!("# Guide {n}\n") } } })), Some(ROOT), &[]).await;
         head = v["head"].clone();
     }
+    // Main moves on, so the change is no longer on its first-parent line and the walk is needed (on
+    // top of main, where the two meet is known at once).
+    land_admin(&t, "elsewhere", json!({ "notes/other.md": { "content": "x\n" } })).await;
     let st = ok(&t.a, "GET", &format!("/v1/code/changes/{id}/review-status"), None, Some(ROOT), &[]).await;
     assert!(st["auto_approved"].is_null(), "{st}");
     let unknown = st["blockers"].as_array().unwrap().iter().find(|b| b["kind"] == "paths_unknown").unwrap_or_else(|| panic!("{st}"));

@@ -44,7 +44,7 @@ HTTP API.
 
 Lockdown (`?lockdown=1` on the URL, or `X-MCP-Lockdown: 1`), as GitHub's MCP server and roll's own
 `/v1/mcp` have it: text written by someone who can't push to the repo (an issue anyone opened, a
-fork's pull request, a stranger's comment on a review thread, and what a fork's change holds: its
+fork's pull request, a stranger's comment on a review thread or in a conversation, and what a fork's change holds: its
 files, tree, blame, log, changesets, compares and code search at its revisions) comes back as a
 notice instead, while ids and states stay. A team's own branches and changes read as they are. Use it for an agent that holds write tools and reads public repos; the owner
 page's "Connect an agent" panel puts it in the snippet it gives (the URL quoted for the shell). The
@@ -85,6 +85,7 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `delegate_work`, `set_work_blockers`, `update_work_plan` | a goal's lead (docs/code/bots.md §5.7): hand an issue to a bot (or take it back), set the issues it waits for, write the goal's next plan revision (a lead's asks the person who answers for the goal to approve it). A lead makes the goal's issues with `create_work`'s `parent_id` and `acceptance` | `PATCH /work/{id}` (`delegate`), `PUT /work/{id}/blockers`, `PUT /work/{id}/plan` |
 | `comment` | reply in a thread, or start one on a line of a change | `POST /threads/{id}/comments`, `POST /changes/{id}/threads` |
 | `comment_change`, `comment_work` | post in a change's conversation or an issue's comments; an `@bot` in it summons that bot when the caller may write the repo (the answer's `acks`), and the same `key` answers the comment it made (docs/code/bots.md) | `POST /changes/{id}/comments`, `POST /work/{id}/comments` |
+| `list_comments` | an issue's (`work`) or a pull request's (`change`) conversation, oldest first, 100 a page (`next` is the `after` of the page that follows); each comment `outside` when its author couldn't push when they wrote it or can't now, which lockdown withholds | `GET /changes/{id}/comments`, `GET /work/{id}/comments` |
 | `list_bots`, `bot_session` | an owner's bots (its members'); one bot's session on a subject, with its turns | `GET /agents/{owner}/bots`, `GET …/bots/{handle}/sessions/{id}` |
 | `ask_bot`, `message_bot`, `stop_bot_session` | open a session with a bot (a chat, or on a change or an issue the caller may write), message it (a steer while the caller's own turn runs, else a new turn), stop it | `POST …/bots/{handle}/sessions`, `…/sessions/{id}/messages`, `…/sessions/{id}/stop` |
 | `report` | a bot's terminal call, with its turn's own token: the turn's answer (`done`, `failed`, `needs_input`); a turn that ends without it fails (docs/code/bots.md §7.6) | `POST …/sessions/{id}/report` |

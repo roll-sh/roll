@@ -10,6 +10,7 @@ import { Connecting, primary } from "@/components/ui";
 import { codeApi, type Release } from "@/lib/code-api";
 import { releasesApi } from "@/lib/releases-api";
 import { excerpt, repoHead } from "@/lib/code-meta";
+import { sinceTag } from "@/lib/release-since";
 import { RELEASES_PAGE } from "@/lib/repo-read";
 import { canChange, useViewer } from "@/lib/viewer";
 
@@ -84,7 +85,7 @@ function List({ releases, now }: { releases: Release[]; now: number }) {
             now={now}
             writer={writer}
             linked
-            since={releases.slice(i + 1).find((o) => !o.draft)?.tag ?? null}
+            since={sinceTag(releases, i)}
             onChanged={() => void router.invalidate()}
           />
         ))
@@ -113,12 +114,17 @@ function One({ release, now }: { release: Release; now: number }) {
   const navigate = useNavigate();
   const writer = canChange(useViewer(), repo);
   const full = repo.full_name;
-  // The release made before it, for "Changes since": asked for after the page shows.
+  // The release before it, for "Changes since" (by version where the tags are versions): asked for
+  // after the page shows, among the newest releases.
   const [since, setSince] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
-    releasesApi.list(full, { before: release.id, limit: 5 }).then(
-      (rs) => live && setSince(rs.find((o) => !o.draft)?.tag ?? null),
+    releasesApi.list(full, { limit: 100 }).then(
+      (rs) => {
+        if (!live) return;
+        const at = rs.findIndex((o) => o.id === release.id);
+        setSince(at >= 0 ? sinceTag(rs, at) : sinceTag([release, ...rs], 0));
+      },
       () => {},
     );
     return () => {

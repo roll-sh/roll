@@ -13,6 +13,7 @@
 pub mod folder_policy;
 pub mod access;
 pub mod acme;
+pub mod est;
 pub mod adopt;
 mod alerts;
 pub mod decoys;
@@ -892,6 +893,7 @@ impl Secrets {
         db.add_column("cas", "unconstrained", "INTEGER")?;
         // ACME on a CA (acme.rs): whether its bindings' names are pre-authorized.
         db.ensure_schema(acme::SCHEMA)?;
+        db.ensure_schema(est::SCHEMA)?;
         db.add_column("cas", "acme_preauthorize", "INTEGER")?;
         db.ensure_schema(ssh::SCHEMA)?;
         db.ensure_schema(public_certs::SCHEMA)?;

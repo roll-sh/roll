@@ -161,6 +161,11 @@ describe("CodeLines: selecting lines", () => {
     expect(lineCell(4200).querySelector("td[data-n] a")).toHaveFocus();
     expect(drawn()).toBeLessThan(500);
     window.history.replaceState(null, "", window.location.pathname);
+    // ⌘F finds in the file's text, rows it hasn't drawn included, and draws the match's.
+    await u.keyboard("{Control>}f{/Control}");
+    await u.type(await screen.findByRole("textbox", { name: "Find in file" }), "line 4999");
+    expect(await screen.findByText("1 of 1")).toBeInTheDocument();
+    expect(lineCell(4999)).toBeInTheDocument();
   });
 
   it("goes to the line or range asked for with l, and the keyboard goes on from there", async () => {

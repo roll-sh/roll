@@ -1334,6 +1334,7 @@ impl Secrets {
             c.execute("DELETE FROM ca_certs WHERE ca_id = ?", [id])?;
             c.execute("DELETE FROM ca_previous WHERE ca_id = ?", [id])?;
             crate::acme::forget_ca(c, id)?;
+            crate::est::forget_ca(c, id)?;
             audit::record(c, self.keys()?, project, caller, "ca.delete", None, None, &[], &format!("deleted CA {name}"), now)
         })
     }
@@ -1384,7 +1385,7 @@ impl Secrets {
         }
         let ca_key = rcgen::KeyPair::from_pem(ca.key.expose()).map_err(|e| Error::Internal(format!("the CA's key: {e}")))?;
         let issuer = rcgen::Issuer::from_ca_cert_pem(&ca.certificate, &ca_key).map_err(|e| Error::Internal(format!("the CA's certificate: {e}")))?;
-        let live: i64 = self.db.read(|c| c.query_row("SELECT COUNT(*) FROM ca_certs WHERE ca_id = ? AND source IN ('csr', 'acme') AND not_after >= ?", params![id, self.db.now_ms()?], |r| r.get(0)))?;
+        let live: i64 = self.db.read(|c| c.query_row("SELECT COUNT(*) FROM ca_certs WHERE ca_id = ? AND source IN ('csr', 'acme', 'est') AND not_after >= ?", params![id, self.db.now_ms()?], |r| r.get(0)))?;
         if live >= CSR_MAX {
             return Err(Error::Conflict("limit", format!("{ca_name} has {CSR_MAX} certificates from CSRs still valid: that's the most one CA keeps")));
         }
