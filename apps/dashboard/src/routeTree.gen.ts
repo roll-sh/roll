@@ -63,6 +63,7 @@ import { Route as DashboardCodeIndexRouteImport } from './routes/dashboard/code/
 import { Route as DashboardNosqlIndexRouteImport } from './routes/dashboard/nosql/index'
 import { Route as DashboardNosqlIdRouteImport } from './routes/dashboard/nosql/$id'
 import { Route as DashboardOrgsNewRouteImport } from './routes/dashboard/orgs/new'
+import { Route as DashboardPreviewsIndexRouteImport } from './routes/dashboard/previews/index'
 import { Route as DashboardPreviewsNoteRouteImport } from './routes/dashboard/previews/note'
 import { Route as DashboardPreviewsVisitRouteImport } from './routes/dashboard/previews/visit'
 import { Route as DashboardProjectsIdRouteImport } from './routes/dashboard/projects/$id'
@@ -110,6 +111,7 @@ import { Route as DashboardStorageChar91Char93IamRouteImport } from './routes/da
 import { Route as DashboardStorageChar91Char93SigninRouteImport } from './routes/dashboard/storage/[-]/signin'
 import { Route as OwnerRepoBlobRevSplatRouteImport } from './routes/$owner/$repo/blob/$rev/$'
 import { Route as OwnerRepoChangesNumberOpengraphImageRouteImport } from './routes/$owner/$repo/changes/$number/opengraph-image'
+import { Route as OwnerRepoEditRevSplatRouteImport } from './routes/$owner/$repo/edit/$rev/$'
 import { Route as OwnerRepoTreeRevSplatRouteImport } from './routes/$owner/$repo/tree/$rev/$'
 import { Route as OwnerRepoWorkNumberOpengraphImageRouteImport } from './routes/$owner/$repo/work/$number/opengraph-image'
 import { Route as DashboardBotsOwnerHandleIndexRouteImport } from './routes/dashboard/bots/$owner/$handle/index'
@@ -389,6 +391,11 @@ const DashboardOrgsNewRoute = DashboardOrgsNewRouteImport.update({
   path: '/dashboard/orgs/new',
   getParentRoute: () => rootRouteImport,
 } as any)
+const DashboardPreviewsIndexRoute = DashboardPreviewsIndexRouteImport.update({
+  id: '/dashboard/previews/',
+  path: '/dashboard/previews/',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const DashboardPreviewsNoteRoute = DashboardPreviewsNoteRouteImport.update({
   id: '/dashboard/previews/note',
   path: '/dashboard/previews/note',
@@ -637,6 +644,11 @@ const OwnerRepoChangesNumberOpengraphImageRoute =
     path: '/opengraph-image',
     getParentRoute: () => OwnerRepoChangesNumberRoute,
   } as any)
+const OwnerRepoEditRevSplatRoute = OwnerRepoEditRevSplatRouteImport.update({
+  id: '/edit/$rev/$',
+  path: '/edit/$rev/$',
+  getParentRoute: () => OwnerRepoRouteRoute,
+} as any)
 const OwnerRepoTreeRevSplatRoute = OwnerRepoTreeRevSplatRouteImport.update({
   id: '/tree/$rev/$',
   path: '/tree/$rev/$',
@@ -743,6 +755,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/apps/': typeof DashboardAppsIndexRoute
   '/dashboard/code/': typeof DashboardCodeIndexRoute
   '/dashboard/nosql/': typeof DashboardNosqlIndexRoute
+  '/dashboard/previews/': typeof DashboardPreviewsIndexRoute
   '/dashboard/queues/': typeof DashboardQueuesIndexRoute
   '/dashboard/redis/': typeof DashboardRedisIndexRoute
   '/dashboard/search/': typeof DashboardSearchIndexRoute
@@ -775,6 +788,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/queues/queues/': typeof DashboardQueuesQueuesIndexRoute
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
   '/$owner/$repo/changes/$number/opengraph-image': typeof OwnerRepoChangesNumberOpengraphImageRoute
+  '/$owner/$repo/edit/$rev/$': typeof OwnerRepoEditRevSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
   '/$owner/$repo/work/$number/opengraph-image': typeof OwnerRepoWorkNumberOpengraphImageRoute
   '/dashboard/queues/queues/$vhost/$name': typeof DashboardQueuesQueuesVhostNameRoute
@@ -851,6 +865,7 @@ export interface FileRoutesByTo {
   '/dashboard/apps': typeof DashboardAppsIndexRoute
   '/dashboard/code': typeof DashboardCodeIndexRoute
   '/dashboard/nosql': typeof DashboardNosqlIndexRoute
+  '/dashboard/previews': typeof DashboardPreviewsIndexRoute
   '/dashboard/queues': typeof DashboardQueuesIndexRoute
   '/dashboard/redis': typeof DashboardRedisIndexRoute
   '/dashboard/search': typeof DashboardSearchIndexRoute
@@ -883,6 +898,7 @@ export interface FileRoutesByTo {
   '/dashboard/queues/queues': typeof DashboardQueuesQueuesIndexRoute
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
   '/$owner/$repo/changes/$number/opengraph-image': typeof OwnerRepoChangesNumberOpengraphImageRoute
+  '/$owner/$repo/edit/$rev/$': typeof OwnerRepoEditRevSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
   '/$owner/$repo/work/$number/opengraph-image': typeof OwnerRepoWorkNumberOpengraphImageRoute
   '/dashboard/queues/queues/$vhost/$name': typeof DashboardQueuesQueuesVhostNameRoute
@@ -961,6 +977,7 @@ export interface FileRoutesById {
   '/dashboard/apps/': typeof DashboardAppsIndexRoute
   '/dashboard/code/': typeof DashboardCodeIndexRoute
   '/dashboard/nosql/': typeof DashboardNosqlIndexRoute
+  '/dashboard/previews/': typeof DashboardPreviewsIndexRoute
   '/dashboard/queues/': typeof DashboardQueuesIndexRoute
   '/dashboard/redis/': typeof DashboardRedisIndexRoute
   '/dashboard/search/': typeof DashboardSearchIndexRoute
@@ -993,6 +1010,7 @@ export interface FileRoutesById {
   '/dashboard/queues/queues/': typeof DashboardQueuesQueuesIndexRoute
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
   '/$owner/$repo/changes/$number/opengraph-image': typeof OwnerRepoChangesNumberOpengraphImageRoute
+  '/$owner/$repo/edit/$rev/$': typeof OwnerRepoEditRevSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
   '/$owner/$repo/work/$number/opengraph-image': typeof OwnerRepoWorkNumberOpengraphImageRoute
   '/dashboard/queues/queues/$vhost/$name': typeof DashboardQueuesQueuesVhostNameRoute
@@ -1072,6 +1090,7 @@ export interface FileRouteTypes {
     | '/dashboard/apps/'
     | '/dashboard/code/'
     | '/dashboard/nosql/'
+    | '/dashboard/previews/'
     | '/dashboard/queues/'
     | '/dashboard/redis/'
     | '/dashboard/search/'
@@ -1104,6 +1123,7 @@ export interface FileRouteTypes {
     | '/dashboard/queues/queues/'
     | '/$owner/$repo/blob/$rev/$'
     | '/$owner/$repo/changes/$number/opengraph-image'
+    | '/$owner/$repo/edit/$rev/$'
     | '/$owner/$repo/tree/$rev/$'
     | '/$owner/$repo/work/$number/opengraph-image'
     | '/dashboard/queues/queues/$vhost/$name'
@@ -1180,6 +1200,7 @@ export interface FileRouteTypes {
     | '/dashboard/apps'
     | '/dashboard/code'
     | '/dashboard/nosql'
+    | '/dashboard/previews'
     | '/dashboard/queues'
     | '/dashboard/redis'
     | '/dashboard/search'
@@ -1212,6 +1233,7 @@ export interface FileRouteTypes {
     | '/dashboard/queues/queues'
     | '/$owner/$repo/blob/$rev/$'
     | '/$owner/$repo/changes/$number/opengraph-image'
+    | '/$owner/$repo/edit/$rev/$'
     | '/$owner/$repo/tree/$rev/$'
     | '/$owner/$repo/work/$number/opengraph-image'
     | '/dashboard/queues/queues/$vhost/$name'
@@ -1289,6 +1311,7 @@ export interface FileRouteTypes {
     | '/dashboard/apps/'
     | '/dashboard/code/'
     | '/dashboard/nosql/'
+    | '/dashboard/previews/'
     | '/dashboard/queues/'
     | '/dashboard/redis/'
     | '/dashboard/search/'
@@ -1321,6 +1344,7 @@ export interface FileRouteTypes {
     | '/dashboard/queues/queues/'
     | '/$owner/$repo/blob/$rev/$'
     | '/$owner/$repo/changes/$number/opengraph-image'
+    | '/$owner/$repo/edit/$rev/$'
     | '/$owner/$repo/tree/$rev/$'
     | '/$owner/$repo/work/$number/opengraph-image'
     | '/dashboard/queues/queues/$vhost/$name'
@@ -1390,6 +1414,7 @@ export interface RootRouteChildren {
   DashboardAppsIndexRoute: typeof DashboardAppsIndexRoute
   DashboardCodeIndexRoute: typeof DashboardCodeIndexRoute
   DashboardNosqlIndexRoute: typeof DashboardNosqlIndexRoute
+  DashboardPreviewsIndexRoute: typeof DashboardPreviewsIndexRoute
   DashboardQueuesIndexRoute: typeof DashboardQueuesIndexRoute
   DashboardRedisIndexRoute: typeof DashboardRedisIndexRoute
   DashboardSearchIndexRoute: typeof DashboardSearchIndexRoute
@@ -1790,6 +1815,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DashboardOrgsNewRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/dashboard/previews/': {
+      id: '/dashboard/previews/'
+      path: '/dashboard/previews'
+      fullPath: '/dashboard/previews/'
+      preLoaderRoute: typeof DashboardPreviewsIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/dashboard/previews/note': {
       id: '/dashboard/previews/note'
       path: '/dashboard/previews/note'
@@ -2119,6 +2151,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerRepoChangesNumberOpengraphImageRouteImport
       parentRoute: typeof OwnerRepoChangesNumberRoute
     }
+    '/$owner/$repo/edit/$rev/$': {
+      id: '/$owner/$repo/edit/$rev/$'
+      path: '/edit/$rev/$'
+      fullPath: '/$owner/$repo/edit/$rev/$'
+      preLoaderRoute: typeof OwnerRepoEditRevSplatRouteImport
+      parentRoute: typeof OwnerRepoRouteRoute
+    }
     '/$owner/$repo/tree/$rev/$': {
       id: '/$owner/$repo/tree/$rev/$'
       path: '/tree/$rev/$'
@@ -2214,6 +2253,7 @@ interface OwnerRepoRouteRouteChildren {
   OwnerRepoCommitsIndexRoute: typeof OwnerRepoCommitsIndexRoute
   OwnerRepoWorkIndexRoute: typeof OwnerRepoWorkIndexRoute
   OwnerRepoBlobRevSplatRoute: typeof OwnerRepoBlobRevSplatRoute
+  OwnerRepoEditRevSplatRoute: typeof OwnerRepoEditRevSplatRoute
   OwnerRepoTreeRevSplatRoute: typeof OwnerRepoTreeRevSplatRoute
 }
 
@@ -2240,6 +2280,7 @@ const OwnerRepoRouteRouteChildren: OwnerRepoRouteRouteChildren = {
   OwnerRepoCommitsIndexRoute: OwnerRepoCommitsIndexRoute,
   OwnerRepoWorkIndexRoute: OwnerRepoWorkIndexRoute,
   OwnerRepoBlobRevSplatRoute: OwnerRepoBlobRevSplatRoute,
+  OwnerRepoEditRevSplatRoute: OwnerRepoEditRevSplatRoute,
   OwnerRepoTreeRevSplatRoute: OwnerRepoTreeRevSplatRoute,
 }
 
@@ -2325,6 +2366,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardAppsIndexRoute: DashboardAppsIndexRoute,
   DashboardCodeIndexRoute: DashboardCodeIndexRoute,
   DashboardNosqlIndexRoute: DashboardNosqlIndexRoute,
+  DashboardPreviewsIndexRoute: DashboardPreviewsIndexRoute,
   DashboardQueuesIndexRoute: DashboardQueuesIndexRoute,
   DashboardRedisIndexRoute: DashboardRedisIndexRoute,
   DashboardSearchIndexRoute: DashboardSearchIndexRoute,

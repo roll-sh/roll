@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { diffLines, parsePatch, splitRows, expandAll } from "./diff";
+import { diffLines, expandAll, expandSome, hideWhitespace, parsePatch, splitRows } from "./diff";
 
 const patch = [
   "diff --git a/x b/x",
@@ -33,6 +33,16 @@ describe("parsePatch", () => {
       ["hunk", null, null, "@@ -10,2 +11,1 @@"],
       ["del", 10, null, "gone"],
       ["ctx", 11, 11, "kept"],
+    ]);
+  });
+
+  it("keeps lines that start like file headers inside a hunk", () => {
+    const rows = parsePatch(["--- a/x", "+++ b/x", "@@ -1,2 +1,2 @@", "--- old rule", "+++ new rule", " ok"].join("\n"));
+    expect(rows.map((r) => [r.kind, r.text])).toEqual([
+      ["hunk", "@@ -1,2 +1,2 @@"],
+      ["del", "-- old rule"],
+      ["add", "++ new rule"],
+      ["ctx", "ok"],
     ]);
   });
 
@@ -79,6 +89,41 @@ describe("expandAll", () => {
       "ctx:7:7:g",
       "ctx:8:8:h",
       "add:-:9:i",
+    ]);
+  });
+});
+
+describe("expandSome", () => {
+  // New: n1…n60, line 30 changed from o30.
+  const text = Array.from({ length: 60 }, (_, i) => `n${i + 1}`).join("\n") + "\n";
+  const lines = parsePatch("@@ -27,7 +27,7 @@\n n27\n n28\n n29\n-o30\n+n30\n n31\n n32\n n33\n");
+  const show = (ls: ReturnType<typeof expandSome>) => ls.map((l) => (l.gap ? `gap ${l.gap.index} ${l.gap.at} ${l.gap.hidden}` : `${l.old}:${l.new}`));
+
+  it("marks each hunk's gap from the patch alone; the one after the last hunk needs the file", () => {
+    expect(show(expandSome(lines, null)).slice(0, 2)).toEqual(["gap 0 start 26", "27:27"]);
+    expect(show(expandSome(lines, text)).at(-1)).toBe("gap 1 end 27");
+  });
+
+  it("shows a gap's lines from either end, and drops its row once it's all shown", () => {
+    const some = show(expandSome(lines, text, { 0: { top: 0, bottom: 20 }, 1: { top: 20, bottom: 0 } }));
+    expect(some.slice(0, 3)).toEqual(["gap 0 start 6", "7:7", "8:8"]);
+    expect(some.slice(-2)).toEqual(["53:53", "gap 1 end 7"]);
+    const whole = show(expandSome(lines, text, { 0: { top: 26, bottom: 0 }, 1: { top: 0, bottom: 99 } }));
+    expect(whole.filter((l) => l.startsWith("gap"))).toEqual([]);
+    expect(whole).toHaveLength(61);
+  });
+});
+
+describe("hideWhitespace", () => {
+  it("reads lines that differ only in whitespace as unchanged, and keeps real changes", () => {
+    const patch = "@@ -1,3 +1,3 @@\n-if (a) {\n-  run();\n-}\n+if (a)  {\n+    run(b);\n+}\n";
+    const quiet = hideWhitespace(parsePatch(patch));
+    expect(quiet.map((l) => `${l.kind}:${l.old ?? "-"}:${l.new ?? "-"}:${l.text}`)).toEqual([
+      "hunk:-:-:@@ -1,3 +1,3 @@",
+      "ctx:1:1:if (a)  {",
+      "del:2:-:  run();",
+      "add:-:2:    run(b);",
+      "ctx:3:3:}",
     ]);
   });
 });

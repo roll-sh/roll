@@ -444,7 +444,9 @@ fn terms_set(ctx: &QueryCtx, t: &crate::query::term_level::TermsSet) -> EsResult
     let mut queries = Vec::with_capacity(t.values.len());
     // A runtime field (shadowing any mapped one): a term query per value on its values.
     let runtime = ctx.runtime_target(&t.field, "terms_set")?;
-    match ctx.field(&t.field) {
+    // A runtime field is read by its queries below, never looked up as an indexed one.
+    let indexed = if runtime.is_some() { None } else { ctx.field(&t.field) };
+    match indexed {
         _ if runtime.is_some() => {
             for v in &t.values {
                 let term = crate::query::term_level::Term { field: t.field.clone(), value: v.clone(), case_insensitive: false, common: Default::default() };

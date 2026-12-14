@@ -1,7 +1,7 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import type { Thread } from "@/lib/code-api";
+import { codeApi, type Thread } from "@/lib/code-api";
 import { fileDiff, thread } from "@/test/fixtures";
 import { DiffViewer, type DiffReview } from "./diff";
 
@@ -104,6 +104,50 @@ describe("DiffViewer: a file's header", () => {
     const views = screen.getAllByRole("link", { name: /^View .* at this revision$/ });
     expect(views.map((a) => a.getAttribute("href"))).toEqual([`/acme/web/blob/cs_head/${fileDiff().path}`]);
     expect(screen.getAllByRole("button", { name: /^Copy the path / })).toHaveLength(2);
+  });
+});
+
+describe("DiffViewer: Show all lines", () => {
+  it("shows the file whole, finds in the lines it shows, and goes back to the changes", async () => {
+    const text = Array.from({ length: 15 }, (_, i) => (i === 10 ? "ELEVEN" : `l${i + 1}`)).join("\n") + "\n";
+    const blob = vi.spyOn(codeApi, "blob").mockResolvedValue({ bytes: new TextEncoder().encode(text), changeset: "cs_head" });
+    render(<DiffViewer files={[fileDiff({ patch: "@@ -10,3 +10,3 @@\n l10\n-eleven\n+ELEVEN\n l12" })]} at={{ repo: "acme/web", rev: "cs_head" }} />);
+    expect(screen.queryByText("l3")).toBeNull();
+    const toggle = screen.getByRole("button", { name: /^Show all lines of / });
+    await userEvent.click(toggle);
+    expect(await screen.findByText("l3")).toBeInTheDocument();
+    expect(blob).toHaveBeenCalledWith("acme/web", "cs_head", fileDiff().path);
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    expect(toggle).toHaveFocus();
+    // Find reads the rows shown: l1, l10, l12 to l15 (the changes alone hold two).
+    await userEvent.click(screen.getByText("l3"));
+    await userEvent.keyboard("{Control>}f{/Control}");
+    await userEvent.type(screen.getByRole("textbox", { name: "Find in diff" }), "l1");
+    expect(await screen.findByText("1 of 6")).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    await userEvent.click(toggle);
+    expect(screen.queryByText("l3")).toBeNull();
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    blob.mockRestore();
+  });
+});
+
+describe("DiffViewer: a gap's lines, twenty at a time", () => {
+  it("reads the file once, shows twenty lines from either end, then the few left", async () => {
+    const text = Array.from({ length: 60 }, (_, i) => `n${i + 1}`).join("\n") + "\n";
+    const blob = vi.spyOn(codeApi, "blob").mockResolvedValue({ bytes: new TextEncoder().encode(text), changeset: "cs_head" });
+    render(<DiffViewer files={[fileDiff({ patch: "@@ -27,7 +27,7 @@\n n27\n n28\n n29\n-o30\n+n30\n n31\n n32\n n33" })]} at={{ repo: "acme/web", rev: "cs_head" }} />);
+    await userEvent.click(screen.getByRole("button", { name: /^Show 20 more lines above the change below/ }));
+    expect(await screen.findByText("n7")).toBeInTheDocument();
+    expect(screen.queryByText("n6")).toBeNull();
+    // Below the last change: known once the file's read.
+    await userEvent.click(screen.getByRole("button", { name: /^Show 20 more lines below the change above/ }));
+    expect(screen.getByText("n53")).toBeInTheDocument();
+    expect(screen.queryByText("n54")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: /^Show 6 hidden lines/ }));
+    expect(screen.getByText("n1")).toBeInTheDocument();
+    expect(blob).toHaveBeenCalledTimes(1);
+    blob.mockRestore();
   });
 });
 

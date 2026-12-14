@@ -195,7 +195,7 @@ fn receiver(code: &Code, me: &BotRow, to: &str) -> Result<BotRow> {
 }
 
 /// What a person may summon (§7.2): a bot of an owner they're one of (an org's member, their own
-/// personal bot), working in a repo within their rights. The operator may summon any.
+/// personal bot), within their rights. The operator may summon any.
 pub(crate) fn may_summon(code: &Code, principal: &str, bot: &BotRow) -> Result<()> {
     if principal == super::OPERATOR {
         return Ok(());
@@ -275,7 +275,7 @@ pub(crate) async fn send(State(code): S, caller: Caller, Path((owner, handle)): 
             None => {
                 c.execute(
                     "INSERT INTO bot_sessions (id, bot_id, subject_kind, subject_id, repo_id, started_by, created_at, updated_at) VALUES (?, ?, 'chat', ?, ?, ?, ?, ?)",
-                    params![made_session, to.id, principal, repo.id, principal, at, at],
+                    params![made_session, to.id, principal, repo.as_ref().map(|r| r.id.as_str()), principal, at, at],
                 )?;
                 (made_session.clone(), true)
             }

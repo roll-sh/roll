@@ -48,6 +48,7 @@ const S = {
     description: "What a message does to a busy thread. ⌘/Ctrl+Enter (on a phone, holding Send) does the other one once.",
     terms: ["queue", "steer", "follow up", "interrupt", "running"],
   },
+  launcher: { id: "new.launcher", title: "New agent layout", section: "New threads", terms: ["launcher", "appearance", "command bar", "single line", "composer", "prompt"] },
   model: { id: "new.model", title: "Model", section: "New threads", description: "On every machine, after the project's and the machine's defaults.", terms: ["provider", "default model", "effort"] },
   permissions: { id: "new.permissions", title: "Permissions", section: "New threads", terms: ["runtime mode", "full access", "auto edit", "ask", "approvals"] },
   mode: { id: "new.mode", title: "Plan first", section: "New threads", terms: ["interaction mode", "plan mode"] },
@@ -111,6 +112,7 @@ export function ownerSettingItems(machines: readonly Machine[], services: Agents
     S.confirmDelete,
     S.send,
     S.followUp,
+    S.launcher,
     S.model,
     S.permissions,
     S.mode,
@@ -207,7 +209,22 @@ export function OwnerSettingsPanel({ onClose, elsewhere }: { onClose: () => void
           }
         />
       </SettingsSection>
-      <SettingsSection title="New threads" ids={[S.model.id, S.permissions.id, S.mode.id, S.workspace.id]}>
+      <SettingsSection title="New threads" ids={[S.launcher.id, S.model.id, S.permissions.id, S.mode.id, S.workspace.id]}>
+        <SettingRow
+          s={S.launcher}
+          onReset={reset("launcher_layout")}
+          control={
+            <Segmented
+              label={S.launcher.title}
+              value={settings.launcher_layout}
+              onChange={(v) => save({ launcher_layout: v })}
+              options={[
+                { value: "command_bar", label: "Command bar", disabled },
+                { value: "single_line", label: "Single line", disabled },
+              ]}
+            />
+          }
+        />
         <DefaultsRows inherits="provider" rows={S} defaults={settings.defaults} providers={providers} disabled={disabled} onChange={(defaults) => void save({ defaults })} />
       </SettingsSection>
       <SettingsSection

@@ -53,7 +53,9 @@ describe("machine settings in the dashboard", () => {
 describe("the owner's settings", () => {
   it("parse leniently: bad or missing values are their defaults", () => {
     expect(parseOwnerSettings(null)).toEqual(DEFAULT_OWNER_SETTINGS);
-    expect(parseOwnerSettings({ notifications: "loud", send: "mod_enter", confirm_delete: "yes", defaults: { model: "x", runtime_mode: "ask", worktree: 1 } })).toEqual({
+    expect(parseOwnerSettings({}).launcher_layout).toBe("command_bar");
+    expect(parseOwnerSettings({ launcher_layout: "single_line" }).launcher_layout).toBe("single_line");
+    expect(parseOwnerSettings({ notifications: "loud", send: "mod_enter", launcher_layout: "unknown", confirm_delete: "yes", defaults: { model: "x", runtime_mode: "ask", worktree: 1 } })).toEqual({
       ...DEFAULT_OWNER_SETTINGS,
       send: "mod_enter",
       // A model without its provider means nothing.
