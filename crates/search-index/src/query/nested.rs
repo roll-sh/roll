@@ -18,32 +18,72 @@ use crate::schema::{PRIMARY_TERM_FIELD, Schema};
 use crate::search::{Explanation, Query, QueryRef, QueryVisitor, Scorable, ScoreMode, Scorer, Searcher, SegmentContext, Weight};
 use crate::util::bitset::FixedBitSet;
 
-/// The bit set of a filter query's matches in one segment (deleted docs included: block
-/// structure ignores deletions), cached on the segment by the query's Lucene string.
-pub fn segment_bits(s: &Searcher, seg: &SegmentContext, filter: &QueryRef) -> Result<Arc<FixedBitSet>> {
-    let key_str = filter.lucene_string(s.schema());
-    let key = crate::buffer::termhash::hash_bytes(key_str.as_bytes());
-    let mut err = None;
-    let bits = seg.core.cached("bitset_filter", key, || {
-        let mut b = FixedBitSet::new(seg.max_doc());
-        // Bit sets of filters are not part of the profiled query tree (Lucene's BitSetProducer).
-        match s.rewrite(filter).and_then(|f| f.weight(s, ScoreMode::CompleteNoScores, 1.0)).and_then(|w| w.scorer(seg)) {
-            Ok(Some(mut sc)) => loop {
-                let d = sc.next();
-                if d == NO_MORE_DOCS {
-                    break;
-                }
-                b.set(d);
-            },
-            Ok(None) => {}
-            Err(e) => err = Some(e),
-        }
-        b
-    });
-    match err {
-        Some(e) => Err(e),
-        None => Ok(bits),
+/// A filter's whole cache identity ([`Query::cache_identity`]): every write, framed by its
+/// length, so two filters have the same bytes only when they wrote the same things.
+#[derive(Default)]
+struct Identity(Vec<u8>);
+
+impl std::hash::Hasher for Identity {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        self.0.extend_from_slice(bytes);
     }
+    fn finish(&self) -> u64 {
+        crate::buffer::termhash::hash_bytes(&self.0)
+    }
+}
+
+/// A cached bit set with the identity of the filter it is of.
+struct CachedBits {
+    identity: Box<[u8]>,
+    bits: Arc<FixedBitSet>,
+}
+
+/// Identities longer than this aren't kept (a `terms` filter of thousands of values): the
+/// filter's bits are built each time.
+const MAX_CACHED_IDENTITY: usize = 4096;
+
+/// The bit set of a filter query's matches in one segment (deleted docs included: block
+/// structure ignores deletions), cached on the segment by the filter's identity.
+///
+/// The cache is the segment's, shared by every request of every caller, so its key says
+/// exactly which documents the filter matches: the filter's [`Query::cache_identity`] (its
+/// type, field numbers and bytes), compared whole on a hit. A filter without one is built
+/// each time and never cached: a script, a runtime field's query, a join. Its text is no key:
+/// a script reads its context's fields under one text, a runtime field is redefined under
+/// one text, and a `term` on a runtime field prints as one on an indexed field does. A
+/// caller's own filter cached by its text would answer for another's restriction of that text.
+pub fn segment_bits(s: &Searcher, seg: &SegmentContext, filter: &QueryRef) -> Result<Arc<FixedBitSet>> {
+    use std::hash::Hasher;
+    let mut id = Identity::default();
+    let identity = (filter.cache_identity(&mut id) && id.0.len() <= MAX_CACHED_IDENTITY).then(|| (id.finish(), id.0));
+    if let Some((key, bytes)) = &identity
+        && let Some(hit) = seg.core.cache_get::<CachedBits>("bitset_filter", *key)
+    {
+        // Another filter under the same 64 bits: this one is built, and the entry stays.
+        return if *hit.identity == **bytes { Ok(hit.bits.clone()) } else { build_bits(s, seg, filter).map(Arc::new) };
+    }
+    let bits = Arc::new(build_bits(s, seg, filter)?);
+    if let Some((key, bytes)) = identity {
+        let size = std::mem::size_of::<CachedBits>() + bytes.len() + 64;
+        seg.core.cache_put("bitset_filter", key, Arc::new(CachedBits { identity: bytes.into_boxed_slice(), bits: bits.clone() }), size, 64);
+    }
+    Ok(bits)
+}
+
+fn build_bits(s: &Searcher, seg: &SegmentContext, filter: &QueryRef) -> Result<FixedBitSet> {
+    let mut b = FixedBitSet::new(seg.max_doc());
+    // Bit sets of filters are not part of the profiled query tree (Lucene's BitSetProducer).
+    if let Some(mut sc) = s.rewrite(filter)?.weight(s, ScoreMode::CompleteNoScores, 1.0)?.scorer(seg)? {
+        loop {
+            let d = sc.next();
+            if d == NO_MORE_DOCS {
+                break;
+            }
+            b.set(d);
+        }
+    }
+    Ok(b)
 }
 
 /// The filter of root (non-nested) docs.
@@ -275,6 +315,12 @@ impl Query for ToParentQuery {
         self.child.visit(v)
     }
 
+    /// A query that holds queries is identified by its text only when each of them is
+    /// (a restriction inside never is).
+    fn merges_by_text(&self) -> bool {
+        self.child.merges_by_text() && self.parent_filter.merges_by_text()
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -393,6 +439,12 @@ impl Query for ToChildQuery {
 
     fn visit(&self, v: &mut dyn QueryVisitor) {
         self.parent.visit(v)
+    }
+
+    /// A query that holds queries is identified by its text only when each of them is
+    /// (a restriction inside never is).
+    fn merges_by_text(&self) -> bool {
+        self.parent.merges_by_text() && self.parent_filter.merges_by_text()
     }
 
     fn as_any(&self) -> &dyn Any {

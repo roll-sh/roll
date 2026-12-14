@@ -220,9 +220,7 @@ impl Code {
         let idx = index.repo(&r.id).map_err(Error::Internal)?;
         let (n, name_) = (name.to_string(), name.to_string());
         // The head the index answers at, read with its answers (a landing can move it after `head` above).
-        let (at, defs, refs) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-            Ok((idx.head()?, idx.definitions(&n, MAX_SYMBOL_DEFS + 1)?, idx.references(&n, MAX_SYMBOL_REFS + 1)?))
-        })
+        let (at, defs, refs) = tokio::task::spawn_blocking(move || idx.lookup(&n, MAX_SYMBOL_DEFS + 1, MAX_SYMBOL_REFS + 1))
         .await
         .map_err(|e| Error::Internal(e.into()))?
         .map_err(Error::Internal)?;

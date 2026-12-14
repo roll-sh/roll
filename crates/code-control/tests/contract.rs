@@ -687,9 +687,11 @@ async fn release_notes_list_what_landed_since_the_last_release() {
     for (tag, previous) in [("v2", json!("v1")), ("v1.0.1", json!("v1")), ("v1", json!(null))] {
         assert_eq!(a.req("GET", &format!("{p}/releases/tags/{tag}"), None, None).await.1["previous"], previous, "{tag}");
     }
+    // A second release of v2's changeset follows v2; v2 still follows v1 (not the later one).
+    a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "stable", "target": "v2" })), root).await;
     let list = a.req("GET", &format!("{p}/releases"), None, None).await.1;
     let pairs: Vec<(&str, Value)> = list.as_array().unwrap().iter().map(|r| (r["tag"].as_str().unwrap(), r["previous"].clone())).collect();
-    assert_eq!(pairs, [("v2", json!("v1")), ("v1.0.1", json!("v1")), ("v1", json!(null))]);
+    assert_eq!(pairs, [("stable", json!("v2")), ("v2", json!("v1")), ("v1.0.1", json!("v1")), ("v1", json!(null))]);
 }
 
 /// A release file in parts (each its own request, under a proxy's body limit): parts in any order,

@@ -606,6 +606,11 @@ pub trait Query: Send + Sync + std::fmt::Debug + Any {
     /// string (a `bool` query's clause identity, [`crate::query::boolean`]). False for a query
     /// whose text doesn't say which documents it matches whoever built it: it is then one
     /// clause only with itself (the same `Arc`), never with a query that prints alike.
+    ///
+    /// The default is a leaf query's. A query that holds queries answers for them (`bool`,
+    /// `constant_score`, a boost, `dis_max`, a join, a function score's filters…): it merges
+    /// by text only when every query it holds does, so a query that doesn't is never merged
+    /// away with the `bool` built around it. A new type that holds queries implements this.
     fn merges_by_text(&self) -> bool {
         true
     }

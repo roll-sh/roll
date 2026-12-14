@@ -1631,6 +1631,12 @@ impl Query for FunctionScoreQuery {
         self.query.visit(v)
     }
 
+    /// A query that holds queries is identified by its text only when each of them is
+    /// (a restriction inside never is).
+    fn merges_by_text(&self) -> bool {
+        self.query.merges_by_text() && self.functions.iter().all(|f| f.filter.as_ref().is_none_or(|q| q.merges_by_text()))
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -1951,6 +1957,12 @@ impl Query for ScriptScoreQuery {
 
     fn visit(&self, v: &mut dyn QueryVisitor) {
         self.query.visit(v)
+    }
+
+    /// A query that holds queries is identified by its text only when each of them is
+    /// (a restriction inside never is).
+    fn merges_by_text(&self) -> bool {
+        self.query.merges_by_text()
     }
 
     fn as_any(&self) -> &dyn Any {

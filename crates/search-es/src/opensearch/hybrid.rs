@@ -1435,6 +1435,12 @@ impl search_index::Query for HybridQuery {
         self.inner.visit(v);
     }
 
+    /// A query that holds queries is identified by its text only when each of them is
+    /// (a restriction inside never is).
+    fn merges_by_text(&self) -> bool {
+        self.inner.merges_by_text() && self.subs.iter().all(|q| q.merges_by_text())
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

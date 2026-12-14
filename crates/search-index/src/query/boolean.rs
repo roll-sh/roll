@@ -531,6 +531,12 @@ impl Query for BooleanQuery {
         true
     }
 
+    /// A query that holds queries is identified by its text only when each of them is
+    /// (a restriction inside never is).
+    fn merges_by_text(&self) -> bool {
+        self.clauses.iter().all(|c| c.query.merges_by_text())
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -1004,5 +1010,18 @@ mod tests {
         // Two filters of one text stay two clauses, and a filter a `must` repeats is kept.
         let b = BooleanQuery::new().add(Occur::Filter, q("a", false)).add(Occur::Filter, q("a", false)).add(Occur::Filter, q("a", true)).add(Occur::Filter, q("a", true));
         assert_eq!(b.clause_sets(&schema).len(), 3);
+        // A query that holds one doesn't merge by text either: a `bool`, and the wrappers the
+        // rewrite itself adds.
+        let holding = |merges| Arc::new(BooleanQuery::new().add(Occur::Filter, q("x", true)).add(Occur::Filter, q("a", merges))) as QueryRef;
+        assert!(key(&holding(true)) == key(&holding(true)));
+        assert!(key(&holding(false)) != key(&holding(true)) && key(&holding(true)) != key(&holding(false)));
+        assert!(key(&holding(false)) != key(&holding(false)));
+        let constant = |merges| Arc::new(ConstantScoreQuery::new(holding(merges))) as QueryRef;
+        let boosted = |merges| Arc::new(BoostQuery::new(holding(merges), 2.0)) as QueryRef;
+        assert!(key(&constant(true)) == key(&constant(true)) && key(&constant(false)) != key(&constant(true)));
+        assert!(key(&boosted(true)) == key(&boosted(true)) && key(&boosted(false)) != key(&boosted(true)));
+        // Beside a filter that holds one, a `bool` of its text is another clause: both stay.
+        let beside = BooleanQuery::new().add(Occur::Filter, holding(false)).add(Occur::Filter, holding(true));
+        assert_eq!(beside.clause_sets(&schema).len(), 2);
     }
 }
