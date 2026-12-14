@@ -3,7 +3,9 @@ import { Check, Copy, Hash, History, Link2, StepBack, WrapText, X } from "lucide
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as KeyEvent, type PointerEvent, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { blameNote, blameRows, isBlameKey, type BlameRow } from "@/lib/blame";
+import { FindBar, firstVisibleLine, revealMatch, usePaintMatches } from "@/components/code/diff-find";
 import { BLOCK, useRowWindow } from "@/components/code/diff-window";
+import { findInText, matchFrom, type DiffQuery } from "@/lib/diff-search";
 import { codeApi, type Blame } from "@/lib/code-api";
 import { parseLines, type Lines } from "@/lib/line-spec";
 import { firstLine, shortId } from "@/lib/code-names";
@@ -201,6 +203,8 @@ export function CodeLines({
     }
     setStop(next);
     focusTo.current = next;
+    // A line that isn't drawn yet (End on a long file) is scrolled to once it is.
+    if (!document.getElementById(`L${next}`)) scrollTo.current = next;
     // Drawn already when it's near; otherwise once its block is (the effect below).
     document.getElementById(`L${next}`)?.querySelector<HTMLElement>("td[data-n] a")?.focus();
   };
@@ -218,15 +222,52 @@ export function CodeLines({
   );
   // Past WINDOW_FROM lines, only the blocks near the screen hold their rows (the diff's window).
   const windowed = lines.length > WINDOW_FROM;
+  // Which the browser's find can't see past: ⌘F finds in the file's text instead (the diff's find),
+  // painting matches on the rows drawn and drawing the block of the one stepped to.
+  const [finding, setFinding] = useState(false);
+  const [query, setQuery] = useState<DiffQuery>({ text: "", caseSensitive: false });
+  const [at, setAt] = useState(0);
+  const findInput = useRef<HTMLInputElement>(null);
+  const box = useRef<HTMLDivElement | null>(null);
+  const matches = useMemo(() => (finding ? findInText(plain, query) : []), [finding, plain, query]);
+  const current = matches[at] ?? null;
+  const revealing = useRef(false);
+  useEffect(() => {
+    if (!windowed) return;
+    const onFind = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.key.toLowerCase() !== "f") return;
+      e.preventDefault();
+      setFinding(true);
+      requestAnimationFrame(() => findInput.current?.select());
+    };
+    window.addEventListener("keydown", onFind);
+    return () => window.removeEventListener("keydown", onFind);
+  }, [windowed]);
+  const ask = (q: DiffQuery) => {
+    setQuery(q);
+    const here = box.current ? firstVisibleLine(box.current) : null;
+    setAt(matchFrom(findInText(plain, q), 0, here?.[1] ?? 0));
+    revealing.current = true;
+  };
+  const step = (by: 1 | -1) => {
+    if (!matches.length) return;
+    setAt((i) => (i + by + matches.length) % matches.length);
+    revealing.current = true;
+  };
+  usePaintMatches(box, matches, current);
   const r0 = range?.[0];
   const r1 = range?.[1];
+  const matchLine = current?.line;
   const forced = useMemo(() => {
     const s = new Set<number>([Math.floor((stop - 1) / BLOCK)]);
     if (r0 && r1) for (let b = Math.floor((r0 - 1) / BLOCK); b <= Math.floor((r1 - 1) / BLOCK) && s.size < 64; b++) s.add(b);
+    if (matchLine != null) s.add(Math.floor(matchLine / BLOCK));
     return s;
-  }, [stop, r0, r1]);
-  const win = useRowWindow(forced, ROW_PX);
+  }, [stop, r0, r1, matchLine]);
+  const win = useRowWindow(forced, ROW_PX, `${wrap}:${!!bl.rows}`);
   useEffect(() => {
+    // The match stepped to, once its row is drawn.
+    if (revealing.current && current && box.current && revealMatch(box.current, current)) revealing.current = false;
     if (scrollTo.current != null) {
       const row = document.getElementById(`L${scrollTo.current}`);
       if (row) {
@@ -340,7 +381,29 @@ export function CodeLines({
           </button>
         </div>
       )}
-      <div ref={win.frame} className={`py-3 ${wrap ? "" : "overflow-x-auto"}`}>
+      {finding && (
+        <FindBar
+          query={query}
+          onQuery={ask}
+          count={matches.length}
+          current={at}
+          onStep={step}
+          onClose={() => {
+            setFinding(false);
+            setQuery({ text: "", caseSensitive: false });
+          }}
+          input={findInput}
+          label="Find in file"
+          top="top-[calc(var(--files-top,0px)+3.25rem)] pr-3 sm:pr-4"
+        />
+      )}
+      <div
+        ref={(el) => {
+          box.current = el;
+          win.frame(el);
+        }}
+        className={`py-3 ${wrap ? "" : "overflow-x-auto"}`}
+      >
         <table
           className="code w-full border-separate border-spacing-0 font-mono text-[13px] leading-[1.7] [tab-size:4]"
           onPointerDown={onDown}
@@ -476,7 +539,7 @@ const Line = memo(function Line({
           {n}
         </a>
       </td>
-      <td className={`pr-8 pl-2 ${wrap ? "whitespace-pre-wrap [overflow-wrap:anywhere]" : "whitespace-pre"}`}>
+      <td data-l={`0:${n - 1}`} className={`pr-8 pl-2 ${wrap ? "whitespace-pre-wrap [overflow-wrap:anywhere]" : "whitespace-pre"}`}>
         {typeof line === "string"
           ? line || " "
           : line.length === 0
@@ -516,6 +579,12 @@ export interface BlameState {
 export function useBlame(blame: { repo: string; rev: string; path: string } | undefined, lines: number): BlameState {
   const asked = useLocation({ select: (l) => (l.search as Record<string, unknown>).blame === "1" });
   const [on, setOn] = useState(!!blame && asked);
+  // The address moving on its own (Back to it without `?blame=1`) turns it on or off with it.
+  useEffect(() => {
+    if (blame) setOn(asked);
+    // Only the address: `blame` is a new object on every draw.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [asked]);
   const navigate = useNavigate();
   const first = useRef(true);
   useEffect(() => {

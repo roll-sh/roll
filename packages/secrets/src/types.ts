@@ -616,7 +616,7 @@ export type TransitKey = {
 /** RFC 5280's reasons a project's CA takes on `…/cas/{id}/revoke` (the CRL's `reasonCode`, OCSP's `revocationReason`). */
 export type CaRevokeReason = "keyCompromise" | "caCompromise" | "affiliationChanged" | "superseded" | "cessationOfOperation";
 /** `reason`: why it was revoked, when one was given (ACME's revocations may give RFC 5280's other codes too). */
-export type CaCertificate = { serial: string; names: string[]; source: "csr" | "link" | "acme"; not_after: number; issued_at: number; issued_by: string; revoked_at?: number; reason?: string };
+export type CaCertificate = { serial: string; names: string[]; source: "csr" | "link" | "acme" | "est"; not_after: number; issued_at: number; issued_by: string; revoked_at?: number; reason?: string };
 /** `ca_chain`: the CA's certificate and, for an intermediate, every one above it up to the root (PEM). */
 export type SignedCertificate = { certificate: string; ca: string; ca_chain: string; serial: string; names: string[]; not_after: number };
 /**
@@ -653,6 +653,12 @@ export type AcmeBinding = { id: string; label: string; names: string[] | null; e
 export type AcmeSettings = { directory: string; pre_authorize: boolean; challenges: ("http-01" | "dns-01")[]; bindings: AcmeBinding[] };
 /** A new binding and its HMAC key (base64url), shown this once. */
 export type NewAcmeKey = AcmeBinding & { key_id: string; hmac_key: string; directory: string };
+/** An EST enrolment binding on a CA: the HTTP Basic credentials a device enrols with (`names`: each takes every name under it; none: the CA's whole policy; `max_uses`: enrolments it makes, none: no cap). */
+export type EstBinding = { id: string; label: string; names: string[] | null; expires_at: number | null; max_uses: number | null; uses: number; created_at: number; created_by: string; revoked_at: number | null; revoked_by: string | null; used_at: number | null };
+/** A CA's EST bases (roll's and RFC 7030's `/.well-known/est/{ca}`) and its bindings (`GET …/cas/{id}/est`). */
+export type EstSettings = { base: string; well_known: string; bindings: EstBinding[] };
+/** A new binding with its username (its id) and password, shown this once. */
+export type NewEstKey = EstBinding & { username: string; password: string; base: string };
 /** A project's SSH CA: the principals it signs for, and its public key for servers' TrustedUserCAKeys. */
 export type SshCa = { id: string; name: string; public_key: string; principals: string[]; max_hours: number; host_domains?: string[]; max_host_days: number; environments?: string[]; source_address?: string[]; force_command?: string; known_hosts?: string; created_at: number; created_by: string };
 /** A person's own key certified by an SSH CA (`POST …/ssh-cas/{id}/sign-user`). */
