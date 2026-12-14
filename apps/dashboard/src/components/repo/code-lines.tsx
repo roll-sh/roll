@@ -14,6 +14,7 @@ import { ago } from "@/lib/time";
 import { useCopy } from "../ui";
 import { blobHref, changesetHref } from "./paths";
 import { SymbolPanel, wordAt } from "./symbol-panel";
+import { isLetter } from "@/lib/letter-key";
 
 type Range = [number, number] | null;
 
@@ -336,7 +337,7 @@ export function CodeLines({
     const onFind = (e: KeyboardEvent) => {
       // The platform's own find key alone (⌘F on a Mac, Ctrl+F elsewhere): not ⌘⇧F, not Ctrl-F
       // (forward a character) on a Mac. Pressed again in the bar, it's the browser's find.
-      if (!(mac ? e.metaKey : e.ctrlKey) || e.shiftKey || e.altKey || (e.key.toLowerCase() !== "f" && e.code !== "KeyF")) return;
+      if (!(mac ? e.metaKey : e.ctrlKey) || e.shiftKey || e.altKey || !isLetter(e, "f")) return;
       if (document.activeElement === findInput.current) return;
       if (typing(e.target)) return;
       e.preventDefault();
