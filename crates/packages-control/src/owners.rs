@@ -69,7 +69,7 @@ impl Identity {
 pub struct Caller {
     pub subject: Subject,
     pub grant: Option<roll_auth::Grant>,
-    /// `grant:<tok_…>`, `code:<own_…>:<hash>`, `admin:<hex>`, `apps:<svc_…>`, `apps-push:<svc_…>`; `None`: nobody's
+    /// `grant:<tok_…>`, `code:<own_…>:<hash>`, `admin:<hex>`, `apps:<svc_…>`, `apps-push:<svc_…>[:<actor>]`; `None`: nobody's
     /// (anonymous) or a session (sessions never mint registry tokens).
     pub handle: Option<String>,
     /// roll's own pulls (roll apps'): not egress.
@@ -99,6 +99,12 @@ impl Caller {
             (Subject::OwnerToken { token, owner, .. }, None) => match token.strip_prefix("agent:") {
                 Some(a) => id("agent", a.trim()),
                 None => id("person", owner),
+            },
+            // A push login names the service and who asked apps for it (its handle,
+            // `apps-push:<svc>:<actor>`); roll's own pulls are roll's.
+            (Subject::App { service, push: true }, None) => match self.handle.as_deref().and_then(|h| h.strip_prefix(&format!("apps-push:{service}:"))) {
+                Some(actor) => id("roll", &format!("apps-push:{service} ({actor})")),
+                None => id("roll", &format!("apps-push:{service}")),
             },
             (Subject::App { .. }, None) => Identity::roll(),
             (Subject::Anonymous, None) => id("anonymous", "anonymous"),

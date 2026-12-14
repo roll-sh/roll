@@ -25,8 +25,10 @@ function caretAt(ta: HTMLTextAreaElement, pos: number): { top: number; left: num
 /**
  * The Data tab's query box with completion as you type (Supabase's SQL editor): table and column
  * names (a collection's fields), MySQL's keywords, MongoDB's operators, in a menu at the caret that
- * never covers the line. ↑/↓ move, Enter or Tab take one, Esc closes, Ctrl/Cmd+Space opens it.
- * A table's columns are read once while the tab is open (`…/template/tables/{table}/columns`).
+ * never covers the line. ↑/↓ move, Tab takes one, Enter takes one that starts with what's typed or
+ * that ↑/↓ chose (else it's a new line), Esc closes, Ctrl/Cmd+Space opens it; nothing while an
+ * IME composes. A table's columns are read once while the tab is open
+ * (`…/template/tables/{table}/columns`; a failed read is asked again).
  */
 export function QueryBox({ service, env, dialect, tables, value, onChange, onRun, placeholder }: {
   service: string;
@@ -44,6 +46,8 @@ export function QueryBox({ service, env, dialect, tables, value, onChange, onRun
   // Completion is wanted at the caret: typed into a name, or asked for.
   const [asked, setAsked] = useState(false);
   const [active, setActive] = useState(0);
+  // ↑/↓ chose `active`: Enter takes it even when it only holds what's typed.
+  const [moved, setMoved] = useState(false);
   const [at, setAt] = useState<{ top?: number; bottom?: number; left: number } | null>(null);
   // A table's columns, read once while the tab is open (asked for once, kept when they come).
   const [columns, setColumns] = useState<ReadonlyMap<string, string[]>>(() => new Map());
@@ -66,7 +70,7 @@ export function QueryBox({ service, env, dialect, tables, value, onChange, onRun
       reading.current.add(k);
       appsApi.templateColumns(service, env, t.name, t.database).then(
         (c) => setColumns((m) => new Map(m).set(k, c.columns)),
-        () => undefined,
+        () => reading.current.delete(k),
       );
     }
   }, [need.map(tableKey).join("\n")]);
@@ -94,6 +98,7 @@ export function QueryBox({ service, env, dialect, tables, value, onChange, onRun
   const typed = (text: string, pos: number) => {
     setCaret(pos);
     setActive(0);
+    setMoved(false);
     const c = context(dialect, text, pos);
     setAsked(!!c && (c.prefix !== "" || c.eager));
   };
@@ -117,6 +122,7 @@ export function QueryBox({ service, env, dialect, tables, value, onChange, onRun
           typed(e.target.value, e.target.selectionStart);
         }}
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return;
           if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
             e.preventDefault();
             setAsked(false);
@@ -128,6 +134,7 @@ export function QueryBox({ service, env, dialect, tables, value, onChange, onRun
             const pos = e.currentTarget.selectionStart;
             setCaret(pos);
             setActive(0);
+            setMoved(false);
             setAsked(!!context(dialect, value, pos));
             return;
           }
@@ -139,9 +146,18 @@ export function QueryBox({ service, env, dialect, tables, value, onChange, onRun
             e.preventDefault();
             const n = items.length;
             setActive((a) => (a + (e.key === "ArrowDown" ? 1 : n - 1)) % n);
-          } else if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey) {
+            setMoved(true);
+          } else if (e.key === "Tab" && !e.shiftKey) {
             e.preventDefault();
             accept(active);
+          } else if (e.key === "Enter" && !e.shiftKey) {
+            // `id` then Enter for a new line mustn't become `user_id`: a name that only holds
+            // what's typed is taken by Enter only once ↑/↓ chose it.
+            const item = items[active];
+            if (moved || (item && ctx && item.label.toLowerCase().startsWith(ctx.prefix.toLowerCase()))) {
+              e.preventDefault();
+              accept(active);
+            } else setAsked(false);
           } else if (e.key === "Escape") {
             e.preventDefault();
             e.stopPropagation();
@@ -153,6 +169,8 @@ export function QueryBox({ service, env, dialect, tables, value, onChange, onRun
         placeholder={placeholder}
         spellCheck={false}
         aria-label="Query"
+        role="combobox"
+        aria-expanded={open}
         aria-autocomplete="list"
         aria-controls={open ? `${id}-menu` : undefined}
         aria-activedescendant={open ? `${id}-${active}` : undefined}
