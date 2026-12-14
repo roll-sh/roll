@@ -648,10 +648,7 @@ pub struct Merge {
     _file: Option<TempFile>,
 }
 
-fn cmp(a: &Row, b: &Row, keys: &[SortKey], bpchar: &[bool], ctx: &ExecCtx) -> Result<Ordering> {
-    if !bpchar.is_empty() {
-        return cmp_bpchar(a, b, keys, bpchar, ctx);
-    }
+fn cmp(a: &Row, b: &Row, keys: &[SortKey], ctx: &ExecCtx) -> Result<Ordering> {
     for k in keys {
         let Expr::Col(c, _) = k.expr else { unreachable!() };
         match super::nodes::compare_plain(&a[c], &b[c], k, ctx)? {
@@ -662,8 +659,10 @@ fn cmp(a: &Row, b: &Row, keys: &[SortKey], bpchar: &[bool], ctx: &ExecCtx) -> Re
     Ok(Ordering::Equal)
 }
 
-/// `cmp` where a key is of type bpchar.
+/// `cmp` where a key is of type bpchar (`Merge::bpchar`; chosen where `cmp` is called, which
+/// stays as it was for the rest).
 #[cold]
+#[inline(never)]
 fn cmp_bpchar(a: &Row, b: &Row, keys: &[SortKey], bpchar: &[bool], ctx: &ExecCtx) -> Result<Ordering> {
     for (k, &bp) in keys.iter().zip(bpchar) {
         let Expr::Col(c, _) = k.expr else { unreachable!() };
@@ -749,7 +748,8 @@ impl Merge {
     fn cmp_at(&self, i: usize, j: usize, keys: &[SortKey], ctx: &ExecCtx) -> Result<Ordering> {
         match self.packer {
             Some(_) => Ok(self.packed[i].cmp(&self.packed[j])),
-            None => cmp(&self.heap[i].0, &self.heap[j].0, keys, &self.bpchar, ctx),
+            None if self.bpchar.is_empty() => cmp(&self.heap[i].0, &self.heap[j].0, keys, ctx),
+            None => cmp_bpchar(&self.heap[i].0, &self.heap[j].0, keys, &self.bpchar, ctx),
         }
     }
 
@@ -839,10 +839,14 @@ impl Merge {
             if j >= n {
                 break;
             }
-            if j + 1 < n && cmp(&self.heap[j].0, &self.heap[j + 1].0, keys, &self.bpchar, ctx)? == Ordering::Greater {
+            let c = |a: &Row, b: &Row| match self.bpchar.is_empty() {
+                true => cmp(a, b, keys, ctx),
+                false => cmp_bpchar(a, b, keys, &self.bpchar, ctx),
+            };
+            if j + 1 < n && c(&self.heap[j].0, &self.heap[j + 1].0)? == Ordering::Greater {
                 j += 1;
             }
-            if cmp(&t.0, &self.heap[j].0, keys, &self.bpchar, ctx)? != Ordering::Greater {
+            if c(&t.0, &self.heap[j].0)? != Ordering::Greater {
                 break;
             }
             self.heap.swap(i, j);

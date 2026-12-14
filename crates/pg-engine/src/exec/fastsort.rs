@@ -402,17 +402,26 @@ pub fn order_with<'a>(
     }
     let mut buf: Vec<u8> = Vec::with_capacity(n * 10 * keys.len());
     let mut ends: Vec<usize> = Vec::with_capacity(n);
+    // (A bpchar key's values without trailing spaces: its own loop, the usual one as it was.)
     let bpchar: Vec<bool> = keys.iter().map(|k| k.expr.is_bpchar()).collect();
-    let any_bp = bpchar.iter().any(|&b| b);
-    for i in 0..n {
-        for (k, sk) in keys.iter().enumerate() {
-            if any_bp && bpchar[k] {
-                encode_bpchar(key(i, k), sk.desc, sk.nulls_first, &mut buf);
-            } else {
+    if bpchar.iter().any(|&b| b) {
+        for i in 0..n {
+            for (k, sk) in keys.iter().enumerate() {
+                if bpchar[k] {
+                    encode_bpchar(key(i, k), sk.desc, sk.nulls_first, &mut buf);
+                } else {
+                    encode(key(i, k), sk.desc, sk.nulls_first, &mut buf);
+                }
+            }
+            ends.push(buf.len());
+        }
+    } else {
+        for i in 0..n {
+            for (k, sk) in keys.iter().enumerate() {
                 encode(key(i, k), sk.desc, sk.nulls_first, &mut buf);
             }
+            ends.push(buf.len());
         }
-        ends.push(buf.len());
     }
     let bytes = |i: u32| {
         let i = i as usize;
