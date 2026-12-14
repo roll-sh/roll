@@ -2194,7 +2194,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   diff's revision and fills every gap between hunks with its unchanged lines, numbered on both sides
   by the offset the hunks leave (`expandAll` in `lib/diff.ts`); threads keep their lines.
 
-## A diff hides whitespace (#HIDEWS)
+## A diff hides whitespace (#2745)
 
 - "Hide whitespace" beside the diff's layout switch (remembered like it): in each run of removed
   then added lines, the pairs that are the same once whitespace is gone read as unchanged
