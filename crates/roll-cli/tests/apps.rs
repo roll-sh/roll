@@ -30,7 +30,49 @@ struct T {
 }
 
 async fn start() -> T {
+    start_with(false).await
+}
+
+/// Roll's registry for the test's roll apps: roll packages' router on the same address, its fake
+/// owners (acme alone), and the pulls and push logins rolld's glue makes.
+struct Registry {
+    pk: Arc<packages_control::Packages>,
+    owners: Arc<packages_control::fake::FakeOwners>,
+    creds: Arc<packages_control::fake::FakeCredentials>,
+    acme: String,
+    host: String,
+    url: String,
+}
+
+#[async_trait::async_trait]
+impl apps_control::integrations::Packages for Registry {
+    fn host(&self) -> &str {
+        &self.host
+    }
+
+    async fn pull(&self, _project: &str, _service: &str, image: &str) -> anyhow::Result<Option<apps_control::integrations::Pull>> {
+        let Some(rest) = image.strip_prefix(&format!("{}/", self.host)) else { return Ok(None) };
+        let (full, reference) = rest.split_once('@').unwrap_or((rest, "latest"));
+        let (digest, _) = self.pk.resolve_image(full, reference).ok_or_else(|| anyhow::anyhow!("{image} isn't in roll's registry"))?;
+        Ok(Some(apps_control::integrations::Pull { pinned: format!("{}/{full}@{digest}", self.host), login: None }))
+    }
+
+    async fn push_login(&self, _project: &str, service: &str) -> anyhow::Result<Result<apps_control::integrations::PushLogin, String>> {
+        let full = format!("acme/apps/{service}");
+        let handle = format!("apps-push:{service}");
+        let who = packages_control::Subject::App { service: service.into(), push: true };
+        self.owners.allow(&packages_control::fake::subject_key(&who), &self.acme, packages_control::Perm::Write);
+        self.creds.add_handle(&handle, packages_control::Caller { subject: who, grant: None, handle: Some(handle.clone()), internal: false });
+        let password = self.pk.mint_app_push_token(service, &full)?;
+        let login = apps_control::runtime::RegistryLogin { server: self.host.clone(), username: "roll-apps".into(), password };
+        Ok(Ok(apps_control::integrations::PushLogin { repository: format!("{}/{full}", self.host), url: self.url.clone(), expires_in: 300, login }))
+    }
+}
+
+async fn start_with(registry: bool) -> T {
     let data = tempfile::tempdir().unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", l.local_addr().unwrap());
     let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(data.path().join("ws.db")), Default::default()).unwrap());
     ws.create("", "acme", "", None).unwrap();
     let db = code_sql::Db::open_sqlite(&data.path().join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
@@ -53,9 +95,18 @@ async fn start() -> T {
     };
     let apps = Apps::new(cfg, store, deps);
     apps.start();
-    let router = apps_control::api::router(apps).merge(roll_workspace::router(ws));
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let api = format!("http://{}", l.local_addr().unwrap());
+    let mut router = apps_control::api::router(apps.clone()).merge(roll_workspace::router(ws));
+    if registry {
+        let owners = Arc::new(packages_control::fake::FakeOwners::new());
+        let creds = Arc::new(packages_control::fake::FakeCredentials::new());
+        let acme = owners.add_owner("acme", "org");
+        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(data.path().join("packages.db")), "packages").unwrap();
+        let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(data.path().join("objects"))).unwrap();
+        let pk = packages_control::Packages::open(packages_control::Config::new(&api, "https://roll.test"), db, objects, owners.clone(), creds.clone()).unwrap();
+        router = router.merge(pk.router());
+        let host = api.trim_start_matches("http://").to_string();
+        apps.set_packages(Arc::new(Registry { pk, owners, creds, acme, host, url: api.clone() }));
+    }
     tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
     T { api, work: tempfile::tempdir().unwrap(), _data: data }
 }
@@ -1231,4 +1282,72 @@ async fn a_vercel_project_and_a_netlify_site_are_imported_through_their_apis() {
     for (what, shown) in [("stdout", &out), ("stderr", &err), ("roll.toml", &text), (".env", &env)] {
         assert!(["nfp_fake", "sk-secret-88"].iter().all(|v| !shown.contains(v)), "{what}: {shown}");
     }
+}
+
+/// A `docker save`-shaped OCI layout (`index.json`, `oci-layout`, `blobs/sha256/…`) of a two-layer
+/// linux/amd64 image, and its manifest's digest.
+fn oci_archive(path: &std::path::Path) -> String {
+    use roll_crypto::sha2::Digest as _;
+    let hex = |b: &[u8]| format!("{:x}", roll_crypto::sha2::Sha256::digest(b));
+    let layers: [&[u8]; 2] = [b"the first layer's bytes", b"the second layer's bytes"];
+    let config = serde_json::to_vec(&serde_json::json!({ "architecture": "amd64", "os": "linux", "config": { "Cmd": ["/app"] }, "rootfs": { "type": "layers", "diff_ids": layers.iter().map(|l| format!("sha256:{}", hex(l))).collect::<Vec<_>>() } })).unwrap();
+    let desc = |media: &str, b: &[u8]| serde_json::json!({ "mediaType": media, "digest": format!("sha256:{}", hex(b)), "size": b.len() });
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": desc("application/vnd.oci.image.config.v1+json", &config),
+        "layers": layers.iter().map(|l| desc("application/vnd.oci.image.layer.v1.tar", l)).collect::<Vec<_>>(),
+    }))
+    .unwrap();
+    let index = serde_json::to_vec(&serde_json::json!({ "schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": [desc("application/vnd.oci.image.manifest.v1+json", &manifest)] })).unwrap();
+    let mut tar = tar::Builder::new(std::fs::File::create(path).unwrap());
+    let mut add = |name: &str, b: &[u8]| {
+        let mut h = tar::Header::new_ustar();
+        h.set_size(b.len() as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        tar.append_data(&mut h, name, b).unwrap();
+    };
+    // Blobs first and the index last, as `docker save` writes them.
+    for b in [&config[..], layers[0], layers[1], &manifest[..]] {
+        add(&format!("blobs/sha256/{}", hex(b)), b);
+    }
+    add("oci-layout", br#"{"imageLayoutVersion":"1.0.0"}"#);
+    add("index.json", &index);
+    tar.into_inner().unwrap();
+    format!("sha256:{}", hex(&manifest))
+}
+
+/// `roll deploy --image-file` where the node has roll packages: the image goes to the service's
+/// package, only what it lacks (pushed again, no layer is sent), and its digest is deployed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_image_goes_through_roll_packages_sending_only_missing_layers() {
+    let t = start_with(true).await;
+    t.ok(&["create", "web", "-p", "acme", "--port", "80"]).await;
+    let archive = t.work.path().join("image.tar");
+    let digest = oci_archive(&archive);
+    let deploy = || async {
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_roll")).args(["deploy", "-s", "web", "-p", "acme", "-d", "--image-file"]).arg(&archive).current_dir(t.work.path()).env("ROLL_API_URL", &t.api).env_remove("ROLL_API_KEY").stdin(Stdio::null()).output().await.unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{err}");
+        (serde_json::from_slice::<Value>(&out.stdout).unwrap(), err)
+    };
+    let (first, said) = deploy().await;
+    assert!(said.contains(&format!("pushed 2 of 2 layers (47 B), deployed {digest}")), "{said}");
+    let host = t.api.trim_start_matches("http://");
+    let svc = t.json(&["show", "-s", "web", "-p", "acme"]).await;
+    assert_eq!(first["image"].as_str(), Some(format!("{host}/acme/apps/{}@{digest}", svc["id"].as_str().unwrap()).as_str()), "{first}");
+    let (second, said) = deploy().await;
+    assert!(said.contains(&format!("pushed 0 of 2 layers (0 B), deployed {digest}")), "{said}");
+    assert_eq!(second["image"], first["image"]);
+    // The digest runs (pulled in process, as rolld's pulls are).
+    for _ in 0..200 {
+        let d = t.json(&["deploys", "-s", "web", "-p", "acme"]).await;
+        if d[0]["status"] == "active" {
+            return;
+        }
+        assert_ne!(d[0]["status"], "failed", "{d}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the pushed image never went live");
 }
