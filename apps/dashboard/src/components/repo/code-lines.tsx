@@ -1,5 +1,5 @@
 import { useLocation, useNavigate } from "@tanstack/react-router";
-import { Check, Copy, History, Link2, StepBack, WrapText, X } from "lucide-react";
+import { Check, Copy, Hash, History, Link2, StepBack, WrapText, X } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as KeyEvent, type PointerEvent, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { blameNote, blameRows, isBlameKey, type BlameRow } from "@/lib/blame";
@@ -277,6 +277,19 @@ export function CodeLines({
           <span className="max-sm:hidden">Wrap</span>
         </button>
         {blame && <BlameToggle on={bl.on} onToggle={bl.toggle} />}
+        <button
+          type="button"
+          onClick={() => {
+            before.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+            setJumping(true);
+          }}
+          aria-label="Go to line"
+          aria-expanded={jumping}
+          className={`${TOOL} px-1.5`}
+          title="Go to line (l)"
+        >
+          <Hash className="size-3.5" />
+        </button>
         {actions}
         {permalink && (
           <button
@@ -597,7 +610,7 @@ export function BlameCell({ row, repo, path, now, first }: { row: BlameRow | und
           </Link>
           {row.range.before ? (
             <Link
-              href={`${blobHref(repo, row.range.before, path)}?blame=1#L${row.range.start}`}
+              href={`${blobHref(repo, row.range.before, row.range.before_path ?? path)}?blame=1#L${row.range.start}`}
               rel="nofollow"
               aria-label={`Blame before ${shortId(row.range.changeset)}`}
               title={`Blame the file before ${shortId(row.range.changeset)}`}

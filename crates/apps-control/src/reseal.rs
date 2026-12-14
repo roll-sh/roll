@@ -4,7 +4,8 @@
 //! one, so `ROLL_SECRET_KEY_PREVIOUS` can go. That's what is never written again: deployments'
 //! variable snapshots (what a rollback restores), registry and Git logins, notification and drain
 //! targets, link credentials, a template preview's passwords and a converge record's source,
-//! beside the variables and tokens themselves.
+//! beside the variables and tokens themselves. A saved query's links' kept results aren't resealed
+//! but dropped (they can be megabytes, and their next read runs the query again).
 //!
 //! The pass is roll-keyring's ([`roll_keyring::reseal`]: pages of 250, one write each, a cursor
 //! per current key in `state` as `apps:reseal:<key id>`, each value replaced only while it's still
@@ -111,6 +112,7 @@ impl Store {
             return Ok(false);
         }
         let now = self.db.now_ms()?;
+        self.execute("DELETE FROM query_results WHERE key_id <> ?", [self.sealer.key_id()])?;
         self.write(|c| Ok(self.sweep().page(c, now)?))
     }
 }

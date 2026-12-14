@@ -84,7 +84,8 @@ pub struct LocalAgent {
     #[arg(long, value_enum, requires = "write")]
     write_format: Option<super::mount::Format>,
     /// Ask the agent running on `--port` whether it's ready (its `/health`) and exit 0 when it
-    /// answers 200, else 1: an exec probe, such as a Kubernetes sidecar's startup probe (the
+    /// answers 200 (ok, or degraded: answering while roll is unreachable, said on stderr), else 1:
+    /// an exec probe, such as a Kubernetes sidecar's startup probe (the
     /// kubelet's own probes can't reach the pod's 127.0.0.1). It never logs in; nothing else runs.
     #[arg(long, conflicts_with_all = ["install_service", "uninstall_service"])]
     pub health: bool,
@@ -165,13 +166,17 @@ async fn service(api: &Api, args: &super::AtArgs, a: LocalAgent) -> anyhow::Resu
     })
 }
 
-/// `--health`: the agent on `port` answers `/health` with a 200 (needs no token, no login here).
+/// `--health`: the agent on `port` answers `/health` with a 200 (needs no token, no login here):
+/// `ok`, or `degraded` (answering, but roll unreachable), which it says on stderr.
 async fn probe(port: u16) -> anyhow::Result<()> {
     let http = crate::http().timeout(Duration::from_secs(5)).build()?;
     let res = http.get(format!("http://127.0.0.1:{port}/health")).send().await.with_context(|| format!("no agent answers on 127.0.0.1:{port}"))?;
     let status = res.status();
     let body: Value = res.json().await.unwrap_or_default();
     anyhow::ensure!(status.is_success(), "the agent on 127.0.0.1:{port} isn't ready: {} ({status})", body["error"].as_str().unwrap_or("no reason given"));
+    if body["status"] == "degraded" {
+        eprintln!("roll secrets agent: the agent on 127.0.0.1:{port} is degraded: {}", body["reason"].as_str().unwrap_or("no reason given"));
+    }
     Ok(())
 }
 
@@ -240,12 +245,16 @@ async fn serve(api: &Api, args: &super::AtArgs, a: LocalAgent, scm: Manager<'_>)
         futures::future::join_all(reads).await;
     }
     let defaults = defaults(&at);
+    let mut served = prefetch;
     // `--write`: the agent's own folder, written before the agent says it's ready.
     let written = match a.write.clone() {
         None => None,
         Some(file) => {
             let env = defaults.0.clone().context("--write writes the agent's own folder: name its environment with -e (or ROLL_ENV)")?;
             let f = Folder { env, path: defaults.1.clone() };
+            if !served.contains(&f) {
+                served.push(f.clone());
+            }
             let format = a.write_format.unwrap_or(if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) { super::mount::Format::Json } else { super::mount::Format::Dotenv });
             let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut w = Writer { store: store.clone(), folder: f, file, format, written: written.clone(), last: None, told: Default::default() };
@@ -254,7 +263,7 @@ async fn serve(api: &Api, args: &super::AtArgs, a: LocalAgent, scm: Manager<'_>)
             Some(written)
         }
     };
-    let agent = Arc::new(Agent { store, token, defaults, written });
+    let agent = Arc::new(Agent { store, token, defaults, written, served, checked: Default::default() });
     let router = axum::Router::new()
         .route("/secrets", axum::routing::get(folder_values))
         .route("/secrets/{key}", axum::routing::get(key_value))
@@ -341,6 +350,7 @@ impl std::fmt::Display for Folder {
 }
 
 /// One values answer. No `Debug` beyond the keys: it holds values.
+#[derive(Clone)]
 pub(super) struct Read {
     pub(super) values: BTreeMap<String, String>,
     /// Keys that don't resolve, and why.
@@ -352,6 +362,8 @@ pub(super) struct Read {
     lease_ends: BTreeMap<String, i64>,
     /// The folder's digest, taken by roll just before it read the values.
     digest: String,
+    /// Answered from `--fallback`'s file (roll unreachable), until roll confirms it.
+    fallback: bool,
 }
 
 impl std::fmt::Debug for Read {
@@ -370,6 +382,7 @@ impl Read {
             leases: strings("leases"),
             lease_ends: v["lease_ends"].as_object().into_iter().flatten().filter_map(|(k, x)| Some((k.clone(), x.as_i64()?))).collect(),
             digest: v["digest"].as_str().unwrap_or_default().to_string(),
+            fallback: false,
         }
     }
 }
@@ -408,6 +421,9 @@ pub(super) struct Store {
     changes: tokio::sync::watch::Sender<u64>,
     /// `roll secrets agent --fallback`'s file.
     fallback: Option<Fallback>,
+    /// roll gave no answer (a network error, a 5xx, a timeout) the last time it was asked; any
+    /// answer, a refusal too, clears it. `/health` says `degraded` while it's set.
+    unreachable: std::sync::atomic::AtomicBool,
 }
 
 /// `--fallback`'s file: `crate::fallback`'s, for the project with no one environment (`*:*`), its
@@ -479,7 +495,7 @@ impl Fallback {
         if now_ms() - at > self.max_age_ms {
             return Err(format!("{f} in {} is from {} minutes ago, older than --fallback-max-age", self.file.display(), (now_ms() - at) / 60_000));
         }
-        Ok((Read::from(entry), at))
+        Ok((Read { fallback: true, ..Read::from(entry) }, at))
     }
 }
 
@@ -492,7 +508,7 @@ struct Slot {
 
 impl Store {
     pub(super) fn new(name: &'static str, api: Api, project: &str, ttl: Duration, size: usize) -> Store {
-        Store { api, project: format!("/v1/secrets/projects/{}", enc(project)), ttl, size, slots: Default::default(), refusals: tokio::sync::watch::Sender::new(None), name, changes: tokio::sync::watch::Sender::new(0), fallback: None }
+        Store { api, project: format!("/v1/secrets/projects/{}", enc(project)), ttl, size, slots: Default::default(), refusals: tokio::sync::watch::Sender::new(None), name, changes: tokio::sync::watch::Sender::new(0), fallback: None, unreachable: Default::default() }
     }
 
     /// Told each time roll refuses a kept folder while it's followed (`roll secrets mount`'s).
@@ -507,6 +523,15 @@ impl Store {
         if let Some(fb) = &self.fallback {
             fb.forget(f);
         }
+    }
+
+    /// What roll's last answer (or none) says about reaching it.
+    fn heard(&self, e: Option<&anyhow::Error>) {
+        self.unreachable.store(e.is_some_and(no_answer), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn unreachable(&self) -> bool {
+        self.unreachable.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn changed(&self) {
@@ -594,11 +619,15 @@ impl Store {
     async fn fetch(&self, f: &Folder) -> anyhow::Result<Read> {
         let url = format!("{}/environments/{}/values?path={}&digest=1", self.project, enc(&f.env), enc(&f.path));
         let call = self.api.call(Method::GET, &url, None);
-        let Some(fb) = &self.fallback else { return Ok(Read::from(&call.await?)) };
-        let got = match tokio::time::timeout(FALLBACK_WAIT, call).await {
-            Ok(v) => v.map(|v| Read::from(&v)),
-            Err(e) => Err(anyhow::Error::new(e).context(format!("no answer from roll in {} s", FALLBACK_WAIT.as_secs()))),
+        let got = match &self.fallback {
+            None => call.await.map(|v| Read::from(&v)),
+            Some(_) => match tokio::time::timeout(FALLBACK_WAIT, call).await {
+                Ok(v) => v.map(|v| Read::from(&v)),
+                Err(e) => Err(anyhow::Error::new(e).context(format!("no answer from roll in {} s", FALLBACK_WAIT.as_secs()))),
+            },
         };
+        self.heard(got.as_ref().err());
+        let Some(fb) = &self.fallback else { return got };
         match &got {
             Ok(r) if r.problems.is_empty() => fb.remember(f, r),
             Err(e) if refused(e) => fb.forget(f),
@@ -693,6 +722,10 @@ impl Store {
                     Ok(now) if now == digest => {
                         if let Some(k) = slot.kept.lock().await.as_mut().filter(|k| k.read.digest == digest) {
                             k.confirmed = Instant::now();
+                            // roll confirmed what the fallback answered: it's roll's again.
+                            if k.read.fallback {
+                                k.read = Arc::new(Read { fallback: false, ..(*k.read).clone() });
+                            }
                         }
                         // A server that answers at once (no long poll): not asked again at once.
                         if asked.elapsed() < Duration::from_secs(1) {
@@ -740,8 +773,12 @@ impl Store {
     /// The folder's digest once it moves from `since`, or after 25 s unchanged.
     async fn poll(&self, f: &Folder, since: &str) -> anyhow::Result<String> {
         let url = format!("{}/environments/{}/digest?path={}&since={}&wait=25", self.project, enc(&f.env), enc(&f.path), enc(since));
-        let v = tokio::time::timeout(Duration::from_secs(40), self.api.call(Method::GET, &url, None)).await.map_err(|_| anyhow::anyhow!("no answer in 40 s"))??;
-        Ok(v["digest"].as_str().unwrap_or_default().to_string())
+        let got = match tokio::time::timeout(Duration::from_secs(40), self.api.call(Method::GET, &url, None)).await {
+            Ok(v) => v,
+            Err(e) => Err(anyhow::Error::new(e).context("no answer in 40 s")),
+        };
+        self.heard(got.as_ref().err());
+        Ok(got?["digest"].as_str().unwrap_or_default().to_string())
     }
 }
 
@@ -763,6 +800,17 @@ struct Agent {
     defaults: (Option<String>, String),
     /// With `--write`: whether the file holds the folder (`/health` waits on it).
     written: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// What it was asked to serve: `--prefetch`'s folders and `--write`'s (`/health` answers for them).
+    served: Vec<Folder>,
+    /// `/health`'s last check ([`ready_shared`]): one at a time, reused while nothing changed.
+    checked: tokio::sync::Mutex<Option<Checked>>,
+}
+
+/// A `/health` check's answer, with when it was made and the state it saw.
+struct Checked {
+    at: std::time::Instant,
+    seen: (u64, bool),
+    ready: Ready,
 }
 
 /// `--write`: the agent's own folder as a file, written again whenever it changes.
@@ -957,16 +1005,91 @@ async fn key_value(State(a): State<Arc<Agent>>, Path(key): Path<String>, Query(q
     }
 }
 
-/// `GET /health`: 200 while the agent's login works (logging in again if it has ended), and with
-/// `--write` once its file holds the folder; else 503. It needs no token (a probe can't read the
-/// file) and says nothing more.
+/// How long `/health` waits on its check before answering 503 (`asking`): within `--health`'s
+/// 5 s. The check goes on, so what it reads (from roll, or the fallback) is kept for the next probe.
+const HEALTH_WAIT: Duration = Duration::from_secs(4);
+
+/// How long `/health` reuses its last check while the agent's state hasn't moved
+/// ([`ready_shared`]).
+const HEALTH_REUSE: Duration = Duration::from_secs(5);
+
+/// What `/health` says.
+#[derive(Clone, Copy)]
+enum Ready {
+    Ok,
+    /// Answering everything it serves, but roll is unreachable: why.
+    Degraded(&'static str),
+    /// Not answering: its code and why.
+    Not(&'static str, &'static str),
+}
+
+/// `GET /health`: 200 `ok` while the agent can answer what it was asked to serve (`--prefetch`'s
+/// folders and `--write`'s, read as an app's request would, so from memory while they're kept),
+/// 200 `degraded` while it answers them but roll is unreachable (from memory, or from the
+/// fallback), else 503. A refusal (a 401 after logging in again, a 403, a 404) is never degraded:
+/// a revoked login doesn't go on answering from its fallback. With `--write`, 503 until the file
+/// holds the folder. It needs no token (a probe can't read the file) and says nothing more: no
+/// folder, key or value.
 async fn health(State(a): State<Arc<Agent>>) -> Response {
-    if a.written.as_ref().is_some_and(|w| !w.load(std::sync::atomic::Ordering::SeqCst)) {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, "writing", "--write's file isn't written yet");
+    let ready = match tokio::time::timeout(HEALTH_WAIT, tokio::spawn(async move { ready_shared(&a).await })).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => Ready::Not("unavailable", "the check failed"),
+        Err(_) => Ready::Not("asking", "still asking roll"),
+    };
+    match ready {
+        Ready::Ok => axum::Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") })).into_response(),
+        Ready::Degraded(reason) => axum::Json(json!({ "status": "degraded", "reason": reason, "version": env!("CARGO_PKG_VERSION") })).into_response(),
+        Ready::Not(code, why) => refuse(StatusCode::SERVICE_UNAVAILABLE, code, why),
     }
-    match a.store.api.bearer().await {
-        Ok(_) => axum::Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") })).into_response(),
-        Err(_) => refuse(StatusCode::SERVICE_UNAVAILABLE, "login", "not logged in to roll"),
+}
+
+/// [`ready`], at most one at a time, and its answer reused for [`HEALTH_REUSE`] while no kept
+/// folder was read again or dropped and roll's reachability didn't change. `/health` needs no
+/// token, so anything on the machine can ask it; a folder the agent doesn't keep (one that didn't
+/// resolve, or was refused) is read from roll by the check, and this bounds those reads (each
+/// decrypted and audited) to one every few seconds however often it's asked.
+async fn ready_shared(a: &Agent) -> Ready {
+    let mut last = a.checked.lock().await;
+    let seen = || (*a.store.changes.borrow(), a.store.unreachable());
+    if let Some(c) = last.as_ref().filter(|c| c.seen == seen() && c.at.elapsed() < HEALTH_REUSE) {
+        return c.ready;
+    }
+    let ready = ready(a).await;
+    *last = Some(Checked { at: std::time::Instant::now(), seen: seen(), ready });
+    ready
+}
+
+async fn ready(a: &Agent) -> Ready {
+    if a.written.as_ref().is_some_and(|w| !w.load(std::sync::atomic::Ordering::SeqCst)) {
+        return Ready::Not("writing", "--write's file isn't written yet");
+    }
+    let store = &a.store;
+    // Asked to serve nothing in particular, it can't know which folders will be asked for: ready
+    // while its login works, as before. When roll can't be reached to log in, an open fallback
+    // that holds folders still answers those, so that's degraded.
+    if a.served.is_empty() {
+        return match store.api.bearer().await {
+            Ok(_) if store.unreachable() => Ready::Degraded(if store.fallback.is_some() { "answering from memory or the fallback; roll unreachable" } else { "answering from memory; roll unreachable" }),
+            Ok(_) => Ready::Ok,
+            Err(e) if no_answer(&e) && store.fallback.as_ref().is_some_and(|f| !f.folders.lock().unwrap_or_else(|e| e.into_inner()).is_empty()) => Ready::Degraded("answering from the fallback; roll unreachable"),
+            Err(_) => Ready::Not("login", "not logged in to roll"),
+        };
+    }
+    let mut from_fallback = false;
+    for f in &a.served {
+        match store.read(f).await {
+            Ok(r) if r.problems.is_empty() => from_fallback |= r.fallback,
+            Ok(_) => return Ready::Not("unresolved", "a folder it serves doesn't resolve"),
+            Err(e) if refused(&e) => return Ready::Not("refused", "roll refuses a folder it serves"),
+            Err(_) => return Ready::Not("unavailable", "no answer from roll for a folder it serves, and no fallback answers it"),
+        }
+    }
+    if from_fallback {
+        Ready::Degraded("answering from the fallback; roll unreachable")
+    } else if store.unreachable() {
+        Ready::Degraded("answering from memory; roll unreachable")
+    } else {
+        Ready::Ok
     }
 }
 
