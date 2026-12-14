@@ -81,7 +81,7 @@ it("sets a push to a collector, sends a test, shows the failure and skips the ba
   expect(within(panel).getByLabelText("Export status")).toHaveTextContent("ok");
 });
 
-it("adds a second collector whose URL is used as is, one signal to each, and removes it by name", async () => {
+it("adds a second collector whose URL is used as is, one signal to each, in protobuf, and removes it by name", async () => {
   const user = userEvent.setup();
   api.export.mockResolvedValue(one(base));
   render(<OtlpExport cluster={cluster} />);
@@ -98,21 +98,37 @@ it("adds a second collector whose URL is used as is, one signal to each, and rem
   expect(api.setExport).not.toHaveBeenCalled();
   await user.click(within(form).getByLabelText("Slow log"));
   await user.click(within(form).getByLabelText("Audit log"));
+  // JSON unless asked: this intake takes OTLP's protobuf only.
+  expect(within(form).getByLabelText("JSON")).toBeChecked();
+  await user.click(within(form).getByLabelText("Protobuf"));
   await user.type(within(form).getByLabelText("Header 1 name"), "x-api-key");
   await user.type(within(form).getByLabelText("Header 1 value"), "intake-key");
-  const dd: SearchExport = { ...base, name: "metrics-only", url: "https://intake.example.com/otlp/metrics", exact: true, headers: ["x-api-key"], streams: { metrics: { ...stream } } };
+  const dd: SearchExport = { ...base, name: "metrics-only", url: "https://intake.example.com/otlp/metrics", exact: true, encoding: "protobuf", headers: ["x-api-key"], streams: { metrics: { ...stream } } };
   api.setExport.mockResolvedValue(one(base, dd));
   api.export.mockResolvedValue(one(base, dd));
   await user.click(within(form).getByRole("button", { name: "Add collector" }));
-  expect(api.setExport).toHaveBeenCalledWith("srch_1", "metrics-only", { url: "https://intake.example.com/otlp/metrics", exact: true, streams: ["metrics"], headers: { "x-api-key": "intake-key" } });
+  expect(api.setExport).toHaveBeenCalledWith("srch_1", "metrics-only", { url: "https://intake.example.com/otlp/metrics", exact: true, streams: ["metrics"], encoding: "protobuf", headers: { "x-api-key": "intake-key" } });
   const added = await within(panel).findByRole("group", { name: "Collector metrics-only" });
   expect(added).toHaveTextContent("as is");
+  expect(added).toHaveTextContent("protobuf");
+  // A change that leaves the encoding alone says none (the target keeps its own); back to JSON says so.
+  await user.click(within(added).getByRole("button", { name: /Change/ }));
+  const change = within(panel).getByRole("form", { name: "Set the export" });
+  expect(within(change).getByLabelText("Protobuf")).toBeChecked();
+  await user.click(within(change).getByRole("button", { name: "Save changes" }));
+  expect(api.setExport).toHaveBeenLastCalledWith("srch_1", "metrics-only", { url: "https://intake.example.com/otlp/metrics", exact: true, streams: ["metrics"] });
+  await user.click(within(await within(panel).findByRole("group", { name: "Collector metrics-only" })).getByRole("button", { name: /Change/ }));
+  const back = within(panel).getByRole("form", { name: "Set the export" });
+  await user.click(within(back).getByLabelText("JSON"));
+  await user.click(within(back).getByRole("button", { name: "Save changes" }));
+  expect(api.setExport).toHaveBeenLastCalledWith("srch_1", "metrics-only", { url: "https://intake.example.com/otlp/metrics", exact: true, streams: ["metrics"], encoding: "json" });
   expect(panel).not.toHaveTextContent("intake-key");
 
-  await user.click(within(added).getByRole("button", { name: /Remove/ }));
+  const listed = await within(panel).findByRole("group", { name: "Collector metrics-only" });
+  await user.click(within(listed).getByRole("button", { name: /Remove/ }));
   api.deleteExport.mockResolvedValue(null);
   api.export.mockResolvedValue(one(base));
-  await user.click(within(added).getByRole("button", { name: "Remove metrics-only" }));
+  await user.click(within(listed).getByRole("button", { name: "Remove metrics-only" }));
   expect(api.deleteExport).toHaveBeenCalledWith("srch_1", "metrics-only");
   expect(await within(panel).findByText("Collector metrics-only removed.")).toBeInTheDocument();
 });
