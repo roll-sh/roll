@@ -1286,8 +1286,8 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   deployment key only; its start logs that once, and the file stays until you remove it). While
   any key but the current one opens, every node's reseal seals each kept value again with the
   current key, deployments' copies, logins, targets and links included (`reseal.rs`), and `GET
-  /v1/apps/health` (`roll apps health`) says `"resealed": "all"` once a pass finished with
-  every value opened, so the previous key or the key file can go (and the pass started after
+  /v1/apps/health` (`roll apps health`) says `"resealed": "all"` once a pass finished that
+  resealed nothing and opened every value (a pass that moved anything is confirmed by another), so the previous key or the key file can go (and the pass started after
   every node on the old key stopped being live: each node writes a heartbeat a minute, live for 5
   minutes after; docs/secrets.md, "Key rotation")
   (`api.rs::a_rotated_key_reseals_what_apps_keeps_so_the_previous_key_can_go`). Never

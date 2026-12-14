@@ -40,8 +40,8 @@ GET /v1/code → {storage, git_url /* the base of clone URLs: the web app's addr
                 after a key rotation (docs/secrets.md, "Key rotation") what roll code keeps sealed is
                 sealed again with the new key (`src/reseal.rs`): its database's, and what the sandbox
                 backend keeps outside it (Fargate's kept envs in S3); "all" once a pass under the current
-                key finished over both with every value opened, so roll code no longer needs the previous
-                key; else how many it sealed again so far. Every node writes a heartbeat each minute
+                key finished over each that resealed nothing and opened every value (a pass that moved
+                anything is confirmed by another), so roll code no longer needs the previous key; else how many it sealed again so far. Every node writes a heartbeat each minute
                 saying which key it seals with, and "all" needs passes that started after every node on
                 the old key stopped being live (5 minutes after its last heartbeat; docs/secrets.md, "Key
                 rotation"). `unopened`: values no key opens (a key dropped too soon).

@@ -15,6 +15,8 @@
 //!
 //! After a rotation each product seals what it keeps again under the current key ([`Resealer`];
 //! the sweep over its tables is [`reseal`], with the `reseal` feature), so the previous key can go.
+//! Anything that writes back sealed bytes it read earlier does it in the same write as the read, or
+//! passes them through [`Resealer::fresh`] (`reseal`'s "Writing back what was read").
 //!
 //! No I/O (the sweep's only through the connection it's handed), and a key is never printed:
 //! `Debug` names nothing.
@@ -181,7 +183,33 @@ pub trait Resealer {
     fn rotating(&self) -> bool;
     /// What `sealed`, sealed to `aad` with `which`, becomes.
     fn reseal(&self, which: Self::Which, aad: &str, sealed: &str) -> Reseal;
+
+    /// Sealed bytes read earlier, as they're to be written back now: on a rotating node sealed with
+    /// the current key (as they are if they already are), elsewhere as they are; an error, never
+    /// bytes to store, when no key here opens them. For a holder that keeps sealed bytes past the
+    /// write that read them (a cache, state written back whole): a reseal's pass may have moved
+    /// the stored copy onto the current key meanwhile, and writing the old bytes back would put
+    /// what only the previous key opens where no pass looks again.
+    fn fresh(&self, which: Self::Which, aad: &str, sealed: &str) -> Result<String, Unopened> {
+        match self.reseal(which, aad, sealed) {
+            Reseal::New(new) if self.rotating() => Ok(new),
+            Reseal::Current | Reseal::New(_) => Ok(sealed.to_string()),
+            Reseal::Unopened => Err(Unopened),
+        }
+    }
 }
+
+/// A sealed value no key here opens ([`Resealer::fresh`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unopened;
+
+impl std::fmt::Display for Unopened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no deployment key here opens the sealed value")
+    }
+}
+
+impl std::error::Error for Unopened {}
 
 #[cfg(test)]
 mod tests {
@@ -217,5 +245,38 @@ mod tests {
         assert_eq!((one.previous(), one.next()), (None, None));
         let e = DeploymentKeys::new(z(cur), None, Some(z("fake-short"))).unwrap_err();
         assert_eq!(e, "the next deployment key must be at least 32 characters");
+    }
+
+    /// A sealer whose values are `<key>:<plain>`.
+    struct Fake(Ring<String>);
+
+    impl Resealer for Fake {
+        type Which = ();
+        fn key_id(&self) -> String {
+            self.0.sealing().clone()
+        }
+        fn opening_ids(&self) -> Vec<String> {
+            self.0.iter().cloned().collect()
+        }
+        fn rotating(&self) -> bool {
+            self.0.rotating()
+        }
+        fn reseal(&self, _: (), _: &str, sealed: &str) -> Reseal {
+            self.0.reseal(|k| sealed.strip_prefix(k.as_str()).and_then(|r| r.strip_prefix(':')).map(str::to_string), |k, p| format!("{k}:{p}"))
+        }
+    }
+
+    #[test]
+    fn bytes_written_back_are_sealed_with_the_current_key_or_refused() {
+        let (cur, prev, next) = ("fake-current-key-0123456789abcdef", "fake-previous-key-0123456789abcde", "fake-next-key-0123456789abcdef012");
+        let ring = |p: Option<&str>, n: Option<&str>| Fake(DeploymentKeys::new(z(cur), p.map(z), n.map(z)).unwrap().ring(|k| Ok::<_, ()>(k.to_string())).unwrap());
+        let rotating = ring(Some(prev), None);
+        assert_eq!(rotating.fresh((), "", &format!("{prev}:v")), Ok(format!("{cur}:v")));
+        assert_eq!(rotating.fresh((), "", &format!("{cur}:v")), Ok(format!("{cur}:v")));
+        assert_eq!(rotating.fresh((), "", "fake-other:v"), Err(Unopened));
+        // A node that hasn't moved writes back as it read (what it seals is still opened by all).
+        let waiting = ring(Some(prev), Some(next));
+        assert_eq!(waiting.fresh((), "", &format!("{next}:v")), Ok(format!("{next}:v")));
+        assert_eq!(ring(None, None).fresh((), "", &format!("{prev}:v")), Err(Unopened));
     }
 }
