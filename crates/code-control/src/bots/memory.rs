@@ -4,12 +4,13 @@
 //! from; one learned in a private repo or a members-only chat is private and never loads in a
 //! public repo. A turn's note is its turn's repo's only: owner-wide notes are its admins', written
 //! by hand or confirmed. One a turn wrote while it held anything untrusted (`bot_turns.untrusted`)
-//! is `untrusted`, and loads fenced until an admin confirms it. [`load`] is what a turn's prompt
-//! takes of it.
+//! is `untrusted`, and loads fenced until an admin confirms it, as is one a token added (a scoped or
+//! OAuth grant, an owner token): only a person in their session writes a trusted note.
+//! [`load`] is what a turn's prompt takes of it.
 
 use super::api::{admin_owner, bot_or_404, member_owner};
 use super::{BotRow, MAX_INSTRUCTIONS, audit, parse_json};
-use crate::api::{Body, Q};
+use crate::api::{Body, Q, Via};
 use crate::db::now;
 use crate::model::{RepoRow, Visibility};
 use crate::{Caller, Code, Error, Result, new_id};
@@ -206,10 +207,19 @@ async fn memory(State(code): S, caller: Caller, Path((owner, handle)): Path<(Str
 
 /// `POST …/bots/{handle}/memory` (`{text, repo}` → `MemoryEntry`): the bot, from a turn (its
 /// token), or its admins. A turn's is its turn's repo's (400 naming another); `untrusted` when the
-/// turn held anything untrusted. Only an admin's is owner-wide (`repo: null`). Private when learned
-/// in a private repo or a members-only chat (the turn's), or when it names a private repo. 429
-/// `memory_full` past [`MEMORY_ENTRIES`].
-async fn remember(State(code): S, caller: Caller, Path((owner, handle)): Path<(String, String)>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
+/// turn held anything untrusted. An admin's from a token (a scoped or OAuth grant, an owner token)
+/// is `untrusted` too and one repo's (400 for `repo: null`: confirming it with `owner_wide` makes
+/// it owner-wide); only an admin in their session (or the operator's own token) writes a trusted
+/// or owner-wide one. Private when learned in a private repo or a members-only chat (the turn's),
+/// or when it names a private repo. 429 `memory_full` past [`MEMORY_ENTRIES`].
+async fn remember(
+    State(code): S,
+    caller: Caller,
+    via: Via,
+    grant: Option<axum::Extension<roll_auth::Grant>>,
+    Path((owner, handle)): Path<(String, String)>,
+    Body(b): Body,
+) -> Result<(StatusCode, Json<Value>)> {
     let o = member_owner(&code, &caller, &owner)?;
     let bot = bot_or_404(&code, &o, &handle)?;
     // Who first: a caller who may not add learns nothing from the body's faults.
@@ -221,6 +231,8 @@ async fn remember(State(code): S, caller: Caller, Path((owner, handle)): Path<(S
     let text = memory_text(&b)?;
     let repo = memory_repo(&code, &bot, b.get("repo"))?;
     let named_private = repo.as_ref().is_some_and(|r| r.visibility == Visibility::Private);
+    // Which token a person's note came by, for the audit log: none in person.
+    let mut by = Value::Null;
     let (source, private, repo, untrusted) = match caller.bot() {
         Some(me) if me.bot.id == bot.id => {
             let turn = me.turn.as_deref().ok_or_else(|| Error::Forbidden("A bot remembers during a turn, with that turn's token.".into()))?;
@@ -243,7 +255,29 @@ async fn remember(State(code): S, caller: Caller, Path((owner, handle)): Path<(S
             (json!({ "kind": "turn", "turn": turn, "session": session }), private, Some(here), held.is_none_or(|h| h != 0))
         }
         Some(_) => return Err(Error::Forbidden("Only the bot itself, or its admins, add to its memory.".into())),
-        None if Code::manages(&caller, &o.id) => (json!({ "kind": "person", "user": code.bot_actor(&caller) }), named_private, repo, false),
+        None if Code::manages(&caller, &o.id) => {
+            let person = json!({ "kind": "person", "user": code.bot_actor(&caller) });
+            if Code::in_person(&caller, via) {
+                (person, named_private, repo, false)
+            } else {
+                // A token: whoever holds it, or an agent that read outsiders' words, may be writing.
+                if repo.is_none() {
+                    return Err(Error::Invalid(format!(
+                        "A note from a token is one repo's: name repo (\"owner/name\"). Its admins make it owner-wide by confirming it with owner_wide, in @{}'s Memory: {}/dashboard/bots/{}/{}?settings=memory",
+                        bot.handle,
+                        code.config.web_url.trim_end_matches('/'),
+                        o.name,
+                        bot.handle
+                    )));
+                }
+                by = match (&grant, &caller) {
+                    (Some(axum::Extension(g)), _) => json!({ "grant": &*g.id, "name": &*g.name }),
+                    (None, Caller::Owner { token, .. }) => json!({ "token": token }),
+                    _ => json!({ "token": null }),
+                };
+                (person, named_private, repo, true)
+            }
+        }
         None => return Err(Error::Forbidden(format!("Only {}'s admins add to a bot's memory.", o.name))),
     };
     let id = new_id("bmm");
@@ -258,7 +292,11 @@ async fn remember(State(code): S, caller: Caller, Path((owner, handle)): Path<(S
             "INSERT INTO bot_memory (id, bot_id, repo_id, text, private, source, created_at, updated_at, edited_by, untrusted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
             params![id, bot.id, repo.as_ref().map(|r| r.id.clone()), text, private as i64, source.to_string(), t, t, untrusted as i64],
         )?;
-        audit(c, &o.id, Some(&bot.id), &actor, "memory.add", &json!({ "memory": id, "untrusted": untrusted }))?;
+        let mut detail = json!({ "memory": id, "untrusted": untrusted });
+        if !by.is_null() {
+            detail["by"] = by.clone();
+        }
+        audit(c, &o.id, Some(&bot.id), &actor, "memory.add", &detail)?;
         Ok(())
     })?;
     Ok((StatusCode::CREATED, Json(entry(&code, &bot.id, &id)?)))
