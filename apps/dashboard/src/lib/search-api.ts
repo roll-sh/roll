@@ -553,6 +553,10 @@ export const DATA_ROLE = "roll_link";
 export const EXPORT_STREAMS = ["metrics", "slowlog", "audit"] as const;
 export type ExportStream = (typeof EXPORT_STREAMS)[number];
 
+/** How a target's batches are written: OTLP/HTTP JSON, or OTLP/HTTP protobuf for an intake that takes only that. */
+export const EXPORT_ENCODINGS = ["json", "protobuf"] as const;
+export type ExportEncoding = (typeof EXPORT_ENCODINGS)[number];
+
 /** One stream of an export; times are Unix ms. `error`: a batch is held and tried again at `retry_at`. */
 export interface SearchExportStream {
   state: "new" | "ok" | "partial" | "error" | "paused";
@@ -577,6 +581,8 @@ export interface SearchExport {
   url: string;
   /** `url` is one signal's endpoint, used as is (no /v1/metrics or /v1/logs added). */
   exact: boolean;
+  /** How its batches are written. Absent from a rolld before encodings, which sends JSON. */
+  encoding?: ExportEncoding;
   headers: string[];
   streams: Partial<Record<ExportStream, SearchExportStream>>;
   made_by: string;
@@ -618,6 +624,8 @@ export interface SearchExportBody {
   /** Replaces every header; `{}` sends none. Left out: the ones it has stay (same collector only). */
   headers?: Record<string, string>;
   streams?: ExportStream[];
+  /** Left out on a change: the target's stays (a new one's is `json`). */
+  encoding?: ExportEncoding;
 }
 
 /** `skipped`: records the collector never gets (`null`: an audit object that wouldn't read, skipped unread). */

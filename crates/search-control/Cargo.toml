@@ -62,5 +62,8 @@ futures-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 rusqlite.workspace = true
+# The official OTLP definitions: what a protobuf export target is sent, decoded (tests/control.rs).
+opentelemetry-proto.workspace = true
+prost.workspace = true
 # `inspect`'s send deadline, on a paused clock.
 tokio = { workspace = true, features = ["test-util"] }
