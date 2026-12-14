@@ -4438,8 +4438,11 @@ pub enum DataCmd {
         #[arg(long)]
         csv: bool,
     },
-    /// A template service's saved queries (the Data tab's): id, name and text, tab-separated.
+    /// A template service's saved queries (the Data tab's): id, name, version and text,
+    /// tab-separated; or one's earlier versions.
     Saved {
+        #[command(subcommand)]
+        cmd: Option<SavedCmd>,
         #[command(flatten)]
         target: Target,
     },
@@ -4473,6 +4476,37 @@ pub enum DataCmd {
         saved: String,
         /// The link's id (`roll apps data links`).
         link: String,
+        #[command(flatten)]
+        target: Target,
+    },
+}
+
+/// A saved query's earlier versions (each change of its text keeps the one before, 50 at most).
+#[derive(Subcommand)]
+pub enum SavedCmd {
+    /// Its earlier versions, newest first: id, number, when and by whom, tab-separated (never the
+    /// text).
+    Versions {
+        /// The saved query's id (`roll apps data saved`).
+        saved: String,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// One earlier version's text.
+    ShowVersion {
+        /// The saved query's id.
+        saved: String,
+        /// The version's id (`roll apps data saved versions`).
+        version: String,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Its text back to an earlier version's (the text it has now is kept as a version).
+    Restore {
+        /// The saved query's id.
+        saved: String,
+        /// The version's id (`roll apps data saved versions`).
+        version: String,
         #[command(flatten)]
         target: Target,
     },
@@ -4513,6 +4547,44 @@ async fn csv_download(mut res: reqwest::Response) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `roll apps data saved versions|show-version|restore`.
+async fn saved_versions(api: &Api, cmd: SavedCmd, json_out: bool) -> anyhow::Result<()> {
+    let when = |v: &Value| v.as_i64().and_then(chrono::DateTime::from_timestamp_millis).map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string()).unwrap_or_default();
+    match cmd {
+        SavedCmd::Versions { saved, target } => {
+            let svc = service(api, &target).await?;
+            let l = api.get(&format!("{}/template/queries/{}/versions", env_path(&svc, &target.env), enc(&saved))).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&l)?);
+                return Ok(());
+            }
+            for v in l.as_array().into_iter().flatten() {
+                println!("{}\tv{}\t{}\t{}", s(&v["id"]), v["number"], when(&v["created_at"]), s(&v["created_by"]));
+            }
+        }
+        SavedCmd::ShowVersion { saved, version, target } => {
+            let svc = service(api, &target).await?;
+            let v = api.get(&format!("{}/template/queries/{}/versions/{}", env_path(&svc, &target.env), enc(&saved), enc(&version))).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            println!("{}", s(&v["query"]));
+            eprintln!("v{}, written {} by {}", v["number"], when(&v["created_at"]), s(&v["created_by"]));
+        }
+        SavedCmd::Restore { saved, version, target } => {
+            let svc = service(api, &target).await?;
+            let q = api.post(&format!("{}/template/queries/{}/versions/{}/restore", env_path(&svc, &target.env), enc(&saved), enc(&version)), json!({})).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&q)?);
+                return Ok(());
+            }
+            eprintln!("restored: {} is v{} now; its links run this text from now", s(&q["name"]), q["version"]);
+        }
+    }
+    Ok(())
+}
+
 async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
     let cmd = match cmd {
         DataCmd::Tables { target } => {
@@ -4531,7 +4603,8 @@ async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
             }
             return Ok(());
         }
-        DataCmd::Saved { target } => {
+        DataCmd::Saved { cmd: Some(cmd), .. } => return saved_versions(api, cmd, json_out).await,
+        DataCmd::Saved { cmd: None, target } => {
             let svc = service(api, &target).await?;
             let l = api.get(&format!("{}/template/queries", env_path(&svc, &target.env))).await?;
             if json_out {
@@ -4539,7 +4612,7 @@ async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
                 return Ok(());
             }
             for q in l.as_array().into_iter().flatten() {
-                println!("{}\t{}\t{}", s(&q["id"]), s(&q["name"]), s(&q["query"]).replace('\n', " "));
+                println!("{}\t{}\tv{}\t{}", s(&q["id"]), s(&q["name"]), q["version"], s(&q["query"]).replace('\n', " "));
             }
             return Ok(());
         }

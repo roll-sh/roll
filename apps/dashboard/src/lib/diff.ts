@@ -7,14 +7,23 @@ export interface Line {
   new: number | null;
 }
 
-/** Parse a unified diff into rows with old/new line numbers. File headers (`---`/`+++`) are dropped. */
+/**
+ * Parse a unified diff into rows with old/new line numbers. File headers (`diff`, `index`, `---`,
+ * `+++`) are dropped: everything before the first hunk, and from a `diff ` line on. Inside a hunk a
+ * removed `-- x` or an added `++ y` is a line like any other.
+ */
 export function parsePatch(patch: string): Line[] {
   const out: Line[] = [];
   let o = 0;
   let n = 0;
+  let inHunk = false;
   for (const raw of patch.split("\n")) {
-    if (raw.startsWith("---") || raw.startsWith("+++") || raw.startsWith("diff ") || raw.startsWith("index ")) continue;
+    if (!raw.startsWith("@@") && (!inHunk || raw.startsWith("diff "))) {
+      inHunk = false;
+      continue;
+    }
     if (raw.startsWith("@@")) {
+      inHunk = true;
       const m = /@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(raw);
       if (m) {
         o = Number(m[1]);
@@ -98,6 +107,12 @@ export function hideWhitespace(lines: Line[]): Line[] {
     }
   }
   return out;
+}
+
+/** A file's rows as the diff shows them: expanded from its new text when read, whitespace hidden when asked. */
+export function fileLines(patch: string, whole: string | null, quiet: boolean): Line[] {
+  const parsed = whole !== null ? expandAll(parsePatch(patch), whole) : parsePatch(patch);
+  return quiet ? hideWhitespace(parsed) : parsed;
 }
 
 export type Side = Line | null;

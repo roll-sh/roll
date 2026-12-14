@@ -36,6 +36,16 @@ describe("parsePatch", () => {
     ]);
   });
 
+  it("keeps lines that start like file headers inside a hunk", () => {
+    const rows = parsePatch(["--- a/x", "+++ b/x", "@@ -1,2 +1,2 @@", "--- old rule", "+++ new rule", " ok"].join("\n"));
+    expect(rows.map((r) => [r.kind, r.text])).toEqual([
+      ["hunk", "@@ -1,2 +1,2 @@"],
+      ["del", "-- old rule"],
+      ["add", "++ new rule"],
+      ["ctx", "ok"],
+    ]);
+  });
+
   it("handles an empty patch", () => {
     expect(parsePatch("")).toEqual([]);
   });

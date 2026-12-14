@@ -305,6 +305,12 @@ impl ReadSecurity {
         self.0.restricted
     }
 
+    /// Whether a role query restricts the reader's documents on some index, whichever: what
+    /// a change that reaches indices the caller doesn't name is asked (a template it writes).
+    pub fn restricts_documents_somewhere(&self) -> bool {
+        self.sets().any(|set| set.iter().flat_map(|r| r.indices.iter()).any(|g| g.query.is_some()))
+    }
+
     /// A lookup a query makes in `index` as it runs (a terms lookup's, `percolate`'s,
     /// `more_like_this`'s or `indexed_shape`'s document: `indices:data/read/get`; a `lookup`
     /// runtime field's search: `indices:data/read/search`), authorized as the reader, as

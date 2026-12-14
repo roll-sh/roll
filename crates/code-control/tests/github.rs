@@ -2008,6 +2008,10 @@ async fn pull_request_issue_and_installation_actions() {
     pr5["merged_at"] = json!("2026-10-22T10:00:00Z");
     assert_eq!(hook(a, "pull_request", "p-9", &pr_ev("closed", &pr5), SECRET).await, StatusCode::OK);
     assert_eq!((change(&c5).await["state"].as_str(), depth().await), (Some("landed"), 0));
+    // Its head's changeset names it, as one roll landed does (a host's merge leaves no `landed_as`).
+    let landed = change(&c5).await;
+    let cs = a.ok("GET", &format!("/v1/code/repos/acme/app/changesets/{}", landed["head"].as_str().unwrap()), None).await;
+    assert_eq!(cs["change"]["number"], landed["number"], "{cs}");
 
     // Into another branch: not a change. A draft PR: a draft change.
     let mut pr6 = pr_json(&g.mock, 6, "feature", &feature_sha, &main_sha);

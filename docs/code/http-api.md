@@ -334,7 +334,7 @@ and `changesets` that aren't on the default branch; `/blob` and `?format=diff` a
 ChangesetSummary = {id, git_commit: sha | null, generation, parents: string[],
                     author: {name, email, time}, message, files_changed}
 Changeset = ChangesetSummary & {committer: {name, email, time}, files: FileDiff[],
-            change?: {number, title} | null /* GET /changesets/{id}: the change it landed as, where one did */}
+            change?: {number, title, outside} | null /* GET /changesets/{id}: the change it landed as, where one did (a pull request a host merged: the one whose head it is); outside: an outsider's title (lockdown) */}
 FileDiff = {path, old_path: string | null /* a renamed file's old name */, change: "added" | "modified" | "deleted" | "renamed" /* the
             same bytes under a new name (git's exact rename: the same kind of file, the same name first, never an
       empty one): one entry, patch "" */,
