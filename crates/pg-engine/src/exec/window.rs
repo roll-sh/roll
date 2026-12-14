@@ -667,6 +667,74 @@ pub(super) fn sort_tuple(calls: &[WindowCall], need: Option<&[bool]>) -> Option<
     Some(target.iter().filter(read).cloned().collect())
 }
 
+/// The tuple PostgreSQL's Sort above these windows holds, where it holds more than the rows
+/// here do: `input` is that Sort's input, the level's projection right over its windows. The
+/// parser puts each window's ORDER BY and PARTITION BY keys the select list lacks into the
+/// level's target list as resjunk entries (transformWindowDefinitions: a window's ORDER BY
+/// keys before its PARTITION BY ones), and every node from the WindowAgg up returns them: the
+/// Sort's tuple has them, its memory and tape bytes count them, and it leaves work_mem where
+/// that count says. Nothing reads them above the windows, so the rows here don't carry them
+/// (a third column through the projection and the sort cost a statement 2 to 3%); they are
+/// counted: the projection's columns, then a constant of each such key's type
+/// (`ExtSort::layout`). A key of a variable-width type isn't counted (its bytes aren't known
+/// without it). None for any other input, and where the windows have no such key.
+pub(super) fn level_sort_tuple(input: &crate::sql::plan::Plan) -> Option<std::rc::Rc<[crate::sql::expr::Expr]>> {
+    use crate::sql::expr::Expr;
+    use crate::sql::plan::Plan;
+    use crate::types::{DataType as T, Value as V};
+    let Plan::Project { input: below, exprs } = input else { return None };
+    let Plan::Window { calls, input: under } = &**below else { return None };
+    // (Windows over windows: the lower ones' hidden keys are entries of the target list too,
+    // and its order isn't worked out here. Not counted, rather than counted in part.)
+    {
+        let mut q: &Plan = under;
+        loop {
+            match q {
+                Plan::Window { .. } => return None,
+                Plan::Sort { input, .. } | Plan::Project { input, .. } | Plan::Filter { input, .. } => q = input,
+                _ => break,
+            }
+        }
+    }
+    let held = |t: &T| -> Option<V> {
+        Some(match t {
+            T::Bool => V::Bool(false),
+            T::Int2 => V::Int2(0),
+            T::Int4 => V::Int4(0),
+            T::Int8 => V::Int8(0),
+            T::Float4 => V::Float4(0.0),
+            T::Float8 => V::Float8(0.0),
+            T::Date => V::Date(0),
+            T::Timestamp(_) => V::Timestamp(0),
+            T::Timestamptz(_) => V::Timestamptz(0),
+            T::Time(_) => V::Time(0),
+            T::Oid => V::Oid(0),
+            _ => return None,
+        })
+    };
+    let mut hidden: Vec<&Expr> = Vec::new();
+    for c in calls {
+        for e in c.order_by.iter().map(|k| &k.expr).chain(&c.partition_by) {
+            // (A constant key is an entry too, `ORDER BY 1`: findTargetlistEntrySQL99 adds
+            // it, and only the pathkeys leave it out.)
+            if !exprs.iter().any(|x| x.same_as(e)) && !hidden.iter().any(|h| h.same_as(e)) {
+                hidden.push(e);
+            }
+        }
+    }
+    let tail: Vec<Expr> = hidden
+        .iter()
+        .filter_map(|e| {
+            let t = e.ty();
+            held(&t).map(|v| Expr::Const(v, t))
+        })
+        .collect();
+    if tail.is_empty() {
+        return None;
+    }
+    Some(exprs.iter().enumerate().map(|(i, e)| Expr::Col(i, e.ty())).chain(tail).collect())
+}
+
 /// The partition keys to read the input a partition at a time by, when that computes what
 /// the whole input would (as WindowAgg reads its input): every call has one window (the
 /// same partitioning, ordering and frame), it has partition keys, and the input is sorted
