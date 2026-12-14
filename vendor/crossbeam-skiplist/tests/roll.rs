@@ -195,3 +195,84 @@ fn marks_under_concurrent_writes_removes_and_scans() {
     let left: Vec<(u32, u32)> = ALIVE.lock().unwrap().iter().map(|&k| (user(k), u32::MAX - k as u32)).collect();
     assert_eq!(LIVE.load(Ordering::SeqCst), 0, "values never freed (user, version): {left:?}");
 }
+
+/// roll: the searches' "last bigger" (a node that ended the level above isn't compared again
+/// below) against a `BTreeMap` ordered by `[u8]::cmp`, one thread: byte keys sharing prefixes of
+/// every length up to past 40 (keys inline and spilled in pg-engine's `MemKey`), tails with zero
+/// bytes ("ab" / "ab\0"), inserts and removes interleaved; every `get`, `lower_bound`,
+/// `upper_bound`, `range` (both ways) and `insert` as the model has it.
+#[test]
+fn searches_read_as_a_sorted_map() {
+    use crossbeam_skiplist::SkipMap;
+    use std::collections::BTreeMap;
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut rnd = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let base: Vec<u8> = (0..48u8).map(|i| 0x20 + i).collect();
+    let key = |rnd: &mut dyn FnMut(u64) -> u64| {
+        let p = rnd(49) as usize;
+        let mut k = base[..p].to_vec();
+        for _ in 0..rnd(5) {
+            k.push([0u8, 1, 0x20, 0x7f, 0xff][rnd(5) as usize]);
+        }
+        k
+    };
+    let bound = |rnd: &mut dyn FnMut(u64) -> u64, k: Vec<u8>| match rnd(3) {
+        0 => Bound::Included(k),
+        1 => Bound::Excluded(k),
+        _ => Bound::Unbounded,
+    };
+    fn as_ref(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
+        match b {
+            Bound::Included(k) => Bound::Included(k.as_slice()),
+            Bound::Excluded(k) => Bound::Excluded(k.as_slice()),
+            Bound::Unbounded => Bound::Unbounded,
+        }
+    }
+    let (mut checks, mut found) = (0u64, 0u64);
+    for _ in 0..4 {
+        let map: SkipMap<Vec<u8>, u32> = SkipMap::new();
+        let mut model: BTreeMap<Vec<u8>, u32> = BTreeMap::new();
+        for step in 0..12_000u32 {
+            let k = key(&mut rnd);
+            if rnd(5) == 0 {
+                assert_eq!(map.remove(k.as_slice()).map(|e| *e.value()), model.remove(&k), "remove {k:?}");
+            } else {
+                assert_eq!(map.insert(k.clone(), step).key(), &k);
+                model.insert(k, step);
+            }
+            if step % 4 != 0 {
+                continue;
+            }
+            let q = key(&mut rnd);
+            assert_eq!(map.get(q.as_slice()).map(|e| *e.value()), model.get(&q).copied(), "get {q:?}");
+            found += model.contains_key(&q) as u64;
+            let b = bound(&mut rnd, q.clone());
+            let lo = model.range::<[u8], _>((as_ref(&b), Bound::Unbounded)).next().map(|(k, _)| k.clone());
+            assert_eq!(map.lower_bound(as_ref(&b)).map(|e| e.key().clone()), lo, "lower_bound {b:?}");
+            let hi = model.range::<[u8], _>((Bound::Unbounded, as_ref(&b))).next_back().map(|(k, _)| k.clone());
+            assert_eq!(map.upper_bound(as_ref(&b)).map(|e| e.key().clone()), hi, "upper_bound {b:?}");
+            let k2 = key(&mut rnd);
+            let (b1, b2) = (b, bound(&mut rnd, k2));
+            // (Bounds `BTreeMap::range` refuses: start past end, or both excluded at one key.)
+            if matches!((&b1, &b2), (Bound::Included(a) | Bound::Excluded(a), Bound::Included(e) | Bound::Excluded(e)) if a > e)
+                || matches!((&b1, &b2), (Bound::Excluded(a), Bound::Excluded(e)) if a == e)
+            {
+                continue;
+            }
+            let want: Vec<Vec<u8>> = model.range::<[u8], _>((as_ref(&b1), as_ref(&b2))).take(20).map(|(k, _)| k.clone()).collect();
+            let got: Vec<Vec<u8>> = map.range::<[u8], _>((as_ref(&b1), as_ref(&b2))).take(20).map(|e| e.key().clone()).collect();
+            assert_eq!(got, want, "range {b1:?} {b2:?}");
+            let want: Vec<Vec<u8>> = model.range::<[u8], _>((as_ref(&b1), as_ref(&b2))).rev().take(20).map(|(k, _)| k.clone()).collect();
+            let got: Vec<Vec<u8>> = map.range::<[u8], _>((as_ref(&b1), as_ref(&b2))).rev().take(20).map(|e| e.key().clone()).collect();
+            assert_eq!(got, want, "range back {b1:?} {b2:?}");
+            checks += 1;
+        }
+        assert!(map.iter().map(|e| e.key().clone()).eq(model.keys().cloned()));
+    }
+    assert!(checks > 8_000 && found > 1_000, "{checks} range checks, {found} keys found");
+}

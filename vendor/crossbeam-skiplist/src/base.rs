@@ -849,6 +849,9 @@ where
                 // The predecessor node
                 let mut pred = self.head.as_tower();
 
+                // roll: the node that ended the level above (as in `search_position`).
+                let mut bigger: *const Node<K, V> = ptr::null();
+
                 while level >= 1 {
                     level -= 1;
 
@@ -885,13 +888,21 @@ where
                         // The condition determines whether we should stop the search. For the upper
                         // bound, we return the last node before the condition became true. For the
                         // lower bound, we return the first node after the condition became true.
+                        //
+                        // roll: the node the level above ended at met the condition there, so it
+                        // does here (`result` is it already for a lower bound).
+                        if ptr::eq(c.ptr.as_ptr(), bigger) {
+                            break;
+                        }
                         if upper_bound {
                             if !below_upper_bound(&bound, c.key.borrow()) {
+                                bigger = c.ptr.as_ptr();
                                 break;
                             }
                             result = Some(c);
                         } else if above_lower_bound(&bound, c.key.borrow()) {
                             result = Some(c);
+                            bigger = c.ptr.as_ptr();
                             break;
                         }
 
@@ -938,6 +949,14 @@ where
                 // The predecessor node
                 let mut pred = self.head.as_tower();
 
+                // roll: the node that ended the level above, its key compared there. Going down
+                // a level from `pred`, a search often meets the same node first (with towers of
+                // height p = 1/2, at about half the levels), and its key is at or past `key`
+                // here as there: it isn't compared again (as RocksDB's InlineSkipList does). Only
+                // the comparison is left out: the node's successor at this level is still read
+                // and a mark on it handled first, so a removal is seen as before.
+                let mut bigger: *const Node<K, V> = ptr::null();
+
                 while level >= 1 {
                     level -= 1;
 
@@ -968,12 +987,21 @@ where
                             }
                         }
 
+                        // roll: the node the level above ended at (`found` already, if equal).
+                        if ptr::eq(c.ptr.as_ptr(), bigger) {
+                            break;
+                        }
+
                         // If `curr` contains a key that is greater than or equal to `key`, we're
                         // done with this level.
                         match c.key.borrow().cmp(key) {
-                            cmp::Ordering::Greater => break,
+                            cmp::Ordering::Greater => {
+                                bigger = c.ptr.as_ptr();
+                                break;
+                            }
                             cmp::Ordering::Equal => {
                                 result.found = Some(c);
+                                bigger = c.ptr.as_ptr();
                                 break;
                             }
                             cmp::Ordering::Less => {}
