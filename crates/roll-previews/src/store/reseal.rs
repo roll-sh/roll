@@ -323,7 +323,10 @@ mod tests {
         assert!(!status.all && status.resealed == 0, "{status:?}");
         while rotated.reseal_page().unwrap() {}
         let status = rotated.resealed().unwrap().unwrap();
-        assert_eq!((status.all, status.resealed, status.unopened), (true, 3, 0), "the variables, the rules and the flow");
+        assert_eq!((status.all, status.resealed, status.unopened), (false, 3, 0), "the variables, the rules and the flow; a pass that moves none confirms");
+        while rotated.reseal_page().unwrap() {}
+        let status = rotated.resealed().unwrap().unwrap();
+        assert_eq!((status.all, status.resealed, status.unopened), (true, 3, 0));
         reads(&rotated);
         drop(rotated);
 

@@ -11055,6 +11055,8 @@ async fn a_rotation_reseals_the_catalog_and_sleeping_clusters() {
     assert!(before["resealed"] != "all" && before["clusters"]["pending"] == 1, "{before}");
     // The node on the old key stopped a while ago (its heartbeat's window is past).
     control.store.backdate_reseal_heartbeats().unwrap();
+    // The catalog's pass moved values, so a pass that moves none confirms.
+    while control.store.reseal_page().unwrap() {}
     while control.store.reseal_page().unwrap() {}
     control.reseal_sleeping(&mut String::new()).await.unwrap();
     assert!(control.node.loaded().is_empty(), "asleep again");
@@ -11135,6 +11137,7 @@ async fn rolling_restart(e: &Env) -> (Arc<Control>, Arc<Control>) {
     e.control.shutdown().await.unwrap();
     let a = start_on(e, e.home.clone(), "rr-a", rotated()).await;
     a.store.backdate_reseal_heartbeats().unwrap();
+    while a.store.reseal_page().unwrap() {}
     while a.store.reseal_page().unwrap() {}
     a.reseal_sleeping(&mut String::new()).await.unwrap();
     assert_eq!(a.resealed().unwrap()["resealed"], "all");

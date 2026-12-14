@@ -1391,8 +1391,8 @@ pushes' and restore points'), the writes a replay sends, notes' recordings and d
 sessions and their summaries, replays' pictures and fonts and their digests' key, and flows' typed
 values. A node with `ROLL_SECRET_KEY_NEXT` still set reseals nothing. `GET /v1/previews/health`
 (the operator's) says how far: `reseal: {key, resealed: "all" | n, unopened, finished_at}`, `key`
-the current key's id (a hash, never the key), `all` once a pass under it finished and every value
-opened (this pass's progress: whether the previous key can go is docs/secrets.md's "Key
+the current key's id (a hash, never the key), `all` once a pass under it finished that resealed
+nothing and opened every value (a pass that moved anything is confirmed by another; this pass's progress: whether the previous key can go is docs/secrets.md's "Key
 rotation"), `unopened` how many no key here opens.
 
 ## Safety

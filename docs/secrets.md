@@ -1344,8 +1344,20 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   each page one write that replaces a value only while it's the one it read, with a cursor per
   current key, on a node that seals with the new key (one with `ROLL_SECRET_KEY_NEXT` still set
   reseals nothing). Each reports `"resealed": "all"` with the current key's id (a hash, never the
-  key) once a pass under it finished and every value opened; before that, how many were sealed
-  again, and `unopened`, how many no key opens. Nodes still on the old key (a fleet restarted one
+  key) once a pass under it finished that resealed nothing and opened every value (a clean
+  confirming pass); before that, how many were sealed again, and `unopened`, how many no key opens.
+  A request that read a sealed value before the pass reached it can write those same bytes back
+  after the pass passed it, putting what only the previous key opens where that pass never looks
+  again. So a pass that resealed anything is followed by another, and only a pass that moves
+  nothing counts: after a rotation, when the first pass reseals what the old key sealed, `"all"`
+  takes at least two passes, and a late writer gets past only by outliving the sweep's visits to
+  its row in both. A pass that resealed nothing but left values no key opens stays finished
+  (`unopened` says so) until a node opens with a key that may open them. Anything that writes
+  back sealed bytes it read earlier does it inside the same write as the read, writes a sealed
+  column only when the caller set it (roll code's webhook and review app updates), or passes the
+  bytes through `Resealer::fresh` first, which on a rotating node gives them sealed with the
+  current key and refuses bytes no key there opens rather than store them (a holder that keeps
+  sealed bytes past a request, such as a cache or state written back whole, does that). Nodes still on the old key (a fleet restarted one
   at a time, or a blue/green replacement whose old nodes keep serving, with or without the next
   key, until they drain) seal new values with it, which a pass that already started never sees.
   So every node, rotating or not and roll code's singleton or not, writes a heartbeat each minute
@@ -1356,10 +1368,11 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   store, roll accounts, roll code's open) and keeps it while it runs. The sweep refuses to page on
   a rotating node where none runs; a node that isn't rotating never pages, so each product's tests
   check that one beats (a non-rotating node on the same database holds the rotated one's `"all"`
-  back until its heartbeat ages). `"all"` needs a finished pass, every value opened, that started after
-  every node on another key stopped being live; a finished pass that started earlier waits while
-  such a node is live, then runs again. After the last old node stops, `"all"` comes a little
-  over 5 minutes later (the window, then a pass). Only nodes that write heartbeats are seen:
+  back until its heartbeat ages). `"all"` needs a finished clean pass, every value opened and
+  nothing resealed, that started after every node on another key stopped being live; a finished
+  pass that started earlier waits while such a node is live, then runs again. After the last old
+  node stops, `"all"` comes a little over 5 minutes later (the window, then a pass, and a
+  confirming pass when that one moved anything). Only nodes that write heartbeats are seen:
   **deploy a build that has them on every node before rotating** (an older binary's writes are
   invisible to it). Heartbeats a day old are deleted:
   - **roll apps** (`crates/apps-control/src/reseal.rs`, every node): variables, every kept
@@ -1377,8 +1390,9 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
     sandbox's env until its backend has it; then, on Fargate, what each sandbox starts with,
     kept in S3 (`code/sandboxes/<id>.sealed`; docs/code/agents.md, "Sandboxes"), each object
     replaced only while it's still the one read (`If-Match` on its ETag, so a start that wrote it
-    meanwhile wins), after a cursor of its own. `GET /v1/code`'s `reseal`, to the admin
-    (docs/code/http-api.md): both passes' counts, `"all"` once both are done.
+    meanwhile wins), after a cursor of its own, by the same clean-pass rule. `GET /v1/code`'s
+    `reseal`, to the admin (docs/code/http-api.md): both passes' counts, `"all"` once each has a
+    clean pass.
 
   - **the edge** (`crates/roll-edge/src/acme.rs`, every node with `ROLL_ACME_DIRECTORY`): the ACME
     account key, made once and never written again, at start. Its node's log says `edge: reseal`

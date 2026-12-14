@@ -6401,6 +6401,8 @@ async fn a_rotated_key_reseals_what_access_keeps_under_the_new_key() {
     drop(unmoved);
     d.access.backdate_reseal_heartbeats().unwrap();
     while d.access.reseal_page().unwrap() {}
+    // It moved values, so a pass that moves none confirms.
+    while d.access.reseal_page().unwrap() {}
     let (_, checkup) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
     assert_eq!((checkup["reseal"]["resealed"].as_str(), checkup["reseal"]["unopened"].as_u64()), (Some("all"), Some(0)), "{checkup}");
     // The previous key gone: every value still opens, with the current key alone.

@@ -692,7 +692,8 @@ key is set. Search keeps sealed values in two places, and each gets a pass that 
 
 - **The catalog.** Clusters' passwords, remotes' credentials, export targets' headers and alert
   rules' webhook secrets go through roll-keyring's shared sweep (`roll_keyring::reseal`). It takes
-  pages of 250 rows in one write each, and replaces each value only while it's still the one read.
+  pages of 250 rows in one write each, and replaces each value only while it's still the one read;
+  a pass that moved anything is confirmed by another, and only a pass that moves nothing counts.
   Each write leaves nothing of the values it replaced in the SQLite file (`write_erasing`). It
   keeps a cursor per current key in `search_reseal`. Every node may take a page. On a single node,
   values its own former key (`<home>/search/key`) sealed move onto the deployment's key the same
