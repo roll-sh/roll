@@ -9252,9 +9252,13 @@ fn every_row_checked(t: &Arc<Table>, quals: &[crate::sql::plan::IndexQual], ctx:
     Ok(out)
 }
 
+/// GiST point_ops and KNN scans begun (`begin_index`), for tests.
+pub static INDEX_RUNS_BEGUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// An index scan's beginning whose keys are made already (`Run::Index`): its SIRead lock
 /// over `lock`'s entry ranges where it takes one, then its count.
 fn begin_index(ix: u32, lock: Option<&[(Vec<u8>, Vec<u8>)]>, ctx: &ExecCtx) -> Result<()> {
+    INDEX_RUNS_BEGUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Some(ranges) = lock {
         let me = ctx.txn.borrow().id;
         ctx.txn.borrow_mut().predicate_lock(ix, None);
