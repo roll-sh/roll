@@ -263,7 +263,7 @@ async fn serve(api: &Api, args: &super::AtArgs, a: LocalAgent, scm: Manager<'_>)
             Some(written)
         }
     };
-    let agent = Arc::new(Agent { store, token, defaults, written, served });
+    let agent = Arc::new(Agent { store, token, defaults, written, served, checked: Default::default() });
     let router = axum::Router::new()
         .route("/secrets", axum::routing::get(folder_values))
         .route("/secrets/{key}", axum::routing::get(key_value))
@@ -802,6 +802,15 @@ struct Agent {
     written: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// What it was asked to serve: `--prefetch`'s folders and `--write`'s (`/health` answers for them).
     served: Vec<Folder>,
+    /// `/health`'s last check ([`ready_shared`]): one at a time, reused while nothing changed.
+    checked: tokio::sync::Mutex<Option<Checked>>,
+}
+
+/// A `/health` check's answer, with when it was made and the state it saw.
+struct Checked {
+    at: std::time::Instant,
+    seen: (u64, bool),
+    ready: Ready,
 }
 
 /// `--write`: the agent's own folder as a file, written again whenever it changes.
@@ -1000,7 +1009,12 @@ async fn key_value(State(a): State<Arc<Agent>>, Path(key): Path<String>, Query(q
 /// 5 s. The check goes on, so what it reads (from roll, or the fallback) is kept for the next probe.
 const HEALTH_WAIT: Duration = Duration::from_secs(4);
 
+/// How long `/health` reuses its last check while the agent's state hasn't moved
+/// ([`ready_shared`]).
+const HEALTH_REUSE: Duration = Duration::from_secs(5);
+
 /// What `/health` says.
+#[derive(Clone, Copy)]
 enum Ready {
     Ok,
     /// Answering everything it serves, but roll is unreachable: why.
@@ -1017,7 +1031,7 @@ enum Ready {
 /// holds the folder. It needs no token (a probe can't read the file) and says nothing more: no
 /// folder, key or value.
 async fn health(State(a): State<Arc<Agent>>) -> Response {
-    let ready = match tokio::time::timeout(HEALTH_WAIT, tokio::spawn(async move { ready(&a).await })).await {
+    let ready = match tokio::time::timeout(HEALTH_WAIT, tokio::spawn(async move { ready_shared(&a).await })).await {
         Ok(Ok(r)) => r,
         Ok(Err(_)) => Ready::Not("unavailable", "the check failed"),
         Err(_) => Ready::Not("asking", "still asking roll"),
@@ -1027,6 +1041,22 @@ async fn health(State(a): State<Arc<Agent>>) -> Response {
         Ready::Degraded(reason) => axum::Json(json!({ "status": "degraded", "reason": reason, "version": env!("CARGO_PKG_VERSION") })).into_response(),
         Ready::Not(code, why) => refuse(StatusCode::SERVICE_UNAVAILABLE, code, why),
     }
+}
+
+/// [`ready`], at most one at a time, and its answer reused for [`HEALTH_REUSE`] while no kept
+/// folder was read again or dropped and roll's reachability didn't change. `/health` needs no
+/// token, so anything on the machine can ask it; a folder the agent doesn't keep (one that didn't
+/// resolve, or was refused) is read from roll by the check, and this bounds those reads (each
+/// decrypted and audited) to one every few seconds however often it's asked.
+async fn ready_shared(a: &Agent) -> Ready {
+    let mut last = a.checked.lock().await;
+    let seen = || (*a.store.changes.borrow(), a.store.unreachable());
+    if let Some(c) = last.as_ref().filter(|c| c.seen == seen() && c.at.elapsed() < HEALTH_REUSE) {
+        return c.ready;
+    }
+    let ready = ready(a).await;
+    *last = Some(Checked { at: std::time::Instant::now(), seen: seen(), ready });
+    ready
 }
 
 async fn ready(a: &Agent) -> Ready {

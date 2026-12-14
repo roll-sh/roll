@@ -846,7 +846,11 @@ to install. An app moves between it and the Lambda extension unchanged:
   roll after 4 s: the check goes on, and the next probe gets what it read). With no `--prefetch`
   and no `--write`, it can't know which folders will be asked for, so it's ready while its login
   works, `degraded` while roll was unreachable at its last ask, or, when the login itself gets no
-  answer, while a `--fallback` file holds folders; `login` otherwise.
+  answer, while a `--fallback` file holds folders; `login` otherwise. One check runs at a time, and
+  its answer is reused for up to 5 s while no kept folder moved and roll's reachability didn't
+  change: `/health` needs no token, and a folder the agent doesn't keep (unresolved, or refused) is
+  read from roll by the check, so however often anything on the machine asks, roll is read for it
+  at most every few seconds.
 - **Logging in.** As every `roll secrets` command does: a workload identity (`ROLL_IDENTITY`) with
   the platform's OIDC token in a file it refreshes (`ROLL_OIDC_TOKEN_FILE`: Kubernetes' projected
   service account token, ECS's or EC2's web identity token, GitHub's), read again at each login; a
