@@ -516,7 +516,7 @@ Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, tit
            created_at, updated_at}
 Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "settings" /* queue repos: the default branch's roll.toml can't be used, the queue holds */
                    | "ci" /* queue repos: roll couldn't run the queue's checks lately; holds the queue, keeps no change out of line */ | "needs_approval" | "needs_codeowner"
-                   | "paths_unknown" /* its paths aren't known (no merge base within 5,000 of its own commits: too far from the default branch, or an unrelated history that long), while code owners or auto-approval are on; merging the default branch fixes the first */ | "changes_requested"
+                   | "rules_unread" /* the default branch's .roll/review.yaml or CODEOWNERS couldn't be read: the rules aren't known (a direct landing opens a change); try again */ | "paths_unknown" /* its paths aren't known (no merge base within 5,000 of its own commits: too far from the default branch, or an unrelated history that long), while code owners or auto-approval are on; merging the default branch fixes the first */ | "changes_requested"
                    | "unresolved_threads" | "review_pending" | "review_required"
                    | "visual" /* its preview's pages differ from main's, or a flow failed where main's didn't, and nobody accepted them (visual_review = "required") */
                    | "bot_authored" /* a bot wrote a changeset of it: a person with write access approves it at its current revision (Bots) */
@@ -959,8 +959,8 @@ GET   /v1/code/repos/{owner}/{repo}/review-settings → {settings: Rules /* stor
 PATCH /v1/code/repos/{owner}/{repo}/review-settings {…Rules fields} → same; writers; 400 unknown or invalid fields
 GET   /v1/code/repos/{owner}/{repo}/codeowners/{*path} → {path, owners: string[], rule: null | {pattern, line},
       file: string | null /* where CODEOWNERS was read */, at: string | null /* the default head */}
-      who owns a path by CODEOWNERS at the default branch's head: its last matching rule (a rule with no owners
-      leaves it unowned), as review rules read it; readers of the repo
+      who owns a file by CODEOWNERS at the default branch's head: its last matching rule (a rule with no owners
+      leaves it unowned), as review rules read it; readers of the repo; 400 for an empty, `.` or `..` part
 ```
 
 - **Who reviews:** a review app's token reviews as the app. An owner token reviews as the owner,

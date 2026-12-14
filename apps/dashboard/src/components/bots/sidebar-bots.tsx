@@ -12,7 +12,6 @@ import { useViewer } from "@/lib/viewer";
 import { useOperatorToken } from "@/lib/code-token";
 import { Link } from "@/components/link";
 import { openNewBot } from "./new-bot-open";
-import { BotAvatar } from "./bot-avatar";
 import { colorVars, useBotColor } from "@/lib/bot-color";
 import { Clock, Countdown } from "./clock";
 
@@ -21,7 +20,18 @@ const RowMenu = onDemand(() => import("./bot-row-menu").then((m) => m.RowMenu));
 
 /** How many rows show before "Show all". */
 const FIRST = 8;
+// Only fetch the shapes and motion when the roster has a head to show.
+const BotAvatar = onDemand(() => import("./bot-avatar").then((m) => m.BotAvatar));
 const HEAD = 28;
+
+function RosterHead({ row }: { row: TeamRow }) {
+  const { owner, handle, avatar } = row.bot;
+  return (
+    <Suspense fallback={<span aria-hidden className="shrink-0" style={{ width: HEAD, height: HEAD }} />}>
+      <BotAvatar owner={owner} handle={handle} avatar={avatar} size={HEAD} state={row.state} activity={row.activity} asleep={row.asleep} />
+    </Suspense>
+  );
+}
 
 /** The managers whose teams the viewer folded, kept in this browser. */
 const FOLDED = "roll.bots.folded";
@@ -277,7 +287,7 @@ function BotRowView({ row: r, current, depth = 0, team = 0, folded = false, onFo
         }}
         {...card.trigger}
       >
-        <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={HEAD} state={r.state} activity={r.activity} asleep={r.asleep} />
+        <RosterHead row={r} />
         <span className="min-w-0 flex-1 leading-tight">
           <span className="flex items-baseline gap-1.5">
             <span className={`truncate text-[12.5px] ${unread ? "font-semibold text-fg" : r.kind === "off" ? "font-medium text-muted" : "font-medium"}`}>{b.display_name}</span>
@@ -427,7 +437,7 @@ function HoverCard({ row: r, anchor, onPointerEnter, onPointerLeave }: { row: Te
       style={{ left: at.right + 10, top, transformOrigin: "left top", ["--pop-from" as string]: "0px" }}
     >
       <div className="flex items-center gap-2.5">
-        <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={28} state={r.state} activity={r.activity} asleep={r.asleep} />
+        <RosterHead row={r} />
         <div className="min-w-0 flex-1">
           <p className="truncate font-medium">{b.display_name}</p>
           <p className={`truncate text-[12px] ${r.kind === "asks" ? "text-accent" : "text-muted"}`}>

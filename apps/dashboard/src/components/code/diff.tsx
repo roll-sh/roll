@@ -25,6 +25,7 @@ import { findInDiff, matchFrom, type DiffMatch, type DiffQuery } from "@/lib/dif
 import { FindBar, firstVisibleLine, revealMatch, usePaintMatches } from "./diff-find";
 import { BLOCK, codeOf, useHighlight, useRowWindow } from "./diff-window";
 import { ThreadCard, type ThreadActions } from "./thread";
+import { isLetter } from "@/lib/letter-key";
 
 /** Files over this many diff lines start collapsed (unless they have threads). */
 const COLLAPSE_LINES = 400;
@@ -693,11 +694,10 @@ export function DiffViewer({ files, review, viewedScope }: { files: FileDiff[]; 
   };
   const onKeyDown = (e: React.KeyboardEvent) => {
     const mod = e.metaKey || e.ctrlKey;
-    const key = e.key.toLowerCase();
-    if (mod && !e.altKey && !e.shiftKey && (key === "f" || e.code === "KeyF")) {
+    if (mod && !e.altKey && !e.shiftKey && isLetter(e, "f")) {
       e.preventDefault();
       openFind();
-    } else if (finding && mod && !e.altKey && (key === "g" || e.code === "KeyG")) {
+    } else if (finding && mod && !e.altKey && isLetter(e, "g")) {
       e.preventDefault();
       step(e.shiftKey ? -1 : 1);
     } else if (finding && e.key === "Escape" && !(e.target as HTMLElement).closest("input, textarea, [role=dialog]")) {
