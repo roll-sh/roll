@@ -2053,6 +2053,15 @@ A file windowed past 2,000 lines hid what wasn't drawn from the browser's find.
   middle; matches are painted with the CSS Custom Highlight API, so no row draws again for them.
   Shorter files keep the browser's own find.
 
+## Merge bases remembered; "Changes since" by version (#2708)
+
+- Where two changesets' histories meet is remembered (an LRU of 4,096, keyed by the repo and the
+  two ids, which never change): review status, the push scan and the secrets check asked again on
+  every read of a change, walking each time.
+- A release's "Changes since" is the previous version where the tags are versions (`v1.2.4` cut
+  after `v2.0.0` is since `v1.2.3`; a release candidate before its release), else the release made
+  before, as it was.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2060,11 +2069,8 @@ Ranked by what a person notices first. The top item is in progress.
 1. **The nineteenth review's rest** (#2680-#2697), most harmful first:
    - A file windowed past 2,000 lines can't be selected whole (⌘A copies what's drawn): Copy is
      the way, and says so nowhere.
-   - "Unrelated" histories on a repo past 200,000 changesets read as too far apart; and
-     `merge_base_of` (review status, the push scan, the secrets check) walks on the async runtime,
-     uncached: `spawn_blocking` and an LRU by the two ids.
-   - "Changes since" takes the release made before, not the nearest older one in its history (a
-     patch release cut after a major links the major).
+   - "Unrelated" histories on a repo past 200,000 changesets read as too far apart, and a first
+     merge base for a change off main's line still walks on the async runtime (cached since).
    - Compare finds the head branch's change among the newest 200 open ones: ask by branch.
    - A selection as long as the file keeps every one of its blocks drawn; the window's row height
      is a guess (22 px) rather than a measured row; a long file's server page holds its first 128

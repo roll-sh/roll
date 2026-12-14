@@ -602,6 +602,14 @@ pub trait Query: Send + Sync + std::fmt::Debug + Any {
         false
     }
 
+    /// Whether a rewrite may take this query for another of its type with the same Lucene
+    /// string (a `bool` query's clause identity, [`crate::query::boolean`]). False for a query
+    /// whose text doesn't say which documents it matches whoever built it: it is then one
+    /// clause only with itself (the same `Arc`), never with a query that prints alike.
+    fn merges_by_text(&self) -> bool {
+        true
+    }
+
     /// The query's class in profiles (Lucene's / Elasticsearch's simple class name).
     fn profile_name(&self) -> String {
         profile::class_name(std::any::type_name_of_val(self))

@@ -74,7 +74,8 @@ pub struct BooleanQuery {
     pub minimum_should_match: usize,
 }
 
-/// Identity of a query for rewrite rules: its type and Lucene string. The string is built
+/// Identity of a query for rewrite rules: its type and Lucene string, unless the query says
+/// its text doesn't identify it ([`Query::merges_by_text`]): then only itself. The string is built
 /// only when two keys of the same type are compared (a 45,000-term `terms` clause's string is
 /// half a megabyte, and most rewrites compare clauses of different types); hashing uses the
 /// type alone, so equal keys still hash alike.
@@ -94,7 +95,7 @@ impl QueryKey<'_> {
 
 impl PartialEq for QueryKey<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.ty == other.ty && (Arc::ptr_eq(&self.q, &other.q) || self.text() == other.text())
+        self.ty == other.ty && (Arc::ptr_eq(&self.q, &other.q) || (self.q.merges_by_text() && other.q.merges_by_text() && self.text() == other.text()))
     }
 }
 
@@ -961,5 +962,47 @@ impl Weight for BooleanWeight {
                 _ => Ok(None),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A query that prints as `text` and says whether that text identifies it.
+    #[derive(Debug)]
+    struct Printed(&'static str, bool);
+
+    impl Query for Printed {
+        fn weight(&self, _s: &Searcher, _mode: ScoreMode, _boost: f32) -> Result<Box<dyn Weight>> {
+            Err(Error::illegal("a printed query doesn't search"))
+        }
+        fn lucene_string(&self, _schema: &Schema) -> String {
+            self.0.to_string()
+        }
+        fn merges_by_text(&self) -> bool {
+            self.1
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    /// Clauses of one type and text are one clause, unless one of them says its text doesn't
+    /// identify it: that one is equal only to itself.
+    #[test]
+    fn a_query_that_does_not_merge_by_text_is_only_itself() {
+        let schema = Schema::new();
+        let q = |text, merges| Arc::new(Printed(text, merges)) as QueryRef;
+        let key = |q: &QueryRef| query_key(q, &schema);
+        assert!(key(&q("a", true)) == key(&q("a", true)));
+        assert!(key(&q("a", true)) != key(&q("b", true)));
+        let own = q("a", false);
+        assert!(key(&own) == key(&own));
+        assert!(key(&own) != key(&q("a", false)));
+        assert!(key(&own) != key(&q("a", true)) && key(&q("a", true)) != key(&own));
+        // Two filters of one text stay two clauses, and a filter a `must` repeats is kept.
+        let b = BooleanQuery::new().add(Occur::Filter, q("a", false)).add(Occur::Filter, q("a", false)).add(Occur::Filter, q("a", true)).add(Occur::Filter, q("a", true));
+        assert_eq!(b.clause_sets(&schema).len(), 3);
     }
 }

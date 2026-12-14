@@ -2350,10 +2350,19 @@ pub const DATA: &[&str] = &[
     "tasks_get_event", "tasks_get_message", "tasks_get_run", "tasks_list_dead_letters", "tasks_list_events", "tasks_list_messages", "tasks_list_runs", "tasks_wait_run",
 ];
 
-/// roll code's tools that answer a repo's content (files, diffs, matches, commit messages), named as
-/// rolld fronts them (`search_code` is `code_search`; `search` and `fetch` keep their names for
-/// ChatGPT; rolld's `access.rs` test keeps these real).
-pub const CODE_DATA: &[&str] = &["code_read_file", "code_search", "code_blame", "code_compare", "code_get_changeset", "code_log", "search", "fetch"];
+/// roll code's tools that answer a repo's content (files, diffs, matches, commit messages) or what
+/// a bot read and wrote ([`CODE_TRANSCRIPTS`]), named as rolld fronts them (`search_code` is
+/// `code_search`; `search` and `fetch` keep their names for ChatGPT; rolld's `access.rs` test keeps
+/// these real).
+pub const CODE_DATA: &[&str] = &[
+    "code_read_file", "code_search", "code_blame", "code_compare", "code_get_changeset", "code_log", "search", "fetch", "code_bot_session", "code_bot_chat", "code_teammate_replies",
+];
+
+/// roll code's tools that answer a bot's transcript: what its turns read and wrote (code, values
+/// from logs, a page it fetched), anyone's text as much as a row is. Besides [`CODE_DATA`]'s
+/// metadata-only rule, their answers are fenced and mark the grant untrusted ([`answers_data`]).
+/// `code_ask_bot` and `code_chat_bot` write, so they stay off read-only connections instead.
+pub const CODE_TRANSCRIPTS: &[&str] = &["code_bot_session", "code_bot_chat", "code_teammate_replies"];
 
 /// Tools that change things and answer what they read as well: the rows a statement returns
 /// (`RETURNING`, a `SELECT` through the tool that also writes) and a Redis command's values.
@@ -2371,11 +2380,12 @@ pub const OTHERS_TEXT: &[&str] = &[
     "apps_app_metrics", "apps_get_deploy", "apps_list_deploys", "apps_profiles", "apps_route_stats", "apps_service_deploys", "apps_traces", "apps_vitals", "apps_wait_deploy",
 ];
 
-/// Whether `name` is roll's own tool whose answer is customer data ([`DATA`], [`WRITES_DATA`],
-/// [`OTHERS_TEXT`]): what it read comes back inside a per-call boundary (`text::fence`), and marks
-/// the grant both untrusted and private for the flow guard (docs/mcp.md, "Customer data is data").
+/// Whether `name` is a tool whose answer is customer data ([`DATA`], [`WRITES_DATA`],
+/// [`OTHERS_TEXT`], and roll code's fronted [`CODE_TRANSCRIPTS`]): what it read comes back inside a
+/// per-call boundary (`text::fence`), and marks the grant both untrusted and private for the flow
+/// guard (docs/mcp.md, "Customer data is data").
 pub fn answers_data(name: &str) -> bool {
-    DATA.contains(&name) || WRITES_DATA.contains(&name) || OTHERS_TEXT.contains(&name)
+    DATA.contains(&name) || WRITES_DATA.contains(&name) || OTHERS_TEXT.contains(&name) || CODE_TRANSCRIPTS.contains(&name)
 }
 
 /// Whether a metadata-only connection keeps `name` from the model ([`DATA`], [`CODE_DATA`]).

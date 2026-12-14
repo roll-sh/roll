@@ -241,7 +241,9 @@ for it, and it goes with toolsets (`?toolsets=postgres&readonly=1`).
 `/v1/mcp?metadata=1` (or `X-MCP-Metadata: true`) is read-only and leaves out every tool whose answer
 is what customers stored or what their code and visitors wrote (`roll_mcp::tools::DATA`, and roll
 code's `CODE_DATA`): rows, values, objects, documents, messages and payloads, run outputs, logs and
-error samples, pages, mail and pictures of pages, visitors and what they sent or searched, source.
+error samples, pages, mail and pictures of pages, visitors and what they sent or searched, source,
+and bots' transcripts (`code_bot_session`, `code_bot_chat`, `code_teammate_replies`: what a bot's
+turns read and wrote).
 What's left is plans, schemas, metrics, usage, slow queries and settings, as PlanetScale's
 insights-only server offers: an agent tunes and explains without seeing a customer's data. A call
 to a data tool is an error result that says so, the instructions tell the model, and resources and
@@ -585,7 +587,8 @@ How it works:
     (`every_tool_says_whether_it_holds_an_outsiders_words`);
   - reviews and review comments whose author can't push: from GitHub by the same
     association, and from roll's own API when the caller may comment but not write (a public
-    repo's reader);
+    repo's reader); and so a change's or an issue's conversation (`list_comments`): a comment
+    whose author couldn't push when they wrote it (kept with it) or can't now;
   - roll previews' fork previews (`!trusted`): the preview, its error groups, traces and spans,
     route times and logs, and its pages as `previews_fetch` and `previews_try` read them (the
     body, text, console errors and headers), and its pictures (`previews_screenshot`,
@@ -649,7 +652,9 @@ and records that carry visitors', the app's or authors' text, `tools::OTHERS_TEX
 paths and names of `apps_vitals`, `apps_route_stats`, `apps_traces`, `apps_app_metrics` and
 `apps_profiles`, and the commit subjects of `apps_list_deploys`, `apps_service_deploys`,
 `apps_get_deploy` and `apps_wait_deploy`, still listed on a metadata-only connection, which needs
-the figures and the deploy list) comes back like this
+the figures and the deploy list; and roll code's bot transcripts, `tools::CODE_TRANSCRIPTS`, whose
+turns read code and logs and pages anyone wrote, while `code_ask_bot` and `code_chat_bot` write)
+comes back like this
 (as Supabase's `execute_sql` does since supabase/mcp #339):
 
 ```text
@@ -700,10 +705,11 @@ data out. Each source expires as the mark does, and the write that sets the mark
 into the list in the same transaction (on the whole family).
 - `untrusted`, set by an answer (not a refusal) that holds text from outside roll:
   - customer data (`tools::answers_data`: rows, objects, documents, messages, logs; [Customer data
-    is data](#customer-data-is-data)): anyone may have written a row. This one is set on a
-    lockdown connection too, which doesn't withhold rows;
+    is data](#customer-data-is-data)), and roll code's bot transcripts (`tools::CODE_TRANSCRIPTS`):
+    anyone may have written a row, or what a bot's turn read. This one is set on a lockdown
+    connection too, which doesn't withhold rows;
   - a record marked `"outside": true` anywhere in it (roll's lockdown list above: a stranger's
-    work item, a fork's change, preview or mail, a guest's note);
+    work item or comment, a fork's change, preview or mail, a guest's note);
   - a field a tool names as anyone's to write (`Tool::outside`: a site's form submissions, search
     analytics' queries, a chat profile's answer);
   - anything an upstream MCP server answered through the [gateway](#gateway): a tool's answer, a
@@ -714,7 +720,7 @@ into the list in the same transaction (on the whole family).
 - `private`, set by an answer that reads data that isn't public:
   - a tool that reads a product's data (`tools::answers_data`: Postgres query results, storage
     objects, search hits and documents, secrets' values, queue and stream messages, logs, roll
-    code's files and diffs, …);
+    code's files, diffs and bot transcripts (`CODE_DATA`), …);
   - a tool whose route can `reveal`;
   - any answer of an upstream roll signs in to (the operator's credential, or each person's own
     sign-in): a tool's, whatever it was pinned as (a server that leaves out `readOnlyHint` has its
