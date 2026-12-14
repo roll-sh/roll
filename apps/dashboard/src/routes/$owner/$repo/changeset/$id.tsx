@@ -3,6 +3,7 @@ import { DiffViewer } from "@/components/code/diff";
 import { Link } from "@/components/link";
 import { CopyLine } from "@/components/repo/clone-box";
 import { KeysTarget } from "@/components/repo/finder";
+import { MessageText } from "@/components/repo/message-text";
 import { changeHref, changesetHref, treeHref } from "@/components/repo/paths";
 import { useCopy } from "@/components/ui";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
@@ -39,7 +40,9 @@ function ChangesetView() {
       <KeysTarget rev={cs.id} permalink={changesetHref(repo, cs.id)} />
       <header className="overflow-hidden rounded-xl border border-line bg-panel">
         <div className="px-6 py-5">
-          <h1 className="text-[20px] leading-snug font-semibold tracking-[-0.035em]">{title}</h1>
+          <h1 className="text-[20px] leading-snug font-semibold tracking-[-0.035em]">
+            <MessageText text={title} repo={repo} />
+          </h1>
           {cs.change && (
             <p className="mt-1.5 text-[13px] text-muted">
               Landed from{" "}
@@ -48,7 +51,11 @@ function ChangesetView() {
               </Link>
             </p>
           )}
-          {hasBody && <pre className="mt-3 font-sans text-[13px] leading-relaxed whitespace-pre-wrap text-muted">{body}</pre>}
+          {hasBody && (
+            <pre className="mt-3 font-sans text-[13px] leading-relaxed whitespace-pre-wrap text-muted">
+              <MessageText text={body} repo={repo} />
+            </pre>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-x-6 gap-y-3 border-t border-line bg-panel-2/40 px-6 py-3 text-[12px]">
           <p className="text-muted">
