@@ -2053,7 +2053,7 @@ A file windowed past 2,000 lines hid what wasn't drawn from the browser's find.
   middle; matches are painted with the CSS Custom Highlight API, so no row draws again for them.
   Shorter files keep the browser's own find.
 
-## Merge bases remembered; "Changes since" by version (#MBCACHE)
+## Merge bases remembered; "Changes since" by version (#2708)
 
 - Where two changesets' histories meet is remembered (an LRU of 4,096, keyed by the repo and the
   two ids, which never change): review status, the push scan and the secrets check asked again on
