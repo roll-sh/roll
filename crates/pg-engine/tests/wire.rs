@@ -1695,6 +1695,10 @@ fn a_failing_statement_of_several() {
         assert_eq!(r("SELECT v FROM p_t WHERE id = 3 ; SELECT nosuch FROM p_t WHERE id = 4").await, ["row 30", "tag 1", "error 42703 at 41"]);
         // The same in a statement without a literal (read from the parse cache, not a template).
         assert_eq!(r("SELECT 1 ; SELECT nosuch FROM p_t").await, ["row 1", "tag 1", "error 42703 at 19"]);
+        // A statement right at the semicolon before it, twice.
+        assert_eq!(r("SELECT v FROM p_t WHERE id = 1;SELECT nosuch FROM p_t WHERE id = 2").await, ["row 10", "tag 1", "error 42703 at 39"]);
+        assert_eq!(r("SELECT v FROM p_t WHERE id = 3;SELECT nosuch FROM p_t WHERE id = 4").await, ["row 30", "tag 1", "error 42703 at 39"]);
+        assert_eq!(r(";SELECT 'é';;SELECT v FROM p_t WHERE id = 5;SELECT v FROM p_t WHERE nosuch = 6;").await, ["row é", "tag 1", "row 50", "tag 1", "error 42703 at 69"]);
         // Characters of more than one byte before it.
         assert_eq!(
             r("SELECT 'é' ; SELECT 'éé', v FROM p_t WHERE id = 12 ; SELECT v FROM p_t WHERE nosuch = 13").await,

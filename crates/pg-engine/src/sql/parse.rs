@@ -565,6 +565,12 @@ mod tests {
             // One statement beside empty ones.
             "SELECT 1 ;\n;",
             ";; SELECT 2;",
+            // A statement right at the `;` before it.
+            "SELECT 1;SELECT 2",
+            "BEGIN;UPDATE t SET a = a + 1 WHERE id = 8;COMMIT;",
+            ";SELECT 1;SELECT 'a;b';;SELECT 3",
+            ";;SELECT 2;",
+            "SELECT 1;WITH w AS (SELECT 2) SELECT * FROM w;/* c */SELECT 3",
         ];
         for sql in split {
             assert!(parse_pieces(sql).is_some(), "{sql:?} is read a statement at a time");
@@ -577,8 +583,7 @@ mod tests {
             "SELECT 1",
             "SELECT 1;",
             "SELECT 'a;b'",
-            // A later statement right after its `;`.
-            "SELECT 1;SELECT 2",
+            ";SELECT 1",
             // What the scanner leaves to the grammar's.
             "SELECT $$a;b$$; SELECT 2",
             "SELECT E'a\\';'; SELECT 2",

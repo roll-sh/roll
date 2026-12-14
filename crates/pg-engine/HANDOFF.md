@@ -27325,6 +27325,70 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A statement right at the semicolon before it is read a statement at a time too (agent 361)
+
+The first Left item of the section below ("A later statement that starts right at its `;` is still parsed
+whole"): cand/a361-31.
+
+**What it was.** `literals::split` gave a query string up when a later statement started at the byte after
+its `;` (`SELECT 1;SELECT 2`, `BEGIN;UPDATE ...;COMMIT`: what a driver or a script that joins statements
+with a bare `;` sends). Such a statement parsed on its own starts at position 0, and the walk that places a
+piece's positions in the string (`nodewalk::shift_locations`) takes a position of 0 for one the parser never
+set: a node at the statement's first byte (a WITH clause's own location is there) would have stayed at 0.
+So the string was parsed whole, and each statement bound and planned, every time: 225,000 instructions a
+point select, as before cand/a361-30.
+
+**What changed** (`sql/literals.rs` +26 -10, two places):
+
+- `split`: a statement right at the `;` before it starts at that `;`. On its own, `;SELECT 2` is an empty
+  statement and the one statement, whose first token is at 1: none of its positions is 0, and the shift
+  places them as any piece's. The piece before it ends before that `;`, as it did.
+- `scan`: the empty statements before a statement's first token (leading `;` and blanks) are passed over,
+  so such a piece has its template (and a string `;SELECT 1` its own).
+
+A statement's place and length in the string stay the grammar's (`Piece::span`): its first token, up to its
+own `;`.
+
+**Measured.** BENCH "A query string of statements joined with bare semicolons". Verify builds, the
+candidate's tree with cand/a361-30's `literals.rs` and `parse.rs` against the candidate, both `cargo build
+--bin roll-engine` on one base; lane a, user instructions a statement:
+
+- Point selects by primary key, fifty a message joined with bare `;`: 225,074 to 225,953 -> 41,914 to
+  42,113, -81%.
+- The same joined with `; ` (read a statement at a time already): 42,067 to 42,287 -> 42,152 to 42,344,
+  +0.2%: `scan` now looks at each piece's first bytes for a leading `;`.
+- Level: one templated point select a message 60,186 to 63,371 -> 59,933 to 60,120; extended-protocol
+  pipelines 52,541 to 53,333 -> 53,336 to 53,371 (the builds' two levels a server start, as in the
+  sections below).
+
+**Tests.** `tests/sql/a361_statement_pieces.sql` gains, recorded from PostgreSQL 18.6: a string of four
+statements joined with bare `;`, twice with other values; BEGIN, an UPDATE, a SELECT and COMMIT so joined;
+empty statements before and between (`;;`), a closing `;;`; a string that is `;` and one statement; a WITH
+statement at its `;` with comments between the others. `tests/wire.rs` `a_failing_statement_of_several`
+gains a later statement's error at a bare `;`, twice (position 39), and after a leading `;`, a two-byte
+character and `;;` (position 69): PostgreSQL 18.6's, read from its log. The unit test
+`sql::parse::tests::pieces_are_the_strings_statements` has `SELECT 1;SELECT 2` among the strings read a
+statement at a time now, with four more so joined: each piece's tree, place and length are libpg_query's of
+the whole string. One mutant: such a statement read without its `;` fails that unit test on the WITH
+statement (its WITH clause stays at 0); no golden or wire test can see it, a WITH clause's position being
+in no message, and the checked build's assert (`parse_templated`) catches it wherever a suite has such a
+string. `scan`'s part is cost alone: the pair is its test.
+
+**Gates.** Quick-check on fdaedc9d8e (the code commit, on origin f0168834b7): all ok. Clippy: none new in
+the changed files; tests: 396 passed in 5 binaries (golden, wire, wire_waits, deep_input and the lib's unit
+tests), and on the checked build, where the pieces' assert runs; regress: 51148/51150 units match, 0 newly
+differing; isolation: 1647/1648 permutations; pg_dump: 14609 passed. `crash-binary` was not run: left to
+the train (no dist build was made for this candidate). The golden was recorded from PostgreSQL 18.6 and
+equal on the first run, in process and over the wire; the whole golden suite (3 passed, 0 failed), the wire
+test, the lib's tests and the mutant ran on the same three source files one base earlier (cand/a361-30's
+tree, which origin 40e93b34a7's is byte for byte); the pair's builds are of that tree.
+
+**Left.**
+
+- A string with a dollar-quoted, escape, bit or Unicode string anywhere, and one over 1 MiB, is still
+  parsed whole.
+- `scan`'s look for a leading `;` costs a blank-joined string's statement 85 instructions (+0.2%).
+
 ## A query string of several statements is read a statement at a time (agent 361)
 
 The second lever on "a Query message of several statements doesn't go through the statement templates"
@@ -29643,6 +29707,64 @@ gaps):
   18.6 gives 'ab  ' | 4 (the first row's value), roll 'ab' | 2.
 - `EXPLAIN (COSTS OFF) SELECT DISTINCT c FROM t` over a column under a nondeterministic ICU collation: 18.6 shows
   `Unique` over the Index Only Scan, roll `Group` / `Group Key: c`. The rows are the same.
+
+## A memtable search doesn't compare again the node that ended the level above (agent 352)
+
+TPC-B's memtable (`MemKey`, 32 MB, about 150k entries) is searched about nine times a transaction: 5.4 inserts
+(`SkipList::search_position`) and 3.8 point reads (`search_bound` under `point::mem_get`; its key filter already turns
+away the misses). Each search makes about 34 key comparisons, about 1,600 instructions. The searches' own loops and
+their memcmp calls were 4.8% of TPC-B's user instructions (b124, `perf record -c 4000003`, LBR callers). cand/a352-32.
+
+**Where libc's share went** (9.28% of TPC-B): glibc's EVEX `memcmp` 4.41% (its ≤32-byte branch: one masked vector
+compare), and `memmove` 4.38%. By first roll-engine caller, the memcmp is the skiplist 1.48% (`mem_get` 0.79, `insert`
+0.69), then `session_role` 0.28, `btsim kill_walk` 0.23, `TxnState::lock` 0.19, `update_row_rls` 0.19, the hot map's
+BTreeMap 0.18, the rest under 0.13 each. The memmove is spread the same way (the portal 0.48, `add_from` 0.44, the read
+buffer 0.39).
+- **Not built: a shared-prefix shortcut** (comparing from the first byte two keys can differ at). The EVEX memcmp
+  does a key of up to 32 bytes in one compare, so starting it later saves nothing. The number of comparisons is the
+  cost, as agent 351's round 42 found for the write buffer.
+
+**What changed** (`vendor/crossbeam-skiplist/src/base.rs`, roll's patched copy, ROLL.md "One search change").
+- `search_position` and `search_bound` remember the node that ended the level above (`bigger`). Going down a level, a
+  search often meets that node first: with towers of height p = 1/2, at about half the levels. Its key was at or past
+  the searched one there, so it is here too, and it isn't compared again. RocksDB's InlineSkipList does the same.
+- Only the comparison is left out. The node's successor at the level is still read and a mark on it handled first
+  (`help_unlink`, a restart), so a removal (`Store::trim_after`'s `mark_removed`, removes) is seen as before.
+
+**Tests.**
+- `tests/roll.rs` `searches_read_as_a_sorted_map` (the crate's own, run from a copy outside the workspace as ROLL.md
+  says): one thread, against a `BTreeMap` ordered by `[u8]::cmp`.
+  - Byte keys sharing prefixes of every length to past 40 (inline and spilled in `MemKey`'s `SmallVec`), tails with
+    zero bytes ("ab" / "ab\0").
+  - Inserts and removes interleaved; every `get`, `lower_bound`, `upper_bound`, `range` (both ways) and `insert`
+    checked against the model; about 9,300 range checks.
+- `marks_under_concurrent_writes_removes_and_scans` (eight threads inserting, marking, removing and reading) runs the
+  successor check that still comes first.
+- Mutants, each failing the property test:
+  - `bigger` recorded from each level's first node, before its comparison (so that node is never compared);
+  - the comparison skipped whenever the node has a successor at the level, not only for the node remembered.
+- (Equivalent, not run: `bigger` taken from the last node passed below the key. Going down from it, a search starts
+  at its successor and never meets it, and any node at or past the key is a correct place to stop.)
+
+**Measured** (BENCH "A memtable search doesn't compare again the node that ended the level above: the plain dist
+pair"):
+- The skiplist searches' instructions a TPC-B transaction: 15,629 → 13,204 (−15.5%). Every one of four runs of each
+  arm, in both orders, below every one of the other.
+- TPC-B's user instructions a transaction 314,355 → 308,330 (−1.9%; again every run below every run, but TPC-B's runs
+  spread by up to 3%).
+- Point selects, 10-row range sums, the bulk DELETE and the 22 (hashes equal) level; peak memory level (no new bytes).
+- **Against the estimate** (about −25% of the searches): a skipped node still costs the load of its successor at the
+  level and the test of its mark, which come before the comparison and stay, so a skip saves the comparison and its
+  memcmp call, not the step. Searches also end at level 0 with nothing below to skip, and a point read's
+  `search_bound` that finds its key at a high level skips only on the levels under it. Of the searches' samples,
+  memcmp's part fell most (4,775 → 3,634 a transaction, −24%), the loops' own less (10,854 → 9,571, −12%).
+
+**Checks** (on `ce42162163`, the change on origin `f0168834b7`): the crate's tests from a copy (upstream's and roll's,
+120 tests), the two mutants, pg-engine's `--lib storage::` tests, quick-check with `QC_CHECKED=1` (crash_bulk, crash_ctids, storage_format, storage_linked_gc, storage_read_once, lib, golden, wire and wire_waits: 419 tests in 9 binaries plain and checked, regress 51148/51150 with 0 newly differing, isolation 1647/1648, pg_dump 14609).
+
+**Stage 2, not built:** a 16-byte head word cached in `MemKey` (two u64s of the key's first bytes, compared first,
+memcmp only when equal) would cut each comparison's cost rather than their number. It adds 16 bytes an entry to the
+memtable's 32 MB: measure it on its own.
 
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 

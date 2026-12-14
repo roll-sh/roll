@@ -3994,6 +3994,25 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A query string of statements joined with bare semicolons (2026-12-14, agent 361)
+
+cand/a361-31 (HANDOFF "A statement right at the semicolon before it is read a statement at a time too").
+
+Builds: verify, v15 = the candidate's tree with cand/a361-30's `sql/literals.rs` and `sql/parse.rs`, v16 =
+the candidate, both `cargo build --profile verify --bin roll-engine` on cand/a361-30's tree (origin
+40e93b34a7's). Lane a (`bench/ptpipe-b.sh`), user instructions a statement, a group a server start.
+
+| statements | v15, before | v16, after | |
+|---|---|---|---|
+| point selects by primary key, the value in the text, 50 a Query message joined with bare `;` (`pi-sel50bare.pgb`, 2,000 messages a rep) | 225,563 225,627 225,074 / 225,465 225,953 225,288 | 42,098 41,914 41,914 / 42,113 41,922 41,929 | -81% |
+| the same joined with `; ` (`pi-sel50.pgb`) | 42,287 42,090 42,067 / 42,241 42,067 42,096 | 42,344 42,186 42,172 / 42,327 42,152 42,175 | +0.2% |
+| one point select a message, templated (`pi-sel.pgb`, 10,000 a rep; the first rep of a start warms up) | 60,186 63,371 62,881 | 59,933 59,958 60,120 | level |
+| the same in extended-protocol pipelines of 50, three starts | 53,328 53,330 53,328 / 53,330 53,333 53,330 / 52,682 52,682 52,541 | 53,336 53,339 53,337 / 53,370 53,370 53,367 / 53,371 53,370 53,368 | level |
+
+The +0.2% of the second row (85 instructions a statement) is `literals::scan` looking at each piece's first
+bytes for a leading `;`; a pipelined statement's scan pays the same look once (8 to 40 over the builds'
+upper level, inside their two levels' spread).
+
 ## A query string of several statements: each read through its template (2026-12-14, agent 361)
 
 cand/a361-30 (HANDOFF "A query string of several statements is read a statement at a time"). A simple-query
@@ -5496,6 +5515,59 @@ A): 304,712 / 310,194 -> 315,548 / 306,404 user instructions a transaction (the 
 (lane C, hashes equal): 65.097 / 65.074 G -> 65.084 / 65.125 G, level.
 
 (A first pair against `16224a83b8` is void: that commit already held the change's first version.)
+
+## A memtable search doesn't compare again the node that ended the level above: the plain dist pair (2026-12-14, agent 352)
+
+HANDOFF "A memtable search doesn't compare again the node that ended the level above" has what changed. Plain dist
+builds (`tools/dist.sh`): **b126** = origin `01a7217f64`, **n126** = cand/a352-32's code on it (`ab95608311`).
+
+**The searches themselves** (TPC-B: `pgbench -M prepared`, scale 32, 32 clients, `-c enable_seqscan=off`, 160,000
+warmed and 240,000 recorded, lane A; `perf record -c 4000003 -e instructions:u`, LBR call chains; samples whose leaf
+is a skiplist search, plus glibc's memcmp whose first roll-engine caller is one; instructions a transaction):
+
+| run | arm | the searches | of it, memcmp | all |
+|---|---|---:|---:|---:|
+| 1 | b126 | 14,350 | 4,233 | 311,334 |
+| 2 | n126 | 13,700 | 3,917 | 307,517 |
+| 3 | n126 | 13,133 | 3,800 | 309,034 |
+| 4 | b126 | 16,883 | 5,433 | 320,717 |
+| 5 | n126 | 12,517 | 3,367 | 308,767 |
+| 6 | b126 | 16,050 | 4,900 | 309,450 |
+| 7 | b126 | 15,233 | 4,533 | 315,917 |
+| 8 | n126 | 13,467 | 3,450 | 308,000 |
+| mean | b126 | 15,629 | 4,775 | 314,355 |
+| mean | n126 | 13,204 (−15.5%) | 3,634 | 308,330 (−1.9%) |
+
+**The recorded cell, for the next TPC-B lever.** TPC-B's whole-transaction count spreads by 2-3% run to run (the plan
+mix and the background flushes), so a change of about 1% doesn't show in it. Recording the runs and counting only the
+samples in the code the change touches does show it: here about 850 samples a run, about 3.5% sampling error, against
+a 15% change.
+- The run: `~/.cache/a352/l2prof.sh <arm> tpcb` with `KEEP=1` (pgbench as above, recorded with `perf record -a -C <the
+  server's CPUs> -e instructions:u -c 4000003 --call-graph lbr -G <its cgroup>`, the data kept as `/p/l2-<arm>.data` in
+  the perf container).
+- The count: `perf script -F comm,ip,sym,dso`, then `~/.cache/a352/skl-count.py <script> <arm> 240000`. It takes the
+  samples whose leaf is the changed functions (here a `crossbeam_skiplist` `search_*`), plus libc's memcmp samples
+  whose first roll-engine frame is one of them. Times the period over the transactions, that's instructions a
+  transaction.
+- The server image's libc has no symbols for its internal memcmp: its offsets (0x172200-0x172700, the EVEX ≤32-byte
+  branch) come from disassembling the image's `libc.so.6`, and its base from `__clone`'s address in the same samples.
+- Alternate the order (B N N B, then N B B N) and compare every run with every run.
+
+**TPC-B, counted** (`split2cg.sh`: 480,000 transactions counted, roll-conn's exact instructions a transaction, B N N
+B): b126 264,865 / 270,316, n126 266,051 / 269,076; tps 4,690 / 3,567 against 2,967 / 3,245 (1.3-2.0 foreign cores on
+the lane). The baseline's own two runs differ by 2%, more than the change: the counted pair doesn't decide it, the
+recorded one above does.
+
+**The other cells** (lane A, `l2prof.sh` with counts only, user instructions of the server's cgroup, B N N B):
+
+| cell | b126 | n126 |
+|---|---|---|
+| point selects (`pgbench -S`, scale 8, 8 clients, 200,000) | 6.507 / 6.501 G; again 6.477 / 6.479 G | 6.514 / 6.962 G (the second alone: run again); again 6.475 / 6.498 G |
+| 10-row range sums by primary key (200,000) | 65.247 / 65.207 G | 65.224 / 65.298 G |
+| the bulk DELETE (1M rows, two indexes, after an UPDATE of half) | 3.8207 / 3.8209 G | 3.8208 / 3.8257 G |
+
+TPC-H SF1's 22 (lane C, hashes equal): 65.103 / 65.089 G against 65.131 / 65.107 G, level; peak anon+shmem
+1,620-1,623 MB against 1,608-1,615 MB.
 
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 

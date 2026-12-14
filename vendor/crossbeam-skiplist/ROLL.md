@@ -22,6 +22,20 @@ reached with `Entry::next` and marked (`Store::trim_after`), instead of a second
 head (about 1.5-2k instructions each, under the commit lock). A scan, or a search of a key after
 it, unlinks it.
 
+One search change:
+
+- `src/base.rs`: `search_position` and `search_bound` don't compare a node's key again when going
+  down a level meets the node that ended the level above (`bigger`): its key was at or past the
+  searched one there, so it is here too (RocksDB's InlineSkipList does the same). With towers of
+  height p = 1/2 that is about half of the levels, about a quarter of a search's comparisons.
+  Only the comparison is left out: the node's successor at the level is still read and a mark on it
+  handled first (`help_unlink`, a restart), so removals are seen as before.
+
+Why: pg-engine's memtable (`MemKey`, 32 MB) is searched about 9 times a TPC-B transaction (5.4
+inserts, 3.8 point reads), about 34 comparisons each: the comparisons and their memcmp calls were
+4.8% of TPC-B's instructions. `tests/roll.rs` `searches_read_as_a_sorted_map` checks every search
+against a `BTreeMap`.
+
 Three fixes from upstream's master, not in a release yet:
 
 - `src/base.rs`: `RefRange::next` and `next_back` release the entry they replace, as upstream
@@ -47,7 +61,7 @@ Three fixes from upstream's master, not in a release yet:
   `IntoIter` (a list consumed by `into_iter`) keeps 0.1.3's level-0 walk: pg-engine never consumes
   a memtable's map that way, and nothing else in the workspace uses this crate.
 
-`tests/roll.rs` (roll's own): eight threads insert versions of a few shared keys and mark the version
+`tests/roll.rs` (roll's own): `marks_under_concurrent_writes_removes_and_scans`: eight threads insert versions of a few shared keys and mark the version
 after each (`mark_removed`, any height), remove others with their search, and read with `RefRange`,
 `iter` and `lower_bound`; then a tail of keys trimmed once and never searched again, iterated. Every
 surviving key is read back and every value is freed once the list and its own `Collector` drop (as
