@@ -937,8 +937,9 @@ impl Cluster {
         let mut next = (*self.state()).clone();
         let r = f(&mut next)?;
         // On a rotating node no update saves a value under the previous key: one it carried from
-        // a read before the cluster's reseal is sealed again here.
-        crate::seal::reseal_state(self, &mut next);
+        // a read before the cluster's reseal is sealed again here (what it changed is gone over;
+        // nothing, for an update that touches nothing sealed).
+        crate::seal::reseal_changed(self, &self.state(), &mut next);
         // OpenSearch's ISM coordinator reacts to every cluster state change (indices created
         // or deleted by any API).
         if next.dialect == Dialect::OpenSearch {

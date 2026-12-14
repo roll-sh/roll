@@ -527,10 +527,30 @@ type Rewritten = (Vec<(&'static str, String, crate::json::Value)>, Vec<(String, 
 /// the repositories whose credentials it changed. Every place a value is sealed into a cluster's
 /// state is here; a new one goes here too (docs/search/architecture.md, "Key rotation").
 fn each_sealed(cluster: &Cluster, st: &crate::meta::ClusterState, f: &dyn Fn(&str, &mut String)) -> Rewritten {
+    each_sealed_since(cluster, st, None, f)
+}
+
+/// [`each_sealed`], leaving out what `st` holds unchanged from state `since`: the families and
+/// repositories that are the very ones `since` holds. A change of a family's record copies the
+/// family out of the published state first ([`crate::xpack::store::family_mut`]), and a
+/// repository is replaced whole, so the same allocation is the same content.
+fn each_sealed_since(cluster: &Cluster, st: &crate::meta::ClusterState, since: Option<&crate::meta::ClusterState>, f: &dyn Fn(&str, &mut String)) -> Rewritten {
     use crate::json::Value;
     use crate::xpack::{entsearch::connectors, fleet, inference, security, watcher};
+    let unchanged = |family: &str| {
+        since.is_some_and(|was| {
+            Arc::ptr_eq(&was.metadata.xpack, &st.metadata.xpack)
+                || match (was.metadata.xpack.family_shared(family), st.metadata.xpack.family_shared(family)) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(&a, &b),
+                    (a, b) => a.is_none() && b.is_none(),
+                }
+        })
+    };
     let mut changed: Vec<(&'static str, String, Value)> = Vec::new();
     let mut each = |family: &'static str, rewrite: &dyn Fn(&String, &mut Value)| {
+        if unchanged(family) {
+            return;
+        }
         for (id, rec) in st.metadata.xpack.iter(family) {
             let mut next = rec.clone();
             rewrite(id, &mut next);
@@ -622,6 +642,9 @@ fn each_sealed(cluster: &Cluster, st: &crate::meta::ClusterState, f: &dyn Fn(&st
     // Snapshot repositories' credentials.
     let mut repos = Vec::new();
     for (name, r) in st.metadata.repositories.iter() {
+        if since.is_some_and(|was| was.metadata.repositories.get(name).is_some_and(|o| Arc::ptr_eq(o, r))) {
+            continue;
+        }
         let kind = crate::api::snapshots::secret_kind(&r.ty);
         let mut next = (**r).clone();
         for v in next.secrets.values_mut() {
@@ -650,14 +673,25 @@ pub async fn reseal_cluster(cluster: &Cluster) -> EsResult<Resealed> {
 }
 
 /// Seals again with the current key what cluster state `st` holds under an older one, on a node
-/// that's rotating. Every state update runs it on the state it's about to save
-/// ([`Cluster::update`]): an update that carries a value it read before the cluster's reseal (a
-/// watch kept by `if_seq_no`, an inference endpoint's secrets across its validation) never puts
-/// the previous key's value back after it.
+/// that's rotating: all of it (the cluster's reseal, [`reseal_cluster`]).
 pub(crate) fn reseal_state(cluster: &Cluster, st: &mut crate::meta::ClusterState) -> Resealed {
+    reseal_since(cluster, None, st)
+}
+
+/// [`reseal_state`] for what `st` changed of state `was`. Every state update runs it on the state
+/// it's about to save ([`Cluster::update`]), so no update saves a value under the previous key:
+/// one that carries a value it read before the cluster's reseal (a watch kept by `if_seq_no`, an
+/// inference endpoint's secrets across its validation, a realm's kept secret) never puts the
+/// previous key's value back after it. What an update didn't touch is as `was` has it, which is
+/// the cluster's reseal's to do: an update that touches nothing sealed walks nothing.
+pub(crate) fn reseal_changed(cluster: &Cluster, was: &crate::meta::ClusterState, st: &mut crate::meta::ClusterState) -> Resealed {
+    reseal_since(cluster, Some(was), st)
+}
+
+fn reseal_since(cluster: &Cluster, since: Option<&crate::meta::ClusterState>, st: &mut crate::meta::ClusterState) -> Resealed {
     let Some(sealer) = cluster.config.sealer.clone().filter(|s| s.rotating()) else { return Resealed::default() };
     let r = Resealing { sealer: &sealer, resealed: Default::default(), unopened: Default::default() };
-    let (changed, repos) = each_sealed(cluster, st, &|k, s| r.one(k, s));
+    let (changed, repos) = each_sealed_since(cluster, st, since, &|k, s| r.one(k, s));
     for (family, id, rec) in changed {
         crate::xpack::store::family_mut(st, family).insert(id, rec);
     }
@@ -899,7 +933,9 @@ mod tests {
     /// What resealing in every state update costs on a rotating node (while the previous key is
     /// set): one update of a cluster with 30 indices, 200 API keys, 20 watches, 6 connector and
     /// Fleet secrets, a secure setting and a repository, everything already under the new key, on
-    /// a node that isn't rotating and on one that is, and the walk alone.
+    /// a node that isn't rotating and on one that is. An update that touches nothing sealed, one
+    /// that changes the watches' family and one that changes the API keys'; and a walk over all
+    /// of the state's sealed values, which is what each would cost if updates went over everything.
     /// `cargo test --release -p search-es --lib reseal_in_every_update_cost -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore]
@@ -949,22 +985,34 @@ mod tests {
             each_sealed(&rotating, &rotating.state(), &|_, _| _ = n.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
             n.into_inner()
         };
-        const UPDATES: u32 = 300;
-        async fn per_update(c: &Cluster) -> std::time::Duration {
+        const UPDATES: u32 = 200;
+        /// One update's time; `family`: it changes that family (copied out of the published
+        /// state, as any change of one of its records does).
+        async fn per_update(c: &Cluster, family: Option<&'static str>) -> std::time::Duration {
             let t = std::time::Instant::now();
             for _ in 0..UPDATES {
-                c.update(|_| Ok(())).await.unwrap();
+                c.update(|st| {
+                    if let Some(f) = family {
+                        crate::xpack::store::family_mut(st, f);
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
             }
             t.elapsed() / UPDATES
         }
-        // Interleaved, the fastest of five rounds each (the host is shared).
-        let (mut a, mut b) = (std::time::Duration::MAX, std::time::Duration::MAX);
-        for _ in 0..5 {
-            a = a.min(per_update(&plain).await);
-            b = b.min(per_update(&rotating).await);
+        let kinds = [("nothing sealed", None), ("the watches", Some(crate::xpack::watcher::WATCHES)), ("the API keys", Some(crate::xpack::security::api_keys::KEYS))];
+        // Interleaved, the fastest of three rounds each (the host is shared).
+        let mut took = [(std::time::Duration::MAX, std::time::Duration::MAX); 3];
+        for _ in 0..3 {
+            for (i, (_, family)) in kinds.iter().enumerate() {
+                took[i].0 = took[i].0.min(per_update(&plain, *family).await);
+                took[i].1 = took[i].1.min(per_update(&rotating, *family).await);
+            }
         }
         let mut walk = std::time::Duration::MAX;
-        for _ in 0..5 {
+        for _ in 0..3 {
             let mut st = (*rotating.state()).clone();
             let t = std::time::Instant::now();
             for _ in 0..UPDATES {
@@ -972,10 +1020,9 @@ mod tests {
             }
             walk = walk.min(t.elapsed() / UPDATES);
         }
-        println!(
-            "state {} bytes, {values} sealed values; one update: {a:?} not rotating, {b:?} rotating ({:+.1}%); the walk alone {walk:?}",
-            saved.len(),
-            (b.as_secs_f64() / a.as_secs_f64() - 1.0) * 100.0
-        );
+        println!("state {} bytes, {values} sealed values; a walk over all of them {walk:?}", saved.len());
+        for ((what, _), (a, b)) in kinds.iter().zip(took) {
+            println!("one update that changes {what}: {a:?} not rotating, {b:?} rotating ({:+.1}%)", (b.as_secs_f64() / a.as_secs_f64() - 1.0) * 100.0);
+        }
     }
 }

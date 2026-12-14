@@ -21,10 +21,10 @@
 //!   woke it never waits for the walk. Until that update the state's old-key values open with the
 //!   previous key as they did, and the cluster has no record: it counts as pending. A request
 //!   served meanwhile can carry a value it read before the reseal into an update after it (a
-//!   watch put back with its secrets redacted, an inference endpoint's kept key), so on a
-//!   rotating node every state update seals again what it's about to save
-//!   (`search_es::seal::reseal_state`, in `Cluster::update`): none saves a value under the
-//!   previous key. One reseal of
+//!   watch put back with its secrets redacted, an inference endpoint's or a realm's kept
+//!   secret), so on a rotating node every state update seals again what it changed of the state
+//!   it's about to save (`search_es::seal::reseal_changed`, in `Cluster::update`): none saves a
+//!   value under the previous key. One reseal of
 //!   a cluster runs at a time (the load's and the pass's take turns). A sleeping cluster's state
 //!   can't be rewritten without loading
 //!   it (its saved state is written only by its owner), so each node walks the catalog's clusters
@@ -344,7 +344,7 @@ impl Control {
     /// the reseal is one of them over the state as it is then: a value sealed before it is
     /// replaced there, and a new one sealed after is the current key's already. A value an update
     /// kept (read before the reseal, saved after it) is sealed again by that update: on a
-    /// rotating node every state update reseals what it saves (`search_es::seal::reseal_state`),
+    /// rotating node every state update reseals what it changed (`search_es::seal::reseal_changed`),
     /// so nothing under the previous key comes back once the reseal ran. The record is written
     /// only after that update, and only for the instance that is the loaded one, so a cluster
     /// whose reseal hasn't run (or failed) never counts as done.
