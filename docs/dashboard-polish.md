@@ -2099,6 +2099,20 @@ The twentieth review (of #2699-#2711) found, and this fixes:
   ⌘F in the bar is the browser's.
 - A token reader's middle click on Raw or a download saves it (the bare address needs the token).
 
+## A name's places from the keyboard and by touch (#2720)
+
+- `r` on a name selected in a file (a double click, or shift and the arrows) opens where it's
+  defined and used, as ⌘/Ctrl-click does; the `?` sheet lists it.
+- On a touch screen, a name a long press selects gets a "Where it's used" button by it.
+
+## A compare remembers where its revisions meet (#2721)
+
+- Where a compare's two revisions meet, how far behind head is, and head's own line to there are
+  remembered by the two ids (1,024 compares): the walk can read 200,000 changesets, and a public
+  compare page is read by anyone, again and again. Its files are still read each time (capped).
+- The name under the pointer, or selected, is any script's letters (`naïve`, `größe`), not ASCII
+  only.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2108,13 +2122,11 @@ Ranked by what a person notices first. The top item is in progress.
    (`scripts/pr-reverts.mjs`) refuses deleting a file another pull request added in the last three
    days, #2708's.
 2. **The twentieth review's rest** (#2699-#2711), most harmful first:
-   - The symbol panel can't be opened from the keyboard or by touch, and answers only for the
-     default branch (a change's head or an old tag shows the default branch's places, saying so).
+   - The symbol panel answers only for the default branch (a change's head or an old tag shows the
+     default branch's places, saying so).
    - A change of over 5,000 commits on main's line flips from known to too far apart when anything
      else lands (the first-parent shortcut).
-   - The name under the pointer is ASCII only (`naïve` looks up `na`), and read from one text node.
-   - Compare can walk 200,000 changesets for any pair, uncached; the find paints nothing where the
-     browser lacks the CSS Highlight API, saying nothing.
+   - The find paints nothing where the browser lacks the CSS Highlight API, saying nothing.
 3. **The nineteenth review's rest** (#2680-#2697), most harmful first:
    - A file windowed past 2,000 lines can't be selected whole (⌘A copies what's drawn): Copy is
      the way, and says so nowhere.

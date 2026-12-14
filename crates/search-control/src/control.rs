@@ -1059,6 +1059,9 @@ pub struct Control {
     reloader: AtomicBool,
     /// This node's reseal heartbeat, held until it shuts down (`crate::reseal`).
     reseal_beat: Mutex<Option<roll_keyring::reseal::Heartbeat>>,
+    /// One reseal of a cluster's state at a time, by catalog id (`crate::reseal`): its load's and
+    /// the pass's never both walk it.
+    pub(crate) reseals: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) me: OnceLock<Weak<Control>>,
     /// Health alerts' chat way out, HTTP client and worker flag (`crate::alerts`).
     pub(crate) alerts: crate::alerts::Alerts,
@@ -1214,6 +1217,7 @@ impl Control {
             operations: Mutex::new(HashMap::new()),
             reloader: AtomicBool::new(false),
             reseal_beat,
+            reseals: Mutex::new(HashMap::new()),
             me: OnceLock::new(),
             alerts,
             exports,
@@ -2585,7 +2589,14 @@ impl Control {
         if let Some(t) = token {
             self.wakes.finish(&name, t);
         }
-        tokio::spawn(self.clean_on_load(id));
+        tokio::spawn(self.clone().clean_on_load(id.clone()));
+        // After a deployment-key rotation, what the cluster keeps sealed moves onto the new key
+        // on the node holding its lease (`crate::reseal`): now that the instance is published and
+        // serving, so the request that woke it never waits for the walk.
+        let published = self.node.get_loaded(&name).filter(|l| crate::meter::id_of(&l.cluster) == id).map(|l| l.cluster.clone());
+        if let Some(cluster) = published {
+            self.reseal_loaded(&cluster).await;
+        }
     }
 
     /// What a crash left of a reset of cluster `id` (its mark), removed by its owner as it loads:
