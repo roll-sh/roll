@@ -179,7 +179,7 @@ function ComparePage() {
               ))}
             </ul>
           )}
-          <DiffViewer files={cmp.files} />
+          <DiffViewer files={cmp.files} at={{ repo, rev: cmp.head }} />
           {cmp.files_truncated && (
             <p className="text-[12px] text-subtle">
               {(cmp.files_total - cmp.files.length).toLocaleString("en-US")} more changed file{cmp.files_total - cmp.files.length === 1 ? "" : "s"} not shown: compare nearer revisions to see them.

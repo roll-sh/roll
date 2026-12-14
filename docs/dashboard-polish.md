@@ -2173,6 +2173,11 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   `change` on `GET /changesets/{id}`, found by `landed_as`, now indexed).
 - Its git id copies whole (a button on the short one): roll's own Copy gives the `cs_…` id.
 
+## A diff's file leads to the file (#2737)
+
+- Every file in a diff (a changeset, a change, a compare) has two actions beside its name: the file
+  at the diff's revision (not for a deleted one) and copying its path.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2185,8 +2190,7 @@ Ranked by what a person notices first. The top item is in progress.
    GitLab), most often hit first:
    - A changeset's message's `#123` and URLs aren't links; blame and history reach the change only
      through the changeset's page.
-   - A diff's file header is a dead end: no link to the file at that revision, no copying the path,
-     no expanding a hunk's context, no hiding whitespace.
+   - A diff's hunks can't be expanded for more context, and whitespace can't be hidden.
    - README code blocks aren't highlighted or copyable; `> [!NOTE]` alerts and `:emoji:` print as
      written; a README only in `.github/` or `docs/` isn't found.
    - No editing from the browser (edit, new file, upload, delete).
