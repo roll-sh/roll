@@ -2737,6 +2737,25 @@ preview's own variable, a kept build and `[skip preview]`.
 So a hundred sleeping previews of this project cost about 7 cents a month, and an hour of
 someone clicking through one costs about a cent.
 
+**Build once** (`[preview] build`), measured 2026-12-14 on ai-server (load 23–31 from other
+sessions, debug build): a small Next.js app (Next 15.1, React 19, one server-rendered page, a
+custom `node app.js` server) on roll's runtime over real Docker (`node:22`, 2 GiB, 2 CPUs, the
+repo's package cache), each start timed from the wake to its first answer (harness
+`~/.cache/rpv/bo/measure_build.rs`, through the engine's own environment; 3 runs with `build`, 2
+without). With `build = "npm install && npm run build"` and `run = "node app.js"`, against the same
+app with `run = "npm install && npm run build && node app.js"`:
+
+| Start | With `build` | Without |
+| --- | --- | --- |
+| First start of a revision | 45.5–49.3 s (56.9 s with an empty package cache) | 30.5–30.7 s |
+| Restart after a push to the same revision | 1.1–1.2 s, from the image | 28.4–29.2 s |
+| Wake after the freeze window | 1.1–1.2 s, from the image | 27.2–32.7 s |
+
+The first start pays the build once plus keeping it: `docker commit` of the app's ~530 MB layer
+(`node_modules` and `.next`) took 19.3 s on its own here (making a container from the image 1.2 s,
+reading its size 0.1 s). Every later start of the revision skips the install and the build. No
+image was left after the previews went.
+
 **With roll apps** (a scratch merge of `feature/roll-apps`, `wip/previews-on-apps`): a repo with
 a Dockerfile as a roll apps service, plus a Redis database. Since 2026-11-13 a preview is ready
 only once its deploy is live.
