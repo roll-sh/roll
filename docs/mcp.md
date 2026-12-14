@@ -1217,7 +1217,16 @@ What was decided, and why (2026-12-02):
     - **What it installed is reviewed.** The upstream's `stdio.packages` is `{deployment,
       digest, installed: [{name, version, provenance}], missing_signatures, changes}`; `changes`
       is `{added, removed, changed}` against what the deployment before it installed (`error`
-      instead of `digest` when the record couldn't be read). Each tool the gateway lists from a
+      instead of `digest` when the record couldn't be read). The record is read with the bearer
+      made for the deployment that's live alone: for a moment after a switch, apps' router still
+      serves the deployment before it, whose instances hold the previous bearer, and its record
+      would be taken for the new one's. A read that may work later (the bridge unreachable,
+      refusing roll's bearer, or answering an error, as can happen while the deployment takes
+      over) isn't kept as its answer: `packages` stays the deployment before it's, with `unread`
+      (`{deployment, tries, since, next, error}`), and it's read again on a message after `next`,
+      from 2 s and doubling to 30 s. After 5 failed reads over 5 minutes at least, `error` is kept
+      until the next redeploy. A record that was read and isn't one (or is over the cap) is kept
+      as `error` at once. Each tool the gateway lists from a
       stdio server is marked with that digest (`_meta["roll/packages"]`, never offered to an
       agent), and a tool's pin hashes it (`roll_access::upstreams::PACKAGES_META`). So a
       deployment that installed anything else holds every tool as `changed` until it's reviewed
