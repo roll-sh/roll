@@ -578,6 +578,10 @@ pub struct Code {
     pub(crate) last_changes: Cache<(String, ChangesetId, String), Arc<HashMap<String, Value>>>,
     pub(crate) readmes: Cache<(String, ChangesetId, String), Option<(String, String)>>,
     pub(crate) blames: Cache<(String, ChangesetId, String), Arc<Value>>,
+    /// Where two changesets' histories meet (`Code::merge_base_with`): ids never change, and the
+    /// walk's limits are the config's. Review status, the push scan and the secrets check ask
+    /// again for every read of a change.
+    pub(crate) merge_bases: Cache<(String, ChangesetId, ChangesetId), review::MergeBase>,
     pub previews: RwLock<Option<Arc<dyn PreviewBackend>>>,
     pub runner: RwLock<Option<Arc<dyn Runner>>>,
     /// The GitHub App, once [`github::enable`] ran.
@@ -754,6 +758,7 @@ impl Code {
             last_changes: Cache::new(4096),
             readmes: Cache::new(1024),
             blames: Cache::new(512),
+            merge_bases: Cache::new(4096),
             previews: RwLock::new(None),
             runner: RwLock::new(None),
             github: std::sync::OnceLock::new(),
