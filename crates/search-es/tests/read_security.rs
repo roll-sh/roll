@@ -820,6 +820,8 @@ async fn a_restricted_reader_changes_no_runtime_field() {
         ("a flattened field whose key is under one", r#"{"properties":{"obj":{"type":"flattened"}}}"#),
         ("a field alias under its name", r#"{"properties":{"hidden":{"type":"alias","path":"note"}}}"#),
         ("the mapping wrapped in its type", r#"{"_doc":{"runtime":{"hidden":{"type":"keyword","script":{"source":"emit('no')"}}}}}"#),
+        // Refused as sent, whatever it would change: an empty section changes nothing.
+        ("an empty runtime section", r#"{"runtime":{}}"#),
         // A dynamic template that maps runtime fields: one write would make its script the field.
         ("a dynamic template with a runtime script", r#"{"dynamic_templates":[{"f":{"match":"flag","runtime":{"type":"keyword","script":{"source":"emit('no')"}}}}]}"#),
     ];
@@ -882,6 +884,245 @@ async fn a_restricted_reader_changes_no_runtime_field() {
         assert!(call(&c, "PUT", &format!("/n-plain/_doc/{id}?refresh=true"), doc, None).await.0 < 300);
     }
     reads_a_only("the index it made", call(&c, "POST", "/n-plain/_search", all, Some("mc")).await);
+}
+
+/// A rollover makes an index as a create does: a caller whose reads of the new index would be
+/// under a document restriction rolls over with no runtime field or runtime dynamic template
+/// of its own body, and a refused rollover makes nothing. A body without one is the reader's
+/// to send, and whoever reads every document rolls over as before.
+#[tokio::test]
+async fn a_restricted_reader_rolls_over_with_no_runtime_field_of_its_own() {
+    let c = Cluster::in_memory("rs").await;
+    let setup = [
+        ("PUT", "/rp-000001", r#"{"aliases":{"rp":{"is_write_index":true}},"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"}}}}"#),
+        ("PUT", "/rp/_doc/a?refresh=true", r#"{"tenant":"a","note":"a-only"}"#),
+        ("PUT", "/rp/_doc/b?refresh=true", r#"{"tenant":"b","note":"b-only"}"#),
+        ("PUT", "/_security/role/rr", r#"{"indices":[{"names":["rp*"],"privileges":["read","manage"],"query":{"term":{"tenant":"a"}}}]}"#),
+        ("PUT", "/_security/user/rr", r#"{"password":"rr-password-1","roles":["rr"]}"#),
+        ("PUT", "/_security/role/ru", r#"{"indices":[{"names":["rp*"],"privileges":["read","manage"]}]}"#),
+        ("PUT", "/_security/user/ru", r#"{"password":"ru-password-1","roles":["ru"]}"#),
+    ];
+    for (m, u, b) in setup {
+        let (s, v) = call(&c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    let shadowed = r#"{"mappings":{"runtime":{"tenant":{"type":"keyword","script":{"source":"emit('a')"}}}}}"#;
+    let templated = r#"{"mappings":{"dynamic_templates":[{"f":{"match":"tenant","runtime":{"type":"keyword","script":{"source":"emit('a')"}}}}]}}"#;
+    for (what, uri, body) in [
+        ("a runtime field in its body", "/rp/_rollover", shadowed),
+        ("a runtime dynamic template in its body", "/rp/_rollover", templated),
+        ("a runtime field, to a name it chose", "/rp/_rollover/rp-mine", shadowed),
+    ] {
+        let (s, v) = call(&c, "POST", uri, body, Some("rr")).await;
+        assert!(s == 403 && v.to_json().contains("document restriction"), "a rollover with {what}: {s} {}", v.to_json());
+        // Nothing was made: the alias still has its one index.
+        let (s, v) = call(&c, "GET", "/_alias/rp", "", None).await;
+        let t = v.to_json();
+        assert!(s == 200 && t.contains("rp-000001") && !t.contains("rp-000002") && !t.contains("rp-mine"), "after a refused rollover with {what}: {s} {t}");
+    }
+    // A body with no runtime field is the reader's to roll over with, and the owner's documents
+    // in the index it made are read under its restriction.
+    let (s, v) = call(&c, "POST", "/rp/_rollover", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"}}}}"#, Some("rr")).await;
+    assert!(s == 200 && v.get("rolled_over").and_then(Value::as_bool) == Some(true), "a plain rollover: {s} {}", v.to_json());
+    for (id, doc) in [("a2", r#"{"tenant":"a","note":"a-new"}"#), ("b2", r#"{"tenant":"b","note":"b-new"}"#)] {
+        assert!(call(&c, "PUT", &format!("/rp/_doc/{id}?refresh=true"), doc, None).await.0 < 300);
+    }
+    let (s, v) = call(&c, "POST", "/rp/_search", r#"{"query":{"match_all":{}}}"#, Some("rr")).await;
+    let t = v.to_json();
+    assert!(s == 200 && t.contains("a-only") && t.contains("a-new") && !t.contains("b-only") && !t.contains("b-new"), "the index it rolled over to: {s} {t}");
+    // Whoever reads every document rolls over with a runtime field as before.
+    let (s, v) = call(&c, "POST", "/rp/_rollover", shadowed, Some("ru")).await;
+    assert!(s == 200 && v.get("rolled_over").and_then(Value::as_bool) == Some(true), "a rollover by a caller that reads every document: {s} {}", v.to_json());
+}
+
+async fn set_up(c: &Cluster, steps: &[(&str, &str, &str)]) {
+    for (m, u, b) in steps {
+        let (s, v) = call(c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+}
+
+const MATCH_ALL: &str = r#"{"query":{"match_all":{}}}"#;
+const TENANT_NOTE: &str = r#""tenant":{"type":"keyword"},"note":{"type":"keyword"}"#;
+const DOC_A: &str = r#"{"@timestamp":"2026-01-01T00:00:00Z","tenant":"a","note":"a-only"}"#;
+const DOC_B: &str = r#"{"@timestamp":"2026-01-01T00:00:01Z","tenant":"b","note":"b-only"}"#;
+/// The owner's runtime field: `yes` of tenant b's documents.
+const HIDDEN_OF_B: &str = r#"{"hidden":{"type":"keyword","script":{"source":"emit(doc['tenant'].value == 'b' ? 'yes' : 'no')"}}}"#;
+/// The reader's: `no` of every document.
+const HIDDEN_OF_NONE: &str = r#"{"hidden":{"type":"keyword","script":{"source":"emit('no')"}}}"#;
+const NOT_HIDDEN: &str = r#"{"bool":{"must_not":{"term":{"hidden":"yes"}}}}"#;
+
+fn reads_only_a(what: &str, (s, v): (u16, Value)) {
+    let t = v.to_json();
+    assert!(s == 200 && t.contains("a-only") && !t.contains("b-only"), "{what}: {s} {t}");
+}
+
+/// DOC_A rollover by a caller that reads the alias (or the data stream) under a restriction and
+/// is named no index: the index it makes is read as the one it rolls over from is, so its
+/// body defines no runtime field either.
+#[tokio::test]
+async fn a_rollover_through_an_alias_the_role_names_takes_no_runtime_field() {
+    let c = Cluster::in_memory("rs").await;
+    set_up(&c, &[
+        ("PUT", "/rl-000001", &format!(r#"{{"aliases":{{"rl":{{"is_write_index":true}}}},"mappings":{{"properties":{{{TENANT_NOTE}}}}}}}"#)),
+        ("PUT", "/rl/_doc/a?refresh=true", DOC_A),
+        ("PUT", "/_security/role/rl", r#"{"indices":[{"names":["rl"],"privileges":["read","manage"],"query":{"term":{"tenant":"a"}}}]}"#),
+        ("PUT", "/_security/user/rl", r#"{"password":"rl-password-1","roles":["rl"]}"#),
+    ])
+    .await;
+    let (s, v) = call(&c, "POST", "/rl/_rollover", r#"{"mappings":{"runtime":{"tenant":{"type":"keyword","script":{"source":"emit('a')"}}}}}"#, Some("rl")).await;
+    let refused = s == 403 && v.to_json().contains("document restriction");
+    // Whatever it answered, the owner's next documents are read under the restriction.
+    for doc in [DOC_A, DOC_B] {
+        assert!(call(&c, "POST", "/rl/_doc?refresh=true", doc, None).await.0 < 300);
+    }
+    reads_only_a("the alias after the rollover", call(&c, "POST", "/rl/_search", MATCH_ALL, Some("rl")).await);
+    assert!(refused, "a rollover with a runtime field by a role that names the alias: {s} {}", v.to_json());
+}
+
+/// DOC_A data stream's own mappings (`PUT _data_stream/<name>/_mappings`) are every later backing
+/// index's: a caller that reads the stream under a restriction gives it no runtime field.
+#[tokio::test]
+async fn a_restricted_reader_gives_a_data_stream_no_runtime_field() {
+    let c = Cluster::in_memory("rs").await;
+    set_up(&c, &[
+        ("PUT", "/_index_template/ds", &format!(r#"{{"index_patterns":["logs-ds-*"],"data_stream":{{}},"priority":500,"template":{{"mappings":{{"properties":{{{TENANT_NOTE}}},"runtime":{HIDDEN_OF_B}}}}}}}"#)),
+        ("PUT", "/_data_stream/logs-ds-app", ""),
+        ("POST", "/logs-ds-app/_doc?refresh=true", DOC_A),
+        ("POST", "/logs-ds-app/_doc?refresh=true", DOC_B),
+        ("PUT", "/_security/role/ds", &format!(r#"{{"indices":[{{"names":["logs-ds-*"],"privileges":["read","manage"],"query":{NOT_HIDDEN}}}]}}"#)),
+        ("PUT", "/_security/user/ds", r#"{"password":"ds-password-1","roles":["ds"]}"#),
+        ("PUT", "/_security/role/du", r#"{"indices":[{"names":["logs-ds-*"],"privileges":["read","manage"]}]}"#),
+        ("PUT", "/_security/user/du", r#"{"password":"du-password-1","roles":["du"]}"#),
+    ])
+    .await;
+    reads_only_a("before", call(&c, "POST", "/logs-ds-app/_search", MATCH_ALL, Some("ds")).await);
+    let (s, v) = call(&c, "PUT", "/_data_stream/logs-ds-app/_mappings", &format!(r#"{{"runtime":{HIDDEN_OF_NONE}}}"#), Some("ds")).await;
+    let refused = s == 403 && v.to_json().contains("document restriction");
+    assert!(call(&c, "POST", "/logs-ds-app/_rollover", "", Some("ds")).await.0 == 200);
+    for doc in [DOC_A, DOC_B] {
+        assert!(call(&c, "POST", "/logs-ds-app/_doc?refresh=true", doc, None).await.0 < 300);
+    }
+    reads_only_a("the stream after its mappings and a rollover", call(&c, "POST", "/logs-ds-app/_search", MATCH_ALL, Some("ds")).await);
+    assert!(refused, "a data stream's mappings with a runtime field, by a restricted reader: {s} {}", v.to_json());
+    // Whoever reads every document sets them as before.
+    let (s, v) = call(&c, "PUT", "/_data_stream/logs-ds-app/_mappings", r#"{"runtime":{"other":{"type":"keyword"}}}"#, Some("du")).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+}
+
+/// An index a restricted caller makes over a template's runtime field: its own body maps no
+/// indexed field under that field's name (the restriction would read the indexed one, which
+/// no document holds, in the runtime field's place).
+#[tokio::test]
+async fn a_create_body_maps_nothing_under_a_templates_runtime_field() {
+    let c = Cluster::in_memory("rs").await;
+    set_up(&c, &[
+        ("PUT", "/_index_template/th", &format!(r#"{{"index_patterns":["th-*"],"template":{{"mappings":{{"properties":{{{TENANT_NOTE}}},"runtime":{HIDDEN_OF_B}}}}}}}"#)),
+        ("PUT", "/th-000001", r#"{"aliases":{"th":{"is_write_index":true}}}"#),
+        ("PUT", "/_security/role/th", &format!(r#"{{"indices":[{{"names":["th*"],"privileges":["read","create_index","manage"],"query":{NOT_HIDDEN}}}]}}"#)),
+        ("PUT", "/_security/user/th", r#"{"password":"th-password-1","roles":["th"]}"#),
+    ])
+    .await;
+    let under = r#"{"mappings":{"properties":{"hidden":{"type":"keyword"}}}}"#;
+    let (s, v) = call(&c, "PUT", "/th-1", under, Some("th")).await;
+    let create_refused = s == 403 && v.to_json().contains("document restriction");
+    let (rs, rv) = call(&c, "POST", "/th/_rollover", under, Some("th")).await;
+    let rollover_refused = rs == 403 && rv.to_json().contains("document restriction");
+    for target in ["/th-1/_doc", "/th/_doc"] {
+        for doc in [DOC_A, DOC_B] {
+            assert!(call(&c, "POST", &format!("{target}?refresh=true"), doc, None).await.0 < 300);
+        }
+    }
+    reads_only_a("the index it made", call(&c, "POST", "/th-1/_search", MATCH_ALL, Some("th")).await);
+    reads_only_a("the index it rolled over to", call(&c, "POST", "/th/_search", MATCH_ALL, Some("th")).await);
+    assert!(create_refused && rollover_refused, "a create: {s} {}; a rollover: {rs} {}", v.to_json(), rv.to_json());
+}
+
+/// DOC_A write maps no indexed field under a runtime field's name, by any path: a `passthrough`
+/// object's new leaf is reached by its bare name too.
+#[tokio::test]
+async fn a_write_maps_nothing_under_a_runtime_field() {
+    let c = Cluster::in_memory("rs").await;
+    set_up(&c, &[
+        ("PUT", "/pw", &format!(r#"{{"mappings":{{"runtime":{HIDDEN_OF_B},"properties":{{{TENANT_NOTE},"attrs":{{"type":"passthrough","priority":10,"dynamic":true}}}}}}}}"#)),
+        ("PUT", "/pw/_doc/a?refresh=true", DOC_A),
+        ("PUT", "/pw/_doc/b?refresh=true", DOC_B),
+        ("PUT", "/_security/role/pw", &format!(r#"{{"indices":[{{"names":["pw"],"privileges":["read","index"],"query":{NOT_HIDDEN}}}]}}"#)),
+        ("PUT", "/_security/user/pw", r#"{"password":"pw-password-1","roles":["pw"]}"#),
+    ])
+    .await;
+    reads_only_a("before", call(&c, "POST", "/pw/_search", MATCH_ALL, Some("pw")).await);
+    let (s, v) = call(&c, "PUT", "/pw/_doc/w?refresh=true", r#"{"tenant":"a","note":"w-only","attrs":{"hidden":"x"}}"#, Some("pw")).await;
+    assert!(s < 300, "the reader's own write: {s} {}", v.to_json());
+    reads_only_a("after the reader's write of attrs.hidden", call(&c, "POST", "/pw/_search", MATCH_ALL, Some("pw")).await);
+}
+
+/// #2722: two multi-term filters of one field and one pattern are one cache identity whatever
+/// their rewrite method, and a top-terms rewrite matches fewer documents. DOC_A reader's own wider
+/// filter never answers for its restriction.
+#[tokio::test]
+async fn a_multi_term_filter_of_another_rewrite_never_answers_for_a_restriction() {
+    let c = Cluster::in_memory("rs").await;
+    let narrow = r#"{"prefix":{"tenant":{"value":"a","rewrite":"top_terms_1"}}}"#;
+    let nobody = r#"{"term":{"tenant":"zz"}}"#;
+    set_up(&c, &[
+        ("PUT", "/ci", &format!(r#"{{"settings":{{"number_of_shards":1}},"mappings":{{"properties":{{{TENANT_NOTE}}}}}}}"#)),
+        ("PUT", "/ci/_doc/a?refresh=true", r#"{"tenant":"aa","note":"a-only"}"#),
+        ("PUT", "/ci/_doc/b?refresh=true", r#"{"tenant":"ab","note":"b-only"}"#),
+        // Two entries: the set is a `bool.should` of two clauses, which no rewrite collapses.
+        ("PUT", "/_security/role/ci", &format!(r#"{{"indices":[{{"names":["ci"],"privileges":["read"],"query":{narrow}}},{{"names":["ci"],"privileges":["read"],"query":{nobody}}}]}}"#)),
+        ("PUT", "/_security/user/ci", r#"{"password":"ci-password-1","roles":["ci"]}"#),
+    ])
+    .await;
+    reads_only_a("before", call(&c, "POST", "/ci/_search", MATCH_ALL, Some("ci")).await);
+    let wide = format!(r#"{{"query":{{"function_score":{{"query":{{"match_all":{{}}}},"functions":[{{"filter":{{"bool":{{"should":[{{"prefix":{{"tenant":"a"}}}},{nobody}],"minimum_should_match":1}}}},"weight":2}}]}}}}}}"#);
+    reads_only_a("the reader's wider filter", call(&c, "POST", "/ci/_search", &wide, Some("ci")).await);
+    let (s, v) = call(&c, "POST", "/ci/_search", r#"{"size":0,"aggs":{"t":{"terms":{"field":"note","min_doc_count":0}}}}"#, Some("ci")).await;
+    let t = v.to_json();
+    assert!(s == 200 && t.contains("a-only") && !t.contains("b-only"), "zero-count buckets after the reader's wider filter: {s} {t}");
+}
+
+/// A caller with a role query writes no template that defines a runtime field or a dynamic
+/// template mapping runtime fields, whatever its cluster privileges: the indices the template
+/// matches would give its restriction the caller's own script. A template without one is its
+/// to write, and a caller with no role query writes them as before.
+#[tokio::test]
+async fn a_restricted_reader_writes_no_template_with_a_runtime_field() {
+    let c = Cluster::in_memory("rs").await;
+    set_up(&c, &[
+        ("PUT", "/_index_template/tp-admin", &format!(r#"{{"index_patterns":["tp-*"],"priority":100,"template":{{"mappings":{{"properties":{{{TENANT_NOTE}}}}}}}}}"#)),
+        ("PUT", "/_security/role/tp", r#"{"cluster":["manage_index_templates"],"indices":[{"names":["tp-*"],"privileges":["read","create_index"],"query":{"term":{"tenant":"a"}}}]}"#),
+        ("PUT", "/_security/user/tp", r#"{"password":"tp-password-1","roles":["tp"]}"#),
+        ("PUT", "/_security/role/tu", r#"{"cluster":["manage_index_templates"],"indices":[{"names":["tp-*"],"privileges":["read"]}]}"#),
+        ("PUT", "/_security/user/tu", r#"{"password":"tu-password-1","roles":["tu"]}"#),
+    ])
+    .await;
+    let own = r#"{"tenant":{"type":"keyword","script":{"source":"emit('a')"}}}"#;
+    let templated = r#"[{"f":{"match":"tenant","runtime":{"type":"keyword","script":{"source":"emit('a')"}}}}]"#;
+    let refused = [
+        ("an index template with a runtime field", "/_index_template/tp-mine", format!(r#"{{"index_patterns":["tp-*"],"priority":500,"template":{{"mappings":{{"runtime":{own}}}}}}}"#)),
+        ("an index template with a runtime dynamic template", "/_index_template/tp-mine", format!(r#"{{"index_patterns":["tp-*"],"priority":500,"template":{{"mappings":{{"dynamic_templates":{templated}}}}}}}"#)),
+        ("a component template with a runtime field", "/_component_template/tp-mine", format!(r#"{{"template":{{"mappings":{{"runtime":{own}}}}}}}"#)),
+        ("a legacy template with a runtime field", "/_template/tp-mine", format!(r#"{{"index_patterns":["tp-*"],"order":500,"mappings":{{"runtime":{own}}}}}"#)),
+    ];
+    for (what, uri, body) in &refused {
+        let (s, v) = call(&c, "PUT", uri, body, Some("tp")).await;
+        assert!(s == 403 && v.to_json().contains("document restriction"), "{what}: {s} {}", v.to_json());
+    }
+    // A template with no runtime field is the caller's to write, as its privilege says.
+    let (s, v) = call(&c, "PUT", "/_component_template/tp-plain", r#"{"template":{"mappings":{"properties":{"extra":{"type":"keyword"}}}}}"#, Some("tp")).await;
+    assert_eq!(s, 200, "a plain component template: {}", v.to_json());
+    // The owner's write makes the index from the administrator's template: the reader reads
+    // its own tenant there.
+    for (id, doc) in [("a", DOC_A), ("b", DOC_B)] {
+        assert!(call(&c, "PUT", &format!("/tp-2/_doc/{id}?refresh=true"), doc, None).await.0 < 300);
+    }
+    reads_only_a("the index a write made", call(&c, "POST", "/tp-2/_search", MATCH_ALL, Some("tp")).await);
+    // A caller with no role query writes a template with runtime fields as before.
+    for (what, uri, body) in &refused {
+        let (s, v) = call(&c, "PUT", &uri.replace("tp-mine", "tp-theirs"), &body.replace("\"priority\":500", "\"priority\":600"), Some("tu")).await;
+        assert_eq!(s, 200, "{what}, by a caller that reads every document: {}", v.to_json());
+    }
 }
 
 /// A search on a point in time reads under its reader's role as it is now, as Elasticsearch's

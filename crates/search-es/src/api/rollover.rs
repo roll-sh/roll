@@ -661,13 +661,16 @@ pub async fn rollover(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let ni = new_index.clone();
     let guard = crate::xpack::security::RuntimeGuard::of(ctx);
     let body_runtime = crate::xpack::security::RuntimeGuard::body_runtime(create.mappings.as_ref());
+    let own_mappings = create.mappings.is_some();
     let (old, new) = ctx
         .cluster
         .update(move |st| {
             let (old, new) = apply(st, &t, ni.as_deref(), create, met, now)?;
             // On the index the rollover made (its name is the state's), before the state is kept.
             auth.check_new(st, &new, &aliases)?;
-            guard.check_new(&new, body_runtime)?;
+            if let Some(idx) = st.metadata.indices.get(&new).cloned() {
+                guard.check_created(ctx.cluster, st, Some(&old), &idx, body_runtime, own_mappings)?;
+            }
             Ok((old, new))
         })
         .await?;

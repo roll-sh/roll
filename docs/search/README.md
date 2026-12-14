@@ -1160,8 +1160,9 @@ promises only for searches. For such a caller:
   pattern that reaches a runtime field, a `lookup` field, a composite's own name) shows such
   a caller nothing: its searches fail (400) and its reads by id answer not found, whatever
   the clause, since a negated clause on a field taken for unmapped would show every document.
-  A caller whose reads are under a document restriction changes no runtime field of the index
-  and creates none with one (403), by the index's name either.
+  A caller whose reads are under a document restriction decides no runtime field: it changes
+  none on the index or its data stream, creates no index with one of its own, and writes no
+  template with one (403), by the index's name either.
 - What reads every document's terms doesn't run: `suggest`, `profile` and `_validate` with
   `explain` or `rewrite` are refused (400), `_terms_enum` answers no terms, and a `terms` or
   `multi_terms` aggregation with `min_doc_count: 0` lists only the terms of documents the alias

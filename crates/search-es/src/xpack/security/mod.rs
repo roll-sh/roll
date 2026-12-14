@@ -1468,8 +1468,7 @@ impl RuntimeGuard {
             if root.contains_key("runtime") {
                 return Err(Self::refused(&idx.name, "changes the index's runtime fields"));
             }
-            let templates = root.get("dynamic_templates").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-            if templates.iter().filter_map(Value::as_object).flat_map(|named| named.values()).any(|t| t.get("runtime").is_some()) {
+            if runtime_template(root) {
                 return Err(Self::refused(&idx.name, "sets a dynamic template that maps runtime fields"));
             }
             if let Some(f) = root.get("properties").and_then(|p| mapped_under(p, "", &runtime)) {
@@ -1497,17 +1496,10 @@ impl RuntimeGuard {
         if runtime_templates(merged) != runtime_templates(&idx.mapping) {
             return Err(Self::refused(&idx.name, "sets a dynamic template that maps runtime fields"));
         }
-        let runtime = runtime_names(merged);
-        if runtime.is_empty() || *merged == *idx.mapping {
+        if *merged == *idx.mapping {
             return Ok(());
         }
-        let table = |mapping: std::sync::Arc<crate::mapping::Mapping>| -> EsResult<crate::engine::fields::FieldTable> {
-            let analysis = std::sync::Arc::new(cluster.index_analysis(st, idx)?);
-            crate::engine::fields::FieldTable::build(mapping, analysis, &idx.mapping_ctx(), &crate::engine::fields::Numbers::default(), &crate::engine::similarities(idx))
-        };
-        let (before, after) = (table(idx.mapping.clone())?, table(std::sync::Arc::new(merged.clone()))?);
-        let under = |t: &crate::engine::fields::FieldTable, n: &str| t.get(n).is_some() || t.keyed(n).is_some();
-        match runtime.iter().find(|n| under(&after, n) && !under(&before, n)) {
+        match field_under_runtime(cluster, st, idx, Some(&idx.mapping), &std::sync::Arc::new(merged.clone()))? {
             Some(n) => Err(Self::refused(&idx.name, &format!("maps a field under runtime field [{n}]"))),
             None => Ok(()),
         }
@@ -1523,26 +1515,122 @@ impl RuntimeGuard {
             if root.get("runtime").and_then(Value::as_object).is_some_and(|r| !r.is_empty()) {
                 return Some("creates the index with runtime fields");
             }
-            let templates = root.get("dynamic_templates").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-            if templates.iter().filter_map(Value::as_object).flat_map(|named| named.values()).any(|t| t.get("runtime").is_some()) {
+            if runtime_template(root) {
                 return Some("creates the index with a dynamic template that maps runtime fields");
             }
         }
         None
     }
 
-    /// An index the request is making (a create, a rollover) with `body` in its own mappings
-    /// ([`Self::body_runtime`]): a caller whose reads of the new index would be restricted
-    /// makes none whose body defines a runtime field or a runtime dynamic template. What an
-    /// index or component template gives the index isn't the caller's: writing a template
-    /// needs a cluster privilege, so its runtime fields are an administrator's, as on
-    /// Elasticsearch (and an index a write creates takes its mapping from templates alone).
-    pub fn check_new(&self, index: &str, body: Option<&'static str>) -> EsResult<()> {
-        match body {
-            Some(what) if self.restricted(index) => Err(Self::refused(index, what)),
-            _ => Ok(()),
+    /// An index the request made (a create, a rollover from `from`), with `body` what its own
+    /// mappings say of runtime fields ([`Self::body_runtime`]) and `own_mappings` whether it
+    /// sent mappings at all. For a caller whose reads of the new index are restricted:
+    /// - its own body defines no runtime field or runtime dynamic template;
+    /// - its own mappings leave no indexed field under a runtime field's name, a template's
+    ///   included (the restriction would read the indexed field, which no document holds, in
+    ///   the runtime field's place): decided on the field table of the index as made, as
+    ///   [`Self::check_update`] decides it.
+    ///
+    /// The reads of a rollover's new index are those of the index it rolls over from: a role
+    /// that names only the alias (or the data stream) has no entry for the new index's name
+    /// until the alias moves, so `from` is asked too.
+    ///
+    /// What an index or component template alone gives the index isn't the caller's: writing
+    /// one with runtime fields is refused for a restricted caller ([`Self::check_template`]),
+    /// so a template's are an unrestricted administrator's, as on Elasticsearch.
+    pub fn check_created(&self, cluster: &Cluster, st: &crate::meta::ClusterState, from: Option<&str>, idx: &crate::meta::IndexMeta, body: Option<&'static str>, own_mappings: bool) -> EsResult<()> {
+        if !self.restricted(&idx.name) && !from.is_some_and(|f| self.restricted(f)) {
+            return Ok(());
+        }
+        if let Some(what) = body {
+            return Err(Self::refused(&idx.name, what));
+        }
+        if !own_mappings {
+            return Ok(());
+        }
+        match field_under_runtime(cluster, st, idx, None, &idx.mapping)? {
+            Some(n) => Err(Self::refused(&idx.name, &format!("creates the index with a field under runtime field [{n}]"))),
+            None => Ok(()),
         }
     }
+
+    /// A data stream's own mappings (`PUT _data_stream/<name>/_mappings`), which every later
+    /// backing index takes on top of its template's: `body` as sent, `before` and `after`
+    /// the mapping a new backing index gets without and with it, `write` the stream's write
+    /// index. Decided as a mapping update of the stream is, for a caller whose reads of the
+    /// stream are restricted.
+    pub fn check_stream(&self, cluster: &Cluster, st: &crate::meta::ClusterState, stream: &str, write: &crate::meta::IndexMeta, body: &crate::json::Map, before: &crate::mapping::Mapping, after: &crate::mapping::Mapping) -> EsResult<()> {
+        if !self.restricted(stream) && !self.restricted(&write.name) {
+            return Ok(());
+        }
+        // A body may still wrap the mapping in its `_doc` type.
+        for root in [Some(body), body.get("_doc").and_then(Value::as_object)].into_iter().flatten() {
+            if root.contains_key("runtime") {
+                return Err(Self::refused(stream, "changes the data stream's runtime fields"));
+            }
+            if runtime_template(root) {
+                return Err(Self::refused(stream, "sets a dynamic template that maps runtime fields"));
+            }
+        }
+        if after.runtime != before.runtime {
+            return Err(Self::refused(stream, "changes the data stream's runtime fields"));
+        }
+        match field_under_runtime(cluster, st, write, Some(&std::sync::Arc::new(before.clone())), &std::sync::Arc::new(after.clone()))? {
+            Some(n) => Err(Self::refused(stream, &format!("maps a field under runtime field [{n}]"))),
+            None => Ok(()),
+        }
+    }
+
+    /// An index, component or legacy template being written, `mappings` its own: a caller
+    /// with a role query on any index writes none that defines a runtime field or a dynamic
+    /// template mapping runtime fields. A template's runtime fields are every later index's
+    /// they match, written by others too, and the caller's restriction on those would read
+    /// its script. The cluster privilege to write templates doesn't change that; a caller
+    /// with no role query writes them as before.
+    pub fn check_template(ctx: &Ctx, name: &str, mappings: Option<&crate::json::Map>) -> EsResult<()> {
+        let Some(what) = Self::body_runtime(mappings) else { return Ok(()) };
+        if !dls::ReadSecurity::of(ctx).is_some_and(|sec| sec.restricts_documents_somewhere()) {
+            return Ok(());
+        }
+        let what = what.replace("creates the index with", "defines");
+        Err(EsError::security(
+            403,
+            format!("template [{name}] {what}, and the caller reads documents under a document restriction (a role's query): a restriction reads runtime fields, so a template defines them for a caller that reads every document"),
+        ))
+    }
+}
+
+/// Whether a mapping body sets a dynamic template that maps runtime fields.
+fn runtime_template(root: &crate::json::Map) -> bool {
+    let templates = root.get("dynamic_templates").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    templates.iter().filter_map(Value::as_object).flat_map(|named| named.values()).any(|t| t.get("runtime").is_some())
+}
+
+/// The first runtime field of `after` (by the names a search sees) that has an indexed field
+/// under its name there and had none in `before` (`None`: in no earlier mapping, so any
+/// counts). It is the restriction's own rule
+/// ([`crate::search::runtime::RuntimeScope::of_restriction`]), asked of the field tables the
+/// two mappings make on `idx`: a property or multi-field of that path, a field alias, a
+/// `passthrough` object's leaf, a sub-field a type makes, a `flattened` field's key.
+fn field_under_runtime(
+    cluster: &Cluster,
+    st: &crate::meta::ClusterState,
+    idx: &crate::meta::IndexMeta,
+    before: Option<&std::sync::Arc<crate::mapping::Mapping>>,
+    after: &std::sync::Arc<crate::mapping::Mapping>,
+) -> EsResult<Option<String>> {
+    let runtime = runtime_names(after);
+    if runtime.is_empty() {
+        return Ok(None);
+    }
+    let table = |mapping: &std::sync::Arc<crate::mapping::Mapping>| -> EsResult<crate::engine::fields::FieldTable> {
+        let analysis = std::sync::Arc::new(cluster.index_analysis(st, idx)?);
+        crate::engine::fields::FieldTable::build(mapping.clone(), analysis, &idx.mapping_ctx(), &crate::engine::fields::Numbers::default(), &crate::engine::similarities(idx))
+    };
+    let under = |t: &crate::engine::fields::FieldTable, n: &str| t.get(n).is_some() || t.keyed(n).is_some();
+    let after = table(after)?;
+    let before = before.map(&table).transpose()?;
+    Ok(runtime.into_iter().find(|n| under(&after, n) && !before.as_ref().is_some_and(|b| under(b, n))))
 }
 
 /// The first field `properties` maps (a property, a sub-property or a multi-field, by its

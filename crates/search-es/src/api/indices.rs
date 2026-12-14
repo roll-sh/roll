@@ -613,9 +613,10 @@ pub async fn create(ctx: &Ctx<'_>) -> EsResult<Reply> {
         .cluster
         .update(move |st| {
             auth.check_new(st, &n2, &aliases)?;
-            guard.check_new(&n2, body_runtime)?;
+            let own_mappings = req.mappings.is_some();
             let w = create_index(st, &provided, &n2, req, now)?;
             if let Some(idx) = st.metadata.indices.get(&n2).cloned() {
+                guard.check_created(ctx.cluster, st, None, &idx, body_runtime, own_mappings)?;
                 crate::search::runtime::check_mapping_scripts(&scripts, st, &idx.mapping)?;
             }
             Ok(w)
