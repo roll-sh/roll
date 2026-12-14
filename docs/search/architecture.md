@@ -717,11 +717,28 @@ key is set. Search keeps sealed values in two places, and each gets a pass that 
   - **A value an update keeps.** Some updates carry a stored value they read before their own
     state update: a watch put back as `GET` showed it (its secrets redacted, with `if_seq_no`),
     an inference endpoint updated without its key. One prepared before the reseal and saved after
-    it would put the previous key's value back, in a cluster already recorded as done. So on a
-    rotating node every state update seals again what it's about to save (`seal::reseal_state`,
-    in `Cluster::update`): no update saves a value under the previous key, whatever it carried.
-    That's one more walk over the sealed values per state update, only while the previous key is
-    set (measured below).
+    it would put the previous key's value back, in a cluster already recorded as done. A JWT
+    realm put back with its secrets redacted keeps one the same way. So on a rotating node every
+    state update seals again what it changed of the state it's about to save
+    (`seal::reseal_changed`, in `Cluster::update`): no update saves a value under the previous
+    key, whatever it carried.
+    - **What an update goes over.** Only the sealed families and repositories it changed. The
+      state's families are copy-on-write, so one the update didn't touch is the very allocation
+      the published state holds, and is skipped. What it holds is the cluster's own reseal's to
+      do, which goes over everything.
+    - **Cost**, only while the previous key is set. Measured once (2026-12-14, a release build,
+      an in-memory store, a 412 KB state with 30 indices, 200 API keys, 20 watches and 69 sealed
+      values; `seal.rs::reseal_in_every_update_cost`, the fastest of three rounds of 200 updates,
+      on a shared host where the same case varies by about 8%):
+
+      | One update that changes | Not rotating | Rotating |
+      | --- | --- | --- |
+      | nothing sealed (a mapping, an index, a setting) | 5.6 ms | 5.1 ms |
+      | the watches' family | 5.2 ms | 5.9 ms (+14%) |
+      | the API keys' family | 9.5 ms | 11.3 ms (+19%) |
+
+      Going over every sealed value in every update instead took 2.6 ms more each (6.8 ms to
+      10.4 ms, +54%, in the first run), whatever the update changed.
     - An ordinary update can so move values before the cluster's own reseal runs. Those aren't
       in the `resealed` count shown before `"all"`. The record and `"all"` are right.
   - **Only the loaded instance is recorded.** A reseal that waited for its turn can run on an
