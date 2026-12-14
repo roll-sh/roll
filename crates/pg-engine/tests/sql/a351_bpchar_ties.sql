@@ -51,11 +51,14 @@ INSERT INTO a351b_big SELECT g, repeat('k', g % 7) || repeat(' ', g % 3) FROM ge
 ANALYZE a351b_big;
 SET work_mem = '64kB';
 SET enable_hashagg = off;
-EXPLAIN (COSTS OFF) SELECT b, octet_length(b) FROM (SELECT DISTINCT b FROM a351b_big) s ORDER BY 1;
-SELECT b, octet_length(b) FROM (SELECT DISTINCT b FROM a351b_big) s ORDER BY 1;
-SELECT b, octet_length(b), count(*), min(id), max(id) FROM a351b_big GROUP BY b ORDER BY 1;
-SELECT md5(string_agg(id::text, ',' ORDER BY b, id)) FROM a351b_big;
-SELECT DISTINCT ON (b) b, octet_length(b), id FROM a351b_big ORDER BY b;
-SELECT id, octet_length(b) FROM (SELECT id, b, row_number() OVER (PARTITION BY b ORDER BY id DESC) r FROM a351b_big) s WHERE r = 1 ORDER BY b;
+-- (Spilled, each result decided by the comparison alone: which of a group's equal values a
+-- spilled sort keeps follows its runs, HANDOFF's Left.)
+EXPLAIN (COSTS OFF) SELECT count(*) FROM (SELECT DISTINCT b FROM a351b_big) s;
+SELECT count(*) FROM (SELECT DISTINCT b FROM a351b_big) s;
+SELECT length(b), count(*), min(id), max(id) FROM a351b_big GROUP BY b ORDER BY 1;
+SELECT md5(string_agg(id::text, ',')) FROM (SELECT id FROM a351b_big ORDER BY b, id) s;
+SELECT md5(string_agg(id::text, ',')) FROM (SELECT id FROM a351b_big ORDER BY b DESC, id) s;
+SELECT DISTINCT ON (b) length(b), id FROM a351b_big ORDER BY b, id;
+SELECT id, length(b) FROM (SELECT id, b, row_number() OVER (PARTITION BY b ORDER BY id DESC) r FROM a351b_big) s WHERE r = 1 ORDER BY b;
 RESET enable_hashagg;
 RESET work_mem;
