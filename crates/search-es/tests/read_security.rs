@@ -578,8 +578,11 @@ async fn a_term_restriction_on_an_indexed_field_holds() {
     assert!(gets.0.0 == 200 && gets.1.0 == 404 && !gets.1.1.to_json().contains("b-only"), "gets: {} / {}", gets.0.1.to_json(), gets.1.1.to_json());
     // `tw` maps a field named `a:b` with one write. A `term` on it with `c` prints `a:b:c`,
     // as the restriction's `term` on `a` with `b:c` does: it is still another clause.
-    let (s, v) = call(&c, "PUT", "/tt/_doc/w?refresh=true", r#"{"a:b":"zzz","note":"w-only"}"#, Some("tw")).await;
+    let (s, v) = call(&c, "PUT", "/tt/_doc/w", r#"{"a:b":"zzz","note":"w-only"}"#, Some("tw")).await;
     assert!(s < 300, "the write that maps [a:b]: {s} {}", v.to_json());
+    assert!(call(&c, "POST", "/tt/_refresh", "", None).await.0 < 300);
+    let (s, v) = call(&c, "GET", "/tt/_mapping", "", None).await;
+    assert!(s == 200 && v.to_json().contains(r#""a:b""#), "[a:b] is mapped: {s} {}", v.to_json());
     let twin = r#"{"bool":{"must_not":{"term":{"a:b":"c"}}}}"#;
     for (what, query) in [("match_all", r#"{"match_all":{}}"#.to_string()), ("a term that prints as the restriction's", twin.to_string()), ("it in bool.filter", format!(r#"{{"bool":{{"filter":[{twin}]}}}}"#))] {
         let body = format!(r#"{{"query":{query}}}"#);
