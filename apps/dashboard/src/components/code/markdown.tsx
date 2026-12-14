@@ -1,6 +1,7 @@
 import { Fragment, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { parseMarkdown, type Block, type Inline } from "@/lib/markdown";
+import { REF } from "@/lib/message-links";
 
 /**
  * A review comment's markdown, as React nodes (raw HTML stays text). Uses the README styles at
@@ -122,7 +123,7 @@ function renderer(repo?: string) {
 /** `#N` in text, not in a word (`a#1`, `C#1` stay text), as a link to the repo's number N: a pull
  *  request's page, which sends an issue's number on to the issue. */
 function refs(text: string, repo: string): ReactNode {
-  const parts = text.split(/(?<![\w&/#])#(\d{1,7})\b/);
+  const parts = text.split(REF);
   if (parts.length === 1) return text;
   return parts.map((part, j) =>
     j % 2 ? (
