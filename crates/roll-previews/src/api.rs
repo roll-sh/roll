@@ -112,6 +112,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/previews/projects/{project}/session-filters", get(session_filters).post(save_session_filter))
         .route("/v1/previews/projects/{project}/session-filters/{filter}", axum::routing::delete(delete_session_filter))
         .route("/v1/previews/projects/{project}/mask-suggestions", get(mask_suggestions))
+        .route("/v1/previews/projects/{project}/suggest", get(suggest))
         .route("/v1/previews/projects/{project}/subset-estimate", post(subset_estimate))
         .route("/v1/previews/projects/{project}/bypass", get(bypass).post(rotate_bypass).delete(delete_bypass))
         .route("/v1/previews/projects/{project}/hooks", get(hooks).post(create_hook))
@@ -2063,6 +2064,12 @@ async fn settings(AxState(e): S, Path(project): Path<String>) -> crate::Result<J
     })
     .await
     .map(Json)
+}
+
+/// The `[preview]` roll suggests for each of the project's repos that has none:
+/// `{repos: [{repo, toml, why, file?}], why}` (docs/previews.md, "A repo without `[preview]`").
+async fn suggest(AxState(e): S, Path(project): Path<String>) -> crate::Result<Json<Value>> {
+    e.suggest(&project).await.map(Json)
 }
 
 /// Columns of the project's data that look like people's data and aren't masked yet:
