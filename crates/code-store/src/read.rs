@@ -94,6 +94,20 @@ pub struct LogQuery {
     pub limit: usize,
     /// Continue after this changeset (exclusive), as returned last time.
     pub cursor: Option<ChangesetId>,
+    /// Only changesets whose author's name or email holds this, in any case.
+    pub author: Option<String>,
+    /// Only changesets whose message holds this, in any case.
+    pub text: Option<String>,
+    /// Only changesets authored at or after / before this time (unix seconds).
+    pub since: Option<i64>,
+    pub until: Option<i64>,
+}
+
+/// A page of history: the changesets that match, and where the next page starts (the last one
+/// read, matching or not: a filter that matches nothing in `LOG_SCAN` changesets still moves on).
+pub struct LogPage {
+    pub items: Vec<ChangesetInfo>,
+    pub next: Option<ChangesetId>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -219,30 +233,47 @@ impl Store {
 
     /// First-parent history from `from`, newest first.
     pub fn log(&self, repo: &str, from: &ChangesetId, q: &LogQuery) -> anyhow::Result<Vec<ChangesetInfo>> {
+        Ok(self.log_page(repo, from, q)?.items)
+    }
+
+    /// First-parent history from `from`, filtered, reading at most `LOG_SCAN` changesets a page.
+    pub fn log_page(&self, repo: &str, from: &ChangesetId, q: &LogQuery) -> anyhow::Result<LogPage> {
         let limit = if q.limit == 0 { 100 } else { q.limit.min(1000) };
         let mut cur = match &q.cursor {
             Some(c) => self.meta_or_404(repo, c)?.cs.parents.first().copied(),
             None => Some(*from),
         };
         let path = q.path.as_deref().map(|p| p.trim_matches('/')).filter(|p| !p.is_empty());
+        let lower = |s: &Option<String>| s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase);
+        let (author, text) = (lower(&q.author), lower(&q.text));
         let mut out = Vec::new();
         let mut scanned = 0;
+        let mut last = None;
         while let Some(id) = cur {
             if out.len() >= limit || scanned >= LOG_SCAN {
                 break;
             }
             scanned += 1;
             let m = self.meta_or_404(repo, &id)?;
-            let matches = match path {
-                None => true,
-                Some(p) => m.cs.files.keys().any(|f| f.starts_with_dir(p)),
-            };
-            if matches && let Some(info) = self.info(repo, &id)? {
+            last = Some(id);
+            cur = m.cs.parents.first().copied();
+            if let Some(p) = path
+                && !m.cs.files.keys().any(|f| f.starts_with_dir(p))
+            {
+                continue;
+            }
+            let Some(info) = self.info(repo, &id)? else { continue };
+            let t = info.author.time();
+            let matches = author.as_ref().is_none_or(|a| info.author.name().to_lowercase().contains(a) || info.author.email().to_lowercase().contains(a))
+                && text.as_ref().is_none_or(|w| info.message.to_lowercase().contains(w))
+                && q.since.is_none_or(|s| t >= s)
+                && q.until.is_none_or(|u| t < u);
+            if matches {
                 out.push(info);
             }
-            cur = m.cs.parents.first().copied();
         }
-        Ok(out)
+        // Where the next page starts: none once the history ran out.
+        Ok(LogPage { items: out, next: cur.and(last) })
     }
 
     /// What a changeset changes, relative to its first parent.

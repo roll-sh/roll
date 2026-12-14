@@ -1,8 +1,9 @@
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { FileCode, GitCommitHorizontal, X } from "lucide-react";
 import { Link } from "@/components/link";
 import { KeysTarget } from "@/components/repo/finder";
 import { blobHref, changesetHref, commitsHref } from "@/components/repo/paths";
+import { MessageTitle } from "@/components/repo/message-text";
 import { RefPicker } from "@/components/repo/ref-picker";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import type { ChangesetSummary } from "@/lib/code-api";
@@ -10,14 +11,20 @@ import { firstLine, shortGit, shortId } from "@/lib/code-names";
 import { repoHead } from "@/lib/code-meta";
 import { or404 } from "@/lib/public-pages";
 import { ago, formatDate } from "@/lib/time";
+import { commitsUrl, filtering, readFilter, type CommitFilter } from "@/lib/commit-filter";
+import { input } from "@/components/ui";
 
-/** First-parent history of a ref, optionally of one path, newest first and grouped by day. */
+/**
+ * First-parent history of a ref, optionally of one path, newest first and grouped by day; filtered
+ * by message, author and days (`lib/commit-filter.ts`).
+ */
 export const Route = createFileRoute("/$owner/$repo/commits/$rev")({
-  loaderDeps: ({ search }) => ({ path: search.path || undefined, cursor: search.cursor }),
-  loader: async ({ context: { repo }, params: { rev }, deps }) => {
-    const data = await import("@/lib/repo-data");
-    const { page, now } = await data.commits(repo, rev, deps.path, deps.cursor);
-    return { page: or404(page), now };
+  // The filters as written (read with the page: `readFilter`); nothing here ships in every page.
+  loaderDeps: ({ search }) => ({ path: search.path || undefined, cursor: search.cursor, author: search.author, q: search.q, since: search.since, until: search.until }),
+  loader: async ({ context: { repo }, params: { rev }, deps: { path, cursor, ...asked } }) => {
+    const [data, filters] = await Promise.all([import("@/lib/repo-data"), import("@/lib/commit-filter")]);
+    const { page, now, limit } = await data.commits(repo, rev, path, cursor, filters.readFilter(asked));
+    return { page: or404(page), now, limit };
   },
   head: ({ match, params: { rev } }) => {
     const path = match.search.path;
@@ -30,8 +37,11 @@ export const Route = createFileRoute("/$owner/$repo/commits/$rev")({
 function Commits() {
   const repo = Route.useRouteContext().repo.full_name;
   const { rev } = Route.useParams();
-  const { path, cursor } = Route.useLoaderDeps();
-  const { page, now } = Route.useLoaderData();
+  const { path, cursor, ...asked } = Route.useLoaderDeps();
+  const filter = readFilter(asked);
+  const { page, now, limit } = Route.useLoaderData();
+  const navigate = useNavigate();
+  const filtered = filtering(filter);
 
   const days: [string, ChangesetSummary[]][] = [];
   for (const c of page.items) {
@@ -39,7 +49,7 @@ function Commits() {
     if (days.at(-1)?.[0] === day) days.at(-1)![1].push(c);
     else days.push([day, [c]]);
   }
-  const more = (c: string) => `${commitsHref(repo, rev, path)}${path ? "&" : "?"}cursor=${encodeURIComponent(c)}`;
+  const more = (c: string) => commitsUrl(repo, rev, { path, ...filter, cursor: c });
 
   return (
     <div className="space-y-6">
@@ -52,7 +62,7 @@ function Commits() {
             <Link href={blobHref(repo, rev, path)} className="truncate font-mono text-[12px] text-accent hover:underline">
               {path}
             </Link>
-            <Link href={commitsHref(repo, rev)} className="text-subtle hover:text-fg" aria-label="Show all history">
+            <Link href={commitsUrl(repo, rev, filter)} className="text-subtle hover:text-fg" aria-label="Show all history">
               <X className="size-3.5" />
             </Link>
           </p>
@@ -60,9 +70,12 @@ function Commits() {
           <p className="text-[13px] text-muted">First-parent history — what landed, in order.</p>
         )}
       </div>
+      <Filters key={JSON.stringify(filter)} filter={filter} onFilter={(f) => navigate({ href: commitsUrl(repo, rev, { path, ...f }) })} clear={filtered ? commitsUrl(repo, rev, { path }) : null} />
 
       {days.length === 0 ? (
-        <p className="rounded-xl border border-line bg-panel px-5 py-8 text-center text-[13px] text-subtle">No changesets.</p>
+        <p className="rounded-xl border border-line bg-panel px-5 py-8 text-center text-[13px] text-subtle">
+          {filtered ? (page.cursor ? "None of the first 20,000 changesets read match. Older goes on looking." : "No changesets match.") : "No changesets."}
+        </p>
       ) : (
         days.map(([day, items]) => (
           <section key={day}>
@@ -73,9 +86,7 @@ function Commits() {
               {items.map((c) => (
                 <li key={c.id} className="flex items-center gap-4 border-b border-line px-4 py-3 last:border-0 hover:bg-panel-2/40">
                   <div className="min-w-0 flex-1">
-                    <Link href={changesetHref(repo, c.id)} className="block truncate text-[13px] font-medium hover:text-accent">
-                      {firstLine(c.message) || "(no message)"}
-                    </Link>
+                    <MessageTitle text={firstLine(c.message) || "(no message)"} repo={repo} href={changesetHref(repo, c.id)} className="text-[13px] font-medium hover:text-accent" />
                     <p className="mt-0.5 truncate text-[12px] text-subtle">
                       <span className="text-muted">{c.author.name}</span> committed {ago(c.author.time, now)}
                       {c.parents.length > 1 && " · merge"} · {c.files_changed} file{c.files_changed === 1 ? "" : "s"}
@@ -100,9 +111,13 @@ function Commits() {
         ))
       )}
 
+      {/* A short page that goes on: the API reads 20,000 changesets a page, and stopped there. */}
+      {page.items.length > 0 && page.items.length < limit && page.cursor && (
+        <p className="text-center text-[12px] text-subtle">Read 20,000 changesets for this page. Older goes on looking.</p>
+      )}
       <div className="flex justify-center gap-2">
         {cursor && (
-          <Link href={commitsHref(repo, rev, path)} className="rounded-lg border border-line px-3 py-1.5 text-[12px] text-muted hover:border-line-2 hover:text-fg">
+          <Link href={commitsUrl(repo, rev, { path, ...filter })} className="rounded-lg border border-line px-3 py-1.5 text-[12px] text-muted hover:border-line-2 hover:text-fg">
             Newest
           </Link>
         )}
@@ -113,5 +128,40 @@ function Commits() {
         )}
       </div>
     </div>
+  );
+}
+
+/** Search messages, an author, and a range of days; Enter or Filter applies them, Clear drops them. */
+function Filters({ filter, onFilter, clear }: { filter: CommitFilter; onFilter: (f: CommitFilter) => void; clear: string | null }) {
+  const field = `${input} h-8 min-w-0`;
+  return (
+    <form
+      role="search"
+      aria-label="Filter changesets"
+      className="flex flex-wrap items-center gap-2"
+      onSubmit={(e) => {
+        e.preventDefault();
+        onFilter(readFilter(Object.fromEntries(new FormData(e.currentTarget))));
+      }}
+    >
+      <input name="q" defaultValue={filter.q} placeholder="Search messages" aria-label="Message holds" className={`${field} w-56 flex-1 sm:flex-none`} />
+      <input name="author" defaultValue={filter.author} placeholder="Author" aria-label="Author's name or email holds" className={`${field} w-40`} />
+      <label className="flex items-center gap-1.5 text-[12px] text-subtle">
+        From
+        <input type="date" name="since" defaultValue={filter.since} aria-label="From this day" className={`${field} w-36`} />
+      </label>
+      <label className="flex items-center gap-1.5 text-[12px] text-subtle">
+        to
+        <input type="date" name="until" defaultValue={filter.until} aria-label="To this day" className={`${field} w-36`} />
+      </label>
+      <button type="submit" className="h-8 rounded-lg border border-line px-3 text-[12px] text-muted transition hover:border-line-2 hover:text-fg">
+        Filter
+      </button>
+      {clear && (
+        <Link href={clear} className="text-[12px] text-subtle hover:text-fg">
+          Clear
+        </Link>
+      )}
+    </form>
   );
 }

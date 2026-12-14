@@ -926,8 +926,12 @@ impl RunStatus {
 pub struct Attachment {
     pub name: String,
     pub mime: String,
-    /// Base64 of the bytes (images; at most 5 MiB decoded).
+    /// Base64 of the file, at most 5 MiB decoded. Older hosts accept images only.
     pub data: String,
+    /// Insertion point in the plain prompt in UTF-16 code units, as in a browser selection.
+    /// Attachments at the same offset appear in array order. Unset on older messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_offset: Option<u32>,
 }
 
 /// A unit of work inside a run (T3's ExecutionNode).
@@ -1255,6 +1259,9 @@ pub struct MachineInfo {
     pub version: String,
     /// The user's home directory (the default place to add projects from).
     pub home: String,
+    /// The host can deliver files in addition to native images.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub file_attachments: bool,
     /// The providers on offer: turned-off ones are left out (they are in `settings`).
     pub providers: Vec<ProviderInfo>,
     /// The machine's settings (unset: a daemon from before machine settings).
@@ -2255,7 +2262,7 @@ pub enum Command {
     /// (the commands route refuses it); answers `Reply::Created` with the thread.
     #[serde(rename = "bot.start")]
     BotStart {
-        /// The repo's project on this machine; none for a lead (`lead`).
+        /// The repo's project on this machine; none for a turn with no checkout (`lead`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<ProjectId>,
         provider: ProviderId,
@@ -2283,8 +2290,9 @@ pub enum Command {
         /// it with the bot's own client key on this home. Unset: as `pool` says.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gateway: Option<Box<BotGateway>>,
-        /// A lead's turn (docs/code/bots.md §7.5): it writes no code, so it gets no checkout. It
-        /// runs in an empty directory of its thread's own (no project, no worktree, no branch).
+        /// A turn with no checkout: a lead's (docs/code/bots.md §7.5), which writes no code, or a
+        /// chat's with no repo (§2.1). It runs in an empty directory of its thread's own (no
+        /// project, no worktree, no branch).
         #[serde(default, skip_serializing_if = "is_false")]
         lead: bool,
         /// How many agents the turn may run at once (docs/code/bots.md, "Agents a bot starts"):
@@ -2383,7 +2391,7 @@ pub enum Command {
     #[serde(rename = "message.unqueue")]
     MessageUnqueue { thread: ThreadId, message: String },
     /// Change a queued message's text (T3's `queued-run.edit`). `attachments` replaces its
-    /// images when set and keeps them when unset.
+    /// files when set and keeps them when unset.
     #[serde(rename = "message.edit")]
     MessageEdit {
         thread: ThreadId,

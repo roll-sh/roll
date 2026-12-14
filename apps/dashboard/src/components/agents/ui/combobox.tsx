@@ -6,12 +6,15 @@ import { cn, mergeClass } from "./cn";
 
 export const Combobox = ComboboxPrimitive.Root;
 
-/** The search row at the top of a list: an icon and the field over a hairline that runs edge to edge (T3's `ComboboxSearchInput`). */
-export function ComboboxSearchInput({ className, ...props }: ComboboxPrimitive.Input.Props) {
+/** A search row with a full-width divider or an inset focus line. */
+export function ComboboxSearchInput({ className, inset, ...props }: ComboboxPrimitive.Input.Props & { inset?: boolean }) {
   return (
-    <div className="relative min-w-0 shrink-0 border-b border-line px-3 py-1.5">
-      <Search aria-hidden className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-subtle" />
-      <ComboboxPrimitive.Input className={mergeClass(cn("h-7 w-full bg-transparent ps-5 text-[13px] leading-7 text-fg outline-none placeholder:text-subtle"), className)} {...props} />
+    <div className={cn("relative min-w-0 shrink-0 border-b border-line py-1.5", inset ? "mx-3 h-[42px] focus-within:border-accent/75" : "px-3")}>
+      <Search aria-hidden className={cn("pointer-events-none absolute top-1/2 -translate-y-1/2 text-subtle", inset ? "left-0 size-4" : "left-3 size-3.5")} />
+      <ComboboxPrimitive.Input
+        className={mergeClass(cn("h-7 w-full bg-transparent ps-5 leading-7 text-fg outline-none", inset ? "text-[14px] tracking-[-0.01em] placeholder:text-muted pointer-coarse:text-base" : "text-[13px] placeholder:text-subtle"), className)}
+        {...props}
+      />
     </div>
   );
 }

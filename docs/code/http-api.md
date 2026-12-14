@@ -199,7 +199,7 @@ Repo = {
                            behind: number, error: string | null}},
   import: null | {state: "importing" | "done" | "error", commits, total: number | null, error: string | null},
   languages: {[name: string]: number /* bytes */},
-  readme: string | null /* path of the README at head, if any */,
+  readme: string | null /* path of the README at head, if any: the root's, else .github/'s, else docs/'s */,
   stats: {merges_today, merges_per_s, queue_depth, changesets, open_changes, open_work, contributors,
           merges_daily: number[] /* 30 daily counts, oldest first */,
           queue_batch: number /* changes in the merge queue's batch being tested now; 0 when none */},
@@ -297,8 +297,11 @@ GET /archive/{rev}.zip | /archive/{rev}.tar.gz → the files at rev under `<repo
      is left out); past 100,000 files or 2 GiB, 413 `archive_too_large` (clone it); 404 for a rev that isn't one;
      429 with `Retry-After` past 8 being built on a node or the caller's stream slots (each download takes one, as an
      event stream does); a client that takes nothing for 30 s ends its download
-GET /readme/{rev}?path= → {path, html /* rendered GitHub-flavoured markdown, sanitized, relative links rewritten to roll.sh */}
-GET /log?rev=&path=&limit=&cursor= → {items: ChangesetSummary[], cursor: string | null}
+GET /readme/{rev}?path= → {path, html /* rendered GitHub-flavoured markdown (alerts too: div.markdown-alert), sanitized (classes only markdown-alert* and a code block's language-*), relative links rewritten to roll.sh; no path: the root's README, else .github/'s, else docs/'s */}
+GET /log?rev=&path=&author=&q=&since=&until=&limit=&cursor= → {items: ChangesetSummary[], cursor: string | null}
+     author: the author's name or email holds it; q: the message holds it (any case); since/until: authored at or
+     after / before (unix seconds). A page reads at most 20,000 changesets: cursor is where the next one starts whenever
+     history goes on, so a page shorter than limit with a cursor stopped there (the filters matched nothing more in it).
 GET /blame/{rev}/{*path} → {rev /* as asked */, changeset /* resolved */, path, lines, complete: bool, binary: bool,
       ranges: [{start, end /* 1-based, inclusive */, changeset, git_commit: sha | null, author: {name, email, time},
                 time, message /* first line */, before: id | null, before_path: string | null}]}
@@ -334,7 +337,7 @@ and `changesets` that aren't on the default branch; `/blob` and `?format=diff` a
 ChangesetSummary = {id, git_commit: sha | null, generation, parents: string[],
                     author: {name, email, time}, message, files_changed}
 Changeset = ChangesetSummary & {committer: {name, email, time}, files: FileDiff[],
-            change?: {number, title} | null /* GET /changesets/{id}: the change it landed as, where one did */}
+            change?: {number, title, outside} | null /* GET /changesets/{id}: the change it landed as, where one did (a pull request a host merged: the one whose head it is); outside: an outsider's title (lockdown) */}
 FileDiff = {path, old_path: string | null /* a renamed file's old name */, change: "added" | "modified" | "deleted" | "renamed" /* the
             same bytes under a new name (git's exact rename: the same kind of file, the same name first, never an
       empty one): one entry, patch "" */,
@@ -1299,9 +1302,12 @@ GET    /v1/code/agents/{owner}/bots/{handle}/memory?repo= → MemoryEntry[]     
 POST   /v1/code/agents/{owner}/bots/{handle}/memory {text, repo: string | null} → 201 MemoryEntry
        the bot itself with a turn's token (its source is that turn), or an admin (its source is them). An admin's `repo` is
        one the bot has access to (400 otherwise), null for everywhere; a turn's is always its turn's repo (null or that repo;
-       400 any other), and `untrusted` when the turn held anything untrusted (bots.md §7.8). Private when it names a private
-       repo, or the bot learned it in one (its turn's subject) or in a chat of a members-only bot. 413 `too_large` (2 KiB),
-       429 `memory_full` (500). The audit row (`memory.add`) says whether it's `untrusted`.
+       400 any other), and `untrusted` when the turn held anything untrusted (bots.md §7.8). An admin's from a token (a
+       scoped or OAuth grant, the operator's too, or an owner token) is `untrusted` and must name `repo` (400 for null:
+       confirming it with `owner_wide` makes it owner-wide); only an admin's session (or the operator's own token) adds a
+       trusted or owner-wide one. Private when it names a private repo, or the bot learned it in one (its turn's subject)
+       or in a chat of a members-only bot. 413 `too_large` (2 KiB), 429 `memory_full` (500). The audit row (`memory.add`)
+       says whether it's `untrusted`, and names a token's grant or owner token (`by`).
 PATCH  /v1/code/agents/{owner}/bots/{handle}/memory/{id} {text} → MemoryEntry         admin; `edited_by` is them
 POST   /v1/code/agents/{owner}/bots/{handle}/memory/{id}/confirm {owner_wide?: boolean} → MemoryEntry
        admin: no longer `untrusted` (`confirmed_by` is them), and with `owner_wide` for every repo (`repo: null`). 400 a
@@ -1347,8 +1353,8 @@ POST   /v1/code/agents/{owner}/bots/{handle}/chat {message, key, model?} → 201
        a message to the bot in the caller's chat (made at the first): a steer when their own turn's run is under
        way (running or waiting; 200, the turn steered: its `steers`), else a turn queued after the ones before it (201). The same `key` again
        answers the same turn (200). Writing to the chat reads it (`unread` 0). Turns run one at a time, in order,
-       in the repo the bot may write first (then by name) of those it may act in within the caller's rights.
-       403 `cannot_summon`, 413 `too_large`.
+       in the repo the bot may write first (then by name) of those it may act in within the caller's rights, or
+       in none (no checkout: it still answers). 403 `cannot_summon` (a bot the allow list doesn't name), 413 `too_large`.
 POST   /v1/code/agents/{owner}/bots/{handle}/chat/stop → Chat
        the caller's turn under way is interrupted (as `…/sessions/{id}/stop` does) and what's queued behind it stops;
        the chat stays, reads `stopped`, and the next message is a new turn.
@@ -2138,6 +2144,13 @@ POST /v1/code/agents/{owner}/machines/{machine}/commands CommandRequest {id, com
        within the wait gets the command again. Owner's tokens, agent tokens too (401 anonymous, 403
        others; 404 an unknown or revoked machine). The daemon is told who sent it: the owner's name,
        `agent:<name>`, or `admin`.
+       When `MachineInfo.file_attachments` is true, `thread.create`, `message.send` and `message.edit`
+       accept files in `attachments` as `{name, mime, data, text_offset?}` with standard base64 data.
+       Optional `text_offset` is the insertion point in the plain prompt counted in UTF-16 code units.
+       Send files in prompt order. Adjacent files can share an offset and retain their array order.
+       The saved prompt stays plain. The daemon inserts numbered references in the provider's input.
+       Limit 32 files, 5 MiB each and 10 MiB decoded per message or across a thread's queue. A file alone can start
+       a run. With the flag absent or false, send only images supported by the selected model.
        `endpoint.set {endpoint, key?}` (owner only): 400 before it reaches the machine for a spec
        `EndpointSpec::check` refuses or a `key.sealed` that isn't a roll-seal-v1 box (the relay can't
        open one; it forwards it and keeps nothing). `endpoint.check` answers `endpoint_checked`.

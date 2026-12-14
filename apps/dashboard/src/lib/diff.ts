@@ -5,16 +5,57 @@ export interface Line {
   text: string;
   old: number | null;
   new: number | null;
+  /** A hunk row's place between the unchanged lines the diff leaves out (expanding them). */
+  gap?: Gap;
 }
 
-/** Parse a unified diff into rows with old/new line numbers. File headers (`---`/`+++`) are dropped. */
+/**
+ * The unchanged lines hidden above a hunk row: `index` counts the gaps from the file's start (the
+ * one after the last hunk is last; it has a row of its own once the file is read); `at` says which
+ * ends it has; `hidden` is how many are still left out.
+ */
+export interface Gap {
+  index: number;
+  at: "start" | "between" | "end";
+  hidden: number;
+}
+
+/** Each gap's lines shown, by its index: `top` from the change above it, `bottom` up from the one below. */
+export type Reveal = Record<number, { top: number; bottom: number }>;
+
+/** A file's text read to expand its diff, and how far: `all`, or gap by gap. */
+export type Expansion = { text: string; reveal: Reveal | "all" };
+
+/** The new side's first line of a hunk (a hunk with no new lines names the line before it). */
+function hunkNewStart(header: string): number | null {
+  const m = /@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(header);
+  if (!m) return null;
+  return Number(m[1]) + (m[2] === "0" ? 1 : 0);
+}
+
+function fileRows(text: string): string[] {
+  const file = text.split("\n");
+  if (file.length && file[file.length - 1] === "") file.pop();
+  return file;
+}
+
+/**
+ * Parse a unified diff into rows with old/new line numbers. File headers (`diff`, `index`, `---`,
+ * `+++`) are dropped: everything before the first hunk, and from a `diff ` line on. Inside a hunk a
+ * removed `-- x` or an added `++ y` is a line like any other.
+ */
 export function parsePatch(patch: string): Line[] {
   const out: Line[] = [];
   let o = 0;
   let n = 0;
+  let inHunk = false;
   for (const raw of patch.split("\n")) {
-    if (raw.startsWith("---") || raw.startsWith("+++") || raw.startsWith("diff ") || raw.startsWith("index ")) continue;
+    if (!raw.startsWith("@@") && (!inHunk || raw.startsWith("diff "))) {
+      inHunk = false;
+      continue;
+    }
     if (raw.startsWith("@@")) {
+      inHunk = true;
       const m = /@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(raw);
       if (m) {
         o = Number(m[1]);
@@ -36,8 +77,7 @@ export function parsePatch(patch: string): Line[] {
  * hunks before it leave. Hunk headers go; added, deleted and context lines stay as they were.
  */
 export function expandAll(lines: Line[], newText: string): Line[] {
-  const file = newText.split("\n");
-  if (file.length && file[file.length - 1] === "") file.pop();
+  const file = fileRows(newText);
   const out: Line[] = [];
   // The next line on each side, before the first hunk the same on both.
   let nextOld = 1;
@@ -47,8 +87,8 @@ export function expandAll(lines: Line[], newText: string): Line[] {
   };
   for (const l of lines) {
     if (l.kind === "hunk") {
-      const m = /@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(l.text);
-      if (m) fill(Number(m[2]));
+      const start = hunkNewStart(l.text);
+      if (start !== null) fill(start);
       continue;
     }
     out.push(l);
@@ -98,6 +138,58 @@ export function hideWhitespace(lines: Line[]): Line[] {
     }
   }
   return out;
+}
+
+/**
+ * A diff expanded gap by gap (GitHub's 20 lines at a time): each hunk row gets its gap, how many
+ * unchanged lines above it are left out, and the lines `reveal` asks for come from the new file,
+ * numbered on both sides by the offset the hunks before them leave. A gap shown whole loses its row.
+ * Without the file's text (not read yet) only the rows' gaps are marked; the gap after the last
+ * hunk needs the text to be known at all.
+ */
+export function expandSome(lines: Line[], newText: string | null, reveal: Reveal = {}): Line[] {
+  const file = newText === null ? null : fileRows(newText);
+  const out: Line[] = [];
+  let nextOld = 1;
+  let nextNew = 1;
+  let gap = 0;
+  // The unchanged lines from `nextNew` up to `upto`, as far as they're shown, and the row in the
+  // place of the rest (`header`, or one of its own after the last hunk).
+  const fill = (upto: number, header: Line | null) => {
+    const off = nextOld - nextNew;
+    const last = file ? Math.min(upto - 1, file.length) : upto - 1;
+    const total = Math.max(0, last - nextNew + 1);
+    const r = (file && reveal[gap]) || { top: 0, bottom: 0 };
+    const top = Math.min(r.top, total);
+    const bottom = Math.min(r.bottom, total - top);
+    const hidden = total - top - bottom;
+    const row = (n: number): Line => ({ kind: "ctx", text: file![n - 1], old: n + off, new: n });
+    for (let n = nextNew; n < nextNew + top; n++) out.push(row(n));
+    const at = !header ? "end" : gap === 0 ? "start" : "between";
+    if (header && (hidden > 0 || total === 0)) out.push({ ...header, gap: { index: gap, at, hidden } });
+    else if (!header && hidden > 0) out.push({ kind: "hunk", text: "", old: null, new: null, gap: { index: gap, at, hidden } });
+    for (let n = last - bottom + 1; n <= last; n++) out.push(row(n));
+    gap++;
+  };
+  for (const l of lines) {
+    const start = l.kind === "hunk" ? hunkNewStart(l.text) : null;
+    if (start !== null) {
+      fill(start, l);
+      continue;
+    }
+    out.push(l);
+    if (l.old !== null) nextOld = l.old + 1;
+    if (l.new !== null) nextNew = l.new + 1;
+  }
+  if (file) fill(file.length + 1, null);
+  return out;
+}
+
+/** A file's rows as the diff shows them: expanded from its new text when read, whitespace hidden when asked. */
+export function fileLines(patch: string, exp: Expansion | null, quiet: boolean): Line[] {
+  const parsed = parsePatch(patch);
+  const lines = !exp ? expandSome(parsed, null) : exp.reveal === "all" ? expandAll(parsed, exp.text) : expandSome(parsed, exp.text, exp.reveal);
+  return quiet ? hideWhitespace(lines) : lines;
 }
 
 export type Side = Line | null;

@@ -707,6 +707,10 @@ on that field: `term`, `terms`, `prefix`, `wildcard`, `regexp`, `fuzzy`, `range`
 `match` report what they match, as `StringScriptFieldTermQuery.visit` and its siblings do. An
 `exists` query and runtime fields of other types report no terms, so they highlight nothing,
 which is what Elasticsearch does too. Wildcard field patterns include runtime `keyword` fields.
+Of mapped fields a wildcard pattern highlights the `text`, `keyword`, `match_only_text` and
+`pattern_text` ones (multi-fields too), by mapping type as `HighlightPhase` picks them: not
+`wildcard`, `constant_keyword`, `version` or `search_as_you_type` fields, which highlight only
+when named outright (`highlight_wildcard_types.json`).
 With `require_field_match: false` a runtime query highlights other fields too. A hit's
 `highlight` object lists its fields in the order of a Java `HashMap`, as `HighlightPhase` builds
 it, whatever order the request names them in.
@@ -1812,7 +1816,15 @@ Checked against Elasticsearch 9.5.5 (captures in
   index), then its source searched as the caller (wildcards narrowed to what it may read, its
   document and field level security applied, so only what it sees is copied) and each write
   authorized as a bulk item at the index it goes to (a script's `_index` and `ctx.op = 'delete'`
-  too); a remote source is read with its own credentials. An update reads the whole document
+  too); a remote source is read with its own credentials. A `_delete_by_query` and an
+  `_update_by_query` need their own action on the indices they name and, because their scan is
+  a search made as the caller, `indices:data/read/search` on each of them too: 403 naming the
+  search otherwise, as on Elasticsearch 9.5.5 and OpenSearch 3.9. So `index`, `delete` or `write`
+  without `read` runs neither (a caller who may write and not read would learn what an index
+  holds from `total`), and an API key needs the search on its own descriptors as well as its
+  owner's. A wildcard is resolved for the request's own action and then searched as named: one
+  index the caller writes and may not search refuses the request, unless `ignore_unavailable`
+  drops it. The scan applies the caller's document and field level security. An update reads the whole document
   and writes it back, so where the caller's document or field level security restricts the
   index, `_update` (an upsert too) answers 400 `security_exception` "Can't execute an update
   request if field or document level security is enabled" and a bulk update item fails the
@@ -2035,20 +2047,69 @@ Checked against Elasticsearch 9.5.5 (captures in
   - a change to the index's mapping or settings through the alias is refused (403).
 - Document level security, a role's query or an alias bound alike, differs from Elasticsearch
   9.5.5 in five places, each checked against it:
-  - **Indexed fields only.** A role query reads no runtime field, where Elasticsearch's reads the
-    mapping's: there a runtime field mapped over the field a role query reads decides what the
-    reader sees. On roll it reads the indexed field. A role query, or the filter of an alias
-    that bounds the reader, that names a field which is only a runtime field doesn't build: by
-    its name, as a composite's sub-field (`comp.flag`), or by a pattern or object path that
-    reaches it (`exists` on `obj` or `obj.fl*`, a `fields` pattern such as `*`, or free text
-    with no `fields` at all, which searches the index's default fields: `*`). The reader's
-    searches on the index fail (400), its reads by id answer not found for every id, and it
-    reads nothing there, whatever the clause (a negated clause on a field taken for unmapped
-    would show every document). A field no mapping has is unmapped, as on Elasticsearch. Two
-    things follow. On an index with `dynamic: runtime`, the first document that holds a field a
-    restriction negates makes it a runtime field, and the restricted reader's requests fail
-    from then on. And a `script` query in a restriction sees no runtime field either:
-    `doc['f']` fails for one, and `doc.containsKey('f')` is false.
+  - **Runtime fields in a restriction.** A role query, or the filter of an alias that bounds
+    the reader, runs the script of a runtime field of the mapping, as Elasticsearch's role
+    queries do (`dls_runtime_fields.json`): a term-level or `match` query on its name, a
+    composite's sub-field (`comp.flag`), a `fields` pattern or free text over the default
+    fields (`query_string`, `multi_match`, `simple_query_string`), and `doc['f']` in a `script`
+    query. A request's `runtime_mappings` never reach it, as on Elasticsearch. These
+    differ, each on the closed side:
+    - **A runtime field mapped over an indexed field never stands in for it.** The restriction
+      reads the indexed field, by its name and in a script or another runtime field's script
+      it runs. On Elasticsearch the runtime field decides what the reader sees: a role that
+      holds `manage` beside its query maps one over the field the query reads and reads every
+      document (checked on 9.5.5).
+    - **What roll doesn't evaluate doesn't build.** `exists` on an object path or a pattern
+      that reaches a runtime field (`obj`, `obj.fl*`; roll's `exists` expands over indexed
+      fields, Elasticsearch's over runtime fields too), a composite's own name (no field on
+      Elasticsearch, where a negated clause on it shows every document), a `lookup` field
+      (Elasticsearch refuses a query on one too, 400, and takes its `exists` for nothing),
+      and a query with no runtime form (`span_term`, `more_like_this`). The reader's
+      searches on the index fail (400), its reads by id answer not found for every id, and
+      it reads nothing there, whatever the clause (a negated clause on a field taken for
+      unmapped would show every document). A field no mapping has is unmapped, as on
+      Elasticsearch.
+    - **A restricted reader decides no runtime field.** A restriction reads runtime fields, so
+      whoever defines one, or puts an indexed field under one's name, decides what a
+      restriction on it matches. A caller whose own reads of an index are under a document
+      restriction is refused (403):
+      - a mapping update of that index that has a `runtime` section (a new field, a
+        redefinition, a removal, an empty section), that sets a dynamic template which maps
+        runtime fields (one write would make its script the field), or that leaves an
+        indexed field under a runtime field's name, a composite's sub-field included. The
+        last is decided on the fields the updated mapping makes, as the restriction decides
+        it: a property or multi-field of that path, a field alias, a `passthrough` object's
+        leaf, a sub-field a type makes (`pattern_text`'s `template_id`), a `flattened`
+        field's key;
+      - a data stream's own mappings (`PUT _data_stream/<name>/_mappings`), by the same
+        rule: they are every later backing index's;
+      - creating an index (a create, a rollover) whose own body defines a runtime field or
+        such a dynamic template, or whose own mappings leave an indexed field under a
+        runtime field's name, a template's included. A rollover's new index is read as the
+        one it rolls over from, so a role that names only the alias or the data stream is
+        asked too;
+      - writing an index, component or legacy template that defines a runtime field or
+        such a dynamic template, for a caller with a role query on any index, whatever its
+        cluster privileges.
+
+      Any other mapping update, create or template goes through, and whoever reads every
+      document does all of this as before. On Elasticsearch each is open: a role that holds
+      `manage`, `create_index` or `manage_index_templates` beside a role query redefines
+      the field, or makes the index or the template with it, and reads every document
+      (checked on 9.5.5). A runtime field that an index or component template gives a new
+      index isn't the creating caller's: a restricted caller creates such an index, by a
+      create with no mappings of its own, a rollover or a write, as on Elasticsearch.
+    - **A write maps nothing under a runtime field's name.** Dynamic mapping skips a field
+      at a runtime field's own path, as Elasticsearch does, and also a `passthrough`
+      object's new leaf whose bare name is a runtime field's: the value stays in `_source`
+      and the leaf isn't mapped. Elasticsearch maps the leaf (`attrs.hidden`) and keeps the
+      bare name (`hidden`) its runtime field's (checked on 9.5.5); on roll an indexed field
+      under a runtime name is what a restriction reads, so no writer makes one.
+    - **An operator's own switch.** Mapping an indexed field under a runtime field a
+      restriction names, by a caller that reads every document, switches the restriction to
+      the indexed field at once; documents indexed before hold no value for it, so a
+      negated clause shows them all (Elasticsearch keeps reading the runtime field).
+      Reindex first, or change the role.
   - **Term vectors' statistics.** `term_statistics`, `field_statistics` and `filter` are refused
     (400) for a reader some documents are hidden from, and `field_statistics` is off by default
     for it. Elasticsearch answers the shard's numbers, which say how many hidden documents hold

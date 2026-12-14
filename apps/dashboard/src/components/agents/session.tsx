@@ -1,7 +1,6 @@
 import {
   Check,
   ChevronDown,
-  ChevronRight,
   ClipboardList,
   FileDiff as DiffIcon,
   ArrowUpLeft,
@@ -20,12 +19,13 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode }
 import { coming, isBusy, machineState, reachable, type Checkpoint, type Diff, type Machine, type Request, type Run, type Terminal, type Thread } from "@/lib/agents-api";
 import { checkpointsOf, nodeTree, runsOf } from "@/lib/agents-store";
 import { readyPlan } from "@/lib/agents-plan";
+import { useKeyboard } from "@/lib/keyboard-inset";
 import { DiffViewer } from "../code/diff";
 import { Connecting, input } from "../ui";
 import { AskToRebase, ChangeChip, PublishForm, publishLabel, TakeWorkForm, WorkChip } from "./change";
 import { useEscapeLayer } from "./escape-layers";
 import { Composer } from "./composer";
-import { Menu } from "./menu";
+import { Menu, type MenuItem } from "./menu";
 import { deleteConfirm, ShelfStrip, useInboxMenu } from "./threads-sidebar";
 import { composeInto } from "@/lib/agents-compose";
 import { toFileDiff } from "./request-card";
@@ -34,9 +34,9 @@ import { editsDiff } from "@/lib/agents-replay";
 import { Stat, StatusDot, usageLine } from "./shared";
 import { MachineIcon, ProjectIcon } from "./identity";
 import { TerminalView } from "./terminal";
-import { Select } from "./ui";
+import { cn, Popover, PopoverPopup, PopoverTrigger, Select } from "./ui";
 import { orchestration, OrchestratorChip, StatusPill, threadPill } from "./thread-status";
-import { EmptyTranscript, RunView, SubagentTranscript, type TranscriptActions } from "./transcript";
+import { EmptyTranscript, RunView, SubagentTranscript, useTranscriptScroll, type TranscriptActions } from "./transcript";
 import { findTree, SubagentBar } from "./subagents";
 import { Pop } from "./pop";
 import { useAgents, usePrefs } from "./use-agents";
@@ -51,8 +51,15 @@ type Side = { kind: "diff"; run: string | null } | { kind: "terminal"; id: strin
  * `end` its own buttons (new agent, close); the conversation's title bar holds both. Read-only (a
  * share's replay), it's the transcript alone.
  */
-export function Conversation({ thread, machine, start, end }: { thread: Thread; machine: Machine | undefined; start?: ReactNode; end?: ReactNode }) {
+export function Conversation({ thread, machine, start, end, pin }: {
+  thread: Thread;
+  machine: Machine | undefined;
+  start?: ReactNode;
+  end?: ReactNode;
+  pin?: MenuItem;
+}) {
   const { client, openThread, readOnly = false, now: clock, phone = false } = useAgents();
+  const keyboard = useKeyboard();
   const data = client.data;
   const runs = runsOf(data, thread.id);
   const checkpoints = checkpointsOf(data, thread.id);
@@ -151,37 +158,26 @@ export function Conversation({ thread, machine, start, end }: { thread: Thread; 
         savePlan: async (path, text) => (await client.run<{ type: "written"; path: string }>(mid!, { type: "fs.write", thread: thread.id, path, text }, "written")).path,
       };
 
-  // Stick to the bottom while new work arrives, unless the reader scrolled up.
-  const scroller = useRef<HTMLDivElement>(null);
-  const [atEnd, setAtEnd] = useState(true);
-  const stick = useRef(true);
-  useLayoutEffect(() => {
-    const el = scroller.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  });
-  useEffect(() => {
-    stick.current = true;
-  }, [thread.id, sub]);
-  const onScroll = () => {
-    const el = scroller.current!;
-    const end = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
-    stick.current = end;
-    setAtEnd(end);
-  };
-
   const cpByRun = new Map(checkpoints.filter((c) => c.run).map((c) => [c.run!, c]));
   // The diff goes beside the chat only when both fit (T3 keeps 360 px for the chat).
   const body = useRef<HTMLDivElement>(null);
   const wide = useWidth(body) >= 900;
+  const { scroller, onScroll, atEnd, scrollToEnd } = useTranscriptScroll(thread.id, sub);
+  const renderContext = (meter?: ReactNode) => <ContextStrip thread={thread} machine={machine} runs={runs} onDiff={actions.showDiff} meter={meter} />;
 
   return (
-    <div role="region" aria-label={`Thread ${thread.title}`} className="flex h-full min-h-0 flex-col bg-bg text-[13px]">
-      <TitleBar thread={thread} machine={machine} start={start} end={end} side={side} setSide={setSide} setError={setError} />
-      <div ref={body} className="relative flex min-h-0 flex-1">
-        <div className="flex min-w-0 flex-1 flex-col">
+    <div
+      role="region"
+      aria-label={`Thread ${thread.title}`}
+      className="agent-conversation flex h-full min-h-0 flex-col bg-bg text-[13px]"
+      style={phone && keyboard.inset ? { paddingBottom: keyboard.inset } : undefined}
+    >
+      <TitleBar thread={thread} machine={machine} start={start} end={end} pin={pin} side={side} setSide={setSide} setError={setError} />
+      <div ref={body} className="relative flex min-h-0 flex-1 [container-type:size]">
+        <div className="@container/chat flex min-w-0 flex-1 flex-col">
           <div className="relative min-h-0 flex-1">
-            <div ref={scroller} onScroll={onScroll} className="h-full overflow-y-auto overscroll-contain select-text" data-scroll>
-              <div className="mx-auto w-full max-w-[46rem] px-4 pt-4 pb-6 sm:px-6">
+            <div ref={scroller} onScroll={onScroll} className="h-full overflow-y-auto overscroll-contain px-3 select-text [overflow-anchor:none] @min-[30rem]/chat:px-6" data-scroll>
+              <div className="mx-auto w-full max-w-[46rem] pt-6 pb-3.5">
                 {forkedFrom && <ForkedFrom title={data.threads.get(forkedFrom)?.value.title ?? null} onOpen={() => openThread(forkedFrom)} />}
                 {!loaded ? (
                   <EmptyTranscript>
@@ -192,9 +188,9 @@ export function Conversation({ thread, machine, start, end }: { thread: Thread; 
                 ) : runs.length === 0 ? (
                   <EmptyTranscript>{readOnly ? "No runs yet." : forkedFrom ? "Send a message to go on from where it was forked." : "Send a message to start the conversation."}</EmptyTranscript>
                 ) : (
-                  <div className="space-y-8">
+                  <div className="space-y-5">
                     {runs.map((r, i) => (
-                      <RunView key={r.id} run={r} tree={nodeTree(data, thread.id, r.id)} requests={requests} checkpoint={cpByRun.get(r.id)} now={now} actions={actions} busyThread={busy} last={i === runs.length - 1} />
+                      <RunView key={r.id} run={r} providers={machine?.info?.providers} tree={nodeTree(data, thread.id, r.id)} requests={requests} checkpoint={cpByRun.get(r.id)} now={now} actions={actions} busyThread={busy} last={i === runs.length - 1} />
                     ))}
                   </div>
                 )}
@@ -203,10 +199,7 @@ export function Conversation({ thread, machine, start, end }: { thread: Thread; 
             {!atEnd && (
               // T3's "Scroll to end": a glass pill, with what's queued.
               <button
-                onClick={() => {
-                  stick.current = true;
-                  scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: "smooth" });
-                }}
+                onClick={scrollToEnd}
                 className="glass absolute bottom-3 left-1/2 flex h-7 -translate-x-1/2 items-center gap-1 rounded-full border border-outline px-3 text-[12px] text-muted shadow-pop transition-opacity duration-150 starting:opacity-0 motion-reduce:transition-none hover:text-fg"
               >
                 <ChevronDown className="size-3.5" /> Scroll to end
@@ -215,20 +208,22 @@ export function Conversation({ thread, machine, start, end }: { thread: Thread; 
             )}
           </div>
           {!readOnly && (
-            <div className="shrink-0 px-3 pt-1 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-6 sm:pb-4">
+            <div className="shrink-0 px-3 pt-1 pb-[max(0.75rem,env(safe-area-inset-bottom))] @min-[30rem]/chat:px-4">
               <div className="mx-auto w-full max-w-[46rem]">
                 {subagent ? (
                   <SubagentBar node={subagent.node} now={now} onParent={() => setSub(null)} />
                 ) : thread.archived_at ? (
-                  <ShelfStrip thread={thread} />
+                  <>
+                    <ShelfStrip thread={thread} />
+                    {renderContext()}
+                  </>
                 ) : (
                   <>
                     <ShelfStrip thread={thread} />
                     {parent && <DelegatedBy parent={parent} onOpen={() => openThread(parent.id)} />}
-                    <Composer key={thread.id} mode={{ kind: "thread", thread, machine }} autoFocus={!phone} />
+                    <Composer key={thread.id} mode={{ kind: "thread", thread, machine }} autoFocus={!phone} renderContext={renderContext} />
                   </>
                 )}
-                {!subagent && <ContextStrip thread={thread} machine={machine} runs={runs} onDiff={actions.showDiff} />}
                 {error && (
                   <p className="mt-2 text-[12px] text-danger" role="alert">
                     {error}
@@ -422,29 +417,48 @@ function TerminalDrawer({
  * The plain row under the composer (T3's `ComposerSurface.ContextStrip`): where the thread runs
  * (the machine, its worktree's branch) and what it has cost and changed so far.
  */
-function ContextStrip({ thread, machine, runs, onDiff }: { thread: Thread; machine: Machine | undefined; runs: Run[]; onDiff?: (run: string | null) => void }) {
+function ContextStrip({ thread, machine, runs, onDiff, meter }: { thread: Thread; machine: Machine | undefined; runs: Run[]; onDiff?: (run: string | null) => void; meter?: ReactNode }) {
   const usage = usageLine(thread.usage);
   const last = runs.findLast((r) => r.status !== "rolled_back");
   const stat = last?.stat ?? null;
   // The whole thread's lines, when they say more than the last run's (earlier runs, a terminal).
   const whole = thread.diff && (thread.diff.additions > 0 || thread.diff.deletions > 0) && (thread.diff.additions !== stat?.additions || thread.diff.deletions !== stat?.deletions) ? thread.diff : null;
-  if (!machine && !thread.worktree && !usage) return null;
+  const { worktree } = thread;
+  if (!machine && !worktree && !usage && !meter && !whole && !stat) return null;
   return (
-    <div className="flex min-w-0 items-center gap-3 overflow-hidden px-2 pt-2 text-[11.5px] whitespace-nowrap text-subtle">
-      {machine && (
-        <span className="flex min-w-0 items-center gap-1" title={`On ${machine.name}`}>
-          <MachineIcon machine={machine} className="size-3" />
-          <span className="truncate">{machine.name}</span>
-        </span>
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-1 pt-1.5 text-[11.5px] whitespace-nowrap text-subtle">
+      {(machine || worktree) && (
+        <Popover>
+          <div className="flex min-w-24 flex-1">
+            <PopoverTrigger
+              aria-label={`Workspace · ${machine?.name ?? "Machine unavailable"} · ${worktree ? "Worktree " + worktree.branch : "Worktree off"}`}
+              className="inline-flex h-6 min-w-0 max-w-full items-center gap-1.5 rounded-md px-1 transition-colors hover:bg-fg/[0.05] hover:text-fg data-popup-open:text-fg"
+            >
+              {machine && (
+                <>
+                  <MachineIcon machine={machine} className="size-3.5 shrink-0" />
+                  <span className={cn("truncate", worktree && "mr-1.5 max-w-[35%] shrink-0 @max-[26rem]/chat:hidden")}>{machine.name}</span>
+                </>
+              )}
+              {worktree && (
+                <>
+                  <GitBranch className="size-3 shrink-0 text-accent" />
+                  <span className="truncate font-mono">{worktree.branch}</span>
+                </>
+              )}
+            </PopoverTrigger>
+          </div>
+          <PopoverPopup side="top" align="start" sideOffset={6} aria-label="Workspace" className="agent-picker w-72 flex-col gap-2 overflow-y-auto p-3 text-[12px] text-muted select-text">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium wrap-anywhere text-fg">{machine?.name ?? "Machine unavailable"}</span>
+              <span className={cn("shrink-0", worktree && "text-accent")}>Worktree {worktree ? "on" : "off"}</span>
+            </div>
+            {worktree && <span className="font-mono text-fg wrap-anywhere">{worktree.branch}</span>}
+            <span className="font-mono text-[11.5px] wrap-anywhere">{worktree?.path ?? thread.cwd}</span>
+          </PopoverPopup>
+        </Popover>
       )}
-      {thread.worktree && (
-        <span className="flex min-w-0 items-center gap-1 font-mono" title={`Worktree: ${thread.worktree.path}`}>
-          <GitBranch className="size-3 shrink-0" />
-          <span className="truncate">{thread.worktree.branch}</span>
-        </span>
-      )}
-      <span className="ml-auto flex shrink-0 items-center gap-2 font-mono tabular-nums">
-        {usage}
+      <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-x-2 gap-y-1 font-mono tabular-nums">
         {whole && (
           <button
             type="button"
@@ -472,7 +486,13 @@ function ContextStrip({ thread, machine, runs, onDiff }: { thread: Thread; machi
             <Stat stat={stat} />
           </button>
         )}
-      </span>
+        {(usage || meter) && (
+          <div className="flex items-center gap-1.5 pr-1">
+            {usage}
+            {meter}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -483,6 +503,7 @@ function TitleBar({
   machine,
   start,
   end,
+  pin,
   side,
   setSide,
   setError,
@@ -491,6 +512,7 @@ function TitleBar({
   machine: Machine | undefined;
   start?: ReactNode;
   end?: ReactNode;
+  pin?: MenuItem;
   side: Side;
   setSide: (s: Side | ((s: Side) => Side)) => void;
   setError: (e: string | null) => void;
@@ -545,6 +567,7 @@ function TitleBar({
       openThread(r.id);
     });
   const diffOpen = side?.kind === "diff";
+  const toggleDiff = () => setSide((s) => (s?.kind === "diff" ? null : { kind: "diff", run: null }));
   // A share shows a diff only when the agent edited something.
   const editNodes = readOnly ? client.data.nodes.get(thread.id) : undefined;
   const edited = useMemo(() => !!editNodes && [...editNodes.values()].some((n) => n.value.body.type === "tool" && n.value.body.files.length > 0), [editNodes]);
@@ -552,14 +575,14 @@ function TitleBar({
 
   return (
     <div className="shrink-0 border-b border-line">
-      <div className="@container/header flex h-[52px] items-center gap-1.5 px-2 sm:px-3" data-drag-region>
+      <div className="@container/header flex h-[3.375rem] items-center gap-2 px-2 sm:px-4" data-drag-region>
         {start}
         {/* T3's breadcrumb: the project, then the conversation (its switcher), then its status. */}
         {project && (
-          <span className="flex max-w-40 min-w-0 shrink items-center gap-1.5 pl-1 text-[13px] text-muted @max-[26rem]/header:hidden" title={project.name}>
-            <ProjectIcon project={project} className="size-3.5" />
+          <span className="flex max-w-40 min-w-0 shrink items-center gap-2 pl-1 text-[13px] text-muted @max-[26rem]/header:hidden" title={project.name}>
+            <ProjectIcon project={project} className="size-4" />
             <span className="truncate">{project.name}</span>
-            <ChevronRight className="size-3.5 shrink-0 text-faint" aria-hidden />
+            <span className="mx-0.5 text-subtle" aria-hidden>/</span>
           </span>
         )}
         <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -592,19 +615,13 @@ function TitleBar({
           {pill && <StatusPill pill={pill} className="@max-[22rem]/header:hidden" />}
           {sleeping && <span className={`shrink-0 truncate text-[11.5px] text-subtle @max-[30rem]/header:hidden ${coming(state) ? "shimmer" : ""}`}>{sleeping}</span>}
         </div>
-        {readOnly && edited && (
-          // A share: its diff is the agent's edits (P8).
-          <div className="flex shrink-0 items-center gap-0.5 text-muted" data-nodrag>
-            <IconButton label={diffOpen ? "Hide the diff" : "Diff"} onClick={() => setSide((s) => (s?.kind === "diff" ? null : { kind: "diff", run: null }))} active={diffOpen}>
-              <DiffIcon className="size-4" />
-            </IconButton>
-          </div>
+        {(!readOnly || edited) && (
+          <IconButton label={diffOpen ? "Hide the diff" : "Diff"} onClick={toggleDiff} active={diffOpen}>
+            <DiffIcon className="size-4" />
+          </IconButton>
         )}
         {!readOnly && (
           <div className="flex shrink-0 items-center gap-0.5 text-muted" data-nodrag>
-            <IconButton label={diffOpen ? "Hide the diff" : "Diff"} onClick={() => setSide((s) => (s?.kind === "diff" ? null : { kind: "diff", run: null }))} active={diffOpen}>
-              <DiffIcon className="size-4" />
-            </IconButton>
             {!phone && (
               <IconButton label={terminalOpen ? "Hide the terminal" : "Terminal in this thread's directory"} disabled={!online && !terminalOpen} onClick={terminalOpen ? () => setSide(null) : openTerminal} active={terminalOpen}>
                 <SquareTerminal className="size-4" />
@@ -617,6 +634,7 @@ function TitleBar({
               trigger={<MoreHorizontal className="size-4" />}
               items={[
                 { label: "Rename", icon: <Pencil />, onSelect: () => setRenaming(thread.title) },
+                pin ?? false,
                 phone && { label: "Terminal", icon: <SquareTerminal />, onSelect: openTerminal, disabled: !online },
                 { label: "Fork", icon: <Split />, onSelect: fork, disabled: !online },
                 // A roll code repo publishes a change; another checkout commits and pushes to its remote (none: said, not hidden).
@@ -641,13 +659,13 @@ function TitleBar({
           </div>
         )}
         {end && (
-          <span className="flex shrink-0 items-center gap-1 pl-1" data-nodrag>
+          <span className="flex shrink-0 items-center gap-1 before:mr-0.5 before:h-4 before:w-px before:bg-line-2" data-nodrag>
             {end}
           </span>
         )}
       </div>
       {(thread.change || thread.work || orchestrated) && (
-        <div className="flex min-w-0 items-center gap-3 px-4 pb-2.5">
+        <div className="flex min-w-0 items-center gap-3 px-4 pb-3 sm:px-5">
           {orchestrated && <OrchestratorChip {...orchestrated} onOpen={openThread} />}
           {thread.change && <ChangeChip change={thread.change} />}
           {thread.change?.detail && (

@@ -44,7 +44,7 @@ pub fn for_tree(repo: &str, base: &str, tree: &dyn Tree) -> RepoSuggestion {
     };
     if let Some(text) = &existing {
         match RollToml::parse(text) {
-            Ok(RollToml { preview: Some(_), .. }) => return RepoSuggestion::none(repo, format!("its {FILE} has a [preview] already")),
+            Ok(t) if !t.preview_services().is_empty() => return RepoSuggestion::none(repo, format!("its {FILE} has a [preview] already")),
             Ok(_) => {}
             Err(e) => return RepoSuggestion::none(repo, format!("its {FILE} doesn't parse, so nothing is added to it: {e}")),
         }
@@ -60,30 +60,104 @@ pub fn for_tree(repo: &str, base: &str, tree: &dyn Tree) -> RepoSuggestion {
     };
     // What a preview would read: a suggestion that isn't a valid service is none.
     match RollToml::parse(&content) {
-        Ok(RollToml { preview: Some(_), .. }) => {}
+        Ok(t) if !t.preview_services().is_empty() => {}
         Ok(_) => return RepoSuggestion::none(repo, "the suggested section didn't read as a [preview]"),
         Err(e) => return RepoSuggestion::none(repo, format!("the suggested section doesn't parse: {e}")),
     }
     RepoSuggestion { repo: repo.to_string(), toml: Some(toml), why, base: Some(base.to_string()) }
 }
 
+/// What one detected app runs as: its image, its commands (from its own folder), port and health
+/// path, and how it was found.
+struct Fields {
+    image: String,
+    steps: Vec<String>,
+    port: u16,
+    health: Option<String>,
+    why: Vec<String>,
+}
+
 /// The `[preview]` section for `tree`, and how it was detected; `Err` says why there's none. The
-/// root first, else the first folder apps-build finds an app in (a monorepo's), which the service
-/// then builds in and watches.
+/// root first, else the folders apps-build finds an app in (a monorepo's): one is a `[preview]`
+/// that `cd`s into it and watches it, several are `[[preview.services]]`, each in its own `dir`
+/// (at most [`code_preview::config::MAX_SERVICES`]).
 pub fn section(tree: &dyn Tree) -> Result<(String, String), String> {
     let overrides = apps_build::Overrides::default();
-    let (plan, root) = match apps_build::plan(tree, &overrides) {
-        Ok(p) => (p, None),
-        Err(apps_build::Error::NothingDetected(_)) => {
-            let Some(c) = apps_build::candidates(tree).into_iter().next() else {
-                return Err("nothing roll recognises at its root or in its folders (a package.json, requirements.txt, go.mod, index.html…)".into());
-            };
-            let sub = apps_build::SubTree { inner: tree, prefix: c.root.clone() };
-            (apps_build::plan(&sub, &overrides).map_err(|e| format!("{}/: {e}", c.root))?, Some(c.root))
-        }
+    match apps_build::plan(tree, &overrides) {
+        Ok(plan) => return Ok(one(fields(&plan, None)?, None)),
+        Err(apps_build::Error::NothingDetected(_)) => {}
         Err(e) => return Err(format!("couldn't tell how to build it: {e}")),
-    };
-    let what = what(&plan);
+    }
+    let candidates = apps_build::candidates(tree);
+    if candidates.is_empty() {
+        return Err("nothing roll recognises at its root or in its folders (a package.json, requirements.txt, go.mod, index.html…)".into());
+    }
+    let (mut found, mut first_err) = (Vec::new(), None);
+    for c in candidates.into_iter().filter(|c| code_preview::config::dir_ok(&c.root)) {
+        let sub = apps_build::SubTree { inner: tree, prefix: c.root.clone() };
+        match apps_build::plan(&sub, &overrides).map_err(|e| format!("{}/: {e}", c.root)).and_then(|plan| fields(&plan, Some(&c.root))) {
+            Ok(f) => found.push((c.root, f)),
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+        if found.len() == code_preview::config::MAX_SERVICES {
+            break;
+        }
+    }
+    match found.len() {
+        0 => Err(first_err.unwrap_or_else(|| "nothing roll recognises in its folders".into())),
+        1 => {
+            let (root, f) = found.remove(0);
+            Ok(one(f, Some(&root)))
+        }
+        _ => Ok(services(found)),
+    }
+}
+
+/// One `[preview]`, run from `root` when the app is in a folder.
+fn one(f: Fields, root: Option<&str>) -> (String, String) {
+    let mut toml = String::from("[preview]\n");
+    let steps: Vec<String> = root.map(|r| format!("cd {r}")).into_iter().chain(f.steps).collect();
+    keys(&mut toml, &f.image, &steps, f.port, f.health.as_deref());
+    if let Some(r) = root {
+        toml.push_str(&format!("watch = [{}]\n", quote(&format!("{r}/**"))));
+    }
+    (toml, f.why.join("; "))
+}
+
+/// `[[preview.services]]`, one per folder, named after it (each name once) and watching it.
+fn services(found: Vec<(String, Fields)>) -> (String, String) {
+    let (mut toml, mut names, mut why) = (String::new(), Vec::<String>::new(), Vec::new());
+    for (root, f) in found {
+        let base = crate::label_part(root.rsplit('/').next().unwrap_or(&root), 17);
+        let base = if base.is_empty() { "app".to_string() } else { base };
+        let name = (1..).map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") }).find(|n| !names.contains(n)).unwrap_or(base);
+        if !toml.is_empty() {
+            toml.push('\n');
+        }
+        toml.push_str("[[preview.services]]\n");
+        toml.push_str(&format!("name = {}\ndir = {}\n", quote(&name), quote(&root)));
+        keys(&mut toml, &f.image, &f.steps, f.port, f.health.as_deref());
+        toml.push_str("watch = [\"**\"]\n");
+        why.push(format!("{name}: {}", f.why.join(", ")));
+        names.push(name);
+    }
+    (toml, format!("{} apps in one repo, a service each: {}", names.len(), why.join("; ")))
+}
+
+/// A service's image, run, port and health lines.
+fn keys(toml: &mut String, image: &str, steps: &[String], port: u16, health: Option<&str>) {
+    toml.push_str(&format!("image = {}\nrun = {}\nport = {port}\n", quote(image), quote(&steps.join(" && "))));
+    if let Some(h) = health {
+        toml.push_str(&format!("health = {}\n", quote(h)));
+    }
+}
+
+/// What `plan` (of the app at `root`, or the repo's root) runs as.
+fn fields(plan: &apps_build::Plan, root: Option<&str>) -> Result<Fields, String> {
+    let root = root.map(str::to_string);
+    let what = what(plan);
     if plan.provider == Provider::Dockerfile {
         return Err(format!(
             "it builds from its own Dockerfile{}, which [preview] doesn't build (it runs an image): a roll apps service does, and becomes each preview's service",
@@ -122,9 +196,6 @@ pub fn section(tree: &dyn Tree) -> Result<(String, String), String> {
     };
     why.push(format!("built and started in {image}"));
     let mut steps: Vec<String> = Vec::new();
-    if let Some(r) = &root {
-        steps.push(format!("cd {r}"));
-    }
     if install.as_deref().is_some_and(|i| i.starts_with("pnpm ") || i.starts_with("yarn ")) {
         steps.push("corepack enable".into());
     }
@@ -138,18 +209,7 @@ pub fn section(tree: &dyn Tree) -> Result<(String, String), String> {
     if !plan.variables.is_empty() {
         why.push(format!("it expects {} (the project's preview variables)", plan.variables.join(", ")));
     }
-    let mut toml = String::from("[preview]\n");
-    let line = |toml: &mut String, k: &str, v: &str| toml.push_str(&format!("{k} = {}\n", quote(v)));
-    line(&mut toml, "image", &image);
-    line(&mut toml, "run", &steps.join(" && "));
-    toml.push_str(&format!("port = {}\n", plan.port));
-    if let Some(h) = &plan.suggest.health_path {
-        line(&mut toml, "health", h);
-    }
-    if let Some(r) = &root {
-        toml.push_str(&format!("watch = [{}]\n", quote(&format!("{r}/**"))));
-    }
-    Ok((toml, why.join("; ")))
+    Ok(Fields { image, steps, port: plan.port, health: plan.suggest.health_path.clone(), why })
 }
 
 /// What apps-build found, said for a person: "a Next.js app (node)".

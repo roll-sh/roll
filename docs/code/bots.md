@@ -185,7 +185,7 @@ CREATE TABLE bot_memory (
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   edited_by  TEXT,                           -- last person to edit it, if any
-  untrusted  INTEGER NOT NULL DEFAULT 0,     -- 1 when a turn wrote it while it held untrusted text (§7.8)
+  untrusted  INTEGER NOT NULL DEFAULT 0,     -- 1 when a turn wrote it while it held untrusted text, or a token added it (§7.8)
   confirmed_by TEXT                          -- the admin who confirmed it, if any
 );
 
@@ -196,7 +196,7 @@ CREATE TABLE bot_sessions (
   bot_id        TEXT NOT NULL,
   subject_kind  TEXT NOT NULL,               -- change | work | chat
   subject_id    TEXT NOT NULL,               -- chg_… | wrk_… | own_… (a chat's person, or a bot that asks)
-  repo_id       TEXT,                        -- a chat's: the repo its next turn runs in, chosen again each turn
+  repo_id       TEXT,                        -- a chat's: the repo its next turn runs in, chosen again each turn; NULL: none
   open          INTEGER NOT NULL DEFAULT 1,
   ended         TEXT,                        -- done | stopped | failed | closed (subject closed)
   tracking      TEXT,                        -- the tracking comment's id, on a change or an issue
@@ -411,8 +411,9 @@ closed), a person stops it, or it fails three turns running. A new mention on a 
 subject's bot opens a new session.
 
 **A chat** is the exception, like a direct message: one per (bot, person), and it never ends.
-Stop ends the turn under way and what's queued behind it, never the chat; a failed or refused
-turn doesn't close it, and `session_closed` can't happen to one. Its turns run one at a time, in
+It needs no repo: a bot with access to none still answers, with no checkout (§8.6). Stop ends
+the turn under way and what's queued behind it, never the chat; a failed or refused turn doesn't
+close it, and `session_closed` can't happen to one. Its turns run one at a time, in
 order; a message from its person while their turn runs steers it. Everything else writing into
 someone's chat writes into theirs: a scheduled ask into its maker's (origin `schedule`, so it never
 reads as their own words), ⌘K and Slack or Discord into the asker's (a thread's turns remember it
@@ -1684,7 +1685,7 @@ Use the same wording for OpenAI ("your ChatGPT plan", `codex`), Google and Copil
 | Source | Starts a turn when |
 | --- | --- |
 | A mention, a delegate, a review request, a stop | the author has write access to the repo now, and the bot may act there (§4.1) |
-| A chat | the person may use the bot: its owner's members (org) or its person (personal); it writes only into their own chat, and its turn acts within their rights in the repo it runs in |
+| A chat | the person may use the bot: its owner's members (org) or its person (personal); it writes only into their own chat, and its turn acts within their rights, in the repo it runs in if it has one |
 | Another bot or an app | it's in the target's `allow` list, and the target's owner allowed it |
 | A check, a land, a schedule, a webhook | the bot is set up for it: `fix_checks`, an automation the owner made |
 | Slack / Discord | only the install's members, as the roll account they linked their chat identity to, through the API (`Code::as_person`, docs/code/chatops.md "Asking a bot") |
@@ -1782,7 +1783,7 @@ Owner admins read it at Bot → Audit and Settings → Bots → Audit.
 | Layer | Who writes | Where | Loads when |
 | --- | --- | --- | --- |
 | Instructions | people who manage the bot; every edit a revision | `bot_instructions` | every turn (the latest revision) |
-| Memory | the bot (`remember`, for its turn's repo); admins add (owner-wide too), edit, confirm and delete | `bot_memory` | every turn: the owner-wide entries, plus the subject's repo's entries; untrusted ones fenced |
+| Memory | the bot (`remember`, for its turn's repo); admins add (owner-wide too, in their session), edit, confirm and delete | `bot_memory` | every turn: the owner-wide entries, plus the subject's repo's entries; untrusted ones fenced |
 | Repo rules | the repo, on its default branch | `AGENTS.md`, `CLAUDE.md`, `.roll/bots/<handle>.md` at the default branch's head | every turn in that repo |
 
 Every memory entry shows its provenance:
@@ -1811,6 +1812,15 @@ own. So:
   under "your own notes", until an admin confirms it on the bot's Memory page. The `memory.add`
   audit row says which. Notes turns wrote before this are untrusted, and the owner-wide ones
   became their turn's repo's.
+- **Only a person in their session writes a trusted note** (decided 2026-12-14). An admin's token
+  (a scoped or OAuth grant, the operator's too, or an owner token) can be held by an agent that
+  just read an outsider's comment, so a note any token adds is `untrusted`, fenced in turns until
+  an admin confirms it as a turn's is, and is one repo's: `repo` is required (400 for `null`,
+  naming the confirm's `owner_wide` as the way to make it owner-wide). Only an admin's signed-in
+  session (or the operator's own token) adds a trusted or owner-wide note. rolld's gate asks
+  `admin` of a grant for a body with `repo: null`, `write` otherwise; the `memory.add` audit row
+  names the grant (`by: {grant, name}`) or the owner token (`by: {token}`). An agent's token
+  (`agent:<name>`) doesn't manage its owner and adds none.
 
 Each turn records what it loaded in `bot_turns.loaded`:
 
@@ -2045,11 +2055,17 @@ Where the build differs from this design, both here and in `http-api.md`:
   turns (`?before=` its `older`, at most 100), the page's requests and every open one; `fresh`,
   `read_at` and `summary` (`ChatSummary`).
 - A chat's repo is the bot's best one within the asker's rights: the repo it may write first, then
-  by name, chosen again for each turn (a person who lost a repo's access gets the next best, or
-  the turn refused `no_access`).
+  by name, chosen again for each turn (a person who lost a repo's access gets the next best). A
+  chat needs no repo: with none, the bot still answers. Its turn runs like a lead's (no project,
+  no branch, no `rlg_` grant, no agents; `bot.start` with `lead`), with its roll MCP token, and
+  its prompt says it has no repo here: it talks, plans and uses roll's tools within its asker's
+  rights, and names the repo access that would let it do what needs code. It loads owner-wide
+  memory only, reads no repo's files and keeps no note (a turn's note is its repo's). The next
+  turn after it gains a repo picks that repo up, in a new conversation with the recap. A routine
+  with `only_if` and no repo is skipped. `no_repo` is only a change's or an issue's repo gone.
 - A chat's turn goes on in the conversation of the last one that ran (`bot.start` with `thread`):
-  same machine, the thread still in the mirror with the bot's provider and the repo's project, and
-  no fresh start since. Otherwise a new thread, its prompt carrying `chat_recap`: the last 6 ended
+  same machine, the thread still in the mirror with the bot's provider and the repo's project (no
+  checkout, for a turn with no repo), and no fresh start since. Otherwise a new thread, its prompt carrying `chat_recap`: the last 6 ended
   turns since the latest fresh start (done, failed, stopped), each asked side at most 500
   characters and each answer 1,500. A chat's thread is titled "@bot with @person". A new
   conversation in a chat that had one gets a branch of its own (`bot/<handle>/<chat>-<turn>`):
@@ -2428,7 +2444,7 @@ There's no tool for these routes, and each gets a line in `no-tool.txt` saying w
 | --- | --- | --- | --- |
 | §8.1 reads | agents | R | `owner` from the path |
 | bot create, edit, delete, avatar, instructions, memory edit/confirm/delete, access, audit, pause/resume, settings, seats | agents | ADMIN | `owner` |
-| memory add, sessions, messages, stop, report, estop on | agents | W | `owner` |
+| memory add (one repo's; owner-wide, `repo: null`, is ADMIN), sessions, messages, stop, report, estop on | agents | W | `owner` |
 | request answer, undo, `PUT bots/me` | agents | W, `session_only` (naming the inbox, the bot's page, the "You" tab) | `owner` |
 | the pool's reads; sign-ins, accounts (member fields) | agents | R / W | `owner` |
 | `POST/PATCH/DELETE …/bots/pool`, account admin fields | agents | ADMIN | `owner` |

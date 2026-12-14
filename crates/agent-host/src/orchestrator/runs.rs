@@ -10,7 +10,7 @@
 //! holds the queue), and the next message the user sends starts at once and the queue resumes
 //! after it.
 
-use super::{Fail, Host, Live, Res, Rt, handoff, now, suffix};
+use super::{Fail, Host, Live, Res, Rt, attachments, handoff, now, suffix};
 use crate::provider::{ForkAt, ForkFrom, Item, ProviderEvent, SessionConfig, TurnEnd, TurnInput};
 use agent_proto::*;
 use std::collections::{HashMap, HashSet};
@@ -36,6 +36,7 @@ pub(crate) enum StartedBy {
 /// The live part of the active run.
 pub(crate) struct Active {
     pub(crate) run: Run,
+    files: attachments::Files,
     nodes: HashMap<NodeId, Node>,
     /// Provider item id → node.
     items: HashMap<String, NodeId>,
@@ -69,6 +70,7 @@ impl Active {
     fn new(run: Run, thread_usage_before: Usage) -> Active {
         Active {
             run,
+            files: attachments::Files::default(),
             nodes: HashMap::new(),
             items: HashMap::new(),
             requests: HashMap::new(),
@@ -229,6 +231,7 @@ impl Host {
     }
 
     fn enqueue(&self, rt: &mut Rt, input: TurnInput) -> Res<Reply> {
+        attachments::check_queue(rt.thread.queued.iter().flat_map(|m| &m.attachments).chain(&input.attachments))?;
         let message = QueuedMessage { id: format!("msg_{}", suffix()), text: input.text, attachments: input.attachments, at: now(), delivers: Vec::new() };
         let id = message.id.clone();
         rt.thread.queued.push(message);
@@ -248,13 +251,15 @@ impl Host {
         Ok(Reply::Ok)
     }
 
-    /// T3's `queued-run.edit`: new text, and new images when `attachments` is set.
+    /// T3's `queued-run.edit`: new text, and new files when `attachments` is set.
     pub(crate) async fn message_edit(&self, thread: &ThreadId, message: &str, text: String, attachments: Option<Vec<Attachment>>) -> Res<Reply> {
         let mut rt = self.lock(thread).await?;
         let i = Self::queued_at(&rt, message)?;
+        if let Some(files) = &attachments {
+            attachments::check_queue(rt.thread.queued.iter().filter(|m| m.id != message).flat_map(|m| &m.attachments).chain(files))?;
+        }
         let queued = &mut rt.thread.queued[i];
-        let images = attachments.as_ref().unwrap_or(&queued.attachments);
-        if text.trim().is_empty() && images.is_empty() {
+        if text.trim().is_empty() && attachments.as_ref().unwrap_or(&queued.attachments).is_empty() {
             return Err(Fail::Invalid("the message is empty; remove it from the queue instead".into()));
         }
         queued.text = text;
@@ -397,11 +402,10 @@ impl Host {
                 rt.active.as_mut().expect("started above").compacting = true;
                 return session.compact().await.map_err(|e| Fail::Provider(format!("{e:#}")));
             }
-            let text = handoff::prepend(handoff, &input.text);
-            live.session
-                .send(TurnInput { text, attachments: input.attachments })
-                .await
-                .map_err(|e| Fail::Provider(format!("{e:#}")))
+            let active = rt.active.as_mut().expect("started above");
+            let mut input = active.files.prepare(self, live, input).await?;
+            input.text = handoff::prepend(handoff, input.text);
+            live.session.send(input).await.map_err(|e| Fail::Provider(format!("{e:#}")))
         }
         .await;
         if let Err(fail) = sent {
@@ -1162,11 +1166,12 @@ impl Host {
     }
 
     async fn steer(&self, rt: &mut Rt, input: TurnInput) -> Res<()> {
+        let text = attachments::with_names(&input.text, &input.attachments).into_owned();
         if rt.active.as_ref().is_some_and(|a| a.parked) {
             // Nothing is running to steer: the input goes on with the run, withdrawing what it
             // waited on.
             let active = rt.active.as_mut().expect("checked");
-            active.run.steers.push(input.text.clone());
+            active.run.steers.push(text);
             active.run.steered_at.push(now());
             return self.resume_parked(rt, Vec::new(), input).await;
         }
@@ -1176,7 +1181,8 @@ impl Host {
         let session = live.session.clone();
         let native = live.capabilities.steer;
         let active = rt.active.as_mut().expect("steer needs an active run");
-        active.run.steers.push(input.text.clone());
+        let input = active.files.prepare(self, live, input).await?;
+        active.run.steers.push(text);
         active.run.steered_at.push(now());
         let run = Entity::Run(active.run.clone());
         self.put(vec![run])?;
@@ -1342,13 +1348,15 @@ impl Host {
             self.ensure_session(rt).await?;
             let provider = rt.thread.provider.0.clone();
             let fresh = rt.private.seen.get(&provider).is_none_or(|seen| *seen < ordinal);
-            let input = if fresh {
-                let text = handoff::prepend(self.handoff_for(rt)?, &format!("{prompt}\n\n{}", input.text));
-                TurnInput { text, attachments: [attachments, input.attachments].concat() }
+            let (input, handoff) = if fresh {
+                (attachments::join(prompt, attachments, input), self.handoff_for(rt)?)
             } else {
-                input
+                (input, None)
             };
             let live = rt.live.as_ref().expect("ensure_session started one");
+            let active = rt.active.as_mut().expect("resuming the parked run");
+            let mut input = active.files.prepare(self, live, input).await?;
+            input.text = handoff::prepend(handoff, input.text);
             live.session.send(input).await.map_err(|e| Fail::Provider(format!("{e:#}")))
         }
         .await;

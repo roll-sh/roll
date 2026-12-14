@@ -347,7 +347,8 @@
       {
         "name": "trace.png",
         "mime": "image/png",
-        "data": "iVBORw0KGgo="
+        "data": "iVBORw0KGgo=",
+        "text_offset": 15
       }
     ],
     "steers": [

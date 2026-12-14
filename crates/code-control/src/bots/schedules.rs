@@ -427,7 +427,7 @@ impl Code {
         };
         // Its check before the model (a firing's, not a Run now's): nothing to do is no turn.
         if !key.contains(":now:")
-            && let Some(why) = self.nothing_to_do(&s, &repo)?
+            && let Some(why) = self.nothing_to_do(&s, repo.as_ref())?
         {
             // A one-off has had its one firing: it turns itself off, saying why it asked nothing.
             self.db.sql().write(|c| -> code_sql::Result<()> {
@@ -467,7 +467,11 @@ impl Code {
     }
 
     /// A routine's check before the model (`only_if`): why there's nothing to do, or `None` to ask.
-    fn nothing_to_do(&self, s: &Row, repo: &crate::model::RepoRow) -> Result<Option<String>> {
+    /// Both checks read the chat's repo: with none, there's nothing to check.
+    fn nothing_to_do(&self, s: &Row, repo: Option<&crate::model::RepoRow>) -> Result<Option<String>> {
+        let Some(repo) = repo else {
+            return Ok(s.only_if.is_some().then(|| "Skipped: the bot has no repo to check.".to_string()));
+        };
         match s.only_if.as_deref() {
             Some("default_branch_moved") => {
                 let head = self.head(repo)?.map(|h| h.to_string()).unwrap_or_default();
