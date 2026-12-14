@@ -1080,6 +1080,12 @@ GET   /v1/code/repos/{owner}/{repo}/search?q=&regex=&case=&path=&limit=&rev= →
       `rev` (a branch, change head, changeset or commit; 404 unknown) searches that revision: files that differ
       from the default head are searched at `rev` (deleted ones drop out), the index answers for the rest.
       Matches are sorted by path, then line.
+GET   /v1/code/repos/{owner}/{repo}/symbols/{name} →
+      {name, head: string | null /* the indexed head (default branch) */, definitions: [{name, path, line, kind}],
+       references: [{path, count, lines: number[] /* its first few */}], definitions_truncated, references_truncated}
+      where `name` is defined (50 at most, by path) and the files that use it (100 at most, most uses first), from
+      the index of the default branch (as code search); 400 for an empty name, one with spaces or over 200
+      characters; 422 without the index; 503 while it's first built.
 GET   /v1/code/pricing → {currency, hosted: {standard: {per_file, min_per_review}, deep: {multiplier}, max: {multiplier}, chat},
       byok: {standard, deep, max, chat}, public_repos: {free_standard_reviews_per_month},
       human_monthly_cap: {standard, note}, spending_caps: {on_cap: string[]}, competitors: [...]}      public

@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 const MCP: &str = "/v1/code/mcp";
 
 /// The tools docs/code/mcp.md lists.
-const TOOLS: [&str; 116] = [
-    "list_repos", "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "create_change", "revise_change", "land", "get_change",
+const TOOLS: [&str; 117] = [
+    "list_repos", "search", "fetch", "search_code", "find_symbol", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "create_change", "revise_change", "land", "get_change",
     "list_changes", "claim_work", "heartbeat_work", "release_work", "complete_work", "list_work", "create_work", "comment", "review", "queue_status",
     "request_ai_review", "list_agent_machines", "list_agent_threads", "create_agent_thread", "send_agent_message", "respond_agent_request",
     "interrupt_agent_thread", "publish_agent_thread", "create_agent_project", "claim_agent_work", "list_agent_automations", "save_agent_automation",
@@ -36,8 +36,8 @@ const TOOLS: [&str; 116] = [
 /// `bot_tools_map_onto_their_routes`).
 const AGENT_TOOLS: usize = 47;
 /// The ones that only read (`readOnlyHint`).
-const READ_ONLY: [&str; 46] = [
-    "list_repos", "search", "fetch", "search_code", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "get_change", "list_changes", "list_work", "queue_status", "list_refs",
+const READ_ONLY: [&str; 47] = [
+    "list_repos", "search", "fetch", "search_code", "find_symbol", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "get_change", "list_changes", "list_work", "queue_status", "list_refs",
     "get_commit_statuses", "get_work", "get_ai_review_pricing", "get_review_usage", "list_ai_reviews", "get_reviewer", "get_review_rules",
     "list_review_learnings", "get_repo_audit", "get_agent_automation_catalog", "list_agent_sandboxes", "get_agent_sandbox_usage",
     "list_agent_machines", "list_agent_threads", "list_agent_automations", "list_agent_automation_runs", "get_agent_automation_run",
@@ -1010,6 +1010,7 @@ async fn tool_argument_errors() {
     // Each tool with valid arguments for everything but its repo.
     let repo_tools: Vec<(&str, Value)> = vec![
         ("search_code", json!({ "query": "a" })),
+        ("find_symbol", json!({ "name": "a" })),
         ("read_file", json!({ "path": "a.txt" })),
         ("list_tree", json!({})),
         ("log", json!({})),
@@ -1200,6 +1201,7 @@ async fn every_tool_is_authorized_like_its_route() {
             // (tool, its arguments, its route, whether it only reads)
             let cases: Vec<(&str, Value, Route, bool)> = vec![
                 ("search_code", json!({ "repo": f.repo, "query": "a" }), get(format!("{p}/search?q=a")), true),
+                ("find_symbol", json!({ "repo": f.repo, "name": "a" }), get(format!("{p}/symbols/a")), true),
                 ("read_file", json!({ "repo": f.repo, "path": "a.txt", "rev": "main" }), get(format!("{p}/blob/main/a.txt")), true),
                 ("list_tree", json!({ "repo": f.repo, "rev": "main" }), get(format!("{p}/tree/main/")), true),
                 ("log", json!({ "repo": f.repo }), get(format!("{p}/log?limit=30")), true),
@@ -1864,6 +1866,7 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         ("make_routine", "the routine as made"),
         ("change_routine", "the routine as changed"),
         ("remove_routine", "nothing"),
+        ("find_symbol", "names, paths and line numbers from the default branch's index, where code from outside is only what a writer landed"),
     ];
     let mut tools: Vec<&str> = code_control::mcp::ROUTES.iter().map(|r| r.0).collect();
     tools.dedup();
