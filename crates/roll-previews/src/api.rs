@@ -255,12 +255,17 @@ impl IntoResponse for Error {
 /// author may be written with either. Read for sure: an error refuses.
 async fn aliases_of(e: &Arc<Engine>, who: Option<&roll_auth::SignedIn>) -> crate::Result<Vec<String>> {
     let Some(u) = who else { return Ok(Vec::new()) };
-    let (handle, user) = (u.handle.clone(), u.user.clone());
+    names_of(e, u.user.clone(), Some(u.handle.clone())).await
+}
+
+/// Every name person `user` (`usr_…`) goes by: `handle` when known, and what roll's accounts say
+/// (their handle, their linked GitHub logins). Read for sure: an error refuses.
+async fn names_of(e: &Arc<Engine>, user: String, handle: Option<String>) -> crate::Result<Vec<String>> {
     let others = match e.visitors.get().cloned() {
         Some(v) => tokio::task::spawn_blocking(move || v.names_of(&user)).await.map_err(|err| Error::Internal(err.to_string()))?.map_err(|err| Error::Internal(format!("reading who you are on GitHub: {err}")))?,
         None => Vec::new(),
     };
-    Ok(std::iter::once(handle).chain(others).collect())
+    Ok(handle.into_iter().chain(others).collect())
 }
 
 /// Run `f` off the async runtime: the store blocks on its database.
@@ -287,6 +292,8 @@ struct ListQuery {
     /// Only previews with open notes (`open`), or with open notes nobody has answered
     /// (`unanswered`).
     notes: Option<String>,
+    /// `me`: only the previews of the caller's own changes (their author, or who made one by hand).
+    by: Option<String>,
 }
 
 /// Which notes a `notes=`/`state=` filter keeps: `Some(true)` only unanswered ones.
@@ -299,9 +306,30 @@ fn notes_filter(s: Option<&str>) -> crate::Result<Option<bool>> {
     }
 }
 
-async fn list(AxState(e): S, axum::Extension(visible): axum::Extension<Visible>, Query(q): Query<ListQuery>) -> crate::Result<Json<Vec<Preview>>> {
+async fn list(
+    AxState(e): S,
+    axum::Extension(visible): axum::Extension<Visible>,
+    who: Option<axum::Extension<roll_auth::SignedIn>>,
+    grant: Option<axum::Extension<roll_auth::Grant>>,
+    Query(q): Query<ListQuery>,
+) -> crate::Result<Json<Vec<Preview>>> {
     let state = q.state.as_deref().map(State::parse).transpose()?;
     let with_notes = notes_filter(q.notes.as_deref())?;
+    // `by=me`: every name the caller goes by, the person signed in or behind their token. A
+    // person's token sees only the projects its person is on, as their session does.
+    let (mine, visible) = match q.by.as_deref() {
+        None => (None, visible),
+        Some("me") => match (who, grant.and_then(|axum::Extension(g)| g.user)) {
+            (Some(axum::Extension(u)), _) => (Some(names_of(&e, u.user, Some(u.handle)).await?), visible),
+            (None, Some(user)) => {
+                let user = user.to_string();
+                let names = names_of(&e, user.clone(), None).await?;
+                (Some(names), Visible(Some(blocking(e.clone(), move |e| e.projects_of(&user)).await?)))
+            }
+            (None, None) => return Err(Error::BadRequest("by=me lists a person's own previews: the operator has none".into())),
+        },
+        Some(other) => return Err(Error::BadRequest(format!("by is me, not {other}"))),
+    };
     let rows = blocking(e.clone(), move |e| {
         if let Some(p) = &q.project {
             if !visible.sees(p) {
@@ -313,6 +341,10 @@ async fn list(AxState(e): S, axum::Extension(visible): axum::Extension<Visible>,
         Ok(rows.into_iter().filter(|r| visible.sees(&r.project_id) && state.is_none_or(|s| r.state == s)).collect::<Vec<_>>())
     })
     .await?;
+    let rows = match mine {
+        Some(names) => e.authored_by(rows, &names).await?,
+        None => rows,
+    };
     // Every row's open notes, counted in one read of them all (never one per row). One being
     // deleted counts none, as the project's notes list none of its.
     let open = e.open_notes_in(rows.iter().filter(|r| r.desired != crate::Desired::Deleted)).await.map_err(|err| Error::Internal(format!("{err:#}")))?;
