@@ -607,12 +607,14 @@ pub async fn create(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let n2 = name.clone();
     let scripts = ctx.cluster.scripts.clone();
     let (auth, aliases) = authorized_aliases(ctx, &mut req.aliases)?;
+    let guard = crate::xpack::security::RuntimeGuard::of(ctx);
     let warnings = ctx
         .cluster
         .update(move |st| {
             auth.check_new(st, &n2, &aliases)?;
             let w = create_index(st, &provided, &n2, req, now)?;
             if let Some(idx) = st.metadata.indices.get(&n2).cloned() {
+                guard.check_new(&idx)?;
                 crate::search::runtime::check_mapping_scripts(&scripts, st, &idx.mapping)?;
             }
             Ok(w)
@@ -801,7 +803,7 @@ pub async fn put_mapping(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let exprs = index_expressions(ctx);
     let opts = ctx.indices_options(IndicesOptions { allow_no_indices: false, ..IndicesOptions::STRICT_EXPAND })?;
     crate::xpack::security::check_index_change(ctx, &exprs, &opts)?;
-    crate::xpack::security::check_mapping_change(ctx, &exprs, &opts, &body)?;
+    let guard = crate::xpack::security::RuntimeGuard::of(ctx);
     let write_only = ctx.bool_param("write_index_only", false)?;
     let now = ctx.now_ms;
     let warnings = ctx
@@ -825,6 +827,7 @@ pub async fn put_mapping(ctx: &Ctx<'_>) -> EsResult<Reply> {
             for idx in &indices {
                 let mctx = idx.mapping_ctx();
                 let merged = mapping::for_update(&idx.mapping, &body, &mctx)?;
+                guard.check_update(ctx.cluster, st, idx, &merged, &body)?;
                 if merged.runtime != idx.mapping.runtime {
                     crate::search::runtime::check_mapping_scripts(&ctx.cluster.scripts, st, &merged)?;
                 }

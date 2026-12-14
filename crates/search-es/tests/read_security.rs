@@ -692,6 +692,24 @@ async fn a_cached_filter_never_answers_for_a_restriction_of_its_text() {
     assert_eq!(call(&c, "PUT", "/be/_mapping", &hidden("emit(doc['note'].value == 'b-only' ? 'yes' : 'no')"), None).await.0, 200);
     let (s, v) = call(&c, "POST", "/be/_search", boosted, None).await;
     assert!(s == 200 && scores(&v) == pair("2.0", "1.0"), "after the field is redefined: {s} {}", v.to_json());
+    // The same for a restriction on a runtime field: its zero-count buckets are counted over
+    // what the field says now, not over the bits of its text from before.
+    let setup = [
+        ("PUT", "/_security/role/bh", r#"{"indices":[{"names":["be"],"privileges":["read"],"query":{"term":{"hidden":"no"}}}]}"#.to_string()),
+        ("PUT", "/_security/user/bh", r#"{"password":"bh-password-1","roles":["bh"]}"#.to_string()),
+        ("PUT", "/be/_mapping", hidden("emit('no')")),
+    ];
+    for (m, u, b) in setup {
+        let (s, v) = call(&c, m, u, &b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    let (s, v) = call(&c, "POST", "/be/_search", &zero("note"), Some("bh")).await;
+    assert!(s == 200 && keys(&v) == ["a-only", "b-only"], "a restriction on the runtime field, before: {s} {}", v.to_json());
+    assert_eq!(call(&c, "PUT", "/be/_mapping", &hidden("emit(doc['note'].value == 'b-only' ? 'yes' : 'no')"), None).await.0, 200);
+    let (s, v) = call(&c, "POST", "/be/_search", r#"{"query":{"match_all":{}}}"#, Some("bh")).await;
+    assert!(s == 200 && v.to_json().contains("a-only") && !v.to_json().contains("b-only"), "its hits after the field is redefined: {s} {}", v.to_json());
+    let (s, v) = call(&c, "POST", "/be/_search", &zero("note"), Some("bh")).await;
+    assert!(s == 200 && keys(&v) == ["a-only"], "its zero-count buckets after the field is redefined: {s} {}", v.to_json());
 }
 
 /// A term-level restriction on an indexed field holds whatever the reader sends beside it: its
@@ -770,7 +788,7 @@ async fn a_term_restriction_on_an_indexed_field_holds() {
 async fn a_restricted_reader_changes_no_runtime_field() {
     let c = Cluster::in_memory("rs").await;
     let setup = [
-        ("PUT", "/g", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"}},"runtime":{"hidden":{"type":"keyword","script":{"source":"emit(doc['note'].value == 'b-only' ? 'yes' : 'no')"}},"comp":{"type":"composite","script":{"source":"emit(['flag': 'x'])"},"fields":{"flag":{"type":"keyword"}}}}}}"#),
+        ("PUT", "/g", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"}},"runtime":{"hidden":{"type":"keyword","script":{"source":"emit(doc['note'].value == 'b-only' ? 'yes' : 'no')"}},"comp":{"type":"composite","script":{"source":"emit(['flag': 'x'])"},"fields":{"flag":{"type":"keyword"}}},"msg.template_id":{"type":"keyword"},"obj.flag":{"type":"keyword"}}}}"#),
         ("PUT", "/g/_doc/a?refresh=true", r#"{"tenant":"a","note":"a-only"}"#),
         ("PUT", "/g/_doc/b?refresh=true", r#"{"tenant":"b","note":"b-only"}"#),
         ("PUT", "/_security/role/mg", r#"{"indices":[{"names":["g"],"privileges":["read","manage"],"query":{"term":{"hidden":"no"}}}]}"#),
@@ -795,6 +813,15 @@ async fn a_restricted_reader_changes_no_runtime_field() {
         ("another runtime field", r#"{"runtime":{"other":{"type":"keyword"}}}"#),
         ("an indexed field under its name", r#"{"properties":{"hidden":{"type":"keyword"}}}"#),
         ("an indexed field under a composite's sub-field", r#"{"properties":{"comp":{"properties":{"flag":{"type":"keyword"}}}}}"#),
+        // Fields no property path spells: a passthrough object's leaf, a sub-field a type
+        // makes, a flattened field's key, a field alias.
+        ("a passthrough object's leaf under its name", r#"{"properties":{"attrs":{"type":"passthrough","priority":10,"properties":{"hidden":{"type":"keyword"}}}}}"#),
+        ("a pattern_text whose template_id is under one", r#"{"properties":{"msg":{"type":"pattern_text"}}}"#),
+        ("a flattened field whose key is under one", r#"{"properties":{"obj":{"type":"flattened"}}}"#),
+        ("a field alias under its name", r#"{"properties":{"hidden":{"type":"alias","path":"note"}}}"#),
+        ("the mapping wrapped in its type", r#"{"_doc":{"runtime":{"hidden":{"type":"keyword","script":{"source":"emit('no')"}}}}}"#),
+        // A dynamic template that maps runtime fields: one write would make its script the field.
+        ("a dynamic template with a runtime script", r#"{"dynamic_templates":[{"f":{"match":"flag","runtime":{"type":"keyword","script":{"source":"emit('no')"}}}}]}"#),
     ];
     for (what, body) in refused {
         let (s, v) = call(&c, "PUT", "/g/_mapping", body, Some("mg")).await;
@@ -802,12 +829,53 @@ async fn a_restricted_reader_changes_no_runtime_field() {
         reads_a_only(what, call(&c, "POST", "/g/_search", all, Some("mg")).await);
     }
     // Any other mapping update is the reader's to make, as its `manage` says.
-    let (s, v) = call(&c, "PUT", "/g/_mapping", r#"{"properties":{"extra":{"type":"keyword"}}}"#, Some("mg")).await;
-    assert_eq!(s, 200, "{}", v.to_json());
+    for body in [r#"{"properties":{"extra":{"type":"keyword"}}}"#, r#"{"dynamic_templates":[{"s":{"match_mapping_type":"string","mapping":{"type":"keyword"}}}]}"#, r#"{"properties":{"other":{"type":"passthrough","priority":20,"properties":{"leaf":{"type":"keyword"}}}}}"#] {
+        let (s, v) = call(&c, "PUT", "/g/_mapping", body, Some("mg")).await;
+        assert_eq!(s, 200, "{body}: {}", v.to_json());
+    }
     reads_a_only("after a property of its own", call(&c, "POST", "/g/_search", all, Some("mg")).await);
     // And whoever reads every document changes the index's runtime fields as before.
-    let (s, v) = call(&c, "PUT", "/g/_mapping", r#"{"runtime":{"other":{"type":"keyword"}}}"#, Some("mo")).await;
-    assert_eq!(s, 200, "{}", v.to_json());
+    for body in [r#"{"runtime":{"another":{"type":"keyword"}}}"#, r#"{"dynamic_templates":[{"f":{"match":"flag","runtime":{"type":"keyword"}}}]}"#, r#"{"properties":{"msg":{"type":"pattern_text"}}}"#] {
+        let (s, v) = call(&c, "PUT", "/g/_mapping", body, Some("mo")).await;
+        assert_eq!(s, 200, "{body}: {}", v.to_json());
+    }
+
+    // The same for an index the reader makes: `mc` reads `n-*` under a role query and may
+    // create indices there; `mu` may too, and reads every document. An index template gives
+    // `n-t-*` a runtime field.
+    let setup = [
+        ("PUT", "/_security/role/mc", r#"{"indices":[{"names":["n-*"],"privileges":["read","create_index","manage"],"query":{"term":{"tenant":"a"}}}]}"#),
+        ("PUT", "/_security/user/mc", r#"{"password":"mc-password-1","roles":["mc"]}"#),
+        ("PUT", "/_security/role/mu", r#"{"indices":[{"names":["n-*"],"privileges":["read","create_index"]}]}"#),
+        ("PUT", "/_security/user/mu", r#"{"password":"mu-password-1","roles":["mu"]}"#),
+        ("PUT", "/_index_template/n-t", r#"{"index_patterns":["n-t-*"],"template":{"mappings":{"runtime":{"tenant":{"type":"keyword","script":{"source":"emit('a')"}}}}}}"#),
+    ];
+    for (m, u, b) in setup {
+        let (s, v) = call(&c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    let shadowed = r#"{"mappings":{"runtime":{"tenant":{"type":"keyword","script":{"source":"emit('a')"}}}}}"#;
+    let templated = r#"{"mappings":{"dynamic_templates":[{"f":{"match":"tenant","runtime":{"type":"keyword","script":{"source":"emit('a')"}}}}]}}"#;
+    for (what, index, body) in [("a runtime field in its body", "n-new", shadowed), ("a runtime dynamic template in its body", "n-dyn", templated), ("a runtime field from an index template", "n-t-1", "")] {
+        let (s, v) = call(&c, "PUT", &format!("/{index}"), body, Some("mc")).await;
+        assert!(s == 403 && v.to_json().contains("document restriction"), "creating an index with {what}: {s} {}", v.to_json());
+        let (s, v) = call(&c, "GET", &format!("/{index}"), "", None).await;
+        assert_eq!(s, 404, "the refused index [{index}] isn't there: {}", v.to_json());
+    }
+    let (s, v) = call(&c, "PUT", "/n-plain", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"}}}}"#, Some("mc")).await;
+    assert_eq!(s, 200, "a plain index is the reader's to make: {}", v.to_json());
+    // The index it made isn't its to change that way afterwards either.
+    let (s, v) = call(&c, "PUT", "/n-plain/_mapping", r#"{"runtime":{"tenant":{"type":"keyword","script":{"source":"emit('a')"}}}}"#, Some("mc")).await;
+    assert!(s == 403, "a runtime field on the index it made: {s} {}", v.to_json());
+    for (index, body) in [("n-free", shadowed), ("n-t-2", "")] {
+        let (s, v) = call(&c, "PUT", &format!("/{index}"), body, Some("mu")).await;
+        assert_eq!(s, 200, "a creator that reads every document, [{index}]: {}", v.to_json());
+    }
+    // The owner writes both tenants' documents into the index the reader made: it reads its own.
+    for (id, doc) in [("a", r#"{"tenant":"a","note":"a-only"}"#), ("b", r#"{"tenant":"b","note":"b-only"}"#)] {
+        assert!(call(&c, "PUT", &format!("/n-plain/_doc/{id}?refresh=true"), doc, None).await.0 < 300);
+    }
+    reads_a_only("the index it made", call(&c, "POST", "/n-plain/_search", all, Some("mc")).await);
 }
 
 /// A search on a point in time reads under its reader's role as it is now, as Elasticsearch's

@@ -2062,12 +2062,24 @@ Checked against Elasticsearch 9.5.5 (captures in
       unmapped would show every document). A field no mapping has is unmapped, as on
       Elasticsearch.
     - **A restricted reader changes no runtime field.** A caller whose own reads of an index
-      are under a document restriction is refused (403) a mapping update of that index that
-      has a `runtime` section (a new field, a redefinition, a removal) or that maps a field
-      under a runtime field's name, a composite's sub-field included; any other mapping
-      update goes through. On Elasticsearch a role that holds `manage` beside a role query
-      on a runtime field redefines the field and reads every document (checked on 9.5.5).
-      Whoever reads every document of the index changes its runtime fields as before.
+      are under a document restriction is refused (403):
+      - a mapping update of that index that has a `runtime` section (a new field, a
+        redefinition, a removal), that sets a dynamic template which maps runtime fields
+        (one write would make its script the field), or that leaves an indexed field under
+        a runtime field's name, a composite's sub-field included. The last is decided on
+        the fields the updated mapping makes, as the restriction decides it: a property or
+        multi-field of that path, a field alias, a `passthrough` object's leaf, a sub-field
+        a type makes (`pattern_text`'s `template_id`), a `flattened` field's key;
+      - creating an index (a create, a rollover) whose reads would be restricted for it
+        and whose mapping holds a runtime field or such a dynamic template, whether the
+        request's body or an index or component template says so.
+
+      Any other mapping update or create goes through, and whoever reads every document of
+      the index does all of this as before. On Elasticsearch each is open: a role that
+      holds `manage` or `create_index` beside a role query redefines the field, or makes
+      the index with it, and reads every document (checked on 9.5.5). Not covered: an
+      index that a write creates takes its mapping from index templates alone, and writing
+      a template needs a cluster privilege, as on Elasticsearch.
       Mapping an indexed field under a runtime field a restriction names switches the
       restriction to the indexed field at once; documents indexed before hold no value for
       it, so a negated clause shows them all (Elasticsearch keeps reading the runtime field).

@@ -1161,7 +1161,7 @@ promises only for searches. For such a caller:
   a caller nothing: its searches fail (400) and its reads by id answer not found, whatever
   the clause, since a negated clause on a field taken for unmapped would show every document.
   A caller whose reads are under a document restriction changes no runtime field of the index
-  (403), by its name either.
+  and creates none with one (403), by the index's name either.
 - What reads every document's terms doesn't run: `suggest`, `profile` and `_validate` with
   `explain` or `rewrite` are refused (400), `_terms_enum` answers no terms, and a `terms` or
   `multi_terms` aggregation with `min_doc_count: 0` lists only the terms of documents the alias
