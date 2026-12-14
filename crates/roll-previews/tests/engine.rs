@@ -2754,7 +2754,7 @@ async fn a_failed_preview_mails_its_changes_author_once_a_head() {
 }
 
 /// A person's own `preview_mail` (on unless they turn it off, `PUT /v1/previews/mail/me`): off,
-/// a failed preview's mail queued before it doesn't go; back on, the next push's does, and its
+/// a failed preview's mail doesn't go and isn't kept; back on, the next push's does, and its
 /// one-click link turns that mail off and nothing else.
 #[tokio::test]
 async fn preview_mail_off_sends_nothing() {
@@ -2774,9 +2774,11 @@ async fn preview_mail_off_sends_nothing() {
         (v["note_mail"].as_str().unwrap().to_string(), v["preview_mail"].as_bool().unwrap())
     };
     assert_eq!(mine().await, ("all".to_string(), true), "on until they say otherwise");
+    assert_eq!(call("PUT", "/v1/previews/mail/me", r#"{"preview_mail":false}"#, true).await.unwrap().status(), 200);
+    // The pass fails the preview and sends what's due.
     e.engine.pass().await.unwrap();
     let p = e.engine.store.row_by_change("chg_f").unwrap().unwrap();
-    assert_eq!(call("PUT", "/v1/previews/mail/me", r#"{"preview_mail":false}"#, true).await.unwrap().status(), 200);
+    assert_eq!(p.state, State::Failed);
     e.engine.tend_tells().await;
     assert!(mailbox.0.lock().is_empty(), "off when it went");
     assert!(e.engine.store.pending_tells(&p.id).unwrap().is_empty(), "and not kept for later");
