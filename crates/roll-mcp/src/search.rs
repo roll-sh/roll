@@ -790,7 +790,7 @@ mod finds {
         use serde_json::{Value, json};
         let all: Vec<Value> = crate::tools::all().iter().map(crate::tools::Tool::definition).collect();
         let names: Vec<String> = all.iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
-        let read = |tools: &[Value], name: &str, args: Value| super::find(tools, false, &json!({ "workflow": name, "arguments": args }));
+        let read = |tools: &[Value], name: &str, args: Value| super::find(tools, &[], false, &json!({ "workflow": name, "arguments": args }));
         let wrong: Vec<String> = [
             ("deploy my app and check it's healthy", "ship_a_service"),
             ("my app returns 500 errors", "debug_failing_service"),
