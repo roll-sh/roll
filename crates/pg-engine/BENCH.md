@@ -11239,6 +11239,85 @@ ways within 0.25%. So are the 22 (format 5 57.627 / 57.628 G and 57.654 / 57.632
 switch off, the TPC-H-data reads (range -0.07 / +0.10% and -0.22 / -0.00%; point +0.22% in pair 1,
 pair 2's -22% under 3.4 cores of foreign load).
 
+## Numerics sized from their stored parts, cand/a356-25 (2026-12-14, agent 356)
+
+HANDOFF "Numerics sized from their stored parts: ANALYZE, VACUUM's measure, index builds and stored
+INSERTs". Plain dist on `7be0a48a04`: **h31** that head, **r63** the candidate (`fa59195885`). Earlier
+forms r58 (`2047e8f3e0`), r59 (`914c703747`), r60 (`aea4216f05`), r61 (`24f118d655`), r62
+(`0e5f6db36d`); the A/A h31aa (`cb4cf0df89`, not for landing).
+
+**ANALYZE and the load** (TPC-H SF1; `tpch/anl.sh`: one ANALYZE on the pristine data, autovacuum off;
+`tpch/load3.sh quiet`: the load with autovacuum off and one ANALYZE, through the clean close; user
+instructions of the server's cgroup, G, h31 r63 r63 h31):
+
+| | h31 | r63 | change |
+|---|---|---|---|
+| ANALYZE, format 4 | 110.955 / 110.953 | 94.288 / 94.288 | -15.02% |
+| ANALYZE, format 5 | 121.676 / 121.676 | 90.200 / 90.201 | -25.87% |
+| load, format 4 | 645.65 / 645.69 | 448.15 / 448.11 | -30.59% |
+| load, format 5 | 673.78 / 673.60 | 476.08 / 475.99 | -29.34% |
+
+Format 5's ANALYZE against format 4's: +9.66% on h31, -4.34% on r63.
+
+**CREATE INDEX on loaded lineitem, each alone** (`tpch/idxmem.sh`, format 4, r58 = r63's sizing without
+the split; peak anon+shmem above the level before it at 0.1 s samples, MB, and user instructions, G;
+h31 r58 r58 h31):
+
+| index | h31 peak | r58 peak | h31 instructions | r58 instructions |
+|---|---|---|---|---|
+| (l_orderkey, l_linenumber) | 912 / 909 | 908 / 911 | 63.49 / 63.46 | 35.94 / 35.94 |
+| (l_shipdate) | 88 / 90 | 78 / 84 | 53.01 / 53.03 | 16.03 / 16.17 |
+| (l_extendedprice) | 89 / 89 | 74 / 75 | 79.08 / 79.08 | 45.37 / 45.30 |
+| (l_comment) | 90 / 89 | 70 / 73 | 64.26 / 64.26 | 31.74 / 31.75 |
+
+**Load peak memory, a measured cost** (VmHWM, MB, the quiet load): format 4 h31 1,404 / 1,397, r63
+1,431 / 1,419 (+1.8%); format 5 h31 1,397 / 1,408, r63 1,424 / 1,430 (+1.7%). The 0.2 s trace (r58,
+format 4, cgroup anon+shmem, `SAMPLE=` in `load3.sh`): every run peaks near the end of the index phase
+(h31 17.4 s into a 22.2 s phase and 31.9 s into 32.2 s; r58 15.1 s into 16.3 s and 10.8 s into 11.7
+s), at 1,331 / 1,333 (h31) and 1,357 / 1,352 MB (r58), a spike over the same plateau of about 1,310 MB
+as the builds fill the block cache; the index phase about 40% shorter. Each build alone is level or
+lower (above); the explanation (the shorter index phase overlapping what the COPY left running) is not
+verified: the loader runs COPY, indexes and ANALYZE in one call, with no point to insert a flush
+between them.
+
+**The heap model:** relpages, reltuples and relallvisible of the 23 TPC-H relations after the load and
+an ANALYZE, identical on h31 and r58, formats 4 and 5.
+
+**The forms, the bulk script's steps alone** (`bulk.sh` with `MEAS`; user instructions, G; h31 rN rN
+h31; the same in formats 4 and 5 within 0.05%):
+
+| form | VACUUM | insert_select | delete_quarter | stored_tuple_len | measure_rows_with |
+|---|---|---|---|---|---|
+| h31 | 1.305 | 4.299 | 3.836 | 2,420 B | 32,745 B |
+| r58 (an arm inlined) | +0.64% | +0.19% | +0.17% | 2,854 B | 33,097 B |
+| r59 (its body out of line) | +0.80% | -0.14% | +0.01% | 2,607 B | 33,097 B |
+| r60 (in the catch-all arm) | +0.46% | -0.65% | +0.14% | 2,589 B | 33,097 B |
+| r61 (tuple_len's too) | +0.69% | -0.65% | +0.08% | 2,589 B | 32,922 B |
+| r62 (`small_numeric_digits` restored) | +0.69% | -0.65% | +0.13% | 2,589 B | 32,922 B |
+| r63 (split by `NUM`) | -0.46% | -0.21% | 0.00% | 2,345 B | 32,617 B |
+
+Instructions in the two functions: h31 586 and 6,465, r62 631 and 6,552, r63 582 and 6,440.
+
+r62's VACUUM was outside the A/A h31aa (+0.00%, two pairs), but the A/A moved every hot function by
+0x60 bytes, a multiple of 32 (alignment and jump padding unchanged), so it measured no layout noise;
+r62's two functions held real extra code (NOPs 35 -> 38, 229 -> 234 of 631 / 6,552).
+
+**TPC-H q02 / q10, exact** (`tpch/cnt2.sh`, M, h31 rN rN h31): r58 to r61 +0.25 to +0.55% in both
+formats, `relsize::varlena_payload` 3,291 bytes against h31's 5,868 (a call per numeric `Value`); r62,
+`varlena_payload` as h31's: q02 -0.40 / -0.03%, q10 +0.02 / -0.02% (formats 4 / 5).
+
+**gate2** (h31 against r63, two alternating pairs; g42):
+- Switch off: the bulk script copy_in -0.38 / -0.38%, create_index -0.77 / -0.56%, insert_select -0.21
+  / -0.21%, vacuum -0.45 / -0.52%, the rest level; the 22 level (q02 +0.01 / +0.23%, q10 +0.02 /
+  +0.03%, q13 +0.08 / +0.73%, the pairs disagree); the TPC-H-data reads level (point -4.18 / -0.16%,
+  the first pair's foreign load 3.1 cores).
+- Format 5: the 22 -0.01 / -0.05%; the bulk script copy_in -0.38%, vacuum -0.34 / -0.46%,
+  insert_select -0.21%, the rest within its spread.
+
+**TPC-B** (`tpcb.sh`, user instructions a transaction, h31 r63 r63 h31): format 4 32 clients -0.48%, 8
+clients +1.79% (both builds' runs in the high plan mode, 314 to 325 k: the plan mix, not the change);
+format 5 32 clients -1.22%, 8 clients -0.62%.
+
 ## Storage format 5, cand/a356-23: a column block's rows run up to another source's head (2026-12-13,
 agent 356)
 

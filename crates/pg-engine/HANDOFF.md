@@ -37511,6 +37511,15 @@ check without its overhead); against format 4 DELETE +15.6%, VACUUM +4.5%, ANALY
   table only read is never. Format 5's gains and costs apply to tables written through the
   memtable and compacted.
 
+**`cand/a356-25`** (plain dist, **r63** on `7be0a48a04`; numerics sized from their stored parts):
+- ANALYZE of TPC-H SF1 -15.0% (format 4) and -25.9% (format 5); format 5's ANALYZE is now 4.3% under
+  format 4's (was +9.7%). The quiet load -30.6% / -29.3%, CREATE INDEX -43 to -70%. The bulk script's
+  VACUUM -0.46%; the 22, the reads and TPC-B level; the heap model's numbers unchanged.
+- **A measured cost:** load peak memory +1.7 to 1.8%, the faster index phase (each build alone level or
+  lower; the overlap with the COPY's work not verified).
+- **Left:** format 5's writer encode (about 2.6% of a load); the encoder check's cheaper form, parked.
+- The default stays off.
+
 **`cand/a356-23`** (plain dist, **r57** on `a53fbac8ba`; a column block's rows run up to another
 source's head):
 - Format 5's range reads over newer versions: in an L0 file -6.81% (1,000 rows) and -4.19% (100
@@ -37842,6 +37851,102 @@ unit tests and `parallel_scan`, switch off and on: pass.
 **Left**: format 5's DELETE +15.6%, ANALYZE +8.2% and VACUUM +4.5% against format 4. How to go on
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
+
+## Numerics sized from their stored parts: ANALYZE, VACUUM's measure, index builds and stored INSERTs (`cand/a356-25`, agent 356)
+
+Builds, plain dist: **h31** origin's `7be0a48a04`, **r63** this candidate on it (`fa59195885`; the code
+handed in, `b43d691abd`'s, differs by two lines clippy asked for, its machine code identical). BENCH
+"Numerics sized from their stored parts, cand/a356-25" has every cell. Agent 351 agreed the
+`relsize.rs` lines (`scaled_numeric_digits`, a copy of `small_numeric_digits`' body; `numeric_digits`
+pub(crate) for a test's oracle).
+
+**Where it was.** Lever 2 of format 5's load cost (the flip table on `a53fbac8ba`): format 5's ANALYZE
+was +9.7% against format 4 (121.7 against 111.0 G on TPC-H SF1).
+- `measure_rows_with` sizes every row for the heap model.
+- Format 5 sizes a row from its block (`ColDir::tuple_len`) and leaves it unmade, but gave up on a
+  numeric column. Every TPC-H table but nation and region has numerics, so every row was made from its
+  columns (`rows_into`), decoded whole (`decode_table_row`) and sized through `Value`s
+  (`row_tuple_size`).
+- Format 4's sizer of stored bytes (`row::stored_tuple_len`) had no numeric case either. Format 4
+  decoded every TPC-H row whole too: over a third of its ANALYZE.
+- The same sizer serves index builds (`parbuild`) and `StoredInsert` (INSERT ... SELECT and multi-row
+  COPY copying stored rows), which decoded and re-encoded every numeric row.
+
+**What changed:**
+- `relsize::scaled_numeric_digits(v, scale)`: `small_numeric_digits`' digits from a numeric's stored
+  parts, no `Numeric` made. A copy of its body: `small_numeric_digits` is unchanged, so
+  `varlena_payload` compiles as before (sharing the body made it a call per numeric `Value` sized:
+  TPC-H q02 +0.3%, q10 +0.2%).
+- `row::stored_tuple_len_with` sizes a stored numeric (`numeric_len`: tag `NUMERIC` up to 16 bytes,
+  NaN and the infinities; `NUMERIC_DEC` and scales past 36 still decoded).
+- `ColDir::tuple_len` sizes a column block's `Kind::Num` value (`num_datum`).
+- Both split by a const `NUM`: the loop every other row runs is the code it was (`NUM` false); a row it
+  leaves unsized is sized again with numerics, out of line (`stored_tuple_len_num`, `tuple_len_num`,
+  None at once where no column is a numeric).
+
+**Why the split.** Six forms; each numeric case placed in the loop changed the loop's code for every
+value, including tables with no numerics (the bulk script's VACUUM, int/int/text/float8):
+- r58 (an arm inlined): VACUUM +0.64%, insert_select +0.19%, delete +0.17%;
+- r59 (the arm's body out of line): VACUUM +0.80%;
+- r60 (the case in the catch-all arm): VACUUM +0.46%;
+- r61 (tuple_len's case out of line too): VACUUM +0.69%;
+- r62 (`small_numeric_digits` restored): q02/q10 level, VACUUM +0.69%. `stored_tuple_len` 631
+  instructions against h31's 586, `measure_rows_with` 6,552 against 6,465: real code on the common
+  path, not padding (NOPs 35 -> 38, 229 -> 234). An A/A (h31 plus a cold function, `cb4cf0df89`) moved
+  every hot function by 0x60 bytes, a multiple of 32: alignment and padding unchanged, so it couldn't
+  measure layout noise (VACUUM +0.00%);
+- r63 (the const split): `stored_tuple_len` 582, `measure_rows_with` 6,440, `varlena_payload` as h31's;
+  VACUUM -0.46%.
+
+**Measured** (r63 against h31; BENCH has every cell):
+- ANALYZE of TPC-H SF1, exact: format 4 -15.0% (110.95 -> 94.29 G), format 5 -25.9% (121.68 -> 90.20
+  G). Format 5's ANALYZE is now 4.3% under format 4's (was +9.7%).
+- The quiet load (autovacuum off, one ANALYZE): format 4 -30.6% (645.7 -> 448.1 G), format 5 -29.3%
+  (673.7 -> 476.0 G).
+- CREATE INDEX on loaded lineitem, alone (r58): -43% to -70%, each build's peak memory level or lower.
+- The bulk script: VACUUM -0.46%, insert_select -0.21%, delete and ANALYZE level.
+- The heap model unchanged: relpages, reltuples and relallvisible of all 23 TPC-H relations identical
+  on both builds, both formats.
+- gate2: switch off the bulk script copy_in -0.38%, create_index -0.77 / -0.56%, VACUUM -0.45 / -0.52%,
+  the 22 and the reads level; format 5 the 22 -0.01 / -0.05%. TPC-B level within its spread (32 clients
+  -0.48% format 4, -1.22% format 5; format 4 at 8 clients +1.79%, both builds in the high plan mode:
+  the plan mix).
+- **A measured cost:** load peak memory +1.7 to 1.8% (VmHWM, 1,401 -> 1,425 MB). Each CREATE INDEX
+  alone peaks level or lower; the load's 0.2 s trace peaks near the end of the index phase in every
+  run, a spike over the same plateau. The explanation, the shorter index phase overlapping what the
+  COPY left running, is not verified.
+
+**Typmods** (the stored path now takes numeric rows): a typmod change is a coercion in the projection,
+so those rows go the decoded way as before (`each_stored`'s identity check). Golden
+`a356_stored_numeric_typmods`, recorded from PostgreSQL 18.6: same types, (8,2) rounding, (4,1)
+overflow, (6,1) narrowing, a widening (5,2) into (10,4) and multi-row COPY read back as text,
+unconstrained into (12,3), NaN, the infinities, values past i64 and at stored lengths' edges.
+
+**Tests:**
+- `colblock::numerics_are_sized_from_their_parts`: block, stored and value-path sizes agree over
+  scales 0 to 8 at base-10000 boundaries, zero, negatives, NULLs and a NULL mask; digits against the
+  text counter (`relsize::numeric_digits`); stored lengths' edges (-128 / -129, 32,767 / 32,768 ...)
+  checked as shortest two's complement; NaN, the infinities, past i64, and None for scale 40 and past
+  i128.
+- Mutant: `scaled_numeric_digits` dividing by 10,001 for the next group fails it on the digit check.
+- The golden above, both ways. clippy (`--all-targets --features powerloss`), the storage and relsize
+  unit tests, switch off and on: pass.
+- Quick-check on `b43d691abd` (r63 with clippy's `question_mark` in the two `NUM` arms; its six sizing
+  functions' sizes and instruction counts identical to r63's): switch off in two passes (the second
+  checked), with `vacuum_toast_measure` and `autovacuum` added to golden, `models_kept`, `big_tables`
+  and the rest: pass; switch on (the diagnostic commit) in three passes: pass, column blocks written
+  in regress and isolation; `disk_full` and the two full-disk power cuts with column blocks: pass,
+  blocks counted.
+
+**Left:**
+- (Parked, not built) the encoder's round-trip check made cheaper: `col_write` generic over a sink
+  (`Write` for readers, `Same` comparing against the source rows), the check through readers' own
+  writers. About -0.35% of a format 5 load; the read path's writer made generic isn't worth it now.
+  Patch: `patches/a356-24-sink-check.patch` (origin `wip/a356-24-parked`).
+- Format 5's load: the writer's encode, about 2.6% of a load (`colblock::encode_in`: `split`, the
+  per-value lookup and the dictionary's linear search; a hashed dictionary and each column gathered
+  once, about -0.6%).
+- The default stays off.
 
 ## Storage format 5: a column block's rows run up to another source's head (`cand/a356-23`, agent 356)
 
