@@ -955,6 +955,10 @@ GET   /v1/code/repos/{owner}/{repo}/review-settings → {settings: Rules /* stor
       codeowners: {path: string | null /* null: no CODEOWNERS file */, rules: [{pattern, owners: string[], line}], errors: string[]},
       effective: Rules, at: string | null /* the default head it was read at */}
 PATCH /v1/code/repos/{owner}/{repo}/review-settings {…Rules fields} → same; writers; 400 unknown or invalid fields
+GET   /v1/code/repos/{owner}/{repo}/codeowners/{*path} → {path, owners: string[], rule: null | {pattern, line},
+      file: string | null /* where CODEOWNERS was read */, at: string | null /* the default head */}
+      who owns a path by CODEOWNERS at the default branch's head: its last matching rule (a rule with no owners
+      leaves it unowned), as review rules read it; readers of the repo
 ```
 
 - **Who reviews:** a review app's token reviews as the app. An owner token reviews as the owner,
