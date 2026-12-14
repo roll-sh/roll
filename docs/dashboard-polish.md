@@ -2220,6 +2220,15 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   `/commits/<rev>/<path>`, `/releases/latest`, and GitLab's under `/-/` (`merge_requests`, `blob`,
   `tree`, `commit`, …).
 
+
+## A changeset's message links (#MSGLINKS)
+
+- On a changeset's page, its message's web addresses and `#123` are links (a message isn't
+  Markdown: only those two; `C#1`, `a#2` and `&#3` stay text, and an address ends before the
+  sentence's closing marks). `#N` leads to the pull request, which sends an issue's number on, as
+  comments' references do (one pattern, `REF` in `lib/message-links.ts`).
+- History's rows link a title's `#N` to its change, the rest of the title to the changeset
+  (GitHub's commit list).
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2230,8 +2239,7 @@ Ranked by what a person notices first. The top item is in progress.
    days, #2708's.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
-   - A changeset's message's `#123` and URLs aren't links; blame and history reach the change only
-     through the changeset's page.
+   - Blame's rows don't link a message's `#123` (history and the changeset's page do).
    - A hunk expands all at once, not twenty lines at a time.
    - README code blocks aren't highlighted or copyable; `> [!NOTE]` alerts and `:emoji:` print as
      written; a README only in `.github/` or `docs/` isn't found.
