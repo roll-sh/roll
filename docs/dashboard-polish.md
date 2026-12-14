@@ -2254,7 +2254,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - A repo with no README at its root shows `.github/`'s, else `docs/`'s, as GitHub does (the API's
   `readme` and `/readme/{rev}` both).
 
-## Editing a file in the browser (#EDITFILES)
+## Editing a file in the browser (#2756)
 
 - Edit (a pencil) beside Raw on a file, and Add file on a folder and the repo's home, for whoever
   can change the repo, open `/<repo>/edit/<rev>/<path>` (GitHub's address; `?new=1`: a new file in
