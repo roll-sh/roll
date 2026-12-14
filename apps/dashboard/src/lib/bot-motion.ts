@@ -375,27 +375,40 @@ export function attend(p: Pose, pull: Pull, b: Behaviour): Pose {
 export interface Rig {
   size: number;
   eyes: { cx: number; cy: number }[];
+  /** Keep a turn centred on the face even when the head has ears or a tall crest. */
+  pivotY: number;
+  faceScale: number;
+  /** Share of the gaze travel that fits in this face. */
+  gaze: number;
   /** An eye's height scale when shut, and its width scale (shut eyes are a little wider). */
   shutY: number;
   shutX: number;
-  mouth: { kind: "dash" | "dots" | "levels"; at: { cx: number; cy: number }[] } | null;
+  mouth: { kind: "dash" | "open" | "dots" | "levels"; at: { cx: number; cy: number }[] } | null;
 }
 
 export function rigOf(face: BotFace | null, size: number): Rig {
-  if (!face) return { size, eyes: [], shutY: 1, shutX: 1, mouth: null };
+  if (!face) return { size, eyes: [], pivotY: 0.56, faceScale: 1, gaze: 1, shutY: 1, shutX: 1, mouth: null };
   const e = face.eyes[0];
-  const small = size < 28;
-  const shutH = small ? 0.06 : 0.04;
-  const mouthDots = face.dots.filter((d) => d.part === "mouth");
+  const { body, eyeScale = 1, profile } = face.design;
+  const faceScale = body ? Math.min(profile[0] / 48, (profile[4] - profile[1]) / 75) : 1;
+  const shutH = (size < 28 ? 0.06 : 0.04) * eyeScale;
+  // A diagonal eye closes into the same thin line as an upright one.
+  const angle = Math.abs(e.angle ?? 0) * (Math.PI / 180);
+  const diameter = Math.min(e.w, e.h, 2 * e.r);
+  const eyeHeight = (e.w - diameter) * Math.sin(angle) + (e.h - diameter) * Math.cos(angle) + diameter;
+  const mouthDots = face.dots;
   return {
     size,
+    pivotY: body ? (profile[1] + profile[4]) / 200 : 0.56,
+    faceScale,
+    gaze: body ? faceScale * 0.5 : face.top === "ears" ? 0.7 : face.design.gaze ?? 1,
     eyes: face.eyes.map((r) => ({ cx: (r.x + r.w / 2) * size, cy: (r.y + r.h / 2) * size })),
-    shutY: Math.min(1, shutH / e.h),
-    shutX: (Math.max(e.w, 0.15) * 1.04) / e.w,
+    shutY: Math.min(0.4, shutH / eyeHeight),
+    shutX: e.angle || face.eyeKind === "arc" ? 1 : (Math.max(e.w, 0.15 * eyeScale) * 1.04) / e.w,
     mouth: face.mouth
-      ? { kind: "dash", at: [{ cx: (face.mouth.x + face.mouth.w / 2) * size, cy: (face.mouth.y + face.mouth.h / 2) * size }] }
+      ? { kind: face.mouthKind === "line" ? "dash" : "open", at: [{ cx: (face.mouth.x + face.mouth.w / 2) * size, cy: (face.mouth.y + face.mouth.h / 2) * size }] }
       : face.smile
-        ? { kind: "dash", at: [{ cx: 0.5 * size, cy: face.smile.y * size }] }
+        ? { kind: "open", at: [{ cx: 0.5 * size, cy: face.smile.y * size }] }
         : mouthDots.length
           ? { kind: "dots", at: mouthDots.map((d) => ({ cx: d.x * size, cy: d.y * size })) }
           : face.bars.length
@@ -436,47 +449,51 @@ export function frameOf(p: Pose, rig: Rig): Frame {
   // Small heads move their eyes and features further (and nod further), so a busy bot is
   // unmistakably busy at sidebar size; from 64 px the shares are as they are.
   const amp = s < 32 ? 1.8 : s < 64 ? 1.15 : 1;
-  const famp = s < 32 ? 1.55 : s < 64 ? 1.12 : 1;
+  const famp = (s < 32 ? 1.55 : s < 64 ? 1.12 : 1) * rig.faceScale;
   const hamp = s < 32 ? 2 : s < 64 ? 1.3 : 1;
   const k = keeps(s);
   const open = clamp(p.open, 0, 1);
   const sy = Math.max(rig.shutY, open);
   const sx = 1 + (rig.shutX - 1) * (1 - open);
+  const travel = s * rig.gaze;
   const eyes = k.head
-    ? move((p.eyeX * 0.048 * amp + p.turn * 0.016) * s, (p.eyeY * 0.035 * amp + p.pitch * 0.012) * s)
-    : move((p.eyeX * 0.05 + p.turn * 0.04) * s, (p.eyeY * 0.04 + p.pitch * 0.03) * s);
+    ? move((p.eyeX * 0.048 * amp + p.turn * 0.016) * travel, (p.eyeY * 0.035 * amp + p.pitch * 0.012) * travel)
+    : move((p.eyeX * 0.05 + p.turn * 0.04) * travel, (p.eyeY * 0.04 + p.pitch * 0.03) * travel);
   const mouth: string[] = [];
   if (rig.mouth) {
+    const { at, kind } = rig.mouth;
     const m = clamp(p.mouth, 0, 1);
-    rig.mouth.at.forEach((d, i) => {
+    at.forEach((d, i) => {
       if (m < 0.01) return mouth.push("");
-      if (rig.mouth!.kind === "dash") {
+      if (kind === "dash" || kind === "open") {
         const o = 0.5 + 0.5 * Math.sin(p.talk);
-        return mouth.push(about(d.cx, d.cy, 1 - 0.14 * m * o, 1 + 1.3 * m * o));
+        const stretch = kind === "dash" ? 1.3 : 0.45;
+        return mouth.push(about(d.cx, d.cy, 1 - 0.14 * m * o, 1 + stretch * m * o));
       }
-      if (rig.mouth!.kind === "dots") return mouth.push(move(0, -m * 0.02 * s * Math.max(0, Math.sin(p.talk + i * 1.25))));
+      if (kind === "dots") return mouth.push(move(0, -m * 0.02 * s * Math.max(0, Math.sin(p.talk + i * 1.25))));
       const g = 1 + 0.55 * m * (0.5 + 0.5 * Math.sin(p.talk + i * 1.7));
       // A grill's bars, each a little taller in turn.
       return mouth.push(about(d.cx, d.cy, 1, g));
     });
   }
-  // The ring around the hexagon is the frame and never moves, so the outline tilts and leans only
-  // a little (its corners stay inside the ring's gap) and the face takes the rest of the tilt:
-  // the eye line says the head is tilted, and the face turning further than its outline is depth.
-  const shellTilt = clamp(p.tilt * 0.4, -2.5, 2.5);
+  // The ring's gap stops growing at 3px. At 96px even a full nod (2.6%) fits inside it.
+  // Cap the outline's travel there and let the face take the rest of the tilt.
+  const shellSize = Math.min(s, 96);
+  const shellMotion = shellSize / s;
+  const shellTilt = clamp(p.tilt * 0.4, -2.5, 2.5) * shellMotion;
   const faceTilt = p.tilt - shellTilt;
-  const lean = clamp(p.lean, -0.025, 0.025);
+  const lean = clamp(p.lean, -0.025, 0.025) * shellMotion;
   return {
     head: k.head
       ? join(
-          move(p.x * hamp * s, p.y * hamp * s),
+          move(p.x * hamp * shellSize, p.y * hamp * shellSize),
           Math.abs(shellTilt) < 0.02 ? "" : `rotate(${shellTilt.toFixed(2)} ${n(c)} ${n(c)})`,
           about(c, neck, 1 + lean, 1 + lean),
         )
       : "",
-    shell: k.head ? join(move(p.turn * 0.014 * s, p.pitch * 0.01 * s), about(c, c, 1 - Math.abs(p.turn) * 0.035, 1 - Math.abs(p.pitch) * 0.025)) : "",
+    shell: k.head ? join(move(p.turn * 0.014 * shellSize, p.pitch * 0.01 * shellSize), about(c, c, 1 - Math.abs(p.turn) * 0.035, 1 - Math.abs(p.pitch) * 0.025)) : "",
     features: k.head
-      ? join(move(p.turn * 0.05 * famp * s, p.pitch * 0.04 * famp * s), Math.abs(faceTilt) < 0.02 ? "" : `rotate(${faceTilt.toFixed(2)} ${n(c)} ${n(s * 0.56)})`)
+      ? join(move(p.turn * 0.05 * famp * s, p.pitch * 0.04 * famp * s), Math.abs(faceTilt) < 0.02 ? "" : `rotate(${faceTilt.toFixed(2)} ${n(c)} ${n(s * rig.pivotY)})`)
       : "",
     eyes,
     eye: rig.eyes.map((e) => about(e.cx, e.cy, sx, sy)),

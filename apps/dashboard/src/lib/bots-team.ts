@@ -18,7 +18,7 @@ import { activityOf, type Activity } from "./bot-activity";
 import { newer, useBotStream, usePollWhenDown } from "./bots-live";
 import { useInbox } from "./bots-inbox";
 import { setKnownBots } from "./bots-panel";
-import { assignColors } from "./bot-color";
+import { assignLooks } from "./bot-color";
 import { blockerOf } from "./bot-blocker";
 
 export interface TeamState {
@@ -36,8 +36,8 @@ let state: TeamState = EMPTY;
 const listeners = new Set<() => void>();
 function set(next: Partial<TeamState>) {
   state = { ...state, ...next };
-  // Colours for the bots that have none of their own, so neighbours never match by chance.
-  if (next.bots) assignColors(state.bots);
+  // Carry saved faces and assigned colours through to pages that have only the handle.
+  if (next.bots) assignLooks(state.bots);
   listeners.forEach((l) => l());
 }
 const subscribe = (l: () => void) => {
@@ -236,8 +236,7 @@ export function useTeamFollow(owners: string[]) {
 
 /** For tests. */
 export function resetTeam(next: Partial<TeamState> = {}) {
-  state = { ...EMPTY, ...next };
-  listeners.forEach((l) => l());
+  set({ ...EMPTY, ...next });
 }
 
 // ── a bot's row ──

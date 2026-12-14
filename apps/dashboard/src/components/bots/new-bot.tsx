@@ -5,7 +5,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { DialogSheet } from "@/components/agents/ui/dialog";
 import { Menu, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "@/components/agents/ui/menu";
 import { viewerBots, type BotColor } from "@/lib/bots-api";
-import { faceSeeds, freeColor, botColor, seedOf } from "@/lib/bot-color";
+import { freeColor, botColor } from "@/lib/bot-color";
 import { newBotDraft, uniqueHandle } from "@/lib/bot-defaults";
 import { handleFrom, handleProblem, TEMPLATES, type BotTemplate } from "@/lib/bot-templates";
 import { isExpandedPage, openTeammate, panelHref, type PanelView } from "@/lib/bots-panel";
@@ -14,7 +14,7 @@ import { useOrgs } from "@/lib/org-scope";
 import { useViewer } from "@/lib/viewer";
 import { errorText } from "./app-ui";
 import { BotAvatar } from "./bot-avatar";
-import { ColorRow, FaceRow } from "./look";
+import { ColorRow, faceChoices, FaceRow } from "./look";
 import { setNewBotOpen, useNewBotOpen } from "./new-bot-open";
 import { readOwnerContext } from "./owner-context";
 
@@ -84,10 +84,8 @@ function Form({ owner: askedOwner, onClose, onMade }: { owner?: string; onClose:
   const [handle, setHandle] = useState("");
   const [editingHandle, setEditingHandle] = useState(false);
   const [handleEdited, setHandleEdited] = useState(false);
-  // Faces unlike the owner's bots' (and unlike each other).
-  const takenFaces = () => team.bots.filter((b) => b.owner.toLowerCase() === owner.toLowerCase()).map((b) => seedOf(b.owner, b.handle, b.avatar));
-  const [seeds, setSeeds] = useState(() => faceSeeds(7, takenFaces()));
-  const [seed, setSeed] = useState<string | null>(() => seeds[0]);
+  const [choices, setChoices] = useState(() => faceChoices(owner, team.bots));
+  const [seed, setSeed] = useState<string | null>(() => choices.seeds[0]);
   const taken = team.bots.filter((b) => b.owner.toLowerCase() === owner.toLowerCase()).map((b) => botColor(b.owner, b.handle, b.avatar));
   // A colour none of the owner's bots has yet, until one is picked.
   const [picked, setPicked] = useState<BotColor | null>(null);
@@ -192,21 +190,19 @@ function Form({ owner: askedOwner, onClose, onMade }: { owner?: string; onClose:
       {problem && <p className="mt-1 text-[12px] text-danger">{problem}</p>}
 
       <div className="mt-5 w-full space-y-4">
-        <Field label="Face">
-          <FaceRow
-            owner={owner}
-            seeds={seeds}
-            value={seed}
-            color={color}
-            size={30}
-            onPick={setSeed}
-            onShuffle={() => {
-              const next = faceSeeds(7, takenFaces());
-              setSeeds(next);
-              setSeed(next[0]);
-            }}
-          />
-        </Field>
+        <FaceRow
+          owner={owner}
+          choices={choices}
+          value={seed}
+          color={color}
+          size={30}
+          onPick={setSeed}
+          onShuffle={() => {
+            const next = faceChoices(owner, team.bots, undefined, choices);
+            setChoices(next);
+            setSeed(next.seeds[0]);
+          }}
+        />
         <Field label="Colour">
           <ColorRow value={color} onPick={setPicked} />
         </Field>
