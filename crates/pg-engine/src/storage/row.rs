@@ -935,7 +935,7 @@ fn stored_tuple_len_in<const NUM: bool>(
                     DataType::Numeric(_) => numeric_len(b, &mut pos, t, off, ty),
                     _ => None,
                 };
-                let Some(len) = len else { return None };
+                let len = len?;
                 match as_null {
                     true => has_null = true,
                     false => off += len,

@@ -1179,7 +1179,7 @@ impl ColDir {
                         (Kind::Num { scale, w }, T::Numeric(_)) => num_datum(sint(d, at + r * w as usize, w), scale, off),
                         _ => None,
                     };
-                    let Some(n) = n else { return None };
+                    let n = n?;
                     match as_null {
                         true => has_null = true,
                         false => off += n,
