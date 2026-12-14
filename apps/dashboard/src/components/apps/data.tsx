@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { appsApi, type QueryAsk, type QueryLink, type SavedQuery, type ServiceTemplate, type TemplateQuery, type TemplateTable } from "@/lib/apps-api";
 import { btn, CopyButton, input, LoadError, Panel, panel, primary, useCopy } from "../ui";
 import { SkeletonLines } from "../loading";
+import { QueryBox } from "./query-box";
 import { clock, message, SureButton, until } from "./shared";
 
 /** The rows a table opens with. */
@@ -241,19 +242,15 @@ export function DataTab({ service, env, template }: { service: string; env: stri
             if (query.trim()) void run(askFor(query, chosen), MOST);
           }}
         >
-          <textarea
-            className={`${input} min-h-20 w-full resize-y font-mono text-[12.5px]`}
+          <QueryBox
+            service={service}
+            env={env}
+            dialect={template === "mysql" ? "mysql" : "mongodb"}
+            tables={tables?.list ?? []}
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && query.trim()) {
-                e.preventDefault();
-                void run(askFor(query, chosen), MOST);
-              }
-            }}
+            onChange={setQuery}
+            onRun={() => void run(askFor(query, chosen), MOST)}
             placeholder={template === "mysql" ? "SELECT * FROM users WHERE id = 1" : '{"find": "users", "filter": {"active": true}}'}
-            spellCheck={false}
-            aria-label="Query"
           />
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <span className="mr-auto text-[12px] text-subtle">{template === "mysql" ? "One statement that reads" : "A find or an aggregate"}, run read-only in the instance (woken if it&apos;s asleep, as opening this tab wakes it); at most {MOST} rows here, 50,000 in a download.</span>
