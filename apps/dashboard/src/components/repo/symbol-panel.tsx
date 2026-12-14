@@ -135,10 +135,11 @@ export function wordAt(x: number, y: number): string | null {
   if (!node || node.nodeType !== Node.TEXT_NODE) return null;
   const t = node.textContent ?? "";
   let [a, b] = [off, off];
-  // Letters of any script (`naïve`, `größe`), digits, `_` and `$`.
-  const part = /[\p{L}\p{N}_$]/u;
+  // A name as the index reads one (ASCII letters, digits, `_` and `$`): a lookup of any other would
+  // find nothing it stored.
+  const part = /[\w$]/;
   while (a > 0 && part.test(t[a - 1])) a--;
   while (b < t.length && part.test(t[b])) b++;
   const w = t.slice(a, b);
-  return /^[\p{L}_$][\p{L}\p{N}_$]{0,199}$/u.test(w) ? w : null;
+  return /^[A-Za-z_$][\w$]{0,199}$/.test(w) ? w : null;
 }
