@@ -3,19 +3,33 @@ import { createFileRoute, notFound, redirect } from "@tanstack/react-router";
 const e = encodeURIComponent;
 
 /**
- * GitHub's addresses under a repo that roll names otherwise, so one pasted from GitHub (or a
- * mirrored repo's own links) lands on roll's page: `/commit/<sha>` (a git commit id resolves to its
- * changeset), `/pull/<n>`, `/pulls`, `/issues/<n>`, `/issues`, `/blame/<rev>/<path>`, `/tags`.
- * Anything else under a repo is a real 404. One route, not one each: the route tree is in every page.
+ * GitHub's and GitLab's addresses under a repo that roll names otherwise, so one pasted from a host
+ * (or a mirrored repo's own links) lands on roll's page: `/commit/<sha>` (a git commit id resolves
+ * to its changeset; `.patch` and `.diff` too), `/pull/<n>` (`/pull/<n>/commits/<sha>` its
+ * changeset), `/pulls`, `/issues/<n>`, `/issues`, `/blame/<rev>/<path>`, `/commits/<rev>/<path>`,
+ * `/tags`, and GitLab's under `/-/` (`merge_requests/<n>`, `blob`, `tree`). Anything else under a
+ * repo is a real 404. One route, not one each: the route tree is in every page.
  */
 export function githubAlias(repo: string, rest: string): string | null {
   const p = rest.replace(/\/+$/, "").split("/");
   const base = `/${repo}`;
+  // GitLab's: the same shapes after `/-/`, a merge request for a pull request; its blob and tree
+  // addresses are roll's own.
+  if (p[0] === "-") {
+    p.shift();
+    const kind = p[0] as string | undefined;
+    if (kind === "merge_requests") p[0] = "pull";
+    else if ((kind === "blob" || kind === "tree") && p.length >= 2) return `${base}/${p.map(e).join("/")}`;
+  }
   switch (p[0]) {
     case "commit":
-      return p[1] ? `${base}/changeset/${e(p[1])}` : null;
+      return p[1] ? `${base}/changeset/${e(p[1].replace(/\.(patch|diff)$/, ""))}` : null;
     case "pull":
-      return p[1] && /^\d+$/.test(p[1]) ? `${base}/changes/${p[1]}` : null;
+      if (!p[1] || !/^\d+$/.test(p[1])) return null;
+      return p[2] === "commits" && p[3] ? `${base}/changeset/${e(p[3])}` : `${base}/changes/${p[1]}`;
+    case "commits":
+      // One segment is roll's own page; a path after the revision is its history.
+      return p.length >= 3 ? `${base}/commits/${e(p[1])}?path=${e(p.slice(2).join("/"))}` : null;
     case "pulls":
       return p.length === 1 ? `${base}/changes` : null;
     case "issues":
