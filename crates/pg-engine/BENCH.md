@@ -2062,6 +2062,45 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## bpchar without its trailing spaces in sorts (2026-12-14, agent 351)
+
+HANDOFF "An unbounded bpchar sorts, partitions and dedups without its trailing spaces" has the change.
+Plain dist builds, same day, B/N/N/B, lane C: **b45** = origin `7be0a48a04`, **n93** = `aed4ad8278`
+(this candidate's code before its replay onto `8856aa7c28`: the replay was clean, origin's commits
+since touch other lines of extsort.rs, nodes.rs and window.rs).
+
+**Sort and dedup cells** (`bench/sortcell.sh`: 200,000 rows of (id, t text, b char(10), u bpchar, i
+int), 2,000 distinct keys; M user instructions a statement, the median of five; spread under 0.3%):
+
+| cell | b45 | n93 | |
+|---|---:|---:|---:|
+| text ORDER BY t, id, in memory (work_mem 256MB) | 629.83 | 628.97 | -0.14% |
+| text ORDER BY t, id, on tape (4MB) | 910.49 | 912.10 | +0.18% |
+| text window (PARTITION BY t ORDER BY id) | 27.30 | 27.28 | level |
+| text DISTINCT (sorted) | 785.37 | 783.57 | -0.23% |
+| char(10) ORDER BY b, id, in memory | 645.93 | 664.46 | **+2.87%** |
+| char(10) GROUP BY (sorted) | 910.01 | 910.69 | level |
+| bpchar ORDER BY u, id, on tape | 940.64 | 957.68 | **+1.81%** |
+| bpchar DISTINCT (sorted) | 1,166.37 | 1,062.79 | **-8.88%** |
+| int DISTINCT (sorted) / GROUP BY (hashed) | 510.58 / 380.05 | 509.60 / 379.08 | level |
+
+The 22 (tpch01, G): b45 11.1293 / 11.1223, n93 11.1221 / 11.1277, hashes equal: level.
+
+**char(10) in memory, +18.5 M a statement, by its profile** (instructions:upp, the server's cgroup,
+three statements): fastsort's encoding +11 M (`encode_bpchar`: the padding trimmed once a value, what
+correct order needs); the sort's own code +25 M against libc's memcmp -29 M (the keys shorter): net
+level; about +6 M in `order_bpchar`'s setup against `sort_rows_bounded`'s; the rest small. **bpchar on
+tape +1.81%:** the merge heap trims both values each comparison (`cmp_bpchar`): HANDOFF's Next.
+
+**The way there** (each a dist build against b45, text ORDER BY on tape): +1.00% with the bpchar flag
+a parameter of every comparison (`compare_as` and fastsort's `encode`: the merge's comparison lost
+its inlining, +4.7 M; encode +1.8 M); +1.26% and +1.83% with the branch inside the merge's `cmp` (out
+of line from `next_entry`) and a changed `order_with` (its comparator's memcmp calls +47 M against the
+sort's own -31 M; spill alike, 4,408 kB both); +0.04% with the merge's choice at its calls and
+`order_with` dispatching to a const-generic copy. `#[cold]` on the bpchar copies cost char(10) +0.6%
+(placed and inlined as rare); the byte-wise `bpchar_trim` took char(10) from +3.43% to +2.87%, bpchar
+on tape from +2.12% to +1.81% and bpchar DISTINCT from -6.4% to -8.9%.
+
 ## The pages record kept with every commit, built and parked (2026-12-13, agent 351)
 
 HANDOFF "Tables past the model: the pages record kept with every commit, built and parked" has what it
@@ -6807,6 +6846,57 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
 
+## A bitmap heap scan begins at its first read (B2, candidate 1) (2026-12-14, agent 360)
+
+HANDOFF "A bitmap heap scan begins at its first read" has what it means. Plain dist builds: **c36b** = origin
+`f0168834b7`, **c36n** = + this (`cand/a360-24`'s code).
+
+### Bitmap cells (`bench/mkdatabm.sh`: a360_bm, 1M rows, a btree on v; a360_bm_e empty)
+
+20 statements a cell, a 2% bitmap each (`v < 20000 + i`), M user instructions a statement, c36b / c36n / c36n / c36b:
+pi-bnf the bitmap side never fetched (`a360_bm a JOIN a360_bm_e e ON e.k = a.k`: a hash join over an empty inner
+side), pi-bft fetched (`count(*), sum(w)` of its rows).
+
+| cell | c36b | c36n | c36n | c36b | |
+|---|---:|---:|---:|---:|---:|
+| bft | 139.45 | 139.31 | 139.31 | 139.45 | -0.1% |
+| bnf | 73.76 | 23.93 | 23.93 | 73.76 | -67.6% |
+
+The 23.9 M pi-bnf keeps is `dense_bitmap_scan`'s entry read at open (the table is past the model; perf of c36n's
+pi-bnf: `dense_bitmap_scan::entries`, the blocks it reads, the kernel's checks of the entries, `KeySet::push`), which
+decides the scan's shape before it declines a 2% selection: time only, nothing counted or locked.
+
+### TPC-H SF1, the 22, serial tree (lane C, both orders; hashes equal in every pass)
+
+| | c36b -> c36n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9124 -> 5.9126 (+0.00%) | 2 / 2 |
+| q02 | 1.5330 -> 1.5358 (+0.18%) | 2 / 2 |
+| q03 | 3.2197 -> 3.2203 (+0.02%) | 2 / 2 |
+| q04 | 0.9191 -> 0.9190 (-0.02%) | 2 / 2 |
+| q05 | 1.7800 -> 1.7802 (+0.01%) | 2 / 2 |
+| q06 | 2.6919 -> 2.6918 (-0.00%) | 2 / 2 |
+| q07 | 2.1718 -> 2.1695 (-0.11%) | 2 / 2 |
+| q08 | 0.9963 -> 0.9971 (+0.07%) | 2 / 2 |
+| q09 | 6.7821 -> 6.7833 (+0.02%) | 2 / 2 |
+| q10 | 4.2149 -> 4.2196 (+0.11%) | 2 / 2 |
+| q11 | 0.4768 -> 0.4763 (-0.10%) | 2 / 2 |
+| q12 | 5.7072 -> 5.7071 (-0.00%) | 2 / 2 |
+| q13 | 3.5215 -> 3.5108 (-0.31%) | 2 / 2 |
+| q14 | 0.9673 -> 0.9669 (-0.04%) | 2 / 2 |
+| q15 | 1.0540 -> 1.0539 (-0.01%) | 2 / 2 |
+| q16 | 1.9637 -> 1.9629 (-0.04%) | 2 / 2 |
+| q17 | 1.3178 -> 1.3183 (+0.04%) | 2 / 2 |
+| q18 | 13.8505 -> 13.8508 (+0.00%) | 2 / 2 |
+| q19 | 0.3599 -> 0.3598 (-0.03%) | 2 / 2 |
+| q20 | 0.5367 -> 0.5367 (+0.00%) | 2 / 2 |
+| q21 | 4.6749 -> 4.6743 (-0.01%) | 2 / 2 |
+| q22 | 0.4454 -> 0.4454 (-0.01%) | 2 / 2 |
+| sum | 65.097 -> 65.092 (-0.01%) | |
+
+q04 q06 q10 q11 q14 q15 q17 q20 q21 plan bitmap heap scans (q17's under a correlated loop, rescanned): within 0.11%.
+q13 (-0.31%) and q02 (+0.18%) have none.
+
 ## A projection of columns and NULLs is put in place (2026-12-14, agent 360)
 
 HANDOFF "A projection of columns and NULLs is put in place" has what it means. Plain dist builds: **c35b** = origin
@@ -8564,6 +8654,106 @@ Level: each cell's pairs cross or follow the order (the second server of a hold 
 read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
+
+## Sorts and groupings, round 44: the ranking pass ranks a batch's rows under one hold of the lock (2026-12-14, agent 362)
+
+HANDOFF "Sorts and groupings, round 44" has what it means. Plain dist builds, exact user
+instructions a statement, results equal in every cell: **b59** origin `01a7217f64`, **n59**
+the change on it (`sizing::estimated_ranks`). Workers off unless said.
+
+**A table of 811 pages under min_parallel_table_scan_size** (agent 351's aggregate cell and
+round 43's tables beside it: 100,000 rows of `(id, a, c float8)`, the model's limit 20,000,
+never analyzed; M a statement, the least of three runs):
+
+| updated | statement | b59 | n59 | |
+|---|---|---|---|---|
+| one in 500 | `sum(c)` | 154.2 | 121.8 | -21.0% |
+| one in 500 | `a, sum(c)` (100,000 groups: it turns back, the ranks handed over) | 569.0 | 535.7 | -5.9% |
+| one in 500 | `a % 100, sum(c)` (a computed key: no pass) | 348.4 | 348.3 | -0.0% |
+| one in 500 | `a % 100, max(c), count(*)` (no pass) | 366.1 | 365.9 | -0.0% |
+| half the rows | `sum(c)` (too many out of place: it turns back) | 316.0 | 294.5 | -6.8% |
+| half the rows | `a % 100, sum(c)` (no pass) | 392.3 | 392.2 | -0.0% |
+| one in 50 | `sum(c)` (it turns back) | 272.8 | 240.8 | -11.7% |
+| one in 50 | `a, sum(c)` | 571.6 | 538.4 | -5.8% |
+| half / one in 500 | `sum(c)`, workers on | 36.4 / 35.6 | 36.5 / 35.7 | +0.0% / +0.1% |
+| half / one in 500 | `a % 100, sum(c)`, workers on | 260.2 / 259.4 | 259.8 / 259.0 | -0.2% / -0.2% |
+
+The pass ranks 100,000 rows in every row of the table that has one: 32.4 M less in the
+first, 21.5 to 33.3 M in the others. (The three runs of a cell agree within 0.3%, but for
+`sum(c)` over the one-in-50 table, whose second run read 7.0 M over the other two in both
+arms: 279.9 for 272.8, 247.8 for 240.8.)
+
+**The 1.2M-row tables of round 43** (G a statement, alternated twice in a lane-C hold; 1,000
+groups hashed, `work_mem = '1GB'`; `bulkhu` with one row in 100,000 updated):
+
+| statement | b59 | n59 | |
+|---|---|---|---|
+| `k2, count(*), sum(a) FROM bulkhu` | 1.9908, 1.9908 | 1.9175, 1.9180 | -3.67% |
+| `k2, max(a), min(b) FROM bulkhu` | 2.7702, 2.7702 | 2.6979, 2.6976 | -2.62% |
+| `k2, max(a), min(id) FROM bulkhu` | 2.3212, 2.3212 | 2.2483, 2.2487 | -3.13% |
+| the three over `bulkh` (loaded once) | 1.3025, 2.0792, 1.6304 | 1.3023, 2.0793, 1.6305 | -0.02%, +0.00%, +0.01% |
+| the six with workers on | | | -0.07% to +0.02% |
+| `SELECT max(c), min(c) FROM bulku` (a float's, 1M rows) | 0.9553, 0.9555 | 0.8952, 0.8949 | -6.32% |
+| `k, max(a), min(a) FROM bulkg`, sorted, 300,000 groups of two rows (it turns back) | 2.8403, 2.8396 | 2.8033, 2.8040 | -1.28% |
+| the a362-33 cells besides (int, text, count, filtered, parallel, groups, insert-only) | | | -0.13% to +0.06% |
+
+About 0.073 G less wherever the pass runs over 1.2M rows: 61 instructions a row, against 324
+a row on the small table (the old call was about 125 a row here and 615 there, by round
+43's profiles).
+
+**TPC-H SF1, the 22** (G, a warm pass each in one hold; every result hash equal):
+65.099 -> 65.095 (-0.01%). The largest: q11 -0.17%, q21 +0.13%, q18 -0.10%, q08 +0.09%; none
+past 0.3%.
+
+**Point selects** (pgbench select-only, 8 clients, scale 32, prepared; user instructions a
+read; a fresh server each, by the state its load left the tree in):
+
+| the tree after the load | b59 | n59 |
+|---|---|---|
+| no L0 file (three servers an arm) | 33,095, 33,573, 33,351 | 33,715, 33,860, 33,226 |
+| three L0 files (one an arm) | 36,786 | 36,573 |
+
+Level within the cell's spread (the base alone spans 1.4% over three servers; the arms'
+means differ by 0.8% and their ranges overlap). No code a point select runs was changed.
+tps 53,430 to 82,754 by the lane's foreign load (0.7 to 2.0 cores).
+
+**TPC-B beside the pass** (the coordinator's cell, `bench/mixed.sh`: a fresh server, the
+model's limit 20,000, pgbench scale 32, the one-in-500 table; one session loops `SET
+max_parallel_workers_per_gather = 0; SELECT sum(c) FROM ag2` while TPC-B runs at 32 clients
+for 60 seconds, prepared; lane a, 8 CPUs; p50 / p99 from pgbench's 20% sampled log; the
+connection threads' user instructions a transaction without the loop's thread; "foreign":
+cores of other work on the lane's CPUs during the run, a batch train running throughout):
+
+| arm | foreign | tps | p50 ms | p99 ms | conn instructions a transaction | the loop's passes |
+|---|---|---|---|---|---|---|
+| b59 | 0.61 | 5,220 | 4.48 | 27.5 | 275.6k | 2,865 |
+| n59 | 1.42 | 3,308 | 7.17 | 42.6 | 277.4k | 2,802 |
+| b59 | 1.45 | 3,050 | 7.36 | 50.9 | 279.7k | 1,982 |
+| n59 | 1.60 | 2,772 | 8.40 | 52.6 | 283.1k | 2,715 |
+| b59 | 1.84 | 2,049 | 10.35 | 82.3 | 280.7k | 2,043 |
+| b59 | 1.90 | 1,886 | 10.90 | 86.6 | 286.9k | 1,962 |
+| n59 | 1.90 | 2,053 | 10.74 | 80.3 | 295.8k | 2,426 |
+| n59 | 2.42 | 1,504 | 14.36 | 110.2 | 285.5k | 2,003 |
+| b59, no loop | 1.71 | 3,935 | 5.36 | 38.6 | 282.5k | |
+| b59, a loop that doesn't rank (`count(*), sum(a)`) | 0.81 | 5,002 | 4.72 | 27.3 | 274.7k | 13,449 |
+
+The cell reads by its foreign load, both arms on one curve; at like load the change is level
+or a little better (1.42 / 1.45, 1.90 / 1.90). It can't show less than about 10%. The first
+four ranking runs (1.84 to 2.42) against the no-loop run read as "a ranking loop halves
+TPC-B"; the run at 0.61 says otherwise, and the two loops have no pair at one load above.
+The two loops alternately on b59, as the train ended:
+
+| the loop | foreign | tps | p50 ms | p99 ms | conn instructions a transaction | the loop thread, G |
+|---|---|---|---|---|---|---|
+| doesn't rank | 0.93 | 4,751 | 5.17 | 26.8 | 284.7k | 316.2 |
+| ranks | 1.10 | 3,626 | 6.27 | 41.5 | 286.7k | 257.3 |
+| doesn't rank | 1.21 | 3,765 | 6.38 | 37.7 | 286.2k | 259.0 |
+| ranks | 1.21 | 3,506 | 6.21 | 45.9 | 277.6k | 250.1 |
+
+At one load the ranking loop reads 6.9% under and 8 ms of p99 over; two runs of one arm at
+like load differed by 8% above (2,049 and 1,886). Not shown by two runs, and not a half.
+Agent 351 has a change to `estkeep::take` (the shards a commit locks) to be judged on TPC-B's
+own instructions.
 
 ## Sorts and groupings, round 43: an ordered aggregation's scan keeps its parts over an updated table (2026-12-13, agent 362)
 

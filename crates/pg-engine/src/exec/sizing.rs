@@ -642,6 +642,34 @@ impl EstHeap {
         *last = Some(tid);
         Some(tid)
     }
+
+    /// `rank` for rows that come one after another in storage order (`estimated_ranks`):
+    /// `run` is the run the row before was found in (any number past them: none yet), and
+    /// the row's own is looked for from there on, its key being at or after that row's. A
+    /// key before that run's (rows not in key order) is searched for as `rank` does.
+    fn rank_on(&self, key: &[u8], last: &mut Option<Tid>, run: &mut usize) -> Option<Tid> {
+        if !self.moved.is_empty()
+            && let Some(t) = self.moved.get(&key_hash(key))
+        {
+            return Some(*t);
+        }
+        let mut i = *run;
+        if self.runs.get(i).is_none_or(|r| r.0.as_slice() > key) {
+            i = self.runs.partition_point(|r| r.0.as_slice() <= key).checked_sub(1)?;
+        } else {
+            while self.runs.get(i + 1).is_some_and(|r| r.0.as_slice() <= key) {
+                i += 1;
+            }
+        }
+        *run = i;
+        let (_, page, off) = &self.runs[i];
+        let tid = match *last {
+            Some((p, o)) if p == *page && o >= *off => (p, o + 1),
+            _ => (*page, *off),
+        };
+        *last = Some(tid);
+        Some(tid)
+    }
 }
 
 impl EstHeap {
@@ -6980,6 +7008,45 @@ pub fn estimated_rank(t: &Table, key: &[u8], bytes: &[u8], last: &mut Option<Tid
     rf.estimated.get(&t.oid).and_then(|e| e.rank(key, last)).map(super::heaporder::tid_rank)
 }
 
+/// The rows `estimated_ranks` ranks under one hold of the files' lock: a commit that wrote
+/// an estimated table takes that lock for writing inside the commit lock (`estkeep::take`),
+/// and waits out a hold with every other commit behind it. 256 rows are about 25 µs.
+const RANKS_HOLD: usize = 256;
+
+/// `estimated_rank` of each of `batch`'s rows (read already: in storage order), appended to
+/// `out`: the table's estimate found and its lock taken once for `RANKS_HOLD` rows, and each
+/// row's run looked for from the row before's (`EstHeap::rank_on`; from the start again
+/// after each hold, the estimate being another's to change between two). `estimated_rank` a
+/// row cost a pass over 100,000 rows 615 instructions each. False at the first row that
+/// can't be placed, nothing appended for it or after it.
+///
+/// (Nothing under the lock reads but the batch's own bytes: a second read of the same
+/// files' lock from inside the hold would wait for ever behind a writer waiting on the
+/// first.)
+pub fn estimated_ranks(t: &Table, batch: &crate::storage::batch::RowBatch, last: &mut Option<Tid>, db: &Database, out: &mut Vec<u64>) -> bool {
+    let mut at = 0;
+    while at < batch.len() {
+        let rf = db.relfiles.of(t.oid).read();
+        let est = rf.estimated.get(&t.oid);
+        let mut run = usize::MAX;
+        let end = (at + RANKS_HOLD).min(batch.len());
+        for i in at..end {
+            let (key, bytes) = batch.get(i);
+            if let Some(tid) = super::scan::stored_tid(bytes) {
+                *last = None;
+                out.push(super::heaporder::tid_rank(tid));
+                continue;
+            }
+            let Some(tid) = est.and_then(|e| e.rank_on(key, last, &mut run)) else {
+                return false;
+            };
+            out.push(super::heaporder::tid_rank(tid));
+        }
+        at = end;
+    }
+    true
+}
+
 /// Whether the rows of table `t`, too big to model, are stored in its heap order
 /// (`EstOrder`), with the versions placed so far (`estimated_order_found`'s check); None: it
 /// is modelled.
@@ -8246,4 +8313,37 @@ pub fn total_size(oid: u32, ctx: &ExecCtx) -> Result<Option<i64>> {
         return Ok(None);
     };
     Ok(Some(t + indexes_size(oid, ctx)?.unwrap_or(0)))
+}
+
+#[cfg(test)]
+mod rank_tests {
+    use super::*;
+
+    /// `EstHeap::rank_on` places a row where `rank` does: rows in key order with the cursor
+    /// carried from one to the next (runs crossed one at a time and many at once, a moved
+    /// row among them), any key from any cursor (before the cursor's run, past the last,
+    /// none yet), and no place for a key before the first run.
+    #[test]
+    fn rank_on_places_rows_as_rank() {
+        let key = |i: u32| i.to_be_bytes().to_vec();
+        let mut e = EstHeap { runs: (1..40u32).map(|p| (key(p * 10), p, 1 + (p % 3) as u16)).collect(), ..Default::default() };
+        e.moved.insert(key_hash(&key(57)), (900, 3));
+        e.moved.insert(key_hash(&key(203)), (901, 1));
+        let (mut by_rank, mut by_run, mut run) = (None, None, usize::MAX);
+        for i in (10..400u32).filter(|i| i % 97 != 0 && !(300..340).contains(i)) {
+            assert_eq!(e.rank_on(&key(i), &mut by_run, &mut run), e.rank(&key(i), &mut by_rank), "row {i}");
+            assert_eq!(by_run, by_rank, "after row {i}");
+        }
+        for (i, from) in [(395u32, 0usize), (13, 38), (120, 12), (121, 10), (15, usize::MAX), (399, 39), (399, 500), (57, 3)] {
+            for last in [None, Some(((from as u32).wrapping_add(1), 2u16)), Some((1, 60))] {
+                let (mut a, mut b, mut run) = (last, last, from);
+                assert_eq!(e.rank_on(&key(i), &mut b, &mut run), e.rank(&key(i), &mut a), "row {i} from run {from}, last {last:?}");
+                assert_eq!(b, a, "row {i} from run {from}, last {last:?}");
+            }
+        }
+        for from in [usize::MAX, 0, 5] {
+            assert_eq!(e.rank_on(&key(3), &mut None, &mut { from }), None, "before the first run, from {from}");
+            assert_eq!(e.rank(&key(3), &mut None), None);
+        }
+    }
 }

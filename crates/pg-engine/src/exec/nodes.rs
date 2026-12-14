@@ -3995,6 +3995,31 @@ pub fn same_group(a: &Value, b: &Value) -> bool {
 
 /// Compare two sort-key values with NULL placement, direction and an optional USING operator.
 pub fn compare_values(a: &Value, b: &Value, k: &SortKey, ctx: &ExecCtx) -> Result<Ordering> {
+    compare_as(a, b, k, k.expr.is_bpchar(), ctx)
+}
+
+/// Per sort key, whether its values are bpchar's (`compare_as`), found once for a sort.
+pub fn bpchar_keys(keys: &[SortKey]) -> Vec<bool> {
+    keys.iter().map(|k| k.expr.is_bpchar()).collect()
+}
+
+/// `compare_values`, told whether the key is of type bpchar (`bpchar_keys`): bpcharcmp, its
+/// values without their trailing spaces (a char(n)'s are padded alike, an unbounded
+/// bpchar's not: 'ab' and 'ab  ' are equal).
+#[inline]
+pub fn compare_as(a: &Value, b: &Value, k: &SortKey, bpchar: bool, ctx: &ExecCtx) -> Result<Ordering> {
+    if bpchar
+        && k.using.is_none()
+        && let (Value::Text(x), Value::Text(y)) = (a, b)
+    {
+        let o = crate::types::text::bpchar_trim(x).as_bytes().cmp(crate::types::text::bpchar_trim(y).as_bytes());
+        return Ok(if k.desc { o.reverse() } else { o });
+    }
+    compare_plain(a, b, k, ctx)
+}
+
+/// `compare_values` of a key that isn't a bpchar's: its values by the type's order, or USING.
+pub fn compare_plain(a: &Value, b: &Value, k: &SortKey, ctx: &ExecCtx) -> Result<Ordering> {
     match (a.is_null(), b.is_null()) {
         (true, true) => return Ok(Ordering::Equal),
         (true, false) => {
@@ -4068,12 +4093,17 @@ pub fn sort_rows_bounded(
             _ => None,
         })
         .collect();
+    // (Keys of type bpchar compare without trailing spaces; without any, the comparison as
+    // it ever was, chosen once for the sort.)
+    let bp = bpchar_keys(keys);
+    let any_bp = bp.iter().any(|&b| b);
     if let Some(cols) = cols
         && rows.iter().all(|r| cols.iter().all(|&c| c < r.len()))
     {
         let mut f = |a: &Row, b: &Row| -> Result<Ordering> {
-            for (k, &c) in keys.iter().zip(&cols) {
-                match compare_values(&a[c], &b[c], k, ctx)? {
+            for (i, (k, &c)) in keys.iter().zip(&cols).enumerate() {
+                let o = if any_bp { compare_as(&a[c], &b[c], k, bp[i], ctx)? } else { compare_plain(&a[c], &b[c], k, ctx)? };
+                match o {
                     Ordering::Equal => {}
                     o => return Ok(o),
                 }
@@ -4100,7 +4130,8 @@ pub fn sort_rows_bounded(
     }
     let mut f = |a: &(Vec<Value>, Row), b: &(Vec<Value>, Row)| -> Result<Ordering> {
         for (i, k) in keys.iter().enumerate() {
-            match compare_values(&a.0[i], &b.0[i], k, ctx)? {
+            let o = if any_bp { compare_as(&a.0[i], &b.0[i], k, bp[i], ctx)? } else { compare_plain(&a.0[i], &b.0[i], k, ctx)? };
+            match o {
                 Ordering::Equal => {}
                 o => return Ok(o),
             }
@@ -4181,9 +4212,12 @@ fn sort_input_bounded(
     use super::pgsort::Gone;
     // (A row's keys, the row, and what tuplesort gives back when it frees its tuple.)
     type Item = (Vec<Value>, Row, u32);
+    let bp = bpchar_keys(keys);
+    let any_bp = bp.iter().any(|&b| b);
     let mut f = |a: &Item, b: &Item| -> Result<Ordering> {
         for (i, k) in keys.iter().enumerate() {
-            match compare_values(&a.0[i], &b.0[i], k, ctx)? {
+            let o = if any_bp { compare_as(&a.0[i], &b.0[i], k, bp[i], ctx)? } else { compare_plain(&a.0[i], &b.0[i], k, ctx)? };
+            match o {
                 Ordering::Equal => {}
                 o => return Ok(o),
             }
@@ -5117,6 +5151,7 @@ impl Node for SortNode {
                         if let Some(k) = self.keys.first()
                             && k.using.is_none()
                             && let Expr::Col(col, _) = k.expr
+                            && !k.expr.is_bpchar()
                             && (!keep_ties || self.keys.iter().all(|k| k.using.is_none() && direct_numeric_col(&k.expr)))
                         {
                             let t = super::TopK { col, desc: k.desc, nulls_first: k.nulls_first, k: b, keep_ties };
@@ -5756,8 +5791,9 @@ fn sort_rows_by(rows: &mut [Row], cols: &[usize], plan: &Plan, ctx: &ExecCtx) ->
             SortKey { using: super::agg::coll_lt(&expr, Some(plan), ctx), expr, desc: false, nulls_first: false }
         })
         .collect();
-    // (No column with an order of its own, the usual case: one key for every column, fixed
-    // in the comparison, as before the columns had theirs.)
+    // (No column with an order of its own, nor a bpchar's (without its trailing spaces),
+    // the usual case: one key for every column, fixed in the comparison, as before the
+    // columns had theirs.)
     let plain = SortKey {
         expr: Expr::Col(0, crate::types::DataType::Unknown),
         desc: false,
@@ -5784,7 +5820,7 @@ fn sort_rows_by(rows: &mut [Row], cols: &[usize], plan: &Plan, ctx: &ExecCtx) ->
     };
     // (Postgres's quicksort: rows with equal keys in the order its Sort leaves them.)
     let f: &mut dyn FnMut(&Row, &Row) -> Result<Ordering> =
-        if keys.iter().all(|k| k.using.is_none()) { &mut by_value } else { &mut by_key };
+        if keys.iter().all(|k| k.using.is_none() && !k.expr.is_bpchar()) { &mut by_value } else { &mut by_key };
     let mut cmp = super::pgsort::Cmp::new(f);
     super::pgsort::pg_qsort(rows, &mut cmp);
     match cmp.err {
@@ -6134,7 +6170,7 @@ impl SortedSetOpNode {
     /// The keys a SetOp EXPLAIN shows over sorted inputs sorts them on, when they are every
     /// column (`distinct_order`); None: a hashed one.
     fn sort_keys(plan: &Arc<Plan>, types: &[crate::types::DataType], ctx: &ExecCtx) -> Option<Vec<SortKey>> {
-        let cols = crate::sql::explain::distinct_order(plan, ctx)?;
+        let cols = super::pghash::setop_order(plan, ctx)?.cols;
         let mut covered = vec![false; types.len()];
         for &c in &cols {
             *covered.get_mut(c)? = true;
@@ -6372,6 +6408,8 @@ struct SetOpNode {
     plan: Option<Arc<Plan>>,
     /// A hashed UNION's rows, a batch at a time.
     rows: Option<Box<dyn HashedRows>>,
+    /// Its sorted form in the plan it runs in (`SetOpNode::order`), once asked.
+    order: std::cell::OnceCell<Option<crate::sql::explain::SetOpOrder>>,
 }
 
 /// EXPLAIN ANALYZE of a SetOp over sorted inputs run in memory: the Sort EXPLAIN shows over
@@ -6397,7 +6435,32 @@ impl SetOpNode {
             nondet: Vec::new(),
             plan: None,
             rows: None,
+            order: std::cell::OnceCell::new(),
         }
+    }
+
+    /// The sorted form the statement's plan has of it (`pghash::setop_order`: under an
+    /// ORDER BY its columns lead, a Unique over its rows sorted where alone it would hash),
+    /// found once; None: hashed.
+    fn order(&self, ctx: &ExecCtx) -> Option<&crate::sql::explain::SetOpOrder> {
+        self.order.get_or_init(|| self.plan.as_ref().and_then(|p| super::pghash::setop_order(p, ctx))).as_ref()
+    }
+
+    /// Whether two of its rows can be equal and differ (`1.0` and `1.00`, a bpchar's trailing
+    /// spaces, a nondeterministic collation's strings): the row a sorted form keeps of a group
+    /// then shows, and follows the order PostgreSQL's plan reads them in (`setop_sorted`).
+    fn ties_differ(&self) -> bool {
+        self.nondet.iter().any(Option::is_some) || self.col_types().iter().any(|t| !equal_is_identical(t))
+    }
+
+    /// Its columns' types: its first arm's (its left input may be a set operation itself), as
+    /// `sort_rows_by` types them.
+    fn col_types(&self) -> Vec<crate::types::DataType> {
+        let mut typed: &Plan = &self.left;
+        while let Plan::SetOp { left, .. } = typed {
+            typed = left;
+        }
+        row_types(typed)
     }
 
     fn nondet(mut self, nondet: &[Option<String>]) -> Self {
@@ -6468,6 +6531,31 @@ impl SetOpNode {
     fn run(&self, ctx: &ExecCtx) -> Result<Vec<Row>> {
         let (left, right) = if self.kind == SetOpKind::Union && !self.all {
             let list = self.union_arms();
+            // (Rows that can be equal and differ: put in the sorted form's order before the
+            // groups are made, each arm on its own under a Merge Append.)
+            // (So under EXPLAIN ANALYZE, whatever the values: its Sorts' figures are theirs.)
+            if let (Some(o), Some(plan), true) = (self.order(ctx), self.plan.as_ref(), self.ties_differ() || ctx.instrumented()) {
+                let mut arms = Vec::with_capacity(list.len());
+                for a in &list {
+                    arms.push(collect(a, ctx, None)?);
+                }
+                let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(), plan, ctx);
+                let counted = ctx
+                    .instrumented()
+                    .then(|| super::setop_sorted::Counted { at: Arc::as_ptr(plan) as usize + 1, arms: list.iter().map(shown_key).collect() });
+                return super::setop_sorted::union(arms, o.merged, &order, &self.key_norms(ctx), counted.as_ref(), ctx);
+            }
+            // (Equal rows identical: the distinct rows, hashed as the hashed form reads its arms,
+            // then sorted on every column. No two of them tie, so that is the Unique's output.)
+            if let (Some(o), Some(plan)) = (self.order(ctx), self.plan.as_ref()) {
+                let mut rows = Vec::new();
+                if let Some(mut table) = self.hashed_union(plan, ctx)? {
+                    while let Some(r) = table.next_row(ctx)? {
+                        rows.push(r);
+                    }
+                }
+                return super::setop_sorted::Order::new(&o.cols, &self.col_types(), plan, ctx).sorted(rows, None, ctx);
+            }
             let mut rows = Vec::new();
             for a in &list {
                 rows.extend(collect(a, ctx, None)?);
@@ -6528,10 +6616,9 @@ impl SetOpNode {
         match self.kind {
             SetOpKind::Union if self.all => out.extend(left.into_iter().chain(right)),
             SetOpKind::Union => {
-                // (Shown as a Unique over the rows sorted: in that order. A hashed one, a
-                // HashAggregate over the arms' Append, reads its arms as they come:
+                // (One with no plan to ask. A sorted one's rows are made in `run`; a hashed
+                // one, a HashAggregate over the arms' Append, reads its arms as they come:
                 // `hashed_union`.)
-                let sorted = self.plan.as_ref().and_then(|p| crate::sql::explain::distinct_order(p, ctx));
                 let mut seen: HashMap<Row, ()> = HashMap::default();
                 for r in left.into_iter().chain(right) {
                     if let std::collections::hash_map::Entry::Vacant(e) = seen.entry(key(&r)) {
@@ -6539,20 +6626,21 @@ impl SetOpNode {
                         out.push(r);
                     }
                 }
-                if let (Some(cols), Some(plan)) = (sorted, self.plan.as_ref()) {
-                    sort_rows_by(&mut out, &cols, plan, ctx)?;
-                }
                 return Ok(out);
             }
-            SetOpKind::Intersect | SetOpKind::Except
-                if self
-                    .plan
-                    .as_ref()
-                    .is_some_and(|p| crate::sql::explain::distinct_order(p, ctx).is_none()) =>
-            {
+            SetOpKind::Intersect | SetOpKind::Except if self.plan.is_some() && self.order(ctx).is_none() => {
                 return self.hashed_setop(left, right, &key, ctx);
             }
             SetOpKind::Intersect | SetOpKind::Except => {
+                // (Rows that can be equal and differ: a group's row is the first of the input
+                // read first, in its Sort's order.)
+                if let (Some(o), Some(plan), true) = (self.order(ctx), self.plan.as_ref(), self.ties_differ()) {
+                    let intersect = self.kind == SetOpKind::Intersect;
+                    let swapped = intersect && crate::sql::explain::setop_shape(&self.left, &self.right, true, ctx).0;
+                    let (first, second) = if swapped { (right, left) } else { (left, right) };
+                    let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(), plan, ctx);
+                    return super::setop_sorted::nonunion(intersect, self.all, first, second, &order, &colls, ctx);
+                }
                 let mut counts: HashMap<Row, usize> = HashMap::default();
                 for r in right {
                     *counts.entry(key(&r)).or_insert(0) += 1;
@@ -6591,9 +6679,9 @@ impl SetOpNode {
                 }
                 // (A sorted SetOp: its rows in the columns' order.)
                 if let Some(plan) = &self.plan
-                    && let Some(cols) = crate::sql::explain::distinct_order(plan, ctx)
+                    && let Some(o) = self.order(ctx)
                 {
-                    sort_rows_by(&mut out, &cols, plan, ctx)?;
+                    sort_rows_by(&mut out, &o.cols, plan, ctx)?;
                 }
             }
         }
@@ -6659,6 +6747,14 @@ impl SetOpNode {
 }
 
 impl Node for SetOpNode {
+    /// A sorted form's rows come in its columns' order.
+    fn output_order(&self, ctx: &ExecCtx) -> Option<Vec<(usize, bool, bool)>> {
+        if self.all && self.kind == SetOpKind::Union {
+            return None;
+        }
+        Some(self.order(ctx)?.cols.iter().map(|&c| (c, false, false)).collect())
+    }
+
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         if let Some(rows) = &mut self.rows {
             return rows.next_row(ctx);
@@ -6668,7 +6764,7 @@ impl Node for SetOpNode {
             if self.kind == SetOpKind::Union
                 && !self.all
                 && let Some(plan) = &self.plan
-                && crate::sql::explain::distinct_order(plan, ctx).is_none()
+                && self.order(ctx).is_none()
             {
                 self.out = Some(Vec::new().into_iter());
                 self.rows = self.hashed_union(&plan.clone(), ctx)?;

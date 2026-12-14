@@ -1,4 +1,4 @@
-> CREATE TABLE a362_ou (id int, k int, n int, f float8)
+> CREATE TABLE a362_ou (id int, k int, n int, f float8) WITH (autovacuum_enabled = off)
 -- CREATE TABLE
 
 > INSERT INTO a362_ou SELECT i, CASE WHEN i <= 9000 THEN i * 7 % 9000 ELSE i % 9000 END, i % 1000,

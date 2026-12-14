@@ -1297,7 +1297,15 @@ pub fn apply_char_typmod(s: &str, ty: &DataType, explicit: bool) -> Result<Arc<s
 
 /// bpchar comparisons and most functions ignore trailing spaces.
 pub fn bpchar_trim(s: &str) -> &str {
-    s.trim_end_matches(' ')
+    // (By bytes: a space is one byte that no other character's UTF-8 holds, so the cut is a
+    // character boundary. `trim_end_matches(' ')` decoded each character back from the end:
+    // ten instructions a space, a char(n) sort's every key its padding.)
+    let b = s.as_bytes();
+    let mut n = b.len();
+    while n > 0 && b[n - 1] == b' ' {
+        n -= 1;
+    }
+    &s[..n]
 }
 
 // ── bit strings ──
@@ -2824,6 +2832,16 @@ mod tests {
     }
 
     use super::*;
+
+    /// bpchar's trailing spaces cut by bytes, as `trim_end_matches(' ')` cut them by
+    /// characters: multibyte characters before them, a tab, a no-break space and a space
+    /// before a multibyte one kept.
+    #[test]
+    fn bpchar_trim_cuts_spaces_alone() {
+        for s in ["", " ", "   ", "ab", "ab  ", " ab ", "é  ", "ab\t ", "ab\u{a0} ", "日本 ", " é", "x \u{1f600}  "] {
+            assert_eq!(bpchar_trim(s), s.trim_end_matches(' '), "{s:?}");
+        }
+    }
 
     /// Ryu's digits (`shortest_digits`) against the search by formatting
     /// (`shortest_digits_slow`) over random bit patterns, powers of two and short decimals.
