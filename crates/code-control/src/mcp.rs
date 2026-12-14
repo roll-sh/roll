@@ -1847,7 +1847,8 @@ fn body_of(args: &Value, drop: &[&str]) -> Value {
 async fn call_tool(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, lockdown: bool) -> Value {
     // A credential headed where people and agents read it isn't sent (roll_auth::credentials, as
     // roll's own `/v1/mcp` does before it fronts these tools): a write's arguments only.
-    let writes = tools().iter().find(|t| t["name"] == name).is_some_and(|t| t["annotations"]["readOnlyHint"] != true);
+    let definition = tools().into_iter().find(|t| t["name"] == name);
+    let writes = definition.as_ref().is_some_and(|t| t["annotations"]["readOnlyHint"] != true);
     let product = if name.contains("agent") { "agents" } else { "code" };
     if let Some(found) = roll_auth::credentials::check(product, writes, args) {
         tracing::warn!(tool = %name, kind = %found.kind, at = %found.at, "an MCP call carrying a credential wasn't sent");
@@ -1860,7 +1861,6 @@ async fn call_tool(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, lockd
     // The flow guard (crate::mcp_flow): the token's marks, read once; a request the call makes
     // that sends data out after what it read is refused, and the answer sets the marks it sets.
     let bearer = bearer(headers);
-    let definition = tools().into_iter().find(|t| t["name"] == name);
     let guard = match bearer.as_deref().map(|b| crate::mcp_flow::Guard::start(&m.code, b, name, definition.as_ref())).transpose() {
         Ok(g) => g,
         Err(e) => return json!({ "content": [{ "type": "text", "text": e.to_string() }], "structuredContent": { "error": e.to_string() }, "isError": true }),
