@@ -661,7 +661,6 @@ fn cmp(a: &Row, b: &Row, keys: &[SortKey], ctx: &ExecCtx) -> Result<Ordering> {
 
 /// `cmp` where a key is of type bpchar (`Merge::bpchar`; chosen where `cmp` is called, which
 /// stays as it was for the rest).
-#[cold]
 #[inline(never)]
 fn cmp_bpchar(a: &Row, b: &Row, keys: &[SortKey], bpchar: &[bool], ctx: &ExecCtx) -> Result<Ordering> {
     for (k, &bp) in keys.iter().zip(bpchar) {

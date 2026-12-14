@@ -359,8 +359,7 @@ pub fn order_with<'a>(
     order_as::<false>(n, keys, key, same, bound)
 }
 
-/// `order_with` where a key is of type bpchar.
-#[cold]
+/// `order_with` where a key is of type bpchar (a char(n)'s sort is no rare one: not cold).
 #[inline(never)]
 fn order_bpchar<'a>(
     n: usize,
