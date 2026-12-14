@@ -1174,7 +1174,8 @@ What was decided, and why (2026-12-02):
    - a shell, an exec or a tunnel into an instance
 
    The 403 names `PATCH /v1/mcp/upstreams/{id}`. The gateway's own calls carry a mark rolld
-   sets in process (`apps_control::mcp_env::Gateway`), never a header. The gateway keeps the
+   sets in process (`apps_control::mcp_env::Gateway`), never a header a client could send (on a
+   fleet it goes to the service's owner signed: "On a fleet" below). The gateway keeps the
    deployment it made on the upstream (`stdio.deployed`). It keeps the `Idempotency-Key` it
    deploys with before the deploy starts, then the deployment's id. Before each message, it
    checks that what's live in `mcp` is that deployment. Until the new one takes over, the
@@ -1266,17 +1267,33 @@ And after it's registered:
   in the project. A token no person made must also be allowed `deploy` on apps' production
   there, the strictest bar though it runs in `mcp`; one that reaches only `mcp` is refused (403).
   Why: managing upstreams must not be a way for a token to deploy into a project.
+- **On a fleet** (2026-12-10). The service lives on whichever node owns it (roll apps' lease, as
+  any service's), not on the gateway's node, and the gateway's calls to its routes go there as
+  any of apps' service routes do (`Cluster::dispatch`). Each carries the gateway's mark, and the
+  operator's standing it is made with, as a signed forward attribute: `x-roll-code-mark:
+  mcp-gateway`, under the cluster's HMAC with the hop's other attributes
+  (`roll_cluster::Mark`). Only a request with the in-process mark gets one (`mcp_env::guard`
+  sets it, after `stdio::narrow`). The owner verifies the signature first
+  (`accept_forwarded`); then, and only on `/v1/apps/services/…` without an `Authorization`
+  header, the mark stands there for the gateway's own call as the operator (`mcp_env::from_hop`
+  before rolld's gate, `roll_auth::ActAsOperator`; `mcp_env::guard` gives it the gateway's mark
+  back). Everything else the owner checks as it always does. A client that sends the header gets
+  a 401, and a forward never copies one from a request (it signs its own). Messages reach the
+  instance through apps' waking proxy, forwarded to the owner as a visitor's are. Why: the
+  service moves with apps' leases when a node fails or the fleet rebalances; pinning it to the
+  gateway's node would lose it with that node.
 - **Where roll apps can't close a network** (Fargate, for now), registering one fails with roll
   apps' 409 and leaves nothing.
 
 Its tests: `crates/roll-mcp/tests/gateway.rs` (`a_stdio_server_runs_on_apps_in_its_project`,
 `a_stdio_server_is_pinned_shared_and_in_a_project`,
 `a_stdio_servers_service_changes_only_through_the_gateway`,
-`a_stdio_servers_dependencies_are_frozen_until_a_refresh`) against roll apps in process with its fake
-runtime, whose instance of an image built with the bridge answers MCP and what its build
-installed; the bridge's own in `crates/roll-mcp-bridge` against a tiny stdio server in Python; the
-Dockerfile's, the lockfiles' and roll's npm script's (on recorded `npm audit signatures` answers)
-in `apps-build/src/mcp_stdio.rs`.
+`a_stdio_servers_dependencies_are_frozen_until_a_refresh`,
+`a_stdio_server_another_node_owns_is_reached_through_the_gateway`, on two nodes) against roll apps in
+process with its fake runtime, whose instance of an image built with the bridge answers MCP and what
+its build installed; the bridge's own in `crates/roll-mcp-bridge` against a tiny stdio server in
+Python; the Dockerfile's, the lockfiles' and roll's npm script's (on recorded `npm audit signatures`
+answers) in `apps-build/src/mcp_stdio.rs`.
 
 ### Pinned definitions
 

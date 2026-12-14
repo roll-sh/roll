@@ -1,6 +1,7 @@
 //! A template database's rows without a client (docs/apps/README.md, "Data tab"; Railway's Data
 //! tab, Heroku's Dataclips): `GET …/template/tables` lists a MySQL's tables, a MongoDB's
-//! collections or a RabbitMQ's queues, and `POST …/template/query` runs one read in the
+//! collections or a RabbitMQ's queues, `GET …/template/tables/{table}/columns` one's columns (the
+//! editor's completion), and `POST …/template/query` runs one read in the
 //! environment's live instance, as its backups' dumps run there ([`crate::template`]).
 //!
 //! Every read signs in as [`READER`], an account that can only read ([`Template::reader`]: MySQL's
@@ -40,6 +41,13 @@ const _: () = assert!(TIMEOUT.as_secs() == 15, "MYSQL's and MONGO_QUERY's 15000 
 pub const MAX_QUERY: usize = 16 << 10;
 /// The most tables (collections, queues) listed.
 pub const MAX_TABLES: usize = 1000;
+/// The most columns (fields) a table's read answers.
+pub const MAX_COLUMNS: usize = 1000;
+/// The documents a collection's fields are read from: its first ones.
+pub const FIELD_SAMPLE: usize = 100;
+const _: () = assert!(FIELD_SAMPLE == 100, "MONGO_FIELDS' limit(100)");
+/// The longest table or database name taken (MySQL's are 64 characters, MongoDB's namespace 255 bytes).
+const MAX_NAME: usize = 256;
 
 /// `POST …/template/query`'s body: a query, or a saved one's id ([`crate::template_saved`]).
 #[derive(Deserialize)]
@@ -108,6 +116,17 @@ pub struct Table {
     pub rows: Option<u64>,
 }
 
+/// `GET …/template/tables/{table}/columns`: a table's columns, in their order (MySQL's), or the
+/// fields a collection's first [`FIELD_SAMPLE`] documents have, in the order they first come
+/// (MongoDB's). The Data tab's editor completes them.
+#[derive(Serialize, Debug)]
+pub struct Columns {
+    pub template: &'static str,
+    pub columns: Vec<String>,
+    /// More than [`MAX_COLUMNS`]: the first ones.
+    pub cut: bool,
+}
+
 /// mysql as [`READER`] (its password from the exec's environment), reading its statement from
 /// stdin (`--binary-mode`: none of the client's own commands but `delimiter`, which
 /// [`mysql_statement`] refuses), in a session that only reads and whose statements end at
@@ -157,6 +176,19 @@ all: for (const x of db.adminCommand({ listDatabases: 1, nameOnly: true }).datab
     print(EJSON.stringify({ database: x.name, name: c.name, kind: c.type, rows: rows }, { relaxed: true }));
   }
 }
+'; echo \"roll-exit $?\" >&2; } | head -c \"$ROLL_MAX\"";
+
+/// The top-level fields of a collection's first [`FIELD_SAMPLE`] documents (`ROLL_QUERY` is
+/// `{collection, database?}`), as [`READER`], one JSON string a line, at most `ROLL_LIMIT` + 1.
+const MONGO_FIELDS: &str = "{ mongosh --quiet --norc mongodb://127.0.0.1:27017/admin --eval '
+const e = process.env;
+db.getSiblingDB(\"admin\").auth(\"roll_read\", e.ROLL_READ_PASSWORD);
+const q = JSON.parse(e.ROLL_QUERY);
+const d = db.getSiblingDB(q.database || e.MONGO_INITDB_DATABASE || \"app\");
+const c = d.getCollection(q.collection).find({}).limit(100).maxTimeMS(15000);
+const seen = new Set();
+while (c.hasNext() && seen.size <= Number(e.ROLL_LIMIT)) for (const k of Object.keys(c.next())) seen.add(k);
+for (const k of [...seen].slice(0, Number(e.ROLL_LIMIT) + 1)) print(JSON.stringify(k));
 '; echo \"roll-exit $?\" >&2; } | head -c \"$ROLL_MAX\"";
 
 /// The vhost on its first line, then its queues and their messages, a tab between.
@@ -218,6 +250,38 @@ impl Apps {
         let cut = ran.over || tables.len() > MAX_TABLES;
         tables.truncate(MAX_TABLES);
         Ok(Tables { template: t.name(), tables, cut })
+    }
+
+    /// `GET …/template/tables/{table}/columns`: `table`'s columns in `database` (the app's when
+    /// none: `MYSQL_DATABASE`, `MONGO_INITDB_DATABASE`), read as [`READER`] in the live instance as
+    /// the tables are. MySQL's from `information_schema.columns` (the names as hex literals, so
+    /// nothing in one is SQL); MongoDB's the fields its first [`FIELD_SAMPLE`] documents have. Not
+    /// audited, as the tables aren't: names, never rows. None for a table that isn't there.
+    pub async fn template_columns(self: &Arc<Self>, service: &str, env: &str, table: &str, database: Option<&str>) -> Result<Columns> {
+        let name_ok = |n: &str| !n.is_empty() && n.len() <= MAX_NAME && !n.chars().any(|c| c.is_control());
+        if !name_ok(table) || database.is_some_and(|d| !name_ok(d)) {
+            return Err(Error::BadRequest(format!("a table's and a database's names are 1–{MAX_NAME} bytes with no control character")));
+        }
+        let t = self.template_of(service).await?;
+        let hex = |n: &str| format!("CONVERT(X'{}' USING utf8mb4)", n.bytes().map(|b| format!("{b:02x}")).collect::<String>());
+        let (command, query) = match t {
+            Template::Mysql => {
+                let schema = database.map_or_else(|| "DATABASE()".to_string(), hex);
+                (MYSQL, one_line(&format!("SELECT column_name AS `name` FROM information_schema.columns WHERE table_schema = {schema} AND table_name = {} ORDER BY ordinal_position LIMIT {}", hex(table), MAX_COLUMNS + 1)))
+            }
+            Template::Mongodb => (MONGO_FIELDS, serde_json::json!({ "collection": table, "database": database }).to_string()),
+            Template::Rabbitmq => return Err(Error::BadRequest("RabbitMQ holds messages, not rows: a queue has no columns".into())),
+        };
+        let reader = self.reader(service, env, t).await?;
+        let target = self.data_target(service, env).await?;
+        let ran = self.run_data(&target.instance, command, &query, MAX_COLUMNS, &reader).await?;
+        let mut columns: Vec<String> = match t {
+            Template::Mysql => mysql_xml(&ran.out, MAX_COLUMNS + 1).1.into_iter().filter_map(|r| r.into_iter().next()).filter_map(|v| v.as_str().map(str::to_string)).collect(),
+            _ => lines(&ran).filter_map(|l| serde_json::from_str::<String>(l).ok()).collect(),
+        };
+        let cut = ran.over || columns.len() > MAX_COLUMNS;
+        columns.truncate(MAX_COLUMNS);
+        Ok(Columns { template: t.name(), columns, cut })
     }
 
     /// `POST …/template/query`: `query`, or the saved query `saved` (audited by its id). Every
