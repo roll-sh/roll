@@ -6663,6 +6663,97 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
 
+## A projection of columns and NULLs is put in place (2026-12-14, agent 360)
+
+HANDOFF "A projection of columns and NULLs is put in place" has what it means. Plain dist builds: **c35b** = origin
+`95e535beb9`, **c35n** = + this (`cand/a360-23`'s code); **woff35** = c35b + agent 361's W1-W6 (`work-a361-38`, a
+window's hidden sort key kept through the nodes above it) with its binder off (361's mutant m1), **wfix35** = c35b +
+W1-W6 + this. Agent 361's window cells (`pi-w*.sql`, their `mm145.sh` / `mm150.sh` statements, over a361g_t: 1M rows,
+and a361ww: 300,000 rows of a 96-character key), M user instructions a statement, two passes an arm (alternated,
+repeats within 0.05%), every output hash equal.
+
+### The fix alone (c35b -> c35n, one pass each)
+
+| cell | c35b | c35n | |
+|---|---:|---:|---:|
+| wmem | 5159.0 | 5163.1 | +0.08% |
+| wtape | 6948.9 | 6952.9 | +0.06% |
+| wwide | 1815.8 | 1817.0 | +0.07% |
+| wwidefull | 2066.4 | 2067.7 | +0.06% |
+| wwidetape | 2792.8 | 2794.0 | +0.04% |
+| wplain | 5232.8 | 5236.9 | +0.08% |
+| wperm | 5235.8 | 5239.3 | +0.07% |
+| wjoin | 6810.3 | 6813.7 | +0.05% |
+| wjointape | 9614.8 | 9621.5 | +0.07% |
+| wcte | 5969.8 | 5978.4 | +0.14% |
+| wctetape | 9527.7 | 9535.6 | +0.08% |
+| wsub | 5538.7 | 5140.0 | -7.20% |
+| wsubtape | 8188.3 | 8000.9 | -2.29% |
+
+`wsub` / `wsubtape` read a window over a kept subquery (`FROM (SELECT id, k, t FROM a361g_t OFFSET 0) s`): `open_node`
+makes its unread `t` a NULL, which sent every row down `project_moving`'s evaluated path; the rest have no NULL
+output (the `inplace` test on each projected row, +0.04% to +0.14%).
+
+### Context for agent 361's window candidate: W1-W6 with this (woff35 -> wfix35, two passes each)
+
+| cell | woff35 (binder off) | wfix35 | |
+|---|---:|---:|---:|
+| wmem | 5159.2 | 5287.2 | +2.48% |
+| wtape | 6948.9 | 7159.8 | +3.04% |
+| wwide | 1815.8 | 1838.7 | +1.26% |
+| wwidefull | 2066.4 | 2104.8 | +1.86% |
+| wwidetape | 2792.8 | 2858.6 | +2.36% |
+| wplain | 5232.9 | 5236.6 | +0.07% |
+| wperm | 5235.4 | 5239.9 | +0.09% |
+| wjoin | 6809.7 | 6938.6 | +1.89% |
+| wjointape | 9617.1 | 9828.6 | +2.20% |
+| wcte | 5970.0 | 6102.1 | +2.21% |
+| wctetape | 9527.6 | 9742.8 | +2.26% |
+| wsub | 5539.3 | 5264.0 | -4.97% |
+| wsubtape | 8187.7 | 8208.2 | +0.25% |
+
+These numbers are W1-W6's (361's candidate), not this one's; c35b equals woff35 on every cell. With this under it,
+W1-W6 is at -5.0% to +3.0% of its binder off, the CTE cells at +2.2% / +2.3% (W7b, a spare column substituted in
+`open_node`, had the MATERIALIZED CTE on tape at +18.9%: the CTE fills the column). What remains (wtape +3.0%, wmem
++2.5%, wwidetape +2.4%) is the hidden key's column carried through the sort. perf of wmem (self samples, woff35 / wfix35,
++2.3% in all): `project_inplace` 100 against `project_moving` 59 (one more column moved, the hidden key W1-W6 keeps,
+and NULLed), the sort carrying that column (`minimal_tuple_len_of` 70 / 90, `decode_row_need_spare` 87 / 107,
+`Value::clone` 12 / 27); wtape the same with `decode_spilled` 162 / 203 and `WindowNode::next` 104 / 142. Whether the
+column can be dropped or narrowed is W1-W6's design.
+
+### TPC-H SF1, the 22, serial tree (lane C, both orders; hashes equal in every pass)
+
+| | c35b -> c35n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9126 -> 5.9125 (-0.00%) | 2 / 2 |
+| q02 | 1.5330 -> 1.5337 (+0.05%) | 2 / 2 |
+| q03 | 3.2200 -> 3.2203 (+0.01%) | 2 / 2 |
+| q04 | 0.9192 -> 0.9192 (+0.00%) | 2 / 2 |
+| q05 | 1.7799 -> 1.7799 (+0.00%) | 2 / 2 |
+| q06 | 2.6919 -> 2.6918 (-0.00%) | 2 / 2 |
+| q07 | 2.1693 -> 2.1696 (+0.01%) | 2 / 2 |
+| q08 | 0.9966 -> 0.9968 (+0.03%) | 2 / 2 |
+| q09 | 6.7823 -> 6.7819 (-0.01%) | 2 / 2 |
+| q10 | 4.2181 -> 4.2172 (-0.02%) | 2 / 2 |
+| q11 | 0.4768 -> 0.4764 (-0.08%) | 2 / 2 |
+| q12 | 5.7053 -> 5.7053 (+0.00%) | 2 / 2 |
+| q13 | 3.5025 -> 3.5044 (+0.06%) | 2 / 2 |
+| q14 | 0.9675 -> 0.9675 (-0.00%) | 2 / 2 |
+| q15 | 1.0540 -> 1.0540 (+0.01%) | 2 / 2 |
+| q16 | 1.9631 -> 1.9633 (+0.01%) | 2 / 2 |
+| q17 | 1.3180 -> 1.3184 (+0.03%) | 2 / 2 |
+| q18 | 13.8561 -> 13.8566 (+0.00%) | 2 / 2 |
+| q19 | 0.3599 -> 0.3599 (+0.01%) | 2 / 2 |
+| q20 | 0.5370 -> 0.5371 (+0.03%) | 2 / 2 |
+| q21 | 4.6780 -> 4.6761 (-0.04%) | 2 / 2 |
+| q22 | 0.4453 -> 0.4454 (+0.01%) | 2 / 2 |
+| sum | 65.086 -> 65.088 (+0.00%) | |
+
+### Code
+
+`bench/asm.sh c35b c35n`: `project_moving` and `project_moves` identical; `projected_item` 172 -> 188 instructions,
+`ProjectNode::next` 679 -> 693 (the `inplace` test and the second call; the fields after `moves` one slot on).
+
 ## A range scan begins at its first read, not at its open (B1) (2026-12-13, agent 360)
 
 HANDOFF "A range scan begins at its first read, not at its open (B1)" has what it means.
