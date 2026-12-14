@@ -32095,6 +32095,71 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
 
+## GiST and SP-GiST index scans begin at their first read (B2, candidate 2) (agent 360)
+
+BENCH "GiST and SP-GiST index scans begin at their first read" has the tables. Measured on origin `8856aa7c28` (B2's
+candidate 1 landed), handed in as `cand/a360-25`. Agent 356's file (`exec/scan.rs`), reviewed by 356 (one finding:
+the open-time decision made exact, applied); `exec/search.rs`'s `candidates` split in two for it.
+
+**What was wrong.** A GiST or SP-GiST index scan PostgreSQL 18.6 begins at its first fetch (IndexNext's
+index_beginscan and index_rescan; gistgettuple's first call counts a GiST scan, spgrescan an SP-GiST one; GiST locks the
+pages it reads, SP-GiST the index's relation then) did its work at open in roll: a searched scan (`searched_rows`: the
+search structure's search, the rows fetched and checked) and its count; a GiST point_ops scan's count; a KNN scan's
+(`knn_scan`) count and its SIRead lock of the index. So a scan never fetched (a hash join's outer side over an empty
+inner side) was counted in pg_stat_user_indexes, a KNN one SIRead-locked (a false 40001 where 18.6 commits,
+`roll-knn-begin`), and a searched one did its search for nothing (pi-gnf: 99.4% of the statement).
+
+**The change** (`exec/scan.rs`, `exec/search.rs`).
+
+- `Keys::Pending` holds a `Run`: `Bitmap` (candidate 1's), `Searched`, and `Index { ix, keys, lock }`, which `ScanNode::begin`
+  dispatches (the run restored if it fails); candidate 1's Begun gating, first-call begin in `next`, `count_rest` and Drop
+  guard cover all three.
+- Searched scans: the decision stays at open and is exactly the search's: `search::candidates` is now `prepare` (None
+  exactly where it was None before searching: no shape, conditions it doesn't narrow by, no structure, one newer than
+  the snapshot) then `Prepared::candidates` (the search), so the two can't drift. The node is built
+  `Run::Searched` with the `Prepared`; `run_searched` counts, searches, and checks the rows found (`rows_checked`, the old
+  `searched_rows`). A structure changed between open and the first read (a race) reads every row and checks it
+  (`every_row_checked`, a batch at a time, only the rows kept held). Searched scans never run under SSI (a serializable
+  scan reads every row through the index scan path, which B1 begins at its first read).
+- GiST point_ops (a point's KNN is one too: `gist_point_scan`) and KNN of a box, circle, polygon, btree_gist or pg_trgm
+  index (`knn_scan`): `keyed_scan` wraps their keys in `Run::Index`; `begin_index` takes a KNN scan's lock (the index's
+  relation, `read_entries` over its ranges) then counts. GistKeys still searches and page-locks lazily as it's read.
+  nearest_scan's setup stays at open (it decides the node's shape; time only).
+- No size change: `ScanNode` 2,272 bytes, `Option<Keys>` 40.
+
+**Still at open, by design.** A trigram GiST or GIN index's candidates are searched in `prepare` (`Prep::Found`), as
+before, beside the dense bitmap scan's entry read (candidate 1): time only, nothing counted or locked. A KNN scan's lock
+is the index's relation (roll's KNN trees aren't page-modelled), where 18.6 locks the GiST pages it reads.
+
+**B2's last candidate.** TID scans (`tid_keys`: an error's timing), extension AMs (`ScanState::open`; pgvector's count and
+lock points first), a range scan's run-time keys (`ranges`, at open where 18.6 evaluates them at the first fetch) and
+`ctx.searched` (skipcount).
+
+**Measured.** A 2% GiST box search never fetched (pi-gnf, a hash join over an empty inner side, 1M rows): 81.90 -> 0.49 M
+user instructions a statement (-99.4%); fetched (pi-gft): 179.28 -> 179.28; a KNN LIMIT 10 (pi-gknn): 1.00 -> 1.00; the 22
+65.085 -> 65.103 G (+0.03%, hashes equal).
+
+**Correctness.**
+
+- *Golden* `a360_gist_begin`, recorded from PostgreSQL 18.6 (pg_stat_user_indexes deltas): GiST box searched, point_ops,
+  SP-GiST point and text, KNN of a point and of a box, each fetched (1) and never fetched under an empty-inner hash join
+  (0), a KNN rescanned under 40 outer rows (40); the indexes made before the rows and each scan run first (roll's GiST
+  models and structures are kept by inserts; one made by a statement is newer than its snapshot).
+- *big_tables* `searched_scans_decide_as_the_search_does`: the golden's never-fetched scans don't reach these paths in
+  its harness (their structures aren't current there; the output is the same either way), so this test asserts each path
+  is taken (`SEARCHED_SCANS`, `INDEX_RUNS_BEGUN`), that a GiST index with no structure (a tsvector's) takes the general
+  route without reading every row (`SEARCHED_EVERY_ROW`), and that never fetched (a forced hash join) none searches,
+  begins or counts. Mutants, each failing it: m37-1 searched at open (gs_b 4 against 3), m37-2 KNN locked and counted at
+  open (gs_b 8 against 7), m37-3 point_ops counted at open, m37-4 the decision by its conditions alone (the tsvector scan
+  read every row).
+- *Isolation spec* `roll-knn-begin`: a write skew over a never-fetched KNN of a box (GiST) in two orders and over an
+  SP-GiST KNN: 18.6 commits all three. m37-2 fails it (40001, 1 of 3 permutations).
+- The whole isolation suite against a verify-checked roll-engine: 1,902 / 1,903, the one the upstream schedule's known
+  `intra-grant-inplace`. `QC_CHECKED=1` on this head: see the hand-in.
+
+**Open, found on the way.** Measuring: with nested loops on, a join of a box scan and an empty table plans a nested loop
+driven by the box scan, which reads it (roll and 18.6 alike): never-fetched cells force the hash join.
+
 ## A bitmap heap scan begins at its first read (B2, candidate 1) (agent 360)
 
 BENCH "A bitmap heap scan begins at its first read" has the tables. Measured on origin `f0168834b7`, handed in as
