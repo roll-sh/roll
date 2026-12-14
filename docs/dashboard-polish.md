@@ -2167,6 +2167,12 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - ⌘F and ⌘G took Dvorak's Ctrl+U and Ctrl+I: a key's place counts only where the layout types no
   Latin letter (`lib/letter-key.ts`); an owner listed twice no longer repeats a React key.
 
+## A changeset leads to its change (#CSCHANGE)
+
+- A changeset's page says "Landed from #12 …" and links the change it landed as (the API's
+  `change` on `GET /changesets/{id}`, found by `landed_as`, now indexed).
+- Its git id copies whole (a button on the short one): roll's own Copy gives the `cs_…` id.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2177,14 +2183,13 @@ Ranked by what a person notices first. The top item is in progress.
    days, #2708's.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
-   - A changeset never leads to the change it landed from (blame, history, the changeset page), and
-     its message's `#123` and URLs aren't links.
+   - A changeset's message's `#123` and URLs aren't links; blame and history reach the change only
+     through the changeset's page.
    - A diff's file header is a dead end: no link to the file at that revision, no copying the path,
      no expanding a hunk's context, no hiding whitespace.
    - README code blocks aren't highlighted or copyable; `> [!NOTE]` alerts and `:emoji:` print as
      written; a README only in `.github/` or `docs/` isn't found.
    - No editing from the browser (edit, new file, upload, delete).
-   - The git commit id can't be copied whole (Copy gives roll's `cs_…`).
    - Commits can't be filtered (author, date, message), rows have no branch or tag marks.
    - A file's history doesn't follow renames, and stops at 20,000 changesets without saying so.
    - GitHub-shaped addresses (`/commit/<sha>`, `/blame/…`, `/pull/N`, `/issues/N`, `/tags`) are 404s.

@@ -5,6 +5,7 @@ use crate::model::RepoRow;
 use crate::render::{self, LinkBase};
 use crate::service::short_ref;
 use crate::{Code, Error, Result, cs_id};
+use code_sql::OptionalExtension;
 use code_store::{ChangesetId, ChangesetInfo, DirEntry, EntryKind, FileDiff, FileStatus, LogQuery, Store};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -679,7 +680,19 @@ impl Code {
 
     pub async fn changeset_view(&self, r: &RepoRow, id: &str) -> Result<Value> {
         let cs = self.resolve_rev(r, id)?;
-        self.changeset_json(r, &cs).await
+        let mut v = self.changeset_json(r, &cs).await?;
+        // The change it landed as, where one did (GitHub's "This commit was merged in #12").
+        let change: Option<(i64, String)> = self
+            .db
+            .sql()
+            .query_row(
+                "SELECT number, title FROM changes WHERE repo_id = ? AND landed_as = ? ORDER BY number DESC LIMIT 1",
+                code_sql::params![r.id, cs_id(&cs)],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        v["change"] = json!(change.map(|(number, title)| json!({ "number": number, "title": title })));
+        Ok(v)
     }
 
     pub(crate) async fn changeset_json(&self, r: &RepoRow, cs: &ChangesetId) -> Result<Value> {
