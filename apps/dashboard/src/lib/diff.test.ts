@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { diffLines, parsePatch, splitRows } from "./diff";
+import { diffLines, expandAll, hideWhitespace, parsePatch, splitRows } from "./diff";
 
 const patch = [
   "diff --git a/x b/x",
@@ -60,5 +60,39 @@ describe("diffLines", () => {
     const rows = diffLines("A=1\nB=2\nC=3", "A=1\nB=20\nC=3\nD=4");
     expect(rows.map((r) => [r.kind, r.text])).toEqual([["ctx", "A=1"], ["del", "B=2"], ["add", "B=20"], ["ctx", "C=3"], ["add", "D=4"]]);
     expect(splitRows(rows)[1].map((s) => s?.text)).toEqual(["B=2", "B=20"]);
+  });
+});
+
+describe("expandAll", () => {
+  it("fills every gap between hunks from the new file, numbered on both sides", () => {
+    // Old: a b c d e f g h; new: a b C d e f g h i (c changed, i added at the end).
+    const patch = "@@ -2,3 +2,3 @@\n b\n-c\n+C\n d\n@@ -7,2 +7,3 @@\n g\n h\n+i\n";
+    const full = expandAll(parsePatch(patch), "a\nb\nC\nd\ne\nf\ng\nh\ni\n");
+    expect(full.map((l) => `${l.kind}:${l.old ?? "-"}:${l.new ?? "-"}:${l.text}`)).toEqual([
+      "ctx:1:1:a",
+      "ctx:2:2:b",
+      "del:3:-:c",
+      "add:-:3:C",
+      "ctx:4:4:d",
+      "ctx:5:5:e",
+      "ctx:6:6:f",
+      "ctx:7:7:g",
+      "ctx:8:8:h",
+      "add:-:9:i",
+    ]);
+  });
+});
+
+describe("hideWhitespace", () => {
+  it("reads lines that differ only in whitespace as unchanged, and keeps real changes", () => {
+    const patch = "@@ -1,3 +1,3 @@\n-if (a) {\n-  run();\n-}\n+if (a)  {\n+    run(b);\n+}\n";
+    const quiet = hideWhitespace(parsePatch(patch));
+    expect(quiet.map((l) => `${l.kind}:${l.old ?? "-"}:${l.new ?? "-"}:${l.text}`)).toEqual([
+      "hunk:-:-:@@ -1,3 +1,3 @@",
+      "ctx:1:1:if (a)  {",
+      "del:2:-:  run();",
+      "add:-:2:    run(b);",
+      "ctx:3:3:}",
+    ]);
   });
 });

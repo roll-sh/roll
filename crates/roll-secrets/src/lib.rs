@@ -76,6 +76,7 @@ mod rekey;
 mod metrics;
 pub mod backup_schedule;
 pub mod reach;
+pub mod region;
 pub mod cutoff;
 pub mod refs;
 mod notices;
@@ -595,6 +596,7 @@ impl Secrets {
 
     pub fn new(db: Db, workspace: Arc<roll_workspace::Workspace>, opts: Options) -> Result<Secrets> {
         db.ensure_schema(SCHEMA)?;
+        db.ensure_schema(region::SCHEMA)?;
         db.ensure_schema(shares::SCHEMA)?;
         db.ensure_schema(value_requests::SCHEMA)?;
         // Secret requests' answer tokens (value_requests.rs), by digest; requests made before
@@ -883,7 +885,9 @@ impl Secrets {
         // A root's older keys' project, so a data key rotation re-encrypts them (data_keys.rs):
         // rows from before it (or a node not yet upgraded) take their CA's.
         db.add_column("ca_previous", "project_id", "TEXT")?;
-        db.write(|c| c.execute("UPDATE ca_previous SET project_id = (SELECT project_id FROM cas WHERE cas.id = ca_previous.ca_id) WHERE project_id IS NULL", ()))?;
+        if !db.is_read_only() {
+            db.write(|c| c.execute("UPDATE ca_previous SET project_id = (SELECT project_id FROM cas WHERE cas.id = ca_previous.ca_id) WHERE project_id IS NULL", ()))?;
+        }
         // A revocation's RFC 5280 reason code, for the CRL and OCSP (acme/mod.rs's revokeCert).
         db.add_column("ca_certs", "reason", "INTEGER")?;
         // An intermediate CA (pki.rs): its CSR while it's pending, then the certificates above it.
@@ -1035,8 +1039,11 @@ impl Secrets {
         }
         let (audit_keys, issuer_keys) = (audit_key::Checked::default(), issuer::Checked::default());
         // The audit log's digest key first: a deployment's first issuer key then never counts as
-        // one that signed digests before it (audit_key.rs, `legacy`).
-        if let Ok(keys) = &opts.keyring {
+        // one that signed digests before it (audit_key.rs, `legacy`). A read region's replica
+        // makes no key: the home's arrive with the rest.
+        if let Ok(keys) = &opts.keyring
+            && !db.is_read_only()
+        {
             audit_key::ensure_key(&db, keys, &audit_keys, &issuer_keys)?;
         }
         // Before #688, a protected environment with `approvals: 0` took change requests with one
@@ -1058,8 +1065,11 @@ impl Secrets {
             Ok(())
         })?;
         if let (Some(c), Ok(keys)) = (&opts.clouds, &opts.keyring) {
-            // The issuer's key exists before anyone asks for its public half.
-            issuer::ensure_key(&db, keys)?;
+            // The issuer's key exists before anyone asks for its public half (the home's, in a
+            // read region).
+            if !db.is_read_only() {
+                issuer::ensure_key(&db, keys)?;
+            }
             for kind in [clouds::GCP, clouds::AZURE] {
                 links.register(Arc::new(clouds::Provider { kind, db: db.clone(), keys: keys.clone(), clouds: c.clone() }));
             }
