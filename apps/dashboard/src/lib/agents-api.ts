@@ -273,8 +273,10 @@ export interface Lineage {
 export interface Attachment {
   name: string;
   mime: string;
-  /** Base64 (images; at most 5 MiB decoded). */
+  /** Base64 of the file, at most 5 MiB decoded. */
   data: string;
+  /** Insertion point in the plain prompt, in UTF-16 code units. */
+  text_offset?: number;
 }
 
 export interface QueuedMessage {
@@ -732,6 +734,8 @@ export interface MachineInfo {
   arch: string;
   version: string;
   home: string;
+  /** The host accepts files in addition to native images. */
+  file_attachments?: boolean;
   /** The providers on offer: turned-off ones are left out (they are in `settings`). */
   providers: ProviderInfo[];
   /** The machine's settings (`null`: a daemon from before machine settings). */
@@ -1738,7 +1742,7 @@ export type Command =
    */
   | {
       type: "bot.start";
-      /** The repo's project on the machine; none for a lead's turn (`lead`). */
+      /** The repo's project on the machine; none for a turn with no checkout (`lead`). */
       project?: ProjectId;
       provider: ProviderId;
       model?: string;
@@ -1754,7 +1758,7 @@ export type Command =
       pool?: BotPool;
       /** The owner's model gateway for this turn (docs/code/bots.md §6.1). */
       gateway?: BotGateway;
-      /** A lead's turn (§7.5): no checkout, an empty directory of its own. */
+      /** No checkout (a lead's turn, §7.5, or a chat's with no repo, §2.1): an empty directory of its own. */
       lead?: boolean;
       /** How many agents the turn may run at once (§5.13); none when absent. */
       agents?: number;
@@ -1787,7 +1791,7 @@ export type Command =
   | { type: "thread.change_ended"; thread: ThreadId; landed: boolean }
   | { type: "message.send"; thread: ThreadId; text: string; attachments?: Attachment[]; mode?: SendMode }
   | { type: "message.unqueue"; thread: ThreadId; message: string }
-  /** T3's queue edit: `attachments` replaces the images when given. */
+  /** T3's queue edit: `attachments` replaces the files when given. */
   | { type: "message.edit"; thread: ThreadId; message: string; text: string; attachments?: Attachment[] }
   /** Move a queued message in front of `before` (last when unset). */
   | { type: "message.reorder"; thread: ThreadId; message: string; before?: string }
@@ -2347,7 +2351,7 @@ const projectD = obj<Project>({
   created_at: int,
   updated_at: int,
 });
-const attachmentD = obj<Attachment>({ name: str, mime: str, data: str });
+const attachmentD = obj<Attachment>({ name: str, mime: str, data: str, text_offset: optional(int) });
 const usageFields = {
   input_tokens: withDefault(int, () => 0),
   output_tokens: withDefault(int, () => 0),
@@ -2918,6 +2922,7 @@ const machineInfoD = obj<MachineInfo>({
   arch: str,
   version: str,
   home: str,
+  file_attachments: optional(bool),
   providers: array(providerInfoD),
   settings: opt(machineConfigD),
   seal_key: optional(str),

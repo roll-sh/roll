@@ -516,7 +516,7 @@ export interface Changeset extends ChangesetSummary {
   committer: Signature;
   files: FileDiff[];
   /** `GET /changesets/{id}`: the change it landed as, where one did. */
-  change?: { number: number; title: string } | null;
+  change?: { number: number; title: string; outside?: boolean } | null;
 }
 
 /** Who CODEOWNERS (at the default branch's head) says owns a path. */

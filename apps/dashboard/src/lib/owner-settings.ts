@@ -21,6 +21,8 @@ export type SendKey = "enter" | "mod_enter";
 export interface OwnerSettings {
   notifications: NotifyMode;
   send: SendKey;
+  /** How to show the new-agent prompt. */
+  launcher_layout: "command_bar" | "single_line";
   /** What a message to a running thread does unless flipped (T3's `followUpBehavior`). */
   follow_up: SendMode;
   /** Ask before deleting a thread (T3's `confirmThreadDelete`). */
@@ -36,6 +38,7 @@ export interface OwnerSettings {
 export const DEFAULT_OWNER_SETTINGS: OwnerSettings = {
   notifications: "off",
   send: "enter",
+  launcher_layout: "command_bar",
   follow_up: "steer",
   confirm_delete: true,
   defaults: {},
@@ -44,7 +47,7 @@ export const DEFAULT_OWNER_SETTINGS: OwnerSettings = {
 };
 
 /** What "Restore defaults" puts back: everything but the model picker's lists. */
-export const RESTORABLE = ["notifications", "send", "follow_up", "confirm_delete", "defaults"] as const satisfies readonly (keyof OwnerSettings)[];
+export const RESTORABLE = ["notifications", "send", "launcher_layout", "follow_up", "confirm_delete", "defaults"] as const satisfies readonly (keyof OwnerSettings)[];
 
 const one = <T extends string>(v: unknown, of: readonly T[], def: T): T => (of.includes(v as T) ? (v as T) : def);
 const RUNTIME = ["full_access", "auto_edit", "ask"] as const;
@@ -88,6 +91,7 @@ export function parseOwnerSettings(doc: unknown): OwnerSettings {
   return {
     notifications: one(d.notifications, ["off", "notify", "sound", "both"], DEFAULT_OWNER_SETTINGS.notifications),
     send: one(d.send, ["enter", "mod_enter"], DEFAULT_OWNER_SETTINGS.send),
+    launcher_layout: one(d.launcher_layout, ["command_bar", "single_line"], DEFAULT_OWNER_SETTINGS.launcher_layout),
     follow_up: one(d.follow_up, ["queue", "steer"], DEFAULT_OWNER_SETTINGS.follow_up),
     confirm_delete: typeof d.confirm_delete === "boolean" ? d.confirm_delete : DEFAULT_OWNER_SETTINGS.confirm_delete,
     defaults: parseDefaults(d.defaults),

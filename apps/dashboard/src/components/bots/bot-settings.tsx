@@ -795,7 +795,7 @@ const REFUSED: Record<string, string> = {
   cap: "it had taken its 50 turns for the day",
   personal_bots_off: "personal bots are off",
   no_access: "it can't work in that repo",
-  no_repo: "it has no repo to work in",
+  no_repo: "the repo it was about was gone",
   no_home: "it has no home to run on",
   home_offline: "its home was offline",
   declined: "the plan's owner said no",

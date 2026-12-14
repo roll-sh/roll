@@ -39,7 +39,7 @@ describe("DataTab", () => {
   });
 
   it("runs a saved query by its id only while the box still holds its text", () => {
-    const saved = { id: "sq_1", name: "active", query: "SELECT 1", created_at: 0, updated_at: 0 };
+    const saved = { id: "sq_1", name: "active", query: "SELECT 1", created_at: 0, updated_at: 0, version: 1 };
     expect(askFor("SELECT 1", saved)).toEqual({ saved: "sq_1" });
     expect(askFor("SELECT 2", saved)).toEqual({ query: "SELECT 2" });
     expect(askFor("SELECT 1", undefined)).toEqual({ query: "SELECT 1" });

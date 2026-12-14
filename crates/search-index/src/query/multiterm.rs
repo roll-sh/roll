@@ -421,7 +421,15 @@ impl Query for MultiTermQuery {
 
     fn cache_identity(&self, h: &mut dyn std::hash::Hasher) -> bool {
         use crate::search::{hash_bytes, hash_tag};
+        // A top-terms rewrite keeps the best N terms of the searcher it is asked on, so the
+        // documents it matches aren't the pattern's alone (nor one searcher's as another's):
+        // no identity. The other rewrites match every term; the method is part of the
+        // identity all the same, so no two queries that rewrite differently share one.
+        if matches!(self.rewrite, RewriteMethod::TopTerms(_) | RewriteMethod::TopTermsBoost(_) | RewriteMethod::TopTermsBlendedFreqs(_)) {
+            return false;
+        }
         hash_tag(h, "multi_term");
+        crate::search::hash_debug(h, "rewrite", &self.rewrite);
         h.write_u32(self.field);
         match &self.matcher {
             TermsMatcher::Prefix(p) => {

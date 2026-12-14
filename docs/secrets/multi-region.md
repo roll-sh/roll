@@ -1,7 +1,9 @@
 # roll secrets in several regions
 
-Status: design, not built. Nothing here changes how a single node or a one-region fleet works
-today. The reference is [docs/secrets.md](../secrets.md); this page names its sections in quotes.
+Status: phase 1 is built (section 5: a read region that forwards and serves metadata; how it
+works and its limits are in [docs/secrets.md](../secrets.md), "In several regions"). Phases 2–7
+are design, not built. Nothing here changes how a single node or a one-region fleet works. The
+reference is [docs/secrets.md](../secrets.md); this page names its sections in quotes.
 
 Today every node of a fleet shares one system database (`ROLL_SYSTEM_DATABASE`, Postgres, the
 schema `secrets`), and every read-then-write is one `code_sql` write ("Where it runs"). If that

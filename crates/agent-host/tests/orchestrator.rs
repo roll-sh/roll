@@ -62,6 +62,84 @@ async fn a_prompt_runs_streams_items_and_completes_with_checkpoints() {
 }
 
 #[tokio::test]
+async fn files_reach_the_provider_without_becoming_part_of_the_saved_prompt_or_checkout() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let fake = manual("codex", true);
+    let w = World::new(vec![fake.clone()]).await;
+    assert!(w.host.info().await.file_attachments);
+    let thread = w.thread("codex", None, false).await;
+    let note = Attachment { name: "README.md".into(), mime: "text/markdown".into(), data: STANDARD.encode("private notes\n"), text_offset: None };
+    let binary = Attachment { name: "../../README.md".into(), mime: "application/octet-stream".into(), data: STANDARD.encode([0, 255, 7]), text_offset: None };
+    let send = |text: &str, attachments| Command::MessageSend { thread: thread.clone(), text: text.into(), attachments, mode: SendMode::Steer };
+    let bad = Attachment { data: "%%%".into(), ..note.clone() };
+    assert!(matches!(w.run(send("", vec![bad])).await, Reply::Error(ReplyError { code: ErrorCode::Invalid, .. })));
+    assert!(matches!(w.run(send("", vec![note.clone()])).await, Reply::Created { .. }));
+    let session = fake.session(0).await;
+    let text = &sends(&session.calls())[0];
+    assert!(text.contains("README.md") && text.contains("private notes"));
+    assert_eq!(w.run(send("Compare", vec![binary])).await, Reply::Ok);
+    let calls = session.calls();
+    let Some(Call::Steer(text)) = calls.last() else { panic!("no steer") };
+    let files: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    let path = std::path::Path::new(files[0]["path"].as_str().unwrap());
+    assert!(!path.starts_with(&w.repo));
+    assert_eq!(std::fs::read(path).unwrap(), [0, 255, 7]);
+    assert_eq!(std::fs::read_to_string(w.repo.join("README.md")).unwrap(), "hello\n");
+    // Pasting just a file sends no text or insertion point. Its steer still needs a visible label.
+    assert_eq!(w.run(send("", vec![note.clone()])).await, Reply::Ok);
+    session.emit(ProviderEvent::TurnEnded(TurnEnd::Completed));
+    let t = w.wait_thread(&thread, |t| t.status == ThreadStatus::Idle).await;
+    assert_eq!(t.title, "README.md");
+    assert!(!path.exists());
+    let runs = w.state().await.runs(&thread);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].prompt, "");
+    assert_eq!(runs[0].attachments, [note]);
+    assert_eq!(runs[0].steers, ["Compare", "[README.md]"]);
+
+    let screenshot = |at| Attachment {
+        name: "shot.png".into(), mime: "image/png".into(), data: STANDARD.encode([0, 7]), text_offset: Some(at),
+    };
+    let prompt = "🔍 Compare  with  please";
+    let images = vec![screenshot(11), screenshot(17)];
+    assert!(matches!(w.run(send(prompt, images.clone())).await, Reply::Created { .. }));
+    let text = &sends(&session.calls())[1];
+    assert!(text.starts_with(r#"🔍 Compare [Image 1: "shot.png"] with [Image 2: "shot.png"] please"#), "{text}");
+    assert_eq!(w.run(send("Also check  here", vec![screenshot(11)])).await, Reply::Ok);
+    let calls = session.calls();
+    let Some(Call::Steer(text)) = calls.last() else { panic!("no steer") };
+    assert!(text.starts_with(r#"Also check [Image 1: "shot.png"] here"#), "{text}");
+    let runs = w.state().await.runs(&thread);
+    assert_eq!(runs[1].prompt, prompt);
+    assert_eq!(runs[1].attachments, images);
+    assert_eq!(runs[1].steers, ["Also check [shot.png] here"]);
+    session.emit(ProviderEvent::TurnEnded(TurnEnd::Completed));
+    w.wait_thread(&thread, |t| t.status == ThreadStatus::Idle).await;
+
+    // Two files can be the whole first message, separated only by whitespace.
+    let reply = w.run(Command::ThreadCreate {
+        project: w.project.clone(),
+        provider: ProviderId("codex".into()),
+        model: None,
+        effort: None,
+        options: Default::default(),
+        runtime_mode: RuntimeMode::FullAccess,
+        interaction_mode: InteractionMode::Default,
+        worktree: false,
+        title: None,
+        prompt: Some(" ".into()),
+        attachments: vec![screenshot(0), screenshot(1)],
+        orchestrator: false,
+    }).await;
+    let Reply::Created { id } = reply else { panic!("thread.create: {reply:?}") };
+    let session = fake.session(1).await;
+    assert!(sends(&session.calls())[0].starts_with(r#"[Image 1: "shot.png"] [Image 2: "shot.png"]"#));
+    assert_eq!(w.state().await.runs(&ThreadId(id))[0].prompt, " ");
+    session.emit(ProviderEvent::TurnEnded(TurnEnd::Completed));
+}
+
+#[tokio::test]
 async fn items_become_a_node_tree_with_activity() {
     let fake = manual("codex", false);
     let w = World::new(vec![fake.clone()]).await;

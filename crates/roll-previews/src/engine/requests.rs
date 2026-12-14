@@ -25,6 +25,13 @@ pub const FIXED_NOTES_SWEPT_EVERY: std::time::Duration = std::time::Duration::fr
 /// its own as the reviewer's.
 const OWN_SCREEN_FORK: &str = "a fork's preview takes no picture of your own screen: its page's code would be taking it";
 
+/// Whether `author` (a change's, or who made a preview) is one of `names` (a person's handle and
+/// linked GitHub logins), as a change's author may be written `@handle` and in any case.
+fn named(names: &[&str], author: &str) -> bool {
+    let author = author.trim_start_matches('@');
+    !author.is_empty() && names.iter().any(|n| n.eq_ignore_ascii_case(author))
+}
+
 /// `text` with each of `words` (a preview's own names) as `*`.
 /// A URL's origin as a browser serializes it (`https://host[:port]`, no default port).
 /// What [`Engine::kept_assets`] read of one picture or font: its type and bytes to keep, a photo
@@ -1988,10 +1995,11 @@ impl Engine {
         Ok(())
     }
 
-    /// The account (`usr_…`) a failed preview's mail reaches: a pull request's author as its
-    /// host checked it (`verified_author`, a GitHub login one roll account linked); a roll
-    /// change's own author (its roll handle) only when it's trusted, as a fork's names whoever
-    /// its pusher wrote; a preview of no change, the branch's last pusher ([`Engine::branch_person`]).
+    /// The account (`usr_…`) a failed preview's mail reaches, from the names `by=me` matches
+    /// ([`Engine::authored_by`]): a pull request's author as its host checked it
+    /// (`verified_author`, a GitHub login one roll account linked); a roll change's own author
+    /// (its roll handle) only when it's trusted, as a fork's names whoever its pusher wrote; a
+    /// preview of no change, the person who made it (`created_by`).
     async fn failed_author(&self, r: &Row, visitors: &Arc<dyn crate::ports::Visitors>) -> anyhow::Result<Option<String>> {
         enum Who {
             Handle(String),
@@ -2001,11 +2009,11 @@ impl Engine {
             Some(change) => match self.source.change(change).await? {
                 Some(c) => match c.verified_author {
                     Some(login) => Some(Who::Github(login)),
-                    None => c.trusted.then(|| Who::Handle(c.author.trim_start_matches('@').to_string())),
+                    None => (c.trusted && c.author != "github").then(|| Who::Handle(c.author.trim_start_matches('@').to_string())),
                 },
                 None => None,
             },
-            None => self.branch_person(r).map(Who::Handle),
+            None => (r.created_by != crate::store::BASELINE_BY && r.created_by != crate::store::OPERATOR).then(|| Who::Handle(r.created_by.clone())),
         };
         let v = visitors.clone();
         tokio::task::spawn_blocking(move || match who {
@@ -2148,6 +2156,28 @@ impl Engine {
         self.store.log(id, &format!("{by} accepted how {what} at {}", short(&head)))?;
         self.report(r.clone()).await;
         self.store.view(self.store.row(id)?)
+    }
+
+    /// The `rows` whose change the person named `names` authored (roll code's `author`, or a pull
+    /// request's opener as its host checked), or that they made by hand without a change
+    /// (`created_by`): `GET /v1/previews?by=me`. Each change's author read for sure (an error
+    /// refuses); a deleted change is nobody's.
+    pub async fn authored_by(&self, rows: Vec<Row>, names: &[String]) -> Result<Vec<Row>> {
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut out = Vec::new();
+        for r in rows {
+            let theirs = match r.change_id.as_deref() {
+                Some(change) => match self.source.change(change).await.map_err(|e| Error::Internal(format!("reading a change's author: {e}")))? {
+                    Some(c) => (c.author != "github" && named(&names, &c.author)) || c.verified_author.is_some_and(|a| named(&names, &a)),
+                    None => false,
+                },
+                None => r.created_by != crate::store::BASELINE_BY && r.created_by != crate::store::OPERATOR && named(&names, &r.created_by),
+            };
+            if theirs {
+                out.push(r);
+            }
+        }
+        Ok(out)
     }
 
     /// `by` refuses how the change's pages look at its latest screenshot (Chromatic's Deny):

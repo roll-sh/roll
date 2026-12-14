@@ -19,6 +19,7 @@ cd "$(dirname "$0")/.."
 source scripts/lib/gate.sh
 
 RUST_PATHS=(crates/roll-secrets crates/roll-secrets-chain crates/roll-secrets-ref crates/roll-secrets-wrap crates/roll-tls crates/roll-seal crates/roll-crypto crates/roll-dns-update crates/roll-debug-scan crates/*/src/debug-no-credential.txt
+            crates/roll-region crates/code-sql crates/rolld/src/region.rs
             crates/roll-oidc crates/roll-workspace crates/rolld/src/secrets.rs crates/rolld/src/secrets crates/rolld/src/sealed.rs
             crates/rolld/tests/secrets.rs crates/rolld/tests/auth.rs crates/roll-access/src/catalog.rs crates/roll-access/src/prefix-reviewed.txt
             crates/roll-cli/src/secrets.rs crates/roll-cli/src/secrets crates/roll-cli/src/mask.rs crates/roll-cli/tests/secrets.rs sdk/testdata/lease-schedule.json sdk/testdata/seal-v2-p256.json
@@ -45,8 +46,8 @@ TARGETS=(--lib --bin roll --bin rolld --test api --test nodes --test secrets --t
 # Which test binaries are secrets' (same-named targets in other packages are skipped).
 test_args() {
   case "$1:$2:$3" in
-    roll-secrets:* | roll-secrets-ref:* | roll-secrets-wrap:* | roll-tls:* | roll-seal:* | roll-crypto:* | roll-debug-scan:*) ;;
-    rolld:rolld:bin) ARGS=(secrets sealed) ;;
+    roll-secrets:* | roll-secrets-ref:* | roll-secrets-wrap:* | roll-tls:* | roll-seal:* | roll-crypto:* | roll-debug-scan:* | roll-region:*) ;;
+    rolld:rolld:bin) ARGS=(secrets sealed region::) ;;
     rolld:secrets:test | rolld:auth:test | roll-cli:secrets:test) ;;
     roll-cli:roll:bin) ARGS=(secrets:: mask::) ;;
     *) return 1 ;;
@@ -65,7 +66,7 @@ fi
 # (it would lint every service it links), and CI lints no rolld, so a lint in
 # crates/rolld/src/secrets.rs's tests reached main (#1727) and failed every other thread's gate.
 # `--no-deps` lints rolld alone.
-ROLLD_PATHS=(crates/rolld/src/secrets.rs crates/rolld/src/secrets crates/rolld/src/sealed.rs crates/rolld/tests/secrets.rs
+ROLLD_PATHS=(crates/rolld/src/secrets.rs crates/rolld/src/secrets crates/rolld/src/sealed.rs crates/rolld/src/region.rs crates/rolld/tests/secrets.rs
              Cargo.toml Cargo.lock scripts/test-secrets.sh)
 rolld_hash=$(hash_of "${ROLLD_PATHS[@]}")
 if [[ ${RUST_CLIPPY:-1} == 1 ]] && stale "$TARGET/.test-secrets-rolld-clippy.hash" "$rolld_hash"; then
