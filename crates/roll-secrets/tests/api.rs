@@ -6761,14 +6761,16 @@ async fn a_device_enrols_and_reenrolls_over_est_only_with_a_live_binding() {
     let (s, _, e) = est_call(&api.router, Method::POST, &format!("{base}/simplereenroll"), me, Some(csr(&rekeyed, "p1.printers.dev.internal"))).await;
     assert!(s == StatusCode::FORBIDDEN && e.contains("revoked"), "{s} {e}");
 
-    // Wrong passwords lock a binding for a while, even against its right one.
+    // Wrong passwords lock a binding to further wrong ones for a while; its right one still works.
     let other = api.ok(Method::POST, &format!("/cas/{id}/est/bindings"), Some(json!({ "label": "floor-4" }))).await;
     let (user, password) = (other["username"].as_str().unwrap(), other["password"].as_str().unwrap());
     for _ in 0..10 {
         assert_eq!(est_call(&api.router, Method::POST, &format!("{base}/simpleenroll"), Some((user, "fake-wrong-password")), Some(csr(&device, "p4.dev.internal"))).await.0, StatusCode::UNAUTHORIZED);
     }
-    let (s, h, _) = est_call(&api.router, Method::POST, &format!("{base}/simpleenroll"), Some((user, password)), Some(csr(&device, "p4.dev.internal"))).await;
+    let (s, h, _) = est_call(&api.router, Method::POST, &format!("{base}/simpleenroll"), Some((user, "fake-wrong-password")), Some(csr(&device, "p4.dev.internal"))).await;
     assert_eq!((s, h.get("retry-after").is_some()), (StatusCode::TOO_MANY_REQUESTS, true));
+    let (s, _, _) = est_call(&api.router, Method::POST, &format!("{base}/simpleenroll"), Some((user, password)), Some(csr(&device, "p4.dev.internal"))).await;
+    assert_eq!(s, StatusCode::OK, "the right password isn't locked out");
 }
 
 #[tokio::test]

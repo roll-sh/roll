@@ -4670,8 +4670,10 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
 - **HTTP Basic** (RFC 7030 §3.2.3): the binding's id and password. roll.sh sits behind a CDN that
   ends TLS, so a TLS client certificate never reaches rolld, and nothing here relies on one (nor on
   §3.5's `tls-unique` binding). A wrong password counts against the binding, durably and on every
-  node: after 10 within 15 minutes it refuses every attempt (the right password too) until those 15
-  minutes end (429 with `Retry-After`). Credentials naming no binding of the CA count nothing
+  node: after 10 within 15 minutes, further wrong ones are answered 429 with `Retry-After` until
+  those 15 minutes end. The right password still works then: it's 32 random bytes, so there's
+  nothing to guess, and refusing it would let anyone who knows a binding's id lock its devices
+  out. Credentials naming no binding of the CA count nothing
   (there's nothing to lock) and are a 401 like a wrong password.
 - **Enrolling** (`simpleenroll`) goes through the same path as `…/cas/{id}/sign`: the CSR's
   signature is checked, then only its public key and its subjectAltName names are taken (the
@@ -10026,7 +10028,7 @@ isn't in the workspace is 404.
 | `POST /cas/{id}/est/bindings` | `{label?, names?, days?, max_uses?}` | 201 `EstBinding` with `username` (its id), `password` (this answer only) and `base` (`admin`, audited) |
 | `DELETE /cas/{id}/est/bindings/{binding}` | | 204: its next request is refused (`admin`, audited) |
 | `GET /v1/secrets/est/{ca}/cacerts` | | base64 certs-only CMS SignedData (`application/pkcs7-mime; smime-type=certs-only`): the CA's certificate and every one above it, and a rekeyed root's rollover set; no credential (also at `/.well-known/est/{ca}/cacerts`) |
-| `POST /v1/secrets/est/{ca}/simpleenroll` | a PKCS#10 CSR, base64 (`application/pkcs10`); HTTP Basic: a binding's id and password | the issued certificate, base64 certs-only; 401 (no or wrong credentials), 403 (outside the CA's policy or the binding's names; revoked, expired, its maker gone, its uses spent), 429 and `Retry-After` (locked after wrong passwords) |
+| `POST /v1/secrets/est/{ca}/simpleenroll` | a PKCS#10 CSR, base64 (`application/pkcs10`); HTTP Basic: a binding's id and password | the issued certificate, base64 certs-only; 401 (no or wrong credentials), 403 (outside the CA's policy or the binding's names; revoked, expired, its maker gone, its uses spent), 429 and `Retry-After` (a wrong password after 10 within 15 minutes) |
 | `POST /v1/secrets/est/{ca}/simplereenroll` | the same | the renewed certificate; 403 unless a certificate this binding enrolled, still valid and unrevoked, has exactly the CSR's names; takes no use |
 | `GET /ssh-cas` | | `SshCa[]` (`read` on the project; public keys, never private ones) |
 | `POST /ssh-cas` | `{name, principals, max_hours?, host_domains?, max_host_days?, environments?, source_address?, force_command?}` | 201 `SshCa` (`admin`); `environments`: where it links, each by that environment's writers (else anywhere, by the whole project's: what `sign-user` asks); `source_address`, `force_command`: on every user certificate it signs (a link's or `sign-user`'s may only narrow the addresses and repeat the command) |

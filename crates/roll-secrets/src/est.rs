@@ -74,8 +74,10 @@ const BINDINGS_MAX: i64 = 200;
 const BINDING_NAMES_MAX: usize = 50;
 /// The most uses a binding may be given.
 const USES_MAX: u32 = 100_000;
-/// Wrong passwords a binding takes within [`LOCK_MS`] before it refuses every attempt until that
-/// window ends.
+/// Wrong passwords a binding takes within [`LOCK_MS`] before further wrong ones are answered 429
+/// until that window ends. Its right password still works then: it's 32 random bytes, so the lock
+/// guards against nothing guessable, and refusing the right one would let anyone who knows a
+/// binding's id (it's in listings and on devices) lock its devices out.
 const FAILURES_MAX: i64 = 10;
 const LOCK_MS: i64 = 15 * 60_000;
 
@@ -476,10 +478,7 @@ impl Secrets {
         // A binding that doesn't exist counts nothing: there's nothing to lock.
         let (project, label, names, expires_at, revoked_at, created_by, sealed, max_uses, uses, failures, failures_from, policy, ca_name, live) = row.ok_or_else(wrong)?;
         let now = self.db.now_ms()?;
-        if failures >= FAILURES_MAX && failures_from > now - LOCK_MS {
-            let wait = (failures_from + LOCK_MS - now + 999) / 1000;
-            return Err(Refusal { retry_after: Some(wait), ..Refusal::new(429, format!("too many wrong passwords for this binding: try again in {} minutes", (wait + 59) / 60)) });
-        }
+        let locked = (failures >= FAILURES_MAX && failures_from > now - LOCK_MS).then(|| (failures_from + LOCK_MS - now + 999) / 1000);
         if live == 0 {
             return Err(Refusal::new(403, "the CA's project was deleted"));
         }
@@ -495,7 +494,10 @@ impl Secrets {
                     params![now - LOCK_MS, now - LOCK_MS, now, user],
                 )
             })?;
-            return Err(wrong());
+            return Err(match locked {
+                Some(wait) => Refusal { retry_after: Some(wait), ..Refusal::new(429, format!("too many wrong passwords for this binding: try again in {} minutes", (wait + 59) / 60)) },
+                None => wrong(),
+            });
         }
         if revoked_at.is_some() {
             return Err(Refusal::new(403, "this EST binding was revoked"));
