@@ -6,6 +6,7 @@ import { checkSummary, openUrl, previewsApi, screenshotUrl, type Preview, type P
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { resourceKey, type ResourceView } from "@/lib/workspace-resources";
 import { Inspector } from "./inspector";
+import { SuggestPreview } from "./preview-suggest";
 import type { PreviewFeedback } from "./preview-feedback";
 import { ProjectNotes } from "./preview-notes";
 import { ProjectSessions } from "./preview-sessions";
@@ -273,7 +274,7 @@ export function ProjectPreviews({
               </p>
             );
           })()}
-          {listing && list && list.length === 0 && <Empty repos={repos} onBranch={() => setBranching(true)} />}
+          {listing && list && list.length === 0 && <Empty projectId={project.id} repos={repos} onBranch={() => setBranching(true)} />}
           {listing && !list && !error && <div className="mt-6 text-[12.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>}
         </div>
       </div>
@@ -499,7 +500,7 @@ function Row({ preview: p, open, onOpen }: { preview: Preview; open: boolean; on
               <ExternalLink className="size-3.5 shrink-0" strokeWidth={1.5} />
             </a>
           ))}
-          {!p.services.length && <span className="text-[11px] text-subtle">No services</span>}
+          {!p.services.length && <span className="text-[11px] text-subtle">{p.no_services ? `No services: ${p.no_services.why.replace(/^no services: /, "")}` : "No services"}</span>}
           <span className="ml-auto font-mono text-[10.5px] text-subtle tabular-nums">
             {money(p.cost.sleeping_usd_month)}/mo asleep · {money(p.cost.active_usd_hour)}/h active · {money(p.cost.month_to_date_usd)} so far
           </span>
@@ -533,7 +534,7 @@ function Thumb({ id, at }: { id: string; at: number }) {
   return <img src={src} alt="" className="h-9 w-14 shrink-0 rounded border border-line-2 object-cover object-top max-sm:hidden" />;
 }
 
-function Empty({ repos, onBranch }: { repos: string[]; onBranch: () => void }) {
+function Empty({ projectId, repos, onBranch }: { projectId: string; repos: string[]; onBranch: () => void }) {
   return (
     <div className="rise mt-10 grid place-items-center px-4 text-center">
       <span className="grid size-9 place-items-center rounded-lg border border-line-2 bg-raised inset-shadow-highlight">
@@ -555,6 +556,11 @@ function Empty({ repos, onBranch }: { repos: string[]; onBranch: () => void }) {
           Its services are the project's roll apps services, or a repo's <span className="font-mono">roll.toml</span> <span className="font-mono">[preview]</span>. A repo with a
           Compose file becomes roll apps services with New service → A file.
         </p>
+      )}
+      {repos.length > 0 && (
+        <div className="mt-4 w-full max-w-[520px]">
+          <SuggestPreview projectId={projectId} />
+        </div>
       )}
       {repos.length > 0 && (
         <button onClick={onBranch} className={`${btn} mt-4`}>

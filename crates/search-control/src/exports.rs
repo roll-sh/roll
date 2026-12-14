@@ -62,7 +62,8 @@
 //!   short, with the headers' values taken out of the whole text first), and so does a batch
 //!   that can't be built (an audit object that won't read). A batch the collector took only in
 //!   part (`partialSuccess`) is never sent again (OTLP's rule): the stream shows how many records
-//!   it rejected. A batch a collector calls too large (413) is halved and sent again at once,
+//!   it rejected (a collector's count is taken as at most the batch's records, and the stream's
+//!   total stops at the top of its range rather than pass it). A batch a collector calls too large (413) is halved and sent again at once,
 //!   down to one record, and the size grows back as batches are taken. A batch the collector
 //!   will never take (a 400, a 413 of one record) is the cluster admin's to skip
 //!   ([`Control::skip_export`]), as an audit sink's is the operator's: the skip moves exactly past
@@ -865,24 +866,33 @@ impl Control {
             Stream::Slowlog => self.slowlog_batch(c, &st.cursor, limit).await,
             Stream::Audit => self.audit_batch(c, &e.name, &st.cursor, now_ms, limit).await,
         };
-        // Written as the target asks; a batch that can't be (a field with no protobuf row) is
-        // one that can't be built.
-        let built = built.and_then(|b| b.map(|b| b.written(e.encoding, s.signal())).transpose());
+        // Written as the target asks. A batch that was built but can't be written (a field with
+        // no protobuf row) keeps where it ends, so an admin's skip moves past exactly it, as past
+        // a refused one; one that couldn't be built has no end to keep.
+        let built = match built {
+            Ok(Some(b)) => {
+                let end = (b.cursor.clone(), b.records as i64);
+                b.written(e.encoding, s.signal()).map(Some).map_err(|err| (err, Some(end)))
+            }
+            Ok(None) => Ok(None),
+            Err(err) => Err((err, None)),
+        };
         let b = match built {
             // Nothing new; the audit watermark may still have moved.
             Ok(None) => return Ok(false),
             Ok(Some(b)) => b,
-            // A batch that can't be built (a damaged audit object, the catalog failing) holds its
-            // stream as a refused one does, and says so on it.
-            Err(err) => {
+            // A batch that can't be built (a damaged audit object, the catalog failing) or
+            // written holds its stream as a refused one does, and says so on it.
+            Err((err, end)) => {
+                let (held_cursor, held_records) = end.unzip();
                 let (cid, t, cursor, done) = (c.id.clone(), e.name.clone(), st.cursor.clone(), db.now_ms()?);
                 let (why, retry) = (format!("building the next batch failed: {err:#}").chars().take(300).collect::<String>(), done + crate::alerts::wait_ms(self.cfg.alert_retry, st.failures + 1));
                 tracing::warn!(cluster = c.name, target = e.name, stream = name, "a search export batch couldn't be built: {why}");
                 db.write(move |x| {
                     x.execute(
-                        "UPDATE search_export_target_streams SET state = 'error', error = ?5, error_at = ?6, failures = failures + 1, retry_at = ?7, held_cursor = NULL, held_records = NULL
+                        "UPDATE search_export_target_streams SET state = 'error', error = ?5, error_at = ?6, failures = failures + 1, retry_at = ?7, held_cursor = ?8, held_records = ?9
                          WHERE cluster_id = ?1 AND target = ?2 AND stream = ?3 AND cursor = ?4 AND running_until <= ?6",
-                        params![cid, t, name, cursor, why, done, retry],
+                        params![cid, t, name, cursor, why, done, retry, held_cursor, held_records],
                     )
                 })?;
                 return Ok(false);
@@ -926,7 +936,7 @@ impl Control {
                 db.write(move |x| {
                     x.execute(
                         "UPDATE search_export_target_streams SET cursor = ?4, state = ?5, error = COALESCE(?6, error), error_at = CASE WHEN ?6 IS NULL THEN error_at ELSE ?7 END, delivered_at = ?7, failures = 0, retry_at = 0, running_until = 0,
-                         records = records + ?8, bytes = bytes + ?9, rejected = rejected + ?10, held_cursor = NULL, held_records = NULL, batch_limit = ?12 WHERE cluster_id = ?1 AND target = ?2 AND stream = ?3 AND running_until = ?11",
+                         records = records + ?8, bytes = bytes + ?9, rejected = CASE WHEN rejected > 9223372036854775807 - ?10 THEN 9223372036854775807 ELSE rejected + ?10 END, held_cursor = NULL, held_records = NULL, batch_limit = ?12 WHERE cluster_id = ?1 AND target = ?2 AND stream = ?3 AND running_until = ?11",
                         params![cid, t, name, next, state, why, done, records, size, rejected, hold, grown],
                     )
                 })?;

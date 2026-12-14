@@ -911,6 +911,45 @@ behind the `Apps` trait:
   the repo. npm, pnpm, yarn, bun, pip, uv, cargo and go are pointed into it, so the second
   preview installs from what the first downloaded. The cache goes with the repo's last preview.
 
+### A repo without `[preview]`
+
+Vercel, Netlify and Render detect a repo's framework when it's imported, so its first pull request
+has a URL. roll does the same for `roll.toml` services, without writing anything for the team:
+
+- **Detection.** For each repo a project stands for (`Workspace::trusts`) whose `roll.toml` has no
+  `[preview]` (or that has no `roll.toml`), in a project with no roll apps services, roll apps'
+  detector (`crates/apps-build`'s `plan`: Next.js, Vite, Astro, Remix, Python, Go, Ruby, PHP, a
+  static `index.html`…) reads the default branch's head through previews' code port
+  (`Source::suggest`, a leased work tree read as a hostile one, `DirTree`). It only reads files:
+  nothing is installed, built or run. A root it can't place falls back to the first folder roll
+  apps' monorepo import finds an app in (`candidates`), which the section then `cd`s into and
+  `watch`es.
+- **The section** (`roll_previews::suggest`): `image` is the image roll apps' build of it starts
+  from (`node:22-slim`; `oven/bun:1` for bun), `run` its install, build and start commands joined
+  (`corepack enable` first for pnpm and yarn), `port` the one roll apps would give it, `health`
+  when its framework declares one (Rails' and Laravel's `/up`), and `watch` for a folder's app. A
+  static build is served by its framework's own preview server (`vite preview`, `astro preview`)
+  or `serve`; plain files by busybox's httpd, as roll apps serves them. A repo that builds from
+  its own Dockerfile gets none (a `[preview]` runs an image, it doesn't build one: a roll apps
+  service does), nor does one whose `roll.toml` doesn't parse. Every suggestion is parsed as
+  `roll.toml` would be with it added, so it never suggests a file a preview would refuse.
+- **`GET /v1/previews/projects/{project}/suggest`** answers it per repo, with why (or why
+  nothing), and the head it read (`base`); roll MCP's `previews_suggest` maps onto it. It's read
+  as the project's settings are, and it never answers a repo's own file.
+- **Opening the change.** "Add this to roll.toml" (the Previews tab's empty state, the preview
+  rules, a preview's sheet) opens a change on the repo through roll code's own route for a change
+  with a file edit (`POST /v1/code/repos/{owner}/{repo}/changes` with `base`, `message` and
+  `files`), as the person who clicked it, titled "Add a preview to roll.toml": the dashboard reads
+  `roll.toml` at `base` through roll code (`…/blob/{base}/roll.toml`), creates it when missing or
+  appends the section when it has no `[preview]`, so the person's own rights on the repo decide
+  both the read and the change.
+- **A preview with no services says so.** A preview of such a project is still `ready` with its
+  data only (its state machine doesn't change), but its activity says "no services: roll.toml has
+  no [preview]" once a head, with what roll suggests for its repo, and its record carries the same
+  (`no_services: {head, why, suggestion, suggestion_why}`), which the list and the sheet show with
+  the suggestion's "Add this to roll.toml". `a_preview_with_no_services_says_so`,
+  `a_repo_without_a_preview_section_gets_one_suggested`.
+
 ## Git URL services on roll apps
 
 A roll apps service built from a Git URL (roll apps' `Source::Git`, public or with a private
@@ -5225,6 +5264,7 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/projects/{project}/settings` | | `Settings`; `replay_login.body` with every value that isn't a `$NAME` or a `roll://` reference as `"***"`, and `github.login.steps` with every typed text that isn't a `$NAME` as `"***"`, for every caller |
 | `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial) | `Settings`, `replay_login.body` and `github.login.steps` masked as the GET's. A `"***"` typed by a step of `github.login.steps` keeps what that selector's step typed before. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, for a `"***"` in `github.login.steps` on a selector that typed no value before, and for a pasted value with no `ROLL_SECRET_KEY`; 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too) |
 | `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why, carries}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions), and the columns the rule is carried to (`carries`: the foreign keys that reference a key); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`. As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
+| `GET /v1/previews/projects/{project}/suggest` | | `{repos: [{repo, toml, why, base?}], why}`: for each repo the project stands for, the `[preview]` roll suggests from its default branch's files (roll apps' detector; nothing is run), `toml` `null` with `why` when nothing was detected, its `roll.toml` has a `[preview]` already, doesn't parse, or it builds from its own Dockerfile; `base` the head it read, where the change that adds it goes ("A repo without `[preview]`"). Top-level `why` when there's none at all: the project's previews run its roll apps services (`repos` empty), or it has no repo. Never a repo's own file. Read, as the settings are (roll MCP's `previews_suggest`) |
 | `POST /v1/previews/projects/{project}/subset-estimate` | `{resource, rules?}` (`resource`: `postgres:<ref>`, as `subset` names it; `rules`: a draft, shaped as `subset`'s entries, checked as saving them is; without it, the saved rules, else the default) | `{tables: [{table, rows, own, kept, whole, rule}], total, max_rows, of_cap, seconds, deadline_s, over_cap, over_deadline, estimated: true, warnings: string[]}`: what a subset of it would keep, from the parent's statistics alone ("A subset's size before it runs"), the most kept first. `own` is `null` for a `where` the planner couldn't estimate (counted whole, said in `warnings`). 400 for rules the subset would refuse (a table the parent doesn't have, a child with no key to its table) or a saved relation it would (said as the subset says it); 404 for a resource not on the project's canvas; 409 while the parent sleeps (not woken) or isn't read within 20 s. Admin on the project, as saving the rules is (a draft's `where` is SQL the parent's planner reads); a scoped token needs read on the resource too |
 | `GET /v1/previews/projects/{project}/notes?state=&limit=&after=` | | `{notes: ProjectNote[], next}`: the open notes across the project's previews, newest first: `state` `open` (the default) or `unanswered` (nobody but its author has said anything under it); `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else). `type ProjectNote = {id, path, selector, note, by, at, replies: [{id, note, by, at, outside?}], crop, crop_as?, crop_own?, work?: {number, url}, outside?, unanswered, preview, title, change, branch, repo, number, github_pr}`: a note as `GET …/{id}/notes` lists it (without `requests` and `recording`; `at` in milliseconds), with its preview's id and title and what it previews (`change`: `null` on a preview of no change, which keeps its notes itself; `branch`: the preview's branch). `outside` on a guest's note, and on every note and reply of a fork's preview. Only the previews the caller reads: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each note its `preview`'s). A preview being deleted has none |
 | `GET /v1/previews/projects/{project}/sessions?by=&path=&why=&preview=&branch=&since=&until=&q=&did=&then=&limit=&after=` | | `{sessions: ProjectSession[], next, people, funnel, on, days}`: the kept sessions across the project's previews ("A project's sessions in one list"), newest first; `by` a handle, `path` a page exactly, `why` `error`, `request`, `rage` or `sample` (400 for anything else), `preview` an id, `branch` the previews of a branch, `since`/`until` when it was kept (ms), `q` words in the page, its errors, its requests' paths or its console lines as kept (masked; any case, 200 characters at most); `did` what its person did (`click:<selector>`, `visit:<path>`, `error`, `status:<n>`: "Filtered by what people did"), `then` another step after it, given up to 4 times for a funnel, each after the one before ("Funnels"; 400 for a step roll can't read, `then` without `did`, or more than 5 steps); `by` 100, `path` 300, `preview` 64 and `branch` 255 characters at most; `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else). `type ProjectSession = {id, by, service, path, why, ms, size, at, link, outside?, preview, title, change, branch, number, github_pr, error?, errors, requests, console}`: a session as `GET …/{id}/sessions` lists it, with its preview, its first error's words, how many errors, requests and console lines its timeline holds, and its `link` at its first error. `people`: the handles the readable previews' sessions are of (100 at most); `funnel`: with `did`, `{read, reached: [n…]}`, how many of the sessions the page read reached each step (each session counted on one page), else `null`; `on`, `days`: the project's rule. Only the previews the caller reads, each asked as its notes are: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each session its `preview`'s). `outside` (and `X-Roll-Outside`) on a fork's preview's. `Cache-Control: private, no-store`. MCP: `previews_project_sessions` |
@@ -5303,6 +5343,7 @@ type Preview = {
   slower_routes?: { branch: string; routes: { name: string; count: number; p50_ms: number; main_p50_ms: number; grew?: GrewSpan | null; budget_ms?: number | null }[] } | null;
   new_errors?: { branch: string; total: number; errors: { service: string; title: string }[] } | null;
   served_secrets?: { key: string; path: string }[]; // its secret values its pages serve at its head: names and where, never values
+  no_services?: { head: string; why: string; suggestion: string | null; suggestion_why: string | null }; // no services at its head (no roll apps services, no repo's [preview]): still ready, its data only; what roll suggests adding ("A repo without `[preview]`")
   skipped?: { pages?: string[]; stories?: number; first_stories?: string[]; by_files?: true }; // what its latest screenshot run left out at its head: pages past a run's ten, stories it didn't take (the first 10 by id); by_files: it chose them by the change's files alone, its Storybook serving no module graph (--stats-json)
   regressions?: "check" | "required" | null;
   release_checks?: "check" | "required" | null; // the project's rule for its release at each head, where it has a Postgres branch to rehearse on
@@ -6746,25 +6787,44 @@ line of it.
 Then sessions on roll apps' `pv-…` previews: a roll person's session kept without a note there too, through the port notes' replays take,
 and its waterfall: apps' proxy keeps a session-keeping visitor's request lines and names each in its
 answer's `Server-Timing`, as previews' own proxy does.
+Then a repo without `roll.toml` getting a working preview: roll apps' detector reads its default
+branch and suggests a `[preview]`, "Add this to roll.toml" opens the change that adds it as the
+person, and a preview with no services says so ("A repo without `[preview]`").
 
-1. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
-   left out because roll can't do it soundly today, so those pushes replay:
-   - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
-     server ran per run, but three things are missing: the copy's process must write it at the
-     run's end (Node writes it only on a clean exit, so roll would need its own preload calling
-     `v8.takeCoverage()`); paths must be mapped through Node's source-map cache; and, the one that
-     decides it, the build's own coverage. A static or prerendered page (Next.js's static pages,
-     an SSG) runs its components and data loaders at build time, where no flow's coverage sees
-     them, so a function no flow ran at runtime can still be what a page shows. Until a build's
-     coverage counts as every flow's, every file outside `github.browser_paths` replays its runs,
-     and so does every other language's and roll apps' services;
-   - a change outside every function (a top-level statement, a constant), in a function a
-     minifier inlined away, or in a file whose map carries no content: the build's own module
-     graph would say which module each line of a script came from;
-   - another engine's runs: Chromium's coverage doesn't say what Firefox or WebKit load (a
-     polyfill only they ask for), so theirs replay;
-   - a flow, not a run: a run's flows share their copies, so keeping one and replaying the next
-     would start it from other data than main's.
+1. **Build once, start fast**: `[preview] build` runs once per revision and is kept as an image,
+   so a start (a wake, a restart, a reset) runs only `run`.
+2. **Several services from one repo**: `[[preview.services]]`, each with its own `dir`;
+   `[preview]` stays the one-service shorthand.
+3. **Approve a fork from GitHub**: an "Approve and run" button on `roll/preview`'s check run for
+   that head, and `@roll preview approve`.
+4. **Your previews in one place**: `GET /v1/previews?by=me` and a list across projects.
+5. **Told when your push broke its preview**: a per-person `preview_mail`, on by default as
+   `note_mail` is.
+6. **Seeded once, branched many**: `seed.base`.
+7. **A failed flow's run as a replay**: flows recorded with session replay's recorder, the
+   recording kept when one fails.
+8. **SQL on a preview's branch**: a query console as the branch's own role, as `reveal`, with an
+   MCP tool.
+9. **Check settings named for what they are**: `github.*`'s check rules move to `checks.*`, the
+    old names kept as an alias.
+10. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+    left out because roll can't do it soundly today, so those pushes replay:
+    - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
+      server ran per run, but three things are missing: the copy's process must write it at the
+      run's end (Node writes it only on a clean exit, so roll would need its own preload calling
+      `v8.takeCoverage()`); paths must be mapped through Node's source-map cache; and, the one that
+      decides it, the build's own coverage. A static or prerendered page (Next.js's static pages,
+      an SSG) runs its components and data loaders at build time, where no flow's coverage sees
+      them, so a function no flow ran at runtime can still be what a page shows. Until a build's
+      coverage counts as every flow's, every file outside `github.browser_paths` replays its runs,
+      and so does every other language's and roll apps' services;
+    - a change outside every function (a top-level statement, a constant), in a function a
+      minifier inlined away, or in a file whose map carries no content: the build's own module
+      graph would say which module each line of a script came from;
+    - another engine's runs: Chromium's coverage doesn't say what Firefox or WebKit load (a
+      polyfill only they ask for), so theirs replay;
+    - a flow, not a run: a run's flows share their copies, so keeping one and replaying the next
+      would start it from other data than main's.
 Blocked on other threads or unowned:
 
 1. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
@@ -6793,6 +6853,8 @@ Blocked on other threads or unowned:
     roll apps follows once its routes become member routes.
 5. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
     through overlay volumes; recovery to a time seconds old (unowned).
+6. **TLS on a project's own preview domain**: roll apps' wildcard certificates (their blocked
+    item).
 
 Not to build: more lab checks on the first page (each adds noise to every pull request), or a
 Kubernetes cluster per preview (roll apps' Compose import covers multi-service apps, and a

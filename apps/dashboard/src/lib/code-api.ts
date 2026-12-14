@@ -496,9 +496,10 @@ export interface ChangesetSummary {
 
 export interface FileDiff {
   path: string;
-  /** For renames and copies. */
+  /** A renamed file's old name. */
   old_path: string | null;
-  change: "added" | "modified" | "deleted";
+  /** `renamed`: the same bytes under a new name (an exact rename; its patch is empty). */
+  change: "added" | "modified" | "deleted" | "renamed";
   mode: string | null;
   old_mode: string | null;
   binary: boolean;
@@ -1666,6 +1667,8 @@ export interface BlameRange {
   message: string;
   /** The changeset's first parent, when the file was there: blame it to see the lines before this change. */
   before: string | null;
+  /** The file's name at `before` when the changeset moved it there (an exact rename); null: the same name. */
+  before_path: string | null;
 }
 
 export interface Blame {

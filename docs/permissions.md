@@ -2143,7 +2143,9 @@ type AuditEvent = {
   primary key, and roll queues' AMQP `routing_key`); a `routing_key` anywhere else is a credential
   (PagerDuty's integration key on an apps notification) and is redacted.
 - A body field a route's catalogue row names as one that can hold a value (`redacts_body`: apps'
-  saved `query` on `…/template/query` and `…/template/queries`) is kept only as its length,
+  saved `query` on `…/template/query` and `…/template/queries`, Postgres' `sql` on
+  `/v1/endpoints/{id}/query` (`postgres_query`, `postgres_execute`) and NoSQL's `query` on
+  `/v1/nosql/databases/{id}/cql` (`nosql_cql`)) is kept only as its length,
   `"[redacted, N bytes]"`, in the log, the operator's inspector and an approval's chat card. The
   approval itself keeps it whole, so the person deciding in the dashboard reads what would run,
   and its request hash binds the exact text.

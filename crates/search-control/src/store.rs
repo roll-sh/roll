@@ -902,6 +902,11 @@ impl Store {
         // How a target's batches are written (`json`, `protobuf`); NULL, a target set before
         // encodings or by a node of the version before: JSON.
         db.add_column("search_export_targets", "encoding", "TEXT")?;
+        // A stream's rejected total that a collector's count drove past an integer before counts
+        // were clamped (SQLite keeps such a sum as a real, which no read of the row takes): back
+        // to the top of its range, so the export answers and its stream sends again. Matches
+        // nothing on Postgres, where the sum fails instead.
+        db.write(|x| x.execute("UPDATE search_export_target_streams SET rejected = 9223372036854775807 WHERE rejected > 9223372036854775807", params![]))?;
         // An export set before targets (one per cluster, `search_exports` and
         // `search_export_streams`) becomes the cluster's `default` target, positions, claims and
         // held batches kept (its headers' sealing is the default target's). Moved on every start,
