@@ -3367,7 +3367,7 @@ fn index_pathkeys(rel: &Rel, ii: &IndexInfo, backward: bool, w: &Want) -> Vec<Pa
             desc: c.desc != backward,
             nulls_first: c.nulls_first != backward,
             cmp: ii.order.get(i).and_then(|o| o.as_ref()).map_or(0, |o| o.0),
-            coll: ii.kcolls.get(i).and_then(Option::as_ref).map_or(0, |k| k.coll.oid),
+            coll: sort_key_coll(ii.kcolls.get(i).and_then(Option::as_ref)).map_or(0, |k| k.coll.oid),
             ident: index_collation(ii, i).map(str::to_string),
         };
         // Only keys the query sorts or merges by have an equivalence class to be a
@@ -4307,7 +4307,7 @@ fn bounds(ii: &IndexInfo, quals: &[IClause]) -> IndexBounds {
                 // keys of the columns skipped over a scan can take apart.)
                 let cols: Vec<DataType> = ii.keys[..q].iter().map(|k| k.ty()).collect();
                 let keyed = cols.iter().enumerate().all(|(i, t)| {
-                    ii.kcolls.get(i).is_none_or(Option::is_none)
+                    sort_key_coll(ii.kcolls.get(i).and_then(Option::as_ref)).is_none()
                         && matches!(t, DataType::Bool | DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Oid | DataType::Date
                             | DataType::Timestamp(_) | DataType::Timestamptz(_) | DataType::Uuid | DataType::Text | DataType::Varchar(_) | DataType::Name)
                 });
@@ -8360,11 +8360,19 @@ fn index_collation(ii: &IndexInfo, col: usize) -> Option<&str> {
     Some(ii.ix.columns.get(col).and_then(|c| c.collation.as_deref()).unwrap_or(derived))
 }
 
+/// An index key's collation as far as its order goes: none for a bpchar key without its
+/// trailing spaces (index key format 4, `KeyColl::trims_only`), whose order is the trimmed
+/// strings' bytes, bpchar's order under any collation that sorts by bytes and what the pattern
+/// operators compare. (Its probes are still keyed through the `KeyColl`: `IndexBounds::colls`.)
+fn sort_key_coll(k: Option<&crate::storage::keys::KeyColl>) -> Option<&crate::storage::keys::KeyColl> {
+    k.filter(|k| !k.trims_only())
+}
+
 /// Whether a comparison is in the order of index column `col`'s keys: under the collation
 /// they are keyed by (IndexCollMatchesExprColl), or one comparing bytes when they are
 /// bytes (pattern operators always are).
 fn key_order_op(ii: &IndexInfo, col: usize, def: &FuncDef) -> bool {
-    match (&def.coll, ii.kcolls.get(col).and_then(Option::as_ref)) {
+    match (&def.coll, sort_key_coll(ii.kcolls.get(col).and_then(Option::as_ref))) {
         (None, None) => true,
         _ if def.name.starts_with('~') => true,
         // (A pattern operator class's equality is byte equality, a deterministic one's.)

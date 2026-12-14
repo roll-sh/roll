@@ -9734,6 +9734,13 @@ impl Ddl<'_, '_> {
                             return Err(e);
                         }
                     }
+                    // (One the index key format 4 upgrade left on the bpchar keys before is built
+                    // on the new ones: it fails as the upgrade's rebuild did while the rows
+                    // still hold keys equal without their trailing spaces. Saved first: the build
+                    // binds the index from the transaction's catalog. A failed build rolls it back.)
+                    if self.cat.bpchar_legacy_keys.remove(&ix.oid) {
+                        self.save()?;
+                    }
                     self.clear_index_entries(&t, &ix)?;
                     self.build_index(&t, &ix)?;
                     let oid = ix.oid;

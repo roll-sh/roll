@@ -519,6 +519,7 @@ stored_fields! {
         class_has_triggers = 103,
         class_has_subclass = 104,
         class_has_rules = 105,
+        bpchar_legacy_keys = 106,
     ],
     header: [
         index_key_format,
