@@ -25,7 +25,8 @@
                         "secrets_switch",
                         "already_offered",
                         "limit_reached",
-                        "idempotency_key_reused"
+                        "idempotency_key_reused",
+                        "no_registry"
                       ]
                     },
                     {
@@ -5246,6 +5247,43 @@
           "services"
         ],
         "x-roll-action": "deploy*; admin with `X-Roll-Override: 1`"
+      }
+    },
+    "/v1/apps/services/{id}/environments/{env}/registry-login": {
+      "post": {
+        "description": "Answers `{ repository, url, username, password, expires_in, platform }`: a push login for the service's own package in roll's registry (`roll deploy --local-image`, README \"An image built on your machine\"): `repository` `<host>/<owner>/<project>/<service>`, under the roll code owner the project's namespace stands for (the owner its pulls trust); `url` the registry's base URL (`/v2/…` under it); `password` a registry token (`rlpk_…`) that pulls and pushes that one package for `expires_in` seconds (300), re-checked on every request; `platform` the one instances run on (`linux/amd64`), when the runtime says. What's pushed is deployed through `…/deploys` as `{ image: \"<repository>@sha256:…\" }`. 400 for a function; 409 `no_registry` when no image goes through roll's registry here.",
+        "operationId": "postServicesIdEnvironmentsEnvRegistryLogin",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`{ repository, url, username, password, expires_in, platform }`: a push login for the service's own package in roll's registry (`roll deploy --local-image`, README \"An image built on your machine\"): `repository` `<host>/<owner>/<project>/<service>`, under the roll code owner the project's namespace stands for (the owner its pulls trust); `url` the registry's base URL (`/v2/…` under it); `password` a registry token (`rlpk_…`) that pulls and pushes that one package for `expires_in` seconds (300), re-checked on every request; `platform` the one instances run on (`linux/amd64`), when the runtime says. What's pushed is deployed through `…/deploys` as `{ image: \"<repository>@sha256:…\" }`. 400 for a function; 409 `no_registry` when no image goes through roll's registry here"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Registry login environment",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "deploy*; `password` shown to any caller that may deploy there (it pushes only what that deploy runs)"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/restart": {

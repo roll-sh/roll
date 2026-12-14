@@ -258,7 +258,8 @@ fn read_image(path: &Path, want: Option<&str>) -> anyhow::Result<Result<Image, S
                 let child: Value = serde_json::from_slice(&b).context("an index in the archive isn't JSON")?;
                 queue.extend(child["manifests"].as_array().cloned().unwrap_or_default());
             }
-        } else if files.contains_key(&name) {
+        } else if files.contains_key(&name) && d["annotations"]["vnd.docker.reference.type"].is_null() && d["platform"]["os"] != "unknown" {
+            // (An attestation's manifest, beside the image's in an index, is no image.)
             found.push(d);
         }
     }
