@@ -601,6 +601,7 @@ mod tests {
             format!("{:?}", crate::identities::Login { token: CANARY.into(), expires_at: 0, project: "p".into(), identity: "i".into() }),
             format!("{:?}", serde_json::from_value::<crate::aws_identity::SignedRequest>(json!({ "method": "POST", "url": "https://sts.amazonaws.com/", "headers": { "authorization": CANARY, "x-amz-security-token": CANARY }, "body": CANARY })).unwrap()),
             format!("{:?}", crate::acme::NewKey { binding: crate::acme::Binding { id: "eab_1".into(), label: String::new(), names: None, expires_at: None, created_at: 0, created_by: "operator".into(), revoked_at: None, revoked_by: None, used_at: None, accounts: 0 }, key_id: "eab_1".into(), hmac_key: Value::new(CANARY), directory: "https://acme.example/directory".into() }),
+            format!("{:?}", crate::est::NewKey { binding: crate::est::Binding { id: "est_1".into(), label: String::new(), names: None, expires_at: None, max_uses: None, uses: 0, created_at: 0, created_by: "operator".into(), revoked_at: None, revoked_by: None, used_at: None }, username: "est_1".into(), password: Value::new(CANARY), base: "https://est.example/v1/secrets/est/ca_1".into() }),
         ];
         for p in printed {
             assert!(!p.contains(CANARY), "{p}");
