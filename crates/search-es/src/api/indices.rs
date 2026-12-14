@@ -608,13 +608,14 @@ pub async fn create(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let scripts = ctx.cluster.scripts.clone();
     let (auth, aliases) = authorized_aliases(ctx, &mut req.aliases)?;
     let guard = crate::xpack::security::RuntimeGuard::of(ctx);
+    let body_runtime = crate::xpack::security::RuntimeGuard::body_runtime(req.mappings.as_ref());
     let warnings = ctx
         .cluster
         .update(move |st| {
             auth.check_new(st, &n2, &aliases)?;
+            guard.check_new(&n2, body_runtime)?;
             let w = create_index(st, &provided, &n2, req, now)?;
             if let Some(idx) = st.metadata.indices.get(&n2).cloned() {
-                guard.check_new(&idx)?;
                 crate::search::runtime::check_mapping_scripts(&scripts, st, &idx.mapping)?;
             }
             Ok(w)

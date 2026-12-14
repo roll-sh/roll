@@ -2070,16 +2070,17 @@ Checked against Elasticsearch 9.5.5 (captures in
         the fields the updated mapping makes, as the restriction decides it: a property or
         multi-field of that path, a field alias, a `passthrough` object's leaf, a sub-field
         a type makes (`pattern_text`'s `template_id`), a `flattened` field's key;
-      - creating an index (a create, a rollover) whose reads would be restricted for it
-        and whose mapping holds a runtime field or such a dynamic template, whether the
-        request's body or an index or component template says so.
+      - creating an index (a create, a rollover) whose reads would be restricted for it,
+        when the request's own body defines a runtime field or such a dynamic template.
 
       Any other mapping update or create goes through, and whoever reads every document of
       the index does all of this as before. On Elasticsearch each is open: a role that
       holds `manage` or `create_index` beside a role query redefines the field, or makes
-      the index with it, and reads every document (checked on 9.5.5). Not covered: an
-      index that a write creates takes its mapping from index templates alone, and writing
-      a template needs a cluster privilege, as on Elasticsearch.
+      the index with it, and reads every document (checked on 9.5.5). What an index or
+      component template gives a new index isn't the caller's to decide: writing a template
+      needs a cluster privilege, so a runtime field from one is an administrator's, and a
+      restricted caller creates such an index (by a create, a rollover or a write) as on
+      Elasticsearch.
       Mapping an indexed field under a runtime field a restriction names switches the
       restriction to the indexed field at once; documents indexed before hold no value for
       it, so a negated clause shows them all (Elasticsearch keeps reading the runtime field).

@@ -1513,21 +1513,35 @@ impl RuntimeGuard {
         }
     }
 
-    /// An index the request made (a create, a rollover), with its templates applied: a caller
-    /// whose reads of it would be restricted makes none with a runtime field or a dynamic
-    /// template that maps runtime fields, whether its body or a template says so. (An index a
-    /// write creates takes its mapping from templates alone, which need a cluster privilege.)
-    pub fn check_new(&self, idx: &crate::meta::IndexMeta) -> EsResult<()> {
-        if !self.restricted(&idx.name) {
-            return Ok(());
+    /// What the mappings of a create's or a rollover's own body say of runtime fields (`None`:
+    /// nothing): a `runtime` section with a field in it, or a dynamic template that maps
+    /// runtime fields. Read from the body as sent, before it is merged with any template.
+    pub fn body_runtime(mappings: Option<&crate::json::Map>) -> Option<&'static str> {
+        let mappings = mappings?;
+        // A body may still wrap the mapping in its `_doc` type.
+        for root in [Some(mappings), mappings.get("_doc").and_then(Value::as_object)].into_iter().flatten() {
+            if root.get("runtime").and_then(Value::as_object).is_some_and(|r| !r.is_empty()) {
+                return Some("creates the index with runtime fields");
+            }
+            let templates = root.get("dynamic_templates").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+            if templates.iter().filter_map(Value::as_object).flat_map(|named| named.values()).any(|t| t.get("runtime").is_some()) {
+                return Some("creates the index with a dynamic template that maps runtime fields");
+            }
         }
-        if !idx.mapping.runtime.is_empty() {
-            return Err(Self::refused(&idx.name, "creates the index with runtime fields (its body's or a template's)"));
+        None
+    }
+
+    /// An index the request is making (a create, a rollover) with `body` in its own mappings
+    /// ([`Self::body_runtime`]): a caller whose reads of the new index would be restricted
+    /// makes none whose body defines a runtime field or a runtime dynamic template. What an
+    /// index or component template gives the index isn't the caller's: writing a template
+    /// needs a cluster privilege, so its runtime fields are an administrator's, as on
+    /// Elasticsearch (and an index a write creates takes its mapping from templates alone).
+    pub fn check_new(&self, index: &str, body: Option<&'static str>) -> EsResult<()> {
+        match body {
+            Some(what) if self.restricted(index) => Err(Self::refused(index, what)),
+            _ => Ok(()),
         }
-        if idx.mapping.dynamic_templates.iter().flatten().any(|t| t.runtime) {
-            return Err(Self::refused(&idx.name, "creates the index with a dynamic template that maps runtime fields (its body's or a template's)"));
-        }
-        Ok(())
     }
 }
 

@@ -856,12 +856,18 @@ async fn a_restricted_reader_changes_no_runtime_field() {
     }
     let shadowed = r#"{"mappings":{"runtime":{"tenant":{"type":"keyword","script":{"source":"emit('a')"}}}}}"#;
     let templated = r#"{"mappings":{"dynamic_templates":[{"f":{"match":"tenant","runtime":{"type":"keyword","script":{"source":"emit('a')"}}}}]}}"#;
-    for (what, index, body) in [("a runtime field in its body", "n-new", shadowed), ("a runtime dynamic template in its body", "n-dyn", templated), ("a runtime field from an index template", "n-t-1", "")] {
+    for (what, index, body) in [("a runtime field in its body", "n-new", shadowed), ("a runtime dynamic template in its body", "n-dyn", templated), ("its own runtime field beside a template's", "n-t-0", shadowed)] {
         let (s, v) = call(&c, "PUT", &format!("/{index}"), body, Some("mc")).await;
         assert!(s == 403 && v.to_json().contains("document restriction"), "creating an index with {what}: {s} {}", v.to_json());
         let (s, v) = call(&c, "GET", &format!("/{index}"), "", None).await;
         assert_eq!(s, 404, "the refused index [{index}] isn't there: {}", v.to_json());
     }
+    // A runtime field an index template gives the index is its administrator's, not the
+    // caller's: the create goes through, as on Elasticsearch.
+    let (s, v) = call(&c, "PUT", "/n-t-1", "", Some("mc")).await;
+    assert_eq!(s, 200, "an index whose runtime field is a template's: {}", v.to_json());
+    let (s, v) = call(&c, "GET", "/n-t-1/_mapping", "", None).await;
+    assert!(s == 200 && v.to_json().contains(r#""runtime""#), "the template's runtime field is there: {s} {}", v.to_json());
     let (s, v) = call(&c, "PUT", "/n-plain", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"}}}}"#, Some("mc")).await;
     assert_eq!(s, 200, "a plain index is the reader's to make: {}", v.to_json());
     // The index it made isn't its to change that way afterwards either.
