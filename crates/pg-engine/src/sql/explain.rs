@@ -857,6 +857,10 @@ struct Builder<'c, 'a> {
     /// The top nodes of the query levels converted (a sub-select's, a CTE's): their
     /// target lists keep the resjunk columns the level carries.
     level_tops: std::collections::HashSet<usize>,
+    /// The projections over windows that are their level's target list under the level's
+    /// Sort and Limit (`level_in`): they return the windows' hidden keys, as the statement's
+    /// own does.
+    win_finals: std::collections::HashSet<usize>,
     /// The groupings computing a query level's target list (its top, or below the top's
     /// sorts and limits, `grouping_top`): their target lists keep the GROUP BY keys the
     /// select list doesn't name, resjunk, as the level's does (a sub-select's too).
@@ -5906,6 +5910,26 @@ impl Builder<'_, '_> {
         }
         let saved_depth = std::mem::take(&mut self.proj_depth);
         self.level_tops.insert(addr(p));
+        // (The level's target list over its windows, below the level's Sort and Limit and the
+        // projection that drops its resjunk sort columns: the parser put the windows' ORDER BY
+        // and PARTITION BY keys the select list lacks into that list, resjunk, and every node
+        // from the WindowAgg up returns them. Not under a DISTINCT, whose rows are the select
+        // list's.)
+        {
+            let mut q = p;
+            loop {
+                match &**q {
+                    Plan::Sort { input, .. } | Plan::Limit { input, .. } => q = input,
+                    Plan::Project { input, .. } if matches!(&**input, Plan::Sort { .. } | Plan::Limit { .. }) => q = input,
+                    _ => break,
+                }
+            }
+            if let Plan::Project { input, .. } = &**q
+                && matches!(&**input, Plan::Window { .. })
+            {
+                self.win_finals.insert(addr(q));
+            }
+        }
         self.group_tops.insert(grouping_top(p));
         self.push_level(false);
         let mut node = self.node(p).node;
@@ -7705,31 +7729,38 @@ impl Builder<'_, '_> {
                     }
                     // The statement's target list carries its windows' PARTITION BY / ORDER
                     // BY columns as resjunk entries.
-                    if addr(p) == self.top
+                    // (A level's too, under its Sort and Limit, which return them as well:
+                    // `win_finals`, `carry_group_junk`. Each window's ORDER BY keys before its
+                    // PARTITION BY ones: transformWindowDefinitions adds them in that order.)
+                    let under = self.win_finals.contains(&addr(p));
+                    if (addr(p) == self.top || under)
                         && let Plan::Window { calls, .. } = &**input
                     {
                         for call in calls {
                             for e in call
-                                .partition_by
+                                .order_by
                                 .iter()
-                                .chain(call.order_by.iter().map(|k| &k.expr))
+                                .map(|k| &k.expr)
+                                .chain(call.partition_by.iter())
                             {
-                                if let Expr::Col(j, _) = e
+                                let shown = if let Expr::Col(j, _) = e
                                     && !exprs.iter().any(|x| matches!(x, Expr::Col(i, _) if i == j))
                                     && let Some(n) = c.internal.get(*j)
                                 {
-                                    let shown = self.pick(n, Cx::Output);
-                                    if !c.node.output.contains(&shown) {
-                                        c.node.output.push(shown);
-                                    }
+                                    self.pick(n, Cx::Output)
                                 } else if !matches!(e, Expr::Col(..))
                                     && !crate::sql::binder::optimize::pseudo_constant(e)
                                 {
                                     // (A computed key: a reference to the input's column.)
                                     let n = self.name(e, &c.internal, &[]).wrapped();
-                                    let shown = self.pick(&n, Cx::Output);
-                                    if !c.node.output.contains(&shown) {
-                                        c.node.output.push(shown);
+                                    self.pick(&n, Cx::Output)
+                                } else {
+                                    continue;
+                                };
+                                if !c.node.output.contains(&shown) {
+                                    c.node.output.push(shown.clone());
+                                    if under {
+                                        c.node.junk_keys.push(shown);
                                     }
                                 }
                             }
@@ -20888,6 +20919,7 @@ fn estimate_builder<'c, 'a>(plan: &Arc<Plan>, ctx: &'c ExecCtx<'a>, o: &'c Optio
         json_casts: Vec::new(),
         proj_depth: 0,
         level_tops: std::collections::HashSet::new(),
+        win_finals: std::collections::HashSet::new(),
         group_tops: std::collections::HashSet::new(),
         json_aggs: HashMap::new(),
         gtl: Default::default(),
@@ -21519,6 +21551,7 @@ pub fn setop_shape(left: &Arc<Plan>, right: &Arc<Plan>, intersect: bool, ctx: &E
         json_casts: Vec::new(),
         proj_depth: 0,
         level_tops: std::collections::HashSet::new(),
+        win_finals: std::collections::HashSet::new(),
         group_tops: std::collections::HashSet::new(),
         json_aggs: HashMap::new(),
         gtl: Default::default(),
@@ -21623,6 +21656,7 @@ pub fn set_group_estimates(
         json_casts: Vec::new(),
         proj_depth: 0,
         level_tops: std::collections::HashSet::new(),
+        win_finals: std::collections::HashSet::new(),
         group_tops: std::collections::HashSet::new(),
         json_aggs: HashMap::new(),
         gtl: Default::default(),
@@ -21805,6 +21839,7 @@ pub fn agg_redundant_keys(
         json_casts: Vec::new(),
         proj_depth: 0,
         level_tops: std::collections::HashSet::new(),
+        win_finals: std::collections::HashSet::new(),
         group_tops: std::collections::HashSet::new(),
         json_aggs: HashMap::new(),
         gtl: Default::default(),
@@ -21898,6 +21933,7 @@ pub fn sets_sorted(plan: &Arc<Plan>, ctx: &ExecCtx) -> bool {
         json_casts: Vec::new(),
         proj_depth: 0,
         level_tops: std::collections::HashSet::new(),
+        win_finals: std::collections::HashSet::new(),
         group_tops: std::collections::HashSet::new(),
         json_aggs: HashMap::new(),
         gtl: Default::default(),
@@ -22057,6 +22093,7 @@ fn level_node(plan: &Arc<Plan>, ctx: &ExecCtx) -> ExNode {
         json_casts: Vec::new(),
         proj_depth: 0,
         level_tops: std::collections::HashSet::new(),
+        win_finals: std::collections::HashSet::new(),
         group_tops: std::collections::HashSet::new(),
         json_aggs: HashMap::new(),
         gtl: Default::default(),
@@ -23529,6 +23566,7 @@ fn explained_tree(plan: &Arc<Plan>, hidden_rtes: usize, o: &Options, ctx: &ExecC
         json_casts: Vec::new(),
         proj_depth: 0,
         level_tops: std::collections::HashSet::new(),
+        win_finals: std::collections::HashSet::new(),
         group_tops: std::collections::HashSet::new(),
         json_aggs: HashMap::new(),
         gtl: gtl.clone(),

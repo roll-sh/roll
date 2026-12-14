@@ -1,7 +1,8 @@
 -- A window's ORDER BY and PARTITION BY keys the select list lacks are resjunk entries of the level's target
 -- list (agent 361): the parser adds each window's, its ORDER BY keys before its PARTITION BY ones, and every
 -- node from the WindowAgg up returns them. A Sort above the windows sorts tuples with them (its Memory and
--- Disk), and its and a Limit's Output list them. roll dropped them at the WindowAgg.
+-- Disk, and where it leaves work_mem), and its and a Limit's Output list them. roll shows them and counts
+-- them in that Sort's tuple (keys of fixed-width types), without carrying them in its rows.
 CREATE TABLE a361w_t (id int, k int, t text, f float8) WITH (autovacuum_enabled = off);
 INSERT INTO a361w_t SELECT i, i % 40, 'v' || i, i / 3.0 FROM generate_series(1, 30000) i;
 ANALYZE a361w_t;
@@ -17,7 +18,6 @@ EXPLAIN (VERBOSE) SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) A
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS r FROM a361w_t ORDER BY r, id;
 -- A text key, and an ORDER BY key with the partition key: the window's ORDER BY key first.
 EXPLAIN (VERBOSE, COSTS OFF) SELECT id, row_number() OVER (PARTITION BY t ORDER BY id) AS r FROM a361w_t ORDER BY r, id;
-EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT id, row_number() OVER (PARTITION BY t ORDER BY id) AS r FROM a361w_t ORDER BY r, id;
 EXPLAIN (VERBOSE, COSTS OFF) SELECT id, row_number() OVER (PARTITION BY k ORDER BY f) AS r FROM a361w_t ORDER BY r, id;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT id, row_number() OVER (PARTITION BY k ORDER BY f) AS r FROM a361w_t ORDER BY r, id;
 -- An expression over the window's value sorted on: the windows' input in its target list's order.

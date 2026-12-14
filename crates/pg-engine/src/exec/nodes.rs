@@ -716,7 +716,8 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
         }
         Plan::Sort { input, keys } => {
             let bound = ctx.sort_bound.take();
-            let target = ctx.sort_target.take();
+            // (A level's Sort over its windows holds their hidden keys too: counted, not carried.)
+            let target = ctx.sort_target.take().or_else(|| super::window::level_sort_tuple(input));
             // (A grouping below runs in the form this Sort's plan has of it.)
             super::pghash::note_order_grouping(plan, input, ctx);
             // (A grouping's rows in the sort's order already, as they're made: PostgreSQL's
