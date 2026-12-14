@@ -1038,6 +1038,13 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::FORBIDDEN);
         return deny(StatusCode::FORBIDDEN, "needs_session", format!("{} needs your signed-in session", only.what), json!({ "url": only.url(access.web_url(), &params) }));
     }
+    // A person's own act (a comment, a star) that the product refuses to a grant with no person
+    // behind it, whatever it allows: refused here first, as the product answers, so nobody is asked
+    // to approve what can't run.
+    if let Some(why) = row.refuses_without_person.filter(|_| !session && person.is_none()) {
+        ctx.audit(Some(row), None, None, "deny", None, StatusCode::FORBIDDEN);
+        return deny(StatusCode::FORBIDDEN, roll_auth::person_only::CODE, why.to_string(), json!({}));
+    }
     // The resource as the path names it, for a refusal that answers as if it didn't exist.
     let named: Option<String> = match row.target {
         Tgt::Param(names, _) => Some(names.iter().filter_map(|n| params.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str())).collect::<Vec<_>>().join("/")),

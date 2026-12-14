@@ -158,7 +158,7 @@ to 9999, or `day` that isn't a number, is a 400.
   private repos. Where repos are named (`activity`, `day`), every repo the caller can't read, or
   that is gone, is summed into one entry with `repo: null`, last in its list, so a private repo's
   name never leaves. `Owner.repos_count` in `orgs` and the follow lists counts what the caller reads.
-- **Following** is a person's: their own token or session (401 without one; 403 for the admin
+- **Following** is a person's: their own token or session (401 without one; 403 `not_a_person` for the admin
   token, an org's token, an agent's or a review app's; 400 for following yourself). People follow
   people and orgs.
 - **Pins** are the owner's managers' (`Code::manages`: 401 without a token, 403 for anyone else,
@@ -239,7 +239,7 @@ DELETE /v1/code/repos/{owner}/{repo}/star → 204        and unstars it; not sta
 GET    /v1/code/repos/{owner}/{repo}/stargazers → {items: Owner[]}   who starred it, newest first, 100 at most:
        for whoever reads the repo (404 otherwise)
 GET    /v1/code/owners/{owner}/starred → {items: Repo[]}   the repos that owner starred, newest star first, 100 at most
-       **Stars** are a person's: their own token or session (401 without one; 403 for the admin token, an org's
+       **Stars** are a person's: their own token or session (401 without one; 403 `not_a_person` for the admin token, an org's
        token, an agent's or a review app's), on a repo they read (404 otherwise). `starred` answers everyone, with
        only the repos its caller reads: a private repo someone starred is left out as if it weren't starred, and
        out of a profile's `stars`. Both look through the owner's 1,000 newest stars. A repo's stars go when it's
@@ -918,7 +918,7 @@ GET   /v1/code/{changes|work}/{id}/reactions → {subject: Reaction[], comments:
       Reaction = {emoji, count, mine: bool, people: string[] /* the first 10 names */}, in the order below
 PUT|DELETE /v1/code/{changes|work}/{id}[/comments/{cid}]/reactions/{emoji} → 204    a signed-in person who reads the repo
       (GitHub's reactions): emoji one of +1, -1, laugh, hooray, confused, heart, rocket, eyes; once per person per thing,
-      both ways idempotent; a comment of another conversation is a 404; anyone else (an agent's token) gets 403
+      both ways idempotent; a comment of another conversation is a 404; anyone else (an agent's token) gets 403 `not_a_person`
 GET   /v1/code/me/changes → Change[]    a signed-in person's open pull requests (open, queued or conflicting) across the repos
       they read now, the ones they opened (`opened_by`: through the API, or a push of theirs), most recently moved first,
       100 at most (GitHub's Pull requests page); anyone else (an agent's or the operator's token) has none ([])
@@ -1670,7 +1670,9 @@ home wiped) is 409 `pool_not_set_up` until the next read sets it up again.
 
 A change's or an issue's conversation, for people and bots. Comments are a person's (signed in, or
 their own token) or a bot's (its token, in a repo it may read): the admin's token, an org's token and
-review apps answer 403, anonymous writes 401.
+review apps answer 403 `not_a_person`, anonymous writes 401. Through rolld, a token with no person behind it
+(one the operator made) gets that 403 from the gate, before roll's policy could ask anyone to approve it; so do
+stars, follows, reactions and release watches.
 
 ```
 Comment = {id /* cmt_… */, subject: {kind: "change" | "work", id, repo /* "owner/name" */},
@@ -1743,7 +1745,8 @@ PUT  /v1/code/work/{id}/plan {text, children, budget_usd, base_rev} → Plan
      `delegate` (400 `not_a_bot`). A revision of an approved plan takes the goal back to `planning`. A
      lead's opens a `plan` request (approve / revise) for the goal's assignee, or whoever delegated it.
 POST /v1/code/work/{id}/plan/approve {rev} → Plan
-     a person who writes the repo (403 `bot_approve` for a bot); 409 `stale_rev` unless `rev` is the
+     a person who writes the repo (403 `bot_approve` for a bot: "A goal's plan is approved by a person, in their
+     session", with the dashboard's inbox); 409 `stale_rev` unless `rev` is the
      newest. In one write: the plan approved, the goal `approved` with the approver as its principal, the
      plan request answered, the budget set aside for the goal (its turns on keys count against it, and the
      owner's month counts what's left of it), and the lead's next turn queued. Approving again changes nothing.
