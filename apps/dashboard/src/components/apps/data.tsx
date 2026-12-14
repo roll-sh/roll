@@ -1,9 +1,9 @@
-import { Download, Pencil, Play, Save, Trash2 } from "lucide-react";
+import { Download, Link2, Pencil, Play, Save, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { appsApi, type QueryAsk, type SavedQuery, type ServiceTemplate, type TemplateQuery, type TemplateTable } from "@/lib/apps-api";
-import { btn, input, LoadError, Panel, panel, primary } from "../ui";
+import { appsApi, type QueryAsk, type QueryLink, type SavedQuery, type ServiceTemplate, type TemplateQuery, type TemplateTable } from "@/lib/apps-api";
+import { btn, CopyButton, input, LoadError, Panel, panel, primary, useCopy } from "../ui";
 import { SkeletonLines } from "../loading";
-import { message } from "./shared";
+import { clock, message, SureButton, until } from "./shared";
 
 /** The rows a table opens with. */
 const FIRST = 100;
@@ -78,7 +78,7 @@ export function DataTab({ service, env, template }: { service: string; env: stri
     if (!n) return;
     await act(async () => {
       if (id) {
-        const q = await appsApi.renameQuery(service, env, id, n);
+        const q = await appsApi.changeQuery(service, env, id, { name: n });
         setSaved((l) => l.map((x) => (x.id === q.id ? q : x)));
       } else {
         const q = await appsApi.saveQuery(service, env, n, query);
@@ -88,15 +88,25 @@ export function DataTab({ service, env, template }: { service: string; env: stri
       setNaming(null);
     });
   };
+  // The box's text changed since it was loaded from `chosen`: kept in place (its links run it from
+  // then on) or under a new name.
+  const edited = !!chosen && query.trim() !== "" && query !== chosen.query;
+  const update = () =>
+    act(async () => {
+      if (!chosen) return;
+      const q = await appsApi.changeQuery(service, env, chosen.id, { query });
+      setSaved((l) => l.map((x) => (x.id === q.id ? q : x)));
+    });
   const download = (format: "csv" | "json") =>
     act(async () => {
-      const blob = await appsApi.downloadQuery(service, env, askFor(query, chosen), MOST, format);
+      const blob = await appsApi.downloadQuery(service, env, askFor(query, chosen), format);
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
       a.download = `${(chosen?.name ?? "query").replace(/[^\w-]+/g, "-")}.${format}`;
       a.click();
-      URL.revokeObjectURL(url);
+      // After the click's download has started (Firefox and Safari cancel one revoked at once).
+      setTimeout(() => URL.revokeObjectURL(url), 0);
     });
   const run = async (ask: QueryAsk, limit: number) => {
     const n = ++last.current;
@@ -182,7 +192,7 @@ export function DataTab({ service, env, template }: { service: string; env: stri
             <p className="px-5 pb-1 pt-2 text-[11px] text-subtle">Saved</p>
             <ul>
               {saved.map((q) => (
-                <li key={q.id} className="group flex items-center gap-1 pr-3">
+                <li key={q.id} className="group flex flex-wrap items-center gap-1 pr-3">
                   <button
                     type="button"
                     onClick={() => {
@@ -216,6 +226,7 @@ export function DataTab({ service, env, template }: { service: string; env: stri
                   >
                     <Trash2 className="size-3.5" strokeWidth={1.5} />
                   </button>
+                  {current === q.id && <Links service={service} env={env} saved={q.id} />}
                 </li>
               ))}
             </ul>
@@ -245,7 +256,7 @@ export function DataTab({ service, env, template }: { service: string; env: stri
             aria-label="Query"
           />
           <div className="mt-2 flex flex-wrap items-center gap-2">
-            <span className="mr-auto text-[12px] text-subtle">{template === "mysql" ? "One statement that reads" : "A find or an aggregate"}, run read-only in the instance (woken if it&apos;s asleep, as opening this tab wakes it); at most {MOST} rows.</span>
+            <span className="mr-auto text-[12px] text-subtle">{template === "mysql" ? "One statement that reads" : "A find or an aggregate"}, run read-only in the instance (woken if it&apos;s asleep, as opening this tab wakes it); at most {MOST} rows here, 50,000 in a download.</span>
             {naming ? (
               <>
                 <input
@@ -268,9 +279,16 @@ export function DataTab({ service, env, template }: { service: string; env: stri
                 </button>
               </>
             ) : (
-              <button type="button" className={btn} disabled={!query.trim() || !!chosen} onClick={() => setNaming({ id: null, name: "" })}>
-                <Save className="size-3.5" strokeWidth={1.5} /> Save
-              </button>
+              <>
+                {edited && (
+                  <button type="button" className={btn} onClick={() => void update()} title={`Keep this text as ${chosen?.name ?? "it"}: its links run it from now on`}>
+                    <Save className="size-3.5" strokeWidth={1.5} /> Update
+                  </button>
+                )}
+                <button type="button" className={btn} disabled={!query.trim() || (!!chosen && !edited)} onClick={() => setNaming({ id: null, name: "" })}>
+                  <Save className="size-3.5" strokeWidth={1.5} /> {edited ? "Save as…" : "Save"}
+                </button>
+              </>
             )}
             {(["csv", "json"] as const).map((f) => (
               <button key={f} type="button" className={btn} disabled={!query.trim()} onClick={() => void download(f)} aria-label={`Download as ${f.toUpperCase()}`}>
@@ -285,6 +303,100 @@ export function DataTab({ service, env, template }: { service: string; env: stri
         {error && <p className="whitespace-pre-wrap break-words font-mono text-[12.5px] text-danger">{error}</p>}
         {answer && <Rows answer={answer} />}
       </div>
+    </div>
+  );
+}
+
+/** How long a link's last result answers its reads (`max_age`), the share's choices. */
+const AGES: [number, string][] = [
+  [0, "read"],
+  [60, "minute"],
+  [300, "5 minutes"],
+  [3600, "hour"],
+  [86400, "day"],
+];
+
+/** A link's `max_age` as its row says it. */
+export function keptFor(s: number): string {
+  if (s === 0) return "runs every read";
+  const [n, unit] = s % 86400 === 0 ? [s / 86400, "d"] : s % 3600 === 0 ? [s / 3600, "h"] : s % 60 === 0 ? [s / 60, "min"] : [s, "s"];
+  return `kept ${n} ${unit}`;
+}
+
+/**
+ * A saved query's live links (admin: hidden from anyone it refuses): who made each, when it
+ * expires, how long its last result answers, and Revoke; "Share link" makes one for 7 days that
+ * refreshes at most as often as chosen, and shows its URL once.
+ */
+function Links({ service, env, saved }: { service: string; env: string; saved: string }) {
+  const [links, setLinks] = useState<QueryLink[] | null>(null);
+  const [maxAge, setMaxAge] = useState(300);
+  const [refused, setRefused] = useState(false);
+  const [url, setUrl] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const { copied, copy } = useCopy();
+  useEffect(() => {
+    setLinks(null);
+    setUrl(null);
+    appsApi.queryLinks(service, env, saved).then(setLinks, () => setRefused(true));
+  }, [service, env, saved]);
+  if (refused) return null;
+  const act = (f: () => Promise<unknown>) => {
+    setError(null);
+    f().catch((e: unknown) => setError(message(e)));
+  };
+  return (
+    <div className="w-full pb-1.5 pl-5 text-[12px] text-subtle">
+      {!links ? (
+        <SkeletonLines rows={1} />
+      ) : (
+        links.map((l) => (
+          <div key={l.id} className="flex items-center gap-2 py-0.5">
+            <span className="min-w-0 truncate" title={`Made ${clock(l.created_at, true)}${l.created_by ? ` by ${l.created_by}` : ""}, read ${l.reads} times`}>
+              {l.created_by ?? "Link"}
+            </span>
+            <span className="ml-auto shrink-0 tabular-nums" title="How long its last result answers before it runs again (running the query here refreshes it)">{keptFor(l.max_age)}</span>
+            <span className="shrink-0 tabular-nums">expires {until(l.expires_at)}</span>
+            <SureButton className="shrink-0 hover:text-fg" sure="Revoke?" onSure={() => act(async () => {
+              await appsApi.deleteQueryLink(service, env, saved, l.id);
+              setLinks((ls) => ls?.filter((x) => x.id !== l.id) ?? null);
+            })}>
+              Revoke
+            </SureButton>
+          </div>
+        ))
+      )}
+      {url && (
+        <div className="mt-1">
+          <p>Its URL, shown once: whoever holds it reads these rows for 7 days{maxAge > 0 ? `, at most ${AGES.find(([s]) => s === maxAge)?.[1] ?? `${maxAge} s`} old` : ""}.</p>
+          <div className="flex items-center gap-1">
+            <code className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-fg" title={url}>{url}</code>
+            <CopyButton id="link" text={url} copied={copied} onCopy={copy} label="Copy the link" />
+          </div>
+        </div>
+      )}
+      <div className="mt-0.5 flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          className="inline-flex items-center gap-1 hover:text-fg"
+          onClick={() => act(async () => {
+            const l = await appsApi.addQueryLink(service, env, saved, { max_age: maxAge });
+            setUrl(l.url);
+            setLinks((ls) => [l, ...(ls ?? [])]);
+          })}
+        >
+          <Link2 className="size-3.5" strokeWidth={1.5} /> Share link
+        </button>
+        <label className="inline-flex items-center gap-1" title="A read within this answers the last result without waking the database; running the query here refreshes it">
+          Refresh at most every
+          <select value={maxAge} onChange={(e) => setMaxAge(Number(e.target.value))} className="h-6 rounded-md border border-line bg-panel px-1 text-[12px] outline-none">
+            {AGES.map(([s, label]) => (
+              <option key={s} value={s}>{label}</option>
+            ))}
+          </select>
+        </label>
+      </div>
+      {error && <p className="text-danger">{error}</p>}
     </div>
   );
 }

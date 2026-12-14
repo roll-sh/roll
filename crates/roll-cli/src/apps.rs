@@ -4396,10 +4396,12 @@ pub enum DataCmd {
         saved: Option<String>,
         #[command(flatten)]
         target: Target,
-        /// At most this many rows (1-500).
-        #[arg(long, default_value_t = 100)]
-        limit: u32,
-        /// The rows as CSV (formula-like fields start with '), what was cut on stderr.
+        /// At most this many rows (1-500, default 100; with --csv 1-50,000, default all of them up
+        /// to 50,000).
+        #[arg(long)]
+        limit: Option<u32>,
+        /// The rows as CSV (formula-like fields start with '), written as they come; what was cut
+        /// on stderr.
         #[arg(long)]
         csv: bool,
     },
@@ -4408,6 +4410,68 @@ pub enum DataCmd {
         #[command(flatten)]
         target: Target,
     },
+    /// A saved query's live links: id, made, by, expires, reads, and how long its last result
+    /// answers (seconds), tab-separated.
+    Links {
+        /// The saved query's id (`roll apps data saved`).
+        saved: String,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// A link that runs a saved query for whoever holds its URL (shown once), while you may still
+    /// make it, until it expires or is revoked. Needs admin on the service.
+    Link {
+        /// The saved query's id (`roll apps data saved`).
+        saved: String,
+        /// How long it lasts (1-90 days).
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+        /// How long its last result answers its reads before it runs again (0-86400 seconds; 0
+        /// runs it every read, at most once every 2 s). Running the query in the Data tab
+        /// refreshes it.
+        #[arg(long, default_value_t = 300)]
+        max_age: u32,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Revoke a saved query's link: it reads nothing from now.
+    Unlink {
+        /// The saved query's id.
+        saved: String,
+        /// The link's id (`roll apps data links`).
+        link: String,
+        #[command(flatten)]
+        target: Target,
+    },
+}
+
+/// A CSV download written to stdout as it comes. How it was cut goes to stderr: its `X-Roll-Cut`
+/// header (answered whole), or its last line when that starts `# roll: ` (streamed; a row's first
+/// field is always quoted or empty).
+async fn csv_download(mut res: reqwest::Response) -> anyhow::Result<()> {
+    use std::io::Write;
+    let cut = res.headers().get("x-roll-cut").and_then(|v| v.to_str().ok()).map(str::to_string);
+    // Held back: the last whole line and what follows it, until the end says whether it's a row.
+    let mut held: Vec<u8> = Vec::new();
+    while let Some(chunk) = res.chunk().await? {
+        held.extend_from_slice(&chunk);
+        let mut ends = held.iter().enumerate().rev().filter(|(_, b)| **b == b'\n').map(|(i, _)| i);
+        if let (Some(_), Some(before)) = (ends.next(), ends.next()) {
+            std::io::stdout().write_all(&held[..=before])?;
+            held.drain(..=before);
+        }
+    }
+    match std::str::from_utf8(&held).ok().and_then(|t| t.strip_prefix("# roll: ")) {
+        Some(why) => eprintln!("({})", why.trim_end()),
+        None => std::io::stdout().write_all(&held)?,
+    }
+    std::io::stdout().flush()?;
+    match cut.as_deref() {
+        Some("rows") => eprintln!("(cut at the limit: there are more)"),
+        Some("bytes") => eprintln!("(cut at the output's limit: there are more)"),
+        _ => {}
+    }
+    Ok(())
 }
 
 async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
@@ -4440,25 +4504,57 @@ async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
             }
             return Ok(());
         }
+        DataCmd::Links { saved, target } => {
+            let svc = service(api, &target).await?;
+            let l = api.get(&format!("{}/template/queries/{}/links", env_path(&svc, &target.env), enc(&saved))).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&l)?);
+                return Ok(());
+            }
+            let when = |v: &Value| v.as_i64().and_then(chrono::DateTime::from_timestamp_millis).map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string()).unwrap_or_default();
+            for x in l.as_array().into_iter().flatten() {
+                println!("{}\t{}\t{}\t{}\t{}\t{}", s(&x["id"]), when(&x["created_at"]), s(&x["created_by"]), when(&x["expires_at"]), x["reads"], x["max_age"]);
+            }
+            return Ok(());
+        }
+        DataCmd::Link { saved, days, max_age, target } => {
+            let svc = service(api, &target).await?;
+            let l = api.post(&format!("{}/template/queries/{}/links", env_path(&svc, &target.env), enc(&saved)), json!({ "days": days, "max_age": max_age })).await?;
+            let url = format!("{}{}", api.base, s(&l["path"]));
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&json!({ "id": l["id"], "url": url, "expires_at": l["expires_at"] }))?);
+                return Ok(());
+            }
+            println!("{url}");
+            eprintln!("shown once: whoever holds it reads the saved query's rows for {days} days (only its hash is kept); `roll apps data unlink {saved} {}` revokes it", s(&l["id"]));
+            return Ok(());
+        }
+        DataCmd::Unlink { saved, link, target } => {
+            let svc = service(api, &target).await?;
+            api.call(reqwest::Method::DELETE, &format!("{}/template/queries/{}/links/{}", env_path(&svc, &target.env), enc(&saved), enc(&link)), None).await?;
+            if json_out {
+                println!("{}", json!({ "revoked": link }));
+            } else {
+                eprintln!("revoked: it reads nothing from now");
+            }
+            return Ok(());
+        }
         DataCmd::Query { query, saved, target, limit, csv } => {
             let svc = service(api, &target).await?;
             let path = format!("{}/template/query", env_path(&svc, &target.env));
             let mut body = match saved {
-                Some(id) => json!({ "saved": id, "limit": limit }),
-                None => json!({ "query": query, "limit": limit }),
+                Some(id) => json!({ "saved": id }),
+                None => json!({ "query": query }),
             };
             if csv {
                 body["format"] = json!("csv");
-                let res = api.open_post_stream(&path, &body).await?;
-                let cut = res.headers().get("x-roll-cut").and_then(|v| v.to_str().ok()).map(str::to_string);
-                print!("{}", res.text().await?);
-                match cut.as_deref() {
-                    Some("rows") => eprintln!("(the first {limit}: there are more)"),
-                    Some("bytes") => eprintln!("(up to 1 MiB of output: there are more)"),
-                    _ => {}
+                if let Some(l) = limit {
+                    body["limit"] = json!(l);
                 }
-                return Ok(());
+                return csv_download(api.open_post_stream(&path, &body).await?).await;
             }
+            let limit = limit.unwrap_or(100);
+            body["limit"] = json!(limit);
             let a = api.post(&path, body).await?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&a)?);

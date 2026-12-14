@@ -10,6 +10,9 @@ describe("lines asked for by hand", () => {
     expect(parseLines("twelve", 100)).toBeNull();
     expect(splitLine("src/app.ts:12")).toEqual({ query: "src/app.ts", lines: "12" });
     expect(splitLine("app:3-9")).toEqual({ query: "app", lines: "3-9" });
+    expect(splitLine("src/app.ts:12:5")).toEqual({ query: "src/app.ts", lines: "12" });
+    expect(splitLine("src/app.ts:12:")).toEqual({ query: "src/app.ts", lines: "12" });
+    expect(splitLine("app#L3-L9")).toEqual({ query: "app", lines: "3-9" });
     expect(splitLine(":12")).toEqual({ query: ":12", lines: null });
     expect(splitLine("app")).toEqual({ query: "app", lines: null });
     expect(linesHash([3, 9])).toBe("#L3-L9");

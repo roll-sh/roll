@@ -1178,6 +1178,199 @@ async fn targets_send_metrics_and_logs_to_their_own_urls_with_their_own_keys() {
     assert_eq!(e.get(&path).await["targets"].as_array().unwrap().len(), 3);
 }
 
+/// A collector that keeps each body's bytes as sent (a protobuf one isn't text), with its path
+/// and headers, and answers the status and body a test sets. What it refuses isn't kept.
+type RawCollected = Arc<std::sync::Mutex<Vec<(String, axum::http::HeaderMap, Vec<u8>)>>>;
+type RawAnswer = Arc<std::sync::Mutex<(u16, Vec<u8>)>>;
+
+async fn raw_collector() -> (String, RawCollected, RawAnswer) {
+    let seen: RawCollected = Arc::default();
+    let answer: RawAnswer = Arc::new(std::sync::Mutex::new((200, Vec::new())));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/otlp", listener.local_addr().unwrap());
+    let (keep, says) = (seen.clone(), answer.clone());
+    let router = axum::Router::new().fallback(move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+        let (status, bytes) = says.lock().unwrap().clone();
+        if status == 200 {
+            keep.lock().unwrap().push((uri.path().to_string(), headers, body.to_vec()));
+        }
+        async move { (axum::http::StatusCode::from_u16(status).unwrap(), bytes) }
+    });
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    (base, seen, answer)
+}
+
+/// A target's `encoding` (search-control's `exports`, `roll_otlp::proto`): a target that asks
+/// for protobuf is sent OTLP/HTTP protobuf (`application/x-protobuf`, its own headers) that the
+/// official definitions decode to the very records a JSON target beside it is sent, for metrics,
+/// the slow log, the audit log and a test; the JSON target's bytes are what they were before
+/// encodings; a protobuf collector's `partial_success` and its refusal are read; a change that
+/// says no encoding keeps the target's, one that says another changes it, and anything else is
+/// refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_protobuf_target_sends_the_same_records_as_a_json_one() {
+    use opentelemetry_proto::tonic::collector::logs::v1::{ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse};
+    use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+    use opentelemetry_proto::tonic::logs::v1::LogRecord;
+    use prost::Message as _;
+    use reqwest::Method;
+    const PB_KEY: &str = "pb-collector-key-0123456789";
+    let (json_base, json_seen, _) = raw_collector().await;
+    let (pb_base, pb_seen, pb_answer) = raw_collector().await;
+    let e = env_with(|c| {
+        c.exports_allow_private = true;
+        c.alert_retry = Duration::from_secs(3600);
+    })
+    .await;
+    let c = e.post("/v1/search/clusters", json!({ "name": "encoded" })).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    let (user, pw) = creds(&c);
+    let path = format!("/v1/search/clusters/{id}/export");
+    let pb_path = format!("{path}?target=pb");
+
+    // json or protobuf, nothing else; a target that says neither sends JSON.
+    let (s, v) = e.call(Method::PUT, &path, Some(json!({ "url": json_base, "encoding": "grpc" }))).await;
+    assert!(s == 400 && v.to_string().contains("[encoding] is json or protobuf"), "{s} {v}");
+    let (s, v) = e.call(Method::PUT, &path, Some(json!({ "url": json_base, "headers": { "x-key": "json-collector-key-0123" } }))).await;
+    assert_eq!((s, &v["export"]["encoding"]), (200, &json!("json")), "{v}");
+    let (s, v) = e.call(Method::PUT, &pb_path, Some(json!({ "url": pb_base, "encoding": "protobuf", "headers": { "dd-api-key": PB_KEY } }))).await;
+    assert_eq!((s, &v["export"]["encoding"]), (200, &json!("protobuf")), "{v}");
+
+    // Traffic for all three streams (a search slow enough for its log, a failed login).
+    let slow = json!({ "settings": { "index.search.slowlog.threshold.query.warn": "0ms" } });
+    assert_eq!(e.es(&user, &pw, Method::PUT, "/logs", Some(slow)).await.0, 200);
+    assert_eq!(e.es(&user, &pw, Method::PUT, "/logs/_doc/1?refresh=true", Some(json!({ "msg": "hello" }))).await.0, 201);
+    assert_eq!(e.es(&user, &pw, Method::POST, "/logs/_search", Some(json!({ "query": { "match": { "msg": "hello" } } }))).await.0, 200);
+    assert_eq!(e.es(&user, "not-the-password", Method::GET, "/logs/_search", None).await.0, 401);
+    e.control.sample().await.unwrap();
+    e.control.node.audit.flush_all().await;
+    e.control.deliver_exports_at(later_ms()).await;
+
+    let header = |h: &axum::http::HeaderMap, name: &str| h.get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+    // Each collector's bodies at one signal's path, in the order sent.
+    let bodies = |seen: &RawCollected, path: &str| seen.lock().unwrap().iter().filter(|(p, _, _)| p == path).map(|(_, _, b)| b.clone()).collect::<Vec<_>>();
+    // The JSON target: `application/json`, and the bytes serde_json writes for the batch (compact,
+    // keys in order), as before encodings.
+    {
+        let seen = json_seen.lock().unwrap();
+        assert!(seen.len() >= 3, "metrics, slow log and audit: {}", seen.len());
+        for (p, h, body) in seen.iter() {
+            assert_eq!((header(h, "content-type").as_deref(), header(h, "x-key").as_deref()), (Some("application/json"), Some("json-collector-key-0123")), "{p}");
+            assert_eq!(&serde_json::to_vec(&serde_json::from_slice::<Value>(body).unwrap()).unwrap(), body, "{p}");
+        }
+    }
+    // The protobuf target: `application/x-protobuf` with its own key, never JSON.
+    {
+        let seen = pb_seen.lock().unwrap();
+        assert!(seen.len() >= 3, "metrics, slow log and audit: {}", seen.len());
+        for (p, h, body) in seen.iter() {
+            assert_eq!((header(h, "content-type").as_deref(), header(h, "dd-api-key").as_deref(), header(h, "x-key")), (Some("application/x-protobuf"), Some(PB_KEY), None), "{p}");
+            assert!(serde_json::from_slice::<Value>(body).is_err(), "{p}");
+        }
+    }
+    // Metrics: the official decoding of the protobuf is the official reading of the JSON.
+    let json_metrics: Vec<ExportMetricsServiceRequest> = bodies(&json_seen, "/otlp/v1/metrics").iter().map(|b| serde_json::from_slice(b).unwrap()).collect();
+    let pb_metrics: Vec<ExportMetricsServiceRequest> = bodies(&pb_seen, "/otlp/v1/metrics").iter().map(|b| ExportMetricsServiceRequest::decode(b.as_slice()).unwrap()).collect();
+    assert_eq!(pb_metrics, json_metrics);
+    let names: Vec<&str> = pb_metrics[0].resource_metrics[0].scope_metrics[0].metrics.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["roll.search.requests", "roll.search.request.duration"]);
+    // Logs, by scope: the same records in the same order.
+    let records = |requests: &[ExportLogsServiceRequest], scope: &str| -> Vec<LogRecord> {
+        let scopes = requests.iter().flat_map(|r| &r.resource_logs).flat_map(|rl| &rl.scope_logs);
+        scopes.filter(|sl| sl.scope.as_ref().is_some_and(|s| s.name == scope)).flat_map(|sl| sl.log_records.clone()).collect()
+    };
+    let json_logs = || bodies(&json_seen, "/otlp/v1/logs").iter().map(|b| serde_json::from_slice(b).unwrap()).collect::<Vec<ExportLogsServiceRequest>>();
+    let pb_logs = || bodies(&pb_seen, "/otlp/v1/logs").iter().map(|b| ExportLogsServiceRequest::decode(b.as_slice()).unwrap()).collect::<Vec<ExportLogsServiceRequest>>();
+    let (jl, pl) = (json_logs(), pb_logs());
+    let slowlog = records(&pl, "roll.search.slowlog");
+    assert_eq!((slowlog.len(), slowlog[0].severity_text.as_str()), (1, "WARN"), "{slowlog:?}");
+    assert_eq!(slowlog, records(&jl, "roll.search.slowlog"));
+    assert_eq!(pl[0].resource_logs[0].resource, jl[0].resource_logs[0].resource, "the same resource");
+    // The audit log: the protobuf target was set a moment later, so it's sent no entry the JSON
+    // one isn't, and each is the same record.
+    let (json_audit, pb_audit) = (records(&jl, "roll.search.audit"), records(&pl, "roll.search.audit"));
+    let failed = pb_audit.iter().find(|r| r.body.as_ref().is_some_and(|b| b.value == Some(opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue("authentication_failed".into())))).expect("the failed login");
+    assert_eq!(failed.severity_text, "WARN");
+    assert!(pb_audit.iter().all(|r| json_audit.contains(r)), "{pb_audit:?}\n{json_audit:?}");
+    // What bounds a log batch is its JSON: the protobuf of the same batch is smaller.
+    let slow_batch = |seen: &RawCollected, as_json: bool| {
+        let all = bodies(seen, "/otlp/v1/logs");
+        let is = |b: &Vec<u8>| if as_json { serde_json::from_slice::<ExportLogsServiceRequest>(b).unwrap() } else { ExportLogsServiceRequest::decode(b.as_slice()).unwrap() };
+        all.into_iter().find(|b| !records(&[is(b)], "roll.search.slowlog").is_empty()).unwrap()
+    };
+    assert!(slow_batch(&pb_seen, false).len() < slow_batch(&json_seen, true).len());
+
+    // A test to each: the JSON target's is byte for byte the body roll sent before encodings,
+    // and the protobuf target's is that record.
+    for p in [&path, &pb_path] {
+        let test = p.replace("/export", "/export/test");
+        assert_eq!(e.call(Method::POST, &test, None).await.0, 202);
+    }
+    e.control.deliver_exports_at(later_ms()).await;
+    let state = e.get(&path).await;
+    let at = state["export"]["test"]["at"].as_i64().unwrap();
+    assert!(state["targets"].as_array().unwrap().iter().all(|t| t["test"]["ok"] == true), "{state}");
+    let golden = format!(
+        r#"{{"resourceLogs":[{{"resource":{{"attributes":[{{"key":"service.name","value":{{"stringValue":"roll-search"}}}},{{"key":"roll.search.cluster","value":{{"stringValue":"encoded"}}}},{{"key":"roll.search.cluster_id","value":{{"stringValue":"{id}"}}}}]}},"scopeLogs":[{{"logRecords":[{{"attributes":[{{"key":"event.name","value":{{"stringValue":"roll.search.export.test"}}}}],"body":{{"stringValue":"roll search export test"}},"severityNumber":9,"severityText":"INFO","timeUnixNano":"{at}000000"}}],"scope":{{"name":"roll.search.export"}}}}]}}]}}"#
+    );
+    let tested = bodies(&json_seen, "/otlp/v1/logs").into_iter().map(|b| String::from_utf8(b).unwrap()).find(|b| b.contains(r#""name":"roll.search.export"}"#)).expect("the test's body");
+    assert_eq!(tested, golden);
+    let sent = records(&pb_logs(), "roll.search.export");
+    let mut expected = records(&[serde_json::from_str(&golden).unwrap()], "roll.search.export");
+    expected[0].time_unix_nano = sent[0].time_unix_nano;
+    assert_eq!(sent, expected);
+
+    // The protobuf collector takes a batch in part, in protobuf: the stream counts what it
+    // rejected, in its words, and the batch isn't sent again. Its count is its own word: more
+    // than the batch held counts as the batch (review of #2664).
+    let partial = ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess { rejected_log_records: i64::MAX, error_message: "too old".into() }) };
+    *pb_answer.lock().unwrap() = (200, partial.encode_to_vec());
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("2ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    let pb = e.get(&pb_path).await["export"]["streams"]["slowlog"].clone();
+    assert_eq!((&pb["state"], &pb["rejected"]), (&json!("partial"), &json!(1)), "{pb}");
+    assert!(pb["last_error"].as_str().unwrap().ends_with("rejected 1 of 1 log records: too old"), "{pb}");
+    assert_eq!(e.get(&path).await["export"]["streams"]["slowlog"]["state"], "ok");
+    // A total that a collector drove to the top before counts were clamped stays there: one
+    // more rejected record doesn't pass it, and the export still reads.
+    let catalog = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(e.home.join("search.db")), "search").unwrap();
+    catalog.write(|x| x.execute("UPDATE search_export_target_streams SET rejected = ?2 WHERE cluster_id = ?1 AND target = 'pb' AND stream = 'slowlog'", code_sql::params![id, i64::MAX])).unwrap();
+    drop(catalog);
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("20ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    let pb = e.get(&pb_path).await["export"]["streams"]["slowlog"].clone();
+    assert_eq!((&pb["state"], &pb["rejected"], &pb["records"]), (&json!("partial"), &json!(i64::MAX), &json!(3)), "{pb}");
+    // It refuses one with a `google.rpc.Status` that echoes the key: held, in its words, without
+    // the key.
+    let message = format!("bad key {PB_KEY}");
+    let mut status = vec![0x08, 16, 0x12, message.len() as u8];
+    status.extend_from_slice(message.as_bytes());
+    *pb_answer.lock().unwrap() = (401, status);
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("3ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    let state = e.get(&pb_path).await;
+    let held = &state["export"]["streams"]["slowlog"];
+    assert_eq!(held["state"], "error", "{state}");
+    assert!(held["last_error"].as_str().unwrap().ends_with("answered 401 Unauthorized: bad key [redacted]") && !state.to_string().contains("collector-key"), "{state}");
+
+    // A change that says no encoding keeps it (and the key): the held batch goes, as protobuf.
+    *pb_answer.lock().unwrap() = (200, Vec::new());
+    let (s, v) = e.call(Method::PUT, &pb_path, Some(json!({ "url": pb_base }))).await;
+    assert_eq!((s, &v["export"]["encoding"]), (200, &json!("protobuf")), "{v}");
+    e.control.deliver_exports_at(later_ms()).await;
+    let took = records(&pb_logs(), "roll.search.slowlog");
+    assert_eq!(took.last().unwrap().body.as_ref().unwrap().value, Some(opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue("[logs][0] took 3ms".into())), "{took:?}");
+    // Back to JSON: the next batch is JSON again, with the same key.
+    let (s, v) = e.call(Method::PUT, &pb_path, Some(json!({ "url": pb_base, "encoding": "json" }))).await;
+    assert_eq!((s, &v["export"]["encoding"]), (200, &json!("json")), "{v}");
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("4ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    let seen = pb_seen.lock().unwrap();
+    let (_, h, body) = seen.iter().find(|(_, _, b)| String::from_utf8_lossy(b).contains("[logs][0] took 4ms")).expect("the batch after the change");
+    assert_eq!((header(h, "content-type").as_deref(), header(h, "dd-api-key").as_deref()), (Some("application/json"), Some(PB_KEY)));
+    assert!(serde_json::from_slice::<Value>(body).is_ok());
+}
+
 /// An export set before targets (one per cluster, in `search_exports`) is the cluster's `default`
 /// target after an upgrade: its URL, sealed headers and each stream's place kept, so it sends on
 /// from where it was with its key.
@@ -2902,22 +3095,28 @@ async fn a_filtered_key_reads_only_its_documents_through_every_lookup() {
     }
 
     // A stored result (async search, ES|QL, SQL) is its opener's: anyone else (here another API
-    // key, with the id of the cluster owner's) gets 404 for it, its status and its delete.
+    // key, with the id of the cluster owner's) gets 404 for it and its delete. Its status is
+    // also cluster `monitor`'s, as on Elasticsearch: a `data` key holds it, a `read` key doesn't.
     {
         let key = e.post("/v1/search/clusters/shop/keys", json!({"name": "another", "access": "data"})).await["api_key"].as_str().unwrap().to_string();
+        let reader = e.post("/v1/search/clusters/shop/keys", json!({"name": "reader", "access": "read"})).await["api_key"].as_str().unwrap().to_string();
         let console = |method: &str, p: &str, b: Value| e.post("/v1/search/clusters/shop/request", json!({"method": method, "path": p, "body": b}));
         let search = body(&console("POST", "/products/_async_search?keep_on_completion=true", json!({"query": {"match_all": {}}})).await)["id"].as_str().unwrap().to_string();
         let esql = body(&console("POST", "/_query/async", json!({"query": "FROM products | LIMIT 1", "keep_on_completion": true})).await)["id"].as_str().unwrap().to_string();
         let sql = body(&console("POST", "/_sql?format=json", json!({"query": "SELECT title FROM products", "keep_on_completion": true})).await)["id"].as_str().unwrap().to_string();
         let theirs = [
             (reqwest::Method::GET, format!("/_async_search/{search}")),
-            (reqwest::Method::GET, format!("/_async_search/status/{search}")),
             (reqwest::Method::DELETE, format!("/_async_search/{search}")),
             (reqwest::Method::GET, format!("/_query/async/{esql}")),
             (reqwest::Method::DELETE, format!("/_query/async/{esql}")),
             (reqwest::Method::GET, format!("/_sql/async/{sql}?format=json")),
             (reqwest::Method::DELETE, format!("/_sql/async/delete/{sql}")),
         ];
+        let status = format!("/_async_search/status/{search}");
+        for (k, want) in [(&key, 200), (&reader, 404)] {
+            let (s, v) = as_key(&e, k, reqwest::Method::GET, &status, None).await;
+            assert_eq!(s, want, "GET {status}: {v}");
+        }
         for (m, p) in theirs {
             let (s, v) = as_key(&e, &key, m.clone(), &p, None).await;
             assert_eq!(s, 404, "{m} {p}: {v}");

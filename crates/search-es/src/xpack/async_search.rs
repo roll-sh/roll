@@ -137,6 +137,17 @@ fn stored(ctx: &Ctx) -> EsResult<(String, Entry)> {
     }
 }
 
+/// [`stored`] for the status alone: also somebody else's, to a caller with cluster `monitor`
+/// ([`async_results::get_for_status`]).
+fn stored_for_status(ctx: &Ctx) -> EsResult<(String, Entry)> {
+    let id = ctx.path_param("id").unwrap_or_default().to_string();
+    async_results::check_id(&id)?;
+    match async_results::get_for_status(ctx, &id, Kind::Search)? {
+        Some(e) => Ok((id, e)),
+        None => Err(EsError::resource_not_found(id)),
+    }
+}
+
 /// The HTTP status the stored search answered with.
 fn stored_status(e: &Entry) -> i64 {
     e.extra.as_i64().unwrap_or(200)
@@ -170,8 +181,10 @@ pub fn get(ctx: &Ctx) -> EsResult<Reply> {
 }
 
 pub fn status(ctx: &Ctx) -> EsResult<Reply> {
+    // Read, never applied: Elasticsearch 9.5.5 moves the result's expiry to it before it checks
+    // who asks, so anyone let in ends or extends somebody else's result with it (a 404 in hand).
     keep_alive(ctx)?;
-    let (id, e) = stored(ctx)?;
+    let (id, e) = stored_for_status(ctx)?;
     let r = &e.response;
     let mut m = Map::new();
     m.insert("id".into(), id.into());
@@ -182,11 +195,17 @@ pub fn status(ctx: &Ctx) -> EsResult<Reply> {
         }
     }
     let status = stored_status(&e);
+    // Only what Elasticsearch's status holds, since `monitor` reads anyone's: the four shard
+    // counts, never the stored `_shards` (it carries `failures`: the shards' errors, with index
+    // names and what the query said), and never the stored `error`, for the opener either.
     if let Some(shards) = r.get("response").and_then(|x| x.get("_shards")) {
-        m.insert("_shards".into(), shards.clone());
-    }
-    if let Some(err) = r.get("error") {
-        m.insert("error".into(), err.clone());
+        let mut counts = Map::new();
+        for k in ["total", "successful", "skipped", "failed"] {
+            if let Some(n) = shards.get(k).and_then(Value::as_i64) {
+                counts.insert(k.into(), n.into());
+            }
+        }
+        m.insert("_shards".into(), Value::Obj(counts));
     }
     m.insert("completion_status".into(), status.into());
     Reply::ok(Value::Obj(m))

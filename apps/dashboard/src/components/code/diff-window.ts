@@ -39,7 +39,7 @@ export interface RowWindow {
   height: (b: number, rows: number) => number;
 }
 
-export function useRowWindow(forced: ReadonlySet<number>): RowWindow {
+export function useRowWindow(forced: ReadonlySet<number>, rowPx = ROW_PX): RowWindow {
   const [near, setNear] = useState<ReadonlySet<number> | null>(null);
   const [frameEl, setFrame] = useState<HTMLDivElement | null>(null);
   const heights = useRef(new Map<number, number>()).current;
@@ -137,7 +137,7 @@ export function useRowWindow(forced: ReadonlySet<number>): RowWindow {
     block,
     live: (b) => forced.has(b) || (near ? near.has(b) : b < FIRST),
     seen: (b) => near?.has(b) ?? false,
-    height: (b, rows) => heights.get(b) ?? rows * ROW_PX,
+    height: (b, rows) => heights.get(b) ?? rows * rowPx,
   };
 }
 

@@ -36,6 +36,7 @@ impl IntoResponse for Error {
             Error::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Error::Forbidden(_) => StatusCode::FORBIDDEN,
             Error::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Error::TooSoon(..) => StatusCode::TOO_MANY_REQUESTS,
             Error::Db(_) | Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         if matches!(self, Error::Internal(_)) {
@@ -46,7 +47,11 @@ impl IntoResponse for Error {
         if let Error::Refused(code, _) = &self {
             body["code"] = json!(code.as_str());
         }
-        (status, Json(body)).into_response()
+        let mut r = (status, Json(body)).into_response();
+        if let Error::TooSoon(secs, _) = &self {
+            r.headers_mut().insert(header::RETRY_AFTER, axum::http::HeaderValue::from(*secs));
+        }
+        r
     }
 }
 
@@ -144,7 +149,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/template/tables"), get(template_tables))
         .route(&format!("{env}/template/query"), post(template_query))
         .route(&format!("{env}/template/queries"), get(saved_queries).post(save_query))
-        .route(&format!("{env}/template/queries/{{q}}"), axum::routing::patch(rename_saved_query).delete(delete_saved_query))
+        .route(&format!("{env}/template/queries/{{q}}"), axum::routing::patch(change_saved_query).delete(delete_saved_query))
         .route(&format!("{env}/template/queries/{{q}}/links"), get(query_links).post(add_query_link))
         .route(&format!("{env}/template/queries/{{q}}/links/{{link}}"), axum::routing::delete(delete_query_link))
         .route(&format!("{env}/push"), get(push_states))
@@ -782,35 +787,42 @@ async fn template_tables(State(apps): S, Path((id, env)): Path<(String, String)>
 /// template's live instance, its rows cut at the limit and 1 MiB. Rows are data: every run that
 /// reached the server is audited as `audit.template.queried` (how many came back, or `failed`, and
 /// a saved query's id; never the query, which can hold a value). With `format`, the answer is a
-/// file to download.
+/// file to download, streamed past its first MiB (`template_stream.rs`).
 async fn template_query(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
     let ask: crate::template_data::QueryAsk = serde_json::from_slice(&b).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
     let (format, saved) = (ask.format, ask.saved.clone());
-    let answer = apps.template_query(&id, &env, ask, actor(&ext)).await?;
     match format {
-        Some(f) => Ok(download(&answer, f, saved.as_deref().unwrap_or("query"))),
-        None => ok(answer),
+        Some(f) => Ok(download(apps.template_download(&id, &env, ask, actor(&ext)).await?, f, saved.as_deref().unwrap_or("query"))),
+        None => ok(apps.template_query(&id, &env, ask, actor(&ext)).await?),
     }
 }
 
-/// An answer as a file: CSV (its cut in `X-Roll-Cut`) or the answer's JSON. Never kept by a
-/// cache on the way (rows are data; Cloudflare keeps answers by their URL's extension).
-fn download(a: &crate::template_data::Answer, f: crate::template_data::Format, name: &str) -> Response {
+/// A download as a file: CSV or JSON. Answered whole, a CSV's cut is its `X-Roll-Cut`; streamed,
+/// how it ended is its last words (`template_stream.rs`). Never kept by a cache on the way (rows
+/// are data; Cloudflare keeps answers by their URL's extension).
+fn download(d: crate::template_stream::Download, f: crate::template_data::Format, name: &str) -> Response {
     use crate::template_data::Format;
-    let name: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')).collect();
-    let (kind, ext, body) = match f {
-        Format::Csv => ("text/csv; charset=utf-8", "csv", crate::template_data::csv(a)),
-        Format::Json => ("application/json", "json", serde_json::to_string(a).expect("an answer serializes")),
+    use crate::template_stream::Download;
+    let name: String = name.chars().map(|c| if c == ' ' { '-' } else { c }).filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')).take(100).collect();
+    let name = if name.is_empty() { "query".to_string() } else { name };
+    let (kind, ext) = match f {
+        Format::Csv => ("text/csv; charset=utf-8", "csv"),
+        Format::Json => ("application/json", "json"),
     };
-    let mut r = (
-        [
-            (header::CONTENT_TYPE, kind.to_string()),
-            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}.{ext}\"")),
-            (header::CACHE_CONTROL, "private, no-store".to_string()),
-        ],
-        body,
-    )
-        .into_response();
+    let headers = [
+        (header::CONTENT_TYPE, kind.to_string()),
+        (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}.{ext}\"")),
+        (header::CACHE_CONTROL, "private, no-store".to_string()),
+    ];
+    let a = match d {
+        Download::Whole(a) => a,
+        Download::Streamed(s) => return (headers, axum::body::Body::from_stream(s.body(f))).into_response(),
+    };
+    let body = match f {
+        Format::Csv => crate::template_data::csv(&a),
+        Format::Json => serde_json::to_string(&a).expect("an answer serializes"),
+    };
+    let mut r = (headers, body).into_response();
     if let Some(cut) = a.cut {
         let cut = serde_json::to_value(cut).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
         r.headers_mut().insert("x-roll-cut", axum::http::HeaderValue::from_str(&cut).expect("a cut is a word"));
@@ -829,8 +841,12 @@ async fn save_query(State(apps): S, Path((id, env)): Path<(String, String)>, ext
     Ok((StatusCode::CREATED, Json(saved)).into_response())
 }
 
-async fn rename_saved_query(State(apps): S, Path((id, env, q)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
-    ok(apps.audit_change(Audit::service("template.query_renamed", &id, &env, actor(&ext), json!({ "saved": q })), apps.rename_saved_query(&id, &env, &q, body(&b)?)).await?)
+/// `PATCH …/template/queries/{q} {name?, query?}`: audited as `template.query_changed` when its
+/// text changes (never the text), else `template.query_renamed`.
+async fn change_saved_query(State(apps): S, Path((id, env, q)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
+    let v = body(&b)?;
+    let what = if v.get("query").is_some() { "template.query_changed" } else { "template.query_renamed" };
+    ok(apps.audit_change(Audit::service(what, &id, &env, actor(&ext), json!({ "saved": q })), apps.change_saved_query(&id, &env, &q, v)).await?)
 }
 
 async fn delete_saved_query(State(apps): S, Path((id, env, q)): Path<(String, String, String)>, ext: Extensions) -> R {
@@ -842,11 +858,13 @@ async fn query_links(State(apps): S, Path((id, env, q)): Path<(String, String, S
     ok(apps.query_links(&id, &env, &q).await?)
 }
 
-/// `POST …/template/queries/{q}/links {days?}`: a link that runs the saved query for whoever
-/// holds it, its path (the token in it) answered once.
+/// `POST …/template/queries/{q}/links {days?, max_age?}`: a link that runs the saved query for
+/// whoever holds it, its path (the token in it) answered once.
 async fn add_query_link(State(apps): S, Path((id, env, q)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
     let entry = Audit::service("template.query_link_made", &id, &env, actor(&ext), json!({ "saved": q }));
-    let link = apps.audit_deferred(entry, apps.add_query_link(&id, &env, &q, body(&b)?, actor(&ext)), |r| r.as_ref().ok().map(|l| vec![("link", l["id"].clone()), ("expires_at", l["expires_at"].clone())])).await?;
+    // Who it reads as from now on, asked again on every read (`LinkMakers`).
+    let maker = acting(&apps, &ext).map_err(|_| Error::Forbidden("a link reads as whoever made it: sign in, or use a token".into()))?;
+    let link = apps.audit_deferred(entry, apps.add_query_link(&id, &env, &q, body(&b)?, actor(&ext), maker), |r| r.as_ref().ok().map(|l| vec![("link", l["id"].clone()), ("expires_at", l["expires_at"].clone())])).await?;
     Ok((StatusCode::CREATED, Json(link)).into_response())
 }
 
@@ -1910,7 +1928,7 @@ struct HookQuery {
 fn hooks_router(apps: Arc<Apps>) -> Router {
     Router::new()
         .route("/v1/apps/hooks/{id}/{env}/{token}", post(run_hook))
-        .route("/v1/apps/query-links/{id}/{token}", get(shared_query))
+        .route("/v1/apps/query-links/{id}/{token}", get(shared_query).head(shared_query_head))
 
         .route_layer(axum::middleware::from_fn_with_state(apps.clone(), hook_on_owner))
         .with_state(apps)
@@ -1932,8 +1950,9 @@ async fn hook_on_owner(State(apps): S, req: Request, next: Next) -> Response {
     cluster.dispatch(&lease_key(&id), req, |req, _guard| next.run(req)).await
 }
 
-/// A link's only parameter: what the rows come as (JSON by default). Anything else is a 400: the
-/// link runs its saved query as it was saved, and nothing its holder sends changes it.
+/// A link's only parameter: what the rows come as (JSON by default). Anything else is a 400 (a
+/// `refresh` too: the Data tab's run is the admin's): the link runs its saved query as it was
+/// saved, and nothing its holder sends changes it.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LinkQuery {
@@ -1941,16 +1960,39 @@ struct LinkQuery {
 }
 
 /// `GET /v1/apps/query-links/{id}/{token}[?format=csv|json]`: a saved query's rows for whoever
-/// holds the link (`template_saved.rs`). Never cached on the way, never sent on as a referrer.
+/// holds the link (`template_saved.rs`), kept or run now, how old they are in `Age` (seconds) and
+/// `X-Roll-Result-At` (when they were read, in milliseconds). Never cached on the way, never sent
+/// on as a referrer.
 async fn shared_query(State(apps): S, Path((id, token)): Path<(String, String)>, q: Result<Query<LinkQuery>, axum::extract::rejection::QueryRejection>) -> Response {
+    use crate::template_saved::LinkRows;
     let Ok(Query(q)) = q else { return Error::BadRequest("a link takes only format (csv or json)".into()).into_response() };
-    let mut r = match apps.shared_query(&id, &token).await {
-        Ok((saved, a)) => match q.format {
-            Some(f) => download(&a, f, &saved),
-            None => Json(a).into_response(),
-        },
+    let r = match apps.shared_query(&id, &token, q.format).await {
+        Ok(read) => {
+            let mut r = match read.rows {
+                LinkRows::File(d, f) => download(d, f, &read.name),
+                LinkRows::Rows(a) => Json(a).into_response(),
+            };
+            let age = (code_sql::now_ms() - read.at).max(0) / 1000;
+            r.headers_mut().insert(header::AGE, axum::http::HeaderValue::from(age));
+            r.headers_mut().insert("x-roll-result-at", axum::http::HeaderValue::from(read.at));
+            r
+        }
         Err(e) => e.into_response(),
     };
+    link_headers(r)
+}
+
+/// `HEAD` on a link: whether it's live, without running its query (a link unfurler or a mail
+/// scanner sends one for every paste).
+async fn shared_query_head(State(apps): S, Path((id, token)): Path<(String, String)>) -> Response {
+    link_headers(match apps.query_link_live(&id, &token).await {
+        Ok(_) => StatusCode::OK.into_response(),
+        Err(e) => e.into_response(),
+    })
+}
+
+/// A link's answer is never cached on the way, sent on as a referrer, or indexed.
+fn link_headers(mut r: Response) -> Response {
     let h = r.headers_mut();
     h.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("private, no-store"));
     h.insert(header::REFERRER_POLICY, axum::http::HeaderValue::from_static("no-referrer"));
@@ -2386,9 +2428,15 @@ async fn fetch_page(State(apps): S, Path((id, env)): Path<(String, String)>, Que
 
 /// A request of the caller's own to the environment (a function's "Send a request"), sent as
 /// `GET …/fetch` reads a page: `{status, url, headers, body, truncated, took_ms}`.
-async fn send_request(State(apps): S, Path((id, env)): Path<(String, String)>, b: Bytes) -> R {
+/// Every send is audited as `fetch.sent` (its method, its path without the query string, and the
+/// status it got), never its headers or body.
+async fn send_request(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
     let ask: crate::visit::SendAsk = serde_json::from_slice(&b).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
-    ok(apps.send_request(&id, &env, ask).await?)
+    let method = ask.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
+    let path = ask.path.as_deref().unwrap_or("/").split(['?', '#']).next().unwrap_or("/").to_string();
+    let answer = apps.send_request(&id, &env, ask).await?;
+    apps.audit("fetch.sent", &id, &env, actor(&ext), json!({ "method": method, "path": path, "status": answer["status"] })).await;
+    ok(answer)
 }
 
 /// What its last week says about its settings (`advice.rs`).

@@ -43,6 +43,7 @@ pub mod template_previews;
 pub mod template_rotate;
 pub mod template_data;
 pub mod template_saved;
+pub mod template_stream;
 pub mod udp;
 pub mod refs;
 pub mod feedback;
@@ -168,6 +169,10 @@ pub enum Error {
     /// For a moment only (the service is moving between nodes): a 503, worth a retry.
     #[error("{0}")]
     Unavailable(String),
+    /// Too soon after the last time (a link's run within its floor): a 429, its `Retry-After` the
+    /// seconds to wait.
+    #[error("{1}")]
+    TooSoon(u64, String),
     /// A database failure, as the reference its own words were logged with where it was made
     /// (`From<code_sql::Error>`). Those words are SQL, table names and values, so the error
     /// never holds them: whatever prints it (an answer, a deployment's `error`, an event, a log
@@ -567,6 +572,8 @@ pub struct Apps {
     pub(crate) layer_cache: std::sync::OnceLock<Arc<layer_cache::LayerCache>>,
     /// roll previews' share links for a preview's host ([`Apps::set_preview_shares`]).
     shares: std::sync::OnceLock<Arc<dyn integrations::PreviewShares>>,
+    /// Whether whoever made a saved query's link may still make it ([`Apps::set_link_makers`]).
+    link_makers: std::sync::OnceLock<Arc<dyn integrations::LinkMakers>>,
     /// Where a name under a project's preview domain no environment holds goes (roll previews).
     preview_router: std::sync::OnceLock<Arc<dyn integrations::PreviewRouter>>,
     /// What writes a customer's DNS records with their token (`…/domains/{host}/configure`).
@@ -1123,6 +1130,7 @@ impl Apps {
             request_log: Default::default(),
             layer_cache: std::sync::OnceLock::new(),
             shares: std::sync::OnceLock::new(),
+            link_makers: std::sync::OnceLock::new(),
             preview_router: std::sync::OnceLock::new(),
             dns_writer: std::sync::OnceLock::new(),
             preview_snapshots: std::sync::OnceLock::new(),
@@ -6765,6 +6773,16 @@ impl Apps {
 
     pub(crate) fn preview_shares(&self) -> Option<Arc<dyn integrations::PreviewShares>> {
         self.shares.get().cloned()
+    }
+
+    /// What asks whether a saved query's link's maker may still make it (rolld, from roll-access).
+    /// Set once; unset, only the operator's links read.
+    pub fn set_link_makers(&self, makers: Arc<dyn integrations::LinkMakers>) {
+        let _ = self.link_makers.set(makers);
+    }
+
+    pub(crate) fn link_makers(&self) -> Option<Arc<dyn integrations::LinkMakers>> {
+        self.link_makers.get().cloned()
     }
 
     /// roll previews' snapshots from a team's tests (`POST /__roll/snapshot`). Set once.

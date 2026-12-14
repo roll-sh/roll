@@ -202,6 +202,12 @@ pub enum Export {
         /// a change, the target keeps its own).
         #[arg(long, value_delimiter = ',')]
         streams: Vec<String>,
+        /// How batches are written: json (OTLP/HTTP JSON) or protobuf (OTLP/HTTP protobuf, as
+        /// OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf: for an intake that takes only that, such
+        /// as Datadog's logs intake). A new target: json; left out on a change, the target
+        /// keeps what it has.
+        #[arg(long, value_parser = ["json", "protobuf"])]
+        encoding: Option<String>,
         /// The collector's headers (its key), one `Name: value` a line; `-` reads stdin. They
         /// replace every header the export has. Left out, the ones it has stay, on the same
         /// collector only: another scheme, host or port needs its headers again.
@@ -286,6 +292,8 @@ fn print_target(e: &Value) {
     println!("target   {}", s(&e["name"]));
     println!("status   {}{}", s(&e["status"]), e["paused"].as_str().map(|p| format!(" ({p})")).unwrap_or_default());
     println!("url      {}{}", s(&e["url"]), if e["exact"] == true { " (as is)" } else { "" });
+    // A rolld from before encodings answers none: it sends JSON.
+    println!("encoding {}", e["encoding"].as_str().unwrap_or("json"));
     let names: Vec<&str> = e["headers"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     println!("headers  {}", if names.is_empty() { "none".to_string() } else { format!("{} (values never shown)", names.join(", ")) });
     let t = &e["test"];
@@ -1719,7 +1727,7 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
                     // One target asked for: only its object.
                     if target.is_some() { v["export"].clone() } else { v }
                 }
-                Export::Set { url, exact, no_exact, streams, header_file, no_headers, .. } => {
+                Export::Set { url, exact, no_exact, streams, encoding, header_file, no_headers, .. } => {
                     let mut body = json!({ "url": url });
                     // Neither flag: the target keeps what it has.
                     if exact || no_exact {
@@ -1727,6 +1735,10 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
                     }
                     if !streams.is_empty() {
                         body["streams"] = json!(streams);
+                    }
+                    // Left out: the target keeps what it has.
+                    if let Some(e) = encoding {
+                        body["encoding"] = json!(e);
                     }
                     if no_headers {
                         body["headers"] = json!({});
@@ -2346,6 +2358,9 @@ mod tests {
         let t = T::try_parse_from(["t", "export", "set", "app", "--target", "dd-metrics", "--exact", "--url", "https://otlp.datadoghq.com/v1/metrics", "--streams", "metrics"]).unwrap();
         assert!(matches!(t.s, Search::Export(Export::Set { ref target, exact: true, .. }) if target.as_deref() == Some("dd-metrics")));
         assert!(T::try_parse_from(["t", "export", "set", "app", "--url", "https://x", "--exact", "--no-exact"]).is_err());
+        let t = T::try_parse_from(["t", "export", "set", "app", "--url", "https://otlp.datadoghq.com", "--streams", "slowlog,audit", "--encoding", "protobuf"]).unwrap();
+        assert!(matches!(t.s, Search::Export(Export::Set { ref encoding, .. }) if encoding.as_deref() == Some("protobuf")));
+        assert!(T::try_parse_from(["t", "export", "set", "app", "--url", "https://x", "--encoding", "grpc"]).is_err());
         let h = parse_headers("# the collector's key\nAuthorization: Bearer a:b\n\nX-Scope-OrgID : t1\n").unwrap();
         assert_eq!(Value::Object(h), json!({ "Authorization": "Bearer a:b", "X-Scope-OrgID": "t1" }));
         let e = parse_headers("Authorization Bearer secret-value").unwrap_err().to_string();

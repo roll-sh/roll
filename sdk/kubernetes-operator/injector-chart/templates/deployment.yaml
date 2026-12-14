@@ -27,7 +27,7 @@ spec:
           env:
             - { name: ROLL_API_URL, value: {{ .Values.roll.apiUrl | quote }} }
             - { name: ROLL_INJECTOR_AUDIENCE, value: {{ .Values.roll.audience | default .Values.roll.apiUrl | quote }} }
-            - { name: ROLL_INJECTOR_IMAGE, value: {{ .Values.agent.image | quote }} }
+            - { name: ROLL_INJECTOR_IMAGE, value: {{ .Values.agent.image | default (printf "ghcr.io/roll-sh/roll:%s" .Chart.AppVersion) | quote }} }
             {{- with .Values.agent.resources }}
             - { name: ROLL_INJECTOR_CPU_REQUEST, value: {{ .cpuRequest | quote }} }
             - { name: ROLL_INJECTOR_CPU_LIMIT, value: {{ .cpuLimit | quote }} }

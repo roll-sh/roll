@@ -19,10 +19,34 @@ pub use roll_auth::credentials::secret_name;
 
 /// `v`, a call to `product`, with secrets replaced and long strings cut.
 pub fn value(v: &Value, product: &str) -> Value {
-    walk(v, 0, product)
+    walk(v, 0, product, &[], Named::Hidden)
 }
 
-fn walk(v: &Value, depth: usize, product: &str) -> Value {
+/// What becomes of a body field a row names ([`Row::redacts_body`]).
+#[derive(Clone, Copy)]
+enum Named {
+    /// Only its length (the access audit, and an approval leaving roll).
+    Hidden,
+    /// Whole, never cut: the approval, for the person deciding in the dashboard.
+    Whole,
+}
+
+/// As [`value`], with each field named in `hidden` (a row's [`Row::redacts_body`]) kept only as
+/// its length: what the access audit keeps of a call.
+pub fn value_hiding(v: &Value, product: &str, hidden: &[&str]) -> Value {
+    walk(v, 0, product, hidden, Named::Hidden)
+}
+
+/// `[redacted, N bytes]`: a field kept only as its length.
+fn length_of(x: &Value) -> Value {
+    let n = match x {
+        Value::String(s) => s.len(),
+        other => other.to_string().len(),
+    };
+    Value::String(format!("[redacted, {n} bytes]"))
+}
+
+fn walk(v: &Value, depth: usize, product: &str, named: &[&str], mode: Named) -> Value {
     if depth > MAX_DEPTH {
         return Value::String("…".into());
     }
@@ -34,14 +58,23 @@ fn walk(v: &Value, depth: usize, product: &str) -> Value {
             }
             Value::String(format!("{}… ({} bytes)", &s[..end], s.len()))
         }
-        Value::Array(a) => Value::Array(a.iter().take(MAX_ITEMS).map(|x| walk(x, depth + 1, product)).collect()),
+        Value::Array(a) => Value::Array(a.iter().take(MAX_ITEMS).map(|x| walk(x, depth + 1, product, named, mode)).collect()),
         Value::Object(o) => {
             let mut out = Map::new();
             for (k, x) in o.iter().take(MAX_ITEMS) {
                 // A browser step that types (`{"type": [selector, text]}`: previews' states and runs)
                 // can type a password; a `type` that's a word stays.
                 let typing = k == "type" && x.is_array();
-                let kept = if (secret_name(k, product) || typing) && !x.is_null() { Value::String(REDACTED.into()) } else { walk(x, depth + 1, product) };
+                let kept = if (secret_name(k, product) || typing) && !x.is_null() {
+                    Value::String(REDACTED.into())
+                } else if named.contains(&k.as_str()) && !x.is_null() {
+                    match mode {
+                        Named::Hidden => length_of(x),
+                        Named::Whole => x.clone(),
+                    }
+                } else {
+                    walk(x, depth + 1, product, named, mode)
+                };
                 out.insert(k.clone(), kept);
             }
             Value::Object(out)
@@ -50,14 +83,25 @@ fn walk(v: &Value, depth: usize, product: &str) -> Value {
     }
 }
 
-/// A request body as kept: JSON redacted, anything else only its size.
+/// A request body as an approval keeps it: JSON redacted, anything else only its size. The row's
+/// [`Row::redacts_body`] fields stay whole for the person deciding in the dashboard; wherever the
+/// approval leaves roll they're [`outward`].
 pub fn body(row: &Row, body: &[u8]) -> Value {
     if body.is_empty() {
         return Value::Null;
     }
     match serde_json::from_slice::<Value>(body) {
-        Ok(v) => value(&v, row.product),
+        Ok(v) => walk(&v, 0, row.product, row.redacts_body, Named::Whole),
         Err(_) => serde_json::json!({ "bytes": body.len() }),
+    }
+}
+
+/// An approval's arguments as they leave roll (a chat card): its route's [`Row::redacts_body`]
+/// fields only as their length.
+pub fn outward(method: &str, route: &str, path: &str, args: &mut Value) {
+    let Some(found) = crate::catalog::find(method, route, path) else { return };
+    if !found.row.redacts_body.is_empty() {
+        *args = value_hiding(args, found.row.product, found.row.redacts_body);
     }
 }
 
@@ -129,5 +173,31 @@ mod tests {
             a,
             serde_json::json!({ "id": "c1", "password": REDACTED, "branches": [{ "password": REDACTED, "connection_uri": "postgres://roll:redacted@h:5432/main" }] })
         );
+    }
+
+    /// A row's body field that can hold a value (apps' saved `query`): the audit and an approval
+    /// leaving roll keep its length, the approval itself keeps it whole for the person deciding.
+    #[test]
+    fn a_rows_body_field_is_kept_only_as_its_length_outside_the_approval() {
+        let route = "/v1/apps/services/{id}/environments/{env}/template/queries";
+        let row = crate::catalog::rows().iter().find(|r| r.method == "POST" && r.route == route).unwrap();
+        let text = format!("SELECT * FROM t WHERE k = 'sk_live_1' {}", "x".repeat(3000));
+        let sent = serde_json::json!({ "name": "keys", "query": text });
+        let mut kept = body(row, sent.to_string().as_bytes());
+        assert_eq!((&kept["query"], &kept["name"]), (&sent["query"], &sent["name"]), "whole, never cut, for the approver");
+        let hidden = serde_json::json!(format!("[redacted, {} bytes]", text.len()));
+        assert_eq!(value_hiding(&sent, row.product, row.redacts_body)["query"], hidden);
+        outward("POST", route, "/v1/apps/services/svc_1/environments/production/template/queries", &mut kept);
+        assert_eq!((&kept["query"], &kept["name"]), (&hidden, &sent["name"]));
+        // Postgres' SQL and NoSQL's CQL the same way: whole for the approver, a length elsewhere.
+        for (route, path, field) in [("/v1/endpoints/{id}/query", "/v1/endpoints/ep_1/query", "sql"), ("/v1/nosql/databases/{id}/cql", "/v1/nosql/databases/ndb_1/cql", "query")] {
+            let row = crate::catalog::rows().iter().find(|r| r.method == "POST" && r.route == route).unwrap();
+            let text = "INSERT INTO keys VALUES ('sk_live_1')";
+            let sent = serde_json::json!({ field: text });
+            let mut kept = body(row, sent.to_string().as_bytes());
+            assert_eq!(kept[field], sent[field], "{route}: whole for the approver");
+            outward("POST", route, path, &mut kept);
+            assert_eq!(kept[field], serde_json::json!(format!("[redacted, {} bytes]", text.len())), "{route}");
+        }
     }
 }
