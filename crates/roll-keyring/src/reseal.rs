@@ -513,8 +513,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = code_sql::Db::open_sqlite(&dir.path().join("t.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 2048 }).unwrap();
         db.write(|c| {
-            c.execute("CREATE TABLE kept (id TEXT PRIMARY KEY, v TEXT)", [])?;
-            c.execute("CREATE TABLE cursors (key TEXT PRIMARY KEY, value TEXT NOT NULL)", [])?;
+            c.execute("CREATE TABLE kept (id TEXT PRIMARY KEY, v TEXT)", ())?;
+            c.execute("CREATE TABLE cursors (key TEXT PRIMARY KEY, value TEXT NOT NULL)", ())?;
             for id in ["a", "b"] {
                 c.execute("INSERT INTO kept (id, v) VALUES (?, ?)", [id, format!("{PREV}:{id}").as_str()])?;
             }
