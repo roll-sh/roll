@@ -258,7 +258,7 @@ roll, and roll never calls the cluster, so this works for a cluster with a priva
 ### The injector
 
 The injector adds the [sidecar below](#a-sidecar) to each pod that asks for it. It needs Kubernetes
-1.29 or later.
+1.30 or later.
 
 1. Install it. It holds no roll credential, so it needs only roll's URL:
 

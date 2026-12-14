@@ -6,6 +6,11 @@
 //! it (§7.2). A mention while the same person's turn is under way steers that turn instead
 //! (§5.2, step 7), and a writer's `@bot stop` stops the bot's session on the subject (§5.9). The
 //! engine is woken after the write; `inbox` takes the rows.
+//!
+//! A comment is `outside` when its author couldn't push to the repo when they wrote it (kept with
+//! the row) or can't now: anyone who reads a public repo comments on it, and roll's MCP server in
+//! lockdown withholds such a comment's text from a model (`roll_auth::lockdown`), as it does a
+//! stranger's review comment.
 
 use super::{BotRow, bot_by_handle, json_list, mentions};
 use crate::api::Body;
@@ -14,7 +19,7 @@ use crate::model::{OwnerKind, RepoRow};
 use crate::webhooks::Promises;
 use crate::{Caller, Code, Error, RepoPermission, Result, new_id};
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use code_sql::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -27,7 +32,7 @@ type S = State<Arc<Code>>;
 pub const MAX_COMMENT: usize = 64 << 10;
 /// Comments one author (a person or a bot) posts on one subject in a minute; the next is a 429.
 pub const COMMENTS_A_MINUTE: i64 = 10;
-/// Most comments a list answers.
+/// Most comments a list answers (and its default page).
 const LIST_MAX: i64 = 1_000;
 /// What a bot's tracking comment says until its turn starts (slice 3 edits it as the turn goes).
 pub const QUEUED: &str = "Queued.";
@@ -99,12 +104,36 @@ struct Row {
     acks: String,
     created_at: i64,
     edited_at: Option<i64>,
+    /// Its author couldn't push to the repo when they wrote it.
+    outside: bool,
 }
 
-const COLS: &str = "id, author, body, tracking, acks, created_at, edited_at";
+const COLS: &str = "id, author, body, tracking, acks, created_at, edited_at, outside";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
-    Ok(Row { id: r.get(0)?, author: r.get(1)?, body: r.get(2)?, tracking: r.get::<_, i64>(3)? != 0, acks: r.get(4)?, created_at: r.get(5)?, edited_at: r.get(6)? })
+    Ok(Row {
+        id: r.get(0)?,
+        author: r.get(1)?,
+        body: r.get(2)?,
+        tracking: r.get::<_, i64>(3)? != 0,
+        acks: r.get(4)?,
+        created_at: r.get(5)?,
+        edited_at: r.get(6)?,
+        outside: r.get::<_, i64>(7)? != 0,
+    })
+}
+
+/// Whether `author` (`own_…` or `bot_…`) can't push to `r` now: a person or a bot without write
+/// access there, or one who's gone. A failed lookup counts as outside.
+fn outside_now(code: &Code, r: &RepoRow, author: &str) -> bool {
+    let writes = || -> Result<bool> {
+        if author.starts_with("bot_") {
+            let Some(b) = super::bot_by_id(code.db.sql(), author)? else { return Ok(false) };
+            return Ok(code.bot_caller_with(b, None, None)?.repos.get(&r.id).is_some_and(|p| *p >= RepoPermission::Write));
+        }
+        Ok(code.person_caller(author)?.is_some_and(|c| Code::writes(&c, r)))
+    };
+    !writes().unwrap_or(false)
 }
 
 /// `Comment` (§10.6) from its parts.
@@ -136,8 +165,12 @@ fn shown(stored: &Value, acks: &[Ack]) -> Value {
     json!(list.iter().zip(acks).map(|(s, a)| json!({ "bot": s["bot"], "handle": a.bot.handle, "session": s["session"], "turn": s["turn"], "at": s["at"] })).collect::<Vec<_>>())
 }
 
-fn row_json(code: &Code, kind: &str, subject: &str, r: &RepoRow, c: &Row, handles: &mut HashMap<String, String>) -> Value {
-    comment_value(&c.id, kind, subject, &r.full_name(), author_json(code, &c.author), &c.body, c.tracking, acks_json(code, &c.acks, handles), c.created_at, c.edited_at)
+/// A stored comment as a read answers it: `outside` when its author couldn't push when they wrote
+/// it or can't now (`outsiders` keeps each author's answer for one read).
+fn row_json(code: &Code, kind: &str, subject: &str, r: &RepoRow, c: &Row, handles: &mut HashMap<String, String>, outsiders: &mut HashMap<String, bool>) -> Value {
+    let mut v = comment_value(&c.id, kind, subject, &r.full_name(), author_json(code, &c.author), &c.body, c.tracking, acks_json(code, &c.acks, handles), c.created_at, c.edited_at);
+    v["outside"] = json!(c.outside || *outsiders.entry(c.author.clone()).or_insert_with(|| outside_now(code, r, &c.author)));
+    v
 }
 
 pub(crate) fn event(action: &str, comment: &Value) -> Value {
@@ -247,6 +280,9 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
     let mentioned = crate::inbox::mentioned(code, &r, &text)?;
     let comment_id = new_id("cmt");
     let author_id = author.id().to_string();
+    // Someone who can't push writes as an outsider: kept with the row, so gaining access later
+    // doesn't make what they wrote the team's.
+    let outside = !Code::writes(caller, &r);
     let author_v = match &author {
         Author::Bot(b, _) => bot_author(code, b),
         Author::Person(p) => author_json(code, p),
@@ -344,10 +380,11 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
         }
         let stored_acks = Value::Array(stored_acks);
         c.execute(
-            "INSERT INTO comments (id, subject_kind, subject_id, repo_id, author, body, tracking, acks, key, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
-            params![comment_id, kind, sid, r.id, author_id, text, stored_acks.to_string(), key, t],
+            "INSERT INTO comments (id, subject_kind, subject_id, repo_id, author, body, tracking, acks, key, created_at, outside) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+            params![comment_id, kind, sid, r.id, author_id, text, stored_acks.to_string(), key, t, outside as i64],
         )?;
-        let comment = comment_value(&comment_id, kind, &sid, &repo, author_v.clone(), &text, false, shown(&stored_acks, &acks), t, None);
+        let mut comment = comment_value(&comment_id, kind, &sid, &repo, author_v.clone(), &text, false, shown(&stored_acks, &acks), t, None);
+        comment["outside"] = json!(outside);
         promised.promise(c, &r.id, "comment", &comment_id, Some(&event("created", &comment)))?;
         crate::inbox::comment(c, kind, &sid, &r.id, &author_id, &comment_id, &mentioned)?;
         for (tid, bot) in &tracking {
@@ -360,7 +397,7 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
     match posted {
         Posted::Again(again) => {
             let c = code.db.sql().query_row(&format!("SELECT {COLS} FROM comments WHERE id = ?"), [again.as_str()], row)?;
-            Ok((StatusCode::OK, Json(row_json(code, kind, &sid, &r, &c, &mut handles))))
+            Ok((StatusCode::OK, Json(row_json(code, kind, &sid, &r, &c, &mut handles, &mut HashMap::new()))))
         }
         Posted::New { mut promised, ev, tracking, comment, at } => {
             code.emit_kept(&mut promised, &r.id, "comment", event("created", &comment));
@@ -385,15 +422,41 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
     }
 }
 
-fn list(code: &Code, caller: &Caller, kind: &str, id: &str) -> Result<Vec<Value>> {
+/// A page of a conversation: the comments after `after` (a comment's id, the last one of the page
+/// before), at most `limit` of them (and [`LIST_MAX`]).
+#[derive(serde::Deserialize)]
+pub(crate) struct ListQuery {
+    after: Option<String>,
+    limit: Option<i64>,
+}
+
+fn list(code: &Code, caller: &Caller, kind: &str, id: &str, q: &ListQuery) -> Result<Vec<Value>> {
     let (r, sid) = subject(code, caller, kind, id)?;
+    let limit = q.limit.unwrap_or(LIST_MAX).clamp(1, LIST_MAX);
+    // Where the page before ended, in the list's order (one deleted since still marks it).
+    let (at, tracking, after) = match q.after.as_deref().filter(|a| !a.is_empty()) {
+        None => (None, None, None),
+        Some(a) => {
+            let (at, tracking): (i64, i64) = code
+                .db
+                .sql()
+                .query_row("SELECT created_at, tracking FROM comments WHERE id = ? AND subject_kind = ? AND subject_id = ?", params![a, kind, sid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?
+                .ok_or_else(|| Error::Invalid(format!("after: {a} isn't a comment here")))?;
+            (Some(at), Some(tracking), Some(a.to_string()))
+        }
+    };
     let rows = code.db.sql().query(
-        &format!("SELECT {COLS} FROM comments WHERE subject_kind = ? AND subject_id = ? AND deleted_at IS NULL ORDER BY created_at, tracking, id LIMIT ?"),
-        params![kind, sid, LIST_MAX],
+        &format!(
+            "SELECT {COLS} FROM comments WHERE subject_kind = ?1 AND subject_id = ?2 AND deleted_at IS NULL \
+             AND (CAST(?3 AS BIGINT) IS NULL OR created_at > ?3 OR (created_at = ?3 AND (tracking > ?4 OR (tracking = ?4 AND id > ?5)))) \
+             ORDER BY created_at, tracking, id LIMIT ?6"
+        ),
+        params![kind, sid, at, tracking, after, limit],
         row,
     )?;
-    let mut handles = HashMap::new();
-    Ok(rows.iter().map(|c| row_json(code, kind, &sid, &r, c, &mut handles)).collect())
+    let (mut handles, mut outsiders) = (HashMap::new(), HashMap::new());
+    Ok(rows.iter().map(|c| row_json(code, kind, &sid, &r, c, &mut handles, &mut outsiders)).collect())
 }
 
 /// A comment on the subject that hasn't been deleted.
@@ -459,8 +522,8 @@ async fn delete(code: &Code, caller: &Caller, kind: &'static str, id: &str, cid:
 
 // ── handlers ──
 
-pub(crate) async fn list_change(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Vec<Value>>> {
-    Ok(Json(list(&code, &caller, "change", &id)?))
+pub(crate) async fn list_change(State(code): S, caller: Caller, Path(id): Path<String>, Query(q): Query<ListQuery>) -> Result<Json<Vec<Value>>> {
+    Ok(Json(list(&code, &caller, "change", &id, &q)?))
 }
 
 pub(crate) async fn post_change(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
@@ -475,8 +538,8 @@ pub(crate) async fn delete_change(State(code): S, caller: Caller, Path((id, cid)
     delete(&code, &caller, "change", &id, &cid).await
 }
 
-pub(crate) async fn list_work(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Vec<Value>>> {
-    Ok(Json(list(&code, &caller, "work", &id)?))
+pub(crate) async fn list_work(State(code): S, caller: Caller, Path(id): Path<String>, Query(q): Query<ListQuery>) -> Result<Json<Vec<Value>>> {
+    Ok(Json(list(&code, &caller, "work", &id, &q)?))
 }
 
 pub(crate) async fn post_work(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<(StatusCode, Json<Value>)> {
