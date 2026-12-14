@@ -20,9 +20,15 @@
 //!   signature, then only its key and subjectAltName names, each within the CA's policy and the
 //!   binding's names; the CA's usages and lifetime. Each takes one of the binding's uses.
 //! - Reenrolling takes the binding too, and renews a certificate that binding issued over EST,
-//!   still valid and unrevoked, with exactly the same names (so the same subject, which roll
-//!   writes from the names): no use is taken. Without TLS client authentication it can't prove
-//!   the device holds the old certificate's key; the binding's password is the proof.
+//!   still valid, unrevoked and not renewed before, with exactly the same names (so the same
+//!   subject, which roll writes from the names): no use is taken. Without TLS client
+//!   authentication it can't prove the device holds the old certificate's key; the binding's
+//!   password is the proof. So a renewal ends what it renews, in the write that issues the new
+//!   one: the old certificate is marked renewed (a second reenroll of it is refused) and revoked,
+//!   `superseded`, as EJBCA does. A lineage has one live certificate, a leaked password renews it
+//!   at most once, and the device whose certificate was taken over notices. A binding takes at
+//!   most [`RENEWS_PER_HOUR`] reenrolls an hour (429 after), so a loop can't grow the CA's CRL
+//!   without bound.
 
 use crate::access::{Action, Caller, Scope};
 use crate::pki::{self, Policy};
@@ -80,6 +86,10 @@ const USES_MAX: u32 = 100_000;
 /// binding's id (it's in listings and on devices) lock its devices out.
 const FAILURES_MAX: i64 = 10;
 const LOCK_MS: i64 = 15 * 60_000;
+/// Reenrolls one binding takes in an hour: each revokes the certificate it renews, which stays on
+/// the CA's CRL until it would have expired.
+pub const RENEWS_PER_HOUR: i64 = 100;
+const HOUR_MS: i64 = 3_600_000;
 
 /// An EST enrolment binding: what a client authenticating with it may enrol. Its password is
 /// shown once.
@@ -535,15 +545,22 @@ impl Secrets {
                 let found: Option<String> = self.db.read(|c| {
                     c.query_row(
                         "SELECT e.serial FROM est_certs e JOIN ca_certs k ON k.ca_id = e.ca_id AND k.serial = e.serial
-                         WHERE e.ca_id = ? AND e.binding_id = ? AND e.names = ? AND e.not_after > ? AND k.revoked_at IS NULL ORDER BY e.not_after DESC LIMIT 1",
+                         WHERE e.ca_id = ? AND e.binding_id = ? AND e.names = ? AND e.not_after > ? AND e.renewed_at IS NULL AND k.revoked_at IS NULL ORDER BY e.not_after DESC LIMIT 1",
                         params![ca, live.id, names_json, now],
                         |r| r.get(0),
                     )
                     .optional()
                 })?;
-                Some(found.ok_or_else(|| {
-                    Refusal::new(403, format!("simplereenroll renews a certificate this binding enrolled that is still valid and unrevoked, with exactly the same names; none has {}: enrol it with simpleenroll", names.join(", ")))
-                })?)
+                let found = found.ok_or_else(|| {
+                    Refusal::new(403, format!("simplereenroll renews a certificate this binding enrolled that is still valid, unrevoked and not renewed before, with exactly the same names; none has {}: enrol it with simpleenroll", names.join(", ")))
+                })?;
+                // Counted before signing: racing reenrolls may pass it by a few, never by a loop.
+                let recent: Option<i64> = self.db.read(|c| c.query_row("SELECT MIN(renewed_at) FROM (SELECT renewed_at FROM est_certs WHERE binding_id = ? AND renewed_at > ? ORDER BY renewed_at DESC LIMIT ?) r HAVING COUNT(*) >= ?", params![live.id, now - HOUR_MS, RENEWS_PER_HOUR, RENEWS_PER_HOUR], |r| r.get(0)).optional())?.flatten();
+                if let Some(oldest) = recent {
+                    let wait = (oldest + HOUR_MS - now + 999) / 1000;
+                    return Err(Refusal { retry_after: Some(wait.max(1)), ..Refusal::new(429, format!("this EST binding reenrolled {RENEWS_PER_HOUR} certificates in the last hour: try again in {} minutes", (wait + 59) / 60)) });
+                }
+                Some(found)
             }
         };
         let caller = est_caller(&live.id, &ip);
@@ -558,14 +575,26 @@ impl Secrets {
             if took == 0 {
                 return Err(Error::Forbidden("this EST binding was revoked, or made all its enrolments, meanwhile".into()));
             }
+            // What it renews ends here: renewed once (a racing reenroll of it issues nothing), and
+            // revoked as superseded.
+            if let Some(old) = &renews {
+                if c.execute("UPDATE est_certs SET renewed_at = ? WHERE ca_id = ? AND serial = ? AND renewed_at IS NULL", params![at, ca, old])? == 0 {
+                    return Err(Error::Forbidden(format!("{old} was renewed meanwhile: a certificate is reenrolled once")));
+                }
+                c.execute("UPDATE ca_certs SET revoked_at = ?, revoked_by = ?, reason = ? WHERE ca_id = ? AND serial = ? AND revoked_at IS NULL", params![at, principal, pki::CaRevokeReason::Superseded.code(), ca, old])?;
+            }
             c.execute("INSERT INTO est_certs (ca_id, serial, binding_id, names, not_after) VALUES (?, ?, ?, ?, ?)", params![ca, s.serial, live.id, names_json, s.not_after])?;
             let (action, what) = match &renews {
                 None => ("ca.est.enroll", "enrolled".to_string()),
-                Some(old) => ("ca.est.reenroll", format!("reenrolled (renewing {old})")),
+                Some(old) => ("ca.est.reenroll", format!("reenrolled (renewing {old}, revoked as superseded)")),
             };
             let summary = format!("{} {what} {} over EST for {} (binding {}{label}, made by {})", live.ca_name, s.serial, s.names.join(", "), live.id, live.created_by);
             audit::record(c, self.keys()?, &live.project, &caller, action, None, None, &[], &summary, at)
         })?;
+        if renews.is_some() {
+            // This node's next CRL and OCSP answers have the old one at once; another node's within a minute.
+            self.crls.lock().expect("crls").revoked(ca);
+        }
         let der = ders(&signed.certificate);
         Ok(certs_only(&der))
     }

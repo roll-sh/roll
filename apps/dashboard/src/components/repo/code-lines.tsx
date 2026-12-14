@@ -13,6 +13,7 @@ import type { Token } from "@/lib/highlight";
 import { ago } from "@/lib/time";
 import { useCopy } from "../ui";
 import { blobHref, changesetHref } from "./paths";
+import { SymbolPanel, wordAt } from "./symbol-panel";
 
 type Range = [number, number] | null;
 
@@ -83,6 +84,7 @@ export function CodeLines({
   lead,
   actions,
   blame,
+  symbols,
   prose = false,
 }: {
   tokens: Token[][] | null;
@@ -96,6 +98,8 @@ export function CodeLines({
   actions?: ReactNode;
   /** Where to read blame from; without it there's no Blame switch. */
   blame?: { repo: string; rev: string; path: string };
+  /** The repo whose index answers ⌘/Ctrl-click on a name (where it's defined and used). */
+  symbols?: string;
   /** Words rather than code (a licence, a text file): its lines wrap unless the viewer said otherwise. */
   prose?: boolean;
 }) {
@@ -111,6 +115,8 @@ export function CodeLines({
   const dragging = useRef(false);
   const { copied, copy } = useCopy();
   const [jumping, setJumping] = useState(false);
+  const [lookup, setLookup] = useState<{ name: string; x: number; y: number } | null>(null);
+  const closeLookup = useCallback(() => setLookup(null), []);
   /** Where the keyboard was before `l`: it goes back there if nothing was asked for. */
   const before = useRef<HTMLElement | null>(null);
   const wrap = useSyncExternalStore(
@@ -361,6 +367,7 @@ export function CodeLines({
       </div>
       <BlameNoteBar blame={bl} />
       {/* Fixed at the window's foot, but first after the toolbar for Tab: a long file's lines don't stand before it. */}
+      {lookup && symbols && <SymbolPanel repo={symbols} name={lookup.name} at={{ x: lookup.x, y: lookup.y }} onClose={closeLookup} />}
       {range && (
         <div role="toolbar" aria-label="Selected lines" className="pop pop-in fixed bottom-6 left-1/2 z-30 flex -translate-x-1/2 items-center gap-0.5 rounded-full py-1 pr-1 pl-1 text-[12.5px] motion-reduce:animate-none sm:pl-4">
           <span className="mr-2 font-mono text-[12px] whitespace-nowrap text-muted tabular-nums max-sm:hidden">{range[0] === range[1] ? `Line ${range[0]}` : `Lines ${range[0]}–${range[1]}`}</span>
@@ -409,6 +416,14 @@ export function CodeLines({
           onPointerDown={onDown}
           onPointerOver={onOver}
           onKeyDown={onKeys}
+          onClick={(e) => {
+            // ⌘/Ctrl-click a name: where it's defined and the files that use it.
+            if (!symbols || !(e.metaKey || e.ctrlKey) || !(e.target instanceof Element) || !e.target.closest("td[data-l]")) return;
+            const name = wordAt(e.clientX, e.clientY);
+            if (!name) return;
+            e.preventDefault();
+            setLookup({ name, x: e.clientX, y: e.clientY });
+          }}
         >
           {Array.from({ length: windowed ? Math.ceil(lines.length / BLOCK) : 1 }, (_, b) => {
             const start = windowed ? b * BLOCK : 0;

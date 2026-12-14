@@ -124,6 +124,7 @@ const KEYS: [string[], string][] = [
   [["y"], "Pin the URL to this changeset (a permalink)"],
   [["l"], "Go to a line, on a file (or path:12 in the finder)"],
   [["b"], "Blame, on a file"],
+  [["⌘", "click"], "Where a name in a file is defined and used"],
   [["w"], "Wrap long lines, on a file"],
   [["↑", "↓"], "Move along a file's line numbers (shift selects)"],
   [["esc"], "Clear the selected lines"],

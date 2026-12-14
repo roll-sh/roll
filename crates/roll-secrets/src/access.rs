@@ -874,6 +874,18 @@ impl Caller {
         Err(step_up_required(what, &place))
     }
 
+    /// [`Caller::need_fresh`] for a registration that reveals later as this caller, asked when it's
+    /// made, pointed somewhere new, resumed or forced to run: a sync, a bound `roll://` reference, a
+    /// key's hosts (placeholders), a gateway, a folder shared with other projects. Its later use runs
+    /// as its maker (`Secrets::maker_caller` is `acting_as`, with no session for step-up to ask), so
+    /// the session registering it is asked now, for the environment it will reveal (`at.env`; none:
+    /// any of the project's). What reveals now goes through [`Caller::need`] instead (a share, a
+    /// backup schedule, an identity's rules). One registered before step-up was turned on keeps
+    /// working, as a token made then does (docs/secrets.md, "Step-up").
+    pub(crate) fn need_registration(&self, at: &Scope<'_>, what: &str) -> crate::Result<()> {
+        self.need_fresh(at.project, at.env, what)
+    }
+
     /// [`Caller::need_fresh`] wherever step-up is asked for now, for what loosens it everywhere
     /// (roll secrets' policy's `step_up_protected` turned off).
     pub(crate) fn need_fresh_now(&self, what: &str) -> crate::Result<()> {
