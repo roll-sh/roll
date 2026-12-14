@@ -812,8 +812,8 @@ async fn template_query(State(apps): S, Path((id, env)): Path<(String, String)>,
     }
 }
 
-/// A download as a file: CSV or JSON. Answered whole, a CSV's cut is its `X-Roll-Cut`; streamed,
-/// how it ended is its last words (`template_stream.rs`). Never kept by a cache on the way (rows
+/// A download as a file: CSV or JSON. A cut CSV's last line says so (`# roll: `), and answered
+/// whole, its `X-Roll-Cut` too; streamed, how it ended is its last words (`template_stream.rs`). Never kept by a cache on the way (rows
 /// are data; Cloudflare keeps answers by their URL's extension).
 fn download(d: crate::template_stream::Download, f: crate::template_data::Format, name: &str) -> Response {
     use crate::template_data::Format;
@@ -1383,8 +1383,8 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
 }
 
 /// A push login for the service's image in roll's registry (`roll deploy --local-image`).
-async fn registry_login(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
-    Ok(Json(apps.registry_login(&id, &env).await?).into_response())
+async fn registry_login(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
+    Ok(Json(apps.registry_login(&id, &env, actor(&ext)).await?).into_response())
 }
 
 /// A deploy's answer, with what moving the environment's variables into roll secrets did on the

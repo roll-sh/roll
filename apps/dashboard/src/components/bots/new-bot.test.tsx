@@ -76,16 +76,22 @@ describe("making a bot", () => {
   it("saves the face, colour and role chosen", async () => {
     render(<NewBotDialog />);
     await userEvent.type(await screen.findByRole("textbox", { name: "Name" }), "Ivy");
-    const faces = within(screen.getByRole("radiogroup", { name: "Face" })).getAllByRole("radio");
-    await userEvent.click(faces[3]);
+    const faces = within(screen.getByRole("radiogroup", { name: "Face" }));
+    const first = faces.getAllByRole("radio");
+    await userEvent.click(screen.getByRole("button", { name: "All 36" }));
+    const extra = faces.getAllByRole("radio").find((face) => !first.includes(face))!;
+    const seed = extra.getAttribute("value");
+    await userEvent.click(extra);
+    await userEvent.click(screen.getByRole("button", { name: "Show fewer" }));
+    expect(faces.getByRole("radio", { checked: true })).toHaveAttribute("value", seed);
     await userEvent.click(within(screen.getByRole("radiogroup", { name: "Colour" })).getByRole("radio", { name: "Violet" }));
     await userEvent.click(within(screen.getByRole("radiogroup", { name: "Role" })).getByRole("radio", { name: /^Reviewer/ }));
     await userEvent.click(screen.getByRole("button", { name: "Create" }));
 
     await vi.waitFor(() => expect(bots.create).toHaveBeenCalled());
     const sent = bots.create.mock.calls[0][1] as BotCreate;
-    expect(sent.avatar).toEqual({ kind: "generated", seed: faces[3].getAttribute("value"), color: "violet" });
-    expect(faces[3].getAttribute("value")).toBeTruthy();
+    expect(seed).toBeTruthy();
+    expect(sent.avatar).toEqual({ kind: "generated", seed, color: "violet" });
     expect(sent.role).toMatch(/review/i);
     expect(sent.access).toEqual([{ repo: "ada/web", level: "read" }]);
     expect(sent.can_lead).toBe(false);

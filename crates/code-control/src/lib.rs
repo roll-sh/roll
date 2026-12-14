@@ -582,6 +582,11 @@ pub struct Code {
     /// walk's limits are the config's. Review status, the push scan and the secrets check ask
     /// again for every read of a change. A [`Cache`]: it forgets everything when full, not the oldest.
     pub(crate) merge_bases: Cache<(String, ChangesetId, ChangesetId), review::MergeBase>,
+    /// Where a compare's two revisions meet and head's line to it (`reads::CompareLine`), by the ids.
+    pub(crate) compare_lines: Cache<(String, ChangesetId, ChangesetId), Arc<reads::CompareLine>>,
+    /// A release's `previous` by repo, tag, its changeset and the published tags' fingerprint (the
+    /// walk back can read 1,000 changesets, for each release on a page).
+    pub(crate) release_previous: Cache<(String, String, ChangesetId, u64), Option<String>>,
     pub previews: RwLock<Option<Arc<dyn PreviewBackend>>>,
     pub runner: RwLock<Option<Arc<dyn Runner>>>,
     /// The GitHub App, once [`github::enable`] ran.
@@ -759,6 +764,8 @@ impl Code {
             readmes: Cache::new(1024),
             blames: Cache::new(512),
             merge_bases: Cache::new(4096),
+            compare_lines: Cache::new(1024),
+            release_previous: Cache::new(4096),
             previews: RwLock::new(None),
             runner: RwLock::new(None),
             github: std::sync::OnceLock::new(),

@@ -257,6 +257,12 @@ impl Query for SourceConfirmedQuery {
         self.query.visit(v);
     }
 
+    /// A query that holds queries is identified by its text only when each of them is
+    /// (a restriction inside never is).
+    fn merges_by_text(&self) -> bool {
+        self.query.merges_by_text()
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

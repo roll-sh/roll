@@ -612,6 +612,12 @@ impl search_index::Query for LayoutsKnn {
         self.queries[0].lucene_string(schema)
     }
 
+    /// A query that holds queries is identified by its text only when each of them is
+    /// (a restriction inside never is).
+    fn merges_by_text(&self) -> bool {
+        self.queries.iter().all(search_index::Query::merges_by_text)
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

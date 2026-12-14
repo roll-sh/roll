@@ -1155,6 +1155,9 @@ async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &s
         "mongodb" => {
             let (st, q) = data("query", Some(json!({ "query": r#"{"find": "t", "projection": {"_id": 0}}"# }))).await;
             assert_eq!((st, &q["columns"], &q["rows"][0]), (StatusCode::OK, &json!(["v"]), &json!([42])), "{q}");
+            // A collection's fields: its documents' keys, read by the server alone.
+            let (st, c) = data("tables/t/columns", None).await;
+            assert_eq!((st, &c["columns"]), (StatusCode::OK, &json!(["_id", "v"])), "{c}");
         }
         _ => assert_eq!(data("query", Some(json!({ "query": "x" }))).await.0, StatusCode::BAD_REQUEST),
     }

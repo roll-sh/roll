@@ -278,6 +278,24 @@ impl RepoIndex {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// The head, a name's definitions and the files using it, read under one hold of the index (an
+    /// update can't land between them).
+    pub fn lookup(&self, name: &str, defs: usize, refs: usize) -> Result<(Option<String>, Vec<Symbol>, Vec<RefHit>)> {
+        let c = self.conn.lock();
+        let head = c.query_row("SELECT value FROM meta WHERE key = 'head'", [], |r| r.get(0)).optional()?;
+        let mut st = c.prepare("SELECT s.name, f.path, s.line, s.kind FROM symbols s JOIN files f ON f.id = s.file WHERE s.name = ? ORDER BY f.path, s.line LIMIT ?")?;
+        let found = st.query_map(params![name, defs as i64], |r| Ok(Symbol { name: r.get(0)?, path: r.get(1)?, line: r.get::<_, i64>(2)? as u64, kind: r.get(3)? }))?.collect::<Result<Vec<_>, _>>()?;
+        let mut st = c.prepare("SELECT f.path, r.count, r.lines FROM refs r JOIN files f ON f.id = r.file WHERE r.name = ? ORDER BY r.count DESC, r.file LIMIT ?")?;
+        let mut hits = st
+            .query_map(params![name, refs as i64], |r| {
+                let lines: String = r.get(2)?;
+                Ok(RefHit { path: r.get(0)?, count: r.get::<_, i64>(1)? as u64, lines: lines.split(',').filter_map(|x| x.parse().ok()).collect() })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        hits.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.path.cmp(&b.path)));
+        Ok((head, found, hits))
+    }
+
     pub fn definitions(&self, name: &str, limit: usize) -> Result<Vec<Symbol>> {
         let c = self.conn.lock();
         let mut st = c.prepare("SELECT s.name, f.path, s.line, s.kind FROM symbols s JOIN files f ON f.id = s.file WHERE s.name = ? ORDER BY f.path, s.line LIMIT ?")?;

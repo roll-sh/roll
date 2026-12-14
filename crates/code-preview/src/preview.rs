@@ -355,7 +355,8 @@ impl Previews {
             kind: Kind::Preview,
             name: name.clone(),
             image: spec.image.clone(),
-            run: spec.run.clone(),
+            // These previews keep no image: `build` runs at each start.
+            run: spec.build_then_run(),
             env,
             memory_mb: spec.memory_mb,
             cpus: spec.cpus,

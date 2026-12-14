@@ -1585,8 +1585,8 @@ struct LogsQuery {
     lines: Option<usize>,
     /// `1` or `true`: keep the response open and send lines as they come (server-sent events).
     follow: Option<String>,
-    /// A job's output (`release`, `seed`, `rehearsal`, `teardown`) instead of a service's: a
-    /// running one's followed, a kept one's read with `head`.
+    /// A job's output (`release`, `seed`, `rehearsal`, `teardown`, a service's `build:<name>`)
+    /// instead of a service's: a running one's followed, a kept one's read with `head`.
     job: Option<String>,
     /// A kept output's head (`kept` in the answer lists them), and its attempt there (the head's
     /// newest when not given).
@@ -1594,8 +1594,13 @@ struct LogsQuery {
     attempt: Option<i64>,
 }
 
-/// The jobs whose output is kept and followed (`…/logs?job=`).
+/// The jobs whose output is kept and followed (`…/logs?job=`), and a service's build
+/// (`build:<service>`).
 const LOG_JOBS: [&str; 4] = ["release", "seed", "rehearsal", "teardown"];
+
+fn log_job(job: &str) -> bool {
+    LOG_JOBS.contains(&job) || job.strip_prefix("build:").is_some_and(|s| (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_@".contains(&b)))
+}
 
 /// What its running services use (`{services: [...]}`; 404 for no such preview).
 async fn metrics(AxState(e): S, Path(id): Path<String>) -> crate::Result<Json<Value>> {
@@ -2048,8 +2053,8 @@ async fn logs(AxState(e): S, Path(id): Path<String>, Query(q): Query<LogsQuery>)
     check_id(&id)?;
     let lines = q.lines.unwrap_or(200).clamp(1, 2000);
     let follow = matches!(q.follow.as_deref(), Some("1" | "true" | "yes"));
-    if let Some(job) = q.job.as_deref().filter(|j| !LOG_JOBS.contains(j)) {
-        return Err(Error::BadRequest(format!("job: {job} isn't one of {}", LOG_JOBS.join(", "))));
+    if let Some(job) = q.job.as_deref().filter(|j| !log_job(j)) {
+        return Err(Error::BadRequest(format!("job: {job} isn't one of {} or build:<service>", LOG_JOBS.join(", "))));
     }
     if q.job.is_some() && q.service.is_some() {
         return Err(Error::BadRequest("name a service or a job, not both".into()));
