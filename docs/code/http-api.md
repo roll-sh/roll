@@ -1654,7 +1654,7 @@ Comment = {id /* cmt_… */, subject: {kind: "change" | "work", id, repo /* "own
            body /* "" once deleted */, tracking /* a bot's tracking comment: one a session */,
            acks: {bot, handle, session, turn, at}[] /* the bots this comment started, with the session and turn it started */,
            created_at, edited_at: number | null,
-           outside /* reads and a post's answer: its author couldn't push to the repo when they wrote it (kept with it) or can't
+           outside /* reads, a post's answer and `comment` events: its author couldn't push to the repo when they wrote it (kept with it) or can't
                       now (a person or a bot without write, or gone); MCP's lockdown withholds its body */}
 
 GET    /v1/code/changes/{id}/comments?after=&limit= → Comment[]     reader; oldest first, at most `limit` (1 to 1,000, the
