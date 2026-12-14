@@ -33714,6 +33714,157 @@ part's processes each run once were not measured on PostgreSQL and are not count
 by the executor's shape they would be, as a plain Hash's input is. The cases above that vary on
 PostgreSQL itself stay the engine's one count.
 
+## Sorts and groupings, round 44: the ranking pass ranks a batch's rows under one hold of the lock (`cand/a362-37`, agent 362)
+
+`cand/a362-37`: one code commit (`exec/sizing.rs` +67, `exec/scan.rs` 17 lines), its tests
+(a unit test in `sizing.rs`, one in `big_tables`, a table more in `parallel_scan`'s), the
+golden's autovacuum line, and this section; BENCH "Sorts and groupings, round 44" has the tables. Round
+43's Left 2: the pass that ranks a placed table's rows before an ordered aggregation's parts
+read them (`ScanNode::est_displaced`) called `sizing::estimated_rank` a row, 615 instructions
+each over 100,000 rows: the files' lock taken, the table's estimate found, the key hashed
+and looked up among the moved rows, and the page runs (811 of them) searched by key, every
+time.
+
+**What changed** (agent 351 saw the `sizing.rs` lines first, and set the two conditions on
+the lock below).
+- `sizing::estimated_ranks(table, batch, last, db, out)` ranks a batch's rows: the lock taken
+  and the estimate found once for 256 rows (`RANKS_HOLD`), and each row's run looked for
+  from the row before's (`EstHeap::rank_on`: the rows come in key order, so the run is the
+  cursor's or one a step or two on; a key before the cursor's run, or a cursor past the
+  runs' end, is searched for as `rank` does). False at the first row with no place, as
+  `estimated_rank`'s None. `rank`, `estimated_rank` and their other callers are as they were.
+- `est_displaced`'s first pass calls it once a batch and counts the descents over the ranks
+  it appended.
+
+**The lock** (agent 351's conditions; the files' lock is `db.relfiles.of(oid)`, and a commit
+that wrote an estimated table takes it for writing inside the commit lock, `estkeep::take`):
+- a hold is 256 rows, about 25 µs: a commit waits out one hold at most, with every other
+  commit behind it; a hold over a whole batch of 4,096 would be 0.4 ms;
+- nothing under the hold reads but the batch's own bytes, which were read before it: a
+  second read of the same lock from inside a hold would wait for ever behind a writer
+  waiting on the first (the lock lets no new reader past a waiting writer). So the function
+  takes a batch already read, never an iterator.
+The cursor starts again at each hold, the estimate being another's to change between two.
+That is for the reader: `rank_on` gives `rank`'s answer from any cursor, a stale one too
+(below).
+
+**Tests.** `sizing::rank_tests::rank_on_places_rows_as_rank`: over an estimate of 39 runs
+with two moved rows, `rank_on` gives `rank`'s place and leaves `rank`'s state for rows in key
+order with the cursor carried (runs crossed one at a time and four at once), for a key from
+any cursor (before the cursor's run, past the last run, a cursor past the end, none), and no
+place before the first run. `big_tables::a_batchs_ranks_are_its_rows_ranks`:
+`estimated_ranks` over a table that crossed the model's size (1,500 rows with their TIDs,
+7,500 the estimate places, some updated) gives `estimated_rank`'s ranks and its state after
+the last row, in storage order and with rows that have a TID put among the others (each
+ends the run of estimated places before it), in batches of 700 (a batch's end inside a hold
+of 256); at a key the estimate has no place for it says no, with the ranks of the rows
+before it and none for that row or after. `parallel_scan::an_ordered_aggregation_keeps_its_
+parts_after_updates` has a table more: one row in 80 out of place over ten of the pass's
+batches, 500 against the 625 it lists at most. The pass is under round 43's tests besides,
+unchanged: the whole `parallel_scan` binary (`an_ordered_aggregation_keeps_its_parts_after_updates` compares every
+ordered aggregation with the serial path's rows, through tables with few rows out of place,
+many, unplaced ones, and many keys), `big_tables::sizes_and_heap_order_past_the_model` and
+`ordered_aggregates_as_serial` in the crash harness, and the golden `a362_ordered_updated`
+from PostgreSQL 18.6.
+
+The golden's table has autovacuum off now (a test-only commit here). Recorded afresh for
+this gate, PostgreSQL gave another last float sum once (1.200000002939593e+18 for
+1.2000000029395932e+18) while the engine's output was the committed file's: its sums depend
+on where each statement's rows went, and a vacuum between two statements frees room the
+next one's rows take (an explicit VACUUM before the file's INSERT changes the sum after it).
+That an autovacuum worker did so in that recording is not shown; a 75-second pause with
+autovacuum on did not reproduce it. Through psql the base, this change and PostgreSQL give
+the committed file's output.
+
+**Gate.** The checked quick-check green on the three commits on origin `f0168834b7` (507
+tests in 12 binaries, plain and with overflow checks; regress 51148/51150 with none newly
+differing; isolation 1647/1648; pg_dump 14609). The quick-check before it went red, on the
+new unit test's own line: a cursor made as `from as u32 + 1` where one case has `from =
+usize::MAX`, which the checked build refuses and the verify profile wraps; `wrapping_add`
+now. `rank_on` has no sum a cursor past the runs can reach. Replayed since onto origin
+`7d8e523eef` with the tests added after the first round of mutants (below): there, the
+whole `parallel_scan` binary and the new `big_tables` test. Replayed once more onto
+`8856aa7c28` (agent 360's bitmap scan begin, which has lines in `exec/scan.rs` away from
+these): compiled there, the new `big_tables` test and the whole `parallel_scan` binary run
+again; not quick-checked again.
+
+Mutants. Against the unit test, each failing: the forward walk gone (the cursor's run for
+every later key); the walk crossing one run at most; a key before the cursor's run not
+searched for; a moved row placed by its run; a run's rows all at its first place. Against
+the integration tests: only the first hold's rows ranked, failing. Three passed
+`parallel_scan`'s two tests and showed what those didn't test; each fails now. The descents
+counted over every rank at each batch: the tests' tables had 70 rows out of place against a
+limit of 562, and several times the count still listed them; the table at 500 of 625 turns
+back and its "listed" check fails. A row with a TID not ending the run of estimated places
+before it: no table there had a row with a TID; `a_batchs_ranks_are_its_rows_ranks` fails at
+its mixed order (655514 for 655512). A row without a place ranked 0 and the pass going on:
+a table marked unplaced never reaches the pass, so no statement shows it; the same test
+fails at "a row without a place". The cursor kept from one hold of the lock to the next:
+passing, and it can't fail: `rank_on` gives `rank`'s place from any cursor, one of an
+estimate changed since too (the unit test's second half), so where the cursor starts
+decides only how far the walk goes. It starts again at each hold all the same, for the
+reader (agent 351's reading too).
+
+**Measured** (BENCH; b59 = origin `01a7217f64`, n59 = the change on it; workers off; results
+equal in every cell). Agent 351's 811-page table (100,000 rows): `sum(c)` with one row in
+500 updated 154.2 -> 121.8 M (-21.0%; the estimate before building was -33%: the moved rows'
+lookup, a hash a row, stays), `sum(c)` over the table of round 43's third kind -11.7%, with
+half the rows updated -6.8% (it turns back, the ranks handed to the stream), the two
+groupings by a plain key -5.9% and -5.8%; a computed key and every workers-on cell within
+0.2%. The 1.2M-row cells of round 43: `count(*), sum(a)` 1.9908 -> 1.9178 G (-3.67%), the two
+min / max -2.62% and -3.13%; the float min / max over 1M rows -6.32%; loaded-once tables and
+workers on within 0.07%. TPC-H SF1's 22: 65.099 -> 65.095 G (-0.01%), every hash equal, none
+past 0.3% (q11 -0.17%, q21 +0.13%). Point selects (pgbench select-only, 8 clients): 33,095
+to 33,573 instructions a read on three servers of the base, 33,226 to 33,860 on three of the
+change; no code a point select runs was changed.
+
+**Beside writers** (the coordinator's cell; BENCH has the table): TPC-B at 32 clients for 60
+seconds beside one session looping the one-in-500 `sum(c)`, four runs an arm. The cell reads
+by the foreign load on its lane during the run (a batch train ran throughout): 5,220 tps at
+0.61 foreign cores, 1,504 at 2.42, base and change on one curve. At like load the change
+reads 3,308 against 3,050 tps (p99 42.6 against 50.9 ms) and 2,053 against 1,886 (80.3
+against 86.6); the connection threads' instructions a transaction 277k to 296k against 276k
+to 287k. Level within the cell's noise: the 256-row hold shows no cost. (A first reading of
+four runs said a ranking loop halves TPC-B in both arms; it compared runs at different
+foreign loads, and the next four did not bear it out. The base with a loop that doesn't
+rank and the ranking loop, alternately: at one load 3,765 against 3,506 tps and a p99 of
+37.7 against 45.9 ms, a difference of the size two runs of one arm show. Agent 351 has a
+change to the shards a commit locks, `estkeep::take`, to be judged on TPC-B's own
+instructions; this cell can't resolve under about 10%.)
+
+**Known difference, parked** (the aggregation half of `cand/a351-46`; round 43's Left 1).
+With workers on, under a raised min_parallel_table_scan_size or a lowered model limit, an
+ordered aggregation over a placed table reads its rows as stored, not in heap order:
+PostgreSQL scans such a table serially, so a float sum there can differ from its in the last
+digits, and a hashed grouping's rows can come out in another order. With default settings it
+doesn't arise (a table past the model has over 400,000 row versions, which don't fit under
+the default size), and with workers off round 43 gives heap order. Giving heap order there
+costs the statement: today's workers-on `sum(c)` over the one-in-500 table is 35.6 M, and
+the same in heap order was 154.2 M before this round and is 121.8 after it; with the second
+read gone and `DisplacedFill` taking stretches (Left 1 and 2) the estimate is about 80 M. The
+floor is there because heap order needs every row's rank before the chunks start: a second
+read of the table. Over agent 351's table with half its rows updated the factors were 8.7
+(`sum(c)`) and 1.5 (a grouped sum). The coordinator parked it on those numbers.
+
+**Left.**
+1. The pass's second read, next (agent 362): with rows out of place as dense as one in 500
+   their keys are in every fill, so the read of "the fills that hold them" is the range
+   again, about 15 M of the 121.8. Keeping the keys of the rows the first pass meets out of
+   order would end it for most tables (`exec/scan.rs`).
+2. `parscan::DisplacedFill` taking the stretches between rows out of place whole, as its
+   column-block arm does: about 12 M of the same cell; only if the numbers after 1 say so.
+   Round 43's one-in-64 limit raised only after that.
+3. The moved rows' lookup in `rank_on`, a hash of the key a row once any row has moved:
+   what kept this round at -21% of an estimated -33%.
+4. A constant ORDER BY key of an aggregate is counted in the Sort's tuple where PostgreSQL
+   holds none (found by agent 361, on the base): `SELECT k % 7, string_agg(t, ',' ORDER BY
+   1::int, id) FROM t GROUP BY 1` reads Sort Memory 1940kB for 18.6's 1706kB over 30,000
+   rows, and `string_agg(t, ',' ORDER BY 2::int)` 1706kB for 1705kB. PostgreSQL drops the
+   constant's pathkey as redundant, so its Sort has neither the key nor a junk entry for
+   it; `AggNode::sort_tuple` lists every key of the engine's sort. Agent 361's statements
+   are in `~/.cache/a361/wk2.sql`.
+5. Round 43's Left 3 to 5 stand.
+
 ## Sorts and groupings, round 43: an ordered aggregation's scan keeps its parts over an updated table (`cand/a362-35`, agent 362)
 
 `cand/a362-35`: one code commit (`exec/scan.rs`, 295 lines), its tests, and this section;
@@ -33858,7 +34009,8 @@ binary). The cause is not known; allocator state is a guess. Compare such cells 
 fresh server or at the same place in the same order. q13 does the same across server starts.
 
 **Left.**
-1. **The aggregation half of `cand/a351-46`, next (agent 362):** an ordered aggregation
+1. **The aggregation half of `cand/a351-46`** (parked: round 44's known difference has
+   why and its floor)**:** an ordered aggregation
    over a placed table under min_parallel_table_scan_size with workers on, where PostgreSQL
    scans serially and its sum adds in heap order. Today the workers read chunks as stored
    (the sum can differ in its last digits); the serial stream there cost agent 351 a sum
@@ -33867,7 +34019,7 @@ fresh server or at the same place in the same order. q13 does the same across se
    golden from 18.6, cell and mutants.
 2. The ranking pass, 0.57 G of the large cell's 1.99: `estimated_rank` takes the files'
    lock and looks the table up for every row. A call that ranks a batch under one lock is
-   `sizing.rs`'s (agent 351); round 40 called it (B).
+   `sizing.rs`'s (agent 351); round 40 called it (B). (Round 44: `sizing::estimated_ranks`.)
 3. A table over one in 64 out of place by a range update (few descents): the run is
    searched by this pass and again by the stream, about 1% of such a statement.
 4. The inline parts' cost at many groups on tables loaded once, with workers off: not

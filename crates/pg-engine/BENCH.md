@@ -8655,6 +8655,106 @@ read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
 
+## Sorts and groupings, round 44: the ranking pass ranks a batch's rows under one hold of the lock (2026-12-14, agent 362)
+
+HANDOFF "Sorts and groupings, round 44" has what it means. Plain dist builds, exact user
+instructions a statement, results equal in every cell: **b59** origin `01a7217f64`, **n59**
+the change on it (`sizing::estimated_ranks`). Workers off unless said.
+
+**A table of 811 pages under min_parallel_table_scan_size** (agent 351's aggregate cell and
+round 43's tables beside it: 100,000 rows of `(id, a, c float8)`, the model's limit 20,000,
+never analyzed; M a statement, the least of three runs):
+
+| updated | statement | b59 | n59 | |
+|---|---|---|---|---|
+| one in 500 | `sum(c)` | 154.2 | 121.8 | -21.0% |
+| one in 500 | `a, sum(c)` (100,000 groups: it turns back, the ranks handed over) | 569.0 | 535.7 | -5.9% |
+| one in 500 | `a % 100, sum(c)` (a computed key: no pass) | 348.4 | 348.3 | -0.0% |
+| one in 500 | `a % 100, max(c), count(*)` (no pass) | 366.1 | 365.9 | -0.0% |
+| half the rows | `sum(c)` (too many out of place: it turns back) | 316.0 | 294.5 | -6.8% |
+| half the rows | `a % 100, sum(c)` (no pass) | 392.3 | 392.2 | -0.0% |
+| one in 50 | `sum(c)` (it turns back) | 272.8 | 240.8 | -11.7% |
+| one in 50 | `a, sum(c)` | 571.6 | 538.4 | -5.8% |
+| half / one in 500 | `sum(c)`, workers on | 36.4 / 35.6 | 36.5 / 35.7 | +0.0% / +0.1% |
+| half / one in 500 | `a % 100, sum(c)`, workers on | 260.2 / 259.4 | 259.8 / 259.0 | -0.2% / -0.2% |
+
+The pass ranks 100,000 rows in every row of the table that has one: 32.4 M less in the
+first, 21.5 to 33.3 M in the others. (The three runs of a cell agree within 0.3%, but for
+`sum(c)` over the one-in-50 table, whose second run read 7.0 M over the other two in both
+arms: 279.9 for 272.8, 247.8 for 240.8.)
+
+**The 1.2M-row tables of round 43** (G a statement, alternated twice in a lane-C hold; 1,000
+groups hashed, `work_mem = '1GB'`; `bulkhu` with one row in 100,000 updated):
+
+| statement | b59 | n59 | |
+|---|---|---|---|
+| `k2, count(*), sum(a) FROM bulkhu` | 1.9908, 1.9908 | 1.9175, 1.9180 | -3.67% |
+| `k2, max(a), min(b) FROM bulkhu` | 2.7702, 2.7702 | 2.6979, 2.6976 | -2.62% |
+| `k2, max(a), min(id) FROM bulkhu` | 2.3212, 2.3212 | 2.2483, 2.2487 | -3.13% |
+| the three over `bulkh` (loaded once) | 1.3025, 2.0792, 1.6304 | 1.3023, 2.0793, 1.6305 | -0.02%, +0.00%, +0.01% |
+| the six with workers on | | | -0.07% to +0.02% |
+| `SELECT max(c), min(c) FROM bulku` (a float's, 1M rows) | 0.9553, 0.9555 | 0.8952, 0.8949 | -6.32% |
+| `k, max(a), min(a) FROM bulkg`, sorted, 300,000 groups of two rows (it turns back) | 2.8403, 2.8396 | 2.8033, 2.8040 | -1.28% |
+| the a362-33 cells besides (int, text, count, filtered, parallel, groups, insert-only) | | | -0.13% to +0.06% |
+
+About 0.073 G less wherever the pass runs over 1.2M rows: 61 instructions a row, against 324
+a row on the small table (the old call was about 125 a row here and 615 there, by round
+43's profiles).
+
+**TPC-H SF1, the 22** (G, a warm pass each in one hold; every result hash equal):
+65.099 -> 65.095 (-0.01%). The largest: q11 -0.17%, q21 +0.13%, q18 -0.10%, q08 +0.09%; none
+past 0.3%.
+
+**Point selects** (pgbench select-only, 8 clients, scale 32, prepared; user instructions a
+read; a fresh server each, by the state its load left the tree in):
+
+| the tree after the load | b59 | n59 |
+|---|---|---|
+| no L0 file (three servers an arm) | 33,095, 33,573, 33,351 | 33,715, 33,860, 33,226 |
+| three L0 files (one an arm) | 36,786 | 36,573 |
+
+Level within the cell's spread (the base alone spans 1.4% over three servers; the arms'
+means differ by 0.8% and their ranges overlap). No code a point select runs was changed.
+tps 53,430 to 82,754 by the lane's foreign load (0.7 to 2.0 cores).
+
+**TPC-B beside the pass** (the coordinator's cell, `bench/mixed.sh`: a fresh server, the
+model's limit 20,000, pgbench scale 32, the one-in-500 table; one session loops `SET
+max_parallel_workers_per_gather = 0; SELECT sum(c) FROM ag2` while TPC-B runs at 32 clients
+for 60 seconds, prepared; lane a, 8 CPUs; p50 / p99 from pgbench's 20% sampled log; the
+connection threads' user instructions a transaction without the loop's thread; "foreign":
+cores of other work on the lane's CPUs during the run, a batch train running throughout):
+
+| arm | foreign | tps | p50 ms | p99 ms | conn instructions a transaction | the loop's passes |
+|---|---|---|---|---|---|---|
+| b59 | 0.61 | 5,220 | 4.48 | 27.5 | 275.6k | 2,865 |
+| n59 | 1.42 | 3,308 | 7.17 | 42.6 | 277.4k | 2,802 |
+| b59 | 1.45 | 3,050 | 7.36 | 50.9 | 279.7k | 1,982 |
+| n59 | 1.60 | 2,772 | 8.40 | 52.6 | 283.1k | 2,715 |
+| b59 | 1.84 | 2,049 | 10.35 | 82.3 | 280.7k | 2,043 |
+| b59 | 1.90 | 1,886 | 10.90 | 86.6 | 286.9k | 1,962 |
+| n59 | 1.90 | 2,053 | 10.74 | 80.3 | 295.8k | 2,426 |
+| n59 | 2.42 | 1,504 | 14.36 | 110.2 | 285.5k | 2,003 |
+| b59, no loop | 1.71 | 3,935 | 5.36 | 38.6 | 282.5k | |
+| b59, a loop that doesn't rank (`count(*), sum(a)`) | 0.81 | 5,002 | 4.72 | 27.3 | 274.7k | 13,449 |
+
+The cell reads by its foreign load, both arms on one curve; at like load the change is level
+or a little better (1.42 / 1.45, 1.90 / 1.90). It can't show less than about 10%. The first
+four ranking runs (1.84 to 2.42) against the no-loop run read as "a ranking loop halves
+TPC-B"; the run at 0.61 says otherwise, and the two loops have no pair at one load above.
+The two loops alternately on b59, as the train ended:
+
+| the loop | foreign | tps | p50 ms | p99 ms | conn instructions a transaction | the loop thread, G |
+|---|---|---|---|---|---|---|
+| doesn't rank | 0.93 | 4,751 | 5.17 | 26.8 | 284.7k | 316.2 |
+| ranks | 1.10 | 3,626 | 6.27 | 41.5 | 286.7k | 257.3 |
+| doesn't rank | 1.21 | 3,765 | 6.38 | 37.7 | 286.2k | 259.0 |
+| ranks | 1.21 | 3,506 | 6.21 | 45.9 | 277.6k | 250.1 |
+
+At one load the ranking loop reads 6.9% under and 8 ms of p99 over; two runs of one arm at
+like load differed by 8% above (2,049 and 1,886). Not shown by two runs, and not a half.
+Agent 351 has a change to `estkeep::take` (the shards a commit locks) to be judged on TPC-B's
+own instructions.
+
 ## Sorts and groupings, round 43: an ordered aggregation's scan keeps its parts over an updated table (2026-12-13, agent 362)
 
 HANDOFF "Sorts and groupings, round 43" has what it means. Plain dist builds, exact user
