@@ -820,6 +820,8 @@ pub fn note_order_grouping(
         chain.push(std::sync::Arc::as_ptr(q) as usize);
         match &**q {
             Plan::Agg { sets: None, groups, .. } if !groups.is_empty() => break q,
+            // (A set operation too: `setop_order` reads the note.)
+            Plan::SetOp { kind, all, .. } if !(*all && *kind == crate::sql::plan::SetOpKind::Union) => break q,
             Plan::Project { input, .. } | Plan::Filter { input, .. } => q = input,
             Plan::Limit { input, .. } => {
                 under_limit = true;
@@ -877,6 +879,29 @@ fn estimate_above(
     let made = std::rc::Rc::new(made);
     ctx.agg_estimates.borrow_mut().insert(key, made.clone());
     Some(made)
+}
+
+/// The sorted form set operation `setop` runs in: the one the node noted above it has of it
+/// (`note_order_grouping`: a Sort its columns lead takes its sorted form where, planned
+/// alone, it hashes), else its own. None: hashed. One build of an EXPLAIN level either way.
+pub fn setop_order(
+    setop: &std::sync::Arc<crate::sql::plan::Plan>,
+    ctx: &super::ExecCtx,
+) -> Option<crate::sql::explain::SetOpOrder> {
+    let key = std::sync::Arc::as_ptr(setop) as usize;
+    let top = ABOVE.with_borrow(|m| m.get(&key).filter(|a| a.agg.strong_count() > 0).and_then(|a| a.top.as_ref()?.upgrade()));
+    if let Some(top) = top {
+        match crate::sql::explain::setop_below(&top, key, ctx) {
+            Some(form) => return form,
+            // (That node's level shows none of it: remembered for the plan.)
+            None => ABOVE.with_borrow_mut(|m| {
+                if let Some(a) = m.get_mut(&key) {
+                    a.top = None;
+                }
+            }),
+        }
+    }
+    crate::sql::explain::setop_order(setop, ctx)
 }
 
 /// A grouping and the node above it whose plan decides its form (`note_order_grouping`).
@@ -1097,7 +1122,15 @@ pub fn sort_elided(plan: &std::sync::Arc<crate::sql::plan::Plan>, ctx: &super::E
     let Plan::Sort { input, .. } = &**plan else {
         return false;
     };
-    if !matches!(&**input, Plan::Agg { groups, sets: None, .. } if !groups.is_empty()) {
+    // (Or a set operation, right below or the query of a subquery read as it is: its sorted
+    // form's rows come in every column's order.)
+    let below = match &**input {
+        Plan::Barrier { input, path: None, .. } => input,
+        _ => input,
+    };
+    if !matches!(&**input, Plan::Agg { groups, sets: None, .. } if !groups.is_empty())
+        && !matches!(&**below, Plan::SetOp { kind, all, .. } if !(*all && *kind == crate::sql::plan::SetOpKind::Union))
+    {
         return false;
     }
     let key = std::sync::Arc::as_ptr(plan) as usize;
