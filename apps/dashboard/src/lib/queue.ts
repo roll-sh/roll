@@ -10,60 +10,11 @@ import { shortId } from "./code-names";
 
 export { canManageRepo, canWrite, isAdmin } from "./code-perms";
 
-// ── blockers ──
+// ── blockers and live summaries (their own small modules: the repo pages load them) ──
 
-/** `ready`: mark it ready · `approve`: approve running it · `review`: go to the review composer. */
-export type BlockerAction = "ready" | "approve" | "review" | "visual" | null;
-
-export interface BlockerCopy {
-  title: string;
-  /** The server's own words, which name the specifics (which checks, which state). */
-  detail: string;
-  /** What would clear it from the page, if anything. */
-  action: BlockerAction;
-}
-
-/** Plain, actionable copy per blocker kind; unknown kinds read by their message. */
-export function blockerCopy(b: Blocker): BlockerCopy {
-  switch (b.kind) {
-    case "state":
-      return { title: "Not open", detail: b.message, action: null };
-    case "draft":
-      return { title: "Draft", detail: "Mark it ready when it's done, then queue it.", action: "ready" };
-    case "untrusted":
-      return {
-        title: "Needs approval to run",
-        detail: "It came from outside the repo's writers. A writer approves running this revision; a new revision needs approving again.",
-        action: "approve",
-      };
-    case "checks":
-      return { title: "Checks haven't passed", detail: b.message, action: null };
-    case "needs_approval":
-      return { title: "Needs approval", detail: b.message, action: "review" };
-    case "needs_codeowner":
-      return { title: "Needs a code owner's approval", detail: b.message, action: "review" };
-    case "rules_unread":
-      return { title: "Review rules couldn't be read", detail: b.message, action: null };
-    case "paths_unknown":
-      return { title: "Too far from the default branch", detail: b.message, action: null };
-    case "changes_requested":
-      return { title: "Changes requested", detail: b.message, action: null };
-    case "unresolved_threads":
-      return { title: "Unresolved threads", detail: b.message, action: null };
-    case "review_pending":
-      return { title: "Review pending", detail: b.message, action: null };
-    case "review_required":
-      return { title: "Review required", detail: b.message, action: null };
-    case "visual":
-      return { title: "Visual change to accept", detail: b.message, action: "visual" };
-    case "secret_leak":
-      return { title: "Adds a secret's value", detail: b.message, action: null };
-    case "secret_unstored":
-      return { title: "Adds a credential roll secrets doesn't hold", detail: b.message, action: null };
-    default:
-      return { title: b.message, detail: "", action: null };
-  }
-}
+export { blockerCopy, type BlockerAction, type BlockerCopy } from "./queue-blockers";
+export { queueBusy, queueStripText, shouldPlayLanding, summaryFromEvent, summaryFromStats, type QueueSummary } from "./queue-live";
+import { queueBusy } from "./queue-live";
 
 // ── landing ──
 
@@ -143,9 +94,6 @@ export function queueHeadline(q: Pick<Queue, "state" | "paused" | "batch" | "sta
 }
 
 /** Whether the queue is doing something worth the accent (and the mark). */
-export function queueBusy(state: QueueState) {
-  return state === "testing" || state === "bisecting" || state === "landing";
-}
 
 export interface BatchSegment {
   change: string;
@@ -169,42 +117,6 @@ export function batchSegments(batch: QueueBatch, entries: QueueEntry[]): { segme
     return { change, number: e?.number ?? null, title: e?.title ?? change, tested: split == null || i < split };
   });
   return { segments, split };
-}
-
-// ── live summaries ──
-
-export interface QueueSummary {
-  depth: number;
-  state: QueueState;
-  /** Changes in the batch in flight; null when nothing is being tested. */
-  batchSize: number | null;
-}
-
-export function summaryFromEvent(e: QueueEvent): QueueSummary {
-  return { depth: e.depth, state: e.state, batchSize: e.batch ? e.batch.changes.length : null };
-}
-
-/** The summary a page can show before the first queue event: the repo's own stats. */
-export function summaryFromStats(stats: Pick<RepoStats, "queue_depth" | "queue_batch">): QueueSummary {
-  const batch = stats.queue_batch ?? 0;
-  return { depth: stats.queue_depth, state: batch > 0 ? "testing" : "idle", batchSize: batch > 0 ? batch : null };
-}
-
-/** The public strip's queue words, e.g. "12 in queue · landing batch of 8"; null when there's nothing to say. */
-export function queueStripText(s: QueueSummary | null) {
-  if (!s) return null;
-  const parts: string[] = [];
-  if (s.depth > 0) parts.push(`${s.depth} in queue`);
-  if (s.batchSize && queueBusy(s.state)) parts.push(`${s.state} batch of ${s.batchSize}`);
-  return parts.length ? parts.join(" · ") : null;
-}
-
-/**
- * Whether a queue event should play `deploying` on the shared mark: only while a batch lands, only
- * when the mark is idle, and at most once per `everyMs`, so a busy queue never flashes.
- */
-export function shouldPlayLanding(e: Pick<QueueEvent, "state">, markState: string, now: number, last: number, everyMs: number) {
-  return e.state === "landing" && markState === "idle" && now - last >= everyMs;
 }
 
 /** Audit actions in words. */
