@@ -67,7 +67,11 @@ the same rules and for the same hour:
   change), unless lockdown kept it from the model; a bot's transcript (`bot_session`, `bot_chat`,
   `teammate_replies`) whatever the connection.
 - `private`: a repo's content (`read_file`, `search_code`, `blame`, `compare`, `get_changeset`,
-  `log`, `search`, `fetch`, and the transcripts), a public repo's too.
+  `log`, `search`, `fetch`, and the transcripts) that isn't public. Each request the call made
+  names its repo as cluster routing finds it; a private or internal repo's, or one that can't be
+  shown public (a search across repos, a chat's or an exchange's transcript), marks, and a public
+  repo's doesn't. A bot session's transcript is its session's repo's. So a bot that reads a
+  stranger's issue and the public repo's files still answers on it.
 
 There are no approvals to wait on here, so what `/v1/mcp` would ask a person about is refused
 (`403 flow_guard`, the same `flow` text, saying to connect through `/v1/mcp` with a scoped token,

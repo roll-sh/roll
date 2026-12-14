@@ -8,7 +8,10 @@
 //! - `untrusted`: an answer holding an outside record (`"outside": true` anywhere in it), unless
 //!   lockdown kept it from the model, or a bot's transcript ([`TRANSCRIPTS`], lockdown or not).
 //! - `private`: an answer of a repo's content ([`DATA`]: files, diffs, matches, history, bot
-//!   transcripts). It errs toward marking: a public repo's file marks too.
+//!   transcripts) that isn't public: a private or internal repo's, or one whose repo can't be
+//!   shown public (failing closed: a search across repos, a chat's transcript). The repo is found
+//!   as the guard's egress check finds it, from each request the call made (a bot session's from
+//!   the session).
 //! - Held while both are live: a request of a tool that reaches outside roll (open world, not
 //!   read-only), and a write (`write`, `deploy`) to a public repo. Held while `untrusted` is: a
 //!   request whose action is one of the policy's `flow_guard_acts` (`delete` by default).
@@ -100,6 +103,8 @@ pub(crate) struct Guard<'a> {
     /// The tool reaches outside roll and isn't read-only.
     egress: bool,
     marks: Marks,
+    /// The paths of the requests the call made, for what its answer read.
+    seen: std::sync::Mutex<Vec<String>>,
 }
 
 impl<'a> Guard<'a> {
@@ -117,7 +122,7 @@ impl<'a> Guard<'a> {
             .unwrap_or_default();
         let a = definition.map(|d| &d["annotations"]);
         let egress = a.is_some_and(|a| a["openWorldHint"] == true && a["readOnlyHint"] != true);
-        Ok(Guard { code, token, tool, egress, marks })
+        Ok(Guard { code, token, tool, egress, marks, seen: Default::default() })
     }
 
     fn policy(&self) -> &dyn FlowPolicy {
@@ -127,21 +132,34 @@ impl<'a> Guard<'a> {
         }
     }
 
-    /// Why a request the call makes is refused, if it is.
+    /// The repo a request's path names, found as cluster routing finds it.
+    fn repo_of(&self, path: &str) -> Option<crate::model::RepoRow> {
+        self.code.repo_named_by(path).and_then(|id| self.code.db.repo_by_id(&id).ok().flatten())
+    }
+
+    /// Why a request the call makes is refused, if it is; else it's noted as one the call made.
     pub(crate) fn held(&self, method: &Method, path: &str, body: Option<&Value>) -> Option<String> {
+        let path = path.split('?').next().unwrap_or(path);
+        let why = self.holds(method, path, body);
+        if why.is_none() {
+            self.seen.lock().unwrap_or_else(|e| e.into_inner()).push(path.to_string());
+        }
+        why
+    }
+
+    fn holds(&self, method: &Method, path: &str, body: Option<&Value>) -> Option<String> {
         let now = crate::db::now_ms();
         let untrusted = live(&self.marks.untrusted, now)?;
         let policy = self.policy();
         if !policy.on() {
             return None;
         }
-        let path = path.split('?').next().unwrap_or(path);
         let action = policy.action(method.as_str(), path, body).unwrap_or(match *method {
             Method::GET | Method::HEAD | Method::OPTIONS => Action::Read,
             Method::DELETE => Action::Delete,
             _ => Action::Write,
         });
-        let repo = || self.code.repo_named_by(path).and_then(|id| self.code.db.repo_by_id(&id).ok().flatten());
+        let repo = || self.repo_of(path);
         if let Some(private) = live(&self.marks.private, now) {
             let call = if self.egress {
                 Some(format!("{}, a tool that reaches outside roll", self.tool))
@@ -164,7 +182,7 @@ impl<'a> Guard<'a> {
     /// Set the marks the call's answer sets (docs/mcp.md, "Flow guard": roll-mcp's `mark_flow`
     /// for a fronted set's tool). Refusals mark nothing; neither does the operator's token.
     /// Whether it wrote.
-    pub(crate) fn mark(&self, bearer: &str, result: &Value, lockdown: bool) -> crate::Result<bool> {
+    pub(crate) fn mark(&self, bearer: &str, args: &Value, result: &Value, lockdown: bool) -> crate::Result<bool> {
         if result["isError"] == true {
             return Ok(false);
         }
@@ -173,7 +191,7 @@ impl<'a> Guard<'a> {
         let due = |m: &Option<(i64, String)>| m.as_ref().is_none_or(|(at, _)| now - at >= REWRITE_MS);
         let data = TRANSCRIPTS.contains(&self.tool);
         let untrusted = (data || (!lockdown && outside_record(&result["structuredContent"]))) && due(&self.marks.untrusted);
-        let private = DATA.contains(&self.tool) && due(&self.marks.private);
+        let private = DATA.contains(&self.tool) && due(&self.marks.private) && self.read_private(args);
         if !(untrusted || private) || !matches!(self.code.caller(Some(bearer)), Ok(Caller::Owner { .. } | Caller::App { .. })) {
             return Ok(false);
         }
@@ -194,6 +212,25 @@ impl<'a> Guard<'a> {
             )?;
         }
         Ok(true)
+    }
+}
+
+impl Guard<'_> {
+    /// Whether what the call read isn't public: any request's repo a private or internal one, or
+    /// one that can't be shown public (no repo in its path, or none at all). A bot session's
+    /// transcript is its session's repo's; any other transcript (a chat's, an exchange) is private.
+    fn read_private(&self, args: &Value) -> bool {
+        let public = |r: Option<crate::model::RepoRow>| r.is_some_and(|r| Code::is_public(&r));
+        if self.tool == "bot_session" {
+            let session = args.get("session").and_then(Value::as_str).unwrap_or_default();
+            let repo: Option<String> = self.code.db.sql().query_row("SELECT repo_id FROM bot_sessions WHERE id = ?", [session], |r| r.get(0)).optional().ok().flatten().flatten();
+            return !public(repo.and_then(|id| self.code.db.repo_by_id(&id).ok().flatten()));
+        }
+        if TRANSCRIPTS.contains(&self.tool) {
+            return true;
+        }
+        let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.is_empty() || seen.iter().any(|p| !public(self.repo_of(p)))
     }
 }
 

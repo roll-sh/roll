@@ -1867,7 +1867,7 @@ async fn call_tool(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, lockd
     };
     let mut result = guarded(&m.api, headers, None, guard.as_ref(), name, args).await;
     if let (Some(g), Some(b)) = (&guard, &bearer) {
-        match g.mark(b, &result, lockdown) {
+        match g.mark(b, args, &result, lockdown) {
             Ok(true) => m.maybe_prune(crate::db::now()),
             Ok(false) => {}
             Err(e) => tracing::warn!(tool = %name, error = %e, "the flow guard's marks weren't written"),
