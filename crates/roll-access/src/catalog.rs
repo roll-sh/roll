@@ -1645,7 +1645,10 @@ static ROWS: &[Row] = &[
     // SQL that isn't read-only runs as a role that owns the database's objects but is never the
     // superuser (pg-control's `SqlAs::Writer`), unless the grant may `admin` the endpoint; it
     // drops objects only if the grant may `delete` there.
+    // SQL text can carry a value (`INSERT … 'sk_live_…'`): whole on an approval for the person
+    // deciding, its length only in audit rows and cards that leave roll (`redacts_body`).
     row("POST", "/v1/endpoints/{id}/query", "postgres", Act::Body(sql_action), one(PG, "endpoint"))
+        .redacts_body(&["sql"])
         .capable(&[Action::Admin, Action::Delete])
         .reads_with("read_only", "`roll db sql --read-only`, the postgres_query tool, or `\"read_only\": true` in the body"),
     // Makes one of roll's short list of extensions that need a superuser (pg_stat_statements), as
@@ -1845,7 +1848,8 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/nosql/databases/{id}/imports", "nosql", D, one(PG, "nosql-database")),
     // A new superuser password: admin, with reveal for the answer (`capable`), as redis's.
     row("POST", "/v1/nosql/databases/{id}/password", "nosql", ADMIN, one(PG, "nosql-database")).capable(&[Action::Reveal]),
-    row("POST", "/v1/nosql/databases/{id}/cql", "nosql", Act::Body(cql_action), one(PG, "nosql-database")),
+    // CQL text can carry a value too: kept whole only for the approver, as SQL's is.
+    row("POST", "/v1/nosql/databases/{id}/cql", "nosql", Act::Body(cql_action), one(PG, "nosql-database")).redacts_body(&["query"]),
     row("GET", "/v1/nosql/databases/{id}/schema", "nosql", R, one(PG, "nosql-database")),
     row("GET", "/v1/nosql/databases/{id}/usage", "nosql", R, one(PG, "nosql-database")),
     row("GET", "/v1/nosql/databases/{id}/alternator", "nosql", REVEAL, one(PG, "nosql-database")),
@@ -2628,6 +2632,10 @@ static ROWS: &[Row] = &[
     // A project's preview settings carry the variable values every preview's services get
     // (`env`, and per service `env_for`): API keys among them. A preview's own are reveal.
     row("GET", "/v1/previews/projects/{project}/settings", "previews", R, one(&["project"], "project")).reveals(&["env", "env_for"]),
+    // The `[preview]` roll suggests for the project's repos (their default branches read by roll
+    // apps' detector): read, as its settings are. Never a repo's own file: opening the change that
+    // adds it is roll code's, as the person.
+    row("GET", "/v1/previews/projects/{project}/suggest", "previews", R, one(&["project"], "project")),
     // Setting them answers them all, values too: admin, hidden as reading them is.
     row("PUT", "/v1/previews/projects/{project}/settings", "previews", ADMIN, one(&["project"], "project")).reveals(&["env", "env_for"]),
     // A subset's size before it runs, under draft rules: admin, as saving them is (a draft's

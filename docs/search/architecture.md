@@ -1695,7 +1695,8 @@ search and indexing slow logs, in the dashboard's Performance tab and through
   export sends its finished minutes (from the minute ring, as OTLP delta sums and histograms),
   its slow log rows (by row id) and its audit objects (by a watermark on their keys' time range,
   and by line within one) over OTLP/HTTP to each of its targets (at most 4 collectors, each a
-  base URL or one signal's URL used as is, with its own sealed headers; `search_export_targets`;
+  base URL or one signal's URL used as is, with its own sealed headers and its own encoding,
+  OTLP's JSON or its protobuf; `search_export_targets`;
   an export from before targets is moved to the `default` one at start). Each target's stream's
   read position is a row of `search_export_target_streams`, so one collector failing holds only
   its own batches, claimed in a catalog write on the database's clock before a batch is
@@ -1712,7 +1713,16 @@ search and indexing slow logs, in the dashboard's Performance tab and through
   halves the batch first, down to one record); only the cluster's admin moves a stream past
   one, exactly to where the refused batch ended (`…/export/streams/{stream}/skip`). An export runs
   while whoever set it may still administer the cluster (roll-access, asked each pass). URL and header rules and the bounded POST are `roll-otlp`'s,
-  shared with roll-access's audit sinks.
+  shared with roll-access's audit sinks. So is the protobuf (`roll_otlp::proto`): a batch is
+  built once, as OTLP's JSON, and a protobuf target's message is written from that JSON by a
+  table of OTLP's fields (no protobuf runtime; a JSON field without a row, or a value its
+  field can't hold, fails the batch rather than being dropped or wrapped, and such a batch keeps
+  where it ends, so the admin's skip moves past exactly it), so the two encodings carry the same records, and a JSON target's
+  bytes are what they were. A log batch is bounded on its JSON (500 records, 2 MiB), which its
+  protobuf is smaller than. A collector's answer to a protobuf batch is read as protobuf
+  (`partial_success`, a `google.rpc.Status`'s message), or as JSON when that's what it wrote. In
+  either, the count a collector says it rejected is taken as no less than none and no more than
+  the batch held, and a stream's total stops at the top of its range.
 - **On a fleet** the owner records (requests run there), and every node's pass writes to the
   shared catalog, so a cluster that moves (a drain, a takeover) keeps its history: the old
   owner's last minutes go in with its next pass, or its shutdown's. Two owners writing the same

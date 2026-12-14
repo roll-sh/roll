@@ -9,6 +9,7 @@ import { KIND_LABEL, resourceKey } from "@/lib/workspace-resources";
 import { Dialog } from "../agents/ui/dialog";
 import { errorText } from "./previews-common";
 import { Flows } from "./preview-flows";
+import { SuggestPreview } from "./preview-suggest";
 import { Connecting, enterSubmits, Switch } from "../ui";
 import { copyPlain } from "@/lib/clipboard";
 
@@ -269,6 +270,8 @@ function Form({
       }}
     >
       <Toggle label="Previews for this project" note="A change or pull request in its repos gets one when it matches the rules below." checked={s.enabled} onChange={(v) => set("enabled", v)} />
+
+      <SuggestPreview projectId={projectId} />
 
       <Section title="Which pull requests">
         <Field label="Branches" note="Globs on the pull request's branch, separated by commas. * is every branch.">

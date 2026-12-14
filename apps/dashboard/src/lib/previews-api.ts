@@ -62,6 +62,30 @@ export function unmaskedNote(kind: string, mode: ResourceRule, masks: number): s
   return "Previews get its data as it is (it can't be masked): a seed can replace it with made-up data, or skip it.";
 }
 
+/** Why a preview has no services, and the `[preview]` roll suggests for its repo (`toml`). */
+export interface NoServices {
+  head: string;
+  /** "no services: roll.toml has no [preview]" */
+  why: string;
+  suggestion: string | null;
+  /** How the suggestion was detected, or why there's none. */
+  suggestion_why: string | null;
+}
+
+/** The `[preview]` roll suggests for one of a project's repos (`GET …/suggest`), read on its default branch's head (`base`) by roll apps' detector. `toml` null: `why` says why there's none. */
+export interface RepoSuggestion {
+  repo: string;
+  toml: string | null;
+  why: string;
+  base?: string;
+}
+
+export interface PreviewSuggestions {
+  repos: RepoSuggestion[];
+  /** Why there's none at all (the project's services are roll apps', or it has no repo). */
+  why: string | null;
+}
+
 /** A column (or search field) of a project's Postgres, NoSQL or search resource that looks like
  * people's data and has no mask yet (`GET …/mask-suggestions`), with a rule its type and
  * constraints take. Every such resource is read, whatever its rule; the dialog shows them under
@@ -224,6 +248,8 @@ export interface Preview {
   gone?: { service: string; revision: string; at: number; startable: boolean }[];
   /** Its secret values its pages serve at its head, by name and where (never the value). */
   served_secrets?: { key: string; path: string }[];
+  /** It has no services at its head (the project has no roll apps services and its repos' roll.toml no [preview]): still `ready`, with its data only, and what roll suggests adding. */
+  no_services?: NoServices | null;
   /** What its latest screenshot run left out: pages past a run's ten, stories it didn't take. */
   skipped?: { pages?: string[]; stories?: number; first_stories?: string[]; by_files?: boolean };
   /** Production's browser checks on this head (roll apps runs them as its deployment goes live). */
@@ -1363,6 +1389,8 @@ export const previewsApi = {
   usage: (projectId: string) => call<PreviewUsage>("GET", `${project(projectId)}/usage`),
   /** Columns of the project's branched data that look like people's data and aren't masked. */
   maskSuggestions: (projectId: string) => call<MaskSuggestions>("GET", `${project(projectId)}/mask-suggestions`),
+  /** The `[preview]` roll suggests for each of the project's repos without one. Nothing is applied: `addPreview` opens the change. */
+  suggest: (projectId: string) => call<PreviewSuggestions>("GET", `${project(projectId)}/suggest`),
   /** What a subset of `resource` (`postgres:<ref>`) would keep under `rules` (a draft; without
    * it, the saved ones). Reads the parent's statistics: only when asked. */
   subsetEstimate: (projectId: string, resource: string, rules?: SubsetRule) =>

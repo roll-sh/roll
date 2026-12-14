@@ -1,7 +1,8 @@
 //! OTLP/HTTP export's shared parts: roll-access's audit sinks of kind `otlp` and roll search's
 //! per-cluster exports (search-control's `exports`) send with these, so a collector's URL, its
-//! headers and its answers follow one set of rules wherever roll pushes OTLP. Both encode OTLP's
-//! JSON (`application/json`).
+//! headers and its answers follow one set of rules wherever roll pushes OTLP. Both build OTLP's
+//! JSON (`application/json`); a search export's target may ask for OTLP's protobuf instead
+//! ([`Encoding`], [`proto`]), written from that same JSON.
 //!
 //! - [`check_url`]: https (plain http only where private addresses are allowed: local
 //!   development), a host, at most [`URL_MAX`] bytes, and never a private address written as one.
@@ -17,10 +18,13 @@
 //! - [`outcome`]: a batch taken whole, taken in part (OTLP's `partialSuccess`: never sent again,
 //!   since that would duplicate what was taken and still not take the rest), or held, with how
 //!   long a 429 or 503 asked roll to wait (at most [`RETRY_AFTER_MAX_MS`]) and the collector's
-//!   own words (its `google.rpc.Status` message, short, plain text).
+//!   own words (its `google.rpc.Status` message, short, plain text). [`outcome_as`] reads the
+//!   answer to a protobuf batch, which a collector writes in protobuf too.
 
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+pub mod proto;
 
 /// The longest URL roll sends to.
 pub const URL_MAX: usize = 2048;
@@ -223,6 +227,49 @@ impl Signal {
     }
 }
 
+/// How a batch is written for a collector: OTLP's JSON (what every collector roll sent to before
+/// encodings takes), or OTLP's protobuf, for an intake that takes only that.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Encoding {
+    #[default]
+    Json,
+    Protobuf,
+}
+
+impl Encoding {
+    pub const ALL: [Encoding; 2] = [Encoding::Json, Encoding::Protobuf];
+
+    /// Its name in an API (`json`, `protobuf`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Encoding::Json => "json",
+            Encoding::Protobuf => "protobuf",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Encoding> {
+        Encoding::ALL.into_iter().find(|e| e.name() == name)
+    }
+
+    /// The `Content-Type` a batch goes with.
+    pub fn content_type(self) -> &'static str {
+        match self {
+            Encoding::Json => "application/json",
+            Encoding::Protobuf => "application/x-protobuf",
+        }
+    }
+
+    /// `body` (`signal`'s export request in OTLP's JSON) as the bytes to send: its JSON text, or
+    /// its protobuf message ([`proto::encode`]: `Err` names a field with no protobuf row, never
+    /// a value).
+    pub fn encode(self, signal: Signal, body: &Value) -> Result<Vec<u8>, String> {
+        match self {
+            Encoding::Json => serde_json::to_vec(body).map_err(|e| e.to_string()),
+            Encoding::Protobuf => proto::encode(signal, body),
+        }
+    }
+}
+
 /// A collector's base URL (`OTEL_EXPORTER_OTLP_ENDPOINT`'s sense) with the signal's path added
 /// to its path (a query stays where it is).
 pub fn endpoint(base: &str, signal: Signal) -> String {
@@ -251,19 +298,35 @@ pub enum Outcome {
 /// the collector's words with `headers`' values taken out of the whole text before it's cut
 /// ([`WORDS_MAX`]), so no part of a key the collector echoed is shown.
 pub fn outcome(sent: Result<Answered, String>, otlp: Option<(Signal, usize)>, host: &str, now_ms: i64, headers: &Headers) -> Outcome {
+    outcome_as(sent, otlp, host, now_ms, headers, Encoding::Json)
+}
+
+/// [`outcome`] for a batch sent as `encoding`. A collector answers a protobuf batch in protobuf
+/// (`Export*ServiceResponse`, `google.rpc.Status`); an intake that answers one in JSON or plain
+/// words all the same (a body that is a JSON object, or isn't a protobuf status) is read as a
+/// JSON batch's answer is.
+pub fn outcome_as(sent: Result<Answered, String>, otlp: Option<(Signal, usize)>, host: &str, now_ms: i64, headers: &Headers, encoding: Encoding) -> Outcome {
+    let binary = |body: &[u8]| encoding == Encoding::Protobuf && !serde_json::from_slice::<Value>(body).is_ok_and(|v| v.is_object());
     let a = match sent {
         Ok(a) => a,
         Err(why) => return Outcome::Held(headers.redact(&why), None),
     };
     if (200..300).contains(&a.status) {
         let Some((signal, records)) = otlp else { return Outcome::Taken(None) };
-        return Outcome::Taken(match rejected(&a.body, signal) {
+        let (n, why) = if binary(&a.body) { proto::partial(&a.body) } else { rejected(&a.body, signal) };
+        // A collector's count is its own word: never under none, never over what it was sent, so
+        // nothing a caller adds it to can be driven past its range.
+        let n = n.clamp(0, i64::try_from(records).unwrap_or(i64::MAX));
+        return Outcome::Taken(match (n, why) {
             (0, _) => None,
             (n, why) => Some((n, format!("{host} rejected {n} of {records} {}{}", signal.records(), why.and_then(|w| words(&w, headers)).map(|w| format!(": {w}")).unwrap_or_default()))),
         });
     }
     let status = reqwest::StatusCode::from_u16(a.status).map_or_else(|_| a.status.to_string(), |s| s.to_string());
-    let said = otlp.and_then(|_| collector_message(&a.body)).and_then(|m| words(&m, headers)).map(|m| format!(": {m}")).unwrap_or_default();
+    // A protobuf status says what its `message` says, or nothing: its other fields (`details`)
+    // aren't words. A body that isn't one is read as a JSON batch's answer is.
+    let status_said = |body: &[u8]| Some(body).filter(|b| binary(b)).and_then(proto::status_message).unwrap_or_else(|| collector_message(body));
+    let said = otlp.and_then(|_| status_said(&a.body)).and_then(|m| words(&m, headers)).map(|m| format!(": {m}")).unwrap_or_default();
     let wait = matches!(a.status, 429 | 503).then(|| a.retry_after.as_deref().and_then(|r| retry_after_ms(r, now_ms))).flatten();
     Outcome::Held(format!("{host} answered {status}{said}"), wait)
 }
@@ -311,12 +374,14 @@ fn rejected(answer: &[u8], signal: Signal) -> (i64, Option<String>) {
 }
 
 /// A JSON value as an OTLP `AnyValue` (JSON encoding: 64-bit integers are strings); objects and
-/// lists go as their JSON text. `None` for a null.
+/// lists go as their JSON text, and so does an integer past int64 (as its digits): `intValue` is
+/// an int64, and a strict receiver refuses the whole batch over one that isn't. `None` for a null.
 pub fn any_value(v: &Value) -> Option<Value> {
     Some(match v {
         Value::Null => return None,
         Value::Bool(b) => json!({ "boolValue": b }),
-        Value::Number(n) if n.is_i64() || n.is_u64() => json!({ "intValue": n.to_string() }),
+        Value::Number(n) if n.is_i64() => json!({ "intValue": n.to_string() }),
+        Value::Number(n) if n.is_u64() => json!({ "stringValue": n.to_string() }),
         Value::Number(n) => json!({ "doubleValue": n.as_f64() }),
         Value::String(s) => json!({ "stringValue": s }),
         other => json!({ "stringValue": other.to_string() }),
@@ -388,6 +453,49 @@ mod tests {
         let partial = format!(r#"{{"partialSuccess":{{"rejectedLogRecords":1,"errorMessage":"{}{key}"}}}}"#, "x".repeat(190));
         let Outcome::Taken(Some((1, why))) = outcome(Ok(Answered { status: 200, retry_after: None, body: partial.into_bytes() }), Some((Signal::Logs, 2)), "c.example", 0, &h) else { panic!("taken in part") };
         assert!(!why.contains("eyJ") && !why.contains("Bearer"), "{why}");
+    }
+
+    /// A JSON target's bytes are `serde_json::to_vec`'s, as before encodings; a protobuf batch's
+    /// answer is read as protobuf, or as JSON or plain words when that's what the intake wrote,
+    /// and a key it echoes is taken out all the same.
+    #[test]
+    fn an_encoding_writes_the_batch_and_reads_its_answer() {
+        let body = json!({ "resourceLogs": [{ "scopeLogs": [{ "scope": { "name": "s" }, "logRecords": [{ "timeUnixNano": nanos(1), "body": { "stringValue": "b" }, "attributes": [attribute("k", &json!(7))] }] }] }] });
+        assert_eq!(Encoding::Json.encode(Signal::Logs, &body).unwrap(), serde_json::to_vec(&body).unwrap());
+        assert_eq!(Encoding::default(), Encoding::Json);
+        assert_ne!(Encoding::Protobuf.encode(Signal::Logs, &body).unwrap(), serde_json::to_vec(&body).unwrap());
+        assert_eq!((Encoding::parse("protobuf"), Encoding::parse("json"), Encoding::parse("PROTOBUF")), (Some(Encoding::Protobuf), Some(Encoding::Json), None));
+        assert_eq!((Encoding::Json.content_type(), Encoding::Protobuf.content_type()), ("application/json", "application/x-protobuf"));
+        // An integer OTLP's int64 holds is an `intValue`; one past it goes as its digits, which
+        // both encodings and a strict receiver take.
+        assert_eq!(any_value(&json!(i64::MAX)), Some(json!({ "intValue": i64::MAX.to_string() })));
+        assert_eq!(any_value(&json!(u64::MAX)), Some(json!({ "stringValue": u64::MAX.to_string() })));
+
+        let h = Headers::check(&given(&[("dd-api-key", "0123456789abcdef-key")])).unwrap();
+        let a = |status: u16, body: &[u8]| Ok(Answered { status, retry_after: None, body: body.to_vec() });
+        let read = |sent| outcome_as(sent, Some((Signal::Logs, 5)), "c.example", 0, &h, Encoding::Protobuf);
+        // ExportLogsServiceResponse{partial_success{rejected_log_records: 2, error_message: "too old"}}.
+        assert_eq!(read(a(200, b"\x0a\x0b\x08\x02\x12\x07too old")), Outcome::Taken(Some((2, "c.example rejected 2 of 5 log records: too old".into()))));
+        assert_eq!(read(a(200, b"")), Outcome::Taken(None));
+        // A count is never under none or over the batch (review of #2664): int64's -1 (the
+        // varint of u64::MAX) is none rejected, and its top is all 5, in either encoding.
+        assert_eq!(read(a(200, b"\x0a\x0b\x08\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01")), Outcome::Taken(None));
+        assert_eq!(read(a(200, b"\x0a\x0a\x08\xff\xff\xff\xff\xff\xff\xff\xff\x7f")), Outcome::Taken(Some((5, "c.example rejected 5 of 5 log records".into()))));
+        assert_eq!(outcome(a(200, br#"{"partialSuccess":{"rejectedLogRecords":"9223372036854775807"}}"#), Some((Signal::Logs, 5)), "c.example", 0, &h), Outcome::Taken(Some((5, "c.example rejected 5 of 5 log records".into()))));
+        assert_eq!(outcome(a(200, br#"{"partialSuccess":{"rejectedLogRecords":-3}}"#), Some((Signal::Logs, 5)), "c.example", 0, &h), Outcome::Taken(None));
+        assert_eq!(read(a(200, b"{}")), Outcome::Taken(None));
+        assert_eq!(read(a(200, br#" {"partialSuccess":{"rejectedLogRecords":1}}"#)), Outcome::Taken(Some((1, "c.example rejected 1 of 5 log records".into()))));
+        // google.rpc.Status{code: 16, message}, echoing the key.
+        let mut status = vec![0x08, 0x10, 0x12, 30];
+        status.extend_from_slice(b"bad key 0123456789abcdef-key !");
+        assert_eq!(read(a(401, &status)), Outcome::Held("c.example answered 401 Unauthorized: bad key [redacted] !".into(), None));
+        assert_eq!(read(a(403, b"Forbidden")), Outcome::Held("c.example answered 403 Forbidden: Forbidden".into(), None));
+        // A status with no message (code 16 and a `details` entry) says nothing more: its
+        // framing isn't shown as words.
+        assert_eq!(read(a(401, b"\x08\x10\x1a\x13\x0a\x11type.example/Info")), Outcome::Held("c.example answered 401 Unauthorized".into(), None));
+        assert_eq!(read(a(400, br#"{"message":"bad attribute"}"#)), Outcome::Held("c.example answered 400 Bad Request: bad attribute".into(), None));
+        // The same status to a JSON batch reads as it did: plain words, whatever they are.
+        assert_eq!(outcome(a(403, b"Forbidden"), Some((Signal::Logs, 5)), "c.example", 0, &h), Outcome::Held("c.example answered 403 Forbidden: Forbidden".into(), None));
     }
 
     #[test]

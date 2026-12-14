@@ -48,7 +48,9 @@ pub struct QueryAsk {
     pub query: Option<String>,
     pub saved: Option<String>,
     pub limit: Option<usize>,
-    /// A download: the answer as a CSV or JSON file (api.rs), with the same caps.
+    /// A download: the answer as a CSV or JSON file (api.rs), streamed up to
+    /// [`crate::template_stream::STREAM_ROWS`] rows (all of them by default) and
+    /// [`crate::template_stream::STREAM_BYTES`].
     pub format: Option<Format>,
 }
 
@@ -69,17 +71,20 @@ pub struct Answer {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Value>>,
     /// What was left out: `rows` (there were more than `limit`), `bytes` (the output passed
-    /// [`MAX_BYTES`]: the rows before it), or none.
+    /// [`MAX_BYTES`], or a download's [`crate::template_stream::STREAM_BYTES`]: the rows before
+    /// it), `stopped` (a streamed download's run ended before its rows did: past [`TIMEOUT`], or
+    /// failed), or none.
     pub cut: Option<Cut>,
     pub limit: usize,
     pub took_ms: u64,
 }
 
-#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Cut {
     Rows,
     Bytes,
+    Stopped,
 }
 
 /// `GET …/template/tables`.
@@ -108,7 +113,7 @@ pub struct Table {
 /// [`mysql_statement`] refuses), in a session that only reads and whose statements end at
 /// [`TIMEOUT`] in the server (set again on a reconnect, which is off anyway). XML keeps a NULL
 /// apart from the string `NULL`.
-const MYSQL: &str = concat!(
+pub(crate) const MYSQL: &str = concat!(
     "r() { MYSQL_PWD=\"$ROLL_READ_PASSWORD\" mysql -uroll_read --xml --quick --binary-mode --binary-as-hex --skip-reconnect ",
     "--init-command='SET SESSION transaction_read_only = ON, max_execution_time = 15000' ${MYSQL_DATABASE:+-D\"$MYSQL_DATABASE\"}; }; ",
     "{ printf '%b' \"$ROLL_QUERY\" | r; echo \"roll-exit $?\" >&2; } | head -c \"$ROLL_MAX\"",
@@ -117,7 +122,7 @@ const MYSQL: &str = concat!(
 /// mongosh as [`READER`], signed in from its script (its password from the exec's environment),
 /// the query decoded there, ended by the server at [`TIMEOUT`]; one relaxed Extended JSON document
 /// a line.
-const MONGO_QUERY: &str = "{ mongosh --quiet --norc mongodb://127.0.0.1:27017/admin --eval '
+pub(crate) const MONGO_QUERY: &str = "{ mongosh --quiet --norc mongodb://127.0.0.1:27017/admin --eval '
 const e = process.env;
 db.getSiblingDB(\"admin\").auth(\"roll_read\", e.ROLL_READ_PASSWORD);
 const q = EJSON.parse(e.ROLL_QUERY);
@@ -221,12 +226,37 @@ impl Apps {
     /// it); one refused before it runs isn't.
     pub async fn template_query(self: &Arc<Self>, service: &str, env: &str, ask: QueryAsk, actor: Option<String>) -> Result<Answer> {
         let limit = ask.limit.unwrap_or(DEFAULT_ROWS);
+        let (query, saved) = self.asked(service, env, ask).await?;
+        let more: Vec<(&str, Value)> = saved.iter().map(|id| ("saved", serde_json::json!(id))).collect();
+        self.run_query(service, env, &query, limit, actor, &more).await
+    }
+
+    /// `POST …/template/query {format}`: the rows as a download, streamed past its first
+    /// [`crate::template_stream::HEAD`] ([`crate::template_stream`]), all of them by default up
+    /// to [`crate::template_stream::STREAM_ROWS`].
+    pub async fn template_download(self: &Arc<Self>, service: &str, env: &str, ask: QueryAsk, actor: Option<String>) -> Result<crate::template_stream::Download> {
+        use crate::template_stream::{HEAD, STREAM_ROWS};
+        let limit = ask.limit.unwrap_or(STREAM_ROWS);
+        let (query, saved) = self.asked(service, env, ask).await?;
+        let more: Vec<(&'static str, Value)> = saved.iter().map(|id| ("saved", serde_json::json!(id))).collect();
+        self.stream_query(service, env, &query, limit, HEAD, actor, more, Box::new(())).await
+    }
+
+    /// What a run asked for runs: its query, or its saved query's text and id. Running a saved
+    /// query here is its links' refresh: their kept results go, so their next read runs it.
+    async fn asked(self: &Arc<Self>, service: &str, env: &str, ask: QueryAsk) -> Result<(String, Option<String>)> {
         match (ask.query, ask.saved) {
-            (Some(query), None) => self.run_query(service, env, &query, limit, actor, &[]).await,
+            (Some(query), None) => Ok((query, None)),
             (None, Some(id)) => {
                 let (sid, e) = (service.to_string(), env.to_string());
-                let saved = self.db(move |s| s.saved_query(&sid, &e, &id)).await?;
-                self.run_query(service, env, &saved.query, limit, actor, &[("saved", serde_json::json!(saved.id))]).await
+                let saved = self
+                    .db(move |s| {
+                        let saved = s.saved_query(&sid, &e, &id)?;
+                        s.drop_query_results(&sid, &e, &id)?;
+                        Ok(saved)
+                    })
+                    .await?;
+                Ok((saved.query, Some(saved.id)))
             }
             _ => Err(Error::BadRequest("query is the read to run, or saved a saved query's id: one of them".into())),
         }
@@ -299,7 +329,7 @@ impl Apps {
     /// [`READER`]'s password in `env` (a sealed variable [`Apps::template_reader`] makes), or the 409
     /// saying it isn't there yet: never root in its place. RabbitMQ's tables need none
     /// (`rabbitmqctl` signs in with the Erlang cookie, and lists only).
-    async fn reader(self: &Arc<Self>, service: &str, env: &str, t: Template) -> Result<String> {
+    pub(crate) async fn reader(self: &Arc<Self>, service: &str, env: &str, t: Template) -> Result<String> {
         let Some(var) = t.reader_password() else { return Ok(String::new()) };
         let (svc, row) = self.service_env(service, env).await?;
         let (own, ..) = self.own_values(&svc, Some(&row)).await.map_err(|e| Error::Internal(format!("{}'s variables: {e:#}", svc.name)))?;
@@ -308,7 +338,7 @@ impl Apps {
 
     /// The template's instance running in `env`, woken first (as a shell's is), held until the
     /// target goes.
-    async fn data_target(self: &Arc<Self>, service: &str, env: &str) -> Result<crate::shell::Target> {
+    pub(crate) async fn data_target(self: &Arc<Self>, service: &str, env: &str) -> Result<crate::shell::Target> {
         self.service_env(service, env).await?;
         self.shell_target(service, env, None).await
     }
@@ -320,27 +350,35 @@ impl Apps {
         let (limit, max) = (limit.to_string(), (MAX_BYTES + 1).to_string());
         let env = [("ROLL_QUERY", query), ("ROLL_LIMIT", limit.as_str()), ("ROLL_MAX", max.as_str()), ("ROLL_READ_PASSWORD", reader)];
         let o = self.deps.runtime.exec_output_env(instance, command, &env, TIMEOUT, MAX_BYTES + 1).await.map_err(|e| Error::Conflict(format!("the query didn't run: {e:#}")))?;
-        let Some(code) = o.code else {
-            return Err(Error::Conflict(format!("the query ran past {} s and was stopped", TIMEOUT.as_secs())));
-        };
-        let stderr = String::from_utf8_lossy(&o.stderr);
-        // The client's own exit, beside `head`'s. One `head` cut off ends however it ends (mysql on
-        // SIGPIPE, mongosh on its EPIPE): the rows before the cut are the answer.
-        let client = stderr.lines().rev().find_map(|l| l.strip_prefix("roll-exit ")).and_then(|c| c.trim().parse::<i32>().ok()).unwrap_or(code);
         let over = o.stdout.len() > MAX_BYTES;
-        if code != 0 || !(client == 0 || over) {
-            // The reader refused at sign-in (MySQL's 1045, mongosh's): not in the server yet, or
-            // its password was set anew since the last deploy.
-            if stderr.contains("ERROR 1045 (28000)") || stderr.contains("Authentication failed") {
-                return Err(Error::Conflict(format!("{READER}, the account the data tab reads as, didn't sign in: roll sets it in the server when a deployment goes live, and the server hasn't it yet or its password changed since: redeploy, then try again")));
-            }
-            let why: String = stderr.lines().filter(|l| !l.starts_with("roll-exit ") && !l.contains("[Warning]")).collect::<Vec<_>>().join("\n").trim().chars().take(1000).collect();
-            return Err(Error::BadRequest(if why.is_empty() { format!("the query failed (exit {client})") } else { why }));
-        }
+        client_ended(o.code, &o.stderr, over)?;
         let mut out = o.stdout;
         out.truncate(MAX_BYTES);
         Ok(Ran { out, over })
     }
+}
+
+/// How the client's run ended (`code` none: killed at [`TIMEOUT`]): the error for one that
+/// failed. The client's own error (the query's: a syntax error, a write refused) is a 400 with its
+/// words. With `over` (its output was cut), a client that ended on the cut is fine.
+pub(crate) fn client_ended(code: Option<i32>, stderr: &[u8], over: bool) -> Result<()> {
+    let Some(code) = code else {
+        return Err(Error::Conflict(format!("the query ran past {} s and was stopped", TIMEOUT.as_secs())));
+    };
+    let stderr = String::from_utf8_lossy(stderr);
+    // The client's own exit, beside `head`'s. One `head` cut off ends however it ends (mysql on
+    // SIGPIPE, mongosh on its EPIPE): the rows before the cut are the answer.
+    let client = stderr.lines().rev().find_map(|l| l.strip_prefix("roll-exit ")).and_then(|c| c.trim().parse::<i32>().ok()).unwrap_or(code);
+    if code != 0 || !(client == 0 || over) {
+        // The reader refused at sign-in (MySQL's 1045, mongosh's): not in the server yet, or
+        // its password was set anew since the last deploy.
+        if stderr.contains("ERROR 1045 (28000)") || stderr.contains("Authentication failed") {
+            return Err(Error::Conflict(format!("{READER}, the account the data tab reads as, didn't sign in: roll sets it in the server when a deployment goes live, and the server hasn't it yet or its password changed since: redeploy, then try again")));
+        }
+        let why: String = stderr.lines().filter(|l| !l.starts_with("roll-exit ") && !l.contains("[Warning]")).collect::<Vec<_>>().join("\n").trim().chars().take(1000).collect();
+        return Err(Error::BadRequest(if why.is_empty() { format!("the query failed (exit {client})") } else { why }));
+    }
+    Ok(())
 }
 
 /// An answer as CSV (RFC 4180): its columns, then its rows, every field quoted (a null is an
@@ -349,6 +387,16 @@ impl Apps {
 /// (OWASP's CSV injection), unless it's wholly a plain number (`-12.50`, `+3e5`): a number is
 /// never a formula, and a `'` would make it text a SUM skips.
 pub fn csv(a: &Answer) -> String {
+    let mut out = String::new();
+    let header: Vec<Value> = a.columns.iter().map(|c| Value::String(c.clone())).collect();
+    for row in std::iter::once(&header).chain(&a.rows) {
+        csv_row(&mut out, row);
+    }
+    out
+}
+
+/// One CSV record of `row`, as [`csv`] writes them, its line ending with it.
+pub(crate) fn csv_row(out: &mut String, row: &[Value]) {
     /// `[+-]?(digits[.digits*] | .digits)([eE][+-]?digits)?`, the whole field.
     fn number(t: &str) -> bool {
         let t = t.strip_prefix(['+', '-']).unwrap_or(t);
@@ -376,18 +424,13 @@ pub fn csv(a: &Answer) -> String {
         out.push_str(&text.replace('"', "\"\""));
         out.push('"');
     }
-    let mut out = String::new();
-    let header: Vec<Value> = a.columns.iter().map(|c| Value::String(c.clone())).collect();
-    for row in std::iter::once(&header).chain(&a.rows) {
-        for (i, v) in row.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            field(&mut out, v);
+    for (i, v) in row.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
         }
-        out.push_str("\r\n");
+        field(out, v);
     }
-    out
+    out.push_str("\r\n");
 }
 
 /// Why the data tab can't read `env` of `name` yet: [`READER`] isn't there.
@@ -449,7 +492,7 @@ fn mongo_rows(ran: &Ran, most: usize) -> (Vec<String>, Vec<Vec<Value>>, bool) {
 /// mysql's `--xml` output as columns (the first row's fields) and rows, at most `most`, read as
 /// far as it's whole: output cut short ends at the last whole row. A field that is
 /// `xsi:nil="true"` is null; the third is whether there was a row past `most`.
-fn mysql_xml(out: &[u8], most: usize) -> (Vec<String>, Vec<Vec<Value>>, bool) {
+pub(crate) fn mysql_xml(out: &[u8], most: usize) -> (Vec<String>, Vec<Vec<Value>>, bool) {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_reader(out);
     let (mut columns, mut rows): (Vec<String>, Vec<Vec<Value>>) = (Vec::new(), Vec::new());
