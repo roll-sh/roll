@@ -53,6 +53,8 @@ CREATE INDEX IF NOT EXISTS symbols_name ON symbols (name);
 CREATE INDEX IF NOT EXISTS symbols_file ON symbols (file);
 CREATE TABLE IF NOT EXISTS refs (name TEXT NOT NULL, file INTEGER NOT NULL, count INTEGER NOT NULL, lines TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS refs_name ON refs (name);
+-- A name's most-used files first, read from the index alone: a common name's lookup stops at its limit.
+CREATE INDEX IF NOT EXISTS refs_name_count ON refs (name, count DESC, file);
 CREATE INDEX IF NOT EXISTS refs_file ON refs (file);
 CREATE TABLE IF NOT EXISTS tri (t INTEGER NOT NULL, file INTEGER NOT NULL, PRIMARY KEY (t, file)) WITHOUT ROWID;
 "#;
@@ -286,12 +288,15 @@ impl RepoIndex {
     /// Files that use `name`, most uses first.
     pub fn references(&self, name: &str, limit: usize) -> Result<Vec<RefHit>> {
         let c = self.conn.lock();
-        let mut st = c.prepare("SELECT f.path, r.count, r.lines FROM refs r JOIN files f ON f.id = r.file WHERE r.name = ? ORDER BY r.count DESC, f.path LIMIT ?")?;
+        // Ordered as `refs_name_count` is, so the limit stops the read; ties then by path.
+        let mut st = c.prepare("SELECT f.path, r.count, r.lines FROM refs r JOIN files f ON f.id = r.file WHERE r.name = ? ORDER BY r.count DESC, r.file LIMIT ?")?;
         let rows = st.query_map(params![name, limit as i64], |r| {
             let lines: String = r.get(2)?;
             Ok(RefHit { path: r.get(0)?, count: r.get::<_, i64>(1)? as u64, lines: lines.split(',').filter_map(|x| x.parse().ok()).collect() })
         })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let mut hits = rows.collect::<Result<Vec<_>, _>>()?;
+        hits.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.path.cmp(&b.path)));
+        Ok(hits)
     }
 
     /// How many files use `name` (fan-out, for `auto`).

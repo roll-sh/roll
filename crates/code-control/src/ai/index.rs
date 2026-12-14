@@ -219,8 +219,9 @@ impl Code {
         }
         let idx = index.repo(&r.id).map_err(Error::Internal)?;
         let (n, name_) = (name.to_string(), name.to_string());
-        let (defs, refs) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-            Ok((idx.definitions(&n, MAX_SYMBOL_DEFS + 1)?, idx.references(&n, MAX_SYMBOL_REFS + 1)?))
+        // The head the index answers at, read with its answers (a landing can move it after `head` above).
+        let (at, defs, refs) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            Ok((idx.head()?, idx.definitions(&n, MAX_SYMBOL_DEFS + 1)?, idx.references(&n, MAX_SYMBOL_REFS + 1)?))
         })
         .await
         .map_err(|e| Error::Internal(e.into()))?
@@ -228,7 +229,7 @@ impl Code {
         let (dt, rt) = (defs.len() > MAX_SYMBOL_DEFS, refs.len() > MAX_SYMBOL_REFS);
         Ok(json!({
             "name": name_,
-            "head": cs_id(&head),
+            "head": at.unwrap_or_else(|| cs_id(&head)),
             "definitions": defs.into_iter().take(MAX_SYMBOL_DEFS).collect::<Vec<_>>(),
             "references": refs.into_iter().take(MAX_SYMBOL_REFS).collect::<Vec<_>>(),
             "definitions_truncated": dt,
