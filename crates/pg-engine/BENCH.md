@@ -6807,6 +6807,56 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
 
+## GiST and SP-GiST index scans begin at their first read (B2, candidate 2) (2026-12-14, agent 360)
+
+HANDOFF "GiST and SP-GiST index scans begin at their first read" has what it means. Plain dist builds: **c37b** = origin
+`8856aa7c28`, **c37n** = + this (`cand/a360-25`'s code).
+
+### GiST cells (`bench/mkdatagm.sh`: a360_gm, 1M rows, a box and a point each, GiST on both; a360_gm_e empty)
+
+20 statements a cell, M user instructions a statement, c37b / c37n / c37n / c37b. pi-gnf: a 2% box search (`b && box`,
+20 rows of 1,000) never fetched, the probe side of a hash join over an empty inner side (nested loops and merge joins
+off: with them, roll and 18.6 plan a nested loop driven by the box scan, which reads it); pi-gft: the same search
+fetched (`count(*), sum(w)`); pi-gknn: a KNN of a point, `ORDER BY p <-> point LIMIT 10` (a point_ops scan).
+
+| cell | c37b | c37n | c37n | c37b | |
+|---|---:|---:|---:|---:|---:|
+| gnf | 81.90 | 0.49 | 0.49 | 81.90 | -99.4% |
+| gft | 179.28 | 179.28 | 179.28 | 179.28 | level |
+| gknn | 1.00 | 0.99 | 1.00 | 1.00 | level |
+
+(The first pi-gnf, nested loops on: 178.00 / 177.99 / 178.00 / 178.00, the scan fetched in both.)
+
+### TPC-H SF1, the 22, serial tree (lane C, both orders; hashes equal in every pass)
+
+| | c37b -> c37n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9127 -> 5.9127 (+0.00%) | 2 / 2 |
+| q02 | 1.5330 -> 1.5350 (+0.13%) | 2 / 2 |
+| q03 | 3.2204 -> 3.2203 (-0.00%) | 2 / 2 |
+| q04 | 0.9192 -> 0.9192 (+0.01%) | 2 / 2 |
+| q05 | 1.7803 -> 1.7801 (-0.01%) | 2 / 2 |
+| q06 | 2.6921 -> 2.6922 (+0.00%) | 2 / 2 |
+| q07 | 2.1704 -> 2.1707 (+0.02%) | 2 / 2 |
+| q08 | 0.9977 -> 0.9966 (-0.11%) | 2 / 2 |
+| q09 | 6.7842 -> 6.7824 (-0.03%) | 2 / 2 |
+| q10 | 4.2173 -> 4.2199 (+0.06%) | 2 / 2 |
+| q11 | 0.4771 -> 0.4759 (-0.25%) | 2 / 2 |
+| q12 | 5.7073 -> 5.7060 (-0.02%) | 2 / 2 |
+| q13 | 3.5038 -> 3.5173 (+0.39%) | 2 / 2 |
+| q14 | 0.9671 -> 0.9672 (+0.01%) | 2 / 2 |
+| q15 | 1.0541 -> 1.0541 (-0.00%) | 2 / 2 |
+| q16 | 1.9629 -> 1.9624 (-0.02%) | 2 / 2 |
+| q17 | 1.3185 -> 1.3181 (-0.03%) | 2 / 2 |
+| q18 | 13.8501 -> 13.8515 (+0.01%) | 2 / 2 |
+| q19 | 0.3599 -> 0.3599 (-0.00%) | 2 / 2 |
+| q20 | 0.5367 -> 0.5368 (+0.01%) | 2 / 2 |
+| q21 | 4.6748 -> 4.6790 (+0.09%) | 2 / 2 |
+| q22 | 0.4454 -> 0.4453 (-0.01%) | 2 / 2 |
+| sum | 65.085 -> 65.103 (+0.03%) | |
+
+No GiST in the 22; q13 (+0.39%) and q11 (-0.25%) are within their spread (q13 -0.31% in candidate 1's pair).
+
 ## A bitmap heap scan begins at its first read (B2, candidate 1) (2026-12-14, agent 360)
 
 HANDOFF "A bitmap heap scan begins at its first read" has what it means. Plain dist builds: **c36b** = origin
