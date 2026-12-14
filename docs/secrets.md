@@ -1412,12 +1412,7 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
     (`--search-reseal-wakes-per-minute`). A cluster's record counts by the heartbeats' rule too
     (made after the last node on another key stopped being live). `GET /v1/search`'s `reseal`, to
     the operator and admins: `"all"` once the catalog's pass is done and every cluster (deleted
-    ones kept for restoring too) has a record that counts, with every value opened. **Not yet
-    safe to trust:** a request that read a cluster's sealed value before its reseal can write it
-    back afterwards still sealed with the previous key (a watch edited with its secrets redacted,
-    an inference endpoint updated without its key), and the cluster still counts as resealed. Until
-    roll search's fix (#2693, resealing inside the cluster's state update on a rotating node) is on
-    main, search's `"all"` doesn't prove nothing needs the previous key: keep it.
+    ones kept for restoring too) has a record that counts, with every value opened.
 
   - **roll previews** (`crates/roll-previews/src/store/reseal.rs`, previews' leader; docs/previews.md,
     "Credentials at rest"): rules' pasted values, previews' variables, the screenshot links' key,
@@ -1435,8 +1430,7 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   next row, and its digest and MCP Events signing keys at their scheduled rotation (90 days; made
   again at the next signing if no key opens them). So once roll secrets, apps, accounts, code,
   search, previews and roll-access all report `"resealed": "all"` with the new key's id, and the
-  edge's log says `edge: reseal` with nothing unopened, drop `ROLL_SECRET_KEY_PREVIOUS`, except
-  while roll search's caveat above stands. Nothing
+  edge's log says `edge: reseal` with nothing unopened, drop `ROLL_SECRET_KEY_PREVIOUS`. Nothing
   roll keeps is then left that only the old key opens. One-click unsubscribe links in mail sent
   before the rotation are signed, not sealed: they stop working when the previous key goes (each
   new mail carries a new one).
