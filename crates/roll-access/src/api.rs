@@ -1084,6 +1084,13 @@ async fn decide_token(a: Arc<Access>, ext: &Extensions, id: String, approve: boo
     if !matches!(who(&a, ext)?, Who::Operator) {
         return Err(Error::Forbidden("only an admin approves people's tokens".into()));
     }
+    // An approval gives the token its rules: an admin's session that does it is asked as one
+    // that makes them (step-up), denying never.
+    if approve {
+        let id2 = id.clone();
+        let waiting = blocking(a.clone(), move |a| a.store.get(&id2)).await?;
+        a.step_up_for(ext, &waiting.rules)?;
+    }
     let by = actor(ext);
     let (by2, id2) = (by.clone(), id.clone());
     let g = blocking(a.clone(), move |a| a.store.decide_pending(&id2, approve, &by2)).await?;

@@ -2356,6 +2356,16 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   sign-in or a confirmation in the last two hours, else 403 `{code: "reauth_required"}`; the
   dashboard asks "Confirm it's you" and makes it then. The operator's token and a token's own
   tokens have no session to prove.
+- **Step-up** (`Access::needs_step_up`, one condition for every product): a session gives rules
+  that could `reveal` or `admin` on any product (an `ask` as much as an `allow`: one approval and
+  the token reads, and whoever approves may not be who connects it), or that reach where a product
+  asks for a recent sign-in (roll secrets' step-up environments, docs/secrets.md "Step-up"), only
+  within two hours of a sign-in or a confirmation, else 403 `{code: "reauth_required"}`. It's asked
+  wherever rules reach a token: a consent (an OAuth client's, an MCP client's connect at
+  `/v1/mcp`, a device's), an OAuth step-up widening a connection, a token's change of its rules,
+  lifetime or `ask_otherwise`, and an admin's approval of a waiting token. `deploy` isn't one: it
+  acts, it doesn't read values. Products that take a token without asking it for a recent sign-in
+  (roll apps' production values, review 28) rely on this.
 - `POST /v1/access/tokens` with their session makes a grant with `user: "usr_…"`, and so does the
   consent screen. A token theirs makes is theirs too.
 - **An admin approves what reaches far** (GitHub's organization approval of fine-grained tokens).

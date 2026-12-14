@@ -85,7 +85,9 @@ impl roll_auth::Sessions for People {
     }
     fn resolve<'a>(&'a self, token: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::Session>, String>> {
         let p = token.strip_prefix("rls_").filter(|u| !self.6.lock().unwrap().contains(*u)).and_then(|u| self.0.lock().unwrap().get(u).cloned());
-        Box::pin(async move { Ok(p.map(|p| roll_auth::Session::Full(roll_auth::SignedIn { session: "ses_1".into(), ..p }))) })
+        // Fresh as `fresh` says, as the gate resolves it: unless the test made them stale.
+        let fresh_until = p.as_ref().map_or(0, |p| if self.3.lock().unwrap().contains(&p.user) { 0 } else { i64::MAX });
+        Box::pin(async move { Ok(p.map(|p| roll_auth::Session::Full(roll_auth::SignedIn { session: "ses_1".into(), fresh_until, ..p }))) })
     }
     fn person<'a>(&'a self, user: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::SignedIn>, String>> {
         let p = self.0.lock().unwrap().get(user).cloned();
@@ -2874,8 +2876,21 @@ async fn a_persons_token_acts_as_them() {
         let (s, e) = d.as_user("usr_alice", Method::POST, "/v1/access/tokens", Some(json!({ "name": "ci", "rules": rules }))).await;
         assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("reauth_required")), "{e}");
         assert_eq!(d.call(OPERATOR, Method::POST, "/v1/access/tokens", Some(json!({ "name": "ci", "rules": rules }))).await.0, StatusCode::CREATED);
+        // Connecting a client asks it of rules that reveal or administer anything, an `ask` too
+        // (roll apps' production values, not only roll secrets'); a read doesn't. An admin's
+        // session, which reaches apps, is asked as anyone's.
+        d.people.set_admin("usr_alice", true);
+        let redirect = "http://127.0.0.1:43112/callback";
+        let (_, client) = d.call("", Method::POST, "/v1/access/oauth/register", Some(json!({ "client_name": "mine", "redirect_uris": [redirect] }))).await;
+        let consent = |actions: Value| json!({ "client_id": client["client_id"], "redirect_uri": redirect, "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "resource": "http://127.0.0.1:7070/v1/mcp", "rules": [{ "product": "apps", "resources": "*", "actions": actions }] });
+        let (s, e) = d.as_user("usr_alice", Method::POST, "/v1/access/oauth/authorize", Some(consent(json!({ "reveal": "ask" })))).await;
+        assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("reauth_required")), "{e}");
+        let (s, out) = d.as_user("usr_alice", Method::POST, "/v1/access/oauth/authorize", Some(consent(json!({ "read": "allow" })))).await;
+        assert_eq!(s, StatusCode::OK, "{out}");
         d.people.3.lock().unwrap().clear();
         assert_eq!(d.as_user("usr_alice", Method::POST, "/v1/access/tokens", Some(json!({ "name": "ci", "rules": rules }))).await.0, StatusCode::CREATED);
+        let (s, out) = d.as_user("usr_alice", Method::POST, "/v1/access/oauth/authorize", Some(consent(json!({ "reveal": "allow" })))).await;
+        assert_eq!(s, StatusCode::OK, "{out}");
     }
 }
 
