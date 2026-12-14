@@ -17,6 +17,9 @@ export function PopoverPopup({
   sideOffset = 4,
   alignOffset = 0,
   anchor,
+  positionMethod,
+  collisionAvoidance,
+  collisionBoundary,
   ...props
 }: PopoverPrimitive.Popup.Props & {
   side?: PopoverPrimitive.Positioner.Props["side"];
@@ -24,11 +27,25 @@ export function PopoverPopup({
   sideOffset?: PopoverPrimitive.Positioner.Props["sideOffset"];
   alignOffset?: PopoverPrimitive.Positioner.Props["alignOffset"];
   anchor?: PopoverPrimitive.Positioner.Props["anchor"];
+  positionMethod?: PopoverPrimitive.Positioner.Props["positionMethod"];
+  collisionAvoidance?: PopoverPrimitive.Positioner.Props["collisionAvoidance"];
+  collisionBoundary?: PopoverPrimitive.Positioner.Props["collisionBoundary"];
 }) {
   const layer = useLayer();
   return (
     <PopoverPrimitive.Portal {...layer}>
-      <PopoverPrimitive.Positioner className="z-[130]" side={side} align={align} sideOffset={sideOffset} alignOffset={alignOffset} anchor={anchor} collisionPadding={8}>
+      <PopoverPrimitive.Positioner
+        className="z-[130]"
+        side={side}
+        align={align}
+        sideOffset={sideOffset}
+        alignOffset={alignOffset}
+        anchor={anchor}
+        positionMethod={positionMethod}
+        collisionPadding={8}
+        collisionAvoidance={collisionAvoidance}
+        collisionBoundary={collisionBoundary}
+      >
         <PopoverPrimitive.Popup
           className={mergeClass(cn("relative flex max-h-(--available-height) max-w-(--available-width) rounded-lg text-fg outline-none [-webkit-app-region:no-drag]", glass, popupMotion), className)}
           {...props}

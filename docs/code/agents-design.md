@@ -32,8 +32,9 @@ because Base UI popups portal to `<body>`.
 |---|---|---|---|---|
 | 0 base | `--bg` | `#08090a` | `#f1f1f2` | header, threads sidebar, around the panels |
 | 1 canvas | `--canvas` (`bg-canvas`) | `#0d0e10` | `#fafafa` | the inset canvas panel, under the dot field |
-| 2 sheet | `--sheet` (`bg-sheet`) | `#111214` | `#ffffff` | side panel (conversation, settings), dialogs |
-| 3 card | `--panel` = `--raised` | `#141518` | `#ffffff` | canvas cards, the composer, path cards |
+| 2 sheet | `--sheet` (`bg-sheet`) | `#111214` | `#ffffff` | settings, automations, dialogs |
+| conversation | `--conversation` | `#090909` | `#ffffff` | conversation panel |
+| 3 card | `--panel` = `--raised` | `#141518` | `#ffffff` | canvas cards and path cards |
 | 4 fill | `--panel-2` | `#1a1b1e` | `#f2f2f4` | inputs, fills inside cards, icon tiles |
 | 4 popover | `--popover` (`glass`) | `#1a1b1e` at 88% plus blur | `#ffffff` | menus, selects, the palette, the card toolbar |
 | 5 pressed | `--panel-3` | `#222327` | `#e8e8eb` | pressed and active controls |
@@ -41,8 +42,8 @@ because Base UI popups portal to `<body>`.
 
 Each step is about +2–3 L, with almost no chroma. That matches Linear's measured ladder
 (`#08090a`, `#0f1011`, `#141516`, `#191a1b`) and Raycast's greys (`#07080a`, `#0c0d0f`,
-`#111214`). Inside `[data-panel]` (the side panel), `--bg` is the sheet colour, so conversation
-code that says `bg-bg` matches the sheet it's in.
+`#111214`). Inside `[data-panel]`, `--bg` follows the sheet. The conversation uses its own
+neutral surface, with a 7% foreground tint for the user's message and 4% for the composer.
 
 On glass or sheets, hover fills are translucent foreground: `bg-fg/[0.04]` for hover,
 `bg-fg/[0.06–0.07]` for selected or open. That's T3's `--accent` at white/4%.
@@ -581,37 +582,82 @@ thread or machine — is the shared picker, `Picker` in `components/agents/ui/pi
 - roll code's pages use the same picker (review requests, required checks, work-item labels),
   with their rows from the code API.
 
-### The model picker
+### New agent and the model picker
 
-`ModelPicker` (model-picker.tsx) follows T3's structure (search, provider tabs, list, ⌘1–9),
-sized to what it holds. The user rejected the docked version (wave 9, "and whats this"): 554×393
-for two models, a rail of identical "F" tiles, a floating bar, a bare clock, and a full reasoning
-column.
+The launcher opens centred in the window, above the keyboard and a lightly dimmed backdrop.
+Dropping a launch handle places it at the drop point. Agents settings → New threads → New agent
+layout saves the choice across devices.
 
-- **Size:** 384px wide (the viewport less 8px each side on a phone). The body is as tall as its
-  tallest tab (or its sidebar), so a tab or a search never resizes it. It grows up to 304px, then
-  the list scrolls. It opens from its trigger and stays inside the viewport.
-- **Sidebar:** 160px of labelled tabs (28px rows at 12.5px): Favorites (star) and Recent (clock)
-  when they have models, a hairline, then each provider with its logo and name. The shown tab is
-  the row fill (`fg/7%`). A provider with no logo shows its initials on a 14px tile (T3's
-  `providerInstanceInitials`: "Fake echo" is FE). A provider that isn't ready is subtle and says
-  why in its title. A lone provider with nothing kept gets no sidebar.
-- **Rows:** 28px at 13px. The picked row is its check (the fill is the keyboard's highlight). In a
-  provider's tab, an endpoint's models sit after the provider's own under one 11px "via …" label.
-  Where providers mix (Favorites, Recent, a search), a row leads with its provider's logo and says
-  where it comes from on one 11px subtle line ("Claude Code · via roll gateway"); a search ranks a
-  provider's own models before an endpoint's copies. ⌘N shows on the highlighted row (not the
-  picked one), and the star on hover. Older models fold under "N older". The search is a full-width
-  hairline row.
-- **Options:** only for a picked model that declares them, as 32px rows under the list, each a
-  muted label with its control on the right: a `Segmented` for up to four short choices (Low |
-  High, Standard | Fast), a menu on a track for more (Claude's seven levels), and a `Switch` for
-  on or off. Labels come from the catalog (`ModelInfo.options`). When the picked model isn't in
-  sight (a search, another tab), an 11px caption names it above them. Picking a model with options
-  moves focus to them. Picking a level closes the picker.
-- **Keyboard:** typing searches; ↑↓ and Enter pick; ⌘1–9 picks one of the first nine; ← or
-  Shift+Tab goes to the sidebar; Tab goes to the options (↑ from the first goes back);
-  ⌘⇧↑↓ switches tabs; Esc closes. It never closes on a blur.
+- **Command bar** is the default. The task and return key sit above a hairline. The project,
+  machine and worktree are on the left below it. The model, attachments and run settings sit
+  on the right and move to their own row in narrow windows.
+- **Single line** keeps the project, machine and worktree above a pill with the attachment
+  button, task, model, run settings and send arrow.
+- Both bars stay at 720px on desktop for short prompts. When the longest line and its file
+  labels approach the edge, the bar widens to 840px, then 960px. Deleting a few characters
+  near a threshold leaves it steady. It shrinks again once the shorter line fits comfortably.
+  On narrow screens the viewport sets the limit.
+- Paste (⌘V or Ctrl+V), drop or pick files at the cursor. A file replaces the selection, and
+  typing continues after its name. Documents use a paperclip. A picture has a small image icon
+  next to its name and a clickable thumbnail above the prompt, with × to remove it. Each name
+  moves and deletes as a unit. Backspace immediately after a file removes it, Delete immediately
+  before it does the same. Undo restores it. Editing a queued or sent prompt restores its files
+  in place.
+- **Worktree** shows its state in words in both layouts. The branch icon and label turn blue
+  when enabled. Selecting multiple models keeps it on because each model gets its own worktree.
+- **The model dropdown** opens 8px below the bar, aligned to its right edge. It stays 496px wide
+  as the bar grows. On phones it centres under the bar and fits the screen with a wider inset.
+  In a short window the bar moves up to make room. Both surfaces use a neutral dark or light fill over a
+  blur, with an opaque fallback. The list, provider marks and reasoning levels scroll separately.
+
+`ModelPicker` shares one model catalogue and keyboard behaviour across the launcher, conversations
+and settings. Both composers show provider marks in a narrow rail, search above the models and
+reasoning levels beside them. The reasoning column names the current model when a search or
+another provider hides it. On phones the levels move under the list. The launcher pairs speed
+and permissions in the bottom row when they fit. In a conversation the picker opens 8px above
+the composer, aligned with its right edge. On a phone it centres over the composer and stays
+inside the visible screen when the keyboard opens. Settings use a compact 384px picker
+with provider names beside their marks and option rows under the list.
+
+- Favorites and Recent precede the providers when they have entries. A provider with no logo
+  shows its initials. A dimmed provider explains its status on hover. A lone provider with
+  nothing kept gets no sidebar.
+- Stars pin favourites. A check identifies each selected model. Older models fold under
+  “N older”. An endpoint's models follow the provider's own under a “via …” label. Search
+  covers every provider and names the source of each result.
+- The model supplies its options through `ModelInfo.options`. A few short choices fit a
+  segmented control. Longer lists use a menu. Switches cover on or off.
+- Type to search, then use ↑↓ and Enter or ⌘/Ctrl+1–9 to pick. ← or Shift+Tab goes to the
+  providers, ⌘/Ctrl+Shift+↑↓ switches providers and Tab goes to the options. Picking a model
+  with options moves focus there. Picking a level closes the picker. Escape closes one layer
+  at a time. In a Git project, Shift-click or Shift+Enter adds a model to a new task.
+
+### Conversations
+
+Opening a thread uses the same resizable right panel as settings and automations.
+The canvas remains visible and interactive. Drag the left edge to resize the panel.
+The device remembers its width. On phones the panel fills the working area.
+`RightDock` keeps the same editor mounted across sizes so unsent files survive a resize.
+The transcript scrolls between the header and the composer.
+
+The transcript and composer share a centred column up to 46rem wide. The latest reply stays
+visible as text arrives or the draft grows. Scrolling up pauses following until the reader
+returns to the end.
+
+- A prompt sits in a small bubble on the right. Its copy and edit controls appear beside it or
+  wrap underneath. They stay visible on touch screens.
+- The provider mark and model name identify who answered. The same row carries the live
+  status or the finished work log. A short group opens directly to its steps. A single
+  changed file takes a compact button with its name and line counts. Open it for that run's
+  diff. The full path is in the tooltip.
+- Copy, fork and rollback sit under the answer. The time opens that run's model, duration,
+  token breakdown and cost. The newest run keeps these controls in view.
+- Short replies share one row with Attach, model, Run settings and Send. A longer draft,
+  a pasted file or a narrow screen gives the message its own row. Permissions and Build
+  or Plan live in Run settings. The footer groups the workspace on the left and changes,
+  usage and context on the right. Open the workspace for the full branch, path and
+  worktree state. Long drafts scroll within the space left by the keyboard. In a short
+  window, image previews share the draft's height budget so Send stays reachable.
 
 ## Automations
 

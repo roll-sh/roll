@@ -8910,6 +8910,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "roll-region"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "hex",
+ "roll-crypto",
+ "roll-keyring",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "roll-seal"
 version = "0.1.0"
 dependencies = [
@@ -8931,6 +8947,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
+ "async-trait",
  "aws-lc-rs",
  "axum",
  "base64 0.22.1",
@@ -8954,6 +8971,7 @@ dependencies = [
  "roll-dns-update",
  "roll-keyshares",
  "roll-oidc",
+ "roll-region",
  "roll-seal",
  "roll-secrets-chain",
  "roll-secrets-ref",
@@ -9138,6 +9156,7 @@ dependencies = [
  "roll-oidc",
  "roll-otlp",
  "roll-previews",
+ "roll-region",
  "roll-seal",
  "roll-secrets",
  "roll-secrets-wrap",

@@ -28,6 +28,7 @@ regex.workspace = true
 roll-auth.workspace = true
 roll-keyshares.workspace = true
 roll-oidc.workspace = true
+roll-region.workspace = true
 roll-secrets-chain.workspace = true
 roll-secrets-ref.workspace = true
 roll-seal.workspace = true
@@ -50,6 +51,8 @@ httpdate.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# The read region's in-process home (tests/nodes.rs) implements roll-region's `Home`.
+async-trait.workspace = true
 aes-gcm.workspace = true
 ed25519-dalek.workspace = true
 roll-debug-scan.workspace = true
@@ -67,7 +70,8 @@ tempfile.workspace = true
 tokio-rustls.workspace = true
 tower.workspace = true
 # Each test's database starts as a copy of one made once (`VACUUM INTO`, tests/api.rs).
-rusqlite.workspace = true
+# `backup`: a read region's frozen replica (tests/nodes.rs).
+rusqlite = { workspace = true, features = ["backup"] }
 # The interception CA's name constraints, as a TLS client checks them (intercept.rs).
 rustls-pki-types.workspace = true
 rustls-webpki.workspace = true

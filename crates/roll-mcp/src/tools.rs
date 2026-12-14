@@ -2118,7 +2118,7 @@ static TOOLS: &[Tool] = &[
     t("apps_verify_preview_domain", "Check a preview domain", "Check a project's preview domain's DNS now: active once it checks out, else pending with what DNS answered.", "apps", "POST", "/v1/apps/projects/{project}/preview-domain/verify", &[req("project", "Workspace project")]).open_world(),
     t("apps_remove_preview_domain", "Remove a preview domain", "Remove a project's preview domain: its names answer nothing after.", "apps", "DELETE", "/v1/apps/projects/{project}/preview-domain", &[req("project", "Workspace project")]),
     // ── previews (roll previews) ──
-    t("previews_list", "List previews", "Preview environments with their counts and states (checks, visual review, pages); previews_get has one preview's issues, broken links and diffs.", "previews", "GET", "/v1/previews", &[q("project", Ty::Str, "Workspace project"), q("state", Ty::Choice(&["queued", "awaiting_approval", "creating", "ready", "sleeping", "updating", "failed", "deleting"]), "Only previews in this state"), q("notes", Ty::Choice(&["open", "unanswered"]), "Only previews with open notes on their pages (unanswered: with notes nobody has answered); each row's notes says how many")]),
+    t("previews_list", "List previews", "Preview environments with their counts and states (checks, visual review, pages); previews_get has one preview's issues, broken links and diffs.", "previews", "GET", "/v1/previews", &[q("project", Ty::Str, "Workspace project"), q("state", Ty::Choice(&["queued", "awaiting_approval", "creating", "ready", "sleeping", "updating", "failed", "deleting"]), "Only previews in this state"), q("notes", Ty::Choice(&["open", "unanswered"]), "Only previews with open notes on their pages (unanswered: with notes nobody has answered); each row's notes says how many"), q("by", Ty::Choice(&["me"]), "me: only the previews of your own changes (you authored the change, or made the preview by hand), in the projects you're on; a person's token only")]),
     t(
         "previews_get",
         "Get a preview",
@@ -2563,6 +2563,7 @@ mod tests {
                 ("apps_deploy_vulnerabilities", "severity", severity),
                 ("storage_presign", "method", after(between(include_str!("../../s3-control/src/control.rs"), "pub fn presign(", "\n    }\n"), "!= \"")),
                 ("previews_screenshot", "diff", list(between(include_str!("../../roll-previews/src/api.rs"), "Some(d @ (", "))"))),
+                ("previews_list", "by", after(between(include_str!("../../roll-previews/src/api.rs"), "match q.by.as_deref() {", "Some(other) =>"), "Some(\"")),
                 ("packages_list", "kind", list(between(include_str!("../../packages-control/src/api.rs"), "pub const KINDS", "];"))),
                 ("packages_list_versions", "kind", list(between(include_str!("../../packages-control/src/api.rs"), "pub const KINDS", "];"))),
                 ("packages_list", "visibility", list(between(include_str!("../../packages-control/src/api.rs"), "pub const VISIBILITIES", "];"))),

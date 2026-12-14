@@ -5,7 +5,7 @@ import { formatCount } from "@/lib/format-count";
 import { formatMergeRate, subscribe, type ChangesetSummary, type CodeEvents, type LandedEvent } from "@/lib/code-api";
 import { firstLine, shortId } from "@/lib/code-names";
 import { mayPulse, measuredRate, prependBatch, prune } from "@/lib/live-rate";
-import { queueStripText, summaryFromEvent, summaryFromStats, type QueueSummary } from "@/lib/queue";
+import { queueStripText, summaryFromEvent, summaryFromStats, type QueueSummary } from "@/lib/queue-live";
 import { ago } from "@/lib/time";
 import { useMarkState } from "../mark-state";
 
