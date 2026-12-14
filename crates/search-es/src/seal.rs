@@ -525,29 +525,74 @@ type Rewritten = (Vec<(&'static str, String, crate::json::Value)>, Vec<(String, 
 /// Goes over every sealed value cluster state `st` keeps, with what it's sealed as, letting `f`
 /// replace it: the records of `st`'s families that `f` changed (family, id, the new record), and
 /// the repositories whose credentials it changed. Every place a value is sealed into a cluster's
-/// state is here; a new one goes here too (docs/search/architecture.md, "Key rotation").
+/// state is here; a new one goes here too (docs/search/architecture.md, "Key rotation"). In debug
+/// builds a state update that leaves a sealed value in a family this doesn't go over fails
+/// ([`unwalked_sealed_family`]), so a test that stores one says so.
 fn each_sealed(cluster: &Cluster, st: &crate::meta::ClusterState, f: &dyn Fn(&str, &mut String)) -> Rewritten {
     each_sealed_since(cluster, st, None, f)
+}
+
+/// Debug builds: a family `st` changed of state `was` that holds a sealed value and that
+/// [`each_sealed`] doesn't go over, if there is one. Such a value would never move onto a rotated
+/// key (neither the cluster's reseal nor an update's would find it). [`Cluster::update`] refuses
+/// to save it. Only the families the update changed are looked at, and nothing when it changed
+/// none.
+#[cfg(debug_assertions)]
+pub(crate) fn unwalked_sealed_family(cluster: &Cluster, was: &crate::meta::ClusterState, st: &crate::meta::ClusterState) -> Option<String> {
+    use crate::json::Value;
+    if Arc::ptr_eq(&was.metadata.xpack, &st.metadata.xpack) {
+        return None;
+    }
+    fn holds_sealed(v: &Value) -> bool {
+        match v {
+            Value::Str(s) => is_sealed(s),
+            Value::Arr(a) => a.iter().any(holds_sealed),
+            Value::Obj(m) => m.values().any(holds_sealed),
+            _ => false,
+        }
+    }
+    // The families the walk goes over, by going over none of them: against itself, nothing changed.
+    let walked = std::cell::RefCell::new(Vec::new());
+    walk(cluster, st, Some(st), &|_, _| {}, Some(&walked));
+    let walked = walked.into_inner();
+    st.metadata.xpack.family_names().find(|family| {
+        let same = matches!((was.metadata.xpack.family_shared(family), st.metadata.xpack.family_shared(family)), (Some(a), Some(b)) if Arc::ptr_eq(&a, &b));
+        !same && !walked.contains(&family.as_str()) && st.metadata.xpack.iter(family).any(|(_, rec)| holds_sealed(rec))
+    }).cloned()
 }
 
 /// [`each_sealed`], leaving out what `st` holds unchanged from state `since`: the families and
 /// repositories that are the very ones `since` holds. A change of a family's record copies the
 /// family out of the published state first ([`crate::xpack::store::family_mut`]), and a
 /// repository is replaced whole, so the same allocation is the same content.
+///
+/// But for notification accounts' secure settings, gone over whatever changed: a secure setting's
+/// seal is bound to what other state names (an SMTP credential to its account's server: a cluster
+/// setting, or a notification config in another family), so a change there can make one open
+/// that no key opened before.
 fn each_sealed_since(cluster: &Cluster, st: &crate::meta::ClusterState, since: Option<&crate::meta::ClusterState>, f: &dyn Fn(&str, &mut String)) -> Rewritten {
+    walk(cluster, st, since, f, None)
+}
+
+/// [`each_sealed_since`]; `walked` takes the families it goes over (skipped ones too).
+fn walk(cluster: &Cluster, st: &crate::meta::ClusterState, since: Option<&crate::meta::ClusterState>, f: &dyn Fn(&str, &mut String), walked: Option<&std::cell::RefCell<Vec<&'static str>>>) -> Rewritten {
     use crate::json::Value;
     use crate::xpack::{entsearch::connectors, fleet, inference, security, watcher};
     let unchanged = |family: &str| {
-        since.is_some_and(|was| {
-            Arc::ptr_eq(&was.metadata.xpack, &st.metadata.xpack)
-                || match (was.metadata.xpack.family_shared(family), st.metadata.xpack.family_shared(family)) {
-                    (Some(a), Some(b)) => Arc::ptr_eq(&a, &b),
-                    (a, b) => a.is_none() && b.is_none(),
-                }
-        })
+        family != crate::notify::secure::FAMILY
+            && since.is_some_and(|was| {
+                Arc::ptr_eq(&was.metadata.xpack, &st.metadata.xpack)
+                    || match (was.metadata.xpack.family_shared(family), st.metadata.xpack.family_shared(family)) {
+                        (Some(a), Some(b)) => Arc::ptr_eq(&a, &b),
+                        (a, b) => a.is_none() && b.is_none(),
+                    }
+            })
     };
     let mut changed: Vec<(&'static str, String, Value)> = Vec::new();
     let mut each = |family: &'static str, rewrite: &dyn Fn(&String, &mut Value)| {
+        if let Some(w) = walked {
+            w.borrow_mut().push(family);
+        }
         if unchanged(family) {
             return;
         }
@@ -683,7 +728,9 @@ pub(crate) fn reseal_state(cluster: &Cluster, st: &mut crate::meta::ClusterState
 /// one that carries a value it read before the cluster's reseal (a watch kept by `if_seq_no`, an
 /// inference endpoint's secrets across its validation, a realm's kept secret) never puts the
 /// previous key's value back after it. What an update didn't touch is as `was` has it, which is
-/// the cluster's reseal's to do: an update that touches nothing sealed walks nothing.
+/// the cluster's reseal's to do: an update that touches nothing sealed walks only the
+/// notification accounts' secure settings (a handful a cluster), whose seals are bound to state
+/// outside their family ([`each_sealed_since`]).
 pub(crate) fn reseal_changed(cluster: &Cluster, was: &crate::meta::ClusterState, st: &mut crate::meta::ClusterState) -> Resealed {
     reseal_since(cluster, Some(was), st)
 }
@@ -881,6 +928,9 @@ mod tests {
         let mut cfg = crate::cluster::ClusterConfig::new("c");
         cfg.catalog_id = Some("srch_c".into());
         cfg.sealer = sealer;
+        // An inference endpoint a test can store: the test service, saved without calling it.
+        cfg.node_settings.push((crate::xpack::inference::services::TEST_SERVICES.into(), "true".into()));
+        cfg.node_settings.push(("xpack.inference.skip_validate_and_start".into(), "true".into()));
         Cluster::open(cfg, store.clone()).await.unwrap()
     }
 
@@ -928,6 +978,116 @@ mod tests {
         let r = Resealing { sealer: &alone, resealed: Default::default(), unopened: Default::default() };
         each_sealed(&c, &c.state(), &|k, s| r.one(k, s));
         assert_eq!(r.unopened.load(std::sync::atomic::Ordering::Relaxed), 0, "every value opens with the new key alone");
+    }
+
+    async fn ok(c: &Cluster, method: &str, uri: &str, body: &str) {
+        let r = send(c, method, uri, body).await;
+        assert!(r.status == 200 || r.status == 201, "{method} {uri}: {} {}", r.status, String::from_utf8_lossy(&r.body));
+    }
+
+    /// One of everything the handlers seal into an Elasticsearch-flavor cluster's state: a watch's
+    /// password, header and path, a connector secret, a Fleet secret, a secure setting, a JWT
+    /// realm's key, an inference endpoint's key and a repository's two credentials. A new place a
+    /// value is sealed gets a line here.
+    async fn one_of_everything_sealed(c: &Cluster) {
+        let watch = r#"{"trigger":{"schedule":{"interval":"1h"}},"input":{"http":{"request":{"url":"http://h.example/x","auth":{"basic":{"username":"u","password":"pw-1"}},"headers":{"Authorization":"Bearer tok-2"}}}},"actions":{}}"#;
+        ok(c, "PUT", "/_watcher/watch/w?active=false", watch).await;
+        ok(c, "POST", "/_connector/_secret", r#"{"value":"conn-3"}"#).await;
+        ok(c, "POST", "/_fleet/secret", r#"{"value":"fleet-4"}"#).await;
+        ok(c, "PUT", "/_cluster/settings", r#"{"persistent":{"xpack.notification.slack.account.ops.secure_url":"https://hooks.example/slack-5"}}"#).await;
+        let realm = r#"{"type":"jwt","order":1,"allowed_issuer":"https://idp.test","allowed_audiences":["svc"],"allowed_signature_algorithms":["HS256"],"hmac_key":"0123456789abcdef0123456789abcdef-hmac","claims.groups":"groups","client_authentication.type":"none"}"#;
+        ok(c, "PUT", "/_roll/security/realm/idp", realm).await;
+        ok(c, "PUT", "/_inference/sparse_embedding/ep", r#"{"service":"test_service","service_settings":{"model":"m","api_key":"inf-8"}}"#).await;
+        // A repository's credentials as `PUT _snapshot` keeps them (registering one checks the
+        // bucket, which a test doesn't reach).
+        let sealer = c.config.sealer.clone().unwrap();
+        let kind = crate::api::snapshots::secret_kind("s3");
+        let secrets = [("access_key", "ak-6"), ("secret_key", "sk-7")].into_iter().map(|(k, v)| (k.to_string(), sealer.seal_text(kind, v))).collect();
+        let repo = crate::meta::snapshots::Repository { ty: "s3".into(), settings: Default::default(), secrets, refs_by: None };
+        c.update(move |st| Ok(st.metadata.repositories.insert("r".into(), Arc::new(repo)))).await.unwrap();
+    }
+
+    /// Whatever an update puts back after the cluster's reseal is sealed again: one update that
+    /// puts back every record of every family and every repository as the state held them before
+    /// the reseal (the previous key's values) leaves nothing under the previous key, a realm's key
+    /// and an inference endpoint's among them. And the reseal's walk visits every sealed value
+    /// the saved state holds.
+    #[tokio::test]
+    async fn every_sealed_value_put_back_after_the_reseal_is_sealed_again() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let store = Arc::new(crate::cluster::MemoryStore::new());
+        let c = open_on(&store, Sealer::from_secret(OLD)).await;
+        one_of_everything_sealed(&c).await;
+        drop(c);
+        let c = open_on(&store, Some(rotated())).await;
+        let before = c.state();
+        // What the walk visits against what the saved state holds sealed.
+        let visited = AtomicU64::new(0);
+        each_sealed(&c, &before, &|_, s| {
+            if is_sealed(s) {
+                visited.fetch_add(1, Relaxed);
+            }
+        });
+        let in_state = before.to_json().to_json().matches(PREFIX).count() as u64;
+        assert_eq!(in_state, 10, "the fixture's ten values, sealed");
+        assert_eq!(visited.load(Relaxed), in_state, "a sealed value in the state that each_sealed doesn't visit");
+        assert_eq!(reseal_cluster(&c).await.unwrap(), Resealed { resealed: in_state, unopened: 0 });
+        let b = before.clone();
+        c.update(move |st| {
+            for family in b.metadata.xpack.family_names() {
+                for (id, rec) in b.metadata.xpack.iter(family) {
+                    crate::xpack::store::family_mut(st, family).insert(id.clone(), rec.clone());
+                }
+            }
+            for (n, r) in b.metadata.repositories.iter() {
+                // The very Arc the state before the reseal held.
+                st.metadata.repositories.insert(n.clone(), r.clone());
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(reseal_cluster(&c).await.unwrap(), Resealed::default(), "the put-back left values under the previous key");
+        drop(c);
+        let alone = Sealer::from_secret(NEW).unwrap();
+        let c = open_on(&store, Some(alone.clone())).await;
+        let r = Resealing { sealer: &alone, resealed: Default::default(), unopened: Default::default() };
+        each_sealed(&c, &c.state(), &|k, s| r.one(k, s));
+        assert_eq!(r.unopened.load(Relaxed), 0, "every value opens with the new key alone");
+    }
+
+    /// An SMTP credential is bound to its account's server, which is a cluster setting: pointed
+    /// elsewhere it opens under no key (unopened at the cluster's reseal). The update that points
+    /// the account back changes no sealed family, and still seals the credential again: it opens
+    /// from then on, and never with the previous key only.
+    #[tokio::test]
+    async fn an_smtp_credential_pointed_back_after_the_reseal_is_sealed_again() {
+        let store = Arc::new(crate::cluster::MemoryStore::new());
+        let c = open_on(&store, Sealer::from_secret(OLD)).await;
+        ok(&c, "PUT", "/_cluster/settings", r#"{"persistent":{"xpack.notification.email.account.m.smtp.host":"a.example","xpack.notification.email.account.m.smtp.secure_password":"smtp-9"}}"#).await;
+        ok(&c, "PUT", "/_cluster/settings", r#"{"persistent":{"xpack.notification.email.account.m.smtp.host":"b.example"}}"#).await;
+        drop(c);
+        let c = open_on(&store, Some(rotated())).await;
+        assert_eq!(reseal_cluster(&c).await.unwrap(), Resealed { resealed: 0, unopened: 1 });
+        ok(&c, "PUT", "/_cluster/settings", r#"{"persistent":{"xpack.notification.email.account.m.smtp.host":"a.example"}}"#).await;
+        assert_eq!(reseal_cluster(&c).await.unwrap(), Resealed::default(), "the credential opens again, with the previous key only");
+    }
+
+    /// Debug builds: an update that leaves a sealed value in a family the reseal's walk doesn't
+    /// go over is refused, so a new place a value is sealed can't be left out of the walk.
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn an_update_sealing_into_a_family_the_reseal_doesnt_walk_is_refused() {
+        let store = Arc::new(crate::cluster::MemoryStore::new());
+        let c = open_on(&store, Sealer::from_secret(NEW)).await;
+        let sealed = c.config.sealer.clone().unwrap().seal_text("made up", "v");
+        let put = |family: &'static str, v: String| c.update(move |st| Ok(crate::xpack::store::family_mut(st, family).insert("x".into(), crate::obj! { "nested" => crate::obj! { "secret" => v } })));
+        let refused = put("made.up", sealed.clone()).await.unwrap_err();
+        assert!(refused.reason().contains("[made.up]") && !refused.reason().contains(&sealed), "{}", refused.reason());
+        assert!(c.state().metadata.xpack.get("made.up", "x").is_none(), "nothing of it saved");
+        // The same family without a sealed value, and a sealed one where the walk goes.
+        put("made.up", "plain".into()).await.unwrap();
+        put(crate::xpack::fleet::SECRETS, sealed).await.unwrap();
     }
 
     /// What resealing in every state update costs on a rotating node (while the previous key is

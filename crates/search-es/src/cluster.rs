@@ -940,6 +940,14 @@ impl Cluster {
         // a read before the cluster's reseal is sealed again here (what it changed is gone over;
         // nothing, for an update that touches nothing sealed).
         crate::seal::reseal_changed(self, &self.state(), &mut next);
+        // Debug builds: a sealed value where the reseal's walk doesn't go would never move onto a
+        // rotated key. Refused, so the test that stores one says which family to add to the walk.
+        #[cfg(debug_assertions)]
+        if let Some(family) = crate::seal::unwalked_sealed_family(self, &self.state(), &next) {
+            return Err(EsError::internal(format!(
+                "[{family}] holds a sealed value that the reseal after a key rotation doesn't go over: add the family to seal::each_sealed (docs/search/architecture.md, \"Key rotation\")"
+            )));
+        }
         // OpenSearch's ISM coordinator reacts to every cluster state change (indices created
         // or deleted by any API).
         if next.dialect == Dialect::OpenSearch {
