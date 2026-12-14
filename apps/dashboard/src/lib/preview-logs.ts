@@ -91,3 +91,22 @@ export function logFilter(q: string): ((line: string) => boolean) | null {
   const lower = t.toLowerCase();
   return (l) => l.toLowerCase().includes(lower);
 }
+
+/** What the preview keeps, by head (the newest head first, as the list comes), each head's
+ * attempts newest first: the Logs tab's picker. */
+export function keptGroups<K extends { head: string; attempt: number; what: string }>(kept: K[]): { head: string; items: K[] }[] {
+  const groups: { head: string; items: K[] }[] = [];
+  for (const k of kept) {
+    const g = groups.find((x) => x.head === k.head);
+    if (g) g.items.push(k);
+    else groups.push({ head: k.head, items: [k] });
+  }
+  for (const g of groups) g.items.sort((a, b) => b.attempt - a.attempt || a.what.localeCompare(b.what));
+  return groups;
+}
+
+/** A kept output in the picker: "attempt 2 · release · failed", "attempt 1 · web's start". */
+export function keptLabel(k: { attempt: number; what: string; ok: boolean }): string {
+  const what = k.what.startsWith("service:") ? `${k.what.slice("service:".length)}'s start` : k.what;
+  return `attempt ${k.attempt} · ${what}${k.ok ? "" : " · failed"}`;
+}
