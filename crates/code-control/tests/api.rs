@@ -245,6 +245,7 @@ async fn land_merge_and_conflict() {
     // three-dot compare), never main's own changes listed as removed.
     let cmp = a.ok("GET", &format!("{p}/compare/main...release"), None).await;
     assert_eq!(cmp["merge_base"], base.as_str());
+    assert_eq!(cmp["behind"], 3, "main's a, b and c since");
     assert_eq!(cmp["changesets"].as_array().unwrap().len(), 1);
     let files: Vec<&str> = cmp["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
     assert_eq!(files, ["r.txt"]);

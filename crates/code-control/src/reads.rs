@@ -354,6 +354,13 @@ impl Code {
         let path = path.trim_matches('/');
         let entries = self.store.list_tree(&r.id, &cs, path)?.ok_or_else(|| Error::NotFound(format!("directory {path}")))?;
         let last = if entries.len() <= LAST_CHANGE_ENTRIES { Some(self.last_changes(r, cs, path).await?) } else { None };
+        // Why some entries have no last change: a folder too big to look them up, or entries older
+        // than the history the scan reads.
+        let limit = match &last {
+            None if !entries.is_empty() => Some("entries"),
+            Some(l) if entries.iter().any(|e| !l.contains_key(&e.name)) => Some("history"),
+            _ => None,
+        };
         let entries: Vec<Value> = entries
             .iter()
             .map(|e| {
@@ -367,7 +374,7 @@ impl Code {
                 })
             })
             .collect();
-        Ok(json!({ "rev": rev, "changeset": cs_id(&cs), "path": path, "entries": entries }))
+        Ok(json!({ "rev": rev, "changeset": cs_id(&cs), "path": path, "entries": entries, "last_change_limit": limit }))
     }
 
     /// The newest first-parent changeset touching each entry of `dir` at `cs`, in one pass over
@@ -649,6 +656,12 @@ impl Code {
             "head": cs_id(&h),
             "merge_base": mb.map(|m| cs_id(&m)),
             "merge_base_missing": missing,
+            // Base's changesets head lacks (all parents'): 0 when base is on head's line; null when unknown.
+            "behind": match &meeting {
+                None => Some(0),
+                Some(m) if !m.too_far => Some(m.theirs),
+                Some(_) => None,
+            },
             "changesets": changesets,
             "changesets_truncated": truncated,
             "files": files,

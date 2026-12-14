@@ -1959,36 +1959,66 @@ to three dots had taken the interdiff (two dots) from MCP's `compare` and review
   branch, says an ambiguous prefix in place, and offers the other way round when head has nothing.
   A tag on the branches page links what landed since it (its full name where a branch shares it).
 
+## Browsing, the eighteenth review's fixes (#2687)
+
+- `?blame=1` opens a file in its code view, where blame is: a shared link to a markdown file's blame
+  and "Blame before" on one opened the preview, which has none. "Blame before" keeps the reader's
+  place (`#L` of the run) and isn't followed by crawlers.
+- The finder's `path:40` onto the file already open selects line 40: the selection follows the
+  router's address, not only a load or a typed hash (the router's hash is ahead of
+  `window.location` when it moves). A line past the end is the last line.
+- `b` and `y` with lines selected no longer scroll back to them.
+- The finder takes what people paste: `path:12:5` (the column dropped), `path:12:` (grep -n),
+  `path#L12-L20`.
+- Escape from Go to line gives the keyboard back to where it was.
+
+## A compare says how far behind, and leads on (#2689)
+
+- The compare API counts base's changesets head lacks (`behind`, from the same walk: no extra
+  reads), and the page says so ("main has 3 changesets it doesn't").
+- A Diff link gives the whole compare as one unified diff (the API's `?format=diff`), and a
+  branch with an open change links to it (pushing a branch opens one).
+
+## A release links what changed since the one before (#2691)
+
+- Each published release links "Changes since v1.2": a compare from the release made before it
+  (the next card on the list; a release's own page asks for it after it shows). Three dots, so a
+  release on a maintenance branch shows what it did since it left, not the main line's work.
+
+## A long file draws only what's near the screen (#2692)
+
+A file showed every row it had (up to 50,000), and each selection step went over all of them.
+
+- Past 2,000 lines, a file's rows go in blocks of 64 and only the blocks near the screen hold
+  their rows (the diff's window, `useRowWindow`): a 20,000-line file is about 200 rows in the page.
+  The blocks holding the selection and the keyboard's line are always drawn, so a deep link
+  (`#L15000`), Go to line, End and the arrows reach lines far down; scrolling and focus wait for
+  the line's block.
+
+## A folder says why a last change is missing; Go to line has a button (#2694)
+
+- A folder of more than 200 entries showed no last changes, and entries changed before the
+  newest 5,000 changesets showed none, both without a word. The tree answer says which
+  (`last_change_limit`: `entries` or `history`), and a line under the listing says it.
+- Go to line has a button in the file's toolbar (`#`, "Go to line (l)"): a phone has no `l`.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
    harmful first:
-   - `?blame=1` on a markdown file opens its preview, which has no blame (a shared link, and every
-     "Blame before" on a `.md`); the Preview and Code switch drops the other parameters.
-   - The finder's `path:40` onto the file already open puts `#L40` in the address and selects
-     nothing (the selection reads the hash only on load and `hashchange`).
-   - `b` (and `y`) with lines selected scroll the page back to them (the router scrolls to a hash
-     unless told not to: `hashScrollIntoView: false`).
-   - The finder takes `path:12` but not what people paste: `path:12:5`, `path:12:` (grep -n),
-     `path#L12`.
-   - Blame's way back ends at a rename (`before` is null where the file had another name), leads to
-     a "binary" page when the older file was, and drops the reader's place (`#L` of the run).
-   - Go to line has no button (touch, discoverability); Escape leaves the keyboard on the page
-     rather than the line it was on; a line past the end selects nothing, unsaid.
-   - Compare: no ahead and behind; no "Open a change" from a branch's compare; no `.diff` link (the
-     API has `?format=diff`); no way in from a changeset or a release ("since the previous tag");
-     the list is first-parent only (a merge of 40 reads as one).
+   - Blame's way back ends at a rename (`before` is null where the file had another name) and leads
+     to a "binary" page when the older file was.
+   - Compare: the list is first-parent only (a merge of 40 reads as one); the branches page has no ahead and behind (a
+     walk per branch: wants a cached count).
 2. **The seventeenth review's rest**, most harmful first:
-   - A large text file renders every row (up to 50,000) and re-maps them on each selection step:
-     window them, as the diff does. A folder past 200 entries leaves its last-change column blank
-     without saying so.
+   - A long file (windowed past 2,000 lines) can't be searched with the browser's find past what's
+     drawn: a find of its own, as the diff has.
    - Raw and Download are plain links: a private repo read with a token can't follow them.
    - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
    - No definitions or references (the index has them; no route shows them), CODEOWNERS isn't
      shown on a file, and renames show as a delete and an add.
-   - The branches page doesn't say how far each branch is ahead of and behind the default one.
 3. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.

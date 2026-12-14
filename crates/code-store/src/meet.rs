@@ -21,8 +21,10 @@ pub struct Meeting {
     /// The walk stopped before it knew: `b` had more than `own_limit` commits `a` lacks, or it
     /// read more than `visit_limit` commits in all. Nothing may act as if `base` were known.
     pub too_far: bool,
-    /// How many of `b`'s commits `a` lacks the walk read.
+    /// How many of `b`'s commits `a` lacks the walk read (all of them, when it finished).
     pub own: usize,
+    /// How many of `a`'s commits `b` lacks the walk read (all of them, when it finished).
+    pub theirs: usize,
     reached: HashMap<ChangesetId, u8>,
 }
 
@@ -66,6 +68,8 @@ impl Store {
                 out.base.get_or_insert(id);
             } else if f == B {
                 out.own += 1;
+            } else if f == A {
+                out.theirs += 1;
             }
             if out.own > own_limit || visits > visit_limit {
                 out.too_far = true;

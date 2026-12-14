@@ -165,7 +165,7 @@ export function RepoKeys({ repo, defaultRev, children }: { repo: string; default
         navigate({ href: rev === defaultRev ? `/${repo}/search` : `/${repo}/search?rev=${encodeURIComponent(rev)}` });
       } else if (e.key === "y" && permalink) {
         e.preventDefault();
-        navigate({ href: `${permalink}${window.location.search}${window.location.hash}`, replace: true, resetScroll: false });
+        navigate({ href: `${permalink}${window.location.search}${window.location.hash}`, replace: true, resetScroll: false, hashScrollIntoView: false });
       } else if (e.key === "?") {
         e.preventDefault();
         setHelp((h) => !h);
