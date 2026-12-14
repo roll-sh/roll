@@ -1,0 +1,302 @@
+> CREATE TABLE a360_gb_a (id int PRIMARY KEY, k int, b box, p point, q point, t text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> CREATE INDEX a360_gb_a_b ON a360_gb_a USING gist (b)
+-- CREATE INDEX
+
+> CREATE INDEX a360_gb_a_p ON a360_gb_a USING gist (p)
+-- CREATE INDEX
+
+> CREATE INDEX a360_gb_a_q ON a360_gb_a USING spgist (q)
+-- CREATE INDEX
+
+> CREATE INDEX a360_gb_a_t ON a360_gb_a USING spgist (t)
+-- CREATE INDEX
+
+> INSERT INTO a360_gb_a SELECT i, i % 500, box(point(i % 100, i / 200), point(i % 100 + 1, i / 200 + 1)),
+>   point(i % 100, i / 200), point(i / 200, i % 100), 'w' || (i % 300) FROM generate_series(1, 20000) i
+-- INSERT 0 20000
+
+> CREATE TABLE a360_gb_b (id int PRIMARY KEY, k int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_gb_b SELECT i, i FROM generate_series(1, 40) i
+-- INSERT 0 40
+
+> CREATE TABLE a360_gb_e (id int PRIMARY KEY, k int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> VACUUM ANALYZE a360_gb_a
+-- VACUUM
+
+> VACUUM ANALYZE a360_gb_b
+-- VACUUM
+
+> VACUUM ANALYZE a360_gb_e
+-- VACUUM
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SET enable_indexonlyscan = off
+-- SET
+
+> CREATE TEMP TABLE a360_gb_s (name text, n bigint)
+-- CREATE TABLE
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> DELETE FROM a360_gb_s
+-- DELETE 0
+
+> INSERT INTO a360_gb_s SELECT indexrelname, idx_scan FROM pg_stat_user_indexes WHERE relname LIKE 'a360_gb_%'
+-- INSERT 0 7
+
+> SELECT count(*), sum(id) FROM a360_gb_a WHERE b && box '((10,10),(20,20))'
+count:int8 | sum:int8
+288 | 853776
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a360_gb_a WHERE p <@ box '((10,10),(20,20))'
+count:int8 | sum:int8
+242 | 741730
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a360_gb_a WHERE q <@ box '((10,10),(20,20))'
+count:int8 | sum:int8
+242 | 741730
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a360_gb_a WHERE t = 'w7'
+count:int8 | sum:int8
+67 | 663769
+-- SELECT 1
+
+> SELECT id, p FROM a360_gb_a ORDER BY p <-> point '(3,3)', id LIMIT 5
+id:int4 | p:600
+603 | (3,3)
+703 | (3,3)
+403 | (3,2)
+503 | (3,2)
+602 | (2,3)
+-- SELECT 5
+
+> SELECT id FROM a360_gb_a ORDER BY b <-> point '(3,3)', id LIMIT 5
+id:int4
+402
+403
+502
+503
+602
+-- SELECT 5
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT i.indexrelname, i.idx_scan - s.n AS scans FROM pg_stat_user_indexes i JOIN a360_gb_s s ON s.name = i.indexrelname ORDER BY 1
+indexrelname:name | scans:int8
+a360_gb_a_b | 2
+a360_gb_a_p | 2
+a360_gb_a_pkey | 0
+a360_gb_a_q | 1
+a360_gb_a_t | 1
+a360_gb_b_pkey | 0
+a360_gb_e_pkey | 0
+-- SELECT 7
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_gb_a a JOIN a360_gb_e e ON e.k = a.k WHERE a.b && box '((10,10),(20,20))'
+QUERY PLAN:text
+Aggregate
+  ->  Nested Loop
+        Join Filter: (a.k = e.k)
+        ->  Index Scan using a360_gb_a_b on a360_gb_a a
+              Index Cond: (b && '(20,20),(10,10)'::box)
+        ->  Seq Scan on a360_gb_e e
+              Disabled: true
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_gb_a a JOIN a360_gb_e e ON e.k = a.k WHERE a.p <@ box '((10,10),(20,20))'
+QUERY PLAN:text
+Aggregate
+  ->  Nested Loop
+        Join Filter: (a.k = e.k)
+        ->  Index Scan using a360_gb_a_p on a360_gb_a a
+              Index Cond: (p <@ '(20,20),(10,10)'::box)
+        ->  Seq Scan on a360_gb_e e
+              Disabled: true
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_gb_a a JOIN a360_gb_e e ON e.k = a.k WHERE a.q <@ box '((10,10),(20,20))'
+QUERY PLAN:text
+Aggregate
+  ->  Nested Loop
+        Join Filter: (a.k = e.k)
+        ->  Index Scan using a360_gb_a_q on a360_gb_a a
+              Index Cond: (q <@ '(20,20),(10,10)'::box)
+        ->  Seq Scan on a360_gb_e e
+              Disabled: true
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_gb_a a JOIN a360_gb_e e ON e.k = a.k WHERE a.t = 'w7'
+QUERY PLAN:text
+Aggregate
+  ->  Nested Loop
+        Join Filter: (a.k = e.k)
+        ->  Index Scan using a360_gb_a_t on a360_gb_a a
+              Index Cond: (t = 'w7'::text)
+        ->  Seq Scan on a360_gb_e e
+              Disabled: true
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM (SELECT id, k FROM a360_gb_a ORDER BY p <-> point '(3,3)' LIMIT 10) x JOIN a360_gb_e e ON e.k = x.k
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (a360_gb_a.k = e.k)
+        ->  Limit
+              ->  Index Scan using a360_gb_a_p on a360_gb_a
+                    Order By: (p <-> '(3,3)'::point)
+        ->  Hash
+              ->  Seq Scan on a360_gb_e e
+                    Disabled: true
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM (SELECT id, k FROM a360_gb_a ORDER BY b <-> point '(3,3)' LIMIT 10) x JOIN a360_gb_e e ON e.k = x.k
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (a360_gb_a.k = e.k)
+        ->  Limit
+              ->  Index Scan using a360_gb_a_b on a360_gb_a
+                    Order By: (b <-> '(3,3)'::point)
+        ->  Hash
+              ->  Seq Scan on a360_gb_e e
+                    Disabled: true
+-- EXPLAIN
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> DELETE FROM a360_gb_s
+-- DELETE 7
+
+> INSERT INTO a360_gb_s SELECT indexrelname, idx_scan FROM pg_stat_user_indexes WHERE relname LIKE 'a360_gb_%'
+-- INSERT 0 7
+
+> SELECT count(*) FROM a360_gb_a a JOIN a360_gb_e e ON e.k = a.k WHERE a.b && box '((10,10),(20,20))'
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM a360_gb_a a JOIN a360_gb_e e ON e.k = a.k WHERE a.p <@ box '((10,10),(20,20))'
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM a360_gb_a a JOIN a360_gb_e e ON e.k = a.k WHERE a.q <@ box '((10,10),(20,20))'
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM a360_gb_a a JOIN a360_gb_e e ON e.k = a.k WHERE a.t = 'w7'
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT id, k FROM a360_gb_a ORDER BY p <-> point '(3,3)' LIMIT 10) x JOIN a360_gb_e e ON e.k = x.k
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT id, k FROM a360_gb_a ORDER BY b <-> point '(3,3)' LIMIT 10) x JOIN a360_gb_e e ON e.k = x.k
+count:int8
+0
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT i.indexrelname, i.idx_scan - s.n AS scans FROM pg_stat_user_indexes i JOIN a360_gb_s s ON s.name = i.indexrelname ORDER BY 1
+indexrelname:name | scans:int8
+a360_gb_a_b | 1
+a360_gb_a_p | 1
+a360_gb_a_pkey | 0
+a360_gb_a_q | 1
+a360_gb_a_t | 1
+a360_gb_b_pkey | 0
+a360_gb_e_pkey | 0
+-- SELECT 7
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_gb_b b CROSS JOIN LATERAL (SELECT id FROM a360_gb_a a ORDER BY a.p <-> point(b.k, b.k) LIMIT 1) x
+QUERY PLAN:text
+Aggregate
+  ->  Nested Loop
+        ->  Seq Scan on a360_gb_b b
+              Disabled: true
+        ->  Limit
+              ->  Index Scan using a360_gb_a_p on a360_gb_a a
+                    Order By: (p <-> point((b.k)::double precision, (b.k)::double precision))
+-- EXPLAIN
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> DELETE FROM a360_gb_s
+-- DELETE 7
+
+> INSERT INTO a360_gb_s SELECT indexrelname, idx_scan FROM pg_stat_user_indexes WHERE relname LIKE 'a360_gb_%'
+-- INSERT 0 7
+
+> SELECT count(*), sum(x.id) FROM a360_gb_b b CROSS JOIN LATERAL (SELECT id FROM a360_gb_a a ORDER BY a.p <-> point(b.k, b.k) LIMIT 1) x
+count:int8 | sum:int8
+40 | 164820
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT i.indexrelname, i.idx_scan - s.n AS scans FROM pg_stat_user_indexes i JOIN a360_gb_s s ON s.name = i.indexrelname ORDER BY 1
+indexrelname:name | scans:int8
+a360_gb_a_b | 0
+a360_gb_a_p | 40
+a360_gb_a_pkey | 0
+a360_gb_a_q | 0
+a360_gb_a_t | 0
+a360_gb_b_pkey | 0
+a360_gb_e_pkey | 0
+-- SELECT 7
+
+> RESET enable_seqscan
+-- RESET
+
+> RESET enable_bitmapscan
+-- RESET
+
+> RESET enable_indexonlyscan
+-- RESET
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> DROP TABLE a360_gb_a, a360_gb_b, a360_gb_e
+-- DROP TABLE
+
