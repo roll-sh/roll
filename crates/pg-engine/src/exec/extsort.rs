@@ -640,7 +640,8 @@ pub struct Merge {
     /// that lay whole in its buffer), the next one first.
     ahead: Vec<VecDeque<(u32, Row)>>,
     keys: Vec<SortKey>,
-    /// Per key, whether it is of type bpchar (`nodes::compare_as`).
+    /// Per key, whether it is of type bpchar (`nodes::compare_as`), when one is (empty: the
+    /// keys compare as they ever did, `cmp`).
     bpchar: Vec<bool>,
     width: usize,
     /// Keeps the runs' file open while they're read.
@@ -648,6 +649,22 @@ pub struct Merge {
 }
 
 fn cmp(a: &Row, b: &Row, keys: &[SortKey], bpchar: &[bool], ctx: &ExecCtx) -> Result<Ordering> {
+    if !bpchar.is_empty() {
+        return cmp_bpchar(a, b, keys, bpchar, ctx);
+    }
+    for k in keys {
+        let Expr::Col(c, _) = k.expr else { unreachable!() };
+        match super::nodes::compare_plain(&a[c], &b[c], k, ctx)? {
+            Ordering::Equal => {}
+            o => return Ok(o),
+        }
+    }
+    Ok(Ordering::Equal)
+}
+
+/// `cmp` where a key is of type bpchar.
+#[cold]
+fn cmp_bpchar(a: &Row, b: &Row, keys: &[SortKey], bpchar: &[bool], ctx: &ExecCtx) -> Result<Ordering> {
     for (k, &bp) in keys.iter().zip(bpchar) {
         let Expr::Col(c, _) = k.expr else { unreachable!() };
         match super::nodes::compare_as(&a[c], &b[c], k, bp, ctx)? {
@@ -682,7 +699,7 @@ impl Merge {
             srcs: Vec::new(),
             ahead: Vec::new(),
             keys: Vec::new(),
-            bpchar: super::nodes::bpchar_keys(keys),
+            bpchar: Some(super::nodes::bpchar_keys(keys)).filter(|b| b.iter().any(|&x| x)).unwrap_or_default(),
             width: usize::MAX,
             _file: None,
         };
@@ -901,10 +918,9 @@ impl Packed {
         if let Some(o) = super::fastsort::order_with(n, keys, key, |a, b| self.row(a) == self.row(b), None) {
             return Ok(o);
         }
-        let bp = super::nodes::bpchar_keys(keys);
         let mut f = |a: &usize, b: &usize| -> Result<Ordering> {
             for (k, sk) in keys.iter().enumerate() {
-                match super::nodes::compare_as(key(*a, k), key(*b, k), sk, bp[k], ctx)? {
+                match super::nodes::compare_values(key(*a, k), key(*b, k), sk, ctx)? {
                     Ordering::Equal => {}
                     o => return Ok(o),
                 }
