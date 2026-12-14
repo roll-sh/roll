@@ -2133,6 +2133,15 @@ The twenty-first review (of #2716-#2721) found, and this fixes:
   on touch laptops too; ⌘F works on non-Latin layouts (`KeyF`); the find says "not highlighted"
   where the browser can't paint matches.
 
+## Owners are links; a release's previous is remembered (#OWNLINKS)
+
+- "Owned by" links each owner (`@name` to its page, `@org/team` to the org's, `agent:x` to the bot's)
+  and says "(on main)" in words when the file is read at another revision (CODEOWNERS is the
+  default branch's).
+- A release's `previous` is remembered by its tag, its changeset and a fingerprint of every
+  published release's tag and changeset, so a page of old releases walks back once, not on every
+  read, and a publish, a deletion or a moved tag reads again.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2144,9 +2153,6 @@ Ranked by what a person notices first. The top item is in progress.
 2. **The twenty-first review's rest** (#2716-#2721):
    - Names outside ASCII: the index reads only ASCII names (`[A-Za-z_$][A-Za-z0-9_$]*`), so the
      lookup stays ASCII until the index reads any script's (a rebuild of every index).
-   - A releases page walks up to 1,000 changesets for each old release's `previous`, on the
-     request's thread: once a request per line, off the runtime, or cached by the tag.
-   - "Owned by" says it's the default branch's only in its hover; owners aren't links.
    - `r` needs a selection the keyboard can't make in code text: a key on the focused line.
 3. **The twentieth review's rest** (#2699-#2711), most harmful first:
    - The symbol panel answers only for the default branch (a change's head or an old tag shows the
