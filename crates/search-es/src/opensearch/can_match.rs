@@ -159,7 +159,9 @@ fn rewrite(qctx: &QueryCtx, q: &Query, es: bool) -> Rewritten {
     // Runtime fields (the request's `runtime_mappings`, the mapping's `runtime` section) are
     // mapped too: they aren't in the field table.
     let runtime = |field: &str| qctx.runtime_field(field).is_some();
-    let unmapped = |field: &str| qctx.field(field).is_none() && !field.starts_with('_') && !runtime(field);
+    // The runtime field first: a security filter evaluates one, and a lookup of an indexed
+    // field under its name would count it as left out (`QueryCtx::note_runtime_only`).
+    let unmapped = |field: &str| !runtime(field) && qctx.field(field).is_none() && !field.starts_with('_');
     let is_none = |q: &Query| matches!(rewrite(qctx, q, es), Rewritten::None);
     let none = match q {
         Query::MatchNone(_) => true,
@@ -239,7 +241,8 @@ fn constant_field(q: &Query) -> &str {
 /// Whether `q` is a term-level query on a `constant_keyword` field.
 fn constant_keyword(qctx: &QueryCtx, q: &Query) -> bool {
     let field = constant_field(q);
-    !field.is_empty() && qctx.field(field).is_some_and(|f| f.kind == crate::engine::fields::Kind::ConstantKeyword)
+    // Nothing follows from a field that isn't there: the query is built by its name.
+    !field.is_empty() && qctx.indexed_field(field).is_some_and(|f| f.kind == crate::engine::fields::Kind::ConstantKeyword)
 }
 
 /// `BoolQueryBuilder.doRewrite` against a shard: whether the `bool` becomes `match_none`.

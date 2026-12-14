@@ -1,5 +1,5 @@
 /**
- * Puts text and images into a thread's composer from elsewhere (T3's `useTimelineRewind`: "Edit
+ * Puts text and files into a thread's composer from elsewhere (T3's `useTimelineRewind`: "Edit
  * from here" puts the message back in the composer, appended to whatever was typed). The open
  * composer of that thread takes it; with none open, it waits in the thread's saved draft.
  */
@@ -11,8 +11,46 @@ export interface ComposeDraft {
   attachments: Attachment[];
 }
 
+/** Offsets count just the text. Adjacent files can have the same position. */
+export function placedFiles(text: string, files: readonly Attachment[]) {
+  let at = 0;
+  return files.map((file) => {
+    at = Math.max(at, Math.min(file.text_offset ?? 0, text.length));
+    return { file, at };
+  });
+}
+
+/** Queue rows, copying a message and the simulator's steers have room for plain text only. */
+export function promptWithNames(text: string, attachments: readonly Attachment[] = []) {
+  let from = 0;
+  let result = "";
+  for (const { file, at } of placedFiles(text, attachments)) {
+    result += text.slice(from, at) + `[${file.name || (file.mime.startsWith("image/") ? "image" : "file")}]`;
+    from = at;
+  }
+  return result + text.slice(from);
+}
+
 const EVENT = "roll:agents:compose";
-const draftKey = (thread: ThreadId) => `roll:agents:draft:${thread}`;
+const draftKey = (key: string) => `roll:agents:draft:${key}`;
+
+/** Only text persists. File contents stay out of browser storage. */
+export function draftText(key: string): string {
+  try {
+    return localStorage.getItem(draftKey(key)) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function saveDraftText(key: string, text: string) {
+  try {
+    if (text) localStorage.setItem(draftKey(key), text);
+    else localStorage.removeItem(draftKey(key));
+  } catch {
+    // Private mode or no room left.
+  }
+}
 
 /** `text` joined onto `before` with a blank line, as T3 appends. */
 export function appendDraft(before: string, text: string): string {
@@ -23,12 +61,7 @@ export function composeInto(thread: ThreadId, draft: ComposeDraft) {
   const ev = new CustomEvent<{ thread: ThreadId; draft: ComposeDraft; taken: boolean }>(EVENT, { detail: { thread, draft, taken: false } });
   window.dispatchEvent(ev);
   if (ev.detail.taken) return;
-  // No composer open for it: into the saved draft (its images can't wait there; text only).
-  try {
-    localStorage.setItem(draftKey(thread), appendDraft(localStorage.getItem(draftKey(thread)) ?? "", draft.text));
-  } catch {
-    // Private mode: nothing to keep it in.
-  }
+  saveDraftText(thread, appendDraft(draftText(thread), draft.text));
 }
 
 /** A composer listens for its thread's drafts. Returns the unsubscribe. */

@@ -717,10 +717,12 @@ impl Db {
         // A goal's children are read by their parent (bots.md §5.7); the column is newer than
         // the table.
         sql.migrate("work_items_parent_index", |c| c.execute_batch("CREATE INDEX IF NOT EXISTS work_parent ON work_items (parent_id)"))?;
+        // A changeset's page names the change it landed from (`landed_as`, newer than the table's
+        // indexes), or a pull request a host merged by its head.
+        sql.migrate("changes_landed_as_index", |c| c.execute_batch("CREATE INDEX IF NOT EXISTS changes_landed_as ON changes (repo_id, landed_as)"))?;
+        sql.migrate("changes_head_index", |c| c.execute_batch("CREATE INDEX IF NOT EXISTS changes_head ON changes (repo_id, head)"))?;
         // A person's own pull requests and issues across repos (`mine.rs`); both columns are newer
         // than their tables.
-        // A changeset's page names the change it landed from (`landed_as`, newer than the table's indexes).
-        sql.migrate("changes_landed_as_index", |c| c.execute_batch("CREATE INDEX IF NOT EXISTS changes_landed_as ON changes (repo_id, landed_as)"))?;
         sql.migrate("your_work_indexes", |c| {
             c.execute_batch(
                 "CREATE INDEX IF NOT EXISTS changes_opened_by ON changes (opened_by, updated_at); \

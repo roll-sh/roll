@@ -39,7 +39,7 @@ pub fn items(runs: &[Run], nodes: &[Node]) -> Vec<Item> {
             continue;
         }
         let user = |text: &str| Item { role: Role::User, kind: "user_message", run: run.ordinal, text: cap(text) };
-        out.push(user(&run.prompt));
+        out.push(user(&super::attachments::with_names(&run.prompt, &run.attachments)));
         out.extend(run.steers.iter().map(|s| user(s)));
         let mut run_nodes: Vec<&Node> = nodes.iter().filter(|n| n.run == run.id).collect();
         run_nodes.sort_by_key(|n| n.ordinal);
@@ -147,10 +147,10 @@ fn cap_bytes(text: &str, max: usize) -> String {
 }
 
 /// A prompt with the handoff in front of it.
-pub fn prepend(handoff: Option<String>, text: &str) -> String {
+pub fn prepend(handoff: Option<String>, text: String) -> String {
     match handoff {
         Some(h) => format!("{h}\n\n{text}"),
-        None => text.to_string(),
+        None => text,
     }
 }
 

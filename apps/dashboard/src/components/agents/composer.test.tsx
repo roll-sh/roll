@@ -8,6 +8,51 @@ import { agentsHarness, renderAgents } from "@/test/agents-render";
 const commands = (h: ReturnType<typeof agentsHarness>) => h.command.mock.calls.map((c) => c[2]);
 
 describe("Composer", () => {
+  it("applies model shortcuts only to the active composer with another conversation pinned", async () => {
+    const h = agentsHarness();
+    const host = machine();
+    renderAgents(
+      <>
+        <Composer mode={{ kind: "thread", thread: thread({ id: "thr_pin" }), machine: host }} autoFocus={false} />
+        <Composer mode={{ kind: "thread", thread: thread(), machine: host }} />
+      </>,
+      h,
+    );
+    const [pin, panel] = screen.getAllByRole("textbox", { name: "Message" });
+    await userEvent.click(pin);
+    await userEvent.keyboard("{Control>}{Shift>}e{/Shift}{/Control}");
+    expect(commands(h)).toEqual([{ type: "thread.configure", thread: "thr_pin", effort: "max" }]);
+    await userEvent.click(panel);
+    await userEvent.keyboard("{Meta>}{Shift>}m{/Shift}{/Meta}");
+    const picker = await screen.findByRole("dialog", { name: "Choose a model" });
+    await userEvent.click(within(picker).getByRole("button", { name: "Low" }));
+    expect(commands(h).at(-1)).toEqual({ type: "thread.configure", thread: "thr_1", effort: "low" });
+  });
+
+  it("keeps image paste on an older host, explains unsupported files and sends a screenshot on its own", async () => {
+    const h = agentsHarness();
+    const old = machine({ info: { ...machine().info!, file_attachments: undefined } });
+    renderAgents(<Composer mode={{ kind: "thread", thread: thread(), machine: old }} />, h);
+    const box = screen.getByRole("textbox", { name: "Message" });
+    fireEvent.paste(box, { clipboardData: { files: [new File(["notes"], "notes.txt")] } });
+    expect(screen.getByRole("alert")).toHaveTextContent(/update roll/i);
+    const image = new File(["png"], "screen.png", { type: "image/png" });
+    fireEvent.paste(box, { clipboardData: { items: [{ kind: "file", getAsFile: () => image }] } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", { name: "Preview screen.png" })).toBeEnabled();
+    const editor = screen.getByRole("textbox", { name: "Message" });
+    fireEvent.keyDown(editor, { key: "Backspace", repeat: true });
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+    fireEvent.keyDown(editor, { key: "Backspace" });
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    fireEvent.paste(editor, { clipboardData: { files: [image] } });
+    fireEvent.keyDown(editor, { key: "Enter" });
+    await waitFor(() => expect(commands(h)).toEqual([{
+      type: "message.send", thread: "thr_1", text: "",
+      attachments: [{ name: "screen.png", mime: "image/png", data: btoa("png") }],
+    }]));
+  });
+
   it("sends with Enter, breaks lines with Shift+Enter", async () => {
     const h = agentsHarness();
     renderAgents(<Composer mode={{ kind: "thread", thread: thread(), machine: machine() }} />, h);
@@ -68,19 +113,29 @@ describe("Composer", () => {
   it("starts a thread with the machine's providers, models and a worktree", async () => {
     const h = agentsHarness();
     const onSubmit = vi.fn(async () => {});
-    const m = machine({ info: { ...machine().info!, providers: [provider({ id: "codex", name: "Codex", auth: "missing" }), provider()] } });
+    const claude = provider();
+    claude.models[0].options.push({ type: "boolean", role: "speed", id: "fastMode", label: "Fast Mode", default: false });
+    const m = machine({ info: { ...machine().info!, providers: [provider({ id: "codex", name: "Codex", auth: "missing" }), claude] } });
     renderAgents(<Composer mode={{ kind: "new", project: project(), machine: m }} onSubmit={onSubmit} />, h);
     // The logged-in provider is picked, not the first one.
     await userEvent.click(screen.getByRole("button", { name: /^Model: Opus 5.5/ }));
+    await userEvent.click(within(await screen.findByRole("group", { name: "Fast Mode" })).getByRole("button", { name: "Fast" }));
     await userEvent.click(within(await screen.findByRole("group", { name: "Reasoning" })).getByRole("button", { name: "Max" }));
-    expect(screen.getByRole("button", { name: "Model: Opus 5.5 · Max" })).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("switch", { name: "Worktree" }));
+    expect(screen.getByRole("button", { name: "Model: Opus 5.5 · Max · Fast" })).toBeInTheDocument();
+    const worktree = screen.getByRole("button", { name: "Worktree", pressed: false });
+    await userEvent.click(worktree);
+    await userEvent.click(screen.getByRole("button", { name: "Run settings" }));
+    await userEvent.click(await screen.findByRole("switch", { name: "Worktree", checked: true }));
+    await userEvent.keyboard("{Escape}");
+    expect(worktree).toHaveAttribute("aria-pressed", "false");
+    await userEvent.click(worktree);
     await userEvent.type(screen.getByRole("textbox", { name: "Message" }), "Add a --json flag{Enter}");
     await waitFor(() =>
       expect(onSubmit).toHaveBeenCalledWith({
         provider: "claude",
         model: "claude-opus-5-5",
         effort: "max",
+        options: { fastMode: true },
         // New threads have full access unless their project says otherwise.
         runtime_mode: "full_access",
         interaction_mode: "default",
