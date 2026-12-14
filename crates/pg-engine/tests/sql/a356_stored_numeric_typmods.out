@@ -1,0 +1,166 @@
+> CREATE TABLE a356_src (n numeric, m numeric(12,4), v varchar(20))
+-- CREATE TABLE
+
+> INSERT INTO a356_src SELECT (i * 1.23456)::numeric, (i * 7.654321)::numeric(12,4), 'x' || i FROM generate_series(1, 3000) i
+-- INSERT 0 3000
+
+> CREATE TABLE a356_dst (n numeric(8,2), m numeric(12,4), v varchar(20))
+-- CREATE TABLE
+
+> INSERT INTO a356_dst SELECT * FROM a356_src
+-- INSERT 0 3000
+
+> SELECT count(*), sum(n), max(n), min(n), sum(m) FROM a356_dst
+count:int8 | sum:numeric | max:numeric | min:numeric | sum:numeric
+3000 | 5557371.84 | 3703.68 | 1.23 | 34455925.9830
+-- SELECT 1
+
+> CREATE TABLE a356_same (n numeric(8,2), m numeric(12,4), v varchar(20))
+-- CREATE TABLE
+
+> INSERT INTO a356_same SELECT * FROM a356_dst
+-- INSERT 0 3000
+
+> SELECT count(*), sum(n), sum(m), max(v) FROM a356_same
+count:int8 | sum:numeric | sum:numeric | max:text
+3000 | 5557371.84 | 34455925.9830 | x999
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT * FROM a356_same EXCEPT SELECT * FROM a356_dst) x
+count:int8
+0
+-- SELECT 1
+
+> CREATE TABLE a356_small (n numeric(4,1), m numeric(12,4), v varchar(20))
+-- CREATE TABLE
+
+> INSERT INTO a356_small SELECT * FROM a356_dst
+ERROR 22003: numeric field overflow
+DETAIL: A field with precision 4, scale 1 must round to an absolute value less than 10^3.
+
+> SELECT count(*) FROM a356_small
+count:int8
+0
+-- SELECT 1
+
+> CREATE TABLE a356_narrow (n numeric(8,2), m numeric(6,1), v varchar(20))
+-- CREATE TABLE
+
+> INSERT INTO a356_narrow SELECT * FROM a356_same
+-- INSERT 0 3000
+
+> SELECT count(*), sum(m), max(m), min(m) FROM a356_narrow
+count:int8 | sum:numeric | max:numeric | min:numeric
+3000 | 34455926.0 | 22963.0 | 7.7
+-- SELECT 1
+
+> CREATE TABLE a356_edges (n numeric)
+-- CREATE TABLE
+
+> INSERT INTO a356_edges SELECT (-128 + i)::numeric FROM generate_series(-3, 3) i UNION ALL SELECT 32767 UNION ALL SELECT 32768 UNION ALL SELECT -32768.5 UNION ALL SELECT 'NaN' UNION ALL SELECT 'Infinity' UNION ALL SELECT '-Infinity' UNION ALL SELECT 1e30 UNION ALL SELECT -1e40 UNION ALL SELECT 0.0001 UNION ALL SELECT 9999.9999
+-- INSERT 0 17
+
+> CREATE TABLE a356_edges2 (n numeric)
+-- CREATE TABLE
+
+> INSERT INTO a356_edges2 SELECT * FROM a356_edges
+-- INSERT 0 17
+
+> SELECT n FROM a356_edges2 ORDER BY n
+n:numeric
+-Infinity
+-10000000000000000000000000000000000000000
+-32768.5
+-131
+-130
+-129
+-128
+-127
+-126
+-125
+0.0001
+9999.9999
+32767
+32768
+1000000000000000000000000000000
+Infinity
+NaN
+-- SELECT 17
+
+> SELECT count(*) FROM (SELECT * FROM a356_edges2 EXCEPT SELECT * FROM a356_edges) x
+count:int8
+0
+-- SELECT 1
+
+> CREATE TABLE a356_w1 (n numeric(5,2), k int)
+-- CREATE TABLE
+
+> INSERT INTO a356_w1 SELECT (i % 900) / 7.0, i FROM generate_series(1, 2000) i
+-- INSERT 0 2000
+
+> INSERT INTO a356_w1 VALUES (1.23, -1), (-4.5, -2), (0, -3)
+-- INSERT 0 3
+
+> CREATE TABLE a356_w2 (n numeric(10,4), k int)
+-- CREATE TABLE
+
+> INSERT INTO a356_w2 SELECT * FROM a356_w1
+-- INSERT 0 2003
+
+> SELECT n::text, k FROM a356_w2 WHERE k <= 3 ORDER BY k
+n:text | k:int4
+0.0000 | -3
+-4.5000 | -2
+1.2300 | -1
+0.1400 | 1
+0.2900 | 2
+0.4300 | 3
+-- SELECT 6
+
+> SELECT count(*) FILTER (WHERE scale(n) = 4), count(*) FROM a356_w2
+count:int8 | count:int8
+2003 | 2003
+-- SELECT 1
+
+> CREATE TABLE a356_u1 (n numeric, k int)
+-- CREATE TABLE
+
+> INSERT INTO a356_u1 SELECT i * 1.234567, i FROM generate_series(1, 2000) i
+-- INSERT 0 2000
+
+> CREATE TABLE a356_u2 (n numeric(12,3), k int)
+-- CREATE TABLE
+
+> INSERT INTO a356_u2 SELECT * FROM a356_u1
+-- INSERT 0 2000
+
+> SELECT n::text FROM a356_u2 WHERE k <= 3 ORDER BY k
+n:text
+1.235
+2.469
+3.704
+-- SELECT 3
+
+> SELECT count(*) FILTER (WHERE scale(n) = 3), count(*) FROM a356_u2
+count:int8 | count:int8
+2000 | 2000
+-- SELECT 1
+
+> CREATE TABLE a356_c4 (n numeric(10,4), k int)
+-- CREATE TABLE
+
+> COPY a356_c4 FROM STDIN
+>> 1.23	1
+>> -4.5	2
+>> 0	3
+>> 12.5	4
+-- COPY 4
+
+> SELECT n::text, k FROM a356_c4 ORDER BY k
+n:text | k:int4
+1.2300 | 1
+-4.5000 | 2
+0.0000 | 3
+12.5000 | 4
+-- SELECT 4
+

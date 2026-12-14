@@ -891,31 +891,12 @@ pub fn stored_tuple_len_with(
                 }
                 continue;
             }
-            // (A numeric's base-10000 digits from its stored parts (`relsize::
-            // scaled_numeric_digits`), as `relsize::varlena_payload` counts its value's: a short
-            // numeric's 2-byte header and 2 bytes a digit; NaN and the infinities have none. One
-            // past an i128 (stored by limbs, `NUMERIC_DEC`), or one whose digits are counted from
-            // its text: decoded and sized as a value.)
+            // (A numeric: its payload from its stored parts, `numeric_payload`.)
             DataType::Numeric(_) if matches!(t, tag::NUMERIC | tag::NUM_NAN | tag::NUM_PINF | tag::NUM_NINF) => {
-                let digits = match t {
-                    tag::NUMERIC => {
-                        let scale = get_varint(b, &mut pos).ok()?;
-                        let len = get_varint(b, &mut pos).ok()? as usize;
-                        let v = b.get(pos..pos.checked_add(len)?)?;
-                        pos += len;
-                        if v.is_empty() || v.len() > 16 || scale > u32::MAX as u64 {
-                            return None;
-                        }
-                        // (Its bytes sign-extended, as `decode_value` makes its integer.)
-                        let mut w = [if v[v.len() - 1] & 0x80 != 0 { 0xFF } else { 0 }; 16];
-                        w[..v.len()].copy_from_slice(v);
-                        crate::catalog::relsize::scaled_numeric_digits(i128::from_le_bytes(w).unsigned_abs(), scale as u32)?
-                    }
-                    _ => 0,
-                };
+                let payload = numeric_payload(b, &mut pos, t)?;
                 match as_null {
                     true => has_null = true,
-                    false => off += datum_len_at(off, ty, Some(2 + 2 * digits)),
+                    false => off += datum_len_at(off, ty, Some(payload)),
                 }
                 continue;
             }
@@ -948,6 +929,32 @@ pub fn stored_tuple_len_with(
         STORED_SIZES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     Some(off)
+}
+
+/// `relsize::varlena_payload` of a numeric stored as tag `t` at `pos` (moved past it): a short
+/// numeric's 2-byte header and 2 bytes a base-10000 digit, the digits from its stored parts
+/// (`relsize::scaled_numeric_digits`); NaN and the infinities have none. None (the value
+/// decoded and sized instead): one whose digits are counted from its text. Out of line: inlined,
+/// `stored_tuple_len_with`'s loop cost every other value too (the bulk script's VACUUM +0.6%).
+#[inline(never)]
+fn numeric_payload(b: &[u8], pos: &mut usize, t: u8) -> Option<usize> {
+    let digits = match t {
+        tag::NUMERIC => {
+            let scale = get_varint(b, pos).ok()?;
+            let len = get_varint(b, pos).ok()? as usize;
+            let v = b.get(*pos..pos.checked_add(len)?)?;
+            *pos += len;
+            if v.is_empty() || v.len() > 16 || scale > u32::MAX as u64 {
+                return None;
+            }
+            // (Its bytes sign-extended, as `decode_value` makes its integer.)
+            let mut w = [if v[v.len() - 1] & 0x80 != 0 { 0xFF } else { 0 }; 16];
+            w[..v.len()].copy_from_slice(v);
+            crate::catalog::relsize::scaled_numeric_digits(i128::from_le_bytes(w).unsigned_abs(), scale as u32)?
+        }
+        _ => 0,
+    };
+    Some(2 + 2 * digits)
 }
 
 /// Rows `stored_tuple_len` sized, in debug builds (tests read it).
