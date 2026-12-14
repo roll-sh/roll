@@ -298,9 +298,9 @@ pub fn listed_action(api: &str) -> Option<(Scope, String)> {
         "terms_enum" => Some((Index, "indices:data/read/xpack/termsenum/list")),
         "rank_eval" => Some((Index, "indices:data/read/rank_eval")),
         "open_point_in_time" => Some((Index, "indices:data/read/open_point_in_time")),
-        "scroll" | "clear_scroll" | "close_point_in_time" | "async_search.get" | "async_search.status" | "async_search.delete" => {
-            Some((Any, "indices:data/read/scroll"))
-        }
+        // Not `async_search.status`: it stays a cluster action (`super::actions`), closed to a
+        // caller without it wherever `authorize_action`'s own check for it goes.
+        "scroll" | "clear_scroll" | "close_point_in_time" | "async_search.get" | "async_search.delete" => Some((Any, "indices:data/read/scroll")),
         "eql.search" => Some((Index, "indices:data/read/eql")),
         "graph.explore" => Some((Index, "indices:data/read/xpack/graph/explore")),
         "esql.query" | "esql.async_query" => Some((Any, "indices:data/read/esql")),
@@ -323,7 +323,10 @@ pub fn listed_action(api: &str) -> Option<(Scope, String)> {
         // handlers check the caller opened them (`async_results::get_own`/`remove_own`, else
         // `cancel_task` to remove); an owner with only an index's `read` reaches its own. A
         // running query's status (`get_query`) checks no owner: `monitor`, as on Elasticsearch.
-        // roll's own action names.
+        // A stored result's status has an action of its own (`sql.get_async_status`,
+        // `eql.get_status`, `async_search.status`: Elasticsearch's, from `super::actions`, cluster
+        // actions all three; `authorize_action` also lets in whoever may submit an async search),
+        // and `monitor` reads anyone's (`async_results::get_for_status`). roll's own action names.
         "esql.async_query_get" => Some((Any, "cluster:monitor/xpack/esql/async_query_get")),
         "esql.async_query_stop" => Some((Any, "cluster:monitor/xpack/esql/async_query_stop")),
         "esql.async_query_delete" => Some((Any, "cluster:monitor/xpack/esql/async_query_delete")),
@@ -802,6 +805,8 @@ mod tests {
     #[test]
     fn actions_of_apis() {
         assert_eq!(action_of("cluster.health"), (Scope::Cluster, "cluster:monitor/health".to_string()));
+        // Closed by default: never any authenticated caller's, wherever its own check goes.
+        assert_eq!(action_of("async_search.status"), (Scope::Cluster, "cluster:monitor/async_search/status".to_string()));
         assert_eq!(action_of("search").0, Scope::Index);
         assert!(cluster_grants("manage_security", &action_of("security.put_user").1));
         assert!(!cluster_grants("manage", &action_of("security.put_user").1));

@@ -69,6 +69,13 @@ export function FileTable({ repo, rev, tree, now, header, flat = false }: { repo
           })}
         </tbody>
       </table>
+      {tree.last_change_limit && (
+        <p className={`border-t border-line text-[11.5px] text-subtle ${cell}`}>
+          {tree.last_change_limit === "entries"
+            ? "Last changes aren't looked up in a folder of more than 200 entries."
+            : "Entries without a last change were last changed before the newest 5,000 changesets."}
+        </p>
+      )}
     </section>
   );
 }

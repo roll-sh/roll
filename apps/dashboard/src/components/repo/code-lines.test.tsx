@@ -75,7 +75,7 @@ describe("CodeLines: the blame gutter", () => {
     expect(links.map((a) => a.getAttribute("href"))).toEqual([
       "/acme/web/changeset/cs_aaaaaaaaaaaaaaaa",
       "/acme/web/changeset/cs_bbbbbbbbbbbbbbbb",
-      "/acme/web/blob/cs_parent/src/app.ts?blame=1",
+      "/acme/web/blob/cs_parent/src/app.ts?blame=1#L3",
       "/acme/web/changeset/cs_aaaaaaaaaaaaaaaa",
     ]);
     expect(links[1]).toHaveAttribute("title", "Tune gamma\ngrace · cs_bbbbbbbbbbbb");
@@ -146,6 +146,21 @@ describe("CodeLines: selecting lines", () => {
     // The selection's bar comes before the lines for Tab.
     const bar = screen.getByRole("toolbar", { name: "Selected lines" });
     expect(bar.compareDocumentPosition(number(1)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("draws a long file's rows near the screen only, and still goes to a line far down", async () => {
+    const u = userEvent.setup();
+    const long = Array.from({ length: 5000 }, (_, i) => `line ${i + 1}`).join("\n") + "\n";
+    render(<CodeLines tokens={null} text={long} permalink={null} />);
+    const drawn = () => document.querySelectorAll("table.code tr[id]").length;
+    expect(drawn()).toBeLessThan(500);
+    await u.keyboard("l");
+    await u.type(screen.getByRole("textbox", { name: "Line, 1 to 5000" }), "4200-4210{Enter}");
+    expect(window.location.hash).toBe("#L4200-L4210");
+    expect(lineCell(4200)).toHaveAttribute("data-selected");
+    expect(lineCell(4200).querySelector("td[data-n] a")).toHaveFocus();
+    expect(drawn()).toBeLessThan(500);
+    window.history.replaceState(null, "", window.location.pathname);
   });
 
   it("goes to the line or range asked for with l, and the keyboard goes on from there", async () => {
