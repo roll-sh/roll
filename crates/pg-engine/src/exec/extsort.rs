@@ -665,6 +665,9 @@ pub struct Merge {
     /// that lay whole in its buffer), the next one first.
     ahead: Vec<VecDeque<(u32, Row)>>,
     keys: Vec<SortKey>,
+    /// Per key, whether it is of type bpchar (`nodes::compare_as`), when one is (empty: the
+    /// keys compare as they ever did, `cmp`).
+    bpchar: Vec<bool>,
     width: usize,
     /// Keeps the runs' file open while they're read.
     _file: Option<TempFile>,
@@ -673,7 +676,21 @@ pub struct Merge {
 fn cmp(a: &Row, b: &Row, keys: &[SortKey], ctx: &ExecCtx) -> Result<Ordering> {
     for k in keys {
         let Expr::Col(c, _) = k.expr else { unreachable!() };
-        match super::nodes::compare_values(&a[c], &b[c], k, ctx)? {
+        match super::nodes::compare_plain(&a[c], &b[c], k, ctx)? {
+            Ordering::Equal => {}
+            o => return Ok(o),
+        }
+    }
+    Ok(Ordering::Equal)
+}
+
+/// `cmp` where a key is of type bpchar (`Merge::bpchar`; chosen where `cmp` is called, which
+/// stays as it was for the rest).
+#[inline(never)]
+fn cmp_bpchar(a: &Row, b: &Row, keys: &[SortKey], bpchar: &[bool], ctx: &ExecCtx) -> Result<Ordering> {
+    for (k, &bp) in keys.iter().zip(bpchar) {
+        let Expr::Col(c, _) = k.expr else { unreachable!() };
+        match super::nodes::compare_as(&a[c], &b[c], k, bp, ctx)? {
             Ordering::Equal => {}
             o => return Ok(o),
         }
@@ -705,6 +722,7 @@ impl Merge {
             srcs: Vec::new(),
             ahead: Vec::new(),
             keys: Vec::new(),
+            bpchar: Some(super::nodes::bpchar_keys(keys)).filter(|b| b.iter().any(|&x| x)).unwrap_or_default(),
             width: usize::MAX,
             _file: None,
         };
@@ -754,7 +772,8 @@ impl Merge {
     fn cmp_at(&self, i: usize, j: usize, keys: &[SortKey], ctx: &ExecCtx) -> Result<Ordering> {
         match self.packer {
             Some(_) => Ok(self.packed[i].cmp(&self.packed[j])),
-            None => cmp(&self.heap[i].0, &self.heap[j].0, keys, ctx),
+            None if self.bpchar.is_empty() => cmp(&self.heap[i].0, &self.heap[j].0, keys, ctx),
+            None => cmp_bpchar(&self.heap[i].0, &self.heap[j].0, keys, &self.bpchar, ctx),
         }
     }
 
@@ -844,10 +863,21 @@ impl Merge {
             if j >= n {
                 break;
             }
-            if j + 1 < n && cmp(&self.heap[j].0, &self.heap[j + 1].0, keys, ctx)? == Ordering::Greater {
+            if j + 1 < n
+                && if self.bpchar.is_empty() {
+                    cmp(&self.heap[j].0, &self.heap[j + 1].0, keys, ctx)?
+                } else {
+                    cmp_bpchar(&self.heap[j].0, &self.heap[j + 1].0, keys, &self.bpchar, ctx)?
+                } == Ordering::Greater
+            {
                 j += 1;
             }
-            if cmp(&t.0, &self.heap[j].0, keys, ctx)? != Ordering::Greater {
+            let o = if self.bpchar.is_empty() {
+                cmp(&t.0, &self.heap[j].0, keys, ctx)?
+            } else {
+                cmp_bpchar(&t.0, &self.heap[j].0, keys, &self.bpchar, ctx)?
+            };
+            if o != Ordering::Greater {
                 break;
             }
             self.heap.swap(i, j);
