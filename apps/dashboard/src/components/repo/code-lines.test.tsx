@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Blame } from "@/lib/code-api";
 import { api, resetApi } from "@/test/api";
 import { blame, blameRange } from "@/test/fixtures";
-import { CodeLines } from "./code-lines";
+import { CodeLines, lineNames } from "./code-lines";
 
 vi.mock("@/lib/code-api", async (orig) => ({ ...(await orig<typeof import("@/lib/code-api")>()), ...(await import("@/test/api")).apiModule }));
 
@@ -132,6 +132,17 @@ describe("CodeLines: where a name is defined and used", () => {
     fireEvent.keyDown(window, { key: "r" });
     expect(await screen.findByRole("dialog", { name: "Where gamma is defined and used" })).toBeInTheDocument();
     window.getSelection()!.removeAllRanges();
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // From a focused line number: its one name opens at once.
+    const number = lineCell(3).querySelector<HTMLElement>("td[data-n] a")!;
+    number.focus();
+    fireEvent.keyDown(number, { key: "r" });
+    expect(await screen.findByRole("dialog", { name: "Where gamma is defined and used" })).toBeInTheDocument();
+  });
+
+  it("lists a line's names to choose from when it has several", () => {
+    expect(lineNames("const total = add(a, total_count) + id;")).toEqual(["const", "total", "add", "total_count"]);
   });
 });
 

@@ -2142,6 +2142,12 @@ The twenty-first review (of #2716-#2721) found, and this fixes:
   published release's tag and changeset, so a page of old releases walks back once, not on every
   read, and a publish, a deletion or a moved tag reads again.
 
+## A line's names from the keyboard (#LINENAMES)
+
+- `r` on a focused line number (the numbers' one tab stop) offers the line's names: one opens where
+  it's defined and used at once, several come as a small menu (the arrows and Enter), the keyboard
+  going back to the number after. A selection the keyboard can't make in code text isn't needed.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2153,7 +2159,6 @@ Ranked by what a person notices first. The top item is in progress.
 2. **The twenty-first review's rest** (#2716-#2721):
    - Names outside ASCII: the index reads only ASCII names (`[A-Za-z_$][A-Za-z0-9_$]*`), so the
      lookup stays ASCII until the index reads any script's (a rebuild of every index).
-   - `r` needs a selection the keyboard can't make in code text: a key on the focused line.
 3. **The twentieth review's rest** (#2699-#2711), most harmful first:
    - The symbol panel answers only for the default branch (a change's head or an old tag shows the
      default branch's places, saying so).
