@@ -189,11 +189,13 @@ async fn a_roll_code_event_wakes_only_its_repos_previews() {
     assert_eq!(e.engine.store.row(&web.id).unwrap().desired, Desired::Active);
 }
 
+/// A container made with a tree copied in: its name, its command and its environment.
+type Prepared = (String, String, Vec<(String, String)>);
+
 /// A fake Docker that records what each container a tree went into runs, with what environment;
 /// a started service answers at `at`.
 struct Dirs {
-    /// (container, command, environment) of each container made with a tree copied in.
-    prepared: parking_lot::Mutex<Vec<(String, String, Vec<(String, String)>)>>,
+    prepared: parking_lot::Mutex<Vec<Prepared>>,
     at: std::net::SocketAddr,
 }
 
