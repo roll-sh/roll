@@ -20,6 +20,7 @@ import { ApiBreaking, Endpoints, PhoneCode, PREVIEW_KIND_ICON, TextAgainst } fro
 import { MentionText, MentionTextarea } from "./preview-mentions";
 import { NoteReplay } from "./preview-replay";
 import { Sessions } from "./preview-sessions";
+import { SuggestPreview } from "./preview-suggest";
 import { errorText, host, money, previewOf, since, STATE_LABEL, StateDot } from "./previews-common";
 import { Connecting } from "../ui";
 import { copyPlain } from "@/lib/clipboard";
@@ -286,7 +287,13 @@ export function PreviewSheet({
                 ))}
               </div>
             ) : (
-              <p className="text-[11.5px] text-subtle">No services: a repo in this project runs here once its roll.toml has a [preview] section.</p>
+              <div className="space-y-2">
+                <p className="text-[11.5px] text-subtle">
+                  {p.no_services ? `${p.no_services.why[0].toUpperCase()}${p.no_services.why.slice(1)}: it has its data only.` : "No services: a repo in this project runs here once its roll.toml has a [preview] section."}
+                </p>
+                {p.no_services && !p.no_services.suggestion && p.no_services.suggestion_why && <p className="text-[11.5px] text-subtle">Nothing to suggest: {p.no_services.suggestion_why}.</p>}
+                {p.no_services?.suggestion && <SuggestPreview projectId={p.project} only={p.repo} />}
+              </div>
             )}
             {(p.state === "ready" || p.state === "sleeping") && p.trusted && <Promote preview={p} />}
             <span data-section="secrets" />

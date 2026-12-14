@@ -4150,6 +4150,7 @@ previews and packages are listed once those products are on.
 | `previews_routes` | Each route's p50/p95 in a preview against main's preview, the slower ones first (masked). | `GET /v1/previews/{id}/routes` |
 | `previews_get_trace` | One trace's spans, oldest first (masked). | `GET /v1/previews/{id}/traces/{trace}` |
 | `previews_mask_suggestions` | Columns that look like people's data and aren't masked in previews, with the rule each would take. | `GET /v1/previews/projects/{project}/mask-suggestions` |
+| `previews_suggest` | The roll.toml `[preview]` section roll suggests for each of a project's repos without one, detected on its default branch (nothing applied). | `GET /v1/previews/projects/{project}/suggest` |
 | `previews_subset_estimate` | How many rows a subset of a project's Postgres would keep under its rules (or a draft), per table and against the cap and deadline, from statistics alone. | `POST /v1/previews/projects/{project}/subset-estimate` |
 | `previews_metrics` | Each of a preview's services' CPU and memory now. | `GET /v1/previews/{id}/metrics` |
 | `previews_logs` | A preview's deploy and service logs. | `GET /v1/previews/{id}/logs` |

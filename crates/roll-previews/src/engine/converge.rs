@@ -111,6 +111,33 @@ impl Engine {
         if problems.is_empty() { Ok(()) } else { Err(crate::Error::BadRequest(problems.join("; "))) }
     }
 
+    /// The `[preview]` roll suggests for each of the project's repos (`GET …/suggest`): the repos
+    /// on its canvas it stands for (`Workspace::trusts`, as its previews run them), each read on
+    /// its default branch's head by roll apps' detector, files only. A project whose services are
+    /// roll apps' gets none (`why` says so), as does a repo whose `roll.toml` has a `[preview]`.
+    pub async fn suggest(&self, project_id: &str) -> crate::Result<serde_json::Value> {
+        let project = self.workspace_project(project_id)?;
+        if self.apps.catalog(project_id).await.map_err(|e| crate::Error::Internal(format!("reading the project's services: {e:#}")))?.is_some_and(|c| !c.is_empty()) {
+            return Ok(serde_json::json!({ "repos": [], "why": "its previews run its roll apps services, which say how they build" }));
+        }
+        let repos: Vec<String> = project
+            .resources
+            .iter()
+            .filter(|x| x.kind == roll_workspace::Kind::Repo && !x.r#ref.starts_with("git:") && self.workspace.trusts(&project, x.kind, &x.r#ref))
+            .map(|x| x.r#ref.clone())
+            .collect();
+        let mut out = Vec::new();
+        for repo in &repos {
+            out.push(match self.source.suggest(repo).await {
+                Ok(Some(s)) => s,
+                Ok(None) => crate::suggest::RepoSuggestion::none(repo, "roll can't read this repo here"),
+                Err(e) => crate::suggest::RepoSuggestion::none(repo, format!("couldn't read it: {e:#}")),
+            });
+        }
+        let why = repos.is_empty().then_some("it has no repository");
+        Ok(serde_json::json!({ "repos": out, "why": why }))
+    }
+
     /// Columns of the project's data that look like people's data and aren't masked yet
     /// (`GET …/mask-suggestions`): of every Postgres, NoSQL and search resource on its canvas that
     /// the project stands for (`Workspace::trusts`) and `may_read` allows (a scoped token's grant
@@ -816,6 +843,7 @@ impl Engine {
                         wanted.push((spec, repo.clone(), rev, false));
                     }
                 }
+                self.say_no_services(r, wanted.is_empty()).await?;
             }
         }
         let mut keep: Vec<String> = Vec::new();
@@ -1234,6 +1262,42 @@ impl Engine {
         })
         .await?;
         Ok((kept, dropped))
+    }
+
+    /// A preview of a project with no roll apps services whose repos' `roll.toml` name no service
+    /// at its head says so, once a head: in its activity and on the record (`no_services`, with
+    /// the `[preview]` roll suggests for its repo), instead of a bare `ready` with its data only
+    /// (which stays a valid state). One that has services again drops it.
+    async fn say_no_services(&self, r: &Row, none: bool) -> anyhow::Result<()> {
+        if !none {
+            self.store.set_runtime_fact::<crate::NoServices>(&r.id, "no_services", None)?;
+            return Ok(());
+        }
+        if self.store.runtime_fact::<crate::NoServices>(&r.id, "no_services")?.is_some_and(|f| f.head == r.head) {
+            return Ok(());
+        }
+        let suggestion = match self.source.suggest(&r.repo).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(preview = %r.id, error = %e, "previews: suggesting a [preview] section");
+                None
+            }
+        };
+        let fact = crate::NoServices {
+            head: r.head.clone(),
+            why: crate::NO_SERVICES.into(),
+            suggestion: suggestion.as_ref().and_then(|s| s.toml.clone()),
+            suggestion_why: suggestion.map(|s| s.why),
+        };
+        if self.store.set_runtime_fact(&r.id, "no_services", Some(&fact))? {
+            let said = match (&fact.suggestion, &fact.suggestion_why) {
+                (Some(_), Some(why)) => format!("{}: roll suggests one for {} ({why})", fact.why, r.repo),
+                (None, Some(why)) => format!("{}: nothing to suggest for {} ({why})", fact.why, r.repo),
+                _ => fact.why.clone(),
+            };
+            self.store.log(&r.id, &said)?;
+        }
+        Ok(())
     }
 
     /// The build a service of the change's own repo keeps at `head` (`roll.toml` `watch`): the
