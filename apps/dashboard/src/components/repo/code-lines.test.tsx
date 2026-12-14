@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import * as router from "@tanstack/react-router";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -98,6 +98,30 @@ describe("CodeLines: the blame gutter", () => {
     expect(screen.getByRole("button", { name: /Blame/ })).toHaveAttribute("aria-pressed", "true");
     await waitFor(() => expect(gutter()[0].textContent).toBe("cs_aaaaaaaaaaaaada3d ago"));
     vi.restoreAllMocks();
+  });
+});
+
+describe("CodeLines: where a name is defined and used", () => {
+  it("opens on ⌘/Ctrl-click of a name, each place a link to its line on the indexed head", async () => {
+    api.symbol.mockResolvedValue({
+      name: "gamma",
+      head: "cs_head",
+      definitions: [{ name: "gamma", path: "src/greek.ts", line: 3, kind: "function" }],
+      references: [{ path: "src/use.ts", count: 2, lines: [7, 9] }],
+      definitions_truncated: false,
+      references_truncated: false,
+    });
+    render(<CodeLines tokens={null} text={TEXT} permalink={null} symbols="acme/web" />);
+    const code = lineCell(3).querySelector("td[data-l]")!;
+    const text = code.firstChild!;
+    (document as unknown as { caretRangeFromPoint: () => unknown }).caretRangeFromPoint = () => ({ startContainer: text, startOffset: 2 });
+    fireEvent.click(code, { ctrlKey: true });
+    const panel = await screen.findByRole("dialog", { name: "Where gamma is defined and used" });
+    expect(api.symbol).toHaveBeenCalledWith("acme/web", "gamma");
+    expect(await within(panel).findByRole("link", { name: /src\/greek\.ts:3/ })).toHaveAttribute("href", "/acme/web/blob/cs_head/src/greek.ts#L3");
+    expect(within(panel).getByRole("link", { name: /src\/use\.ts/ })).toHaveAttribute("href", "/acme/web/blob/cs_head/src/use.ts#L7");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: /gamma/ })).toBeNull();
   });
 });
 

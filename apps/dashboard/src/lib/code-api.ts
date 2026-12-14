@@ -514,6 +514,18 @@ export interface Changeset extends ChangesetSummary {
   files: FileDiff[];
 }
 
+/** Where a name is defined and the files that use it, from the default branch's index. */
+export interface SymbolLookup {
+  name: string;
+  /** The indexed head (the default branch) the paths and lines are at; null before anything landed. */
+  head: string | null;
+  definitions: { name: string; path: string; line: number; kind: string }[];
+  /** Most uses first; `lines` are the first few. */
+  references: { path: string; count: number; lines: number[] }[];
+  definitions_truncated: boolean;
+  references_truncated: boolean;
+}
+
 export interface Compare {
   base: string;
   head: string;
@@ -2149,6 +2161,7 @@ export function createCodeApi(
     tree: (repo: string, rev: string, path = "") => call<Tree>("GET", `${rp(repo)}/tree/${enc(rev)}/${filePath(path)}`),
     /** Raw file bytes; fetch it directly or link to it. */
     blobUrl: (repo: string, rev: string, path: string) => `${base}${rp(repo)}/blob/${enc(rev)}/${filePath(path)}`,
+    symbol: (repo: string, name: string) => call<SymbolLookup>("GET", `${rp(repo)}/symbols/${enc(name)}`),
     /** A compare's unified diffs as one text file (`?format=diff`). */
     compareDiffUrl: (repo: string, from: string, to: string) => `${base}${rp(repo)}/compare/${enc(from)}...${enc(to)}?format=diff`,
     /** Raw file and the changeset it was read at (`X-Roll-Changeset`); null when missing. */

@@ -175,6 +175,7 @@ export function FileView({
       lead={MARKDOWN.test(path) && <ViewToggle preview={false} />}
       info={<span className="flex items-center gap-x-2 overflow-hidden whitespace-nowrap">{facts}</span>}
       blame={{ repo, rev: changeset ?? rev, path }}
+      symbols={repo}
       actions={
         <>
           {menu}

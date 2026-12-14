@@ -2062,6 +2062,17 @@ A file windowed past 2,000 lines hid what wasn't drawn from the browser's find.
   after `v2.0.0` is since `v1.2.3`; a release candidate before its release), else the release made
   before, as it was.
 
+## Where a name is defined and used (#SYMBOLS)
+
+The index had every repo's definitions and references (roll's reviewer reads them) and nothing
+showed them: following a function to where it's defined, or seeing who calls it, meant code search.
+
+- `GET …/symbols/{name}` answers where a name is defined (path, line, kind) and the files that use
+  it (most uses first, with their first lines), from the default branch's index; MCP's
+  `find_symbol` is the same, for agents.
+- ⌘/Ctrl-click a name in a file: a small panel by the click lists both, each a link to its line.
+  The `?` sheet says so.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2083,8 +2094,8 @@ Ranked by what a person notices first. The top item is in progress.
      walk per branch: wants a cached count).
 3. **The seventeenth review's rest**, most harmful first:
    - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
-   - No definitions or references (the index has them; no route shows them), and CODEOWNERS isn't
-     shown on a file.
+   - CODEOWNERS isn't shown on a file; a name's lookup is ⌘/Ctrl-click only (no keyboard way in),
+     and reads the default branch's index whatever revision the file is at.
 4. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
