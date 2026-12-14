@@ -379,7 +379,9 @@ impl Daemon {
         let gateway = roll_mcp::gateway::Gateway::new(access.clone(), settings).unwrap();
         let kept = access.clone();
         let api = roll_access::api::router(access.clone()).merge(roll_mcp::gateway::routes(gateway.clone()));
-        let mcp_config = roll_mcp::Config { api_url: "http://127.0.0.1:7070".into(), web_url: "http://localhost:3000".into(), locked: true, products: Vec::new(), access: Some(access.clone()), inspector: None, gateway: Some(gateway.clone()) };
+        // A fronted set's tools are roll code's: listed when this rolld runs it.
+        let products = if sets.is_empty() { Vec::new() } else { vec!["code".to_string()] };
+        let mcp_config = roll_mcp::Config { api_url: "http://127.0.0.1:7070".into(), web_url: "http://localhost:3000".into(), locked: true, products, access: Some(access.clone()), inspector: None, gateway: Some(gateway.clone()) };
         let mcp = roll_mcp::routes(api.clone().layer(layer()), mcp_config, sets);
         Daemon { router: api.merge(mcp).layer(layer()), people, workspace, gateway, access: kept, apps, owner, said: Default::default(), _dir: dir }
     }
