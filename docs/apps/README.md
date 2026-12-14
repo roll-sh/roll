@@ -4806,7 +4806,8 @@ against the instances' first (the login says it), as the archive's is below. Lay
 
 Where no image goes through the registry (no roll packages on the node, Fargate, which can't pull
 from it yet, an operator's project, which stands for no owner, or an archive that isn't an OCI
-layout), the answer is `no_registry` and the CLI says why and uploads the archive instead; `--tar`
+layout, or a token that may not reveal the login, which gets its password redacted), the answer
+is `no_registry` (or the redacted login) and the CLI says why and uploads the archive instead; `--tar`
 uploads it anyway, and a gzipped `--image-file` always goes up whole.
 The upload (`--image-file` takes an archive already saved, gzipped or not): the API takes it as
 `application/x-docker-image`, up to the upload limit. Loading an

@@ -77,6 +77,11 @@ impl Login {
             Err(r) => return Err(r.into()),
         };
         let text = |k: &str| v[k].as_str().map(str::to_string).with_context(|| format!("the registry login has no {k}"));
+        // A token that may not reveal gets the login's password redacted (docs/permissions.md,
+        // "Credentials in answers").
+        if !v["password"].as_str().is_some_and(|p| p.starts_with("rlpk_")) {
+            return Ok(Err("this token may not reveal the registry's push login".into()));
+        }
         let repository = text("repository")?;
         let name = repository.split_once('/').map(|(_, n)| n.to_string()).context("the registry login's repository has no name")?;
         let ttl = v["expires_in"].as_u64().unwrap_or(300);

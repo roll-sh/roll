@@ -2472,8 +2472,9 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/apps/services/{id}/environments/{env}/deploys", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override").writes_too(WritesToo::ServiceFolder),
     // A push login for the service's own package in roll's registry (`roll deploy --local-image`):
     // five minutes, pushing there only, then deployed as an image; whoever may deploy there may
-    // send the image it runs, so it's the deploy's action.
-    row("POST", "/v1/apps/services/{id}/environments/{env}/registry-login", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")),
+    // send the image it runs, so it's the deploy's action. The token is a credential shown in the
+    // clear: redacted without reveal (the CLI then uploads the archive).
+    row("POST", "/v1/apps/services/{id}/environments/{env}/registry-login", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).reveals(&["password"]),
     row("POST", "/v1/apps/services/{id}/environments/{env}/redeploy", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override").writes_too(WritesToo::ServiceFolder),
     row("POST", "/v1/apps/services/{id}/environments/{env}/promote", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override"),
     // "Why did it fail?": reads a deploy's logs and keeps the repo owner's model's answer (metered
@@ -3398,6 +3399,7 @@ mod tests {
         ("PUT", "/v1/code/agents/{owner}/automations/{id}", "webhook_secret", None),
         ("POST", "/v1/code/agents/{owner}/automations/{id}/webhook/secret", "secret", None),
         ("POST", "/v1/apps/services/{id}/environments/{env}/hook", "path", None),
+        ("POST", "/v1/apps/services/{id}/environments/{env}/registry-login", "password", None),
         ("POST", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}/links", "path", None),
         ("POST", "/v1/previews/projects/{project}/hooks", "path", None),
         ("POST", "/v1/secrets/projects/{project}/gateways", "token", None),
@@ -3407,7 +3409,6 @@ mod tests {
         ("POST", "/v1/orgs/{org}/invites", "url", Some(INVITE)),
         ("POST", "/v1/orgs/{org}/invites/{invite}/resend", "url", Some(INVITE)),
         ("POST", "/v1/secrets/projects/{project}/environments/{env}/value-requests", "token", Some("its holder only puts one value into the folder, which the caller's write already does; it reads nothing")),
-        ("POST", "/v1/apps/services/{id}/environments/{env}/registry-login", "password", Some("a five-minute push to the service's own package, which the caller's deploy there already decides: what it pushes runs only as a deploy")),
         ("POST", "/v1/code/agents/login/poll", "token", Some("no grant calls it: a device's own poll, answered once to the holder of its device or install code")),
         ("GET", "/v1/code/agents/connect", "-", Some("takes a machine token, answers none")),
         ("POST", "/v1/previews/hooks/{secret}", "-", Some("takes a hook's secret in its path, answers none")),

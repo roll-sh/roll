@@ -5283,7 +5283,7 @@
         "tags": [
           "services"
         ],
-        "x-roll-action": "deploy*; `password` shown to any caller that may deploy there (it pushes only what that deploy runs)"
+        "x-roll-action": "deploy*; `password` redacted without reveal (`roll deploy --local-image` then uploads the archive)"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/restart": {
