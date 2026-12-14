@@ -1908,10 +1908,10 @@ impl Db {
         })
     }
 
-    /// A writer approved running `head` of an untrusted change.
-    pub fn approve_run(&self, id: &str, head: &str) -> Result<()> {
-        self.sql.execute("UPDATE changes SET run_approved_head = ?, updated_at = ? WHERE id = ?", params![head, now(), id])?;
-        Ok(())
+    /// A writer approved running `head` of an untrusted change: `false` (nothing approved) when
+    /// the change's head is no longer `head`. Approval is per head.
+    pub fn approve_run(&self, id: &str, head: &str) -> Result<bool> {
+        Ok(self.sql.execute("UPDATE changes SET run_approved_head = ?, updated_at = ? WHERE id = ? AND head = ?", params![head, now(), id, head])? > 0)
     }
 
     // ── merge queue ──

@@ -543,7 +543,7 @@ POST /v1/code/repos/{owner}/{repo}/changes {title, body?, changeset | (base + me
 GET  /v1/code/repos/{owner}/{repo}/changes/{number} → Change
 GET  /v1/code/changes/{id} → Change (404 when missing)
 PATCH /v1/code/changes/{id} {title?, body?, draft?, labels?: string[] /* at most 20, 50 characters each */, work_item?} → Change    marking a queued change draft dequeues it; work_item (wi_…, of the change's repo) links it as if it had been opened with it: 409 if it does another item or is landed/closed
-POST /v1/code/changes/{id}/approve-run → Change                       writers; recorded in the audit log
+POST /v1/code/changes/{id}/approve-run → Change                       writers; recorded in the audit log (`approve_run`, detail {change, head, via}); 409 when the change moved to another head meanwhile. From a host: GitHub's `roll/approve` check run's Approve and run, and `@roll preview approve` (docs/previews.md, "Forks")
 POST /v1/code/changes/{id}/revise {changeset | (base + message + files)} → Change
 POST /v1/code/changes/{id}/land {bypass?, lane?} → same bodies as /land (409 if landed or closed)
 POST /v1/code/changes/{id}/enqueue {lane?: "urgent" | "normal"} → 202 {status: "queued", position, queue_id, change}

@@ -346,7 +346,7 @@ pub(crate) async fn comment(code: &Code, side: &HostSide, r: &RepoRow, cm: &Comm
         (None, None) => return Ok(false),
     };
     if code_review::commands::parse(&cm.body).is_some() && trust::first_command(code, &r.id, &cm.id)? {
-        super::commands::in_thread(code, r, &c.id, &th, &by, &cm.body, std::future::ready(inside)).await?;
+        super::commands::in_thread(code, r, source, &c.id, &th, &by, &cm.body, std::future::ready(inside)).await?;
     }
     Ok(true)
 }

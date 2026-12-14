@@ -120,7 +120,9 @@ host can do it. The table below says what each host can't.
   issue is commented on and closed. A change's preview keeps one comment on the merge request
   up to date (edited, not added again), with the same text GitHub gets. The preview's statuses
   (`roll/preview`, `roll/visual`, `roll/speed`, `roll/regressions`, `roll/browser-checks`,
-  `roll/notes`) go on its head, where the host has statuses.
+  `roll/notes`) go on its head, where the host has statuses. On GitHub a fork's head waiting for
+  approval also gets `roll/approve`, a check run whose Approve and run approves that head; on
+  every other host `@roll preview approve` does (docs/previews.md, "Forks").
 
 ### roll's own account
 

@@ -2390,6 +2390,116 @@ async fn automations_hear_github_with_comment_authority_and_forks() {
     assert_eq!(hook(&a, "ping", "big-1", &big, SECRET).await, StatusCode::OK);
 }
 
+/// A fork's pull request (number 8, from `eve/app`) whose head (`feature`) waits for approval:
+/// its preview reports `awaiting_approval`, and `roll/approve` is posted with its button. Returns
+/// the change's id, the head's sha and the check run's id.
+async fn fork_waiting(a: &App, g: &GitHub, tmp: &std::path::Path, w: &std::path::Path, main_sha: &str) -> (String, String, u64) {
+    let feature_sha = git(tmp, w, &["rev-parse", "feature"]).trim().to_string();
+    let mut pr = pr_json(&g.mock, 8, "feature", &feature_sha, main_sha);
+    pr["head"]["repo"] = json!({ "id": 99, "name": "app", "full_name": "eve/app", "private": false, "default_branch": "main", "fork": true,
+        "owner": { "login": "eve", "id": 99, "type": "User" }, "clone_url": format!("{}/git/acme/app.git", g.base), "html_url": "https://github.com/eve/app" });
+    g.mock.pulls.lock().insert(8, pr.clone());
+    hook(a, "pull_request", "f-1", &json!({ "action": "opened", "number": 8, "pull_request": pr, "repository": repo_json(&g.mock), "installation": { "id": INSTALLATION } }), SECRET).await;
+    let changes = a.req("GET", "/v1/code/repos/acme/app/changes", None, Some("admin-secret")).await.1;
+    let fork = changes.as_array().unwrap().iter().find(|c| c["github_pr"] == 8).expect("the fork's change")["id"].as_str().unwrap().to_string();
+    let waiting: code_control::model::Preview = serde_json::from_value(json!({ "state": "creating", "url": null, "postgres": null, "redis": null, "error": null, "created_at": 1,
+        "environment": { "id": "pv_fork", "slug": "pr8-app", "state": "awaiting_approval", "services": [], "resources": [], "sleeping_usd_month": 0.0, "active_usd_hour": 0.0 } }))
+    .unwrap();
+    a.code.report_environment(&fork, Some(&waiting)).unwrap();
+    let run = || g.mock.calls.lock().iter().find(|(m, p, b)| m == "POST" && p.ends_with("/check-runs") && b["name"] == "roll/approve").map(|(_, _, b)| b.clone());
+    until("roll/approve on the fork's head", || async { run().is_some() }).await;
+    let run = run().unwrap();
+    assert_eq!((run["conclusion"].clone(), run["actions"][0]["identifier"].clone(), run["head_sha"].clone()), (json!("action_required"), json!("approve-run"), json!(feature_sha)));
+    let id = g.mock.check_runs.load(Ordering::SeqCst);
+    for (who, p) in [("maint", "write"), ("reader", "read")] {
+        g.mock.perms.lock().insert(who.into(), p.into());
+    }
+    (fork, feature_sha, id)
+}
+
+fn approve_click(g: &GitHub, run: u64, change: &str, sha: &str, login: &str) -> Value {
+    json!({ "action": "requested_action", "check_run": { "id": run, "name": "roll/approve", "head_sha": sha, "external_id": change },
+        "requested_action": { "identifier": "approve-run" }, "repository": repo_json(&g.mock), "installation": { "id": INSTALLATION }, "sender": { "login": login } })
+}
+
+/// `approve_run` lines in the repo's audit log: (actor, head).
+async fn approvals(a: &App) -> Vec<(String, String)> {
+    let log = a.req("GET", "/v1/code/repos/acme/app/audit", None, Some("admin-secret")).await.1;
+    log.as_array().unwrap().iter().filter(|l| l["action"] == "approve_run").map(|l| (l["actor"].as_str().unwrap_or("").to_string(), l["detail"]["head"].as_str().unwrap_or("").to_string())).collect()
+}
+
+/// A writer's Approve and run on a fork's waiting head (GitHub Actions' button): that head runs
+/// (roll's approve-run, so its preview starts), audited as them, and the check run says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writers_approve_and_run_on_github_runs_that_forks_head() {
+    let (a, g, tmp, w, main_sha) = connected_with_automation().await;
+    let (fork, sha, run) = fork_waiting(&a, &g, tmp.path(), &w, &main_sha).await;
+    assert_eq!(hook(&a, "check_run", "f-click", &approve_click(&g, run, &fork, &sha, "maint"), SECRET).await, StatusCode::OK);
+    until("the head approved", || async { a.req("GET", &format!("/v1/code/changes/{fork}"), None, Some("admin-secret")).await.1["run_approved"] == true }).await;
+    let head = a.req("GET", &format!("/v1/code/changes/{fork}"), None, Some("admin-secret")).await.1["head"].as_str().unwrap().to_string();
+    assert_eq!(approvals(&a).await, vec![("github:maint".to_string(), head)]);
+    until("the check run approved", || async {
+        g.mock.calls.lock().iter().any(|(m, p, b)| m == "PATCH" && p.ends_with(&format!("/check-runs/{run}")) && b["conclusion"] == "success" && b["output"]["title"] == "Approved by @maint")
+    })
+    .await;
+}
+
+/// Approve and run approves nothing from someone GitHub says can't push (the check run says
+/// why), nor on an older push's check run once the pull request moved on: approval is per head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approve_and_run_from_a_reader_or_on_an_older_head_approves_nothing() {
+    let (a, g, tmp, w, main_sha) = connected_with_automation().await;
+    let (fork, old, run) = fork_waiting(&a, &g, tmp.path(), &w, &main_sha).await;
+    let patched = |why: &'static str| {
+        let g = &g;
+        move || async move { g.mock.calls.lock().iter().any(|(m, p, b)| m == "PATCH" && p.ends_with(&format!("/check-runs/{run}")) && b["output"]["summary"].as_str().is_some_and(|s| s.contains(why))) }
+    };
+    hook(&a, "check_run", "f-reader", &approve_click(&g, run, &fork, &old, "reader"), SECRET).await;
+    until("the check run saying the reader can't", patched("@reader clicked Approve and run, but GitHub says they can't push")).await;
+    // The fork pushes again: the first push's button is a stale head's.
+    git(tmp.path(), &w, &["checkout", "-q", "feature"]);
+    write(&w, "more.txt", "more\n");
+    git(tmp.path(), &w, &["add", "-A"]);
+    git(tmp.path(), &w, &["commit", "-qm", "more"]);
+    git(tmp.path(), &w, &["push", "-q", "origin", "feature"]);
+    let new = git(tmp.path(), &w, &["rev-parse", "feature"]).trim().to_string();
+    let mut pr = g.mock.pulls.lock().get(&8).unwrap().clone();
+    pr["head"]["sha"] = json!(new);
+    g.mock.pulls.lock().insert(8, pr.clone());
+    let head = || async { a.req("GET", &format!("/v1/code/changes/{fork}"), None, Some("admin-secret")).await.1["head"].clone() };
+    let before = head().await;
+    hook(&a, "pull_request", "f-sync", &json!({ "action": "synchronize", "number": 8, "pull_request": pr, "repository": repo_json(&g.mock), "installation": { "id": INSTALLATION } }), SECRET).await;
+    until("the change at the new head", || async { head().await != before }).await;
+    hook(&a, "check_run", "f-stale", &approve_click(&g, run, &fork, &old, "maint"), SECRET).await;
+    until("the check run saying it's not the head", patched("isn't this change's head any more")).await;
+    assert_eq!(approvals(&a).await, Vec::<(String, String)>::new());
+    assert_eq!(a.req("GET", &format!("/v1/code/changes/{fork}"), None, Some("admin-secret")).await.1["run_approved"], false);
+}
+
+/// `@roll preview approve` in a fork's pull request: from someone outside (no answer, nothing
+/// approved), then from a collaborator who can push, whose comment approves the head and is
+/// answered in the conversation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn roll_preview_approve_from_a_collaborator_approves_the_forks_head() {
+    let (a, g, tmp, w, main_sha) = connected_with_automation().await;
+    let (fork, _, _) = fork_waiting(&a, &g, tmp.path(), &w, &main_sha).await;
+    let comment = |id: u64, login: &str, assoc: &str| {
+        let mut issue = issue_json(8, "t", "open", &[]);
+        issue["pull_request"] = json!({ "url": "x" });
+        json!({ "action": "created", "issue": issue, "repository": repo_json(&g.mock), "installation": { "id": INSTALLATION },
+            "comment": { "id": id, "body": "@roll preview approve", "user": { "login": login, "id": id }, "author_association": assoc, "html_url": "https://github.com/acme/app/pull/8#c" } })
+    };
+    hook(&a, "issue_comment", "f-c1", &comment(801, "reader", "CONTRIBUTOR"), SECRET).await;
+    hook(&a, "issue_comment", "f-c2", &comment(802, "maint", "COLLABORATOR"), SECRET).await;
+    let answers = || g.mock.calls.lock().iter().filter(|(m, p, _)| m == "POST" && p == "/repos/acme/app/issues/8/comments").filter_map(|(_, _, b)| b["body"].as_str().map(str::to_string)).collect::<Vec<_>>();
+    let said = || answers().into_iter().filter(|b| b.contains("Approved by") || b.contains("already approved")).collect::<Vec<_>>();
+    until("the answer", || async { !said().is_empty() }).await;
+    let head = a.req("GET", &format!("/v1/code/changes/{fork}"), None, Some("admin-secret")).await.1["head"].as_str().unwrap().to_string();
+    assert_eq!(approvals(&a).await, vec![("github:maint".to_string(), head)], "only the collaborator's");
+    assert_eq!(said().len(), 1, "nothing said to the outsider: {:?}", said());
+    assert!(said()[0].contains("Approved by @maint"), "{:?}", said());
+}
+
 /// The GitHub steps against the mock: a comment (made once however often the step runs), labels,
 /// a commit status, and a pull request opened from a roll change (its head pushed as a branch),
 /// which the change is linked to; only the owner's own connected repos.

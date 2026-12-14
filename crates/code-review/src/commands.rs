@@ -28,6 +28,9 @@ pub enum Command {
     /// `@roll preview …`: something done to the change's preview (`None`: not one it knows, so
     /// the answer lists them).
     Preview(Option<PreviewAction>),
+    /// `@roll preview approve`: the change's head, code from outside the repo (a fork's), runs
+    /// (roll code's `approve-run`), from someone the host vouches can push.
+    ApproveRun,
     Ask(String),
 }
 
@@ -46,7 +49,7 @@ pub enum PreviewAction {
 
 impl PreviewAction {
     /// What each does, for the answer to one it doesn't know.
-    pub const HELP: &'static str = "`@roll preview redeploy` (build and deploy it again), `@roll preview reset` (its data branched again from the parents), `@roll preview wake`, `@roll preview sleep`, `@roll preview keep [hours]` (past its TTL, 24 hours unless said)";
+    pub const HELP: &'static str = "`@roll preview redeploy` (build and deploy it again), `@roll preview reset` (its data branched again from the parents), `@roll preview wake`, `@roll preview sleep`, `@roll preview keep [hours]` (past its TTL, 24 hours unless said), `@roll preview approve` (a fork's head runs, from someone who can push)";
 }
 
 /// The command in a comment, if it mentions `@roll` (not `@rollbar`, not inside code: a code
@@ -117,6 +120,7 @@ fn command(rest: &str) -> Command {
         ["resolve", ..] => Command::Resolve,
         ["explain", ..] => Command::Explain,
         ["fix", ..] => Command::Fix,
+        ["preview", "approve", ..] => Command::ApproveRun,
         ["preview", rest @ ..] => Command::Preview(match rest {
             ["redeploy" | "rebuild" | "refresh", ..] => Some(PreviewAction::Redeploy),
             ["reset", ..] => Some(PreviewAction::Reset),
@@ -148,6 +152,7 @@ mod tests {
     fn preview_commands_name_what_they_do() {
         let p = |b: &str| parse(b);
         assert_eq!(p("@roll preview reset"), Some(Command::Preview(Some(PreviewAction::Reset))));
+        assert_eq!(p("@roll preview approve"), Some(Command::ApproveRun));
         assert_eq!(p("@roll preview rebuild please"), Some(Command::Preview(Some(PreviewAction::Redeploy))));
         assert_eq!(p("@roll preview keep"), Some(Command::Preview(Some(PreviewAction::Keep(24)))));
         assert_eq!(p("@roll preview keep 72h"), Some(Command::Preview(Some(PreviewAction::Keep(72)))));

@@ -1420,6 +1420,21 @@ rotation"), `unopened` how many no key here opens.
   writer approved (`approve-run`, roll code's rule). A new push un-approves it. Its services
   stop, and it waits as `awaiting_approval` with its data branches kept. This also fixes roll
   code's own previews: the container started for a visit now refuses an unapproved head.
+  - **Approved from the host** (GitHub Actions' "Approve and run", Vercel's Authorize). On
+    GitHub a waiting head gets `roll/approve`, a check run with an **Approve and run** button. A
+    click approves exactly that check run's head, through `approve-run`, recorded in the audit
+    log as the person who clicked (`github:<login>`, `via: "github check run"`). It counts only
+    when GitHub's permission API says they can push (admin, maintain or write), as `roll/visual`'s
+    Accept does. A click from anyone else approves nothing and the check run says why; a click on
+    an older push's check run approves nothing and says the pull request moved on: approval is
+    per head. Once approved, the check run says so, and the next push waits again.
+  - `@roll preview approve` in the merge request's conversation (or a thread on its lines) does
+    the same for the change's current head, on every host, through the same path as the other
+    `@roll` commands, and is answered there. It counts only from someone the host vouches can
+    push (hosts.md, "Who counts as inside"); on GitHub that's also an `author_association` of
+    `OWNER`, `MEMBER` or `COLLABORATOR`. Azure DevOps can't say who can push (its permissions
+    are evaluated only for the caller), so there nobody's command counts: approve in roll.
+    `approve-run` itself answers 409 when the change moved to another head since it was read.
 - **Structure-only means structure-only.** `schema` is accepted only for kinds that can do it:
   Postgres, NoSQL, streams, queues and tasks. A `schema` rule for Redis or a bucket is refused.
   A structure-only Postgres branch is emptied offline, before it exists. A throwaway server with
@@ -6754,6 +6769,8 @@ answer's `Server-Timing`, as previews' own proxy does.
 Then a repo without `roll.toml` getting a working preview: roll apps' detector reads its default
 branch and suggests a `[preview]`, "Add this to roll.toml" opens the change that adds it as the
 person, and a preview with no services says so ("A repo without `[preview]`").
+Then a fork approved from GitHub: `roll/approve`'s Approve and run on the head it's on, and
+`@roll preview approve` on every host that says who can push ("Forks").
 
 1. **Build once, start fast**: `[preview] build` runs once per revision and is kept as an image,
    so a start (a wake, a restart, a reset) runs only `run`.
@@ -6761,19 +6778,17 @@ person, and a preview with no services says so ("A repo without `[preview]`").
    `[preview]` stays the one-service shorthand.
 3. **What a failed preview said, kept**: each start's and job's output per head, with a head and
    attempt picker, live seed and release output, and the next retry's time on the sheet.
-4. **Approve a fork from GitHub**: an "Approve and run" button on `roll/preview`'s check run for
-   that head, and `@roll preview approve`.
-5. **Your previews in one place**: `GET /v1/previews?by=me` and a list across projects.
-6. **Told when your push broke its preview**: a per-person `preview_mail`, on by default as
+4. **Your previews in one place**: `GET /v1/previews?by=me` and a list across projects.
+5. **Told when your push broke its preview**: a per-person `preview_mail`, on by default as
    `note_mail` is.
-7. **Seeded once, branched many**: `seed.base`.
-8. **A failed flow's run as a replay**: flows recorded with session replay's recorder, the
+6. **Seeded once, branched many**: `seed.base`.
+7. **A failed flow's run as a replay**: flows recorded with session replay's recorder, the
    recording kept when one fails.
-9. **SQL on a preview's branch**: a query console as the branch's own role, as `reveal`, with an
+8. **SQL on a preview's branch**: a query console as the branch's own role, as `reveal`, with an
    MCP tool.
-10. **Check settings named for what they are**: `github.*`'s check rules move to `checks.*`, the
-    old names kept as an alias.
-11. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+9. **Check settings named for what they are**: `github.*`'s check rules move to `checks.*`, the
+   old names kept as an alias.
+10. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
     left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the

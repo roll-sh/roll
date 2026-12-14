@@ -389,6 +389,9 @@ async fn handle_repo(code: &Arc<Code>, hub: &Hub, r: &RepoRow, link: &Link, even
                 };
             ingest::upsert_issue(code, HostKind::GitHub, r, &issue_draft(hub, &e.issue), by_writer)
         }
+        Event::CheckRun(e) if e.requested_action.as_ref().is_some_and(|a| a.identifier == super::notify::APPROVE_RUN) && e.check_run.name == super::notify::APPROVE => {
+            super::notify::approve_action(code, hub, r, link, e).await
+        }
         Event::CheckRun(e) if e.requested_action.is_some() => super::notify::visual_action(code, hub, r, link, e).await,
         Event::CheckRun(_) | Event::Status(_) | Event::Visibility(_) => Ok(()),
         Event::Ping { .. } | Event::Ignored { .. } | Event::Installation { .. } | Event::InstallationRepositories { .. } => Ok(()),

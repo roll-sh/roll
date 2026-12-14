@@ -1068,11 +1068,23 @@ impl Code {
     pub fn approve_run(&self, r: &RepoRow, caller: &Caller, c: &Change) -> Result<Change> {
         // Letting a fork's code run with the repo's data is the owner's call, not an agent's.
         self.check_manage(caller, r)?;
-        self.db.approve_run(&c.id, &c.head)?;
-        self.db.audit(&r.id, &caller.identity().unwrap_or_default(), "approve_run", &json!({ "change": c.id, "head": c.head }))?;
-        let c = self.change_or_404(&c.id)?;
-        self.emit_change(&c);
-        Ok(c)
+        if !self.approve_run_as(r, c, &c.head, &caller.identity().unwrap_or_default(), "roll")? {
+            return Err(Error::Conflict(format!("change {} moved to another head; approve that one", c.number)));
+        }
+        self.change_or_404(&c.id)
+    }
+
+    /// `actor` (checked by the caller: a manager of the repo in roll, or someone its host vouches
+    /// can push, as `<host>:<login>`) approves running `head`, which they looked at, of `c`; `via`
+    /// is where (`roll`, `github check run`, `<host> comment`), for the audit. `false`, approving
+    /// nothing, when the change moved on to another head.
+    pub(crate) fn approve_run_as(&self, r: &RepoRow, c: &Change, head: &str, actor: &str, via: &str) -> Result<bool> {
+        if !self.db.approve_run(&c.id, head)? {
+            return Ok(false);
+        }
+        self.db.audit(&r.id, actor, "approve_run", &json!({ "change": c.id, "head": head, "via": via }))?;
+        self.emit_change(&self.change_or_404(&c.id)?);
+        Ok(true)
     }
 
     /// `by`: the person closing it, if one is (an API call, a deleted branch's pusher).
