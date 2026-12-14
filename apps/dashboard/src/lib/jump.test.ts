@@ -27,7 +27,7 @@ it("⌘K finds a project's own pages and the shell's actions, and a project's na
 
   expect(hrefs("shop").slice(0, 3)).toEqual(["/dashboard/projects/prj_1", "/dashboard/projects/prj_1/secrets", "/dashboard/redis/db_1"]);
   expect(hrefs("shop logs")).toEqual(["/dashboard/projects/prj_1/logs"]);
-  expect(hrefs("previews")).toEqual(["/dashboard/projects/prj_1/previews"]);
+  expect(hrefs("previews")).toEqual(["/dashboard/previews", "/dashboard/projects/prj_1/previews"]);
   expect(hrefs("settings")).toEqual(["action:agent-settings", "/dashboard/projects/prj_1?settings=general"]);
   expect(hrefs("new")).toEqual(["action:new-project", "/dashboard/access/new", "/dashboard/orgs/new"]);
   expect(hrefs("token")).toEqual(["/dashboard/access/new", "/dashboard/access"]);
