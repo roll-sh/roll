@@ -841,6 +841,17 @@ mod tests {
         let (_, b) = call("POST", "/i/_async_search?keep_on_completion=true&wait_for_completion_timeout=10s", r#"{"query":{"match_all":{}}}"#, "owner").await;
         let (s, b) = call("GET", &format!("/_async_search/status/{}?keep_alive=900ms", field(&b, "id")), "", "owner").await;
         assert!(s == 200 && from_now(&b) <= 900, "{s} {b}");
+        // A time past the clock's range keeps the result (the sum saturates), on the submit, the
+        // status and the get.
+        let (s, b) = call("POST", "/i/_async_search?keep_on_completion=true&wait_for_completion_timeout=10s&keep_alive=106751991167d", r#"{"query":{"match_all":{}}}"#, "owner").await;
+        assert_eq!(s, 200, "{b}");
+        let (kept, far) = (field(&b, "id"), expiry_of(&b));
+        assert!(far > crate::time::now_millis(), "{b}");
+        for uri in [format!("/_async_search/status/{kept}"), format!("/_async_search/{kept}")] {
+            let (s, b) = call("GET", &format!("{uri}?keep_alive=9223372036854775807ms"), "", "owner").await;
+            assert_eq!((s, expiry_of(&b)), (200, i64::MAX), "{uri}: {b}");
+        }
+        assert_eq!(call("GET", &format!("/_async_search/status/{kept}"), "", "owner").await.0, 200);
         // Nobody else's does, whatever they're answered: `monitor`'s 200 (Elasticsearch moves it
         // for both, before it checks who asks), another reader's 404, a refused caller's 403.
         let expiry = field(&call("GET", &statuses[0], "", "owner").await.1, "expiration_time_in_millis");

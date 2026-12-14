@@ -211,7 +211,20 @@ pub fn cluster_grants_as(privilege: &str, action: &str, raw: Raw) -> bool {
     if let Some(n) = CLUSTER.iter().find(|n| n.name == privilege) {
         return named_matches(n, action);
     }
-    privilege.contains(':') && raw_grants(privilege, action, raw)
+    match raw {
+        // Only a cluster action's name: one a role was stored with before the put refused it
+        // (`indices:admin/template`, no slash) grants nothing as a prefix.
+        Raw::Prefix => is_cluster_action(privilege) && raw_grants(privilege, action, raw),
+        Raw::Whole => privilege.contains(':') && raw_grants(privilege, action, raw),
+    }
+}
+
+/// A raw action name Elasticsearch takes as a cluster privilege
+/// (`ClusterPrivilegeResolver.isClusterAction`): `cluster:…` and the two legacy template
+/// families, with their slash (`indices:admin/template` and `indices:admin/template*` are
+/// unknown privileges there).
+fn is_cluster_action(name: &str) -> bool {
+    name.starts_with("cluster:") || name.starts_with("indices:admin/template/") || name.starts_with("indices:admin/index_template/")
 }
 
 /// Whether an index privilege name (or a raw action name, Elasticsearch's way) grants `action`.
@@ -233,13 +246,38 @@ pub fn index_grants_as(privilege: &str, action: &str, raw: Raw) -> bool {
     privilege.contains(':') && raw_grants(privilege, action, raw)
 }
 
-/// What stands for a raw action name `_has_privileges` asks about: there too it is the pattern
-/// `<name>*`, held only when what the caller holds covers all of it (Elasticsearch compares the
-/// automata: `monitor` holds `cluster:monitor/health` and not `indices:admin/template/get`, which
-/// it grants as that one action). So the name is probed with a character no action name has
-/// after it. `None` for a named privilege.
-fn asked_raw(privilege: &str) -> Option<String> {
-    privilege.contains(':').then(|| format!("{privilege}\u{1}"))
+/// A raw action name `_has_privileges` asks about: there too it is the pattern `<name>*`, held
+/// only when what the caller holds covers all of it (Elasticsearch compares the automata).
+/// `monitor` holds `cluster:monitor/health` and not `indices:admin/template/get`, which it grants
+/// as that one action; `manage` holds `cluster:monitor/` and not `cluster:`, `cluster:a` or
+/// `cluster:admin/xpack/securit`, part of which it excludes.
+struct AskedRaw<'a> {
+    name: &'a str,
+    /// The name followed by a character no action name has: a pattern matches it only by
+    /// covering whatever follows the name.
+    probe: String,
+}
+
+impl<'a> AskedRaw<'a> {
+    /// `None` for a named privilege.
+    fn of(privilege: &'a str) -> Option<AskedRaw<'a>> {
+        privilege.contains(':').then(|| AskedRaw { name: privilege, probe: format!("{privilege}\u{1}") })
+    }
+
+    /// Whether held privilege `p` (a name of `table`, or a raw name) covers all of it: `p`
+    /// grants the probe (`grants`: the table's matcher), and none of a named privilege's
+    /// exclusions (`!pattern`) takes an action out of the prefix.
+    fn held_by(&self, table: &[Named], p: &str, grants: impl Fn(&str, &str) -> bool) -> bool {
+        let excluded = |n: &Named| n.patterns.iter().filter_map(|x| x.strip_prefix('!')).any(|ex| self.overlaps(ex));
+        grants(p, &self.probe) && !table.iter().find(|n| n.name == p).is_some_and(excluded)
+    }
+
+    /// Whether exclusion `ex` matches some action under the prefix: its text up to its first `*`
+    /// starts with the name, or it has a `*` and the name starts with that text.
+    fn overlaps(&self, ex: &str) -> bool {
+        let head = ex.split('*').next().unwrap_or(ex);
+        head.starts_with(self.name) || (ex.contains('*') && self.name.starts_with(head))
+    }
 }
 
 /// The named privileges that grant an action, narrowest first ("this action is granted by").
@@ -286,7 +324,7 @@ pub const SUB_ACTIONS: &[&str] = &[
 const INDEX_ERROR_ORDER: &str = "all,auto_configure,create,create_dataset,create_doc,create_index,create_view,cross_cluster_replication,cross_cluster_replication_internal,delete,delete_dataset,delete_index,delete_view,index,maintenance,manage,manage_data_stream_lifecycle,manage_dataset,manage_failure_store,manage_follow_index,manage_ilm,manage_leader_index,manage_view,monitor,none,read,read_cross_cluster,read_dataset_metadata,read_failure_store,read_view_metadata,view_index_metadata,write";
 
 pub fn is_cluster_privilege(p: &str) -> bool {
-    CLUSTER.iter().any(|n| n.name == p) || CLUSTER_EXTRA.contains(&p) || p.starts_with("cluster:") || p.starts_with("indices:admin/template") || p.starts_with("indices:admin/index_template")
+    CLUSTER.iter().any(|n| n.name == p) || CLUSTER_EXTRA.contains(&p) || is_cluster_action(p)
 }
 
 pub fn is_index_privilege(p: &str) -> bool {
@@ -708,19 +746,18 @@ impl Permission {
 
     /// Whether the role holds an index privilege on `index`: a named one (directly, through
     /// `all`, or through a privilege granting every action of it) or a raw action name
-    /// ([`asked_raw`]).
+    /// ([`AskedRaw`]).
     pub fn has_index_privilege(&self, privilege: &str, index: &str) -> bool {
-        let asked = asked_raw(privilege);
+        let asked = AskedRaw::of(privilege);
         self.indices.iter().any(|g| {
-            grant_names(g, index)
-                && g.privileges.iter().any(|p| p == privilege || p == "all" || asked.as_deref().is_some_and(|a| index_grants_as(p, a, g.raw)) || implies_index(p, privilege, g.raw))
+            grant_names(g, index) && g.privileges.iter().any(|p| p == privilege || p == "all" || asked.as_ref().is_some_and(|a| a.held_by(INDEX, p, |p, probe| index_grants_as(p, probe, g.raw))) || implies_index(p, privilege, g.raw))
         })
     }
 
-    /// Whether the role holds a cluster privilege (by name or raw action name, [`asked_raw`]).
+    /// Whether the role holds a cluster privilege (by name or raw action name, [`AskedRaw`]).
     pub fn has_cluster_privilege(&self, privilege: &str) -> bool {
-        let asked = asked_raw(privilege);
-        self.cluster.iter().any(|c| c == privilege || c == "all" || asked.as_deref().is_some_and(|a| cluster_grants_as(c, a, self.raw)) || implies_cluster(c, privilege, self.raw))
+        let asked = AskedRaw::of(privilege);
+        self.cluster.iter().any(|c| c == privilege || c == "all" || asked.as_ref().is_some_and(|a| a.held_by(CLUSTER, c, |c, probe| cluster_grants_as(c, probe, self.raw))) || implies_cluster(c, privilege, self.raw))
     }
 }
 
@@ -837,6 +874,11 @@ mod tests {
         assert!(index_grants("indices:data/read/search", "indices:data/read/search/template") && !index_grants("indices:data/read/ge", "indices:data/read/mget"));
         // A named privilege is its patterns, no more.
         assert!(!cluster_grants("read_ilm", "cluster:admin/ilm/get_x") && !index_grants("delete_index", "indices:admin/delete_x"));
+        // A cluster privilege's raw name is a cluster action's: a role stored with a legacy
+        // template family's name without its slash (the put refuses it now) grants nothing by it.
+        assert!(cluster_grants("indices:admin/template/ge", "indices:admin/template/get"));
+        assert!(!cluster_grants("indices:admin/template", "indices:admin/template/get") && !cluster_grants("indices:admin/template*", "indices:admin/template/get"));
+        assert!(!cluster_grants("indices:data/read/sear", "indices:data/read/search"));
         // OpenSearch's are whole names.
         let os = Permission::of_opensearch(&obj! { "cluster" => crate::arr!["cluster:monitor/heal", "cluster:monitor/stat*"], "indices" => crate::arr![obj! { "names" => "i", "privileges" => crate::arr!["indices:data/read/search"] }] });
         assert!(!os.allows_cluster("cluster:monitor/health") && os.allows_cluster("cluster:monitor/stats"));
@@ -858,6 +900,16 @@ mod tests {
             ("PUT", "/_security/role/cheal", r#"{"cluster":["cluster:monitor/heal"]}"#),
             ("PUT", "/_security/role/isear", r#"{"indices":[{"names":["i"],"privileges":["indices:data/read/sear"]}]}"#),
             ("PUT", "/_security/role/keyer", r#"{"cluster":["manage_own_api_key","monitor"],"indices":[{"names":["i"],"privileges":["read","create_doc"]}]}"#),
+            ("PUT", "/_security/role/rawowner", r#"{"cluster":["manage_own_api_key","cluster:monitor/heal"],"indices":[{"names":["i"],"privileges":["indices:data/read/sear"]}]}"#),
+            ("PUT", "/_security/role/ctpl", r#"{"cluster":["indices:admin/template/ge"]}"#),
+            ("PUT", "/_security/role/mg", r#"{"cluster":["manage"]}"#),
+            ("PUT", "/_security/role/ms", r#"{"cluster":["manage_security"]}"#),
+            ("PUT", "/_security/role/mc", r#"{"cluster":["manage_connector"]}"#),
+            ("PUT", "/_security/user/rawowner", r#"{"password":"pw123456","roles":["rawowner"]}"#),
+            ("PUT", "/_security/user/ctpl", r#"{"password":"pw123456","roles":["ctpl"]}"#),
+            ("PUT", "/_security/user/mg", r#"{"password":"pw123456","roles":["mg"]}"#),
+            ("PUT", "/_security/user/ms", r#"{"password":"pw123456","roles":["ms"]}"#),
+            ("PUT", "/_security/user/mc", r#"{"password":"pw123456","roles":["mc"]}"#),
             ("PUT", "/_security/user/cheal", r#"{"password":"pw123456","roles":["cheal"]}"#),
             ("PUT", "/_security/user/isear", r#"{"password":"pw123456","roles":["isear"]}"#),
             ("PUT", "/_security/user/keyer", r#"{"password":"pw123456","roles":["keyer"]}"#),
@@ -868,7 +920,22 @@ mod tests {
         let (s, b) = call("POST", "/_security/api_key", r#"{"name":"k","role_descriptors":{"r":{"cluster":["cluster:monitor/heal"],"indices":[{"names":["i"],"privileges":["indices:data/read/sear"]}]}}}"#, "keyer").await;
         assert_eq!(s, 200, "{b}");
         let key = format!("ApiKey {}", crate::json::parse(b.as_bytes()).unwrap().unwrap().get("encoded").and_then(Value::as_str).unwrap());
+        // The prefixes on the owner's side, its key asking for more: what both allow, no more.
+        let (s, b) = call("POST", "/_security/api_key", r#"{"name":"wide","role_descriptors":{"r":{"cluster":["monitor"],"indices":[{"names":["i"],"privileges":["read"]}]}}}"#, "rawowner").await;
+        assert_eq!(s, 200, "{b}");
+        let wide = format!("ApiKey {}", crate::json::parse(b.as_bytes()).unwrap().unwrap().get("encoded").and_then(Value::as_str).unwrap());
+        // A legacy template family's name needs its slash, as a cluster privilege.
+        for name in ["indices:admin/template", "indices:admin/template*", "indices:admin/index_template", "indices:admin/templates/x"] {
+            let (s, b) = call("PUT", "/_security/role/noslash", &format!(r#"{{"cluster":["{name}"]}}"#), "").await;
+            assert!(s == 400 && b.contains(&format!("unknown cluster privilege [{name}]")), "{name}: {s} {b}");
+        }
         for (who, m, uri, body, want) in [
+            (wide.as_str(), "GET", "/_cluster/health", "", 200),
+            (wide.as_str(), "GET", "/_cluster/stats", "", 403),
+            (wide.as_str(), "POST", "/i/_search", r#"{"size":0}"#, 200),
+            (wide.as_str(), "GET", "/i/_doc/1", "", 403),
+            ("ctpl", "GET", "/_template/nope", "", 404),
+            ("ctpl", "PUT", "/_template/t", r#"{"index_patterns":["zz-*"]}"#, 403),
             ("cheal", "GET", "/_cluster/health", "", 200),
             ("cheal", "GET", "/_cluster/stats", "", 403),
             ("isear", "POST", "/i/_search", r#"{"size":0}"#, 200),
@@ -901,6 +968,14 @@ mod tests {
         assert_eq!(has("isear", asked, "index").await, "indices:data/read/sear indices:data/read/search indices:data/read/search/template");
         let asked = r#"{"index":[{"names":["i"],"privileges":["indices:data/rea","indices:data/read/sear","indices:data/write/index","indices:data/write/index[x","indices:data/write/bulk","indices:data/write/bul"]}]}"#;
         assert_eq!(has("keyer", asked, "index").await, "indices:data/read/sear indices:data/write/bulk indices:data/write/index[x");
+        // A prefix a named privilege excludes part of isn't held: `manage` leaves out the
+        // security actions, so nothing that reaches them (`cluster:`, `cluster:a`, …).
+        let asked = r#"{"cluster":["cluster:","cluster:a","cluster:admin/xpack/","cluster:admin/xpack/securit","cluster:admin/xpack/security","cluster:admin/xpack/security/user/put","cluster:admin/xpack/securitx","cluster:admin/xpack/ml/","cluster:monitor/","cluster:admin/settings/update","indices:admin/template/","indices:admin/template/get"]}"#;
+        assert_eq!(has("mg", asked, "cluster").await, "cluster:admin/settings/update cluster:admin/xpack/ml/ cluster:admin/xpack/securitx cluster:monitor/ indices:admin/template/ indices:admin/template/get");
+        let asked = r#"{"cluster":["cluster:admin/xpack/security/","cluster:admin/xpack/security/d","cluster:admin/xpack/security/delegate_pki","cluster:admin/xpack/security/delegate_pkix","cluster:admin/xpack/security/user/","cluster:admin/xpack/security/api_key/get"]}"#;
+        assert_eq!(has("ms", asked, "cluster").await, "cluster:admin/xpack/security/api_key/get cluster:admin/xpack/security/delegate_pkix cluster:admin/xpack/security/user/");
+        let asked = r#"{"cluster":["cluster:admin/xpack/connector/","cluster:admin/xpack/connector/secret/","cluster:admin/xpack/connector/secret/get","cluster:admin/xpack/connector/s","cluster:admin/xpack/connector/get","cluster:admin/xpack/connector/sync_job/"]}"#;
+        assert_eq!(has("mc", asked, "cluster").await, "cluster:admin/xpack/connector/get cluster:admin/xpack/connector/sync_job/");
     }
 
     /// Watch records are reached by a grant that names them (a role of the user's, Elasticsearch's

@@ -1272,7 +1272,7 @@ pub async fn query(ctx: &Ctx<'_>) -> EsResult<Reply> {
         if let Some(c) = &cursor {
             m.insert("cursor".into(), c.clone().into());
         }
-        ctx.cluster.xpack.results.put(id.clone(), Entry { kind: Kind::Sql, response: Value::Obj(m), start_ms: ctx.now_ms, expiration_ms: ctx.now_ms + keep, bytes: 0, extra: Value::Null, owner: crate::xpack::async_results::owner(ctx) }, ctx.now_ms)?;
+        ctx.cluster.xpack.results.put(id.clone(), Entry { kind: Kind::Sql, response: Value::Obj(m), start_ms: ctx.now_ms, expiration_ms: ctx.now_ms.saturating_add(keep), bytes: 0, extra: Value::Null, owner: crate::xpack::async_results::owner(ctx) }, ctx.now_ms)?;
         let mut head = Map::new();
         head.insert("id".into(), id.into());
         head.insert("is_partial".into(), false.into());

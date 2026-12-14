@@ -1856,11 +1856,18 @@ Checked against Elasticsearch 9.5.5 (captures in
   actions alike: `cluster:monitor/async_search/stat` grants `…/status`, `cluster:monitor/heal`
   grants `_cluster/health` and not `_cluster/stats`, `indices:data/read/search` grants
   `indices:data/read/search/template` too, and `indices:data/read/ge` a get and not an `_mget`.
-  A named privilege is its own patterns and no more. `_has_privileges` asked about a raw name
+  A named privilege is its own patterns and no more. A cluster privilege's raw name is
+  `cluster:…`, `indices:admin/template/…` or `indices:admin/index_template/…`, as on
+  Elasticsearch: a template family's name without its slash (`indices:admin/template`,
+  `indices:admin/template*`) is refused as an unknown privilege, and a role stored with one
+  before that grants nothing by it. `_has_privileges` asked about a raw name
   answers the same way: the name stands for that prefix and is held when all of it is, so a
-  holder of `…/async_search/stat` has `…/status` and `…/statusx` and not `…/sta`, and `monitor`
+  holder of `…/async_search/stat` has `…/status` and `…/statusx` and not `…/sta`, `monitor`
   has `cluster:monitor/health` and not `indices:admin/template/get` (which it grants as that one
-  action). An OpenSearch-flavor role's action patterns match whole names, as OpenSearch
+  action), and `manage`, which leaves out the security actions, has `cluster:monitor/` and
+  `cluster:admin/xpack/securitx` and not `cluster:`, `cluster:a` or
+  `cluster:admin/xpack/securit` (`manage_security` and `manage_connector` likewise around what
+  they exclude). An OpenSearch-flavor role's action patterns match whole names, as OpenSearch
   Security's do. Differences left: Elasticsearch lowercases a privilege name before it resolves
   it (`CLUSTER:MONITOR/HEAL`, `MONITOR`), which roll refuses as unknown, and reads `?` (one
   character) and `\` (an escape) in a raw name, which roll matches as written.
@@ -1889,7 +1896,10 @@ Checked against Elasticsearch 9.5.5 (captures in
   opener's result to end that long from now, sooner as well as later, as on Elasticsearch: any
   time over 0 ms (a second at least is the submit's rule; `0`, `-1` and a time under a
   millisecond leave it), 400 for one that doesn't parse, and the answer shows the new expiry. A
-  result past its expiry is gone (404). A difference that's stricter, and safe: Elasticsearch
+  result past its expiry is gone (404). A `keep_alive` past the clock's range (`106751991167d`)
+  keeps the result until it's deleted, on a submit too (SQL's, EQL's and ES|QL's as well);
+  Elasticsearch's sum wraps, so there the result is gone at once and a submit answers a negative
+  expiry. A difference that's stricter, and safe: Elasticsearch
   applies it before it checks who asks, so there any caller let in (index `read` somewhere is
   enough, and `monitor`) moves the expiry of somebody else's async search, to a millisecond
   from now too, while a reader is answered 404. On roll nobody's `keep_alive` but the opener's

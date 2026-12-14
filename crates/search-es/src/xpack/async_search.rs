@@ -68,6 +68,9 @@ pub async fn submit(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let uri = path + &forwarded_query(ctx, ASYNC_PARAMS);
     let body = ctx.body()?;
     let start = ctx.now_ms;
+    // Saturating: a `keep_alive` past the clock's range (`106751991167d`) keeps the result,
+    // where the plain sum would wrap to a time long past.
+    let expires = start.saturating_add(keep_alive);
     // As the submitter, a superuser too: a point in time the body names is bound to its opener.
     let (result, failed) = crate::search::noting_failed_shards(internal::as_caller(internal::Caller::client(ctx), internal::call(ctx.cluster, "POST", &uri, body.as_ref()))).await;
     let id = async_results::async_id(&ctx.cluster.node.id);
@@ -79,7 +82,7 @@ pub async fn submit(ctx: &Ctx<'_>) -> EsResult<Reply> {
             m.insert("is_partial".into(), false.into());
             m.insert("is_running".into(), false.into());
             m.insert("start_time_in_millis".into(), start.into());
-            m.insert("expiration_time_in_millis".into(), (start + keep_alive).into());
+            m.insert("expiration_time_in_millis".into(), expires.into());
             m.insert("completion_time_in_millis".into(), (start + took).into());
             m.insert("response".into(), resp);
             status = 200;
@@ -89,7 +92,7 @@ pub async fn submit(ctx: &Ctx<'_>) -> EsResult<Reply> {
             m.insert("is_partial".into(), true.into());
             m.insert("is_running".into(), false.into());
             m.insert("start_time_in_millis".into(), start.into());
-            m.insert("expiration_time_in_millis".into(), (start + keep_alive).into());
+            m.insert("expiration_time_in_millis".into(), expires.into());
             // A search that failed once its shards were known: when it ended, and the response
             // Elasticsearch had by then, which the status reads its shard counts from. One that
             // failed before that (a missing index) has neither, there too.
@@ -120,7 +123,7 @@ pub async fn submit(ctx: &Ctx<'_>) -> EsResult<Reply> {
                 kind: Kind::Search,
                 response: stored,
                 start_ms: start,
-                expiration_ms: start + keep_alive,
+                expiration_ms: expires,
                 bytes: 0,
                 extra: Value::from(status as i64),
                 owner: async_results::owner(ctx),
@@ -164,7 +167,7 @@ fn failed_response(took: i64, shards: crate::search::FailedShards, e: &EsError) 
 /// this only with a result [`async_results::opened_by_caller`].
 fn move_expiry(ctx: &Ctx, id: &str, e: &mut Entry, keep_alive: i64) {
     if keep_alive > 0 {
-        e.expiration_ms = ctx.now_ms + keep_alive;
+        e.expiration_ms = ctx.now_ms.saturating_add(keep_alive);
         ctx.cluster.xpack.results.set_expiry(id, e.expiration_ms);
     }
 }
