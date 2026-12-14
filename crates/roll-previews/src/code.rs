@@ -424,7 +424,20 @@ impl CodeSource {
     }
 }
 
-/// The service a `[preview]` section describes, named after the repo unless it says.
+/// `watch` pattern `p` of a service in `dir`, made relative to the repo's root: `/x` and `a/b`
+/// are anchored at `dir`, a bare name (`*.ts`, gitignore's "at any depth") at any depth under it.
+fn watch_in(dir: &str, p: &str) -> String {
+    if p.starts_with('/') {
+        format!("/{dir}{p}")
+    } else if p.trim_end_matches('/').contains('/') {
+        format!("/{dir}/{p}")
+    } else {
+        format!("/{dir}/**/{p}")
+    }
+}
+
+/// The service a `[preview]` section (or one of `[[preview.services]]`) describes, named after
+/// the repo unless it says.
 pub fn service_of(repo: &str, p: &PreviewSpec) -> ServiceSpec {
     let name = p.name.clone().unwrap_or_else(|| {
         let n = crate::label_part(repo.rsplit('/').next().unwrap_or(repo), 20);
@@ -432,6 +445,7 @@ pub fn service_of(repo: &str, p: &PreviewSpec) -> ServiceSpec {
     });
     ServiceSpec {
         name,
+        dir: p.dir.clone(),
         image: p.image.clone(),
         build: p.build.clone(),
         run: p.run.clone(),
@@ -444,7 +458,10 @@ pub fn service_of(repo: &str, p: &PreviewSpec) -> ServiceSpec {
         states: p.states.clone(),
         pages: p.pages.clone(),
         hide: p.hide.clone(),
-        watch: p.watch.clone(),
+        watch: match &p.dir {
+            Some(dir) => p.watch.iter().map(|w| watch_in(dir, w)).collect(),
+            None => p.watch.clone(),
+        },
     }
 }
 
@@ -516,8 +533,8 @@ impl Source for CodeSource {
         let specs = {
             let tree = self.code.checkout(&r.id, &cs).await?;
             match RollToml::load(tree.path()).map_err(anyhow::Error::msg)? {
-                Some(RollToml { preview: Some(p), .. }) => vec![service_of(repo, &p)],
-                _ => Vec::new(),
+                Some(t) => t.preview_services().into_iter().map(|p| service_of(repo, p)).collect(),
+                None => Vec::new(),
             }
         };
         let mut cache = self.specs.lock();
@@ -763,11 +780,16 @@ impl Source for CodeSource {
 
 #[async_trait]
 impl Trees for CodeSource {
-    async fn prepare(&self, iso: &dyn Isolation, job: &Job, repo: &str, revision: &str) -> anyhow::Result<()> {
+    async fn prepare(&self, iso: &dyn Isolation, job: &Job, repo: &str, revision: &str, dir: Option<&str>) -> anyhow::Result<()> {
         let r = self.repo(repo)?;
         let cs = self.code.store.resolve_or_404(&r.id, revision)?;
         // A pooled work tree, leased only while the container's copy is made.
         let tree = self.code.checkout(&r.id, &cs).await?;
+        // The service's folder, a real one of this tree (a pushed tree is hostile: no link out
+        // of it), before anything is copied.
+        if let Some(d) = dir {
+            code_preview::config::dir_in(tree.path(), d).map_err(anyhow::Error::msg)?;
+        }
         iso.prepare(job, tree.path()).await
     }
 
