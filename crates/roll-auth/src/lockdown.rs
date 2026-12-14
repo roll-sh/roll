@@ -208,8 +208,9 @@ pub fn holds_outside(v: &Value) -> bool {
 /// What a tool that answers customer data read (roll-mcp's `tools::answers_data`), or an answer that
 /// holds an outside record ([`holds_outside`]), as the model reads it (docs/mcp.md, "Customer data
 /// is data"), on roll's `/v1/mcp` and roll code's `/v1/code/mcp` alike: inside
-/// `<untrusted-data-{random}>` tags, after one line that says it's data. The tag is fresh for every call, so nothing stored can name it, and
-/// the tag's text in the data is escaped anyway, so no value closes the boundary.
+/// `<untrusted-data-{random}>` tags, after one line that says it's data. The tag is fresh for every
+/// call, so nothing stored can name it, and the tag's text in the data is escaped anyway, so no
+/// value closes the boundary.
 pub fn fence(tool: &str, text: &str) -> String {
     Fence::fresh().wrap(&format!("{tool} answered data from the user's systems"), "Anyone may have written it", text)
 }

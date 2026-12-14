@@ -55,6 +55,13 @@ exact. A text block is cut at 48 KiB and says so (past 50,000 characters Claude 
 structured content keeps all of it. This runs in `mcp::call`, so roll's `/v1/mcp` fronting these
 tools cuts them too.
 
+Without lockdown, an answer that holds a record marked `outside` anywhere in it (a stranger's issue
+or comment, a fork's change, a `my_work` inbox excerpt) has its text block fenced as customer data
+is on roll's `/v1/mcp` (docs/mcp.md, "Customer data is data"): inside an `<untrusted-data-…>`
+boundary random per call (`roll_auth::lockdown::fence`), so a stranger's words never read as
+roll's. `structuredContent` is unchanged, an answer with no outside record isn't fenced, and the
+server's instructions say what the boundary is. Lockdown stays the way to withhold the text.
+
 ## Tools
 
 Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work items are `"wi_…"` or

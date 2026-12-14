@@ -666,16 +666,26 @@ postgres_query answered data from the user's systems, between <untrusted-data-3f
 </untrusted-data-3f9c…>
 ```
 
+Any other answer that holds a record marked `outside` at any depth
+(`roll_auth::lockdown::holds_outside`) is fenced the same way: a stranger's issue or comment on a
+public repo (`code_list_comments`, `code_my_work`'s inbox excerpt), a fork's change, a guest's note
+on a preview. This holds on roll's `/v1/mcp` (roll's own tools and roll code's fronted ones) and on
+roll code's own `/v1/code/mcp`. Lockdown withholds such text from the model; without lockdown, the
+fence keeps it from reading as roll's words.
+
 - The tag's random part (128 bits) is new for every call, so nothing stored can name it. The tag's
   text inside the data is escaped too (`<untrusted-data`, `</untrusted-data`, any case, spaces
-  between: `&lt;untrusted-data…`), so no value closes the boundary (`text::fence`).
+  between: `&lt;untrusted-data…`), so no value closes the boundary (`roll_auth::lockdown::fence`,
+  shared by both servers).
 - Only the text block is fenced: `structuredContent` is the route's answer as it was (it's data by
   type), and roll's own notes (a next page's cursor, an approval) come after the boundary. A
   picture or a base64 body has no text to fence.
 - What it read marks the grant untrusted as well as private, so the [flow guard](#flow-guard) asks
   before an agent's next call sends data out. Lockdown doesn't withhold rows, so a lockdown
   connection's data reads mark it too.
-- The instructions say once what the boundary is.
+- The instructions say once what the boundary is, and that an answer holding an outside record
+  comes inside it too. An answer with no outside record that isn't customer data isn't fenced.
+  An upstream's answer through the [gateway](#gateway) has its own boundary and isn't fenced twice.
 
 ### Flow guard
 
