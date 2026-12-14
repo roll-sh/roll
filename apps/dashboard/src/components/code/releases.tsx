@@ -3,7 +3,7 @@ import { useRef, useState } from "react";
 import { DownloadLink } from "@/components/code/download-link";
 import { Markdown } from "@/components/code/markdown";
 import { Link } from "@/components/link";
-import { releaseHref, treeHref } from "@/components/repo/paths";
+import { compareHref, releaseHref, treeHref } from "@/components/repo/paths";
 import { btn, Confirm, CopyButton, ErrorNote, input, primary, useCopy } from "@/components/ui";
 import type { NewRelease, Release } from "@/lib/code-api";
 import { releasesApi } from "@/lib/releases-api";
@@ -34,6 +34,7 @@ export function ReleaseCard({
   now,
   writer,
   linked,
+  since = null,
   onChanged,
 }: {
   repo: string;
@@ -43,6 +44,8 @@ export function ReleaseCard({
   now: number;
   writer: boolean;
   linked: boolean;
+  /** The release before it: a link to what changed since (GitHub's "changes since"). */
+  since?: string | null;
   onChanged: (r: Release | null) => void;
 }) {
   const [mode, setMode] = useState<"view" | "edit" | "delete">("view");
@@ -164,6 +167,11 @@ export function ReleaseCard({
             )}{" "}
             {ago(when, now)}
           </span>
+          {since && !r.draft && r.changeset && (
+            <Link href={compareHref(repo, since, r.tag)} rel="nofollow" className="text-[12.5px] hover:text-fg">
+              Changes since {since}
+            </Link>
+          )}
         </p>
       </header>
       {mode === "delete" && (

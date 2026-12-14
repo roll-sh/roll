@@ -203,7 +203,7 @@ async fn where_histories_meet() {
     let b3 = commit(&store, REPO, Some(b2), "b3", vec![write("b", "3\n")]).await;
 
     let m = store.meet(REPO, &m3, &b3, 100, 1000).unwrap();
-    assert_eq!((m.base, m.too_far, m.own), (Some(m2), false, 3));
+    assert_eq!((m.base, m.too_far, m.own, m.theirs), (Some(m2), false, 3, 1), "main has m3 the branch lacks");
     assert_eq!([b3, b2, b1].map(|id| m.a_has(&id)), [Some(false); 3], "the branch's own");
     assert_eq!(m.a_has(&m2), Some(true));
     assert_eq!(store.meet(REPO, &b3, &m3, 100, 1000).unwrap().base, Some(m2), "either way round");

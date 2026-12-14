@@ -1,7 +1,7 @@
 /**
  * A cluster's metrics outside roll (the Performance tab): the Prometheus scrape target to copy,
  * and the push over OTLP (`/v1/search/clusters/{id}/export`, crates/search-control/src/exports.rs)
- * to up to `max_targets` collectors, each with its status, each stream's state, a test send, a
+ * to up to `max_targets` collectors, each with its encoding (OTLP's JSON or protobuf), its status, each stream's state, a test send, a
  * skip of a batch the collector refuses and removal. Header values are write-only: the API answers their names, and a value typed here
  * replaces the one it has. docs/search/guides/metrics-prometheus-datadog.md is the guide.
  */
@@ -10,11 +10,13 @@ import { ExternalLink, Pencil, Plus, Send, Share2, SkipForward, Trash2, X } from
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
   DEFAULT_EXPORT_TARGET,
+  EXPORT_ENCODINGS,
   EXPORT_STREAMS,
   exactStreamsError,
   exportTargetNameError,
   formatCount,
   searchApi,
+  type ExportEncoding,
   type ExportStream,
   type SearchCluster,
   type SearchExport,
@@ -29,6 +31,7 @@ import { btn, Connecting, CopyButton, danger, input, primary, useCopy } from "..
 const GUIDE = "https://github.com/roll-sh/roll/blob/main/docs/search/guides/metrics-prometheus-datadog.md";
 
 const STREAM_LABEL: Record<ExportStream, string> = { metrics: "Metrics", slowlog: "Slow log", audit: "Audit log" };
+const ENCODING_LABEL: Record<ExportEncoding, string> = { json: "JSON", protobuf: "Protobuf" };
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -259,6 +262,7 @@ function Target({
             {ex.url}
           </code>
           {ex.exact && <span className="text-subtle">as is</span>}
+          {ex.encoding === "protobuf" && <span className="text-subtle">protobuf</span>}
           <span className="text-subtle">{ex.headers.length ? `headers ${ex.headers.join(", ")} (values hidden)` : "no headers"}</span>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -346,6 +350,9 @@ function ExportForm({ current, taken, busy, onSave, onCancel }: { current: Searc
   const [url, setUrl] = useState(current?.url ?? "");
   const [exact, setExact] = useState(current?.exact ?? false);
   const [streams, setStreams] = useState<ExportStream[]>(current ? EXPORT_STREAMS.filter((s) => current.streams[s]) : [...EXPORT_STREAMS]);
+  // What the target has: JSON for a new one, and for one a rolld from before encodings answers.
+  const had: ExportEncoding = current?.encoding ?? "json";
+  const [encoding, setEncoding] = useState<ExportEncoding>(had);
   const [replace, setReplace] = useState(!current);
   const [rows, setRows] = useState<Row[]>(current?.headers.length ? current.headers.map((name) => ({ name, value: "" })) : [{ name: "", value: "" }]);
   const [err, setErr] = useState<string | null>(null);
@@ -369,6 +376,8 @@ function ExportForm({ current, taken, busy, onSave, onCancel }: { current: Searc
     setErr(null);
     // Always said: a change that leaves it out keeps the target's.
     const body: SearchExportBody = { url: url.trim(), exact, streams };
+    // Said only when it changes: left out, a target keeps its own and a new one sends JSON.
+    if (encoding !== had) body.encoding = encoding;
     if (replace) body.headers = Object.fromEntries(filled.map((r) => [r.name.trim(), r.value]));
     onSave(current?.name ?? target, body);
   };
@@ -410,6 +419,19 @@ function ExportForm({ current, taken, busy, onSave, onCancel }: { current: Searc
           ))}
         </div>
         <p className="text-[12px] text-subtle">A stream turned on starts from now. Leave Metrics off if you already scrape this cluster: both count the same requests.</p>
+      </fieldset>
+
+      <fieldset className="space-y-1">
+        <legend className="text-[12px] text-muted">Encoding</legend>
+        <div className="flex flex-wrap gap-x-4 gap-y-1 text-[13px]">
+          {EXPORT_ENCODINGS.map((e) => (
+            <label key={e} className="inline-flex items-center gap-1.5">
+              <input type="radio" name="export-encoding" className="accent-accent" checked={encoding === e} onChange={() => setEncoding(e)} />
+              {ENCODING_LABEL[e]}
+            </label>
+          ))}
+        </div>
+        <p className="text-[12px] text-subtle">OTLP/HTTP JSON suits most collectors. Pick Protobuf for an intake that takes only that, such as Datadog&apos;s logs intake.</p>
       </fieldset>
 
       <div className="space-y-1.5">

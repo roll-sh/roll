@@ -518,6 +518,8 @@ export interface Compare {
   merge_base: string | null;
   /** Why there's no merge base: no shared history, or too far apart for the walk to find it. */
   merge_base_missing: "unrelated" | "too_far" | null;
+  /** Base's changesets head lacks: 0 when base is on head's line; null past the walk. */
+  behind: number | null;
   /** More changesets than the answer lists (250). */
   changesets_truncated: boolean;
   /** Every file that differs; `files` holds the first 1,000. */
@@ -2142,6 +2144,8 @@ export function createCodeApi(
     tree: (repo: string, rev: string, path = "") => call<Tree>("GET", `${rp(repo)}/tree/${enc(rev)}/${filePath(path)}`),
     /** Raw file bytes; fetch it directly or link to it. */
     blobUrl: (repo: string, rev: string, path: string) => `${base}${rp(repo)}/blob/${enc(rev)}/${filePath(path)}`,
+    /** A compare's unified diffs as one text file (`?format=diff`). */
+    compareDiffUrl: (repo: string, from: string, to: string) => `${base}${rp(repo)}/compare/${enc(from)}...${enc(to)}?format=diff`,
     /** Raw file and the changeset it was read at (`X-Roll-Changeset`); null when missing. */
     blob: async (repo: string, rev: string, path: string) => {
       const res = await request("GET", `${rp(repo)}/blob/${enc(rev)}/${filePath(path)}`);

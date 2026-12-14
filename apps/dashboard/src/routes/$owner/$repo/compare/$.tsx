@@ -1,12 +1,12 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { ArrowLeftRight, GitCommitHorizontal } from "lucide-react";
+import { ArrowLeftRight, FileDown, GitCommitHorizontal, GitPullRequest } from "lucide-react";
 import { useEffect, useState } from "react";
 import { DiffViewer } from "@/components/code/diff";
 import { Link } from "@/components/link";
-import { changesetHref, compareHref } from "@/components/repo/paths";
+import { changeHref, changesetHref, compareHref } from "@/components/repo/paths";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { btn, input } from "@/components/ui";
-import { codeApi } from "@/lib/code-api";
+import { codeApi, type Change } from "@/lib/code-api";
 import { repoHead } from "@/lib/code-meta";
 import { firstLine, shortId } from "@/lib/code-names";
 import { ago } from "@/lib/time";
@@ -51,6 +51,20 @@ function ComparePage() {
       live = false;
     };
   }, [repo]);
+  // The head branch's open change, where it has one (pushing a branch opens one).
+  const [change, setChange] = useState<Change | null>(null);
+  useEffect(() => {
+    setChange(null);
+    if (!asked || !cmp) return;
+    let live = true;
+    codeApi.changes(repo, "open,queued,conflict").then(
+      (cs) => live && setChange(cs.find((c) => c.branch === head) ?? null),
+      () => {},
+    );
+    return () => {
+      live = false;
+    };
+  }, [repo, head, asked, cmp]);
   const go = (b: string, h: string) => b.trim() && h.trim() && void navigate({ href: compareHref(repo, b.trim(), h.trim()) });
   return (
     <div className="space-y-6">
@@ -128,7 +142,25 @@ function ComparePage() {
                 {" "}and <span className="font-mono text-fg">{base}</span> share no history: the files are compared with {base}&apos;s.
               </>
             )}
+            {!!cmp.behind && (
+              <>
+                {" "}
+                <span className="font-mono text-fg">{base}</span> has {cmp.behind.toLocaleString("en-US")} changeset{cmp.behind === 1 ? "" : "s"} it doesn&apos;t.
+              </>
+            )}
           </p>
+          <div className="flex flex-wrap items-center gap-2 text-[12.5px]">
+            {change && (
+              <Link href={changeHref(repo, change.number)} className="inline-flex items-center gap-1.5 rounded-md border border-line px-2.5 py-1 text-muted hover:text-fg">
+                <GitPullRequest className="size-3.5" strokeWidth={1.5} />
+                Change #{change.number}: {change.title}
+              </Link>
+            )}
+            <a href={codeApi.compareDiffUrl(repo, base, head)} rel="nofollow" className="inline-flex items-center gap-1.5 rounded-md border border-line px-2.5 py-1 text-muted hover:text-fg">
+              <FileDown className="size-3.5" strokeWidth={1.5} />
+              Diff
+            </a>
+          </div>
           {cmp.changesets.length > 0 && (
             <ul className="overflow-hidden rounded-xl border border-line bg-panel">
               {cmp.changesets.map((c) => (
