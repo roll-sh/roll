@@ -246,6 +246,7 @@ export function blameRange(over: Partial<BlameRange> & { changeset: string; star
     time: T0,
     message: "a change",
     before: null,
+    before_path: null,
     ...over,
   };
 }

@@ -22,6 +22,45 @@ const CONTRIBUTOR_SCAN: usize = 10_000;
 const MAX_PATCH_BLOB: u64 = 1 << 20;
 /// Files in a diff that get patches; the rest are listed without.
 const MAX_PATCH_FILES: usize = 300;
+
+/** A file's diff, and the deleted file it was renamed from when the two hold the same bytes. */
+pub(crate) type Renamed = (FileDiff, Option<FileDiff>);
+
+/// Exact renames (git's at 100% similarity): a deleted file and an added one with the same blob
+/// are one move, the added one keeping the deleted one's place. Empty files aren't paired (a repo
+/// holds many alike). Each deleted file pairs at most once; order is kept otherwise.
+pub(crate) fn renames(diffs: Vec<FileDiff>) -> Vec<Renamed> {
+    let empty = code_store::Oid::hash_object("blob", b"");
+    let mut gone: HashMap<code_store::Oid, VecDeque<usize>> = HashMap::new();
+    for (i, d) in diffs.iter().enumerate() {
+        if let (FileStatus::Deleted, Some(o)) = (d.status, d.old_oid)
+            && o != empty
+        {
+            gone.entry(o).or_default().push_back(i);
+        }
+    }
+    let mut from: HashMap<usize, usize> = HashMap::new();
+    let mut taken: HashSet<usize> = HashSet::new();
+    for (i, d) in diffs.iter().enumerate() {
+        if let (FileStatus::Added, Some(o)) = (d.status, d.new_oid)
+            && let Some(j) = gone.get_mut(&o).and_then(VecDeque::pop_front)
+        {
+            from.insert(i, j);
+            taken.insert(j);
+        }
+    }
+    let mut slots: Vec<Option<FileDiff>> = diffs.into_iter().map(Some).collect();
+    let mut out = Vec::with_capacity(slots.len() - taken.len());
+    for i in 0..slots.len() {
+        if taken.contains(&i) {
+            continue;
+        }
+        let d = slots[i].take().expect("each slot is read once");
+        let old = from.get(&i).map(|&j| slots[j].take().expect("a deleted file pairs once"));
+        out.push((d, old));
+    }
+    out
+}
 /// A compare's changesets at most (`changesets_truncated` past it).
 const MAX_COMPARE_CHANGESETS: usize = 250;
 /// A compare's files at most (`files_total` counts them all, `files_truncated` says so).
@@ -296,12 +335,17 @@ impl Code {
             if let std::collections::hash_map::Entry::Vacant(e) = infos.entry(x.changeset) {
                 let v = match self.store.info(&r.id, &x.changeset)? {
                     Some(i) => {
-                        // Where to blame the lines before this changeset: its first parent, when the
-                        // file was there (not where this changeset added it).
+                        // Where to blame the lines before this changeset: its first parent, where the
+                        // file was, or where this changeset moved it from (an exact rename); nowhere
+                        // where it added the file.
                         let parent = i.parents.first().copied();
-                        let before = match parent {
-                            Some(p) if self.store.entry(&r.id, &p, &path)?.is_some_and(|e| e.file_mode().is_some()) => Some(cs_id(&p)),
-                            _ => None,
+                        let (before, before_path) = match parent {
+                            Some(p) if self.store.entry(&r.id, &p, &path)?.is_some_and(|e| e.file_mode().is_some()) => (Some(cs_id(&p)), None),
+                            Some(p) => match renames(self.store.diff(&r.id, &x.changeset)?).into_iter().find(|(d, from)| d.path.as_str() == path && from.is_some()) {
+                                Some((_, Some(from))) => (Some(cs_id(&p)), Some(from.path.as_str().to_string())),
+                                _ => (None, None),
+                            },
+                            None => (None, None),
                         };
                         json!({
                             "git_commit": i.git_commit.map(|g| g.hex()),
@@ -309,9 +353,10 @@ impl Code {
                             "time": i.author.time(),
                             "message": i.summary,
                             "before": before,
+                            "before_path": before_path,
                         })
                     }
-                    None => json!({ "git_commit": null, "author": null, "time": null, "message": null, "before": null }),
+                    None => json!({ "git_commit": null, "author": null, "time": null, "message": null, "before": null, "before_path": null }),
                 };
                 e.insert(v);
             }
@@ -325,6 +370,7 @@ impl Code {
                 "time": i["time"],
                 "message": i["message"],
                 "before": i["before"],
+                "before_path": i["before_path"],
             }));
         }
         let v = json!({
@@ -354,6 +400,13 @@ impl Code {
         let path = path.trim_matches('/');
         let entries = self.store.list_tree(&r.id, &cs, path)?.ok_or_else(|| Error::NotFound(format!("directory {path}")))?;
         let last = if entries.len() <= LAST_CHANGE_ENTRIES { Some(self.last_changes(r, cs, path).await?) } else { None };
+        // Why some entries have no last change: a folder too big to look them up, or entries older
+        // than the history the scan reads.
+        let limit = match &last {
+            None if !entries.is_empty() => Some("entries"),
+            Some(l) if entries.iter().any(|e| !l.contains_key(&e.name)) => Some("history"),
+            _ => None,
+        };
         let entries: Vec<Value> = entries
             .iter()
             .map(|e| {
@@ -367,7 +420,7 @@ impl Code {
                 })
             })
             .collect();
-        Ok(json!({ "rev": rev, "changeset": cs_id(&cs), "path": path, "entries": entries }))
+        Ok(json!({ "rev": rev, "changeset": cs_id(&cs), "path": path, "entries": entries, "last_change_limit": limit }))
     }
 
     /// The newest first-parent changeset touching each entry of `dir` at `cs`, in one pass over
@@ -541,9 +594,25 @@ impl Code {
         Ok(json!({ "items": items.iter().map(summary).collect::<Vec<_>>(), "cursor": next }))
     }
 
-    async fn file_diffs(&self, r: &RepoRow, diffs: Vec<FileDiff>) -> Result<Vec<Value>> {
+    async fn file_diffs(&self, r: &RepoRow, diffs: Vec<Renamed>) -> Result<Vec<Value>> {
         let mut out = Vec::with_capacity(diffs.len());
-        for (i, d) in diffs.iter().enumerate() {
+        for (i, (d, from)) in diffs.iter().enumerate() {
+            let m = |m: Option<code_store::Mode>| m.map(|m| String::from_utf8_lossy(m.git()).into_owned());
+            if let Some(from) = from {
+                // The same bytes under a new name: nothing to show but the move (and a mode change).
+                out.push(json!({
+                    "path": d.path.as_str(),
+                    "old_path": from.path.as_str(),
+                    "change": "renamed",
+                    "mode": m(d.new_mode),
+                    "old_mode": m(from.old_mode),
+                    "binary": false,
+                    "additions": 0,
+                    "deletions": 0,
+                    "patch": "",
+                }));
+                continue;
+            }
             let size = |o: Option<code_store::Oid>| -> Result<u64> {
                 Ok(match o {
                     Some(o) => self.store.blob_size(&r.id, &o)?.unwrap_or(0),
@@ -563,7 +632,6 @@ impl Code {
                     }
                 }
             }
-            let m = |m: Option<code_store::Mode>| m.map(|m| String::from_utf8_lossy(m.git()).into_owned());
             out.push(json!({
                 "path": d.path.as_str(),
                 "old_path": null,
@@ -588,7 +656,7 @@ impl Code {
         // Make sure the git commit exists, so `git_commit` is never null for API reads.
         self.store.derive_git(&r.id, cs)?;
         let info = self.store.info(&r.id, cs)?.ok_or_else(|| Error::NotFound(format!("changeset {cs:?}")))?;
-        let files = self.file_diffs(r, self.store.diff(&r.id, cs)?).await?;
+        let files = self.file_diffs(r, renames(self.store.diff(&r.id, cs)?)).await?;
         let mut v = summary(&info);
         v["committer"] = serde_json::to_value(&info.committer).unwrap_or_default();
         v["files"] = Value::Array(files);
@@ -640,7 +708,7 @@ impl Code {
             changesets.push(summary(&info));
         }
         let from = if three { mb.unwrap_or(b) } else { b };
-        let mut diffs = self.store.compare(&r.id, &from, &h)?;
+        let mut diffs = renames(self.store.compare(&r.id, &from, &h)?);
         let total = diffs.len();
         diffs.truncate(MAX_COMPARE_FILES);
         let files = self.file_diffs(r, diffs).await?;

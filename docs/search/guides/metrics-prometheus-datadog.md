@@ -147,7 +147,8 @@ How to read them:
 ## Push over OTLP: metrics, slow logs and the audit log
 
 A cluster can also push to an OpenTelemetry collector: its metrics once a minute, and its slow
-log and security audit log as they're written, over OTLP/HTTP (JSON). Set it per cluster with
+log and security audit log as they're written, over OTLP/HTTP (JSON, or protobuf where a
+collector needs it). Set it per cluster with
 the collector's base URL, the one you'd give `OTEL_EXPORTER_OTLP_ENDPOINT`: roll adds
 `/v1/metrics` and `/v1/logs`. A cluster can push to up to four collectors, and send metrics and
 logs to URLs of their own ([More than one collector](#more-than-one-collector)).
@@ -193,6 +194,12 @@ curl -X PUT https://api.roll.sh/v1/search/clusters/srch_…/export \
 - **Streams** (`streams`) are `metrics`, `slowlog` and `audit`, all three on a new export. A
   change that leaves `streams` out keeps the ones it has. A stream you turn on starts from that
   moment.
+- **Encoding** (`encoding`) is `json` or `protobuf`: OTLP/HTTP JSON (the default, which most
+  collectors take) or OTLP/HTTP protobuf (`Content-Type: application/x-protobuf`), what
+  `OTEL_EXPORTER_OTLP_PROTOCOL` calls `http/json` and `http/protobuf`. Both carry the same
+  records. Select **Protobuf** under **Encoding** in the dashboard, or pass `--encoding protobuf`,
+  for an intake that takes only that, such as [Datadog's logs intake](#datadog). A change that
+  leaves `encoding` out keeps the one the target has. roll doesn't push over gRPC.
 
 ### More than one collector
 
@@ -411,11 +418,33 @@ metric point, `roll.search.export.test`, which Datadog counts as a custom metric
 target out if you already scrape the cluster with Datadog's OpenMetrics check: both count the
 same requests.
 
-**Logs.** roll sends OTLP's JSON encoding, and Datadog's
-[logs intake](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/logs/) documents only
-OTLP's protobuf encoding over HTTP. Until a test send shows the intake takes roll's JSON, send
-the slow log and audit log through the Datadog Agent (7.x,
+**Logs.** Datadog's
+[logs intake](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/logs/) takes OTLP's
+protobuf encoding over HTTP, not its JSON. Push the slow log and the audit log straight to it
+from a second target whose encoding is protobuf:
+
+```sh
+printf 'dd-api-key: %s\n' "$DD_API_KEY" | roll search export set srch_… --target datadog-logs \
+  --url https://otlp.datadoghq.com --streams slowlog,audit --encoding protobuf --header-file -
+roll search export test srch_… --target datadog-logs
+```
+
+Or over the API:
+
+```sh
+curl -X PUT 'https://api.roll.sh/v1/search/clusters/srch_…/export?target=datadog-logs' \
+  -H "Authorization: Bearer rlt_…" -H "Content-Type: application/json" \
+  -d '{"url": "https://otlp.datadoghq.com", "streams": ["slowlog", "audit"], "encoding": "protobuf", "headers": {"dd-api-key": "<api key>"}}'
+```
+
+The test sends one log record (`roll search export test`), and fails with Datadog's answer if the
+intake refuses it: a 403 means the host isn't your site's. Datadog's optional
+`dd-otel-log-config` header goes in the header file beside `dd-api-key`.
+
+The metrics intake takes protobuf too, so one target can carry all three streams instead of the
+two above: set it without `--streams`, with `--encoding protobuf`. Its test then goes as a log
+record.
+
+You can still send through the Datadog Agent (7.x,
 `otlp_config.receiver.protocols.http.endpoint: 0.0.0.0:4318` in `datadog.yaml`, behind a TLS
-proxy) or an OpenTelemetry Collector with the `datadog` exporter. Point a second target there
-with `--streams slowlog,audit`. The Agent or the Collector can take the metrics stream too, in
-place of the plain target above.
+proxy) or an OpenTelemetry Collector with the `datadog` exporter, in either encoding.

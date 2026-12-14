@@ -13,3 +13,9 @@ reqwest.workspace = true
 roll-net.workspace = true
 serde_json.workspace = true
 url.workspace = true
+
+[dev-dependencies]
+# The official OTLP definitions, to decode what `proto` writes (tests only: roll writes OTLP's
+# protobuf itself).
+opentelemetry-proto.workspace = true
+prost.workspace = true
