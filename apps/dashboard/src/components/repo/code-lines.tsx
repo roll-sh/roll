@@ -23,7 +23,7 @@ function selectedName(box: HTMLElement | null): { name: string; x: number; y: nu
   if (!box || !sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
   const name = sel.toString().trim();
   const at = sel.anchorNode instanceof Element ? sel.anchorNode : sel.anchorNode?.parentElement;
-  if (!/^[A-Za-z_$][\w$]{0,199}$/.test(name) || !at?.closest("td[data-l]") || !box.contains(at)) return null;
+  if (!/^[\p{L}_$][\p{L}\p{N}_$]{0,199}$/u.test(name) || !at?.closest("td[data-l]") || !box.contains(at)) return null;
   const range = sel.getRangeAt(0);
   const r = typeof range.getBoundingClientRect === "function" ? range.getBoundingClientRect() : { left: 0, bottom: 0 };
   return { name, x: r.left, y: r.bottom };
