@@ -177,12 +177,26 @@ impl Db {
         Ok(self.sql().query_row("SELECT EXISTS (SELECT 1 FROM repo_webhooks)", (), |r| r.get::<_, i64>(0))? != 0)
     }
 
-    fn save_webhook(&self, h: &HookRow) -> Result<()> {
-        let ((url, url_sealed), (secret, sealed)) = (h.url.columns(), h.secret.columns());
-        self.sql().execute(
-            "UPDATE repo_webhooks SET url = ?, url_sealed = ?, events = ?, secret = ?, secret_sealed = ?, active = ?, updated_at = ? WHERE id = ?",
-            params![url, url_sealed, serde_json::to_string(&h.events).unwrap_or_default(), secret, sealed, h.active as i64, h.updated_at, h.id],
-        )?;
+    /// The webhook's settings; its URL and secret only where the patch set them (`url`,
+    /// `secret`). What it read of the others may be older than the row now: a reseal may have
+    /// moved them onto the current key since, and writing them back would put bytes only the
+    /// previous key opens where no pass looks again (roll-keyring's "Writing back what was read").
+    fn save_webhook(&self, h: &HookRow, url: bool, secret: bool) -> Result<()> {
+        let ((u, u_sealed), (s, s_sealed)) = (h.url.columns(), h.secret.columns());
+        let events = serde_json::to_string(&h.events).unwrap_or_default();
+        let mut set = vec!["events = ?", "active = ?", "updated_at = ?"];
+        let active = h.active as i64;
+        let mut args: Vec<&dyn code_sql::ToValue> = vec![&events, &active, &h.updated_at];
+        if url {
+            set.extend(["url = ?", "url_sealed = ?"]);
+            args.extend([&u as &dyn code_sql::ToValue, &u_sealed]);
+        }
+        if secret {
+            set.extend(["secret = ?", "secret_sealed = ?"]);
+            args.extend([&s as &dyn code_sql::ToValue, &s_sealed]);
+        }
+        args.push(&h.id);
+        self.sql().execute(&format!("UPDATE repo_webhooks SET {} WHERE id = ?", set.join(", ")), &args[..])?;
         Ok(())
     }
 
@@ -937,16 +951,30 @@ impl Code {
 
     pub fn update_webhook(&self, caller: &Caller, r: &RepoRow, id: &str, patch: &Value) -> Result<Value> {
         self.check_write(caller, r)?;
-        let mut h = self.hook_of(r, id)?;
+        let h = self.hook_of(r, id)?;
+        self.update_webhook_as_read(caller, r, h, patch)
+    }
+
+    /// [`update_webhook`](Self::update_webhook) from `h`, the webhook as it was read, which may be
+    /// older than its row now (tests: a read from before a reseal moved its secret).
+    #[doc(hidden)]
+    pub fn update_webhook_as_read(&self, caller: &Caller, r: &RepoRow, mut h: HookRow, patch: &Value) -> Result<Value> {
+        self.check_write(caller, r)?;
+        if h.repo_id != r.id {
+            return Err(Error::NotFound(format!("webhook {}", h.id)));
+        }
         let sealer = kept::require(self.ai.sealer.as_ref(), "webhooks")?;
+        let (mut url, mut secret) = (false, false);
         if let Some(u) = patch.get("url").and_then(Value::as_str) {
             h.url = Kept::seal(sealer, Field::Url, &h.id, check_url(u)?.as_str());
+            url = true;
         }
         if let Some(e) = events_of(patch.get("events"))? {
             h.events = e;
         }
         if let Some(s) = secret_of(patch.get("secret"))? {
             h.secret = Kept::seal(sealer, Field::Secret, &h.id, &s);
+            secret = true;
         }
         match patch.get("active") {
             None | Some(Value::Null) => {}
@@ -954,7 +982,7 @@ impl Code {
             Some(_) => return Err(Error::Invalid("active must be true or false".into())),
         }
         h.updated_at = now();
-        self.db.save_webhook(&h)?;
+        self.db.save_webhook(&h, url, secret)?;
         self.db.audit(&r.id, &caller.identity().unwrap_or_default(), "webhook_update", &json!({ "webhook": h.id }))?;
         Ok(hook_json(&h, Some(sealer)))
     }
