@@ -681,6 +681,15 @@ async fn release_notes_list_what_landed_since_the_last_release() {
     // A previous tag that isn't one is a 404; a reader can't ask.
     assert_eq!(a.req("POST", &format!("{p}/releases/notes"), Some(json!({ "tag": "v2", "previous": "v0" })), root).await.0, StatusCode::NOT_FOUND);
     assert_eq!(a.req("POST", &format!("{p}/releases/notes"), Some(json!({ "tag": "v2" })), None).await.0, StatusCode::UNAUTHORIZED);
+    // Each release read says the one before it as its notes take it: v2 follows v1 (not the newer
+    // hotfix, off its history), the hotfix follows v1, and v1 none; on its own and in the list.
+    a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v2" })), root).await;
+    for (tag, previous) in [("v2", json!("v1")), ("v1.0.1", json!("v1")), ("v1", json!(null))] {
+        assert_eq!(a.req("GET", &format!("{p}/releases/tags/{tag}"), None, None).await.1["previous"], previous, "{tag}");
+    }
+    let list = a.req("GET", &format!("{p}/releases"), None, None).await.1;
+    let pairs: Vec<(&str, Value)> = list.as_array().unwrap().iter().map(|r| (r["tag"].as_str().unwrap(), r["previous"].clone())).collect();
+    assert_eq!(pairs, [("v2", json!("v1")), ("v1.0.1", json!("v1")), ("v1", json!(null))]);
 }
 
 /// A release file in parts (each its own request, under a proxy's body limit): parts in any order,

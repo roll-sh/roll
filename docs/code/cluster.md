@@ -141,7 +141,10 @@ the node item, above).
   repo's owner, streaming in both directions (git pushes and packs, event streams), with the
   original path, method and headers, signed, carrying the client's address. The owner verifies
   the signature (`roll_cluster::accept_forwarded` on the router) and counts anonymous event
-  streams against that address. A node that isn't the owner never runs a repo's lander, queue,
+  streams against that address. The signature also covers what else a hop carries
+  (`crates/roll-cluster/src/sign.rs`): the access decision the first node made, the grant roll's
+  own work acts for, and a mark naming roll's own in-process caller (the MCP gateway's calls to
+  roll apps, docs/mcp.md "stdio servers"); an unsigned one is a 401. A node that isn't the owner never runs a repo's lander, queue,
   reviews, index, mirror or containers.
 
   | requests | routed by |

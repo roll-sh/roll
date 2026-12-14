@@ -1,7 +1,7 @@
 import { FileArchive, FileDown, History, ListTree, Search } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Link } from "@/components/link";
-import { codeApi, type ChangesetSummary } from "@/lib/code-api";
+import { codeApi, type ChangesetSummary, type PathOwners } from "@/lib/code-api";
 import { firstLine, shortId } from "@/lib/code-names";
 import type { FileSymbol, SymbolKind } from "@/lib/highlight";
 import { languageColor } from "@/lib/language-colors";
@@ -22,6 +22,34 @@ const INFO = "mr-auto flex min-w-0 items-center gap-x-2 overflow-hidden pl-1 fon
 const WORDS = /^(markdown|mdx|rst|asciidoc|txt|text|plaintext|log)$/;
 
 const Dot = () => <span aria-hidden>·</span>;
+
+/**
+ * Who owns the file, by CODEOWNERS on the default branch (GitHub's "Owned by"): read after the page
+ * shows, nothing when no rule owns it or there's no CODEOWNERS.
+ */
+function Owners({ repo, path }: { repo: string; path: string }) {
+  const [owners, setOwners] = useState<PathOwners | null>(null);
+  useEffect(() => {
+    let live = true;
+    setOwners(null);
+    codeApi.codeowners(repo, path).then(
+      (o) => live && setOwners(o),
+      () => {},
+    );
+    return () => {
+      live = false;
+    };
+  }, [repo, path]);
+  if (!owners?.owners.length || !owners.rule) return null;
+  return (
+    <>
+      <Dot />
+      <span className="truncate font-sans" title={`${owners.file}, line ${owners.rule.line}: ${owners.rule.pattern} (on the default branch)`}>
+        Owned by {owners.owners.join(", ")}
+      </span>
+    </>
+  );
+}
 
 /** What a text file is, in a line: the language in its own colour, how long and how big. */
 function TextFacts({ info, size }: { info: TextInfo; size: number }) {
@@ -149,7 +177,10 @@ export function FileView({
       <>
         <div className={TOOLBAR}>
           <ViewToggle preview />
-          <div className={INFO}>{facts}</div>
+          <div className={INFO}>
+            {facts}
+            <Owners repo={repo} path={path} />
+          </div>
           {menu}
           {rawLink}
         </div>
@@ -173,9 +204,15 @@ export function FileView({
       text={view.text}
       permalink={permalink}
       lead={MARKDOWN.test(path) && <ViewToggle preview={false} />}
-      info={<span className="flex items-center gap-x-2 overflow-hidden whitespace-nowrap">{facts}</span>}
+      info={
+        <span className="flex items-center gap-x-2 overflow-hidden whitespace-nowrap">
+          {facts}
+          <Owners repo={repo} path={path} />
+        </span>
+      }
       blame={{ repo, rev: changeset ?? rev, path }}
-      symbols={repo}
+      // Names in code only: prose has none to look up.
+      symbols={!view.info.lang || WORDS.test(view.info.lang) ? undefined : repo}
       actions={
         <>
           {menu}

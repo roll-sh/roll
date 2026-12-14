@@ -162,6 +162,14 @@ async fn codeowners_auto_approve_and_the_review_file() {
     assert_eq!(s["codeowners"]["rules"].as_array().unwrap().len(), 3);
     assert_eq!(s["file"]["reviewer"]["mode"], "auto");
     assert!(s["file"]["errors"][0].as_str().unwrap().contains("surprise"), "{s}");
+    // Who owns a path: the last matching rule, as the review rules read it (a rule with no owners
+    // un-owns its paths).
+    let o = ok(&t.a, "GET", "/v1/code/repos/acme/api/codeowners/src/util.rs", None, Some(&t.mallory), &[]).await;
+    assert_eq!((o["owners"].clone(), o["rule"]["pattern"].clone(), o["file"].clone()), (json!(["agent:fixer"]), json!("/src/"), json!(".roll/CODEOWNERS")));
+    let o = ok(&t.a, "GET", "/v1/code/repos/acme/api/codeowners/docs/guide.md", None, Some(&t.mallory), &[]).await;
+    assert_eq!((o["owners"].clone(), o["rule"]["line"].clone()), (json!([]), json!(3)));
+    let o = ok(&t.a, "GET", "/v1/code/repos/acme/api/codeowners/README.md", None, Some(&t.mallory), &[]).await;
+    assert_eq!(o["owners"], json!(["@acme"]));
 
     // Code under src/ needs the agent fixer (owners of /src/) and one approval.
     let c = change(&t, "util", "alice", json!({ "src/util.rs": { "content": "pub fn one() -> u32 {\n    2\n}\n" } })).await;
