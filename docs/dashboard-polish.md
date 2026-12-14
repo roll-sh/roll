@@ -2280,7 +2280,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   that ends with history gives no cursor (it gave one leading to an empty page when the last page
   was full).
 
-## A file's history follows its renames (#FOLLOW)
+## A file's history follows its renames (#2760)
 
 - A file's history goes on past the changeset that added it, under the name it was renamed from
   there (`follow=1` on `GET …/log`, and MCP's `log`: the same bytes and kind deleted in that
