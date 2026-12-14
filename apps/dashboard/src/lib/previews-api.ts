@@ -1476,7 +1476,7 @@ export type TraceSpan = { trace: string; span: string; parent?: string; name: st
 export type RequestLine = { at: number; service: string; method: string; path: string; status: number; ms: number; trace?: string; outside?: boolean };
 
 /** A start's or a job's output a preview keeps, past its container: `what` is `service:<name>`,
- * `release`, `seed`, `rehearsal` or `teardown`; `attempt` the converge's at `head` (1 on). */
+ * `build:<service>`, `release`, `seed`, `rehearsal` or `teardown`; `attempt` the converge's at `head` (1 on). */
 export type KeptOutput = { head: string; attempt: number; what: string; at: number; ok: boolean; cut: boolean; chars: number };
 
 /** The jobs whose output a preview keeps and follows live (`…/logs?job=`). */

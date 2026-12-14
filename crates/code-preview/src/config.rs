@@ -11,7 +11,8 @@
 //!
 //! [preview]
 //! image = "node:22"
-//! run = "pnpm i && pnpm dev --port $PORT"
+//! build = "pnpm i && pnpm build" # once per revision, kept as an image (optional)
+//! run = "pnpm start --port $PORT"
 //! port = 3000
 //! health = "/healthz"    # ready only once this answers 2xx/3xx (optional)
 //! postgres = "prj_…"     # roll Postgres project to branch
@@ -121,6 +122,9 @@ pub struct PreviewSpec {
     /// repo's name when not set.
     pub name: Option<String>,
     pub image: String,
+    /// Run once per revision before `run` (install, build), its result kept as an image a start
+    /// runs `run` from (docs/previews.md, "Services"). None: `run` does everything at each start.
+    pub build: Option<String>,
     pub run: String,
     pub port: u16,
     /// A path the service answers 2xx/3xx on once it works: a preview is ready only then.
@@ -147,6 +151,23 @@ pub struct PreviewSpec {
     /// gitignore-style, as `paths` reads them): a push touching none of them keeps the build it
     /// runs (Railway's watch paths, Render's build filters). Empty: every push rebuilds it.
     pub watch: Vec<String>,
+}
+
+impl PreviewSpec {
+    /// `build` then `run` in one command, for a start that keeps no image (Fargate, roll code's
+    /// own previews): `run` alone without `build`.
+    pub fn build_then_run(&self) -> String {
+        build_then_run(self.build.as_deref(), &self.run)
+    }
+}
+
+/// `build` then `run` (only when `build` succeeds) as one `sh -c` command, each on lines of its
+/// own so a trailing comment in either ends there.
+pub fn build_then_run(build: Option<&str>, run: &str) -> String {
+    match build {
+        Some(b) => format!("{{ {b}\n}} && {{ {run}\n}}"),
+        None => run.to_string(),
+    }
 }
 
 /// The most `watch` patterns a service lists.
@@ -261,6 +282,7 @@ struct RawCheck {
 struct RawPreview {
     name: Option<String>,
     image: String,
+    build: Option<String>,
     run: String,
     port: u16,
     health: Option<String>,
@@ -372,6 +394,7 @@ impl RollToml {
                 Some(PreviewSpec {
                     name: p.name,
                     image: image(at, p.image)?,
+                    build: p.build.map(|b| command(at, "build", b)).transpose()?,
                     run: run(at, p.run)?,
                     port: p.port,
                     health: match p.health {
@@ -439,13 +462,17 @@ fn image(at: &str, image: String) -> Result<String, String> {
 }
 
 fn run(at: &str, run: String) -> Result<String, String> {
-    if run.trim().is_empty() {
-        return Err(format!("{FILE} {at}: run must be a shell command"));
+    command(at, "run", run)
+}
+
+fn command(at: &str, key: &str, cmd: String) -> Result<String, String> {
+    if cmd.trim().is_empty() {
+        return Err(format!("{FILE} {at}: {key} must be a shell command"));
     }
-    if run.len() > 8192 {
-        return Err(format!("{FILE} {at}: run is longer than 8 KiB"));
+    if cmd.len() > 8192 {
+        return Err(format!("{FILE} {at}: {key} is longer than 8 KiB"));
     }
-    Ok(run)
+    Ok(cmd)
 }
 
 fn memory(at: &str, mb: Option<u32>) -> Result<u32, String> {
@@ -515,7 +542,8 @@ mod tests {
 
             [preview]
             image = "node:22"
-            run = "pnpm i && pnpm dev --port $PORT"
+            build = "pnpm i && pnpm build"
+            run = "pnpm start --port $PORT"
             port = 3000
             postgres = "prj_abc123"
             redis = "rdb_def456"
@@ -542,6 +570,7 @@ mod tests {
         assert_eq!(p.states[0].steps, [Step::Click("#open-cart".into()), Step::Type("#coupon".into(), "SAVE10".into()), Step::Choose("#size".into(), 2), Step::Press("Enter".into()), Step::Wait(300)]);
         assert!(!super::step_ok(&Step::Choose("#size".into(), 0)) && !super::step_ok(&Step::Choose("#size".into(), 501)), "options count from 1, 500 at most");
         assert_eq!(p.watch, ["web/**", "package.json"]);
+        assert_eq!(p.build_then_run(), "{ pnpm i && pnpm build\n} && { pnpm start --port $PORT\n}", "a start that keeps no image builds first");
         assert!(super::watch_pattern_ok("web/**") && !super::watch_pattern_ok("!web/**") && !super::watch_pattern_ok(""));
     }
 
