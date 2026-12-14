@@ -632,8 +632,12 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   to 30 s) and stop. A failed health check fails the deploy and leaves the old deployment
   serving. A service scaled to zero rolls out without starting anything: the pointer moves, and
   the next request wakes the new deployment (a health check runs at the first wake instead, and
-  failing it there rolls the pointer back automatically). On real Docker, a request every 10 ms
-  through a redeploy is answered 200 every time
+  failing it there rolls the pointer back automatically). The router moves to the new
+  instances just before the pointer, keeping the old ones aside, so once the store says the new
+  deployment is live no request reaches the old one, and a move the store refuses (another
+  deploy won, the lease was lost) puts the old routing back and drains the new instances
+  (`live.rs::a_switch_routes_before_the_store_and_a_refused_one_puts_the_old_routing_back`).
+  On real Docker, a request every 10 ms through a redeploy is answered 200 every time
   (`docker.rs::a_deploy_under_traffic_answers_every_request`).
 - **Environments**: production comes with the service; more are made from the switcher (a
   name, the branch that deploys to it, and the environment whose variables it starts with:
