@@ -2081,7 +2081,7 @@ showed them: following a function to where it's defined, or seeing who calls it,
 - A file's toolbar line says "Owned by @acme/core, agent:fixer" (GitHub's "Owned by"), the rule and
   its line in the hover.
 
-## The twentieth review's fixes (#REVIEW20)
+## The twentieth review's fixes (#2719)
 
 The twentieth review (of #2699-#2711) found, and this fixes:
 
