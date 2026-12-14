@@ -2178,7 +2178,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - Every file in a diff (a changeset, a change, a compare) has two actions beside its name: the file
   at the diff's revision (not for a deleted one) and copying its path.
 
-## Addresses pasted from GitHub land (#GHALIAS)
+## Addresses pasted from GitHub land (#2739)
 
 - `/commit/<sha>` (a git commit id resolves to its changeset), `/pull/<n>` (and `/pull/<n>/files`),
   `/pulls`, `/issues/<n>`, `/issues`, `/blame/<rev>/<path>` and `/tags` under a repo redirect to
