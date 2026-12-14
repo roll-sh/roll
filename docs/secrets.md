@@ -689,12 +689,15 @@ injector](#a-kubernetes-injector) adds to the pods that ask (the steps for each:
   sealed. For clusters roll can reach and the operator can't run in.
 
 **Images.** Each `cli-v*` release publishes three to ghcr.io, for linux/amd64 and linux/arm64,
-tagged with its version (`cli-v0.3.0`: `0.3.0`) and `latest` (not for a prerelease):
+tagged with its version (`cli-v0.3.0`: `0.3.0`) and `latest` (only the release GitHub marks Latest,
+so re-publishing an older one leaves it, and never a prerelease):
 `ghcr.io/roll-sh/roll` (the release's own Linux `roll`, not rebuilt: the sidecar's),
 `ghcr.io/roll-sh/roll-secrets-operator` (the operator and the injector) and
 `ghcr.io/roll-sh/roll-secrets-csi-provider`. `.github/workflows/release-images.yml` builds them once
-the release exists, with build provenance (`gh attestation verify oci://ghcr.io/roll-sh/roll:<version>
---repo roll-sh/roll --signer-workflow roll-sh/roll/.github/workflows/release-images.yml`). The
+the release exists, from the tag's own commit (`refs/tags/<tag>`, checked against GitHub's tag) with
+its actions pinned by commit, its base images by digest and no build cache, with build provenance
+(`gh attestation verify oci://ghcr.io/roll-sh/roll:<version> --repo roll-sh/roll --signer-workflow
+roll-sh/roll/.github/workflows/release-images.yml`). The
 charts and `deploy/` manifests name their own version's images; the `roll` image runs as non-root
 (65532) on a read-only root filesystem, as any user a pod names.
 
@@ -754,8 +757,10 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   `--prefetch` and, with `write`, once its file is written, so the app's first read is answered from
   memory. An agent answering from memory while roll is unreachable is ready too (`degraded`,
   ["Ready"](#a-local-agent)); one roll refuses isn't. The injector gives it no `--fallback`, so a
-  pod started while roll is unreachable waits for roll. That needs Kubernetes 1.29 or later (native sidecars on by default; nodes' kubelets too):
-  the chart refuses an older cluster (`kubeVersion`), and the injector denies every injection there
+  pod started while roll is unreachable waits for roll. That needs Kubernetes 1.29 or later (native
+  sidecars on by default; nodes' kubelets too), and the chart and `deploy/injector.yaml` need 1.30
+  (the ValidatingAdmissionPolicy under "TLS" below): the chart refuses an older cluster
+  (`kubeVersion`), and the injector denies every injection on one without native sidecars
   with a message saying so (it asks the API server's `/version`), never letting through a pod whose
   sidecar the API server would silently make an ordinary init container that never ends. On an
   older cluster, write the sidecar by hand as an ordinary container.
@@ -781,13 +786,21 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
 - **TLS, as Vault's injector does it.** At start it makes its own CA and a serving certificate for
   its Service, in memory only, and writes the CA into its own `MutatingWebhookConfiguration`'s
   `caBundle`: its RBAC is `get` and `patch` on that one object by name, and nothing else (no pods,
-  Secrets or service accounts), and it changes only the webhooks in it that call its Service. It
+  Secrets or service accounts), and it changes only the webhooks in it that call its Service. RBAC
+  can't limit a patch to one field, so a `ValidatingAdmissionPolicy` (with its binding, in the chart
+  and `deploy/injector.yaml`) refuses any update of that object by the injector's service account
+  that changes anything but `webhooks[*].clientConfig.caBundle`: not a selector, a rule, the Service
+  or URL it calls, a webhook added, removed or renamed, nor the object's labels, annotations, owners
+  or finalizers. A stolen injector token can't widen whose pods are sent where, only change the CA
+  its own Service is checked with.
+  Its fields are compared one by one, so a field a later Kubernetes adds to a webhook isn't
+  compared until the policy names it. Anyone else's updates (an admin's, Helm's) aren't matched. It
   checks again every 30 s, so an upgrade that put an empty `caBundle` back is mended within one. Each
   start's CA replaces the last, so this mode runs one replica; until the CA is written (a few
   seconds after a start), pods that ask are refused and retried. With cert-manager
   (`certManager.enabled`, your issuer or a self-signed one) the certificate is cert-manager's,
-  reloaded when it rotates, its cainjector writes the `caBundle`, the injector needs no RBAC, and
-  it can run more replicas.
+  reloaded when it rotates, its cainjector writes the `caBundle`, the injector needs no RBAC (and
+  the chart ships no policy), and it can run more replicas.
 - **Logs** name pods, namespaces and the reason for a denial, never a value (the injector never
   sees one).
 
@@ -895,7 +908,9 @@ to install. An app moves between it and the Lambda extension unchanged:
   and keyed as `roll run --fallback`'s (["Running through an outage"](#running-through-an-outage):
   `ROLL_FALLBACK_KEY`, else `roll login`'s kept secret, else `ROLL_TOKEN`; a workload identity
   needs `ROLL_FALLBACK_KEY`, or the agent refuses to start), rewritten 0600 after each read in which
-  every key resolved. When roll gives no answer (a network error, a 5xx, or nothing in 10 s), a
+  every key resolved; a dynamic credential is kept with when its lease ends (as `roll run`'s, in
+  each folder's `ends`), and once that's passed the file answers it as a key that doesn't resolve
+  (409 `unresolved`, saying its lease ended). When roll gives no answer (a network error, a 5xx, or nothing in 10 s), a
   folder not in memory is answered from the file, and the agent says so on stderr; that includes
   an agent restarted while roll is down (a sidecar, a VM's unit), whose project lookup uses the
   file's own project too. A folder answered from the file is followed like any other, so the first
@@ -1383,7 +1398,12 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
     (`--search-reseal-wakes-per-minute`). A cluster's record counts by the heartbeats' rule too
     (made after the last node on another key stopped being live). `GET /v1/search`'s `reseal`, to
     the operator and admins: `"all"` once the catalog's pass is done and every cluster (deleted
-    ones kept for restoring too) has a record that counts, with every value opened.
+    ones kept for restoring too) has a record that counts, with every value opened. **Not yet
+    safe to trust:** a request that read a cluster's sealed value before its reseal can write it
+    back afterwards still sealed with the previous key (a watch edited with its secrets redacted,
+    an inference endpoint updated without its key), and the cluster still counts as resealed. Until
+    roll search's fix (#2693, resealing inside the cluster's state update on a rotating node) is on
+    main, search's `"all"` doesn't prove nothing needs the previous key: keep it.
 
   - **roll previews** (`crates/roll-previews/src/store/reseal.rs`, previews' leader; docs/previews.md,
     "Credentials at rest"): rules' pasted values, previews' variables, the screenshot links' key,
@@ -1401,7 +1421,8 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   next row, and its digest and MCP Events signing keys at their scheduled rotation (90 days; made
   again at the next signing if no key opens them). So once roll secrets, apps, accounts, code,
   search, previews and roll-access all report `"resealed": "all"` with the new key's id, and the
-  edge's log says `edge: reseal` with nothing unopened, drop `ROLL_SECRET_KEY_PREVIOUS`. Nothing
+  edge's log says `edge: reseal` with nothing unopened, drop `ROLL_SECRET_KEY_PREVIOUS`, except
+  while roll search's caveat above stands. Nothing
   roll keeps is then left that only the old key opens. One-click unsubscribe links in mail sent
   before the rotation are signed, not sealed: they stop working when the previous key goes (each
   new mail carries a new one).
@@ -4790,6 +4811,76 @@ lego --server https://api.roll.example/v1/secrets/acme/ca_example/directory --ea
 Clients that check revocation (and TLS to the directory) trust rolld's public address as any HTTPS
 client does; the certificates themselves chain to the CA's certificate (`roll secrets cas cert NAME`).
 
+### EST
+Each CA is an EST server too (Enrollment over Secure Transport, RFC 7030), as step-ca's and EJBCA's
+are: routers and switches (Cisco, Juniper), Wi-Fi and 802.1X clients, IoT devices and printers on a
+private network enrol with it where ACME can't prove a name. The device keeps its private key and
+sends a CSR. Its base is `<ROLL_CODE_PUBLIC_URL>/v1/secrets/est/{ca}` (`roll secrets cas est ls
+NAME`), and the same routes answer at RFC 7030's own path, `/.well-known/est/{ca}`, on rolld's host:
+a client that builds that path itself (libest's `estclient` takes only a host, a port and the
+`{ca}` label) works where rolld serves its host's root. Where rolld's public address has a path
+(an API behind a CDN at `https://example.com/api`), use the `/v1/secrets/est/{ca}` base.
+- **Enrolment bindings, always.** An admin of the CA's project makes one (`POST
+  …/cas/{id}/est/bindings {label?, names?, days?, max_uses?}`, audited; `roll secrets cas est add
+  NAME [--name D…] [--days N] [--max-uses N] [--label L]`): an id (`est_…`, the username) and a
+  password, shown once and kept sealed with the project's data key. A binding is tied to its CA and
+  optionally to narrower `names` (each takes itself and every name under it, within the CA's
+  domains), an end, and a cap on enrolments (`max_uses`, 1–100,000). Every request looks its binding
+  up, never cached: revoking it (`DELETE …/est/bindings/{id}`, `roll secrets cas est rm NAME ID`),
+  its end, its cap, or its maker no longer reaching the project as an admin (`maker_reaches`, as
+  with ACME bindings) stops it at once. A CA has at most 200 live bindings. Give each site or batch
+  of devices its own binding with only its names, a cap and an end: the password is the whole proof.
+- **HTTP Basic** (RFC 7030 §3.2.3): the binding's id and password. roll.sh sits behind a CDN that
+  ends TLS, so a TLS client certificate never reaches rolld, and nothing here relies on one (nor on
+  §3.5's `tls-unique` binding). A wrong password counts against the binding, durably and on every
+  node: after 10 within 15 minutes, further wrong ones are answered 429 with `Retry-After` until
+  those 15 minutes end. The right password still works then: it's 32 random bytes, so there's
+  nothing to guess, and refusing it would let anyone who knows a binding's id lock its devices
+  out. Credentials naming no binding of the CA count nothing
+  (there's nothing to lock) and are a 401 like a wrong password.
+- **Enrolling** (`simpleenroll`) goes through the same path as `…/cas/{id}/sign`: the CSR's
+  signature is checked, then only its public key and its subjectAltName names are taken (the
+  subject's CN isn't read), each within the CA's policy and the binding's names (403 naming the
+  names it takes otherwise); usages and lifetime (30 days, or the CA's `max_days` if shorter) are
+  the CA's. It takes one of the binding's uses, in the write that records the certificate (`source:
+  "est"`, `issued_by: "est:<binding>"`: the CA's list, revocation, its CRL and OCSP have it) and the
+  audit row (`ca.est.enroll`, naming the binding and its maker); a binding revoked or spent
+  meanwhile issues nothing.
+- **Reenrolling** (`simplereenroll`) takes the binding too (its cap aside: a renewal takes no use)
+  and renews a certificate that binding enrolled, still valid, unrevoked and not renewed before,
+  with exactly the CSR's names (DNS names and IP addresses, sorted; roll writes the subject from
+  them, so the subject is the same too). The names are checked against the CA's policy and the
+  binding's names again. The CSR may carry the old key or a new one. Without TLS client
+  authentication it can't prove the device holds the old certificate's key: the binding's password
+  is the proof, as for enrolling. So a renewal ends what it renews, in the write that issues the
+  new certificate: the old one is marked renewed (a second reenroll of it is refused, 403) and
+  revoked, `superseded`, as EJBCA does (its CRL and OCSP say so at once on that node, within a
+  minute on others). A device's certificates are one lineage with one live certificate: a leaked
+  password renews it, but never into a pile of valid ones, and the device whose certificate was
+  taken over finds it revoked and is noticed. The device switches to the new certificate as it
+  gets the answer; one whose answer was lost keeps a revoked certificate and enrols again
+  (`simpleenroll`, one use). A binding takes at most 100 reenrolls an hour (429 with `Retry-After`
+  after), so a loop can't grow the CA's CRL without bound. Audited as `ca.est.reenroll`, naming the
+  certificate it renews and revoked.
+- **The CA's cap.** A CA keeps at most 10,000 unrevoked certificates from CSRs (`…/sign`, ACME,
+  EST) valid at once; revoked ones don't count, so renewals that revoke can't stop every team's
+  signing on the CA.
+- **What isn't served.** `csrattrs` is a 404, which RFC 7030 §4.5.2 allows: roll asks for no
+  attribute (it reads only the key and names). `serverkeygen` isn't served: a key roll made would
+  cross the CDN in the clear, and few devices take one encrypted to a key of their own.
+- **Wire formats** are the RFC's: a request is a PKCS#10 CSR, base64 (`application/pkcs10`; PEM is
+  taken too), 64 KiB at most; an answer is a certs-only CMS SignedData, base64
+  (`application/pkcs7-mime; smime-type=certs-only`, `Content-Transfer-Encoding: base64`), with the
+  issued certificate alone, or for `cacerts` the CA's certificate and every one above it (and while
+  a rekeyed root's old one lasts, the old root and both cross-signed certificates: RFC 7030
+  §4.1.3's rollover). Errors are plain text and never hold a password. Every answer is `no-store`.
+- The routes are outside the gate (`/v1/secrets/est` and `/.well-known/est` are public in rolld's
+  auth rules, as ACME is), at both bases: `cacerts` (GET, no credential), `simpleenroll` and
+  `simplereenroll` (POST, HTTP Basic). The project's own routes (`…/cas/{id}/est`) are in the HTTP
+  table.
+
+A device's run is in [the platforms guide](secrets/platforms.md#devices-on-a-private-network-est).
+
 ### Publicly trusted certificates
 
 A project's own CAs are for its own clients. Endpoints that browsers and other people reach need a
@@ -5708,7 +5799,13 @@ exist) never falls back, and neither does a file older than `--fallback-max-age`
 - The project as asked for (`-p`), the project, environment, folder and fetch time are associated
   data: a file can't be swapped for another project's or environment's, or edited to look fresher.
 - It's written 0600 through a new file renamed over the old one. Only what resolved cleanly is
-  kept. A dynamic credential in it may have ended with its lease.
+  kept. A dynamic credential (`dynamic` in the answer: a database's short-lived login, a cloud's
+  session) is kept with when its lease ends (the answer's soonest `lease_ends`, since it doesn't say
+  which lease is whose; a server that doesn't say isn't kept from), under `roll:lease_ends` among
+  the values, and is never served past it: a run from the file leaves it out, as a key that doesn't
+  resolve (an error naming it, unless `--allow-unresolved`). roll revokes a lease when it ends, but
+  in an outage it can't, so the file mustn't make a credential outlive its lease. A file written
+  before this has no ends, and is read as it was until the next good fetch rewrites it.
 - With `--env-file`, the file's `roll://` references are kept too, as they resolved (under their
   own text: no variable's name has `://`). Plain values are read from the env file again; a
   reference added since the last fetch can't start from the file, and says so.
@@ -9358,7 +9455,20 @@ rolld's gate resolves the session on every request and carries until when it's f
   SSH user certificate, a whole-project share), when any of its environments asks; applying a
   change request or a rollback without approval; purging a key's history; deleting the
   environment; a workload identity's rules that would reveal there; and turning step-up off or
-  unprotecting the environment, so a stale cookie can't loosen it first. roll-access asks roll
+  unprotecting the environment, so a stale cookie can't loosen it first.
+- **Registrations that reveal later, as their maker:** what runs later at the maker's rights with
+  no session to ask (the sweep, a product's read), so the session that registers it is asked
+  instead, through one check (`Caller::need_registration`): making a sync or editing its target,
+  resuming one and forcing its push (`POST …/syncs/{id}/run`), for the sync's environment; binding
+  a `roll://` reference (`bind_ref`, `bind_ref_runtime`: roll apps' variables, a product's
+  credential) for the referenced environment; binding a key to hosts for placeholders (`PUT
+  …/secrets/{key}/hosts`); sharing a folder with another project (an export); and adding a gateway,
+  which relays the project's registered credentials, when any of the project's environments asks.
+  A share, a backup schedule, a workload identity's rules and a product registering a reveal
+  (`register_reveal`) already ask as reveals. A registration made before step-up was turned on
+  keeps working, as a token made then does: turning it on asks the next time someone makes, points,
+  resumes or runs one. What issues new credentials rather than revealing values (rotators, outside
+  databases, clouds' and vendors' registrations, ACME and EST bindings, audit sinks) isn't asked. roll-access asks roll
   secrets before a session changes a token's rules, lifetime or `ask_otherwise`, consents to a
   connection (a device's too) or approves an OAuth step-up whose rules could reveal there
   (`Access::step_up_for`, answering 403 `reauth_required` as making a token does: making one from a
@@ -10110,6 +10220,12 @@ isn't in the workspace is 404.
 | `POST /v1/secrets/acme/{ca}/cert/{serial}` | JWS, empty | `application/pem-certificate-chain`: the certificate, then the CA's chain (an intermediate's up to its root) |
 | `POST /v1/secrets/acme/{ca}/revoke-cert` | JWS (`kid`, or the certificate's key as `jwk`) of `{certificate, reason?}` | 200; on the CRL at once; `alreadyRevoked` |
 | `POST /v1/secrets/acme/{ca}/key-change` | JWS wrapping the new key's JWS of `{account, oldKey}` | the account; 409 and `Location` if another account has the new key |
+| `GET /cas/{id}/est` | | `{base, well_known, bindings: EstBinding[]}` (`read`; `base` is `<ROLL_CODE_PUBLIC_URL>/v1/secrets/est/{ca}`, `well_known` is `/.well-known/est/{ca}` on that host); a binding is `{id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at}` ("EST") |
+| `POST /cas/{id}/est/bindings` | `{label?, names?, days?, max_uses?}` | 201 `EstBinding` with `username` (its id), `password` (this answer only) and `base` (`admin`, audited) |
+| `DELETE /cas/{id}/est/bindings/{binding}` | | 204: its next request is refused (`admin`, audited) |
+| `GET /v1/secrets/est/{ca}/cacerts` | | base64 certs-only CMS SignedData (`application/pkcs7-mime; smime-type=certs-only`): the CA's certificate and every one above it, and a rekeyed root's rollover set; no credential (also at `/.well-known/est/{ca}/cacerts`) |
+| `POST /v1/secrets/est/{ca}/simpleenroll` | a PKCS#10 CSR, base64 (`application/pkcs10`); HTTP Basic: a binding's id and password | the issued certificate, base64 certs-only; 401 (no or wrong credentials), 403 (outside the CA's policy or the binding's names; revoked, expired, its maker gone, its uses spent), 429 and `Retry-After` (a wrong password after 10 within 15 minutes) |
+| `POST /v1/secrets/est/{ca}/simplereenroll` | the same | the renewed certificate, the one it renews revoked (`superseded`); 403 unless a certificate this binding enrolled, still valid, unrevoked and not renewed before, has exactly the CSR's names; 429 past 100 reenrolls an hour; takes no use |
 | `GET /ssh-cas` | | `SshCa[]` (`read` on the project; public keys, never private ones) |
 | `POST /ssh-cas` | `{name, principals, max_hours?, host_domains?, max_host_days?, environments?, source_address?, force_command?}` | 201 `SshCa` (`admin`); `environments`: where it links, each by that environment's writers (else anywhere, by the whole project's: what `sign-user` asks); `source_address`, `force_command`: on every user certificate it signs (a link's or `sign-user`'s may only narrow the addresses and repeat the command) |
 | `DELETE /ssh-cas/{id}` | | 204; 409 while a key links to it (`admin`) |

@@ -1608,6 +1608,7 @@ static TOOLS: &[Tool] = &[
     t("secrets_list_atlas_projects", "List MongoDB Atlas projects", "A project's MongoDB Atlas projects that rotated passwords and dynamic database users come from: the Atlas group id, the service account's client id, managed users and roles (never the client secret; adding one is the project admin's).", "secrets", "GET", "/v1/secrets/projects/{project}/atlas-projects", &[SECRET_PROJECT]),
     t("secrets_list_gateways", "Gateways: is a private network reachable", "A project's gateways into private networks, each with its link's status: online, the node holding it, its version, the allow-list it reported, when it connected and was last seen. Use it when a directory or outside database behind one fails (never a token; making one is the project admin's).", "secrets", "GET", "/v1/secrets/projects/{project}/gateways", &[SECRET_PROJECT]),
     t("secrets_ca_acme", "A CA's ACME server", "A certificate authority's ACME directory URL, whether names are pre-authorized, the challenges it checks, and its external account bindings (label, names, expiry, last use, accounts; never an HMAC key; making one is the project admin's).", "secrets", "GET", "/v1/secrets/projects/{project}/cas/{id}/acme", &[SECRET_PROJECT, req("id", "Certificate authority id")]),
+    t("secrets_ca_est", "A CA's EST server", "A certificate authority's EST (RFC 7030) base URLs for routers, Wi-Fi clients and IoT devices, and its enrolment bindings (label, names, expiry, uses and their cap, last use; never a password; making one is the project admin's).", "secrets", "GET", "/v1/secrets/projects/{project}/cas/{id}/est", &[SECRET_PROJECT, req("id", "Certificate authority id")]),
     t("secrets_changes", "Secret changes", "What changed in an environment, newest first: who, when, which keys (fingerprints, never values).", "secrets", "GET", "/v1/secrets/projects/{project}/environments/{env}/changes", &[SECRET_PROJECT, ENV, q("before", Ty::Int, "Changes before this sequence number"), q("limit", Ty::Int, "How many")]),
     t("secrets_get_change", "Get a secrets change", "One change of an environment (seq, from secrets_changes): who, when, why, and what it did to each key (fingerprints, never values); state: true adds every key as it was after it.", "secrets", "GET", "/v1/secrets/projects/{project}/environments/{env}/changes/{seq}", &[SECRET_PROJECT, ENV, req_int("seq", "The change's seq"), q("state", Ty::Bool, "Every key as it was after it")]),
     t("secrets_insights", "Secret insights", "Each key in a folder: its version, who changed it and when, its last read and reads in 30 days, and whether it's stale (unchanged past the environment's max age) or expiring. Which keys nobody uses, which to rotate.", "secrets", "GET", "/v1/secrets/projects/{project}/environments/{env}/insights", &[SECRET_PROJECT, ENV, q("path", Ty::Str, "Folder")]),
@@ -2153,7 +2154,7 @@ static TOOLS: &[Tool] = &[
     t("previews_suggest", "A suggested [preview] section", "For each repo of a project without roll apps services: the roll.toml [preview] section roll suggests (image, run, port, health, watch), detected on its default branch by roll apps' detector (read only, nothing is run), with why, and the head it read (base); toml is null with why when nothing was detected or its roll.toml has a [preview] already. Nothing is applied: adding it is a change on the repo (Add a preview to roll.toml).", "previews", "GET", "/v1/previews/projects/{project}/suggest", &[req("project", "Workspace project")]),
     t("previews_subset_estimate", "A subset's size before it runs", "How many rows a subset of one of a project's Postgres databases would keep, table by table (whole or not) and in all, against the 10,000,000-row cap and the 15-minute deadline, with warnings (a where the planner couldn't estimate, a foreign key followed down without an index). From the parent's statistics alone, never its rows: an estimate that leans high. rules is a draft, as the settings' subset holds one (a person saves them, in the dashboard); without it, the saved ones. A 409 while the database sleeps; an admin's, as the rules are.", "previews", "POST", "/v1/previews/projects/{project}/subset-estimate", &[req("project", "Workspace project"), breq("resource", Ty::Str, "postgres:<ref>, the database as the settings' subset names it"), b("rules", Ty::Obj, "Draft rules: {percent?, tables?: {\"schema.table\": \"all\" | \"none\" | \"5%\" | \"where …\"}, children?: {\"schema.table\": [\"schema.table\"]}}")]),
     t("previews_metrics", "Preview metrics", "Each of a preview's services' CPU and memory now: which one is slow or about to run out.", "previews", "GET", "/v1/previews/{id}/metrics", &[req("id", "Preview id")]),
-    t("previews_logs", "Preview logs", "A preview's deploy and service logs.", "previews", "GET", "/v1/previews/{id}/logs", &[req("id", "Preview id"), q("service", Ty::Str, "One service's logs (default: the first)"), q("lines", Ty::Int, "Last lines")]),
+    t("previews_logs", "Preview logs", "A preview's service logs, and what it keeps of its starts' and jobs' output (kept: head, attempt, what, ok), masked as its logs are. Read a kept one with head (and attempt, the head's newest by default) and service or job: a failed start's or release's whole output after its container is gone.", "previews", "GET", "/v1/previews/{id}/logs", &[req("id", "Preview id"), q("service", Ty::Str, "One service's logs (default: the first)"), q("lines", Ty::Int, "Last lines"), q("job", Ty::Choice(&["release", "seed", "rehearsal", "teardown"]), "A job's kept output instead of a service's (with head)"), q("head", Ty::Str, "A kept output's head, from kept"), q("attempt", Ty::Int, "Its attempt at that head (default: the newest)")]),
     t("previews_requests", "A preview's requests", "A preview's latest 200 requests through roll, newest first: service, method, path (never its query), status and time. Start here to find the request that failed.", "previews", "GET", "/v1/previews/{id}/requests", &[req("id", "Preview id")]),
     t(
         "previews_reset",
@@ -2349,10 +2350,19 @@ pub const DATA: &[&str] = &[
     "tasks_get_event", "tasks_get_message", "tasks_get_run", "tasks_list_dead_letters", "tasks_list_events", "tasks_list_messages", "tasks_list_runs", "tasks_wait_run",
 ];
 
-/// roll code's tools that answer a repo's content (files, diffs, matches, commit messages), named as
-/// rolld fronts them (`search_code` is `code_search`; `search` and `fetch` keep their names for
-/// ChatGPT; rolld's `access.rs` test keeps these real).
-pub const CODE_DATA: &[&str] = &["code_read_file", "code_search", "code_blame", "code_compare", "code_get_changeset", "code_log", "search", "fetch"];
+/// roll code's tools that answer a repo's content (files, diffs, matches, commit messages) or what
+/// a bot read and wrote ([`CODE_TRANSCRIPTS`]), named as rolld fronts them (`search_code` is
+/// `code_search`; `search` and `fetch` keep their names for ChatGPT; rolld's `access.rs` test keeps
+/// these real).
+pub const CODE_DATA: &[&str] = &[
+    "code_read_file", "code_search", "code_blame", "code_compare", "code_get_changeset", "code_log", "search", "fetch", "code_bot_session", "code_bot_chat", "code_teammate_replies",
+];
+
+/// roll code's tools that answer a bot's transcript: what its turns read and wrote (code, values
+/// from logs, a page it fetched), anyone's text as much as a row is. Besides [`CODE_DATA`]'s
+/// metadata-only rule, their answers are fenced and mark the grant untrusted ([`answers_data`]).
+/// `code_ask_bot` and `code_chat_bot` write, so they stay off read-only connections instead.
+pub const CODE_TRANSCRIPTS: &[&str] = &["code_bot_session", "code_bot_chat", "code_teammate_replies"];
 
 /// Tools that change things and answer what they read as well: the rows a statement returns
 /// (`RETURNING`, a `SELECT` through the tool that also writes) and a Redis command's values.
@@ -2370,11 +2380,12 @@ pub const OTHERS_TEXT: &[&str] = &[
     "apps_app_metrics", "apps_get_deploy", "apps_list_deploys", "apps_profiles", "apps_route_stats", "apps_service_deploys", "apps_traces", "apps_vitals", "apps_wait_deploy",
 ];
 
-/// Whether `name` is roll's own tool whose answer is customer data ([`DATA`], [`WRITES_DATA`],
-/// [`OTHERS_TEXT`]): what it read comes back inside a per-call boundary (`text::fence`), and marks
-/// the grant both untrusted and private for the flow guard (docs/mcp.md, "Customer data is data").
+/// Whether `name` is a tool whose answer is customer data ([`DATA`], [`WRITES_DATA`],
+/// [`OTHERS_TEXT`], and roll code's fronted [`CODE_TRANSCRIPTS`]): what it read comes back inside a
+/// per-call boundary (`text::fence`), and marks the grant both untrusted and private for the flow
+/// guard (docs/mcp.md, "Customer data is data").
 pub fn answers_data(name: &str) -> bool {
-    DATA.contains(&name) || WRITES_DATA.contains(&name) || OTHERS_TEXT.contains(&name)
+    DATA.contains(&name) || WRITES_DATA.contains(&name) || OTHERS_TEXT.contains(&name) || CODE_TRANSCRIPTS.contains(&name)
 }
 
 /// Whether a metadata-only connection keeps `name` from the model ([`DATA`], [`CODE_DATA`]).
@@ -2512,6 +2523,7 @@ mod tests {
                 ("access_request_access", "for", keys(between(include_str!("../../roll-access/src/api.rs"), "fn request_duration(", "\n}\n"))),
                 ("access_list_approvals", "state", roll_access::store::APPROVAL_STATES.iter().map(|s| s.to_string()).collect()),
                 ("previews_project_sessions", "why", list(between(include_str!("../../roll-previews/src/api.rs"), "const SESSION_WHY", "];"))),
+                ("previews_logs", "job", list(between(include_str!("../../roll-previews/src/api.rs"), "const LOG_JOBS", "];"))),
                 ("nosql_create_database", "dialect", list(between(include_str!("../../nosql-control/src/api.rs"), "\"dialects\": [", "]"))),
                 ("queues_declare_queue", "type", keys(between(include_str!("../../mq-core/src/queue/config.rs"), "impl QueueType {", "\n}\n"))),
                 ("queues_set_policy", "apply_to", list(between(include_str!("../../mq-mgmt/src/api/admin.rs"), "const APPLY_TO", "];"))),

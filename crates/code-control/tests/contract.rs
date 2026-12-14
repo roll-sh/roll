@@ -390,6 +390,14 @@ async fn paths_are_capped() {
     assert_eq!((v["entries"][0]["last_change"].clone(), v["last_change_limit"].clone()), (json!(null), json!("entries")));
     let v = a.ok("GET", "/v1/code/repos/acme/fits/tree/main/d0", None).await;
     assert_eq!(v["last_change_limit"], json!(null), "every entry found");
+    // A compare past its 1,000 files says so, in the JSON and at the end of the text diff.
+    let before = a.ok("GET", "/v1/code/repos/acme/fits", None).await["head"].as_str().unwrap().to_string();
+    let many = (0..1001).map(|i| (format!("m/f{i}.txt"), json!({ "content": format!("{i}\n") }))).collect::<serde_json::Map<_, _>>();
+    a.ok("POST", "/v1/code/repos/acme/fits/land", Some(json!({ "message": "many", "files": many }))).await;
+    let v = a.ok("GET", &format!("/v1/code/repos/acme/fits/compare/{before}...main"), None).await;
+    assert_eq!((v["files"].as_array().unwrap().len(), v["files_total"].clone(), v["files_truncated"].clone()), (1000, json!(1001), json!(true)));
+    let (_, text) = a.raw("GET", &format!("/v1/code/repos/acme/fits/compare/{before}...main?format=diff"), None, None).await;
+    assert!(String::from_utf8(text).unwrap().ends_with("# roll: 1 more changed files aren't in this diff (a compare holds the first 1000)\n"));
 }
 
 #[tokio::test]
@@ -673,6 +681,15 @@ async fn release_notes_list_what_landed_since_the_last_release() {
     // A previous tag that isn't one is a 404; a reader can't ask.
     assert_eq!(a.req("POST", &format!("{p}/releases/notes"), Some(json!({ "tag": "v2", "previous": "v0" })), root).await.0, StatusCode::NOT_FOUND);
     assert_eq!(a.req("POST", &format!("{p}/releases/notes"), Some(json!({ "tag": "v2" })), None).await.0, StatusCode::UNAUTHORIZED);
+    // Each release read says the one before it as its notes take it: v2 follows v1 (not the newer
+    // hotfix, off its history), the hotfix follows v1, and v1 none; on its own and in the list.
+    a.req("POST", &format!("{p}/releases"), Some(json!({ "tag": "v2" })), root).await;
+    for (tag, previous) in [("v2", json!("v1")), ("v1.0.1", json!("v1")), ("v1", json!(null))] {
+        assert_eq!(a.req("GET", &format!("{p}/releases/tags/{tag}"), None, None).await.1["previous"], previous, "{tag}");
+    }
+    let list = a.req("GET", &format!("{p}/releases"), None, None).await.1;
+    let pairs: Vec<(&str, Value)> = list.as_array().unwrap().iter().map(|r| (r["tag"].as_str().unwrap(), r["previous"].clone())).collect();
+    assert_eq!(pairs, [("v2", json!("v1")), ("v1.0.1", json!("v1")), ("v1", json!(null))]);
 }
 
 /// A release file in parts (each its own request, under a proxy's body limit): parts in any order,

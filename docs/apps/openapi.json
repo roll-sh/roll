@@ -25,7 +25,8 @@
                         "secrets_switch",
                         "already_offered",
                         "limit_reached",
-                        "idempotency_key_reused"
+                        "idempotency_key_reused",
+                        "no_registry"
                       ]
                     },
                     {
@@ -5248,6 +5249,43 @@
         "x-roll-action": "deploy*; admin with `X-Roll-Override: 1`"
       }
     },
+    "/v1/apps/services/{id}/environments/{env}/registry-login": {
+      "post": {
+        "description": "Answers `{ repository, url, username, password, expires_in, platform }`: a push login for the service's own package in roll's registry (`roll deploy --local-image`, README \"An image built on your machine\"): `repository` `<host>/<owner>/<project>/<service>`, under the roll code owner the project's namespace stands for (the owner its pulls trust); `url` the registry's base URL (`/v2/…` under it); `password` a registry token (`rlpk_…`) that pulls and pushes that one package for `expires_in` seconds (300), re-checked on every request; `platform` the one instances run on (`linux/amd64`), when the runtime says. What's pushed is deployed through `…/deploys` as `{ image: \"<repository>@sha256:…\" }`. 400 for a function; 409 `no_registry` when no image goes through roll's registry here.",
+        "operationId": "postServicesIdEnvironmentsEnvRegistryLogin",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`{ repository, url, username, password, expires_in, platform }`: a push login for the service's own package in roll's registry (`roll deploy --local-image`, README \"An image built on your machine\"): `repository` `<host>/<owner>/<project>/<service>`, under the roll code owner the project's namespace stands for (the owner its pulls trust); `url` the registry's base URL (`/v2/…` under it); `password` a registry token (`rlpk_…`) that pulls and pushes that one package for `expires_in` seconds (300), re-checked on every request; `platform` the one instances run on (`linux/amd64`), when the runtime says. What's pushed is deployed through `…/deploys` as `{ image: \"<repository>@sha256:…\" }`. 400 for a function; 409 `no_registry` when no image goes through roll's registry here"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Registry login environment",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "deploy*; `password` redacted without reveal (`roll deploy --local-image` then uploads the archive)"
+      }
+    },
     "/v1/apps/services/{id}/environments/{env}/restart": {
       "post": {
         "description": "Answers 202 `Environment`.",
@@ -6844,6 +6882,61 @@
           "services"
         ],
         "x-roll-action": "read"
+      }
+    },
+    "/v1/apps/services/{id}/environments/{env}/template/tables/{table}/columns": {
+      "get": {
+        "description": "Answers `{ template, columns: string[], cut }`: one table's columns in their order (MySQL, from `information_schema.columns`; the names reach the server as hex literals) or the top-level fields of a collection's first 100 documents in the order they first come (MongoDB), in `database` when it isn't the app's (`MYSQL_DATABASE`, `MONGO_INITDB_DATABASE`): the Data tab editor's completion (README, \"Data tab\"). Read as `roll_read` in the live instance (woken first) as `…/template/tables` is, and not audited (names, never rows). At most 1,000; `cut` says more were left out. Empty for a table that isn't there. 400 for a name that's empty, longer than 256 bytes or holds a control character, a RabbitMQ, or a service not made from a template; 409 as `…/template/tables`.",
+        "operationId": "getServicesIdEnvironmentsEnvTemplateTablesTableColumns",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "table",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "description": "`?database=`"
+        },
+        "responses": {
+          "200": {
+            "description": "`{ template, columns: string[], cut }`: one table's columns in their order (MySQL, from `information_schema.columns`; the names reach the server as hex literals) or the top-level fields of a collection's first 100 documents in the order they first come (MongoDB), in `database` when it isn't the app's (`MYSQL_DATABASE`, `MONGO_INITDB_DATABASE`): the Data tab editor's completion (README, \"Data tab\"). Read as `roll_read` in the live instance (woken first) as `…/template/tables` is, and not audited (names, never rows). At most 1,000; `cut` says more were left out. Empty for a table that isn't there. 400 for a name that's empty, longer than 256 bytes or holds a control character, a RabbitMQ, or a service not made from a template; 409 as `…/template/tables`"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List columns",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "reveal (a collection's field names can be its data, as a map keyed by email's are)"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/traces": {

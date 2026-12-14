@@ -22,6 +22,11 @@ export interface DiffQuery {
 /** Past this many the count says "10000+" and stepping covers the first ones. */
 export const MAX_MATCHES = 10_000;
 
+/** Find in one file's lines (a long file's page): file 0, line `i` is the file's line i + 1. */
+export function findInText(lines: readonly string[], q: DiffQuery): DiffMatch[] {
+  return findInDiff([lines.map((text) => ({ kind: "ctx", text }) as Line)], q);
+}
+
 export function findInDiff(files: readonly (readonly Line[])[], q: DiffQuery): DiffMatch[] {
   const out: DiffMatch[] = [];
   if (!q.text || q.text.includes("\n")) return out;

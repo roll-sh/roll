@@ -208,3 +208,14 @@ export function usePreviewMark(inView: Preview[] | null) {
     [play, setState],
   );
 }
+
+/** Whether the page is in view (a hidden tab follows no logs). */
+export function useVisible() {
+  const [visible, setVisible] = useState(() => typeof document === "undefined" || document.visibilityState === "visible");
+  useEffect(() => {
+    const on = () => setVisible(document.visibilityState === "visible");
+    document.addEventListener("visibilitychange", on);
+    return () => document.removeEventListener("visibilitychange", on);
+  }, []);
+  return visible;
+}

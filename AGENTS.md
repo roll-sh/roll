@@ -512,7 +512,8 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     no Kubernetes object, reads strictly, and logs each pod in with its own service account.
     The injector (`operator inject`, `sdk/kubernetes-operator/injector.go`) is a mutating webhook
     that adds the local agent to opted-in pods as a native sidecar; it holds no roll credential,
-    never calls roll, and patches only its own webhook configuration's caBundle.
+    never calls roll, and patches only its own webhook configuration's caBundle (RBAC on that one
+    object, and a ValidatingAdmissionPolicy refusing any other change of its there).
   - Values are encrypted with the project's data key, sealed by `ROLL_SECRET_KEY`, and bound to
     their row (project, secret, version) as associated data. A value never goes in a log, a
     `Debug`, an error, an audit row, a change's or request's diff, or a command line: `Value`

@@ -10,7 +10,9 @@
 # root filesystem as any user the pod names (the binary is root's, 0755; it writes only to the
 # volumes mounted for it). distroless/cc for glibc (the release builds on ubuntu-22.04, glibc 2.35)
 # and CA certificates; non-root (65532) by default.
-FROM gcr.io/distroless/cc-debian13:nonroot
+# Bases are pinned by digest (the tag beside it), as release-images.yml builds this for a release:
+# move a digest on purpose, with `docker buildx imagetools inspect <image>:<tag>`.
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 ARG TARGETPLATFORM
 COPY --chmod=0755 ${TARGETPLATFORM}/roll /usr/local/bin/roll
 ENTRYPOINT ["/usr/local/bin/roll"]

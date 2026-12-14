@@ -397,6 +397,7 @@ impl Secrets {
     pub fn set_hosts(&self, project: &str, slug: &str, path: &str, key: &str, hosts: Hosts, caller: &Caller) -> Result<Hosts> {
         let path = names::path(path)?;
         caller.need(Action::Admin, &Scope::at(project, slug, &path).key(key))?;
+        caller.need_registration(&Scope::at(project, slug, &path), "binding a key to hosts its value is sent to as you")?;
         let dek = self.project(project)?;
         let hosts = hosts.checked()?;
         let now = self.db.now_ms()?;

@@ -29,6 +29,7 @@ PUT /v1/apps/projects/{project}/notifications/me                               a
 PUT /v1/apps/projects/{project}/status-page                                    a person's call (it makes the project's service names public)
 POST /v1/apps/projects/{project}/chat                                          a person's call (it binds a chat install to the project: whoever administers both, never a token)
 POST /v1/apps/services                                                         covered by apps_create_service (POST /v1/apps/projects/{project}/services)
+POST /v1/apps/services/{id}/environments/{env}/registry-login                  answers a credential (a registry push login for `roll deploy --local-image`; a tool's answer reaches the model's context)
 POST /v1/apps/services/{id}/environments/{env}/deploys/{dep}/approve           a person's call (a second person's approval; a token's never counts)
 POST /v1/apps/services/{id}/environments/{env}/data/reset                      roll previews' plumbing for its resets of a preview's data (write: any writer may call it, as they may delete the environment)
 POST /v1/apps/transfers/{tid}/accept                                           a person's call (approving, accepting, cutting off): taking another owner's service in gives it this project's secrets of its names, its network and its bill
@@ -41,6 +42,7 @@ GET /v1/apps/services/{id}/environments/{env}/files                            i
 PUT /v1/apps/services/{id}/environments/{env}/files                            interactive (a shell, files, a forward): an admin's, live
 DELETE /v1/apps/services/{id}/environments/{env}/hook                          answers or sets a credential (a deploy hook's secret)
 POST /v1/apps/services/{id}/environments/{env}/hook                            answers or sets a credential (a deploy hook's secret)
+GET /v1/apps/services/{id}/environments/{env}/template/tables/{table}/columns  the Data tab editor's completion; an agent reads a table's columns with apps_template_query (DESCRIBE t, or a find's columns)
 GET /v1/apps/services/{id}/environments/{env}/template/queries/{q}/links       a person's call (a link hands a saved query's rows to whoever holds it: made, listed and revoked by an admin, never a token)
 POST /v1/apps/services/{id}/environments/{env}/template/queries/{q}/links      answers or sets a credential (a saved query link's secret)
 DELETE /v1/apps/services/{id}/environments/{env}/template/queries/{q}/links/{link}a person's call (a link hands a saved query's rows to whoever holds it: made, listed and revoked by an admin, never a token)
@@ -175,6 +177,8 @@ DELETE /v1/secrets/projects/{project}/cas/{id}                                 a
 PATCH /v1/secrets/projects/{project}/cas/{id}/acme                             an outside integration's setup: an admin's, with its credentials
 POST /v1/secrets/projects/{project}/cas/{id}/acme/eab                          an outside integration's setup: an admin's, with its credentials
 DELETE /v1/secrets/projects/{project}/cas/{id}/acme/eab/{eab}                  an outside integration's setup: an admin's, with its credentials
+POST /v1/secrets/projects/{project}/cas/{id}/est/bindings                      an outside integration's setup: an admin's, with its credentials
+DELETE /v1/secrets/projects/{project}/cas/{id}/est/bindings/{binding}          an outside integration's setup: an admin's, with its credentials
 PUT /v1/secrets/projects/{project}/cas/{id}/chain                              a person's call: installing a CA chain
 POST /v1/secrets/projects/{project}/cas/{id}/renew                             a person's call: renewing a root CA (clients that trust it move to the new one)
 POST /v1/secrets/projects/{project}/cas/{id}/revoke                            answers no credential: revokes a certificate of an outside integration's CA

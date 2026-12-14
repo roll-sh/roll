@@ -196,6 +196,10 @@ async fn lines_to<T>(mut r: impl AsyncRead + Unpin, tx: tokio::sync::mpsc::Sende
     }
 }
 
+/// Whoever takes a job's whole output as it comes (roll previews' kept and followed job output),
+/// each chunk as read: called with the tail's lock held, so it only copies.
+pub type Watch = std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>;
+
 /// The last `cap` bytes of a stream: logs can be any size, a summary can't.
 #[derive(Default)]
 pub struct Tail {
@@ -205,11 +209,19 @@ pub struct Tail {
     first: Option<std::time::Instant>,
     /// The whole output goes here too (a check's run log), as it comes.
     log: Option<code_control::ci::RunLog>,
+    /// The whole output goes here too, as it comes ([`Watch`]).
+    watch: Option<Watch>,
 }
 
 impl Tail {
     pub fn new(cap: usize) -> Tail {
-        Tail { buf: VecDeque::with_capacity(cap.min(64 << 10)), cap, dropped: false, first: None, log: None }
+        Tail { buf: VecDeque::with_capacity(cap.min(64 << 10)), cap, dropped: false, first: None, log: None, watch: None }
+    }
+
+    /// Everything pushed is given to `watch` as well.
+    pub fn watching(mut self, watch: Option<Watch>) -> Tail {
+        self.watch = watch;
+        self
     }
 
     /// Everything pushed is written to `log` as well.
@@ -265,6 +277,9 @@ impl Tail {
         }
         if let Some(log) = &self.log {
             log.write(data);
+        }
+        if let Some(w) = &self.watch {
+            w(data);
         }
         let data = if data.len() > self.cap {
             self.dropped = true;

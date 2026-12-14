@@ -512,7 +512,14 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                   {diffError ? (
                     <p className="text-[13px] text-danger">{diffError}</p>
                   ) : diff ? (
-                    <DiffViewer files={diff.files} review={diffReview} viewedScope={c.id} />
+                    <>
+                      <DiffViewer files={diff.files} review={diffReview} viewedScope={c.id} />
+                      {diff.files_truncated && (
+                    <p className="mt-3 text-[12px] text-subtle">
+                      {(diff.files_total - diff.files.length).toLocaleString("en-US")} more changed files aren&apos;t shown: a diff here holds the first {diff.files.length.toLocaleString("en-US")}. Check the change out to read them all.
+                    </p>
+                  )}
+                    </>
                   ) : (
                     <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading diff…" /></div>
                   )}

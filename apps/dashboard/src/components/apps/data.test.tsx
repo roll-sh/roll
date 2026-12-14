@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { askFor, DataTab } from "./data";
 
-const api = vi.hoisted(() => ({ templateTables: vi.fn(), templateQuery: vi.fn(), savedQueries: vi.fn() }));
+const api = vi.hoisted(() => ({ templateTables: vi.fn(), templateQuery: vi.fn(), savedQueries: vi.fn(), templateColumns: vi.fn() }));
 vi.mock("@/lib/apps-api", async (orig) => ({ ...(await orig<typeof import("@/lib/apps-api")>()), appsApi: api }));
 
 describe("DataTab", () => {
@@ -19,6 +19,23 @@ describe("DataTab", () => {
     expect(screen.getAllByRole("cell")[1].querySelector(".text-subtle")).not.toBeNull();
     expect(screen.getAllByRole("cell")[3].querySelector(".text-subtle")).toBeNull();
     expect(screen.getByText(/the first 100: there are more/)).toBeInTheDocument();
+  });
+
+  it("completes a table's name as it's typed, and its columns after it", async () => {
+    api.savedQueries.mockResolvedValue([]);
+    api.templateTables.mockResolvedValue({ template: "mysql", cut: false, tables: [{ database: "app", name: "users", kind: "table", rows: 3 }] });
+    api.templateColumns.mockResolvedValue({ template: "mysql", columns: ["id", "email"], cut: false });
+    render(<DataTab service="svc_1" env="production" template="mysql" />);
+    await screen.findByRole("button", { name: /users/ });
+    const box = screen.getByLabelText("Query");
+    await userEvent.type(box, "SELECT * FROM us");
+    expect(await screen.findByRole("option", { name: /users/ })).toBeInTheDocument();
+    await userEvent.keyboard("{Enter}");
+    expect(box).toHaveValue("SELECT * FROM users");
+    await userEvent.type(box, " WHERE em");
+    await userEvent.keyboard("{Tab}");
+    expect(box).toHaveValue("SELECT * FROM users WHERE email");
+    expect(api.templateColumns).toHaveBeenCalledTimes(1);
   });
 
   it("runs a saved query by its id only while the box still holds its text", () => {

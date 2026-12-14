@@ -75,7 +75,7 @@ function List({ releases, now }: { releases: Release[]; now: number }) {
           <p className="mt-1.5 text-[13px] text-muted">A release is a tag with notes and its source code to download.{writer ? "" : " Its writers publish them."}</p>
         </div>
       ) : (
-        releases.map((r, i) => (
+        releases.map((r) => (
           <ReleaseCard
             key={r.id}
             repo={full}
@@ -84,7 +84,7 @@ function List({ releases, now }: { releases: Release[]; now: number }) {
             now={now}
             writer={writer}
             linked
-            since={releases.slice(i + 1).find((o) => !o.draft)?.tag ?? null}
+            since={r.previous ?? null}
             onChanged={() => void router.invalidate()}
           />
         ))
@@ -113,18 +113,6 @@ function One({ release, now }: { release: Release; now: number }) {
   const navigate = useNavigate();
   const writer = canChange(useViewer(), repo);
   const full = repo.full_name;
-  // The release made before it, for "Changes since": asked for after the page shows.
-  const [since, setSince] = useState<string | null>(null);
-  useEffect(() => {
-    let live = true;
-    releasesApi.list(full, { before: release.id, limit: 5 }).then(
-      (rs) => live && setSince(rs.find((o) => !o.draft)?.tag ?? null),
-      () => {},
-    );
-    return () => {
-      live = false;
-    };
-  }, [full, release.id]);
   return (
     <div className="mx-auto max-w-4xl space-y-4">
       <Link href={releasesHref(full)} className="text-[13px] text-muted hover:text-fg">
@@ -137,7 +125,7 @@ function One({ release, now }: { release: Release; now: number }) {
         now={now}
         writer={writer}
         linked={false}
-        since={since}
+        since={release.previous ?? null}
         onChanged={(r) => (r ? void router.invalidate() : void navigate({ href: releasesHref(full) }))}
       />
     </div>

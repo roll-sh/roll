@@ -598,9 +598,11 @@ fn purge_rows(c: &code_sql::Conn<'_>, project: &str) -> Result<()> {
         c.execute("DELETE FROM folder_policies WHERE env_id = ?", [e])?;
         c.execute("DELETE FROM freezes WHERE env_id = ?", [e])?;
     }
-    // Its CAs' ACME accounts and bindings stop now (the CAs wait for their revocations).
+    // Its CAs' ACME accounts and bindings, and EST bindings, stop now (the CAs wait for their
+    // revocations).
     for ca in c.query("SELECT id FROM cas WHERE project_id = ?", [project], |r| r.get::<_, String>(0))? {
         crate::acme::forget_ca(c, &ca)?;
+        crate::est::forget_ca(c, &ca)?;
     }
     // What other projects shared with this one goes with it.
     c.execute("DELETE FROM exports WHERE to_project = ?", [project])?;

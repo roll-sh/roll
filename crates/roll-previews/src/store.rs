@@ -651,6 +651,17 @@ CREATE TABLE IF NOT EXISTS restore_points (
     mask TEXT NOT NULL,
     PRIMARY KEY (preview_id, point, kind, parent)
 );
+CREATE TABLE IF NOT EXISTS kept_output (
+    preview_id TEXT NOT NULL,
+    head TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    what TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    ok INTEGER NOT NULL,
+    cut INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    PRIMARY KEY (preview_id, head, attempt, what)
+);
 ";
 
 /// A page against the baseline's at its path: how much differs (basis points), the change's
@@ -1012,6 +1023,12 @@ pub const MAIL_BYTES: i64 = 10 << 20;
 pub const WRITE_BODY_MAX: usize = 64 << 10;
 /// How many writes a preview keeps, and their bodies' bytes in all (the oldest go first).
 const WRITES_KEPT: i64 = 20;
+/// The most of one start's or job's output kept (its end: where it failed).
+pub const KEPT_OUTPUT_BYTES: usize = 1 << 20;
+/// The heads a preview keeps its starts' and jobs' output for (the newest).
+pub const KEPT_HEADS: usize = 3;
+/// The attempts a head keeps them for (the newest).
+pub const KEPT_ATTEMPTS: usize = 5;
 const WRITES_BYTES: i64 = 256 << 10;
 
 /// A write a trusted preview's service took (`replay_writes`), as it's replayed: never its other
@@ -1831,6 +1848,18 @@ impl Store {
             return Ok(());
         }
         self.start_reseal_heartbeat();
+        self.seal_what_is_clear(|| {})
+    }
+
+    /// What's kept in the clear from before `set_sealer`, sealed: read, sealed outside the write,
+    /// then each value written back only where it's still the one read (a compare-and-swap). One
+    /// changed in between (the reseal sweep moving a project's rules onto a newer key, a person's
+    /// edit) is left as it is: written since the sealer was set, it's sealed already. `between`
+    /// runs after the reads (tests interleave a write there).
+    fn seal_what_is_clear(&self, between: impl FnOnce()) -> Result<()> {
+        /// A branch's credentials kept in the clear: (table, its copy's column, preview, copy,
+        /// kind, parent, sealed, as read).
+        type ClearKept = (&'static str, &'static str, String, String, String, String, String, String);
         let settings: Vec<(String, String)> = self.db.read(|c| c.query("SELECT project_id, json FROM settings", (), |r| Ok((r.get(0)?, r.get(1)?))))?;
         let vars: Vec<(String, String)> = self.db.read(|c| c.query("SELECT id, vars FROM previews WHERE vars IS NOT NULL AND vars NOT LIKE 'v1:%'", (), |r| Ok((r.get(0)?, r.get(1)?))))?;
         let mut rules = Vec::new();
@@ -1838,41 +1867,42 @@ impl Store {
             let Ok(s) = serde_json::from_str::<Settings>(&json) else { continue };
             let sealed = serde_json::to_string(&self.rules_values(&project, s, false)?).expect("JSON");
             if sealed != json {
-                rules.push((project, sealed));
+                rules.push((project, sealed, json));
             }
         }
         let sealer = self.sealer.get().expect("set above").clone();
-        let vars: Vec<(String, String)> = vars.into_iter().map(|(id, plain)| (id.clone(), sealer.seal(&vars_aad(&id), &plain))).collect();
+        let vars: Vec<(String, String, String)> = vars.into_iter().map(|(id, plain)| (id.clone(), sealer.seal(&vars_aad(&id), &plain), plain)).collect();
         let key: Option<String> = self.db.read(|c| c.query_row("SELECT value FROM keys WHERE name = 'screenshots' AND value NOT LIKE 'v1:%'", (), |r| r.get(0)).optional())?;
-        let key = key.map(|k| sealer.seal(SIGNING_AAD, &k));
+        let key = key.map(|k| (sealer.seal(SIGNING_AAD, &k), k));
         // `kept` of the live branches, earlier pushes' copies and restore points: (table, its
         // copy's column, preview, copy, kind, parent, sealed).
-        let mut kept: Vec<(&str, &str, String, String, String, String, String)> = Vec::new();
+        let mut kept: Vec<ClearKept> = Vec::new();
         for (table, of) in [("resources", "''"), ("pinned_data", "revision"), ("restore_points", "point")] {
             let rows: Vec<(String, String, String, String, String)> = self.db.read(|c| c.query(&format!("SELECT preview_id, {of}, kind, parent, kept FROM {table} WHERE kept IS NOT NULL AND kept NOT LIKE 'v1:%'"), (), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))))?;
             for (id, copy, k, parent, plain) in rows {
                 let Ok(kind) = Kind::parse(&k) else { continue };
-                kept.push((table, of, id.clone(), copy.clone(), k, parent.clone(), sealer.seal(&kept_aad(&id, kind, &parent, &copy), &plain)));
+                kept.push((table, of, id.clone(), copy.clone(), k, parent.clone(), sealer.seal(&kept_aad(&id, kind, &parent, &copy), &plain), plain));
             }
         }
         if rules.is_empty() && vars.is_empty() && key.is_none() && kept.is_empty() {
             return Ok(());
         }
+        between();
         self.db.write_erasing(|c| {
-            for (project, json) in &rules {
-                c.execute("UPDATE settings SET json = ? WHERE project_id = ?", params![json, project])?;
+            for (project, json, was) in &rules {
+                c.execute("UPDATE settings SET json = ? WHERE project_id = ? AND json = ?", params![json, project, was])?;
             }
-            for (id, sealed) in &vars {
-                c.execute("UPDATE previews SET vars = ? WHERE id = ?", params![sealed, id])?;
+            for (id, sealed, was) in &vars {
+                c.execute("UPDATE previews SET vars = ? WHERE id = ? AND vars = ?", params![sealed, id, was])?;
             }
-            if let Some(k) = &key {
-                c.execute("UPDATE keys SET value = ? WHERE name = 'screenshots'", [k.as_str()])?;
+            if let Some((k, was)) = &key {
+                c.execute("UPDATE keys SET value = ? WHERE name = 'screenshots' AND value = ?", [k.as_str(), was.as_str()])?;
             }
-            for (table, _, id, copy, kind, parent, sealed) in &kept {
+            for (table, _, id, copy, kind, parent, sealed, was) in &kept {
                 match *table {
-                    "resources" => c.execute("UPDATE resources SET kept = ? WHERE preview_id = ? AND kind = ? AND parent = ?", params![sealed, id, kind, parent])?,
-                    "pinned_data" => c.execute("UPDATE pinned_data SET kept = ? WHERE preview_id = ? AND revision = ? AND kind = ? AND parent = ?", params![sealed, id, copy, kind, parent])?,
-                    _ => c.execute("UPDATE restore_points SET kept = ? WHERE preview_id = ? AND point = ? AND kind = ? AND parent = ?", params![sealed, id, copy, kind, parent])?,
+                    "resources" => c.execute("UPDATE resources SET kept = ? WHERE preview_id = ? AND kind = ? AND parent = ? AND kept = ?", params![sealed, id, kind, parent, was])?,
+                    "pinned_data" => c.execute("UPDATE pinned_data SET kept = ? WHERE preview_id = ? AND revision = ? AND kind = ? AND parent = ? AND kept = ?", params![sealed, id, copy, kind, parent, was])?,
+                    _ => c.execute("UPDATE restore_points SET kept = ? WHERE preview_id = ? AND point = ? AND kind = ? AND parent = ? AND kept = ?", params![sealed, id, copy, kind, parent, was])?,
                 };
             }
             Ok::<_, Error>(())
@@ -2371,7 +2401,7 @@ impl Store {
             if let Some((project, change, head)) = gone {
                 emit(c, now, "deleted", &project, id, change.as_deref(), &serde_json::json!({ "head": head }))?;
             }
-            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "sessions", "replay_asset_uses", "replay_assets", "replay_asset_keys", "replay_asset_skips", "note_drafts", "own_notes", "page_uploads", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
+            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "sessions", "replay_asset_uses", "replay_assets", "replay_asset_keys", "replay_asset_skips", "note_drafts", "own_notes", "page_uploads", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "kept_output", "previews"] {
                 let col = if t == "previews" { "id" } else { "preview_id" };
                 c.execute(&format!("DELETE FROM {t} WHERE {col} = ?"), [id])?;
             }
@@ -2485,6 +2515,65 @@ impl Store {
             append(c, id, now, message)?;
             Ok::<_, Error>(())
         })
+    }
+
+    /// A start's or a job's output (`what`: `service:<name>`, `release`, `seed`, `rehearsal`,
+    /// `teardown`), masked by the caller as its logs are, kept for `head` and `attempt` (the same
+    /// one again replaces it): its end, [`KEPT_OUTPUT_BYTES`] at most, for the newest
+    /// [`KEPT_HEADS`] heads and each head's newest [`KEPT_ATTEMPTS`] attempts. It goes with its
+    /// preview (`cut`: the caller cut its start already).
+    #[allow(clippy::too_many_arguments)]
+    pub fn keep_output(&self, id: &str, head: &str, attempt: i64, what: &str, ok: bool, cut: bool, text: &str) -> Result<()> {
+        let (text, cut_here) = output_end(text);
+        let cut = cut || cut_here;
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            // A preview removed meanwhile keeps nothing.
+            if c.query_row("SELECT id FROM previews WHERE id = ?", [id], |r| r.get::<_, String>(0)).optional()?.is_none() {
+                return Ok(());
+            }
+            // Later than any it keeps, whatever the clock: which heads are the newest.
+            let last: Option<i64> = c.query_row("SELECT MAX(at) FROM kept_output WHERE preview_id = ?", [id], |r| r.get(0))?;
+            let now = last.map_or(now, |l| now.max(l + 1));
+            c.execute(
+                "INSERT INTO kept_output (preview_id, head, attempt, what, at, ok, cut, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (preview_id, head, attempt, what) DO UPDATE SET at = excluded.at, ok = excluded.ok, cut = excluded.cut, text = excluded.text",
+                params![id, head, attempt, what, now, ok as i64, cut as i64, text],
+            )?;
+            let heads: Vec<String> = c.query("SELECT head FROM kept_output WHERE preview_id = ? GROUP BY head ORDER BY MAX(at) DESC", [id], |r| r.get(0))?;
+            for old in heads.iter().skip(KEPT_HEADS) {
+                c.execute("DELETE FROM kept_output WHERE preview_id = ? AND head = ?", [id, old.as_str()])?;
+            }
+            let attempts: Vec<i64> = c.query("SELECT DISTINCT attempt FROM kept_output WHERE preview_id = ? AND head = ? ORDER BY attempt DESC", [id, head], |r| r.get(0))?;
+            for old in attempts.iter().skip(KEPT_ATTEMPTS) {
+                c.execute("DELETE FROM kept_output WHERE preview_id = ? AND head = ? AND attempt = ?", params![id, head, old])?;
+            }
+            Ok::<_, Error>(())
+        })
+    }
+
+    /// What the preview keeps of its starts' and jobs' output, newest first (without the text).
+    pub fn kept_outputs(&self, id: &str) -> Result<Vec<crate::KeptOutput>> {
+        Ok(self.db.read(|c| {
+            c.query(
+                "SELECT head, attempt, what, at, ok, cut, CAST(LENGTH(text) AS BIGINT) FROM kept_output WHERE preview_id = ? ORDER BY at DESC, attempt DESC, what",
+                [id],
+                |r| Ok(crate::KeptOutput { head: r.get(0)?, attempt: r.get(1)?, what: r.get(2)?, at: r.get(3)?, ok: r.get::<_, i64>(4)? != 0, cut: r.get::<_, i64>(5)? != 0, chars: r.get(6)? }),
+            )
+        })?)
+    }
+
+    /// One kept output and its text: `attempt` the head's newest with `what` when not given.
+    pub fn kept_output(&self, id: &str, head: &str, attempt: Option<i64>, what: &str) -> Result<Option<(crate::KeptOutput, String)>> {
+        Ok(self.db.read(|c| {
+            c.query_row(
+                "SELECT head, attempt, what, at, ok, cut, CAST(LENGTH(text) AS BIGINT), text FROM kept_output WHERE preview_id = ? AND head = ? AND what = ? \
+                 AND (CAST(? AS BIGINT) IS NULL OR attempt = ?) ORDER BY attempt DESC LIMIT 1",
+                params![id, head, what, attempt, attempt],
+                |r| Ok((crate::KeptOutput { head: r.get(0)?, attempt: r.get(1)?, what: r.get(2)?, at: r.get(3)?, ok: r.get::<_, i64>(4)? != 0, cut: r.get::<_, i64>(5)? != 0, chars: r.get(6)? }, r.get(7)?)),
+            )
+            .optional()
+        })?)
     }
 
     pub fn activity(&self, id: &str) -> Result<Vec<Activity>> {
@@ -6292,6 +6381,7 @@ impl Store {
                 crate::Gone { service, revision, at, startable }
             })
             .collect();
+        let next_at = retry_at(&r);
         Ok(Preview {
             id: r.id,
             project: r.project_id,
@@ -6308,6 +6398,8 @@ impl Store {
             trusted: r.trusted,
             outside: !r.trusted,
             desired: r.desired,
+            next_at,
+            attempts: r.attempts,
             state: r.state,
             error: r.error,
             url,
@@ -6531,6 +6623,28 @@ impl Store {
             })
             .unwrap()
     }
+}
+
+/// A failed preview's next try on the backoff: none while it's being tried (its `next_at` is
+/// then the converge's lease, set 5 minutes on when it was last written, which no backoff step
+/// is: 15 s × 2ⁿ is 240 s, then 480 s), none once it's asked for now (0) or settled.
+fn retry_at(r: &Row) -> Option<i64> {
+    let ahead = r.next_at - r.updated_at;
+    let leased = (crate::engine::CONVERGE_LEASE_MS - 5_000..=crate::engine::CONVERGE_LEASE_MS).contains(&ahead);
+    (r.state == State::Failed && r.attempts > 0 && r.next_at > 0 && r.next_at < crate::engine::SETTLED && !leased).then_some(r.next_at)
+}
+
+/// `text`'s end within [`KEPT_OUTPUT_BYTES`], from a line's start, and whether its start was cut.
+pub(crate) fn output_end(text: &str) -> (&str, bool) {
+    if text.len() <= KEPT_OUTPUT_BYTES {
+        return (text, false);
+    }
+    let mut from = text.len() - KEPT_OUTPUT_BYTES;
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    let rest = &text[from..];
+    (rest.split_once('\n').map_or(rest, |(_, after)| after), true)
 }
 
 #[cfg(test)]
@@ -6889,3 +7003,4 @@ mod tests {
         assert!(total <= PROJECT_BYTES, "{total}");
     }
 }
+

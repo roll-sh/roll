@@ -1461,6 +1461,14 @@ export interface TemplateTables {
   cut: boolean;
 }
 
+/** A table's columns, or the fields a collection's first 100 documents have (`GET …/template/tables/{table}/columns`): the Data tab editor's completion. */
+export interface TemplateColumns {
+  template: ServiceTemplate;
+  columns: string[];
+  /** More than 1,000: the first ones. */
+  cut: boolean;
+}
+
 /** One read's answer (`POST …/template/query`): MySQL's values are strings or null, MongoDB's relaxed Extended JSON. */
 export interface TemplateQuery {
   template: ServiceTemplate;
@@ -2272,6 +2280,7 @@ export const APPS_ERROR_CODES = [
   "already_offered",
   "limit_reached",
   "idempotency_key_reused",
+  "no_registry",
 ] as const;
 export type AppsErrorCode = (typeof APPS_ERROR_CODES)[number];
 
@@ -2476,6 +2485,8 @@ export const appsApi = {
   /** A template's password changed in its server, the services that link it redeployed with it; the old one revoked once nothing that linked it before runs. */
   rotateTemplate: (id: string, e: string) => call<TemplateRotation>("POST", `${env(id, e)}/template/rotate`),
   templateTables: (id: string, e: string) => call<TemplateTables>("GET", `${env(id, e)}/template/tables`),
+  templateColumns: (id: string, e: string, table: string, database?: string) =>
+    call<TemplateColumns>("GET", `${env(id, e)}/template/tables/${enc(table)}/columns${qs({ database })}`),
   templateQuery: (id: string, e: string, ask: QueryAsk, limit?: number) => call<TemplateQuery>("POST", `${env(id, e)}/template/query`, { ...ask, limit }),
   savedQueries: (id: string, e: string) => call<SavedQuery[]>("GET", `${env(id, e)}/template/queries`),
   saveQuery: (id: string, e: string, name: string, query: string) => call<SavedQuery>("POST", `${env(id, e)}/template/queries`, { name, query }),
