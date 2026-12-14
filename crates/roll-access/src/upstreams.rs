@@ -418,6 +418,27 @@ pub fn scope_union(had: Option<&str>, asked: &str) -> Option<String> {
     (!joined.is_empty() && words.len() <= 64 && joined.len() <= 1024).then_some(joined)
 }
 
+/// Scopes an upstream asked for that roll may name in its own sentences: at most 8 words, each at
+/// most 64 bytes of letters, digits and `:._/-`. Anything else is the upstream's text, which roll
+/// counts but never says in its own voice (docs/mcp.md, "When an upstream needs more scope").
+pub fn plain_scopes(scopes: &str) -> Option<&str> {
+    let plain = |w: &str| w.len() <= 64 && w.bytes().all(|b| b.is_ascii_alphanumeric() || b":._/-".contains(&b));
+    let words: Vec<&str> = scopes.split_whitespace().collect();
+    (!words.is_empty() && words.len() <= 8 && words.into_iter().all(plain)).then_some(scopes)
+}
+
+/// Scopes as roll's sentences say them: the words when they're plain ([`plain_scopes`]), else how
+/// many there are (`"3 more scopes"` with `more` = `" more"`).
+pub fn scopes_said(scopes: &str, more: &str) -> String {
+    match plain_scopes(scopes) {
+        Some(words) => words.to_string(),
+        None => {
+            let n = scopes.split_whitespace().count();
+            format!("{n}{more} scope{}", if n == 1 { "" } else { "s" })
+        }
+    }
+}
+
 /// A `state` or a PKCE verifier: 260 bits, in characters both may be written with.
 pub fn new_state() -> String {
     crate::random(52)
@@ -1760,7 +1781,7 @@ impl Access {
             }
             c.execute(
                 "UPDATE mcp_upstream_connections SET state = 'step_up', wanted_scopes = ?, why = ? WHERE upstream_id = ? AND user_id = ? AND state IN ('connected', 'step_up')",
-                params![union, format!("it asked for {asked}"), upstream, user],
+                params![union, format!("it asked for {}", scopes_said(asked, " more")), upstream, user],
             )?;
             Ok::<_, Error>(Some((union, true)))
         })
