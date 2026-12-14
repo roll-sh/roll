@@ -1905,3 +1905,50 @@ fn update_counts() {
         if big { with_max_versions(5000, go) } else { go() }
     }
 }
+
+/// A bitmap heap scan of a table past the model selecting many of its rows, read as a dense
+/// scan (`dense_bitmap_scan`), is counted as it begins, as PostgreSQL 18.6's bitmap index scan
+/// counts at its first fetch (_bt_first): never fetched (a hash join's outer side over an empty
+/// inner side) it counts nothing, fetched once. An SP-GiST bitmap index scan with constant keys
+/// counts as its plan starts (spgrescan, from ExecInitBitmapIndexScan), fetched or not.
+#[test]
+fn bitmap_scans_past_the_model_count_as_they_begin() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    with_max_versions(5000, || {
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(
+            &mut s,
+            "CREATE TABLE bd (id int PRIMARY KEY, k int, v int, t text) WITH (autovacuum_enabled = off);
+             INSERT INTO bd SELECT i, i % 500, i % 1000, 'w' || (i % 300) FROM generate_series(1, 20000) i;
+             CREATE INDEX bd_v ON bd (v);
+             CREATE INDEX bd_t ON bd USING spgist (t);
+             CREATE TABLE be (id int PRIMARY KEY, k int);
+             ANALYZE bd;
+             ANALYZE be;
+             CREATE TEMP TABLE bs (name text, n bigint);
+             SET max_parallel_workers_per_gather = 0;
+             SET enable_seqscan = off;
+             SET enable_indexscan = off;
+             SET enable_indexonlyscan = off",
+        );
+        // (Each index's scans counted by `sql`.)
+        let scans = |s: &mut Session, sql: &str| -> String {
+            run(s, "SELECT pg_stat_force_next_flush();\nDELETE FROM bs;\nINSERT INTO bs SELECT indexrelname, idx_scan FROM pg_stat_user_indexes WHERE relname = 'bd'");
+            rows(s, sql);
+            rows(s, "SELECT pg_stat_force_next_flush()");
+            rows(s, "SELECT string_agg(i.indexrelname || '=' || (i.idx_scan - b.n), ',' ORDER BY 1) FROM pg_stat_user_indexes i JOIN bs b ON b.name = i.indexrelname WHERE i.indexrelname <> 'bd_pkey'").concat()
+        };
+        let never = "SELECT count(*) FROM bd a JOIN be e ON e.k = a.k WHERE a.v < 100";
+        let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {never}")).join("\n");
+        assert!(plan.contains("Bitmap Heap Scan on bd"), "{plan}");
+        let dense = pg_engine::exec::scan::DENSE_BITMAPS.load(Ordering::Relaxed);
+        assert_eq!(scans(&mut s, never), r#"[Text("bd_t=0,bd_v=0")]"#, "never fetched");
+        assert!(pg_engine::exec::scan::DENSE_BITMAPS.load(Ordering::Relaxed) > dense, "read as a dense scan");
+        assert_eq!(scans(&mut s, "SELECT count(*) FROM bd WHERE v < 100"), r#"[Text("bd_t=0,bd_v=1")]"#, "fetched");
+        let spg = "SELECT count(*) FROM bd a JOIN be e ON e.k = a.k WHERE a.t = 'w7'";
+        let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {spg}")).join("\n");
+        assert!(plan.contains("Bitmap Index Scan on bd_t"), "{plan}");
+        assert_eq!(scans(&mut s, spg), r#"[Text("bd_t=1,bd_v=0")]"#, "SP-GiST, never fetched");
+    });
+}
