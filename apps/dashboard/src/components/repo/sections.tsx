@@ -1,6 +1,7 @@
 import { BookOpen, GitCommitHorizontal, History } from "lucide-react";
 import { useEffect, useRef, type MouseEvent } from "react";
 import { Link } from "@/components/link";
+import { copyPlain } from "@/lib/copy-plain";
 import type { ChangesetSummary, Repo } from "@/lib/code-api";
 import { firstLine, shortId } from "@/lib/code-names";
 import type { DirectoryData, Doc } from "@/lib/repo-read";
@@ -138,14 +139,14 @@ export function Readme({ doc, name, bare = false, flat = false }: { doc: Doc; na
     const copy = (e.target as Element).closest<HTMLButtonElement>("button.md-copy");
     if (copy) {
       const text = copy.parentElement?.querySelector("code")?.textContent ?? "";
-      void navigator.clipboard?.writeText(text).then(() => {
+      void copyPlain(text, copy.parentElement).then(() => {
         copy.dataset.copied = "";
         copy.setAttribute("aria-label", "Copied");
         setTimeout(() => {
           delete copy.dataset.copied;
           copy.setAttribute("aria-label", "Copy the code");
         }, 1500);
-      });
+      }, () => {});
       return;
     }
     const a = (e.target as Element).closest("a");
