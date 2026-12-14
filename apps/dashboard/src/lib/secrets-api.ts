@@ -377,7 +377,9 @@ export function secretsApi(project: string) {
     /** EST on the CA: its base URLs and enrolment bindings. */
     caEst: (id: string) => req<EstSettings>("GET", `${P}/cas/${enc(id)}/est`),
     /** A binding's password is in this answer only. */
-    addEstBinding: (id: string, b: { label?: string; names?: string[]; days?: number; max_uses?: number }) => req<NewEstKey>("POST", `${P}/cas/${enc(id)}/est/bindings`, b),
+    addEstBinding: (id: string, b: { label?: string; names?: string[]; days?: number; max_uses?: number; renew_same_key?: boolean }) => req<NewEstKey>("POST", `${P}/cas/${enc(id)}/est/bindings`, b),
+    /** Whether its reenrolls renew onto the same key only; its next reenroll follows it. */
+    editEstBinding: (id: string, binding: string, b: { renew_same_key: boolean }) => req<EstBinding>("PATCH", `${P}/cas/${enc(id)}/est/bindings/${enc(binding)}`, b),
     /** Its next request is refused. */
     revokeEstBinding: (id: string, binding: string) => req<null>("DELETE", `${P}/cas/${enc(id)}/est/bindings/${enc(binding)}`),
     /** GCP and Azure accounts: registering one proves its trust names this project and no other. */

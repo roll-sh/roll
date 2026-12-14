@@ -896,6 +896,11 @@ impl Secrets {
         db.ensure_schema(est::SCHEMA)?;
         // When a certificate was reenrolled: it's renewed at most once.
         db.add_column("est_certs", "renewed_at", "INTEGER")?;
+        // A binding that renews onto the same key only, and the key each certificate it issued
+        // carries (est.rs): bindings made before keep renewing onto a new key; certificates
+        // issued before have no key kept, so a same-key binding doesn't renew them.
+        db.add_column("est_bindings", "renew_same_key", "INTEGER NOT NULL DEFAULT 0")?;
+        db.add_column("est_certs", "key_hash", "TEXT")?;
         db.add_column("cas", "acme_preauthorize", "INTEGER")?;
         db.ensure_schema(ssh::SCHEMA)?;
         db.ensure_schema(public_certs::SCHEMA)?;
