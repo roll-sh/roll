@@ -993,6 +993,11 @@ async fn lockdown_withholds_outsiders_text() {
     let shut = locked.rpc("tools/call", notes).await;
     assert_eq!(body(&shut), roll_auth::lockdown::WITHHELD, "{shut}");
     assert!(!shut["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("from a fork"), "{shut}");
+    // The changeset it landed as names it: on the default branch now, but the title is still theirs.
+    let (_, landed) = a.req("GET", &format!("/v1/code/changes/{}", fork.id), None, root).await;
+    let shut = locked.rpc("tools/call", json!({ "name": "get_changeset", "arguments": { "repo": "acme/pub", "id": landed["landed_as"] } })).await;
+    let change = &shut["result"]["structuredContent"]["change"];
+    assert_eq!((&change["number"], change["title"].as_str()), (&landed["number"], Some(roll_auth::lockdown::WITHHELD)), "{shut}");
 }
 
 /// Every tool's argument errors: each required argument missing, ill-typed values, and

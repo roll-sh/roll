@@ -380,6 +380,20 @@ CREATE TABLE IF NOT EXISTS saved_queries (
     updated_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS saved_queries_env ON saved_queries (service, env);
+-- A saved query's earlier texts (`template_saved.rs`), each sealed for its row
+-- (`saved-query-version:<service>/<env>/<saved>/<id>`): `number` is the version it was, written
+-- by `created_by` at `created_at`. At most `MAX_VERSIONS` a query, the oldest dropped.
+CREATE TABLE IF NOT EXISTS saved_query_versions (
+    id TEXT PRIMARY KEY,
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    saved TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    sealed TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    created_by TEXT
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS saved_query_versions_saved ON saved_query_versions (saved, number);
 -- A saved query's links: their tokens' hashes only.
 CREATE TABLE IF NOT EXISTS query_links (
     id TEXT PRIMARY KEY,
@@ -2165,6 +2179,16 @@ impl Store {
         db.add_column("query_links", "maker", "TEXT")?;
         // How long a link's last result answers its reads, in seconds (0: never kept).
         db.add_column("query_links", "max_age", "INTEGER NOT NULL DEFAULT 300")?;
+        // A saved query's version (1 when it was saved, one more each time its text changes), who
+        // wrote its text and when (none before versions: its `created_by` is unknown and its
+        // `updated_at` stands for when).
+        db.add_column("saved_queries", "version", "INTEGER NOT NULL DEFAULT 1")?;
+        db.add_column("saved_queries", "text_by", "TEXT")?;
+        db.add_column("saved_queries", "text_at", "INTEGER")?;
+        // The version of its query a kept result ran (one kept before has none, and never answers).
+        db.add_column("query_results", "version", "INTEGER")?;
+        // When the result a link's last read answered stale was read (none: its last read was fresh).
+        db.add_column("query_links", "stale_from", "INTEGER")?;
         db.execute("CREATE INDEX IF NOT EXISTS events_project ON events (project, seq)", ())?;
         db.migrate("apps:events_project", |c| {
             c.execute("UPDATE events SET project = (SELECT project FROM services WHERE services.id = events.service) WHERE project IS NULL AND service <> ''", ())?;
@@ -3034,7 +3058,7 @@ impl Store {
             c.execute("DELETE FROM deploy_git WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM state WHERE key LIKE ?", [format!("%:{id}/%")])?;
             c.execute("DELETE FROM status_days WHERE key LIKE ?", [format!("%:{id}/%")])?;
-            for t in ["environments", "deployments", "env_views", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_bind_tries", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "env_stores", "move_refusals", "link_keys", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits", "data_rollbacks", "saved_queries", "query_links", "query_results"] {
+            for t in ["environments", "deployments", "env_views", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_bind_tries", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "env_stores", "move_refusals", "link_keys", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits", "data_rollbacks", "saved_queries", "saved_query_versions", "query_links", "query_results"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ?"), [id])?;
             }
             match c.execute("DELETE FROM services WHERE id = ?", [id])? {
@@ -3271,7 +3295,7 @@ impl Store {
             if n == 0 {
                 return Err(Error::NotFound(format!("service {service} has no environment {env}")));
             }
-            for t in ["variables", "env_stores", "move_refusals", "link_keys", "variable_files", "error_groups", "domains", "preview_hosts", "runs", "jobs", "metrics", "deploy_keys", "env_access", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_bind_tries", "variable_runtime_only", "visit_tickets", "visit_sessions", "form_submissions", "env_data", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "saved_queries", "query_links", "query_results"] {
+            for t in ["variables", "env_stores", "move_refusals", "link_keys", "variable_files", "error_groups", "domains", "preview_hosts", "runs", "jobs", "metrics", "deploy_keys", "env_access", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_bind_tries", "variable_runtime_only", "visit_tickets", "visit_sessions", "form_submissions", "env_data", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "saved_queries", "saved_query_versions", "query_links", "query_results"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ? AND env = ?"), [service, env])?;
             }
             // Its schedules', challenge's and base images' state goes with it.

@@ -82,6 +82,31 @@ describe("Conversation", () => {
     expect(h.command.mock.calls.at(-1)?.[0]).toBe(M1);
   });
 
+  it("keeps the original model and usage of a run separate from the current thread and workspace", async () => {
+    const worktree = { branch: "roll/queue", path: "/Users/ada/worktrees/queue", base: "main", removed_at: null };
+    const t = { ...busy, worktree, cwd: worktree.path, usage: { input_tokens: 11000, output_tokens: 1000, cached_tokens: 500, cost_usd: 0.63 } };
+    const first = run({ status: "completed", completed_at: 1_762_000_060_000, model: "claude-sonnet-5", usage: { input_tokens: 800, output_tokens: 120, cached_tokens: 300, cost_usd: 0.09 } });
+    const h = agentsHarness({ entities: [entities[0], mirrored("thread", t, 2), mirrored("run", first, 3), ...entities.slice(3)], follow: [t.id] });
+    renderAgents(<Conversation thread={t} machine={machine()} />, h);
+    expect(screen.getByRole("region", { name: "Run 1" })).toHaveTextContent("Sonnet 5");
+    expect(screen.getByRole("region", { name: "Run 2" })).toHaveTextContent("Opus 5.5");
+    expect(screen.getByText("12k tok · $0.63")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Run 1 details" }));
+    const details = await screen.findByRole("dialog", { name: "Run details" });
+    const breakdown = within(details);
+    expect(breakdown.getByText("claude-sonnet-5")).toBeInTheDocument();
+    expect(breakdown.getByText("800")).toBeInTheDocument();
+    expect(breakdown.getByText("120")).toBeInTheDocument();
+    expect(breakdown.getByText("300")).toBeInTheDocument();
+    expect(breakdown.getByText("920 tok · $0.09")).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    await userEvent.click(screen.getByRole("button", { name: /Workspace.*roll\/queue/ }));
+    const workspace = await screen.findByRole("dialog", { name: "Workspace" });
+    expect(workspace).toHaveTextContent(worktree.branch);
+    expect(workspace).toHaveTextContent(worktree.path);
+  });
+
   it("drops queued messages, forks from a run and rolls back to its checkpoint", async () => {
     const h = agentsHarness({ entities: [...entities.slice(0, 2).map((e) => (e.entity.kind === "thread" ? mirrored("thread", { ...busy, status: "idle", active_run: null }, 2) : e)), ...entities.slice(2)], follow: ["thr_1"], reply: (c) => (c.type === "thread.fork" ? { type: "created", id: "thr_2" } : { type: "ok" }) });
     renderAgents(<Conversation thread={{ ...busy, status: "idle", active_run: null }} machine={machine()} />, h);

@@ -87,12 +87,19 @@ impl Code {
     /// 404. `what` and the dashboard `page` (a path) are for the refusal. rolld's gate refuses the
     /// same rows first (roll-access's `session_only`).
     pub(crate) fn person_decides(&self, caller: &Caller, via: crate::api::Via, what: &str, page: &str) -> Result<()> {
-        use crate::api::Via;
-        match (caller, via) {
-            (Caller::Anonymous, _) => Err(Error::Unauthorized),
-            (Caller::Owner { bot: None, .. } | Caller::Admin, Via::Session) | (Caller::Admin, Via::Bearer) => Ok(()),
+        match caller {
+            Caller::Anonymous => Err(Error::Unauthorized),
+            _ if Self::in_person(caller, via) => Ok(()),
             _ => Err(Error::Coded(403, "needs_session", format!("{what} needs your signed-in session: {}{page}", self.config.web_url.trim_end_matches('/')))),
         }
+    }
+
+    /// Whether a person is here themselves: their signed-in session, or the operator's own token.
+    /// Never a token of any kind (a scoped or OAuth grant, an owner's, an agent's), which anything
+    /// holding it, or an agent that read outsiders' words, can use.
+    pub(crate) fn in_person(caller: &Caller, via: crate::api::Via) -> bool {
+        use crate::api::Via;
+        matches!((caller, via), (Caller::Owner { bot: None, .. } | Caller::Admin, Via::Session) | (Caller::Admin, Via::Bearer))
     }
 
     /// `403 bot_resolve`: a bot resolves only the threads it started (§4.2). `started_by_it`:

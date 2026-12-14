@@ -64,7 +64,9 @@ describe("project settings on the canvas", () => {
     const p = withSettings({ defaults: { provider: "codex", runtime_mode: "ask", interaction_mode: "plan", worktree: true } });
     renderAgents(<Composer mode={{ kind: "new", project: p, machine: m }} onSubmit={onSubmit} />, agentsHarness());
     expect(screen.getByRole("button", { name: /^Model: Codex/ })).toBeInTheDocument();
-    expect(screen.getByRole("switch", { name: "Worktree" })).toBeChecked();
+    await userEvent.click(screen.getByRole("button", { name: "Run settings" }));
+    expect(await screen.findByRole("switch", { name: "Worktree" })).toBeChecked();
+    await userEvent.keyboard("{Escape}");
     await userEvent.type(screen.getByRole("textbox", { name: "Message" }), "go{Enter}");
     await waitFor(() => expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ provider: "codex", runtime_mode: "ask", interaction_mode: "plan", worktree: true })));
   });

@@ -125,6 +125,9 @@
   --sheet: #111214;
   --raised: #141518;
   --popover: #1a1b1e;
+  --launcher: #101010;
+  --launcher-popup: #151515;
+  --conversation: #090909;
   --panel-3: #222327;
   --message: #1d1e22;
   --soft: #d0d6e0;
@@ -172,6 +175,9 @@
     --sheet: #ffffff;
     --raised: #ffffff;
     --popover: #ffffff;
+    --launcher: #fff;
+    --launcher-popup: #fff;
+    --conversation: #fff;
     --panel-3: #e8e8eb;
     --message: #eeeef0;
     --soft: #3c3f45;
@@ -889,6 +895,59 @@ body {
 .markdown pre code {
   font: inherit;
 }
+/* A README's code block and its copy button (lib/readme-code.ts): shown on hover or focus, always
+   on touch. */
+.markdown .md-code {
+  position: relative;
+}
+.markdown .md-copy {
+  position: absolute;
+  top: 0.5rem;
+  right: 0.5rem;
+  display: grid;
+  place-items: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--subtle);
+  opacity: 0;
+  transition: opacity 150ms ease-out, color 150ms ease-out;
+}
+.markdown .md-code:hover .md-copy,
+.markdown .md-copy:focus-visible {
+  opacity: 1;
+}
+.markdown .md-copy:hover {
+  color: var(--fg);
+}
+.markdown .md-copy[data-copied] {
+  color: var(--ok);
+}
+@media (hover: none) {
+  .markdown .md-copy {
+    opacity: 1;
+  }
+}
+/* GitHub's alerts (`> [!NOTE]`): a titled block. Colour that says something: a warning and a
+   caution in danger, the rest in the accent. */
+.markdown .markdown-alert {
+  padding: 0.25em 1em;
+  border-left: 2px solid var(--accent);
+}
+.markdown .markdown-alert-title {
+  font-weight: 500;
+  color: var(--accent);
+}
+.markdown .markdown-alert-warning,
+.markdown .markdown-alert-caution {
+  border-left-color: var(--danger);
+}
+.markdown .markdown-alert-warning > .markdown-alert-title,
+.markdown .markdown-alert-caution > .markdown-alert-title {
+  color: var(--danger);
+}
 .markdown blockquote {
   padding-left: 1em;
   border-left: 2px solid var(--line-2);
@@ -1353,6 +1412,110 @@ body {
   backdrop-filter: blur(20px) saturate(1.3);
   border: 1px solid var(--outline);
   box-shadow: var(--highlight), var(--sheet-shadow);
+}
+
+/* Keep the model dropdown under the bar. If the centred bar leaves too little room,
+   lift it only as far as needed, keeping the top edge inside the visible viewport. */
+.agent-launch-sheet:has([data-launch-model-open]) {
+  --picker-room: 380px;
+  --space: calc((var(--visible-height, 100dvh) - 100%) / 2);
+  translate: 0 min(0px, max(12px - var(--space), var(--space) - var(--picker-room)));
+}
+
+/* When the keyboard or a short window cuts into the picker, scroll the draft
+   instead of pushing the list offscreen. */
+.agent-launch-sheet:has([data-launch-model-open]) :is(textarea, .agent-file-prompt) {
+  max-height: clamp(1.5rem, var(--visible-height, 100dvh) - 350px, 13rem);
+}
+
+.agent-conversation {
+  --bg: var(--conversation);
+  --raised: var(--launcher-popup);
+  --panel: var(--launcher);
+  --panel-2: color-mix(in srgb, var(--fg) 7%, var(--bg));
+  --message: color-mix(in srgb, var(--fg) 7%, transparent);
+  --line: color-mix(in srgb, var(--fg) 8%, transparent);
+  --muted: color-mix(in srgb, var(--fg) 62%, var(--bg));
+  --subtle: color-mix(in srgb, var(--fg) 57%, var(--bg));
+}
+
+/* Keep the compact Markdown headings, with the same body size as the prompt. */
+.markdown.agent-reply {
+  font-size: 14.5px;
+  line-height: 1.65;
+  letter-spacing: -0.005em;
+  color: color-mix(in srgb, var(--fg) 92%, var(--bg));
+}
+
+.markdown.agent-reply :is(h3, h4, h5) {
+  font-size: 1em;
+}
+
+/* Keep short commands and paths together. Long ones can still wrap on a phone. */
+.markdown.agent-reply :not(pre) > code {
+  display: inline-block;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+
+.markdown.agent-reply > :first-child {
+  margin-top: 0;
+}
+
+.markdown.agent-reply > :last-child {
+  margin-bottom: 0;
+}
+
+.agent-file-prompt[data-placeholder]::before {
+  content: attr(data-placeholder);
+  color: var(--muted);
+  position: absolute;
+  pointer-events: none;
+}
+
+.agent-file-prompt img.ProseMirror-separator {
+  display: inline !important;
+  border: none !important;
+  margin: 0 !important;
+}
+
+/* The launcher and its picker share a neutral surface. Only the canvas behind them
+   supplies colour. Keep a solid fill if the browser can't blur the underlying text. */
+.agent-launcher,
+.agent-picker {
+  --surface: var(--launcher-popup);
+  --opacity: 81%;
+  background: var(--surface);
+  border: 1px solid var(--outline);
+  box-shadow: var(--pop-shadow);
+}
+
+.agent-launcher {
+  --surface: var(--launcher);
+  --opacity: 88%;
+  box-shadow: var(--highlight), var(--pop-shadow);
+}
+
+@media (prefers-color-scheme: dark) {
+  .agent-launcher,
+  .agent-picker {
+    --fg: #f5f5f5;
+    --soft: #d4d4d4;
+    --muted: #a3a3a3;
+    --subtle: #858585;
+  }
+}
+
+@supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
+  @media not (prefers-reduced-transparency: reduce) {
+    .agent-launcher,
+    .agent-picker {
+      background: color-mix(in srgb, var(--surface) var(--opacity), transparent);
+      -webkit-backdrop-filter: blur(20px) saturate(0.67);
+      backdrop-filter: blur(20px) saturate(0.67);
+    }
+  }
 }
 
 /* The prompt bar floats over the canvas, not over a scrim: its fill covers what's behind it on its

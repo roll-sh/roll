@@ -71,10 +71,16 @@ export interface Doc {
   path: string;
 }
 
-/** A README (or any markdown file), rendered and sanitized by the API (see docs/code/http-api.md). */
-export async function readDoc(code: CodeApi, repo: string, rev: string, path: string): Promise<Doc | null> {
+/**
+ * A README (or any markdown file), rendered and sanitized by the API (see docs/code/http-api.md),
+ * its code blocks highlighted and copyable. No `path`: the repo's own README (the root's, else
+ * `.github/`'s or `docs/`'s).
+ */
+export async function readDoc(code: CodeApi, repo: string, rev: string, path?: string): Promise<Doc | null> {
   const doc = await orNull(code.readme(repo, rev, path));
-  return doc && { html: doc.html, path: doc.path };
+  if (!doc) return null;
+  const html = doc.html.includes("<pre") ? await (await import("./readme-code")).readmeCode(doc.html) : doc.html;
+  return { html, path: doc.path };
 }
 
 export interface DirectoryData {
@@ -89,9 +95,11 @@ export async function readDirectory(code: CodeApi, repo: string, rev: string, pa
   const [tree, log] = await Promise.all([orNull(code.tree(repo, rev, path)), orNull(code.log(repo, { rev, path: path || undefined, limit: 1 }))]);
   if (!tree) return null;
   const entry = tree.entries.find((e) => e.kind === "file" && README.test(e.name));
+  // At the root with none of its own, the API finds one in `.github/` or `docs/` (GitHub's places).
+  const tucked = !entry && !path && tree.entries.some((e) => e.kind === "dir" && (e.name === ".github" || e.name === "docs"));
   // Its links stay on the branch you're on (`rev`), never pinned to this changeset.
-  const doc = entry ? await readDoc(code, repo, rev, entry.path) : null;
-  return { tree, last: log?.items[0] ?? null, readme: doc && { ...doc, name: entry!.name }, now: nowSeconds() };
+  const doc = entry ? await readDoc(code, repo, rev, entry.path) : tucked ? await readDoc(code, repo, rev) : null;
+  return { tree, last: log?.items[0] ?? null, readme: doc && { ...doc, name: entry?.name ?? doc.path }, now: nowSeconds() };
 }
 
 export async function readHome(code: CodeApi, rel: ReleasesApi, repo: string, rev: string) {

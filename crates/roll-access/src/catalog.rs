@@ -1352,6 +1352,12 @@ fn code_land_action(b: &Value) -> Action {
     if b.get("bypass") == Some(&Value::Bool(true)) { Action::Admin } else { Action::Deploy }
 }
 
+/// A note for a bot's memory (docs/code/bots.md §7.8): `write` for one repo's, `admin` for an
+/// owner-wide one (`repo` null or missing), which every turn of the bot in every repo loads.
+fn bot_memory_action(b: &Value) -> Action {
+    if b.get("repo").is_none_or(Value::is_null) { Action::Admin } else { Action::Write }
+}
+
 /// A stream's settings: `delete` when they change its retention (a shorter one drops records at
 /// once), else `write`.
 fn stream_settings_action(b: &Value) -> Action {
@@ -2445,6 +2451,9 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/apps/services/{id}/environments/{env}/template/queries", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")).redacts_body(&["query"]),
     row("PATCH", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")).redacts_body(&["query"]),
     row("DELETE", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
+    row("GET", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}/versions", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
+    row("GET", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}/versions/{v}", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
+    row("POST", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}/versions/{v}/restore", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}/links", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     row("POST", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}/links", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")).reveals(&["path"]).needs_too(mints_credential),
     row("DELETE", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}/links/{link}", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
@@ -2946,12 +2955,13 @@ static ROWS: &[Row] = &[
     row("*", "/v1/code/agents/{owner}/bots/{handle}/access", "agents", ADMIN, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/access", "agents", R, one(&["owner"], "owner")),
     // What a bot is told (every edit a revision) and what it remembers (§7.8): reading them is
-    // read; its admins edit both. A bot adds to its own memory from a turn: write.
+    // read; its admins edit both. A note for one repo is write (a token's is stored untrusted, fenced
+    // in turns until an admin confirms it); an owner-wide one (`repo: null`) is admin.
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/instructions", "agents", R, one(&["owner"], "owner")),
     row("PUT", "/v1/code/agents/{owner}/bots/{handle}/instructions", "agents", ADMIN, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/instructions/{rev}", "agents", R, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/memory", "agents", R, one(&["owner"], "owner")),
-    row("POST", "/v1/code/agents/{owner}/bots/{handle}/memory", "agents", W, one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/memory", "agents", Act::Body(bot_memory_action), one(&["owner"], "owner")),
     row("*", "/v1/code/agents/{owner}/bots/{handle}/memory/{id}", "agents", ADMIN, one(&["owner"], "owner")),
     // Vouching for what a turn remembered while it held outsiders' words (§7.8), or making it
     // owner-wide: its admins'.
@@ -3312,6 +3322,9 @@ mod tests {
         assert_eq!(code_repo_action(&serde_json::json!({ "name": "web", "source": "native" })), Action::Write);
         assert_eq!(code_land_action(&serde_json::json!({ "bypass": true })), Action::Admin);
         assert_eq!(code_land_action(&serde_json::json!({})), Action::Deploy);
+        assert_eq!(bot_memory_action(&serde_json::json!({ "text": "x", "repo": "alice/site" })), Action::Write);
+        assert_eq!(bot_memory_action(&serde_json::json!({ "text": "x", "repo": null })), Action::Admin);
+        assert_eq!(bot_memory_action(&serde_json::json!({ "text": "x" })), Action::Admin);
         assert_eq!(stream_settings_action(&serde_json::json!({ "settings": { "retention_ms": 1 } })), Action::Delete);
         assert_eq!(stream_settings_action(&serde_json::json!({ "settings": { "max_partitions": 12 } })), Action::Write);
         assert_eq!(topic_change_action(&serde_json::json!({ "configs": { "retention.ms": "1" } })), Action::Delete);

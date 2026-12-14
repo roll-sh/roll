@@ -247,6 +247,20 @@ fn walk_object(c: &mut Ctx, existing: Option<&ObjectMapper>, path: &str, doc: &M
                 if c.mapping.runtime.contains_key(&full) || c.update.runtime.contains_key(&full) {
                     continue;
                 }
+                // A pass-through object's leaf is also reached by its bare name. Under a
+                // runtime field of that name it would be the indexed field a document
+                // restriction reads in the runtime field's place (which no document written
+                // before holds): no write maps it, as none maps a field at a runtime field's
+                // own path. Elasticsearch maps the leaf, and the bare name stays its runtime
+                // field's there.
+                let passes_through = existing.is_some_and(|o| matches!(o.kind, super::ObjectKind::PassThrough { .. }));
+                if passes_through && runtime_name(c, key) {
+                    continue;
+                }
+                let flat_prefix = |(prefix, pp): (&String, &super::PrefixProps)| pp.passthrough.and(full.strip_prefix(prefix.as_str())).and_then(|rest| rest.strip_prefix('.'));
+                if c.mapping.prefix_properties.iter().filter_map(flat_prefix).any(|rest| runtime_name(c, rest)) {
+                    continue;
+                }
                 // Strict columnar mappings: the field's prefix decides (`prefix_properties`).
                 let dynamic = match full.rsplit_once('.') {
                     Some((prefix, _)) if c.ctx.columnar.is_some() => {
@@ -262,6 +276,17 @@ fn walk_object(c: &mut Ctx, existing: Option<&ObjectMapper>, path: &str, doc: &M
         }
     }
     Ok(())
+}
+
+/// Whether `name` is a name a runtime field of the mapping (or of the update so far) answers
+/// to: its own, or a composite's sub-field.
+fn runtime_name(c: &Ctx, name: &str) -> bool {
+    [&c.mapping.runtime, &c.update.runtime].into_iter().any(|runtime| {
+        runtime.contains_key(name)
+            || name.rsplit_once('.').is_some_and(|(parent, sub)| {
+                runtime.get(parent).is_some_and(|rf| rf.ty == "composite" && rf.params.get("fields").and_then(Value::as_object).is_some_and(|f| f.contains_key(sub)))
+            })
+    })
 }
 
 fn flatten_into(out: &mut Map, prefix: &str, obj: &Map) {

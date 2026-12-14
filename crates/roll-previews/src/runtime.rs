@@ -30,7 +30,10 @@ use tracing::{info, warn};
 /// Puts a revision's tree into a prepared job's container (roll code's pooled work trees).
 #[async_trait]
 pub trait Trees: Send + Sync {
-    async fn prepare(&self, iso: &dyn Isolation, job: &Job, repo: &str, revision: &str) -> anyhow::Result<()>;
+    /// `dir`, the service's folder its commands run in (`[[preview.services]]`), is checked to
+    /// be a real folder of the tree first ([`code_preview::config::dir_in`]): its error fails the
+    /// start.
+    async fn prepare(&self, iso: &dyn Isolation, job: &Job, repo: &str, revision: &str, dir: Option<&str>) -> anyhow::Result<()>;
     /// Run a check-like job on a revision's tree (seeds): a pooled work tree, leased while the
     /// job's container is made.
     /// On `network` (the preview's own) when one is given; its whole output to `watch` as it
@@ -841,7 +844,7 @@ impl Runtime {
             kind: JobKind::Preview,
             name: name.clone(),
             image: t.spec.image.clone(),
-            run: t.spec.run.clone(),
+            run: code_preview::config::in_dir(t.spec.dir.as_deref(), &t.spec.run),
             env: env.into_iter().map(|(k, v)| (k, reach(&v))).collect(),
             memory_mb: t.spec.memory_mb,
             cpus: t.spec.cpus,
@@ -892,7 +895,7 @@ impl Runtime {
                     self.prune_images().await;
                 }
             }
-            None => self.trees.prepare(&*self.iso, &job, &t.repo, &t.revision).await?,
+            None => self.trees.prepare(&*self.iso, &job, &t.repo, &t.revision, t.spec.dir.as_deref()).await?,
         }
         let addr = self.iso.start(&name, t.spec.port).await?;
         // Stopped (slept, redeployed, removed) while it was starting: don't leave it running.
@@ -931,7 +934,7 @@ impl Runtime {
     async fn built(&self, preview: &str, service: &str, live: &Live, t: &Target, job: &mut Job, build: &str, stops: u64) -> anyhow::Result<Option<Built>> {
         let base = service.split('@').next().unwrap_or(service);
         if !self.iso.keeps_images() {
-            job.run = code_preview::config::build_then_run(Some(build), &job.run);
+            job.run = code_preview::config::in_dir(t.spec.dir.as_deref(), &code_preview::config::build_then_run(Some(build), &t.spec.run));
             if self.told_rebuilds.lock().insert(preview.to_string()) {
                 let _ = self.store.log(preview, &format!("{base} builds each start: this runtime keeps no image"));
             }
@@ -957,7 +960,7 @@ impl Runtime {
     #[allow(clippy::too_many_arguments)]
     async fn build(&self, preview: &str, base: &str, live: &Live, t: &Target, job: &Job, build: &str, image: &str, stops: u64) -> anyhow::Result<()> {
         let engine = self.engine()?;
-        let b = Job { name: format!("{}-build", job.name), run: build.to_string(), port: None, ..job.clone() };
+        let b = Job { name: format!("{}-build", job.name), run: code_preview::config::in_dir(t.spec.dir.as_deref(), build), port: None, ..job.clone() };
         self.iso.remove(&b.name).await;
         let head = live.head.lock().clone().unwrap_or_else(|| t.revision.clone());
         let short: String = t.revision.strip_prefix("cs_").unwrap_or(&t.revision).chars().take(10).collect();
@@ -996,7 +999,7 @@ impl Runtime {
     /// A build's container prepared and run to its end (stopped, and given up, when its start is
     /// stopped or it runs past [`RuntimeConfig::build_timeout`]): its exit code and output.
     async fn build_in(&self, b: &Job, t: &Target, watch: code_preview::docker::Watch, live: &Live, stops: u64) -> (anyhow::Result<i32>, String) {
-        if let Err(e) = self.trees.prepare(&*self.iso, b, &t.repo, &t.revision).await {
+        if let Err(e) = self.trees.prepare(&*self.iso, b, &t.repo, &t.revision, t.spec.dir.as_deref()).await {
             return (Err(e), String::new());
         }
         let tail = Arc::new(Mutex::new(code_preview::docker::Tail::new(64 << 10).watching(Some(watch))));
@@ -4906,7 +4909,7 @@ mod tests {
 
     #[async_trait]
     impl Trees for NoTrees {
-        async fn prepare(&self, _: &dyn Isolation, _: &Job, _: &str, _: &str) -> anyhow::Result<()> {
+        async fn prepare(&self, _: &dyn Isolation, _: &Job, _: &str, _: &str, _: Option<&str>) -> anyhow::Result<()> {
             anyhow::bail!("not in this test")
         }
         async fn run(&self, _: &Arc<dyn Isolation>, _: &code_preview::config::CheckSpec, _: &str, _: &str, _: &[(String, String)], _: Option<code_preview::isolation::Network>, _: Option<code_preview::docker::Watch>) -> anyhow::Result<code_preview::runner::RunOutput> {

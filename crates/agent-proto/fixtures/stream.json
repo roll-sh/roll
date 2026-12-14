@@ -104,6 +104,7 @@
         "arch": "aarch64",
         "version": "0.1.0",
         "home": "/Users/ada",
+        "file_attachments": true,
         "providers": [
           {
             "id": "claude",
