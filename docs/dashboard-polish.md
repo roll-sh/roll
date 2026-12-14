@@ -2269,7 +2269,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   leaves the box. Leaving with changes asks first.
 - The repo page is at its budget (590 of 590 KiB) with Add file on it.
 
-## History filtered (#COMMITSFILTER)
+## History filtered (#2759)
 
 - The commits page filters by words in the message, the author's name or email (any case) and a
   range of days (UTC, both ends kept), held in its address and kept by its links (`lib/commit-filter.ts`);
