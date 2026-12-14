@@ -3406,6 +3406,7 @@ mod tests {
             ("apps_traces", "route names and timings"),
             ("apps_wait_deploy", "a deploy's state"),
             ("apps_list_environments", "names"),
+            ("apps_template_query_versions", "versions' numbers, times and authors, never the text"),
             ("previews_traces", "route names and timings"),
             ("previews_requests", "paths and timings"),
             ("postgres_explain", "a plan, not rows"),
