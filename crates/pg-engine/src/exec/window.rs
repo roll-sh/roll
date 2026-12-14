@@ -679,12 +679,23 @@ pub(super) fn sort_tuple(calls: &[WindowCall], need: Option<&[bool]>) -> Option<
 /// (`ExtSort::layout`). A key of a variable-width type isn't counted (its bytes aren't known
 /// without it). None for any other input, and where the windows have no such key.
 pub(super) fn level_sort_tuple(input: &crate::sql::plan::Plan) -> Option<std::rc::Rc<[crate::sql::expr::Expr]>> {
-    use crate::sql::binder::optimize::pseudo_constant;
     use crate::sql::expr::Expr;
     use crate::sql::plan::Plan;
     use crate::types::{DataType as T, Value as V};
     let Plan::Project { input: below, exprs } = input else { return None };
-    let Plan::Window { calls, .. } = &**below else { return None };
+    let Plan::Window { calls, input: under } = &**below else { return None };
+    // (Windows over windows: the lower ones' hidden keys are entries of the target list too,
+    // and its order isn't worked out here. Not counted, rather than counted in part.)
+    {
+        let mut q: &Plan = under;
+        loop {
+            match q {
+                Plan::Window { .. } => return None,
+                Plan::Sort { input, .. } | Plan::Project { input, .. } | Plan::Filter { input, .. } => q = input,
+                _ => break,
+            }
+        }
+    }
     let held = |t: &T| -> Option<V> {
         Some(match t {
             T::Bool => V::Bool(false),
@@ -696,13 +707,17 @@ pub(super) fn level_sort_tuple(input: &crate::sql::plan::Plan) -> Option<std::rc
             T::Date => V::Date(0),
             T::Timestamp(_) => V::Timestamp(0),
             T::Timestamptz(_) => V::Timestamptz(0),
+            T::Time(_) => V::Time(0),
+            T::Oid => V::Oid(0),
             _ => return None,
         })
     };
     let mut hidden: Vec<&Expr> = Vec::new();
     for c in calls {
         for e in c.order_by.iter().map(|k| &k.expr).chain(&c.partition_by) {
-            if !pseudo_constant(e) && !exprs.iter().any(|x| x.same_as(e)) && !hidden.iter().any(|h| h.same_as(e)) {
+            // (A constant key is an entry too, `ORDER BY 1`: findTargetlistEntrySQL99 adds
+            // it, and only the pathkeys leave it out.)
+            if !exprs.iter().any(|x| x.same_as(e)) && !hidden.iter().any(|h| h.same_as(e)) {
                 hidden.push(e);
             }
         }

@@ -20,6 +20,10 @@ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT id, k,
 EXPLAIN (VERBOSE, COSTS OFF) SELECT id, row_number() OVER (PARTITION BY t ORDER BY id) AS r FROM a361w_t ORDER BY r, id;
 EXPLAIN (VERBOSE, COSTS OFF) SELECT id, row_number() OVER (PARTITION BY k ORDER BY f) AS r FROM a361w_t ORDER BY r, id;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT id, row_number() OVER (PARTITION BY k ORDER BY f) AS r FROM a361w_t ORDER BY r, id;
+-- Three hidden keys: the window's ORDER BY key, then its PARTITION BY keys in their order, which the Sort's
+-- tuple shows in its padding (an int8-aligned key between two int4 ones, and after them).
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT id, row_number() OVER (PARTITION BY f, k + 1 ORDER BY k) AS r FROM a361w_t ORDER BY r, id;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT id, row_number() OVER (PARTITION BY k + 1, f ORDER BY k) AS r FROM a361w_t ORDER BY r, id;
 -- An expression over the window's value sorted on: the windows' input in its target list's order.
 EXPLAIN (VERBOSE, COSTS OFF) SELECT id, row_number() OVER (PARTITION BY k ORDER BY f) + 1 AS r FROM a361w_t ORDER BY 2, id;
 SELECT id, row_number() OVER (PARTITION BY k ORDER BY f) + 1 AS r FROM a361w_t ORDER BY 2, id LIMIT 4;
