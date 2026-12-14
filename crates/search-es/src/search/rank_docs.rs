@@ -230,6 +230,12 @@ impl Query for TopQuery {
         "TopQuery".into()
     }
 
+    /// A query that holds queries is identified by its text only when each of them is
+    /// (a restriction inside never is).
+    fn merges_by_text(&self) -> bool {
+        self.sources.iter().all(|q| q.merges_by_text())
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -335,6 +341,12 @@ impl Query for RankDocsQuery {
         "RankDocsQuery".into()
     }
 
+    /// A query that holds queries is identified by its text only when each of them is
+    /// (a restriction inside never is).
+    fn merges_by_text(&self) -> bool {
+        search_index::search::Query::merges_by_text(self.top.as_ref()) && self.tail.as_ref().is_none_or(|q| q.merges_by_text())
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -370,6 +382,12 @@ impl Query for SumOf {
 
     fn lucene_string(&self, schema: &search_index::Schema) -> String {
         format!("+{}", self.0.lucene_string(schema))
+    }
+
+    /// A query that holds queries is identified by its text only when each of them is
+    /// (a restriction inside never is).
+    fn merges_by_text(&self) -> bool {
+        self.0.merges_by_text()
     }
 
     fn as_any(&self) -> &dyn Any {

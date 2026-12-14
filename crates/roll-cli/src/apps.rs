@@ -4478,9 +4478,9 @@ pub enum DataCmd {
     },
 }
 
-/// A CSV download written to stdout as it comes. How it was cut goes to stderr: its `X-Roll-Cut`
-/// header (answered whole), or its last line when that starts `# roll: ` (streamed; a row's first
-/// field is always quoted or empty).
+/// A CSV download written to stdout as it comes. How it was cut goes to stderr: its last line when
+/// that starts `# roll: ` (a row's first field is always quoted or empty), or, from a node that
+/// says it only in a header, its `X-Roll-Cut`.
 async fn csv_download(mut res: reqwest::Response) -> anyhow::Result<()> {
     use std::io::Write;
     let cut = res.headers().get("x-roll-cut").and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -4494,12 +4494,18 @@ async fn csv_download(mut res: reqwest::Response) -> anyhow::Result<()> {
             held.drain(..=before);
         }
     }
-    match std::str::from_utf8(&held).ok().and_then(|t| t.strip_prefix("# roll: ")) {
-        Some(why) => eprintln!("({})", why.trim_end()),
-        None => std::io::stdout().write_all(&held)?,
-    }
+    let said = match std::str::from_utf8(&held).ok().and_then(|t| t.strip_prefix("# roll: ")) {
+        Some(why) => {
+            eprintln!("({})", why.trim_end());
+            true
+        }
+        None => {
+            std::io::stdout().write_all(&held)?;
+            false
+        }
+    };
     std::io::stdout().flush()?;
-    match cut.as_deref() {
+    match cut.as_deref().filter(|_| !said) {
         Some("rows") => eprintln!("(cut at the limit: there are more)"),
         Some("bytes") => eprintln!("(cut at the output's limit: there are more)"),
         _ => {}

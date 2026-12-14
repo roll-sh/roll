@@ -135,8 +135,11 @@ export function wordAt(x: number, y: number): string | null {
   if (!node || node.nodeType !== Node.TEXT_NODE) return null;
   const t = node.textContent ?? "";
   let [a, b] = [off, off];
-  while (a > 0 && /[\w$]/.test(t[a - 1])) a--;
-  while (b < t.length && /[\w$]/.test(t[b])) b++;
+  // A name as the index reads one (ASCII letters, digits, `_` and `$`): a lookup of any other would
+  // find nothing it stored.
+  const part = /[\w$]/;
+  while (a > 0 && part.test(t[a - 1])) a--;
+  while (b < t.length && part.test(t[b])) b++;
   const w = t.slice(a, b);
-  return /^[A-Za-z_$][\w$]*$/.test(w) ? w : null;
+  return /^[A-Za-z_$][\w$]{0,199}$/.test(w) ? w : null;
 }

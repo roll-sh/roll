@@ -635,13 +635,24 @@ A service whose image is in roll's own registry needs neither:
   `<host>/<owner>/<project>/<service>` under the roll code owner the project's namespace stands for
   (a person's own, an org's; an operator's project stands for no one, so it answers `no_registry`
   and the CLI uploads the archive), and a registry token minted for it: handle
-  `apps-push:<svc_…>`, `pull` and `push` on that package only, not `internal`, five minutes. Its
-  handle resolves to `Subject::App { push: true }`, which `Owners::permission` gives `Write` under
-  the trust rule above (a pull login's, `Read`), asked on every request. The CLI `HEAD`s each blob
-  and sends only the missing ones, then puts the manifest under a tag of its digest's first 12
-  characters (so retention of untagged versions never takes an image a deployment runs), and
-  deploys `<repository>@sha256:…`, which pulls as any roll image does. Pushed versions show as
-  pushed by `roll`.
+  `apps-push:<svc_…>:<actor>` (who asked apps for it), `pull` and `push` on that package only, not
+  `internal`, five minutes. Its handle resolves to `Subject::App { push: true }`, which
+  `Owners::permission` gives `Write` under the trust rule above (a pull login's, `Read`), asked on
+  every request. The CLI gzips each layer, `HEAD`s each blob and sends only the missing ones
+  through a started upload's `Location` (the data host, when there's one) in chunks, then puts the
+  manifest under a tag of its digest's first 12 characters (so retention of untagged versions
+  never takes an image a deployment runs), and deploys `<repository>@sha256:…`, which pulls as any
+  roll image does. Pushed versions and tags show as pushed by `apps-push:<svc_…> (<actor>)` (kind
+  `roll`); roll apps audits minting the login (`audit.registry.login_made`).
+- **A push login only adds** (apps' review 27, finding 2). Every environment of a service gets
+  the same token on the same package, and a staging deploy mustn't reach what production runs, so
+  `put_manifest` refuses a tag `PUT` that would move an existing tag to another digest, and
+  `delete_manifest` refuses any `DELETE`, with `403 DENIED` ("roll apps' push login only adds"),
+  for an `apps-push:` caller; it never auto-links the package to a repo either (an image's
+  `org.opencontainers.image.source` label could name any of the owner's repos). A tag of a digest's
+  start pointing at that digest already (the same image pushed again) is a success. So retention
+  of untagged versions can't reach a deployed image through these tokens: they never take a tag
+  away. Owners' own tokens and people push, tag and untag as before.
 - **Following a tag** uses `pull` too (no manifest `HEAD` over HTTP). Packages calls
   `on_tag(owner/name, tag, digest)` hooks after a tag moves; apps subscribes and checks the
   services following that tag at once, besides its five-minute pass.
@@ -748,7 +759,7 @@ rule). A grant's own rate limits apply as on any route.
 | Where | What it covers |
 | --- | --- |
 | `crates/oci-proto` (unit) | names, tags, digests; manifest and index validation (each refusal, hostile counts, schema 1, a size that lies); `Range`; scopes; challenge and error bodies |
-| `packages-control/tests/registry.rs` | push and pull an image (streamed, chunked, monolithic); a multi-arch index; tag list pages; referrers with a filter; mounts with and without read on the source; out-of-order chunk `416`; a digest that lies; an upload continued by a second router over the same database and objects; limits |
+| `packages-control/tests/registry.rs` | push and pull an image (streamed, chunked, monolithic); a multi-arch index; tag list pages; referrers with a filter; mounts with and without read on the source; out-of-order chunk `416`; a digest that lies; an upload continued by a second router over the same database and objects; limits; roll apps' push login only adds (no tag moved or deleted) and names who asked for it |
 | `packages-control/tests/auth.rs` | the token flow: anonymous public pull, a private `401` then a token, a scope narrowed to what's allowed, a credential revoked between two requests of one token, a capability Location with no `Authorization` |
 | `packages-control/tests/gc.rs` | link sweep, quarantine, revival racing the blob sweep, the orphan scan by key age, retention, the trash's purge |
 | `packages-control/tests/api.rs` | `/v1/packages`: visibility filtering, settings managers only, linking (same owner, a writer), following a repo, versions' shapes, pulls |

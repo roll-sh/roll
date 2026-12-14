@@ -180,14 +180,15 @@ all: for (const x of db.adminCommand({ listDatabases: 1, nameOnly: true }).datab
 
 /// The top-level fields of a collection's first [`FIELD_SAMPLE`] documents (`ROLL_QUERY` is
 /// `{collection, database?}`), as [`READER`], one JSON string a line, at most `ROLL_LIMIT` + 1.
+/// The server sends each document's keys only (`$objectToArray`), never the documents.
 const MONGO_FIELDS: &str = "{ mongosh --quiet --norc mongodb://127.0.0.1:27017/admin --eval '
 const e = process.env;
 db.getSiblingDB(\"admin\").auth(\"roll_read\", e.ROLL_READ_PASSWORD);
 const q = JSON.parse(e.ROLL_QUERY);
 const d = db.getSiblingDB(q.database || e.MONGO_INITDB_DATABASE || \"app\");
-const c = d.getCollection(q.collection).find({}).limit(100).maxTimeMS(15000);
+const c = d.getCollection(q.collection).aggregate([{ $limit: 100 }, { $project: { _id: 0, k: { $map: { input: { $objectToArray: \"$$ROOT\" }, in: \"$$this.k\" } } } }], { maxTimeMS: 15000 });
 const seen = new Set();
-while (c.hasNext() && seen.size <= Number(e.ROLL_LIMIT)) for (const k of Object.keys(c.next())) seen.add(k);
+while (c.hasNext() && seen.size <= Number(e.ROLL_LIMIT)) for (const k of c.next().k) seen.add(k);
 for (const k of [...seen].slice(0, Number(e.ROLL_LIMIT) + 1)) print(JSON.stringify(k));
 '; echo \"roll-exit $?\" >&2; } | head -c \"$ROLL_MAX\"";
 
@@ -450,14 +451,44 @@ pub(crate) fn client_ended(code: Option<i32>, stderr: &[u8], over: bool) -> Resu
 /// read as a formula (`=`, `+`, `-`, `@`, a tab or a carriage return first) starts with `'`
 /// (OWASP's CSV injection), unless it's wholly a plain number (`-12.50`, `+3e5`): a number is
 /// never a formula, and a `'` would make it text a SUM skips.
+/// A cut answer ends with its `# roll: ` line ([`cut_line`]), as a streamed one does, so a reader
+/// that never sees `X-Roll-Cut` (a spreadsheet's import, pandas) is told too.
 pub fn csv(a: &Answer) -> String {
     let mut out = String::new();
     let header: Vec<Value> = a.columns.iter().map(|c| Value::String(c.clone())).collect();
     for row in std::iter::once(&header).chain(&a.rows) {
         csv_row(&mut out, row);
     }
+    out.push_str(&cut_line(a.cut, a.limit, &[]));
     out
 }
+
+/// A CSV's last line when it was cut or left fields out (`left_out`: MongoDB fields that came
+/// after a streamed file's header), else nothing: `# roll: …`. A field name is the data's, so it's
+/// written so it can't end the line or start a cell (review 27, finding 1): its control characters,
+/// `"`, `,` and `;` (a separator in some locales) as `\u{…}`, a `'` before one a spreadsheet would
+/// read as a formula, at most [`CUT_NAME`] characters.
+pub(crate) fn cut_line(cut: Option<Cut>, limit: usize, left_out: &[String]) -> String {
+    use crate::template_stream::{MAX_ROW, STREAM_BYTES};
+    let why = cut.map(|c| match c {
+        Cut::Rows => format!("cut at {limit} rows: there are more"),
+        Cut::Bytes => format!("cut at {} MiB of output (or a row past {} MiB): there are more", STREAM_BYTES >> 20, MAX_ROW >> 20),
+        Cut::Stopped => format!("the query stopped before its end (it ran past {} s, or failed): the rows read by then", TIMEOUT.as_secs()),
+    });
+    let name = |n: &String| {
+        let mut out: String = n.chars().take(CUT_NAME).map(|c| if c.is_control() || matches!(c, '"' | ',' | ';') { c.escape_unicode().to_string() } else { c.to_string() }).collect();
+        if out.starts_with(['=', '+', '-', '@']) {
+            out.insert(0, '\'');
+        }
+        out
+    };
+    let fields = (!left_out.is_empty()).then(|| format!("fields that came after the first rows aren't in this file: {}", left_out.iter().map(name).collect::<Vec<_>>().join(", ")));
+    let words: Vec<String> = why.into_iter().chain(fields).collect();
+    if words.is_empty() { String::new() } else { format!("# roll: {}\r\n", words.join("; ")) }
+}
+
+/// The most of a field name's characters a CSV's `# roll: ` line writes.
+const CUT_NAME: usize = 100;
 
 /// One CSV record of `row`, as [`csv`] writes them, its line ending with it.
 pub(crate) fn csv_row(out: &mut String, row: &[Value]) {

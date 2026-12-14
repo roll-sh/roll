@@ -724,7 +724,7 @@ fn every_tool() -> Vec<Value> {
             "file_owners",
             "Who owns a file",
             "The owners CODEOWNERS gives a path on the default branch (its last matching rule): who to ask for a review of it.",
-            json!({ "repo": repo, "path": s("A file or folder path, e.g. src/auth/login.rs") }),
+            json!({ "repo": repo, "path": s("A file's path, e.g. src/auth/login.rs") }),
             &["repo", "path"],
             true,
         ),

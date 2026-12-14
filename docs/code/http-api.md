@@ -516,7 +516,7 @@ Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, tit
            created_at, updated_at}
 Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "settings" /* queue repos: the default branch's roll.toml can't be used, the queue holds */
                    | "ci" /* queue repos: roll couldn't run the queue's checks lately; holds the queue, keeps no change out of line */ | "needs_approval" | "needs_codeowner"
-                   | "paths_unknown" /* its paths aren't known (no merge base within 5,000 of its own commits: too far from the default branch, or an unrelated history that long), while code owners or auto-approval are on; merging the default branch fixes the first */ | "changes_requested"
+                   | "rules_unread" /* the default branch's .roll/review.yaml or CODEOWNERS couldn't be read: the rules aren't known (a direct landing opens a change); try again */ | "paths_unknown" /* its paths aren't known (no merge base within 5,000 of its own commits: too far from the default branch, or an unrelated history that long), while code owners or auto-approval are on; merging the default branch fixes the first */ | "changes_requested"
                    | "unresolved_threads" | "review_pending" | "review_required"
                    | "visual" /* its preview's pages differ from main's, or a flow failed where main's didn't, and nobody accepted them (visual_review = "required") */
                    | "bot_authored" /* a bot wrote a changeset of it: a person with write access approves it at its current revision (Bots) */
@@ -548,7 +548,7 @@ POST /v1/code/repos/{owner}/{repo}/changes {title, body?, changeset | (base + me
 GET  /v1/code/repos/{owner}/{repo}/changes/{number} → Change
 GET  /v1/code/changes/{id} → Change (404 when missing)
 PATCH /v1/code/changes/{id} {title?, body?, draft?, labels?: string[] /* at most 20, 50 characters each */, work_item?} → Change    marking a queued change draft dequeues it; work_item (wi_…, of the change's repo) links it as if it had been opened with it: 409 if it does another item or is landed/closed
-POST /v1/code/changes/{id}/approve-run → Change                       writers; recorded in the audit log
+POST /v1/code/changes/{id}/approve-run → Change                       writers; recorded in the audit log (`approve_run`, detail {change, head, via}); 409 when the change moved to another head meanwhile. From a host: GitHub's `roll/approve` check run's Approve and run, and `@roll preview approve` (docs/previews.md, "Forks")
 POST /v1/code/changes/{id}/revise {changeset | (base + message + files)} → Change
 POST /v1/code/changes/{id}/land {bypass?, lane?} → same bodies as /land (409 if landed or closed)
 POST /v1/code/changes/{id}/enqueue {lane?: "urgent" | "normal"} → 202 {status: "queued", position, queue_id, change}
@@ -962,8 +962,8 @@ GET   /v1/code/repos/{owner}/{repo}/review-settings → {settings: Rules /* stor
 PATCH /v1/code/repos/{owner}/{repo}/review-settings {…Rules fields} → same; writers; 400 unknown or invalid fields
 GET   /v1/code/repos/{owner}/{repo}/codeowners/{*path} → {path, owners: string[], rule: null | {pattern, line},
       file: string | null /* where CODEOWNERS was read */, at: string | null /* the default head */}
-      who owns a path by CODEOWNERS at the default branch's head: its last matching rule (a rule with no owners
-      leaves it unowned), as review rules read it; readers of the repo
+      who owns a file by CODEOWNERS at the default branch's head: its last matching rule (a rule with no owners
+      leaves it unowned), as review rules read it; readers of the repo; 400 for an empty, `.` or `..` part
 ```
 
 - **Who reviews:** a review app's token reviews as the app. An owner token reviews as the owner,
