@@ -2105,7 +2105,7 @@ The twentieth review (of #2699-#2711) found, and this fixes:
   defined and used, as ⌘/Ctrl-click does; the `?` sheet lists it.
 - On a touch screen, a name a long press selects gets a "Where it's used" button by it.
 
-## A compare remembers where its revisions meet (#CMPCACHE)
+## A compare remembers where its revisions meet (#2721)
 
 - Where a compare's two revisions meet, how far behind head is, and head's own line to there are
   remembered by the two ids (1,024 compares): the walk can read 200,000 changesets, and a public
