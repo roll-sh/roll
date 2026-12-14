@@ -1742,7 +1742,7 @@ export type Command =
    */
   | {
       type: "bot.start";
-      /** The repo's project on the machine; none for a lead's turn (`lead`). */
+      /** The repo's project on the machine; none for a turn with no checkout (`lead`). */
       project?: ProjectId;
       provider: ProviderId;
       model?: string;
@@ -1758,7 +1758,7 @@ export type Command =
       pool?: BotPool;
       /** The owner's model gateway for this turn (docs/code/bots.md §6.1). */
       gateway?: BotGateway;
-      /** A lead's turn (§7.5): no checkout, an empty directory of its own. */
+      /** No checkout (a lead's turn, §7.5, or a chat's with no repo, §2.1): an empty directory of its own. */
       lead?: boolean;
       /** How many agents the turn may run at once (§5.13); none when absent. */
       agents?: number;

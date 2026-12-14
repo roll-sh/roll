@@ -341,16 +341,18 @@ pub(crate) struct Note {
 pub(crate) type Loaded = (Vec<Note>, Vec<Value>);
 
 /// What a turn in `repo` loads of the bot's memory (§7.8), newest first within `budget` bytes:
-/// the owner-wide entries and `repo`'s own. A private entry never loads in a public repo (it's
-/// listed in `skipped` as `private`); past the budget, the oldest are skipped (`size`). Other
-/// repos' entries aren't this turn's. The caller takes the bytes used.
-pub(crate) fn load(code: &Code, bot_id: &str, repo: &RepoRow, budget: usize) -> Result<Loaded> {
+/// the owner-wide entries and `repo`'s own (with no repo, the owner-wide only). A private entry
+/// never loads in a public repo (it's listed in `skipped` as `private`); past the budget, the
+/// oldest are skipped (`size`). Other repos' entries aren't this turn's. The caller takes the
+/// bytes used.
+pub(crate) fn load(code: &Code, bot_id: &str, repo: Option<&RepoRow>, budget: usize) -> Result<Loaded> {
     let rows: Vec<(String, String, bool, bool)> = code.db.sql().query(
         "SELECT id, text, private, untrusted FROM bot_memory WHERE bot_id = ? AND (repo_id IS NULL OR repo_id = ?) ORDER BY created_at DESC, id DESC LIMIT ?",
-        params![bot_id, repo.id, MEMORY_ENTRIES],
+        params![bot_id, repo.map(|r| r.id.as_str()), MEMORY_ENTRIES],
         |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get::<_, i64>(3)? != 0)),
     )?;
-    let public = repo.visibility == Visibility::Public;
+    // No repo: a chat, which only the owner's members have.
+    let public = repo.is_some_and(|r| r.visibility == Visibility::Public);
     let (mut out, mut skipped, mut left) = (Vec::new(), Vec::new(), budget);
     for (id, text, private, untrusted) in rows {
         if private && public {

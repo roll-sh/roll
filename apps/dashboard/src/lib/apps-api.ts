@@ -1487,6 +1487,17 @@ export interface SavedQuery {
   query: string;
   created_at: number;
   updated_at: number;
+  /** Its text's version: 1 when it was saved, one more each time its text changes. */
+  version: number;
+}
+
+/** One of a saved query's earlier texts (`…/template/queries/{q}/versions`): the version it was, who wrote it and when; its text only when one is asked for. */
+export interface QueryVersion {
+  id: string;
+  number: number;
+  created_at: number;
+  created_by: string | null;
+  query?: string;
 }
 
 /** A link that runs one saved query for whoever holds it (`…/template/queries/{q}/links`, admin); its token only in `path`, once. */
@@ -1500,6 +1511,8 @@ export interface QueryLink {
   last_read_at: number | null;
   /** How long its last result answers its reads, in seconds (0: it runs every read). */
   max_age: number;
+  /** When the result its last read answered in place of an error (the database waking, a 429) was read; null when its last read was fresh. */
+  stale_from: number | null;
   path?: string;
 }
 
@@ -2493,6 +2506,10 @@ export const appsApi = {
   /** Renamed, its text changed (checked and sealed again; its links run the new text), or both. */
   changeQuery: (id: string, e: string, q: string, change: { name?: string; query?: string }) => call<SavedQuery>("PATCH", `${env(id, e)}/template/queries/${enc(q)}`, change),
   deleteQuery: (id: string, e: string, q: string) => call<void>("DELETE", `${env(id, e)}/template/queries/${enc(q)}`),
+  queryVersions: (id: string, e: string, q: string) => call<QueryVersion[]>("GET", `${env(id, e)}/template/queries/${enc(q)}/versions`),
+  queryVersion: (id: string, e: string, q: string, v: string) => call<QueryVersion>("GET", `${env(id, e)}/template/queries/${enc(q)}/versions/${enc(v)}`),
+  /** Its text back to that version's (the one it has kept as a version; its links run it from now). */
+  restoreQueryVersion: (id: string, e: string, q: string, v: string) => call<SavedQuery>("POST", `${env(id, e)}/template/queries/${enc(q)}/versions/${enc(v)}/restore`),
   queryLinks: (id: string, e: string, q: string) => call<QueryLink[]>("GET", `${env(id, e)}/template/queries/${enc(q)}/links`),
   /** A new link, with its URL (shown once: only its hash is kept). */
   addQueryLink: async (id: string, e: string, q: string, opts: { days?: number; max_age?: number } = {}) => {
