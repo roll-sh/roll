@@ -2,7 +2,9 @@
  * Sudo mode (docs/accounts.md): a change to how an account is reached, or a token made from a
  * session, answers 403 `reauth_required` without a recent proof; roll secrets' step-up
  * (docs/secrets.md, "Step-up") answers 403 `step_up_required` for what a protected environment
- * guards (revealing its values, a backup, a bypass, a purge). The `ReauthDialog` the app shell
+ * guards (revealing its values, a backup, a bypass, a purge), and roll apps answers it the same way
+ * (docs/apps/README.md, "Permissions and MCP": production's reveal and registry login, a saved
+ * query's link, deleting or transferring a service). The `ReauthDialog` the app shell
  * mounts registers here; a call that hits either waits for the person to confirm it's them, then
  * runs once more. Nobody to ask (no dialog mounted): the error stands.
  */
