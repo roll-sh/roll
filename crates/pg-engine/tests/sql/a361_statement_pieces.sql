@@ -21,6 +21,15 @@ SELECT 1 \; \; -- nothing; here
 SELECT 11\;SELECT 12\;SELECT 13;
 SELECT $$a;b$$ \; SELECT 22;
 SELECT E'a\';b' \; SELECT 32;
+-- Statements right at the semicolon before them, as a driver that joins them with a bare `;` sends them:
+-- twice with other values, with empty statements between and before, and a closing semicolon.
+SELECT v FROM a361p_t WHERE id = 21\;SELECT v, s FROM a361p_t WHERE id = 221\;UPDATE a361p_t SET v = v + 1 WHERE id = 21\;SELECT v FROM a361p_t WHERE id = 21;
+SELECT v FROM a361p_t WHERE id = 22\;SELECT v, s FROM a361p_t WHERE id = 222\;UPDATE a361p_t SET v = v + 1 WHERE id = 22\;SELECT v FROM a361p_t WHERE id = 22;
+BEGIN\;UPDATE a361p_t SET v = v + 5 WHERE id = 23\;SELECT v FROM a361p_t WHERE id = 23\;COMMIT;
+\;\;SELECT v FROM a361p_t WHERE id = 24\;\;SELECT 'a;b' AS "x;y", v FROM a361p_t WHERE id = 25\;;
+\;SELECT v FROM a361p_t WHERE id = 26;
+SELECT 1\;WITH w AS (SELECT v FROM a361p_t WHERE id = 27) SELECT v FROM w\;/* c */SELECT 3\;-- d
+  SELECT 4;
 -- A syntax error anywhere: nothing of the string runs.
 INSERT INTO a361p_t VALUES (4001, 1, 'not') \; SELEC 2;
 INSERT INTO a361p_t VALUES (4002, 1, 'not') \; SELECT 1 \; SELECT 3 + \; SELECT 4;

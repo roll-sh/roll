@@ -147,6 +147,11 @@ pub fn scan_why(sql: &str, why: &mut NoScan) -> Option<Scan> {
     // literal: in one copy, not one per token.)
     let mut copied = 0;
     let mut i = 0;
+    // (Empty statements before the first, `;SELECT 1`: one of a query string's statements
+    // that starts right at the `;` before it is read with that `;`, `split`.)
+    while s.get(i).is_some_and(|&b| b == b';' || b.is_ascii_whitespace()) {
+        i += 1;
+    }
     while i < s.len() {
         let b = s[i];
         let start = i;
@@ -255,16 +260,16 @@ pub fn scan_why(sql: &str, why: &mut NoScan) -> Option<Scan> {
     Some(Scan { key: text(key)?, shape: text(shape)?, lits })
 }
 
-/// The statements of a query string of several, as the grammar's RawStmts place them: each
-/// from just after the `;` before it (the first from 0) up to its own `;` (the last to the
-/// end, when no `;` closes it), the ones of only blanks and comments left out. None for a
+/// The statements of a query string of several: each from just after the `;` before it (the
+/// first from 0) up to its own `;` (the last to the end, when no `;` closes it), the ones of
+/// only blanks and comments left out. A statement that starts right at the `;` before it
+/// starts at that `;`: each is parsed on its own and placed by `nodewalk::shift_locations`,
+/// which takes a position of 0 for one never set, and `;SELECT 2` has none. None for a
 /// string of one statement with at most its own `;`, and for anything this scanner doesn't
 /// read as the grammar's does (what `scan` refuses: dollar quotes, escape / bit / Unicode
-/// strings), a `;` inside
-/// parentheses (a rule's actions; or a syntax error), and a later statement that starts right
-/// after its `;` (each is parsed on its own and placed by `nodewalk::shift_locations`, which
-/// takes a position of 0 for one never set). Whether each piece is a statement on its own is
-/// the parser's to say (`parse::parse_pieces`): a `BEGIN ATOMIC` body's statements are not.
+/// strings) or a `;` inside parentheses (a rule's actions; or a syntax error). Whether each
+/// piece is a statement on its own is the parser's to say (`parse::parse_pieces`): a `BEGIN
+/// ATOMIC` body's statements are not.
 pub fn split(sql: &str) -> Option<Vec<std::ops::Range<usize>>> {
     let s = sql.as_bytes();
     // (One statement with its `;`, or none at all: nothing to read.)
@@ -296,9 +301,10 @@ pub fn split(sql: &str) -> Option<Vec<std::ops::Range<usize>>> {
                 i += 1;
             }
             _ => {
-                // (A statement after the first starts with a blank.)
+                // (A statement right at the `;` before it is read with that `;`: on its own,
+                // `;SELECT 2` is the one statement, and none of its positions is 0.)
                 if !any && from > 0 && i == from {
-                    return None;
+                    from -= 1;
                 }
                 any = true;
                 match b {
