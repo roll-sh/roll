@@ -30,8 +30,8 @@ pub struct DocFilter {
     /// The filters of the filtered aliases the index was reached through. A request's runtime
     /// fields apply to them, as in Elasticsearch.
     pub alias: Option<Query>,
-    /// The reader's document level security, built with [`QueryCtx::for_security`].
-    pub security: Option<Query>,
+    /// The reader's document level security, built with [`QueryCtx::restricted_to`].
+    pub security: Option<Restrictions>,
 }
 
 impl DocFilter {
@@ -40,13 +40,91 @@ impl DocFilter {
     pub fn build(&self, ctx: &QueryCtx) -> EsResult<Option<QueryRef>> {
         let alias = self.alias.as_ref().map(|q| ctx.owner_filter(q)).transpose()?;
         let security = match &self.security {
-            Some(q) => Some(ctx.for_security()?.owner_filter(q)?),
+            Some(r) => Some(ctx.restricted_to(r)?),
             None => None,
         };
         Ok(match (alias, security) {
             (Some(a), Some(s)) => Some(arc(BooleanQuery::new().add(Occur::Filter, a).add(Occur::Filter, s))),
             (a, s) => a.or(s),
         })
+    }
+}
+
+/// A reader's document restriction on one index: the filters a document must match, every
+/// one of them. There is one per permission set that restricts the reader (an API key's own
+/// descriptors, its owner's roles, each a set), and one for the aliases that bound a set.
+/// They are kept apart, never joined into one query: each is built as a [`Restriction`] of
+/// its own ([`QueryCtx::restricted_to`]).
+#[derive(Clone, Debug)]
+pub struct Restrictions(pub Vec<Query>);
+
+impl Restrictions {
+    /// The restriction built in `own`, a security filter's context ([`QueryCtx::for_security`]).
+    pub fn build_in(&self, own: &QueryCtx) -> EsResult<QueryRef> {
+        let mut built = Vec::with_capacity(self.0.len());
+        for q in &self.0 {
+            built.push(Restriction::of(own.owner_filter(q)?));
+        }
+        Ok(match built.len() {
+            1 => built.remove(0),
+            _ => arc(built.into_iter().fold(BooleanQuery::new(), |b, q| b.add(Occur::Filter, q))),
+        })
+    }
+}
+
+/// One filter of a reader's document restriction, as a clause of the query it restricts.
+///
+/// A `bool` query's rewrite merges clauses of one type and text, as Lucene's merges equal
+/// ones: a filter a `must` clause repeats is dropped, and equal filters become one. Text
+/// doesn't say what a clause matches for whoever built it. A script prints its params untyped
+/// and reads its context's fields (the request's `runtime_mappings`, the reader's field level
+/// security), and a term prints `field:value`, which a field name with a colon repeats. A
+/// reader's own query with the restriction's text, an alias's filter, or an API key's own
+/// descriptor beside its owner's role query would otherwise stand in for the restriction.
+///
+/// So a restriction is a clause of its own type that merges with nothing
+/// ([`search_index::search::Query::merges_by_text`]): it is one clause only with itself. It
+/// searches, explains and prints as the query it holds.
+#[derive(Debug)]
+pub struct Restriction(QueryRef);
+
+impl Restriction {
+    /// `q` as a restriction. A query that matches every document or none is the same query
+    /// whoever built it, and callers ask for those by type.
+    pub(crate) fn of(q: QueryRef) -> QueryRef {
+        if q.as_any().is::<MatchNoneQuery>() || q.as_any().is::<MatchAllQuery>() { q } else { arc(Restriction(q)) }
+    }
+
+    /// The query it holds, for what looks at a built query's shape (which fields it reads).
+    pub fn inner(&self) -> &QueryRef {
+        &self.0
+    }
+}
+
+impl search_index::search::Query for Restriction {
+    fn weight(&self, s: &Searcher, mode: search_index::ScoreMode, boost: f32) -> search_index::Result<Box<dyn search_index::Weight>> {
+        self.0.weight(s, mode, boost)
+    }
+    fn rewrite(&self, s: &Searcher) -> search_index::Result<Option<QueryRef>> {
+        Ok(self.0.rewrite(s)?.map(Restriction::of))
+    }
+    fn lucene_string(&self, schema: &search_index::Schema) -> String {
+        self.0.lucene_string(schema)
+    }
+    fn visit(&self, v: &mut dyn search_index::search::QueryVisitor) {
+        self.0.visit(v)
+    }
+    fn cache_identity(&self, h: &mut dyn std::hash::Hasher) -> bool {
+        self.0.cache_identity(h)
+    }
+    fn merges_by_text(&self) -> bool {
+        false
+    }
+    fn profile_name(&self) -> String {
+        self.0.profile_name()
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
 }
 
@@ -328,6 +406,15 @@ impl<'a> QueryCtx<'a> {
         Ok(c)
     }
 
+    /// A reader's document restriction as a filter of this context's queries: each of its
+    /// filters built in a security filter's context ([`Self::for_security`]) and kept a clause
+    /// of its own ([`Restriction`]). Every place a restriction meets a request's query, an
+    /// alias's filter or another restriction builds it here (or with
+    /// [`Restrictions::build_in`], for a read by id).
+    pub fn restricted_to(&self, r: &Restrictions) -> EsResult<QueryRef> {
+        r.build_in(&self.for_security()?)
+    }
+
     /// Records the first runtime field a security filter asks for, by `name` or by a pattern
     /// (`*`) that reaches it, when no indexed field is under its name. The names are the ones
     /// a search sees: each key of the mapping's `runtime` section (a `lookup` field too), and a
@@ -365,7 +452,7 @@ impl<'a> QueryCtx<'a> {
     pub fn visible(&self) -> EsResult<Option<QueryRef>> {
         let Reader::Restricted(sec) = &self.security else { return Ok(None) };
         match sec.documents(self.cluster, crate::xpack::security::dls::READ, &self.idx.name)? {
-            Some(q) => Ok(Some(self.for_security()?.owner_filter(&q)?)),
+            Some(r) => Ok(Some(self.restricted_to(&r)?)),
             None => Ok(None),
         }
     }

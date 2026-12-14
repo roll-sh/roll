@@ -515,15 +515,17 @@ fn knn_query(ctx: &QueryCtx, k: &crate::query::specialized::Knn) -> EsResult<Que
     // (`KnnVectorQueryBuilder` gets them from the `SearchExecutionContext`), each built in its
     // own context. Both are the owner's: a browser key's policy doesn't hold them.
     let security = match &ctx.filter.security {
-        Some(q) => Some((q, ctx.for_security()?)),
+        Some(r) => Some((r, ctx.for_security()?)),
         None => None,
     };
-    let mut filters: Vec<(&Query, &QueryCtx, bool)> = k.filter.iter().map(|x| (x, ctx, false)).collect();
-    filters.extend(ctx.filter.alias.iter().map(|x| (x, ctx, true)));
-    filters.extend(security.as_ref().map(|(x, c)| (*x, c, true)));
+    // Each filter, its context, whether it is the owner's, and whether it is one of the
+    // reader's restrictions (each a clause of its own: `Restriction`).
+    let mut filters: Vec<(&Query, &QueryCtx, bool, bool)> = k.filter.iter().map(|x| (x, ctx, false, false)).collect();
+    filters.extend(ctx.filter.alias.iter().map(|x| (x, ctx, true, false)));
+    filters.extend(security.iter().flat_map(|(r, c)| r.0.iter().map(move |x| (x, c, true, true))));
     if !filters.is_empty() {
         let mut b = search_index::query::BooleanQuery::new();
-        for (x, xctx, owners) in filters {
+        for (x, xctx, owners, restriction) in filters {
             let mut fq = if owners { xctx.owner_filter(x)? } else { xctx.to_filter(x)? };
             // Nested vectors: a filter that may match parents is a filter over parents, joined
             // to their children (`KnnVectorQueryBuilder.doToQuery`).
@@ -533,6 +535,9 @@ fn knn_query(ctx: &QueryCtx, k: &crate::query::specialized::Knn) -> EsResult<Que
                 let parent = parent_of_nested(np);
                 let parents = arc(search_index::query::BooleanQuery::new().add(search_index::query::Occur::Must, fq).add(search_index::query::Occur::Filter, parent.clone()));
                 fq = arc(search_index::query::ToChildQuery { parent: parents, parent_filter: parent });
+            }
+            if restriction {
+                fq = super::query::Restriction::of(fq);
             }
             b = b.add(search_index::query::Occur::Filter, fq);
         }
