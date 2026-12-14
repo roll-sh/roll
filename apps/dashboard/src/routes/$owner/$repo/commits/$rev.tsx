@@ -6,7 +6,7 @@ import { blobHref, changesetHref, commitsHref } from "@/components/repo/paths";
 import { MessageTitle } from "@/components/repo/message-text";
 import { RefPicker } from "@/components/repo/ref-picker";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
-import type { ChangesetSummary } from "@/lib/code-api";
+import type { HistoryPage } from "@/lib/code-api";
 import { firstLine, shortGit, shortId } from "@/lib/code-names";
 import { repoHead } from "@/lib/code-meta";
 import { or404 } from "@/lib/public-pages";
@@ -20,10 +20,12 @@ import { input } from "@/components/ui";
  */
 export const Route = createFileRoute("/$owner/$repo/commits/$rev")({
   // The filters as written (read with the page: `readFilter`); nothing here ships in every page.
-  loaderDeps: ({ search }) => ({ path: search.path || undefined, cursor: search.cursor, author: search.author, q: search.q, since: search.since, until: search.until }),
-  loader: async ({ context: { repo }, params: { rev }, deps: { path, cursor, ...asked } }) => {
+  loaderDeps: ({ search }) => ({ path: search.path || undefined, cursor: search.cursor, at: search.at, author: search.author, q: search.q, since: search.since, until: search.until }),
+  loader: async ({ context: { repo }, params: { rev }, deps: { path, cursor, at, ...asked } }) => {
     const [data, filters] = await Promise.all([import("@/lib/repo-data"), import("@/lib/commit-filter")]);
-    const { page, now, limit } = await data.commits(repo, rev, path, cursor, filters.readFilter(asked));
+    // Past a followed rename, the page goes on under the file's older name (`at`), with the cursor.
+    const from = cursor && typeof at === "string" && at ? at : path;
+    const { page, now, limit } = await data.commits(repo, rev, from, cursor, filters.readFilter(asked));
     return { page: or404(page), now, limit };
   },
   head: ({ match, params: { rev } }) => {
@@ -37,19 +39,21 @@ export const Route = createFileRoute("/$owner/$repo/commits/$rev")({
 function Commits() {
   const repo = Route.useRouteContext().repo.full_name;
   const { rev } = Route.useParams();
-  const { path, cursor, ...asked } = Route.useLoaderDeps();
+  const { path, cursor, at, ...asked } = Route.useLoaderDeps();
+  // The name this page started under (past a followed rename, the older one), and each row's own.
+  const from = cursor && typeof at === "string" && at ? at : path;
   const filter = readFilter(asked);
   const { page, now, limit } = Route.useLoaderData();
   const navigate = useNavigate();
   const filtered = filtering(filter);
 
-  const days: [string, ChangesetSummary[]][] = [];
+  const days: [string, HistoryPage["items"]][] = [];
   for (const c of page.items) {
     const day = formatDate(c.author.time);
     if (days.at(-1)?.[0] === day) days.at(-1)![1].push(c);
     else days.push([day, [c]]);
   }
-  const more = (c: string) => commitsUrl(repo, rev, { path, ...filter, cursor: c });
+  const more = (c: string) => commitsUrl(repo, rev, { path, ...filter, cursor: c, at: page.cursor_path });
 
   return (
     <div className="space-y-6">
@@ -74,7 +78,7 @@ function Commits() {
 
       {days.length === 0 ? (
         <p className="rounded-xl border border-line bg-panel px-5 py-8 text-center text-[13px] text-subtle">
-          {filtered ? (page.cursor ? "None of the first 20,000 changesets read match. Older goes on looking." : "No changesets match.") : "No changesets."}
+          {page.cursor ? "None of the 20,000 changesets read for this page match. Older goes on looking." : filtered || path ? "No changesets match." : "No changesets."}
         </p>
       ) : (
         days.map(([day, items]) => (
@@ -90,11 +94,17 @@ function Commits() {
                     <p className="mt-0.5 truncate text-[12px] text-subtle">
                       <span className="text-muted">{c.author.name}</span> committed {ago(c.author.time, now)}
                       {c.parents.length > 1 && " · merge"} · {c.files_changed} file{c.files_changed === 1 ? "" : "s"}
+                      {path && (c.path ?? from) !== path && (
+                        <>
+                          {" · as "}
+                          <span className="font-mono text-[11.5px] text-muted">{c.path ?? from}</span>
+                        </>
+                      )}
                     </p>
                   </div>
                   {/* A file's (or folder's) history: it as it was then (GitHub's "View file at this point"). */}
                   {path && (
-                    <Link href={blobHref(repo, c.id, path)} aria-label={`${path} at ${shortId(c.id)}`} title="View it as it was here" className="grid size-6 shrink-0 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg">
+                    <Link href={blobHref(repo, c.id, c.path ?? from ?? path)} aria-label={`${c.path ?? from} at ${shortId(c.id)}`} title="View it as it was here" className="grid size-6 shrink-0 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg">
                       <FileCode className="size-3.5" strokeWidth={1.5} />
                     </Link>
                   )}
