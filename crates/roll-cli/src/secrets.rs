@@ -2098,6 +2098,10 @@ pub enum CasCmd {
     /// Bindings.
     #[command(subcommand)]
     Acme(AcmeCmd),
+    /// EST (RFC 7030) on the CA, for routers, Wi-Fi clients, IoT devices and printers: its base
+    /// URL and enrolment bindings (HTTP Basic credentials).
+    #[command(subcommand)]
+    Est(EstCmd),
     Rm { id: String },
 }
 
@@ -2245,6 +2249,31 @@ pub enum EabCmd {
     #[command(alias = "list")]
     Ls { ca: String },
     /// Revoke a binding: every account made with it stops at once.
+    Rm { ca: String, id: String },
+}
+
+#[derive(Subcommand)]
+pub enum EstCmd {
+    /// A new enrolment binding: prints its username and password (shown once) and the CA's EST
+    /// base URL.
+    Add {
+        ca: String,
+        /// Names it may enrol (each takes every name under it); the CA's whole policy by default.
+        #[arg(long = "name")]
+        names: Vec<String>,
+        /// Days until it stops working (until revoked by default).
+        #[arg(long)]
+        days: Option<u32>,
+        /// Enrolments it makes (simpleenroll; reenrolls take none); no cap by default.
+        #[arg(long)]
+        max_uses: Option<u32>,
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// The CA's EST base URLs and bindings.
+    #[command(alias = "list")]
+    Ls { ca: String },
+    /// Revoke a binding: its next request is refused.
     Rm { ca: String, id: String },
 }
 
@@ -4704,6 +4733,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 println!("Removed {id}");
             }
             CasCmd::Acme(cmd) => acme(&c, cmd, json_out).await?,
+            CasCmd::Est(cmd) => est(&c, cmd, json_out).await?,
         },
         Secrets::PublicCerts(cmd) => public_certs(&c, cmd, json_out).await?,
         Secrets::Transit(t) => match t {
@@ -9357,6 +9387,56 @@ async fn acme(c: &Client<'_>, cmd: AcmeCmd, json_out: bool) -> anyhow::Result<()
             let ca_id = ca_id(c, &ca).await?;
             c.call(Method::DELETE, &format!("{}/eab/{}", at(&ca_id), enc(&id)), None).await?;
             println!("Revoked {id}: its accounts stop at once");
+        }
+    }
+    Ok(())
+}
+
+async fn est(c: &Client<'_>, cmd: EstCmd, json_out: bool) -> anyhow::Result<()> {
+    let at = |ca: &str| format!("{}/cas/{}/est", c.base(), enc(ca));
+    match cmd {
+        EstCmd::Add { ca, names, days, max_uses, label } => {
+            let id = ca_id(c, &ca).await?;
+            let body = json!({ "names": (!names.is_empty()).then_some(names), "days": days, "max_uses": max_uses, "label": label });
+            let v = c.call(Method::POST, &format!("{}/bindings", at(&id)), Some(body)).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            let (user, base) = (s(&v["username"]), s(&v["base"]));
+            println!("EST base   {base}");
+            println!("Username   {user}");
+            println!("Password   {}", s(&v["password"]));
+            eprintln!("The password isn't shown again. curl: --user {user}:<password> --data-binary @req.b64 -H 'Content-Type: application/pkcs10' {base}/simpleenroll");
+        }
+        EstCmd::Ls { ca } => {
+            let id = ca_id(c, &ca).await?;
+            let v = c.call(Method::GET, &at(&id), None).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            println!("EST base     {}", s(&v["base"]));
+            println!("RFC 7030     {}", s(&v["well_known"]));
+            for b in v["bindings"].as_array().into_iter().flatten() {
+                let names: Vec<&str> = b["names"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let state = match (b["revoked_at"].as_i64(), b["expires_at"].as_i64()) {
+                    (Some(t), _) => format!("revoked {}", day(t)),
+                    (None, Some(t)) => format!("until {}", day(t)),
+                    (None, None) => "live".into(),
+                };
+                let scope = if names.is_empty() { "the CA's names".to_string() } else { names.join(",") };
+                let uses = match b["max_uses"].as_i64() {
+                    Some(m) => format!("{}/{m} enrolments", b["uses"]),
+                    None => format!("{} enrolment(s)", b["uses"]),
+                };
+                println!("{}  {:<16} {}  {uses}  {state}", s(&b["id"]), s(&b["label"]), scope);
+            }
+        }
+        EstCmd::Rm { ca, id } => {
+            let ca_id = ca_id(c, &ca).await?;
+            c.call(Method::DELETE, &format!("{}/bindings/{}", at(&ca_id), enc(&id)), None).await?;
+            println!("Revoked {id}: it enrols nothing more");
         }
     }
     Ok(())

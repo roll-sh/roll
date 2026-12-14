@@ -13,8 +13,9 @@
 //! - **The bytes are canonical**: fields in field-number order, a scalar at its default left out
 //!   (one in a oneof or `optional` is written whatever it is), repeated numbers packed. That is
 //!   what a generated encoder writes, and the tests compare with one.
-//! - **An `intValue` past int64** (the JSON path writes any JSON integer's digits, a u64 too)
-//!   goes as a `string_value` of its digits: nothing is lost, and no batch is held over it.
+//! - **A value its field can't hold is an error**, never a wrapped or truncated one: an
+//!   `intValue` past int64 (`crate::any_value` sends such an integer as its digits in a
+//!   `stringValue`, in both encodings), a negative `uint32`, two members of one oneof.
 //! - A collector answers a protobuf request in protobuf: [`partial`] and [`status_message`] read
 //!   `Export*ServiceResponse.partial_success` and `google.rpc.Status.message`. Nothing is sized
 //!   from a length an answer states: a field is a slice of the bytes present.
@@ -31,8 +32,10 @@ enum Kind {
     SFixed64,
     Double,
     Bool,
-    /// An enum, `int32` or `uint32`: a varint.
+    /// An enum or `int32`: a varint.
     Int32,
+    /// `uint32`: a varint, never negative.
+    UInt32,
     Msg(&'static Message),
     /// `repeated` messages.
     Msgs(&'static Message),
@@ -49,8 +52,17 @@ struct Field {
     name: &'static str,
     number: u32,
     kind: Kind,
-    /// In a oneof, or `optional`: written even at its default.
-    always: bool,
+    presence: Presence,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Presence {
+    /// Left out at its default.
+    Plain,
+    /// `optional`: written whatever it is.
+    Optional,
+    /// A member of its message's oneof (none here has two): written whatever it is, and alone.
+    Oneof,
 }
 
 struct Message {
@@ -60,15 +72,19 @@ struct Message {
 }
 
 const fn f(name: &'static str, number: u32, kind: Kind) -> Field {
-    Field { name, number, kind, always: false }
+    Field { name, number, kind, presence: Presence::Plain }
+}
+
+const fn opt(name: &'static str, number: u32, kind: Kind) -> Field {
+    Field { name, number, kind, presence: Presence::Optional }
 }
 
 const fn one(name: &'static str, number: u32, kind: Kind) -> Field {
-    Field { name, number, kind, always: true }
+    Field { name, number, kind, presence: Presence::Oneof }
 }
 
 const KEY_VALUE: Message = Message { name: "KeyValue", fields: &[f("key", 1, Kind::Str), f("value", 2, Kind::Any)] };
-const RESOURCE: Message = Message { name: "Resource", fields: &[f("attributes", 1, Kind::Msgs(&KEY_VALUE)), f("droppedAttributesCount", 2, Kind::Int32)] };
+const RESOURCE: Message = Message { name: "Resource", fields: &[f("attributes", 1, Kind::Msgs(&KEY_VALUE)), f("droppedAttributesCount", 2, Kind::UInt32)] };
 const SCOPE: Message = Message { name: "InstrumentationScope", fields: &[f("name", 1, Kind::Str), f("version", 2, Kind::Str), f("attributes", 3, Kind::Msgs(&KEY_VALUE))] };
 
 const LOG_RECORD: Message = Message {
@@ -79,7 +95,7 @@ const LOG_RECORD: Message = Message {
         f("severityText", 3, Kind::Str),
         f("body", 5, Kind::Any),
         f("attributes", 6, Kind::Msgs(&KEY_VALUE)),
-        f("droppedAttributesCount", 7, Kind::Int32),
+        f("droppedAttributesCount", 7, Kind::UInt32),
         f("observedTimeUnixNano", 11, Kind::Fixed64),
         f("eventName", 12, Kind::Str),
     ],
@@ -104,12 +120,12 @@ const HISTOGRAM_POINT: Message = Message {
         f("startTimeUnixNano", 2, Kind::Fixed64),
         f("timeUnixNano", 3, Kind::Fixed64),
         f("count", 4, Kind::Fixed64),
-        one("sum", 5, Kind::Double),
+        opt("sum", 5, Kind::Double),
         f("bucketCounts", 6, Kind::Fixed64s),
         f("explicitBounds", 7, Kind::Doubles),
         f("attributes", 9, Kind::Msgs(&KEY_VALUE)),
-        one("min", 11, Kind::Double),
-        one("max", 12, Kind::Double),
+        opt("min", 11, Kind::Double),
+        opt("max", 12, Kind::Double),
     ],
 };
 const GAUGE: Message = Message { name: "Gauge", fields: &[f("dataPoints", 1, Kind::Msgs(&NUMBER_POINT))] };
@@ -188,49 +204,62 @@ fn message(out: &mut Vec<u8>, m: &'static Message, v: &Value) -> Result<(), Stri
     if let Some(k) = o.keys().find(|k| !m.fields.iter().any(|f| f.name == *k)) {
         return Err(format!("OTLP's {}.{} has no protobuf field here", m.name, shown(k)));
     }
+    // A null is a field left out, as in protobuf's JSON.
+    let given = |field: &Field| o.get(field.name).filter(|x| !x.is_null());
+    let mut members = m.fields.iter().filter(|f| f.presence == Presence::Oneof && given(f).is_some());
+    if let (Some(a), Some(b)) = (members.next(), members.next()) {
+        return Err(format!("OTLP's {} holds both {} and {} (a oneof takes one)", m.name, a.name, b.name));
+    }
     for field in m.fields {
-        // A null is a field left out, as in protobuf's JSON.
-        let Some(x) = o.get(field.name).filter(|x| !x.is_null()) else { continue };
+        let Some(x) = given(field) else { continue };
         let bad = || format!("OTLP's {}.{} isn't its type's", m.name, field.name);
         let n = field.number;
+        let always = field.presence != Presence::Plain;
         match field.kind {
             Kind::Str => {
                 let s = x.as_str().ok_or_else(bad)?;
-                if field.always || !s.is_empty() {
+                if always || !s.is_empty() {
                     delimited(out, n, s.as_bytes());
                 }
             }
             Kind::Fixed64 => {
                 let u: u64 = int(x).ok_or_else(bad)?;
-                if field.always || u != 0 {
+                if always || u != 0 {
                     fixed64(out, n, u.to_le_bytes());
                 }
             }
             Kind::SFixed64 => {
                 let i: i64 = int(x).ok_or_else(bad)?;
-                if field.always || i != 0 {
+                if always || i != 0 {
                     fixed64(out, n, i.to_le_bytes());
                 }
             }
             Kind::Double => {
                 let d = double(x).ok_or_else(bad)?;
-                if field.always || d != 0.0 {
+                if always || d != 0.0 {
                     fixed64(out, n, d.to_le_bytes());
                 }
             }
             Kind::Bool => {
                 let b = x.as_bool().ok_or_else(bad)?;
-                if field.always || b {
+                if always || b {
                     key(out, n, 0);
                     out.push(u8::from(b));
                 }
             }
             Kind::Int32 => {
                 let i: i32 = int(x).ok_or_else(bad)?;
-                if field.always || i != 0 {
+                if always || i != 0 {
                     key(out, n, 0);
                     // A negative one is sign-extended to ten bytes, as protobuf's int32 is.
                     varint(out, i64::from(i) as u64);
+                }
+            }
+            Kind::UInt32 => {
+                let u: u32 = int(x).ok_or_else(bad)?;
+                if always || u != 0 {
+                    key(out, n, 0);
+                    varint(out, u64::from(u));
                 }
             }
             Kind::Msg(inner) => {
@@ -283,18 +312,10 @@ fn any_value(out: &mut Vec<u8>, v: &Value) -> Result<(), String> {
             key(out, 2, 0);
             out.push(u8::from(x.as_bool().ok_or_else(bad)?));
         }
-        "intValue" => match int::<i64>(x) {
-            Some(i) => {
-                key(out, 3, 0);
-                varint(out, i as u64);
-            }
-            // Past int64 (see the module docs): its digits, as a string.
-            None => match x {
-                Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => delimited(out, 1, s.as_bytes()),
-                Value::Number(n) if n.is_u64() => delimited(out, 1, n.to_string().as_bytes()),
-                _ => return Err(bad()),
-            },
-        },
+        "intValue" => {
+            key(out, 3, 0);
+            varint(out, int::<i64>(x).ok_or_else(bad)? as u64);
+        }
         "doubleValue" => fixed64(out, 4, double(x).ok_or_else(bad)?.to_le_bytes()),
         _ => return Err(format!("OTLP's AnyValue.{} has no protobuf field here", shown(name))),
     }
@@ -381,10 +402,10 @@ pub(crate) fn partial(answer: &[u8]) -> (i64, Option<String>) {
     (rejected.unwrap_or(0), string(&p, 2).filter(|m| !m.is_empty()))
 }
 
-/// A failed batch's `google.rpc.Status.message` (field 2); `None` when the body isn't a status
-/// with words.
-pub(crate) fn status_message(body: &[u8]) -> Option<String> {
-    string(&fields(body)?, 2).filter(|m| !m.is_empty())
+/// A failed batch's `google.rpc.Status.message` (field 2): `None` when the body isn't a protobuf
+/// message at all, `Some(None)` for one that has no words.
+pub(crate) fn status_message(body: &[u8]) -> Option<Option<String>> {
+    Some(string(&fields(body)?, 2).filter(|m| !m.is_empty()))
 }
 
 #[cfg(test)]
@@ -426,12 +447,8 @@ mod tests {
         assert_eq!(got.encode_to_vec(), bytes, "canonical: as the generated encoder writes it");
         // What bounds a log batch: its protobuf is never over its JSON.
         assert!(bytes.len() < serde_json::to_vec(&body).unwrap().len());
-        // The official reading of the same JSON is the same message (but for the integer past
-        // int64, which that reading refuses and roll sends as its digits).
-        let mut plain = body.clone();
-        plain["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["attributes"].as_array_mut().unwrap().retain(|a| a["key"] != "unsigned");
-        let official: ExportLogsServiceRequest = serde_json::from_value(plain.clone()).unwrap();
-        assert_eq!(ExportLogsServiceRequest::decode(encode(Signal::Logs, &plain).unwrap().as_slice()).unwrap(), official);
+        // The official reading of the same JSON is the same message.
+        assert_eq!(got, serde_json::from_value::<ExportLogsServiceRequest>(body.clone()).unwrap());
 
         let resource = got.resource_logs[0].resource.as_ref().unwrap();
         assert_eq!(resource.attributes.iter().map(|a| (a.key.as_str(), a.value.as_ref().unwrap().value.clone().unwrap())).collect::<Vec<_>>(), [("service.name", Any::StringValue("roll-search".into())), ("roll.search.cluster", Any::StringValue("logs".into()))]);
@@ -450,7 +467,7 @@ mod tests {
                 ("cached", Any::BoolValue(false)),
                 ("empty", Any::StringValue(String::new())),
                 ("source", Any::StringValue(r#"{"query":{"match_all":{}}}"#.into())),
-                // Past int64: its digits.
+                // Past int64: its digits, as `crate::any_value` writes them for both encodings.
                 ("unsigned", Any::StringValue(u64::MAX.to_string())),
                 ("ünïcode", Any::StringValue("naïve ☃".into())),
             ]
@@ -496,23 +513,34 @@ mod tests {
         assert!(matches!(&metrics[3].data, Some(Data::Sum(s)) if s.data_points.is_empty() && s.is_monotonic));
     }
 
-    /// What the tables don't have fails, naming the field and never a value; the tables are in
-    /// field-number order, which is what makes the bytes canonical.
+    /// What the tables don't have, and a value its field can't hold, fail, naming the field and
+    /// never a value; the tables are in field-number order, which is what makes the bytes
+    /// canonical.
     #[test]
     fn an_unknown_field_is_refused_by_name() {
         let record = |extra: Value| json!({ "resourceLogs": [{ "scopeLogs": [{ "logRecords": [extra] }] }] });
-        for (body, why) in [
-            (record(json!({ "traceId": "secret-value-0123" })), "LogRecord.traceId has no protobuf field"),
-            (record(json!({ "body": { "kvlistValue": { "values": [] } } })), "AnyValue.kvlistValue has no protobuf field"),
-            (record(json!({ "body": { "stringValue": "a", "intValue": "secret-value-0123" } })), "more than one value"),
-            (record(json!({ "timeUnixNano": "secret-value-0123" })), "LogRecord.timeUnixNano isn't its type's"),
-            (record(json!({ "attributes": [{ "key": "k", "value": { "intValue": "-secret-value-0123" } }] })), "AnyValue.intValue isn't its type's"),
-            (json!({ "resourceLogs": {} }), "ExportLogsServiceRequest.resourceLogs isn't its type's"),
-            (json!({ "resourceMetrics": [] }), "ExportLogsServiceRequest.resourceMetrics has no protobuf field"),
+        let metric = |extra: Value| json!({ "resourceMetrics": [{ "scopeMetrics": [{ "metrics": [extra] }] }] });
+        for (signal, body, why) in [
+            (Signal::Logs, record(json!({ "traceId": "secret-value-0123" })), "LogRecord.traceId has no protobuf field"),
+            (Signal::Logs, record(json!({ "body": { "kvlistValue": { "values": [] } } })), "AnyValue.kvlistValue has no protobuf field"),
+            (Signal::Logs, record(json!({ "body": { "stringValue": "a", "intValue": "secret-value-0123" } })), "more than one value"),
+            (Signal::Logs, record(json!({ "timeUnixNano": "secret-value-0123" })), "LogRecord.timeUnixNano isn't its type's"),
+            (Signal::Logs, record(json!({ "attributes": [{ "key": "k", "value": { "intValue": "-secret-value-0123" } }] })), "AnyValue.intValue isn't its type's"),
+            // Past int64, and a negative uint32: refused, never wrapped.
+            (Signal::Logs, record(json!({ "body": { "intValue": u64::MAX.to_string() } })), "AnyValue.intValue isn't its type's"),
+            (Signal::Logs, record(json!({ "droppedAttributesCount": -1 })), "LogRecord.droppedAttributesCount isn't its type's"),
+            (Signal::Logs, json!({ "resourceLogs": {} }), "ExportLogsServiceRequest.resourceLogs isn't its type's"),
+            (Signal::Logs, json!({ "resourceMetrics": [] }), "ExportLogsServiceRequest.resourceMetrics has no protobuf field"),
+            // A oneof takes one member: a decoder would keep the last and drop the other.
+            (Signal::Metrics, metric(json!({ "name": "m", "gauge": { "dataPoints": [] }, "sum": { "dataPoints": [] } })), "Metric holds both gauge and sum"),
+            (Signal::Metrics, metric(json!({ "name": "m", "gauge": { "dataPoints": [{ "asDouble": 1.5, "asInt": "2" }] } })), "NumberDataPoint holds both asDouble and asInt"),
         ] {
-            let e = encode(Signal::Logs, &body).unwrap_err();
+            let e = encode(signal, &body).unwrap_err();
             assert!(e.contains(why) && !e.contains("secret-value"), "{e}");
         }
+        // A uint32 in its range is a varint, and a null member of a oneof is one left out.
+        assert_eq!(encode(Signal::Logs, &record(json!({ "droppedAttributesCount": 300 }))).unwrap(), [0x0a, 0x07, 0x12, 0x05, 0x12, 0x03, 0x38, 0xac, 0x02]);
+        assert!(encode(Signal::Metrics, &metric(json!({ "name": "m", "gauge": null, "sum": { "dataPoints": [] } }))).is_ok());
         for m in all() {
             assert!(m.fields.windows(2).all(|w| w[0].number < w[1].number), "{} is in field-number order", m.name);
         }
@@ -534,9 +562,13 @@ mod tests {
         let mut status = vec![0x08, 0x03];
         delimited(&mut status, 2, "slow down".as_bytes());
         delimited(&mut status, 3, &[0x0a, 0x01, b't']);
-        assert_eq!(status_message(&status), Some("slow down".into()));
+        assert_eq!(status_message(&status), Some(Some("slow down".into())));
+        // A status with no words (its code alone), or with words that aren't text.
+        for wordless in [&[0x08, 0x10][..], &[0x12, 0x02, 0xff, 0xfe]] {
+            assert_eq!((status_message(wordless), partial(wordless)), (Some(None), (0, None)), "{wordless:?}");
+        }
         // Not a message: a length past the bytes present, a group, plain words.
-        for bad in [&[0x12, 0xff, 0xff, 0x03, b'x'][..], &[0x0b], b"Forbidden", &[0x12, 0x02, 0xff, 0xfe]] {
+        for bad in [&[0x12, 0xff, 0xff, 0x03, b'x'][..], &[0x0b], b"Forbidden"] {
             assert_eq!((status_message(bad), partial(bad)), (None, (0, None)), "{bad:?}");
         }
     }

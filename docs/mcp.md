@@ -3931,6 +3931,7 @@ previews and packages are listed once those products are on.
 | `secrets_list_atlas_projects` | A project's MongoDB Atlas projects: group id, client id, managed users, roles (never the client secret; adding one is admin). | `GET /v1/secrets/projects/{project}/atlas-projects` |
 | `secrets_list_gateways` | A project's gateways into private networks with each link's status (online, node, version, allow-list, last seen; never a token; making one is admin). | `GET /v1/secrets/projects/{project}/gateways` |
 | `secrets_ca_acme` | A CA's ACME server: directory, pre-authorization, challenges, external account bindings (never an HMAC key; making one is admin). | `GET /v1/secrets/projects/{project}/cas/{id}/acme` |
+| `secrets_ca_est` | A CA's EST server (RFC 7030): base URLs, enrolment bindings with their uses (never a password; making one is admin). | `GET /v1/secrets/projects/{project}/cas/{id}/est` |
 | `secrets_changes` | What changed in an environment (who, when, which keys; never values). | `GET …/environments/{env}/changes` |
 | `secrets_get_change` | One change: what it did to each key (fingerprints, never values). | `GET /v1/secrets/projects/{project}/environments/{env}/changes/{seq}` |
 | `secrets_insights` | Each key's version, last change and read, reads in 30 days, staleness. | `GET /v1/secrets/projects/{project}/environments/{env}/insights` |
@@ -4156,6 +4157,7 @@ previews and packages are listed once those products are on.
 | `previews_routes` | Each route's p50/p95 in a preview against main's preview, the slower ones first (masked). | `GET /v1/previews/{id}/routes` |
 | `previews_get_trace` | One trace's spans, oldest first (masked). | `GET /v1/previews/{id}/traces/{trace}` |
 | `previews_mask_suggestions` | Columns that look like people's data and aren't masked in previews, with the rule each would take. | `GET /v1/previews/projects/{project}/mask-suggestions` |
+| `previews_suggest` | The roll.toml `[preview]` section roll suggests for each of a project's repos without one, detected on its default branch (nothing applied). | `GET /v1/previews/projects/{project}/suggest` |
 | `previews_subset_estimate` | How many rows a subset of a project's Postgres would keep under its rules (or a draft), per table and against the cap and deadline, from statistics alone. | `POST /v1/previews/projects/{project}/subset-estimate` |
 | `previews_metrics` | Each of a preview's services' CPU and memory now. | `GET /v1/previews/{id}/metrics` |
 | `previews_logs` | A preview's deploy and service logs. | `GET /v1/previews/{id}/logs` |

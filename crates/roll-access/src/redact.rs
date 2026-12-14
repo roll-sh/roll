@@ -189,5 +189,15 @@ mod tests {
         assert_eq!(value_hiding(&sent, row.product, row.redacts_body)["query"], hidden);
         outward("POST", route, "/v1/apps/services/svc_1/environments/production/template/queries", &mut kept);
         assert_eq!((&kept["query"], &kept["name"]), (&hidden, &sent["name"]));
+        // Postgres' SQL and NoSQL's CQL the same way: whole for the approver, a length elsewhere.
+        for (route, path, field) in [("/v1/endpoints/{id}/query", "/v1/endpoints/ep_1/query", "sql"), ("/v1/nosql/databases/{id}/cql", "/v1/nosql/databases/ndb_1/cql", "query")] {
+            let row = crate::catalog::rows().iter().find(|r| r.method == "POST" && r.route == route).unwrap();
+            let text = "INSERT INTO keys VALUES ('sk_live_1')";
+            let sent = serde_json::json!({ field: text });
+            let mut kept = body(row, sent.to_string().as_bytes());
+            assert_eq!(kept[field], sent[field], "{route}: whole for the approver");
+            outward("POST", route, path, &mut kept);
+            assert_eq!(kept[field], serde_json::json!(format!("[redacted, {} bytes]", text.len())), "{route}");
+        }
     }
 }

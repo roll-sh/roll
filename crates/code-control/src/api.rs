@@ -878,7 +878,18 @@ async fn compare(
             let mut out = String::new();
             for f in v["files"].as_array().into_iter().flatten() {
                 let path = f["path"].as_str().unwrap_or("");
-                out.push_str(&format!("diff --git a/{path} b/{path}\n"));
+                match f["old_path"].as_str() {
+                    Some(old) if f["change"] == "renamed" => {
+                        out.push_str(&format!("diff --git a/{old} b/{path}\n"));
+                        if let (Some(was), Some(now)) = (f["old_mode"].as_str(), f["mode"].as_str())
+                            && was != now
+                        {
+                            out.push_str(&format!("old mode {was}\nnew mode {now}\n"));
+                        }
+                        out.push_str(&format!("similarity index 100%\nrename from {old}\nrename to {path}\n"));
+                    }
+                    _ => out.push_str(&format!("diff --git a/{path} b/{path}\n")),
+                }
                 match f["patch"].as_str() {
                     Some(p) => out.push_str(p),
                     None if f["binary"] == true => out.push_str("Binary files differ\n"),
@@ -888,7 +899,14 @@ async fn compare(
                     out.push('\n');
                 }
             }
+            // Never cut silently: what the compare left out is named at the end and in a header.
+            let total = v["files_total"].as_u64().unwrap_or(0);
+            let shown = v["files"].as_array().map_or(0, |f| f.len() as u64);
+            if total > shown {
+                out.push_str(&format!("# roll: {} more changed files aren't in this diff (a compare holds the first {shown})\n", total - shown));
+            }
             let mut resp = ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], out).into_response();
+            resp.headers_mut().insert("x-roll-files-total", HeaderValue::from(total));
             if outside {
                 resp.headers_mut().insert(roll_auth::lockdown::OUTSIDE_HEADER, HeaderValue::from_static("true"));
             }

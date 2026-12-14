@@ -50,6 +50,8 @@ pub struct FakeCode {
     pub tracked: Mutex<Vec<roll_previews::ports::TrackedClosed>>,
     /// Comments roll itself said on changes: (change, body).
     pub said: Mutex<Vec<(String, String)>>,
+    /// Every repo's `roll.toml` has no `[preview]`: no services, and this suggested instead.
+    pub no_preview: Mutex<Option<roll_previews::suggest::RepoSuggestion>>,
     /// The `health` path every service says it has.
     pub health: Mutex<Option<String>>,
     /// The page states every service's `roll.toml` names (`[[preview.states]]`).
@@ -150,7 +152,13 @@ impl Source for FakeCode {
     async fn paths_between(&self, _repo: &str, from: &str, to: &str) -> anyhow::Result<Option<Vec<String>>> {
         Ok(self.between.lock().get(&format!("{from}..{to}")).cloned())
     }
+    async fn suggest(&self, _repo: &str) -> anyhow::Result<Option<roll_previews::suggest::RepoSuggestion>> {
+        Ok(self.no_preview.lock().clone())
+    }
     async fn services(&self, repo: &str, _revision: &str) -> anyhow::Result<Vec<ServiceSpec>> {
+        if self.no_preview.lock().is_some() {
+            return Ok(Vec::new());
+        }
         let name = repo.rsplit('/').next().unwrap().to_string();
         Ok(vec![ServiceSpec { name, image: "node:22".into(), run: "node app.js".into(), port: 3000, memory_mb: 512, cpus: 0.5, env: vec![], health: self.health.lock().clone(), skew_protection: false, states: self.repo_states.lock().clone(), pages: vec![], hide: vec![], watch: self.watch.lock().clone() }])
     }

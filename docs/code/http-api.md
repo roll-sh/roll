@@ -301,9 +301,10 @@ GET /readme/{rev}?path= → {path, html /* rendered GitHub-flavoured markdown, s
 GET /log?rev=&path=&limit=&cursor= → {items: ChangesetSummary[], cursor: string | null}
 GET /blame/{rev}/{*path} → {rev /* as asked */, changeset /* resolved */, path, lines, complete: bool, binary: bool,
       ranges: [{start, end /* 1-based, inclusive */, changeset, git_commit: sha | null, author: {name, email, time},
-                time, message /* first line */, before: id | null}]}
+                time, message /* first line */, before: id | null, before_path: string | null}]}
       first-parent history (`git blame --first-parent`); `before` is the range's changeset's first parent when
-      the file was there (blame it to see the lines before that change; null where the changeset added the file); `complete: false` when the walk stopped early (2,000
+      the file was there or where the changeset moved it from (an exact rename: `before_path` is its name there); null where
+      the changeset added the file; `complete: false` when the walk stopped early (2,000
       changesets touching the file), with the remaining lines given to the oldest changeset reached; binary
       files and files over 1 MiB come back `binary: true` with no ranges; 404 for a missing file or revision.
 GET /changesets/{id} → Changeset
@@ -317,7 +318,9 @@ GET /compare/{base}...{head} → {base, head, merge_base: id | null, merge_base_
       "unrelated"`) or none found within that (`"too_far"`), `merge_base` is null and `files` are
       against base's tree. `behind` counts base's changesets head lacks (null past the walk).
 GET /compare/{base}..{head} → the same, with `files` base's tree against head's (two dots: an interdiff)
-GET /compare/{spec}?format=diff → text/plain: each file's unified diff after a `diff --git a/… b/…` line
+GET /compare/{spec}?format=diff → text/plain: each file's unified diff after a `diff --git a/… b/…` line (a rename's
+      `similarity index 100%`, `rename from`/`rename to`, and `old mode`/`new mode` when it changed); `X-Roll-Files-Total`
+      counts every file, and a compare past its 1,000 ends with `# roll: N more changed files aren't in this diff …`
 
 A read at a revision someone who can't push wrote says so for MCP's lockdown. Such a revision is
 one recorded where it came in (`outside_changesets`): every commit a fork's pull request brought
@@ -331,7 +334,9 @@ and `changesets` that aren't on the default branch; `/blob` and `?format=diff` a
 ChangesetSummary = {id, git_commit: sha | null, generation, parents: string[],
                     author: {name, email, time}, message, files_changed}
 Changeset = ChangesetSummary & {committer: {name, email, time}, files: FileDiff[]}
-FileDiff = {path, old_path: string | null, change: "added" | "modified" | "deleted",
+FileDiff = {path, old_path: string | null /* a renamed file's old name */, change: "added" | "modified" | "deleted" | "renamed" /* the
+            same bytes under a new name (git's exact rename: the same kind of file, the same name first, never an
+      empty one): one entry, patch "" */,
             mode: string | null, old_mode: string | null, binary: bool,
             additions, deletions, patch: string | null /* unified diff */}
 ```
