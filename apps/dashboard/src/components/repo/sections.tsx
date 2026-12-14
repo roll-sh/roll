@@ -134,6 +134,20 @@ export function Readme({ doc, name, bare = false, flat = false }: { doc: Doc; na
   }, [doc.html]);
   // A click on the README's own `#install`: its heading, with `#install` in the address.
   const onClick = (e: MouseEvent<HTMLDivElement>) => {
+    // A code block's copy button (lib/readme-code.ts): its text, and a moment of "Copied".
+    const copy = (e.target as Element).closest<HTMLButtonElement>("button.md-copy");
+    if (copy) {
+      const text = copy.parentElement?.querySelector("code")?.textContent ?? "";
+      void navigator.clipboard?.writeText(text).then(() => {
+        copy.dataset.copied = "";
+        copy.setAttribute("aria-label", "Copied");
+        setTimeout(() => {
+          delete copy.dataset.copied;
+          copy.setAttribute("aria-label", "Copy the code");
+        }, 1500);
+      });
+      return;
+    }
     const a = (e.target as Element).closest("a");
     const href = a?.getAttribute("href");
     if (!href?.startsWith("#") || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
