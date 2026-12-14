@@ -513,6 +513,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("fetch", "GET", "/v1/code/documents/{id}"),
     ("search_code", "GET", "/v1/code/repos/{owner}/{repo}/search"),
     ("find_symbol", "GET", "/v1/code/repos/{owner}/{repo}/symbols/{name}"),
+    ("file_owners", "GET", "/v1/code/repos/{owner}/{repo}/codeowners/{*path}"),
     ("read_file", "GET", "/v1/code/repos/{owner}/{repo}/blob/{rev}/{*path}"),
     ("read_file", "GET", "/v1/code/repos/{owner}/{repo}"),
     ("list_tree", "GET", "/v1/code/repos/{owner}/{repo}/tree/{rev}/{*path}"),
@@ -712,6 +713,14 @@ fn every_tool() -> Vec<Value> {
             "Where a function, type or other name is defined (path, line, kind) and the files that use it (most uses first, with their first lines), on the default branch.",
             json!({ "repo": repo, "name": s("The symbol's name, e.g. parse_config") }),
             &["repo", "name"],
+            true,
+        ),
+        tool(
+            "file_owners",
+            "Who owns a file",
+            "The owners CODEOWNERS gives a path on the default branch (its last matching rule): who to ask for a review of it.",
+            json!({ "repo": repo, "path": s("A file's path, e.g. src/auth/login.rs") }),
+            &["repo", "path"],
             true,
         ),
         tool(
@@ -1903,6 +1912,11 @@ fn pass(r: Api) -> Outcome {
 
 async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outcome, Outcome> {
     Ok(match name {
+        "file_owners" => {
+            let base = c.repo(args)?;
+            let path = str_arg(args, "path").ok_or_else(|| fail("path is required"))?;
+            pass(c.get(&format!("{base}/codeowners/{}", path_segs(path))).await)
+        }
         "find_symbol" => {
             let base = c.repo(args)?;
             let name = str_arg(args, "name").ok_or_else(|| fail("name is required"))?;

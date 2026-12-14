@@ -382,6 +382,32 @@ pub(super) async fn preview(code: &Code, hub: &Hub, c: &Change) -> Result<()> {
             }
         }
     }
+    // A fork's head nobody approved (GitHub Actions' "Approve and run"): `roll/approve`, a check
+    // run whose button approves exactly its head for someone who can push, then says it ran.
+    if rules.status {
+        let key = format!("pv-approve:{}:{sha}", c.id);
+        let posted = mark(code, &key)?.and_then(|v| v.parse::<u64>().ok());
+        let waiting = env.is_some_and(|e| e.state == "awaiting_approval");
+        if waiting || posted.is_some() {
+            let req = if waiting {
+                approve_check(CheckConclusion::ActionRequired, WAITING_TITLE, WAITING, true)
+            } else if c.run_approved {
+                approve_check(CheckConclusion::Success, "Approved to run", "A writer approved running this head: its checks and preview run. The next push waits again.", false)
+            } else {
+                approve_check(CheckConclusion::Neutral, "No longer waiting", "Its preview isn't waiting for this head any more.", false)
+            };
+            match posted {
+                Some(id) => {
+                    hub.client.update_check_run(l.installation_id, &l.owner, &l.repo, id, &req).await.map_err(gh)?;
+                }
+                None => {
+                    let req = CheckRunRequest { name: Some(APPROVE.into()), head_sha: Some(sha.clone()), external_id: Some(c.id.clone()), ..req };
+                    let run = hub.client.create_check_run(l.installation_id, &l.owner, &l.repo, &req).await.map_err(gh)?;
+                    set_mark(code, &key, &run.id.to_string())?;
+                }
+            }
+        }
+    }
     // The speed budget (Lighthouse budgets): fails while the first page is over it.
     if rules.status
         && let Some((state, why)) = &speed
@@ -818,6 +844,51 @@ pub(super) async fn visual_action(code: &Code, hub: &Hub, r: &RepoRow, link: &Li
 /// The visual review's check run, and its button.
 pub(crate) const VISUAL: &str = "roll/visual";
 pub(super) const ACCEPT: &str = "accept";
+
+/// The check run on a fork's head waiting for approval, and its button.
+pub(crate) const APPROVE: &str = "roll/approve";
+pub(super) const APPROVE_RUN: &str = "approve-run";
+const WAITING_TITLE: &str = "Waiting for a writer to approve running this fork";
+const WAITING: &str = "This pull request's code comes from a fork, so roll runs none of it (checks, preview) until someone who can push approves this head: Approve and run here, `@roll preview approve` in the conversation, or approve-run in roll. The next push waits again.";
+
+fn approve_check(conclusion: CheckConclusion, title: &str, summary: &str, button: bool) -> CheckRunRequest {
+    CheckRunRequest {
+        status: Some(GhStatus::Completed),
+        conclusion: Some(conclusion),
+        output: Some(CheckOutput { title: title.into(), summary: summary.into(), text: None }),
+        actions: Some(if button { vec![CheckAction { label: "Approve and run".into(), description: "Run this head's checks and preview".into(), identifier: APPROVE_RUN.into() }] } else { Vec::new() }),
+        ..Default::default()
+    }
+}
+
+/// Someone clicked `roll/approve`'s Approve and run on GitHub: that check run's head runs when they
+/// can push (GitHub's permission API: the event carries no association) and it's still the
+/// change's head, through roll's `approve-run`, audited as them. Otherwise nothing is approved,
+/// and the check run says why.
+pub(super) async fn approve_action(code: &Code, hub: &Hub, r: &RepoRow, link: &Link, e: &code_github::webhook::CheckRunEvent) -> Result<()> {
+    let (Some(change), Some(sender)) = (e.check_run.external_id.as_deref(), e.sender.as_ref().map(|u| u.login.clone())) else { return Ok(()) };
+    let Some(c) = code.db.change(change)?.filter(|c| c.repo_id == r.id) else { return Ok(()) };
+    let head_sha = code.store.resolve(&r.id, &c.head)?.and_then(|cs| code.store.git_of(&r.id, &cs).ok().flatten()).map(|(commit, _)| commit.hex());
+    let req = if !super::commands::can_write(hub, link, &sender).await {
+        tracing::info!(change = %c.id, user = %sender, "Approve and run from someone who can't push; ignored");
+        let why = format!("@{sender} clicked Approve and run, but GitHub says they can't push to this repository, so nothing was approved. {WAITING}");
+        approve_check(CheckConclusion::ActionRequired, WAITING_TITLE, &why, true)
+    } else {
+        // The head that check run is on: an older push's button approves nothing (approval is per
+        // head, and its clicker never saw the newest code).
+        let seen = if head_sha.as_deref() == Some(e.check_run.head_sha.as_str()) { c.head.clone() } else { String::new() };
+        let a = crate::hosts::commands::approve(code, r, &c, &seen, &format!("github:{sender}"), "github check run")?;
+        let words = crate::hosts::commands::approval_words(a, &format!("@{sender}"));
+        match a {
+            crate::hosts::commands::Approval::Approved => approve_check(CheckConclusion::Success, &format!("Approved by @{sender}"), &words, false),
+            crate::hosts::commands::Approval::Already => approve_check(CheckConclusion::Success, "Approved to run", &words, false),
+            crate::hosts::commands::Approval::Moved => approve_check(CheckConclusion::Neutral, "Not the pull request's head any more", &words, false),
+            crate::hosts::commands::Approval::Inside => approve_check(CheckConclusion::Neutral, "Nothing to approve", &words, false),
+        }
+    };
+    hub.client.update_check_run(link.installation_id, &link.owner, &link.repo, e.check_run.id, &req).await.map_err(|e| crate::Error::Internal(e.into()))?;
+    Ok(())
+}
 
 /// The `roll/visual` status for a visual review: its state and description.
 fn visual_status(v: &crate::model::PreviewVisualReview) -> (&'static str, String) {

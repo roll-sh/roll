@@ -122,6 +122,16 @@ describe("CodeLines: where a name is defined and used", () => {
     expect(within(panel).getByRole("link", { name: /src\/use\.ts/ })).toHaveAttribute("href", "/acme/web/blob/cs_head/src/use.ts#L7");
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: /gamma/ })).toBeNull();
+
+    // From the keyboard: a selected name, then r.
+    const range = document.createRange();
+    range.setStart(text, 0);
+    range.setEnd(text, 5);
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    fireEvent.keyDown(window, { key: "r" });
+    expect(await screen.findByRole("dialog", { name: "Where gamma is defined and used" })).toBeInTheDocument();
+    window.getSelection()!.removeAllRanges();
   });
 });
 

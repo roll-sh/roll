@@ -207,9 +207,71 @@ fn shape(x: &Row, s: &Seen, latest: bool) -> Value {
     })
 }
 
-fn view(code: &Code, r: &crate::model::RepoRow, x: &Row, latest: Option<&str>) -> Result<Value> {
-    Ok(shape(x, &seen(code, r, x)?, latest == Some(x.id.as_str())))
+fn view(code: &Code, r: &crate::model::RepoRow, x: &Row, latest: Option<&str>, tagged: &Tagged) -> Result<Value> {
+    let s = seen(code, r, x)?;
+    let mut v = shape(x, &s, latest == Some(x.id.as_str()));
+    v["previous"] = json!(if x.draft { None } else { previous(code, &r.id, &x.tag, tagged)? });
+    Ok(v)
 }
+
+/// Published releases' tags by the changeset each names, newest published first (as release notes
+/// read them): read once per request, for every release's `previous`.
+struct Tagged(std::collections::HashMap<code_store::ChangesetId, Vec<String>>, u64);
+
+fn tagged(code: &Code, repo_id: &str) -> Result<Tagged> {
+    let tags: Vec<String> = code.db.sql().query("SELECT tag FROM releases WHERE repo_id = ? AND draft = 0 ORDER BY published_ms DESC, id DESC", params![repo_id], |a| a.get(0))?;
+    // Every tag's changeset in one read of the refs, not one lookup a release.
+    let at_ref: std::collections::HashMap<String, code_store::ChangesetId> =
+        code.store.refs(repo_id)?.into_iter().filter_map(|i| i.name.strip_prefix("refs/tags/").map(|t| (t.to_string(), i.changeset))).collect();
+    let mut at: std::collections::HashMap<code_store::ChangesetId, Vec<String>> = std::collections::HashMap::new();
+    // What every answer depends on (which releases are published, in what order, at which
+    // changesets): a `previous` remembered under it is never stale.
+    let mut print = std::hash::DefaultHasher::new();
+    for t in tags {
+        if let Some(cs) = at_ref.get(&t) {
+            std::hash::Hash::hash(&(&t, cs), &mut print);
+            at.entry(*cs).or_default().push(t);
+        }
+    }
+    Ok(Tagged(at, std::hash::Hasher::finish(&print)))
+}
+
+/// The release before `tag`'s, as its notes take it: the nearest published release in its tag's
+/// first-parent history (so a hotfix branch's release isn't followed by the main line's), within
+/// [`PREVIOUS_SCAN`] changesets; on its own changeset only one published before it (two releases
+/// of one changeset aren't each other's); null without one.
+fn previous(code: &Code, repo_id: &str, tag: &str, tagged: &Tagged) -> Result<Option<String>> {
+    let Some(cur) = code.store.get_ref(repo_id, &format!("refs/tags/{tag}"))? else { return Ok(None) };
+    let key = (repo_id.to_string(), tag.to_string(), cur, tagged.1);
+    if let Some(p) = code.release_previous.get(&key) {
+        return Ok(p);
+    }
+    let found = walk_back(code, repo_id, tag, cur, tagged)?;
+    code.release_previous.put(key, found.clone());
+    Ok(found)
+}
+
+fn walk_back(code: &Code, repo_id: &str, tag: &str, mut cur: code_store::ChangesetId, tagged: &Tagged) -> Result<Option<String>> {
+    if let Some(ts) = tagged.0.get(&cur)
+        && let Some(me) = ts.iter().position(|t| t == tag)
+        && let Some(t) = ts.get(me + 1)
+    {
+        return Ok(Some(t.clone()));
+    }
+    for _ in 0..PREVIOUS_SCAN {
+        cur = match code.store.meta(repo_id, &cur)?.and_then(|m| m.cs.parents.first().copied()) {
+            Some(p) => p,
+            None => break,
+        };
+        if let Some(t) = tagged.0.get(&cur).and_then(|ts| ts.first()) {
+            return Ok(Some(t.clone()));
+        }
+    }
+    Ok(None)
+}
+
+/// How far back a release's `previous` is looked for (its tag's first-parent history).
+const PREVIOUS_SCAN: usize = 1000;
 
 /// The newest published release that isn't a prerelease (GitHub's "Latest").
 const LATEST: &str = "SELECT id FROM releases WHERE repo_id = ? AND draft = 0 AND prerelease = 0 ORDER BY published_ms DESC, id DESC LIMIT 1";
@@ -291,7 +353,8 @@ async fn list(State(code): S, caller: Caller, Path((owner, repo)): Path<(String,
         row,
     )?;
     let latest = latest_id(&code, &r.id)?;
-    rows.iter().map(|x| view(&code, &r, x, latest.as_deref())).collect::<Result<_>>().map(Json)
+    let tagged = tagged(&code, &r.id)?;
+    rows.iter().map(|x| view(&code, &r, x, latest.as_deref(), &tagged)).collect::<Result<_>>().map(Json)
 }
 
 /// `GET /releases/latest`: 404 when there's none.
@@ -299,14 +362,14 @@ async fn latest(State(code): S, caller: Caller, Path((owner, repo)): Path<(Strin
     let r = code.readable(&caller, &owner, &repo)?;
     let id = latest_id(&code, &r.id)?.ok_or_else(|| Error::NotFound("a latest release".into()))?;
     let x = one(&code, &r.id, "id", &id)?.ok_or_else(|| Error::NotFound(format!("release {id}")))?;
-    Ok(Json(view(&code, &r, &x, Some(&id))?))
+    Ok(Json(view(&code, &r, &x, Some(&id), &tagged(&code, &r.id)?)?))
 }
 
 /// `GET /releases/tags/{tag}`: a draft only for writers.
 async fn by_tag(State(code): S, caller: Caller, Path((owner, repo, tag)): Path<(String, String, String)>) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
     let x = one(&code, &r.id, "tag", &tag)?.filter(|x| !x.draft || code.check_write(&caller, &r).is_ok()).ok_or_else(|| Error::NotFound(format!("release {tag}")))?;
-    Ok(Json(view(&code, &r, &x, latest_id(&code, &r.id)?.as_deref())?))
+    Ok(Json(view(&code, &r, &x, latest_id(&code, &r.id)?.as_deref(), &tagged(&code, &r.id)?)?))
 }
 
 #[derive(Deserialize)]
