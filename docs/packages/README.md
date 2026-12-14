@@ -165,6 +165,7 @@ MCP) is [http-api.md](http-api.md). This file is the design: what is decided, an
    | `code:<own_…>:<SHA-256 of the token>` | roll code's token table: the owner token by its hash, still the owner's | the token was revoked or the owner suspended |
    | `admin:<SHA-256 of the operator token>`, `admin:open` | the operator tokens configured now (`ROLL_ADMIN_TOKEN`, roll code's); `admin:open` while the daemon still runs without one | the operator token changed |
    | `apps:<svc_…>` | roll apps' trust rule ([roll apps](#roll-apps)) | the service is gone, or its project no longer trusts the owner |
+   | `apps-push:<svc_…>` | the same rule, writing ([roll apps](#roll-apps), "Pushing") | the same |
 
    Then it asks again whether that caller may do the request's action on the package now. The
    minted token is a ceiling and a handle, never a decision kept. So a revoked grant, a removed org
@@ -628,6 +629,19 @@ A service whose image is in roll's own registry needs neither:
   (`X-Registry-Auth`), as stored logins do, and is never stored by apps. The reaper's pass mints
   the next one before an hour runs out for instances that pull later (the ECR token path,
   `ecr_refresh_pass`, generalized). Every request made with it re-checks the trust rule.
+- **Pushing** (`roll deploy --local-image`, docs/apps/README.md "An image built on your
+  machine"): `POST /v1/apps/services/{id}/environments/{env}/registry-login` (the deploy's
+  action there) answers `Packages::push_login`: the service's own package,
+  `<host>/<owner>/<project>/<service>` under the roll code owner the project's namespace stands for
+  (a person's own, an org's; an operator's project stands for no one, so it answers `no_registry`
+  and the CLI uploads the archive), and a registry token minted for it: handle
+  `apps-push:<svc_…>`, `pull` and `push` on that package only, not `internal`, five minutes. Its
+  handle resolves to `Subject::App { push: true }`, which `Owners::permission` gives `Write` under
+  the trust rule above (a pull login's, `Read`), asked on every request. The CLI `HEAD`s each blob
+  and sends only the missing ones, then puts the manifest under a tag of its digest's first 12
+  characters (so retention of untagged versions never takes an image a deployment runs), and
+  deploys `<repository>@sha256:…`, which pulls as any roll image does. Pushed versions show as
+  pushed by `roll`.
 - **Following a tag** uses `pull` too (no manifest `HEAD` over HTTP). Packages calls
   `on_tag(owner/name, tag, digest)` hooks after a tag moves; apps subscribes and checks the
   services following that tag at once, besides its five-minute pass.

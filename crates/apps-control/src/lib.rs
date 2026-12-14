@@ -287,10 +287,13 @@ pub enum Code {
     LimitReached,
     /// The `Idempotency-Key` was used for another deploy.
     IdempotencyKeyReused,
+    /// No image goes through roll's registry for this service (no roll packages on the node, a
+    /// runtime that can't pull from it, a project that stands for no roll code owner).
+    NoRegistry,
 }
 
 impl Code {
-    pub const ALL: [Code; 16] = [
+    pub const ALL: [Code; 17] = [
         Code::Frozen,
         Code::Held,
         Code::NeedsApproval,
@@ -307,6 +310,7 @@ impl Code {
         Code::AlreadyOffered,
         Code::LimitReached,
         Code::IdempotencyKeyReused,
+        Code::NoRegistry,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -327,6 +331,7 @@ impl Code {
             Code::AlreadyOffered => "already_offered",
             Code::LimitReached => "limit_reached",
             Code::IdempotencyKeyReused => "idempotency_key_reused",
+            Code::NoRegistry => "no_registry",
         }
     }
 }
@@ -6991,6 +6996,34 @@ impl Apps {
             self.roll_logins.lock().insert(service.to_string(), code_sql::now_ms());
         }
         Ok(pull)
+    }
+
+    /// A push login for `service`'s image (`roll deploy --local-image`, README "An image built on
+    /// your machine"): its own package in roll's registry and a token that pushes there only. A
+    /// service this can't be for is `no_registry`, which the CLI takes as "upload the archive".
+    pub async fn registry_login(self: &Arc<Self>, service: &str, env: &str) -> Result<serde_json::Value> {
+        crate::model::check_name("an environment", env)?;
+        let sid = service.to_string();
+        let svc = self.db(move |s| s.service(&sid)).await?;
+        if matches!(svc.source, Source::Upload { function: true }) {
+            return Err(Error::BadRequest(crate::function::NOT_AN_IMAGE.into()));
+        }
+        let Some(p) = self.packages.get() else { return Err(Error::Refused(Code::NoRegistry, "roll packages isn't on this node".into())) };
+        if self.deps.runtime.name() == "fargate" {
+            return Err(Error::Refused(Code::NoRegistry, "Fargate can't pull from roll's registry yet".into()));
+        }
+        let login = match p.push_login(&svc.project, service).await.map_err(|e| Error::Internal(format!("{e:#}")))? {
+            Ok(l) => l,
+            Err(why) => return Err(Error::Refused(Code::NoRegistry, why)),
+        };
+        Ok(serde_json::json!({
+            "repository": login.repository,
+            "url": login.url,
+            "username": login.login.username,
+            "password": login.login.password,
+            "expires_in": login.expires_in,
+            "platform": self.deps.runtime.platform(),
+        }))
     }
 
     /// How email reaches people (roll-accounts' mailer). Set once.

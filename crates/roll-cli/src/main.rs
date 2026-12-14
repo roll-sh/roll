@@ -41,6 +41,7 @@ mod managers;
 mod import_tree;
 mod secrets;
 mod apps;
+mod image_push;
 mod fly;
 mod heroku;
 mod netlify;

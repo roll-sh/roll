@@ -117,6 +117,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route("/v1/apps/projects/{project}/transfers", get(project_transfers))
         .route(env, get(get_env).put(put_env).delete(delete_env))
         .route(&format!("{env}/deploys"), get(deploys).post(create_deploy).layer(DefaultBodyLimit::max(apps.cfg.upload_max)))
+        .route(&format!("{env}/registry-login"), post(registry_login))
         .route(&format!("{env}/deploys/{{dep}}"), get(get_deploy))
         .route(&format!("{env}/deploys/{{dep}}/logs"), get(deploy_logs))
         .route(&format!("{env}/deploys/{{dep}}/commits"), get(deploy_commits))
@@ -1354,6 +1355,11 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
     apps.note_deploy_person(&d.id, person(&ext)).await;
     apps.lift_hold(&id, &env).await;
     Ok((StatusCode::ACCEPTED, Json(with_move(&d, moved)?)).into_response())
+}
+
+/// A push login for the service's image in roll's registry (`roll deploy --local-image`).
+async fn registry_login(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
+    Ok(Json(apps.registry_login(&id, &env).await?).into_response())
 }
 
 /// A deploy's answer, with what moving the environment's variables into roll secrets did on the

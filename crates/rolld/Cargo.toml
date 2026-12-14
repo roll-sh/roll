@@ -27,6 +27,7 @@ serde.workspace = true
 roll-cluster.workspace = true
 code-control.workspace = true
 packages-control.workspace = true
+oci-proto.workspace = true
 code-github.workspace = true
 code-review.workspace = true
 roll-net.workspace = true

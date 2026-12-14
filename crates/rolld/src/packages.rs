@@ -109,6 +109,36 @@ impl apps_control::integrations::Packages for AppsPulls {
         })
         .await?
     }
+
+    async fn push_login(&self, project: &str, service: &str) -> anyhow::Result<Result<apps_control::integrations::PushLogin, String>> {
+        let (packages, owners, project, service) = (self.packages.clone(), self.owners.clone(), project.to_string(), service.to_string());
+        tokio::task::spawn_blocking(move || {
+            let Some(apps) = owners.apps.get() else { return Ok(Err("roll apps isn't connected to roll's registry yet".into())) };
+            let svc = apps.store.service(&service).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let p = owners.workspace.get(roll_workspace::Scope::All, &project).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let Some(owner_id) = owners.code_owner_of(&p.owner).map_err(|e| anyhow::anyhow!(e))? else {
+                return Ok(Err(format!("the project {} is roll's own (or its person or org has no roll code owner), so no owner's packages hold its images", p.name)));
+            };
+            let Some(owner) = packages.owners.owner_by_id(&owner_id).map_err(|e| anyhow::anyhow!(e))? else { return Ok(Err("the project's roll code owner is gone".into())) };
+            let full = format!("{}/{}/{}", owner.name, p.name, svc.name);
+            if oci_proto::names::split_full_name(&full).is_none() {
+                return Ok(Err(format!("{full} isn't a package name roll takes (a project or service named blobs, manifests, tags, referrers or uploads): rename it")));
+            }
+            // The rule the pull checks, asked once more: what's pushed here, the service pulls.
+            if !owners.service_trusted(&service, &owner_id).map_err(|e| anyhow::anyhow!(e))? {
+                return Ok(Err(format!("the project {} doesn't stand for {}", p.name, owner.name)));
+            }
+            let password = packages.mint_app_push_token(&service, &full)?;
+            let host = packages.config.host();
+            Ok(Ok(apps_control::integrations::PushLogin {
+                repository: format!("{host}/{full}"),
+                url: packages.config.url.trim_end_matches('/').to_string(),
+                expires_in: packages_control::TOKEN_SECONDS as u64,
+                login: apps_control::runtime::RegistryLogin { server: host, username: "roll-apps".into(), password },
+            }))
+        })
+        .await?
+    }
 }
 
 pub struct Deps {
@@ -220,6 +250,26 @@ impl RollOwners {
         }
     }
 
+    /// The roll code owner (`own_…`) a project's namespace stands for: a person's own (while they
+    /// can sign in), an org's; none for the operator's projects, which stand for every owner and
+    /// so for no one in particular.
+    fn code_owner_of(&self, project_owner: &str) -> Result<Option<String>, String> {
+        match roll_workspace::Namespace::of(project_owner) {
+            roll_workspace::Namespace::Operator => Ok(None),
+            roll_workspace::Namespace::Person(user) => {
+                if self.accounts.person(&user).map_err(|e| e.to_string())?.is_none() {
+                    return Ok(None);
+                }
+                self.accounts.code_owner_id(&user).map_err(|e| e.to_string())
+            }
+            roll_workspace::Namespace::Org(org) => match self.workspace.org(roll_workspace::Scope::All, &org) {
+                Ok(o) => Ok(o.code_owner),
+                Err(roll_workspace::Error::NotFound(_)) => Ok(None),
+                Err(e) => Err(e.to_string()),
+            },
+        }
+    }
+
     /// roll apps' trust rule (README, "roll apps"): a service's project stands for the package's
     /// owner when its namespace owns it: the operator's project, a person's whose own owner it
     /// is (and who can still sign in), or an org's whose code owner it is.
@@ -264,13 +314,13 @@ impl packages_control::Owners for RollOwners {
             Subject::OwnerToken { owner_id: own, owner, token } => {
                 perm_of(&code_control::Caller::Owner { id: own.clone(), name: owner.clone(), token: token.clone(), orgs: code_control::Orgs::default(), bot: None }, owner_id)
             }
-            Subject::App { service } => {
-                if self.service_trusted(service, owner_id)? {
-                    Perm::Read
-                } else {
-                    Perm::None
-                }
-            }
+            // A pull login reads; a push login (`apps-push:`) writes, its token naming the
+            // service's own package only.
+            Subject::App { service, push } => match (self.service_trusted(service, owner_id)?, push) {
+                (true, false) => Perm::Read,
+                (true, true) => Perm::Write,
+                (false, _) => Perm::None,
+            },
             Subject::Anonymous => Perm::None,
         })
     }
@@ -380,14 +430,20 @@ impl packages_control::Credentials for RollCredentials {
             .await
             .map_err(|e| e.to_string())?;
         }
-        if let Some(service) = handle.strip_prefix("apps:") {
+        let app = match (handle.strip_prefix("apps:"), handle.strip_prefix("apps-push:")) {
+            (Some(s), _) => Some((s, false)),
+            (_, Some(s)) => Some((s, true)),
+            _ => None,
+        };
+        if let Some((service, push)) = app {
             // The service still exists; whether its project trusts the package's owner is
-            // `Owners::permission`'s, on every request.
+            // `Owners::permission`'s, on every request. A pull is roll's own traffic (not egress);
+            // a push is the person's image going up.
             let Some(apps) = self.apps.get() else { return Ok(None) };
             if apps.store.service(service).is_err() {
                 return Ok(None);
             }
-            return Ok(Some(Caller { subject: Subject::App { service: service.to_string() }, grant: None, handle: Some(handle.to_string()), internal: true }));
+            return Ok(Some(Caller { subject: Subject::App { service: service.to_string(), push }, grant: None, handle: Some(handle.to_string()), internal: !push }));
         }
         warn!(handle = %handle.split(':').next().unwrap_or_default(), "packages: a credential handle of no known kind");
         Ok(None)

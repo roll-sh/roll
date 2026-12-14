@@ -84,6 +84,26 @@ pub trait Packages: Send + Sync {
     /// isn't in roll's registry. `Err`: it is, and this service can't pull it (no such image, or
     /// a private one its project doesn't own), said so a person can act.
     async fn pull(&self, project: &str, service: &str, image: &str) -> anyhow::Result<Option<Pull>>;
+    /// A push login for `service` of workspace project `project` (`roll deploy --local-image`):
+    /// its own package, `<host>/<owner>/<project>/<service>` under the roll code owner its
+    /// project's namespace stands for (the owner [`Packages::pull`] trusts), and a registry token
+    /// that pushes there only, five minutes long. `Ok(Err(why))`: there's no such package to
+    /// push to (an operator's project stands for no owner), said so a person can act.
+    async fn push_login(&self, _project: &str, _service: &str) -> anyhow::Result<std::result::Result<PushLogin, String>> {
+        Ok(Err("roll's registry here takes no images from roll apps".into()))
+    }
+}
+
+/// What [`Packages::push_login`] answers.
+#[derive(Clone)]
+pub struct PushLogin {
+    /// `<host>/<owner>/<project>/<service>`: the image's name.
+    pub repository: String,
+    /// The registry's base URL (`https://roll.sh`): `/v2/…` goes under it.
+    pub url: String,
+    /// Seconds the token lasts.
+    pub expires_in: u64,
+    pub login: crate::runtime::RegistryLogin,
 }
 
 /// What [`Packages::pull`] answers.

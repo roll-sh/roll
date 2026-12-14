@@ -20,7 +20,7 @@ async fn a_day_is_recorded_once_and_internal_pulls_are_free() {
     // Somebody pulls the layer; roll apps pulls it too, with its minted login.
     assert_eq!(e.get(&format!("/v2/acme/api/blobs/{ld}"), Some(&tok)).await.status, StatusCode::OK);
     let app = e.pk.mint_app_token("svc_1", "acme/api").unwrap();
-    e.creds.add_handle("apps:svc_1", packages_control::Caller { subject: packages_control::Subject::App { service: "svc_1".into() }, grant: None, handle: Some("apps:svc_1".into()), internal: false });
+    e.creds.add_handle("apps:svc_1", packages_control::Caller { subject: packages_control::Subject::App { service: "svc_1".into(), push: false }, grant: None, handle: Some("apps:svc_1".into()), internal: false });
     e.owners.allow("app:svc_1", &e.acme, packages_control::Perm::Read);
     let a = e.get(&format!("/v2/acme/api/blobs/{ld}"), Some(&format!("Bearer {app}"))).await;
     assert_eq!(a.status, StatusCode::OK);

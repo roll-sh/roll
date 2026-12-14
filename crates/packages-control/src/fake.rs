@@ -25,7 +25,8 @@ pub fn subject_key(s: &Subject) -> String {
         Subject::Operator => "operator".into(),
         Subject::Person(p) => format!("person:{}", p.handle),
         Subject::OwnerToken { owner_id, token, .. } => format!("token:{owner_id}:{token}"),
-        Subject::App { service } => format!("app:{service}"),
+        Subject::App { service, push: false } => format!("app:{service}"),
+        Subject::App { service, push: true } => format!("app-push:{service}"),
         Subject::Anonymous => "anonymous".into(),
     }
 }
