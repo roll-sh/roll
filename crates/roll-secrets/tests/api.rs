@@ -6712,7 +6712,7 @@ async fn a_device_enrols_and_reenrolls_over_est_only_with_a_live_binding() {
     // cacerts takes no credential, at the RFC's path too: the CA's certificate, certs-only.
     let (s, h, body) = est_call(&api.router, Method::GET, &format!("{well_known}/cacerts"), None, None).await;
     assert_eq!((s, h["content-type"].to_str().unwrap(), h["content-transfer-encoding"].to_str().unwrap()), (StatusCode::OK, "application/pkcs7-mime; smime-type=certs-only", "base64"));
-    assert_eq!(est_certs(&body), [ca_der.clone()]);
+    assert_eq!(est_certs(&body), std::slice::from_ref(&ca_der));
 
     // A binding for the printers on one floor, two enrolments at most.
     let made = api.ok(Method::POST, &format!("/cas/{id}/est/bindings"), Some(json!({ "label": "floor-3", "names": ["printers.dev.internal"], "max_uses": 2 }))).await;
