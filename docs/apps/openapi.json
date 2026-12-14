@@ -6936,7 +6936,7 @@
         "tags": [
           "services"
         ],
-        "x-roll-action": "read"
+        "x-roll-action": "reveal (a collection's field names can be its data, as a map keyed by email's are)"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/traces": {

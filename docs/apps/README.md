@@ -7571,8 +7571,9 @@ proxy` reaches its management UI.
   collection's fields in a MongoDB filter, MySQL's keywords and MongoDB's operators as you type
   (↑/↓, Enter or Tab, Esc; Ctrl/Cmd+Space opens it), nothing inside a string or a comment
   (`lib/data-complete.ts`). A table's columns come from `GET …/template/tables/{table}/columns`
-  (`read`, as `roll_read` like the tables, MongoDB's from its first 100 documents), read once
-  while the tab is open.
+  (`reveal`, since a collection's field names can be its data, as a map keyed by email's are;
+  as `roll_read` like the tables, MongoDB's from its first 100 documents), read once while the
+  tab is open; without reveal the box still offers tables, keywords and operators.
 - **Permissions:** the tables are `read`; a query is `reveal`, as variables' values are (rows are
   data), and every run that reached the server is audited as `audit.template.queried` with how
   many rows came back, or `failed: true`, never the query or the server's words. A query refused
