@@ -1120,7 +1120,9 @@ async fn a_restricted_reader_writes_no_template_with_a_runtime_field() {
     reads_only_a("the index a write made", call(&c, "POST", "/tp-2/_search", MATCH_ALL, Some("tp")).await);
     // A caller with no role query writes a template with runtime fields as before.
     for (what, uri, body) in &refused {
-        let (s, v) = call(&c, "PUT", &uri.replace("tp-mine", "tp-theirs"), &body.replace("\"priority\":500", "\"priority\":600"), Some("tu")).await;
+        // (A legacy template can't share a composable one's patterns: it takes its own.)
+        let body = body.replace("\"priority\":500", "\"priority\":600").replace(r#"["tp-*"],"order""#, r#"["tl-*"],"order""#);
+        let (s, v) = call(&c, "PUT", &uri.replace("tp-mine", "tp-theirs"), &body, Some("tu")).await;
         assert_eq!(s, 200, "{what}, by a caller that reads every document: {}", v.to_json());
     }
 }
