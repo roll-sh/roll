@@ -245,3 +245,29 @@ async fn limits_and_lies_in_manifests() {
     assert_eq!(a.code(), "NAME_INVALID");
     assert_eq!(e.get("/v2/_catalog", Some(&tok)).await.code(), "UNSUPPORTED");
 }
+
+/// roll apps' push login only adds (review 27, finding 2): a new tag, and the same image under it
+/// again, but never a tag moved or deleted, so a staging deploy's login can't untag what
+/// production runs; what it pushes names the service and who asked apps for it.
+#[tokio::test]
+async fn an_apps_push_login_only_adds() {
+    use packages_control::{Caller, Perm, Subject, fake::subject_key};
+    let e = env();
+    let tok = e.push_token("rlc_acme", "acme/api").await;
+    let prod = e.push_image(&tok, "acme/api", "prod", "amd64", &[b"production's"]).await;
+    let (handle, who) = ("apps-push:svc_1:token:ci", Subject::App { service: "svc_1".into(), push: true });
+    e.owners.allow(&subject_key(&who), &e.acme, Perm::Write);
+    e.creds.add_handle(handle, Caller { subject: who, grant: None, handle: Some(handle.into()), internal: false });
+    let app = format!("Bearer {}", e.pk.mint_app_push_token("svc_1", "acme/api", Some("token:ci")).unwrap());
+    let m = e.image_manifest(&app, "acme/api", "amd64", &[b"staging's"], json!({})).await;
+    assert_eq!(e.put_manifest(&app, "acme/api", "staging", &m).await.status, StatusCode::CREATED);
+    assert_eq!(e.put_manifest(&app, "acme/api", "staging", &m).await.status, StatusCode::CREATED, "the same image again");
+    let moved = e.put_manifest(&app, "acme/api", "prod", &m).await;
+    assert_eq!((moved.status, moved.code().as_str()), (StatusCode::FORBIDDEN, "DENIED"));
+    let untag = e.call(Method::DELETE, "/v2/acme/api/manifests/prod", Some(&app), &[], Body::empty()).await;
+    assert_eq!((untag.status, untag.code().as_str()), (StatusCode::FORBIDDEN, "DENIED"));
+    assert_eq!(e.pk.resolve_image("acme/api", "prod").map(|(d, _)| d), Some(prod));
+    let tags = e.api(Method::GET, "/v1/packages/owners/acme/packages/api/tags", Some("rlc_acme"), None).await.json();
+    let staging = tags.as_array().unwrap().iter().find(|t| t["tag"] == "staging").unwrap();
+    assert_eq!(staging["updated_by"], json!({ "kind": "roll", "name": "apps-push:svc_1 (token:ci)" }), "{tags}");
+}

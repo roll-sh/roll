@@ -4,7 +4,12 @@
 //!
 //! `docker save` writes an OCI layout to a file (never to memory). One pass over the archive's tar
 //! headers finds where each file's bytes are; the index, the manifest and the config are read
-//! from there, and each missing blob streams straight from the file, hashed as it goes.
+//! from there. Each uncompressed layer is gzipped into a temporary file the same way every time
+//! (no name, no time, one level), so the same layer is the same blob on every push and a push of
+//! an image already there sends nothing; the manifest names the gzipped layers, the config as it
+//! was. A missing blob goes up through a started upload's `Location`, which on roll cloud is the
+//! data host Cloudflare doesn't stand in front of (docs/packages/README.md, "Cloudflare and big
+//! bodies"), in chunks of [`CHUNK`].
 
 use crate::Api;
 use anyhow::{Context, bail};
@@ -17,6 +22,13 @@ use std::time::{Duration, Instant};
 
 /// The largest JSON (the index, a manifest, the config) read into memory.
 const MAX_JSON: u64 = 4 << 20;
+/// The most of a blob one request carries: under Cloudflare's 100 MB, should an upload's
+/// `Location` stay on a host behind it.
+const CHUNK: u64 = 64 << 20;
+/// How hard a layer is gzipped: fixed, as its digest depends on it.
+const GZIP_LEVEL: u32 = 6;
+/// Layers `docker save` writes uncompressed, and what each is once gzipped.
+const GZIPPED: [(&str, &str); 2] = [("application/vnd.oci.image.layer.v1.tar", "application/vnd.oci.image.layer.v1.tar+gzip"), ("application/vnd.docker.image.rootfs.diff.tar", "application/vnd.docker.image.rootfs.diff.tar.gzip")];
 
 const INDEX_TYPES: [&str; 2] = ["application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json"];
 
@@ -36,9 +48,18 @@ pub(crate) enum Outcome {
     Elsewhere(String),
 }
 
-/// A blob of the image: its digest and where its bytes are in the archive.
+/// A blob of the image: its digest, media type and where its bytes are in the archive.
+#[derive(Clone)]
 struct Blob {
     digest: String,
+    media_type: String,
+    offset: u64,
+    size: u64,
+}
+
+/// Where a blob's bytes go up from: a file, from `offset`, `size` of them.
+struct Bytes<'a> {
+    path: &'a Path,
     offset: u64,
     size: u64,
 }
@@ -47,7 +68,6 @@ struct Blob {
 struct Image {
     manifest: Vec<u8>,
     media_type: String,
-    digest: String,
     /// `os/architecture`, from the config.
     platform: Option<String>,
     config: Blob,
@@ -126,29 +146,106 @@ pub(crate) async fn push(api: &Api, env_path: &str, archive: &Path) -> anyhow::R
     {
         bail!("the image is for {image}, and instances here run on {here}: build it with `docker build --platform {here} …` (or for both: `docker buildx build --platform linux/amd64,linux/arm64 …`), then deploy it again");
     }
-    let mut sent: Vec<&str> = Vec::new();
+    let mut sent: Vec<String> = Vec::new();
     let (mut sent_layers, mut sent_bytes) = (0, 0);
-    for (i, blob) in std::iter::once(&image.config).chain(&image.layers).enumerate() {
-        if sent.contains(&blob.digest.as_str()) || has_blob(api, &mut login, &blob.digest).await? {
+    let config = Bytes { path: archive, offset: image.config.offset, size: image.config.size };
+    if !has_blob(api, &mut login, &image.config.digest).await? {
+        send_blob(api, &mut login, &config, &image.config.digest).await?;
+        sent.push(image.config.digest.clone());
+    }
+    // Each layer as it goes up: gzipped (one temporary file at a time) unless it's compressed
+    // already, and the manifest's descriptor rewritten to match.
+    let mut manifest: Value = serde_json::from_slice(&image.manifest).context("the archive's manifest isn't JSON")?;
+    let mut rewritten = false;
+    for (i, blob) in image.layers.iter().enumerate() {
+        let gz_type = GZIPPED.iter().find(|(raw, _)| *raw == blob.media_type).map(|(_, gz)| *gz);
+        let gzipped = match gz_type {
+            Some(_) => {
+                let (path, b) = (archive.to_path_buf(), blob.clone());
+                Some(tokio::task::spawn_blocking(move || gzip_layer(&path, &b)).await??)
+            }
+            None => None,
+        };
+        let (digest, size) = match (&gzipped, gz_type) {
+            (Some((_, d, n)), Some(gz)) => {
+                let l = &mut manifest["layers"][i];
+                l["mediaType"] = json!(gz);
+                l["digest"] = json!(d);
+                l["size"] = json!(n);
+                rewritten = true;
+                (d.clone(), *n)
+            }
+            _ => (blob.digest.clone(), blob.size),
+        };
+        if sent.contains(&digest) || has_blob(api, &mut login, &digest).await? {
             continue;
         }
-        send_blob(api, &mut login, archive, blob).await?;
-        sent.push(&blob.digest);
-        if i > 0 {
-            sent_layers += 1;
-            sent_bytes += blob.size;
-        }
+        let bytes = match &gzipped {
+            Some((file, _, n)) => Bytes { path: file.path(), offset: 0, size: *n },
+            None => Bytes { path: archive, offset: blob.offset, size: blob.size },
+        };
+        send_blob(api, &mut login, &bytes, &digest).await?;
+        sent.push(digest);
+        sent_layers += 1;
+        sent_bytes += size;
     }
+    let body = if rewritten { serde_json::to_vec(&manifest)? } else { image.manifest.clone() };
+    let digest = format!("sha256:{:x}", roll_crypto::sha2::Sha256::digest(&body));
     // Tagged with its digest's start, so a package's retention of untagged versions never takes
-    // an image a deployment runs.
-    let tag = &image.digest["sha256:".len().."sha256:".len() + 12];
+    // an image a deployment runs (and a push login never moves a tag: the same image again finds
+    // its tag where it was).
+    let tag = &digest["sha256:".len().."sha256:".len() + 12];
     let url = format!("{}/v2/{}/manifests/{tag}", login.url, login.name);
     let bearer = login.bearer(api).await?;
-    let res = api.http.put(&url).header("authorization", bearer).header("content-type", &image.media_type).body(image.manifest.clone()).send().await.with_context(|| format!("can't reach {}", login.url))?;
+    let res = api.http.put(&url).header("authorization", bearer).header("content-type", &image.media_type).body(body).send().await.with_context(|| format!("can't reach {}", login.url))?;
     if res.status() != reqwest::StatusCode::CREATED {
         bail!("roll's registry refused the manifest: {}", registry_error(res).await);
     }
-    Ok(Outcome::Pushed(Pushed { image: format!("{}@{}", login.repository, image.digest), digest: image.digest, layers: image.layers.len(), sent_layers, sent_bytes }))
+    Ok(Outcome::Pushed(Pushed { image: format!("{}@{digest}", login.repository), digest, layers: image.layers.len(), sent_layers, sent_bytes }))
+}
+
+/// `blob`'s bytes from the archive gzipped into a temporary file, the same way every time (no
+/// name, mtime 0, OS "unknown", [`GZIP_LEVEL`]): the file, its digest and size. Fails if the bytes
+/// read aren't the layer's digest.
+fn gzip_layer(archive: &Path, blob: &Blob) -> anyhow::Result<(tempfile::NamedTempFile, String, u64)> {
+    use std::io::{Read as _, Seek as _, Write};
+    /// What's written, hashed and counted on the way to the file.
+    struct Hashing {
+        w: std::io::BufWriter<std::fs::File>,
+        h: roll_crypto::sha2::Sha256,
+        n: u64,
+    }
+    impl Write for Hashing {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            let n = self.w.write(b)?;
+            self.h.update(&b[..n]);
+            self.n += n as u64;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.w.flush()
+        }
+    }
+    let mut f = std::fs::File::open(archive).with_context(|| format!("can't read {}", archive.display()))?;
+    f.seek(std::io::SeekFrom::Start(blob.offset))?;
+    let mut input = f.take(blob.size);
+    let out = tempfile::NamedTempFile::new().context("can't make a temporary file for a gzipped layer")?;
+    let to = Hashing { w: std::io::BufWriter::with_capacity(1 << 20, out.as_file().try_clone()?), h: roll_crypto::sha2::Sha256::new(), n: 0 };
+    let mut gz = flate2::GzBuilder::new().mtime(0).operating_system(255).write(to, flate2::Compression::new(GZIP_LEVEL));
+    let (mut raw, mut read, mut buf) = (roll_crypto::sha2::Sha256::new(), 0u64, vec![0u8; 1 << 20]);
+    loop {
+        let k = input.read(&mut buf)?;
+        if k == 0 {
+            break;
+        }
+        raw.update(&buf[..k]);
+        read += k as u64;
+        gz.write_all(&buf[..k])?;
+    }
+    anyhow::ensure!(read == blob.size && format!("sha256:{:x}", raw.finalize()) == blob.digest, "{} changed while it was read", blob.digest);
+    let mut to = gz.finish()?;
+    to.flush()?;
+    Ok((out, format!("sha256:{:x}", to.h.finalize()), to.n))
 }
 
 /// Whether the package has `digest` already.
@@ -162,48 +259,67 @@ async fn has_blob(api: &Api, login: &mut Login, digest: &str) -> anyhow::Result<
     }
 }
 
-/// One blob, in one request: its bytes straight from the archive, hashed as they go, the request
-/// failing if they aren't the digest's.
-async fn send_blob(api: &Api, login: &mut Login, archive: &Path, blob: &Blob) -> anyhow::Result<()> {
+/// One blob as Docker sends one: an upload started on the registry, its bytes `PATCH`ed in chunks
+/// of [`CHUNK`] to the `Location` each answer gives (the data host on roll cloud, its own
+/// capability in the URL: the registry token stays with the registry's host), hashed as they go,
+/// then finished with its digest, which the registry checks too.
+async fn send_blob(api: &Api, login: &mut Login, bytes: &Bytes<'_>, digest: &str) -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
-    let mut f = tokio::fs::File::open(archive).await.with_context(|| format!("can't read {}", archive.display()))?;
-    f.seek(std::io::SeekFrom::Start(blob.offset)).await?;
-    let want = blob.digest["sha256:".len()..].to_string();
-    let size = blob.size;
-    let chunks = tokio_util::io::ReaderStream::new(f.take(size));
-    let body = futures::stream::unfold((chunks, Some(roll_crypto::sha2::Sha256::new()), 0u64), move |(mut chunks, mut hash, mut n)| {
-        let want = want.clone();
-        async move {
-            let h = hash.as_mut()?;
-            match chunks.next().await {
-                Some(Ok(c)) => {
-                    h.update(&c);
-                    n += c.len() as u64;
-                    Some((Ok(c), (chunks, hash, n)))
-                }
-                Some(Err(e)) => Some((Err(e), (chunks, None, n))),
-                None => {
-                    let got = format!("{:x}", hash.take()?.finalize());
-                    (got != want || n != size).then(|| (Err(std::io::Error::other(format!("sha256:{want} changed while it was read"))), (chunks, None, n)))
-                }
-            }
-        }
-    });
+    let refused = |what: &str, e: String| anyhow::anyhow!("roll's registry refused {digest} ({what}): {e}");
     let bearer = login.bearer(api).await?;
-    let res = api
-        .http
-        .post(format!("{}/v2/{}/blobs/uploads/?digest={}", login.url, login.name, blob.digest))
-        .header("authorization", bearer)
-        .header("content-type", "application/octet-stream")
-        .header("content-length", size)
-        .body(reqwest::Body::wrap_stream(body))
-        .send()
-        .await
-        .with_context(|| format!("can't send {} to {}", blob.digest, login.url))?;
+    let res = api.http.post(format!("{}/v2/{}/blobs/uploads/", login.url, login.name)).header("authorization", &bearer).header("content-length", 0).send().await.with_context(|| format!("can't reach {}", login.url))?;
+    if res.status() != reqwest::StatusCode::ACCEPTED {
+        return Err(refused("starting its upload", registry_error(res).await));
+    }
+    let mut at = location(&login.url, &res)?;
+    let hash = std::sync::Arc::new(std::sync::Mutex::new(roll_crypto::sha2::Sha256::new()));
+    let mut start = 0u64;
+    while start < bytes.size {
+        let len = CHUNK.min(bytes.size - start);
+        let mut f = tokio::fs::File::open(bytes.path).await.with_context(|| format!("can't read {}", bytes.path.display()))?;
+        f.seek(std::io::SeekFrom::Start(bytes.offset + start)).await?;
+        let h = hash.clone();
+        let body = tokio_util::io::ReaderStream::new(f.take(len)).map(move |c| {
+            if let Ok(c) = &c {
+                h.lock().expect("a hash isn't poisoned").update(c);
+            }
+            c
+        });
+        let mut req = api.http.patch(&at).header("content-type", "application/octet-stream").header("content-length", len).header("content-range", format!("{start}-{}", start + len - 1));
+        if same_host(&at, &login.url) {
+            req = req.header("authorization", login.bearer(api).await?);
+        }
+        let res = req.body(reqwest::Body::wrap_stream(body)).send().await.with_context(|| format!("can't send {digest} to {}", login.url))?;
+        if res.status() != reqwest::StatusCode::ACCEPTED {
+            return Err(refused("a chunk", registry_error(res).await));
+        }
+        at = location(&login.url, &res)?;
+        start += len;
+    }
+    let got = format!("sha256:{:x}", std::mem::take(&mut *hash.lock().expect("a hash isn't poisoned")).finalize());
+    anyhow::ensure!(got == digest, "{digest} changed while it was read");
+    let sep = if at.contains('?') { '&' } else { '?' };
+    let mut req = api.http.put(format!("{at}{sep}digest={digest}")).header("content-length", 0);
+    if same_host(&at, &login.url) {
+        req = req.header("authorization", login.bearer(api).await?);
+    }
+    let res = req.send().await.with_context(|| format!("can't finish {digest} on {}", login.url))?;
     if res.status() != reqwest::StatusCode::CREATED {
-        bail!("roll's registry refused {}: {}", blob.digest, registry_error(res).await);
+        return Err(refused("finishing it", registry_error(res).await));
     }
     Ok(())
+}
+
+/// An upload's next `Location`: absolute as the registry gave it (the data host), or under `base`.
+fn location(base: &str, res: &reqwest::Response) -> anyhow::Result<String> {
+    let loc = res.headers().get("location").and_then(|v| v.to_str().ok()).context("roll's registry gave an upload no Location")?;
+    Ok(if loc.starts_with("https://") || loc.starts_with("http://") { loc.to_string() } else { format!("{base}{loc}") })
+}
+
+/// Whether `url` is on the registry's own host (`base`): only there does the registry token go.
+fn same_host(url: &str, base: &str) -> bool {
+    let origin = |u: &str| u.split_once("://").map(|(s, r)| (s.to_ascii_lowercase(), r.split(['/', '?']).next().unwrap_or("").to_ascii_lowercase()));
+    origin(url).is_some_and(|o| Some(o) == origin(base))
 }
 
 async fn registry_error(res: reqwest::Response) -> String {
@@ -262,6 +378,7 @@ fn read_image(path: &Path, want: Option<&str>) -> anyhow::Result<Result<Image, S
             if let Some(b) = read(&name)? {
                 let child: Value = serde_json::from_slice(&b).context("an index in the archive isn't JSON")?;
                 queue.extend(child["manifests"].as_array().cloned().unwrap_or_default());
+                anyhow::ensure!(queue.len() <= 256, "the archive's index names too many manifests");
             }
         } else if files.contains_key(&name) && d["annotations"]["vnd.docker.reference.type"].is_null() && d["platform"]["os"] != "unknown" {
             // (An attestation's manifest, beside the image's in an index, is no image.)
@@ -280,12 +397,12 @@ fn read_image(path: &Path, want: Option<&str>) -> anyhow::Result<Result<Image, S
         let digest = d["digest"].as_str().unwrap_or_default().to_string();
         let name = blob_name(&digest).with_context(|| format!("the manifest names a blob roll can't read: {digest:?}"))?;
         let &(offset, size) = files.get(&name).with_context(|| format!("the archive is missing {digest}"))?;
-        Ok(Blob { digest, offset, size })
+        Ok(Blob { digest, media_type: d["mediaType"].as_str().unwrap_or_default().to_string(), offset, size })
     };
     let config = blob(&m["config"])?;
     let layers = m["layers"].as_array().map(|l| l.iter().map(blob).collect::<anyhow::Result<Vec<_>>>()).transpose()?.unwrap_or_default();
     let platform = read(&blob_name(&config.digest).unwrap_or_default())?.and_then(|c| serde_json::from_slice::<Value>(&c).ok()).and_then(|c| Some(format!("{}/{}", c["os"].as_str()?, c["architecture"].as_str()?)));
-    Ok(Ok(Image { manifest, media_type, digest, platform, config, layers }))
+    Ok(Ok(Image { manifest, media_type, platform, config, layers }))
 }
 
 /// `41 MB`, `3.2 GB`: decimal, as Docker says sizes.
