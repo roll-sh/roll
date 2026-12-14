@@ -205,7 +205,7 @@ pub trait Isolation: Send + Sync {
     async fn create(&self, _job: &Job) -> anyhow::Result<()> {
         anyhow::bail!("{} keeps no image", self.name())
     }
-    /// The images it keeps (this daemon's) labelled `label=value`.
+    /// The images it keeps labelled `label=value`: this daemon's only, none when it can't tell.
     async fn images(&self, _label: &str, _value: &str) -> Vec<KeptImage> {
         Vec::new()
     }

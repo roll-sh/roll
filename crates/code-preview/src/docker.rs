@@ -545,11 +545,10 @@ impl Isolation for Docker {
         create(job, false).await
     }
 
+    /// This daemon's only: with no home ([`set_home`]) it can't tell whose an image is, so none.
     async fn images(&self, label: &str, value: &str) -> Vec<crate::isolation::KeptImage> {
-        let mut args = vec!["image".to_string(), "ls".into(), "-q".into(), "--no-trunc".into(), "--filter".into(), format!("label={label}={value}")];
-        if let Some(h) = home_label() {
-            args.extend(["--filter".into(), format!("label={h}")]);
-        }
+        let Some(home) = home_label() else { return Vec::new() };
+        let args = ["image".to_string(), "ls".into(), "-q".into(), "--no-trunc".into(), "--filter".into(), format!("label={label}={value}"), "--filter".into(), format!("label={home}")];
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
         let Ok(ids) = docker(&argv).await else { return Vec::new() };
         let mut ids: Vec<&str> = ids.split_whitespace().collect();

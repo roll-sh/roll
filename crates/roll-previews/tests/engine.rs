@@ -4761,6 +4761,7 @@ async fn a_build_runs_once_per_revision_and_starts_run_only_run() {
 /// job, and its end is the service's error; nothing is kept as an image or started.
 #[tokio::test]
 async fn a_failed_build_fails_the_start_with_its_output_kept() {
+    use roll_previews::ports::Apps;
     let e = env(json!({ "enabled": true }));
     e.secrets.values.lock().push(("STRIPE_KEY".into(), "sk_test_51Hx9".into()));
     *e.code.build.lock() = Some("npm ci && npm run build".into());
