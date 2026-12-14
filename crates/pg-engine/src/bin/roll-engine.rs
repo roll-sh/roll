@@ -235,6 +235,7 @@ impl InitdbArgs {
 }
 
 fn main() -> anyhow::Result<()> {
+    std::hint::black_box(pg_engine::storage::row::aa_layout_pad(std::hint::black_box(std::process::id() as u64)));
     #[cfg(feature = "heapprof")]
     heapprof::start();
     idle::setup();

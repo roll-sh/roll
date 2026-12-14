@@ -785,6 +785,21 @@ pub fn external_at(b: &[u8], col: usize) -> bool {
 /// None when a value's size needs it decoded: anything but nulls, booleans, fixed-size numbers,
 /// dates and timestamps of the column's own type, ASCII text in a text, varchar or char(n)
 /// column, jsonb, tsvectors, fixed-size geometric values and arrays of fixed-size elements;
+/// (A/A layout check, not for landing: a cold function placed before `stored_tuple_len`, called
+/// once at startup, so the code after it moves without any logic on a hot path changing.)
+#[cold]
+#[inline(never)]
+pub fn aa_layout_pad(mut x: u64) -> u64 {
+    for i in 0..(x % 7 + 3) {
+        x = x.rotate_left(7) ^ (i.wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ (x >> 3);
+        if x % 11 == 3 {
+            x = x.wrapping_add(0x1234_5678_9ABC_DEF1);
+        } else if x % 13 == 5 {
+            x = x.wrapping_sub(0x0FED_CBA9_8765_4321);
+        }
+    }
+    x
+}
 /// and rows shorter than `types` (they get columns added since).
 pub fn stored_tuple_len(b: &[u8], types: &[DataType], null: &[bool]) -> Option<usize> {
     stored_tuple_len_with(b, types, null, |_, _, _| true)
