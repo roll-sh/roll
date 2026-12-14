@@ -3873,6 +3873,7 @@ impl ScanNode {
     /// its conditions hold for where the structure changed between (a race: the decision is
     /// `search::prepare`'s, exactly the search's).
     fn run_searched(&mut self, r: &mut SearchedRun, ctx: &ExecCtx) -> Result<()> {
+        SEARCHED_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let s: &ScanPlan = &r.src;
         let (Access::Index { quals, .. }, Some((ix, _))) = (&s.access, &s.index) else { unreachable!("a searched scan's plan") };
         let sd = &r.searched;
@@ -9194,6 +9195,9 @@ fn rows_checked(
     let _ = heap_order(t, &mut out, false, ctx);
     Ok(out)
 }
+
+/// Scans that read through a search structure as they began (`ScanNode::run_searched`), for tests.
+pub static SEARCHED_SCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Searched scans that read every row as they began (`every_row_checked`), for tests.
 pub static SEARCHED_EVERY_ROW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
