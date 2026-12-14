@@ -215,6 +215,50 @@ export function faceKey(face: string | Traits): string {
   return `${build}/${eyeKind}/${top}/${mouthKind}`;
 }
 
+/**
+ * One seed per build. Mix two silhouettes for each classic, preferring builds the picker
+ * hasn't shown yet, then ones the team hasn't taken. The profile supplies its own first face.
+ */
+export function faceSeeds(taken: readonly string[], selected?: string, recent: readonly string[] = []): string[] {
+  const team = taken.map(faceTraits);
+  const shown = recent.map(faceTraits);
+  const seen = new Set([...team, ...shown].map(faceKey));
+  const visited = new Set(shown.map((f) => f.build));
+  const familiar = new Set(team.map((f) => f.build));
+  const current = selected ? faceTraits(selected) : null;
+  const eyes = new Set(current ? [current.eyeKind] : []);
+  const remaining = BUILDS.filter((b) => b !== current?.build);
+  const prefer = (list: BuildKind[], test: (b: BuildKind) => boolean) => {
+    const matches = list.filter(test);
+    return matches.length ? matches : list;
+  };
+  const out: string[] = [];
+  let suffix = Math.floor(Math.random() * 36 ** 8);
+  while (remaining.length) {
+    const unseen = prefer(remaining, (b) => !visited.has(b));
+    const fresh = prefer(unseen, (b) => !familiar.has(b));
+    const mixed = prefer(fresh, (b) => isShape(b) === (out.length % 3 !== 2));
+    const build = mixed[Math.floor(Math.random() * mixed.length)];
+    remaining.splice(remaining.indexOf(build), 1);
+
+    // Vary the expression without changing the silhouette. Even if every expression is
+    // taken, that build must still be available in the full picker.
+    const sample = () => {
+      const seed = `shape_${build}_${(suffix++).toString(36)}`;
+      return { seed, face: faceTraits(`bot:${seed}`) };
+    };
+    let choice = sample();
+    for (let i = 0; i < 24; i++) {
+      if (!seen.has(faceKey(choice.face)) && !eyes.has(choice.face.eyeKind)) break;
+      const next = sample();
+      if (!seen.has(faceKey(next.face))) choice = next;
+    }
+    eyes.add(choice.face.eyeKind);
+    out.push(choice.seed);
+  }
+  return out;
+}
+
 /** Give narrow masks room for the eyes to look around even on a small, moving head. */
 export function botFace(seed: string, size: number): BotFace {
   const next = faceRandom(seed);

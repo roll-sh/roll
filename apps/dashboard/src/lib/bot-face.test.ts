@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
-import { faceSeeds, seedOf } from "./bot-color";
-import { botFace, BUILDS, faceKey, faceTraits, isShape } from "./bot-face";
+import { seedOf } from "./bot-color";
+import { botFace, BUILDS, faceKey, faceSeeds, faceTraits, isShape } from "./bot-face";
 
 it("mixes silhouettes in the short row and offers every build once, including a saved face in the profile", () => {
   const taken = [seedOf("roll", "ada"), seedOf("roll", "leo")];

@@ -1,8 +1,8 @@
 import { Shuffle } from "lucide-react";
 import { useState } from "react";
 import type { Avatar, BotRow } from "@/lib/bots-api";
-import { BOT_COLORS, colorVars, faceSeeds, seedOf, type BotColor } from "@/lib/bot-color";
-import { BUILDS, faceTraits, type BuildKind } from "@/lib/bot-face";
+import { BOT_COLORS, colorVars, seedOf, type BotColor } from "@/lib/bot-color";
+import { BUILDS, faceSeeds, faceTraits, type BuildKind } from "@/lib/bot-face";
 import { radioArrows } from "../menu-keys";
 import { BotAvatar } from "./bot-avatar";
 
