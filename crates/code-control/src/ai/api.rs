@@ -21,6 +21,7 @@ pub fn routes() -> Router<Arc<Code>> {
         .route(&repo("/learnings"), get(learnings).post(add_learning))
         .route(&repo("/learnings/{id}"), delete(delete_learning))
         .route(&repo("/search"), get(search))
+        .route(&repo("/symbols/{name}"), get(symbol))
         .route("/v1/code/changes/{id}/ai-review", post(ai_review))
         .route("/v1/code/changes/{id}/ai-jobs", get(ai_jobs))
         .route("/v1/code/owners/{owner}/review-provider", get(provider).put(set_provider).delete(clear_provider))
@@ -104,6 +105,11 @@ async fn search(State(code): S, caller: Caller, Path((owner, repo)): Path<(Strin
         code.mark_at(&r, rev.as_deref(), &mut v, &["matches"], None);
     }
     Ok(Json(v))
+}
+
+async fn symbol(State(code): S, caller: Caller, Path((owner, repo, name)): Path<(String, String, String)>) -> Result<Json<Value>> {
+    let r = code.readable(&caller, &owner, &repo)?;
+    Ok(Json(code.symbol_view(&r, &name).await?))
 }
 
 async fn ai_review(State(code): S, caller: Caller, Path(id): Path<String>, B(b): B) -> Result<(StatusCode, Json<Value>)> {

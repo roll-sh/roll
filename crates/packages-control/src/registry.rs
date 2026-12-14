@@ -1204,6 +1204,19 @@ impl Packages {
         Ok(t)
     }
 
+    /// A push login for roll apps' service `service` (`roll deploy --local-image`): handle
+    /// `apps-push:<svc>`, pull and push on `full` only, five minutes. Every request made with it
+    /// re-checks the trust rule, as the pull login's do.
+    pub fn mint_app_push_token(&self, service: &str, full: &str) -> anyhow::Result<String> {
+        let t = roll_auth::credentials::new_secret(TOKEN_PREFIX);
+        let now = self.now();
+        let access = serde_json::to_string(&[Granted { name: full.to_string(), actions: vec![Action::Pull, Action::Push] }])?;
+        self.db.write(|c| {
+            c.execute("INSERT INTO tokens (hash, kind, principal, access, target, internal, created_at, expires_at) VALUES (?, 'bearer', ?, ?, NULL, 0, ?, ?)", params![Packages::hash(&t), format!("apps-push:{service}"), access, now, now + crate::TOKEN_SECONDS * 1000])
+        })?;
+        Ok(t)
+    }
+
     /// Revoke a registry token found leaked (`roll_access::find_secrets`).
     pub fn revoke_leaked(&self, secret: &str) -> bool {
         self.db.write(|c| c.execute("DELETE FROM tokens WHERE hash = ?", [Packages::hash(secret)])).is_ok_and(|n| n > 0)

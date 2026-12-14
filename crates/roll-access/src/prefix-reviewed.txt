@@ -189,6 +189,7 @@ GET /v1/code/repos/{owner}/{repo}/landings
 GET /v1/code/repos/{owner}/{repo}/review-settings
 GET /v1/code/repos/{owner}/{repo}/reviewer
 GET /v1/code/repos/{owner}/{repo}/search
+GET /v1/code/repos/{owner}/{repo}/symbols/{name}
 DELETE /v1/code/repos/{owner}/{repo}/star
 PUT /v1/code/repos/{owner}/{repo}/star
 GET /v1/code/repos/{owner}/{repo}/stargazers

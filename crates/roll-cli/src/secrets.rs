@@ -7631,7 +7631,7 @@ async fn render_env(c: &Client<'_>, env: &str, file: &str, tpl: &str, watch: boo
     // so neither kind of value is read again as a template.
     let spans = crate::secret_refs::find_in_text(tpl);
     let refs: Vec<crate::secret_refs::Ref> = spans.iter().map(|(a, b)| crate::secret_refs::Ref::parse(&tpl[*a..*b])).filter_map(Result::transpose).collect::<anyhow::Result<_>>()?;
-    let (resolved, mut leases, mut follow) = resolve_refs(c, &refs, watch).await?;
+    let (resolved, mut leases, mut follow, _) = resolve_refs(c, &refs, watch).await?;
     let fill = |part: &str| {
         render(part, |k| v["values"][k].as_str().map(String::from)).map_err(|missing| {
             let why: Vec<String> = missing.iter().map(|k| unresolved.get(k).map_or_else(|| format!("{k} isn't set in {}:{}", c.at.env, c.at.path), |p| format!("{k}: {p}"))).collect();
@@ -8493,7 +8493,7 @@ async fn run_env(c: &Client<'_>, at: &At, r: &Run, held: &mut Option<Value>) -> 
     if !withheld.is_empty() {
         eprintln!("roll run: left out {} (sensitive: only roll's runtimes read them)", withheld.join(", "));
     }
-    let (resolved, more_leases, more_follow) = match (resolve_refs(c, &refs, r.watch).await, &r.fallback) {
+    let (resolved, more_leases, more_follow, ref_ends) = match (resolve_refs(c, &refs, r.watch).await, &r.fallback) {
         (Ok(x), _) => x,
         // A referenced folder's read got no answer: the whole run starts from the file, as one
         // consistent fetch (this read's leases end with their time).
@@ -8503,12 +8503,20 @@ async fn run_env(c: &Client<'_>, at: &At, r: &Run, held: &mut Option<Value>) -> 
     leases.extend(more_leases);
     follow.extend(more_follow);
     // Only what resolved cleanly is kept for an outage: the values, and the env files' references
-    // under their `roll://…` text.
+    // under their `roll://…` text. A dynamic credential is kept with when its lease ends (or not at
+    // all, when the answer didn't say), under `LEASE_ENDS`.
     if let (Some(file), true) = (&r.fallback, problems.is_empty()) {
-        let mut kept: serde_json::Map<String, Value> = values.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
-        kept.extend(resolved.iter().map(|(rf, v)| (rf.text(), Value::String(v.clone()))));
+        let mut ends = crate::fallback::lease_ends_of(&v);
+        ends.extend(ref_ends);
         let written = crate::fallback::keys(&c.api.base, c.api.key.as_deref()).and_then(|keys| {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as i64;
+            let live = |k: &String| ends.get(k).is_none_or(|end| *end > now);
+            let mut kept: serde_json::Map<String, Value> = values.iter().filter(|(k, _)| live(k)).map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
+            kept.extend(resolved.iter().map(|(rf, v)| (rf.text(), v)).filter(|(k, _)| live(k)).map(|(k, v)| (k, Value::String(v.clone()))));
+            ends.retain(|k, _| kept.contains_key(k));
+            if !ends.is_empty() {
+                kept.insert(crate::fallback::LEASE_ENDS.into(), serde_json::to_value(&ends)?);
+            }
             crate::fallback::write(file, &keys[0], header(now), &kept)
         });
         if let Err(e) = written {
@@ -8584,8 +8592,20 @@ async fn read_delta(c: &Client<'_>, delta: &str, get: &str, held: &mut Option<Va
 fn from_fallback(c: &Client<'_>, r: &Run, file: &std::path::Path, want: &crate::fallback::Header, why: &str, files: &[Vec<(String, String)>], shell: &[(String, crate::secret_refs::Ref)], refs: &[crate::secret_refs::Ref], digest_path: String) -> anyhow::Result<(Vec<Var>, Vec<leases::Lease>, Digests)> {
     let keys = crate::fallback::keys(&c.api.base, c.api.key.as_deref())?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as i64;
-    let (values, h) = crate::fallback::read(file, &keys, want, now, crate::fallback::duration_ms(&r.fallback_max_age)?).with_context(|| format!("{why}; and the fallback didn't do"))?;
+    let (mut values, h) = crate::fallback::read(file, &keys, want, now, crate::fallback::duration_ms(&r.fallback_max_age)?).with_context(|| format!("{why}; and the fallback didn't do"))?;
     eprintln!("roll run: {why}; starting from {} (fetched {} minutes ago)", file.display(), (now - h.fetched_at) / 60_000);
+    // A dynamic credential is never served past its lease: left out, as a key that doesn't resolve.
+    let ends = values.remove(crate::fallback::LEASE_ENDS);
+    let ended: Vec<String> = ends.as_ref().and_then(Value::as_object).into_iter().flatten().filter_map(|(k, end)| {
+        let end = end.as_i64().unwrap_or(0);
+        (end <= now && values.remove(k).is_some()).then(|| format!("{k}: {}", crate::fallback::ended(end, now)))
+    }).collect();
+    if !ended.is_empty() && !r.allow_unresolved {
+        bail!("{why}; and the fallback's dynamic credentials have ended (pass --allow-unresolved to run anyway):\n  {}", ended.join("\n  "));
+    }
+    if !ended.is_empty() {
+        eprintln!("roll run: left out of the fallback:\n  {}", ended.join("\n  "));
+    }
     // The file keeps the env files' references as they resolved, under their `roll://…` text (no
     // variable's name has `://`).
     let (kept, values): (Vec<_>, Vec<_>) = values.into_iter().map(|(k, v)| (k, v.as_str().unwrap_or_default().to_string())).partition(|(k, _)| k.starts_with("roll://"));
@@ -8642,13 +8662,15 @@ pub(crate) struct Var {
 
 /// Resolve `roll://` references: one read per project, environment and folder. Their values,
 /// the leases those hold (each as its renew route, at its own project), and the digests to follow
-/// (`--watch`).
-async fn resolve_refs(c: &Client<'_>, refs: &[crate::secret_refs::Ref], watch: bool) -> anyhow::Result<(std::collections::HashMap<crate::secret_refs::Ref, String>, Vec<leases::Lease>, Digests)> {
+/// (`--watch`), and when each dynamic credential they read ends, by the reference's text
+/// (`crate::fallback::lease_ends`).
+#[allow(clippy::type_complexity)]
+async fn resolve_refs(c: &Client<'_>, refs: &[crate::secret_refs::Ref], watch: bool) -> anyhow::Result<(std::collections::HashMap<crate::secret_refs::Ref, String>, Vec<leases::Lease>, Digests, std::collections::BTreeMap<String, i64>)> {
     let mut groups: std::collections::BTreeMap<(Option<String>, String, String), Vec<&crate::secret_refs::Ref>> = Default::default();
     for rf in refs {
         groups.entry((rf.project.clone(), rf.env.clone(), rf.path.clone())).or_default().push(rf);
     }
-    let (mut values, mut leases, mut follow) = (std::collections::HashMap::new(), vec![], Digests::new());
+    let (mut values, mut leases, mut follow, mut ends) = (std::collections::HashMap::new(), vec![], Digests::new(), std::collections::BTreeMap::new());
     for ((named, env, path), group) in groups {
         let id = match &named {
             None => c.project.clone(),
@@ -8656,7 +8678,7 @@ async fn resolve_refs(c: &Client<'_>, refs: &[crate::secret_refs::Ref], watch: b
         };
         let base = format!("/v1/secrets/projects/{}/environments/{}", enc(&id), enc(&env));
         let v = c.call(Method::GET, &format!("{base}/values?path={}{}", enc(&path), if watch { "&digest=1" } else { "" }), None).await.with_context(|| format!("reading roll://{}{env}{}", named.as_ref().map(|p| format!("{p}@")).unwrap_or_default(), if path == "/" { String::new() } else { path.clone() }))?;
-        for rf in group {
+        for rf in &group {
             let value = v["values"][&rf.key].as_str().ok_or_else(|| {
                 let problem = v["problems"].as_array().into_iter().flatten().find(|p| p["key"] == rf.key.as_str()).map(|p| s(&p["problem"]).to_string());
                 let withheld = v["withheld"].as_array().is_some_and(|w| w.iter().any(|k| k == rf.key.as_str()));
@@ -8667,13 +8689,15 @@ async fn resolve_refs(c: &Client<'_>, refs: &[crate::secret_refs::Ref], watch: b
                 };
                 anyhow::anyhow!("{}: {why}", rf.text())
             })?;
-            values.insert(rf.clone(), value.to_string());
+            values.insert((*rf).clone(), value.to_string());
         }
+        let folder_ends = crate::fallback::lease_ends_of(&v);
+        ends.extend(group.iter().filter_map(|rf| Some((rf.text(), *folder_ends.get(&rf.key)?))));
         // A lease is renewed where it was issued: its project's own route.
         leases.extend(leases::of_answer(&v, &format!("/v1/secrets/projects/{}/leases", enc(&id))));
         follow.insert(format!("{base}/digest?path={}", enc(&path)), answered(&v));
     }
-    Ok((values, leases, follow))
+    Ok((values, leases, follow, ends))
 }
 
 /// The digest at each of `follow`'s paths.

@@ -1401,13 +1401,20 @@ async fn the_local_agent_writes_its_folder_to_a_file_and_removes_it_when_roll_re
 /// A local agent started with `--fallback` keeps answering through an outage: from memory while
 /// it runs, then, restarted while roll is still down, from its file (encrypted, 0600), ready but
 /// `degraded` (so a probe doesn't hold or restart it); once roll is back it follows the folder
-/// again, a change reaches it and it's `ok`. Once roll refuses its login it isn't ready.
+/// again, a change reaches it and it's `ok`. Once roll refuses its login it isn't ready. A dynamic
+/// credential leaves the file's answers once its lease ends.
 #[tokio::test]
 async fn the_local_agent_answers_through_an_outage_from_memory_then_from_its_fallback() {
     use std::sync::atomic::Ordering;
     let s = start().await;
     let at = ["secrets", "-p", "shop", "-e", "production"];
     ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake-hello"]].concat(), None).await;
+    let prj = s.projects.list(roll_workspace::Scope::All).unwrap().into_iter().find(|p| p.name == "shop").unwrap().id;
+    let placed = reqwest::Client::new().put(format!("{}/v1/workspace/projects/{prj}/resources/bucket/k1", s.api)).json(&serde_json::json!({ "x": 0, "y": 0 })).send().await.unwrap();
+    assert!(placed.status().is_success());
+    let link = serde_json::json!({ "link": { "kind": "bucket", "ref": "k1", "field": "secret", "mode": "dynamic" } });
+    let linked = reqwest::Client::new().put(format!("{}/v1/secrets/projects/{prj}/environments/production/secrets/API_KEY?path=/dyn", s.api)).json(&link).send().await.unwrap();
+    assert!(linked.status().is_success(), "{}", linked.text().await.unwrap());
     let token = ok(&s.api, &[], &["secrets", "-p", "shop", "tokens", "create", "agent", "--for-env", "production"], None).await.trim().to_string();
     let file = s._dir.path().join("agent.fallback");
     let env = [("ROLL_TOKEN", token.as_str())];
@@ -1432,8 +1439,20 @@ async fn the_local_agent_answers_through_an_outage_from_memory_then_from_its_fal
             (r.status().as_u16(), r.text().await.unwrap())
         }
     };
+    let read_dynamic = |a: &LocalAgent| {
+        let req = http.get(format!("{}/secrets/API_KEY?env=production&path=/dyn", a.url)).header("X-Roll-Token", &a.token);
+        async move {
+            let r = req.send().await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        }
+    };
     let a = local_agent(&s, &env, &flags).await;
     assert_eq!(read(&a).await, (200, "fake-hello".to_string()));
+    // Its lease ends 3 s from this read's answer, as the answer says.
+    s.polls.lease_ends_in.store(3000, Ordering::SeqCst);
+    let (status, _) = read_dynamic(&a).await;
+    let lease_ends = std::time::Instant::now() + std::time::Duration::from_millis(3100);
+    assert_eq!(status, 200);
     let kept = std::fs::read_to_string(&file).unwrap();
     assert!(!kept.contains("fake-hello"), "kept encrypted");
     #[cfg(unix)]
@@ -1452,6 +1471,9 @@ async fn the_local_agent_answers_through_an_outage_from_memory_then_from_its_fal
     let o = probe(&b).await;
     assert_eq!(o.code, Some(0), "{}", o.stderr);
     assert!(o.stderr.contains("degraded: answering from the fallback"), "{}", o.stderr);
+    tokio::time::sleep(lease_ends.saturating_duration_since(std::time::Instant::now())).await;
+    let (status, body) = read_dynamic(&b).await;
+    assert!(status == 409 && body.contains("lease ended"), "never past its lease: {status} {body}");
     s.polls.down.store(false, Ordering::SeqCst);
     ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake-two"]].concat(), None).await;
     let started = std::time::Instant::now();
