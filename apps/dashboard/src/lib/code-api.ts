@@ -598,6 +598,7 @@ export interface Blocker {
     | "checks"
     | "needs_approval"
     | "needs_codeowner"
+    | "rules_unread"
     | "paths_unknown"
     | "changes_requested"
     | "unresolved_threads"

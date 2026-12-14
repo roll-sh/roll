@@ -128,6 +128,14 @@ impl Store {
         }))
     }
 
+    /// Every tag's name (without `refs/tags/`) and changeset: a range of the refs' key, nothing joined
+    /// or derived (what a release's `previous` needs, read on every release page).
+    pub fn tag_changesets(&self, repo: &str) -> anyhow::Result<Vec<(String, ChangesetId)>> {
+        let rows: Vec<(String, Vec<u8>)> =
+            self.db.query("SELECT name, cs FROM refs WHERE repo = ? AND name >= 'refs/tags/' AND name < 'refs/tags0'", [repo], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.into_iter().filter_map(|(n, cs)| Some((n.strip_prefix("refs/tags/")?.to_string(), ChangesetId::from_bytes(&cs)?))).collect())
+    }
+
     pub fn refs(&self, repo: &str) -> anyhow::Result<Vec<RefInfo>> {
         type Row = (String, Vec<u8>, Option<Vec<u8>>, i64, i64, i64, Option<Vec<u8>>);
         let rows: Vec<Row> = self.db.query(
