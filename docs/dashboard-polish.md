@@ -2148,7 +2148,7 @@ The twenty-first review (of #2716-#2721) found, and this fixes:
   it's defined and used at once, several come as a small menu (the arrows and Enter), the keyboard
   going back to the number after. A selection the keyboard can't make in code text isn't needed.
 
-## The twenty-second review's fixes (#REVIEW22)
+## The twenty-second review's fixes (#2731)
 
 The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, and this fixes:
 
