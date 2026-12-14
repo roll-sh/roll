@@ -6663,6 +6663,57 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
 
+## A bitmap heap scan begins at its first read (B2, candidate 1) (2026-12-14, agent 360)
+
+HANDOFF "A bitmap heap scan begins at its first read" has what it means. Plain dist builds: **c36b** = origin
+`f0168834b7`, **c36n** = + this (`cand/a360-24`'s code).
+
+### Bitmap cells (`bench/mkdatabm.sh`: a360_bm, 1M rows, a btree on v; a360_bm_e empty)
+
+20 statements a cell, a 2% bitmap each (`v < 20000 + i`), M user instructions a statement, c36b / c36n / c36n / c36b:
+pi-bnf the bitmap side never fetched (`a360_bm a JOIN a360_bm_e e ON e.k = a.k`: a hash join over an empty inner
+side), pi-bft fetched (`count(*), sum(w)` of its rows).
+
+| cell | c36b | c36n | c36n | c36b | |
+|---|---:|---:|---:|---:|---:|
+| bft | 139.45 | 139.31 | 139.31 | 139.45 | -0.1% |
+| bnf | 73.76 | 23.93 | 23.93 | 73.76 | -67.6% |
+
+The 23.9 M pi-bnf keeps is `dense_bitmap_scan`'s entry read at open (the table is past the model; perf of c36n's
+pi-bnf: `dense_bitmap_scan::entries`, the blocks it reads, the kernel's checks of the entries, `KeySet::push`), which
+decides the scan's shape before it declines a 2% selection: time only, nothing counted or locked.
+
+### TPC-H SF1, the 22, serial tree (lane C, both orders; hashes equal in every pass)
+
+| | c36b -> c36n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9124 -> 5.9126 (+0.00%) | 2 / 2 |
+| q02 | 1.5330 -> 1.5358 (+0.18%) | 2 / 2 |
+| q03 | 3.2197 -> 3.2203 (+0.02%) | 2 / 2 |
+| q04 | 0.9191 -> 0.9190 (-0.02%) | 2 / 2 |
+| q05 | 1.7800 -> 1.7802 (+0.01%) | 2 / 2 |
+| q06 | 2.6919 -> 2.6918 (-0.00%) | 2 / 2 |
+| q07 | 2.1718 -> 2.1695 (-0.11%) | 2 / 2 |
+| q08 | 0.9963 -> 0.9971 (+0.07%) | 2 / 2 |
+| q09 | 6.7821 -> 6.7833 (+0.02%) | 2 / 2 |
+| q10 | 4.2149 -> 4.2196 (+0.11%) | 2 / 2 |
+| q11 | 0.4768 -> 0.4763 (-0.10%) | 2 / 2 |
+| q12 | 5.7072 -> 5.7071 (-0.00%) | 2 / 2 |
+| q13 | 3.5215 -> 3.5108 (-0.31%) | 2 / 2 |
+| q14 | 0.9673 -> 0.9669 (-0.04%) | 2 / 2 |
+| q15 | 1.0540 -> 1.0539 (-0.01%) | 2 / 2 |
+| q16 | 1.9637 -> 1.9629 (-0.04%) | 2 / 2 |
+| q17 | 1.3178 -> 1.3183 (+0.04%) | 2 / 2 |
+| q18 | 13.8505 -> 13.8508 (+0.00%) | 2 / 2 |
+| q19 | 0.3599 -> 0.3598 (-0.03%) | 2 / 2 |
+| q20 | 0.5367 -> 0.5367 (+0.00%) | 2 / 2 |
+| q21 | 4.6749 -> 4.6743 (-0.01%) | 2 / 2 |
+| q22 | 0.4454 -> 0.4454 (-0.01%) | 2 / 2 |
+| sum | 65.097 -> 65.092 (-0.01%) | |
+
+q04 q06 q10 q11 q14 q15 q17 q20 q21 plan bitmap heap scans (q17's under a correlated loop, rescanned): within 0.11%.
+q13 (-0.31%) and q02 (+0.18%) have none.
+
 ## A projection of columns and NULLs is put in place (2026-12-14, agent 360)
 
 HANDOFF "A projection of columns and NULLs is put in place" has what it means. Plain dist builds: **c35b** = origin
