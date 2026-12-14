@@ -2167,7 +2167,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - ⌘F and ⌘G took Dvorak's Ctrl+U and Ctrl+I: a key's place counts only where the layout types no
   Latin letter (`lib/letter-key.ts`); an owner listed twice no longer repeats a React key.
 
-## A changeset leads to its change (#CSCHANGE)
+## A changeset leads to its change (#2734)
 
 - A changeset's page says "Landed from #12 …" and links the change it landed as (the API's
   `change` on `GET /changesets/{id}`, found by `landed_as`, now indexed).
