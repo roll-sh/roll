@@ -26,9 +26,9 @@ pub fn preview_key(id: &str) -> String {
 /// Settled previews aren't converged again until something changes.
 /// The most refused hosts a preview's activity names (the rest are counted).
 const EGRESS_TOLD_MAX: usize = 50;
-const SETTLED: i64 = i64::MAX;
+pub(crate) const SETTLED: i64 = i64::MAX;
 /// How long a converge holds a preview (its `next_at` meanwhile); a crash is retried after it.
-const CONVERGE_LEASE_MS: i64 = 300_000;
+pub(crate) const CONVERGE_LEASE_MS: i64 = 300_000;
 /// The first retry after a failed step, doubling up to [`MAX_BACKOFF_MS`].
 const BACKOFF_MS: i64 = 15_000;
 const MAX_BACKOFF_MS: i64 = 600_000;
@@ -362,6 +362,8 @@ pub struct Engine {
     git_reporting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// What each preview's output mustn't show (`masks.rs`).
     log_masks: Mutex<HashMap<String, masks::Masks>>,
+    /// The jobs running on this node, by preview and job, followed and kept (`kept.rs`).
+    jobs_live: Mutex<HashMap<(String, String), Arc<kept::LiveJob>>>,
     /// Screenshots taken at once on this node ([`screenshot_slots`]).
     shooting: Arc<tokio::sync::Semaphore>,
     /// Flows' runs on this node at once, every preview's ([`flow_slots`]).
@@ -486,6 +488,7 @@ impl Engine {
             egress_told: Mutex::new(HashMap::new()),
             git_reporting: Mutex::new(HashMap::new()),
             log_masks: Mutex::new(HashMap::new()),
+            jobs_live: Mutex::new(HashMap::new()),
             warm_wanted: Mutex::new(Vec::new()),
             deploying_since: Mutex::new(HashMap::new()),
             passing: tokio::sync::Mutex::new(()),
@@ -1471,6 +1474,7 @@ mod converge;
 mod discover;
 mod drains;
 mod env;
+mod kept;
 pub mod flows;
 mod main_on_change;
 mod masks;

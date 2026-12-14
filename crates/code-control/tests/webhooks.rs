@@ -1180,7 +1180,7 @@ async fn every_event_is_the_same_on_the_stream_and_in_webhooks() {
     assert_eq!(keys(&got), ["action", "comment", "subject"]);
     assert_eq!((got["action"].as_str(), &got["comment"]), (Some("created"), &posted));
     assert_eq!(got["subject"], json!({ "kind": "change", "id": id, "repo": "acme/api" }));
-    assert_eq!(keys(&got["comment"]), sorted(vec!["id", "subject", "author", "body", "tracking", "acks", "created_at", "edited_at"]));
+    assert_eq!(keys(&got["comment"]), sorted(vec!["id", "subject", "author", "body", "tracking", "acks", "created_at", "edited_at", "outside"]));
 
     // bot = {action, bot: PublicBot, session: SessionSummary, turn: Turn | null}: a chat with a
     // bot that may act here, its words blanked (a repo's webhooks hear that it ran, not what was

@@ -530,7 +530,13 @@ impl Code {
         if self.store.is_fp_ancestor(&r.id, head, main)? {
             return Ok(MergeBase::At(*head));
         }
-        Ok(MergeBase::from(&self.meet(r, main, head)?))
+        let key = (r.id.clone(), *main, *head);
+        if let Some(mb) = self.merge_bases.get(&key) {
+            return Ok(mb);
+        }
+        let mb = MergeBase::from(&self.meet(r, main, head)?);
+        self.merge_bases.put(key, mb);
+        Ok(mb)
     }
 
     /// The walk behind [`Code::merge_base_with`]: both histories at once, in generation order

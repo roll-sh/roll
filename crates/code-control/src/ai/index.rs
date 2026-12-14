@@ -202,6 +202,40 @@ impl Code {
         self.search_overlay(r, q, regex, case_sensitive, path, limit, Some(head), at).await
     }
 
+    /// `GET /symbols/{name}`: where `name` is defined and the files that use it, from the index of
+    /// the default branch's head (what code search reads): each definition's path, line and kind,
+    /// and each using file with its count and first lines.
+    pub async fn symbol_view(&self, r: &RepoRow, name: &str) -> Result<Value> {
+        let index = self.ai.index.as_ref().ok_or_else(|| Error::Unprocessable("code search is off on this server".into()))?;
+        let name = name.trim();
+        if name.is_empty() || name.len() > 200 || name.chars().any(char::is_whitespace) {
+            return Err(Error::Invalid("a symbol is 1-200 characters, no spaces".into()));
+        }
+        let Some(head) = self.head(r)? else {
+            return Ok(json!({ "name": name, "head": null, "definitions": [], "references": [], "definitions_truncated": false, "references_truncated": false }));
+        };
+        if !self.index_ready(r, Duration::from_millis(self.config.search_index_wait_ms)).await.map_err(Error::Internal)? {
+            return Err(Error::Indexing);
+        }
+        let idx = index.repo(&r.id).map_err(Error::Internal)?;
+        let (n, name_) = (name.to_string(), name.to_string());
+        let (defs, refs) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            Ok((idx.definitions(&n, MAX_SYMBOL_DEFS + 1)?, idx.references(&n, MAX_SYMBOL_REFS + 1)?))
+        })
+        .await
+        .map_err(|e| Error::Internal(e.into()))?
+        .map_err(Error::Internal)?;
+        let (dt, rt) = (defs.len() > MAX_SYMBOL_DEFS, refs.len() > MAX_SYMBOL_REFS);
+        Ok(json!({
+            "name": name_,
+            "head": cs_id(&head),
+            "definitions": defs.into_iter().take(MAX_SYMBOL_DEFS).collect::<Vec<_>>(),
+            "references": refs.into_iter().take(MAX_SYMBOL_REFS).collect::<Vec<_>>(),
+            "definitions_truncated": dt,
+            "references_truncated": rt,
+        }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn search_overlay(
         &self,
@@ -266,6 +300,11 @@ impl Code {
         Ok(v)
     }
 }
+
+/// A symbol's definitions at most (`definitions_truncated` past it).
+const MAX_SYMBOL_DEFS: usize = 50;
+/// The files using a symbol at most (`references_truncated` past it), most uses first.
+const MAX_SYMBOL_REFS: usize = 100;
 
 fn query(q: &str, regex: bool, case_sensitive: bool, limit: usize) -> Query {
     Query { text: q.to_string(), regex, case_sensitive, limit: limit.clamp(1, 500) }
