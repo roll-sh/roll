@@ -514,6 +514,16 @@ export interface Changeset extends ChangesetSummary {
   files: FileDiff[];
 }
 
+/** Who CODEOWNERS (at the default branch's head) says owns a path. */
+export interface PathOwners {
+  path: string;
+  owners: string[];
+  rule: { pattern: string; line: number } | null;
+  /** Where CODEOWNERS was read; null without one. */
+  file: string | null;
+  at: string | null;
+}
+
 /** Where a name is defined and the files that use it, from the default branch's index. */
 export interface SymbolLookup {
   name: string;
@@ -2161,6 +2171,7 @@ export function createCodeApi(
     tree: (repo: string, rev: string, path = "") => call<Tree>("GET", `${rp(repo)}/tree/${enc(rev)}/${filePath(path)}`),
     /** Raw file bytes; fetch it directly or link to it. */
     blobUrl: (repo: string, rev: string, path: string) => `${base}${rp(repo)}/blob/${enc(rev)}/${filePath(path)}`,
+    codeowners: (repo: string, path: string) => call<PathOwners>("GET", `${rp(repo)}/codeowners/${filePath(path)}`),
     symbol: (repo: string, name: string) => call<SymbolLookup>("GET", `${rp(repo)}/symbols/${enc(name)}`),
     /** A compare's unified diffs as one text file (`?format=diff`). */
     compareDiffUrl: (repo: string, from: string, to: string) => `${base}${rp(repo)}/compare/${enc(from)}...${enc(to)}?format=diff`,

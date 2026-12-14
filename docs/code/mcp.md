@@ -66,6 +66,7 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `fetch` | one `search` result (`chg_…`, `wi_…`, `f.…`) in full: title, text (a file: the lines around its match), URL, metadata | `GET /documents/{id}` |
 | `search_code` | literal or regex search; `rev` searches a change's head or a branch | `GET /repos/{r}/search` |
 | `find_symbol` | where a name is defined and the files that use it, on the default branch | `GET /repos/{r}/symbols/{name}` |
+| `file_owners` | who CODEOWNERS says owns a path, on the default branch | `GET /repos/{r}/codeowners/{*path}` |
 | `read_file` | a file at a revision; long files come back in line ranges (`start_line`, `end_line`) | `GET /repos/{r}/blob/{rev}/{path}` |
 | `list_tree` | a directory, with each entry's last change | `GET /repos/{r}/tree/{rev}/{path}` |
 | `list_repos` | the repositories the caller can read, optionally one owner's or one topic's | `GET /repos` |
