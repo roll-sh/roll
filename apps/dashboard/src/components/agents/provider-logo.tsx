@@ -1,7 +1,6 @@
 /**
  * A provider's logo (T3 Code's `ProviderInstanceIcon`, MIT): its mark from `provider-logos.tsx`, or
- * its initial when it has none (T3's initials badge). One colour, the text's, so it reads on every
- * surface and never competes with the accent.
+ * its initials when it has none. The model picker uses the identity palette for the marks.
  */
 
 import type { ProviderInfo } from "@/lib/agents-api";
@@ -35,6 +34,15 @@ const LOGOS: Record<string, Glyph> = {
 
 export const providerLogo = (id: string): Glyph | undefined => LOGOS[id];
 
+// Key by mark so a provider's native and ACP drivers always look alike.
+const COLORS = new Map<Glyph, string>([
+  [ClaudeLogo, "text-(--id-rose)"],
+  [MuseLogo, "text-(--id-cyan)"],
+  [GeminiLogo, "text-(--id-cyan)"],
+  [AntigravityLogo, "text-(--id-purple)"],
+  [KiroLogo, "text-(--id-violet)"],
+  [FxLogo, "text-(--id-teal)"],
+]);
 
 /**
  * Two letters for a provider without a mark (T3's `providerInstanceInitials`): the first two words'
@@ -57,9 +65,9 @@ export function providerInitials(label: string): string {
 }
 
 /** The provider's mark, `size-4` by default; its initials on a tile for one without. */
-export function ProviderLogo({ provider, className = "size-4" }: { provider: Pick<ProviderInfo, "id" | "name">; className?: string }) {
+export function ProviderLogo({ provider, className = "size-4", colored = false }: { provider: Pick<ProviderInfo, "id" | "name">; className?: string; colored?: boolean }) {
   const Logo = LOGOS[provider.id];
-  if (Logo) return <Logo className={cn("shrink-0", className)} aria-hidden />;
+  if (Logo) return <Logo className={cn("shrink-0", colored && COLORS.get(Logo), className)} aria-hidden />;
   return (
     <span aria-hidden className={cn("grid shrink-0 place-items-center rounded-[4px] bg-fg/[0.1] text-[8px] leading-none font-semibold tracking-[-0.02em] text-soft uppercase", className)}>
       {providerInitials(provider.name || provider.id.replace(/^acp:/, ""))}

@@ -937,7 +937,7 @@ async fn mcp_servers_instructions_and_images_reach_codex() {
         c.mcp = vec![McpServer { name: "roll".into(), url: "http://127.0.0.1:9/mcp".into(), headers: vec![("Authorization".into(), "Bearer t".into())] }];
     })
     .await;
-    let image = agent_proto::Attachment { name: "a.png".into(), mime: "image/png".into(), data: "iVBO".into() };
+    let image = agent_proto::Attachment { name: "a.png".into(), mime: "image/png".into(), data: "iVBO".into(), text_offset: None };
     h.session.send(TurnInput { text: "look".into(), attachments: vec![image] }).await.unwrap();
     assert_eq!(h.turn_end().await, TurnEnd::Completed);
     let (_, log) = h.finish().await;
