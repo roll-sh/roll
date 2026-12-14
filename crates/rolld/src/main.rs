@@ -1209,6 +1209,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         c.code.relay_through(gated.clone());
         // Searches across repos keep a scoped grant's repos before cutting a page.
         c.code.set_grant_reach(std::sync::Arc::new(access::CodeReach(access.clone())));
+        // Its own MCP server's flow guard decides by roll-access's policy and catalogue.
+        c.code.set_flow_policy(std::sync::Arc::new(access::CodeFlow(access.clone())));
         // Automations (bots' turns among them) start only now: a held turn read before the orgs
         // were plugged in saw its asker reach nothing and was refused.
         c.code.release_automations();

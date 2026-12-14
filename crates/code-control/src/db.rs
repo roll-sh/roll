@@ -685,6 +685,7 @@ impl Db {
             crate::ci::runs::SCHEMA,
             crate::ci_runners::SCHEMA,
             crate::mcp::SCHEMA,
+            crate::mcp_flow::SCHEMA,
             crate::agents::SCHEMA,
             crate::agents::share::SCHEMA,
             crate::agents::sandbox::store::SCHEMA,

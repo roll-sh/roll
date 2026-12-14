@@ -55,6 +55,34 @@ exact. A text block is cut at 48 KiB and says so (past 50,000 characters Claude 
 structured content keeps all of it. This runs in `mcp::call`, so roll's `/v1/mcp` fronting these
 tools cuts them too.
 
+## Flow guard
+
+roll's flow guard (docs/mcp.md, "Flow guard") holds an agent back from the lethal trifecta: text
+someone outside wrote, private data, and a call that sends data out. Owner tokens (`rlc_…`: a
+person's own, `agent:<name>`, a bot turn's) aren't roll-access grants, so this server keeps the
+guard's two marks per token itself (`mcp_flow_marks` in control.db, `code_control::mcp_flow`), by
+the same rules and for the same hour:
+
+- `untrusted`: an answer holding an `outside` record (a stranger's comment or issue, a fork's
+  change), unless lockdown kept it from the model; a bot's transcript (`bot_session`, `bot_chat`,
+  `teammate_replies`) whatever the connection.
+- `private`: a repo's content (`read_file`, `search_code`, `blame`, `compare`, `get_changeset`,
+  `log`, `search`, `fetch`, and the transcripts), a public repo's too.
+
+There are no approvals to wait on here, so what `/v1/mcp` would ask a person about is refused
+(`403 flow_guard`, the same `flow` text, saying to connect through `/v1/mcp` with a scoped token,
+where a person can approve it):
+
+- while both marks are live, a request that sends data out: a tool that reaches outside roll
+  (`openWorldHint` and not read-only) and a write (`write`, `deploy`) to a public repo (its
+  comments, issues and changes);
+- while `untrusted` is live, a request whose action is one of the policy's `flow_guard_acts`
+  (`delete` when left out).
+
+Actions are roll-access's catalogue's, and the policy is the deployment's (rolld plugs both in):
+`flow_guard: off` turns the guard off here too. A call reads its token's marks once, and a mark is
+written the first time and then at most once a minute. The operator's token is never marked.
+
 ## Tools
 
 Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work items are `"wi_…"` or
