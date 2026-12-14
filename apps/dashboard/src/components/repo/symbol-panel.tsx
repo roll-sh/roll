@@ -1,6 +1,7 @@
 import { X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
+import { Connecting } from "@/components/ui";
 import { codeApi, type SymbolLookup } from "@/lib/code-api";
 import { blobHref } from "./paths";
 
@@ -60,7 +61,9 @@ export function SymbolPanel({ repo, name, at, onClose }: { repo: string; name: s
       {error ? (
         <p className="px-3 py-1 text-danger">{error}</p>
       ) : !found ? (
-        <p className="shimmer px-3 py-1 text-subtle">Looking it up…</p>
+        <div className="px-3 py-1 text-subtle">
+          <Connecting shape="lines" rows={2} label="Looking it up…" />
+        </div>
       ) : found.definitions.length === 0 && found.references.length === 0 ? (
         <p className="px-3 py-1 text-subtle">Nothing on the default branch defines or uses it.</p>
       ) : (
