@@ -2044,7 +2044,7 @@ The nineteenth review (of #2680-#2697) found `Store::meet` correct, and these ar
 - End or Home on a long file scroll to the line as they focus it; the window forgets heights it
   measured with wrap or the blame gutter when those change; blame follows the address on Back.
 
-## A long file has a find of its own (#FILEFIND)
+## A long file has a find of its own (#2705)
 
 A file windowed past 2,000 lines hid what wasn't drawn from the browser's find.
 
