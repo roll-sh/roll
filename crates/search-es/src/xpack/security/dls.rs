@@ -510,10 +510,12 @@ impl ReadSecurity {
         Ok(true)
     }
 
-    /// The query a document of `index` must match to be read by `action`, `None` when every
+    /// The filters a document of `index` must match to be read by `action`, `None` when every
     /// document may be: each set's role queries, and the filters of the aliases a set reaches
-    /// the index only through (the module's alias rule).
-    pub fn documents(&self, cluster: &Cluster, action: &str, index: &str) -> EsResult<Option<crate::query::Query>> {
+    /// the index only through (the module's alias rule). One filter per set, kept apart: a
+    /// set's filter is never one query with another's, where a rewrite could take two of one
+    /// text for one (an API key's own descriptor for its owner's role query).
+    pub fn documents(&self, cluster: &Cluster, action: &str, index: &str) -> EsResult<Option<crate::search::query::Restrictions>> {
         if !self.0.restricted && !self.filtered(index) {
             return Ok(None);
         }
@@ -535,12 +537,11 @@ impl ReadSecurity {
             }
             filters.push(any_of(should));
         }
-        let q = match filters.len() {
-            0 => return Ok(None),
-            1 => filters.pop().unwrap_or(Value::Null),
-            _ => obj! { "bool" => obj! { "filter" => Value::Arr(filters) } },
-        };
-        crate::query::parse_stored(&q).map(Some)
+        if filters.is_empty() {
+            return Ok(None);
+        }
+        let sets = filters.iter().map(crate::query::parse_stored).collect::<EsResult<Vec<_>>>()?;
+        Ok(Some(crate::search::query::Restrictions(sets)))
     }
 
     /// Whether some documents of `index` are hidden from `action`, by a role query or an alias
