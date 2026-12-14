@@ -444,7 +444,7 @@ export function FileDiffView({
   }, [viewed]);
 
   const ctx: FileCtx = useMemo(() => ({ file, index, lines, review, focused }), [file, index, lines, review, focused]);
-  const kind = file.change === "added" ? "A" : file.change === "deleted" ? "D" : "M";
+  const kind = file.change === "added" ? "A" : file.change === "deleted" ? "D" : file.change === "renamed" ? "R" : "M";
   const unresolved = threads.filter((t) => !t.resolved).length;
   const offDiff = placement?.offDiff ?? [];
   const outdated = placement?.outdated ?? [];
@@ -494,6 +494,8 @@ export function FileDiffView({
       {open &&
         (file.binary ? (
           <p className="px-4 py-3 text-[12px] text-subtle">Binary file</p>
+        ) : file.change === "renamed" && !file.patch ? (
+          <p className="px-4 py-3 text-[12px] text-subtle">Moved without changes</p>
         ) : !file.patch ? (
           <p className="px-4 py-3 text-[12px] text-subtle">Diff too large to show</p>
         ) : (
@@ -775,7 +777,7 @@ export function DiffViewer({ files, review, viewedScope }: { files: FileDiff[]; 
             return (
               <li key={f.path}>
                 <button type="button" onClick={() => jump(f.path)} className="flex w-full min-w-0 items-center gap-2 px-3 py-1 text-left font-mono text-[12px] transition-colors hover:bg-fg/[0.06]">
-                  <span className={`w-3 shrink-0 text-[11px] ${f.change === "added" ? "text-ok" : f.change === "deleted" ? "text-danger" : "text-muted"}`}>{f.change === "added" ? "A" : f.change === "deleted" ? "D" : "M"}</span>
+                  <span className={`w-3 shrink-0 text-[11px] ${f.change === "added" ? "text-ok" : f.change === "deleted" ? "text-danger" : "text-muted"}`}>{f.change === "added" ? "A" : f.change === "deleted" ? "D" : f.change === "renamed" ? "R" : "M"}</span>
                   <span className="min-w-0 flex-1 truncate" title={f.path}>
                     {slash > 0 && <span className="text-subtle">{f.path.slice(0, slash + 1)}</span>}
                     {f.path.slice(slash + 1)}
