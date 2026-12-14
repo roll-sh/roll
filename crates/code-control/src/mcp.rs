@@ -747,8 +747,18 @@ fn every_tool() -> Vec<Value> {
         tool(
             "log",
             "History",
-            "First-parent history, newest first, optionally only changesets that touch a path.",
-            json!({ "repo": repo, "rev": rev, "path": s("Only changesets touching this path"), "limit": int("Most entries (default 30)"), "cursor": s("Continue after this changeset (from the last page)") }),
+            "First-parent history, newest first, optionally only changesets that touch a path, by an author, saying something, or from a time. A page reads at most 20,000 changesets: a short page with a cursor stopped there, and the cursor goes on.",
+            json!({
+                "repo": repo,
+                "rev": rev,
+                "path": s("Only changesets touching this path"),
+                "author": s("Only changesets whose author's name or email holds this (any case)"),
+                "query": s("Only changesets whose message holds this (any case)"),
+                "since": int("Only changesets authored at or after this time (unix seconds)"),
+                "until": int("Only changesets authored before this time (unix seconds)"),
+                "limit": int("Most entries (default 30)"),
+                "cursor": s("Continue after this changeset (from the last page)")
+            }),
             &["repo"],
             true,
         ),
@@ -1983,7 +1993,17 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
         "log" => {
             let base = c.repo(args)?;
             let limit = opt(args, "limit").or(Some("30".into()));
-            pass(c.get(&format!("{base}/log{}", query(&[("rev", opt(args, "rev")), ("path", opt(args, "path")), ("limit", limit), ("cursor", opt(args, "cursor"))]))).await)
+            let q = query(&[
+                ("rev", opt(args, "rev")),
+                ("path", opt(args, "path")),
+                ("author", opt(args, "author")),
+                ("q", opt(args, "query")),
+                ("since", opt(args, "since")),
+                ("until", opt(args, "until")),
+                ("limit", limit),
+                ("cursor", opt(args, "cursor")),
+            ]);
+            pass(c.get(&format!("{base}/log{q}")).await)
         }
         "blame" => {
             let base = c.repo(args)?;

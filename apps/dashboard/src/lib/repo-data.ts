@@ -6,6 +6,7 @@
  * readers (`repo-read.ts`) in the browser. Loaders `await import()` this module.
  */
 
+import type { CommitFilter } from "./commit-filter";
 import { ApiError, createCodeApi, isNotFound, type CodeApi, type Owner, type Repo, type RunFilter } from "./code-api";
 import type { RepoLookup } from "./code-server";
 import { getToken } from "./code-token";
@@ -81,10 +82,10 @@ export async function blob(repo: Repo, rev: string, path: string, plain: boolean
   return loadBlob({ data: { repo: repo.full_name, rev, path, plain } });
 }
 
-export async function commits(repo: Repo, rev: string, path?: string, cursor?: string) {
-  if (inBrowser(repo)) return read.readCommits(viewerCode(), repo.full_name, rev, path, cursor);
+export async function commits(repo: Repo, rev: string, path?: string, cursor?: string, filter: CommitFilter = {}) {
+  if (inBrowser(repo)) return read.readCommits(viewerCode(), repo.full_name, rev, path, cursor, filter);
   const { loadCommits } = await import("./repo-server");
-  return loadCommits({ data: { repo: repo.full_name, rev, path, cursor } });
+  return loadCommits({ data: { repo: repo.full_name, rev, path, cursor, filter } });
 }
 
 // A release's drafts are its writers': read as the viewer whenever the browser is someone's.
