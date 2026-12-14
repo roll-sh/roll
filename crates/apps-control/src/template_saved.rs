@@ -13,12 +13,21 @@
 //!
 //! A link answers its query's last result while it's younger than the link's `max_age` (Dataclips'
 //! cached results): kept in the store, sealed for the link, when the whole result came within
-//! [`RESULT_BYTES`] of the client's output; one bigger runs every read. Its query's edit, the
-//! query, the link or its environment going, a key rotation, or the query run in the Data tab (the
-//! admin's refresh) drops it, and a run of a query edited meanwhile keeps nothing. A link runs its
-//! query at most once every [`FLOOR`] (a 429 sooner; a kept result doesn't count) and answers at
-//! most [`READS_A_MINUTE`] reads a minute of any kind, on the service's owner, where every read
-//! runs.
+//! [`RESULT_BYTES`] of the client's output; one bigger runs every read. A Data tab run of the query
+//! (the admin's refresh) that came back whole is each of its links' new one, and one that was cut
+//! drops them. Its query's edit, the query, the link or its environment going, or a key rotation
+//! drops it, and a run of a query edited meanwhile keeps nothing. A link runs its query at most
+//! once every [`FLOOR`] (a 429 sooner; a kept result doesn't count) and answers at most
+//! [`READS_A_MINUTE`] reads a minute of any kind, on the service's owner, where every read runs.
+//!
+//! A read that would be a 409 (the database waking, unreachable or failing, or the link's run
+//! still going) or a 429 answers the link's kept result instead, however old within [`STALE_FOR`],
+//! saying so ([`Stale`]): what a spreadsheet shows rather than `#N/A`. It passes every check a
+//! fresh one does (the maker, expiry, the query's version) and never refreshes what's kept.
+//!
+//! Each change of a query's text keeps the text before as a version ([`QueryVersion`], sealed
+//! for its row, [`MAX_VERSIONS`] a query), which can be read and restored; every audit entry of a
+//! run of it names the version that ran.
 
 use crate::integrations::Acting;
 use crate::template::Template;
@@ -61,6 +70,10 @@ pub const FLOOR: Duration = Duration::from_secs(2);
 /// The most reads one link answers in a minute, kept or run: past it a 429 with `Retry-After`.
 pub const READS_A_MINUTE: u32 = 60;
 const MINUTE: Duration = Duration::from_secs(60);
+/// The oldest kept result a read answers in place of an error ([`Stale`]).
+pub const STALE_FOR: i64 = 7 * DAY_MS;
+/// The most earlier versions a saved query keeps: the oldest go.
+pub const MAX_VERSIONS: i64 = 50;
 
 /// No `Debug`: its text can hold a value.
 #[derive(Serialize, Clone)]
@@ -70,6 +83,20 @@ pub struct SavedQuery {
     pub query: String,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Its text's version: 1 when it was saved, one more each time its text changes.
+    pub version: i64,
+}
+
+/// One of a saved query's earlier texts: the version it was (`number`), who wrote it and when.
+/// Its text only when one is asked for. No `Debug`: its text can hold a value.
+#[derive(Serialize, Clone)]
+pub struct QueryVersion {
+    pub id: String,
+    pub number: i64,
+    pub created_at: i64,
+    pub created_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
 }
 
 /// A link to a saved query, never its token (shown once, when it's made).
@@ -85,14 +112,43 @@ pub struct QueryLink {
     pub last_read_at: Option<i64>,
     /// How long its last result answers its reads, in seconds (0: never kept).
     pub max_age: i64,
+    /// When its last read answered a kept result in place of an error ([`Stale`]): when that
+    /// result was read. None when its last read was fresh.
+    pub stale_from: Option<i64>,
 }
 
 /// What a link's read answers: its saved query's name, when its rows were read (milliseconds),
-/// and the rows.
+/// the rows, and why they're older than the link's `max_age`, when they are.
 pub struct LinkRead {
     pub name: String,
     pub at: i64,
     pub rows: LinkRows,
+    pub stale: Option<Stale>,
+}
+
+/// Why a link's read answered its kept result past its `max_age`, in place of the error it had.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stale {
+    /// Its query was running (a 409).
+    Running,
+    /// It ran within [`FLOOR`] (a 429).
+    Floor,
+    /// It was read [`READS_A_MINUTE`] times in its minute (a 429).
+    Rate,
+    /// The database didn't answer: waking, unreachable or failing (a 409).
+    Unavailable,
+}
+
+impl Stale {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stale::Running => "running",
+            Stale::Floor => "floor",
+            Stale::Rate => "rate",
+            Stale::Unavailable => "unavailable",
+        }
+    }
+
 }
 
 pub enum LinkRows {
@@ -103,7 +159,7 @@ pub enum LinkRows {
 }
 
 /// A kept result, as sealed.
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct Kept {
     template: String,
     columns: Vec<String>,
@@ -219,7 +275,7 @@ impl Apps {
     }
 
     /// `POST …/template/queries {name, query}`: checked as a run checks it, before it's kept.
-    pub async fn save_query(self: &Arc<Self>, service: &str, env: &str, body: Value) -> Result<SavedQuery> {
+    pub async fn save_query(self: &Arc<Self>, service: &str, env: &str, body: Value, actor: Option<String>) -> Result<SavedQuery> {
         let o = body.as_object().cloned().unwrap_or_default();
         crate::only_fields(&o, &["name", "query"])?;
         let name = name_of(&o)?;
@@ -228,14 +284,15 @@ impl Apps {
         let (sid, e) = (service.to_string(), env.to_string());
         self.db(move |s| {
             s.environment(&sid, &e)?;
-            s.add_saved_query(&sid, &e, &name, &query)
+            s.add_saved_query(&sid, &e, &name, &query, actor.as_deref())
         })
         .await
     }
 
     /// `PATCH …/template/queries/{q} {name?, query?}`: renamed, its text changed (checked as a save
-    /// checks it, and sealed again), or both. Its links run the new text from then on.
-    pub async fn change_saved_query(self: &Arc<Self>, service: &str, env: &str, id: &str, body: Value) -> Result<SavedQuery> {
+    /// checks it, and sealed again; the text before kept as a version), or both. Its links run the
+    /// new text from then on.
+    pub async fn change_saved_query(self: &Arc<Self>, service: &str, env: &str, id: &str, body: Value, actor: Option<String>) -> Result<SavedQuery> {
         let o = body.as_object().cloned().unwrap_or_default();
         crate::only_fields(&o, &["name", "query"])?;
         let name = o.contains_key("name").then(|| name_of(&o)).transpose()?;
@@ -251,7 +308,38 @@ impl Apps {
             self.checked_query(service, q).await?;
         }
         let (sid, e, i) = (service.to_string(), env.to_string(), id.to_string());
-        self.db(move |s| s.change_saved_query(&sid, &e, &i, name.as_deref(), query.as_deref())).await
+        self.db(move |s| s.change_saved_query(&sid, &e, &i, name.as_deref(), query.as_deref(), actor.as_deref())).await
+    }
+
+    /// `GET …/template/queries/{q}/versions`: its earlier texts' versions, newest first, without
+    /// the texts.
+    pub async fn query_versions(self: &Arc<Self>, service: &str, env: &str, saved: &str) -> Result<Vec<QueryVersion>> {
+        let (sid, e, q) = (service.to_string(), env.to_string(), saved.to_string());
+        self.db(move |s| {
+            s.saved_query_exists(&sid, &e, &q)?;
+            s.query_versions(&sid, &e, &q)
+        })
+        .await
+    }
+
+    /// `GET …/template/queries/{q}/versions/{v}`: one, with its text.
+    pub async fn query_version(self: &Arc<Self>, service: &str, env: &str, saved: &str, version: &str) -> Result<QueryVersion> {
+        let (sid, e, q, v) = (service.to_string(), env.to_string(), saved.to_string(), version.to_string());
+        self.db(move |s| {
+            s.saved_query_exists(&sid, &e, &q)?;
+            s.query_version(&sid, &e, &q, &v)
+        })
+        .await
+    }
+
+    /// `POST …/template/queries/{q}/versions/{v}/restore`: the query's text back to that version's,
+    /// as a `PATCH` would change it (checked again, and the text it had kept as a version).
+    pub async fn restore_query_version(self: &Arc<Self>, service: &str, env: &str, saved: &str, version: &str, actor: Option<String>) -> Result<SavedQuery> {
+        let old = self.query_version(service, env, saved, version).await?;
+        let query = old.query.unwrap_or_default();
+        self.checked_query(service, &query).await?;
+        let (sid, e, q) = (service.to_string(), env.to_string(), saved.to_string());
+        self.db(move |s| s.change_saved_query(&sid, &e, &q, None, Some(&query), actor.as_deref())).await
     }
 
     /// `DELETE …/template/queries/{q}`: its links stop working with it.
@@ -334,58 +422,91 @@ impl Apps {
 
     /// `GET /v1/apps/query-links/{service}/{token}[?format=…]`: the link's saved query's last
     /// result while it's younger than the link's `max_age`, or the query run as any is (up to
-    /// [`STREAM_ROWS`] rows, streamed past its head), audited as the link: its name and rows. A run
-    /// holds the link's slot until it ends, whether or not its reader stays. A failed run answers
-    /// [`LINK_FAILED`] with the status it had, never the server's words; it's never kept.
+    /// [`STREAM_ROWS`] rows, streamed past its head), audited as the link: its name, the version
+    /// that ran, and rows. A run holds the link's slot until it ends, whether or not its reader
+    /// stays. A failed run answers [`LINK_FAILED`] with the status it had, never the server's
+    /// words; it's never kept. A 409 or a 429 answers the kept result instead when there's one
+    /// younger than [`STALE_FOR`] ([`Stale`]).
     pub async fn shared_query(self: &Arc<Self>, service: &str, token: &str, format: Option<Format>) -> Result<LinkRead> {
         let (env, link) = self.query_link_live(service, token).await?;
-        count_read(&link.id)?;
+        let counted = count_read(&link.id);
         let (sid, e, q) = (service.to_string(), env.clone(), link.saved.clone());
         let saved = self.db(move |s| s.saved_query(&sid, &e, &q)).await.map_err(|_| Error::NotFound("no such link".into()))?;
-        let fit = |a: Answer| match format {
-            None => LinkRows::Rows(interactive(a, MAX_ROWS)),
-            Some(f) => LinkRows::File(Download::Whole(a), f),
+        let more = vec![("saved", json!(saved.id)), ("version", json!(saved.version)), ("link", json!(link.id))];
+        // Only a result of the query's version as it is now.
+        let kept = match link.max_age {
+            0 => None,
+            _ => {
+                let (sid, e, q, l, v) = (service.to_string(), env.clone(), saved.id.clone(), link.id.clone(), saved.version);
+                self.db(move |s| s.query_result(&sid, &e, &q, &l, v)).await?.and_then(|(value, at)| {
+                    let k = serde_json::from_str::<Kept>(&value).ok()?;
+                    Some((Template::parse(&k.template).ok()?, k, at))
+                })
+            }
         };
-        let more = vec![("saved", json!(saved.id)), ("link", json!(link.id))];
-        if link.max_age > 0 {
-            let (sid, e, q, l) = (service.to_string(), env.clone(), saved.id.clone(), link.id.clone());
-            let kept = self.db(move |s| s.query_result(&sid, &e, &q, &l)).await?;
-            let fresh = kept.filter(|(_, at)| code_sql::now_ms() - at < link.max_age * 1000);
-            if let Some((value, at)) = fresh
-                && let Ok(k) = serde_json::from_str::<Kept>(&value)
-                && let Ok(t) = Template::parse(&k.template)
-            {
-                let id = link.id.clone();
-                let _ = self.db(move |s| s.query_link_read(&id)).await;
-                if let Some(reads) = kept_read(&link.id) {
+        let now = code_sql::now_ms();
+        let usable = |within: i64| kept.as_ref().is_some_and(|(_, _, at)| now - at < within);
+        // The kept result, `stale` when past its `max_age`; `read` when this read isn't counted yet.
+        let answer = |stale: Option<Stale>, read: bool| {
+            let (t, k, at) = kept.clone().expect("answered only when kept");
+            let (svc, id, env, name, more) = (service.to_string(), link.id.clone(), env.clone(), saved.name.clone(), more.clone());
+            let this = self.clone();
+            async move {
+                let stale_from = stale.map(|_| at);
+                let i = id.clone();
+                let _ = this.db(move |s| if read { s.query_link_read(&i, stale_from) } else { s.query_link_stale(&i, stale_from) }).await;
+                if let Some(reads) = kept_read(&id) {
                     let mut data = json!({ "template": t.name(), "rows": k.rows.len(), "cut": k.cut, "failed": false, "kept": true, "reads": reads });
+                    if let Some(why) = stale {
+                        data["stale"] = json!(why.as_str());
+                    }
                     for (k, v) in &more {
                         data[*k] = v.clone();
                     }
-                    self.audit("template.queried", service, &env, Some("query link".into()), data).await;
+                    this.audit("template.queried", &svc, &env, Some("query link".into()), data).await;
                 }
                 let a = Answer { template: t.name(), columns: k.columns, rows: k.rows, cut: k.cut, limit: STREAM_ROWS, took_ms: 0 };
-                return Ok(LinkRead { name: saved.name, at, rows: fit(a) });
+                LinkRead { name, at, rows: fit(a, format), stale }
             }
+        };
+        if let Err(e) = counted {
+            return if usable(STALE_FOR) { Ok(answer(Some(Stale::Rate), true).await) } else { Err(e) };
         }
-        let running = start_run(&link.id)?;
+        if usable(link.max_age * 1000) {
+            return Ok(answer(None, true).await);
+        }
+        let running = match start_run(&link.id) {
+            Ok(r) => r,
+            Err(e) if usable(STALE_FOR) => return Ok(answer(Some(if matches!(e, Error::TooSoon(..)) { Stale::Floor } else { Stale::Running }), true).await),
+            Err(e) => return Err(e),
+        };
         let id = link.id.clone();
-        let _ = self.db(move |s| s.query_link_read(&id)).await;
+        let _ = self.db(move |s| s.query_link_read(&id, None)).await;
         let began = code_sql::now_ms();
         // A result that could be kept is read whole first, up to what a kept one may come from.
         let head = if link.max_age > 0 { RESULT_BYTES } else { HEAD };
-        let run = self.stream_query(service, &env, &saved.query, STREAM_ROWS, head, Some("query link".into()), more, Box::new(running)).await.map_err(failed)?;
+        let run = match self.stream_query(service, &env, &saved.query, STREAM_ROWS, head, Some("query link".into()), more.clone(), Box::new(running)).await {
+            Ok(run) => run,
+            Err(e @ (Error::Conflict(_) | Error::Refused(..) | Error::TooSoon(..))) if usable(STALE_FOR) => {
+                // Still the kept result of the query as it is: an edit during the run dropped it.
+                let (sid, e2, q, l, v) = (service.to_string(), env.clone(), saved.id.clone(), link.id.clone(), saved.version);
+                let at = kept.as_ref().map(|(_, _, at)| *at);
+                let still = self.db(move |s| s.query_result(&sid, &e2, &q, &l, v)).await.ok().flatten().is_some_and(|(_, now)| Some(now) == at);
+                return if still { Ok(answer(Some(Stale::Unavailable), false).await) } else { Err(failed(e)) };
+            }
+            Err(e) => return Err(failed(e)),
+        };
         match run {
             Download::Whole(a) => {
                 let at = code_sql::now_ms();
                 if link.max_age > 0 {
-                    let value = serde_json::to_string(&Keeping { template: a.template, columns: &a.columns, rows: &a.rows, cut: a.cut }).expect("rows serialize");
+                    let value = keeping(&a);
                     let (sid, e, q, l, ran) = (service.to_string(), env.clone(), saved.id.clone(), link.id.clone(), saved.updated_at);
                     if let Err(e) = self.db(move |s| s.keep_query_result(&sid, &e, &q, &l, ran, &value, at)).await {
                         tracing::warn!(link = %link.id, error = %e, "apps: keeping a link's result");
                     }
                 }
-                Ok(LinkRead { name: saved.name, at, rows: fit(a) })
+                Ok(LinkRead { name: saved.name, at, rows: fit(a, format), stale: None })
             }
             Download::Streamed(s) => Ok(LinkRead {
                 name: saved.name,
@@ -394,8 +515,40 @@ impl Apps {
                     None => LinkRows::Rows(s.first(MAX_ROWS).await),
                     Some(f) => LinkRows::File(Download::Streamed(s), f),
                 },
+                stale: None,
             }),
         }
+    }
+
+    /// A Data tab run of saved query `saved` (its `updated_at` as the run read it) that answered
+    /// `whole` (none: streamed past its head): an answer that wasn't cut is each of its links' new
+    /// kept result; one that was cut drops theirs, so their next read runs it. A failed run leaves
+    /// them.
+    pub(crate) async fn refreshed(self: &Arc<Self>, service: &str, env: &str, saved: &SavedQuery, whole: Option<&Answer>) {
+        let (sid, e, q, ran) = (service.to_string(), env.to_string(), saved.id.clone(), saved.updated_at);
+        let r = match whole.filter(|a| a.cut.is_none()) {
+            Some(a) => {
+                let (value, at) = (keeping(a), code_sql::now_ms());
+                self.db(move |s| s.keep_saved_result(&sid, &e, &q, ran, &value, at)).await
+            }
+            None => self.db(move |s| s.drop_query_results(&sid, &e, &q)).await,
+        };
+        if let Err(e) = r {
+            tracing::warn!(saved = %saved.id, error = %e, "apps: refreshing a saved query's links' results");
+        }
+    }
+}
+
+/// An answer as a kept result is sealed.
+fn keeping(a: &Answer) -> String {
+    serde_json::to_string(&Keeping { template: a.template, columns: &a.columns, rows: &a.rows, cut: a.cut }).expect("rows serialize")
+}
+
+/// A whole answer as a link's read gives it: the Data tab's rows, or the file `format` asks for.
+fn fit(a: Answer, format: Option<Format>) -> LinkRows {
+    match format {
+        None => LinkRows::Rows(interactive(a, MAX_ROWS)),
+        Some(f) => LinkRows::File(Download::Whole(a), f),
     }
 }
 

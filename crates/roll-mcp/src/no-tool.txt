@@ -43,6 +43,7 @@ PUT /v1/apps/services/{id}/environments/{env}/files                            i
 DELETE /v1/apps/services/{id}/environments/{env}/hook                          answers or sets a credential (a deploy hook's secret)
 POST /v1/apps/services/{id}/environments/{env}/hook                            answers or sets a credential (a deploy hook's secret)
 GET /v1/apps/services/{id}/environments/{env}/template/tables/{table}/columns  the Data tab editor's completion; an agent reads a table's columns with apps_template_query (DESCRIBE t, or a find's columns)
+POST /v1/apps/services/{id}/environments/{env}/template/queries/{q}/versions/{v}/restore no tool yet (apps_update_template_query with apps_template_query_version's text changes it the same way)
 GET /v1/apps/services/{id}/environments/{env}/template/queries/{q}/links       a person's call (a link hands a saved query's rows to whoever holds it: made, listed and revoked by an admin, never a token)
 POST /v1/apps/services/{id}/environments/{env}/template/queries/{q}/links      answers or sets a credential (a saved query link's secret)
 DELETE /v1/apps/services/{id}/environments/{env}/template/queries/{q}/links/{link}a person's call (a link hands a saved query's rows to whoever holds it: made, listed and revoked by an admin, never a token)

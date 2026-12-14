@@ -22,6 +22,7 @@
 //! only as far as it goes.
 
 use crate::template::{READER, Template};
+use crate::template_saved::SavedQuery;
 use crate::{Apps, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -292,8 +293,11 @@ impl Apps {
     pub async fn template_query(self: &Arc<Self>, service: &str, env: &str, ask: QueryAsk, actor: Option<String>) -> Result<Answer> {
         let limit = ask.limit.unwrap_or(DEFAULT_ROWS);
         let (query, saved) = self.asked(service, env, ask).await?;
-        let more: Vec<(&str, Value)> = saved.iter().map(|id| ("saved", serde_json::json!(id))).collect();
-        self.run_query(service, env, &query, limit, actor, &more).await
+        let a = self.run_query(service, env, &query, limit, actor, &saved_audit(&saved)).await?;
+        if let Some(saved) = &saved {
+            self.refreshed(service, env, saved, Some(&a)).await;
+        }
+        Ok(a)
     }
 
     /// `POST …/template/query {format}`: the rows as a download, streamed past its first
@@ -303,25 +307,27 @@ impl Apps {
         use crate::template_stream::{HEAD, STREAM_ROWS};
         let limit = ask.limit.unwrap_or(STREAM_ROWS);
         let (query, saved) = self.asked(service, env, ask).await?;
-        let more: Vec<(&'static str, Value)> = saved.iter().map(|id| ("saved", serde_json::json!(id))).collect();
-        self.stream_query(service, env, &query, limit, HEAD, actor, more, Box::new(())).await
+        let d = self.stream_query(service, env, &query, limit, HEAD, actor, saved_audit(&saved), Box::new(())).await?;
+        if let Some(saved) = &saved {
+            // Streamed past its head: too big to stand for its links' results.
+            let whole = match &d {
+                crate::template_stream::Download::Whole(a) => Some(a),
+                crate::template_stream::Download::Streamed(_) => None,
+            };
+            self.refreshed(service, env, saved, whole).await;
+        }
+        Ok(d)
     }
 
-    /// What a run asked for runs: its query, or its saved query's text and id. Running a saved
-    /// query here is its links' refresh: their kept results go, so their next read runs it.
-    async fn asked(self: &Arc<Self>, service: &str, env: &str, ask: QueryAsk) -> Result<(String, Option<String>)> {
+    /// What a run asked for runs: its query, or its saved query (its text, id and version). Running
+    /// a saved query here is its links' refresh ([`Apps::refreshed`]).
+    async fn asked(self: &Arc<Self>, service: &str, env: &str, ask: QueryAsk) -> Result<(String, Option<SavedQuery>)> {
         match (ask.query, ask.saved) {
             (Some(query), None) => Ok((query, None)),
             (None, Some(id)) => {
                 let (sid, e) = (service.to_string(), env.to_string());
-                let saved = self
-                    .db(move |s| {
-                        let saved = s.saved_query(&sid, &e, &id)?;
-                        s.drop_query_results(&sid, &e, &id)?;
-                        Ok(saved)
-                    })
-                    .await?;
-                Ok((saved.query, Some(saved.id)))
+                let saved = self.db(move |s| s.saved_query(&sid, &e, &id)).await?;
+                Ok((saved.query.clone(), Some(saved)))
             }
             _ => Err(Error::BadRequest("query is the read to run, or saved a saved query's id: one of them".into())),
         }
@@ -421,6 +427,11 @@ impl Apps {
         out.truncate(MAX_BYTES);
         Ok(Ran { out, over })
     }
+}
+
+/// A saved query's run's audit: its id and the version that ran.
+fn saved_audit(saved: &Option<SavedQuery>) -> Vec<(&'static str, Value)> {
+    saved.iter().flat_map(|s| [("saved", serde_json::json!(s.id)), ("version", serde_json::json!(s.version))]).collect()
 }
 
 /// How the client's run ended (`code` none: killed at [`TIMEOUT`]): the error for one that

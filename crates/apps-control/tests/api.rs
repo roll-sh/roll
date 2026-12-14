@@ -3270,6 +3270,12 @@ impl apps_control::integrations::LinkMakers for Makers {
 /// its id as roll_read and audited by it, downloaded as CSV with a formula cell neutralised and a
 /// number left alone, and a link that runs it and nothing else, under its own service, while its
 /// maker may still make it, until it's revoked, leaked or expires.
+/// One statement on the world's store, as another process would write it.
+fn sqlite_write(w: &World, sql: &str) {
+    let sqlite = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 256 }).unwrap();
+    sqlite.write(|c| -> code_sql::Result<()> { c.execute(sql, ())?; Ok(()) }).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() {
     let w = world().await;
@@ -3352,6 +3358,7 @@ async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() 
     assert_eq!((st, h.get("retry-after").map(|v| v.to_str().unwrap().to_string()), runs()), (StatusCode::TOO_MANY_REQUESTS, Some("2".into()), before + 1));
     tokio::time::sleep(apps_control::template_saved::FLOOR).await;
     assert_eq!((read(path.clone()).await.0, runs()), (StatusCode::OK, before + 2), "run again");
+    let ran_at = std::time::Instant::now();
     let ran = w.fake.commands_env.lock().len();
     for other in ["?query=DROP%20TABLE%20users", "?saved=sq_other", "?limit=1&format=csv", "?refresh=1"] {
         assert_eq!(call(&w.api, "GET", &format!("{path}{other}"), None).await.0, StatusCode::BAD_REQUEST, "{other}");
@@ -3368,9 +3375,36 @@ async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() 
     assert_eq!(w.fake.commands_env.lock().len(), ran, "nothing else ran");
     let (_, act) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
     let queried: Vec<&Value> = act.as_array().unwrap().iter().filter(|e| e["kind"] == "audit.template.queried").collect();
-    assert!(queried.len() == 4 && queried.iter().all(|e| e["data"]["saved"] == sq.as_str()) && queried[0]["data"]["link"] == link["id"], "audited by its id and the link's: {act}");
+    assert!(queried.len() == 4 && queried.iter().all(|e| e["data"]["saved"] == sq.as_str()) && queried[0]["data"]["link"] == link["id"] && queried[0]["data"]["version"] == 2, "audited by its id, the version that ran and the link's: {act}");
     assert_eq!(queried.iter().filter(|e| e["data"]["kept"] == true).count(), 1, "a kept result's read too: {act}");
     assert!(!act.to_string().contains("hunter2"), "{act}");
+    // Its edit kept the text before as version 1: listed without it, read with it.
+    let (_, versions) = call(&w.api, "GET", &format!("{base}/queries/{sq}/versions"), None).await;
+    assert!(versions.as_array().map(Vec::len) == Some(1) && versions[0]["number"] == 1 && versions[0].get("query").is_none(), "{versions}");
+    let v1 = versions[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(call(&w.api, "GET", &format!("{base}/queries/{sq}/versions/{v1}"), None).await.1["query"], json!(text));
+    // A Data tab run of it is its links' refresh: its whole answer is what they answer now.
+    let one = "<?xml version=\"1.0\"?>\n<resultset statement=\"q\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <row>\n\t<field name=\"email\">z@y.x</field>\n  </row>\n</resultset>\n";
+    *w.fake.exec_answers.lock() = vec![("mysql -uroll_read".to_string(), apps_control::runtime::ExecOutput { code: Some(0), stdout: one.as_bytes().to_vec(), stderr: b"roll-exit 0\n".to_vec(), truncated: false })];
+    let (st, a) = call(&w.api, "POST", &format!("{base}/query"), Some(json!({ "saved": sq }))).await;
+    assert_eq!((st, &a["cut"]), (StatusCode::OK, &Value::Null), "{a}");
+    let ran = runs();
+    let (st, _, rows) = read(path.clone()).await;
+    assert_eq!((st, &rows["rows"], runs()), (StatusCode::OK, &json!([["z@y.x"]]), ran), "the Data tab's result, nothing run: {rows}");
+    // With the database stopped and that result past its max_age, a read answers it, saying so.
+    sqlite_write(&w, "UPDATE query_results SET at = at - 600000");
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    assert_eq!(call(&w.api, "PUT", &env, Some(json!({ "paused": true }))).await.0, StatusCode::OK);
+    // (Past the link's floor, so the read tries the database.)
+    tokio::time::sleep(apps_control::template_saved::FLOOR.saturating_sub(ran_at.elapsed())).await;
+    let (st, h, rows) = read(path.clone()).await;
+    assert_eq!((st, h.get("x-roll-stale").and_then(|v| v.to_str().ok()), &rows["stale"], &rows["rows"]), (StatusCode::OK, Some("unavailable"), &json!("unavailable"), &json!([["z@y.x"]])), "{h:?} {rows}");
+    assert!(h["warning"] == "110 - \"stale\"" && h["age"].to_str().unwrap().parse::<i64>().unwrap() >= 600, "{h:?}");
+    call(&w.api, "PUT", &env, Some(json!({ "paused": false }))).await;
+    // Restored: version 1's text back, as version 3, version 2 kept.
+    let (st, q) = call(&w.api, "POST", &format!("{base}/queries/{sq}/versions/{v1}/restore"), None).await;
+    assert_eq!((st, &q["query"], &q["version"]), (StatusCode::OK, &json!(text), &json!(3)), "{q}");
+    let ran = w.fake.commands_env.lock().len();
     // Revoked, or expired, it reads nothing; deleting the query takes its links with it.
     let lid = link["id"].as_str().unwrap();
     assert_eq!(call(&w.api, "DELETE", &format!("{base}/queries/{sq}/links/{lid}"), None).await.0, StatusCode::NO_CONTENT);
@@ -3381,13 +3415,14 @@ async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() 
     assert!(w.apps.revoke_leaked_hook(leaked.rsplit('/').next().unwrap()).is_some());
     assert_eq!(call(&w.api, "GET", &leaked, None).await.0, StatusCode::NOT_FOUND);
     let (_, link) = make_link(json!({ "days": 1 })).await;
-    let sqlite = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 256 }).unwrap();
-    sqlite.write(|c| -> code_sql::Result<()> { c.execute("UPDATE query_links SET expires_at = 1", ())?; Ok(()) }).unwrap();
+    sqlite_write(&w, "UPDATE query_links SET expires_at = 1");
     let (st, e) = call(&w.api, "GET", link["path"].as_str().unwrap(), None).await;
     assert_eq!(st, StatusCode::NOT_FOUND, "{e}");
     assert_eq!(call(&w.api, "DELETE", &format!("{base}/queries/{sq}"), None).await.0, StatusCode::NO_CONTENT);
     let (_, list) = call(&w.api, "GET", &format!("{base}/queries"), None).await;
     assert_eq!(list, json!([]));
+    let sqlite = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 256 }).unwrap();
+    assert_eq!(sqlite.query_row("SELECT COUNT(*) FROM saved_query_versions", (), |r| r.get::<_, i64>(0)).unwrap(), 0, "its versions went with it");
     assert_eq!(call(&w.api, "POST", &format!("{base}/query"), Some(json!({ "saved": sq }))).await.0, StatusCode::NOT_FOUND);
     assert_eq!(w.fake.commands_env.lock().len(), ran, "nothing ran after the link's read");
 }

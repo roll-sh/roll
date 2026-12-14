@@ -2,20 +2,25 @@
 //! sealed and bound to its row (`saved-query:<service>/<env>/<id>`), as a variable's value is; a
 //! link keeps only its token's hash, and its last result sealed for the link
 //! (`query-result:<service>/<env>/<saved>/<link>`), gone with the query's edit, the query, the
-//! link or its environment.
+//! link or its environment. Each text a query had before is kept as a version, sealed for its own
+//! row (`saved-query-version:<service>/<env>/<saved>/<id>`), gone with the query.
 
 use super::*;
-use crate::template_saved::{MAX_LINKS, MAX_SAVED, QueryLink, RESULTS_NODE_BYTES, RESULTS_PROJECT_BYTES, SavedQuery};
+use crate::template_saved::{MAX_LINKS, MAX_SAVED, MAX_VERSIONS, QueryLink, QueryVersion, RESULTS_NODE_BYTES, RESULTS_PROJECT_BYTES, SavedQuery};
 
 fn aad(service: &str, env: &str, id: &str) -> String {
     format!("saved-query:{service}/{env}/{id}")
+}
+
+fn version_aad(service: &str, env: &str, saved: &str, id: &str) -> String {
+    format!("saved-query-version:{service}/{env}/{saved}/{id}")
 }
 
 fn result_aad(service: &str, env: &str, saved: &str, link: &str) -> String {
     format!("query-result:{service}/{env}/{saved}/{link}")
 }
 
-const LINK_COLUMNS: &str = "id, saved, created_at, expires_at, created_by, reads, last_read_at, max_age";
+const LINK_COLUMNS: &str = "id, saved, created_at, expires_at, created_by, reads, last_read_at, max_age, stale_from";
 
 fn link_row_at(r: &code_sql::Row<'_>, at: usize) -> code_sql::Result<QueryLink> {
     Ok(QueryLink {
@@ -27,7 +32,24 @@ fn link_row_at(r: &code_sql::Row<'_>, at: usize) -> code_sql::Result<QueryLink> 
         reads: r.get(at + 5)?,
         last_read_at: r.get(at + 6)?,
         max_age: r.get(at + 7)?,
+        stale_from: r.get(at + 8)?,
     })
+}
+
+const SAVED_COLUMNS: &str = "id, name, sealed, created_at, updated_at, version";
+
+/// A saved query's row ([`SAVED_COLUMNS`]), its text still sealed.
+struct SavedRow {
+    id: String,
+    name: String,
+    sealed: String,
+    created_at: i64,
+    updated_at: i64,
+    version: i64,
+}
+
+fn saved_row(r: &code_sql::Row<'_>) -> code_sql::Result<SavedRow> {
+    Ok(SavedRow { id: r.get(0)?, name: r.get(1)?, sealed: r.get(2)?, created_at: r.get(3)?, updated_at: r.get(4)?, version: r.get(5)? })
 }
 
 fn link_row(r: &code_sql::Row<'_>) -> code_sql::Result<QueryLink> {
@@ -36,7 +58,7 @@ fn link_row(r: &code_sql::Row<'_>) -> code_sql::Result<QueryLink> {
 
 impl Store {
     /// A saved query in `env`, its text sealed. At most [`MAX_SAVED`] in an environment.
-    pub fn add_saved_query(&self, service: &str, env: &str, name: &str, query: &str) -> Result<SavedQuery> {
+    pub fn add_saved_query(&self, service: &str, env: &str, name: &str, query: &str, by: Option<&str>) -> Result<SavedQuery> {
         let (id, now) = (new_id("sq"), self.now()?);
         let sealed = self.sealer.seal(&aad(service, env, &id), query);
         self.write(|c| {
@@ -47,36 +69,29 @@ impl Store {
             if n >= MAX_SAVED {
                 return Err(Error::Refused(Code::LimitReached, format!("at most {MAX_SAVED} saved queries in an environment: delete one first")));
             }
-            c.execute("INSERT INTO saved_queries (id, service, env, name, sealed, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", params![id, service, env, name, sealed, now, now])?;
+            c.execute(
+                "INSERT INTO saved_queries (id, service, env, name, sealed, created_at, updated_at, version, text_by, text_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+                params![id, service, env, name, sealed, now, now, by, now],
+            )?;
             Ok(())
         })?;
-        Ok(SavedQuery { id, name: name.into(), query: query.into(), created_at: now, updated_at: now })
+        Ok(SavedQuery { id, name: name.into(), query: query.into(), created_at: now, updated_at: now, version: 1 })
     }
 
     /// `env`'s saved queries by name, opened (one whose seal won't open is left out).
     pub fn saved_queries(&self, service: &str, env: &str) -> Result<Vec<SavedQuery>> {
-        let rows: Vec<(String, String, String, i64, i64)> = self.db.query(
-            "SELECT id, name, sealed, created_at, updated_at FROM saved_queries WHERE service = ? AND env = ? ORDER BY name, id",
-            [service, env],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(id, name, sealed, created_at, updated_at)| {
-                let query = self.sealer.open(&aad(service, env, &id), &sealed).ok()?;
-                Some(SavedQuery { id, name, query, created_at, updated_at })
-            })
-            .collect())
+        let rows: Vec<SavedRow> = self.db.query(&format!("SELECT {SAVED_COLUMNS} FROM saved_queries WHERE service = ? AND env = ? ORDER BY name, id"), [service, env], saved_row)?;
+        Ok(rows.into_iter().filter_map(|r| self.opened(service, env, r).ok()).collect())
+    }
+
+    fn opened(&self, service: &str, env: &str, r: SavedRow) -> Result<SavedQuery> {
+        let query = self.sealer.open(&aad(service, env, &r.id), &r.sealed)?;
+        Ok(SavedQuery { id: r.id, name: r.name, query, created_at: r.created_at, updated_at: r.updated_at, version: r.version })
     }
 
     pub fn saved_query(&self, service: &str, env: &str, id: &str) -> Result<SavedQuery> {
-        let row: Option<(String, String, i64, i64)> = self
-            .db
-            .query_row("SELECT name, sealed, created_at, updated_at FROM saved_queries WHERE service = ? AND env = ? AND id = ?", [service, env, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .optional()?;
-        let (name, sealed, created_at, updated_at) = row.ok_or_else(|| Error::NotFound(format!("no saved query {id}")))?;
-        let query = self.sealer.open(&aad(service, env, id), &sealed)?;
-        Ok(SavedQuery { id: id.into(), name, query, created_at, updated_at })
+        let row = self.db.query_row(&format!("SELECT {SAVED_COLUMNS} FROM saved_queries WHERE service = ? AND env = ? AND id = ?"), [service, env, id], saved_row).optional()?;
+        self.opened(service, env, row.ok_or_else(|| Error::NotFound(format!("no saved query {id}")))?)
     }
 
     /// Whether `env` has saved query `id`, without opening its text.
@@ -85,30 +100,69 @@ impl Store {
         there.map(|_| ()).ok_or_else(|| Error::NotFound(format!("no saved query {id}")))
     }
 
-    /// A saved query renamed, its text changed (sealed again for its row), or both. Its
+    /// A saved query renamed, its text changed (sealed again for its row), or both, by `by`. Its
     /// `updated_at` always moves forward, by a millisecond when the clock didn't: a result kept for
-    /// the text before is told apart by it ([`Store::keep_query_result`]).
-    pub fn change_saved_query(&self, service: &str, env: &str, id: &str, name: Option<&str>, query: Option<&str>) -> Result<SavedQuery> {
+    /// the text before is told apart by it ([`Store::keep_query_result`]). A text that differs from
+    /// the one it had makes a new version: the one before is kept ([`MAX_VERSIONS`] at most, the
+    /// oldest dropped) and its links' kept results go, in the same write.
+    pub fn change_saved_query(&self, service: &str, env: &str, id: &str, name: Option<&str>, query: Option<&str>, by: Option<&str>) -> Result<SavedQuery> {
         let now = self.now()?;
-        let sealed = query.map(|q| self.sealer.seal(&aad(service, env, id), q));
-        // Its links' kept results go with the edit, in the same write.
+        let version_id = new_id("sqv");
         let changed = self.write(|c| {
-            let n = c.execute(
-                "UPDATE saved_queries SET name = COALESCE(CAST(? AS TEXT), name), sealed = COALESCE(CAST(? AS TEXT), sealed), updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END WHERE service = ? AND env = ? AND id = ?",
-                params![name, sealed, now, now, service, env, id],
+            let row: Option<(SavedRow, Option<String>, Option<i64>)> = c
+                .query_row(&format!("SELECT {SAVED_COLUMNS}, text_by, text_at FROM saved_queries WHERE service = ? AND env = ? AND id = ?"), [service, env, id], |r| Ok((saved_row(r)?, r.get(6)?, r.get(7)?)))
+                .optional()?;
+            let Some((row, text_by, text_at)) = row else { return Ok(false) };
+            let before = self.sealer.open(&aad(service, env, id), &row.sealed)?;
+            let text = query.filter(|q| *q != before.as_str());
+            if text.is_some() {
+                let kept = self.sealer.seal(&version_aad(service, env, id, &version_id), &before);
+                c.execute(
+                    "INSERT INTO saved_query_versions (id, service, env, saved, number, sealed, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    params![version_id, service, env, id, row.version, kept, text_at.unwrap_or(row.updated_at), text_by],
+                )?;
+                c.execute("DELETE FROM saved_query_versions WHERE saved = ? AND number <= ?", params![id, row.version - MAX_VERSIONS])?;
+                c.execute("DELETE FROM query_results WHERE service = ? AND env = ? AND saved = ?", [service, env, id])?;
+            }
+            let sealed = text.map(|q| self.sealer.seal(&aad(service, env, id), q));
+            c.execute(
+                "UPDATE saved_queries SET name = COALESCE(CAST(? AS TEXT), name), sealed = COALESCE(CAST(? AS TEXT), sealed), version = version + ?, text_by = CASE WHEN ? = 1 THEN CAST(? AS TEXT) ELSE text_by END, text_at = CASE WHEN ? = 1 THEN ? ELSE text_at END, updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END WHERE service = ? AND env = ? AND id = ?",
+                params![name, sealed, text.is_some() as i64, text.is_some() as i64, by, text.is_some() as i64, now, now, now, service, env, id],
             )?;
-            c.execute("DELETE FROM query_results WHERE service = ? AND env = ? AND saved = ?", [service, env, id])?;
-            Ok::<_, Error>(n)
+            Ok::<_, Error>(true)
         })?;
-        if changed == 0 {
+        if !changed {
             return Err(Error::NotFound(format!("no saved query {id}")));
         }
         self.saved_query(service, env, id)
     }
 
-    /// A saved query gone, and its links and their results with it, in one write.
+    /// A saved query's earlier versions, newest first, without their text.
+    pub fn query_versions(&self, service: &str, env: &str, saved: &str) -> Result<Vec<QueryVersion>> {
+        Ok(self.db.query(
+            "SELECT id, number, created_at, created_by FROM saved_query_versions WHERE service = ? AND env = ? AND saved = ? ORDER BY number DESC",
+            [service, env, saved],
+            |r| Ok(QueryVersion { id: r.get(0)?, number: r.get(1)?, created_at: r.get(2)?, created_by: r.get(3)?, query: None }),
+        )?)
+    }
+
+    /// One of a saved query's earlier versions, with its text opened.
+    pub fn query_version(&self, service: &str, env: &str, saved: &str, id: &str) -> Result<QueryVersion> {
+        let row: Option<(i64, i64, Option<String>, String)> = self
+            .db
+            .query_row("SELECT number, created_at, created_by, sealed FROM saved_query_versions WHERE service = ? AND env = ? AND saved = ? AND id = ?", [service, env, saved, id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()?;
+        let (number, created_at, created_by, sealed) = row.ok_or_else(|| Error::NotFound(format!("no version {id}")))?;
+        let query = self.sealer.open(&version_aad(service, env, saved, id), &sealed)?;
+        Ok(QueryVersion { id: id.into(), number, created_at, created_by, query: Some(query) })
+    }
+
+    /// A saved query gone, and its versions, its links and their results with it, in one write.
     pub fn delete_saved_query(&self, service: &str, env: &str, id: &str) -> Result<bool> {
         Ok(self.write(|c| {
+            c.execute("DELETE FROM saved_query_versions WHERE service = ? AND env = ? AND saved = ?", [service, env, id])?;
             c.execute("DELETE FROM query_results WHERE service = ? AND env = ? AND saved = ?", [service, env, id])?;
             c.execute("DELETE FROM query_links WHERE service = ? AND env = ? AND saved = ?", [service, env, id])?;
             c.execute("DELETE FROM saved_queries WHERE service = ? AND env = ? AND id = ?", [service, env, id])
@@ -142,7 +196,7 @@ impl Store {
             )?;
             Ok(())
         })?;
-        Ok(QueryLink { id, saved: saved.into(), created_at: now, expires_at, created_by: by.map(str::to_string), reads: 0, last_read_at: None, max_age })
+        Ok(QueryLink { id, saved: saved.into(), created_at: now, expires_at, created_by: by.map(str::to_string), reads: 0, last_read_at: None, max_age, stale_from: None })
     }
 
     /// A saved query's links that haven't expired, newest first.
@@ -174,9 +228,17 @@ impl Store {
             .optional()?)
     }
 
-    pub fn query_link_read(&self, id: &str) -> Result<()> {
+    /// One more read of link `id`; `stale_from`, when it answered a result past its `max_age`
+    /// (when that was read).
+    pub fn query_link_read(&self, id: &str, stale_from: Option<i64>) -> Result<()> {
         let now = self.now()?;
-        self.execute("UPDATE query_links SET reads = reads + 1, last_read_at = ? WHERE id = ?", params![now, id])?;
+        self.execute("UPDATE query_links SET reads = reads + 1, last_read_at = ?, stale_from = ? WHERE id = ?", params![now, stale_from, id])?;
+        Ok(())
+    }
+
+    /// Link `id`'s read, counted already, answered a result past its `max_age` read at `stale_from`.
+    pub fn query_link_stale(&self, id: &str, stale_from: Option<i64>) -> Result<()> {
+        self.execute("UPDATE query_links SET stale_from = ? WHERE id = ?", params![stale_from, id])?;
         Ok(())
     }
 
@@ -194,74 +256,99 @@ impl Store {
 
     /// A link's last result (`value`, sealed for the link) and when it was read, in place of the
     /// one before: none for a link that's gone, or a query changed since its run read it (`ran`,
-    /// the `updated_at` the run read: review 27, finding 3). Then the oldest go until its project's
-    /// keep at most [`RESULTS_PROJECT_BYTES`] sealed, and over [`RESULTS_NODE_BYTES`] in all, the
-    /// biggest project's oldest first, so one project's results never push out another's.
+    /// the `updated_at` the run read: review 27, finding 3). Then the bounds ([`Self::bound_results`]).
     #[allow(clippy::too_many_arguments)]
     pub fn keep_query_result(&self, service: &str, env: &str, saved: &str, link: &str, ran: i64, value: &str, at: i64) -> Result<()> {
-        let (sealed, key_id) = (self.sealer.seal(&result_aad(service, env, saved, link), value), self.sealer.key_id());
-        let bytes = sealed.len() as i64;
         self.write(|c| {
-            let there: Option<i64> = c
+            let version: Option<i64> = c
                 .query_row(
-                    "SELECT 1 FROM query_links l JOIN saved_queries q ON q.service = l.service AND q.env = l.env AND q.id = l.saved WHERE l.id = ? AND l.service = ? AND l.env = ? AND l.saved = ? AND q.updated_at = ?",
+                    "SELECT q.version FROM query_links l JOIN saved_queries q ON q.service = l.service AND q.env = l.env AND q.id = l.saved WHERE l.id = ? AND l.service = ? AND l.env = ? AND l.saved = ? AND q.updated_at = ?",
                     params![link, service, env, saved, ran],
                     |r| r.get(0),
                 )
                 .optional()?;
-            if there.is_none() {
-                return Ok(());
-            }
-            c.execute(
-                "INSERT INTO query_results (link, service, env, saved, sealed, bytes, at, key_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (link) DO UPDATE SET sealed = excluded.sealed, bytes = excluded.bytes, at = excluded.at, key_id = excluded.key_id",
-                params![link, service, env, saved, sealed, bytes, at, key_id],
-            )?;
-            let rows: Vec<(String, i64)> = c.query(
-                "SELECT r.link, r.bytes FROM query_results r JOIN services s ON s.id = r.service WHERE s.project = (SELECT project FROM services WHERE id = ?) ORDER BY r.at DESC, r.link",
-                [service],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            let mut kept = 0;
-            for (l, b) in rows {
-                kept += b;
-                if kept > RESULTS_PROJECT_BYTES {
-                    c.execute("DELETE FROM query_results WHERE link = ?", [l])?;
-                }
-            }
-            let total: i64 = c.query_row("SELECT COALESCE(SUM(bytes), 0) FROM query_results", (), |r| r.get(0))?;
-            if total > RESULTS_NODE_BYTES {
-                let rows: Vec<(String, String, i64)> = c.query("SELECT s.project, r.link, r.bytes FROM query_results r JOIN services s ON s.id = r.service ORDER BY r.at, r.link", (), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-                let mut by_project: HashMap<String, (i64, std::collections::VecDeque<(String, i64)>)> = HashMap::new();
-                for (p, l, b) in rows {
-                    let e = by_project.entry(p).or_default();
-                    e.0 += b;
-                    e.1.push_back((l, b));
-                }
-                let mut over = total - RESULTS_NODE_BYTES;
-                while over > 0 {
-                    let Some((_, (sum, oldest))) = by_project.iter_mut().filter(|(_, (_, q))| !q.is_empty()).max_by(|a, b| a.1.0.cmp(&b.1.0).then_with(|| b.0.cmp(a.0))) else { break };
-                    let Some((l, b)) = oldest.pop_front() else { break };
-                    c.execute("DELETE FROM query_results WHERE link = ?", [l])?;
-                    *sum -= b;
-                    over -= b;
-                }
-            }
-            Ok::<_, Error>(())
+            let Some(version) = version else { return Ok(()) };
+            self.put_result(c, service, env, saved, link, version, value, at)?;
+            self.bound_results(c, service)
         })
     }
 
-    /// A link's last result, opened, and when it was read: none if there's none or its seal won't
-    /// open (mid key rotation: it runs again).
-    pub fn query_result(&self, service: &str, env: &str, saved: &str, link: &str) -> Result<Option<(String, i64)>> {
+    /// A Data tab run's result (`value`) as the last result of each of saved query `saved`'s live
+    /// links that keeps one, in one write: none when the query changed since the run read it
+    /// (`ran`, as [`Self::keep_query_result`]). Then the bounds.
+    pub fn keep_saved_result(&self, service: &str, env: &str, saved: &str, ran: i64, value: &str, at: i64) -> Result<()> {
+        let now = self.now()?;
+        self.write(|c| {
+            let version: Option<i64> = c.query_row("SELECT version FROM saved_queries WHERE service = ? AND env = ? AND id = ? AND updated_at = ?", params![service, env, saved, ran], |r| r.get(0)).optional()?;
+            let Some(version) = version else { return Ok(()) };
+            let links: Vec<String> = c.query("SELECT id FROM query_links WHERE service = ? AND env = ? AND saved = ? AND max_age > 0 AND expires_at > ?", params![service, env, saved, now], |r| r.get(0))?;
+            for link in &links {
+                self.put_result(c, service, env, saved, link, version, value, at)?;
+            }
+            self.bound_results(c, service)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn put_result(&self, c: &code_sql::Conn<'_>, service: &str, env: &str, saved: &str, link: &str, version: i64, value: &str, at: i64) -> Result<()> {
+        let (sealed, key_id) = (self.sealer.seal(&result_aad(service, env, saved, link), value), self.sealer.key_id());
+        let bytes = sealed.len() as i64;
+        c.execute(
+            "INSERT INTO query_results (link, service, env, saved, sealed, bytes, at, key_id, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (link) DO UPDATE SET sealed = excluded.sealed, bytes = excluded.bytes, at = excluded.at, key_id = excluded.key_id, version = excluded.version",
+            params![link, service, env, saved, sealed, bytes, at, key_id, version],
+        )?;
+        Ok(())
+    }
+
+    /// The oldest kept results go until `service`'s project keeps at most [`RESULTS_PROJECT_BYTES`]
+    /// sealed, and over [`RESULTS_NODE_BYTES`] in all, the biggest project's oldest first, so one
+    /// project's results never push out another's.
+    fn bound_results(&self, c: &code_sql::Conn<'_>, service: &str) -> Result<()> {
+        let rows: Vec<(String, i64)> = c.query(
+            "SELECT r.link, r.bytes FROM query_results r JOIN services s ON s.id = r.service WHERE s.project = (SELECT project FROM services WHERE id = ?) ORDER BY r.at DESC, r.link",
+            [service],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut kept = 0;
+        for (l, b) in rows {
+            kept += b;
+            if kept > RESULTS_PROJECT_BYTES {
+                c.execute("DELETE FROM query_results WHERE link = ?", [l])?;
+            }
+        }
+        let total: i64 = c.query_row("SELECT COALESCE(SUM(bytes), 0) FROM query_results", (), |r| r.get(0))?;
+        if total > RESULTS_NODE_BYTES {
+            let rows: Vec<(String, String, i64)> = c.query("SELECT s.project, r.link, r.bytes FROM query_results r JOIN services s ON s.id = r.service ORDER BY r.at, r.link", (), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let mut by_project: HashMap<String, (i64, std::collections::VecDeque<(String, i64)>)> = HashMap::new();
+            for (p, l, b) in rows {
+                let e = by_project.entry(p).or_default();
+                e.0 += b;
+                e.1.push_back((l, b));
+            }
+            let mut over = total - RESULTS_NODE_BYTES;
+            while over > 0 {
+                let Some((_, (sum, oldest))) = by_project.iter_mut().filter(|(_, (_, q))| !q.is_empty()).max_by(|a, b| a.1.0.cmp(&b.1.0).then_with(|| b.0.cmp(a.0))) else { break };
+                let Some((l, b)) = oldest.pop_front() else { break };
+                c.execute("DELETE FROM query_results WHERE link = ?", [l])?;
+                *sum -= b;
+                over -= b;
+            }
+        }
+        Ok(())
+    }
+
+    /// A link's last result, opened, and when it was read, if it ran its query's `version`: none if
+    /// there's none or its seal won't open (mid key rotation: it runs again).
+    pub fn query_result(&self, service: &str, env: &str, saved: &str, link: &str, version: i64) -> Result<Option<(String, i64)>> {
         let row: Option<(String, i64)> = self
             .db
-            .query_row("SELECT sealed, at FROM query_results WHERE link = ? AND service = ? AND env = ? AND saved = ?", [link, service, env, saved], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row("SELECT sealed, at FROM query_results WHERE link = ? AND service = ? AND env = ? AND saved = ? AND version = ?", params![link, service, env, saved, version], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         Ok(row.and_then(|(sealed, at)| Some((self.sealer.open(&result_aad(service, env, saved, link), &sealed).ok()?, at))))
     }
 
-    /// A saved query's links' results gone: its next link read runs it (the Data tab's run is the
-    /// admin's refresh).
+    /// A saved query's links' results gone: its next link read runs it (a Data tab run of it that
+    /// was cut, so it can't stand for them).
     pub fn drop_query_results(&self, service: &str, env: &str, saved: &str) -> Result<()> {
         self.execute("DELETE FROM query_results WHERE service = ? AND env = ? AND saved = ?", [service, env, saved])?;
         Ok(())
