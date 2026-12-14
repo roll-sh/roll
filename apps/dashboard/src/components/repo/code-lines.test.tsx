@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import * as router from "@tanstack/react-router";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -101,6 +101,30 @@ describe("CodeLines: the blame gutter", () => {
   });
 });
 
+describe("CodeLines: where a name is defined and used", () => {
+  it("opens on ⌘/Ctrl-click of a name, each place a link to its line on the indexed head", async () => {
+    api.symbol.mockResolvedValue({
+      name: "gamma",
+      head: "cs_head",
+      definitions: [{ name: "gamma", path: "src/greek.ts", line: 3, kind: "function" }],
+      references: [{ path: "src/use.ts", count: 2, lines: [7, 9] }],
+      definitions_truncated: false,
+      references_truncated: false,
+    });
+    render(<CodeLines tokens={null} text={TEXT} permalink={null} symbols="acme/web" />);
+    const code = lineCell(3).querySelector("td[data-l]")!;
+    const text = code.firstChild!;
+    (document as unknown as { caretRangeFromPoint: () => unknown }).caretRangeFromPoint = () => ({ startContainer: text, startOffset: 2 });
+    fireEvent.click(code, { ctrlKey: true });
+    const panel = await screen.findByRole("dialog", { name: "Where gamma is defined and used" });
+    expect(api.symbol).toHaveBeenCalledWith("acme/web", "gamma");
+    expect(await within(panel).findByRole("link", { name: /src\/greek\.ts:3/ })).toHaveAttribute("href", "/acme/web/blob/cs_head/src/greek.ts#L3");
+    expect(within(panel).getByRole("link", { name: /src\/use\.ts/ })).toHaveAttribute("href", "/acme/web/blob/cs_head/src/use.ts#L7");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: /gamma/ })).toBeNull();
+  });
+});
+
 describe("CodeLines: selecting lines", () => {
   it("puts the range in the address, copies its lines from the bar, and clears on Escape", async () => {
     const u = userEvent.setup();
@@ -161,6 +185,11 @@ describe("CodeLines: selecting lines", () => {
     expect(lineCell(4200).querySelector("td[data-n] a")).toHaveFocus();
     expect(drawn()).toBeLessThan(500);
     window.history.replaceState(null, "", window.location.pathname);
+    // ⌘F finds in the file's text, rows it hasn't drawn included, and draws the match's.
+    await u.keyboard("{Control>}f{/Control}");
+    await u.type(await screen.findByRole("textbox", { name: "Find in file" }), "line 4999");
+    expect(await screen.findByText("1 of 1")).toBeInTheDocument();
+    expect(lineCell(4999)).toBeInTheDocument();
   });
 
   it("goes to the line or range asked for with l, and the keyboard goes on from there", async () => {

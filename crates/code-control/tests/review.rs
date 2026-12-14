@@ -162,6 +162,14 @@ async fn codeowners_auto_approve_and_the_review_file() {
     assert_eq!(s["codeowners"]["rules"].as_array().unwrap().len(), 3);
     assert_eq!(s["file"]["reviewer"]["mode"], "auto");
     assert!(s["file"]["errors"][0].as_str().unwrap().contains("surprise"), "{s}");
+    // Who owns a path: the last matching rule, as the review rules read it (a rule with no owners
+    // un-owns its paths).
+    let o = ok(&t.a, "GET", "/v1/code/repos/acme/api/codeowners/src/util.rs", None, Some(&t.mallory), &[]).await;
+    assert_eq!((o["owners"].clone(), o["rule"]["pattern"].clone(), o["file"].clone()), (json!(["agent:fixer"]), json!("/src/"), json!(".roll/CODEOWNERS")));
+    let o = ok(&t.a, "GET", "/v1/code/repos/acme/api/codeowners/docs/guide.md", None, Some(&t.mallory), &[]).await;
+    assert_eq!((o["owners"].clone(), o["rule"]["line"].clone()), (json!([]), json!(3)));
+    let o = ok(&t.a, "GET", "/v1/code/repos/acme/api/codeowners/README.md", None, Some(&t.mallory), &[]).await;
+    assert_eq!(o["owners"], json!(["@acme"]));
 
     // Code under src/ needs the agent fixer (owners of /src/) and one approval.
     let c = change(&t, "util", "alice", json!({ "src/util.rs": { "content": "pub fn one() -> u32 {\n    2\n}\n" } })).await;
@@ -349,6 +357,9 @@ async fn a_change_too_far_from_main_has_unknown_paths_and_is_blocked() {
         let v = ok(&t.a, "POST", &format!("/v1/code/changes/{id}/revise"), Some(json!({ "base": head, "message": format!("docs {n}"), "files": { "docs/guide.md": { "content": format!("# Guide {n}\n") } } })), Some(ROOT), &[]).await;
         head = v["head"].clone();
     }
+    // Main moves on, so the change is no longer on its first-parent line and the walk is needed (on
+    // top of main, where the two meet is known at once).
+    land_admin(&t, "elsewhere", json!({ "notes/other.md": { "content": "x\n" } })).await;
     let st = ok(&t.a, "GET", &format!("/v1/code/changes/{id}/review-status"), None, Some(ROOT), &[]).await;
     assert!(st["auto_approved"].is_null(), "{st}");
     let unknown = st["blockers"].as_array().unwrap().iter().find(|b| b["kind"] == "paths_unknown").unwrap_or_else(|| panic!("{st}"));

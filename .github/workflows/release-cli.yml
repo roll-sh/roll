@@ -101,7 +101,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ env.TAG }}
+          # Fully qualified: a bare name is a branch first, then a tag.
+          ref: refs/tags/${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -163,7 +164,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ env.TAG }}
+          # The tag, fully qualified (a bare name is a branch first); a dispatch without one builds
+          # the ref it was run on.
+          ref: ${{ (github.event_name == 'push' || inputs.tag != '') && format('refs/tags/{0}', env.TAG) || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -217,7 +220,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ env.TAG }}
+          ref: refs/tags/${{ env.TAG }}
           sparse-checkout: deploy/cli
       - uses: actions/download-artifact@v4
         with:

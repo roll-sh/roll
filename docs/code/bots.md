@@ -2360,7 +2360,8 @@ Where the build differs from this design, both here and in `http-api.md`:
   - `Session.log` is `Session.logs`: a `WorkLog` for each of the session's latest 10 turns that ran,
     newest first, each from its own run in the mirror (its home's), with the same limits (its last
     50 steps, an output's last 16 KiB); members only, `[]` for anyone else.
-- `GET …/comments` has no MCP tool yet (`no-tool.txt`); `comment_change`, `comment_work`,
+- `GET …/comments` is `list_comments` (each comment `outside` when its author couldn't push then or
+  can't now); `comment_change`, `comment_work`,
   `list_bots`, `bot_session`, `ask_bot`, `message_bot`, `stop_bot_session`, `report`,
   `delegate_work`, `set_work_blockers` and `update_work_plan` are tools; the plan's and the
   goal's reads aren't (`no-tool.txt`).
@@ -2399,6 +2400,7 @@ each. A land or a refused turn is a result, not an error.
 | `stop_bot_session` | `POST …/sessions/{id}/stop` | as above |
 | `comment_change` | `POST /v1/code/changes/{id}/comments` | bots, people's agents |
 | `comment_work` | `POST /v1/code/work/{id}/comments` | as above |
+| `list_comments` | `GET /v1/code/{changes,work}/{id}/comments` | readers of the repo |
 | `delegate_work` | `PATCH /v1/code/work/{id}` (`delegate`) | leads, people's agents |
 | `set_work_blockers` | `PUT /v1/code/work/{id}/blockers` | leads |
 | `update_work_plan` | `PUT /v1/code/work/{id}/plan` | leads |

@@ -121,7 +121,14 @@ function ChangeView() {
           )}
           <RepoConversation repo={repoRecord} kind="change" id={c.id} />
           {diff ? (
-            <DiffViewer files={diff.files} review={threads ? { threads } : undefined} viewedScope={c.id} />
+            <>
+              <DiffViewer files={diff.files} review={threads ? { threads } : undefined} viewedScope={c.id} />
+              {diff.files_truncated && (
+                    <p className="mt-3 text-[12px] text-subtle">
+                      {(diff.files_total - diff.files.length).toLocaleString("en-US")} more changed files aren&apos;t shown: a diff here holds the first {diff.files.length.toLocaleString("en-US")}. Check the change out to read them all.
+                    </p>
+                  )}
+            </>
           ) : (
             <p className="text-[13px] text-subtle">The diff isn&apos;t available.</p>
           )}

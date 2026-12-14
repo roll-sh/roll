@@ -1,7 +1,7 @@
-import { Check, Copy, FileSignature, FileUp, ListChecks, Plus, RotateCw, ShieldCheck, Trash2, Workflow } from "lucide-react";
+import { Check, Copy, FileSignature, FileUp, ListChecks, Plus, RotateCw, Router, ShieldCheck, Trash2, Workflow } from "lucide-react";
 import { copyOrSay, showNotice } from "@/lib/notice";
 import { useState } from "react";
-import type { AcmeBinding, Ca, CaRevokeReason, NewAcmeKey, SignedCertificate } from "@/lib/secrets-api";
+import type { AcmeBinding, Ca, CaRevokeReason, EstBinding, NewAcmeKey, NewEstKey, SignedCertificate } from "@/lib/secrets-api";
 import { useSecrets } from "./secrets-page";
 import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, Section, sized, textareaField, useLoad } from "./ui";
 import { copySecret, copyText } from "@/lib/clipboard";
@@ -27,6 +27,7 @@ export function Cas() {
   const [signing, setSigning] = useState<string | null>(null);
   const [viewing, setViewing] = useState<string | null>(null);
   const [acme, setAcme] = useState<string | null>(null);
+  const [est, setEst] = useState<string | null>(null);
   // A pending intermediate's signed certificate, or a root's renewal.
   const [tending, setTending] = useState<string | null>(null);
   const list_ = domains.split(",").map((d) => d.trim().toLowerCase()).filter(Boolean);
@@ -124,7 +125,7 @@ export function Cas() {
                 {(c.status === "pending" || !c.intermediate) && (
                   <button
                     className={ghost}
-                    onClick={() => (setSigning(null), setViewing(null), setAcme(null), setTending((t) => (t === c.id ? null : c.id)))}
+                    onClick={() => (setSigning(null), setViewing(null), setAcme(null), setEst(null), setTending((t) => (t === c.id ? null : c.id)))}
                     aria-expanded={tending === c.id}
                     aria-label={c.status === "pending" ? `Install ${c.name}'s signed certificate` : `Renew ${c.name}`}
                     title={c.status === "pending" ? "Its CSR for your root to sign, and the certificate it signed" : "A new certificate for the root, with the same key or a new one"}
@@ -132,13 +133,16 @@ export function Cas() {
                     {c.status === "pending" ? <FileUp className="size-3.5" /> : <RotateCw className="size-3.5" />}
                   </button>
                 )}
-                <button className={ghost} onClick={() => (setSigning(null), setViewing(null), setTending(null), setAcme((a) => (a === c.id ? null : c.id)))} aria-expanded={acme === c.id} aria-label={`ACME on ${c.name}`} title="ACME: cert-manager, certbot, lego and Caddy get certificates with a binding's key">
+                <button className={ghost} onClick={() => (setSigning(null), setViewing(null), setTending(null), setEst(null), setAcme((a) => (a === c.id ? null : c.id)))} aria-expanded={acme === c.id} aria-label={`ACME on ${c.name}`} title="ACME: cert-manager, certbot, lego and Caddy get certificates with a binding's key">
                   <Workflow className="size-3.5" />
                 </button>
-                <button className={ghost} onClick={() => (setSigning(null), setAcme(null), setTending(null), setViewing((v) => (v === c.id ? null : c.id)))} aria-expanded={viewing === c.id} aria-label={`Certificates ${c.name} signed`} title="What it signed that hasn't expired; revoke one">
+                <button className={ghost} onClick={() => (setSigning(null), setViewing(null), setTending(null), setAcme(null), setEst((a) => (a === c.id ? null : c.id)))} aria-expanded={est === c.id} aria-label={`EST on ${c.name}`} title="EST: routers, Wi-Fi clients, IoT devices and printers enrol with a binding's username and password">
+                  <Router className="size-3.5" />
+                </button>
+                <button className={ghost} onClick={() => (setSigning(null), setAcme(null), setEst(null), setTending(null), setViewing((v) => (v === c.id ? null : c.id)))} aria-expanded={viewing === c.id} aria-label={`Certificates ${c.name} signed`} title="What it signed that hasn't expired; revoke one">
                   <ListChecks className="size-3.5" />
                 </button>
-                <button className={ghost} onClick={() => (setViewing(null), setAcme(null), setTending(null), setSigning((s) => (s === c.id ? null : c.id)))} aria-expanded={signing === c.id} aria-label={`Sign a CSR with ${c.name}`} title="Sign a CSR: the device or mesh keeps its private key">
+                <button className={ghost} onClick={() => (setViewing(null), setAcme(null), setEst(null), setTending(null), setSigning((s) => (s === c.id ? null : c.id)))} aria-expanded={signing === c.id} aria-label={`Sign a CSR with ${c.name}`} title="Sign a CSR: the device or mesh keeps its private key">
                   <FileSignature className="size-3.5" />
                 </button>
                 <button className={ghost} onClick={() => copy(c)} aria-label={`Copy ${c.name}'s certificate`} title="Copy the CA's certificate (PEM) for clients to trust">
@@ -161,6 +165,7 @@ export function Cas() {
                 {signing === c.id && <SignCsr ca={c} />}
                 {viewing === c.id && <Certificates ca={c} />}
                 {acme === c.id && <Acme ca={c} />}
+                {est === c.id && <Est ca={c} />}
                 {tending === c.id && (c.status === "pending" ? <InstallChain ca={c} onDone={() => (setTending(null), list.reload())} /> : <RenewRoot ca={c} onDone={() => (setTending(null), list.reload())} />)}
               </div>
             ))}
@@ -414,7 +419,7 @@ function Certificates({ ca }: { ca: Ca }) {
           {list.data.map((x) => (
             <div key={x.serial} className="flex flex-wrap items-center gap-x-3 gap-y-0.5 px-2.5 py-1.5 text-[11.5px]">
               <span className="font-mono text-fg">{x.names.join(", ")}</span>
-              <span className="rounded border border-line-2 px-1 text-[10.5px] text-subtle">{x.source === "csr" ? "CSR" : x.source === "acme" ? "ACME" : "link"}</span>
+              <span className="rounded border border-line-2 px-1 text-[10.5px] text-subtle">{x.source === "csr" ? "CSR" : x.source === "acme" ? "ACME" : x.source === "est" ? "EST" : "link"}</span>
               <span className="font-mono text-[10.5px] text-subtle" title={x.serial}>
                 {x.serial.slice(0, 12)}…
               </span>
@@ -546,7 +551,7 @@ function Acme({ ca }: { ca: Ca }) {
           {made ? (
             <NewKey made={made} ca={ca} onDone={() => setMade(null)} />
           ) : adding ? (
-            <NewBinding ca={ca} onMade={(k) => (setAdding(false), setMade(k), settings.reload())} onCancel={() => setAdding(false)} />
+            <NewBinding ca={ca} onMade={(k) => (setAdding(false), setMade(k as NewAcmeKey), settings.reload())} onCancel={() => setAdding(false)} />
           ) : (
             <button className={button} onClick={() => setAdding(true)}>
               <Plus className="size-3.5" /> New binding
@@ -593,21 +598,125 @@ function Acme({ ca }: { ca: Ca }) {
   );
 }
 
-/** A new binding: a label, the names it's for (empty: the CA's) and how long it lasts. */
-function NewBinding({ ca, onMade, onCancel }: { ca: Ca; onMade: (k: NewAcmeKey) => void; onCancel: () => void }) {
+/**
+ * EST on a CA (docs/secrets.md, "EST"): its base URLs and enrolment bindings, each a username and
+ * password shown once, revoked here.
+ */
+function Est({ ca }: { ca: Ca }) {
+  const { api } = useSecrets();
+  const settings = useLoad(() => api.caEst(ca.id), [api, ca.id]);
+  const [error, setError] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [made, setMade] = useState<NewEstKey | null>(null);
+  const [confirm, setConfirm] = useState<string | null>(null);
+  const s = settings.data;
+  const revoke = (b: EstBinding) =>
+    api.revokeEstBinding(ca.id, b.id).then(
+      () => (setConfirm(null), settings.reload()),
+      (e) => (setConfirm(null), setError(errorText(e))),
+    );
+  const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+  return (
+    <div className="rise basis-full space-y-2 pt-1">
+      <ErrorNote error={error ?? settings.error} onDismiss={error ? () => setError(null) : undefined} />
+      {s && (
+        <>
+          {[
+            ["EST base", s.base],
+            ["RFC 7030", s.well_known],
+          ].map(([what, url]) => (
+            <div key={what} className="flex items-center gap-2 text-[11.5px]">
+              <span className="w-16 shrink-0 text-subtle">{what}</span>
+              <span className="min-w-0 truncate font-mono text-fg">{url}</span>
+              <CopyButton text={url} label={`Copy the ${what} URL`} />
+            </div>
+          ))}
+          {made ? (
+            <div className="space-y-2 rounded-lg border border-line-2 p-2.5 text-[11.5px]">
+              <p className="text-muted">Copy the password now: it isn&apos;t shown again. Devices send both with HTTP Basic.</p>
+              {[
+                ["Username", made.username],
+                ["Password", made.password],
+              ].map(([what, value]) => (
+                <div key={what} className="flex items-center gap-2">
+                  <span className="w-16 text-subtle">{what}</span>
+                  <span className="min-w-0 truncate font-mono text-fg">{value}</span>
+                  <CopyButton text={value} label={`Copy the ${what.toLowerCase()}`} />
+                </div>
+              ))}
+              <p className="text-subtle">
+                curl: <span className="font-mono">--user {made.username}:&lt;password&gt; -H &apos;Content-Type: application/pkcs10&apos; --data-binary @req.b64 {made.base}/simpleenroll</span>
+              </p>
+              <button className={ghost} onClick={() => setMade(null)}>
+                Done
+              </button>
+            </div>
+          ) : adding ? (
+            <NewBinding ca={ca} est onMade={(k) => (setAdding(false), setMade(k as NewEstKey), settings.reload())} onCancel={() => setAdding(false)} />
+          ) : (
+            <button className={button} onClick={() => setAdding(true)}>
+              <Plus className="size-3.5" /> New binding
+            </button>
+          )}
+          {s.bindings.length > 0 && (
+            <div className="divide-y divide-line rounded-lg border border-line">
+              {s.bindings.map((b) => (
+                <div key={b.id} className="flex flex-wrap items-center gap-x-3 gap-y-0.5 px-2.5 py-1.5 text-[11.5px]">
+                  <span className="font-mono text-fg">{b.id}</span>
+                  {b.label && <span className="text-muted">{b.label}</span>}
+                  <span className="min-w-0 truncate font-mono text-[11px] text-subtle">{b.names ? b.names.join(", ") : "the CA's names"}</span>
+                  <span className="font-mono text-subtle">
+                    {b.uses}
+                    {b.max_uses !== null && `/${b.max_uses}`} enrolled
+                  </span>
+                  {b.revoked_at ? (
+                    <span className="ml-auto text-danger">revoked {day(b.revoked_at)}</span>
+                  ) : (
+                    <>
+                      <span className="ml-auto text-subtle">{b.expires_at ? `until ${day(b.expires_at)}` : `made ${ago(b.created_at)}`}</span>
+                      {confirm === b.id ? (
+                        <span className="flex gap-1">
+                          <button className={dangerButton} onClick={() => void revoke(b)}>
+                            Revoke
+                          </button>
+                          <button className={ghost} onClick={() => setConfirm(null)}>
+                            Keep
+                          </button>
+                        </span>
+                      ) : (
+                        <button className={`${ghost} h-6`} onClick={() => setConfirm(b.id)} title="Its next request is refused">
+                          Revoke
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+/** A new ACME or EST binding: a label, the names it's for (empty: the CA's), how long it lasts and (EST) how many enrolments it makes. */
+function NewBinding({ ca, est, onMade, onCancel }: { ca: Ca; est?: boolean; onMade: (k: NewAcmeKey | NewEstKey) => void; onCancel: () => void }) {
   const { api } = useSecrets();
   const [label, setLabel] = useState("");
   const [names, setNames] = useState("");
   const [days, setDays] = useState("");
+  const [uses, setUses] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const list = names.split(",").map((n) => n.trim().toLowerCase()).filter(Boolean);
-  const ok = list.every((n) => DOMAIN.test(n) || /^[0-9a-f.:]+$/.test(n)) && (days === "" || (Number(days) >= 1 && Number(days) <= 3650));
+  const ok = list.every((n) => DOMAIN.test(n) || /^[0-9a-f.:]+$/.test(n)) && (days === "" || (Number(days) >= 1 && Number(days) <= 3650)) && (uses === "" || (Number(uses) >= 1 && Number(uses) <= 100000));
   const make = async () => {
     setBusy(true);
     setError(null);
     try {
-      onMade(await api.addAcmeBinding(ca.id, { label: label.trim() || undefined, names: list.length ? list : undefined, days: days ? Number(days) : undefined }));
+      const b = { label: label.trim() || undefined, names: list.length ? list : undefined, days: days ? Number(days) : undefined };
+      onMade(await (est ? api.addEstBinding(ca.id, { ...b, max_uses: uses ? Number(uses) : undefined }) : api.addAcmeBinding(ca.id, b)));
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -625,7 +734,7 @@ function NewBinding({ ca, onMade, onCancel }: { ca: Ca; onMade: (k: NewAcmeKey) 
       <ErrorNote error={error} onDismiss={() => setError(null)} className="basis-full" />
       <label className="w-36">
         <span className="mb-1 block text-[11px] font-medium text-subtle">Label</span>
-        <input autoFocus value={label} onChange={(e) => setLabel(e.target.value)} placeholder="cluster-a" className={`${field} text-[12px]`} />
+        <input autoFocus value={label} onChange={(e) => setLabel(e.target.value)} placeholder={est ? "floor-3" : "cluster-a"} className={`${field} text-[12px]`} />
       </label>
       <label className="min-w-48 flex-1">
         <span className="mb-1 block text-[11px] font-medium text-subtle">Names (comma-separated; empty: {ca.domains.join(", ")})</span>
@@ -635,6 +744,12 @@ function NewBinding({ ca, onMade, onCancel }: { ca: Ca; onMade: (k: NewAcmeKey) 
         <span className="mb-1 block text-[11px] font-medium text-subtle">Days</span>
         <input value={days} onChange={(e) => setDays(e.target.value.replace(/\D/g, ""))} placeholder="no end" inputMode="numeric" className={`${field} font-mono text-[12px]`} />
       </label>
+      {est && (
+        <label className="w-24">
+          <span className="mb-1 block text-[11px] font-medium text-subtle">Enrolments</span>
+          <input value={uses} onChange={(e) => setUses(e.target.value.replace(/\D/g, ""))} placeholder="no cap" inputMode="numeric" className={`${field} font-mono text-[12px]`} />
+        </label>
+      )}
       <button type="submit" className={primary} disabled={!ok || busy}>
         {busy ? "Making it…" : "Make binding"}
       </button>

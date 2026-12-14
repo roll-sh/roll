@@ -2177,6 +2177,9 @@ static ROWS: &[Row] = &[
     row("PATCH", "/v1/secrets/projects/{project}/cas/{id}/acme", "secrets", ADMIN, one(&["project"], "project")),
     row("POST", "/v1/secrets/projects/{project}/cas/{id}/acme/eab", "secrets", ADMIN, one(&["project"], "project")).reveals(&["hmac_key"]),
     row("DELETE", "/v1/secrets/projects/{project}/cas/{id}/acme/eab/{eab}", "secrets", ADMIN, one(&["project"], "project")),
+    row("GET", "/v1/secrets/projects/{project}/cas/{id}/est", "secrets", R, one(&["project"], "project")),
+    row("POST", "/v1/secrets/projects/{project}/cas/{id}/est/bindings", "secrets", ADMIN, one(&["project"], "project")).reveals(&["password"]),
+    row("DELETE", "/v1/secrets/projects/{project}/cas/{id}/est/bindings/{binding}", "secrets", ADMIN, one(&["project"], "project")),
     row("GET", "/v1/secrets/projects/{project}/ssh-cas", "secrets", R, one(&["project"], "project")),
     row("POST", "/v1/secrets/projects/{project}/ssh-cas", "secrets", ADMIN, one(&["project"], "project")),
     row("POST", "/v1/secrets/projects/{project}/ssh-cas/{id}/sign-host", "secrets", ADMIN, one(&["project"], "project")),
@@ -2470,6 +2473,11 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/apps/services/{id}/environments/{env}/", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
     // A person's deploy past a freeze (`X-Roll-Override: 1`) is admin; otherwise as any deploy.
     row("POST", "/v1/apps/services/{id}/environments/{env}/deploys", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override").writes_too(WritesToo::ServiceFolder),
+    // A push login for the service's own package in roll's registry (`roll deploy --local-image`):
+    // five minutes, pushing there only, then deployed as an image; whoever may deploy there may
+    // send the image it runs, so it's the deploy's action. The token is a credential shown in the
+    // clear: redacted without reveal (the CLI then uploads the archive).
+    row("POST", "/v1/apps/services/{id}/environments/{env}/registry-login", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).reveals(&["password"]),
     row("POST", "/v1/apps/services/{id}/environments/{env}/redeploy", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override").writes_too(WritesToo::ServiceFolder),
     row("POST", "/v1/apps/services/{id}/environments/{env}/promote", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")).admin_if("x-roll-override"),
     // "Why did it fail?": reads a deploy's logs and keeps the repo owner's model's answer (metered
@@ -3394,6 +3402,7 @@ mod tests {
         ("PUT", "/v1/code/agents/{owner}/automations/{id}", "webhook_secret", None),
         ("POST", "/v1/code/agents/{owner}/automations/{id}/webhook/secret", "secret", None),
         ("POST", "/v1/apps/services/{id}/environments/{env}/hook", "path", None),
+        ("POST", "/v1/apps/services/{id}/environments/{env}/registry-login", "password", None),
         ("POST", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}/links", "path", None),
         ("POST", "/v1/previews/projects/{project}/hooks", "path", None),
         ("POST", "/v1/secrets/projects/{project}/gateways", "token", None),

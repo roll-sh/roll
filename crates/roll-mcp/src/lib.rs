@@ -2023,7 +2023,16 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, v
         let set = ctx.m.sets.iter().find(|s| s.tools().iter().any(|t| t["name"] == name))?;
         let headers = forward_headers(&ctx.headers, &args);
         ctx.sent();
-        (set.call(ctx.m.api.clone(), headers, ext, name.to_string(), args.clone()).await, "tool".to_string())
+        let mut result = set.call(ctx.m.api.clone(), headers, ext, name.to_string(), args.clone()).await;
+        // A bot's transcript is data (`tools::CODE_TRANSCRIPTS`): fenced as roll's own data tools' are.
+        if tools::answers_data(name) && result["isError"] != true {
+            for c in result["content"].as_array_mut().into_iter().flatten().filter(|c| c["type"] == "text") {
+                if let Some(t) = c["text"].as_str() {
+                    c["text"] = json!(text::fence(name, t));
+                }
+            }
+        }
+        (result, "tool".to_string())
     };
     // Step-up (SEP-835): an OAuth connection's refusal names the rule it needs as a scope the
     // consent screen proposes (never grants by itself), in-band for every client and as the HTTP
@@ -2161,8 +2170,9 @@ async fn mark_flow(ctx: &Ctx, name: &str, result: &Value, outside: &[&str], from
         return;
     }
     let s = &result["structuredContent"];
-    // Customer data is anyone's text (a row a stranger stored), and lockdown doesn't withhold it.
-    let data = matches!(from, AnswerFrom::Roll(t) if tools::answers_data(t.name));
+    // Customer data is anyone's text (a row a stranger stored, what a bot's turn read), and lockdown
+    // doesn't withhold it.
+    let data = !matches!(from, AnswerFrom::Upstream(_)) && tools::answers_data(name);
     let untrusted = data
         || (!ctx.lockdown
             && match from {

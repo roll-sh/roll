@@ -616,6 +616,8 @@ export interface Comment {
   acks: { bot: string; handle: string; session: string; turn: string; at: number }[];
   created_at: number;
   edited_at: number | null;
+  /** Reads and a post's answer: its author couldn't push to the repo when they wrote it, or can't now. */
+  outside?: boolean;
 }
 export interface Acceptance {
   id: string;

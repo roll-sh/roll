@@ -44,8 +44,9 @@ pub enum Subject {
     /// A roll code owner token (`rlc_…`): the owner's id and name, and the token's name
     /// (`agent:<name>` for an agent's).
     OwnerToken { owner_id: String, owner: String, token: String },
-    /// roll apps pulling for a service (`apps:<svc_…>`).
-    App { service: String },
+    /// roll apps for a service: pulling (`apps:<svc_…>`), or pushing the image `roll deploy
+    /// --local-image` sends to the service's own package (`apps-push:<svc_…>`, `push`).
+    App { service: String, push: bool },
     Anonymous,
 }
 
@@ -68,7 +69,7 @@ impl Identity {
 pub struct Caller {
     pub subject: Subject,
     pub grant: Option<roll_auth::Grant>,
-    /// `grant:<tok_…>`, `code:<own_…>:<hash>`, `admin:<hex>`, `apps:<svc_…>`; `None`: nobody's
+    /// `grant:<tok_…>`, `code:<own_…>:<hash>`, `admin:<hex>`, `apps:<svc_…>`, `apps-push:<svc_…>`; `None`: nobody's
     /// (anonymous) or a session (sessions never mint registry tokens).
     pub handle: Option<String>,
     /// roll's own pulls (roll apps'): not egress.
