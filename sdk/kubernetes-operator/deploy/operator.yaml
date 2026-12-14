@@ -82,7 +82,7 @@ spec:
       securityContext: { runAsNonRoot: true, seccompProfile: { type: RuntimeDefault } }
       containers:
         - name: operator
-          image: ghcr.io/roll-sh/roll-secrets-operator:latest
+          image: ghcr.io/roll-sh/roll-secrets-operator:0.1.0
           env:
             - { name: ROLL_API_URL, value: "https://api.roll.example" }
             # An in-cluster rolld over plain http:// (not loopback) is refused unless you allow it:

@@ -549,6 +549,16 @@ pub trait PreviewShares: Send + Sync {
     async fn notes(&self, service: &str, env: &str, token: &str, path: &str) -> Vec<Note>;
 }
 
+/// Whether whoever made a saved query's link (`crate::template_saved`) may still make it: asked on
+/// every read of the link, never cached, so a revoked token, a person who can't sign in any more,
+/// or rules that no longer give `admin` on the service end every link they made at once (as roll
+/// secrets' `maker_reaches`). rolld answers it through roll-access's evaluator, as it would the
+/// maker's own request to list the query's links; roll apps never reads a scope itself.
+#[async_trait]
+pub trait LinkMakers: Send + Sync {
+    async fn reaches(&self, maker: &Acting, service: &str, env: &str, saved: &str) -> bool;
+}
+
 /// A live share link.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Share {

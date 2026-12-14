@@ -55,6 +55,19 @@ const MAX_THREAD_FILE: u64 = 4 << 20;
 /// (`Config::merge_base_walk`).
 pub const MAX_MERGE_BASE_WALK: usize = 5000;
 
+/// The most commits [`crate::Code::meet`] reads in all (both sides) before it says [`MergeBase::TooFar`].
+pub const MAX_MEET_VISITS: usize = 200_000;
+
+impl From<&code_store::Meeting> for MergeBase {
+    fn from(m: &code_store::Meeting) -> Self {
+        match (m.too_far, m.base) {
+            (true, _) => MergeBase::TooFar,
+            (false, Some(id)) => MergeBase::At(id),
+            (false, None) => MergeBase::Unrelated,
+        }
+    }
+}
+
 /// Where a change's head left the default branch ([`crate::Code::merge_base_of`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MergeBase {
@@ -503,31 +516,20 @@ impl Code {
     /// `Config::merge_base_walk` of the branch's own commits ([`MergeBase::TooFar`] past that).
     pub fn merge_base_of(&self, r: &RepoRow, head: &ChangesetId) -> Result<MergeBase> {
         let Some(main) = self.head(r)? else { return Ok(MergeBase::Unrelated) };
-        // Every path back from `head`, stopping at the first commit on each that the default
-        // branch has: those are the candidates, the rest are the branch's own.
-        // Only the branch's own count towards the walk; the candidates are at most their parents.
-        let (mut queue, mut seen, mut bases, mut own) = (std::collections::VecDeque::from([*head]), std::collections::HashSet::new(), Vec::<(u64, ChangesetId)>::new(), 0);
-        while let Some(id) = queue.pop_front() {
-            if !seen.insert(id) {
-                continue;
-            }
-            let Some(meta) = self.store.meta(&r.id, &id)? else { continue };
-            if self.store.is_ancestor(&r.id, &id, &main)? {
-                bases.push((meta.generation, id));
-                continue;
-            }
-            own += 1;
-            if own > self.config.merge_base_walk {
-                return Ok(MergeBase::TooFar);
-            }
-            queue.extend(meta.cs.parents.iter().copied());
-        }
-        // The best is the newest: a commit's descendants all have higher generations, so no other
-        // candidate comes after it (ties, a criss-cross, take the smaller id, to be stable).
-        Ok(match bases.into_iter().max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1))) {
-            Some((_, id)) => MergeBase::At(id),
-            None => MergeBase::Unrelated,
-        })
+        self.merge_base_with(r, &main, head)
+    }
+
+    /// Where `head` left `main` (any revision; [`Code::merge_base_of`] takes the default branch's
+    /// head), walking at most `Config::merge_base_walk` of `head`'s own commits.
+    pub fn merge_base_with(&self, r: &RepoRow, main: &ChangesetId, head: &ChangesetId) -> Result<MergeBase> {
+        Ok(MergeBase::from(&self.meet(r, main, head)?))
+    }
+
+    /// The walk behind [`Code::merge_base_with`]: both histories at once, in generation order
+    /// ([`code_store::Store::meet`]), reading each commit once. `head`'s own commits count
+    /// towards `Config::merge_base_walk`, and everything it reads towards [`MAX_MEET_VISITS`].
+    pub fn meet(&self, r: &RepoRow, main: &ChangesetId, head: &ChangesetId) -> Result<code_store::Meeting> {
+        Ok(self.store.meet(&r.id, main, head, self.config.merge_base_walk, MAX_MEET_VISITS)?)
     }
 
     /// [`merge_base_of`](Self::merge_base_of)'s id, for callers that only need one: `None` with no

@@ -333,6 +333,12 @@ async fn writes_binary_content_deletes_and_blob_caching() {
     let etag = r.headers()["etag"].to_str().unwrap().to_string();
     assert_eq!(etag.len(), 40);
     assert_eq!(axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap().to_vec(), png);
+    // A HEAD says what the file is without its bytes: its size, its type, its changeset.
+    let r = a.send(Request::head(format!("{p}/blob/main/logo.png")).body(Body::empty()).unwrap()).await;
+    assert_eq!((r.status(), r.headers()["content-length"].to_str().unwrap()), (StatusCode::OK, png.len().to_string().as_str()));
+    assert_eq!((r.headers()["content-type"].to_str().unwrap(), r.headers()["x-roll-changeset"].to_str().unwrap()), ("image/png", cs_id.as_str()));
+    assert!(axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap().is_empty());
+    assert_eq!(a.send(Request::head(format!("{p}/blob/main/nope.txt")).body(Body::empty()).unwrap()).await.status(), StatusCode::NOT_FOUND);
     let r = a.send(Request::get(format!("{p}/blob/{cs_id}/logo.png")).body(Body::empty()).unwrap()).await;
     assert_eq!(r.headers()["cache-control"], "public, max-age=31536000, immutable", "a full changeset id never moves");
     assert_eq!(r.headers()["etag"].to_str().unwrap(), etag);
@@ -377,6 +383,13 @@ async fn paths_are_capped() {
     assert_eq!(v["truncated"], false, "exactly the cap isn't truncated");
     let (s, _) = a.req("GET", "/v1/code/repos/acme/fits/paths/nope", None, None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+    // A folder too big to look up its entries' last changes says so, rather than leaving them blank.
+    let wide = (0..201).map(|i| (format!("w/f{i}.txt"), json!({ "content": "x" }))).collect::<serde_json::Map<_, _>>();
+    a.ok("POST", "/v1/code/repos/acme/fits/land", Some(json!({ "message": "wide", "files": wide }))).await;
+    let v = a.ok("GET", "/v1/code/repos/acme/fits/tree/main/w", None).await;
+    assert_eq!((v["entries"][0]["last_change"].clone(), v["last_change_limit"].clone()), (json!(null), json!("entries")));
+    let v = a.ok("GET", "/v1/code/repos/acme/fits/tree/main/d0", None).await;
+    assert_eq!(v["last_change_limit"], json!(null), "every entry found");
 }
 
 #[tokio::test]

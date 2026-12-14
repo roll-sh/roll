@@ -4,9 +4,9 @@
 //! refused request never falls back.
 //!
 //! The file is JSON: `{v, project, environment, path, fetched_at, salt, nonce, ct}`. The key is
-//! HKDF-SHA256 of `ROLL_FALLBACK_KEY` (a workload identity's tokens change at every login) or of
-//! the token, with the file's own salt and info `roll-fallback-v1`; AES-256-GCM seals the values
-//! with everything else in the file as associated data, so none of it can be swapped or edited.
+//! HKDF-SHA256 of the secret [`keys`] picks, with the file's own salt and info `roll-fallback-v1`;
+//! AES-256-GCM seals the values with everything else in the file as associated data, so none of it
+//! can be swapped or edited.
 
 use roll_crypto::aead::Aes256Gcm;
 use anyhow::{Context, bail};
@@ -18,7 +18,7 @@ use std::path::Path;
 const INFO: &[u8] = b"roll-fallback-v1";
 
 /// What a file is for: which values, fetched when.
-#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct Header {
     pub v: u8,
     /// The project as `roll run` was asked for it (`-p`, or empty for the token's own): a file kept
@@ -40,19 +40,40 @@ struct File {
     ct: String,
 }
 
-/// The secret the file's key comes from: `ROLL_FALLBACK_KEY`, else the token in use.
-pub fn secret(token: Option<&str>) -> anyhow::Result<String> {
-    match std::env::var("ROLL_FALLBACK_KEY").ok().filter(|k| !k.trim().is_empty()) {
-        // A file can be copied and tried offline: no key a person would choose.
-        Some(k) if k.trim().chars().count() < 32 => bail!("ROLL_FALLBACK_KEY is at least 32 characters (openssl rand -base64 32)"),
-        Some(k) => Ok(k),
-        None => token.map(str::to_string).context("--fallback needs ROLL_TOKEN or ROLL_FALLBACK_KEY (a workload identity's tokens change at every login)"),
+/// A secret a file's key comes from. Never printed: its `Debug` says nothing.
+pub struct Key(zeroize::Zeroizing<String>);
+
+impl std::fmt::Debug for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Key(..)")
     }
 }
 
-fn cipher(secret: &str, salt: &[u8]) -> Aes256Gcm {
+impl Key {
+    pub fn new(secret: impl Into<String>) -> Key {
+        Key(zeroize::Zeroizing::new(secret.into()))
+    }
+}
+
+/// The secrets a file's key may come from, the one to write with first: `ROLL_FALLBACK_KEY`; else,
+/// with `roll login`'s credential for `api`, the login's own fallback secret (kept with it, so a
+/// login that can't be refreshed in an outage still opens the file), then its access token (what a
+/// file written before that opens with); else the token in use (`ROLL_TOKEN`).
+pub fn keys(api: &str, token: Option<&str>) -> anyhow::Result<Vec<Key>> {
+    match std::env::var("ROLL_FALLBACK_KEY").ok().filter(|k| !k.trim().is_empty()) {
+        // A file can be copied and tried offline: no key a person would choose.
+        Some(k) if k.trim().chars().count() < 32 => bail!("ROLL_FALLBACK_KEY is at least 32 characters (openssl rand -base64 32)"),
+        Some(k) => Ok(vec![Key::new(k)]),
+        None => match crate::login::fallback_secret(api) {
+            Some(login) => Ok(std::iter::once(login.map(Key::new)?).chain(token.map(Key::new)).collect()),
+            None => Ok(vec![Key::new(token.context("--fallback needs ROLL_TOKEN, a `roll login`, or ROLL_FALLBACK_KEY (a workload identity's tokens change at every login)")?)]),
+        },
+    }
+}
+
+fn cipher(secret: &Key, salt: &[u8]) -> Aes256Gcm {
     let mut key = zeroize::Zeroizing::new([0u8; 32]);
-    roll_crypto::kdf::hkdf_sha256(Some(salt), secret.as_bytes(), INFO, key.as_mut());
+    roll_crypto::kdf::hkdf_sha256(Some(salt), secret.0.as_bytes(), INFO, key.as_mut());
     Aes256Gcm::new(&key)
 }
 
@@ -65,7 +86,7 @@ fn b64() -> base64::engine::GeneralPurpose {
 }
 
 /// Write `values` for `header` to `file`: a new file beside it, 0600 (owner-only on Windows), renamed over the old one.
-pub fn write(file: &Path, secret: &str, header: Header, values: &Map<String, Value>) -> anyhow::Result<()> {
+pub fn write(file: &Path, secret: &Key, header: Header, values: &Map<String, Value>) -> anyhow::Result<()> {
     let mut salt = [0u8; 16];
     roll_crypto::random(&mut salt);
     let plain = zeroize::Zeroizing::new(serde_json::to_vec(values)?);
@@ -93,9 +114,9 @@ pub fn header(file: &Path) -> anyhow::Result<Header> {
     Ok(f.header)
 }
 
-/// The values in `file`, if it is for `want` (but its time) and opens with `secret`, and isn't
+/// The values in `file`, if it is for `want` (but its time) and opens with one of `keys`, and isn't
 /// older than `max_age_ms` at `now` (Unix ms).
-pub fn read(file: &Path, secret: &str, want: &Header, now: i64, max_age_ms: i64) -> anyhow::Result<(Map<String, Value>, Header)> {
+pub fn read(file: &Path, keys: &[Key], want: &Header, now: i64, max_age_ms: i64) -> anyhow::Result<(Map<String, Value>, Header)> {
     let f: File = serde_json::from_slice(&std::fs::read(file).with_context(|| format!("reading {}", file.display()))?).context("the fallback file isn't one")?;
     let h = &f.header;
     if h.v != 1 || (h.asked.as_str(), h.project.as_str(), h.environment.as_str(), h.path.as_str()) != (want.asked.as_str(), want.project.as_str(), want.environment.as_str(), want.path.as_str()) {
@@ -107,7 +128,7 @@ pub fn read(file: &Path, secret: &str, want: &Header, now: i64, max_age_ms: i64)
     let unb64 = |s: &str| b64().decode(s).context("the fallback file is damaged");
     let (salt, nonce, ct) = (unb64(&f.salt)?, unb64(&f.nonce)?, unb64(&f.ct)?);
     let Ok(nonce) = <[u8; roll_crypto::aead::NONCE]>::try_from(nonce.as_slice()) else { bail!("the fallback file is damaged") };
-    let plain = cipher(secret, &salt).open_with_nonce(&nonce, &aad(h), &ct).ok_or_else(|| anyhow::anyhow!("{} doesn't open with this token (or ROLL_FALLBACK_KEY), or was changed", file.display()))?;
+    let plain = keys.iter().find_map(|k| cipher(k, &salt).open_with_nonce(&nonce, &aad(h), &ct)).ok_or_else(|| anyhow::anyhow!("{} doesn't open with this credential (or ROLL_FALLBACK_KEY), or was changed", file.display()))?;
     let values: Map<String, Value> = serde_json::from_slice(&plain).context("the fallback file is damaged")?;
     Ok((values, f.header))
 }
@@ -139,7 +160,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("prod.fallback");
         let values: Map<String, Value> = serde_json::from_str(r#"{"DB_URL":"postgres://db/shop"}"#).unwrap();
-        write(&file, "rlt_token", header(1_000), &values).unwrap();
+        let (token, other) = (Key::new("rlt_token"), Key::new("rlt_other"));
+        write(&file, &token, header(1_000), &values).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -147,16 +169,19 @@ mod tests {
         }
         assert!(!std::fs::read_to_string(&file).unwrap().contains("postgres://"), "values are sealed");
         let day = 86_400_000;
-        let (got, h) = read(&file, "rlt_token", &header(0), 1_000 + 60_000, day).unwrap();
-        assert_eq!((got, h.fetched_at), (values, 1_000));
-        assert!(read(&file, "rlt_other", &header(0), 2_000, day).is_err(), "another token");
-        assert!(read(&file, "rlt_token", &Header { environment: "staging".into(), ..header(0) }, 2_000, day).is_err(), "another environment");
-        assert!(read(&file, "rlt_token", &Header { asked: "billing".into(), ..header(0) }, 2_000, day).is_err(), "another project asked for");
-        assert!(read(&file, "rlt_token", &header(0), 1_000 + 2 * day, day).is_err(), "too old");
+        let (got, h) = read(&file, std::slice::from_ref(&token), &header(0), 1_000 + 60_000, day).unwrap();
+        assert_eq!((got, h.fetched_at), (values.clone(), 1_000));
+        assert!(read(&file, std::slice::from_ref(&other), &header(0), 2_000, day).is_err(), "another token");
+        // A file written with an older key opens while that key is still offered after the new one.
+        assert_eq!(read(&file, &[Key::new("rlt_new"), Key::new("rlt_token")], &header(0), 2_000, day).unwrap().0, values);
+        assert!(read(&file, std::slice::from_ref(&token), &Header { environment: "staging".into(), ..header(0) }, 2_000, day).is_err(), "another environment");
+        assert!(read(&file, std::slice::from_ref(&token), &Header { asked: "billing".into(), ..header(0) }, 2_000, day).is_err(), "another project asked for");
+        assert!(read(&file, std::slice::from_ref(&token), &header(0), 1_000 + 2 * day, day).is_err(), "too old");
+        assert_eq!(format!("{token:?}"), "Key(..)");
         // Its header can't be edited to look fresher: it's bound to the values.
         let edited = std::fs::read_to_string(&file).unwrap().replace("\"fetched_at\":1000", "\"fetched_at\":2000");
         std::fs::write(&file, edited).unwrap();
-        assert!(read(&file, "rlt_token", &header(0), 3_000, day).is_err(), "edited");
+        assert!(read(&file, &[token], &header(0), 3_000, day).is_err(), "edited");
         assert_eq!(duration_ms("72h").unwrap(), 72 * 3_600_000);
         assert!(duration_ms("soon").is_err());
     }

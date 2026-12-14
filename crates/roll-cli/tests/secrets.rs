@@ -86,6 +86,8 @@ async fn gate(axum::extract::State(tokens): axum::extract::State<Tokens>, mut re
 /// how long each takes to answer (ms), and whether they fail (503) for now.
 #[derive(Default)]
 struct Polls {
+    /// Every request fails (503): roll is down.
+    down: std::sync::atomic::AtomicBool,
     failing: std::sync::atomic::AtomicBool,
     asked: std::sync::atomic::AtomicUsize,
     reads: std::sync::atomic::AtomicUsize,
@@ -113,6 +115,9 @@ fn now_ms() -> i64 {
 async fn flaky_digest(axum::extract::State(p): axum::extract::State<Arc<Polls>>, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     use axum::response::IntoResponse;
     use std::sync::atomic::Ordering;
+    if p.down.load(Ordering::SeqCst) {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     if req.uri().path().ends_with("/digest") {
         p.asked.fetch_add(1, Ordering::SeqCst);
         if p.failing.load(Ordering::SeqCst) {
@@ -1216,8 +1221,8 @@ async fn a_pre_receive_hook_refuses_a_push_adding_a_production_value_with_a_scan
     assert!(!leaked.to_string().contains(value) && !leaked.to_string().contains(&managed), "never a value: {leaked}");
 }
 
-/// `roll secrets agent` on port 0 for `shop`'s production, with `env` set (its login): its address
-/// once it listens, and what it has logged so far.
+/// `roll secrets agent` on port 0 for `shop`'s production, with `env` set (its login) and `more`
+/// flags: its address once it listens, and what it has logged so far.
 struct LocalAgent {
     url: String,
     token: String,
@@ -1225,11 +1230,12 @@ struct LocalAgent {
     _child: tokio::process::Child,
 }
 
-async fn local_agent(s: &Server, env: &[(&str, &str)]) -> LocalAgent {
+async fn local_agent(s: &Server, env: &[(&str, &str)], more: &[&str]) -> LocalAgent {
     use tokio::io::AsyncBufReadExt;
     let token_file = s._dir.path().join("run").join("agent-token");
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_roll"))
         .args(["secrets", "-p", "shop", "-e", "production", "agent", "--port", "0", "--ttl", "1h", "--token-file", token_file.to_str().unwrap()])
+        .args(more)
         .env("ROLL_API_URL", &s.api)
         .env_remove("ROLL_TOKEN")
         .env_remove("ROLL_PROJECT")
@@ -1281,7 +1287,7 @@ async fn the_local_agent_answers_only_requests_that_carry_its_token() {
     use std::sync::atomic::Ordering;
     let s = start().await;
     ok(&s.api, &[], &["secrets", "-p", "shop", "-e", "production", "set", "GREETING=fake-hello", "PORT=5432"], None).await;
-    let a = local_agent(&s, &[]).await;
+    let a = local_agent(&s, &[], &[]).await;
     let http = reqwest::Client::new();
     for token in [None, Some("fake-wrong-token")] {
         let mut req = http.get(format!("{}/secrets/GREETING", a.url));
@@ -1332,7 +1338,7 @@ async fn a_revoked_logins_local_agent_answers_a_refusal_within_one_poll() {
     let at = ["secrets", "-p", "shop", "-e", "production"];
     ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake-one"]].concat(), None).await;
     let token = ok(&s.api, &[], &["secrets", "-p", "shop", "tokens", "create", "agent", "--for-env", "production"], None).await.trim().to_string();
-    let a = local_agent(&s, &[("ROLL_TOKEN", &token)]).await;
+    let a = local_agent(&s, &[("ROLL_TOKEN", &token)], &[]).await;
     let http = reqwest::Client::new();
     let read = || async {
         let r = http.get(format!("{}/secrets/GREETING", a.url)).header("X-Roll-Token", &a.token).send().await.unwrap();
@@ -1351,6 +1357,138 @@ async fn a_revoked_logins_local_agent_answers_a_refusal_within_one_poll() {
     let (status, body) = read().await;
     assert_eq!(status, 403, "{body}");
     assert!(body.contains("refused the agent's login") && !body.contains("fake-"), "{body}");
+}
+
+/// `--write` (the Kubernetes injector's file for an app that reads only a file): the agent's
+/// folder is in the file (0600) before the agent listens, `--health` (the sidecar's exec probe)
+/// says it's ready, a change rewrites the file whole, and roll's refusal removes it. No value is
+/// logged.
+#[tokio::test]
+async fn the_local_agent_writes_its_folder_to_a_file_and_removes_it_when_roll_refuses() {
+    let s = start().await;
+    let at = ["secrets", "-p", "shop", "-e", "production"];
+    ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake-hello", "QUOTE=fake it's"]].concat(), None).await;
+    let token = ok(&s.api, &[], &["secrets", "-p", "shop", "tokens", "create", "agent", "--for-env", "production"], None).await.trim().to_string();
+    let file = s._dir.path().join("run").join("values.env");
+    let a = local_agent(&s, &[("ROLL_TOKEN", &token)], &["--write", file.to_str().unwrap()]).await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "GREETING=fake-hello\nQUOTE=\"fake it's\"\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let port = a.url.rsplit(':').next().unwrap().to_string();
+    // The probe never logs in: an identity it can't log in with doesn't matter.
+    let probe_env = [("ROLL_IDENTITY", "idn_fakeprobe"), ("ROLL_OIDC_TOKEN_FILE", "/nonexistent/fake-token")];
+    ok(&s.api, &probe_env, &["secrets", "agent", "--health", "--port", &port], None).await;
+    ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake-two"]].concat(), None).await;
+    let started = std::time::Instant::now();
+    while !std::fs::read_to_string(&file).unwrap_or_default().contains("GREETING=fake-two") {
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "the file wasn't written again: {}", a.log.lock().unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(s.tokens.lock().unwrap().remove(&token).is_some());
+    ok(&s.api, &[], &[&at[..], &["set", "OTHER=fake-three"]].concat(), None).await;
+    let started = std::time::Instant::now();
+    while file.exists() {
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "the file outlived roll's refusal: {}", a.log.lock().unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_ne!(roll(&s.api, &probe_env, &["secrets", "agent", "--health", "--port", &port], None).await.code, Some(0), "not ready once the file is gone");
+    assert!(!a.log.lock().unwrap().contains("fake-"), "never a value: {}", a.log.lock().unwrap());
+}
+
+/// A local agent started with `--fallback` keeps answering through an outage: from memory while
+/// it runs, then, restarted while roll is still down, from its file (encrypted, 0600); once roll
+/// is back it follows the folder again and a change reaches it.
+#[tokio::test]
+async fn the_local_agent_answers_through_an_outage_from_memory_then_from_its_fallback() {
+    use std::sync::atomic::Ordering;
+    let s = start().await;
+    let at = ["secrets", "-p", "shop", "-e", "production"];
+    ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake-hello"]].concat(), None).await;
+    let token = ok(&s.api, &[], &["secrets", "-p", "shop", "tokens", "create", "agent", "--for-env", "production"], None).await.trim().to_string();
+    let file = s._dir.path().join("agent.fallback");
+    let env = [("ROLL_TOKEN", token.as_str())];
+    let flags = ["--fallback", file.to_str().unwrap()];
+    let http = reqwest::Client::new();
+    let read = |a: &LocalAgent| {
+        let req = http.get(format!("{}/secrets/GREETING", a.url)).header("X-Roll-Token", &a.token);
+        async move {
+            let r = req.send().await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        }
+    };
+    let a = local_agent(&s, &env, &flags).await;
+    assert_eq!(read(&a).await, (200, "fake-hello".to_string()));
+    let kept = std::fs::read_to_string(&file).unwrap();
+    assert!(!kept.contains("fake-hello"), "kept encrypted");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    s.polls.down.store(true, Ordering::SeqCst);
+    assert_eq!(read(&a).await, (200, "fake-hello".to_string()), "from memory");
+    drop(a);
+    let b = local_agent(&s, &env, &flags).await;
+    assert_eq!(read(&b).await, (200, "fake-hello".to_string()), "from the file: {}", b.log.lock().unwrap());
+    assert!(b.log.lock().unwrap().contains("answering from"), "it says so: {}", b.log.lock().unwrap());
+    s.polls.down.store(false, Ordering::SeqCst);
+    ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake-two"]].concat(), None).await;
+    let started = std::time::Instant::now();
+    while read(&b).await.1 != "fake-two" {
+        assert!(started.elapsed() < std::time::Duration::from_secs(30), "the agent didn't read roll again: {}", b.log.lock().unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(!b.log.lock().unwrap().contains("fake-"), "never a value: {}", b.log.lock().unwrap());
+}
+
+/// `roll run --fallback` under `roll login`'s credential keys the file with a secret kept in the
+/// login, not its hour-long access token: when the token has ended and roll is down (so it can't be
+/// refreshed), the run still starts from the file. `roll secrets setup --fallback` remembers the
+/// fallback for a directory, and `--no-fallback` skips it for one run.
+#[tokio::test]
+async fn a_logins_fallback_outlives_its_access_token_and_setup_remembers_it() {
+    use std::sync::atomic::Ordering;
+    let s = start().await;
+    ok(&s.api, &[], &["secrets", "-p", "shop", "-e", "production", "set", "HOST=db.internal"], None).await;
+    let home = tempfile::tempdir().unwrap();
+    let (app, cfg) = (home.path().join("app"), home.path().join("config"));
+    std::fs::create_dir_all(&app).unwrap();
+    let (app, cfg) = (app.to_str().unwrap(), cfg.to_str().unwrap());
+    let here = [("XDG_CONFIG_HOME", cfg), ("ROLL_TEST_CWD", app)];
+    ok(&s.api, &here, &["secrets", "setup", "-p", "shop", "-e", "production", "--fallback"], None).await;
+    // `roll login`'s credential, as it keeps it (its access token one roll knows, ending in an hour).
+    let token = ok(&s.api, &[], &["secrets", "-p", "shop", "tokens", "create", "laptop", "--for-env", "production"], None).await.trim().to_string();
+    let logins = home.path().join("config/roll/logins.json");
+    let login = |expires_at: i64, fallback_key: Option<&serde_json::Value>| {
+        let mut l = serde_json::json!({ "client_id": "roll-cli", "grant_id": "tok_laptop", "access_token": token, "refresh_token": "fake-refresh", "expires_at": expires_at,
+            "token_endpoint": format!("{}/v1/access/oauth/token", s.api), "revocation_endpoint": format!("{}/v1/access/oauth/revoke", s.api), "used_at": now_ms() });
+        if let Some(k) = fallback_key {
+            l["fallback_key"] = k.clone();
+        }
+        std::fs::write(&logins, serde_json::json!({ s.api.clone(): l }).to_string()).unwrap();
+    };
+    login(now_ms() + 3_600_000, None);
+    let echo = ["run", "--no-mask", "--", "sh", "-c", "echo $HOST"];
+    assert_eq!(ok(&s.api, &here, &echo, None).await.trim(), "db.internal");
+    let files: Vec<_> = std::fs::read_dir(home.path().join("config/roll/fallback")).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(!std::fs::read_to_string(&files[0]).unwrap().contains("db.internal"), "kept encrypted");
+    // Made the first time a fallback needed it (this login is from before), kept with the login.
+    let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&logins).unwrap()).unwrap();
+    let key = kept[&s.api]["fallback_key"].clone();
+    assert!(key.as_str().is_some_and(|k| k.len() >= 40), "{kept}");
+
+    // The access token has ended, and roll is down: no refresh, yet the run starts from the file.
+    login(now_ms() - 1_000, Some(&key));
+    s.polls.down.store(true, Ordering::SeqCst);
+    let o = roll(&s.api, &here, &echo, None).await;
+    assert_eq!((o.code, o.stdout.trim()), (Some(0), "db.internal"), "{}", o.stderr);
+    assert!(o.stderr.contains("starting from") && !o.stderr.contains(key.as_str().unwrap()), "{}", o.stderr);
+    let skipped = roll(&s.api, &here, &["run", "--no-fallback", "--", "true"], None).await;
+    assert_ne!(skipped.code, Some(0), "--no-fallback: {}", skipped.stderr);
 }
 
 /// A token whose rule reaches only some keys watches those alone: `roll run --watch` restarts
@@ -1474,7 +1612,7 @@ async fn the_local_agent_on_a_gce_vm_logs_in_with_the_metadata_servers_identity_
     assert_eq!(made.code, Some(0), "{}", made.stderr);
     let id = made.stdout.trim().to_string();
     let (host, asked) = fake_gce(key).await;
-    let a = local_agent(&s, &[("ROLL_IDENTITY", &id), ("ROLL_IDENTITY_KIND", "gcp"), ("GCE_METADATA_HOST", &host)]).await;
+    let a = local_agent(&s, &[("ROLL_IDENTITY", &id), ("ROLL_IDENTITY_KIND", "gcp"), ("GCE_METADATA_HOST", &host)], &[]).await;
     let res = reqwest::Client::new().get(format!("{}/secrets/GREETING", a.url)).header("X-Roll-Token", &a.token).send().await.unwrap();
     assert_eq!(res.status(), 200);
     assert_eq!(res.text().await.unwrap(), "fake-hello");

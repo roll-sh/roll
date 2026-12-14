@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "roll-secrets-injector.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "roll-secrets-injector.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "roll-secrets-injector.labels" . | nindent 4 }}
+  ports:
+    - { name: https, port: 443, targetPort: https }

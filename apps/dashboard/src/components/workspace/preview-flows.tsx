@@ -1,6 +1,6 @@
 import { Download, Upload } from "lucide-react";
 import { lazy, Suspense, useEffect, useState } from "react";
-import { type EngineMissed, type FlowAssertion, type FlowEngine, type FlowStep, type PreviewFlow, type PreviewSettings, inEngine, MISSED_WHY, previewsApi } from "@/lib/previews-api";
+import { type CoverageOff, type EngineMissed, type FlowAssertion, type FlowEngine, type FlowStep, type PreviewFlow, type PreviewSettings, inEngine, MISSED_WHY, previewsApi } from "@/lib/previews-api";
 import { flowSignIn, flowSpec, specFileName } from "@/lib/flow-playwright";
 import { confirmAction } from "../confirm-dialog";
 import { enterSubmits } from "../ui";
@@ -480,7 +480,17 @@ export interface FlowResultLine {
   kept_from?: string | null;
   /** Why: nothing its run starts from changed, or its code isn't in the change (none of the files the push touches is one its run's flows ran on main). */
   kept_why?: "unchanged" | "not_its_code" | null;
+  /** Replayed at this head where its code might have been left out: main's replay kept no coverage of it, because of its workers. */
+  replayed_why?: CoverageOff | null;
 }
+
+/** What each of {@link CoverageOff} says after "replayed: ". */
+const COVERAGE_OFF: Record<CoverageOff, string> = {
+  worker_ended: "a worker ended before roll could take its coverage",
+  worker_not_attached: "a worker ran before roll could attach to it",
+  worker_unmapped: "a worker's script has no source map roll could read",
+  too_many_worker_scripts: "workers ran more scripts than roll follows",
+};
 
 /**
  * Each flow's result at a change's head (docs/previews.md, "Flows"): passed; failed at a step,
@@ -491,7 +501,7 @@ export interface FlowResultLine {
  * Nothing when every flow passed at this head.
  */
 export function FlowResults({ flows, branch, missed = [] }: { flows: FlowResultLine[]; branch: string; missed?: EngineMissed[] }) {
-  if (flows.every((f) => f.state === "passed" && !f.kept_from && !f.quarantined) && missed.length === 0) return null;
+  if (flows.every((f) => f.state === "passed" && !f.kept_from && !f.quarantined && !f.replayed_why) && missed.length === 0) return null;
   return (
     <ul aria-label="Flows" className="mt-1 space-y-0.5 text-[11.5px]">
       {missed.map((m) => (
@@ -519,6 +529,12 @@ export function FlowResults({ flows, branch, missed = [] }: { flows: FlowResultL
             <span className="text-subtle">
               {" "}
               at {f.kept_from.slice(0, 7)}, not replayed since: {f.kept_why === "not_its_code" ? `its code isn't in this change (none of the files it touches is one its flows ran on ${branch})` : "nothing its run starts from changed"}
+            </span>
+          )}
+          {f.replayed_why && (
+            <span className="text-subtle">
+              {" "}
+              (replayed: {COVERAGE_OFF[f.replayed_why]}, so {branch}'s replay of it kept no coverage)
             </span>
           )}
           {f.quarantined && (

@@ -748,8 +748,8 @@ fn every_tool() -> Vec<Value> {
         tool(
             "compare",
             "Compare revisions",
-            "Changesets and file diffs between two revisions.",
-            json!({ "repo": repo, "base": s("Base revision"), "head": s("Head revision") }),
+            "What head did since it left base: head's changesets and its files against where the two split (base...head, as git diff and GitHub take it); with two_dot, base's files against head's (base..head).",
+            json!({ "repo": repo, "base": s("Base revision"), "head": s("Head revision"), "two_dot": boolean("Diff base's files against head's (base..head) instead of from where head left base") }),
             &["repo", "base", "head"],
             true,
         ),
@@ -1951,7 +1951,8 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
         "compare" => {
             let base = c.repo(args)?;
             let (a, b) = (str_arg(args, "base").ok_or_else(|| fail("base is required"))?, str_arg(args, "head").ok_or_else(|| fail("head is required"))?);
-            pass(c.get(&format!("{base}/compare/{}...{}", seg(a), seg(b))).await)
+            let dots = if args.get("two_dot").and_then(Value::as_bool) == Some(true) { ".." } else { "..." };
+            pass(c.get(&format!("{base}/compare/{}{dots}{}", seg(a), seg(b))).await)
         }
         "create_change" => {
             let base = c.repo(args)?;

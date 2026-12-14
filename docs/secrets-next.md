@@ -4,6 +4,23 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-13 19:00 CET.** The eighty-first review is done: a product review against Doppler, Infisical, Vault, AWS Secrets Manager, 1Password, GitHub environments, Vercel and Railway. Its bug and its two first-run gaps are fixed, and both fixes are landing. roll search's credentials took `roll_crypto::random` (#2654), so nothing is left outside the module from the 80th's list. Since #2642:
+- #2667, the 81st's bug: once `roll login` had run, `--fallback` sealed its file under the access token, and a refresh then left the file unopenable, so the fallback was gone when an outage came.
+  - A login keeps a fallback key of its own (32 random bytes, in the 0600 `logins.json`). Files are keyed by `ROLL_FALLBACK_KEY`, else the login's key, else the token.
+  - `roll secrets setup --fallback` remembers the file, and `roll run --no-fallback` skips it for one run.
+  - `roll secrets agent --fallback FILE` answers through an outage from memory, then from its file after a restart.
+- #2668, the 81st's first-run gaps: `rolld --eval DIR` replaces the five-line local trial. It makes the directory with its own key and token, runs roll secrets and access on loopback alone, and prints the `export` line. The guide's start names roll.sh (by invite) beside running one's own.
+
+In flight: step-up reauthentication for sensitive reveals (the 81st's next gap; Vault's control groups and 1Password's re-prompt are the comparison).
+
+Ranked next:
+1. Land step-up reauthentication.
+2. A Kubernetes injector: a mutating webhook that adds the agent beside a pod, as Vault Agent Injector and Infisical's do. The operator and the CSI provider cover synced Secrets and mounted files, but not a sidecar that renews leases and keeps values out of etcd. Size M–L.
+3. EST (RFC 7030) for the private CA, so devices and routers enrol without the CLI. Size M; CMPv2 only if someone asks.
+4. Done: "Key rotation" closed out. roll-access reseals (#2678), the edge's ACME account key does (#2576) and previews' does (#2590), so once every product says "all" the previous key goes.
+5. Multi-region: a read replica per region with writes to one home, as Doppler and AWS Secrets Manager replicate. Size L; design first.
+6. The eighty-second review (cold, read only): #2667, #2668 and step-up read together.
+
 **State, 2026-12-13 13:00 CET.** The eightieth review is done (#2582 and #2604 read together), and every finding from it is fixed on main (#2640). Next item 4 is done (#2609). Roll search's reseal (#2583) and roll previews' (#2590) have landed on the heartbeat. Since #2605:
 - #2609: health reports `ca_key_unopened` when a CA's older key doesn't open. It names the key and says to renew the CA with a new key (#2575 kept such a CA signing, but only logged it).
 - #2640, the 80th's fixes:

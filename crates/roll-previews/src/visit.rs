@@ -465,7 +465,7 @@ mod tests {
         let ask_in = |preview: &str, who: Option<&str>, to: &str| {
             let mut req = Request::post(format!("/v1/previews/{preview}/visit")).body(axum::body::Body::from(serde_json::json!({ "to": to }).to_string())).unwrap();
             if let Some(user) = who {
-                req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.trim_start_matches("usr_").into(), admin: false, code_owner: None, session: "ses_1".into() });
+                req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.trim_start_matches("usr_").into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
             }
             send(req)
         };
@@ -578,7 +578,7 @@ mod tests {
         // else's among them.
         let attach = |who: &str, through: &str| {
             let mut req = Request::post(format!("/v1/previews/{id}/notes/rev_1/requests")).header(header::CONTENT_TYPE, "application/json").body(axum::body::Body::from(serde_json::json!({ "through": through }).to_string())).unwrap();
-            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
             // As rolld's gate sends it: roll-access decided this route by their role.
             req.extensions_mut().insert(session_grant(who));
             send(req)
@@ -815,7 +815,7 @@ mod tests {
         // the window asks (a reload, a sign-in on the way); Bob, who has no part in it, nothing.
         let read_as = |preview: &str, token: &str, who: &str| {
             let mut req = Request::get(format!("/v1/previews/{preview}/drafts/{token}")).body(axum::body::Body::empty()).unwrap();
-            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
             send(req)
         };
         for _ in 0..2 {
@@ -832,7 +832,7 @@ mod tests {
         // Posted, the note it became (Ada's `rev_1`) claims it: its author's only, a token once.
         let claim = |preview: &str, who: &str, token: &str| {
             let mut req = Request::post(format!("/v1/previews/{preview}/notes/rev_1/draft")).header(header::CONTENT_TYPE, "application/json").body(axum::body::Body::from(serde_json::json!({ "draft": token }).to_string())).unwrap();
-            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
             send(req)
         };
         assert!(matches!(engine.attach_draft(&id, "rev_1", &token, Some(&["bob".to_string()])).await, Err(crate::Error::Forbidden(_))), "someone else's note");
@@ -867,7 +867,7 @@ mod tests {
     /// A request to previews' API as a person signed in to roll (`ada`, whose project it is, or
     /// `bob`, who has no part in it).
     fn as_person(mut req: Request<axum::body::Body>, who: &str) -> Request<axum::body::Body> {
-        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
+        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
         req
     }
 
@@ -1652,13 +1652,13 @@ mod tests {
         // Ada's note (`rev_1`) takes it: its author only, a token once.
         let attach = |preview: &str, who: &str, token: &str| {
             let mut req = Request::post(format!("/v1/previews/{preview}/notes/rev_1/recording")).header(header::CONTENT_TYPE, "application/json").body(axum::body::Body::from(serde_json::json!({ "recording": token }).to_string())).unwrap();
-            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
             send(req)
         };
         // As a person signed in to roll: Ada, whose project it is, or Bob, who has no part in it.
         let read_as = |preview: &str, note: &str, who: &str| {
             let mut req = Request::get(format!("/v1/previews/{preview}/notes/{note}/recording")).body(axum::body::Body::empty()).unwrap();
-            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
             send(req)
         };
         let read = |preview: &str, note: &str| read_as(preview, note, "ada");
@@ -1816,7 +1816,7 @@ mod tests {
             }
         };
         let as_who = |mut req: Request<axum::body::Body>, who: &str| {
-            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
             req
         };
         // The page, with its font, a picture past the old 256 KiB and one past the cap; the
@@ -1943,7 +1943,7 @@ mod tests {
             }
         };
         let as_ada = |mut req: Request<axum::body::Body>| {
-            req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, session: "ses_1".into() });
+            req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
             req
         };
         // The hero shown at 640×480 and at 320×240: its largest; the wide one in a box past
@@ -2036,7 +2036,7 @@ mod tests {
             }
         };
         let as_ada = |mut req: Request<axum::body::Body>| {
-            req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, session: "ses_1".into() });
+            req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
             req
         };
         let faces = format!(
@@ -2211,6 +2211,58 @@ mod tests {
         assert_eq!(store.replay_asset(&id, &again, "f0").unwrap(), store.replay_asset(&id, &tokens[0], "f0").unwrap());
     }
 
+    /// Another site's font whose fetch failed for a reason not its own (the site down, a
+    /// timeout) is fetched again by a recording once a while has passed; one whose site answered
+    /// something that isn't a font is never asked again in that preview.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_font_fetch_is_tried_again_later_and_a_font_that_isnt_one_never_is() {
+        let Pair { _dir, store, engine, app, id, .. } = pair();
+        let _ = store.sealer.set(Arc::new(Hex));
+        /// The site: down the first time it's asked for `down.woff2`, then up; `page.woff2` a page.
+        #[derive(Default)]
+        struct Flaky(parking_lot::Mutex<Vec<String>>);
+        impl roll_oidc::Fetch for Flaky {
+            fn get(&self, url: &str, _limit: usize) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+                let mut asked = self.0.lock();
+                asked.push(url.to_string());
+                match url {
+                    "https://fonts.example/down.woff2" if asked.iter().filter(|u| *u == url).count() == 1 => Err("503 Service Unavailable".into()),
+                    "https://fonts.example/down.woff2" => Ok(woff2(8 << 10)),
+                    _ => Ok(b"<html>not a font</html>".to_vec()),
+                }
+            }
+        }
+        let sites = Arc::new(Flaky::default());
+        let _ = engine.outside.set(sites.clone());
+        let fonts = serde_json::json!([{ "i": 1, "p": 0, "n": "html" }, { "i": 2, "p": 1, "n": "head" }, { "i": 3, "p": 2, "n": "style" }, { "i": 4, "p": 3,
+            "x": "@font-face{font-family:D;src:url(\"https://fonts.example/down.woff2\")}@font-face{font-family:P;src:url(\"https://fonts.example/page.woff2\")}" }]);
+        // Waits until a recording has settled both fonts: the page's kept out, the other kept or out.
+        let skipped = |token: String| {
+            let (store, id) = (store.clone(), id.clone());
+            async move {
+                for _ in 0..200 {
+                    let settled = |slot: &str| store.replay_asset_skip(&id, &token, slot).unwrap().is_some() || store.replay_asset(&id, &token, slot).unwrap().is_some();
+                    if store.replay_asset_skip(&id, &token, "f1").unwrap().is_some() && settled("f0") {
+                        return token;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                panic!("neither font was settled");
+            }
+        };
+        let first = skipped(keep_recording(&app, &store, &id, fonts.clone()).await).await;
+        assert!(store.replay_asset(&id, &first, "f0").unwrap().is_none(), "the site was down");
+        // Soon after: neither is asked again.
+        let soon = skipped(keep_recording(&app, &store, &id, fonts.clone()).await).await;
+        assert!(store.replay_asset(&id, &soon, "f0").unwrap().is_none());
+        assert_eq!(sites.0.lock().len(), 2, "{:?}", sites.0.lock());
+        // A while later: the one that failed is fetched again and kept; the page never is.
+        engine.age_failures();
+        let later = skipped(keep_recording(&app, &store, &id, fonts).await).await;
+        kept_at(&store, &id, std::slice::from_ref(&later), "f0").await;
+        assert_eq!(*sites.0.lock(), ["https://fonts.example/down.woff2", "https://fonts.example/page.woff2", "https://fonts.example/down.woff2"]);
+    }
+
     /// A private preview's session replay shows its page's own pictures (its host answers the
     /// player's frame nothing): roll lists the ones it shows when it keeps it, and serves each to
     /// whoever reads the note, read through roll's own way in. Only those: never one a masked
@@ -2256,7 +2308,7 @@ mod tests {
             }
         };
         let as_who = |mut req: Request<axum::body::Body>, who: &str| {
-            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, session: "ses_1".into() });
+            req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
             req
         };
         // What the page showed: a picture by a relative URL, one picked from a `srcset` by its

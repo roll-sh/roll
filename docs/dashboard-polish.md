@@ -1847,7 +1847,7 @@ the MCP tools, the live inbox, the inbox scan and the tag picker. Fixed here:
 - A release of a tag behind main from the form was refused (it sent the default branch as where
   to make it), fixed in #2648 before it landed.
 
-## A file sent again after its answer was lost (#2661)
+## A file sent again after its answer was lost (#UPLOAD_KEY)
 
 The clients send a whole file again when roll didn't answer, or answered 504; when the first try
 had been stored, the second got 409 `asset_exists`: `create` stopped at a draft with a misleading
@@ -1857,15 +1857,169 @@ error, and the dashboard said the upload failed.
   with the same key answers the file it stored. The dashboard and `roll code release` both send one.
   (Parts were safe to send again already: a part sent again replaces itself.)
 
+## The seventeenth review: browsing code (#2665)
+
+A read-only review of browsing a repo against GitHub's: the repo page, the tree, a file, a
+selection and its permalink, blame, a file's history, branches, a changeset and code search.
+Paths with spaces, `#`, `%`, unicode and branches with `/` round-trip; raw, download, copy path,
+the outline and tags in the picker are there. Fixed here:
+
+- A line selection followed you to the next file: the page is kept across paths and read the
+  address once. `b.ts` came up with `a.ts`'s lines picked, and its permalink carried them. Each
+  file's lines are its own now.
+- A README's links took you to a changeset (`/blob/cs_…/…`) instead of the branch you were on,
+  and every click after stayed on that snapshot. They stay on the branch now.
+- A README's link to a folder (`examples/`) was a 404, as was any `/blob/` address of a folder;
+  a `/tree/` address of a file was too. Each goes to the right page now.
+- A README link written encoded (`my%20file.md`) was encoded again (`my%2520file.md`): a 404.
+- The file tree and `t` never saw a landing until a full reload (they kept what they read per
+  branch name). They read at the changeset the page read, so the next page shows the new files.
+- `/` searched the default branch from any branch; it searches the branch you're on.
+- A file's history rows opened only the whole changeset; each opens the file as it was there too.
+- The repo page loaded the owner's whole repository list (and what it pulls in) to draw one topic
+  pill: 632 KiB, 586 now (its budget 590).
+
+## The tag picker leaves out released tags (#2663)
+
+The tag field offered every tag, including those with a release already; picking one was a 409
+`release_exists` on save. It now leaves out the tags of the newest hundred releases.
+
+## Opening a file asks what it is first (#2670)
+
+Opening a file downloaded all of it before deciding how to show it: a 1 GB binary on a public repo
+was a gigabyte through the dashboard's server for each anonymous view (in the browser for a private
+one), and an image was fetched twice (once to decide, once to show).
+
+- `HEAD /blob/{rev}/{path}` answers a file's size, type and changeset from its tree entry, reading
+  no bytes. The file page asks it first: an image shows from its raw address and a file over the
+  2 MB it shows is only said to be large, neither downloaded; only a file it will show is read.
+
+## Two revisions compared (#2675)
+
+The API had a compare (`/compare/base...head`) and nothing showed it: there was no way to see what
+a branch would bring before opening a change, as GitHub's Compare page shows.
+
+- `/$owner/$repo/compare/<base>...<head>` (a splat: branch names hold `/`): a base and a head
+  picked from the repo's branches and tags (or any changeset), a swap, head's changesets since base
+  and their files in the diff viewer. A side that isn't a revision says so instead of a 404, and so
+  does a head with nothing base lacks. The branches page has a Compare link on each other branch.
+- The API compared base's tree with head's (two-dot): on a branch whose base moved on since, every
+  change base made since came back as the branch removing it. It now diffs from the merge base (as
+  `git diff base...head` and GitHub do) and names it (`merge_base`); with no common history it's
+  base's tree, said on the page.
+
+## Blame goes back, and has an address (#2676)
+
+Blame named who last changed each line and stopped there: a line touched by a reformat couldn't be
+followed to the change before it, and blame couldn't be linked to or survive a reload.
+
+- Each run in the gutter has a link to the file's blame just before its changeset (its first
+  parent, from the API's new `before`; none where the changeset added the file, so it never leads
+  to a missing file).
+- Blame is in the address (`?blame=1`, GitHub's blame page): a link or a reload opens it on, and
+  switching it (button or `b`) updates the address in place, keeping the selected lines.
+
+## Going to a line (#2677)
+
+A file couldn't be opened at a line short of scrolling to it, and the finder took no line: a stack
+trace's `src/app.ts:120` meant finding the file, then scrolling.
+
+- `l` on a file opens a small Go to line box in its toolbar: `120` or `120-140` selects those lines
+  (in the address, as a click does), scrolls to them and moves the keyboard to the first.
+- The finder (`t`, ⌘K) takes `path:120` (or `:120-140`) as editors do: it matches the path and opens
+  the file at that line, a markdown file in its code view where lines are. The `?` sheet lists `l`.
+
+## A file's line numbers are one tab stop (#2680)
+
+Every line number was a tab stop: reaching the toolbar's far side, or the selection's bar (which
+came after the table), meant tabbing through 3,000 numbers on a long file.
+
+- The numbers are one roving tab stop: the selection's first line, else where the arrows last
+  were. ↑ ↓, Page Up/Down, Home and End move along them, shift with ↑ ↓ extends the selection,
+  Enter selects; `?` lists them.
+- The selection's bar (Copy lines, Copy permalink, Clear) stays at the window's foot but comes
+  right after the toolbar for Tab.
+
+## Compare, bounded (#2684)
+
+The eighteenth review (of #2675-#2677) found the compare page's API doing quadratic work for anyone:
+where two revisions meet was found by an ancestry walk per commit of head's own (each walking base's
+history since), inline on the request, for any pair a reader of a public repo typed; and the switch
+to three dots had taken the interdiff (two dots) from MCP's `compare` and review apps.
+
+- Where two histories meet is now one walk down both at once in generation order (git's
+  `paint_down_to_common`, `Store::meet`): each commit read once, at most 5,000 of head's own and
+  200,000 in all, off the async runtime. Reviews, the secrets check and the compare all use it.
+- `base..head` is the interdiff again (base's tree against head's), and MCP's `compare` takes
+  `two_dot`. The answer says why there's no merge base (`merge_base_missing`: no shared history, or
+  too far apart to find), caps its files at 1,000 (`files_total`, `files_truncated`) and says when
+  its changesets are cut at 250.
+- The page says which of those it is ("too far from main to find where they split", "N more
+  changed files not shown", "250+"), takes `/compare/feature` as feature against the default
+  branch, says an ambiguous prefix in place, and offers the other way round when head has nothing.
+  A tag on the branches page links what landed since it (its full name where a branch shares it).
+
+## Browsing, the eighteenth review's fixes (#2687)
+
+- `?blame=1` opens a file in its code view, where blame is: a shared link to a markdown file's blame
+  and "Blame before" on one opened the preview, which has none. "Blame before" keeps the reader's
+  place (`#L` of the run) and isn't followed by crawlers.
+- The finder's `path:40` onto the file already open selects line 40: the selection follows the
+  router's address, not only a load or a typed hash (the router's hash is ahead of
+  `window.location` when it moves). A line past the end is the last line.
+- `b` and `y` with lines selected no longer scroll back to them.
+- The finder takes what people paste: `path:12:5` (the column dropped), `path:12:` (grep -n),
+  `path#L12-L20`.
+- Escape from Go to line gives the keyboard back to where it was.
+
+## A compare says how far behind, and leads on (#2689)
+
+- The compare API counts base's changesets head lacks (`behind`, from the same walk: no extra
+  reads), and the page says so ("main has 3 changesets it doesn't").
+- A Diff link gives the whole compare as one unified diff (the API's `?format=diff`), and a
+  branch with an open change links to it (pushing a branch opens one).
+
+## A release links what changed since the one before (#2691)
+
+- Each published release links "Changes since v1.2": a compare from the release made before it
+  (the next card on the list; a release's own page asks for it after it shows). Three dots, so a
+  release on a maintenance branch shows what it did since it left, not the main line's work.
+
+## A long file draws only what's near the screen (#2692)
+
+A file showed every row it had (up to 50,000), and each selection step went over all of them.
+
+- Past 2,000 lines, a file's rows go in blocks of 64 and only the blocks near the screen hold
+  their rows (the diff's window, `useRowWindow`): a 20,000-line file is about 200 rows in the page.
+  The blocks holding the selection and the keyboard's line are always drawn, so a deep link
+  (`#L15000`), Go to line, End and the arrows reach lines far down; scrolling and focus wait for
+  the line's block.
+
+## A folder says why a last change is missing; Go to line has a button (#2694)
+
+- A folder of more than 200 entries showed no last changes, and entries changed before the
+  newest 5,000 changesets showed none, both without a word. The tree answer says which
+  (`last_change_limit`: `entries` or `history`), and a line under the listing says it.
+- Go to line has a button in the file's toolbar (`#`, "Go to line (l)"): a phone has no `l`.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The sixteenth review's rest**, most harmful first:
-   - Generated notes saved as a release's body lose their outside mark: `list_releases` returns
-     them as a writer's text.
-   - The tag picker offers tags that have a release already (picking one is a 409 on save).
-2. **The twelfth review's rest**, most harmful first:
+1. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
+   harmful first:
+   - Blame's way back ends at a rename (`before` is null where the file had another name) and leads
+     to a "binary" page when the older file was.
+   - Compare: the list is first-parent only (a merge of 40 reads as one); the branches page has no ahead and behind (a
+     walk per branch: wants a cached count).
+2. **The seventeenth review's rest**, most harmful first:
+   - A long file (windowed past 2,000 lines) can't be searched with the browser's find past what's
+     drawn: a find of its own, as the diff has.
+   - Raw and Download are plain links: a private repo read with a token can't follow them.
+   - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
+   - No definitions or references (the index has them; no route shows them), CODEOWNERS isn't
+     shown on a file, and renames show as a delete and an add.
+3. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
@@ -1878,7 +2032,9 @@ Ranked by what a person notices first. The top item is in progress.
 4. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-5. Left as they are, with the reasons: a published release's watchers are told inside the
+5. Left as they are, with the reasons: generated notes saved as a release's body keep no outside
+   mark (`list_releases` returns them as a writer's text: a writer chose to publish them, as on
+   GitHub); a published release's watchers are told inside the
    publishing write (at most 1,000 rows, each a select and an upsert: bounded, and the rows can't
    miss the release); a release published, made a draft and published again tells its watchers
    again (its rows went when it became a draft); secrets' Base UI (155 KiB of its 1,090: its menus, toggle

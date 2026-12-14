@@ -10,10 +10,18 @@
 //! itself before it ends and after a 401 (`Relogin`). What a preview's or sandbox's identity may
 //! read is roll's to decide: the agent asks for nothing more.
 //!
+//! With `--write FILE` (opt-in) it writes its own folder to a file, dotenv or JSON, for an app
+//! that reads only a file (as Vault Agent's templates are mostly used), and writes it again when
+//! the folder's digest moves; a Kubernetes injector's sidecar puts it in a memory volume.
+//!
+//! With `--fallback FILE` (opt-in) it also keeps each folder's last good read in `FILE`, encrypted
+//! as `roll run --fallback` keeps its (`crate::fallback`), and answers from it when roll can't be
+//! reached, started in an outage too. A folder roll refuses leaves the file at once.
+//!
 //! A value never goes in a log, an error or a `Debug`: the agent logs request lines (no query
 //! string), folders, keys, lease ids and roll's error messages.
 
-use super::{At, Source, enc, locate, now_ms};
+use super::{At, Source, enc, locate, no_answer, now_ms};
 use crate::Api;
 use anyhow::Context;
 use axum::extract::{Path, Query, Request, State};
@@ -54,6 +62,32 @@ pub struct LocalAgent {
     /// How many folders are kept; past it, the one read longest ago goes. 0: no cap.
     #[arg(long, env = "ROLL_CACHE_SIZE", default_value_t = 1000)]
     cache_size: usize,
+    /// Also keep every folder's last good read in this file, encrypted as `roll run --fallback`
+    /// keeps its (with the token or login, or ROLL_FALLBACK_KEY), and answer from it while roll
+    /// can't be reached, even started then (never when roll refuses). Off by default: a file on
+    /// disk outlives a revocation until roll is reached again.
+    #[arg(long, env = "ROLL_AGENT_FALLBACK", value_name = "FILE", conflicts_with = "install_service")]
+    pub fallback: Option<std::path::PathBuf>,
+    /// How old a folder in the fallback may be and still be answered: 72h, 30m, 7d.
+    #[arg(long, default_value = "7d")]
+    fallback_max_age: String,
+    /// Also write the agent's own folder (`-e`, `--path`) to this file whole, for an app that reads
+    /// only a file, and write it again (a new file renamed over it, 0600) each time the folder
+    /// changes. Only a read in which every key resolves is written; roll's refusal removes the
+    /// file. Put it in memory (a Kubernetes `emptyDir` with `medium: Memory`, a tmpfs): it holds the
+    /// values in the clear.
+    #[arg(long, env = "ROLL_AGENT_WRITE", value_name = "FILE", conflicts_with = "install_service")]
+    write: Option<std::path::PathBuf>,
+    /// `--write`'s format: dotenv (quoted as every `.env` roll writes; names that steer programs,
+    /// `NODE_OPTIONS`, `LD_PRELOAD`…, are left out) or json. Default: json for a `.json` file,
+    /// else dotenv.
+    #[arg(long, value_enum, requires = "write")]
+    write_format: Option<super::mount::Format>,
+    /// Ask the agent running on `--port` whether it's ready (its `/health`) and exit 0 when it
+    /// answers 200, else 1: an exec probe, such as a Kubernetes sidecar's startup probe (the
+    /// kubelet's own probes can't reach the pod's 127.0.0.1). It never logs in; nothing else runs.
+    #[arg(long, conflicts_with_all = ["install_service", "uninstall_service"])]
+    pub health: bool,
     /// Windows: install the agent as a service that starts with the machine, with these flags, as
     /// its own account (`NT SERVICE\<name>`), logged in with this command's `ROLL_TOKEN` or
     /// `ROLL_IDENTITY`, its files under `%ProgramData%\roll\agent`. Run it as an administrator.
@@ -82,8 +116,14 @@ const HEADER: &str = "x-roll-token";
 pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// After a failed poll or read, or a server that doesn't hold a long poll: the wait before the next.
 const RETRY: Duration = Duration::from_secs(5);
+/// With `--fallback`, how long a read waits on roll before the file answers: within
+/// [`READ_TIMEOUT`], so a hung roll still gets the app an answer.
+const FALLBACK_WAIT: Duration = Duration::from_secs(10);
 
 pub async fn run(api: &Api, args: &super::AtArgs, a: LocalAgent) -> anyhow::Result<()> {
+    if a.health {
+        return probe(a.port).await;
+    }
     if a.install_service || a.uninstall_service || a.windows_service.is_some() {
         return service(api, args, a).await;
     }
@@ -125,6 +165,16 @@ async fn service(api: &Api, args: &super::AtArgs, a: LocalAgent) -> anyhow::Resu
     })
 }
 
+/// `--health`: the agent on `port` answers `/health` with a 200 (needs no token, no login here).
+async fn probe(port: u16) -> anyhow::Result<()> {
+    let http = crate::http().timeout(Duration::from_secs(5)).build()?;
+    let res = http.get(format!("http://127.0.0.1:{port}/health")).send().await.with_context(|| format!("no agent answers on 127.0.0.1:{port}"))?;
+    let status = res.status();
+    let body: Value = res.json().await.unwrap_or_default();
+    anyhow::ensure!(status.is_success(), "the agent on 127.0.0.1:{port} isn't ready: {} ({status})", body["error"].as_str().unwrap_or("no reason given"));
+    Ok(())
+}
+
 #[cfg(not(windows))]
 async fn service(_: &Api, _: &super::AtArgs, _: LocalAgent) -> anyhow::Result<()> {
     anyhow::bail!("--install-service and --uninstall-service are for Windows: on Linux, run the agent from a systemd unit (docs/secrets.md, \"A local agent\")")
@@ -140,7 +190,30 @@ type Manager<'a> = Option<&'a std::convert::Infallible>;
 async fn serve(api: &Api, args: &super::AtArgs, a: LocalAgent, scm: Manager<'_>) -> anyhow::Result<()> {
     let token = request_token(a.token_file.as_deref())?;
     let ttl = Duration::from_millis(crate::fallback::duration_ms(&a.ttl).context("--ttl")?.max(0) as u64);
-    let (at, project) = locate(api, args).await?;
+    let (at, project) = match &a.fallback {
+        None => locate(api, args).await?,
+        // Finding the project may ask roll: in an outage, the file's own (checked again when it's
+        // opened), as `roll run --fallback` does.
+        Some(file) => {
+            let at = args.resolve();
+            at.hint();
+            let project = match super::project(api, at.project.as_deref()).await {
+                Ok(p) => p,
+                Err(e) if no_answer(&e) => {
+                    let Ok(h) = crate::fallback::header(file) else { return Err(e) };
+                    eprintln!("roll secrets agent: no answer from roll ({e:#}); answering from {} until it answers", file.display());
+                    h.project
+                }
+                Err(e) => return Err(e),
+            };
+            super::refuse_protected(api, &project, &at).await?;
+            (at, project)
+        }
+    };
+    let fallback = match &a.fallback {
+        Some(file) => Some(Fallback::open(api, file, &at, &project, crate::fallback::duration_ms(&a.fallback_max_age).context("--fallback-max-age")?)?),
+        None => None,
+    };
     let mut prefetch = vec![];
     for p in a.prefetch.iter().map(|p| p.trim()).filter(|p| !p.is_empty()) {
         let (env, path) = p.split_once(':').unwrap_or((p, ""));
@@ -149,7 +222,9 @@ async fn serve(api: &Api, args: &super::AtArgs, a: LocalAgent, scm: Manager<'_>)
     }
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, a.port)).await.with_context(|| format!("127.0.0.1:{} is taken: pick another with --port", a.port))?;
     let addr = listener.local_addr()?;
-    let store = Arc::new(Store::new("roll secrets agent", api.with_header(None), &project, ttl, a.cache_size));
+    let mut store = Store::new("roll secrets agent", api.with_header(None), &project, ttl, a.cache_size);
+    store.fallback = fallback;
+    let store = Arc::new(store);
     if !prefetch.is_empty() {
         let reads = prefetch.iter().map(|f| {
             let store = store.clone();
@@ -164,7 +239,22 @@ async fn serve(api: &Api, args: &super::AtArgs, a: LocalAgent, scm: Manager<'_>)
         });
         futures::future::join_all(reads).await;
     }
-    let agent = Arc::new(Agent { store, token, defaults: defaults(&at) });
+    let defaults = defaults(&at);
+    // `--write`: the agent's own folder, written before the agent says it's ready.
+    let written = match a.write.clone() {
+        None => None,
+        Some(file) => {
+            let env = defaults.0.clone().context("--write writes the agent's own folder: name its environment with -e (or ROLL_ENV)")?;
+            let f = Folder { env, path: defaults.1.clone() };
+            let format = a.write_format.unwrap_or(if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) { super::mount::Format::Json } else { super::mount::Format::Dotenv });
+            let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut w = Writer { store: store.clone(), folder: f, file, format, written: written.clone(), last: None, told: Default::default() };
+            w.pass().await;
+            tokio::spawn(async move { w.run().await });
+            Some(written)
+        }
+    };
+    let agent = Arc::new(Agent { store, token, defaults, written });
     let router = axum::Router::new()
         .route("/secrets", axum::routing::get(folder_values))
         .route("/secrets/{key}", axum::routing::get(key_value))
@@ -313,6 +403,84 @@ pub(super) struct Store {
     refusals: tokio::sync::watch::Sender<Option<String>>,
     /// What its log lines start with: `roll secrets agent`, `roll secrets mount`.
     name: &'static str,
+    /// Moved each time a kept folder is read again after its digest moved, or dropped while
+    /// followed (`--write` writes its file again).
+    changes: tokio::sync::watch::Sender<u64>,
+    /// `roll secrets agent --fallback`'s file.
+    fallback: Option<Fallback>,
+}
+
+/// `--fallback`'s file: `crate::fallback`'s, for the project with no one environment (`*:*`), its
+/// values each folder's last good read (`{values, withheld, digest, fetched_at}`) by `env:path`.
+/// No `Debug`: it holds values.
+struct Fallback {
+    file: std::path::PathBuf,
+    keys: Vec<crate::fallback::Key>,
+    want: crate::fallback::Header,
+    max_age_ms: i64,
+    /// What the file holds, as last read or written: written whole under this lock.
+    folders: std::sync::Mutex<serde_json::Map<String, Value>>,
+}
+
+impl Fallback {
+    /// The file's folders, when it opens for this project with this credential's key; otherwise
+    /// none (said on stderr), and the first good read writes it anew.
+    fn open(api: &Api, file: &std::path::Path, at: &At, project: &str, max_age_ms: i64) -> anyhow::Result<Fallback> {
+        // A workload identity's tokens change at every login: a file keyed with one never opens again.
+        if api.login.is_some() && std::env::var("ROLL_FALLBACK_KEY").ok().is_none_or(|k| k.trim().is_empty()) {
+            anyhow::bail!("--fallback with a workload identity (ROLL_IDENTITY) needs ROLL_FALLBACK_KEY: its tokens change at every login");
+        }
+        let keys = crate::fallback::keys(&api.base, api.key.as_deref())?;
+        let want = crate::fallback::Header { v: 1, asked: at.project.clone().unwrap_or_default(), project: project.to_string(), environment: "*".into(), path: "*".into(), fetched_at: 0 };
+        let folders = match crate::fallback::read(file, &keys, &want, now_ms(), i64::MAX) {
+            Ok((folders, _)) => folders,
+            Err(_) if !file.exists() => Default::default(),
+            Err(e) => {
+                eprintln!("roll secrets agent: --fallback: {e:#}; starting it anew");
+                Default::default()
+            }
+        };
+        Ok(Fallback { file: file.to_path_buf(), keys, want, max_age_ms, folders: std::sync::Mutex::new(folders) })
+    }
+
+    /// Keep `read` as `f`'s last good read.
+    fn remember(&self, f: &Folder, read: &Read) {
+        let entry = json!({ "values": read.values, "withheld": read.withheld, "digest": read.digest, "fetched_at": now_ms() });
+        self.write(|all| {
+            all.insert(f.to_string(), entry);
+        });
+    }
+
+    /// Drop `f` (roll refused it).
+    fn forget(&self, f: &Folder) {
+        self.write(|all| {
+            all.remove(&f.to_string());
+        });
+    }
+
+    fn write(&self, change: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+        let mut all = self.folders.lock().unwrap_or_else(|e| e.into_inner());
+        let before = all.clone();
+        change(&mut all);
+        if *all == before {
+            return;
+        }
+        let header = crate::fallback::Header { fetched_at: now_ms(), ..self.want.clone() };
+        if let Err(e) = crate::fallback::write(&self.file, &self.keys[0], header, &all) {
+            eprintln!("roll secrets agent: couldn't keep the fallback ({e:#})");
+        }
+    }
+
+    /// `f`'s last good read, unless it's older than `--fallback-max-age`.
+    fn read(&self, f: &Folder) -> Result<(Read, i64), String> {
+        let all = self.folders.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = all.get(&f.to_string()).ok_or_else(|| format!("{f} isn't in {}", self.file.display()))?;
+        let at = entry["fetched_at"].as_i64().unwrap_or(0);
+        if now_ms() - at > self.max_age_ms {
+            return Err(format!("{f} in {} is from {} minutes ago, older than --fallback-max-age", self.file.display(), (now_ms() - at) / 60_000));
+        }
+        Ok((Read::from(entry), at))
+    }
 }
 
 struct Slot {
@@ -324,7 +492,7 @@ struct Slot {
 
 impl Store {
     pub(super) fn new(name: &'static str, api: Api, project: &str, ttl: Duration, size: usize) -> Store {
-        Store { api, project: format!("/v1/secrets/projects/{}", enc(project)), ttl, size, slots: Default::default(), refusals: tokio::sync::watch::Sender::new(None), name }
+        Store { api, project: format!("/v1/secrets/projects/{}", enc(project)), ttl, size, slots: Default::default(), refusals: tokio::sync::watch::Sender::new(None), name, changes: tokio::sync::watch::Sender::new(0), fallback: None }
     }
 
     /// Told each time roll refuses a kept folder while it's followed (`roll secrets mount`'s).
@@ -335,6 +503,29 @@ impl Store {
 
     fn refused_following(&self, f: &Folder, e: &anyhow::Error) {
         self.refusals.send_replace(Some(format!("roll refused {f}: {e:#}")));
+        self.changed();
+        if let Some(fb) = &self.fallback {
+            fb.forget(f);
+        }
+    }
+
+    fn changed(&self) {
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// `f` from `--fallback`'s file, when roll gave no answer (`e`: never a refusal), saying so.
+    fn fallback_read(&self, f: &Folder, e: &anyhow::Error) -> Option<Arc<Read>> {
+        let fb = self.fallback.as_ref().filter(|_| no_answer(e))?;
+        match fb.read(f) {
+            Ok((read, at)) => {
+                eprintln!("{}: {f}: no answer from roll ({e:#}); answering from {} (read {} minutes ago) until it answers", self.name, fb.file.display(), (now_ms() - at) / 60_000);
+                Some(Arc::new(read))
+            }
+            Err(why) => {
+                eprintln!("{}: {f}: no answer from roll, and {why}", self.name);
+                None
+            }
+        }
     }
 
     fn fresh(&self, k: &Kept, now: Instant) -> bool {
@@ -345,7 +536,10 @@ impl Store {
     /// resolve, or a dynamic credential's lease can't be renewed).
     pub(super) async fn read(self: &Arc<Self>, f: &Folder) -> anyhow::Result<Arc<Read>> {
         if self.ttl.is_zero() {
-            return Ok(Arc::new(self.fetch(f).await?));
+            return match self.fetch(f).await {
+                Ok(r) => Ok(Arc::new(r)),
+                Err(e) => self.fallback_read(f, &e).ok_or(e),
+            };
         }
         let slot = self.slot(f);
         let mut kept = slot.kept.lock().await;
@@ -357,6 +551,12 @@ impl Store {
             Err(e) => {
                 if refused(&e) {
                     *kept = None;
+                } else if let Some(read) = self.fallback_read(f, &e) {
+                    // Kept for a TTL and followed: the first digest roll answers confirms it or
+                    // reads it again.
+                    *kept = Some(Kept { read: read.clone(), confirmed: Instant::now(), leases: None });
+                    self.follow(f, &slot);
+                    return Ok(read);
                 }
                 return Err(e);
             }
@@ -389,9 +589,22 @@ impl Store {
         s
     }
 
+    /// The folder's values from roll; with `--fallback`, kept in the file when every key resolves
+    /// (and dropped from it when roll refuses), and waited on only [`FALLBACK_WAIT`].
     async fn fetch(&self, f: &Folder) -> anyhow::Result<Read> {
-        let v = self.api.call(Method::GET, &format!("{}/environments/{}/values?path={}&digest=1", self.project, enc(&f.env), enc(&f.path)), None).await?;
-        Ok(Read::from(&v))
+        let url = format!("{}/environments/{}/values?path={}&digest=1", self.project, enc(&f.env), enc(&f.path));
+        let call = self.api.call(Method::GET, &url, None);
+        let Some(fb) = &self.fallback else { return Ok(Read::from(&call.await?)) };
+        let got = match tokio::time::timeout(FALLBACK_WAIT, call).await {
+            Ok(v) => v.map(|v| Read::from(&v)),
+            Err(e) => Err(anyhow::Error::new(e).context(format!("no answer from roll in {} s", FALLBACK_WAIT.as_secs()))),
+        };
+        match &got {
+            Ok(r) if r.problems.is_empty() => fb.remember(f, r),
+            Err(e) if refused(e) => fb.forget(f),
+            _ => {}
+        }
+        got
     }
 
     /// `read` as kept from now, or nothing when it mustn't be.
@@ -492,6 +705,7 @@ impl Store {
                             let next = self.keep(&read).await;
                             let stop = next.is_none();
                             *slot.kept.lock().await = next;
+                            self.changed();
                             eprintln!("{}: {f} changed; {}", self.name, if stop { "not kept (read again on its next request)" } else { "read again" });
                             if stop {
                                 return;
@@ -547,6 +761,87 @@ struct Agent {
     token: String,
     /// The environment and folder a request that names none reads.
     defaults: (Option<String>, String),
+    /// With `--write`: whether the file holds the folder (`/health` waits on it).
+    written: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// `--write`: the agent's own folder as a file, written again whenever it changes.
+struct Writer {
+    store: Arc<Store>,
+    folder: Folder,
+    file: std::path::PathBuf,
+    format: super::mount::Format,
+    written: Arc<std::sync::atomic::AtomicBool>,
+    /// What the file holds now (the agent holds the values in memory anyway).
+    last: Option<zeroize::Zeroizing<String>>,
+    /// Steering names left out were named once.
+    told: std::sync::atomic::AtomicBool,
+}
+
+impl Writer {
+    /// Reads the folder (from memory while it's fresh) and writes the file when it differs from
+    /// what's there; removes the file when roll refuses the folder.
+    async fn pass(&mut self) {
+        let (f, file) = (&self.folder, self.file.display());
+        match tokio::time::timeout(READ_TIMEOUT, self.store.read(f)).await {
+            Ok(Ok(r)) if r.problems.is_empty() => {
+                let text = zeroize::Zeroizing::new(super::mount::render(&r.values, self.format, &[], &self.told));
+                if self.last.as_ref().is_some_and(|l| **l == *text) {
+                    return;
+                }
+                match write_atomic(&self.file, &text) {
+                    Ok(()) => {
+                        eprintln!("roll secrets agent: wrote {file} ({f}, {} keys)", r.values.len());
+                        self.last = Some(text);
+                        self.written.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Err(e) => eprintln!("roll secrets agent: --write {file}: {e:#}"),
+                }
+            }
+            Ok(Ok(r)) => eprintln!("roll secrets agent: --write {file}: {}; the file keeps what it had", unresolved(f, &r)),
+            Ok(Err(e)) if refused(&e) => {
+                match std::fs::remove_file(&self.file) {
+                    Ok(()) => eprintln!("roll secrets agent: roll refused {f} ({e:#}); removed {file}"),
+                    Err(x) if x.kind() == std::io::ErrorKind::NotFound => eprintln!("roll secrets agent: --write {file}: roll refused {f} ({e:#})"),
+                    Err(x) => eprintln!("roll secrets agent: roll refused {f} ({e:#}), and removing {file} failed: {x}"),
+                }
+                self.last = None;
+                self.written.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(Err(e)) => eprintln!("roll secrets agent: --write {file}: {e:#}; the file keeps what it had"),
+            Err(_) => eprintln!("roll secrets agent: --write {file}: no answer from roll in {} s; the file keeps what it had", READ_TIMEOUT.as_secs()),
+        }
+    }
+
+    /// A pass each time a kept folder changes, and every 30 s (a folder roll stopped confirming is
+    /// read again, and one that failed is tried again).
+    async fn run(mut self) {
+        let mut changes = self.store.changes.subscribe();
+        loop {
+            tokio::select! {
+                _ = changes.changed() => {}
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+            }
+            self.pass().await;
+        }
+    }
+}
+
+/// `text` in `file`: a new file beside it, 0600 (owner-only on Windows), renamed over the old one,
+/// so a reader sees the old file or the new one, never part of one.
+fn write_atomic(file: &std::path::Path, text: &str) -> anyhow::Result<()> {
+    let dir = file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).with_context(|| format!("writing next to {}", file.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(windows)]
+    crate::sys::acl::private(tmp.as_file()).with_context(|| format!("making {} private", tmp.path().display()))?;
+    std::io::Write::write_all(&mut tmp, text.as_bytes())?;
+    tmp.persist(file).with_context(|| format!("writing {}", file.display()))?;
+    Ok(())
 }
 
 /// Equal, in time that doesn't depend on where they differ.
@@ -662,9 +957,13 @@ async fn key_value(State(a): State<Arc<Agent>>, Path(key): Path<String>, Query(q
     }
 }
 
-/// `GET /health`: 200 while the agent's login works (logging in again if it has ended), else 503.
-/// It needs no token (a probe can't read the file) and says nothing more.
+/// `GET /health`: 200 while the agent's login works (logging in again if it has ended), and with
+/// `--write` once its file holds the folder; else 503. It needs no token (a probe can't read the
+/// file) and says nothing more.
 async fn health(State(a): State<Arc<Agent>>) -> Response {
+    if a.written.as_ref().is_some_and(|w| !w.load(std::sync::atomic::Ordering::SeqCst)) {
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, "writing", "--write's file isn't written yet");
+    }
     match a.store.api.bearer().await {
         Ok(_) => axum::Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") })).into_response(),
         Err(_) => refuse(StatusCode::SERVICE_UNAVAILABLE, "login", "not logged in to roll"),

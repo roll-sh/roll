@@ -286,9 +286,12 @@ GET /landings?after=&limit=&latest= → {events: [/* a `landed` event's data */ 
      newest place (400 with `after`). MCP Events' `code.landed` reads it.
 GET /tree/{rev}/{*path} → {rev, changeset, path,
       entries: [{name, path, kind: "file" | "dir" | "symlink" | "submodule", mode /* "100644" */, size: number | null,
-                 last_change: null | {changeset, message, time}}]}
+                 last_change: null | {changeset, message, time}}],
+      last_change_limit: null | "entries" /* a folder of more than 200: none looked up */ | "history" /* some
+      changed before the newest 5,000 changesets the scan reads: theirs are null */}
 GET /paths/{rev} → {changeset, paths: string[] /* every file path, for the file finder */, truncated: bool /* capped at 50k */}
-GET /blob/{rev}/{*path} → raw bytes (Content-Type sniffed; X-Roll-Changeset header)
+GET /blob/{rev}/{*path} → raw bytes (Content-Type sniffed; X-Roll-Changeset header). `HEAD` answers the same headers
+    without reading the file (Content-Length its size, Content-Type by its name): the dashboard asks before it downloads
 GET /archive/{rev}.zip | /archive/{rev}.tar.gz → the files at rev under `<repo>-<rev>/` (a download: Content-Disposition;
      streamed as it's built; submodules have no files, symlinks stay symlinks, a path with an empty, `.` or `..` part
      is left out); past 100,000 files or 2 GiB, 413 `archive_too_large` (clone it); 404 for a rev that isn't one;
@@ -298,13 +301,23 @@ GET /readme/{rev}?path= → {path, html /* rendered GitHub-flavoured markdown, s
 GET /log?rev=&path=&limit=&cursor= → {items: ChangesetSummary[], cursor: string | null}
 GET /blame/{rev}/{*path} → {rev /* as asked */, changeset /* resolved */, path, lines, complete: bool, binary: bool,
       ranges: [{start, end /* 1-based, inclusive */, changeset, git_commit: sha | null, author: {name, email, time},
-                time, message /* first line */}]}
-      first-parent history (`git blame --first-parent`); `complete: false` when the walk stopped early (2,000
+                time, message /* first line */, before: id | null}]}
+      first-parent history (`git blame --first-parent`); `before` is the range's changeset's first parent when
+      the file was there (blame it to see the lines before that change; null where the changeset added the file); `complete: false` when the walk stopped early (2,000
       changesets touching the file), with the remaining lines given to the oldest changeset reached; binary
       files and files over 1 MiB come back `binary: true` with no ranges; 404 for a missing file or revision.
 GET /changesets/{id} → Changeset
-GET /compare/{base}...{head} → {base, head, changesets: ChangesetSummary[], files: FileDiff[]}
-GET /compare/{base}...{head}?format=diff → text/plain: each file's unified diff after a `diff --git a/… b/…` line
+GET /compare/{base}...{head} → {base, head, merge_base: id | null, merge_base_missing: "unrelated" | "too_far" | null, behind: number | null,
+      changesets: ChangesetSummary[], changesets_truncated: bool, files: FileDiff[], files_total, files_truncated: bool}
+      what head did since it left base (GitHub's three-dot compare): `changesets` are head's first-parent
+      line down to base's history (250 at most, `changesets_truncated` past that), and `files` are head's
+      tree against `merge_base`, the newest changeset both have (the first 1,000; `files_total` counts
+      them all). Where they meet is one walk down both histories in generation order, at most 5,000 of
+      head's own changesets and 200,000 in all: with no common history (`merge_base_missing:
+      "unrelated"`) or none found within that (`"too_far"`), `merge_base` is null and `files` are
+      against base's tree. `behind` counts base's changesets head lacks (null past the walk).
+GET /compare/{base}..{head} → the same, with `files` base's tree against head's (two dots: an interdiff)
+GET /compare/{spec}?format=diff → text/plain: each file's unified diff after a `diff --git a/… b/…` line
 
 A read at a revision someone who can't push wrote says so for MCP's lockdown. Such a revision is
 one recorded where it came in (`outside_changesets`): every commit a fork's pull request brought

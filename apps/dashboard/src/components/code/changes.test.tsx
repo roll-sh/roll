@@ -31,7 +31,7 @@ beforeEach(() => {
   api.info.mockResolvedValue(info());
   api.repo.mockResolvedValue(repo());
   api.change.mockResolvedValue(change());
-  api.compare.mockResolvedValue({ base: "cs_base000000", head: "cs_head000000", changesets: [], files: [fileDiff()] });
+  api.compare.mockResolvedValue({ base: "cs_base000000", head: "cs_head000000", merge_base: "cs_base000000", merge_base_missing: null, behind: 0, changesets: [], changesets_truncated: false, files: [fileDiff()], files_total: 1, files_truncated: false });
   api.reviews.mockResolvedValue([]);
   api.threads.mockResolvedValue([]);
   api.reviewStatus.mockRejectedValue(new Error("no status"));

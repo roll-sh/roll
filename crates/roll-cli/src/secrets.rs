@@ -222,6 +222,10 @@ mod setup {
         pub name: String,
         pub env: String,
         pub path: String,
+        /// `roll run`'s `--fallback` file here (`setup --fallback`), when its project, environment
+        /// and folder are all this setup's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub fallback: Option<PathBuf>,
     }
 
     /// An approved table: its hash, when, and the table itself (to say what changed).
@@ -273,6 +277,14 @@ mod setup {
         Ok(f)
     }
 
+    /// Where `setup --fallback` with no file keeps `dir`'s: in the user's config, one file per
+    /// directory (never the repo).
+    pub fn fallback_file(dir: &Path) -> Option<PathBuf> {
+        use roll_crypto::sha2::Digest as _;
+        let id: String = roll_crypto::sha2::Sha256::digest(dir.to_string_lossy().as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
+        Some(file()?.with_file_name("fallback").join(format!("{id}.fallback")))
+    }
+
     /// The setup of `dir` or its nearest parent that has one, and the directory it's for.
     pub fn nearest(dir: &Path) -> Option<Dir> {
         let all = load();
@@ -308,6 +320,11 @@ pub enum Secrets {
         /// Create the project `-p` names when there's none (a terminal asks instead).
         #[arg(long, conflicts_with_all = ["show", "clear", "approve"])]
         create: bool,
+        /// `roll run` here keeps a fallback for outages without being asked (as `--fallback FILE`
+        /// does; `roll run --no-fallback` skips it once): in FILE, else a file of this directory's
+        /// in your config. Alone, it's added to this directory's setup.
+        #[arg(long, num_args = 0..=1, value_name = "FILE", conflicts_with_all = ["show", "clear", "approve"])]
+        fallback: Option<Option<std::path::PathBuf>>,
     },
     /// List a folder's secrets (values masked; `--reveal` to show them).
     #[command(alias = "list")]
@@ -1322,6 +1339,13 @@ pub enum Envs {
         /// whole environment only). Not given: kept as it is (by default, its admins).
         #[arg(long = "bypasser", conflicts_with = "folder")]
         bypassers: Vec<String>,
+        /// A signed-in session needs a recent sign-in to reveal here, back it up, bypass, purge or
+        /// delete (step-up; the whole environment only). Not given: kept as it is.
+        #[arg(long = "step-up", conflicts_with_all = ["folder", "no_step_up"])]
+        step_up: bool,
+        /// Stop asking for a recent sign-in here.
+        #[arg(long = "no-step-up", conflicts_with = "folder")]
+        no_step_up: bool,
     },
     Unprotect {
         slug: String,
@@ -2666,16 +2690,39 @@ pub struct Run {
     /// in files").
     #[arg(long = "env-file", value_name = "FILE")]
     pub env_files: Vec<String>,
-    /// Keep the values in this file too, encrypted (with the token, or ROLL_FALLBACK_KEY), and
-    /// start from it when rolld can't be reached (never when it refuses).
+    /// Keep the values in this file too, encrypted (with the token or login, or ROLL_FALLBACK_KEY),
+    /// and start from it when rolld can't be reached (never when it refuses). `roll secrets setup
+    /// --fallback` remembers one for a directory.
     #[arg(long, env = "ROLL_FALLBACK")]
     pub fallback: Option<std::path::PathBuf>,
+    /// No fallback this run, whatever --fallback, ROLL_FALLBACK or the directory's setup say.
+    #[arg(long)]
+    pub no_fallback: bool,
     /// How old a fallback may be and still be used: 72h, 30m, 7d.
-    #[arg(long, default_value = "7d", requires = "fallback")]
+    #[arg(long, default_value = "7d")]
     pub fallback_max_age: String,
     /// The command and its arguments.
     #[arg(trailing_var_arg = true, required = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
+}
+
+impl Run {
+    /// The fallback file this run uses: `--fallback` (or `ROLL_FALLBACK`), else the directory's
+    /// setup's when the project, environment and folder are all the setup's (a file is for one
+    /// folder), and none at all with `--no-fallback`.
+    pub fn settle_fallback(&mut self) {
+        if self.no_fallback {
+            self.fallback = None;
+            return;
+        }
+        if self.fallback.is_some() {
+            return;
+        }
+        let at = self.at.resolve();
+        if at.from == (Some(Source::Setup), Source::Setup, Source::Setup) {
+            self.fallback = std::env::current_dir().ok().as_deref().and_then(setup::nearest).and_then(|d| d.fallback);
+        }
+    }
 }
 
 /// `roll ssh`: `ssh` with the environment's certificate and key.
@@ -2856,8 +2903,8 @@ fn approval_hint(e: anyhow::Error) -> anyhow::Error {
 }
 
 pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyhow::Result<()> {
-    if let Secrets::Setup { show, clear, approve, create } = cmd {
-        return setup_dir(api, &args, show, clear, approve, create).await;
+    if let Secrets::Setup { show, clear, approve, create, fallback } = cmd {
+        return setup_dir(api, &args, show, clear, approve, create, fallback).await;
     }
     // Opening a link needs no project: the link names its share.
     if let Secrets::Open { link } = &cmd {
@@ -5899,13 +5946,16 @@ async fn envs(c: &Client<'_>, e: Envs, json_out: bool) -> anyhow::Result<()> {
             }
             p
         }
-        Envs::Protect { slug, approvals, folder: None, approvers, approval_ttl_days, bypassers } => {
+        Envs::Protect { slug, approvals, folder: None, approvers, approval_ttl_days, bypassers, step_up, no_step_up } => {
             let mut body = json!({ "protected": true, "approvals": approvals, "approvers": approvers });
             if let Some(d) = approval_ttl_days {
                 body["approval_ttl_days"] = json!(d);
             }
             if !bypassers.is_empty() {
                 body["bypass"] = json!(bypassers);
+            }
+            if step_up || no_step_up {
+                body["step_up"] = json!(step_up);
             }
             c.call(Method::PUT, &format!("{}/policy", c.env(&slug)), Some(body)).await?
         }
@@ -6982,7 +7032,8 @@ impl Relogin {
         Ok(Relogin { identity: identity.to_string(), first: token.clone(), held: tokio::sync::Mutex::new(Held::new(token, expires_at)) })
     }
 
-    /// No login yet (`roll run --fallback` started through an outage): the first request logs in,
+    /// No login yet (`roll run --fallback` or `roll secrets agent --fallback` started through an
+    /// outage): the first request logs in,
     /// and each one after a failure tries again.
     pub fn pending(identity: &str) -> Relogin {
         let now = std::time::Instant::now();
@@ -7259,7 +7310,7 @@ async fn token_env(c: &Client<'_>, args: &AtArgs) -> anyhow::Result<String> {
 /// what the repo's `roll.toml` suggests, or pick in a terminal. `-p` names a project, made first
 /// when there's none ([`project_or_create`]).
 #[allow(clippy::fn_params_excessive_bools)]
-async fn setup_dir(api: &Api, args: &AtArgs, show: bool, clear: bool, approve: bool, create: bool) -> anyhow::Result<()> {
+async fn setup_dir(api: &Api, args: &AtArgs, show: bool, clear: bool, approve: bool, create: bool, fallback: Option<Option<std::path::PathBuf>>) -> anyhow::Result<()> {
     use std::io::IsTerminal;
     let here = std::env::current_dir()?;
     let key = here.to_string_lossy().to_string();
@@ -7269,7 +7320,7 @@ async fn setup_dir(api: &Api, args: &AtArgs, show: bool, clear: bool, approve: b
     let table = found.as_ref().filter(|f| !f.table.is_empty());
     if show {
         match setup::nearest(&here) {
-            Some(d) => println!("{} ({})  -e {}  --path {}", d.name, d.project, d.env, d.path),
+            Some(d) => println!("{} ({})  -e {}  --path {}{}", d.name, d.project, d.env, d.path, d.fallback.map(|f| format!("  --fallback {}", f.display())).unwrap_or_default()),
             None => println!("Nothing set up for {key}: roll secrets setup -p <project> -e <environment>"),
         }
         if let (Some(f), Some(a)) = (table, &approval) {
@@ -7299,6 +7350,30 @@ async fn setup_dir(api: &Api, args: &AtArgs, show: bool, clear: bool, approve: b
     if approve {
         let f = table.context("no roll.toml with a [secrets] table here or above it")?;
         return approve_table(api, &mut all, f).await;
+    }
+    // A file named relative to here stays this one when `roll run` is started elsewhere under it.
+    let fallback = match fallback {
+        None => None,
+        Some(Some(f)) => Some(std::path::absolute(&f).with_context(|| format!("{}", f.display()))?),
+        Some(None) => {
+            let f = setup::fallback_file(&here).context("no HOME to keep the fallback in")?;
+            let dir = f.parent().expect("a parent");
+            let mut b = std::fs::DirBuilder::new();
+            b.recursive(true);
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+            b.create(dir).with_context(|| format!("creating {}", dir.display()))?;
+            Some(f)
+        }
+    };
+    if let Some(file) = &fallback
+        && args.project.is_none() && args.env.is_none() && args.path.is_none()
+    {
+        let d = all.dirs.get_mut(&key).with_context(|| format!("{key} has no setup of its own to add a fallback to: roll secrets setup -p <project> -e <environment> --fallback"))?;
+        d.fallback = Some(file.clone());
+        let kept = setup::save(&all)?;
+        println!("roll run in {key} keeps a fallback in {}  (kept in {})", file.display(), kept.display());
+        return Ok(());
     }
     if args.project.is_none() && args.env.is_none() && args.path.is_none()
         && let (Some(f), Some(a)) = (table, &approval)
@@ -7335,9 +7410,10 @@ async fn setup_dir(api: &Api, args: &AtArgs, show: bool, clear: bool, approve: b
     let path = args.path.clone().unwrap_or_else(|| "/".into());
     // The environment must exist (and be readable) before it's remembered.
     api.get(&format!("/v1/secrets/projects/{}/environments/{}", enc(&id), enc(&env))).await?;
-    all.dirs.insert(key.clone(), setup::Dir { project: id, name: display.clone(), env: env.clone(), path: path.clone() });
+    let shown = fallback.as_ref().map(|f| format!(", a fallback in {}", f.display())).unwrap_or_default();
+    all.dirs.insert(key.clone(), setup::Dir { project: id, name: display.clone(), env: env.clone(), path: path.clone(), fallback });
     let file = setup::save(&all)?;
-    println!("{key} → {display}, {env}{}  (kept in {})", if path == "/" { String::new() } else { format!(" {path}") }, file.display());
+    println!("{key} → {display}, {env}{}{shown}  (kept in {})", if path == "/" { String::new() } else { format!(" {path}") }, file.display());
     Ok(())
 }
 
@@ -8401,9 +8477,9 @@ async fn run_env(c: &Client<'_>, at: &At, r: &Run, held: &mut Option<Value>) -> 
     if let (Some(file), true) = (&r.fallback, problems.is_empty()) {
         let mut kept: serde_json::Map<String, Value> = values.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
         kept.extend(resolved.iter().map(|(rf, v)| (rf.text(), Value::String(v.clone()))));
-        let written = crate::fallback::secret(c.api.key.as_deref()).and_then(|secret| {
+        let written = crate::fallback::keys(&c.api.base, c.api.key.as_deref()).and_then(|keys| {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as i64;
-            crate::fallback::write(file, &secret, header(now), &kept)
+            crate::fallback::write(file, &keys[0], header(now), &kept)
         });
         if let Err(e) = written {
             eprintln!("roll run: couldn't keep the fallback ({e:#})");
@@ -8476,9 +8552,9 @@ async fn read_delta(c: &Client<'_>, delta: &str, get: &str, held: &mut Option<Va
 /// for `want`, and the env files' references as they resolved then.
 #[allow(clippy::too_many_arguments)]
 fn from_fallback(c: &Client<'_>, r: &Run, file: &std::path::Path, want: &crate::fallback::Header, why: &str, files: &[Vec<(String, String)>], shell: &[(String, crate::secret_refs::Ref)], refs: &[crate::secret_refs::Ref], digest_path: String) -> anyhow::Result<(Vec<Var>, Vec<leases::Lease>, Digests)> {
-    let secret = crate::fallback::secret(c.api.key.as_deref())?;
+    let keys = crate::fallback::keys(&c.api.base, c.api.key.as_deref())?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as i64;
-    let (values, h) = crate::fallback::read(file, &secret, want, now, crate::fallback::duration_ms(&r.fallback_max_age)?).with_context(|| format!("{why}; and the fallback didn't do"))?;
+    let (values, h) = crate::fallback::read(file, &keys, want, now, crate::fallback::duration_ms(&r.fallback_max_age)?).with_context(|| format!("{why}; and the fallback didn't do"))?;
     eprintln!("roll run: {why}; starting from {} (fetched {} minutes ago)", file.display(), (now - h.fetched_at) / 60_000);
     // The file keeps the env files' references as they resolved, under their `roll://…` text (no
     // variable's name has `://`).

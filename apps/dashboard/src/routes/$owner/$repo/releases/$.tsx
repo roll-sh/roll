@@ -8,6 +8,7 @@ import { branchesHref, newReleaseHref, releaseHref, releasesHref } from "@/compo
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { Connecting, primary } from "@/components/ui";
 import { codeApi, type Release } from "@/lib/code-api";
+import { releasesApi } from "@/lib/releases-api";
 import { excerpt, repoHead } from "@/lib/code-meta";
 import { RELEASES_PAGE } from "@/lib/repo-read";
 import { canChange, useViewer } from "@/lib/viewer";
@@ -74,7 +75,19 @@ function List({ releases, now }: { releases: Release[]; now: number }) {
           <p className="mt-1.5 text-[13px] text-muted">A release is a tag with notes and its source code to download.{writer ? "" : " Its writers publish them."}</p>
         </div>
       ) : (
-        releases.map((r) => <ReleaseCard key={r.id} repo={full} open={repo.visibility === "public"} release={r} now={now} writer={writer} linked onChanged={() => void router.invalidate()} />)
+        releases.map((r, i) => (
+          <ReleaseCard
+            key={r.id}
+            repo={full}
+            open={repo.visibility === "public"}
+            release={r}
+            now={now}
+            writer={writer}
+            linked
+            since={releases.slice(i + 1).find((o) => !o.draft)?.tag ?? null}
+            onChanged={() => void router.invalidate()}
+          />
+        ))
       )}
       {(before || (releases.length === RELEASES_PAGE && last)) && (
         <nav className="flex justify-center gap-3 text-[13px]" aria-label="Pages">
@@ -100,6 +113,18 @@ function One({ release, now }: { release: Release; now: number }) {
   const navigate = useNavigate();
   const writer = canChange(useViewer(), repo);
   const full = repo.full_name;
+  // The release made before it, for "Changes since": asked for after the page shows.
+  const [since, setSince] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    releasesApi.list(full, { before: release.id, limit: 5 }).then(
+      (rs) => live && setSince(rs.find((o) => !o.draft)?.tag ?? null),
+      () => {},
+    );
+    return () => {
+      live = false;
+    };
+  }, [full, release.id]);
   return (
     <div className="mx-auto max-w-4xl space-y-4">
       <Link href={releasesHref(full)} className="text-[13px] text-muted hover:text-fg">
@@ -112,6 +137,7 @@ function One({ release, now }: { release: Release; now: number }) {
         now={now}
         writer={writer}
         linked={false}
+        since={since}
         onChanged={(r) => (r ? void router.invalidate() : void navigate({ href: releasesHref(full) }))}
       />
     </div>
@@ -138,7 +164,14 @@ function New() {
         const names = refs.map((r) => r.name).filter((n) => !n.startsWith("refs/"));
         if (!live) return;
         setBranches([repo.default_branch, ...names.filter((n) => n !== repo.default_branch)]);
-        setTags(refs.map((r) => r.name).flatMap((n) => (n.startsWith("refs/tags/") ? [n.slice("refs/tags/".length)] : [])));
+        const all = refs.map((r) => r.name).flatMap((n) => (n.startsWith("refs/tags/") ? [n.slice("refs/tags/".length)] : []));
+        setTags(all);
+        // A tag with a release already isn't one to pick (a second release of it is refused): the
+        // newest hundred releases' tags are left out.
+        releasesApi.list(full, { limit: 100 }).then(
+          (rs) => live && setTags(all.filter((t) => !rs.some((r) => r.tag === t))),
+          () => {},
+        );
       })
       .catch(() => {});
     return () => {

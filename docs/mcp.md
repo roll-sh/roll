@@ -396,7 +396,8 @@ person's session can't subscribe: roll looks the connection up again at every de
 connection held to some addresses, since its deliveries go elsewhere) names a callback (`https`, a
 public host, through roll-net's guard with no redirects, on a transport of its own:
 `ROLL_MCP_EVENTS_ALLOW_PRIVATE` is for local development, apart from audit sinks' switch) and the
-client's `whsec_` secret (24-64 bytes; sealed to the subscription, never shown again). Subscribing
+client's `whsec_` secret (24-64 bytes; sealed to the subscription, never shown again, and resealed
+under the new key after a deployment-key rotation: permissions.md, "Key rotation"). Subscribing
 reads the feed once as the agent, unattended, so what would refuse or ask a person (the token's
 rules, the policy's `agents_ask`) refuses there, before anything is kept, and nobody is asked. Then the callback proves it wants that
 connection's deliveries: a signed `{"type":"verification","challenge"}` it echoes in a 2xx answer,
@@ -1128,12 +1129,10 @@ What was decided, and why (2026-12-02):
    tag, `latest` or a range (400). The Dockerfile is roll's (`apps_build::mcp_stdio`), never the
    operator's: its base images are pinned by digest and pass every build's checks (`check_base`,
    `check_fetches`: no `ADD <url>`); a package is installed in a `RUN` step through the build's
-   egress proxy and run offline (`npx --offline`, `UV_OFFLINE`), so a running server fetches no
-   code (checked on ai-server with real Docker and `--network none`: an npm and a PyPI server
-   answered `initialize` and `tools/list` through the bridge). Only the named package's version is
-   pinned: its dependencies resolve when the image is built, within the ranges it declares. A
-   deployment is immutable after that, so what was reviewed keeps running until the upstream's
-   command changes and the image is built again (when a dependency may have moved). An image
+   egress proxy and run offline (`npx --offline`; a PyPI package from a venv of its own), so a
+   running server fetches no code (checked on ai-server with real Docker and `--network none`:
+   an npm and a PyPI server answered `initialize` and `tools/list` through the bridge, with
+   `uvx` then). Its dependencies are frozen by its first build's lockfile (decision 10). An image
    pinned by digest pins everything. npm's install scripts never run (`--ignore-scripts`, and
    `npm_config_ignore_scripts` for `npx`): MCP servers published to npm need none, and a
    dependency's would run code nobody reviewed. Arguments are at most 32 of 1 KiB,
@@ -1192,13 +1191,63 @@ What was decided, and why (2026-12-02):
    server gets the upstream's credential and the bridge's bearer, and its pins hash definitions,
    so code with the same tools and other behaviour would pass them. Docker's MCP Gateway
    verifies an image's signature each time it starts a server, and this is roll's equivalent.
+10. **A package's dependencies are frozen, and npm's signatures checked** (2026-12-10, gap review
+    11; Docker's catalogue ships provenance and signed SBOMs). Pinning only the named version left
+    every transitive dependency to resolve again at each build, so one could change under a
+    reviewed server. Now (`apps_build::mcp_stdio`, `gateway/stdio.rs`):
+    - **The first build keeps its lockfile.** It resolves the package (npm's `npm install`
+      writing `package-lock.json`; uv's `uv pip compile --generate-hashes`) and writes what it
+      installed to `/opt/roll/packages.json` in the image: the lockfile whole, and which packages
+      have provenance. The bridge reads that file once, before the server's process starts, and
+      answers it on `GET /roll/packages` with the gateway's bearer. Once the deployment is live,
+      the gateway reads it, parses the lockfile itself (the record's word names no package), and
+      keeps the lockfile beside the upstream (`stdio_lock`, never answered: it's not a secret,
+      but it's large). Why the bridge: no builder hands a file out of an image (CodeBuild
+      neither), a build's log can come from its cache with nothing printed, and the bridge is
+      roll's code that runs before any of the server's.
+    - **Later builds install exactly it** (`npm ci`; `uv pip sync --require-hashes`, then the
+      package's own command from that venv, which is what `uvx <name>` ran). A change of
+      arguments or hosts is such a build. Resolving again takes `refresh: true` in the `PATCH …
+      {stdio}` (it isn't kept), a new package or version (the lockfile was another's), or a
+      lockfile that couldn't be kept. A fresh resolve carries the deploy's key in its step, so a
+      builder's cache never answers it with an earlier resolution.
+    - **What it installed is reviewed.** The upstream's `stdio.packages` is `{deployment,
+      digest, installed: [{name, version, provenance}], missing_signatures, changes}`; `changes`
+      is `{added, removed, changed}` against what the deployment before it installed (`error`
+      instead of `digest` when the record couldn't be read). Each tool the gateway lists from a
+      stdio server is marked with that digest (`_meta["roll/packages"]`, never offered to an
+      agent), and a tool's pin hashes it (`roll_access::upstreams::PACKAGES_META`). So a
+      deployment that installed anything else holds every tool as `changed` until it's reviewed
+      again: the same pins, alerts and review as a changed definition, not a second hold. A
+      lockfile installed again installs the same packages, so nothing is held. A version bump
+      resolves again, so it's held too: its code changed.
+    - **npm builds check signatures.** `npm audit signatures --json --include-attestations`
+      runs after the install, and roll's script stops the build on any invalid registry
+      signature or attestation. A missing signature is only counted (`missing_signatures`), and
+      an audit that couldn't run stops the build too (it couldn't say none were invalid). npm
+      itself exits 1 on a missing signature, so roll reads its answer rather than its exit code.
+      It reads npm's signing keys and sigstore's trusted root through sigstore's TUF repository,
+      as npm always does (the build's egress proxy reaches public hosts on 443). Decided
+      2026-12-12: that's the one host a build reaches beyond the registries, and it's allowed:
+      the check can't verify a signature without that root, the host is npm's own fixed choice
+      rather than anything the package names, and what it answers is itself signed.
+    - **Provenance is shown, not required.** Most MCP packages have none. npm's comes from the
+      same audit (a verified attestation with a provenance predicate; unknown, `null`, from an
+      npm without `--include-attestations`). PyPI's is a file's PEP 740 `provenance` in the
+      simple index's JSON, the same index uv reads; one that can't be read is `null`.
+
+    Upstreams registered before this have no lockfile: their next build resolves again and keeps
+    one. Their deployments answer 404 for the record, and their tools aren't marked, so they stay
+    as reviewed.
 
 And after it's registered:
 
 - **Changing what runs.** `PATCH /v1/mcp/upstreams/{id} {stdio}` (whole, with the `env` it was
   registered with) sets its hosts and deploys it again: a new version of the package, other
-  arguments. A tool whose definition then changes is held until it's reviewed again, as any
-  upstream's is. This is the only way to change what runs (decision 9).
+  arguments, or `refresh: true` to resolve its dependencies again (decision 10). A tool whose
+  definition then changes is held until it's reviewed again, as any upstream's is, and so is
+  every tool when what it installed changed. This is the only way to change what runs
+  (decision 9).
 - **Removing it** (`DELETE`) removes its service first: if roll apps can't, nothing is removed, so
   no server is left running with its credential.
 - **Who may.** As any upstream in a project: its admins register, change and remove it, and its
@@ -1222,10 +1271,12 @@ And after it's registered:
 
 Its tests: `crates/roll-mcp/tests/gateway.rs` (`a_stdio_server_runs_on_apps_in_its_project`,
 `a_stdio_server_is_pinned_shared_and_in_a_project`,
-`a_stdio_servers_service_changes_only_through_the_gateway`) against roll apps in process with its fake
-runtime, whose instance of an image built with the bridge answers MCP; the bridge's own in
-`crates/roll-mcp-bridge` against a tiny stdio server in Python; the Dockerfile's in
-`apps-build/src/mcp_stdio.rs`.
+`a_stdio_servers_service_changes_only_through_the_gateway`,
+`a_stdio_servers_dependencies_are_frozen_until_a_refresh`) against roll apps in process with its fake
+runtime, whose instance of an image built with the bridge answers MCP and what its build
+installed; the bridge's own in `crates/roll-mcp-bridge` against a tiny stdio server in Python; the
+Dockerfile's, the lockfiles' and roll's npm script's (on recorded `npm audit signatures` answers)
+in `apps-build/src/mcp_stdio.rs`.
 
 ### Pinned definitions
 
@@ -1234,7 +1285,8 @@ someone looked can steer an agent (a "rug pull"). roll offers only what was revi
 
 - A review stores each tool's definition whole and a hash of what a model or a client is shown or
   acts on: its `name`, `title`, `description`, `inputSchema`, `outputSchema` and `annotations`
-  (SHA-256, each object's keys in order, so the upstream's own ordering doesn't matter).
+  (SHA-256, each object's keys in order, so the upstream's own ordering doesn't matter), and for
+  a [stdio server](#stdio-servers) the digest of what its deployment installed (decision 10).
 - `tools/list` shows the pinned copy, never what the upstream lists now. Its annotations are the
   ones its action gives it (the pinned one, or the stricter one the operator
   [holds it at](#curating)), so a client's read-only mode and roll's gate agree.
@@ -1701,7 +1753,9 @@ roll token is never sent to an upstream. Its value is one of two things:
 
 - **A value.** Set by the operator, or in a project by its admin in their own session. It's sealed
   with `ROLL_SECRET_KEY`, bound to the upstream's id, opened for each request, and never answered,
-  logged or printed; without the key upstreams take no value.
+  logged or printed; without the key upstreams take no value. After a deployment-key rotation it's
+  resealed under the new key, as everything the gateway seals is (OAuth client secrets, people's
+  tokens, bridge bearers, hook secrets, recordings): permissions.md, "Key rotation".
 - **A roll secret** (an upstream in a project only): `"value": "roll://ENV[/folder]/KEY"`, or
   `roll://PROJECT@ENV/KEY` naming the upstream's own project. The credential then lives in roll
   secrets, versioned, rotated and audited there (docs/secrets.md, "Other roll products"):
@@ -3528,7 +3582,7 @@ previews and packages are listed once those products are on.
 | `access_audit_log` | Every request made with a token, every MCP tool call and every change a person made signed in, newest first; `connection` reads one agent session's calls, `user` one person's, `source` one kind, `since` and `before` a time range (unix ms). An allowed or asked request's row names the rule that decided it. | `GET /v1/access/audit` |
 | `access_activity` | How agents used roll's MCP server lately: per tool (calls, refused, failed, average, median, p95 and longest duration, last call), per connection and per day. A person's are their own connections'. | `GET /v1/access/activity` |
 | `access_send_feedback` | Tell roll's operator what got in the way (what it was doing, what happened, what it expected): kept on the alert feed as `agent_feedback`, withheld in lockdown, 20 an hour per token. Changes nothing. | `POST /v1/access/feedback` |
-| `access_checkup` | The live tokens that need attention (everything, never expires, unused, narrower, roams), most serious first, each with its fix, and `computed_at`: when the hourly scan worked out the narrower ones. A person's are their own. | `GET /v1/access/checkup` |
+| `access_checkup` | The live tokens that need attention (everything, never expires, unused, narrower, roams), most serious first, each with its fix, and `computed_at`: when the hourly scan worked out the narrower ones; to whoever sees every token, `reseal`: whether what roll-access seals still needs the previous deployment key. A person's are their own. | `GET /v1/access/checkup` |
 | `access_who_can` | Who can do one action on one resource: every token, connection, machine client, enterprise app, workload, person (by project role), admin and the operator, allow or ask, with the rule or role that gives it (names only; admin, a person sees their own). | `GET /v1/access/reach` |
 | `access_list_tokens` | Tokens and OAuth connections you may see, a page at a time (rules, expiry, last use; never a secret): `q`, `user`, `status`, `hint`, `org` (inside an org, [its admins' view](permissions.md#org-admins)), `limit`, `after`. | `GET /v1/access/tokens` |
 | `access_get_token` | One token. | `GET /v1/access/tokens/{id}` |
@@ -3986,7 +4040,7 @@ previews and packages are listed once those products are on.
 | `apps_template_query` | One read in a MySQL or MongoDB template's live instance (one statement in a read-only session; a `find` or an `aggregate` without `$out` or `$merge`): columns and rows, cut at 500 and 1 MiB, saying so (reveal; audited, never the query). | `POST /v1/apps/services/{service}/environments/{env}/template/query` |
 | `apps_template_queries` | A template database's saved queries (id, name, text) in an environment; run one with `apps_template_query`'s `saved` (reveal). | `GET /v1/apps/services/{service}/environments/{env}/template/queries` |
 | `apps_save_template_query` | Keep a read under a name, its text sealed, checked as a query is (reveal). | `POST /v1/apps/services/{service}/environments/{env}/template/queries` |
-| `apps_rename_template_query` | Rename a saved query (reveal). | `PATCH /v1/apps/services/{service}/environments/{env}/template/queries/{q}` |
+| `apps_update_template_query` | Rename a saved query or change its text, checked and sealed again as a save is; its links run the new text (reveal). | `PATCH /v1/apps/services/{service}/environments/{env}/template/queries/{q}` |
 | `apps_delete_template_query` | Delete a saved query and its links (reveal). | `DELETE /v1/apps/services/{service}/environments/{env}/template/queries/{q}` |
 | `apps_traces` | Recent traces (root span, duration, failures); `min_ms` keeps the slow ones. | `GET /v1/apps/services/{service}/environments/{env}/traces` |
 | `apps_get_trace` | One trace's spans, in start order. | `GET /v1/apps/services/{service}/environments/{env}/traces/{trace}` |

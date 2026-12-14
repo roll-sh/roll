@@ -135,13 +135,11 @@ catalogue's.
    2026-12-10: the hop carries the gateway's mark as a signed forward attribute the owner
    verifies (as cluster forwards already verify), never a header. Until then a stdio upstream's
    service is placed on the gateway's node.
-2. **A stdio server's dependencies are frozen and their signatures checked** (Docker's catalogue ships
-   provenance and signed SBOMs). Builds run `npm install` / `uv tool install` with only the named
-   version pinned. Decided 2026-12-10: the first build keeps its lockfile; later builds install exactly
-   that (`npm ci`, `uv --require-hashes`) unless `refresh: true`, which shows what changed and holds the
-   tools until reviewed again; npm builds run `npm audit signatures` and fail on an invalid one; the
-   review shows resolved packages and which have provenance (shown, not required: most MCP packages have
-   none).
+2. **Bot transcripts are data** (metadata mode and the flow guard). `code_bot_session`,
+   `code_bot_chat` and `code_teammate_replies` answer what a bot read and wrote (code, values from
+   logs), but aren't in `CODE_DATA` (roll-mcp/src/tools.rs:2333), so a metadata-only connection lists
+   them and their answers mark nothing private. Decided 2026-12-12: the three join `CODE_DATA`
+   (fenced, private, untrusted), and `code_ask_bot`/`code_chat_bot` stay writes.
 3. **What an issue waits on, read with it** (Linear's `get_issue` answers relations). `get_work`
    answers `blocked` as a count (model.rs:1479); which issues block it is "no tool yet"
    (no-tool.txt:221), so an agent can't work in order. Decided 2026-12-12: `get_work` answers

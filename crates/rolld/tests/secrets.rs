@@ -1104,6 +1104,62 @@ async fn a_sealed_rolld_runs_nothing_that_needs_the_key_until_its_shares_unseal_
     }
 }
 
+/// `rolld --eval DIR` (docs/secrets/getting-started.md, step 0): one command makes `DIR` 0700 with a
+/// deployment key and operator token 0600, serves roll secrets on loopback behind that token and
+/// nothing else, prints the CLI's `export` line (reading the token from its file, since stdout here
+/// isn't a terminal), and a second start reuses the key, the token and what was stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rolld_eval_starts_a_loopback_trial_and_a_second_start_reuses_its_key_and_token() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("roll-eval");
+    let mode = |name: &str| std::fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777;
+    let http = reqwest::Client::new();
+    let start = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rolld"));
+        cmd.env_clear().env("RUST_LOG", "warn").env("PATH", tmp.path()).arg("--eval").arg(&dir);
+        let started = common::on_any_port(&mut cmd, &["api"], tmp.path());
+        let out = tmp.path().join("rolld.stdout");
+        let child = cmd.stdout(std::fs::File::create(&out).unwrap()).spawn().expect("rolld starts");
+        (child, started, out)
+    };
+    let stop = |mut child: Child| {
+        // SAFETY: kill(2) on the rolld this test started.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        child.wait().unwrap();
+    };
+
+    let (mut child, started, out) = start();
+    let addrs = started.addrs(&mut child).await;
+    assert!(addrs.get("redis").is_none() && addrs.get("search-http").is_none(), "--eval runs no product");
+    let api = addrs.url("api");
+    assert!(api.starts_with("http://127.0.0.1:"), "{api}");
+    assert_eq!((mode(""), mode("secrets.key"), mode("admin.token")), (0o700, 0o600, 0o600));
+    let (key, token) = (std::fs::read_to_string(dir.join("secrets.key")).unwrap(), std::fs::read_to_string(dir.join("admin.token")).unwrap().trim().to_string());
+    assert!(token.len() >= 32);
+    let health = http.get(format!("{api}/v1/secrets/health")).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(health.status(), 200);
+    let health: Value = health.json().await.unwrap();
+    assert_eq!((&health["ok"], &health["key"]), (&json!(true), &json!("file")), "{health}");
+    assert_eq!(http.get(format!("{api}/v1/secrets/health")).send().await.unwrap().status(), 401, "the token is required");
+    let printed = std::fs::read_to_string(&out).unwrap();
+    let line = format!("export ROLL_API_URL={api} ROLL_ADMIN_TOKEN=\"$(cat '{}')\"", dir.join("admin.token").display());
+    assert!(printed.contains(&line) && !printed.contains(&token), "{printed}");
+    let call = |method: reqwest::Method, path: String, body: Value| http.request(method, format!("{api}{path}")).bearer_auth(&token).json(&body).send();
+    let project: Value = call(reqwest::Method::POST, "/v1/workspace/projects".into(), json!({ "name": "shop" })).await.unwrap().json().await.unwrap();
+    let values = format!("/v1/secrets/projects/{}/environments/development", project["id"].as_str().unwrap());
+    let set = call(reqwest::Method::POST, format!("{values}/changes"), json!({ "ops": [{ "op": "set", "key": "FAKE_KEY", "value": "fake-value-eval" }] })).await.unwrap();
+    assert!(set.status().is_success(), "{}", set.text().await.unwrap());
+    stop(child);
+
+    let (mut child, started, _) = start();
+    let api = started.addrs(&mut child).await.url("api");
+    assert_eq!(std::fs::read_to_string(dir.join("secrets.key")).unwrap(), key, "the key is reused");
+    let read: Value = http.get(format!("{api}{values}/values?path=/")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+    assert_eq!(read["values"]["FAKE_KEY"], "fake-value-eval", "the same token and key read what the first start stored: {read}");
+    stop(child);
+}
+
 /// rolld wires roll secrets into the workspace's deletes: a project holding secrets is refused
 /// until a secrets admin confirms, then its secrets wait out the operator's window, unreadable,
 /// and come back with the workspace project.

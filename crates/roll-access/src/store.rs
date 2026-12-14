@@ -1328,6 +1328,12 @@ impl Store {
         Store::with_audit_key(db, None)
     }
 
+    /// The database itself (tests: rows as an older release or another key left them).
+    #[doc(hidden)]
+    pub fn db_for_tests(&self) -> &Db {
+        &self.db
+    }
+
     /// A store whose audit log is chained with `audit_key` (crate::audit_chain).
     pub fn with_audit_key(db: Db, audit_key: Option<crate::audit_chain::AuditKey>) -> Result<Store> {
         db.ensure_schema(SCHEMA)?;
@@ -1337,6 +1343,7 @@ impl Store {
         db.ensure_schema(crate::events_key::SCHEMA)?;
         db.ensure_schema(crate::upstreams::SCHEMA)?;
         db.ensure_schema(crate::recordings::SCHEMA)?;
+        db.ensure_schema(crate::reseal::SCHEMA)?;
         crate::recordings::migrate(&db)?;
         db.ensure_schema(elevations::SCHEMA)?;
         // What follows an elevation's start and end (roll secrets' chain rows): its outbox flags.
