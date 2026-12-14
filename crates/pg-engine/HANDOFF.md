@@ -27325,6 +27325,142 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A window's hidden keys: shown and counted where PostgreSQL carries them (agent 361)
+
+The Left items "A Sort above a WindowAgg (`Memory: 1940kB` for 1706; `Disk: 912kB` for 800)" and "the VERBOSE
+target lists of window queries" of the sections below: cand/a361-32. Four forms on the way, three dropped;
+what they cost is why the last is built as it is.
+
+**What it was.** A window's ORDER BY and PARTITION BY keys the select list lacks are resjunk entries of the
+level's target list in PostgreSQL (transformWindowDefinitions adds each window's, its ORDER BY keys before
+its PARTITION BY ones, after the query's own). Every node from the WindowAgg up returns them: its Output,
+and the Output of the Sort and the Limit above it, list them; the Sort's tuple holds them, so its Memory and
+Disk count them and it leaves work_mem where that count says. roll's level returned the select list alone:
+`SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) AS r FROM t ORDER BY r, id` over 30,000 rows read
+`Sort Method: quicksort  Memory: 1706kB` for PostgreSQL's 1940kB, at work_mem 64kB `Disk: 800kB` for 912kB,
+and VERBOSE lacked the key in three Output lines. Of the golden's 393 result lines 94 differed.
+
+**What changed.**
+
+- `sql/explain.rs` (+114 -27): the level's target list over its windows (`Builder::win_finals`: the
+  projection right over the Window, below the level's Sort and Limit, a statement's or a FROM subquery's)
+  lists the windows' hidden keys after its own entries, each window's ORDER BY keys before its PARTITION BY
+  ones, and the Sort and Limit above return them (`carry_group_junk`, as a grouping's resjunk keys go up).
+  The windows' input Output follows the binder's input target list (make_window_input_target: the window
+  keys of the select list first, in its order, then the columns the other entries read), with every column
+  of the table read too.
+- `exec/window.rs` `level_sort_tuple` (+68), `exec/nodes.rs` (+2 -1, agent 360's, its OK): a Sort whose input
+  is a projection right over a Window, and that no other node gave a target list (`ExecCtx::sort_target`),
+  counts PostgreSQL's tuple: the projection's columns, then one value of each hidden key's type. Read from
+  the plan alone.
+- `exec/extsort.rs` `ExtSort::layout` (+53 -7, agent 362's, its OK) and `exec/workmem.rs`
+  `minimal_tuple_len_order_held` (+16): a target list's trailing constants of fixed-width types that the
+  sort's own lookup doesn't find (no column of the row, no key of the sort) are values every tuple holds:
+  counted after the columns, alignment and the null bitmap's width included; the rows, the comparison and
+  what goes to tape are untouched. An entry the lookup finds is laid out as before: no list an existing
+  caller makes changes (agent 362's condition).
+
+The rows don't carry the keys: nothing above the windows reads them.
+
+**Dropped on the way.**
+
+- Carrying the key in the row (the first form, W1 to W6: the binder's level projection with the keys as
+  resjunk columns, kept through the unused-output passes). Right in every figure, and +6 to +8% on the
+  statements it touched: the third column through the projection (a new row each: `project_moving` moved in
+  place only increasing sources then) and the sort. After agent 360's two projection changes (cand/a360-21,
+  cand/a360-23) still +2.5% in memory and +3.0% on tape (its measurements, dist): the column itself.
+- Keeping the key live in the projection only (`open_node`): the in-memory cells came to +0.6 to +2.4%,
+  the int key on tape to +18.5% (the row really wider on tape).
+- A spare column in its place: +1.9 to +2.4% over a scan, +18.9% over a MATERIALIZED CTE (the "spare" column
+  comes filled there; agent 360's objection, measured). Patch: `~/.cache/a361/patches/
+  window-open-node-spare-column.patch`.
+
+**Measured.** BENCH "A Sort above a WindowAgg: its hidden key counted, not carried". Verify builds, origin's
+sources against the candidate, both `cargo build --profile verify --bin roll-engine` on one base (f0168834b7);
+M user instructions a statement over 1,000,000 rows (`SELECT id, row_number() OVER (PARTITION BY k ORDER BY
+id) AS r FROM t ORDER BY r, id`, and what the count doesn't reach):
+
+| statement | origin | the candidate | |
+|---|---|---|---|
+| hidden int key, work_mem 256MB | 5,709.7 5,707.3 | 5,713.9 5,713.9 | level |
+| 2MB | 10,452.8 10,452.8 | 10,448.5 10,448.8 | level |
+| 4MB | 8,030.2 8,030.2 | 9,180.3 9,204.2 | +14.5% |
+| 8MB | 8,025.3 8,025.3 | 8,033.7 8,033.5 | level |
+| 16MB | 8,084.8 8,084.9 | 8,096.9 8,096.9 | level |
+| over a subquery, 256MB | 5,537.6 5,537.5 | 5,538.7 5,538.6 | level |
+| 4MB | 9,332.9 9,332.8 | 10,478.8 10,479.3 | +12.3% |
+| over a MATERIALIZED CTE, 256MB | 6,512.4 6,512.4 | 6,513.4 6,513.4 | level |
+| 4MB | 11,196.1 11,222.1 | 12,334.8 12,335.7 | +10.0% |
+| over a join, 256MB | 7,517.0 7,516.8 | 7,517.7 7,533.5 | level |
+| 4MB | 11,266.9 11,266.8 | 12,490.0 12,487.0 | +10.8% |
+| hidden 96-character text key, LIMIT 10 | 1,950.1 1,951.5 | 1,951.0 1,951.1 | level |
+| sorted whole, 256MB | 2,228.1 2,228.2 | 2,229.2 2,229.1 | level |
+| 4MB | 3,112.8 3,113.0 | 3,114.0 3,114.2 | level |
+| the key selected (`id, k, r`), 256MB | 5,778.9 5,778.6 | 5,781.1 5,781.9 | level |
+| `id, r, k`, 256MB | 5,781.9 5,781.2 | 5,784.3 5,784.6 | level |
+| `SELECT k ... ORDER BY k`, 256MB | 2,015.8 2,015.9 | 2,015.9 2,015.8 | level |
+| 4MB | 2,789.8 2,790.1 | 2,790.3 2,790.2 | level |
+| `SELECT id, k ... ORDER BY k, id`, 256MB | 2,222.7 2,222.7 | 2,222.8 2,222.8 | level |
+| 4MB | 3,306.6 3,300.1 | 3,300.3 3,300.7 | level |
+
+Two passes of each build (off, on, off, on). The 22 at SF1, the same two builds, both orders: 73.638 and
+73.631 G before, 73.616 and 73.656 G after, every result hash equal, the largest move q11 +0.27%.
+
+**The one cost, stated plainly.** Counting the key is what makes the sort cut its runs where PostgreSQL's
+does, and at a merge-order boundary that is one intermediate merge pass more, the pass PostgreSQL makes.
+The 4MB cells sit on one: PostgreSQL's tuple here is (id, r, k), 40 bytes where roll counted 32; at 4MB and
+1,000,000 rows that is 16 runs for 14, and tuplesort at 4MB merges 15 tapes at once. The explicit `SELECT
+id, r, k ...`, which has no hidden key, pays the same pass (its tuple is the 40-byte one: 9,453.7), `SELECT
+id, k, r ...` doesn't (32 bytes: 8,204.4).
+At 2MB, 8MB and 16MB the statement is level. Against PostgreSQL the 40-byte form is ahead on dist builds
+(agent 362's: roll 8,158 M, PostgreSQL 18.6 8,670 M; the 32-byte form 7,110 against 7,886); what is dearer
+in roll than in PostgreSQL is the intermediate pass itself (about 1,045 M against 775 M a million tuples,
+agent 362's), which is agent 362's item now.
+
+**Tests.** `tests/sql/a361_window_junk.sql`, recorded from PostgreSQL 18.6, 393 result lines: the hidden key
+in the Output of the WindowAgg, the Sort and a Limit, with costs; the Sort's Memory with one, two and three
+hidden keys (three show the keys' order in the tuple's padding: `PARTITION BY f, k + 1 ORDER BY k` 2409kB,
+`PARTITION BY k + 1, f ORDER BY k` 2175kB), a computed key, the key selected (no hidden entry); at work_mem
+64kB `external merge  Disk: 912kB`; the rows; a subquery's level under ORDER BY and LIMIT; the windows'
+input Output in five select-list orders. The candidate's build gives PostgreSQL's output for all of it;
+origin's differs in 94 lines, six of them Sort figures. Three mutants, each failing the golden: EXPLAIN
+listing a window's PARTITION BY keys first, the held entry's width left out of the count (Memory 1706kB for
+1940kB), the counted keys in the other order.
+
+**Gates.** Quick-check on 1b36bd353f (the code commit, on origin fdd2cd929d): all ok. Clippy: none new in
+the changed files; tests: 503 passed in 13 binaries (big_tables, golden, heap_order_scan, memory_load,
+parallel_scan, pk_clustered, query_spill, session_state, stored_filters, txn_spill, wire, wire_waits and the
+lib's unit tests), and on the checked build; regress: 51148/51150 units match, 0 newly differing; isolation:
+1647/1648 permutations; pg_dump: 14609 passed. `crash-binary` was not run: left to the train (no dist build
+was made for this candidate). The whole golden suite (3 passed, 0 failed), the three mutants, the comparison
+with PostgreSQL 18.6 through psql and the pair's builds ran on the same seven files one base earlier (origin
+f0168834b7; the two commits between touch `sql/literals.rs`, `sql/parse.rs` and the vendored skiplist).
+
+**Whose lines.** `exec/nodes.rs`: one line, agent 360's OK (its notes taken: a Window right over another isn't
+counted, a constant key is, time and oid keys are). `exec/extsort.rs`: agent 362's OK after one change (a
+constant the sort's own lookup finds is laid out as ever). Agent 362 asked
+that an aggregate's constant ORDER BY key, which is such a constant, count as before: `string_agg(t, ','
+ORDER BY 1::int, id)` grouped by `k % 7` reads Memory 1940kB on both builds of the pair, `ORDER BY 2::int`
+grouped by `k` 1706kB on both (PostgreSQL 1706kB and 1705kB: agent 362's Left).
+
+**Left.**
+
+- A hidden key of a variable-width type isn't counted (its bytes aren't known without it): `PARTITION BY t
+  ORDER BY id` with a text `t` of 2 to 6 characters reads Memory 1706kB for PostgreSQL's 1940kB, as before.
+  Nor are timetz, interval, uuid, money and "char" keys (fixed-width, not among the kinds the count takes).
+- A fixed-width key that is NULL is counted as a value: `PARTITION BY n ORDER BY id` over a column of NULLs
+  reads 1940kB for PostgreSQL's 1706kB (its tuple has a null bitmap there, no datum). origin read 1706kB.
+- A constant key (`ORDER BY 1`) is counted, but EXPLAIN's Output doesn't list it (PostgreSQL: `Output: id,
+  (row_number() OVER w1), 1, k`), and its Window line shows `ORDER BY (1)` for `ORDER BY 1`, as before.
+- Two windows in one level are counted in their calls' order (`rank() OVER (ORDER BY f)` beside
+  `row_number() OVER (PARTITION BY k ORDER BY id)`: 2409kB, PostgreSQL's), but the Sorts below them still
+  read 2110kB and 1641kB for 2175kB and 1940kB (the section below's Left). A Window right over another
+  Window in a plan isn't counted.
+- A computed PARTITION BY key's place in the windows' input (PostgreSQL computes it at the scan: cost 567
+  for 492, the wrapped reference `((k % 3))`), a subquery's column order and Subquery Scan width (12 for
+  16), DISTINCT over a window: `~/.cache/a361/w1.sql`, 15 differing lines.
+- The intermediate merge pass costs more than PostgreSQL's: agent 362's.
+
 ## A statement right at the semicolon before it is read a statement at a time too (agent 361)
 
 The first Left item of the section below ("A later statement that starts right at its `;` is still parsed
