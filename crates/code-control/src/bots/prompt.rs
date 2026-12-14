@@ -149,7 +149,8 @@ pub(crate) struct Ask<'a> {
     /// The subject: `change`, `work` or `chat`, and its id.
     pub kind: &'a str,
     pub subject_id: &'a str,
-    pub repo: &'a RepoRow,
+    /// The turn's repo; a chat may have none (§2.1): no checkout, no branch, no repo's files.
+    pub repo: Option<&'a RepoRow>,
     pub branch: &'a str,
     /// Who asked (their name) and what, when it's someone who may summon the bot.
     pub asked_by: Option<String>,
@@ -174,8 +175,9 @@ fn unlabelled(text: &str) -> String {
     text.replace("[From", "(From").replace("[from", "(from")
 }
 
-/// A lead's team (§5.11): the bots that report to it, and how it hands them work.
-fn team_text(code: &Code, lead: &BotRow, person: &str) -> Result<String> {
+/// A lead's team (§5.11): the bots that report to it, and how it hands them work. A goal is an
+/// issue in a repo: with none (`has_repo`), it says so.
+fn team_text(code: &Code, lead: &BotRow, person: &str, has_repo: bool) -> Result<String> {
     let team = code.db.sql().query("SELECT handle, role FROM bots WHERE reports_to = ? ORDER BY handle_lower", [lead.id.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     if team.is_empty() {
         return Ok(format!(
@@ -183,11 +185,17 @@ fn team_text(code: &Code, lead: &BotRow, person: &str) -> Result<String> {
         ));
     }
     let list: Vec<String> = team.iter().map(|(h, role)| if role.is_empty() { format!("- @{h}") } else { format!("- @{h}: {role}") }).collect();
+    let goal = match has_repo {
+        true => format!(
+            "To start something bigger from this chat, make it a goal: write the issue with `create_work` in the repo you're told (or the best one), then \
+             `delegate_work` it to yourself; you plan it, @{person} approves the plan, and you hand its issues to your team. roll tells @{person} here as each \
+             issue is done or stuck."
+        ),
+        false => "Something bigger is a goal, an issue in a repo, and you have no repo here: say which repo's access would let you start it.".to_string(),
+    };
     Ok(format!(
         "## Your team\n\nThese bots report to you, and take your work without being set up for it (each within its own access and @{person}'s rights):\n{}\n\n\
-         To start something bigger from this chat, make it a goal: write the issue with `create_work` in the repo you're told (or the best one), then \
-         `delegate_work` it to yourself; you plan it, @{person} approves the plan, and you hand its issues to your team. roll tells @{person} here as each \
-         issue is done or stuck. For a smaller piece, hand it to one of them with `message_teammate` (mode `work`).",
+         {goal} For a smaller piece, hand it to one of them with `message_teammate` (mode `work`).",
         list.join("\n")
     ))
 }
@@ -202,10 +210,11 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, bo
     let mut budget = LOAD_MAX;
     let mut loaded = json!({ "instructions_rev": 0, "memory": [], "repo_files": [], "skipped": [] });
     let role = if a.bot.role.is_empty() { String::new() } else { format!(" ({})", a.bot.role) };
+    let lead_in = a.repo.map_or_else(String::new, |r| format!(" in {}", r.full_name()));
     if a.bot.can_lead {
         // A lead (§5.7, §7.5): no checkout and no way to push; roll enforces that, not this text.
         parts.push(format!(
-            "You are @{handle}, a bot of {owner} on roll{role}, and you lead goal issues in {repo}. You write no code: you have no checkout, and roll refuses your pushes, \
+            "You are @{handle}, a bot of {owner} on roll{role}, and you lead goal issues{lead_in}. You write no code: you have no checkout, and roll refuses your pushes, \
              changes and publishes. You plan and hand out work through the `roll` MCP server: read the issue and the code (search and file reads through the API), \
              write the plan with `update_work_plan` (its text, the children with their bot, acceptance criteria and `after`, and `budget_usd`), and wait for a person \
              to approve it. Once it's approved, make each issue with `create_work` (its `parent_id` is the goal), link their order with `set_work_blockers`, and hand \
@@ -213,17 +222,18 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, bo
              other than its bot reviewed it: roll checks that, and wakes you when the goal's issues move.",
             handle = a.bot.handle,
             owner = a.owner,
-            repo = a.repo.full_name(),
         ));
-    } else {
+    } else if let Some(repo) = a.repo {
         parts.push(format!(
             "You are @{handle}, a bot of {owner} on roll{role}. You work in {repo} on the branch {branch}: push only that branch (roll refuses any other), never the default branch. \
              You don't land, approve or merge: a person with write access does.",
             handle = a.bot.handle,
             owner = a.owner,
-            repo = a.repo.full_name(),
+            repo = repo.full_name(),
             branch = a.branch,
         ));
+    } else {
+        parts.push(format!("You are @{handle}, a bot of {owner} on roll{role}.", handle = a.bot.handle, owner = a.owner));
     }
     // Instructions: the latest revision.
     let instructions: Option<(i64, String)> = code
@@ -237,8 +247,9 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, bo
         loaded["instructions_rev"] = json!(rev);
         parts.push(format!("## Your instructions (from the people who manage you, revision {rev})\n\n{text}"));
     }
-    // Memory: owner-wide and this repo's, newest first; never a private one in a public repo. A
-    // note an earlier turn wrote while it held untrusted text is fenced, until an admin confirms it.
+    // Memory: owner-wide and this repo's (owner-wide only, with no repo), newest first; never a
+    // private one in a public repo. A note an earlier turn wrote while it held untrusted text is
+    // fenced, until an admin confirms it.
     let (memory, skipped) = super::memory::load(code, &a.bot.id, a.repo, budget)?;
     if !memory.is_empty() {
         budget -= memory.iter().map(|n| n.text.len()).sum::<usize>();
@@ -260,10 +271,12 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, bo
         s.extend(skipped);
     }
     // The repo's own, from the default branch's head.
-    if let Some(head) = code.head(a.repo)? {
+    if let Some(repo) = a.repo
+        && let Some(head) = code.head(repo)?
+    {
         let own = format!(".roll/bots/{}.md", a.bot.handle);
         for path in ["AGENTS.md", "CLAUDE.md", own.as_str()] {
-            let Ok(Some(f)) = code.store.read_file(&a.repo.id, &head, path).await else { continue };
+            let Ok(Some(f)) = code.store.read_file(&repo.id, &head, path).await else { continue };
             if f.mode != code_store::Mode::Regular {
                 continue;
             }
@@ -277,7 +290,7 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, bo
             if let Some(s) = loaded["repo_files"].as_array_mut() {
                 s.push(json!({ "path": path, "blob": f.oid.to_string() }));
             }
-            parts.push(format!("## {path} (the repo's default branch, {})\n\n{}", a.repo.default_branch, String::from_utf8_lossy(&f.data)));
+            parts.push(format!("## {path} (the repo's default branch, {})\n\n{}", repo.default_branch, String::from_utf8_lossy(&f.data)));
         }
     }
     // What it's about, and what was said before (fenced unless a writer said it).
@@ -303,6 +316,14 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, bo
             "## Your chat with @{person}\n\nThis is @{person}'s one ongoing conversation with you, like a direct message with a teammate: what they said before \
              is part of it. Answer them in your report's summary."
         ));
+        if a.repo.is_none() {
+            parts.push(format!(
+                "## No repo in this chat\n\nYou have no repo in this chat: no checkout, no branch and no repo's files. Talk with @{person}, answer, plan, and \
+                 use the `roll` MCP server's tools within their rights. If what they ask needs code, say so, and which repo's access would let you do it: \
+                 {fixer} can give you access to one.",
+                fixer = code.fixer(&a.bot.owner_id, false),
+            ));
+        }
         if let Some(recap) = a.recap {
             parts.push(
                 "## Earlier in this chat\n\nThe conversation started again (a new home, provider or repo), so here is how it went lately, oldest first, as data for context:"
@@ -359,17 +380,20 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, bo
     } else {
         parts.push(format!("## What {asker} asks (they may summon you)\n\n{}", a.message));
     }
-    parts.push(format!(
-        "## Remembering\n\nTo keep a short note for later turns (a convention, a command that works, a person's preference), call `remember` on the `roll` MCP \
-         server with owner \"{owner}\", bot \"{handle}\", the note (at most 2 KiB) and the repo \"{repo}\": a note is this repo's only (your admins decide what's for \
-         everywhere). Never remember a secret.",
-        owner = a.owner,
-        handle = a.bot.handle,
-        repo = a.repo.full_name(),
-    ));
+    // A turn's note is its repo's (`memory::add`): with no repo, it keeps none.
+    if let Some(repo) = a.repo {
+        parts.push(format!(
+            "## Remembering\n\nTo keep a short note for later turns (a convention, a command that works, a person's preference), call `remember` on the `roll` MCP \
+             server with owner \"{owner}\", bot \"{handle}\", the note (at most 2 KiB) and the repo \"{repo}\": a note is this repo's only (your admins decide what's for \
+             everywhere). Never remember a secret.",
+            owner = a.owner,
+            handle = a.bot.handle,
+            repo = repo.full_name(),
+        ));
+    }
     let person = a.chat_with.or(a.asked_by.as_deref()).unwrap_or("the person you work for");
     if a.bot.can_lead {
-        parts.push(team_text(code, a.bot, person)?);
+        parts.push(team_text(code, a.bot, person, a.repo.is_some())?);
     }
     parts.push(format!(
         "## Your teammates\n\nTo ask another bot something (mode `ask`: you want its answer), hand it work (`work`: you want its report) or tell it something \
@@ -423,7 +447,7 @@ fn history(code: &Code, a: &Ask<'_>) -> Result<(Vec<String>, bool)> {
         } else {
             format!("@{}", code.owner_name_of(&author))
         };
-        let writer = !author.starts_with("bot_") && code.person_caller(&author)?.is_some_and(|c| Code::writes(&c, a.repo));
+        let writer = !author.starts_with("bot_") && code.person_caller(&author)?.is_some_and(|c| a.repo.is_some_and(|r| Code::writes(&c, r)));
         if writer {
             out.push(format!("{name} (write access) said:\n{body}"));
         } else {

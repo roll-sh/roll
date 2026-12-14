@@ -1,6 +1,6 @@
 import { HorizonMark, useReducedMotion } from "@roll/brand";
 import { AnimatePresence, motion, useIsPresent } from "motion/react";
-import { Archive, ArrowLeft, ChevronDown, ChevronUp, MoreHorizontal, PanelRightClose, Pin, PinOff, Plus, RotateCw, Search, Server, Settings, Share2, X, Zap } from "lucide-react";
+import { Archive, ArrowLeft, ChevronDown, ChevronUp, MoreHorizontal, Pin, PinOff, Plus, RotateCw, Search, Server, Settings, Share2, X, Zap } from "lucide-react";
 import { memo, useCallback, useContext, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { ShellMenu } from "../shell-context";
 import { Link } from "@/components/link";
@@ -245,8 +245,8 @@ export function AgentsSurface({
     if (gone) setAgentsView({ kind: "canvas" });
   }, [gone]);
   const shown: AgentsView = gone ? { kind: "canvas" } : view;
-  // Kept while they play their way out.
-  const launcher = useKept(shown.kind === "new" && shown);
+  // The launcher chooses its project and draft once. A direct link can arrive before the first snapshot.
+  const launcher = useKept(shown.kind === "new" && snap.loaded !== false && shown);
   const addMachine = useKept(adding);
   // The card beside the open panel, selected on the canvas (a conversation opened from a run, in the automations sheet, too).
   const selected =
@@ -759,12 +759,17 @@ export function AgentsSurface({
                         <Conversation
                           thread={threadOpen.value}
                           machine={data.machines.get(threadOpen.machine)?.value}
-                          end={!phone && <PinConversation views={views} thread={threadOpen.value.id} />}
-                          start={
+                          pin={phone ? undefined : conversationPin(views, threadOpen.value.id)}
+                          start={phone && (
                             <IconButton label="Close the conversation (Esc)" onClick={close}>
-                              {phone ? <ArrowLeft className="size-4" /> : <PanelRightClose className="size-4" />}
+                              <ArrowLeft className="size-4" />
                             </IconButton>
-                          }
+                          )}
+                          end={!phone && (
+                            <IconButton label="Close the conversation (Esc)" onClick={close}>
+                              <X className="size-4" />
+                            </IconButton>
+                          )}
                         />
                       ),
                     }
@@ -1423,15 +1428,15 @@ function useGone(id: string | null, present: boolean, live: boolean): boolean {
   return !!id && !present && live && (seen === id || late === id);
 }
 
-/** The side panel's way to put its conversation on the canvas view that's showing. */
-function PinConversation({ views, thread }: { views: CanvasViews; thread: string }) {
+/** Pin the conversation to the current canvas view. */
+function conversationPin(views: CanvasViews, thread: string) {
   const pinned = isPinned(views.current, "conversation", thread);
-  const where = views.current.id === ALL ? "the canvas" : views.current.name;
-  return (
-    <IconButton label={pinned ? `Unpin from ${where}` : `Pin to ${where}`} active={pinned} onClick={() => views.togglePin("conversation", thread)}>
-      {pinned ? <PinOff className="size-4" /> : <Pin className="size-4" />}
-    </IconButton>
-  );
+  const where = views.current.id === ALL ? "canvas" : views.current.name;
+  return {
+    label: pinned ? `Unpin from ${where}` : `Pin to ${where}`,
+    icon: pinned ? <PinOff /> : <Pin />,
+    onSelect: () => views.togglePin("conversation", thread),
+  };
 }
 
 function defaultSize(n: GraphNode): Size {

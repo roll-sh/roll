@@ -655,10 +655,12 @@ impl Code {
             let binary = patch.as_deref().is_some_and(|p| p.starts_with("Binary files"));
             let (mut additions, mut deletions) = (0u64, 0u64);
             if let Some(p) = patch.as_deref().filter(|_| !binary) {
-                for line in p.lines() {
-                    if line.starts_with('+') && !line.starts_with("+++") {
+                // The file headers (`---`, `+++`) come before the first hunk; inside one, a line
+                // starting `---` is a removed `--…`.
+                for line in p.lines().skip_while(|l| !l.starts_with("@@")) {
+                    if line.starts_with('+') {
                         additions += 1;
-                    } else if line.starts_with('-') && !line.starts_with("---") {
+                    } else if line.starts_with('-') {
                         deletions += 1;
                     }
                 }
@@ -681,17 +683,17 @@ impl Code {
     pub async fn changeset_view(&self, r: &RepoRow, id: &str) -> Result<Value> {
         let cs = self.resolve_rev(r, id)?;
         let mut v = self.changeset_json(r, &cs).await?;
-        // The change it landed as, where one did (GitHub's "This commit was merged in #12").
-        let change: Option<(i64, String)> = self
-            .db
-            .sql()
-            .query_row(
-                "SELECT number, title FROM changes WHERE repo_id = ? AND landed_as = ? ORDER BY number DESC LIMIT 1",
-                code_sql::params![r.id, cs_id(&cs)],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        v["change"] = json!(change.map(|(number, title)| json!({ "number": number, "title": title })));
+        // The change it landed as, where one did (GitHub's "This commit was merged in #12"); a
+        // pull request a host merged has no `landed_as`, so its head names it.
+        let landed = |sql: &str| -> Result<Option<(i64, String, bool)>> {
+            Ok(self.db.sql().query_row(sql, code_sql::params![r.id, cs_id(&cs)], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).optional()?)
+        };
+        let change = match landed("SELECT number, title, trusted FROM changes WHERE repo_id = ? AND landed_as = ? ORDER BY number DESC LIMIT 1")? {
+            Some(c) => Some(c),
+            None => landed("SELECT number, title, trusted FROM changes WHERE repo_id = ? AND head = ? AND state = 'landed' AND landed_as IS NULL ORDER BY number DESC LIMIT 1")?,
+        };
+        // An outsider's title (a fork's pull request) is theirs (MCP's lockdown).
+        v["change"] = json!(change.map(|(number, title, trusted)| json!({ "number": number, "title": title, "outside": !trusted })));
         Ok(v)
     }
 

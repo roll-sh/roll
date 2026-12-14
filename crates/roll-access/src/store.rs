@@ -1538,6 +1538,11 @@ impl Store {
         let key = audit_key.clone();
         std::thread::Builder::new().name("roll-access-audit".into()).spawn(move || audit_writer(writer, key, rx, pending)).map_err(|e| Error::Internal(e.to_string()))?;
         let store = Store { db, touched: Default::default(), audit_tx, audit_pending, audit_key };
+        // A read region's replica (docs/secrets/multi-region.md) writes nothing: the home's nodes
+        // fill these in, and the rows replicate.
+        if store.db.is_read_only() {
+            return Ok(store);
+        }
         // Grants' months for unusual behaviour (store/usage.rs).
         store.start_usage()?;
         store.backfill_names()?;

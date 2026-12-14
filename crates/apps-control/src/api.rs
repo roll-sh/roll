@@ -152,6 +152,9 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/template/query"), post(template_query))
         .route(&format!("{env}/template/queries"), get(saved_queries).post(save_query))
         .route(&format!("{env}/template/queries/{{q}}"), axum::routing::patch(change_saved_query).delete(delete_saved_query))
+        .route(&format!("{env}/template/queries/{{q}}/versions"), get(query_versions))
+        .route(&format!("{env}/template/queries/{{q}}/versions/{{v}}"), get(query_version))
+        .route(&format!("{env}/template/queries/{{q}}/versions/{{v}}/restore"), post(restore_query_version))
         .route(&format!("{env}/template/queries/{{q}}/links"), get(query_links).post(add_query_link))
         .route(&format!("{env}/template/queries/{{q}}/links/{{link}}"), axum::routing::delete(delete_query_link))
         .route(&format!("{env}/push"), get(push_states))
@@ -816,6 +819,20 @@ async fn template_query(State(apps): S, Path((id, env)): Path<(String, String)>,
 /// whole, its `X-Roll-Cut` too; streamed, how it ended is its last words (`template_stream.rs`). Never kept by a cache on the way (rows
 /// are data; Cloudflare keeps answers by their URL's extension).
 fn download(d: crate::template_stream::Download, f: crate::template_data::Format, name: &str) -> Response {
+    download_stale(d, f, name, None)
+}
+
+/// An answer as JSON, with `stale` (why it's a link's kept result past its `max_age`) when it is.
+fn with_stale(a: &crate::template_data::Answer, stale: Option<&str>) -> Value {
+    let mut v = serde_json::to_value(a).expect("an answer serializes");
+    if let Some(why) = stale {
+        v["stale"] = json!(why);
+    }
+    v
+}
+
+/// [`download`], a JSON file saying `stale` when it is.
+fn download_stale(d: crate::template_stream::Download, f: crate::template_data::Format, name: &str, stale: Option<&str>) -> Response {
     use crate::template_data::Format;
     use crate::template_stream::Download;
     let name: String = name.chars().map(|c| if c == ' ' { '-' } else { c }).filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')).take(100).collect();
@@ -835,7 +852,7 @@ fn download(d: crate::template_stream::Download, f: crate::template_data::Format
     };
     let body = match f {
         Format::Csv => crate::template_data::csv(&a),
-        Format::Json => serde_json::to_string(&a).expect("an answer serializes"),
+        Format::Json => with_stale(&a, stale).to_string(),
     };
     let mut r = (headers, body).into_response();
     if let Some(cut) = a.cut {
@@ -852,16 +869,35 @@ async fn saved_queries(State(apps): S, Path((id, env)): Path<(String, String)>) 
 /// `POST …/template/queries {name, query}`: audited by its id, never its text.
 async fn save_query(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
     let entry = Audit::service("template.query_saved", &id, &env, actor(&ext), json!({}));
-    let saved = apps.audit_deferred(entry, apps.save_query(&id, &env, body(&b)?), |r| r.as_ref().ok().map(|s| vec![("saved", json!(s.id))])).await?;
+    let saved = apps.audit_deferred(entry, apps.save_query(&id, &env, body(&b)?, actor(&ext)), |r| r.as_ref().ok().map(|s| vec![("saved", json!(s.id))])).await?;
     Ok((StatusCode::CREATED, Json(saved)).into_response())
 }
 
 /// `PATCH …/template/queries/{q} {name?, query?}`: audited as `template.query_changed` when its
-/// text changes (never the text), else `template.query_renamed`.
+/// text changes (never the text; the version it is now), else `template.query_renamed`.
 async fn change_saved_query(State(apps): S, Path((id, env, q)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
     let v = body(&b)?;
     let what = if v.get("query").is_some() { "template.query_changed" } else { "template.query_renamed" };
-    ok(apps.audit_change(Audit::service(what, &id, &env, actor(&ext), json!({ "saved": q })), apps.change_saved_query(&id, &env, &q, v)).await?)
+    let entry = Audit::service(what, &id, &env, actor(&ext), json!({ "saved": q }));
+    ok(apps.audit_deferred(entry, apps.change_saved_query(&id, &env, &q, v, actor(&ext)), |r| r.as_ref().ok().map(|s| vec![("version", json!(s.version))])).await?)
+}
+
+/// `GET …/template/queries/{q}/versions`: who wrote each earlier text and when, never the text.
+async fn query_versions(State(apps): S, Path((id, env, q)): Path<(String, String, String)>) -> R {
+    ok(apps.query_versions(&id, &env, &q).await?)
+}
+
+/// `GET …/template/queries/{q}/versions/{v}`: one earlier text.
+async fn query_version(State(apps): S, Path((id, env, q, v)): Path<(String, String, String, String)>) -> R {
+    ok(apps.query_version(&id, &env, &q, &v).await?)
+}
+
+/// `POST …/template/queries/{q}/versions/{v}/restore`: the text back to that version's (the one it
+/// had kept as a version), audited as `template.query_restored` with the version restored and the
+/// version it is now.
+async fn restore_query_version(State(apps): S, Path((id, env, q, v)): Path<(String, String, String, String)>, ext: Extensions) -> R {
+    let entry = Audit::service("template.query_restored", &id, &env, actor(&ext), json!({ "saved": q, "from": v }));
+    ok(apps.audit_deferred(entry, apps.restore_query_version(&id, &env, &q, &v, actor(&ext)), |r| r.as_ref().ok().map(|s| vec![("version", json!(s.version))])).await?)
 }
 
 async fn delete_saved_query(State(apps): S, Path((id, env, q)): Path<(String, String, String)>, ext: Extensions) -> R {
@@ -1981,20 +2017,27 @@ struct LinkQuery {
 
 /// `GET /v1/apps/query-links/{id}/{token}[?format=csv|json]`: a saved query's rows for whoever
 /// holds the link (`template_saved.rs`), kept or run now, how old they are in `Age` (seconds) and
-/// `X-Roll-Result-At` (when they were read, in milliseconds). Never cached on the way, never sent
-/// on as a referrer.
+/// `X-Roll-Result-At` (when they were read, in milliseconds). A kept result answered in place of a
+/// 409 or a 429 says why in `X-Roll-Stale` (and JSON's `stale`), with `Warning: 110 - "stale"`.
+/// Never cached on the way, never sent on as a referrer.
 async fn shared_query(State(apps): S, Path((id, token)): Path<(String, String)>, q: Result<Query<LinkQuery>, axum::extract::rejection::QueryRejection>) -> Response {
     use crate::template_saved::LinkRows;
     let Ok(Query(q)) = q else { return Error::BadRequest("a link takes only format (csv or json)".into()).into_response() };
     let r = match apps.shared_query(&id, &token, q.format).await {
         Ok(read) => {
+            let stale = read.stale.map(|s| s.as_str());
             let mut r = match read.rows {
-                LinkRows::File(d, f) => download(d, f, &read.name),
-                LinkRows::Rows(a) => Json(a).into_response(),
+                LinkRows::File(d, f) => download_stale(d, f, &read.name, stale),
+                LinkRows::Rows(a) => Json(with_stale(&a, stale)).into_response(),
             };
             let age = (code_sql::now_ms() - read.at).max(0) / 1000;
-            r.headers_mut().insert(header::AGE, axum::http::HeaderValue::from(age));
-            r.headers_mut().insert("x-roll-result-at", axum::http::HeaderValue::from(read.at));
+            let h = r.headers_mut();
+            h.insert(header::AGE, axum::http::HeaderValue::from(age));
+            h.insert("x-roll-result-at", axum::http::HeaderValue::from(read.at));
+            if let Some(why) = stale {
+                h.insert(header::WARNING, axum::http::HeaderValue::from_static("110 - \"stale\""));
+                h.insert("x-roll-stale", axum::http::HeaderValue::from_static(why));
+            }
             r
         }
         Err(e) => e.into_response(),

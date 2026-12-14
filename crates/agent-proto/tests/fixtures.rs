@@ -177,7 +177,7 @@ fn run_rec() -> Run {
         model: Some("claude-opus-5-5".into()),
         status: RunStatus::Waiting,
         prompt: "The queue test fails one time in ten. Find out why.".into(),
-        attachments: vec![Attachment { name: "trace.png".into(), mime: "image/png".into(), data: "iVBORw0KGgo=".into() }],
+        attachments: vec![Attachment { name: "trace.png".into(), mime: "image/png".into(), data: "iVBORw0KGgo=".into(), text_offset: Some(15) }],
         steers: vec!["it only fails on Postgres".into()],
         steered_at: vec![T + 900],
         idle_compaction: false,
@@ -999,6 +999,7 @@ fn info() -> MachineInfo {
         arch: "aarch64".into(),
         version: "0.1.0".into(),
         home: "/Users/ada".into(),
+        file_attachments: true,
         providers: vec![
             ProviderInfo {
                 id: ProviderId::claude(),
