@@ -62,6 +62,7 @@ import { Route as DashboardCodeIndexRouteImport } from './routes/dashboard/code/
 import { Route as DashboardNosqlIndexRouteImport } from './routes/dashboard/nosql/index'
 import { Route as DashboardNosqlIdRouteImport } from './routes/dashboard/nosql/$id'
 import { Route as DashboardOrgsNewRouteImport } from './routes/dashboard/orgs/new'
+import { Route as DashboardPreviewsIndexRouteImport } from './routes/dashboard/previews/index'
 import { Route as DashboardPreviewsNoteRouteImport } from './routes/dashboard/previews/note'
 import { Route as DashboardPreviewsVisitRouteImport } from './routes/dashboard/previews/visit'
 import { Route as DashboardProjectsIdRouteImport } from './routes/dashboard/projects/$id'
@@ -381,6 +382,11 @@ const DashboardNosqlIdRoute = DashboardNosqlIdRouteImport.update({
 const DashboardOrgsNewRoute = DashboardOrgsNewRouteImport.update({
   id: '/dashboard/orgs/new',
   path: '/dashboard/orgs/new',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DashboardPreviewsIndexRoute = DashboardPreviewsIndexRouteImport.update({
+  id: '/dashboard/previews/',
+  path: '/dashboard/previews/',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DashboardPreviewsNoteRoute = DashboardPreviewsNoteRouteImport.update({
@@ -736,6 +742,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/apps/': typeof DashboardAppsIndexRoute
   '/dashboard/code/': typeof DashboardCodeIndexRoute
   '/dashboard/nosql/': typeof DashboardNosqlIndexRoute
+  '/dashboard/previews/': typeof DashboardPreviewsIndexRoute
   '/dashboard/queues/': typeof DashboardQueuesIndexRoute
   '/dashboard/redis/': typeof DashboardRedisIndexRoute
   '/dashboard/search/': typeof DashboardSearchIndexRoute
@@ -843,6 +850,7 @@ export interface FileRoutesByTo {
   '/dashboard/apps': typeof DashboardAppsIndexRoute
   '/dashboard/code': typeof DashboardCodeIndexRoute
   '/dashboard/nosql': typeof DashboardNosqlIndexRoute
+  '/dashboard/previews': typeof DashboardPreviewsIndexRoute
   '/dashboard/queues': typeof DashboardQueuesIndexRoute
   '/dashboard/redis': typeof DashboardRedisIndexRoute
   '/dashboard/search': typeof DashboardSearchIndexRoute
@@ -952,6 +960,7 @@ export interface FileRoutesById {
   '/dashboard/apps/': typeof DashboardAppsIndexRoute
   '/dashboard/code/': typeof DashboardCodeIndexRoute
   '/dashboard/nosql/': typeof DashboardNosqlIndexRoute
+  '/dashboard/previews/': typeof DashboardPreviewsIndexRoute
   '/dashboard/queues/': typeof DashboardQueuesIndexRoute
   '/dashboard/redis/': typeof DashboardRedisIndexRoute
   '/dashboard/search/': typeof DashboardSearchIndexRoute
@@ -1062,6 +1071,7 @@ export interface FileRouteTypes {
     | '/dashboard/apps/'
     | '/dashboard/code/'
     | '/dashboard/nosql/'
+    | '/dashboard/previews/'
     | '/dashboard/queues/'
     | '/dashboard/redis/'
     | '/dashboard/search/'
@@ -1169,6 +1179,7 @@ export interface FileRouteTypes {
     | '/dashboard/apps'
     | '/dashboard/code'
     | '/dashboard/nosql'
+    | '/dashboard/previews'
     | '/dashboard/queues'
     | '/dashboard/redis'
     | '/dashboard/search'
@@ -1277,6 +1288,7 @@ export interface FileRouteTypes {
     | '/dashboard/apps/'
     | '/dashboard/code/'
     | '/dashboard/nosql/'
+    | '/dashboard/previews/'
     | '/dashboard/queues/'
     | '/dashboard/redis/'
     | '/dashboard/search/'
@@ -1378,6 +1390,7 @@ export interface RootRouteChildren {
   DashboardAppsIndexRoute: typeof DashboardAppsIndexRoute
   DashboardCodeIndexRoute: typeof DashboardCodeIndexRoute
   DashboardNosqlIndexRoute: typeof DashboardNosqlIndexRoute
+  DashboardPreviewsIndexRoute: typeof DashboardPreviewsIndexRoute
   DashboardQueuesIndexRoute: typeof DashboardQueuesIndexRoute
   DashboardRedisIndexRoute: typeof DashboardRedisIndexRoute
   DashboardSearchIndexRoute: typeof DashboardSearchIndexRoute
@@ -1769,6 +1782,13 @@ declare module '@tanstack/react-router' {
       path: '/dashboard/orgs/new'
       fullPath: '/dashboard/orgs/new'
       preLoaderRoute: typeof DashboardOrgsNewRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/dashboard/previews/': {
+      id: '/dashboard/previews/'
+      path: '/dashboard/previews'
+      fullPath: '/dashboard/previews/'
+      preLoaderRoute: typeof DashboardPreviewsIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard/previews/note': {
@@ -2304,6 +2324,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardAppsIndexRoute: DashboardAppsIndexRoute,
   DashboardCodeIndexRoute: DashboardCodeIndexRoute,
   DashboardNosqlIndexRoute: DashboardNosqlIndexRoute,
+  DashboardPreviewsIndexRoute: DashboardPreviewsIndexRoute,
   DashboardQueuesIndexRoute: DashboardQueuesIndexRoute,
   DashboardRedisIndexRoute: DashboardRedisIndexRoute,
   DashboardSearchIndexRoute: DashboardSearchIndexRoute,
