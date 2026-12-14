@@ -1299,9 +1299,12 @@ GET    /v1/code/agents/{owner}/bots/{handle}/memory?repo= → MemoryEntry[]     
 POST   /v1/code/agents/{owner}/bots/{handle}/memory {text, repo: string | null} → 201 MemoryEntry
        the bot itself with a turn's token (its source is that turn), or an admin (its source is them). An admin's `repo` is
        one the bot has access to (400 otherwise), null for everywhere; a turn's is always its turn's repo (null or that repo;
-       400 any other), and `untrusted` when the turn held anything untrusted (bots.md §7.8). Private when it names a private
-       repo, or the bot learned it in one (its turn's subject) or in a chat of a members-only bot. 413 `too_large` (2 KiB),
-       429 `memory_full` (500). The audit row (`memory.add`) says whether it's `untrusted`.
+       400 any other), and `untrusted` when the turn held anything untrusted (bots.md §7.8). An admin's from a token (a
+       scoped or OAuth grant, the operator's too, or an owner token) is `untrusted` and must name `repo` (400 for null:
+       confirming it with `owner_wide` makes it owner-wide); only an admin's session (or the operator's own token) adds a
+       trusted or owner-wide one. Private when it names a private repo, or the bot learned it in one (its turn's subject)
+       or in a chat of a members-only bot. 413 `too_large` (2 KiB), 429 `memory_full` (500). The audit row (`memory.add`)
+       says whether it's `untrusted`, and names a token's grant or owner token (`by`).
 PATCH  /v1/code/agents/{owner}/bots/{handle}/memory/{id} {text} → MemoryEntry         admin; `edited_by` is them
 POST   /v1/code/agents/{owner}/bots/{handle}/memory/{id}/confirm {owner_wide?: boolean} → MemoryEntry
        admin: no longer `untrusted` (`confirmed_by` is them), and with `owner_wide` for every repo (`repo: null`). 400 a
