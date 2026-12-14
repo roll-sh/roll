@@ -9105,6 +9105,7 @@ dependencies = [
  "nosql-server",
  "nosql-storage",
  "object_store",
+ "oci-proto",
  "packages-control",
  "parking_lot",
  "pg-control",
