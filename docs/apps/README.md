@@ -7695,7 +7695,8 @@ proxy` reaches its management UI.
   old it is): a read that would answer 409 (the database waking, unreachable or failing; the
   link's last read still running) or 429 (its floor, its 60 reads a minute) answers the link's kept
   result instead, when it has one read in the last 7 days, however much older than its `max_age`,
-  so a spreadsheet shows the last rows rather than `#N/A`. It says so: `Warning: 110 - "stale"`,
+  so a spreadsheet shows the last rows rather than `#N/A` (one past the rate isn't written to the
+  link's `reads`: past it a read costs no write). It says so: `Warning: 110 - "stale"`,
   `X-Roll-Stale: running | floor | rate | unavailable` (why), JSON's `stale` the same, and `Age` and
   `X-Roll-Result-At` as ever. It passes every check a fresh read does (the maker asked again,
   expiry, revocation, the query's version), is audited as a kept read with `stale`, and never

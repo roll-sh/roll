@@ -446,15 +446,19 @@ impl Apps {
         };
         let now = code_sql::now_ms();
         let usable = |within: i64| kept.as_ref().is_some_and(|(_, _, at)| now - at < within);
-        // The kept result, `stale` when past its `max_age`; `read` when this read isn't counted yet.
-        let answer = |stale: Option<Stale>, read: bool| {
+        // The kept result, `stale` when past its `max_age`, the link's row written as `note` says.
+        let answer = |stale: Option<Stale>, note: Note| {
             let (t, k, at) = kept.clone().expect("answered only when kept");
             let (svc, id, env, name, more) = (service.to_string(), link.id.clone(), env.clone(), saved.name.clone(), more.clone());
             let this = self.clone();
             async move {
                 let stale_from = stale.map(|_| at);
                 let i = id.clone();
-                let _ = this.db(move |s| if read { s.query_link_read(&i, stale_from) } else { s.query_link_stale(&i, stale_from) }).await;
+                let _ = match note {
+                    Note::Read => this.db(move |s| s.query_link_read(&i, stale_from)).await,
+                    Note::Stale => this.db(move |s| s.query_link_stale(&i, stale_from)).await,
+                    Note::Nothing => Ok(()),
+                };
                 if let Some(reads) = kept_read(&id) {
                     let mut data = json!({ "template": t.name(), "rows": k.rows.len(), "cut": k.cut, "failed": false, "kept": true, "reads": reads });
                     if let Some(why) = stale {
@@ -470,14 +474,14 @@ impl Apps {
             }
         };
         if let Err(e) = counted {
-            return if usable(STALE_FOR) { Ok(answer(Some(Stale::Rate), true).await) } else { Err(e) };
+            return if usable(STALE_FOR) { Ok(answer(Some(Stale::Rate), Note::Nothing).await) } else { Err(e) };
         }
         if usable(link.max_age * 1000) {
-            return Ok(answer(None, true).await);
+            return Ok(answer(None, Note::Read).await);
         }
         let running = match start_run(&link.id) {
             Ok(r) => r,
-            Err(e) if usable(STALE_FOR) => return Ok(answer(Some(if matches!(e, Error::TooSoon(..)) { Stale::Floor } else { Stale::Running }), true).await),
+            Err(e) if usable(STALE_FOR) => return Ok(answer(Some(if matches!(e, Error::TooSoon(..)) { Stale::Floor } else { Stale::Running }), Note::Read).await),
             Err(e) => return Err(e),
         };
         let id = link.id.clone();
@@ -492,7 +496,7 @@ impl Apps {
                 let (sid, e2, q, l, v) = (service.to_string(), env.clone(), saved.id.clone(), link.id.clone(), saved.version);
                 let at = kept.as_ref().map(|(_, _, at)| *at);
                 let still = self.db(move |s| s.query_result(&sid, &e2, &q, &l, v)).await.ok().flatten().is_some_and(|(_, now)| Some(now) == at);
-                return if still { Ok(answer(Some(Stale::Unavailable), false).await) } else { Err(failed(e)) };
+                return if still { Ok(answer(Some(Stale::Unavailable), Note::Stale).await) } else { Err(failed(e)) };
             }
             Err(e) => return Err(failed(e)),
         };
@@ -550,6 +554,16 @@ fn fit(a: Answer, format: Option<Format>) -> LinkRows {
         None => LinkRows::Rows(interactive(a, MAX_ROWS)),
         Some(f) => LinkRows::File(Download::Whole(a), f),
     }
+}
+
+/// What a kept answer writes on its link's row: the read counted (and whether it was stale), only
+/// that it was stale (a failed run counted it already), or nothing (a read past its minute's
+/// [`READS_A_MINUTE`]: past the rate, a read costs no write).
+#[derive(Clone, Copy)]
+enum Note {
+    Read,
+    Stale,
+    Nothing,
 }
 
 /// A run's failure as a link's holder reads it: its status, never its words.
