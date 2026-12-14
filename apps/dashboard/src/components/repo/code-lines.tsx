@@ -610,7 +610,7 @@ export function BlameCell({ row, repo, path, now, first }: { row: BlameRow | und
           </Link>
           {row.range.before ? (
             <Link
-              href={`${blobHref(repo, row.range.before, path)}?blame=1#L${row.range.start}`}
+              href={`${blobHref(repo, row.range.before, row.range.before_path ?? path)}?blame=1#L${row.range.start}`}
               rel="nofollow"
               aria-label={`Blame before ${shortId(row.range.changeset)}`}
               title={`Blame the file before ${shortId(row.range.changeset)}`}

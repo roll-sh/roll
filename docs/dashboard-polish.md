@@ -2002,14 +2002,25 @@ A file showed every row it had (up to 50,000), and each selection step went over
   (`last_change_limit`: `entries` or `history`), and a line under the listing says it.
 - Go to line has a button in the file's toolbar (`#`, "Go to line (l)"): a phone has no `l`.
 
+## A move is a move (#RENAMES)
+
+A file moved (or renamed) showed in every diff as one deleted and one added, its whole content
+twice, and blame's way back stopped at the new name.
+
+- A deleted file and an added one holding the same bytes are one `renamed` entry (git's exact
+  rename): `old → new`, an R, "Moved without changes", no content. `?format=diff` writes git's
+  `rename from`/`rename to`. Empty files aren't paired (a repo has many alike), and pairing happens
+  before a compare's file cap, so a pair isn't split by it.
+- Blame's "Blame before" follows a move: `before_path` names the file at the changeset before.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
    harmful first:
-   - Blame's way back ends at a rename (`before` is null where the file had another name) and leads
-     to a "binary" page when the older file was.
+   - Blame's way back leads to a "binary" page when the older file was; renames with edits (git's
+     similarity, under 100%) still read as a delete and an add.
    - Compare: the list is first-parent only (a merge of 40 reads as one); the branches page has no ahead and behind (a
      walk per branch: wants a cached count).
 2. **The seventeenth review's rest**, most harmful first:
@@ -2017,8 +2028,8 @@ Ranked by what a person notices first. The top item is in progress.
      drawn: a find of its own, as the diff has.
    - Raw and Download are plain links: a private repo read with a token can't follow them.
    - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
-   - No definitions or references (the index has them; no route shows them), CODEOWNERS isn't
-     shown on a file, and renames show as a delete and an add.
+   - No definitions or references (the index has them; no route shows them), and CODEOWNERS isn't
+     shown on a file.
 3. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
