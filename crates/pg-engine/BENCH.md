@@ -3994,6 +3994,25 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A query string of statements joined with bare semicolons (2026-12-14, agent 361)
+
+cand/a361-31 (HANDOFF "A statement right at the semicolon before it is read a statement at a time too").
+
+Builds: verify, v15 = the candidate's tree with cand/a361-30's `sql/literals.rs` and `sql/parse.rs`, v16 =
+the candidate, both `cargo build --profile verify --bin roll-engine` on cand/a361-30's tree (origin
+40e93b34a7's). Lane a (`bench/ptpipe-b.sh`), user instructions a statement, a group a server start.
+
+| statements | v15, before | v16, after | |
+|---|---|---|---|
+| point selects by primary key, the value in the text, 50 a Query message joined with bare `;` (`pi-sel50bare.pgb`, 2,000 messages a rep) | 225,563 225,627 225,074 / 225,465 225,953 225,288 | 42,098 41,914 41,914 / 42,113 41,922 41,929 | -81% |
+| the same joined with `; ` (`pi-sel50.pgb`) | 42,287 42,090 42,067 / 42,241 42,067 42,096 | 42,344 42,186 42,172 / 42,327 42,152 42,175 | +0.2% |
+| one point select a message, templated (`pi-sel.pgb`, 10,000 a rep; the first rep of a start warms up) | 60,186 63,371 62,881 | 59,933 59,958 60,120 | level |
+| the same in extended-protocol pipelines of 50, three starts | 53,328 53,330 53,328 / 53,330 53,333 53,330 / 52,682 52,682 52,541 | 53,336 53,339 53,337 / 53,370 53,370 53,367 / 53,371 53,370 53,368 | level |
+
+The +0.2% of the second row (85 instructions a statement) is `literals::scan` looking at each piece's first
+bytes for a leading `;`; a pipelined statement's scan pays the same look once (8 to 40 over the builds'
+upper level, inside their two levels' spread).
+
 ## A query string of several statements: each read through its template (2026-12-14, agent 361)
 
 cand/a361-30 (HANDOFF "A query string of several statements is read a statement at a time"). A simple-query
