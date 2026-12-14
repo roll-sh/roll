@@ -11034,6 +11034,84 @@ two B/N/N/B pairs. The bulk script is level except update_half +0.5% and delete_
 
 **Lines replaced:** none (no code lands).
 
+## An unbounded bpchar sorts, partitions and dedups without its trailing spaces (agent 351)
+
+`cand/a351-48`: one code commit and this section. BENCH "bpchar without its trailing spaces in sorts"
+has the runs. From the coordinator's unowned list (found by 352): `SELECT b, octet_length(b) FROM
+(SELECT DISTINCT b FROM t) s` over an unbounded bpchar holding 'ab' and 'ab  ' gave 'ab' | 2 where
+18.6 gives 'ab  ' | 4.
+
+**The cause, wider than DISTINCT.** With no USING operator (a collation that sorts by bytes, the
+default here) `nodes::compare_values` compared values by `cmp_total`: a bpchar's bytes, so 'ab' <
+'ab ' < 'ab  '. bpcharcmp compares them without their trailing spaces (bcTruelen) and finds them
+equal. On origin against 18.6:
+- ORDER BY b, id ordered such rows by their padding; rank() ranked them apart;
+- a window's PARTITION BY b split them into partitions of their own;
+- a sorted DISTINCT, GROUP BY or DISTINCT ON kept another row than 18.6, which keeps the first of
+  the equal run in its quicksort's order (roll's sort emulates that order: with the right
+  comparison the right row comes first, nothing in Unique or Group changes);
+- a char(n) value with a byte below a space ('ab\x01') sorted before 'ab' (its padding against
+  the byte), where bcTruelen's comparison puts it after.
+Hash DISTINCT, the operators, array_agg(DISTINCT) and INTERSECT were right already.
+
+**What changed** (`exec/nodes.rs`, `exec/fastsort.rs`, `exec/extsort.rs`, `exec/window.rs`,
+`sql/expr.rs`, `types/text.rs`): a bpchar key compares without trailing spaces wherever the type's
+order is used.
+- `Expr::is_bpchar`: the expression's type is bpchar, read without making the `DataType`.
+- `compare_values` asks it; `compare_as(.., bpchar)` for callers that work it out once a sort
+  (`bpchar_keys`), `compare_plain` the comparison as it was. The in-memory sorts
+  (`sort_rows_bounded`, the bounded sort) choose once a sort.
+- fastsort: `encode_bpchar` (the trimmed bytes); `order_with` dispatches to a copy of its own for a
+  sort with a bpchar key (`order_bpchar`, `#[inline(never)]`) and to `order_as::<false>`, whose code
+  is the old body's. The external merge's heap: `cmp_bpchar`, chosen at its two calls, `cmp` as it
+  was. (Each first version cost text sorts 1-2%: a branch inside `cmp` un-inlined it from
+  `next_entry`, and a changed `order_with` lost its comparator's inlining. BENCH.)
+- a window's partition test (the arm without a sort key), `sort_rows_by` (a bpchar column takes the
+  typed route: its `plain` key is typed Unknown), and a bounded sort's TopK prune (not for a bpchar
+  first key: it compares by `cmp_total`).
+- `bpchar_trim` cuts by bytes: a space is one byte that no other character's UTF-8 holds, so the cut
+  is a character boundary. `trim_end_matches(' ')` decoded each character back from the end, ten
+  instructions a space of every char(n) key (and of every bpchar compare elsewhere in the engine).
+
+**Results** (BENCH): text and int sorts, windows and dedups level, the 22 level (hashes equal),
+bpchar DISTINCT -8.9%. Measured costs: char(10) ORDER BY in memory +2.87% (+18.5 M: +11 M trimming
+once a value in fastsort's encoding, what correct order needs; the sort's own +25 M against libc's
+memcmp -29 M on the shorter keys; about +6 M in the bpchar copy's setup) and bpchar ORDER BY on tape
++1.81% (the merge heap trims both values each comparison). Accepted by the coordinator as the cost
+of a PG-compat fix.
+
+**Tests:** golden `a351_bpchar_ties` (PostgreSQL 18.6): ORDER BY both ways and under a LIMIT, a
+char(n) with \x01, DISTINCT and GROUP BY hashed and sorted, DISTINCT ON both ways, rank /
+first_value / count over a partition, INTERSECT, count / array_agg DISTINCT, an ICU collation's
+order (USING path, right already), a 20,000-row table spilled at work_mem 64kB (results decided by
+the comparison alone: ORDER BY b, id, length(b), counts). Mutants: the comparison without its
+trimming; fastsort's encoding without it: each fails the golden.
+
+**Left:**
+- A sorted UNION keeps a group's first row in input order: the set operation is planned apart from
+  the ORDER BY above it (`SetOpNode` asks `distinct_order` of itself: hashed). Agent 361's
+  set-operation presort (`a361_setop_order`), which also took this candidate's hunk in `combine`.
+- Over an index, equal bpchar keys weren't in TID order, and a UNIQUE index accepted 'ab' and 'ab  ':
+  the key kept the spaces. Agent 352's index key format 4 (`a352_bpchar_keys`).
+- A spilled sort keeps the first of a group in its merge's order: which of equal-but-different
+  values (bpchar, numeric, a nondeterministic collation) survives follows PostgreSQL's run
+  formation (216 kB of runs against roll's 235 kB on the golden's table), not the comparison.
+
+**Next:** the merge heap's trimming once a key (the tape cell's +1.81%): runs carrying each bpchar
+key's trimmed length, or merging on fastsort's encoded keys. Queued after item 3 (pages past the
+model) and item 2 (nondeterministic DISTINCT).
+
+**Lines replaced** (for the push guard):
+- `exec/nodes.rs`: `compare_values`' `None => a.cmp_total(b)` and its signature line (2026-10-20,
+  `2a71a91a59`), `sort_rows_bounded`'s two comparison loops (2026-10-25, `4f6aa14cd5`), the bounded
+  sort's loop (2026-10-29, `6c5f7bea57`), `sort_rows_by`'s plain-key comment and its `by_value`
+  choice and the SortNode TopK `if` (three lines, agent 361, 2026-12-09, `75768429526`);
+- `exec/fastsort.rs`: `encode`'s Text arm's call site in `order_with` (2026-10-25, `4f6aa14cd5`);
+- `exec/extsort.rs`: `Merge`'s `cmp` and its calls (2026-10-31, `7dab087987`; one line, agent 362,
+  2026-12-06, `8f7bb01e2e`);
+- `exec/window.rs`: the partition test's `None => x.cmp_total(y)` (2026-10-25, `f691ed4cfc`);
+- `types/text.rs`: `bpchar_trim`'s body (2026-10-20, `2a71a91a59`).
+
 ## The flush thread: fewer compactions by letting L0's merge go further, probed and dropped (agent 351)
 
 `cand/a351-39`: this section and BENCH's, no code. The probe build (`b3c7031eed`, branch

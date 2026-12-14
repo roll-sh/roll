@@ -2062,6 +2062,45 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## bpchar without its trailing spaces in sorts (2026-12-14, agent 351)
+
+HANDOFF "An unbounded bpchar sorts, partitions and dedups without its trailing spaces" has the change.
+Plain dist builds, same day, B/N/N/B, lane C: **b45** = origin `7be0a48a04`, **n93** = `aed4ad8278`
+(this candidate's code before its replay onto `8856aa7c28`: the replay was clean, origin's commits
+since touch other lines of extsort.rs, nodes.rs and window.rs).
+
+**Sort and dedup cells** (`bench/sortcell.sh`: 200,000 rows of (id, t text, b char(10), u bpchar, i
+int), 2,000 distinct keys; M user instructions a statement, the median of five; spread under 0.3%):
+
+| cell | b45 | n93 | |
+|---|---:|---:|---:|
+| text ORDER BY t, id, in memory (work_mem 256MB) | 629.83 | 628.97 | -0.14% |
+| text ORDER BY t, id, on tape (4MB) | 910.49 | 912.10 | +0.18% |
+| text window (PARTITION BY t ORDER BY id) | 27.30 | 27.28 | level |
+| text DISTINCT (sorted) | 785.37 | 783.57 | -0.23% |
+| char(10) ORDER BY b, id, in memory | 645.93 | 664.46 | **+2.87%** |
+| char(10) GROUP BY (sorted) | 910.01 | 910.69 | level |
+| bpchar ORDER BY u, id, on tape | 940.64 | 957.68 | **+1.81%** |
+| bpchar DISTINCT (sorted) | 1,166.37 | 1,062.79 | **-8.88%** |
+| int DISTINCT (sorted) / GROUP BY (hashed) | 510.58 / 380.05 | 509.60 / 379.08 | level |
+
+The 22 (tpch01, G): b45 11.1293 / 11.1223, n93 11.1221 / 11.1277, hashes equal: level.
+
+**char(10) in memory, +18.5 M a statement, by its profile** (instructions:upp, the server's cgroup,
+three statements): fastsort's encoding +11 M (`encode_bpchar`: the padding trimmed once a value, what
+correct order needs); the sort's own code +25 M against libc's memcmp -29 M (the keys shorter): net
+level; about +6 M in `order_bpchar`'s setup against `sort_rows_bounded`'s; the rest small. **bpchar on
+tape +1.81%:** the merge heap trims both values each comparison (`cmp_bpchar`): HANDOFF's Next.
+
+**The way there** (each a dist build against b45, text ORDER BY on tape): +1.00% with the bpchar flag
+a parameter of every comparison (`compare_as` and fastsort's `encode`: the merge's comparison lost
+its inlining, +4.7 M; encode +1.8 M); +1.26% and +1.83% with the branch inside the merge's `cmp` (out
+of line from `next_entry`) and a changed `order_with` (its comparator's memcmp calls +47 M against the
+sort's own -31 M; spill alike, 4,408 kB both); +0.04% with the merge's choice at its calls and
+`order_with` dispatching to a const-generic copy. `#[cold]` on the bpchar copies cost char(10) +0.6%
+(placed and inlined as rare); the byte-wise `bpchar_trim` took char(10) from +3.43% to +2.87%, bpchar
+on tape from +2.12% to +1.81% and bpchar DISTINCT from -6.4% to -8.9%.
+
 ## The pages record kept with every commit, built and parked (2026-12-13, agent 351)
 
 HANDOFF "Tables past the model: the pages record kept with every commit, built and parked" has what it
