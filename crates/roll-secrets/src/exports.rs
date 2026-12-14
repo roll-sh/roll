@@ -117,6 +117,7 @@ impl Secrets {
         let adds = to.iter().any(|p| !had.contains(p));
         let by = if adds {
             let what = format!("sharing {slug}:{path} with other projects (every reader of their importing folders reads it)");
+            caller.need_registration(&at, &what)?;
             if was_guarded {
                 self.decides_for_others(caller, &at, &format!("/dashboard/projects/{project}/secrets?env={slug}"), &what)?;
             } else if !self.standing_allows(caller, Action::Admin, &at)? {

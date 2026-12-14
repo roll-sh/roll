@@ -3206,8 +3206,10 @@ impl apps_control::integrations::SecretSource for ForApps {
                 let grant = access.session_grant(&user, None).map_err(|e| anyhow::anyhow!("{e}"))?;
                 grant.allows(&apps_control::gate_resource(&project, Some(&service), &env, false), roll_auth::scope::Action::Deploy) == roll_auth::scope::Outcome::Allow
             };
-            // As their request would be: a signed-in person, their session's grant built now.
-            let caller = secrets.caller_of(false, Some(&person), None).map_err(|e| anyhow::anyhow!("{e}"))?;
+            // As their request would be: a signed-in person, their session's grant built now. No
+            // session is behind it (they set it before roll apps bound references), so step-up
+            // doesn't ask it, as it doesn't ask what someone registered before it was on.
+            let caller = secrets.person_now(&person).map_err(|e| anyhow::anyhow!("{e}"))?;
             let r = roll_secrets::ResourceRef::new(roll_workspace::Kind::Service, &service);
             let maker = match deploys {
                 true => secrets.bind_ref_runtime(&r, &reference, &caller, &env),
@@ -3365,6 +3367,8 @@ impl roll_mcp::gateway::SecretRefs for ForMcp {
         let caller = self.0.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| A::Forbidden(e.to_string()))?;
         let maker = self.in_home(&resource, reference, project).and_then(|()| self.0.bind_ref(&resource, reference, &caller)).map_err(|e| match e {
             roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::Protected(_) => A::Forbidden(e.to_string()),
+            // A stale session binding one where step-up is asked: confirm it's you, as roll-access asks.
+            roll_secrets::Refusal::Failed(e @ Error::StepUpRequired(_)) => A::ReauthRequired(e.to_string()),
             roll_secrets::Refusal::Failed(e) => A::Internal(e.to_string()),
             e => A::BadRequest(e.to_string()),
         })?;
@@ -3421,7 +3425,7 @@ impl search_control::secret_refs::ResourceSecrets for ForSearch {
         tokio::task::spawn_blocking(move || {
             let caller = secrets.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| Refused::Forbidden(e.to_string()))?;
             let maker = secrets.bind_ref(&resource, &reference, &caller).map_err(|e| match e {
-                roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::NotTrusted(_) | roll_secrets::Refusal::Protected(_) => Refused::Forbidden(e.to_string()),
+                roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::NotTrusted(_) | roll_secrets::Refusal::Protected(_) | roll_secrets::Refusal::Failed(Error::StepUpRequired(_)) => Refused::Forbidden(e.to_string()),
                 e => Refused::Invalid(e.to_string()),
             })?;
             Ok(maker.to_string())

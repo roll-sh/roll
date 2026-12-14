@@ -360,6 +360,8 @@ pub(super) struct Read {
     leases: Vec<String>,
     /// When each lease ends (ms), as the answer said (a server before `lease_ends` doesn't).
     lease_ends: BTreeMap<String, i64>,
+    /// Keys whose value is a dynamic credential: it ends with its lease.
+    dynamic: Vec<String>,
     /// The folder's digest, taken by roll just before it read the values.
     digest: String,
     /// Answered from `--fallback`'s file (roll unreachable), until roll confirms it.
@@ -381,6 +383,7 @@ impl Read {
             withheld: strings("withheld"),
             leases: strings("leases"),
             lease_ends: v["lease_ends"].as_object().into_iter().flatten().filter_map(|(k, x)| Some((k.clone(), x.as_i64()?))).collect(),
+            dynamic: strings("dynamic"),
             digest: v["digest"].as_str().unwrap_or_default().to_string(),
             fallback: false,
         }
@@ -427,8 +430,9 @@ pub(super) struct Store {
 }
 
 /// `--fallback`'s file: `crate::fallback`'s, for the project with no one environment (`*:*`), its
-/// values each folder's last good read (`{values, withheld, digest, fetched_at}`) by `env:path`.
-/// No `Debug`: it holds values.
+/// values each folder's last good read (`{values, withheld, digest, fetched_at, ends}`) by
+/// `env:path`. `ends`: when each dynamic credential's lease ends (`crate::fallback::lease_ends`),
+/// past which it's left out (an entry from before has none). No `Debug`: it holds values.
 struct Fallback {
     file: std::path::PathBuf,
     keys: Vec<crate::fallback::Key>,
@@ -459,9 +463,13 @@ impl Fallback {
         Ok(Fallback { file: file.to_path_buf(), keys, want, max_age_ms, folders: std::sync::Mutex::new(folders) })
     }
 
-    /// Keep `read` as `f`'s last good read.
+    /// Keep `read` as `f`'s last good read: a dynamic credential with when its lease ends, or not
+    /// at all when the answer didn't say.
     fn remember(&self, f: &Folder, read: &Read) {
-        let entry = json!({ "values": read.values, "withheld": read.withheld, "digest": read.digest, "fetched_at": now_ms() });
+        let now = now_ms();
+        let ends = crate::fallback::lease_ends(read.dynamic.iter().cloned(), read.lease_ends.values().copied());
+        let values: BTreeMap<&String, &String> = read.values.iter().filter(|(k, _)| ends.get(*k).is_none_or(|end| *end > now)).collect();
+        let entry = json!({ "values": values, "withheld": read.withheld, "digest": read.digest, "fetched_at": now, "ends": ends });
         self.write(|all| {
             all.insert(f.to_string(), entry);
         });
@@ -487,15 +495,24 @@ impl Fallback {
         }
     }
 
-    /// `f`'s last good read, unless it's older than `--fallback-max-age`.
+    /// `f`'s last good read, unless it's older than `--fallback-max-age`. A dynamic credential
+    /// whose lease has ended is left out, as a key that doesn't resolve.
     fn read(&self, f: &Folder) -> Result<(Read, i64), String> {
         let all = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         let entry = all.get(&f.to_string()).ok_or_else(|| format!("{f} isn't in {}", self.file.display()))?;
         let at = entry["fetched_at"].as_i64().unwrap_or(0);
-        if now_ms() - at > self.max_age_ms {
-            return Err(format!("{f} in {} is from {} minutes ago, older than --fallback-max-age", self.file.display(), (now_ms() - at) / 60_000));
+        let now = now_ms();
+        if now - at > self.max_age_ms {
+            return Err(format!("{f} in {} is from {} minutes ago, older than --fallback-max-age", self.file.display(), (now - at) / 60_000));
         }
-        Ok((Read { fallback: true, ..Read::from(entry) }, at))
+        let mut read = Read { fallback: true, ..Read::from(entry) };
+        for (key, end) in entry["ends"].as_object().into_iter().flatten() {
+            let end = end.as_i64().unwrap_or(0);
+            if end <= now && read.values.remove(key).is_some() {
+                read.problems.push((key.clone(), crate::fallback::ended(end, now)));
+            }
+        }
+        Ok((read, at))
     }
 }
 

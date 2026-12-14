@@ -6744,6 +6744,15 @@ async fn a_device_enrols_and_reenrolls_over_est_only_with_a_live_binding() {
     assert_eq!(s, StatusCode::OK, "{body}");
     let renewed = parse_x509_certificate(&est_certs(&body)[0]).unwrap().1.public_key().subject_public_key.data.to_vec();
     assert_eq!(renewed, rcgen::PublicKeyData::der_bytes(&rekeyed));
+    // What it renewed ends there, revoked as superseded: a lineage has one live certificate. With
+    // the renewal revoked too, the first certificate isn't renewed a second time.
+    let p1 = |listed: &Value| listed.as_array().unwrap().iter().filter(|c| c["names"] == json!(["p1.printers.dev.internal"])).cloned().collect::<Vec<_>>();
+    let both = p1(&api.ok(Method::GET, &format!("/cas/{id}/certificates"), None).await);
+    let (old, new): (Vec<_>, Vec<_>) = both.iter().partition(|c| c["revoked_at"].is_i64());
+    assert_eq!((old.len(), old[0]["reason"].as_str(), new.len()), (1, Some("superseded"), 1), "{both:?}");
+    api.ok(Method::POST, &format!("/cas/{id}/revoke"), Some(json!({ "serial": new[0]["serial"] }))).await;
+    let (s, _, e) = est_call(&api.router, Method::POST, &format!("{base}/simplereenroll"), me, Some(csr(&rekeyed, "p1.printers.dev.internal"))).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("not renewed before"), "{s} {e}");
     let (s, _, e) = est_call(&api.router, Method::POST, &format!("{base}/simplereenroll"), me, Some(csr(&rekeyed, "p9.printers.dev.internal"))).await;
     assert!(s == StatusCode::FORBIDDEN && e.contains("simpleenroll"), "{s} {e}");
 
@@ -10768,13 +10777,22 @@ async fn a_policy_floor_holds_against_a_project_admin_and_new_projects_are_born_
 
 /// Step-up (docs/secrets.md, "Step-up"): a protected environment whose protection says `step_up`
 /// asks a signed-in person's session for a recent sign-in (sudo mode's two hours) before it hands
-/// out a value, with a 403 `step_up_required` that holds none. The same session, once it confirmed
-/// it's them, reveals; a project's token, which has no session, is unaffected.
+/// out a value, with a 403 `step_up_required` that holds none, or registers something that reveals
+/// later as them (a sync, a bound `roll://` reference: they run as their maker, with no session to
+/// ask). The same session, once it confirmed it's them, reveals and registers; a project's token,
+/// which has no session, is unaffected.
 #[tokio::test]
 async fn step_up_asks_a_stale_session_to_confirm_before_revealing_and_leaves_tokens_alone() {
+    use roll_secrets::{Refusal, ResourceRef};
     let api = Api::new().await;
     api.member("ada", "admin", None).await;
     api.set("production", "DB_URL", "fake-db-url").await;
+    api.set("production", "PLATFORM_TOKEN", "fake-platform-token").await;
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{}/resources/search/logs", api.project), Some(json!({ "x": 0, "y": 0 }))).await;
+    let logs = ResourceRef::new(roll_workspace::Kind::Search, "logs");
+    let session = |fresh_until: i64| roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, fresh_until, session: "ses_ada".into() };
+    let syncs = format!("/v1/secrets/projects/{}/syncs", api.project);
+    let sync = json!({ "environment": "production", "kind": "fake", "target": { "name": "x", "token_key": "PLATFORM_TOKEN" } });
     let token = api.token(json!({ "environments": ["production"], "actions": ["read", "reveal"] }));
     let value = "/environments/production/secrets/DB_URL/value";
     let full = format!("/v1/secrets/projects/{}{value}", api.project);
@@ -10793,9 +10811,19 @@ async fn step_up_asks_a_stale_session_to_confirm_before_revealing_and_leaves_tok
     assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{v}");
     let (s, v) = api.as_member("ada", Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "step_up": false }))).await;
     assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{v}");
+    // Nor a sync that would push production's values out at the next sweep, nor a reference bound
+    // to read one as her at every use.
+    let (s, v) = api.signed_in_until("ada", false, 0, Method::POST, &syncs, Some(sync.clone())).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{v}");
+    let stale = api.secrets.caller_of(false, Some(&session(0)), None).unwrap();
+    assert!(matches!(api.secrets.bind_ref(&logs, "roll://production/DB_URL", &stale), Err(Refusal::Failed(roll_secrets::Error::StepUpRequired(_)))));
 
     let (s, v) = ada(fresh).await;
     assert_eq!((s, v["value"].as_str()), (StatusCode::OK, Some("fake-db-url")), "{v}");
+    let (s, v) = api.signed_in_until("ada", false, fresh, Method::POST, &syncs, Some(sync)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let confirmed = api.secrets.caller_of(false, Some(&session(fresh)), None).unwrap();
+    api.secrets.bind_ref(&logs, "roll://production/DB_URL", &confirmed).unwrap();
     let (s, v) = api.req(Method::GET, value, None, Some(&token)).await;
     assert_eq!((s, v["value"].as_str()), (StatusCode::OK, Some("fake-db-url")), "{v}");
 }

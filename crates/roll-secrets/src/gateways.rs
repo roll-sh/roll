@@ -188,6 +188,7 @@ impl Secrets {
     /// (`ext`) as `POST /v1/access/tokens` would: it's theirs, listed and revoked with their tokens.
     pub fn add_gateway(&self, project: &str, n: NewGateway, caller: &Caller, ext: &axum::http::Extensions) -> Result<MadeGateway> {
         caller.need(Action::Admin, &Scope::project(project))?;
+        caller.need_registration(&Scope::project(project), "adding a gateway that relays the project's credentials as you")?;
         if n.name.is_empty() || n.name.len() > 64 || !n.name.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) {
             return Err(Error::BadRequest("a gateway's name is letters, digits, - and _ (64 at most)".into()));
         }

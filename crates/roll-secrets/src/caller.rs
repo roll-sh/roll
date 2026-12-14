@@ -337,6 +337,13 @@ impl Secrets {
         if self.trust_forwarded_for { forwarded().or_else(peer) } else { peer() }
     }
 
+    /// `person` as their own request would be now ([`Secrets::person_caller`]), for something roll
+    /// does for them with no session behind it (roll apps binding a reference they set before roll
+    /// apps bound references): not a session, so step-up never asks it (`Caller::need_fresh`).
+    pub fn person_now(&self, person: &roll_auth::SignedIn) -> Result<Caller> {
+        self.person_caller(&person.user, person.admin)
+    }
+
     /// A person as a caller: an admin is the operator (with them as its maker); anyone else, their
     /// session's grant now (their memberships' roles), named by their user id.
     pub(crate) fn person_caller(&self, user: &str, admin: bool) -> Result<Caller> {
