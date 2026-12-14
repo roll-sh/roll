@@ -22,6 +22,10 @@ const CONTRIBUTOR_SCAN: usize = 10_000;
 const MAX_PATCH_BLOB: u64 = 1 << 20;
 /// Files in a diff that get patches; the rest are listed without.
 const MAX_PATCH_FILES: usize = 300;
+/// A compare's changesets at most (`changesets_truncated` past it).
+const MAX_COMPARE_CHANGESETS: usize = 250;
+/// A compare's files at most (`files_total` counts them all, `files_truncated` says so).
+const MAX_COMPARE_FILES: usize = 1000;
 /// Changesets touching a file that blame diffs before it stops (and says so).
 const BLAME_MAX_CHANGESETS: usize = 2_000;
 
@@ -291,13 +295,23 @@ impl Code {
         for x in &b.ranges {
             if let std::collections::hash_map::Entry::Vacant(e) = infos.entry(x.changeset) {
                 let v = match self.store.info(&r.id, &x.changeset)? {
-                    Some(i) => json!({
-                        "git_commit": i.git_commit.map(|g| g.hex()),
-                        "author": i.author,
-                        "time": i.author.time(),
-                        "message": i.summary,
-                    }),
-                    None => json!({ "git_commit": null, "author": null, "time": null, "message": null }),
+                    Some(i) => {
+                        // Where to blame the lines before this changeset: its first parent, when the
+                        // file was there (not where this changeset added it).
+                        let parent = i.parents.first().copied();
+                        let before = match parent {
+                            Some(p) if self.store.entry(&r.id, &p, &path)?.is_some_and(|e| e.file_mode().is_some()) => Some(cs_id(&p)),
+                            _ => None,
+                        };
+                        json!({
+                            "git_commit": i.git_commit.map(|g| g.hex()),
+                            "author": i.author,
+                            "time": i.author.time(),
+                            "message": i.summary,
+                            "before": before,
+                        })
+                    }
+                    None => json!({ "git_commit": null, "author": null, "time": null, "message": null, "before": null }),
                 };
                 e.insert(v);
             }
@@ -310,6 +324,7 @@ impl Code {
                 "author": i["author"],
                 "time": i["time"],
                 "message": i["message"],
+                "before": i["before"],
             }));
         }
         let v = json!({
@@ -580,20 +595,71 @@ impl Code {
         Ok(v)
     }
 
-    pub async fn compare_view(&self, r: &RepoRow, base: &str, head: &str) -> Result<Value> {
+    /// `GET /compare/{base}...{head}` (`three`: what head did since it left base, GitHub's
+    /// three-dot compare) or `{base}..{head}` (base's tree against head's). The changesets are
+    /// head's first-parent line down to base's history either way. Where the two meet is one walk
+    /// down both histories ([`crate::Code::meet`], bounded), off the async runtime.
+    pub async fn compare_view(&self, r: &RepoRow, base: &str, head: &str, three: bool) -> Result<Value> {
         let (b, h) = (self.resolve_rev(r, base)?, self.resolve_rev(r, head)?);
-        // Changesets on head's first-parent chain down to base (or its first ancestor of base).
+        // Base on head's first-parent line (a branch against what it was cut from, an older tag):
+        // the skip pointers say so at once, and that's where they meet.
+        let meeting = if self.store.is_fp_ancestor(&r.id, &b, &h)? {
+            None
+        } else {
+            let (store, repo, own) = (self.store.clone(), r.id.clone(), self.config.merge_base_walk);
+            Some(
+                tokio::task::spawn_blocking(move || store.meet(&repo, &b, &h, own, crate::review::MAX_MEET_VISITS))
+                    .await
+                    .map_err(|e| Error::Internal(e.into()))??,
+            )
+        };
+        let (mb, missing) = match &meeting {
+            None => (Some(b), None),
+            Some(m) => match crate::review::MergeBase::from(m) {
+                crate::review::MergeBase::At(id) => (Some(id), None),
+                crate::review::MergeBase::Unrelated => (None, Some("unrelated")),
+                crate::review::MergeBase::TooFar => (None, Some("too_far")),
+            },
+        };
+        // Head's own line, newest first, down to the first changeset base has.
         let mut changesets = Vec::new();
+        let mut truncated = false;
         let mut cur = Some(h);
         while let Some(id) = cur {
-            if id == b || changesets.len() >= 250 || self.store.is_ancestor(&r.id, &id, &b)? {
+            let base_has = id == b || Some(id) == mb || meeting.as_ref().is_some_and(|m| m.a_has(&id) != Some(false));
+            if base_has {
+                break;
+            }
+            // A walk that stopped early knows head's line only as far as it read.
+            if changesets.len() == MAX_COMPARE_CHANGESETS || (missing == Some("too_far") && meeting.as_ref().is_some_and(|m| m.a_has(&id).is_none())) {
+                truncated = true;
                 break;
             }
             let Some(info) = self.store.info(&r.id, &id)? else { break };
             cur = info.parents.first().copied();
             changesets.push(summary(&info));
         }
-        let files = self.file_diffs(r, self.store.compare(&r.id, &b, &h)?).await?;
-        Ok(json!({ "base": cs_id(&b), "head": cs_id(&h), "changesets": changesets, "files": files }))
+        let from = if three { mb.unwrap_or(b) } else { b };
+        let mut diffs = self.store.compare(&r.id, &from, &h)?;
+        let total = diffs.len();
+        diffs.truncate(MAX_COMPARE_FILES);
+        let files = self.file_diffs(r, diffs).await?;
+        Ok(json!({
+            "base": cs_id(&b),
+            "head": cs_id(&h),
+            "merge_base": mb.map(|m| cs_id(&m)),
+            "merge_base_missing": missing,
+            // Base's changesets head lacks (all parents'): 0 when base is on head's line; null when unknown.
+            "behind": match &meeting {
+                None => Some(0),
+                Some(m) if !m.too_far => Some(m.theirs),
+                Some(_) => None,
+            },
+            "changesets": changesets,
+            "changesets_truncated": truncated,
+            "files": files,
+            "files_total": total,
+            "files_truncated": total > MAX_COMPARE_FILES,
+        }))
     }
 }

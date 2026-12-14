@@ -7,8 +7,11 @@
 //! `GET /v1/apps/query-links/{service}/{token}` runs that query and no other (the URL names
 //! nothing else, and takes no parameter but `format`), at most once at a time a link, each read
 //! audited. Its token is random (`rlk_…`, as a deploy hook's, so secret scanning revokes a
-//! leaked one), kept only as a hash and looked up on every request.
+//! leaked one), kept only as a hash and looked up on every request. It reads only while whoever
+//! made it may still make it ([`crate::integrations::LinkMakers`], asked on every read), and runs
+//! the saved query's text as it is then: a link follows its query's id.
 
+use crate::integrations::Acting;
 use crate::template_data::{Answer, MAX_ROWS};
 use crate::{Apps, Error, Result};
 use parking_lot::Mutex;
@@ -27,6 +30,9 @@ pub const MAX_NAME: usize = 100;
 pub const LINK_DAYS: i64 = 7;
 pub const MAX_LINK_DAYS: i64 = 90;
 const DAY_MS: i64 = 86_400_000;
+/// What a link's holder reads when its query fails: the server's words can echo the saved text, so
+/// they're for its owner, in the Data tab.
+pub const LINK_FAILED: &str = "the saved query failed; its owner sees why in the Data tab";
 
 /// No `Debug`: its text can hold a value.
 #[derive(Serialize, Clone)]
@@ -98,13 +104,25 @@ impl Apps {
         .await
     }
 
-    /// `PATCH …/template/queries/{q} {name}`.
-    pub async fn rename_saved_query(self: &Arc<Self>, service: &str, env: &str, id: &str, body: Value) -> Result<SavedQuery> {
+    /// `PATCH …/template/queries/{q} {name?, query?}`: renamed, its text changed (checked as a save
+    /// checks it, and sealed again), or both. Its links run the new text from then on.
+    pub async fn change_saved_query(self: &Arc<Self>, service: &str, env: &str, id: &str, body: Value) -> Result<SavedQuery> {
         let o = body.as_object().cloned().unwrap_or_default();
-        crate::only_fields(&o, &["name"])?;
-        let name = name_of(&o)?;
+        crate::only_fields(&o, &["name", "query"])?;
+        let name = o.contains_key("name").then(|| name_of(&o)).transpose()?;
+        let query = match o.get("query") {
+            None => None,
+            Some(Value::String(q)) => Some(q.clone()),
+            Some(_) => return Err(Error::BadRequest("query is the statement (MySQL) or the JSON query (MongoDB) to keep".into())),
+        };
+        if name.is_none() && query.is_none() {
+            return Err(Error::BadRequest("give its new name, its new query, or both".into()));
+        }
+        if let Some(q) = &query {
+            self.checked_query(service, q).await?;
+        }
         let (sid, e, i) = (service.to_string(), env.to_string(), id.to_string());
-        self.db(move |s| s.rename_saved_query(&sid, &e, &i, &name)).await
+        self.db(move |s| s.change_saved_query(&sid, &e, &i, name.as_deref(), query.as_deref())).await
     }
 
     /// `DELETE …/template/queries/{q}`: its links stop working with it.
@@ -120,15 +138,15 @@ impl Apps {
     pub async fn query_links(self: &Arc<Self>, service: &str, env: &str, saved: &str) -> Result<Vec<QueryLink>> {
         let (sid, e, q) = (service.to_string(), env.to_string(), saved.to_string());
         self.db(move |s| {
-            s.saved_query(&sid, &e, &q)?;
+            s.saved_query_exists(&sid, &e, &q)?;
             s.query_links(&sid, &e, &q)
         })
         .await
     }
 
     /// `POST …/template/queries/{q}/links {days?}`: a link for `days` (1–90, default 7), its
-    /// path (with the token) answered once.
-    pub async fn add_query_link(self: &Arc<Self>, service: &str, env: &str, saved: &str, body: Value, actor: Option<String>) -> Result<Value> {
+    /// path (with the token) answered once. `maker` is who it reads as, asked again on every read.
+    pub async fn add_query_link(self: &Arc<Self>, service: &str, env: &str, saved: &str, body: Value, actor: Option<String>, maker: Acting) -> Result<Value> {
         let o = body.as_object().cloned().unwrap_or_default();
         crate::only_fields(&o, &["days"])?;
         let days = match o.get("days") {
@@ -141,7 +159,7 @@ impl Apps {
         let link = self
             .db(move |s| {
                 let expires = s.now()? + days * DAY_MS;
-                s.add_query_link(&sid, &e, &q, &hash, expires, actor.as_deref())
+                s.add_query_link(&sid, &e, &q, &hash, expires, actor.as_deref(), &maker.as_kept())
             })
             .await?;
         let mut v = serde_json::to_value(&link).expect("a link serializes");
@@ -158,26 +176,64 @@ impl Apps {
         }
     }
 
-    /// `GET /v1/apps/query-links/{service}/{token}`: the link's saved query run as any is, up to
-    /// [`MAX_ROWS`] rows, audited as the link. Anything but a live link is the same 404; an
-    /// expired one says so (only its holder gets that far).
-    pub async fn shared_query(self: &Arc<Self>, service: &str, token: &str) -> Result<(String, Answer)> {
+    /// The live link of `service` with `token`, and its environment: one whose maker may still
+    /// make it ([`crate::integrations::LinkMakers`], asked now, never cached; a link with no maker
+    /// reads for nobody). Anything else is the same 404 as an unknown token; an expired one says
+    /// so (only its holder gets that far).
+    pub async fn query_link_live(self: &Arc<Self>, service: &str, token: &str) -> Result<(String, QueryLink)> {
         let none = || Error::NotFound("no such link".into());
         let (sid, hash) = (service.to_string(), crate::public::token_hash(token));
-        let (env, link) = self.db(move |s| s.query_link_by_hash(&sid, &hash)).await?.ok_or_else(none)?;
+        let (env, link, maker) = self.db(move |s| s.query_link_by_hash(&sid, &hash)).await?.ok_or_else(none)?;
+        let maker = maker.as_deref().and_then(Acting::from_kept).ok_or_else(none)?;
+        let reaches = match self.link_makers() {
+            Some(m) => m.reaches(&maker, service, &env, &link.saved).await,
+            None => maker == Acting::Operator,
+        };
+        if !reaches {
+            return Err(none());
+        }
         if link.expires_at <= code_sql::now_ms() {
             return Err(Error::NotFound("this link has expired: ask for a new one".into()));
         }
+        Ok((env, link))
+    }
+
+    /// `GET /v1/apps/query-links/{service}/{token}`: the link's saved query run as any is, up to
+    /// [`MAX_ROWS`] rows, audited as the link: its name and rows. A failed run answers
+    /// [`LINK_FAILED`] with the status it had, never the server's words.
+    pub async fn shared_query(self: &Arc<Self>, service: &str, token: &str) -> Result<(String, Answer)> {
+        let (env, link) = self.query_link_live(service, token).await?;
         if !RUNNING.lock().insert(link.id.clone()) {
             return Err(Error::Conflict("this link's query is running: try again in a moment".into()));
         }
-        let _running = Running(link.id.clone());
-        let (sid, e, q) = (service.to_string(), env.clone(), link.saved.clone());
-        let saved = self.db(move |s| s.saved_query(&sid, &e, &q)).await.map_err(|_| none())?;
-        let id = link.id.clone();
-        let _ = self.db(move |s| s.query_link_read(&id)).await;
-        let more = [("saved", json!(saved.id)), ("link", json!(link.id))];
-        let answer = self.run_query(service, &env, &saved.query, MAX_ROWS, Some("query link".into()), &more).await?;
-        Ok((saved.id, answer))
+        // The run owns the slot: a holder who drops the request doesn't free it while the query
+        // still runs in the instance.
+        let running = Running(link.id.clone());
+        let (me, service) = (self.clone(), service.to_string());
+        let run = tokio::spawn(async move {
+            let _running = running;
+            let (sid, e, q) = (service.clone(), env.clone(), link.saved.clone());
+            let saved = me.db(move |s| s.saved_query(&sid, &e, &q)).await.map_err(|_| Error::NotFound("no such link".into()))?;
+            let id = link.id.clone();
+            let _ = me.db(move |s| s.query_link_read(&id)).await;
+            let more = [("saved", json!(saved.id)), ("link", json!(link.id))];
+            let answer = me.run_query(&service, &env, &saved.query, MAX_ROWS, Some("query link".into()), &more).await.map_err(failed)?;
+            Ok((saved.name, answer))
+        });
+        run.await.map_err(|e| Error::Internal(format!("a link's run stopped: {e}")))?
+    }
+}
+
+/// A run's failure as a link's holder reads it: its status, never its words.
+fn failed(e: Error) -> Error {
+    match e {
+        Error::BadRequest(_) => Error::BadRequest(LINK_FAILED.into()),
+        Error::NotFound(_) => Error::NotFound(LINK_FAILED.into()),
+        Error::Conflict(_) => Error::Conflict(LINK_FAILED.into()),
+        Error::Refused(c, _) => Error::Refused(c, LINK_FAILED.into()),
+        Error::TooLarge(_) => Error::TooLarge(LINK_FAILED.into()),
+        Error::Forbidden(_) => Error::Forbidden(LINK_FAILED.into()),
+        Error::Unavailable(_) => Error::Unavailable(LINK_FAILED.into()),
+        Error::Db(_) | Error::Internal(_) => Error::Internal(LINK_FAILED.into()),
     }
 }

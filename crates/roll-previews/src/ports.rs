@@ -1022,7 +1022,8 @@ pub enum ViewStatus {
     Failed(String),
 }
 
-/// A view ([`Apps::view`]) of that name roll apps already has of another deployment (its 409): a
+/// A view ([`Apps::view`]) of that name roll apps already has of another deployment (its 409
+/// `name_taken`; its other refusals are plain errors, and the run goes on own data): a
 /// deploy moved the environment on since the view was asked for. The run is tried again later,
 /// never on the preview's own data.
 #[derive(Debug)]

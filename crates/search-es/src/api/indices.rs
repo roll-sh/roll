@@ -801,6 +801,7 @@ pub async fn put_mapping(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let exprs = index_expressions(ctx);
     let opts = ctx.indices_options(IndicesOptions { allow_no_indices: false, ..IndicesOptions::STRICT_EXPAND })?;
     crate::xpack::security::check_index_change(ctx, &exprs, &opts)?;
+    crate::xpack::security::check_mapping_change(ctx, &exprs, &opts, &body)?;
     let write_only = ctx.bool_param("write_index_only", false)?;
     let now = ctx.now_ms;
     let warnings = ctx

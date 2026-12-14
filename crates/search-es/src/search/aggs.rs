@@ -843,7 +843,7 @@ impl FieldLookup for Lookup<'_> {
         let q = self.filter.security.as_ref()?;
         let ctx = QueryCtx::new(self.cluster, self.st, &self.idx, &self.table, &self.searcher, self.now, crate::search::query::Reader::of(self.security.clone())).in_remote(self.remote.clone());
         // Document level security that doesn't build hides every document.
-        Some(ctx.for_security().and_then(|s| s.owner_filter(q)).unwrap_or_else(|_| crate::search::query::match_none("document level security")))
+        Some(ctx.restricted_to(q).unwrap_or_else(|_| crate::search::query::match_none("document level security")))
     }
 
     fn global_query(&self) -> QueryRef {

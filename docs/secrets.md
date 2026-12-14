@@ -608,7 +608,8 @@ New identity has an Azure Pipelines choice that fills in the issuer and audience
   than one pipeline or connection is refused.
 
 ## Kubernetes
-Three ways, as the best products offer (the steps for each, and a sidecar agent:
+Three ways, as the best products offer, and the local agent beside the app, which [the
+injector](#a-kubernetes-injector) adds to the pods that ask (the steps for each:
 [Kubernetes](secrets/platforms.md#kubernetes)):
 - **Mounted (`sdk/csi-provider`)**: a provider for the [Secrets Store CSI
   Driver](https://secrets-store-csi-driver.sigs.k8s.io), as Vault's, AWS', Azure's, GCP's and
@@ -687,8 +688,111 @@ Three ways, as the best products offer (the steps for each, and a sidecar agent:
 - **Push (the `kubernetes` sync)**: roll writes a Secret with credentials for the cluster it holds,
   sealed. For clusters roll can reach and the operator can't run in.
 
+**Images.** Each `cli-v*` release publishes three to ghcr.io, for linux/amd64 and linux/arm64,
+tagged with its version (`cli-v0.3.0`: `0.3.0`) and `latest` (not for a prerelease):
+`ghcr.io/roll-sh/roll` (the release's own Linux `roll`, not rebuilt: the sidecar's),
+`ghcr.io/roll-sh/roll-secrets-operator` (the operator and the injector) and
+`ghcr.io/roll-sh/roll-secrets-csi-provider`. `.github/workflows/release-images.yml` builds them once
+the release exists, with build provenance (`gh attestation verify oci://ghcr.io/roll-sh/roll:<version>
+--repo roll-sh/roll --signer-workflow roll-sh/roll/.github/workflows/release-images.yml`). The
+charts and `deploy/` manifests name their own version's images; the `roll` image runs as non-root
+(65532) on a read-only root filesystem, as any user a pod names.
+
 Access *to* a cluster is the other way round: roll issues short-lived service account tokens per
 lease (["Kubernetes service-account tokens"](#kubernetes-service-account-tokens)).
+## A Kubernetes injector
+`operator inject` (`sdk/kubernetes-operator/injector.go`: the operator's image, a Deployment of its
+own; `injector-chart`, or `deploy/injector.yaml`) is a mutating admission webhook that adds [the
+local agent](#a-local-agent) to a pod that asks for it, as Vault Agent Injector and Infisical's
+agent injector do, so nobody writes the sidecar's manifest by hand. What it adds is exactly that
+manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
+
+- **It holds no roll credential and never calls roll.** It only changes pods. The sidecar logs in
+  as the pod's own service account (a projected token, `expirationSeconds: 3600`, with roll's
+  audience: the chart's `roll.audience`, else the API's URL, as for the operator and the CSI
+  provider) through the workload identity the pod names, so the identity's subject
+  (`system:serviceaccount:<namespace>:<service account>`) decides who may use it, as it would for
+  a hand-written sidecar. A pod gets nothing its author couldn't have written; the injector never
+  widens what an identity allows.
+- **Who asks.** The webhook sees only pods labelled `secrets.roll.sh/inject: "true"`
+  (`objectSelector`) in namespaces labelled `secrets.roll.sh/injection: enabled`
+  (`namespaceSelector`), never `kube-system` or the injector's own namespace; the injector checks
+  the label and `kube-system` again itself. A pod without the label is never changed, whatever its
+  annotations say.
+- **`failurePolicy: Fail`.** A pod that asked for the agent and can't get it isn't made (its
+  controller tries again), rather than started without its sidecar, where its first read fails or
+  it falls back to something worse. Because only labelled pods in labelled namespaces reach the
+  webhook, an injector that's down blocks only them. `Ignore` is the chart's `failurePolicy` for
+  whoever prefers the other risk.
+- **What a pod sets.** Annotations, all under `secrets.roll.sh/` (the group of the operator's
+  `RollSecret`, scoped to secrets; label and annotations side by side):
+
+  | Annotation | |
+  | --- | --- |
+  | `identity` | the workload identity (`idn_…`), required |
+  | `environment` | the environment a read that names none reads, required |
+  | `project` | `prj_…` (or a name); the identity's own when left out |
+  | `path` | the folder a read that names none reads (default `/`) |
+  | `prefetch` | `ENV:PATH,…` read before the app starts (default the environment's `path`) |
+  | `write` | `dotenv` or `json`: the folder also as a file (below) |
+  | `containers` | which containers get the agent (default every one, init containers too) |
+  | `run-as-user` | the sidecar's user, when the pod's `securityContext` names none |
+  | `port` | the agent's port on 127.0.0.1 (default 2773) |
+  | `image` | the agent's image (default the chart's `agent.image`, else `ghcr.io/roll-sh/roll` at the chart's version) |
+  | `cpu-request`, `cpu-limit`, `memory-request`, `memory-limit` | the sidecar's resources (defaults the chart's) |
+
+  Each is checked strictly, and so is the pod: an annotation the injector doesn't know, a value
+  that doesn't parse, `containers` naming a container the pod hasn't got, a container already
+  mounting `/run/roll` or setting the variables below, a container or volume already named as the
+  injector's (`roll-secrets-agent`, `roll-secrets-oidc`), or containers that run as different users.
+  Each is a denied admission whose message names the annotation or field (`secrets.roll.sh/port: a
+  port, 1–65535 (got "99999")`), never a pod half injected.
+- **A native sidecar.** The agent is the first init container, with `restartPolicy: Always`, so it
+  starts before the app (and before the app's own init containers, which can read too) and runs
+  beside it. Its startup probe is `exec` (`roll secrets agent --health`: the kubelet's own probes
+  come from the node and can't reach the pod's 127.0.0.1), and the agent answers it only after its
+  `--prefetch` and, with `write`, once its file is written, so the app's first read is answered from
+  memory. That needs Kubernetes 1.29 or later (native sidecars on by default; nodes' kubelets too):
+  the chart refuses an older cluster (`kubeVersion`), and the injector denies every injection there
+  with a message saying so (it asks the API server's `/version`), never letting through a pod whose
+  sidecar the API server would silently make an ordinary init container that never ends. On an
+  older cluster, write the sidecar by hand as an ordinary container.
+- **The request token** is in an in-memory `emptyDir` (`medium: Memory`) only the pod's containers
+  share, at `/run/roll/agent-token`. The containers it serves mount it read-only and get
+  `ROLL_AGENT_TOKEN_FILE` and `ROLL_AGENT_URL` (`http://127.0.0.1:2773`) in their environment. The
+  token file is 0600, so the sidecar runs as the app's user: the pod's `runAsUser` covers both,
+  a container's own `runAsUser` is copied to the sidecar, and a pod that names none needs
+  `run-as-user` (the app's image's user), else it's denied saying so. The sidecar drops every
+  capability, has a read-only root filesystem and `RuntimeDefault` seccomp, and runs as non-root
+  unless the app runs as root.
+- **A file, for apps that read only one** (`write`), as Vault's templates are mostly used: the agent
+  also writes its folder to `/run/roll/secrets.env` (dotenv, quoted as every `.env` roll writes) or
+  `/run/roll/secrets.json`, `ROLL_SECRETS_FILE` in the app's environment, and writes it again (a new
+  file renamed over it, 0600) when the folder's digest moves (`roll secrets agent --write`, ["A
+  local agent"](#a-local-agent)). The app reads it as it is when it reads it: a process that
+  loaded it at start keeps those values until it reads it again. It's in the memory volume, so
+  nothing reaches the node's disk.
+- **Idempotent.** The injector marks a pod it changed (`secrets.roll.sh/injected`); a pod with the
+  mark and the sidecar (a reinvocation, a copy of an injected pod) is left as it is, and a pod
+  re-created by its controller is a new pod from its template, injected once. A pod with the mark
+  but no sidecar is denied.
+- **TLS, as Vault's injector does it.** At start it makes its own CA and a serving certificate for
+  its Service, in memory only, and writes the CA into its own `MutatingWebhookConfiguration`'s
+  `caBundle`: its RBAC is `get` and `patch` on that one object by name, and nothing else (no pods,
+  Secrets or service accounts), and it changes only the webhooks in it that call its Service. It
+  checks again every 30 s, so an upgrade that put an empty `caBundle` back is mended within one. Each
+  start's CA replaces the last, so this mode runs one replica; until the CA is written (a few
+  seconds after a start), pods that ask are refused and retried. With cert-manager
+  (`certManager.enabled`, your issuer or a self-signed one) the certificate is cert-manager's,
+  reloaded when it rotates, its cainjector writes the `caBundle`, the injector needs no RBAC, and
+  it can run more replicas.
+- **Logs** name pods, namespaces and the reason for a denial, never a value (the injector never
+  sees one).
+
+The webhook's tests (`injector_test.go`, AdmissionReview fixtures in `testdata/`): the exact patch
+and the pod after it, a pod that didn't opt in, a second admission, a bad annotation, and the TLS
+bootstrap against a fake API server. The steps: [The
+injector](secrets/platforms.md#the-injector).
 ## AWS Lambda
 `sdk/lambda-extension` is a layer, as AWS's Parameters and Secrets Lambda Extension: it answers a
 function's values on `127.0.0.1:2773` (`GET /secrets?env=&path=` as JSON, `GET /secrets/{KEY}` as
@@ -751,7 +855,19 @@ to install. An app moves between it and the Lambda extension unchanged:
   it keeps the folder, to learn it), the agent renews them at two thirds of the soonest one's life
   left (["Renewing leases"](#renewing-leases)), and stops keeping the folder when a renewal fails
   or a fifth of the soonest lease's life is left. Nothing is written to disk
-  but the token file, unless `--fallback` asks.
+  but the token file, unless `--fallback` or `--write` asks.
+- **A file** (`--write FILE`, `ROLL_AGENT_WRITE`; opt-in), for an app that reads only a file: the
+  agent writes its own folder (`-e`, `--path`) to `FILE` whole, dotenv (quoted as every `.env` roll
+  writes, names that steer programs left out as `roll secrets mount` leaves them) or JSON
+  (`--write-format`; default JSON for a `.json` name), before it starts answering, and writes it
+  again each time the folder changes: a new file beside it, 0600, renamed over the old one, so a
+  reader sees one or the other, never part of one. Only a read in which every key resolves is
+  written; no answer from roll leaves the file as it was, and roll's refusal removes it. The values
+  are in the file in the clear: put it in memory (a tmpfs, a Kubernetes `emptyDir` with `medium:
+  Memory`, as [the injector](#a-kubernetes-injector) does). `/health` answers 503 (`writing`) until
+  the file is written.
+- **A probe.** `roll secrets agent --health` asks the agent on `--port` for its `/health` and exits 0
+  on a 200, else 1, for an `exec` probe (a sidecar's startup probe): it needs no token or login.
 - **Through an outage.** A folder already kept is answered from memory until its TTL. `--fallback
   FILE` (`ROLL_AGENT_FALLBACK`; opt-in) also keeps each folder's last good read in `FILE`, encrypted
   and keyed as `roll run --fallback`'s (["Running through an outage"](#running-through-an-outage):
@@ -771,7 +887,8 @@ to install. An app moves between it and the Lambda extension unchanged:
 The token file is 0600, so the agent runs as the app's own user (or both get one `ROLL_AGENT_TOKEN`).
 As a Kubernetes sidecar, the token file sits in a volume only the pod's two containers share, and
 both run as one user so the app can read it; the kubelet's `httpGet` probes come from the node and
-can't reach the pod's 127.0.0.1, so probe with `exec` if the image has a client. A systemd unit, a
+can't reach the pod's 127.0.0.1, so probe with `exec` (`roll secrets agent --health`). [The
+injector](#a-kubernetes-injector) writes all of this for a pod that asks. A systemd unit, a
 sidecar's manifest and an app's read: [A VM or a server](secrets/platforms.md#a-vm-or-a-server) and
 [A sidecar](secrets/platforms.md#a-sidecar).
 
@@ -919,7 +1036,8 @@ machine credential.
 Tests: `crates/roll-cli/tests/secrets.rs` (`the_local_agent_answers_only_requests_that_carry_its_token`,
 with a change through the digest, `a_revoked_logins_local_agent_answers_a_refusal_within_one_poll`,
 `the_local_agent_answers_through_an_outage_from_memory_then_from_its_fallback`,
-`the_local_agent_on_a_gce_vm_logs_in_with_the_metadata_servers_identity_token`,
+`the_local_agent_writes_its_folder_to_a_file_and_removes_it_when_roll_refuses` (`--write` and
+`--health`), `the_local_agent_on_a_gce_vm_logs_in_with_the_metadata_servers_identity_token`,
 `a_bootstrap_token_becomes_a_machine_credential_kept_on_disk_and_replaced_at_half_life`); the
 identity login's renewal is `relogin_tests` in `crates/roll-cli/src/secrets.rs`, which the agent
 shares. Bootstrap tokens over HTTP:
@@ -1243,14 +1361,26 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
     the operator and admins: `"all"` once the catalog's pass is done and every cluster (deleted
     ones kept for restoring too) has a record that counts, with every value opened.
 
-  Other products reseal only what they write again: the edge's certificates at renewal,
-  roll-access's audit chain head at its next row, its digest and MCP Events keys at their
-  scheduled rotation (90 days); the rest (roll-access's audit sinks, MCP Events' webhooks and the
-  MCP gateway's upstream credentials, previews' variables) stay sealed with the previous key until
-  they're set again. So keep `ROLL_SECRET_KEY_PREVIOUS` set after roll secrets, apps, accounts,
-  code and search report `"resealed": all`: drop it only once each of those was written again, or when losing what wasn't is the point,
-  as after a leak. One-click unsubscribe links in mail sent before the rotation are signed, not
-  sealed: they stop working when the previous key goes (each new mail carries a new one).
+  - **roll previews** (`crates/roll-previews/src/store/reseal.rs`, previews' leader; docs/previews.md,
+    "Credentials at rest"): rules' pasted values, previews' variables, the screenshot links' key,
+    the credentials branches' products handed out (live, at earlier pushes and at restore points),
+    replays' writes and assets, notes, kept sessions and flows' typed values, in pages bounded by
+    bytes as well as rows (`Column::bytes`: a recording is up to 2 MiB). `GET /v1/previews/health`'s
+    `reseal`, to the operator and admins.
+
+  - **roll-access** (`crates/roll-access/src/reseal.rs`, every node): audit sinks' secrets and
+    headers, MCP Events' webhook secrets, MCP tasks' results and the MCP gateway's upstream
+    credentials. `GET /v1/access/checkup`'s `reseal`, to whoever sees every token.
+
+  What isn't swept is written again on its own, or made again: the edge's certificates at renewal
+  (one no key opens counts as missing, and is issued again), roll-access's audit chain head at its
+  next row, and its digest and MCP Events signing keys at their scheduled rotation (90 days; made
+  again at the next signing if no key opens them). So once roll secrets, apps, accounts, code,
+  search, previews and roll-access all report `"resealed": "all"` with the new key's id, and the
+  edge's log says `edge: reseal` with nothing unopened, drop `ROLL_SECRET_KEY_PREVIOUS`. Nothing
+  roll keeps is then left that only the old key opens. One-click unsubscribe links in mail sent
+  before the rotation are signed, not sealed: they stop working when the previous key goes (each
+  new mail carries a new one).
 - **A wrong key serves nothing.** A deployment key that opens none of the store's data keys (a
   typo, or a rotation without `ROLL_SECRET_KEY_PREVIOUS`) is refused at start: every roll secrets
   route answers 503 `wrong_key` saying so, and no digest or issuer key is made under it. Restart
@@ -1269,8 +1399,8 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
      `ROLL_SECRET_KEY_NEXT`; restart them one by one. A node already moved seals with the new key,
      which the nodes not yet moved open as their next key; they seal with the old one, which the
      moved nodes open as their previous key. Audit heads MACed on either side check on both.
-  3. Once the last node restarted, wait for roll apps', accounts' and code's `"resealed": "all"`
-     (about 5 minutes after the last node on the old key stopped, then a pass), then drop
+  3. Once the last node restarted, wait for every product's `"resealed": "all"` (about 5 minutes
+     after the last node on the old key stopped, then a pass), then drop
      `ROLL_SECRET_KEY_PREVIOUS` as "Key rotation" says.
 
   With a key service, `_KMS_NEXT` (`_GCP_KMS_NEXT`, …) holds the next key wrapped. A sealed start
@@ -9181,6 +9311,47 @@ no way for an elevation to approve its own escalations. These are Infisical's ac
 Akeyless's and Vault's control groups' defaults, or stricter. Each one can be loosened later
 without a migration.
 
+### Step-up
+
+A protected environment's protection can ask a signed-in person's session for a **recent sign-in**
+before the riskiest things, as AWS's `aws:MultiFactorAuthAge`, Vault's step-up MFA on paths and
+GitHub's sudo mode do: `PUT …/environments/{env}/policy {"protected": true, "step_up": true}`
+(absent keeps it; off by default, so nothing changes for an existing project; `roll secrets envs
+protect production --step-up`, the environment's "Recent sign-in" switch in the dashboard). Recent
+is roll accounts' sudo mode (docs/accounts.md, "Sudo mode"): the session's sign-in, or a
+confirmation since with a passkey, an authenticator app or an email code, in the last two hours.
+rolld's gate resolves the session on every request and carries until when it's fresh
+(`roll_auth::SignedIn::fresh_until`); nothing caches it. roll secrets' policy's
+`step_up_protected` ("Guardrails") asks it of every protected environment.
+
+- **What asks for it there:** every reveal (a value, a folder's values, a version's, a TOTP code,
+  a resolve, a diff, a change request's values, a share made from it, an export, a promote or a
+  reference reading from it, and a value another folder imports from it); a backup of the project
+  and anything else that reveals over the whole project (a transit key's decrypt and data keys, an
+  SSH user certificate, a whole-project share), when any of its environments asks; applying a
+  change request or a rollback without approval; purging a key's history; deleting the
+  environment; a workload identity's rules that would reveal there; and turning step-up off or
+  unprotecting the environment, so a stale cookie can't loosen it first. roll-access asks roll
+  secrets before a session changes a token's rules, lifetime or `ask_otherwise`, consents to a
+  connection (a device's too) or approves an OAuth step-up whose rules could reveal there
+  (`Access::step_up_for`, answering 403 `reauth_required` as making a token does: making one from a
+  session asks for a recent sign-in whatever its rules).
+- **Who it asks:** a person's session, theirs or an admin account's (which acts as the operator).
+  Never anything without a session: the operator's token, a roll-access token (`rlt_…`, a project's
+  token, `roll login`'s connection), a workload identity's login, roll's runtimes. A token was
+  made or widened from a fresh session (above), and an `ask` on a protected environment already
+  takes a fresh second factor from whoever approves it (docs/permissions.md, "A fresh second
+  factor").
+- **The refusal:** 403 `step_up_required`, saying what was asked and to confirm it's them
+  (`GET /v1/accounts/me/reauth` says how); never a value. The dashboard opens its "Confirm it's
+  you" dialog and runs the call once more when it's confirmed (`withReauth` in `lib/reauth.ts`,
+  which every secrets call goes through). The CLI says to do it in the dashboard: roll has no
+  reauth in the CLI, and the CLI's own login isn't asked.
+- Setting it takes what setting the protection takes (a standing admin's session, or the
+  operator), is audited with it (`environment.policy`, "step-up on" or "step-up off"), comes back
+  with a restore, and under `step_up_protected` it can't be turned off (403 naming the policy).
+  `Environment.step_up` says whether it's asked there now, by the protection or the policy.
+
 ### Guardrails
 
 Every floor above is a project's own, and each project's admin can lower it. **Guardrails** are
@@ -9223,6 +9394,9 @@ replaces it, and a floor left out has none:
 - `no_breakglass: true`: no project lets a push past its pre-receive hooks ("On the git server: a
   pre-receive hook"). Setting a project's `breakglass` list to anyone is refused, and so is every
   `git push -o breakglass` (audited), whatever a list made before the policy says.
+- `step_up_protected: true`: every protected environment asks a person's session for a recent
+  sign-in, as its protection's `step_up` does ("Step-up"); a protection can't turn it off.
+  Turning the floor off asks the session that does it for a recent sign-in too.
 
 Each write the policy covers reads it in its own transaction, on the request as parsed. A write
 that would go, or stay, below a floor answers 403 naming the policy and the floor: `roll secrets'
@@ -9673,7 +9847,9 @@ with signed digests, so such a change shows:
 
 ## HTTP API
 
-Bodies are JSON and every error is `{"error": string, "code"?: string}`. Paths below are under
+Bodies are JSON and every error is `{"error": string, "code"?: string}`. A signed-in session that
+hasn't confirmed it's them lately gets 403 `step_up_required` from any route below that reveals,
+backs up, bypasses, purges or deletes where an environment asks for it ("Step-up"). Paths below are under
 `/v1/secrets/projects/{project}`. `{env}` is an environment slug, `{key}` a secret key, and the folder
 is the `path` query parameter (default `/`). `{project}` is a workspace project id; a project that
 isn't in the workspace is 404.
@@ -9695,7 +9871,7 @@ isn't in the workspace is 404.
 | `DELETE /environments/{env}?confirm=` | | 204 for an ephemeral one; 200 `{environment, deleted_at, purge_at}` for a standard one, kept for the window; 202 `{request}` when its policy asks for approvals (409 `confirm_required`, naming what breaks, until `confirm` repeats the slug of a protected or referenced one) |
 | `GET /environments/{env}/deletion` | | `{environment, secrets, window_days, confirm, needs_request, approvals, breaks: {project?, environment, path, key?, via: "reference" \| "import" \| "service" \| "sandbox" \| "sync" \| "identity" \| "token", name?, id?}[]}` (`delete`; `name`: the service, sandbox, identity or token's, or a sync's `kind target`; an identity's or token's `name` and `id` only for a project admin) |
 | `POST /environments/{env}/recover` | | `{project, environment, recovered_at, rotated, rotation_failed: string[]}`: a deleted environment back within its window (`admin`; audited as `environment.recover`) |
-| `PUT /environments/{env}/policy` | `{protected, approvals?, approvers?, notify_url?, approval_ttl_days?, bypass?}` | `Environment` (`approval_ttl_days` 1–30; `bypass` people, `group:<id>` or `role:X`, at most 50. Both kept when absent, as `notify_url` is; `null` resets them: 7 days, the standing admins. A standing admin's signed-in session or the operator; any other token, or a call through roll's MCP server, 403 `needs_session`) |
+| `PUT /environments/{env}/policy` | `{protected, approvals?, approvers?, notify_url?, approval_ttl_days?, bypass?, step_up?}` | `Environment` (`approval_ttl_days` 1–30; `bypass` people, `group:<id>` or `role:X`, at most 50. Both kept when absent, as `notify_url` is; `null` resets them: 7 days, the standing admins. `step_up` ("Step-up"): kept when absent, only with `protected` (400 otherwise; unprotecting ends it), 403 naming the policy when it's off under `step_up_protected`; turning it off or unprotecting where it's asked is 403 `step_up_required` for a stale session. A standing admin's signed-in session or the operator; any other token, or a call through roll's MCP server, 403 `needs_session`) |
 | `GET /environments/{env}/folder-policies` | | `FolderPolicy[]` |
 | `PUT /environments/{env}/folder-policies?path=` | `{approvals?, approvers?, approval_ttl_days?}` | `FolderPolicy` (`admin`: a standing admin's signed-in session or the operator, any other token or a call through roll's MCP server 403 `needs_session`; `approval_ttl_days` 1–30, kept when absent, 7 for a new policy) |
 | `DELETE /environments/{env}/folder-policies?path=` | | 204; 404 when the folder has none (`admin`, as `PUT`) |
@@ -9873,9 +10049,9 @@ isn't in the workspace is 404.
 | `DELETE /github-apps/{id}` | | 204; 409 while a key links to it or a lease holds a token (`admin`) |
 | `GET /v1/secrets/oidc/.well-known/openid-configuration` | | roll's issuer's discovery document (public) |
 | `GET /v1/secrets/oidc/jwks` | | roll's issuer's public keys (public; served without clouds too, for the audit log's legacy digests): the key signing, the next one before it signs, the one it replaced until that one's tokens expire |
-| `GET /v1/secrets/policy` | | `Guardrails` (the operator's, or an admin account's): `{production_approvals: number \| null, leaks_rotate: "managed" \| null, sync_kinds: string[] \| null, no_stored_cloud_keys: boolean, max_token_days: number \| null, no_breakglass: boolean, updated_at: number \| null, updated_by: string \| null}` ("Guardrails") |
+| `GET /v1/secrets/policy` | | `Guardrails` (the operator's, or an admin account's): `{production_approvals: number \| null, leaks_rotate: "managed" \| null, sync_kinds: string[] \| null, no_stored_cloud_keys: boolean, max_token_days: number \| null, no_breakglass: boolean, step_up_protected: boolean, updated_at: number \| null, updated_by: string \| null}` ("Guardrails") |
 | `GET /v1/secrets/policy/report` | | `{policy: Guardrails, projects: [{project, project_name, findings: Finding[]}], grants: [{id, name, kind: "token" \| "oauth", user: string \| null, created_at, expires_at: number \| null}]}` (the operator's, or an admin account's): each project below a floor (its `off_policy` findings), and grants with a secrets rule that outlive `max_token_days` ("Guardrails") |
-| `PUT /v1/secrets/policy` | `{production_approvals?, leaks_rotate?, sync_kinds?, no_stored_cloud_keys?, max_token_days?, no_breakglass?}` | `Guardrails` (the operator's, or an admin account's): replaces the policy, a field left out having no floor; 400 for an unknown sync kind or a number out of range; audited in every project as `policy.set`. A write below a floor anywhere else answers 403 naming it |
+| `PUT /v1/secrets/policy` | `{production_approvals?, leaks_rotate?, sync_kinds?, no_stored_cloud_keys?, max_token_days?, no_breakglass?, step_up_protected?}` | `Guardrails` (the operator's, or an admin account's): replaces the policy, a field left out having no floor; 400 for an unknown sync kind or a number out of range; audited in every project as `policy.set`. A write below a floor anywhere else answers 403 naming it |
 | `POST /v1/secrets/issuer/rotate` | `{now?, retire?}` | `{kid, signs_from, pulled}` (the operator's): the next issuer key, published now, signing two days later; the one already waiting, if any. `{now: true, retire: kid}` (both or neither): a new key signs now and `kid` leaves the JWKS at once (`pulled`), and the digest keys' `legacy` list. A `kid` the schedule retired already is only pulled (`kid` and `signs_from` null): off the `legacy` list. 404 for a kid that isn't roll's, 409 for one pulled already |
 | `GET /v1/secrets/audit/jwks` | | `{keys, legacy, pulled}` (public): the audit log's digest keys (Ed25519 JWKs, retired ones too, never pulled ones), the issuer keys whose legacy digests count (RSA JWKs), and `[{kid, pulled_at}]` for keys pulled in an emergency, either kind. What `audit verify --file` takes |
 | `POST /v1/secrets/audit/key/rotate` | `{now?, retire?}` | `{kid, pulled, signed}` (the operator's): a new digest key signs now and the previous one retires. `{now: true, retire: kid}` (both or neither): `kid` is pulled too, and every project's chain is signed under the new key before the answer (`signed`, how many); 404 for a kid not roll's or pulled already |

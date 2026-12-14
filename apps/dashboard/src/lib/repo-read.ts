@@ -176,6 +176,18 @@ export async function readBranches(code: CodeApi, rel: ReleasesApi, repo: string
   return { refs: refs.map((r) => ({ ...r, latest: latest.get(r.name) ?? null })), released: releases.map((x) => x.tag), now: nowSeconds() };
 }
 
+/** Two revisions compared: the changesets on head since base, and the files they change; null when
+ *  either isn't a revision. */
+export async function readCompare(code: CodeApi, repo: string, base: string, head: string) {
+  try {
+    return { cmp: await code.compare(repo, base, head), now: nowSeconds(), problem: null };
+  } catch (e) {
+    // A side that isn't a revision (404) or is an ambiguous prefix (400): said on the page.
+    if (isNotFound(e) || (e instanceof ApiError && e.status === 400)) return { cmp: null, now: nowSeconds(), problem: e instanceof Error ? e.message : null };
+    throw e;
+  }
+}
+
 export async function readChangeset(code: CodeApi, repo: string, id: string) {
   return { cs: await orNull(code.changeset(repo, id)), now: nowSeconds() };
 }

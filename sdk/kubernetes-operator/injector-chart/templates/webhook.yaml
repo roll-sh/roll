@@ -1,0 +1,36 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: {{ include "roll-secrets-injector.name" . }}
+  labels: {{- include "roll-secrets-injector.labels" . | nindent 4 }}
+  {{- if .Values.certManager.enabled }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "roll-secrets-injector.name" . }}
+  {{- end }}
+webhooks:
+  - name: pods.injector.secrets.roll.sh
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    failurePolicy: {{ .Values.failurePolicy }}
+    timeoutSeconds: {{ .Values.timeoutSeconds }}
+    # Never: the injector adds its sidecar once; a pod it already changed is left alone anyway.
+    reinvocationPolicy: Never
+    clientConfig:
+      # caBundle: written by the injector at start (or by cert-manager's cainjector).
+      service:
+        name: {{ include "roll-secrets-injector.name" . }}
+        namespace: {{ .Release.Namespace }}
+        path: /mutate
+    rules:
+      - operations: [CREATE]
+        apiGroups: [""]
+        apiVersions: [v1]
+        resources: [pods]
+        scope: Namespaced
+    namespaceSelector:
+      matchExpressions:
+        - { key: secrets.roll.sh/injection, operator: In, values: [enabled] }
+        - { key: kubernetes.io/metadata.name, operator: NotIn, values: [kube-system, {{ .Release.Namespace }}] }
+    objectSelector:
+      matchLabels:
+        secrets.roll.sh/inject: "true"

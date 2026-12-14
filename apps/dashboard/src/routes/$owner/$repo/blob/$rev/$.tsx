@@ -5,7 +5,8 @@ import { repoHead } from "@/lib/code-meta";
 
 /** One file, in the files workspace (the repo frame): highlighted with line selection and an outline, rendered for markdown, shown for images. */
 export const Route = createFileRoute("/$owner/$repo/blob/$rev/$")({
-  loaderDeps: ({ search }) => ({ plain: search.plain === "1" }),
+  // Blame is in the code view: `?blame=1` (a shared link, "Blame before") opens a markdown file there.
+  loaderDeps: ({ search }) => ({ plain: search.plain === "1" || search.blame === "1" }),
   loader: async ({ context: { repo }, params: { rev, _splat: path = "" }, deps: { plain } }) => {
     // A file needs a path: `/blob/<rev>` alone is nothing.
     if (!path) throw notFound();

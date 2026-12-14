@@ -360,6 +360,15 @@ fn session_hint(refusal: &Value) -> Option<String> {
     ok.then(|| format!("\nDo it signed in, in the dashboard: {url}"))
 }
 
+/// A refusal that asks a signed-in session for a recent proof (`step_up_required`: a protected
+/// environment's step-up, docs/secrets.md; `reauth_required`: sudo mode, docs/accounts.md). roll
+/// has no reauth in the CLI, and the CLI's own login never gets one (a token was made from a fresh
+/// session): it's a session's, which the dashboard asks for in place.
+fn step_up_hint(refusal: &Value) -> Option<String> {
+    matches!(refusal["code"].as_str(), Some("step_up_required" | "reauth_required"))
+        .then(|| "\nThis asks a signed-in session to have confirmed it's you in the last two hours: do it in the dashboard, which asks you to confirm (a passkey, your authenticator app or an email code) and then does it".to_string())
+}
+
 impl std::fmt::Display for ApiStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
@@ -574,7 +583,7 @@ impl Api {
                 None if text.trim().is_empty() => status.to_string(),
                 None => format!("{status}: {}", text.trim()),
             };
-            if let Some(hint) = elevation_hint(&value).or_else(|| session_hint(&value)) {
+            if let Some(hint) = elevation_hint(&value).or_else(|| session_hint(&value)).or_else(|| step_up_hint(&value)) {
                 message.push_str(&hint);
             }
             return Ok(Err(ApiStatus { status, message, code: value["code"].as_str().map(str::to_string) }));
@@ -942,6 +951,9 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Search(cmd) => return search::run(&api, cli.json, cmd).await,
         Cmd::Storage(cmd) => return storage::run(&api, cli.json, cmd).await,
         Cmd::Packages(cmd) => return packages::run(&api, cli.json, cmd).await,
+        // `roll secrets agent --health` (a sidecar's exec probe, every second while it starts)
+        // only asks the running agent: it never logs in.
+        Cmd::Secrets { at, cmd: secrets::Secrets::Agent(a) } if a.health => return secrets::run(&api, cli.json, at, secrets::Secrets::Agent(a)).await,
         // `roll secrets agent --fallback` starts through an outage as `roll run --fallback` does.
         Cmd::Secrets { at, cmd: secrets::Secrets::Agent(a) } if a.fallback.is_some() => {
             let timed = Api { http: crate::http().connect_timeout(std::time::Duration::from_secs(5)).build()?, ..api };

@@ -493,14 +493,200 @@ async fn request_runtime_fields_never_widen_read_security() {
     let repeat = format!(r#"{{"runtime_mappings":{{"note":{{"type":"keyword","script":"emit('a-only')"}}}},"query":{script}}}"#);
     let (s, v) = call(&c, "POST", "/shared/_search", &repeat, None).await;
     assert!(s == 200 && v.to_json().contains("b-only"), "a reader of the index by name: {s} {}", v.to_json());
+    // An API key whose own descriptor is the restriction.
+    let key = format!(r#"{{"name":"repeat","role_descriptors":{{"r":{{"indices":[{{"names":["shared"],"privileges":["read"],"query":{script}}}]}}}}}}"#);
+    let (s, k) = call(&c, "POST", "/_security/api_key", &key, Some("o")).await;
+    assert_eq!(s, 200, "{}", k.to_json());
+    let key = k.get("encoded").and_then(Value::as_str).map(|e| format!("ApiKey {e}"));
     let repeats = [
         ("a role query", call(&c, "POST", "/shared/_search", &repeat, Some("neg")).await),
         ("the role", call(&c, "POST", "/neg-a/_search", &repeat, Some("nega")).await),
         ("the per-index route", call_scoped(&c, "POST", "/neg-a/_search", &repeat, "neg-a").await),
+        ("an API key", call_as(&c, "POST", "/shared/_search", &repeat, key).await),
     ];
     for (who, (s, v)) in repeats {
         assert!(s == 200 && v.to_json().contains("a-only") && !v.to_json().contains("b-only"), "the restriction's script repeated, {who}: {s} {}", v.to_json());
     }
+    // The alias's own filter sees the request's runtime field (Elasticsearch's alias filter);
+    // the bound doesn't, even under one text with it.
+    let shadow = r#"{"runtime_mappings":{"note":{"type":"keyword","script":"emit('a-only')"}},"query":{"match_all":{}}}"#;
+    for (who, (s, v)) in [("the role", call(&c, "POST", "/neg-a/_search", shadow, Some("nega")).await), ("the per-index route", call_scoped(&c, "POST", "/neg-a/_search", shadow, "neg-a").await)] {
+        assert!(s == 200 && v.to_json().contains("a-only") && !v.to_json().contains("b-only"), "a runtime field beside match_all, {who}: {s} {}", v.to_json());
+    }
+}
+
+/// A restriction is never taken for a repeat of a clause with its text. A script prints its
+/// params untyped (`{"x":"b","y":"c"}` and `{"x":"b, y=c"}` are one text), and a field the
+/// reader's field level security hides is another field to the reader's own query. Neither the
+/// reader's query nor an API key's own descriptor stands in for the restriction, with or
+/// without a runtime field in the request.
+#[tokio::test]
+async fn a_restriction_is_never_merged_with_a_clause_of_its_text() {
+    let c = Cluster::in_memory("rs").await;
+    let script = |params: &str| format!(r#"{{"script":{{"script":{{"source":"doc['tenant'].value != params.x","params":{params}}}}}}}"#);
+    let (role, twin) = (script(r#"{"x":"b","y":"c"}"#), script(r#"{"x":"b, y=c"}"#));
+    let guard = r#"{"script":{"script":{"source":"!doc.containsKey('secret') || doc['secret'].value == 'sek-a'"}}}"#;
+    let setup = [
+        ("PUT", "/pp", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"},"secret":{"type":"keyword"}}}}"#.to_string()),
+        ("PUT", "/pp/_doc/a?refresh=true", r#"{"tenant":"a","note":"a-only","secret":"sek-a"}"#.to_string()),
+        ("PUT", "/pp/_doc/b?refresh=true", r#"{"tenant":"b","note":"b-only","secret":"sek-b"}"#.to_string()),
+        ("PUT", "/_security/role/rp", format!(r#"{{"cluster":["manage_own_api_key"],"indices":[{{"names":["pp"],"privileges":["read"],"query":{role}}}]}}"#)),
+        ("PUT", "/_security/user/rp", r#"{"password":"rp-password-1","roles":["rp"]}"#.to_string()),
+        ("PUT", "/_security/role/rf", format!(r#"{{"indices":[{{"names":["pp"],"privileges":["read"],"query":{guard},"field_security":{{"grant":["*"],"except":["secret"]}}}}]}}"#)),
+        ("PUT", "/_security/user/rf", r#"{"password":"rf-password-1","roles":["rf"]}"#.to_string()),
+    ];
+    for (m, u, b) in setup {
+        let (s, v) = call(&c, m, u, &b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    // The twin alone matches both documents: it is a wider query under the role's text.
+    let (s, v) = call(&c, "POST", "/pp/_search", &format!(r#"{{"query":{twin}}}"#), None).await;
+    assert!(s == 200 && v.to_json().contains("b-only"), "{s} {}", v.to_json());
+    let rt = r#""runtime_mappings":{"zz":{"type":"keyword"}},"#;
+    let only_a = |who: &str, (s, v): (u16, Value)| {
+        let t = v.to_json();
+        assert!(!t.contains("b-only") && !t.contains("sek-b"), "{who}: {s} {t}");
+        assert!(s != 200 || t.contains("a-only"), "{who}: {s} {t}");
+    };
+    // The reader's own query: the twin, bare and inside a `bool`, and the guard verbatim.
+    for beside in ["", rt] {
+        only_a("the twin as the query", call(&c, "POST", "/pp/_search", &format!(r#"{{{beside}"query":{twin}}}"#), Some("rp")).await);
+        only_a("the twin in bool.filter", call(&c, "POST", "/pp/_search", &format!(r#"{{{beside}"query":{{"bool":{{"filter":[{twin}]}}}}}}"#), Some("rp")).await);
+        only_a("the guard under field level security", call(&c, "POST", "/pp/_search", &format!(r#"{{{beside}"query":{guard}}}"#), Some("rf")).await);
+    }
+    let (s, v) = call(&c, "POST", "/pp/_count", &format!(r#"{{"query":{twin}}}"#), Some("rp")).await;
+    assert!(s == 200 && v.get("count").and_then(Value::as_i64) == Some(1), "count with the twin: {s} {}", v.to_json());
+    // An API key the restricted reader makes, with the twin as its own descriptor: its owner's
+    // role query still holds, in searches, counts and gets.
+    let key = format!(r#"{{"name":"k","role_descriptors":{{"r":{{"indices":[{{"names":["pp"],"privileges":["read"],"query":{twin}}}]}}}}}}"#);
+    let (s, v) = call(&c, "POST", "/_security/api_key", &key, Some("rp")).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let auth = || v.get("encoded").and_then(Value::as_str).map(|e| format!("ApiKey {e}"));
+    let all = r#"{"query":{"match_all":{}}}"#;
+    only_a("the key, match_all", call_as(&c, "POST", "/pp/_search", all, auth()).await);
+    only_a("the key beside a request runtime field", call_as(&c, "POST", "/pp/_search", &format!(r#"{{{rt}"query":{{"match_all":{{}}}}}}"#), auth()).await);
+    let (s, v) = call_as(&c, "GET", "/pp/_doc/b", "", auth()).await;
+    assert!(s == 404 && !v.to_json().contains("b-only"), "the key, get b: {s} {}", v.to_json());
+    let (s, v) = call_as(&c, "POST", "/pp/_mget", r#"{"ids":["a","b"]}"#, auth()).await;
+    assert!(s == 200 && v.to_json().contains("a-only") && !v.to_json().contains("b-only"), "the key, mget: {s} {}", v.to_json());
+    let (s, v) = call_as(&c, "GET", "/pp/_count", "", auth()).await;
+    assert!(s == 200 && v.get("count").and_then(Value::as_i64) == Some(1), "the key, count: {s} {}", v.to_json());
+}
+
+/// A term-level restriction on an indexed field holds whatever the reader sends beside it: its
+/// own term repeated, the hidden tenant's term, and a `term` whose field and value print as the
+/// restriction's (`a` with `b:c`, `a:b` with `c`), on a field a reader that may also index maps
+/// with one write.
+#[tokio::test]
+async fn a_term_restriction_on_an_indexed_field_holds() {
+    let c = Cluster::in_memory("rs").await;
+    let setup = [
+        ("PUT", "/tt", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"},"a":{"type":"keyword"}}}}"#),
+        ("PUT", "/tt/_doc/a?refresh=true", r#"{"tenant":"a","note":"a-only","a":"x"}"#),
+        ("PUT", "/tt/_doc/b?refresh=true", r#"{"tenant":"b","note":"b-only","a":"b:c"}"#),
+        ("PUT", "/_security/role/tt", r#"{"indices":[{"names":["tt"],"privileges":["read"],"query":{"term":{"tenant":"a"}}}]}"#),
+        ("PUT", "/_security/user/tt", r#"{"password":"tt-password-1","roles":["tt"]}"#),
+        // `tw` may also index; its restriction hides the documents whose `a` is `b:c`.
+        ("PUT", "/_security/role/tw", r#"{"indices":[{"names":["tt"],"privileges":["read","index"],"query":{"bool":{"must_not":{"term":{"a":"b:c"}}}}}]}"#),
+        ("PUT", "/_security/user/tw", r#"{"password":"tw-password-1","roles":["tw"]}"#),
+    ];
+    for (m, u, b) in setup {
+        let (s, v) = call(&c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    // What `tt` sends, and whether the answer holds tenant a's document. Never tenant b's.
+    let own = r#"{"term":{"tenant":"a"}}"#;
+    let queries = [
+        ("match_all", r#"{"match_all":{}}"#.to_string(), true),
+        ("the restriction's own term", own.to_string(), true),
+        ("its term in bool.filter", format!(r#"{{"bool":{{"filter":[{own}]}}}}"#), true),
+        ("its term in bool.must", format!(r#"{{"bool":{{"must":[{own}]}}}}"#), true),
+        ("its term negated", format!(r#"{{"bool":{{"must_not":[{own}]}}}}"#), false),
+        ("the hidden tenant's term", r#"{"term":{"tenant":"b"}}"#.to_string(), false),
+        ("both tenants' terms", r#"{"terms":{"tenant":["a","b"]}}"#.to_string(), true),
+        ("either tenant's term", r#"{"bool":{"should":[{"term":{"tenant":"a"}},{"term":{"tenant":"b"}}]}}"#.to_string(), true),
+    ];
+    for (what, query, reads_a) in &queries {
+        let body = format!(r#"{{"query":{query}}}"#);
+        let (s, v) = call(&c, "POST", "/tt/_search", &body, Some("tt")).await;
+        let t = v.to_json();
+        assert!(s == 200 && t.contains("a-only") == *reads_a && !t.contains("b-only"), "{what}: {s} {t}");
+        let (s, v) = call(&c, "POST", "/tt/_count", &body, Some("tt")).await;
+        assert!(s == 200 && v.get("count").and_then(Value::as_i64) == Some(i64::from(*reads_a)), "{what}, count: {s} {}", v.to_json());
+    }
+    let gets = (call(&c, "GET", "/tt/_doc/a", "", Some("tt")).await, call(&c, "GET", "/tt/_doc/b", "", Some("tt")).await);
+    assert!(gets.0.0 == 200 && gets.1.0 == 404 && !gets.1.1.to_json().contains("b-only"), "gets: {} / {}", gets.0.1.to_json(), gets.1.1.to_json());
+    // `tw` maps a field named `a:b` with one write. A `term` on it with `c` prints `a:b:c`,
+    // as the restriction's `term` on `a` with `b:c` does: it is still another clause.
+    let (s, v) = call(&c, "PUT", "/tt/_doc/w", r#"{"a:b":"zzz","note":"w-only"}"#, Some("tw")).await;
+    assert!(s < 300, "the write that maps [a:b]: {s} {}", v.to_json());
+    assert!(call(&c, "POST", "/tt/_refresh", "", None).await.0 < 300);
+    let (s, v) = call(&c, "GET", "/tt/_mapping", "", None).await;
+    assert!(s == 200 && v.to_json().contains(r#""a:b""#), "[a:b] is mapped: {s} {}", v.to_json());
+    let twin = r#"{"bool":{"must_not":{"term":{"a:b":"c"}}}}"#;
+    for (what, query) in [("match_all", r#"{"match_all":{}}"#.to_string()), ("a term that prints as the restriction's", twin.to_string()), ("it in bool.filter", format!(r#"{{"bool":{{"filter":[{twin}]}}}}"#))] {
+        let body = format!(r#"{{"query":{query}}}"#);
+        let (s, v) = call(&c, "POST", "/tt/_search", &body, Some("tw")).await;
+        let t = v.to_json();
+        assert!(s == 200 && t.contains("a-only") && t.contains("w-only") && !t.contains("b-only"), "{what}: {s} {t}");
+        let (s, v) = call(&c, "POST", "/tt/_count", &body, Some("tw")).await;
+        assert!(s == 200 && v.get("count").and_then(Value::as_i64) == Some(2), "{what}, count: {s} {}", v.to_json());
+    }
+    let (s, v) = call(&c, "GET", "/tt/_doc/b", "", Some("tw")).await;
+    assert!(s == 404 && !v.to_json().contains("b-only"), "tw, get b: {s} {}", v.to_json());
+    // A highlight marks the terms of the reader's query, never its restriction's: with
+    // `require_field_match: false` the role's `tenant: a` would be marked in `tenant` too.
+    let marked = r#"{"query":{"term":{"note":"a-only"}},"highlight":{"require_field_match":false,"fields":{"*":{}}}}"#;
+    let (s, v) = call(&c, "POST", "/tt/_search", marked, Some("tt")).await;
+    let t = v.to_json();
+    assert!(s == 200 && t.contains(r#""note":["<em>a-only</em>"]"#) && !t.contains("<em>a</em>"), "highlight: {s} {t}");
+}
+
+/// A reader under a document restriction changes no runtime field of the index, whatever it
+/// holds beside its role query: a restriction reads runtime fields, so redefining one (or
+/// removing it, or mapping an indexed field under its name) would decide what the reader sees.
+#[tokio::test]
+async fn a_restricted_reader_changes_no_runtime_field() {
+    let c = Cluster::in_memory("rs").await;
+    let setup = [
+        ("PUT", "/g", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"}},"runtime":{"hidden":{"type":"keyword","script":{"source":"emit(doc['note'].value == 'b-only' ? 'yes' : 'no')"}},"comp":{"type":"composite","script":{"source":"emit(['flag': 'x'])"},"fields":{"flag":{"type":"keyword"}}}}}}"#),
+        ("PUT", "/g/_doc/a?refresh=true", r#"{"tenant":"a","note":"a-only"}"#),
+        ("PUT", "/g/_doc/b?refresh=true", r#"{"tenant":"b","note":"b-only"}"#),
+        ("PUT", "/_security/role/mg", r#"{"indices":[{"names":["g"],"privileges":["read","manage"],"query":{"term":{"hidden":"no"}}}]}"#),
+        ("PUT", "/_security/user/mg", r#"{"password":"mg-password-1","roles":["mg"]}"#),
+        // `mo` manages the index and reads every document of it.
+        ("PUT", "/_security/role/mo", r#"{"indices":[{"names":["g"],"privileges":["read","manage"]}]}"#),
+        ("PUT", "/_security/user/mo", r#"{"password":"mo-password-1","roles":["mo"]}"#),
+    ];
+    for (m, u, b) in setup {
+        let (s, v) = call(&c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    let all = r#"{"query":{"match_all":{}}}"#;
+    let reads_a_only = |what: &str, (s, v): (u16, Value)| {
+        let t = v.to_json();
+        assert!(s == 200 && t.contains("a-only") && !t.contains("b-only"), "{what}: {s} {t}");
+    };
+    reads_a_only("before", call(&c, "POST", "/g/_search", all, Some("mg")).await);
+    let refused = [
+        ("the field redefined", r#"{"runtime":{"hidden":{"type":"keyword","script":{"source":"emit('no')"}}}}"#),
+        ("the field removed", r#"{"runtime":{"hidden":null}}"#),
+        ("another runtime field", r#"{"runtime":{"other":{"type":"keyword"}}}"#),
+        ("an indexed field under its name", r#"{"properties":{"hidden":{"type":"keyword"}}}"#),
+        ("an indexed field under a composite's sub-field", r#"{"properties":{"comp":{"properties":{"flag":{"type":"keyword"}}}}}"#),
+    ];
+    for (what, body) in refused {
+        let (s, v) = call(&c, "PUT", "/g/_mapping", body, Some("mg")).await;
+        assert!(s == 403 && v.to_json().contains("document restriction"), "{what}: {s} {}", v.to_json());
+        reads_a_only(what, call(&c, "POST", "/g/_search", all, Some("mg")).await);
+    }
+    // Any other mapping update is the reader's to make, as its `manage` says.
+    let (s, v) = call(&c, "PUT", "/g/_mapping", r#"{"properties":{"extra":{"type":"keyword"}}}"#, Some("mg")).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    reads_a_only("after a property of its own", call(&c, "POST", "/g/_search", all, Some("mg")).await);
+    // And whoever reads every document changes the index's runtime fields as before.
+    let (s, v) = call(&c, "PUT", "/g/_mapping", r#"{"runtime":{"other":{"type":"keyword"}}}"#, Some("mo")).await;
+    assert_eq!(s, 200, "{}", v.to_json());
 }
 
 /// A search on a point in time reads under its reader's role as it is now, as Elasticsearch's

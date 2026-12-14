@@ -71,7 +71,7 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `log` | first-parent history, optionally for one path | `GET /repos/{r}/log` |
 | `blame` | which changeset last changed each line | `GET /repos/{r}/blame/{rev}/{path}` |
 | `get_changeset` | a changeset and its diff | `GET /repos/{r}/changesets/{id}` |
-| `compare` | changesets and file diffs between two revisions | `GET /repos/{r}/compare/{a}...{b}` |
+| `compare` | what head did since it left base (`two_dot`: base's files against head's) | `GET /repos/{r}/compare/{a}...{b}` (`{a}..{b}`) |
 | `create_change` | open a change from file edits on a base | `POST /repos/{r}/changes` |
 | `revise_change` | a new revision of a change | `POST /changes/{id}/revise` |
 | `update_change` | a change's title, description, labels or work item; mark a draft ready (back to draft would dequeue it: `dequeue_change`) | `PATCH /changes/{id}` |

@@ -1095,6 +1095,15 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
         }
         return Err(denied(p, CHANGE, None));
     }
+    // An async search's status: its cluster action, or a role that lets its holder submit an
+    // async search on some index (`read`, `all`, or the submit action itself), as Elasticsearch
+    // 9.5.5 lets in. Whose status the caller then reads is the handler's
+    // (`async_results::get_for_status`). An OpenSearch-flavor cluster has no such API.
+    if ctx.api.name() == "async_search.status" {
+        const STATUS: &str = crate::xpack::async_results::STATUS_ACTION;
+        const SUBMIT: &str = "indices:data/read/async_search/submit";
+        return if eff.allows_cluster(STATUS) || eff.allows_index_action(SUBMIT) { Ok(None) } else { Err(denied(p, STATUS, None)) };
+    }
     if p.os().is_some() {
         // A scroll's next page and its clearing are the plugin's cluster actions
         // (`isClusterPerm`): a role's index permissions don't grant them. A linked cluster's
@@ -1403,6 +1412,70 @@ pub fn check_index_change(ctx: &Ctx, exprs: &[String], opts: &crate::meta::resol
         Some(n) => Err(EsError::security(403, format!("action [{action}] changes index [{n}] itself, which this request reaches only through a filtered alias: it needs the action on the index by its name"))),
         None => Ok(()),
     }
+}
+
+/// The reads a document restriction is asked for ([`read_restricted_as`]).
+const RESTRICTED_READS: [&str; 6] = [dls::READ, "indices:data/read/get", "indices:data/read/mget[shard]", "indices:data/read/tv", "indices:data/read/mtv[shard]", "indices:data/read/explain"];
+
+/// A mapping change that could move a document restriction isn't made by a caller whose own
+/// reads of the index are under one (a role's query, a filtered alias that bounds it). A
+/// restriction reads the mapping's runtime fields, so whoever defines one decides what it
+/// matches: such a caller changes no runtime field (adding, redefining or removing one: a
+/// removed field is unmapped, and a negated clause on it shows every document), and maps no
+/// property under a runtime field's name (the restriction would read the new indexed field,
+/// which no document indexed before holds). Which fields its restriction reads isn't asked: a
+/// script, another runtime field's script or a pattern reaches fields its text doesn't name.
+/// Elasticsearch has no such rule (a role that holds `manage` beside its query redefines the
+/// field and reads every document); it is of a kind with the alias and resize interceptors
+/// for callers under document level security ([`AliasAuth`]).
+pub fn check_mapping_change(ctx: &Ctx, exprs: &[String], opts: &crate::meta::resolve::IndicesOptions, body: &crate::json::Map) -> EsResult<()> {
+    let Some(sec) = dls::ReadSecurity::of(ctx) else { return Ok(()) };
+    let st = ctx.state();
+    let Ok(names) = crate::meta::resolve::resolve(&st, exprs, opts, ctx.now_ms) else { return Ok(()) };
+    // A body may still wrap the mapping in its `_doc` type.
+    let roots = [Some(body), body.get("_doc").and_then(Value::as_object)];
+    for n in names.iter().filter(|n| RESTRICTED_READS.iter().any(|a| sec.hides_documents(a, n))) {
+        let Some(idx) = st.metadata.indices.get(n) else { continue };
+        // The names a search sees: each runtime field's, and a composite's sub-fields'.
+        let mut runtime: Vec<String> = Vec::new();
+        for (key, rf) in &idx.mapping.runtime {
+            runtime.push(key.clone());
+            if let Some(subs) = rf.params.get("fields").and_then(Value::as_object).filter(|_| rf.ty == "composite") {
+                runtime.extend(subs.keys().map(|sub| format!("{key}.{sub}")));
+            }
+        }
+        let what = roots.iter().flatten().find_map(|root| {
+            if root.contains_key("runtime") {
+                return Some("changes the index's runtime fields".to_string());
+            }
+            root.get("properties").and_then(|p| mapped_under(p, "", &runtime)).map(|f| format!("maps a field under runtime field [{f}]"))
+        });
+        if let Some(what) = what {
+            return Err(EsError::security(
+                403,
+                format!("this mapping update {what} on index [{n}], whose documents the caller reads under a document restriction (a role's query, a filtered alias): a restriction reads runtime fields, so they are changed by a caller that reads every document"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The first field `properties` maps (a property, a sub-property or a multi-field, by its
+/// full path) whose path is one of `names`.
+fn mapped_under(properties: &Value, prefix: &str, names: &[String]) -> Option<String> {
+    for (name, def) in properties.as_object()? {
+        let path = format!("{prefix}{name}");
+        if names.contains(&path) {
+            return Some(path);
+        }
+        let below = format!("{path}.");
+        for key in ["properties", "fields"] {
+            if let Some(found) = def.get(key).and_then(|p| mapped_under(p, &below, names)) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 /// Whether the caller's document or field level security (or OpenSearch's field masking)

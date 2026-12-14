@@ -1,15 +1,23 @@
-import { Check, Copy, History, Link2, WrapText, X } from "lucide-react";
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent, type ReactNode } from "react";
+import { useLocation, useNavigate } from "@tanstack/react-router";
+import { Check, Copy, History, Link2, StepBack, WrapText, X } from "lucide-react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as KeyEvent, type PointerEvent, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { blameNote, blameRows, isBlameKey, type BlameRow } from "@/lib/blame";
+import { BLOCK, useRowWindow } from "@/components/code/diff-window";
 import { codeApi, type Blame } from "@/lib/code-api";
+import { parseLines, type Lines } from "@/lib/line-spec";
 import { firstLine, shortId } from "@/lib/code-names";
 import type { Token } from "@/lib/highlight";
 import { ago } from "@/lib/time";
 import { useCopy } from "../ui";
-import { changesetHref } from "./paths";
+import { blobHref, changesetHref } from "./paths";
 
 type Range = [number, number] | null;
+
+/** Files longer than this draw only the blocks of rows near the screen. */
+const WINDOW_FROM = 2_000;
+/** A line's height (13 px at 1.7), the window's guess for a block it hasn't measured. */
+const ROW_PX = 22;
 
 /** `#L10` or `#L10-L20` → [10, 20]. */
 function parseHash(hash: string): Range {
@@ -60,7 +68,7 @@ const typing = (el: EventTarget | null) => el instanceof HTMLElement && (el.isCo
  * A file with line numbers. Click a number to select a line, shift-click or drag down the numbers
  * for a range; the selection lives in the URL hash (`#L10-L20`) so it can be shared, a bar at the
  * foot of the window copies the lines or their permalink, Escape clears it, and `y` pins the URL to
- * a changeset. Long lines wrap or run off (`w`, kept per browser; `prose` wraps until told not to),
+ * a changeset, and `l` asks for a line (or a range) to go to. Long lines wrap or run off (`w`, kept per browser; `prose` wraps until told not to),
  * and where they run off the numbers stay put. Highlighted tokens come from the server; plain text
  * otherwise. With `blame`, a Blame switch (or `b`) adds a gutter naming the changeset that last
  * changed each run of lines.
@@ -93,27 +101,42 @@ export function CodeLines({
   const lines = useMemo(() => (tokens ? tokens.slice(0, plain.length) : plain), [tokens, plain]);
   const [range, setRange] = useState<Range>(null);
   const latest = useRef<Range>(null);
+  // A line to scroll to and one to focus, once their rows are drawn (a long file draws only the
+  // blocks of rows near the screen, and those holding the selection or the keyboard's line).
+  const scrollTo = useRef<number | null>(null);
+  const focusTo = useRef<number | null>(null);
   const anchor = useRef<number | null>(null);
   const dragging = useRef(false);
   const { copied, copy } = useCopy();
+  const [jumping, setJumping] = useState(false);
+  /** Where the keyboard was before `l`: it goes back there if nothing was asked for. */
+  const before = useRef<HTMLElement | null>(null);
   const wrap = useSyncExternalStore(
     onWrap,
     () => readWrap(prose),
     () => prose,
   );
 
+  // The selection is the address's: on load, on a typed hash, and on a navigation to this file at a
+  // line (the finder's `path:40` while the file is open), which fires no `hashchange`. Lines past
+  // the end are the last line.
+  const routed = useLocation({ select: (l) => l.hash });
+  const count = plain.length;
   useEffect(() => {
-    const read = (scroll: boolean) => {
-      const r = parseHash(window.location.hash);
+    // The router's hash is ahead of `window.location` when it moves (the effect runs before it lands there).
+    const read = (scroll: boolean, hash = window.location.hash) => {
+      const asked = parseHash(hash);
+      const r: Range = asked && [Math.min(asked[0], count), Math.min(asked[1], count)];
+      if (latest.current && r && latest.current[0] === r[0] && latest.current[1] === r[1]) return;
       latest.current = r;
       setRange(r);
-      if (r && scroll) document.getElementById(`L${r[0]}`)?.scrollIntoView({ block: "center" });
+      if (r && scroll) scrollTo.current = r[0];
     };
-    read(true);
+    read(true, routed ? `#${routed}` : window.location.hash);
     const onHash = () => read(false);
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
-  }, []);
+  }, [routed, count]);
 
   /** The selection, in the address too once it's settled (a drag writes it when it ends). */
   const show = useCallback((r: Range, settled: boolean) => {
@@ -136,6 +159,10 @@ export function CodeLines({
       if (e.key === "w") {
         e.preventDefault();
         writeWrap(prose, !readWrap(prose));
+      } else if (e.key === "l") {
+        e.preventDefault();
+        before.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        setJumping(true);
       } else if (e.key === "Escape" && selected) show(null, true);
     };
     const onUp = () => {
@@ -152,10 +179,73 @@ export function CodeLines({
   }, [prose, selected, show]);
 
   const bl = useBlame(blame, lines.length);
+  // The numbers are one tab stop (a roving one): the selection's first line, else the line the
+  // arrows last moved to, else the first. ↑ ↓ (shift: extend the selection), Page Up/Down, Home and
+  // End move it, Enter selects.
+  const [stop, setStop] = useState(1);
+  const from = range?.[0];
+  useEffect(() => {
+    if (from) setStop(from);
+  }, [from]);
+  const onKeys = (e: KeyEvent<HTMLTableElement>) => {
+    const cell = e.target instanceof Element ? e.target.closest<HTMLElement>("td[data-n]") : null;
+    if (!cell || e.metaKey || e.ctrlKey || e.altKey) return;
+    const n = Number(cell.dataset.n);
+    const step: Record<string, number> = { ArrowDown: 1, ArrowUp: -1, PageDown: 20, PageUp: -20, Home: -Infinity, End: Infinity };
+    if (!(e.key in step)) return;
+    e.preventDefault();
+    const next = Math.min(lines.length, Math.max(1, n + step[e.key]));
+    if (e.shiftKey && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      if (anchor.current == null || !range) anchor.current = n;
+      select(next, true);
+    }
+    setStop(next);
+    focusTo.current = next;
+    // Drawn already when it's near; otherwise once its block is (the effect below).
+    document.getElementById(`L${next}`)?.querySelector<HTMLElement>("td[data-n] a")?.focus();
+  };
+  const jump = useCallback(
+    ([a, b]: Lines) => {
+      setJumping(false);
+      setStop(a);
+      anchor.current = a;
+      show([a, b], true);
+      scrollTo.current = a;
+      // The keyboard goes on from the line it asked for.
+      focusTo.current = a;
+    },
+    [show],
+  );
+  // Past WINDOW_FROM lines, only the blocks near the screen hold their rows (the diff's window).
+  const windowed = lines.length > WINDOW_FROM;
+  const r0 = range?.[0];
+  const r1 = range?.[1];
+  const forced = useMemo(() => {
+    const s = new Set<number>([Math.floor((stop - 1) / BLOCK)]);
+    if (r0 && r1) for (let b = Math.floor((r0 - 1) / BLOCK); b <= Math.floor((r1 - 1) / BLOCK) && s.size < 64; b++) s.add(b);
+    return s;
+  }, [stop, r0, r1]);
+  const win = useRowWindow(forced, ROW_PX);
+  useEffect(() => {
+    if (scrollTo.current != null) {
+      const row = document.getElementById(`L${scrollTo.current}`);
+      if (row) {
+        row.scrollIntoView({ block: "center" });
+        scrollTo.current = null;
+      }
+    }
+    if (focusTo.current != null) {
+      const a = document.getElementById(`L${focusTo.current}`)?.querySelector<HTMLElement>("td[data-n] a");
+      if (a) {
+        a.focus({ preventScroll: true });
+        focusTo.current = null;
+      }
+    }
+  });
   // Numbers that stay put matter only where lines run off, and the blame gutter is left of them.
   const pin = !wrap && !bl.rows;
 
-  const onDown = (e: PointerEvent<HTMLTableSectionElement>) => {
+  const onDown = (e: PointerEvent<HTMLTableElement>) => {
     const cell = e.target instanceof Element ? e.target.closest<HTMLElement>("td[data-n]") : null;
     if (!cell || e.button !== 0) return;
     // A drag down the numbers selects lines, not their text.
@@ -163,7 +253,7 @@ export function CodeLines({
     dragging.current = true;
     select(Number(cell.dataset.n), e.shiftKey, false);
   };
-  const onOver = (e: PointerEvent<HTMLTableSectionElement>) => {
+  const onOver = (e: PointerEvent<HTMLTableElement>) => {
     if (!dragging.current) return;
     const row = e.target instanceof Element ? e.target.closest("tr") : null;
     const n = row ? Number(row.id.slice(1)) : 0;
@@ -204,29 +294,19 @@ export function CodeLines({
           {copied === "code" ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
           <span className="max-sm:hidden">Copy</span>
         </button>
+        {jumping && (
+          <GoToLine
+            max={lines.length}
+            onGo={jump}
+            onClose={() => {
+              setJumping(false);
+              if (before.current?.isConnected) before.current.focus({ preventScroll: true });
+            }}
+          />
+        )}
       </div>
       <BlameNoteBar blame={bl} />
-      <div className={`py-3 ${wrap ? "" : "overflow-x-auto"}`}>
-        <table className="code w-full border-separate border-spacing-0 font-mono text-[13px] leading-[1.7] [tab-size:4]">
-          <tbody onPointerDown={onDown} onPointerOver={onOver}>
-            {lines.map((line, i) => (
-              <Line
-                key={i}
-                n={i + 1}
-                line={line}
-                on={!!range && i + 1 >= range[0] && i + 1 <= range[1]}
-                wrap={wrap}
-                pin={pin}
-                blamed={!!bl.rows}
-                row={bl.rows?.[i]}
-                repo={blame?.repo ?? ""}
-                now={bl.now}
-                select={select}
-              />
-            ))}
-          </tbody>
-        </table>
-      </div>
+      {/* Fixed at the window's foot, but first after the toolbar for Tab: a long file's lines don't stand before it. */}
       {range && (
         <div role="toolbar" aria-label="Selected lines" className="pop pop-in fixed bottom-6 left-1/2 z-30 flex -translate-x-1/2 items-center gap-0.5 rounded-full py-1 pr-1 pl-1 text-[12.5px] motion-reduce:animate-none sm:pl-4">
           <span className="mr-2 font-mono text-[12px] whitespace-nowrap text-muted tabular-nums max-sm:hidden">{range[0] === range[1] ? `Line ${range[0]}` : `Lines ${range[0]}–${range[1]}`}</span>
@@ -247,7 +327,86 @@ export function CodeLines({
           </button>
         </div>
       )}
+      <div ref={win.frame} className={`py-3 ${wrap ? "" : "overflow-x-auto"}`}>
+        <table
+          className="code w-full border-separate border-spacing-0 font-mono text-[13px] leading-[1.7] [tab-size:4]"
+          onPointerDown={onDown}
+          onPointerOver={onOver}
+          onKeyDown={onKeys}
+        >
+          {Array.from({ length: windowed ? Math.ceil(lines.length / BLOCK) : 1 }, (_, b) => {
+            const start = windowed ? b * BLOCK : 0;
+            const end = windowed ? Math.min(start + BLOCK, lines.length) : lines.length;
+            if (windowed && !win.live(b))
+              return (
+                <tbody key={b} ref={win.block(b)}>
+                  <tr aria-hidden style={{ height: win.height(b, end - start) }}>
+                    <td colSpan={bl.rows ? 3 : 2} />
+                  </tr>
+                </tbody>
+              );
+            return (
+              <tbody key={b} ref={windowed ? win.block(b) : undefined} data-live={windowed ? "1" : undefined}>
+                {lines.slice(start, end).map((line, j) => {
+                  const i = start + j;
+                  return (
+                    <Line
+                      key={i}
+                      n={i + 1}
+                      line={line}
+                      on={!!range && i + 1 >= range[0] && i + 1 <= range[1]}
+                      stop={i + 1 === Math.min(stop, lines.length)}
+                      wrap={wrap}
+                      pin={pin}
+                      blamed={!!bl.rows}
+                      row={bl.rows?.[i]}
+                      repo={blame?.repo ?? ""}
+                      path={blame?.path ?? ""}
+                      now={bl.now}
+                      select={select}
+                    />
+                  );
+                })}
+              </tbody>
+            );
+          })}
+        </table>
+      </div>
     </div>
+  );
+}
+
+/** `l`: a line or a range to go to (`12`, `12-20`), selected and scrolled to; Escape or leaving closes it. */
+function GoToLine({ max, onGo, onClose }: { max: number; onGo: (r: Lines) => void; onClose: () => void }) {
+  const [typed, setTyped] = useState("");
+  const r = parseLines(typed, max);
+  return (
+    <form
+      role="dialog"
+      aria-label="Go to line"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (r) onGo(r);
+      }}
+      className="pop pop-in absolute top-full right-3 z-20 mt-1.5 flex items-center gap-1 rounded-lg py-1 pr-1 pl-3 text-[12.5px] motion-reduce:animate-none sm:right-4"
+    >
+      <input
+        autoFocus
+        value={typed}
+        onChange={(e) => setTyped(e.target.value)}
+        onKeyDown={(e) => e.key === "Escape" && onClose()}
+        onBlur={onClose}
+        inputMode="numeric"
+        aria-label={`Line, 1 to ${max}`}
+        placeholder={`Go to line (1–${max.toLocaleString("en-US")})`}
+        spellCheck={false}
+        autoComplete="off"
+        className="w-44 bg-transparent font-mono text-[12px] outline-none placeholder:font-sans placeholder:text-subtle"
+      />
+      <button type="submit" disabled={!r} onMouseDown={(e) => e.preventDefault()} className={`${TOOL} disabled:opacity-40`}>
+        Go
+      </button>
+    </form>
   );
 }
 
@@ -256,28 +415,33 @@ const Line = memo(function Line({
   n,
   line,
   on,
+  stop,
   wrap,
   pin,
   blamed,
   row,
   repo,
+  path,
   now,
   select,
 }: {
   n: number;
   line: string | Token[];
   on: boolean;
+  /** The numbers' one tab stop. */
+  stop: boolean;
   wrap: boolean;
   pin: boolean;
   blamed: boolean;
   row: BlameRow | undefined;
   repo: string;
+  path: string;
   now: number;
   select: (n: number, extend: boolean) => void;
 }) {
   return (
     <tr id={`L${n}`} data-selected={on || undefined} className={`group/line scroll-mt-56 ${on ? "bg-accent/[0.1]" : "hover:bg-fg/[0.035]"}`}>
-      {blamed && <BlameCell row={row} repo={repo} now={now} first={n === 1} />}
+      {blamed && <BlameCell row={row} repo={repo} path={path} now={now} first={n === 1} />}
       <td
         data-n={n}
         className={`w-0 cursor-pointer pr-4 pl-5 text-right align-top text-[12px] leading-[inherit] select-none sm:pl-6 ${pin ? "sticky left-0 z-[1]" : ""} ${
@@ -288,6 +452,7 @@ const Line = memo(function Line({
       >
         <a
           href={`#L${n}`}
+          tabIndex={stop ? 0 : -1}
           onClick={(e) => {
             e.preventDefault();
             // The pointer selected on its way down; the keyboard (Enter on the number) selects here.
@@ -332,10 +497,18 @@ export interface BlameState {
 
 /**
  * Blame for one file, read when first switched on (and again when the file changes). `b` toggles it
- * unless the user is typing.
+ * unless the user is typing. It's in the address (`?blame=1`, GitHub's blame page): a link or a
+ * reload opens the file with it on.
  */
 export function useBlame(blame: { repo: string; rev: string; path: string } | undefined, lines: number): BlameState {
-  const [on, setOn] = useState(false);
+  const asked = useLocation({ select: (l) => (l.search as Record<string, unknown>).blame === "1" });
+  const [on, setOn] = useState(!!blame && asked);
+  const navigate = useNavigate();
+  const first = useRef(true);
+  useEffect(() => {
+    if (first.current) return void (first.current = false);
+    void navigate({ to: ".", search: (s: Record<string, unknown>) => ({ ...s, blame: on ? "1" : undefined }), hash: (h?: string) => h ?? "", replace: true, resetScroll: false, hashScrollIntoView: false });
+  }, [on, navigate]);
   const [data, setData] = useState<Blame | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [bRepo, bRev, bPath] = [blame?.repo, blame?.rev, blame?.path];
@@ -398,8 +571,11 @@ export function BlameNoteBar({ blame }: { blame: BlameState }) {
   );
 }
 
-/** The gutter cell: the changeset, author and age at the start of each run, in alternating bands. */
-export function BlameCell({ row, repo, now, first }: { row: BlameRow | undefined; repo: string; now: number; first: boolean }) {
+/**
+ * The gutter cell: the changeset, author and age at the start of each run, in alternating bands,
+ * and a link to the file's blame just before that changeset (where it didn't add the file).
+ */
+export function BlameCell({ row, repo, path, now, first }: { row: BlameRow | undefined; repo: string; path: string; now: number; first: boolean }) {
   return (
     <td
       data-band={row?.band || undefined}
@@ -409,15 +585,30 @@ export function BlameCell({ row, repo, now, first }: { row: BlameRow | undefined
       }`}
     >
       {row?.first && row.range ? (
-        <Link
-          href={changesetHref(repo, row.range.changeset)}
-          title={`${firstLine(row.range.message) || "(no message)"}\n${row.range.author.name} · ${shortId(row.range.changeset)}`}
-          className="flex items-center gap-2 text-subtle transition hover:text-fg"
-        >
-          <span className="text-muted">{shortId(row.range.changeset)}</span>
-          <span title={row.range.author.name} className="min-w-0 flex-1 truncate font-sans">{row.range.author.name}</span>
-          <span className="shrink-0 font-sans">{ago(row.range.time, now)}</span>
-        </Link>
+        <span className="flex items-center gap-1">
+          <Link
+            href={changesetHref(repo, row.range.changeset)}
+            title={`${firstLine(row.range.message) || "(no message)"}\n${row.range.author.name} · ${shortId(row.range.changeset)}`}
+            className="flex min-w-0 flex-1 items-center gap-2 text-subtle transition hover:text-fg"
+          >
+            <span className="text-muted">{shortId(row.range.changeset)}</span>
+            <span title={row.range.author.name} className="min-w-0 flex-1 truncate font-sans">{row.range.author.name}</span>
+            <span className="shrink-0 font-sans">{ago(row.range.time, now)}</span>
+          </Link>
+          {row.range.before ? (
+            <Link
+              href={`${blobHref(repo, row.range.before, path)}?blame=1#L${row.range.start}`}
+              rel="nofollow"
+              aria-label={`Blame before ${shortId(row.range.changeset)}`}
+              title={`Blame the file before ${shortId(row.range.changeset)}`}
+              className="grid size-5 shrink-0 place-items-center rounded text-subtle hover:bg-fg/[0.06] hover:text-fg"
+            >
+              <StepBack className="size-3.5" strokeWidth={1.5} />
+            </Link>
+          ) : (
+            <span className="size-5 shrink-0" />
+          )}
+        </span>
       ) : null}
     </td>
   );
