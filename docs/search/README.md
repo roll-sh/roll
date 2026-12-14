@@ -2058,6 +2058,20 @@ on the watchdog's machine, are folded in):
   and, since #2657, any stored async result's status (times, shard counts, an HTTP status; it
   needs the id). To decide: a narrowed key without `monitor` (which clients then break), or a
   narrower privilege of roll's own (review 1 of #2657);
+- what a restricted reader can still move under its own restriction (compatibility.md, "A
+  restricted reader changes no field a name reads"; each is open on Elasticsearch too): a write
+  under a pass-through object of a higher priority maps its leaf, and the bare name is then
+  that leaf's for every reader (closing it for restricted writers needs the caller in the
+  write path's dynamic update; closing it for everyone would break pass-through priorities);
+  a template that maps a field over a name another template's leaf answers to; analysis
+  settings changed on a closed index (not checked); and a field a restriction names that
+  isn't mapped yet, which a restricted manager maps its own way first (`ignore_above`, a
+  normalizer);
+- differences from Elasticsearch 9.5.5 the pass-through fixture ran into
+  (`passthrough_runtime_name.json` asks around them): a hit's `fields` lists runtime fields
+  after the mapped ones, and a field before its multi-field when a pattern reaches both, where
+  Elasticsearch orders them all as one map; and `_query` and `_sql` with `format=txt` answer
+  `text/plain; charset=UTF-8`, Elasticsearch `text/plain`;
 - a role's raw cluster action is a prefix in Elasticsearch (`cluster:monitor/async_search/stat`
   grants `…/status` there); roll matches it exactly, across the whole evaluator, so it's stricter
   (review 1 of #2657);
