@@ -1,5 +1,5 @@
-import { ArrowDown, FileDiff as DiffIcon, MessageSquare, PanelRight, PinOff, SquareTerminal } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ArrowDown, FileDiff as DiffIcon, Maximize2, MessageSquare, PinOff, SquareTerminal } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { isBusy, isRunning, type Checkpoint, type Machine, type Request, type Run, type Terminal, type Thread } from "@/lib/agents-api";
 import { checkpointsOf, nodeTree, runsOf } from "@/lib/agents-store";
 import { clampPinSize, type Pin } from "@/lib/agents-views";
@@ -7,10 +7,10 @@ import { Composer } from "./composer";
 import { DiffPane } from "./session";
 import { StatusDot, threadStatusLabel } from "./shared";
 import { TerminalView } from "./terminal";
-import { EmptyTranscript, RunView, type TranscriptActions } from "./transcript";
+import { EmptyTranscript, RunView, useTranscriptScroll, type TranscriptActions } from "./transcript";
 import { useAgents } from "./use-agents";
 
-/** Runs a pinned conversation shows (the newest); the rest are a click away in the side panel. */
+/** Runs a pinned conversation shows. Open the full conversation for earlier runs. */
 const PINNED_RUNS = 3;
 
 /**
@@ -95,8 +95,8 @@ export function PinnedFrame({
         {sub && <span className="max-w-[40%] shrink truncate text-[11.5px] text-subtle">{sub}</span>}
         <span className="flex shrink-0 items-center gap-0.5 text-subtle" data-nodrag>
           {onOpen && (
-            <FrameButton label="Open in the side panel" onClick={onOpen}>
-              <PanelRight />
+            <FrameButton label="Open conversation" onClick={onOpen}>
+              <Maximize2 />
             </FrameButton>
           )}
           <FrameButton label="Unpin from this view" onClick={onUnpin}>
@@ -104,7 +104,7 @@ export function PinnedFrame({
           </FrameButton>
         </span>
       </header>
-      <div className="relative flex min-h-0 flex-1 flex-col" data-nodrag>
+      <div className={`relative flex min-h-0 flex-1 flex-col ${pin.kind === "conversation" ? "[container-type:size]" : ""}`} data-nodrag>
         {children}
       </div>
       <div
@@ -185,20 +185,7 @@ export function PinnedConversation({ pin, thread, machine, onUnpin, onResize }: 
       };
   const cpByRun = new Map(checkpoints.filter((c) => c.run).map((c) => [c.run!, c]));
 
-  // Stick to the newest work unless the reader scrolled up.
-  const scroller = useRef<HTMLDivElement>(null);
-  const stick = useRef(true);
-  const [atEnd, setAtEnd] = useState(true);
-  useLayoutEffect(() => {
-    const el = scroller.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  });
-  const onScroll = () => {
-    const el = scroller.current!;
-    const end = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
-    stick.current = end;
-    setAtEnd(end);
-  };
+  const { scroller, onScroll, atEnd, scrollToEnd } = useTranscriptScroll(thread.id);
   const running = isRunning(thread.status);
 
   return (
@@ -219,7 +206,7 @@ export function PinnedConversation({ pin, thread, machine, onUnpin, onResize }: 
       onResize={onResize}
     >
       <div className="relative min-h-0 flex-1">
-        <div ref={scroller} onScroll={onScroll} className="h-full overflow-y-auto overscroll-contain px-4 py-4 select-text" data-scroll>
+        <div ref={scroller} onScroll={onScroll} className="flex h-full flex-col overflow-y-auto overscroll-contain p-4 select-text [overflow-anchor:none]" data-scroll>
           {!loaded ? (
             <EmptyTranscript>
               <span className="shimmer">Loading the conversation…</span>
@@ -227,25 +214,22 @@ export function PinnedConversation({ pin, thread, machine, onUnpin, onResize }: 
           ) : runs.length === 0 ? (
             <EmptyTranscript>{readOnly ? "No runs yet." : "Nothing yet. Say what to do below."}</EmptyTranscript>
           ) : (
-            <div className="space-y-7">
+            <div className={`shrink-0 space-y-6 ${readOnly || thread.archived_at ? "" : "mt-auto"}`}>
               {runs.length > shown.length && (
                 <button onClick={() => openThread(thread.id)} className="w-full text-center text-[11.5px] text-subtle hover:text-fg">
-                  {runs.length - shown.length} earlier run{runs.length - shown.length === 1 ? "" : "s"} in the side panel
+                  Show {runs.length - shown.length} earlier run{runs.length - shown.length === 1 ? "" : "s"}
                 </button>
               )}
-              {shown.map((r) => (
-                <RunView key={r.id} run={r} tree={nodeTree(data, thread.id, r.id)} requests={requests} checkpoint={cpByRun.get(r.id)} now={now} actions={actions} busyThread={busy} />
+              {shown.map((r, i) => (
+                <RunView key={r.id} run={r} providers={machine?.info?.providers} tree={nodeTree(data, thread.id, r.id)} requests={requests} checkpoint={cpByRun.get(r.id)} now={now} actions={actions} busyThread={busy} last={i === shown.length - 1} />
               ))}
             </div>
           )}
         </div>
         {!atEnd && (
           <button
-            onClick={() => {
-              stick.current = true;
-              scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: "smooth" });
-            }}
-            className="absolute bottom-2 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-full border border-line bg-panel px-2.5 py-1 text-[11.5px] text-muted hover:text-fg"
+            onClick={scrollToEnd}
+            className="glass absolute bottom-2 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-full border border-outline px-2.5 py-1 text-[11.5px] text-muted shadow-pop hover:text-fg"
           >
             <ArrowDown className="size-3" /> Latest
           </button>

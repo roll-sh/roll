@@ -2173,6 +2173,35 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   `change` on `GET /changesets/{id}`, found by `landed_as`, now indexed).
 - Its git id copies whole (a button on the short one): roll's own Copy gives the `cs_…` id.
 
+## A diff's file leads to the file (#2737)
+
+- Every file in a diff (a changeset, a change, a compare) has two actions beside its name: the file
+  at the diff's revision (not for a deleted one) and copying its path.
+
+## Addresses pasted from GitHub land (#2739)
+
+- `/commit/<sha>` (a git commit id resolves to its changeset), `/pull/<n>` (and `/pull/<n>/files`),
+  `/pulls`, `/issues/<n>`, `/issues`, `/blame/<rev>/<path>` and `/tags` under a repo redirect to
+  roll's pages; anything else under a repo is still a 404. One catch-all route does it (`$.tsx`):
+  the route tree is in every page.
+- To make room for it on the repo page (at its budget), the queue's blocker copy and live strip
+  summary are their own small modules (`queue-blockers.ts`, `queue-live.ts`): a repo page loaded the
+  whole queue module (9.7 KB) for them. Repo page: 587 of 590 KiB.
+
+## A diff's file shows all its lines (#2742)
+
+- "Show all lines" beside a file in a diff (not a deleted or binary one) reads the file at the
+  diff's revision and fills every gap between hunks with its unchanged lines, numbered on both sides
+  by the offset the hunks leave (`expandAll` in `lib/diff.ts`); threads keep their lines.
+
+## A diff hides whitespace (#2745)
+
+- "Hide whitespace" beside the diff's layout switch (remembered like it): in each run of removed
+  then added lines, the pairs that are the same once whitespace is gone read as unchanged
+  (`hideWhitespace` in `lib/diff.ts`, from the patch alone; a run past 500 by 500 lines is left as
+  it is). A reformatting change reads as what it changed.
+- "Show all lines" isn't offered on an added or deleted file, which shows every line already.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2185,14 +2214,13 @@ Ranked by what a person notices first. The top item is in progress.
    GitLab), most often hit first:
    - A changeset's message's `#123` and URLs aren't links; blame and history reach the change only
      through the changeset's page.
-   - A diff's file header is a dead end: no link to the file at that revision, no copying the path,
-     no expanding a hunk's context, no hiding whitespace.
+   - A hunk expands all at once, not twenty lines at a time.
    - README code blocks aren't highlighted or copyable; `> [!NOTE]` alerts and `:emoji:` print as
      written; a README only in `.github/` or `docs/` isn't found.
    - No editing from the browser (edit, new file, upload, delete).
    - Commits can't be filtered (author, date, message), rows have no branch or tag marks.
    - A file's history doesn't follow renames, and stops at 20,000 changesets without saying so.
-   - GitHub-shaped addresses (`/commit/<sha>`, `/blame/…`, `/pull/N`, `/issues/N`, `/tags`) are 404s.
+   - A branch with a `/` in a GitHub-shaped `/tree/feature/login/src` reads as `feature`.
    - Download ZIP is the default branch only (no archive on a branch's or a tag's page).
    - Search shows no context lines, no page past its cap, code only.
    - Branches can't be deleted or made; a branch doesn't link its open change; tags sort by time.

@@ -45,9 +45,9 @@ function* sources(dir: string): Generator<string> {
 it("copies go through lib/clipboard, so they work over plain http and a value is cleared after", () => {
   const direct = [...sources(srcRoot)]
     .map((p) => relative(srcRoot, p))
-    .filter((rel) => rel !== join("lib", "clipboard.ts") && !rel.startsWith("test/"))
+    .filter((rel) => rel !== join("lib", "clipboard.ts") && rel !== join("lib", "copy-plain.ts") && !rel.startsWith("test/"))
     .filter((rel) => /navigator\.clipboard\b/.test(readFileSync(join(srcRoot, rel), "utf8")));
-  expect(direct, "copy with copyPlain (text) or copySecret (a value) from @/lib/clipboard").toEqual([]);
+  expect(direct, "copy with copyPlain (text) or copySecret (a value) from @/lib/clipboard (copyPlain alone: @/lib/copy-plain)").toEqual([]);
 });
 
 const isFn = (n: ts.Node): n is ts.FunctionLikeDeclaration => ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n) || ts.isMethodDeclaration(n);

@@ -1,6 +1,7 @@
-import { FolderPlus, Server, X } from "lucide-react";
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { Machine, Project } from "@/lib/agents-api";
+import { FolderPlus, X } from "lucide-react";
+import { useMemo, useState } from "react";
+import { coming, machineState, type Machine, type Project } from "@/lib/agents-api";
+import { useKeyboard } from "@/lib/keyboard-inset";
 import { AddMachinePaths } from "./add-machine";
 import { Composer } from "./composer";
 import { openProjectDialog } from "@/lib/agents-project-dialogs";
@@ -17,7 +18,7 @@ import { useAgents } from "./use-agents";
 const ADD = "+";
 
 /**
- * The launcher: a small composer over the canvas (T3's new thread, as a popup). Pick the machine
+ * The launcher: a composer over the canvas (T3's new thread, as a popup). Pick the machine
  * and the project (the asked-for one, else the last used), say what to do with the model,
  * permissions and plan mode the project's defaults give, and Enter starts it: the popup closes and
  * the new thread opens beside the canvas. Opened from "New agent", ⌘N / ⌘⇧O, the + on a machine or
@@ -43,36 +44,34 @@ export function Launcher({
   /** The agents surface: a drop point is in its coordinates. */
   container?: HTMLElement | null;
 }) {
-  // Dropped on the canvas: open there, kept inside the surface. Asked for somewhere else while it's
-  // open (another + or drop), it glides there and starts over inside (it replayed its entrance).
-  const panel = useRef<HTMLDivElement | null>(null);
-  const [pos, setPos] = useState(at ? { left: at.x - 24, top: at.y - 20 } : null);
-  useLayoutEffect(() => {
-    const el = panel.current?.parentElement;
-    const host = el?.offsetParent as HTMLElement | null;
-    if (!at) return setPos(null);
-    if (!el || !host) return;
-    const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(v, Math.max(lo, hi)));
-    setPos({ left: clamp(at.x - 24, 12, host.clientWidth - el.offsetWidth - 12), top: clamp(at.y - 20, 56, host.clientHeight - el.offsetHeight - 12) });
-  }, [at]);
+  const keyboard = useKeyboard();
+  // A click or shortcut centres the sheet in the window, above the keyboard. Only an explicit
+  // drop uses canvas coordinates. Clamp against the live dimensions of both the surface (cq)
+  // and the popup (%), including when attachments, long drafts or a resize change its size.
+  const drop = keyboard.inset ? undefined : at;
   return (
-    // The shared dialog's frame (Base UI): focus taken, kept inside and given back; Escape (a
-    // picker's closes the picker only) and a press outside close it; it shrinks back and fades,
-    // inert, before it unmounts. Portaled into the surface, so a drop point is where it opens.
     <DialogSheet
       open={open}
       onClose={onClose}
       onExited={onExited}
       label="New agent"
       container={container}
-      backdropClassName={`${container ? "absolute" : "fixed"} inset-0 z-40 bg-black/25`}
-      viewportClassName={`${container ? "absolute" : "fixed"} inset-0 z-50`}
-      // One surface, the composer's own (T3's new thread, Linear's new issue): no card inside a card.
-      className={`absolute w-[min(640px,calc(100%-24px))] overflow-hidden rounded-2xl border border-outline bg-raised shadow-sheet inset-shadow-highlight ${pos ? "" : "top-[min(14vh,120px)] left-1/2 -ml-[min(320px,calc(50%-12px))]"}`}
-      // Retargeted, it glides to the new point on the same curve.
-      style={pos ? { left: pos.left, top: pos.top, transformOrigin: "24px 20px", transitionProperty: "scale, opacity, left, top" } : undefined}
+      backdropClassName={`${drop ? "absolute z-40" : "fixed z-[125]"} inset-0 bg-(--scrim)/75 backdrop-blur-[2px]`}
+      viewportClassName={drop ? "absolute inset-0 z-50 [container-type:size]" : "fixed inset-0 z-[125] grid grid-cols-1 place-items-center overflow-y-auto overscroll-contain p-3"}
+      className={`agent-launch-sheet w-fit min-w-0 text-fg ${drop ? "absolute top-0 left-0 max-h-[calc(100%-24px)] max-w-[calc(100%-24px)] overflow-y-auto overscroll-contain" : "max-w-full"}`}
+      style={
+        drop
+          ? {
+              translate: `clamp(12px, ${drop.x - 24}px, 100cqw - 100% - 12px) clamp(12px, ${Math.max(56, drop.y - 20)}px, 100cqh - 100% - var(--picker-room, 12px))`,
+              transformOrigin: "24px 20px",
+              transitionProperty: "scale, opacity, translate",
+            }
+          : keyboard.inset
+            ? { marginBottom: keyboard.inset, maxHeight: keyboard.visible - 24, overflowY: "auto", "--visible-height": `${keyboard.visible}px` } as React.CSSProperties
+            : undefined
+      }
     >
-      <div ref={panel} data-launcher>
+      <div data-launcher>
         <LauncherBody key={`${wanted ?? ""}|${wantedMachine ?? ""}|${at?.x ?? ""},${at?.y ?? ""}`} project={wanted} machine={wantedMachine} onClose={onClose} />
       </div>
     </DialogSheet>
@@ -114,98 +113,86 @@ function LauncherBody({ project: wanted, machine: wantedMachine, onClose }: { pr
     rememberProject(p.id);
   };
 
-  return (
-    <>
-        {/* The title, then where it runs; every row starts on the text's left edge (16px). */}
-        <div className="flex h-11 items-center gap-0.5 pr-2 pl-4 text-[12px] text-subtle">
-          <DialogTitle className="pr-2 text-[13px] font-semibold tracking-[-0.02em] text-fg">New agent</DialogTitle>
-          {machines.length > 0 && (
-            <>
-              <Select
-                label="Machine"
-                variant="ghost"
-                icon={machine ? <MachineIcon machine={machine} className="size-3.5" /> : <Server className="size-3.5" />}
-                value={machine?.id ?? null}
-                onChange={(id) => {
-                  setMachineId(id);
-                  const first = projects.find((p) => p.machine === id);
-                  if (first) choose(first);
-                }}
-                options={machineOptions(machines, (m) => ({ hint: m.online ? "online" : m.sandbox ? "asleep" : "offline" }))}
-              />
-              <span aria-hidden className="text-faint">/</span>
-              <Select
-                label="Project"
-                variant="ghost"
-                icon={inProject ? <ProjectIcon project={inProject} className="size-3.5" /> : <FolderPlus className="size-3.5 text-subtle" />}
-                placeholder="No project yet"
-                value={inProject?.id ?? null}
-                onChange={(id) => {
-                  if (id === ADD) return void addProject();
-                  const p = projects.find((x) => x.id === id);
-                  if (p) choose(p);
-                }}
-                options={[...here.map((p) => ({ value: p.id, label: p.name, icon: <ProjectIcon project={p} className="size-3.5" /> })), ...(machine?.online ? [{ value: ADD, label: "Add a project…", icon: <FolderPlus className="size-3.5 text-subtle" /> }] : [])]}
-              />
-            </>
-          )}
-          <button type="button" onClick={onClose} aria-label="Close (Esc)" title="Close (Esc)" className="ml-auto grid size-7 shrink-0 place-items-center rounded-md hover:bg-fg/[0.06] hover:text-fg">
-            <X className="size-3.5" />
-          </button>
-        </div>
-        {machines.length === 0 ? (
-          <div className="space-y-4 px-4 pt-2 pb-4 text-center">
-            <h3 className="text-[20px] leading-tight font-semibold tracking-[-0.045em]">Connect a machine first</h3>
-            <p className="mx-auto max-w-md text-[13px] text-muted">Agents run on your own computer or on a sandbox roll hosts.</p>
-            <AddMachinePaths
-              onCreated={(m) => {
-                onClose();
-                focus(`m:${m.id}`);
-              }}
-            />
-          </div>
-        ) : machine && needsSetup(machine) ? (
-          // Nothing could run the prompt there yet: the next step instead of a composer that fails.
-          <ProviderSetup machine={machine} className="mx-3 mb-3" />
-        ) : inProject && machine ? (
-          <Composer
-            key={inProject.id}
-            bare
-            mode={{ kind: "new", project: inProject, machine }}
-            onSubmit={(c, opts) => start(machine, { type: "thread.create", project: inProject.id, ...c }, undefined, opts?.open !== false)}
-          />
-        ) : (
-          <div className="px-3 pb-3">
-            <Offline machine={machine} onAdd={addProject} />
-          </div>
-        )}
-        {inProject && machine && !needsSetup(machine) && (
-          // Keys, for a keyboard: not on a touch screen.
-          // A footer flush with the surface's bottom (Raycast's action bar), one line at every width.
-          <p className="flex h-9 items-center gap-4 overflow-hidden border-t border-line px-4 text-[11.5px] whitespace-nowrap text-subtle pointer-coarse:hidden">
-            <span className="flex items-center gap-1.5">
-              <Kbd>↵</Kbd> start
-            </span>
-            <span className="flex items-center gap-1.5 max-sm:hidden">
-              <Kbd>⇧</Kbd>
-              <Kbd>↵</Kbd> new line
-            </span>
-            <span className="flex items-center gap-1.5 max-sm:hidden">
-              <Kbd>⇧</Kbd>
-              <Kbd>⇥</Kbd> plan first
-            </span>
-            <span className="ml-auto flex items-center gap-1.5">
-              <Kbd>esc</Kbd> close
-            </span>
-          </p>
-        )}
-    </>
+  const state = machine && machineState(machine);
+  const status = state === "asleep" || state === "stopped" ? "Starts with the agent" : state && coming(state) ? "Waiting for the sandbox" : state;
+  const target = machine && (
+    <div className="flex min-w-0 items-center gap-0.5 text-[12px] text-muted">
+      <Select
+        label="Project"
+        title={inProject ? `Project · ${inProject.name}` : "Project"}
+        variant="ghost"
+        className="min-w-20 max-w-36 font-medium text-fg focus-visible:ring-2 focus-visible:ring-accent/60"
+        popupClassName="max-w-[min(22rem,calc(100vw-2rem))]"
+        icon={inProject ? <ProjectIcon project={inProject} className="size-4" /> : <FolderPlus className="size-3.5 text-subtle" />}
+        placeholder="No project yet"
+        value={inProject?.id ?? null}
+        onChange={(id) => {
+          if (id === ADD) return void addProject();
+          const p = projects.find((x) => x.id === id);
+          if (p) choose(p);
+        }}
+        options={[...here.map((p) => ({ value: p.id, label: p.name, icon: <ProjectIcon project={p} className="size-3.5" /> })), ...(machine?.online ? [{ value: ADD, label: "Add a project…", icon: <FolderPlus className="size-3.5 text-subtle" /> }] : [])]}
+      />
+      <span className="text-faint" aria-hidden>/</span>
+      <Select
+        label="Machine"
+        title={`Machine · ${machine.name} · ${status}`}
+        variant="ghost"
+        className="min-w-0 max-w-44 focus-visible:ring-2 focus-visible:ring-accent/60"
+        popupClassName="max-w-[min(22rem,calc(100vw-2rem))]"
+        icon={<MachineIcon machine={machine} className="size-3.5" />}
+        value={machine.id}
+        onChange={(id) => {
+          setMachineId(id);
+          const first = projects.find((p) => p.machine === id);
+          if (first) choose(first);
+        }}
+        options={machineOptions(machines, (m) => ({ hint: machineState(m) }))}
+      />
+    </div>
   );
-}
 
-/** One key: a square cap (wider for a word), the same height for every key. */
-function Kbd({ children }: { children: string }) {
-  return <kbd className="inline-grid h-[18px] min-w-[18px] place-items-center rounded-[5px] border border-line-2 bg-fg/[0.03] px-1 font-sans text-[11px] leading-none text-muted">{children}</kbd>;
+  if (machine && inProject && !needsSetup(machine)) {
+    return (
+      <Composer
+        key={inProject.id}
+        mode={{ kind: "new", project: inProject, machine }}
+        target={target}
+        onSubmit={(c, opts) => start(machine, { type: "thread.create", project: inProject.id, ...c }, undefined, opts?.open !== false)}
+      />
+    );
+  }
+
+  return (
+    <div className="agent-launcher w-[35rem] max-w-full rounded-2xl">
+      <div className="flex min-h-12 items-center gap-2 pr-2.5 pl-4 text-muted">
+        <DialogTitle className="shrink-0 text-[14px] font-medium text-fg max-sm:sr-only">New agent</DialogTitle>
+        {target}
+        <button type="button" onClick={onClose} aria-label="Close (Esc)" className="ml-auto grid size-8 shrink-0 place-items-center rounded-lg hover:bg-fg/[0.06] hover:text-fg">
+          <X className="size-4" />
+        </button>
+      </div>
+      {machines.length === 0 ? (
+        <div className="space-y-4 px-4 pt-2 pb-4 text-center">
+          <h3 className="text-[20px] leading-tight font-semibold tracking-[-0.045em]">Connect a machine first</h3>
+          <p className="mx-auto max-w-md text-[13px] text-muted">Agents run on your own computer or on a sandbox roll hosts.</p>
+          <AddMachinePaths
+            onCreated={(m) => {
+              onClose();
+              focus(`m:${m.id}`);
+            }}
+          />
+        </div>
+      ) : machine && needsSetup(machine) ? (
+        // Nothing could run the prompt there yet: the next step instead of a composer that fails.
+        <ProviderSetup machine={machine} className="mx-3 mb-3" />
+      ) : (
+        <div className="px-3 pb-3">
+          <Offline machine={machine} onAdd={addProject} />
+        </div>
+      )}
+    </div>
+  );
 }
 
 /** Online, but no provider installed or none logged in. */

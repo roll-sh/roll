@@ -2189,6 +2189,72 @@ async fn a_signed_in_person_sees_only_their_own_projects_previews() {
     assert!(v["branches"].as_array().unwrap().iter().any(|b| b["kind"] == "postgres" && b["vars"]["DATABASE_URL"].as_str().is_some_and(|u| u.starts_with("fake://"))), "{body}");
 }
 
+/// `by=me` lists the previews of the caller's own changes (their handle, or a GitHub login linked
+/// to them as the pull request's checked opener), the person signed in or behind their token, only
+/// in the projects they're on; the operator has no "me".
+#[tokio::test]
+async fn by_me_lists_only_your_changes_previews_in_your_projects() {
+    use tower::ServiceExt;
+    let e = env(json!({ "enabled": true }));
+    e.code.open(ChangeInfo { author: "ada".into(), verified_author: None, ..change("chg_ada", 2) });
+    e.code.open(ChangeInfo { author: "github".into(), verified_author: Some("ada-gh".into()), ..change("chg_pr", 3) });
+    e.code.open(change("chg_carol", 4));
+    e.code.open(ChangeInfo { author: "bob".into(), verified_author: None, ..change("chg_bob", 5) });
+    e.engine.pass().await.unwrap();
+    let id = |c: &str| e.engine.store.row_by_change(c).unwrap().unwrap().id;
+    struct Names;
+    impl roll_previews::ports::Visitors for Names {
+        fn may_open(&self, _: &str, _: &str, _: &str) -> bool {
+            true
+        }
+        fn names_of(&self, user: &str) -> anyhow::Result<Vec<String>> {
+            let h = user.trim_start_matches("usr_");
+            Ok(vec![h.to_string(), format!("{h}-gh")])
+        }
+    }
+    let _ = e.engine.visitors.set(Arc::new(Names));
+    struct Addresses;
+    impl roll_workspace::People for Addresses {
+        fn person(&self, user: &str) -> Option<roll_workspace::Person> {
+            let h = user.strip_prefix("usr_")?;
+            Some(roll_workspace::Person { handle: h.into(), email: Some(format!("{h}@example.com")), admin: false })
+        }
+    }
+    e.ws.set_people(Arc::new(Addresses));
+    let (_, url) = e.ws.invite(&roll_workspace::Actor::operator(), &e.project, "ada@example.com", "viewer", None).unwrap();
+    e.ws.accept("usr_ada", url.split("token=").nth(1).unwrap(), None).unwrap();
+    // `session`: signed in (their session's grant beside it); otherwise their token alone.
+    let list = |user: Option<&str>, session: bool| {
+        let mut req = axum::http::Request::get("/v1/previews?by=me").body(axum::body::Body::empty()).unwrap();
+        if let Some(u) = user {
+            if session {
+                req.extensions_mut().insert(roll_auth::SignedIn { user: u.into(), handle: u.trim_start_matches("usr_").into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+            }
+            req.extensions_mut().insert(roll_auth::Grant { id: "g".into(), name: "g".into(), kind: if session { roll_auth::GrantKind::Session } else { roll_auth::GrantKind::Token }, scope: Arc::new(roll_auth::scope::Scope(Vec::new())), user: Some(u.into()), ask_otherwise: false, consented: false });
+        }
+        let router = roll_previews::api::router(e.engine.clone());
+        async move {
+            let resp = router.oneshot(req).await.unwrap();
+            let status = resp.status().as_u16();
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 22).await.unwrap();
+            let ids: Vec<String> = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v.as_array().map(|a| a.iter().map(|p| p["id"].as_str().unwrap_or_default().to_string()).collect())).unwrap_or_default();
+            (status, ids)
+        }
+    };
+    // Both were made in one pass (one `created_at`), so their order is the store's tie-break: compared as sets.
+    let sorted = |(status, mut ids): (u16, Vec<String>)| {
+        ids.sort();
+        (status, ids)
+    };
+    let mut ada = vec![id("chg_pr"), id("chg_ada")];
+    ada.sort();
+    assert_eq!(sorted(list(Some("usr_ada"), true).await), (200, ada.clone()), "hers by her handle and by her GitHub login; never carol's");
+    assert_eq!(sorted(list(Some("usr_ada"), false).await), (200, ada), "her token's the same");
+    assert_eq!(list(Some("usr_bob"), true).await, (200, vec![]), "bob's change is in a project he isn't on");
+    assert_eq!(list(Some("usr_bob"), false).await, (200, vec![]), "nor through his token");
+    assert_eq!(list(None, false).await.0, 400, "the operator has no previews of their own");
+}
+
 /// A project rule naming another environment's key (`roll://ENV/KEY`) routes its values into code
 /// whoever pushes a branch controls: saving one needs its writer's reveal there (roll secrets
 /// decides); the environment its previews follow needs none. Each preview then gets it only while

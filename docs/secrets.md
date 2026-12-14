@@ -1197,6 +1197,56 @@ roll secrets is always on, like workspace projects: it is not a product in `ROLL
   product switches, `ROLL_EDGE`, and a `DIR` that isn't empty and wasn't made by `--eval`.
   Without `--eval`, none of this applies.
 
+### In several regions
+
+The design is [roll secrets in several regions](secrets/multi-region.md): one home writes, and read
+regions serve from a replica of the system database. **Phase 1 is built**: a read region that
+serves metadata and forwards everything else. All of it is off unless `ROLL_REGION` is set: a
+single node and a one-region fleet get no new route, layer or background work.
+
+- **Settings.** `ROLL_REGION` names the node's region, `ROLL_HOME_REGION` the home, and
+  `ROLL_REGIONS` lists every region as `name=https://internal-url` (`http://` only to a loopback
+  host: a forward carries the caller's credential). A read region needs `ROLL_SYSTEM_DATABASE`,
+  pointing at its replica, and runs no other product (`ROLL_PRODUCTS` and the product switches are
+  refused). Every region needs the deployment key.
+- **What a read region serves itself**: names and metadata only (`roll_secrets::region::ROUTES`):
+  environments and the project's overview, folders, folder policies, imports and exports, a
+  folder's secrets and one secret's metadata, its versions, the grid, insights, the change history
+  and `GET /v1/secrets/health`. Each such answer carries `X-Roll-Seq` (the beacon `seq` its replica
+  had reached), `X-Roll-Stale-Ms` (how long ago the home showed the oldest `seq` the replica still
+  lacks; `0` when it has them all) and `X-Roll-Region`. A local read that would have to write (a
+  project's first touch, a data key resealed during a rotation) goes to the home instead.
+- **Everything else goes to the home** as it came: values, reveals, `…/values`, resolves,
+  exports, digests (a live link's fingerprint comes from its product, which runs at the home),
+  logins, anything that issues, every write, and every route of another product. The home checks
+  the caller's credential again; a region decides nothing for it. The forward is signed (below),
+  connects within 2 s and answers within 30 s or answers 503 `home_unreachable`, follows no
+  redirect, holds at most 32 MiB of request and 64 MiB of answer, and logs no path, header or body.
+- **Fresh.** A read-region node asks the home's beacon (`GET /internal/region/beacon`, signed) every
+  second and reads its replica's. It serves locally while its last confirmation was asked under
+  10 s ago (else 503 `region_isolated`) and its replica has every `seq` the home showed over 60 s
+  ago (else 503 `region_behind`). Clients move to another region on any 5xx.
+- **Signed hops.** A forward and a beacon ask carry an HMAC-SHA256 over the method, path, query, the
+  client's address and the body's SHA-256, with a key derived from the deployment key (HKDF, info
+  `roll-region-forward-v1`): every region holds that key already, while each region's cluster
+  secret is its own. It rotates with the deployment key, in the same two steps across every region
+  (a node signs with the current key and accepts the previous and next). The home refuses a hop
+  that doesn't check out (401 `bad_hop`) and takes a good one's client address as the request's.
+- **The beacon.** The home's `secrets:beacon` singleton bumps the one row of `region_beacon` every
+  second. The row replicates with everything else, so a replica's copy says how far it has
+  replayed, on any Postgres.
+
+**Phase 1's limits.**
+
+- Reads stop 10 s into a home outage, or a cut link: there's no ledger yet (phase 3), so a node
+  can't tell a dead home from being cut off while it revokes.
+- A local read is decided on the replica's grants, sessions and memberships. A revocation reaches a
+  read region with the replica (under 60 s while the home is alive), not within the design's 10 s
+  bound, which needs the ledger.
+- No value is served in a read region, so nothing there is audited; reveals there are phase 2's
+  (the spool).
+- Gateways' connections, live links and every other product stay at the home.
+
 ## Encryption
 
 Values are encrypted at rest with envelope encryption:
@@ -1346,8 +1396,20 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   each page one write that replaces a value only while it's the one it read, with a cursor per
   current key, on a node that seals with the new key (one with `ROLL_SECRET_KEY_NEXT` still set
   reseals nothing). Each reports `"resealed": "all"` with the current key's id (a hash, never the
-  key) once a pass under it finished and every value opened; before that, how many were sealed
-  again, and `unopened`, how many no key opens. Nodes still on the old key (a fleet restarted one
+  key) once a pass under it finished that resealed nothing and opened every value (a clean
+  confirming pass); before that, how many were sealed again, and `unopened`, how many no key opens.
+  A request that read a sealed value before the pass reached it can write those same bytes back
+  after the pass passed it, putting what only the previous key opens where that pass never looks
+  again. So a pass that resealed anything is followed by another, and only a pass that moves
+  nothing counts: after a rotation, when the first pass reseals what the old key sealed, `"all"`
+  takes at least two passes, and a late writer gets past only by outliving the sweep's visits to
+  its row in both. A pass that resealed nothing but left values no key opens stays finished
+  (`unopened` says so) until a node opens with a key that may open them. Anything that writes
+  back sealed bytes it read earlier does it inside the same write as the read, writes a sealed
+  column only when the caller set it (roll code's webhook and review app updates), or passes the
+  bytes through `Resealer::fresh` first, which on a rotating node gives them sealed with the
+  current key and refuses bytes no key there opens rather than store them (a holder that keeps
+  sealed bytes past a request, such as a cache or state written back whole, does that). Nodes still on the old key (a fleet restarted one
   at a time, or a blue/green replacement whose old nodes keep serving, with or without the next
   key, until they drain) seal new values with it, which a pass that already started never sees.
   So every node, rotating or not and roll code's singleton or not, writes a heartbeat each minute
@@ -1358,10 +1420,11 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   store, roll accounts, roll code's open) and keeps it while it runs. The sweep refuses to page on
   a rotating node where none runs; a node that isn't rotating never pages, so each product's tests
   check that one beats (a non-rotating node on the same database holds the rotated one's `"all"`
-  back until its heartbeat ages). `"all"` needs a finished pass, every value opened, that started after
-  every node on another key stopped being live; a finished pass that started earlier waits while
-  such a node is live, then runs again. After the last old node stops, `"all"` comes a little
-  over 5 minutes later (the window, then a pass). Only nodes that write heartbeats are seen:
+  back until its heartbeat ages). `"all"` needs a finished clean pass, every value opened and
+  nothing resealed, that started after every node on another key stopped being live; a finished
+  pass that started earlier waits while such a node is live, then runs again. After the last old
+  node stops, `"all"` comes a little over 5 minutes later (the window, then a pass, and a
+  confirming pass when that one moved anything). Only nodes that write heartbeats are seen:
   **deploy a build that has them on every node before rotating** (an older binary's writes are
   invisible to it). Heartbeats a day old are deleted:
   - **roll apps** (`crates/apps-control/src/reseal.rs`, every node): variables, every kept
@@ -1379,8 +1442,9 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
     sandbox's env until its backend has it; then, on Fargate, what each sandbox starts with,
     kept in S3 (`code/sandboxes/<id>.sealed`; docs/code/agents.md, "Sandboxes"), each object
     replaced only while it's still the one read (`If-Match` on its ETag, so a start that wrote it
-    meanwhile wins), after a cursor of its own. `GET /v1/code`'s `reseal`, to the admin
-    (docs/code/http-api.md): both passes' counts, `"all"` once both are done.
+    meanwhile wins), after a cursor of its own, by the same clean-pass rule. `GET /v1/code`'s
+    `reseal`, to the admin (docs/code/http-api.md): both passes' counts, `"all"` once each has a
+    clean pass.
 
   - **the edge** (`crates/roll-edge/src/acme.rs`, every node with `ROLL_ACME_DIRECTORY`): the ACME
     account key, made once and never written again, at start. Its node's log says `edge: reseal`
@@ -1398,12 +1462,7 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
     (`--search-reseal-wakes-per-minute`). A cluster's record counts by the heartbeats' rule too
     (made after the last node on another key stopped being live). `GET /v1/search`'s `reseal`, to
     the operator and admins: `"all"` once the catalog's pass is done and every cluster (deleted
-    ones kept for restoring too) has a record that counts, with every value opened. **Not yet
-    safe to trust:** a request that read a cluster's sealed value before its reseal can write it
-    back afterwards still sealed with the previous key (a watch edited with its secrets redacted,
-    an inference endpoint updated without its key), and the cluster still counts as resealed. Until
-    roll search's fix (#2693, resealing inside the cluster's state update on a rotating node) is on
-    main, search's `"all"` doesn't prove nothing needs the previous key: keep it.
+    ones kept for restoring too) has a record that counts, with every value opened.
 
   - **roll previews** (`crates/roll-previews/src/store/reseal.rs`, previews' leader; docs/previews.md,
     "Credentials at rest"): rules' pasted values, previews' variables, the screenshot links' key,
@@ -1421,8 +1480,7 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   next row, and its digest and MCP Events signing keys at their scheduled rotation (90 days; made
   again at the next signing if no key opens them). So once roll secrets, apps, accounts, code,
   search, previews and roll-access all report `"resealed": "all"` with the new key's id, and the
-  edge's log says `edge: reseal` with nothing unopened, drop `ROLL_SECRET_KEY_PREVIOUS`, except
-  while roll search's caveat above stands. Nothing
+  edge's log says `edge: reseal` with nothing unopened, drop `ROLL_SECRET_KEY_PREVIOUS`. Nothing
   roll keeps is then left that only the old key opens. One-click unsubscribe links in mail sent
   before the rotation are signed, not sealed: they stop working when the previous key goes (each
   new mail carries a new one).

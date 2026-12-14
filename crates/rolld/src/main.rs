@@ -36,6 +36,7 @@ mod products;
 mod queues;
 mod storage;
 mod redis;
+mod region;
 mod search;
 mod sealed;
 mod supervise;
@@ -345,6 +346,8 @@ struct Args {
     streams: streams::StreamArgs,
     #[command(flatten)]
     search: search::SearchArgs,
+    #[command(flatten)]
+    region: region::RegionArgs,
     /// Products this node runs, comma-separated: postgres, redis, streams, tasks, storage, nosql,
     /// queues, code, apps, search, packages (default: all; packages needs code). `--no-<product>`
     /// and `--<product>-only` narrow it.
@@ -517,7 +520,20 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     info!(web_url = %args.web_url, "the dashboard's address (ROLL_WEB_URL)");
     let listeners = listen::names(&mut args);
     let mut auth = auth::Auth::new(&args)?;
-    let on = args.products()?;
+    // Regions (docs/secrets/multi-region.md): off unless ROLL_REGION is set.
+    let regions = region::Settings::resolve(&args.region)?;
+    let on = match &regions {
+        Some(r) if !r.is_home() => region::read_region_products(args.products.is_some() || args.products()? != Products::all())?,
+        _ => args.products()?,
+    };
+    // A read region's system database is its replica: every product's pool on it is read-only,
+    // before any opens.
+    if let Some(r) = regions.as_ref().filter(|r| !r.is_home()) {
+        let url = args.code.cluster.system_database.as_deref().filter(|u| !u.trim().is_empty());
+        let url = url.ok_or_else(|| anyhow::anyhow!("a read region ({}) serves from its replica of the system database: set ROLL_SYSTEM_DATABASE to it", r.me))?;
+        code_sql::read_only_server(url)?;
+        info!(region = %r.me, home = %r.home, "a read region: roll secrets' metadata from the replica, everything else forwarded to the home");
+    }
     // roll packages' owners are roll code's (docs/packages/README.md).
     anyhow::ensure!(!on.on(Product::Packages) || on.on(Product::Code), "ROLL_PRODUCTS names packages without code: roll packages' owners are roll code's; add code, or take packages out");
     info!(products = %on, "starting");
@@ -1096,6 +1112,16 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         access.on_leaked("rlq_", move |token, why| secrets.cancel_leaked_value_request(token, why));
     }
     router = router.merge(roll_secrets::router(secrets.clone()).layer(axum::middleware::map_request(secrets::from_roll_mcp))).merge(gateways.router());
+    // The home of several regions: its beacon, beaten once a second on one node, asked by the
+    // read regions.
+    let region_keys = match &regions {
+        Some(_) => Some(roll_region::Keys::derive(args.deployment_key().ok_or_else(|| anyhow::anyhow!("regions sign their hops with a key derived from the deployment key: set ROLL_SECRET_KEY"))?)),
+        None => None,
+    };
+    if let Some(r) = regions.as_ref().filter(|r| r.is_home()) {
+        router = router.merge(region::beacon_routes(secrets.clone(), r.me.clone()));
+        region::beat(secrets.clone(), cluster.clone());
+    }
     // A node that isn't (or no longer is) sealed answers the unseal with nothing to give.
     router = router.merge(roll_secrets::unseal::unsealed_router());
     // roll search's inference endpoints keyed by a project's secret (a sync rotations follow).
@@ -1240,7 +1266,22 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // that preflight for the dashboard's origins only. `/v1/mcp` itself keeps the dashboard's.
     let card = roll_mcp::card::routes(&access::api_url(&args), &args.web_url, Some(access.clone()));
     // Private unless a product says otherwise (cache.rs): a CDN must never keep a session's answer.
-    let mut router = auth.cors(router).merge(card).layer(axum::middleware::from_fn(cache::private_by_default)).layer(axum::middleware::from_fn(logs::access));
+    let mut router = auth.cors(router).merge(card).layer(axum::middleware::from_fn(cache::private_by_default));
+    // A read region: roll secrets' metadata from the replica while fresh, everything else to the
+    // home as it came. The home: hops the read regions signed, checked first.
+    match (&regions, region_keys) {
+        (Some(r), Some(keys)) if !r.is_home() => {
+            let (s, a) = (secrets.clone(), access.clone());
+            let replica: roll_region::Replica = std::sync::Arc::new(move || s.beacon().map_err(|e| e.to_string()));
+            let regional = roll_region::Region::new(r.me.clone(), std::sync::Arc::new(region::Forward::new(r, keys)?), replica)
+                .client(std::sync::Arc::new(move |req| roll_access::evaluate::client_ip(req, &a.config).map(|ip| ip.to_string())));
+            let regional = std::sync::Arc::new(regional);
+            regional.spawn();
+            router = roll_region::layer(router, regional, region::served).layer(axum::middleware::from_fn(logs::access));
+        }
+        (Some(_), Some(keys)) => router = region::accept_hops(router.layer(axum::middleware::from_fn(logs::access)), keys),
+        _ => router = router.layer(axum::middleware::from_fn(logs::access)),
+    }
     if let Some(c) = &code {
         router = c.router(router);
     }

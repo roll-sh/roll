@@ -765,6 +765,9 @@ async fn a_rotation_reseals_what_stopped_sandboxes_start_with() {
     let raced = e.store.objects.as_ref().map(|o| o.lock().after_get = Some((r2.clone(), started.clone().into_bytes()))).is_some();
     while code.reseal_page().unwrap() {}
     while code.reseal_kept_page().await.unwrap() {}
+    assert_ne!(code.resealed().unwrap().unwrap().json()["resealed"], "all", "a pass that moved objects is confirmed by one that moves none");
+    while code.reseal_page().unwrap() {}
+    while code.reseal_kept_page().await.unwrap() {}
     let st = code.resealed().unwrap().unwrap();
     assert_eq!((&st.json()["resealed"], st.unopened), (&json!("all"), 0), "{:?}", st.json());
     assert_eq!(st.resealed, if raced { 1 } else { 2 }, "only what was still the object read");

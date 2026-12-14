@@ -40,8 +40,8 @@ GET /v1/code → {storage, git_url /* the base of clone URLs: the web app's addr
                 after a key rotation (docs/secrets.md, "Key rotation") what roll code keeps sealed is
                 sealed again with the new key (`src/reseal.rs`): its database's, and what the sandbox
                 backend keeps outside it (Fargate's kept envs in S3); "all" once a pass under the current
-                key finished over both with every value opened, so roll code no longer needs the previous
-                key; else how many it sealed again so far. Every node writes a heartbeat each minute
+                key finished over each that resealed nothing and opened every value (a pass that moved
+                anything is confirmed by another), so roll code no longer needs the previous key; else how many it sealed again so far. Every node writes a heartbeat each minute
                 saying which key it seals with, and "all" needs passes that started after every node on
                 the old key stopped being live (5 minutes after its last heartbeat; docs/secrets.md, "Key
                 rotation"). `unopened`: values no key opens (a key dropped too soon).
@@ -2138,6 +2138,13 @@ POST /v1/code/agents/{owner}/machines/{machine}/commands CommandRequest {id, com
        within the wait gets the command again. Owner's tokens, agent tokens too (401 anonymous, 403
        others; 404 an unknown or revoked machine). The daemon is told who sent it: the owner's name,
        `agent:<name>`, or `admin`.
+       When `MachineInfo.file_attachments` is true, `thread.create`, `message.send` and `message.edit`
+       accept files in `attachments` as `{name, mime, data, text_offset?}` with standard base64 data.
+       Optional `text_offset` is the insertion point in the plain prompt counted in UTF-16 code units.
+       Send files in prompt order. Adjacent files can share an offset and retain their array order.
+       The saved prompt stays plain. The daemon inserts numbered references in the provider's input.
+       Limit 32 files, 5 MiB each and 10 MiB decoded per message or across a thread's queue. A file alone can start
+       a run. With the flag absent or false, send only images supported by the selected model.
        `endpoint.set {endpoint, key?}` (owner only): 400 before it reaches the machine for a spec
        `EndpointSpec::check` refuses or a `key.sealed` that isn't a roll-seal-v1 box (the relay can't
        open one; it forwards it and keeps nothing). `endpoint.check` answers `endpoint_checked`.

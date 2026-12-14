@@ -436,7 +436,30 @@ async fn a_wake_that_reads_nothing_isnt_repeated() {
     let s = streams(&e).await;
     let (id, _) = linked_and_asleep(&e, &s, "stuck").await;
     s.phantom.store(5, std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(wakes_within(&e, "stuck", 8).await, 1, "a wake that read nothing was repeated");
-    let rows = e.control.store.stream_wakes(&id).await.unwrap();
-    assert!(rows[0].woke_for.is_some() && rows[0].fails >= 1, "{rows:?}");
+    let (mut wakes, mut was) = (0, false);
+    let mut look = |wakes: &mut usize| {
+        let now = loaded(&e, "stuck");
+        *wakes += usize::from(now && !was);
+        was = now;
+        now
+    };
+    // The wake, its sync that reads nothing, and the cluster asleep again with that wake counted
+    // against its row: however long a busy host takes over it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let up = look(&mut wakes);
+        let rows = e.control.store.stream_wakes(&id).await.unwrap();
+        if !up && rows.first().is_some_and(|r| r.woke_for.is_some() && r.fails >= 1) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the wake that read nothing never ended: {wakes} wakes, {rows:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Many looks later (one every 200 ms), the same ends haven't woken it again.
+    let end = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < end {
+        look(&mut wakes);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(wakes, 1, "a wake that read nothing was repeated");
 }

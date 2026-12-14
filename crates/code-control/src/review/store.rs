@@ -709,11 +709,13 @@ impl Db {
         Ok(n == 1)
     }
 
-    /// Save an app's settings; `false` when another app of its owner has the new name (or the
-    /// app is gone).
-    pub fn update_app(&self, a: &AppRow) -> Result<bool> {
+    /// Save an app's settings, its webhook URL only when the patch set it (`url`: what was read of
+    /// it may be older than the row, which a reseal may have moved onto the current key since;
+    /// roll-keyring's "Writing back what was read"); `false` when another app of its owner has the
+    /// new name (or the app is gone).
+    pub fn update_app(&self, a: &AppRow, url: bool) -> Result<bool> {
         let (name_lower, events, repos) = (a.name.to_ascii_lowercase(), serde_json::to_string(&a.events)?, serde_json::to_string(&a.repos)?);
-        let (url, url_sealed) = a.webhook_url.columns();
+        let (u, u_sealed) = a.webhook_url.columns();
         self.write(|c| {
             // Checked first rather than ignored: a failed statement ends a Postgres transaction.
             let taken = c
@@ -728,11 +730,19 @@ impl Db {
             if taken {
                 return Ok(false);
             }
-            let n = c.execute(
-                "UPDATE review_apps SET name = ?, name_lower = ?, webhook_url = ?, url_sealed = ?, events = ?, repos = ?, required = ?, \
-                 active = ?, updated_at = ? WHERE id = ?",
-                params![a.name, name_lower, url, url_sealed, events, repos, a.required, a.active, now(), a.id],
-            )?;
+            let at = now();
+            let n = if url {
+                c.execute(
+                    "UPDATE review_apps SET name = ?, name_lower = ?, webhook_url = ?, url_sealed = ?, events = ?, repos = ?, required = ?, \
+                     active = ?, updated_at = ? WHERE id = ?",
+                    params![a.name, name_lower, u, u_sealed, events, repos, a.required, a.active, at, a.id],
+                )?
+            } else {
+                c.execute(
+                    "UPDATE review_apps SET name = ?, name_lower = ?, events = ?, repos = ?, required = ?, active = ?, updated_at = ? WHERE id = ?",
+                    params![a.name, name_lower, events, repos, a.required, a.active, at, a.id],
+                )?
+            };
             Ok(n == 1)
         })
     }

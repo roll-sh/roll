@@ -926,8 +926,12 @@ impl RunStatus {
 pub struct Attachment {
     pub name: String,
     pub mime: String,
-    /// Base64 of the bytes (images; at most 5 MiB decoded).
+    /// Base64 of the file, at most 5 MiB decoded. Older hosts accept images only.
     pub data: String,
+    /// Insertion point in the plain prompt in UTF-16 code units, as in a browser selection.
+    /// Attachments at the same offset appear in array order. Unset on older messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_offset: Option<u32>,
 }
 
 /// A unit of work inside a run (T3's ExecutionNode).
@@ -1255,6 +1259,9 @@ pub struct MachineInfo {
     pub version: String,
     /// The user's home directory (the default place to add projects from).
     pub home: String,
+    /// The host can deliver files in addition to native images.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub file_attachments: bool,
     /// The providers on offer: turned-off ones are left out (they are in `settings`).
     pub providers: Vec<ProviderInfo>,
     /// The machine's settings (unset: a daemon from before machine settings).
@@ -2383,7 +2390,7 @@ pub enum Command {
     #[serde(rename = "message.unqueue")]
     MessageUnqueue { thread: ThreadId, message: String },
     /// Change a queued message's text (T3's `queued-run.edit`). `attachments` replaces its
-    /// images when set and keeps them when unset.
+    /// files when set and keeps them when unset.
     #[serde(rename = "message.edit")]
     MessageEdit {
         thread: ThreadId,

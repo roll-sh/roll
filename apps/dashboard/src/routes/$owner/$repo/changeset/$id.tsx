@@ -99,7 +99,7 @@ function ChangesetView() {
           </div>
         </div>
       </header>
-      <DiffViewer files={cs.files} />
+      <DiffViewer files={cs.files} at={{ repo, rev: cs.id }} />
     </div>
   );
 }

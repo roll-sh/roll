@@ -29,7 +29,8 @@ import {
   type Visibility,
 } from "@/lib/code-api";
 import { HOSTS, hostName, originText } from "@/lib/hosts";
-import { blockerCopy, shouldPlayLanding, type BlockerAction } from "@/lib/queue";
+import { blockerCopy, type BlockerAction } from "@/lib/queue-blockers";
+import { shouldPlayLanding } from "@/lib/queue-live";
 import { useMarkState } from "../mark-state";
 
 import { HostIcon } from "./host-mark";

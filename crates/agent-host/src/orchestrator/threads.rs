@@ -48,7 +48,8 @@ impl Host {
         let project = self.project(&spec.project)?;
         self.offered(&spec.provider)?;
         let id = ThreadId::from_suffix(&suffix());
-        let prompt = prompt.filter(|p| !p.trim().is_empty() || !attachments.is_empty());
+        // Even a single space can sit between two inline attachments.
+        let prompt = if attachments.is_empty() { prompt.filter(|p| !p.trim().is_empty()) } else { Some(prompt.unwrap_or_default()) };
         let given = spec.title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
         let auto_title = given.is_none() && prompt.is_none();
         let title = given.unwrap_or_else(|| super::title_from(prompt.as_deref().unwrap_or(""), &attachments));
