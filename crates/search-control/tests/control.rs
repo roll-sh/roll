@@ -7237,14 +7237,16 @@ async fn cross_cluster_search_between_linked_clusters() {
             assert!(!(200..300).contains(&s) && !v.to_string().contains("secret doc"), "{path}: {s} {v}");
         }
         // A loopback is authorized as the request's own action: a role that may only search
-        // `app` searches it through `me`, but neither renders a template nor evaluates there.
+        // `app` searches it through `me` and renders a template there (a raw action name is a
+        // prefix, so `…/search` grants `…/search/template`, as on Elasticsearch 9.5.5), but
+        // doesn't evaluate there.
         assert_eq!(e.es(&app, &app_pw, Method::PUT, "/_security/role/search_only", Some(json!({ "indices": [{ "names": ["app"], "privileges": ["indices:data/read/search"] }] }))).await.0, 200);
         assert_eq!(e.es(&app, &app_pw, Method::PUT, "/_security/user/s", Some(json!({ "password": "pass-word-3", "roles": ["search_only"] }))).await.0, 200);
         let searcher = format!("s@{app}");
         let eval = json!({ "requests": [{ "id": "q", "request": { "query": { "match_all": {} } }, "ratings": [] }], "metric": { "precision": {} } });
         for (path, body, status) in [
             ("/me:app/_search", json!({}), 200),
-            ("/me:app/_search/template", json!({ "source": { "query": { "match_all": {} } } }), 403),
+            ("/me:app/_search/template", json!({ "source": { "query": { "match_all": {} } } }), 200),
             ("/me:app/_rank_eval", eval.clone(), 403),
             ("/app/_rank_eval", eval, 403),
         ] {

@@ -486,13 +486,13 @@ pub fn descriptor(st: &ClusterState, role: &Value, p: &Principal, id: &Identity)
 /// The permissions of an OpenSearch principal's roles (roles that don't exist grant nothing).
 pub fn permissions(st: &ClusterState, p: &Principal, id: &Identity) -> Vec<Permission> {
     let mut out = role_permissions(st, &p.roles, p, id);
-    out.extend(tenants::grant(id).map(|d| Permission::of_descriptor(&d)));
+    out.extend(tenants::grant(id).map(|d| Permission::of_opensearch(&d)));
     out
 }
 
 /// The permissions of roles `roles` for `p` (its variables substituted).
 pub fn role_permissions(st: &ClusterState, roles: &[String], p: &Principal, id: &Identity) -> Vec<Permission> {
-    roles.iter().filter_map(|r| entry(st, Kind::Roles, r)).map(|r| Permission::of_descriptor(&descriptor(st, &r, p, id))).collect()
+    roles.iter().filter_map(|r| entry(st, Kind::Roles, r)).map(|r| Permission::of_opensearch(&descriptor(st, &r, p, id))).collect()
 }
 
 /// Actions the plugin checks against cluster permissions (`PrivilegesEvaluator.isClusterPerm`)
