@@ -502,10 +502,22 @@ impl Code {
         Ok((cs, f))
     }
 
-    /// The README to show at the root of `cs`.
+    /// The README to show at the root of `cs`: the root's, else `.github/`'s, else `docs/`'s (where
+    /// GitHub looks too).
     pub(crate) fn readme_path(&self, r: &RepoRow, cs: &ChangesetId) -> Result<Option<String>> {
-        let entries = self.store.list_tree(&r.id, cs, "")?.unwrap_or_default();
-        Ok(render::pick_readme(entries.iter().filter(|e| e.kind == EntryKind::File).map(|e| e.name.as_str())).map(str::to_string))
+        let root = self.store.list_tree(&r.id, cs, "")?.unwrap_or_default();
+        let pick = |entries: &[code_store::DirEntry]| render::pick_readme(entries.iter().filter(|e| e.kind == EntryKind::File).map(|e| e.name.as_str())).map(str::to_string);
+        if let Some(name) = pick(&root) {
+            return Ok(Some(name));
+        }
+        for dir in [".github", "docs"] {
+            if root.iter().any(|e| e.kind == EntryKind::Dir && e.name == dir)
+                && let Some(name) = pick(&self.store.list_tree(&r.id, cs, dir)?.unwrap_or_default())
+            {
+                return Ok(Some(format!("{dir}/{name}")));
+            }
+        }
+        Ok(None)
     }
 
     pub async fn readme(&self, r: &RepoRow, rev: &str, path: Option<&str>) -> Result<Value> {
@@ -603,7 +615,10 @@ impl Code {
         Ok((s.languages, s.contributors.len() as u64))
     }
 
-    pub fn log_view(&self, r: &RepoRow, rev: Option<&str>, path: Option<&str>, limit: usize, cursor: Option<&str>) -> Result<Value> {
+    /// A page of history; `filter` holds the author, text and time filters (its path, limit and
+    /// cursor are these arguments'). `cursor` is where the next page starts whenever history goes
+    /// on: a page shorter than `limit` with a cursor stopped at the read cap (20,000 changesets).
+    pub fn log_view(&self, r: &RepoRow, rev: Option<&str>, path: Option<&str>, limit: usize, cursor: Option<&str>, filter: LogQuery) -> Result<Value> {
         let from = match rev.filter(|s| !s.is_empty()) {
             Some(rev) => self.resolve_rev(r, rev)?,
             None => match self.head(r)? {
@@ -616,13 +631,8 @@ impl Code {
             None => None,
         };
         let limit = if limit == 0 { 50 } else { limit.min(500) };
-        let items = self.store.log(
-            &r.id,
-            &from,
-            &LogQuery { path: path.map(str::to_string).filter(|p| !p.is_empty()), limit, cursor },
-        )?;
-        let next = if items.len() == limit { items.last().map(|i| cs_id(&i.id)) } else { None };
-        Ok(json!({ "items": items.iter().map(summary).collect::<Vec<_>>(), "cursor": next }))
+        let page = self.store.log_page(&r.id, &from, &LogQuery { path: path.map(str::to_string).filter(|p| !p.is_empty()), limit, cursor, ..filter })?;
+        Ok(json!({ "items": page.items.iter().map(summary).collect::<Vec<_>>(), "cursor": page.next.as_ref().map(cs_id) }))
     }
 
     async fn file_diffs(&self, r: &RepoRow, diffs: Vec<Renamed>) -> Result<Vec<Value>> {
