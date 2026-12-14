@@ -2133,7 +2133,7 @@ The twenty-first review (of #2716-#2721) found, and this fixes:
   on touch laptops too; ⌘F works on non-Latin layouts (`KeyF`); the find says "not highlighted"
   where the browser can't paint matches.
 
-## Owners are links; a release's previous is remembered (#OWNLINKS)
+## Owners are links; a release's previous is remembered (#2724)
 
 - "Owned by" links each owner (`@name` to its page, `@org/team` to the org's, `agent:x` to the bot's)
   and says "(on main)" in words when the file is read at another revision (CODEOWNERS is the
