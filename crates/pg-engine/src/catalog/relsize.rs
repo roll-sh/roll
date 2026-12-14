@@ -106,7 +106,9 @@ fn small_numeric_digits(n: &crate::types::numeric::Numeric) -> Option<usize> {
 /// `small_numeric_digits` of the finite numeric whose unscaled value's magnitude is `v` and
 /// whose scale is `scale`, from those parts as they are stored, no `Numeric` made (a stored
 /// row's, `row::stored_tuple_len`; a column block's, `ColDir::tuple_len`). None where
-/// `small_numeric_digits` has none (the digits are then counted from its text).
+/// `small_numeric_digits` has none (the digits are then counted from its text). (Inlined into
+/// `small_numeric_digits`, as its body was: `varlena_payload` as it compiled before.)
+#[inline]
 pub(crate) fn scaled_numeric_digits(v: u128, scale: u32) -> Option<usize> {
     let pad = (4 - scale % 4) % 4;
     if scale + pad > 36 {

@@ -687,6 +687,16 @@ fn encode_in(rows: &[&[u8]], keys: &[&[u8]], whole: Option<&[u8]>, vbase: usize,
     true
 }
 
+/// The bytes a numeric of scale `scale` and unscaled value `v` takes at offset `off` of a heap
+/// tuple, as `row::stored_tuple_len` sizes a stored one (`row::numeric_len`): its digits from its
+/// parts (`relsize::scaled_numeric_digits`), a short numeric's 2-byte header and 2 bytes a
+/// digit, a short varlena unaligned, else aligned to 4. None: digits counted from its text.
+#[inline(never)]
+fn num_datum(v: i64, scale: u32, off: usize) -> Option<usize> {
+    let payload = 2 + 2 * crate::catalog::relsize::scaled_numeric_digits(v.unsigned_abs() as u128, scale)?;
+    Some(if payload < 127 { payload + 1 } else { ((off + 3) & !3) - off + payload + 4 })
+}
+
 thread_local! {
     /// `ColDir::row_vec`'s buffer.
     static ROW: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1136,20 +1146,21 @@ impl ColDir {
                     }
                     continue;
                 }
-                // (A numeric: its digits from its parts, as `row::stored_tuple_len` counts a
-                // stored one's (`relsize::scaled_numeric_digits`); a short numeric's 2-byte header
-                // and 2 bytes a digit, a short varlena unaligned, else aligned to 4.)
-                (Kind::Num { scale, w }, T::Numeric(_)) => {
-                    let v = sint(d, at + r * w as usize, w);
-                    let payload = 2 + 2 * crate::catalog::relsize::scaled_numeric_digits(v.unsigned_abs() as u128, scale)?;
+                // (Anything else isn't sized here, but a numeric of one scale: its datum's bytes
+                // from its parts, `num_datum`, in this arm and out of line: an arm of its own grew
+                // the loop `measure_rows_with` inlines this into, VACUUM's measure +0.5%.)
+                _ => {
+                    let n = match (col.kind, ty) {
+                        (Kind::Num { scale, w }, T::Numeric(_)) => num_datum(sint(d, at + r * w as usize, w), scale, off),
+                        _ => None,
+                    };
+                    let Some(n) = n else { return None };
                     match as_null {
                         true => has_null = true,
-                        false if payload < 127 => off += payload + 1,
-                        false => off = ((off + 3) & !3) + payload + 4,
+                        false => off += n,
                     }
                     continue;
                 }
-                _ => return None,
             };
             match as_null {
                 true => has_null = true,
