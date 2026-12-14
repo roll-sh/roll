@@ -100,15 +100,63 @@ pub(crate) fn numeric_digits(s: &str) -> usize {
 /// rightwards (padded to whole groups), less the zero groups at both ends.
 fn small_numeric_digits(n: &crate::types::numeric::Numeric) -> Option<usize> {
     let crate::types::numeric::Numeric::Finite { int, scale } = n else { return None };
-    scaled_numeric_digits(int.to_i128()?.unsigned_abs(), *scale)
+    let pad = (4 - *scale % 4) % 4;
+    if *scale + pad > 36 {
+        return None;
+    }
+    let v = int.to_i128()?.unsigned_abs();
+    // (In u64 when the value and its fraction's digits fit: u128 divisions are calls.)
+    if let Ok(v) = u64::try_from(v)
+        && *scale + pad <= 19
+    {
+        let p = 10u64.pow(*scale);
+        let (mut ip, mut f) = (v / p, (v % p) * 10u64.pow(pad));
+        let mut groups = [0u16; 12];
+        let mut n = 0;
+        for _ in 0..(*scale + pad) / 4 {
+            groups[n] = (f % 10_000) as u16;
+            f /= 10_000;
+            n += 1;
+        }
+        while ip > 0 {
+            groups[n] = (ip % 10_000) as u16;
+            ip /= 10_000;
+            n += 1;
+        }
+        let g = &groups[..n];
+        return match (g.iter().position(|&x| x != 0), g.iter().rposition(|&x| x != 0)) {
+            (Some(lo), Some(hi)) => Some(hi - lo + 1),
+            _ => Some(0),
+        };
+    }
+    let p = 10u128.pow(*scale);
+    let (mut ip, fp) = (v / p, (v % p) * 10u128.pow(pad));
+    // Groups, least significant first: the fraction's, then the integer part's.
+    let mut groups = [0u16; 20];
+    let mut n = 0;
+    let mut f = fp;
+    for _ in 0..(*scale + pad) / 4 {
+        groups[n] = (f % 10_000) as u16;
+        f /= 10_000;
+        n += 1;
+    }
+    while ip > 0 {
+        groups[n] = (ip % 10_000) as u16;
+        ip /= 10_000;
+        n += 1;
+    }
+    let g = &groups[..n];
+    match (g.iter().position(|&x| x != 0), g.iter().rposition(|&x| x != 0)) {
+        (Some(lo), Some(hi)) => Some(hi - lo + 1),
+        _ => Some(0),
+    }
 }
 
 /// `small_numeric_digits` of the finite numeric whose unscaled value's magnitude is `v` and
 /// whose scale is `scale`, from those parts as they are stored, no `Numeric` made (a stored
 /// row's, `row::stored_tuple_len`; a column block's, `ColDir::tuple_len`). None where
-/// `small_numeric_digits` has none (the digits are then counted from its text). (Inlined into
-/// `small_numeric_digits`, as its body was: `varlena_payload` as it compiled before.)
-#[inline]
+/// `small_numeric_digits` has none (the digits are then counted from its text). (A copy of
+/// `small_numeric_digits`' body, not shared with it: `varlena_payload` compiles as it did.)
 pub(crate) fn scaled_numeric_digits(v: u128, scale: u32) -> Option<usize> {
     let pad = (4 - scale % 4) % 4;
     if scale + pad > 36 {
