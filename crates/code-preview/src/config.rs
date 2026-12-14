@@ -18,6 +18,14 @@
 //! postgres = "prj_…"     # roll Postgres project to branch
 //! redis = "rdb_…"        # roll Redis database to branch
 //!
+//! # or several services from one repo (roll previews), each in its own folder, instead:
+//! [[preview.services]]
+//! name = "web"
+//! dir = "apps/web"       # build and run here; watch is relative to it
+//! image = "node:22"
+//! run = "pnpm start"
+//! port = 3000
+//!
 //! [queue]                # the merge queue (code_control::settings)
 //! checks = ["test"]
 //! batch_size = 8
@@ -47,11 +55,17 @@ const MAX_TIMEOUT_S: u64 = 3600;
 const DEFAULT_MEMORY_MB: u32 = 1024;
 const MAX_MEMORY_MB: u32 = 16 << 10;
 const MAX_CHECKS: usize = 32;
+/// The most `[[preview.services]]` one repo runs.
+pub const MAX_SERVICES: usize = 8;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RollToml {
     pub checks: BTreeMap<String, CheckSpec>,
+    /// `[preview]`: one service at the repo's root (roll code's own previews run only this).
     pub preview: Option<PreviewSpec>,
+    /// `[[preview.services]]`: several services from one repo, each named and in its own `dir`
+    /// (roll previews). Never with `preview`.
+    pub services: Vec<PreviewSpec>,
     pub queue: QueueSettings,
     pub main: MainSettings,
     /// roll apps' `[app.previews.screenshots]`: what roll previews' screenshots of the service do
@@ -119,8 +133,12 @@ pub struct CheckSpec {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreviewSpec {
     /// The service's name in a roll preview environment (docs/previews.md, "Services"); the
-    /// repo's name when not set.
+    /// repo's name when not set (`[[preview.services]]` always set it).
     pub name: Option<String>,
+    /// The folder of the repo its `build` and `run` run in, and its `watch` is relative to
+    /// (`[[preview.services]]`'s `dir`): checked to be a plain relative path here, and a real
+    /// directory of the tree (no link on the way) where the tree is ([`dir_in`]). None: the root.
+    pub dir: Option<String>,
     pub image: String,
     /// Run once per revision before `run` (install, build), its result kept as an image a start
     /// runs `run` from (docs/previews.md, "Services"). None: `run` does everything at each start.
@@ -159,6 +177,50 @@ impl PreviewSpec {
     pub fn build_then_run(&self) -> String {
         build_then_run(self.build.as_deref(), &self.run)
     }
+}
+
+impl RollToml {
+    /// The services a roll preview runs from this repo: `[[preview.services]]`, or the one
+    /// `[preview]` describes.
+    pub fn preview_services(&self) -> Vec<&PreviewSpec> {
+        self.preview.iter().chain(&self.services).collect()
+    }
+}
+
+/// `cmd` run inside `dir` of the tree (`[[preview.services]]`' `dir`), on lines of its own as
+/// [`build_then_run`] does. `dir` is one [`dir_ok`] kept: nothing in it needs quoting but itself.
+pub fn in_dir(dir: Option<&str>, cmd: &str) -> String {
+    match dir {
+        Some(d) => format!("cd '{d}' && {{ {cmd}\n}}"),
+        None => cmd.to_string(),
+    }
+}
+
+/// Whether `d` is a `dir` roll keeps: a relative path inside the repo of 1 to 200 characters,
+/// each part of `A-Za-z0-9._-`, never `.` or `..`, no leading, trailing or doubled `/`.
+pub fn dir_ok(d: &str) -> bool {
+    (1..=200).contains(&d.len()) && d.split('/').all(|p| !p.is_empty() && p != "." && p != ".." && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+}
+
+/// `dir` of the materialized tree at `root`, every part of the way a real directory (read with
+/// `symlink_metadata`, as `roll.toml` is): a pushed tree is hostile, and a link would take the
+/// service's commands out of it. The error says which part, for the service's start.
+pub fn dir_in(root: &Path, dir: &str) -> Result<std::path::PathBuf, String> {
+    if !dir_ok(dir) {
+        return Err(format!("dir {dir:?} isn't a folder inside the repo"));
+    }
+    let mut at = root.to_path_buf();
+    for part in dir.split('/') {
+        at.push(part);
+        let shown = at.strip_prefix(root).map(|p| p.display().to_string()).unwrap_or_default();
+        match std::fs::symlink_metadata(&at) {
+            Err(_) => return Err(format!("dir {dir:?}: {shown} isn't in the tree at this revision")),
+            Ok(m) if m.file_type().is_symlink() => return Err(format!("dir {dir:?}: {shown} is a link (a service's dir is a real folder of the repo)")),
+            Ok(m) if !m.is_dir() => return Err(format!("dir {dir:?}: {shown} isn't a folder")),
+            Ok(_) => {}
+        }
+    }
+    Ok(at)
 }
 
 /// `build` then `run` (only when `build` succeeds) as one `sh -c` command, each on lines of its
@@ -277,14 +339,16 @@ struct RawCheck {
     _reuse: Option<toml::Value>,
 }
 
+/// `[preview]`, and each of its `[[preview.services]]` (the same keys, plus `dir`).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPreview {
     name: Option<String>,
-    image: String,
+    dir: Option<String>,
+    image: Option<String>,
     build: Option<String>,
-    run: String,
-    port: u16,
+    run: Option<String>,
+    port: Option<u16>,
     health: Option<String>,
     skew_protection: Option<bool>,
     postgres: Option<String>,
@@ -304,6 +368,28 @@ struct RawPreview {
     hide: Vec<String>,
     #[serde(default)]
     watch: Vec<String>,
+    services: Option<Vec<RawPreview>>,
+}
+
+impl RawPreview {
+    /// Whether it sets any key of a service (beside `services`).
+    fn sets_a_service_key(&self) -> bool {
+        self.name.is_some()
+            || self.dir.is_some()
+            || self.image.is_some()
+            || self.build.is_some()
+            || self.run.is_some()
+            || self.port.is_some()
+            || self.health.is_some()
+            || self.skew_protection.is_some()
+            || self.memory.is_some()
+            || self.cpus.is_some()
+            || !self.env.is_empty()
+            || !self.states.is_empty()
+            || !self.pages.is_empty()
+            || !self.hide.is_empty()
+            || !self.watch.is_empty()
+    }
 }
 
 impl RollToml {
@@ -364,57 +450,48 @@ impl RollToml {
                 },
             );
         }
-        let preview = match raw.preview {
-            None => None,
-            Some(p) => {
-                let at = "[preview]";
-                if p.port == 0 {
-                    return Err(format!("{FILE} {at}: port must be 1-65535"));
+        let (preview, services) = match raw.preview {
+            None => (None, Vec::new()),
+            Some(mut p) => match p.services.take() {
+                Some(_) if p.sets_a_service_key() => {
+                    return Err(format!("{FILE}: [preview] is one service and [[preview.services]] several: write one or the other, each service's keys in its own [[preview.services]]"));
                 }
-                if let Some(id) = &p.postgres
-                    && !valid_id(id, "prj_")
-                {
-                    return Err(format!("{FILE} {at}: postgres must be a roll Postgres project id (prj_…)"));
+                Some(_) if p.postgres.is_some() || p.redis.is_some() || p.auto.is_some() => {
+                    return Err(format!("{FILE} [preview]: postgres, redis and auto are roll code's own previews' (one [preview]), not [[preview.services]]'"));
                 }
-                if let Some(id) = &p.redis
-                    && !valid_id(id, "rdb_")
-                {
-                    return Err(format!("{FILE} {at}: redis must be a roll Redis database id (rdb_…)"));
+                Some(list) => {
+                    if list.is_empty() || list.len() > MAX_SERVICES {
+                        return Err(format!("{FILE}: [[preview.services]] is 1 to {MAX_SERVICES} services"));
+                    }
+                    let mut out: Vec<PreviewSpec> = Vec::new();
+                    for (i, s) in list.into_iter().enumerate() {
+                        let at = match &s.name {
+                            Some(n) => format!("[[preview.services]] {n:?}"),
+                            None => format!("[[preview.services]] #{}", i + 1),
+                        };
+                        if s.services.is_some() || s.postgres.is_some() || s.redis.is_some() || s.auto.is_some() {
+                            return Err(format!("{FILE} {at}: services, postgres, redis and auto aren't a service's keys"));
+                        }
+                        let Some(name) = s.name.clone() else { return Err(format!("{FILE} {at}: name is required (each service is named)")) };
+                        if out.iter().any(|o| o.name.as_deref() == Some(name.as_str())) {
+                            return Err(format!("{FILE} {at}: two services are named {name:?} (each name once)"));
+                        }
+                        if let Some(d) = &s.dir
+                            && !dir_ok(d.trim_end_matches('/'))
+                        {
+                            return Err(format!("{FILE} {at}: dir is a folder inside the repo (apps/web): no leading /, no . or .., of A-Za-z0-9._-"));
+                        }
+                        out.push(preview_spec(&at, s)?);
+                    }
+                    (None, out)
                 }
-                let label = |n: &str| {
-                    (1..=20).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && !n.starts_with('-') && !n.ends_with('-')
-                };
-                if p.name.as_deref().is_some_and(|n| !label(n)) {
-                    return Err(format!("{FILE} {at}: name is 1-20 characters of a-z, 0-9 and -"));
+                None => {
+                    if p.dir.is_some() {
+                        return Err(format!("{FILE} [preview]: dir is a [[preview.services]] key ([preview] runs at the repo's root)"));
+                    }
+                    (Some(preview_spec("[preview]", p)?), Vec::new())
                 }
-                screenshot_rules(at, &p.pages, &p.hide, &p.states)?;
-                if p.watch.len() > MAX_WATCH || !p.watch.iter().all(|w| watch_pattern_ok(w)) {
-                    return Err(format!("{FILE} {at}: watch is at most {MAX_WATCH} path patterns (gitignore-style, no !negation)"));
-                }
-                Some(PreviewSpec {
-                    name: p.name,
-                    image: image(at, p.image)?,
-                    build: p.build.map(|b| command(at, "build", b)).transpose()?,
-                    run: run(at, p.run)?,
-                    port: p.port,
-                    health: match p.health {
-                        Some(h) if h.starts_with('/') && h.len() <= 200 && !h.contains(|c: char| c.is_control() || c.is_whitespace()) => Some(h),
-                        Some(_) => return Err(format!("{FILE} {at}: health is a path starting with / (at most 200 characters, no spaces)")),
-                        None => None,
-                    },
-                    skew_protection: p.skew_protection.unwrap_or(false),
-                    postgres: p.postgres,
-                    redis: p.redis,
-                    auto: p.auto.unwrap_or(true),
-                    memory_mb: memory(at, p.memory)?,
-                    cpus: cpus(at, p.cpus)?,
-                    env: env(at, p.env)?,
-                    states: p.states,
-                    pages: p.pages,
-                    hide: p.hide,
-                    watch: p.watch,
-                })
-            }
+            },
         };
         let queue = match raw.queue {
             None => QueueSettings::default(),
@@ -440,8 +517,65 @@ impl RollToml {
                 Some(Screenshots { pages: s.pages, hide: s.hide, states: s.states })
             }
         };
-        Ok(RollToml { checks, preview, queue, main, app_screenshots })
+        Ok(RollToml { checks, preview, services, queue, main, app_screenshots })
     }
+}
+
+/// A service's keys (`[preview]`, or one of `[[preview.services]]`, `at`) checked.
+fn preview_spec(at: &str, p: RawPreview) -> Result<PreviewSpec, String> {
+    let (Some(img), Some(cmd), Some(port)) = (p.image, p.run, p.port) else {
+        return Err(format!("{FILE} {at}: image, run and port are required"));
+    };
+    if port == 0 {
+        return Err(format!("{FILE} {at}: port must be 1-65535"));
+    }
+    if let Some(id) = &p.postgres
+        && !valid_id(id, "prj_")
+    {
+        return Err(format!("{FILE} {at}: postgres must be a roll Postgres project id (prj_…)"));
+    }
+    if let Some(id) = &p.redis
+        && !valid_id(id, "rdb_")
+    {
+        return Err(format!("{FILE} {at}: redis must be a roll Redis database id (rdb_…)"));
+    }
+    if p.name.as_deref().is_some_and(|n| !service_name_ok(n)) {
+        return Err(format!("{FILE} {at}: name is 1-20 characters of a-z, 0-9 and -"));
+    }
+    screenshot_rules(at, &p.pages, &p.hide, &p.states)?;
+    if p.watch.len() > MAX_WATCH || !p.watch.iter().all(|w| watch_pattern_ok(w)) {
+        return Err(format!("{FILE} {at}: watch is at most {MAX_WATCH} path patterns (gitignore-style, no !negation)"));
+    }
+    Ok(PreviewSpec {
+        name: p.name,
+        dir: p.dir.map(|d| d.trim_end_matches('/').to_string()),
+        image: image(at, img)?,
+        build: p.build.map(|b| command(at, "build", b)).transpose()?,
+        run: run(at, cmd)?,
+        port,
+        health: match p.health {
+            Some(h) if h.starts_with('/') && h.len() <= 200 && !h.contains(|c: char| c.is_control() || c.is_whitespace()) => Some(h),
+            Some(_) => return Err(format!("{FILE} {at}: health is a path starting with / (at most 200 characters, no spaces)")),
+            None => None,
+        },
+        skew_protection: p.skew_protection.unwrap_or(false),
+        postgres: p.postgres,
+        redis: p.redis,
+        auto: p.auto.unwrap_or(true),
+        memory_mb: memory(at, p.memory)?,
+        cpus: cpus(at, p.cpus)?,
+        env: env(at, p.env)?,
+        states: p.states,
+        pages: p.pages,
+        hide: p.hide,
+        watch: p.watch,
+    })
+}
+
+/// A service's name: a label of its preview's hosts (`<service>-<slug>`) and its
+/// `ROLL_PREVIEW_URL_<NAME>`, 1-20 of a-z, 0-9 and `-`, not starting or ending with `-`.
+pub fn service_name_ok(n: &str) -> bool {
+    (1..=20).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && !n.starts_with('-') && !n.ends_with('-')
 }
 
 fn valid_id(id: &str, prefix: &str) -> bool {

@@ -2936,7 +2936,7 @@ async fn a_branch_previews_notes_are_its_own() {
     struct NoTrees;
     #[async_trait::async_trait]
     impl roll_previews::runtime::Trees for NoTrees {
-        async fn prepare(&self, _: &dyn code_preview::isolation::Isolation, _: &code_preview::isolation::Job, _: &str, _: &str) -> anyhow::Result<()> {
+        async fn prepare(&self, _: &dyn code_preview::isolation::Isolation, _: &code_preview::isolation::Job, _: &str, _: &str, _: Option<&str>) -> anyhow::Result<()> {
             anyhow::bail!("not in this test")
         }
         async fn run(&self, _: &Arc<dyn code_preview::isolation::Isolation>, _: &code_preview::config::CheckSpec, _: &str, _: &str, _: &[(String, String)], _: Option<code_preview::isolation::Network>, _: Option<code_preview::docker::Watch>) -> anyhow::Result<code_preview::runner::RunOutput> {
@@ -4574,7 +4574,7 @@ async fn a_failed_starts_output_is_kept_masked_after_its_container_and_capped() 
     struct Trees;
     #[async_trait::async_trait]
     impl roll_previews::runtime::Trees for Trees {
-        async fn prepare(&self, _: &dyn Isolation, _: &Job, _: &str, _: &str) -> anyhow::Result<()> {
+        async fn prepare(&self, _: &dyn Isolation, _: &Job, _: &str, _: &str, _: Option<&str>) -> anyhow::Result<()> {
             Ok(())
         }
         async fn run(&self, _: &Arc<dyn Isolation>, _: &code_preview::config::CheckSpec, _: &str, _: &str, _: &[(String, String)], _: Option<code_preview::isolation::Network>, _: Option<code_preview::docker::Watch>) -> anyhow::Result<code_preview::runner::RunOutput> {
@@ -4714,7 +4714,7 @@ async fn building(e: &Env) -> (Arc<roll_previews::runtime::Runtime>, Arc<Builder
     struct Trees;
     #[async_trait::async_trait]
     impl roll_previews::runtime::Trees for Trees {
-        async fn prepare(&self, iso: &dyn code_preview::Isolation, job: &code_preview::Job, _: &str, _: &str) -> anyhow::Result<()> {
+        async fn prepare(&self, iso: &dyn code_preview::Isolation, job: &code_preview::Job, _: &str, _: &str, _: Option<&str>) -> anyhow::Result<()> {
             iso.prepare(job, std::path::Path::new("/nonexistent")).await
         }
         async fn run(&self, _: &Arc<dyn code_preview::Isolation>, _: &code_preview::config::CheckSpec, _: &str, _: &str, _: &[(String, String)], _: Option<code_preview::isolation::Network>, _: Option<code_preview::docker::Watch>) -> anyhow::Result<code_preview::runner::RunOutput> {

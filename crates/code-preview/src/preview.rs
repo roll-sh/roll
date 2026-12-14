@@ -480,6 +480,7 @@ impl Previews {
 fn load_spec(dir: &Path) -> Result<PreviewSpec, String> {
     match RollToml::load(dir)? {
         Some(RollToml { preview: Some(p), .. }) => Ok(p),
+        Some(t) if !t.services.is_empty() => Err("roll.toml's [[preview.services]] run in a project's previews (roll previews); this preview runs one [preview]".into()),
         _ => Err("roll.toml has no [preview] section".into()),
     }
 }
