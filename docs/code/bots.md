@@ -2456,32 +2456,34 @@ Everywhere:
 
 ### 10.1 The bot avatar
 
-A person is round and an org is a rounded square (`components/repo/avatar.tsx`, `Portrait`;
-`rounded-[24%]` for orgs), both a field of dots. **A bot is a face in a hexagon** (pointy at the
-top and bottom, vertical sides), drawn by `BotAvatar`, so "that's a bot" never rests on the
-outline alone:
-- The generated face (`lib/bot-face.ts` `botFace`) is drawn from the seed (the bot, or its chosen
-  `avatar.seed`), in a fixed order so a face never changes when a part is added:
-  - its build, a shade of the ink over part of the hexagon (at every size): bare, a screen its
-    eyes sit on, a band across them, a cap or a jaw,
-  - eyes: round, tall, wide, square, small, sleepy (lids), a visor bar, or one big eye; their
-    spacing and height,
-  - its top (from 20px): an antenna, a notch, a seam, a bar, ears at its sides, or nothing,
-  - a mouth (from 20px, heavier below 32): a line, a smile, an "o", a grill, dots, or none,
-  - brows (from 36px): flat, tilted or high; cheeks (from 40px).
-  The four (build, eyes, top, mouth: `faceKey`) are what tell two bots apart at 24px without
-  their colour; a picker's faces (`faceSeeds`) differ in them from each other and from the
-  owner's bots. Two features always read as a face at 16px. It stays a calm face in a hexagon:
-  no mascot, no expression beyond what the state gives it.
-- An uploaded image is clipped to the same hexagon, and is the face: it moves with the head.
+A person is round and an org is a rounded square, both a field of dots. **A bot is a face in a
+hexagon** with a tip at the top and bottom and vertical sides. `BotAvatar` draws it from the
+chosen `avatar.seed` or, by default, the owner and handle. When a review or comment supplies only
+a handle, the dashboard uses the team's saved face and colour if it knows the bot.
+
+- The 12 classic heads vary the proportions and corners of the hexagon, the plates around
+  the eyes and the areas of ink. The other 24 have their own silhouettes (`lib/bot-shapes.ts`).
+  The hexagon can be the head between a moth's wings, for example, or the dark faceplate
+  inside a star. The outline and eyes still distinguish them at 16px.
+- Saved choices carry the build name in `avatar.seed` (`shape_<build>_<suffix>`). A plain seed
+  still draws from the classic set. A bot with no seed draws from the whole collection.
+  `lib/bot-face.ts` takes the same draws at every size and fits the eyes to the face. From
+  20px heads with room for them can show an antenna, notch, seam, bar or ears, and a line,
+  smile, "o", grill or dots for a mouth.
+- `faceKey` combines build, eyes, top and mouth independently of colour. Both pickers mix
+  silhouettes with classic heads, favour builds the owner hasn't used and vary the eyes.
+  Shuffle favours builds that haven't appeared yet. **All 36** shows the collection in a
+  fixed order. A choice stays visible when the picker folds back up. The profile keeps the
+  saved face alongside nine alternatives when shuffling.
+- An uploaded image uses the regular hexagon and moves with the head.
 
 **Colour.** A bot's head has a colour (`avatar.color`, one of `blue`, `sky`, `teal`, `green`,
 `lime`, `yellow`, `red`, `pink`, `violet`, `slate`; never orange), so two bots side by side never
 look alike:
 - The colours are one family: tokens `--bot-<name>` (the fill) and `--bot-<name>-ink` (the
   features) in `globals.css`, one lightness for all of them (as the languages'), redefined for
-  light mode, so the features keep their contrast on every one. The fill is flat, with one shade
-  of the same hue low in the hexagon.
+  light mode. The features use ink on colour and colour on ink. Plates that reach an edge
+  let a little of the fill through so the silhouette stays visible on a dark sidebar.
 - `null` leaves it to the dashboard (`lib/bot-color.ts`): a bot gets the first colour its owner's
   bots don't already have, in the order they were made, starting from its seed's, so neighbours
   in a list differ; anyone else's bot gets its seed's colour.
@@ -2492,11 +2494,13 @@ look alike:
   red bot is never read as failed.
 
 **The living head.** A bot looks like a teammate at the next desk who is visibly doing
-something, readable from the corner of an eye at sidebar size. The head (the hexagon and
-everything in it) moves as one body, with depth: turning, the outline moves a little and
+something, readable from the corner of an eye at sidebar size. The head, including any wings or ears,
+moves as one body. As it turns, the outline moves a little and
 narrows, the features move further, the eyes further still. It tilts (a few degrees: the outline
 at most 2.5°, inside the ring's gap, and the face the rest), turns, nods, bobs and leans (a
-percent or two of the size). Small amplitudes, never a mascot.
+percent or two of the size). The outline's travel stops growing at 96px to stay within the
+ring. The eyes move less inside narrow masks. A faceplate turns about its own centre and the
+lids travel with the eyes.
 
 | State | What the head does |
 | --- | --- |
@@ -2531,8 +2535,9 @@ percent or two of the size). Small amplitudes, never a mascot.
 - The ring and the dot are the frame: they never move with the head.
 - The pose model is `lib/bot-motion.ts` (pure); the ticker and springs are `lib/bot-head.ts`.
 
-- From 24px up, the bot's display state is a 1.5px ring around the hexagon: accent while
-  Working, muted while Blocked, danger when Failed, none when Done.
+- From 24px up, a 1.5px ring follows the classic head's outline or frames the whole
+  silhouette, including detached pieces such as the halo (`lib/bot-hex.ts`). It's accent
+  while Working, muted while Blocked, danger when Failed and absent when Done.
 - Below 24px it's a 6px dot at the lower right.
 - The word "bot" always appears next to its name as a hairline chip (`BotChip`), so the shape is
   never the only signal.
@@ -2636,7 +2641,7 @@ below Projects; the phone's drawer has it too)
 - **The profile** slides one sheet in from the right (240 ms, the drawer curve; over the chat in
   the panel and on narrow windows, beside it from 1280px; `components/bots/bot-settings.tsx`):
   the head large and alive, the name edited in place, its handle and the "bot" chip, what it
-  does in one line, its look (faces as real heads, the ten colours), all applied at once with a
+  does in one line, its look (the face picker and ten colours), all applied at once with a
   quiet "Saved · Undo". Then groups folded to one line each with their current value, one open
   at a time: **Instructions** (full width; its versions fold under "Version 3 · by @ada · 9h
   ago", each a diff; the one thing with a Save), **Memory**, **Model** (where it runs, provider,
@@ -2699,8 +2704,8 @@ over Home)
   - the face, large (112px) and alive, looking at the pointer, changing as the person chooses,
   - **Name**, focused; the handle follows it silently, shown small as `@rev` and editable on a
     click, made unique when it's taken (`rev-2`, …),
-  - **Face**: a row of seven faces in the chosen colour, none like the owner's bots' or each
-    other's (`faceSeeds`), and a shuffle for more,
+  - **Face** offers seven builds in the chosen colour (`faceSeeds`), a shuffle and **All 36**
+    to pick a specific shape,
   - **Colour**: the ten swatches, starting on one the owner's bots don't have yet,
   - **Role**: four cards, Engineer (the default), Reviewer, Writer and Manager ("Plans a goal,
     hands the pieces to other bots, checks them and reports. Writes no code."; made with

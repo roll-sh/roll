@@ -3,13 +3,13 @@
  * panel is, never text or a button. The server keeps the name a person picked (`avatar.color`);
  * a bot with none gets one here, the same everywhere the dashboard draws it. Bots the viewer works
  * with take theirs in the order they were made, each the first one its neighbours don't have
- * (`assignColors`, from the team's store), so a list never shows two alike by chance; anyone
+ * (`assignLooks`, from the team's store), so a list never shows two alike by chance; anyone
  * else's comes from its seed.
  */
 
 import { useSyncExternalStore } from "react";
 import { BOT_COLORS, type Avatar, type BotColor } from "./bots-api";
-import { faceKey } from "./bot-face";
+import { BUILDS, faceKey, faceTraits, isShape, type BuildKind } from "./bot-face";
 import { random } from "./portrait";
 
 export { BOT_COLORS, type BotColor };
@@ -24,9 +24,18 @@ export function seedColor(seed: string): BotColor {
 
 const key = (owner: string, handle: string) => `${owner.toLowerCase()}/${handle.toLowerCase()}`;
 
-let assigned = new Map<string, BotColor>();
-let version = 0;
+interface BotLook {
+  seed: string;
+  color: BotColor;
+  image: string | null;
+}
+
+let assigned = new Map<string, BotLook>();
 const listeners = new Set<() => void>();
+const subscribe = (l: () => void) => {
+  listeners.add(l);
+  return () => void listeners.delete(l);
+};
 
 interface Colored {
   owner: string;
@@ -61,32 +70,44 @@ export function colorsFor(bots: readonly Colored[]): Map<string, BotColor> {
   return out;
 }
 
-/** The team's store tells it which bots the viewer works with. */
-export function assignColors(bots: readonly Colored[]) {
-  const next = colorsFor(bots);
-  if (next.size === assigned.size && [...next].every(([k, v]) => assigned.get(k) === v)) return;
-  assigned = next;
-  version++;
-  listeners.forEach((l) => l());
-}
-
 /** A face's seed as `BotAvatar` reads it. */
 export const seedOf = (owner: string, handle: string, avatar?: Avatar | null) => (avatar?.kind === "generated" && avatar.seed ? `bot:${avatar.seed}` : `bot:${key(owner, handle)}`);
 
-/** A bot's colour: the one picked, else the one it was given here, else its seed's. */
-export function botColor(owner: string, handle: string, avatar?: Avatar | null): BotColor {
-  if (avatar?.kind === "generated" && avatar.color) return avatar.color;
-  return assigned.get(key(owner, handle)) ?? seedColor(seedOf(owner, handle, avatar));
+function lookOf(owner: string, handle: string, avatar?: Avatar | null, color?: BotColor): BotLook {
+  const seed = seedOf(owner, handle, avatar);
+  const picked = avatar?.kind === "generated" ? avatar.color : null;
+  return { seed, color: picked ?? color ?? seedColor(seed), image: avatar?.kind === "image" ? avatar.url : null };
 }
 
-/** `botColor`, kept up to date as the team's colours are given out. */
+/** A review or comment can name a teammate by handle alone. Keep its saved face with its colour. */
+export function assignLooks(bots: readonly Colored[]) {
+  const colors = colorsFor(bots);
+  const next = new Map<string, BotLook>();
+  for (const b of bots) {
+    const name = key(b.owner, b.handle);
+    const look = lookOf(b.owner, b.handle, b.avatar, colors.get(name));
+    const was = assigned.get(name);
+    next.set(name, was && was.seed === look.seed && was.color === look.color && was.image === look.image ? was : look);
+  }
+  if (next.size === assigned.size && [...next].every(([k, v]) => assigned.get(k) === v)) return;
+  assigned = next;
+  listeners.forEach((l) => l());
+}
+
+export function botColor(owner: string, handle: string, avatar?: Avatar | null): BotColor {
+  if (avatar?.kind === "generated" && avatar.color) return avatar.color;
+  return assigned.get(key(owner, handle))?.color ?? seedColor(seedOf(owner, handle, avatar));
+}
+
+/** Explicit pictures (including picker previews) always win. Subscribe to this bot alone. */
+export function useBotLook(owner: string, handle: string, avatar?: Avatar | null): BotLook {
+  const name = key(owner, handle);
+  const known = useSyncExternalStore(subscribe, () => assigned.get(name), () => undefined);
+  return !avatar && known ? known : lookOf(owner, handle, avatar, known?.color);
+}
+
 export function useBotColor(owner: string, handle: string, avatar?: Avatar | null): BotColor {
-  useSyncExternalStore(
-    (l) => (listeners.add(l), () => void listeners.delete(l)),
-    () => version,
-    () => 0,
-  );
-  return botColor(owner, handle, avatar);
+  return useBotLook(owner, handle, avatar).color;
 }
 
 /** A colour no bot in `taken` has, starting from `seed`'s (a new bot's default). */
@@ -100,20 +121,45 @@ export function freeColor(taken: readonly BotColor[], seed: string): BotColor {
 }
 
 /**
- * `n` faces' seeds for a picker: letters and digits, as the server takes them. No two look alike
- * (`faceKey`), and none looks like one of `taken` (the owner's bots' `seedOf`) while there are
- * others to offer.
+ * One seed per build. Mix two silhouettes for each classic, preferring builds the picker
+ * hasn't shown yet, then ones the team hasn't taken. The profile supplies its own first face.
  */
-export function faceSeeds(n = 8, taken: readonly string[] = []): string[] {
-  const seen = new Set(taken.map(faceKey));
+export function faceSeeds(taken: readonly string[], selected?: string, recent: readonly string[] = []): string[] {
+  const team = taken.map(faceTraits);
+  const shown = recent.map(faceTraits);
+  const seen = new Set([...team, ...shown].map(faceKey));
+  const visited = new Set(shown.map((f) => f.build));
+  const familiar = new Set(team.map((f) => f.build));
+  const current = selected ? faceTraits(selected) : null;
+  const eyes = new Set(current ? [current.eyeKind] : []);
+  const remaining = BUILDS.filter((b) => b !== current?.build);
+  const prefer = (list: BuildKind[], test: (b: BuildKind) => boolean) => {
+    const matches = list.filter(test);
+    return matches.length ? matches : list;
+  };
   const out: string[] = [];
-  for (let tries = 0; out.length < n; tries++) {
-    const seed = Math.random().toString(36).slice(2, 10);
-    // The face is drawn from `seedOf`'s name for the seed.
-    const key = faceKey(`bot:${seed}`);
-    if (seen.has(key) && tries < 400) continue;
-    seen.add(key);
-    out.push(seed);
+  let suffix = Math.floor(Math.random() * 36 ** 8);
+  while (remaining.length) {
+    const unseen = prefer(remaining, (b) => !visited.has(b));
+    const fresh = prefer(unseen, (b) => !familiar.has(b));
+    const mixed = prefer(fresh, (b) => isShape(b) === (out.length % 3 !== 2));
+    const build = mixed[Math.floor(Math.random() * mixed.length)];
+    remaining.splice(remaining.indexOf(build), 1);
+
+    // Vary the expression without changing the silhouette. Even if every expression is
+    // taken, that build must still be available in the full picker.
+    const sample = () => {
+      const seed = `shape_${build}_${(suffix++).toString(36)}`;
+      return { seed, face: faceTraits(`bot:${seed}`) };
+    };
+    let choice = sample();
+    for (let i = 0; i < 24; i++) {
+      if (!seen.has(faceKey(choice.face)) && !eyes.has(choice.face.eyeKind)) break;
+      const next = sample();
+      if (!seen.has(faceKey(next.face))) choice = next;
+    }
+    eyes.add(choice.face.eyeKind);
+    out.push(choice.seed);
   }
   return out;
 }
