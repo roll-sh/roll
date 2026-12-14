@@ -2113,7 +2113,7 @@ The twentieth review (of #2699-#2711) found, and this fixes:
 - The name under the pointer, or selected, is any script's letters (`naïve`, `größe`), not ASCII
   only.
 
-## The twenty-first review's fixes (#REVIEW21)
+## The twenty-first review's fixes (#2723)
 
 The twenty-first review (of #2716-#2721) found, and this fixes:
 
