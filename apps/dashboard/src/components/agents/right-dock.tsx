@@ -79,22 +79,8 @@ function Dock({ pane, phone, wide }: { pane: DockPane; phone: boolean; wide: boo
     el.addEventListener("pointercancel", up);
   };
 
-  const panes = <Panes pane={pane} reduced={reduced} />;
-  if (phone) {
-    return (
-      <motion.aside
-        ref={ref}
-        aria-label={pane.label}
-        data-panel
-        data-state={present ? "open" : "closing"}
-        inert={!present}
-        className="absolute inset-0 z-30 flex min-h-0 flex-col bg-sheet"
-        style={{ x: slide }}
-      >
-        {panes}
-      </motion.aside>
-    );
-  }
+  // Keep the frame and its editor mounted across breakpoints. A pasted File lives
+  // only in the open draft, so swapping the subtree here would lose it on resize.
   return (
     // The gap in the row: the canvas beside it is flex-1, so it narrows and widens with it.
     <motion.aside
@@ -103,12 +89,15 @@ function Dock({ pane, phone, wide }: { pane: DockPane; phone: boolean; wide: boo
       data-panel
       data-state={present ? "open" : "closing"}
       inert={!present}
-      className="relative shrink-0"
-      style={{ width: gap }}
+      className={phone ? "absolute inset-0 z-30 bg-sheet" : "relative shrink-0"}
+      style={{ width: phone ? "100%" : gap, x: phone ? slide : undefined }}
     >
       {/* At least its normal width while the gap is narrower, so it slides rather than squeezes. */}
-      <motion.div className={`absolute inset-y-0 left-0 right-0 flex flex-col pr-2 pb-2 ${wide ? "pl-2" : ""}`} style={{ minWidth: normal, opacity: fade }}>
-        {!wide && (
+      <motion.div
+        className={`absolute inset-0 flex flex-col ${phone ? "" : wide ? "p-2 pt-0" : "pr-2 pb-2"}`}
+        style={{ minWidth: phone ? undefined : normal, opacity: phone ? 1 : fade }}
+      >
+        {!phone && !wide && (
           <div
             role="separator"
             aria-orientation="vertical"
@@ -119,7 +108,9 @@ function Dock({ pane, phone, wide }: { pane: DockPane; phone: boolean; wide: boo
             <span className="my-auto h-10 w-[3px] rounded-full bg-line-3 opacity-0 transition-[opacity,height,background-color] duration-150 group-hover/resize:h-16 group-hover/resize:bg-accent/70 group-hover/resize:opacity-100" />
           </div>
         )}
-        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-line-2 bg-sheet shadow-sheet inset-shadow-highlight">{panes}</div>
+        <div className={`relative flex min-h-0 flex-1 flex-col overflow-hidden ${phone ? "" : "rounded-xl border border-line-2 bg-sheet shadow-sheet inset-shadow-highlight"}`}>
+          <Panes pane={pane} reduced={reduced} />
+        </div>
       </motion.div>
     </motion.aside>
   );

@@ -10,6 +10,7 @@ import { ArrowUp, GripVertical, ListPlus, Pencil, X } from "lucide-react";
 import { AnimatePresence } from "motion/react";
 import { useRef, useState } from "react";
 import type { QueuedMessage } from "@/lib/agents-api";
+import { promptWithNames } from "@/lib/agents-compose";
 import { deliveredLabel } from "@/lib/agents-worklog";
 import { useFlip, useFold } from "./list-motion";
 
@@ -116,7 +117,7 @@ function QueueRow({
   const { ref, leaving } = useFold<HTMLLIElement>();
   // A wake (delegated tasks' results) is said as what it is, and isn't the user's to edit.
   const wake = !!q.delivers?.length;
-  const text = wake ? deliveredLabel({ prompt: q.text, delivers: q.delivers }) : q.text;
+  const text = wake ? deliveredLabel({ prompt: q.text, delivers: q.delivers }) : promptWithNames(q.text, q.attachments);
   return (
     // The gap below is the row's own (pb), so it folds with it.
     <li
@@ -163,8 +164,7 @@ function QueueRow({
           <span className="min-w-0 flex-1 truncate text-accent">Editing in the composer</span>
         ) : (
           <span className="min-w-0 flex-1 truncate text-soft">
-            {text || `${q.attachments.length} image${q.attachments.length === 1 ? "" : "s"}`}
-            {q.text && q.attachments.length > 0 && <span className="text-subtle"> · {q.attachments.length} image{q.attachments.length === 1 ? "" : "s"}</span>}
+            {text}
           </span>
         )}
         <span className="flex shrink-0 items-center opacity-0 transition-opacity duration-150 group-hover/q:opacity-100 group-focus-within/q:opacity-100 [@media(hover:none)]:opacity-100">

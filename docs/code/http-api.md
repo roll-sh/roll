@@ -2138,6 +2138,13 @@ POST /v1/code/agents/{owner}/machines/{machine}/commands CommandRequest {id, com
        within the wait gets the command again. Owner's tokens, agent tokens too (401 anonymous, 403
        others; 404 an unknown or revoked machine). The daemon is told who sent it: the owner's name,
        `agent:<name>`, or `admin`.
+       When `MachineInfo.file_attachments` is true, `thread.create`, `message.send` and `message.edit`
+       accept files in `attachments` as `{name, mime, data, text_offset?}` with standard base64 data.
+       Optional `text_offset` is the insertion point in the plain prompt counted in UTF-16 code units.
+       Send files in prompt order. Adjacent files can share an offset and retain their array order.
+       The saved prompt stays plain. The daemon inserts numbered references in the provider's input.
+       Limit 32 files, 5 MiB each and 10 MiB decoded per message or across a thread's queue. A file alone can start
+       a run. With the flag absent or false, send only images supported by the selected model.
        `endpoint.set {endpoint, key?}` (owner only): 400 before it reaches the machine for a spec
        `EndpointSpec::check` refuses or a `key.sealed` that isn't a roll-seal-v1 box (the relay can't
        open one; it forwards it and keeps nothing). `endpoint.check` answers `endpoint_checked`.
