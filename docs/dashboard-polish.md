@@ -2142,7 +2142,7 @@ The twenty-first review (of #2716-#2721) found, and this fixes:
   published release's tag and changeset, so a page of old releases walks back once, not on every
   read, and a publish, a deletion or a moved tag reads again.
 
-## A line's names from the keyboard (#LINENAMES)
+## A line's names from the keyboard (#2725)
 
 - `r` on a focused line number (the numbers' one tab stop) offers the line's names: one opens where
   it's defined and used at once, several come as a small menu (the arrows and Enter), the keyboard
