@@ -10,7 +10,25 @@ import { saveWithToken } from "@/lib/token-download";
  * the browser can, its progress beside the link. A public repo, or a session, keeps the plain link
  * and the browser's own download.
  */
-export function DownloadLink({ href, open, className, children }: { href: string; open: boolean; className?: string; children: ReactNode }) {
+export function DownloadLink({
+  href,
+  open,
+  className,
+  children,
+  view = false,
+  label,
+  title,
+}: {
+  href: string;
+  open: boolean;
+  className?: string;
+  children: ReactNode;
+  /** A link to look at (a file's Raw): no `download`, so the browser shows it. Read with a token it's
+   *  still saved, never shown from memory: a hostile repo's HTML or SVG would run as the dashboard. */
+  view?: boolean;
+  label?: string;
+  title?: string;
+}) {
   const [busy, setBusy] = useState(false);
   const [pct, setPct] = useState<number | null>(null);
   const save = async () => {
@@ -28,7 +46,9 @@ export function DownloadLink({ href, open, className, children }: { href: string
   return (
     <a
       href={href}
-      download
+      download={view ? undefined : true}
+      aria-label={label}
+      title={title}
       aria-busy={busy || undefined}
       className={className}
       onClick={(e) => {

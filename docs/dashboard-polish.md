@@ -2013,6 +2013,18 @@ twice, and blame's way back stopped at the new name.
   before a compare's file cap, so a pair isn't split by it.
 - Blame's "Blame before" follows a move: `before_path` names the file at the changeset before.
 
+## A file's Raw and Download work when read with a token (#TOKENRAW)
+
+A private repo read with a token (not a session) couldn't follow a file's Raw or Download: a plain
+link carries a cookie, never a token.
+
+- Both are `DownloadLink`s now: a public repo and a session keep the plain link (Raw still opens
+  in the browser), a token reader's is fetched with the token and saved. Raw is saved too, never
+  shown from memory: a `blob:` page is the dashboard's own origin, where a hostile repo's HTML or
+  SVG would run (the API serves raw files sandboxed for that). A picture already fell back to
+  reading with the viewer's credentials.
+- The repo page is at its budget (590 of 590 KiB): the next weight on it needs room made first.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2026,7 +2038,6 @@ Ranked by what a person notices first. The top item is in progress.
 2. **The seventeenth review's rest**, most harmful first:
    - A long file (windowed past 2,000 lines) can't be searched with the browser's find past what's
      drawn: a find of its own, as the diff has.
-   - Raw and Download are plain links: a private repo read with a token can't follow them.
    - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
    - No definitions or references (the index has them; no route shows them), and CODEOWNERS isn't
      shown on a file.
