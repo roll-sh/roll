@@ -878,7 +878,10 @@ async fn compare(
             let mut out = String::new();
             for f in v["files"].as_array().into_iter().flatten() {
                 let path = f["path"].as_str().unwrap_or("");
-                out.push_str(&format!("diff --git a/{path} b/{path}\n"));
+                match f["old_path"].as_str() {
+                    Some(old) if f["change"] == "renamed" => out.push_str(&format!("diff --git a/{old} b/{path}\nrename from {old}\nrename to {path}\n")),
+                    _ => out.push_str(&format!("diff --git a/{path} b/{path}\n")),
+                }
                 match f["patch"].as_str() {
                     Some(p) => out.push_str(p),
                     None if f["binary"] == true => out.push_str("Binary files differ\n"),

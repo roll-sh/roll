@@ -752,7 +752,9 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   beside it. Its startup probe is `exec` (`roll secrets agent --health`: the kubelet's own probes
   come from the node and can't reach the pod's 127.0.0.1), and the agent answers it only after its
   `--prefetch` and, with `write`, once its file is written, so the app's first read is answered from
-  memory. That needs Kubernetes 1.29 or later (native sidecars on by default; nodes' kubelets too):
+  memory. An agent answering from memory while roll is unreachable is ready too (`degraded`,
+  ["Ready"](#a-local-agent)); one roll refuses isn't. The injector gives it no `--fallback`, so a
+  pod started while roll is unreachable waits for roll. That needs Kubernetes 1.29 or later (native sidecars on by default; nodes' kubelets too):
   the chart refuses an older cluster (`kubeVersion`), and the injector denies every injection there
   with a message saying so (it asks the API server's `/version`), never letting through a pod whose
   sidecar the API server would silently make an ordinary init container that never ends. On an
@@ -813,8 +815,8 @@ to install. An app moves between it and the Lambda extension unchanged:
 - It listens on **127.0.0.1 only** (`--port`, 2773 by default as the extension's; `0` picks one and
   prints it). There's no flag for another address: values never leave the machine (or the pod).
 - `GET /secrets?env=production&path=/` answers the folder's values as a JSON object, `GET
-  /secrets/{KEY}?env=…&path=…` one value as text, and `GET /health` 200 while the agent's login
-  works (503 otherwise). `env` defaults to the agent's `-e` (or `ROLL_ENV`, or the directory's
+  /secrets/{KEY}?env=…&path=…` one value as text, and `GET /health` whether it's ready (below).
+  `env` defaults to the agent's `-e` (or `ROLL_ENV`, or the directory's
   setup), `path` to its `--path`, else `/`. Errors are `{"error", "code"}`, naming keys and folders,
   never a value: 404 `not_found`, 409 `unresolved` (`/secrets` answers a folder only when every key
   resolves), 403 `withheld` for a key this login isn't given (sensitive, or an untrusted
@@ -829,7 +831,26 @@ to install. An app moves between it and the Lambda extension unchanged:
   the answer is a 401 that says nothing more. A server-side request forgery in the app (a URL it
   fetches for a user) can make it ask `127.0.0.1:2773` but can't add the header, so it reads
   nothing; a request that came through a proxy (`Forwarded`, `X-Forwarded-For`) is refused too, as
-  AWS's agent refuses it. `/health` needs no token, so a probe can ask it, and says only `ok` and the version.
+  AWS's agent refuses it. `/health` needs no token, so a probe can ask it, and says only its state
+  and the version, never a folder, key or value.
+- **Ready.** `GET /health` answers for what the agent was asked to serve: every `--prefetch` folder
+  and `--write`'s, read as an app's request would be (from memory while they're kept). 200
+  `{"status":"ok"}` while it answers them all and roll answers it; 200 `{"status":"degraded",
+  "reason":"answering from the fallback; roll unreachable"}` (or `answering from memory; roll
+  unreachable`) while it answers them all but roll gives no answer, so a supervisor or a startup
+  probe neither holds nor restarts an agent that's getting through an outage, and an operator can
+  alert on `degraded`; else 503 `{"error","code"}`: `refused` (roll refuses one: a 401 after
+  logging in again, a 403 or a 404, never degraded, so a revoked login doesn't go on answering from
+  its fallback), `unresolved` (a key in one doesn't resolve), `unavailable` (no answer from roll and
+  nothing to answer from), `writing` (`--write`'s file isn't written yet), `asking` (still asking
+  roll after 4 s: the check goes on, and the next probe gets what it read). With no `--prefetch`
+  and no `--write`, it can't know which folders will be asked for, so it's ready while its login
+  works, `degraded` while roll was unreachable at its last ask, or, when the login itself gets no
+  answer, while a `--fallback` file holds folders; `login` otherwise. One check runs at a time, and
+  its answer is reused for up to 5 s while no kept folder moved and roll's reachability didn't
+  change: `/health` needs no token, and a folder the agent doesn't keep (unresolved, or refused) is
+  read from roll by the check, so however often anything on the machine asks, roll is read for it
+  at most every few seconds.
 - **Logging in.** As every `roll secrets` command does: a workload identity (`ROLL_IDENTITY`) with
   the platform's OIDC token in a file it refreshes (`ROLL_OIDC_TOKEN_FILE`: Kubernetes' projected
   service account token, ECS's or EC2's web identity token, GitHub's), read again at each login; a
@@ -867,7 +888,8 @@ to install. An app moves between it and the Lambda extension unchanged:
   Memory`, as [the injector](#a-kubernetes-injector) does). `/health` answers 503 (`writing`) until
   the file is written.
 - **A probe.** `roll secrets agent --health` asks the agent on `--port` for its `/health` and exits 0
-  on a 200, else 1, for an `exec` probe (a sidecar's startup probe): it needs no token or login.
+  on a 200 (`ok`, or `degraded`, whose reason it prints on stderr), else 1, for an `exec` probe (a
+  sidecar's startup probe): it needs no token or login.
 - **Through an outage.** A folder already kept is answered from memory until its TTL. `--fallback
   FILE` (`ROLL_AGENT_FALLBACK`; opt-in) also keeps each folder's last good read in `FILE`, encrypted
   and keyed as `roll run --fallback`'s (["Running through an outage"](#running-through-an-outage):
@@ -877,9 +899,11 @@ to install. An app moves between it and the Lambda extension unchanged:
   folder not in memory is answered from the file, and the agent says so on stderr; that includes
   an agent restarted while roll is down (a sidecar, a VM's unit), whose project lookup uses the
   file's own project too. A folder answered from the file is followed like any other, so the first
-  digest roll answers confirms it or reads it again. A refusal never falls back, and a folder roll
-  refuses leaves the file at once; a folder older than `--fallback-max-age` (7 days) isn't
-  answered. It's off by default because a file on disk outlives a revocation until roll is reached
+  digest roll answers confirms it or reads it again. `--write`'s file is written from the
+  fallback too, and the agent is ready, `degraded`, once everything it serves is answered from
+  memory or the file (["Ready"](#a-local-agent)), so an agent started in an outage starts serving.
+  A refusal never falls back, and a folder roll refuses leaves the file at once (and the agent
+  isn't ready); a folder older than `--fallback-max-age` (7 days) isn't answered. It's off by default because a file on disk outlives a revocation until roll is reached
   again. Not with `--install-service` yet.
 - **Logs** go to stderr: a line per request without its query string (`GET /secrets/DATABASE_URL 200
   1ms`), folders that changed, lease ids and roll's error messages, never a value.
@@ -1035,7 +1059,7 @@ machine credential.
 
 Tests: `crates/roll-cli/tests/secrets.rs` (`the_local_agent_answers_only_requests_that_carry_its_token`,
 with a change through the digest, `a_revoked_logins_local_agent_answers_a_refusal_within_one_poll`,
-`the_local_agent_answers_through_an_outage_from_memory_then_from_its_fallback`,
+`the_local_agent_answers_through_an_outage_from_memory_then_from_its_fallback` (`/health` degraded, then ok, then refused),
 `the_local_agent_writes_its_folder_to_a_file_and_removes_it_when_roll_refuses` (`--write` and
 `--health`), `the_local_agent_on_a_gce_vm_logs_in_with_the_metadata_servers_identity_token`,
 `a_bootstrap_token_becomes_a_machine_credential_kept_on_disk_and_replaced_at_half_life`); the
@@ -5698,7 +5722,10 @@ exist) never falls back, and neither does a file older than `--fallback-max-age`
   only when the run's project, environment and folder are all the setup's (a file is one
   folder's); `--fallback` or `ROLL_FALLBACK` names another, and `roll run --no-fallback` uses none
   for one run.
-- `roll secrets agent --fallback FILE` keeps one too ("A local agent").
+- `roll secrets agent --fallback FILE` keeps one too ("A local agent"), for every folder it reads;
+  while it answers from it, its `/health` is 200 `degraded` (`answering from the fallback; roll
+  unreachable`), and `roll secrets agent --health` exits 0, so a probe doesn't hold or restart it.
+  A refusal makes it 503.
 
 Tests: `roll_run_injects_an_environments_secrets_and_refuses_unresolved_references` (a fallback
 under `ROLL_FALLBACK_KEY`, with env files) and

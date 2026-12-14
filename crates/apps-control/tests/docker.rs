@@ -1141,6 +1141,16 @@ async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &s
             }
             let (st, q) = data("query", Some(json!({ "query": "SELECT COUNT(*) AS n FROM t" }))).await;
             assert!(st == StatusCode::OK && q["rows"][0][0].as_str().is_some_and(|n| n != "0"), "the table is as it was: {q}");
+            // A download past 500 rows and the first MiB streams, and says it was cut at 50,000
+            // in its last line (README, "Downloads").
+            let digits = "(SELECT 0 d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9)";
+            let many = format!("SELECT a.d * 10000 + b.d * 1000 + c.d * 100 + e.d * 10 + f.d AS i, REPEAT('x', 20) AS p FROM {digits} a, {digits} b, {digits} c, {digits} e, {digits} f");
+            let req = Request::builder().method("POST").uri(format!("{env}/template/query")).header("content-type", "application/json").body(Body::from(json!({ "query": many, "format": "csv" }).to_string())).unwrap();
+            let resp = w.api.clone().oneshot(req).await.unwrap();
+            let (st, cut) = (resp.status(), resp.headers().get("x-roll-cut").cloned());
+            let csv = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+            let lines: Vec<&str> = csv.lines().collect();
+            assert!(st == StatusCode::OK && cut.is_none() && lines.len() == 50_002 && lines[0] == "\"i\",\"p\"" && lines[50_001].starts_with("# roll: cut at 50000 rows"), "{st} {:?} {:?}", lines.len(), lines.last());
         }
         "mongodb" => {
             let (st, q) = data("query", Some(json!({ "query": r#"{"find": "t", "projection": {"_id": 0}}"# }))).await;

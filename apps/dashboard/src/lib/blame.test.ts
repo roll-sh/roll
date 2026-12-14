@@ -11,6 +11,7 @@ const range = (start: number, end: number, changeset: string, time = 100): Blame
   time,
   message: `msg ${changeset}`,
   before: null,
+  before_path: null,
 });
 
 describe("blame rows", () => {
