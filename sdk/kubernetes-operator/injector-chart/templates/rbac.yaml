@@ -7,7 +7,7 @@ metadata:
 {{- if not .Values.certManager.enabled }}
 ---
 # The injector writes its CA into its own MutatingWebhookConfiguration, and nothing else: no pods,
-# no Secrets, no service accounts.
+# no Secrets, no service accounts. policy.yaml keeps its patch to the caBundle.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

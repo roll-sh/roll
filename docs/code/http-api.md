@@ -286,7 +286,9 @@ GET /landings?after=&limit=&latest= → {events: [/* a `landed` event's data */ 
      newest place (400 with `after`). MCP Events' `code.landed` reads it.
 GET /tree/{rev}/{*path} → {rev, changeset, path,
       entries: [{name, path, kind: "file" | "dir" | "symlink" | "submodule", mode /* "100644" */, size: number | null,
-                 last_change: null | {changeset, message, time}}]}
+                 last_change: null | {changeset, message, time}}],
+      last_change_limit: null | "entries" /* a folder of more than 200: none looked up */ | "history" /* some
+      changed before the newest 5,000 changesets the scan reads: theirs are null */}
 GET /paths/{rev} → {changeset, paths: string[] /* every file path, for the file finder */, truncated: bool /* capped at 50k */}
 GET /blob/{rev}/{*path} → raw bytes (Content-Type sniffed; X-Roll-Changeset header). `HEAD` answers the same headers
     without reading the file (Content-Length its size, Content-Type by its name): the dashboard asks before it downloads
@@ -299,9 +301,10 @@ GET /readme/{rev}?path= → {path, html /* rendered GitHub-flavoured markdown, s
 GET /log?rev=&path=&limit=&cursor= → {items: ChangesetSummary[], cursor: string | null}
 GET /blame/{rev}/{*path} → {rev /* as asked */, changeset /* resolved */, path, lines, complete: bool, binary: bool,
       ranges: [{start, end /* 1-based, inclusive */, changeset, git_commit: sha | null, author: {name, email, time},
-                time, message /* first line */, before: id | null}]}
+                time, message /* first line */, before: id | null, before_path: string | null}]}
       first-parent history (`git blame --first-parent`); `before` is the range's changeset's first parent when
-      the file was there (blame it to see the lines before that change; null where the changeset added the file); `complete: false` when the walk stopped early (2,000
+      the file was there or where the changeset moved it from (an exact rename: `before_path` is its name there); null where
+      the changeset added the file; `complete: false` when the walk stopped early (2,000
       changesets touching the file), with the remaining lines given to the oldest changeset reached; binary
       files and files over 1 MiB come back `binary: true` with no ranges; 404 for a missing file or revision.
 GET /changesets/{id} → Changeset
@@ -315,7 +318,9 @@ GET /compare/{base}...{head} → {base, head, merge_base: id | null, merge_base_
       "unrelated"`) or none found within that (`"too_far"`), `merge_base` is null and `files` are
       against base's tree. `behind` counts base's changesets head lacks (null past the walk).
 GET /compare/{base}..{head} → the same, with `files` base's tree against head's (two dots: an interdiff)
-GET /compare/{spec}?format=diff → text/plain: each file's unified diff after a `diff --git a/… b/…` line
+GET /compare/{spec}?format=diff → text/plain: each file's unified diff after a `diff --git a/… b/…` line (a rename's
+      `similarity index 100%`, `rename from`/`rename to`, and `old mode`/`new mode` when it changed); `X-Roll-Files-Total`
+      counts every file, and a compare past its 1,000 ends with `# roll: N more changed files aren't in this diff …`
 
 A read at a revision someone who can't push wrote says so for MCP's lockdown. Such a revision is
 one recorded where it came in (`outside_changesets`): every commit a fork's pull request brought
@@ -329,7 +334,9 @@ and `changesets` that aren't on the default branch; `/blob` and `?format=diff` a
 ChangesetSummary = {id, git_commit: sha | null, generation, parents: string[],
                     author: {name, email, time}, message, files_changed}
 Changeset = ChangesetSummary & {committer: {name, email, time}, files: FileDiff[]}
-FileDiff = {path, old_path: string | null, change: "added" | "modified" | "deleted",
+FileDiff = {path, old_path: string | null /* a renamed file's old name */, change: "added" | "modified" | "deleted" | "renamed" /* the
+            same bytes under a new name (git's exact rename: the same kind of file, the same name first, never an
+      empty one): one entry, patch "" */,
             mode: string | null, old_mode: string | null, binary: bool,
             additions, deletions, patch: string | null /* unified diff */}
 ```
@@ -1651,9 +1658,12 @@ Comment = {id /* cmt_… */, subject: {kind: "change" | "work", id, repo /* "own
            author: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
            body /* "" once deleted */, tracking /* a bot's tracking comment: one a session */,
            acks: {bot, handle, session, turn, at}[] /* the bots this comment started, with the session and turn it started */,
-           created_at, edited_at: number | null}
+           created_at, edited_at: number | null,
+           outside /* reads, a post's answer and `comment` events: its author couldn't push to the repo when they wrote it (kept with it) or can't
+                      now (a person or a bot without write, or gone); MCP's lockdown withholds its body */}
 
-GET    /v1/code/changes/{id}/comments → Comment[]     reader; oldest first, at most 1,000; deleted ones left out
+GET    /v1/code/changes/{id}/comments?after=&limit= → Comment[]     reader; oldest first, at most `limit` (1 to 1,000, the
+       default); `after` a comment's id, the last of the page before (400 one that isn't the subject's); deleted ones left out
 POST   /v1/code/changes/{id}/comments {body, key?} → 201 Comment
        reader, signed in; a bot. 413 `too_large` (64 KiB). The same `key` from the same author → 200 and that comment.
        429 `too_many_comments`: an author's 11th on the subject within a minute (tracking comments don't count).

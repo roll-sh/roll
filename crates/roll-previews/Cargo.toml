@@ -11,6 +11,7 @@ roll-crypto.workspace = true
 image.workspace = true
 aho-corasick.workspace = true
 anyhow.workspace = true
+apps-build.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 axum = { workspace = true, features = ["ws"] }

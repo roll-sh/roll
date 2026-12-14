@@ -1995,26 +1995,97 @@ A file showed every row it had (up to 50,000), and each selection step went over
   (`#L15000`), Go to line, End and the arrows reach lines far down; scrolling and focus wait for
   the line's block.
 
+## A folder says why a last change is missing; Go to line has a button (#2694)
+
+- A folder of more than 200 entries showed no last changes, and entries changed before the
+  newest 5,000 changesets showed none, both without a word. The tree answer says which
+  (`last_change_limit`: `entries` or `history`), and a line under the listing says it.
+- Go to line has a button in the file's toolbar (`#`, "Go to line (l)"): a phone has no `l`.
+
+## A move is a move (#2697)
+
+A file moved (or renamed) showed in every diff as one deleted and one added, its whole content
+twice, and blame's way back stopped at the new name.
+
+- A deleted file and an added one holding the same bytes are one `renamed` entry (git's exact
+  rename): `old → new`, an R, "Moved without changes", no content. `?format=diff` writes git's
+  `rename from`/`rename to`. Empty files aren't paired (a repo has many alike), and pairing happens
+  before a compare's file cap, so a pair isn't split by it.
+- Blame's "Blame before" follows a move: `before_path` names the file at the changeset before.
+
+## A file's Raw and Download work when read with a token (#2699)
+
+A private repo read with a token (not a session) couldn't follow a file's Raw or Download: a plain
+link carries a cookie, never a token.
+
+- Both are `DownloadLink`s now: a public repo and a session keep the plain link (Raw still opens
+  in the browser), a token reader's is fetched with the token and saved. Raw is saved too, never
+  shown from memory: a `blob:` page is the dashboard's own origin, where a hostile repo's HTML or
+  SVG would run (the API serves raw files sandboxed for that). A picture already fell back to
+  reading with the viewer's credentials.
+- The repo page is at its budget (590 of 590 KiB): the next weight on it needs room made first.
+
+## The nineteenth review's fixes (#2702)
+
+The nineteenth review (of #2680-#2697) found `Store::meet` correct, and these around it:
+
+- A change over 1,000 files was cut without a word, on its page and in the text diff review apps
+  read. The change page says how many more there are, and the text diff ends with a line saying it
+  (and `X-Roll-Files-Total`).
+- Compare gave up past 5,000 of head's own changesets (reviews' limit), so a release branch against
+  a main far ahead read as too far apart, its cherry-picks as removals: only the walk's total bounds
+  a compare now. Reviews, the push scan and the secrets check skip the walk when one side is on the
+  other's first-parent line (the skip pointers say so at once).
+- A compare past the walk said its changeset list was whole when it wasn't.
+- Renames pair as git does: the same kind of file only (a symlink never pairs with a file), the same
+  name first when several deleted files hold those bytes; the text diff has git's `similarity index`
+  and mode lines; `roll code` prints an R. Blame looks for a move only in a changeset of at most
+  1,000 files.
+- End or Home on a long file scroll to the line as they focus it; the window forgets heights it
+  measured with wrap or the blame gutter when those change; blame follows the address on Back.
+
+## A long file has a find of its own (#2705)
+
+A file windowed past 2,000 lines hid what wasn't drawn from the browser's find.
+
+- ⌘F on such a file opens the diff's find (`FindBar`, `findInText` over the file's text): every
+  match counted, rows not drawn included; stepping draws the match's block and brings it to the
+  middle; matches are painted with the CSS Custom Highlight API, so no row draws again for them.
+  Shorter files keep the browser's own find.
+
+## Merge bases remembered; "Changes since" by version (#2708)
+
+- Where two changesets' histories meet is remembered (an LRU of 4,096, keyed by the repo and the
+  two ids, which never change): review status, the push scan and the secrets check asked again on
+  every read of a change, walking each time.
+- A release's "Changes since" is the previous version where the tags are versions (`v1.2.4` cut
+  after `v2.0.0` is since `v1.2.3`; a release candidate before its release), else the release made
+  before, as it was.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
+1. **The nineteenth review's rest** (#2680-#2697), most harmful first:
+   - A file windowed past 2,000 lines can't be selected whole (⌘A copies what's drawn): Copy is
+     the way, and says so nowhere.
+   - "Unrelated" histories on a repo past 200,000 changesets read as too far apart, and a first
+     merge base for a change off main's line still walks on the async runtime (cached since).
+   - Compare finds the head branch's change among the newest 200 open ones: ask by branch.
+   - A selection as long as the file keeps every one of its blocks drawn; the window's row height
+     is a guess (22 px) rather than a measured row; a long file's server page holds its first 128
+     lines only.
+   - Renames with edits (under 100% similar) still read as a delete and an add.
+2. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
    harmful first:
-   - Blame's way back ends at a rename (`before` is null where the file had another name) and leads
-     to a "binary" page when the older file was.
-   - Go to line has no button (touch, discoverability).
+   - Blame's way back leads to a "binary" page when the older file was.
    - Compare: the list is first-parent only (a merge of 40 reads as one); the branches page has no ahead and behind (a
      walk per branch: wants a cached count).
-2. **The seventeenth review's rest**, most harmful first:
-   - A folder past 200 entries leaves its last-change column blank without saying so.
-   - A long file (windowed past 2,000 lines) can't be searched with the browser's find past what's
-     drawn: a find of its own, as the diff has.
-   - Raw and Download are plain links: a private repo read with a token can't follow them.
+3. **The seventeenth review's rest**, most harmful first:
    - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
-   - No definitions or references (the index has them; no route shows them), CODEOWNERS isn't
-     shown on a file, and renames show as a delete and an add.
-3. **The twelfth review's rest**, most harmful first:
+   - No definitions or references (the index has them; no route shows them), and CODEOWNERS isn't
+     shown on a file.
+4. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and

@@ -19,6 +19,10 @@
 //!   start, and the server's process never sees it.
 //! - **Bounded.** A request body is at most 8 MiB, a line from the child at most 16 MiB; a request
 //!   waits five minutes for its answer at most.
+//! - **It says what the build installed.** A package's build writes what it installed (its
+//!   lockfile, and which packages have provenance) to `/opt/roll/packages.json`. The bridge reads
+//!   it once, before the server starts, and answers it on `GET /roll/packages` (the same bearer),
+//!   so the gateway keeps that lockfile for the next build (docs/mcp.md, "stdio servers").
 //!
 //! One file, std only: a stdio upstream's image builds it with `rustc` (`apps_build::mcp_stdio`),
 //! so nothing is fetched to make it.
@@ -40,6 +44,9 @@ const DEPTH_MAX: usize = 128;
 /// As `roll_mcp_bridge::TOKEN_VAR` and `TOKEN_MIN` (this file is built alone, without the crate).
 const TOKEN_VAR: &str = "ROLL_BRIDGE_TOKEN";
 const TOKEN_MIN: usize = 32;
+/// As `roll_mcp_bridge::PACKAGES_FILE` and `PACKAGES_PATH`.
+const PACKAGES_FILE: &str = "/opt/roll/packages.json";
+const PACKAGES_PATH: &str = "/roll/packages";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -59,7 +66,9 @@ fn main() {
         }
     };
     let port: u16 = std::env::var("PORT").ok().and_then(|p| p.trim().parse().ok()).unwrap_or(8080);
-    let bridge = match Bridge::start(cmd, token, || {
+    // Read before the server's process starts: nothing of the server's has run yet.
+    let packages = read_packages(std::path::Path::new(PACKAGES_FILE));
+    let bridge = match Bridge::start(cmd, token, packages, || {
         eprintln!("roll-mcp-bridge: the server's output ended (it exited): stopping");
         std::process::exit(1);
     }) {
@@ -103,16 +112,25 @@ struct Bridge {
     /// The child was told `notifications/initialized`.
     told: AtomicBool,
     sessions: Mutex<HashSet<String>>,
+    /// What the build installed ([`PACKAGES_FILE`]), as it was before the server started.
+    packages: Option<String>,
+}
+
+/// The build's record of what it installed: a JSON object of at most [`BODY_MAX`] bytes, or none.
+fn read_packages(path: &std::path::Path) -> Option<String> {
+    let mut text = String::new();
+    std::fs::File::open(path).ok()?.take(BODY_MAX as u64 + 1).read_to_string(&mut text).ok()?;
+    (text.len() <= BODY_MAX && matches!(Json::parse(text.trim()), Some(Json::Obj(_)))).then_some(text)
 }
 
 impl Bridge {
     /// Start `cmd` (its first word the program, never through a shell) with this process's
     /// environment but the bridge's token, and read what it writes. `ended` runs when its output
     /// ends.
-    fn start(cmd: &[String], token: String, ended: impl FnOnce() + Send + 'static) -> std::io::Result<Arc<Bridge>> {
+    fn start(cmd: &[String], token: String, packages: Option<String>, ended: impl FnOnce() + Send + 'static) -> std::io::Result<Arc<Bridge>> {
         let mut child = Command::new(&cmd[0]).args(&cmd[1..]).env_remove(TOKEN_VAR).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
         let (stdin, stdout) = (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"));
-        let bridge = Arc::new(Bridge { token, stdin: Mutex::new(stdin), pending: Mutex::new(HashMap::new()), next: AtomicU64::new(1), init: Mutex::new(None), told: AtomicBool::new(false), sessions: Mutex::new(HashSet::new()) });
+        let bridge = Arc::new(Bridge { token, stdin: Mutex::new(stdin), pending: Mutex::new(HashMap::new()), next: AtomicU64::new(1), init: Mutex::new(None), told: AtomicBool::new(false), sessions: Mutex::new(HashSet::new()), packages });
         let reader = bridge.clone();
         std::thread::spawn(move || {
             let mut out = BufReader::new(stdout);
@@ -332,6 +350,13 @@ fn same(given: &[u8], expected: &[u8]) -> bool {
 fn route(bridge: &Bridge, req: Asked) -> Answer {
     if !req.bearer.as_deref().is_some_and(|b| same(b.as_bytes(), bridge.token.as_bytes())) {
         return Answer::error(401, "only roll's gateway calls this server");
+    }
+    if req.path.split('?').next() == Some(PACKAGES_PATH) {
+        return match (req.method.as_str(), &bridge.packages) {
+            ("GET", Some(p)) => Answer::json(200, p.clone()),
+            ("GET", None) => Answer::error(404, "this image's build recorded no packages"),
+            _ => Answer::json(405, String::new()),
+        };
     }
     if req.path.split('?').next() != Some("/mcp") {
         return Answer::error(404, "this is an MCP server: POST /mcp");
@@ -819,7 +844,7 @@ for line in sys.stdin:
             std::env::set_var(TOKEN_VAR, BEARER);
         }
         let cmd = ["python3".to_string(), "-u".into(), dir.join("server.py").to_string_lossy().into_owned()];
-        let bridge = Bridge::start(&cmd, BEARER.to_string(), || {}).unwrap();
+        let bridge = Bridge::start(&cmd, BEARER.to_string(), Some("{\"manager\":\"npm\"}".into()), || {}).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || serve(listener, bridge));
@@ -850,6 +875,16 @@ for line in sys.stdin:
         assert!(call(&a, "15", "bridge-token").2.contains("\"unset\""));
         assert_eq!(call("nobody", "14", "inits").0, 404);
         assert_eq!(post(addr, Some(&a), "[1]").0, 400);
+        // What the build installed, to roll's gateway alone.
+        let get = |bearer: &str| {
+            let mut c = TcpStream::connect(addr).unwrap();
+            write!(c, "GET {PACKAGES_PATH} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {bearer}\r\n\r\n").unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).unwrap();
+            out
+        };
+        assert!(get(BEARER).starts_with("HTTP/1.1 200") && get(BEARER).ends_with("{\"manager\":\"npm\"}"));
+        assert!(get("nobody").starts_with("HTTP/1.1 401"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

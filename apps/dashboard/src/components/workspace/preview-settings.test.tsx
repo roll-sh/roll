@@ -7,7 +7,7 @@ import { PreviewSettingsDialog } from "./preview-settings";
 vi.mock("@/lib/previews-api", async (orig) => {
   const real = await orig<typeof import("@/lib/previews-api")>();
   const never = () => new Promise<never>(() => {});
-  return { ...real, previewsApi: { ...real.previewsApi, putSettings: vi.fn(), bypass: vi.fn(never), hooks: vi.fn(never), maskSuggestions: vi.fn(never), flows: vi.fn(never), subsetEstimate: vi.fn(never) } };
+  return { ...real, previewsApi: { ...real.previewsApi, putSettings: vi.fn(), bypass: vi.fn(never), hooks: vi.fn(never), maskSuggestions: vi.fn(never), suggest: vi.fn(never), flows: vi.fn(never), subsetEstimate: vi.fn(never) } };
 });
 
 const settings = {

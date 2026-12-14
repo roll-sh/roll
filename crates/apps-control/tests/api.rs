@@ -3325,12 +3325,33 @@ async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() 
     let (st, link) = make_link(json!({})).await;
     assert_eq!(st, StatusCode::CREATED, "{link}");
     let path = link["path"].as_str().unwrap().to_string();
-    assert!(path.contains("/rlk_") && (link["expires_at"].as_i64().unwrap() - link["created_at"].as_i64().unwrap()) == 7 * 86_400_000, "{link}");
+    assert!(path.contains("/rlk_") && (link["expires_at"].as_i64().unwrap() - link["created_at"].as_i64().unwrap()) == 7 * 86_400_000 && link["max_age"] == 300, "{link}");
     *w.fake.exec_answers.lock() = answer();
-    let (st, rows) = call(&w.api, "GET", &path, None).await;
+    let read = |p: String| {
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(Request::builder().uri(p).body(Body::empty()).unwrap()).await.unwrap();
+            let (st, h) = (resp.status(), resp.headers().clone());
+            (st, h, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let runs = || w.fake.commands_env.lock().len();
+    let before = runs();
+    let (st, h, rows) = read(path.clone()).await;
     assert_eq!((st, &rows["rows"][1]), (StatusCode::OK, &json!(["a@b.c", "say \"hi\", then go", "7"])), "{rows}");
+    assert!(h["age"] == "0" && h["x-roll-result-at"].to_str().unwrap().parse::<i64>().is_ok(), "{h:?}");
+    // Read again within its max_age: its kept result, nothing run (Dataclips' cached results).
+    let (st, h2, again) = read(format!("{path}?format=csv")).await;
+    assert_eq!((st, runs(), h2.get("x-roll-result-at")), (StatusCode::OK, before + 1, h.get("x-roll-result-at")), "{again}");
+    // Its query's edit drops it; the next run within the floor is a 429 saying when to come back.
+    let (st, _) = call(&w.api, "PATCH", &format!("{base}/queries/{sq}"), Some(json!({ "query": format!("{text} AND 1 = 1") }))).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, h, _) = read(path.clone()).await;
+    assert_eq!((st, h.get("retry-after").map(|v| v.to_str().unwrap().to_string()), runs()), (StatusCode::TOO_MANY_REQUESTS, Some("2".into()), before + 1));
+    tokio::time::sleep(apps_control::template_saved::FLOOR).await;
+    assert_eq!((read(path.clone()).await.0, runs()), (StatusCode::OK, before + 2), "run again");
     let ran = w.fake.commands_env.lock().len();
-    for other in ["?query=DROP%20TABLE%20users", "?saved=sq_other", "?limit=1&format=csv"] {
+    for other in ["?query=DROP%20TABLE%20users", "?saved=sq_other", "?limit=1&format=csv", "?refresh=1"] {
         assert_eq!(call(&w.api, "GET", &format!("{path}{other}"), None).await.0, StatusCode::BAD_REQUEST, "{other}");
     }
     let forged = format!("{}{}", &path[..path.len() - 1], if path.ends_with('a') { 'b' } else { 'a' });
@@ -3345,7 +3366,8 @@ async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() 
     assert_eq!(w.fake.commands_env.lock().len(), ran, "nothing else ran");
     let (_, act) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/activity"), None).await;
     let queried: Vec<&Value> = act.as_array().unwrap().iter().filter(|e| e["kind"] == "audit.template.queried").collect();
-    assert!(queried.len() == 2 && queried.iter().all(|e| e["data"]["saved"] == sq.as_str()) && queried[0]["data"]["link"] == link["id"], "audited by its id and the link's: {act}");
+    assert!(queried.len() == 4 && queried.iter().all(|e| e["data"]["saved"] == sq.as_str()) && queried[0]["data"]["link"] == link["id"], "audited by its id and the link's: {act}");
+    assert_eq!(queried.iter().filter(|e| e["data"]["kept"] == true).count(), 1, "a kept result's read too: {act}");
     assert!(!act.to_string().contains("hunter2"), "{act}");
     // Revoked, or expired, it reads nothing; deleting the query takes its links with it.
     let lid = link["id"].as_str().unwrap();

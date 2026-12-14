@@ -241,7 +241,9 @@ for it, and it goes with toolsets (`?toolsets=postgres&readonly=1`).
 `/v1/mcp?metadata=1` (or `X-MCP-Metadata: true`) is read-only and leaves out every tool whose answer
 is what customers stored or what their code and visitors wrote (`roll_mcp::tools::DATA`, and roll
 code's `CODE_DATA`): rows, values, objects, documents, messages and payloads, run outputs, logs and
-error samples, pages, mail and pictures of pages, visitors and what they sent or searched, source.
+error samples, pages, mail and pictures of pages, visitors and what they sent or searched, source,
+and bots' transcripts (`code_bot_session`, `code_bot_chat`, `code_teammate_replies`: what a bot's
+turns read and wrote).
 What's left is plans, schemas, metrics, usage, slow queries and settings, as PlanetScale's
 insights-only server offers: an agent tunes and explains without seeing a customer's data. A call
 to a data tool is an error result that says so, the instructions tell the model, and resources and
@@ -585,7 +587,8 @@ How it works:
     (`every_tool_says_whether_it_holds_an_outsiders_words`);
   - reviews and review comments whose author can't push: from GitHub by the same
     association, and from roll's own API when the caller may comment but not write (a public
-    repo's reader);
+    repo's reader); and so a change's or an issue's conversation (`list_comments`): a comment
+    whose author couldn't push when they wrote it (kept with it) or can't now;
   - roll previews' fork previews (`!trusted`): the preview, its error groups, traces and spans,
     route times and logs, and its pages as `previews_fetch` and `previews_try` read them (the
     body, text, console errors and headers), and its pictures (`previews_screenshot`,
@@ -649,7 +652,9 @@ and records that carry visitors', the app's or authors' text, `tools::OTHERS_TEX
 paths and names of `apps_vitals`, `apps_route_stats`, `apps_traces`, `apps_app_metrics` and
 `apps_profiles`, and the commit subjects of `apps_list_deploys`, `apps_service_deploys`,
 `apps_get_deploy` and `apps_wait_deploy`, still listed on a metadata-only connection, which needs
-the figures and the deploy list) comes back like this
+the figures and the deploy list; and roll code's bot transcripts, `tools::CODE_TRANSCRIPTS`, whose
+turns read code and logs and pages anyone wrote, while `code_ask_bot` and `code_chat_bot` write)
+comes back like this
 (as Supabase's `execute_sql` does since supabase/mcp #339):
 
 ```text
@@ -700,10 +705,11 @@ data out. Each source expires as the mark does, and the write that sets the mark
 into the list in the same transaction (on the whole family).
 - `untrusted`, set by an answer (not a refusal) that holds text from outside roll:
   - customer data (`tools::answers_data`: rows, objects, documents, messages, logs; [Customer data
-    is data](#customer-data-is-data)): anyone may have written a row. This one is set on a
-    lockdown connection too, which doesn't withhold rows;
+    is data](#customer-data-is-data)), and roll code's bot transcripts (`tools::CODE_TRANSCRIPTS`):
+    anyone may have written a row, or what a bot's turn read. This one is set on a lockdown
+    connection too, which doesn't withhold rows;
   - a record marked `"outside": true` anywhere in it (roll's lockdown list above: a stranger's
-    work item, a fork's change, preview or mail, a guest's note);
+    work item or comment, a fork's change, preview or mail, a guest's note);
   - a field a tool names as anyone's to write (`Tool::outside`: a site's form submissions, search
     analytics' queries, a chat profile's answer);
   - anything an upstream MCP server answered through the [gateway](#gateway): a tool's answer, a
@@ -714,7 +720,7 @@ into the list in the same transaction (on the whole family).
 - `private`, set by an answer that reads data that isn't public:
   - a tool that reads a product's data (`tools::answers_data`: Postgres query results, storage
     objects, search hits and documents, secrets' values, queue and stream messages, logs, roll
-    code's files and diffs, …);
+    code's files, diffs and bot transcripts (`CODE_DATA`), …);
   - a tool whose route can `reveal`;
   - any answer of an upstream roll signs in to (the operator's credential, or each person's own
     sign-in): a tool's, whatever it was pinned as (a server that leaves out `readOnlyHint` has its
@@ -1123,12 +1129,10 @@ What was decided, and why (2026-12-02):
    tag, `latest` or a range (400). The Dockerfile is roll's (`apps_build::mcp_stdio`), never the
    operator's: its base images are pinned by digest and pass every build's checks (`check_base`,
    `check_fetches`: no `ADD <url>`); a package is installed in a `RUN` step through the build's
-   egress proxy and run offline (`npx --offline`, `UV_OFFLINE`), so a running server fetches no
-   code (checked on ai-server with real Docker and `--network none`: an npm and a PyPI server
-   answered `initialize` and `tools/list` through the bridge). Only the named package's version is
-   pinned: its dependencies resolve when the image is built, within the ranges it declares. A
-   deployment is immutable after that, so what was reviewed keeps running until the upstream's
-   command changes and the image is built again (when a dependency may have moved). An image
+   egress proxy and run offline (`npx --offline`; a PyPI package from a venv of its own), so a
+   running server fetches no code (checked on ai-server with real Docker and `--network none`:
+   an npm and a PyPI server answered `initialize` and `tools/list` through the bridge, with
+   `uvx` then). Its dependencies are frozen by its first build's lockfile (decision 10). An image
    pinned by digest pins everything. npm's install scripts never run (`--ignore-scripts`, and
    `npm_config_ignore_scripts` for `npx`): MCP servers published to npm need none, and a
    dependency's would run code nobody reviewed. Arguments are at most 32 of 1 KiB,
@@ -1187,13 +1191,63 @@ What was decided, and why (2026-12-02):
    server gets the upstream's credential and the bridge's bearer, and its pins hash definitions,
    so code with the same tools and other behaviour would pass them. Docker's MCP Gateway
    verifies an image's signature each time it starts a server, and this is roll's equivalent.
+10. **A package's dependencies are frozen, and npm's signatures checked** (2026-12-10, gap review
+    11; Docker's catalogue ships provenance and signed SBOMs). Pinning only the named version left
+    every transitive dependency to resolve again at each build, so one could change under a
+    reviewed server. Now (`apps_build::mcp_stdio`, `gateway/stdio.rs`):
+    - **The first build keeps its lockfile.** It resolves the package (npm's `npm install`
+      writing `package-lock.json`; uv's `uv pip compile --generate-hashes`) and writes what it
+      installed to `/opt/roll/packages.json` in the image: the lockfile whole, and which packages
+      have provenance. The bridge reads that file once, before the server's process starts, and
+      answers it on `GET /roll/packages` with the gateway's bearer. Once the deployment is live,
+      the gateway reads it, parses the lockfile itself (the record's word names no package), and
+      keeps the lockfile beside the upstream (`stdio_lock`, never answered: it's not a secret,
+      but it's large). Why the bridge: no builder hands a file out of an image (CodeBuild
+      neither), a build's log can come from its cache with nothing printed, and the bridge is
+      roll's code that runs before any of the server's.
+    - **Later builds install exactly it** (`npm ci`; `uv pip sync --require-hashes`, then the
+      package's own command from that venv, which is what `uvx <name>` ran). A change of
+      arguments or hosts is such a build. Resolving again takes `refresh: true` in the `PATCH …
+      {stdio}` (it isn't kept), a new package or version (the lockfile was another's), or a
+      lockfile that couldn't be kept. A fresh resolve carries the deploy's key in its step, so a
+      builder's cache never answers it with an earlier resolution.
+    - **What it installed is reviewed.** The upstream's `stdio.packages` is `{deployment,
+      digest, installed: [{name, version, provenance}], missing_signatures, changes}`; `changes`
+      is `{added, removed, changed}` against what the deployment before it installed (`error`
+      instead of `digest` when the record couldn't be read). Each tool the gateway lists from a
+      stdio server is marked with that digest (`_meta["roll/packages"]`, never offered to an
+      agent), and a tool's pin hashes it (`roll_access::upstreams::PACKAGES_META`). So a
+      deployment that installed anything else holds every tool as `changed` until it's reviewed
+      again: the same pins, alerts and review as a changed definition, not a second hold. A
+      lockfile installed again installs the same packages, so nothing is held. A version bump
+      resolves again, so it's held too: its code changed.
+    - **npm builds check signatures.** `npm audit signatures --json --include-attestations`
+      runs after the install, and roll's script stops the build on any invalid registry
+      signature or attestation. A missing signature is only counted (`missing_signatures`), and
+      an audit that couldn't run stops the build too (it couldn't say none were invalid). npm
+      itself exits 1 on a missing signature, so roll reads its answer rather than its exit code.
+      It reads npm's signing keys and sigstore's trusted root through sigstore's TUF repository,
+      as npm always does (the build's egress proxy reaches public hosts on 443). Decided
+      2026-12-12: that's the one host a build reaches beyond the registries, and it's allowed:
+      the check can't verify a signature without that root, the host is npm's own fixed choice
+      rather than anything the package names, and what it answers is itself signed.
+    - **Provenance is shown, not required.** Most MCP packages have none. npm's comes from the
+      same audit (a verified attestation with a provenance predicate; unknown, `null`, from an
+      npm without `--include-attestations`). PyPI's is a file's PEP 740 `provenance` in the
+      simple index's JSON, the same index uv reads; one that can't be read is `null`.
+
+    Upstreams registered before this have no lockfile: their next build resolves again and keeps
+    one. Their deployments answer 404 for the record, and their tools aren't marked, so they stay
+    as reviewed.
 
 And after it's registered:
 
 - **Changing what runs.** `PATCH /v1/mcp/upstreams/{id} {stdio}` (whole, with the `env` it was
   registered with) sets its hosts and deploys it again: a new version of the package, other
-  arguments. A tool whose definition then changes is held until it's reviewed again, as any
-  upstream's is. This is the only way to change what runs (decision 9).
+  arguments, or `refresh: true` to resolve its dependencies again (decision 10). A tool whose
+  definition then changes is held until it's reviewed again, as any upstream's is, and so is
+  every tool when what it installed changed. This is the only way to change what runs
+  (decision 9).
 - **Removing it** (`DELETE`) removes its service first: if roll apps can't, nothing is removed, so
   no server is left running with its credential.
 - **Who may.** As any upstream in a project: its admins register, change and remove it, and its
@@ -1217,10 +1271,12 @@ And after it's registered:
 
 Its tests: `crates/roll-mcp/tests/gateway.rs` (`a_stdio_server_runs_on_apps_in_its_project`,
 `a_stdio_server_is_pinned_shared_and_in_a_project`,
-`a_stdio_servers_service_changes_only_through_the_gateway`) against roll apps in process with its fake
-runtime, whose instance of an image built with the bridge answers MCP; the bridge's own in
-`crates/roll-mcp-bridge` against a tiny stdio server in Python; the Dockerfile's in
-`apps-build/src/mcp_stdio.rs`.
+`a_stdio_servers_service_changes_only_through_the_gateway`,
+`a_stdio_servers_dependencies_are_frozen_until_a_refresh`) against roll apps in process with its fake
+runtime, whose instance of an image built with the bridge answers MCP and what its build
+installed; the bridge's own in `crates/roll-mcp-bridge` against a tiny stdio server in Python; the
+Dockerfile's, the lockfiles' and roll's npm script's (on recorded `npm audit signatures` answers)
+in `apps-build/src/mcp_stdio.rs`.
 
 ### Pinned definitions
 
@@ -1229,7 +1285,8 @@ someone looked can steer an agent (a "rug pull"). roll offers only what was revi
 
 - A review stores each tool's definition whole and a hash of what a model or a client is shown or
   acts on: its `name`, `title`, `description`, `inputSchema`, `outputSchema` and `annotations`
-  (SHA-256, each object's keys in order, so the upstream's own ordering doesn't matter).
+  (SHA-256, each object's keys in order, so the upstream's own ordering doesn't matter), and for
+  a [stdio server](#stdio-servers) the digest of what its deployment installed (decision 10).
 - `tools/list` shows the pinned copy, never what the upstream lists now. Its annotations are the
   ones its action gives it (the pinned one, or the stricter one the operator
   [holds it at](#curating)), so a client's read-only mode and roll's gate agree.
@@ -3874,6 +3931,7 @@ previews and packages are listed once those products are on.
 | `secrets_list_atlas_projects` | A project's MongoDB Atlas projects: group id, client id, managed users, roles (never the client secret; adding one is admin). | `GET /v1/secrets/projects/{project}/atlas-projects` |
 | `secrets_list_gateways` | A project's gateways into private networks with each link's status (online, node, version, allow-list, last seen; never a token; making one is admin). | `GET /v1/secrets/projects/{project}/gateways` |
 | `secrets_ca_acme` | A CA's ACME server: directory, pre-authorization, challenges, external account bindings (never an HMAC key; making one is admin). | `GET /v1/secrets/projects/{project}/cas/{id}/acme` |
+| `secrets_ca_est` | A CA's EST server (RFC 7030): base URLs, enrolment bindings with their uses (never a password; making one is admin). | `GET /v1/secrets/projects/{project}/cas/{id}/est` |
 | `secrets_changes` | What changed in an environment (who, when, which keys; never values). | `GET …/environments/{env}/changes` |
 | `secrets_get_change` | One change: what it did to each key (fingerprints, never values). | `GET /v1/secrets/projects/{project}/environments/{env}/changes/{seq}` |
 | `secrets_insights` | Each key's version, last change and read, reads in 30 days, staleness. | `GET /v1/secrets/projects/{project}/environments/{env}/insights` |
@@ -4099,6 +4157,7 @@ previews and packages are listed once those products are on.
 | `previews_routes` | Each route's p50/p95 in a preview against main's preview, the slower ones first (masked). | `GET /v1/previews/{id}/routes` |
 | `previews_get_trace` | One trace's spans, oldest first (masked). | `GET /v1/previews/{id}/traces/{trace}` |
 | `previews_mask_suggestions` | Columns that look like people's data and aren't masked in previews, with the rule each would take. | `GET /v1/previews/projects/{project}/mask-suggestions` |
+| `previews_suggest` | The roll.toml `[preview]` section roll suggests for each of a project's repos without one, detected on its default branch (nothing applied). | `GET /v1/previews/projects/{project}/suggest` |
 | `previews_subset_estimate` | How many rows a subset of a project's Postgres would keep under its rules (or a draft), per table and against the cap and deadline, from statistics alone. | `POST /v1/previews/projects/{project}/subset-estimate` |
 | `previews_metrics` | Each of a preview's services' CPU and memory now. | `GET /v1/previews/{id}/metrics` |
 | `previews_logs` | A preview's deploy and service logs. | `GET /v1/previews/{id}/logs` |

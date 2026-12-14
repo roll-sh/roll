@@ -1,0 +1,57 @@
+{{- if not .Values.certManager.enabled }}
+{{- $name := include "roll-secrets-injector.name" . }}
+# RBAC can't limit a patch to one field, so this does: the injector's own updates of its
+# MutatingWebhookConfiguration may change webhooks[*].clientConfig.caBundle and nothing else (not
+# a selector, a rule, the Service it calls, a webhook added or removed, or the object's labels,
+# annotations, owners or finalizers). Anyone else's updates (yours, Helm's) aren't matched.
+# Fields are compared one by one, so one a later Kubernetes adds to a webhook isn't compared.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}-cabundle-only
+  labels: {{- include "roll-secrets-injector.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [admissionregistration.k8s.io]
+        apiVersions: ["*"]
+        operations: [UPDATE]
+        resources: [mutatingwebhookconfigurations]
+        resourceNames: [{{ $name }}]
+  matchConditions:
+    - name: the-injector
+      expression: request.userInfo.username == "system:serviceaccount:{{ .Release.Namespace }}:{{ .Values.serviceAccount.name }}"
+  validations:
+    - expression: object.webhooks.map(w, w.name) == oldObject.webhooks.map(w, w.name)
+      message: the injector may not add, remove, rename or reorder webhooks
+    - expression: >-
+        object.webhooks.map(w, w.clientConfig.?url) == oldObject.webhooks.map(w, w.clientConfig.?url) &&
+        object.webhooks.map(w, w.clientConfig.?service) == oldObject.webhooks.map(w, w.clientConfig.?service) &&
+        object.webhooks.map(w, w.?rules) == oldObject.webhooks.map(w, w.?rules) &&
+        object.webhooks.map(w, w.?failurePolicy) == oldObject.webhooks.map(w, w.?failurePolicy) &&
+        object.webhooks.map(w, w.?matchPolicy) == oldObject.webhooks.map(w, w.?matchPolicy) &&
+        object.webhooks.map(w, w.?namespaceSelector) == oldObject.webhooks.map(w, w.?namespaceSelector) &&
+        object.webhooks.map(w, w.?objectSelector) == oldObject.webhooks.map(w, w.?objectSelector) &&
+        object.webhooks.map(w, w.?sideEffects) == oldObject.webhooks.map(w, w.?sideEffects) &&
+        object.webhooks.map(w, w.?timeoutSeconds) == oldObject.webhooks.map(w, w.?timeoutSeconds) &&
+        object.webhooks.map(w, w.?admissionReviewVersions) == oldObject.webhooks.map(w, w.?admissionReviewVersions) &&
+        object.webhooks.map(w, w.?reinvocationPolicy) == oldObject.webhooks.map(w, w.?reinvocationPolicy) &&
+        object.webhooks.map(w, w.?matchConditions) == oldObject.webhooks.map(w, w.?matchConditions)
+      message: the injector may change only webhooks[*].clientConfig.caBundle
+    - expression: >-
+        object.metadata.?labels == oldObject.metadata.?labels &&
+        object.metadata.?annotations == oldObject.metadata.?annotations &&
+        object.metadata.?ownerReferences == oldObject.metadata.?ownerReferences &&
+        object.metadata.?finalizers == oldObject.metadata.?finalizers
+      message: the injector may not change the configuration's labels, annotations, owners or finalizers
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}-cabundle-only
+  labels: {{- include "roll-secrets-injector.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $name }}-cabundle-only
+  validationActions: [Deny]
+{{- end }}

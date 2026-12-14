@@ -257,6 +257,17 @@ async fn land_merge_and_conflict() {
     assert_eq!(trees["changesets"].as_array().unwrap().len(), 1);
     let back = a.ok("GET", &format!("{p}/compare/release...{base}"), None).await;
     assert_eq!((back["merge_base"].as_str(), back["files"].as_array().unwrap().len()), (Some(base.as_str()), 0));
+
+    // A move is one renamed file (the same bytes under a new name), in the JSON and the patch text,
+    // and blame's way back follows it to the old name.
+    let moved = a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "move", "files": { "a.txt": { "delete": true }, "docs/a.txt": { "content": "a\n" } } }))).await;
+    let cs = a.ok("GET", &format!("{p}/changesets/{}", moved["changeset"].as_str().unwrap()), None).await;
+    assert_eq!(cs["files"], json!([{ "path": "docs/a.txt", "old_path": "a.txt", "change": "renamed", "mode": "100644", "old_mode": "100644", "binary": false, "additions": 0, "deletions": 0, "patch": "" }]));
+    let (_, text) = a.raw("GET", &format!("{p}/compare/{head_id}...main?format=diff"), None, None).await;
+    assert!(String::from_utf8(text).unwrap().contains("diff --git a/a.txt b/docs/a.txt\nsimilarity index 100%\nrename from a.txt\nrename to docs/a.txt\n"));
+    let b = a.ok("GET", &format!("{p}/blame/main/docs/a.txt"), None).await;
+    assert_eq!((b["ranges"][0]["message"].clone(), b["ranges"][0]["before_path"].clone()), (json!("move"), json!("a.txt")));
+    assert!(b["ranges"][0]["before"].as_str().unwrap().starts_with("cs_"));
 }
 
 #[tokio::test]

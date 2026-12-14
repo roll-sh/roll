@@ -689,12 +689,15 @@ injector](#a-kubernetes-injector) adds to the pods that ask (the steps for each:
   sealed. For clusters roll can reach and the operator can't run in.
 
 **Images.** Each `cli-v*` release publishes three to ghcr.io, for linux/amd64 and linux/arm64,
-tagged with its version (`cli-v0.3.0`: `0.3.0`) and `latest` (not for a prerelease):
+tagged with its version (`cli-v0.3.0`: `0.3.0`) and `latest` (only the release GitHub marks Latest,
+so re-publishing an older one leaves it, and never a prerelease):
 `ghcr.io/roll-sh/roll` (the release's own Linux `roll`, not rebuilt: the sidecar's),
 `ghcr.io/roll-sh/roll-secrets-operator` (the operator and the injector) and
 `ghcr.io/roll-sh/roll-secrets-csi-provider`. `.github/workflows/release-images.yml` builds them once
-the release exists, with build provenance (`gh attestation verify oci://ghcr.io/roll-sh/roll:<version>
---repo roll-sh/roll --signer-workflow roll-sh/roll/.github/workflows/release-images.yml`). The
+the release exists, from the tag's own commit (`refs/tags/<tag>`, checked against GitHub's tag) with
+its actions pinned by commit, its base images by digest and no build cache, with build provenance
+(`gh attestation verify oci://ghcr.io/roll-sh/roll:<version> --repo roll-sh/roll --signer-workflow
+roll-sh/roll/.github/workflows/release-images.yml`). The
 charts and `deploy/` manifests name their own version's images; the `roll` image runs as non-root
 (65532) on a read-only root filesystem, as any user a pod names.
 
@@ -752,8 +755,12 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   beside it. Its startup probe is `exec` (`roll secrets agent --health`: the kubelet's own probes
   come from the node and can't reach the pod's 127.0.0.1), and the agent answers it only after its
   `--prefetch` and, with `write`, once its file is written, so the app's first read is answered from
-  memory. That needs Kubernetes 1.29 or later (native sidecars on by default; nodes' kubelets too):
-  the chart refuses an older cluster (`kubeVersion`), and the injector denies every injection there
+  memory. An agent answering from memory while roll is unreachable is ready too (`degraded`,
+  ["Ready"](#a-local-agent)); one roll refuses isn't. The injector gives it no `--fallback`, so a
+  pod started while roll is unreachable waits for roll. That needs Kubernetes 1.29 or later (native
+  sidecars on by default; nodes' kubelets too), and the chart and `deploy/injector.yaml` need 1.30
+  (the ValidatingAdmissionPolicy under "TLS" below): the chart refuses an older cluster
+  (`kubeVersion`), and the injector denies every injection on one without native sidecars
   with a message saying so (it asks the API server's `/version`), never letting through a pod whose
   sidecar the API server would silently make an ordinary init container that never ends. On an
   older cluster, write the sidecar by hand as an ordinary container.
@@ -779,13 +786,21 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
 - **TLS, as Vault's injector does it.** At start it makes its own CA and a serving certificate for
   its Service, in memory only, and writes the CA into its own `MutatingWebhookConfiguration`'s
   `caBundle`: its RBAC is `get` and `patch` on that one object by name, and nothing else (no pods,
-  Secrets or service accounts), and it changes only the webhooks in it that call its Service. It
+  Secrets or service accounts), and it changes only the webhooks in it that call its Service. RBAC
+  can't limit a patch to one field, so a `ValidatingAdmissionPolicy` (with its binding, in the chart
+  and `deploy/injector.yaml`) refuses any update of that object by the injector's service account
+  that changes anything but `webhooks[*].clientConfig.caBundle`: not a selector, a rule, the Service
+  or URL it calls, a webhook added, removed or renamed, nor the object's labels, annotations, owners
+  or finalizers. A stolen injector token can't widen whose pods are sent where, only change the CA
+  its own Service is checked with.
+  Its fields are compared one by one, so a field a later Kubernetes adds to a webhook isn't
+  compared until the policy names it. Anyone else's updates (an admin's, Helm's) aren't matched. It
   checks again every 30 s, so an upgrade that put an empty `caBundle` back is mended within one. Each
   start's CA replaces the last, so this mode runs one replica; until the CA is written (a few
   seconds after a start), pods that ask are refused and retried. With cert-manager
   (`certManager.enabled`, your issuer or a self-signed one) the certificate is cert-manager's,
-  reloaded when it rotates, its cainjector writes the `caBundle`, the injector needs no RBAC, and
-  it can run more replicas.
+  reloaded when it rotates, its cainjector writes the `caBundle`, the injector needs no RBAC (and
+  the chart ships no policy), and it can run more replicas.
 - **Logs** name pods, namespaces and the reason for a denial, never a value (the injector never
   sees one).
 
@@ -813,8 +828,8 @@ to install. An app moves between it and the Lambda extension unchanged:
 - It listens on **127.0.0.1 only** (`--port`, 2773 by default as the extension's; `0` picks one and
   prints it). There's no flag for another address: values never leave the machine (or the pod).
 - `GET /secrets?env=production&path=/` answers the folder's values as a JSON object, `GET
-  /secrets/{KEY}?env=…&path=…` one value as text, and `GET /health` 200 while the agent's login
-  works (503 otherwise). `env` defaults to the agent's `-e` (or `ROLL_ENV`, or the directory's
+  /secrets/{KEY}?env=…&path=…` one value as text, and `GET /health` whether it's ready (below).
+  `env` defaults to the agent's `-e` (or `ROLL_ENV`, or the directory's
   setup), `path` to its `--path`, else `/`. Errors are `{"error", "code"}`, naming keys and folders,
   never a value: 404 `not_found`, 409 `unresolved` (`/secrets` answers a folder only when every key
   resolves), 403 `withheld` for a key this login isn't given (sensitive, or an untrusted
@@ -829,7 +844,26 @@ to install. An app moves between it and the Lambda extension unchanged:
   the answer is a 401 that says nothing more. A server-side request forgery in the app (a URL it
   fetches for a user) can make it ask `127.0.0.1:2773` but can't add the header, so it reads
   nothing; a request that came through a proxy (`Forwarded`, `X-Forwarded-For`) is refused too, as
-  AWS's agent refuses it. `/health` needs no token, so a probe can ask it, and says only `ok` and the version.
+  AWS's agent refuses it. `/health` needs no token, so a probe can ask it, and says only its state
+  and the version, never a folder, key or value.
+- **Ready.** `GET /health` answers for what the agent was asked to serve: every `--prefetch` folder
+  and `--write`'s, read as an app's request would be (from memory while they're kept). 200
+  `{"status":"ok"}` while it answers them all and roll answers it; 200 `{"status":"degraded",
+  "reason":"answering from the fallback; roll unreachable"}` (or `answering from memory; roll
+  unreachable`) while it answers them all but roll gives no answer, so a supervisor or a startup
+  probe neither holds nor restarts an agent that's getting through an outage, and an operator can
+  alert on `degraded`; else 503 `{"error","code"}`: `refused` (roll refuses one: a 401 after
+  logging in again, a 403 or a 404, never degraded, so a revoked login doesn't go on answering from
+  its fallback), `unresolved` (a key in one doesn't resolve), `unavailable` (no answer from roll and
+  nothing to answer from), `writing` (`--write`'s file isn't written yet), `asking` (still asking
+  roll after 4 s: the check goes on, and the next probe gets what it read). With no `--prefetch`
+  and no `--write`, it can't know which folders will be asked for, so it's ready while its login
+  works, `degraded` while roll was unreachable at its last ask, or, when the login itself gets no
+  answer, while a `--fallback` file holds folders; `login` otherwise. One check runs at a time, and
+  its answer is reused for up to 5 s while no kept folder moved and roll's reachability didn't
+  change: `/health` needs no token, and a folder the agent doesn't keep (unresolved, or refused) is
+  read from roll by the check, so however often anything on the machine asks, roll is read for it
+  at most every few seconds.
 - **Logging in.** As every `roll secrets` command does: a workload identity (`ROLL_IDENTITY`) with
   the platform's OIDC token in a file it refreshes (`ROLL_OIDC_TOKEN_FILE`: Kubernetes' projected
   service account token, ECS's or EC2's web identity token, GitHub's), read again at each login; a
@@ -867,7 +901,8 @@ to install. An app moves between it and the Lambda extension unchanged:
   Memory`, as [the injector](#a-kubernetes-injector) does). `/health` answers 503 (`writing`) until
   the file is written.
 - **A probe.** `roll secrets agent --health` asks the agent on `--port` for its `/health` and exits 0
-  on a 200, else 1, for an `exec` probe (a sidecar's startup probe): it needs no token or login.
+  on a 200 (`ok`, or `degraded`, whose reason it prints on stderr), else 1, for an `exec` probe (a
+  sidecar's startup probe): it needs no token or login.
 - **Through an outage.** A folder already kept is answered from memory until its TTL. `--fallback
   FILE` (`ROLL_AGENT_FALLBACK`; opt-in) also keeps each folder's last good read in `FILE`, encrypted
   and keyed as `roll run --fallback`'s (["Running through an outage"](#running-through-an-outage):
@@ -877,9 +912,11 @@ to install. An app moves between it and the Lambda extension unchanged:
   folder not in memory is answered from the file, and the agent says so on stderr; that includes
   an agent restarted while roll is down (a sidecar, a VM's unit), whose project lookup uses the
   file's own project too. A folder answered from the file is followed like any other, so the first
-  digest roll answers confirms it or reads it again. A refusal never falls back, and a folder roll
-  refuses leaves the file at once; a folder older than `--fallback-max-age` (7 days) isn't
-  answered. It's off by default because a file on disk outlives a revocation until roll is reached
+  digest roll answers confirms it or reads it again. `--write`'s file is written from the
+  fallback too, and the agent is ready, `degraded`, once everything it serves is answered from
+  memory or the file (["Ready"](#a-local-agent)), so an agent started in an outage starts serving.
+  A refusal never falls back, and a folder roll refuses leaves the file at once (and the agent
+  isn't ready); a folder older than `--fallback-max-age` (7 days) isn't answered. It's off by default because a file on disk outlives a revocation until roll is reached
   again. Not with `--install-service` yet.
 - **Logs** go to stderr: a line per request without its query string (`GET /secrets/DATABASE_URL 200
   1ms`), folders that changed, lease ids and roll's error messages, never a value.
@@ -1035,7 +1072,7 @@ machine credential.
 
 Tests: `crates/roll-cli/tests/secrets.rs` (`the_local_agent_answers_only_requests_that_carry_its_token`,
 with a change through the digest, `a_revoked_logins_local_agent_answers_a_refusal_within_one_poll`,
-`the_local_agent_answers_through_an_outage_from_memory_then_from_its_fallback`,
+`the_local_agent_answers_through_an_outage_from_memory_then_from_its_fallback` (`/health` degraded, then ok, then refused),
 `the_local_agent_writes_its_folder_to_a_file_and_removes_it_when_roll_refuses` (`--write` and
 `--health`), `the_local_agent_on_a_gce_vm_logs_in_with_the_metadata_servers_identity_token`,
 `a_bootstrap_token_becomes_a_machine_credential_kept_on_disk_and_replaced_at_half_life`); the
@@ -4766,6 +4803,65 @@ lego --server https://api.roll.example/v1/secrets/acme/ca_example/directory --ea
 Clients that check revocation (and TLS to the directory) trust rolld's public address as any HTTPS
 client does; the certificates themselves chain to the CA's certificate (`roll secrets cas cert NAME`).
 
+### EST
+Each CA is an EST server too (Enrollment over Secure Transport, RFC 7030), as step-ca's and EJBCA's
+are: routers and switches (Cisco, Juniper), Wi-Fi and 802.1X clients, IoT devices and printers on a
+private network enrol with it where ACME can't prove a name. The device keeps its private key and
+sends a CSR. Its base is `<ROLL_CODE_PUBLIC_URL>/v1/secrets/est/{ca}` (`roll secrets cas est ls
+NAME`), and the same routes answer at RFC 7030's own path, `/.well-known/est/{ca}`, on rolld's host:
+a client that builds that path itself (libest's `estclient` takes only a host, a port and the
+`{ca}` label) works where rolld serves its host's root. Where rolld's public address has a path
+(an API behind a CDN at `https://example.com/api`), use the `/v1/secrets/est/{ca}` base.
+- **Enrolment bindings, always.** An admin of the CA's project makes one (`POST
+  …/cas/{id}/est/bindings {label?, names?, days?, max_uses?}`, audited; `roll secrets cas est add
+  NAME [--name D…] [--days N] [--max-uses N] [--label L]`): an id (`est_…`, the username) and a
+  password, shown once and kept sealed with the project's data key. A binding is tied to its CA and
+  optionally to narrower `names` (each takes itself and every name under it, within the CA's
+  domains), an end, and a cap on enrolments (`max_uses`, 1–100,000). Every request looks its binding
+  up, never cached: revoking it (`DELETE …/est/bindings/{id}`, `roll secrets cas est rm NAME ID`),
+  its end, its cap, or its maker no longer reaching the project as an admin (`maker_reaches`, as
+  with ACME bindings) stops it at once. A CA has at most 200 live bindings. Give each site or batch
+  of devices its own binding with only its names, a cap and an end: the password is the whole proof.
+- **HTTP Basic** (RFC 7030 §3.2.3): the binding's id and password. roll.sh sits behind a CDN that
+  ends TLS, so a TLS client certificate never reaches rolld, and nothing here relies on one (nor on
+  §3.5's `tls-unique` binding). A wrong password counts against the binding, durably and on every
+  node: after 10 within 15 minutes, further wrong ones are answered 429 with `Retry-After` until
+  those 15 minutes end. The right password still works then: it's 32 random bytes, so there's
+  nothing to guess, and refusing it would let anyone who knows a binding's id lock its devices
+  out. Credentials naming no binding of the CA count nothing
+  (there's nothing to lock) and are a 401 like a wrong password.
+- **Enrolling** (`simpleenroll`) goes through the same path as `…/cas/{id}/sign`: the CSR's
+  signature is checked, then only its public key and its subjectAltName names are taken (the
+  subject's CN isn't read), each within the CA's policy and the binding's names (403 naming the
+  names it takes otherwise); usages and lifetime (30 days, or the CA's `max_days` if shorter) are
+  the CA's. It takes one of the binding's uses, in the write that records the certificate (`source:
+  "est"`, `issued_by: "est:<binding>"`: the CA's list, revocation, its CRL and OCSP have it) and the
+  audit row (`ca.est.enroll`, naming the binding and its maker); a binding revoked or spent
+  meanwhile issues nothing.
+- **Reenrolling** (`simplereenroll`) takes the binding too (its cap aside: a renewal takes no use)
+  and renews a certificate that binding enrolled, still valid and unrevoked, with exactly the CSR's
+  names (DNS names and IP addresses, sorted; roll writes the subject from them, so the subject is
+  the same too). The names are checked against the CA's policy and the binding's names again. The
+  CSR may carry the old key or a new one. Without TLS client authentication it can't prove the
+  device holds the old certificate's key: the binding's password is the proof, as for enrolling.
+  The old certificate stays valid until it ends (revoke it to end it sooner). Audited as
+  `ca.est.reenroll`, naming the certificate it renews.
+- **What isn't served.** `csrattrs` is a 404, which RFC 7030 §4.5.2 allows: roll asks for no
+  attribute (it reads only the key and names). `serverkeygen` isn't served: a key roll made would
+  cross the CDN in the clear, and few devices take one encrypted to a key of their own.
+- **Wire formats** are the RFC's: a request is a PKCS#10 CSR, base64 (`application/pkcs10`; PEM is
+  taken too), 64 KiB at most; an answer is a certs-only CMS SignedData, base64
+  (`application/pkcs7-mime; smime-type=certs-only`, `Content-Transfer-Encoding: base64`), with the
+  issued certificate alone, or for `cacerts` the CA's certificate and every one above it (and while
+  a rekeyed root's old one lasts, the old root and both cross-signed certificates: RFC 7030
+  §4.1.3's rollover). Errors are plain text and never hold a password. Every answer is `no-store`.
+- The routes are outside the gate (`/v1/secrets/est` and `/.well-known/est` are public in rolld's
+  auth rules, as ACME is), at both bases: `cacerts` (GET, no credential), `simpleenroll` and
+  `simplereenroll` (POST, HTTP Basic). The project's own routes (`…/cas/{id}/est`) are in the HTTP
+  table.
+
+A device's run is in [the platforms guide](secrets/platforms.md#devices-on-a-private-network-est).
+
 ### Publicly trusted certificates
 
 A project's own CAs are for its own clients. Endpoints that browsers and other people reach need a
@@ -5698,7 +5794,10 @@ exist) never falls back, and neither does a file older than `--fallback-max-age`
   only when the run's project, environment and folder are all the setup's (a file is one
   folder's); `--fallback` or `ROLL_FALLBACK` names another, and `roll run --no-fallback` uses none
   for one run.
-- `roll secrets agent --fallback FILE` keeps one too ("A local agent").
+- `roll secrets agent --fallback FILE` keeps one too ("A local agent"), for every folder it reads;
+  while it answers from it, its `/health` is 200 `degraded` (`answering from the fallback; roll
+  unreachable`), and `roll secrets agent --health` exits 0, so a probe doesn't hold or restart it.
+  A refusal makes it 503.
 
 Tests: `roll_run_injects_an_environments_secrets_and_refuses_unresolved_references` (a fallback
 under `ROLL_FALLBACK_KEY`, with env files) and
@@ -10083,6 +10182,12 @@ isn't in the workspace is 404.
 | `POST /v1/secrets/acme/{ca}/cert/{serial}` | JWS, empty | `application/pem-certificate-chain`: the certificate, then the CA's chain (an intermediate's up to its root) |
 | `POST /v1/secrets/acme/{ca}/revoke-cert` | JWS (`kid`, or the certificate's key as `jwk`) of `{certificate, reason?}` | 200; on the CRL at once; `alreadyRevoked` |
 | `POST /v1/secrets/acme/{ca}/key-change` | JWS wrapping the new key's JWS of `{account, oldKey}` | the account; 409 and `Location` if another account has the new key |
+| `GET /cas/{id}/est` | | `{base, well_known, bindings: EstBinding[]}` (`read`; `base` is `<ROLL_CODE_PUBLIC_URL>/v1/secrets/est/{ca}`, `well_known` is `/.well-known/est/{ca}` on that host); a binding is `{id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at}` ("EST") |
+| `POST /cas/{id}/est/bindings` | `{label?, names?, days?, max_uses?}` | 201 `EstBinding` with `username` (its id), `password` (this answer only) and `base` (`admin`, audited) |
+| `DELETE /cas/{id}/est/bindings/{binding}` | | 204: its next request is refused (`admin`, audited) |
+| `GET /v1/secrets/est/{ca}/cacerts` | | base64 certs-only CMS SignedData (`application/pkcs7-mime; smime-type=certs-only`): the CA's certificate and every one above it, and a rekeyed root's rollover set; no credential (also at `/.well-known/est/{ca}/cacerts`) |
+| `POST /v1/secrets/est/{ca}/simpleenroll` | a PKCS#10 CSR, base64 (`application/pkcs10`); HTTP Basic: a binding's id and password | the issued certificate, base64 certs-only; 401 (no or wrong credentials), 403 (outside the CA's policy or the binding's names; revoked, expired, its maker gone, its uses spent), 429 and `Retry-After` (a wrong password after 10 within 15 minutes) |
+| `POST /v1/secrets/est/{ca}/simplereenroll` | the same | the renewed certificate; 403 unless a certificate this binding enrolled, still valid and unrevoked, has exactly the CSR's names; takes no use |
 | `GET /ssh-cas` | | `SshCa[]` (`read` on the project; public keys, never private ones) |
 | `POST /ssh-cas` | `{name, principals, max_hours?, host_domains?, max_host_days?, environments?, source_address?, force_command?}` | 201 `SshCa` (`admin`); `environments`: where it links, each by that environment's writers (else anywhere, by the whole project's: what `sign-user` asks); `source_address`, `force_command`: on every user certificate it signs (a link's or `sign-user`'s may only narrow the addresses and repeat the command) |
 | `DELETE /ssh-cas/{id}` | | 204; 409 while a key links to it (`admin`) |

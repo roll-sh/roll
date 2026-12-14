@@ -1399,8 +1399,9 @@ async fn the_local_agent_writes_its_folder_to_a_file_and_removes_it_when_roll_re
 }
 
 /// A local agent started with `--fallback` keeps answering through an outage: from memory while
-/// it runs, then, restarted while roll is still down, from its file (encrypted, 0600); once roll
-/// is back it follows the folder again and a change reaches it.
+/// it runs, then, restarted while roll is still down, from its file (encrypted, 0600), ready but
+/// `degraded` (so a probe doesn't hold or restart it); once roll is back it follows the folder
+/// again, a change reaches it and it's `ok`. Once roll refuses its login it isn't ready.
 #[tokio::test]
 async fn the_local_agent_answers_through_an_outage_from_memory_then_from_its_fallback() {
     use std::sync::atomic::Ordering;
@@ -1410,8 +1411,20 @@ async fn the_local_agent_answers_through_an_outage_from_memory_then_from_its_fal
     let token = ok(&s.api, &[], &["secrets", "-p", "shop", "tokens", "create", "agent", "--for-env", "production"], None).await.trim().to_string();
     let file = s._dir.path().join("agent.fallback");
     let env = [("ROLL_TOKEN", token.as_str())];
-    let flags = ["--fallback", file.to_str().unwrap()];
+    let flags = ["--fallback", file.to_str().unwrap(), "--prefetch", "production:/"];
     let http = reqwest::Client::new();
+    let health = |a: &LocalAgent| {
+        let req = http.get(format!("{}/health", a.url));
+        async move {
+            let r = req.send().await.unwrap();
+            (r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap())
+        }
+    };
+    let api = &s.api;
+    let probe = |a: &LocalAgent| {
+        let port = a.url.rsplit(':').next().unwrap().to_string();
+        async move { roll(api, &[], &["secrets", "agent", "--health", "--port", &port], None).await }
+    };
     let read = |a: &LocalAgent| {
         let req = http.get(format!("{}/secrets/GREETING", a.url)).header("X-Roll-Token", &a.token);
         async move {
@@ -1434,6 +1447,11 @@ async fn the_local_agent_answers_through_an_outage_from_memory_then_from_its_fal
     let b = local_agent(&s, &env, &flags).await;
     assert_eq!(read(&b).await, (200, "fake-hello".to_string()), "from the file: {}", b.log.lock().unwrap());
     assert!(b.log.lock().unwrap().contains("answering from"), "it says so: {}", b.log.lock().unwrap());
+    let (status, body) = health(&b).await;
+    assert_eq!((status, body["status"].as_str(), body["reason"].as_str()), (200, Some("degraded"), Some("answering from the fallback; roll unreachable")), "{body}");
+    let o = probe(&b).await;
+    assert_eq!(o.code, Some(0), "{}", o.stderr);
+    assert!(o.stderr.contains("degraded: answering from the fallback"), "{}", o.stderr);
     s.polls.down.store(false, Ordering::SeqCst);
     ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake-two"]].concat(), None).await;
     let started = std::time::Instant::now();
@@ -1441,6 +1459,19 @@ async fn the_local_agent_answers_through_an_outage_from_memory_then_from_its_fal
         assert!(started.elapsed() < std::time::Duration::from_secs(30), "the agent didn't read roll again: {}", b.log.lock().unwrap());
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
+    let (status, body) = health(&b).await;
+    assert_eq!((status, body["status"].as_str()), (200, Some("ok")), "{body}");
+    // roll refusing isn't an outage: the folder leaves memory and the file, and the agent isn't ready.
+    assert!(s.tokens.lock().unwrap().remove(&token).is_some());
+    ok(&s.api, &[], &[&at[..], &["set", "OTHER=fake-three"]].concat(), None).await;
+    let started = std::time::Instant::now();
+    while !b.log.lock().unwrap().contains("roll refused") {
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "the agent kept the folder: {}", b.log.lock().unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let (status, body) = health(&b).await;
+    assert_eq!((status, body["code"].as_str()), (503, Some("refused")), "{body}");
+    assert_ne!(probe(&b).await.code, Some(0));
     assert!(!b.log.lock().unwrap().contains("fake-"), "never a value: {}", b.log.lock().unwrap());
 }
 
