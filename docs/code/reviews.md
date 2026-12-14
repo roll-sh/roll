@@ -340,13 +340,16 @@ A crate with no HTTP routes of its own. code-control drives it (`src/ai/`), and 
   change (roll's own, an inline review comment, a pull request's conversation),
   `@roll preview redeploy|reset|wake|sleep|keep [hours]` acts on the change's
   preview through its backend (roll previews: as the commenter, in the preview's activity), and
-  answers with what it did; one it doesn't know lists them.
+  answers with what it did; one it doesn't know lists them. On a host, `@roll preview approve`
+  approves running a fork's current head (`approve-run`, audited as `<host>:<login>`; on GitHub
+  also only from `OWNER`, `MEMBER` or `COLLABORATOR`); in roll's own threads it points at
+  approve-run (docs/previews.md, "Forks").
 - **Who can command roll:** only writers. A command from anyone else is ignored, because replies
   cost the owner money. On a connected repo that's whoever the host says can push (GitHub, and
   every other host through one implementation, `hosts/commands.rs`; hosts.md, "Who counts as
   inside"), in a merge request's conversation or a thread on its lines. On a change whose code
   comes from outside the repo (a fork's), roll answers that a writer must approve its head
-  (`approve-run`) and runs nothing until then. `review`, `pause`, `resume`, `resolve` and `don't flag` act at once.
+  (`@roll preview approve`, or `approve-run`) and runs nothing until then. `review`, `pause`, `resume`, `resolve` and `don't flag` act at once.
   `explain`, `fix` and questions become `command` jobs. `fix` applies the thread's suggestion, or
   roll writes one, as a new revision; roll then reviews that revision incrementally.
 - **roll approves only what it read.** The verdict follows the findings: blocking findings mean

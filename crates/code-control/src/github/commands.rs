@@ -39,7 +39,12 @@ pub(crate) async fn pr_comment(code: &Code, hub: &Hub, r: &RepoRow, link: &Link,
     if code_forge::body::said_by_roll(body) {
         return Ok(());
     }
-    let asked = commands::conversation(code, r, crate::chatops::github::SOURCE, e.issue.number, &by, body, can_write(hub, link, &user.login)).await?;
+    // Approving a fork's head (`@roll preview approve`) also needs GitHub's association to say
+    // they're inside (`OWNER`, `MEMBER`, `COLLABORATOR`), as verdicts from GitHub do.
+    let approving = code_review::commands::parse(body) == Some(code_review::commands::Command::ApproveRun);
+    let inside = !approving || code_github::mapping::can_push(e.comment.author_association.as_deref());
+    let vouched = async { inside && can_write(hub, link, &user.login).await };
+    let asked = commands::conversation(code, r, crate::chatops::github::SOURCE, e.issue.number, &by, body, vouched).await?;
     if let Some(reply) = asked {
         let reply = code_forge::body::Body::new().prose(reply).render(code_forge::HostKind::GitHub);
         hub.client.create_comment(link.installation_id, &link.owner, &link.repo, e.issue.number, &reply).await.map_err(|e| crate::Error::Internal(e.into()))?;
@@ -50,5 +55,5 @@ pub(crate) async fn pr_comment(code: &Code, hub: &Hub, r: &RepoRow, link: &Link,
 /// A command in an inline review comment that's now a roll thread.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn thread_comment(code: &Code, hub: &Hub, r: &RepoRow, link: &Link, change_id: &str, th: &Thread, author: &Reviewer, login: &str, body: &str) -> Result<()> {
-    commands::in_thread(code, r, change_id, th, author, body, can_write(hub, link, login)).await
+    commands::in_thread(code, r, crate::chatops::github::SOURCE, change_id, th, author, body, can_write(hub, link, login)).await
 }
