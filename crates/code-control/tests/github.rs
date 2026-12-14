@@ -2497,7 +2497,7 @@ async fn roll_preview_approve_from_a_collaborator_approves_the_forks_head() {
     let head = a.req("GET", &format!("/v1/code/changes/{fork}"), None, Some("admin-secret")).await.1["head"].as_str().unwrap().to_string();
     assert_eq!(approvals(&a).await, vec![("github:maint".to_string(), head)], "only the collaborator's");
     assert_eq!(said().len(), 1, "nothing said to the outsider: {:?}", said());
-    assert!(said()[0].contains("Approved by @maint"), "{:?}", said());
+    assert!(said()[0].contains("maint: this head runs now"), "{:?}", said());
 }
 
 /// The GitHub steps against the mock: a comment (made once however often the step runs), labels,
