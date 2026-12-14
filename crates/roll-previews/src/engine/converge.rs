@@ -69,6 +69,10 @@ impl Engine {
                 });
                 if let Ok(row) = updated {
                     let _ = self.store.log(&id, &format!("failed: {}", msg.lines().next().unwrap_or("")));
+                    // Its change's author is told, once a head (a retry that fails again tells nobody).
+                    if row.state == State::Failed && row.desired != Desired::Deleted {
+                        self.tell_failed(&row).await;
+                    }
                     if row.attempts == 1 {
                         self.report(row).await;
                     }

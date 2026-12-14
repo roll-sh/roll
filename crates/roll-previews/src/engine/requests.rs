@@ -1916,6 +1916,108 @@ impl Engine {
         Ok(())
     }
 
+    /// Preview `r` just failed (Vercel's failed-deployment mail; docs/previews.md, "Told when
+    /// your push broke its preview"): its change's author mailed once for its head, with what
+    /// failed as the sheet shows it (the error's first lines and the newest output kept for the
+    /// head that didn't come up, masked as its logs are) and a link to its sheet. Queued with the
+    /// mail about notes ([`Engine::tend_tells`], their own `preview_mail` and role read again when
+    /// it goes); nothing when they turned it off, or roll knows no person for the change.
+    pub(super) async fn tell_failed(&self, r: &Row) {
+        if let Err(e) = self.queue_failed(r).await {
+            warn!(preview = %r.id, error = %format!("{e:#}"), "previews: queueing the mail about its failure");
+        }
+    }
+
+    async fn queue_failed(&self, r: &Row) -> anyhow::Result<()> {
+        if self.store.failed_told(&r.id)?.as_deref() == Some(r.head.as_str()) {
+            return Ok(());
+        }
+        let Some(visitors) = self.visitors.get().cloned() else { return Ok(()) };
+        let Some(user) = self.failed_author(r, &visitors).await? else { return Ok(()) };
+        if !self.store.preview_mail(&user)? {
+            return Ok(());
+        }
+        let project = {
+            let (v, id) = (visitors.clone(), r.project_id.clone());
+            tokio::task::spawn_blocking(move || v.project_name(&id)).await?.unwrap_or_else(|| r.project_id.clone())
+        };
+        let line = |l: &str| l.chars().filter(|c| !c.is_control()).take(FAILED_LINE_CHARS).collect::<String>();
+        let error: Vec<String> = r.error.as_deref().unwrap_or_default().lines().filter(|l| !l.trim().is_empty()).take(FAILED_ERROR_LINES).map(line).collect();
+        // The newest output kept for this head that didn't come up (a failed start, a job that
+        // didn't exit 0): its end.
+        let kept = self.store.kept_outputs(&r.id)?.into_iter().find(|k| !k.ok && (k.head == r.head || k.head == r.build()));
+        let output = match kept {
+            Some(k) => self.store.kept_output(&r.id, &k.head, Some(k.attempt), &k.what)?.map(|(k, text)| {
+                let lines: Vec<&str> = text.lines().collect();
+                (k.what, lines[lines.len().saturating_sub(FAILED_OUTPUT_LINES)..].iter().map(|l| line(l)).collect::<Vec<_>>())
+            }),
+            None => None,
+        };
+        // Masked as its logs are, together (kept output was masked when kept; a value that became
+        // a secret since is masked now too). Unreadable masks: no details at all.
+        let all = error.iter().chain(output.iter().flat_map(|(_, l)| l)).cloned().collect::<Vec<_>>();
+        let (error, output) = match self.masked(&r.id, all).await {
+            Ok(mut m) => {
+                let rest = m.split_off(error.len().min(m.len()));
+                (m, output.map(|(what, _)| (what, rest)))
+            }
+            Err(_) => (vec!["(its details are hidden: what to mask in them couldn't be read)".to_string()], None),
+        };
+        let of = match (r.number, &r.branch) {
+            (Some(n), _) if r.change_id.is_some() => format!("{} #{n}", r.repo),
+            (_, Some(b)) => format!("{} {b}", r.repo),
+            _ => r.repo.clone(),
+        };
+        let head: String = r.head.chars().take(12).collect();
+        let title = line(&r.title);
+        let web = self.cfg.web_url.as_deref().unwrap_or("").trim_end_matches('/');
+        let sheet = format!("{web}/dashboard/projects/{}/previews?preview={}", crate::visit::encode(&r.project_id), r.id);
+        let mut text = format!("The preview of {of}, \"{title}\", failed at {head} in project {}.\n\nWhat failed:\n", line(&project));
+        for l in &error {
+            text.push_str(&format!("    {l}\n"));
+        }
+        if error.is_empty() {
+            text.push_str("    (no error was given)\n");
+        }
+        if let Some((what, lines)) = output.filter(|(_, l)| !l.is_empty()) {
+            text.push_str(&format!("\nThe end of its {what} output:\n"));
+            for l in lines {
+                text.push_str(&format!("    {l}\n"));
+            }
+        }
+        text.push_str(&format!("\nIts sheet in roll: {sheet}\nYou're told because you pushed it."));
+        self.store.add_failed_tell(&r.id, &r.head, &user, &format!("The preview of {of} failed"), &text)?;
+        Ok(())
+    }
+
+    /// The account (`usr_…`) a failed preview's mail reaches: a pull request's author as its
+    /// host checked it (`verified_author`, a GitHub login one roll account linked); a roll
+    /// change's own author (its roll handle) only when it's trusted, as a fork's names whoever
+    /// its pusher wrote; a preview of no change, the branch's last pusher ([`Engine::branch_person`]).
+    async fn failed_author(&self, r: &Row, visitors: &Arc<dyn crate::ports::Visitors>) -> anyhow::Result<Option<String>> {
+        enum Who {
+            Handle(String),
+            Github(String),
+        }
+        let who = match r.change_id.as_deref() {
+            Some(change) => match self.source.change(change).await? {
+                Some(c) => match c.verified_author {
+                    Some(login) => Some(Who::Github(login)),
+                    None => c.trusted.then(|| Who::Handle(c.author.trim_start_matches('@').to_string())),
+                },
+                None => None,
+            },
+            None => self.branch_person(r).map(Who::Handle),
+        };
+        let v = visitors.clone();
+        Ok(tokio::task::spawn_blocking(move || match who {
+            Some(Who::Handle(h)) if !h.is_empty() && !h.contains(':') => v.account(&h),
+            Some(Who::Github(login)) if !login.is_empty() => v.account_of_github(&login),
+            _ => Ok(None),
+        })
+        .await??)
+    }
+
     /// Send the mail about notes that's due (a few at a time; each claimed first, so one node
     /// sends it): to the person's own address while they may open the project's previews. One
     /// that can't go now is tried again (after 1 and 5 minutes), then given up.
@@ -1938,13 +2040,20 @@ impl Engine {
             // Their own setting as it is now (not as it was when the tell was queued), then their
             // own one-click link in the headers and the text.
             let sent = tokio::task::spawn_blocking(move || {
-                let Some(user) = v.account(&t.to)? else { return Ok(false) };
-                if !store.note_mail(&user)?.wants(t.why) {
+                use crate::notes::{Unsubscribe, Why};
+                // A failed preview's is to an account already (its author was matched when it was queued).
+                let user = if t.why == Why::Failed { Some(t.to.clone()) } else { v.account(&t.to)? };
+                let Some(user) = user else { return Ok(false) };
+                let (wants, what, stop) = match t.why {
+                    Why::Failed => (store.preview_mail(&user)?, Unsubscribe::Failed, "Stop mail about your pushes' failed previews"),
+                    why => (store.note_mail(&user)?.wants(why), Unsubscribe::Notes, "Stop all of it"),
+                };
+                if !wants {
                     return Ok(false);
                 }
-                let link = api.as_deref().map(|api| unsubscribe_url(&store, api, &user)).transpose()?;
+                let link = api.as_deref().map(|api| unsubscribe_url(&store, api, &user, what)).transpose()?;
                 let text = match &link {
-                    Some(l) => format!("{}\n\nYour own previews mail settings in roll say what reaches you. Stop all of it: {l}", t.text),
+                    Some(l) => format!("{}\n\nYour own previews mail settings in roll say what reaches you. {stop}: {l}", t.text),
                     None => format!("{}\n\nYour own previews mail settings in roll say what reaches you.", t.text),
                 };
                 v.mail(&user, &project, &t.subject, &text, link.as_deref())
@@ -2622,11 +2731,16 @@ impl Engine {
 }
 
 /// The longest a preview can be kept past its TTL in one go (30 days).
-/// How long the one-click unsubscribe link in the mail about notes works.
+/// How long the one-click unsubscribe link in previews' mail works.
 const UNSUBSCRIBE_DAYS: i64 = 90;
-/// What an unsubscribe link stops: one person's mail about notes, in every project, and nothing
-/// else (roll apps' links sign a scope of their own).
-const UNSUBSCRIBE_SCOPE: &str = "previews-note-mail";
+/// What an unsubscribe link stops: one person's mail about notes, or about their pushes' failed
+/// previews, in every project, and nothing else (roll apps' links sign a scope of their own).
+fn unsubscribe_scope(what: crate::notes::Unsubscribe) -> &'static str {
+    match what {
+        crate::notes::Unsubscribe::Notes => "previews-note-mail",
+        crate::notes::Unsubscribe::Failed => "previews-failed-mail",
+    }
+}
 /// The longest unsubscribe token read: nothing is looked up before its signature checks, so a
 /// request costs one HMAC at most.
 pub const UNSUBSCRIBE_MAX: usize = 1024;
@@ -2635,20 +2749,20 @@ pub const UNSUBSCRIBE_MAX: usize = 1024;
 /// `api`: who, what it stops, until when and when their setting last changed, signed with the
 /// store's key, so it works without a session on any node and stops at their next change (a
 /// forwarded mail can't turn their mail off again once they've turned it back on).
-fn unsubscribe_url(store: &crate::Store, api: &str, user: &str) -> Result<String> {
+fn unsubscribe_url(store: &crate::Store, api: &str, user: &str, what: crate::notes::Unsubscribe) -> Result<String> {
     use base64::Engine as _;
     let until = (store.now_ms()? + UNSUBSCRIBE_DAYS * 86_400_000).to_string();
     let changed = store.note_mail_changed(user)?.to_string();
-    let parts = [user, UNSUBSCRIBE_SCOPE, until.as_str(), changed.as_str()];
+    let parts = [user, unsubscribe_scope(what), until.as_str(), changed.as_str()];
     let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(parts.join("\n"));
     Ok(format!("{}/v1/previews/unsubscribe?t={body}.{}", api.trim_end_matches('/'), store.unsubscribe_mac(&parts)?))
 }
 
 impl Engine {
-    /// The person (`usr_…`) an unsubscribe link is for and the moment of their setting it signs,
-    /// if roll signed it and it hasn't expired. Nothing is looked up before the signature checks:
-    /// a bad link says no more than that it's bad.
-    fn unsubscribe_token(&self, token: &str) -> Option<(String, i64)> {
+    /// The person (`usr_…`) an unsubscribe link is for, the moment of their settings it signs and
+    /// what it stops, if roll signed it and it hasn't expired. Nothing is looked up before the
+    /// signature checks: a bad link says no more than that it's bad.
+    fn unsubscribe_token(&self, token: &str) -> Option<(String, i64, crate::notes::Unsubscribe)> {
         use base64::Engine as _;
         if token.len() > UNSUBSCRIBE_MAX {
             return None;
@@ -2656,30 +2770,39 @@ impl Engine {
         let (body, mac) = token.split_once('.')?;
         let text = String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body).ok()?).ok()?;
         let [user, scope, until, changed] = text.split('\n').collect::<Vec<_>>()[..] else { return None };
-        if scope != UNSUBSCRIBE_SCOPE || !crate::runtime::same(&self.store.unsubscribe_mac(&[user, scope, until, changed]).ok()?, mac) {
+        use crate::notes::Unsubscribe;
+        let what = [Unsubscribe::Notes, Unsubscribe::Failed].into_iter().find(|w| unsubscribe_scope(*w) == scope)?;
+        if !crate::runtime::same(&self.store.unsubscribe_mac(&[user, scope, until, changed]).ok()?, mac) {
             return None;
         }
         let now = self.store.now_ms().ok()?;
         let changed = changed.parse::<i64>().ok()?;
-        until.parse::<i64>().is_ok_and(|u| u >= now).then(|| (user.to_string(), changed))
+        until.parse::<i64>().is_ok_and(|u| u >= now).then(|| (user.to_string(), changed, what))
     }
 
-    /// The person (`usr_…`) an unsubscribe link is for, if roll signed it, it hasn't expired, and
-    /// their setting hasn't changed since it was made (or is off).
-    pub fn unsubscribe_person(&self, token: &str) -> Option<String> {
-        let (user, changed) = self.unsubscribe_token(token)?;
-        self.store.unsubscribe_works(&user, changed).ok()?.then_some(user)
+    /// What an unsubscribe link stops, if roll signed it, it hasn't expired, and its person's
+    /// settings haven't changed since it was made (or that mail is off).
+    pub fn unsubscribe_what(&self, token: &str) -> Option<crate::notes::Unsubscribe> {
+        let (user, changed, what) = self.unsubscribe_token(token)?;
+        self.store.unsubscribe_works(&user, changed, what).ok()?.then_some(what)
     }
 
     /// `POST /v1/previews/unsubscribe?t=…` (`List-Unsubscribe=One-Click`): the link's person gets
-    /// none of previews' mail about notes from now on (their own settings turn it back on, and
-    /// end the link).
-    pub fn unsubscribe(&self, token: &str) -> Result<()> {
+    /// none of the mail it's about from now on (previews' mail about notes, or about their
+    /// pushes' failed previews; their own settings turn it back on, and end the link). What it
+    /// stopped.
+    pub fn unsubscribe(&self, token: &str) -> Result<crate::notes::Unsubscribe> {
         let bad = || Error::BadRequest("this unsubscribe link isn't one roll made, it expired, or the setting changed since".into());
-        let (user, changed) = self.unsubscribe_token(token).ok_or_else(bad)?;
-        if self.store.unsubscribe_note_mail(&user, changed)? { Ok(()) } else { Err(bad()) }
+        let (user, changed, what) = self.unsubscribe_token(token).ok_or_else(bad)?;
+        if self.store.unsubscribe_mail(&user, changed, what)? { Ok(what) } else { Err(bad()) }
     }
 }
+
+/// What a failed preview's mail quotes: the error's first lines, the end of its kept output, and
+/// each line's start.
+const FAILED_ERROR_LINES: usize = 10;
+const FAILED_OUTPUT_LINES: usize = 20;
+const FAILED_LINE_CHARS: usize = 300;
 
 pub const KEEP_MAX_HOURS: u32 = 720;
 /// A preview's own variables: how many, and how long each value.
