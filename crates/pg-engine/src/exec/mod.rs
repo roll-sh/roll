@@ -26,6 +26,7 @@ pub mod pipe;
 pub mod pgstat;
 pub mod pgsort;
 pub mod search;
+mod setop_sorted;
 pub mod setspill;
 pub mod sizing;
 pub mod skipcount;

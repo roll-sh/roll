@@ -1,0 +1,1195 @@
+> CREATE TABLE a361s_a (id int, c char(4), n numeric, t text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> CREATE TABLE a361s_b (id int, c char(4), n numeric, t text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361s_a VALUES (1, 'cd', 1.0, 'x'), (2, 'ab', 2.00, 'y'), (3, 'zz', 3, 'z')
+-- INSERT 0 3
+
+> INSERT INTO a361s_b VALUES (1, 'cd  ', 1.00, 'x'), (2, 'ab ', 2.0, 'y'), (4, 'cd', 1.000, 'w')
+-- INSERT 0 3
+
+> CREATE TABLE a361s_big (id int, c char(4), n numeric, t text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> CREATE TABLE a361s_big2 (id int, c char(4), n numeric, t text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361s_big SELECT g, CASE g % 3 WHEN 0 THEN 'x' WHEN 1 THEN 'x ' ELSE 'x  ' END || (g % 5), CASE g % 3 WHEN 0 THEN 1.0 WHEN 1 THEN 1.00 ELSE 1.000 END + (g % 7), 't' || g % 11 FROM generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> INSERT INTO a361s_big2 SELECT g, CASE g % 4 WHEN 0 THEN 'x  ' WHEN 1 THEN 'x' ELSE 'x ' END || (g % 6), CASE g % 4 WHEN 0 THEN 1.000 WHEN 1 THEN 1.0 ELSE 1.00 END + (g % 9), 't' || g % 13 FROM generate_series(1, 3000) g
+-- INSERT 0 3000
+
+> CREATE COLLATION a361s_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE a361s_c (id int, c text COLLATE a361s_ci) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361s_c SELECT g, CASE (g * 7) % 5 WHEN 0 THEN 'abc' WHEN 1 THEN 'ABC' WHEN 2 THEN 'Abc' WHEN 3 THEN 'xyz' ELSE 'XYZ' END FROM generate_series(1, 60) g
+-- INSERT 0 60
+
+> CREATE TABLE a361s_p (id int, b bpchar, n numeric) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361s_p VALUES (1, 'ab  ', 1.0), (2, 'ab', 1.00), (3, 'ab ', 1.000), (4, 'cd', 2.00), (5, 'cd  ', 2.0), (6, 'aa', 3), (7, 'ab', 3.0)
+-- INSERT 0 7
+
+> INSERT INTO a361s_p SELECT 7 + g, CASE g % 3 WHEN 0 THEN 'x' WHEN 1 THEN 'x ' ELSE 'x   ' END, CASE g % 3 WHEN 0 THEN 1.0 WHEN 1 THEN 1.00 ELSE 1.000 END + (g % 4) FROM generate_series(1, 40) g
+-- INSERT 0 40
+
+> CREATE TABLE a361s_n1 (a int, b int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> CREATE TABLE a361s_n2 (a int, b int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a361s_n1 SELECT CASE WHEN g % 7 = 0 THEN NULL ELSE g % 50 END, g % 11 FROM generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> INSERT INTO a361s_n2 SELECT CASE WHEN g % 5 = 0 THEN NULL ELSE g % 60 END, g % 13 FROM generate_series(1, 3000) g
+-- INSERT 0 3000
+
+> ANALYZE a361s_a
+-- ANALYZE
+
+> ANALYZE a361s_b
+-- ANALYZE
+
+> ANALYZE a361s_big
+-- ANALYZE
+
+> ANALYZE a361s_big2
+-- ANALYZE
+
+> ANALYZE a361s_c
+-- ANALYZE
+
+> ANALYZE a361s_p
+-- ANALYZE
+
+> ANALYZE a361s_n1
+-- ANALYZE
+
+> ANALYZE a361s_n2
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT id % 5 AS a, id % 7 AS b FROM a361s_big UNION SELECT id % 5, id % 6 FROM a361s_big2 ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: ((a361s_big.id % 5)), ((a361s_big.id % 7))
+        ->  Sort
+              Sort Key: ((a361s_big.id % 5)), ((a361s_big.id % 7))
+              ->  Seq Scan on a361s_big
+        ->  Sort
+              Sort Key: ((a361s_big2.id % 5)), ((a361s_big2.id % 6))
+              ->  Seq Scan on a361s_big2
+-- EXPLAIN
+
+> SELECT id % 5 AS a, id % 7 AS b FROM a361s_big UNION SELECT id % 5, id % 6 FROM a361s_big2 ORDER BY 1
+a:int4 | b:int4
+0 | 0
+0 | 1
+0 | 2
+0 | 3
+0 | 4
+0 | 5
+0 | 6
+1 | 0
+1 | 1
+1 | 2
+1 | 3
+1 | 4
+1 | 5
+1 | 6
+2 | 0
+2 | 1
+2 | 2
+2 | 3
+2 | 4
+2 | 5
+2 | 6
+3 | 0
+3 | 1
+3 | 2
+3 | 3
+3 | 4
+3 | 5
+3 | 6
+4 | 0
+4 | 1
+4 | 2
+4 | 3
+4 | 4
+4 | 5
+4 | 6
+-- SELECT 35
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT id % 5 AS a, id % 7 AS b FROM a361s_big UNION SELECT id % 5, id % 6 FROM a361s_big2 ORDER BY 1
+QUERY PLAN:text
+Unique (actual rows=35.00 loops=1)
+  ->  Merge Append (actual rows=5000.00 loops=1)
+        Sort Key: ((a361s_big.id % 5)), ((a361s_big.id % 7))
+        ->  Sort (actual rows=2000.00 loops=1)
+              Sort Key: ((a361s_big.id % 5)), ((a361s_big.id % 7))
+              Sort Method: quicksort  Memory: 95kB
+              ->  Seq Scan on a361s_big (actual rows=2000.00 loops=1)
+        ->  Sort (actual rows=3000.00 loops=1)
+              Sort Key: ((a361s_big2.id % 5)), ((a361s_big2.id % 6))
+              Sort Method: quicksort  Memory: 167kB
+              ->  Seq Scan on a361s_big2 (actual rows=3000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT n FROM a361s_a UNION SELECT n FROM a361s_b ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: a361s_a.n
+        ->  Sort
+              Sort Key: a361s_a.n
+              ->  Seq Scan on a361s_a
+        ->  Sort
+              Sort Key: a361s_b.n
+              ->  Seq Scan on a361s_b
+-- EXPLAIN
+
+> SELECT n FROM a361s_a UNION SELECT n FROM a361s_b ORDER BY 1
+n:numeric
+1.0
+2.0
+3
+-- SELECT 3
+
+> SELECT n FROM a361s_b UNION SELECT n FROM a361s_a ORDER BY 1
+n:numeric
+1.00
+2.00
+3
+-- SELECT 3
+
+> SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2 ORDER BY 1
+n:numeric
+1.000
+2.0
+3.0
+4.00
+5.0
+6.0
+7.00
+8.00
+9.00
+-- SELECT 9
+
+> SELECT n FROM a361s_big2 UNION SELECT n FROM a361s_big ORDER BY 1
+n:numeric
+1.0
+2.00
+3.00
+4.00
+5.000
+6.00
+7.0
+8.00
+9.00
+-- SELECT 9
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2 ORDER BY 1
+QUERY PLAN:text
+Unique (actual rows=9.00 loops=1)
+  ->  Merge Append (actual rows=5000.00 loops=1)
+        Sort Key: a361s_big.n
+        ->  Sort (actual rows=2000.00 loops=1)
+              Sort Key: a361s_big.n
+              Sort Method: quicksort  Memory: 49kB
+              ->  Seq Scan on a361s_big (actual rows=2000.00 loops=1)
+        ->  Sort (actual rows=3000.00 loops=1)
+              Sort Key: a361s_big2.n
+              Sort Method: quicksort  Memory: 97kB
+              ->  Seq Scan on a361s_big2 (actual rows=3000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT c, n FROM a361s_big UNION SELECT c, n FROM a361s_big2 ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: a361s_big.c, a361s_big.n
+        ->  Sort
+              Sort Key: a361s_big.c, a361s_big.n
+              ->  Seq Scan on a361s_big
+        ->  Sort
+              Sort Key: a361s_big2.c, a361s_big2.n
+              ->  Seq Scan on a361s_big2
+-- EXPLAIN
+
+> SELECT c, octet_length(c), n FROM (SELECT c, n FROM a361s_big UNION SELECT c, n FROM a361s_big2 ORDER BY 1) z
+c:bpchar | octet_length:int4 | n:numeric
+x  0 | 4 | 1.000
+x  0 | 4 | 2.000
+x  0 | 4 | 3.000
+x  0 | 4 | 4.000
+x  0 | 4 | 5.000
+x  0 | 4 | 6.000
+x  0 | 4 | 7.000
+x  1 | 4 | 1.000
+x  1 | 4 | 2.000
+x  1 | 4 | 3.000
+x  1 | 4 | 4.000
+x  1 | 4 | 5.000
+x  1 | 4 | 6.000
+x  1 | 4 | 7.000
+x  2 | 4 | 1.000
+x  2 | 4 | 2.000
+x  2 | 4 | 3.000
+x  2 | 4 | 4.000
+x  2 | 4 | 5.000
+x  2 | 4 | 6.000
+x  2 | 4 | 7.000
+x  2 | 4 | 9.000
+x  3 | 4 | 1.000
+x  3 | 4 | 2.000
+x  3 | 4 | 3.000
+x  3 | 4 | 4.000
+x  3 | 4 | 5.000
+x  3 | 4 | 6.000
+x  3 | 4 | 7.000
+x  4 | 4 | 1.000
+x  4 | 4 | 2.000
+x  4 | 4 | 3.000
+x  4 | 4 | 4.000
+x  4 | 4 | 5.000
+x  4 | 4 | 6.000
+x  4 | 4 | 7.000
+x  4 | 4 | 8.000
+x 0  | 4 | 1.00
+x 0  | 4 | 2.00
+x 0  | 4 | 3.00
+x 0  | 4 | 4.00
+x 0  | 4 | 5.00
+x 0  | 4 | 6.00
+x 0  | 4 | 7.00
+x 1  | 4 | 1.00
+x 1  | 4 | 2.00
+x 1  | 4 | 3.00
+x 1  | 4 | 4.00
+x 1  | 4 | 5.00
+x 1  | 4 | 6.00
+x 1  | 4 | 7.00
+x 1  | 4 | 8.00
+x 2  | 4 | 1.00
+x 2  | 4 | 2.00
+x 2  | 4 | 3.00
+x 2  | 4 | 4.00
+x 2  | 4 | 5.00
+x 2  | 4 | 6.00
+x 2  | 4 | 7.00
+x 2  | 4 | 9.00
+x 3  | 4 | 1.00
+x 3  | 4 | 2.00
+x 3  | 4 | 3.00
+x 3  | 4 | 4.00
+x 3  | 4 | 5.00
+x 3  | 4 | 6.00
+x 3  | 4 | 7.00
+x 4  | 4 | 1.00
+x 4  | 4 | 2.00
+x 4  | 4 | 3.00
+x 4  | 4 | 4.00
+x 4  | 4 | 5.00
+x 4  | 4 | 6.00
+x 4  | 4 | 7.00
+x 4  | 4 | 8.00
+x 5  | 4 | 3.00
+x 5  | 4 | 6.00
+x 5  | 4 | 9.00
+x0   | 4 | 1.0
+x0   | 4 | 2.0
+x0   | 4 | 3.0
+x0   | 4 | 4.0
+x0   | 4 | 5.0
+x0   | 4 | 6.0
+x0   | 4 | 7.0
+x1   | 4 | 1.0
+x1   | 4 | 2.0
+x1   | 4 | 3.0
+x1   | 4 | 4.0
+x1   | 4 | 5.0
+x1   | 4 | 6.0
+x1   | 4 | 7.0
+x1   | 4 | 8.0
+x2   | 4 | 1.0
+x2   | 4 | 2.0
+x2   | 4 | 3.0
+x2   | 4 | 4.0
+x2   | 4 | 5.0
+x2   | 4 | 6.0
+x2   | 4 | 7.0
+x3   | 4 | 1.0
+x3   | 4 | 2.0
+x3   | 4 | 3.0
+x3   | 4 | 4.0
+x3   | 4 | 5.0
+x3   | 4 | 6.0
+x3   | 4 | 7.0
+x4   | 4 | 1.0
+x4   | 4 | 2.0
+x4   | 4 | 3.0
+x4   | 4 | 4.0
+x4   | 4 | 5.0
+x4   | 4 | 6.0
+x4   | 4 | 7.0
+x5   | 4 | 3.0
+x5   | 4 | 6.0
+x5   | 4 | 9.0
+-- SELECT 117
+
+> EXPLAIN (COSTS OFF) SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2 UNION SELECT n FROM a361s_a ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: a361s_big.n
+        ->  Append
+              ->  Seq Scan on a361s_big
+              ->  Seq Scan on a361s_big2
+              ->  Seq Scan on a361s_a
+-- EXPLAIN
+
+> SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2 UNION SELECT n FROM a361s_a ORDER BY 1
+n:numeric
+1.0
+2.00
+3
+4.00
+5.000
+6.0
+7.00
+8.00
+9.000
+-- SELECT 9
+
+> EXPLAIN (COSTS OFF) SELECT n FROM a361s_big WHERE id < 300 UNION SELECT n FROM a361s_big ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: a361s_big.n
+        ->  Append
+              ->  Seq Scan on a361s_big
+                    Filter: (id < 300)
+              ->  Seq Scan on a361s_big a361s_big_1
+-- EXPLAIN
+
+> SELECT n FROM a361s_big WHERE id < 300 UNION SELECT n FROM a361s_big ORDER BY 1
+n:numeric
+1.0
+2.000
+3.00
+4.000
+5.00
+6.0
+7.000
+-- SELECT 7
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF, SUMMARY OFF) SELECT n FROM a361s_big WHERE id < 300 UNION SELECT n FROM a361s_big ORDER BY 1
+QUERY PLAN:text
+Unique (actual rows=7.00 loops=1)
+  ->  Sort (actual rows=2299.00 loops=1)
+        Sort Key: a361s_big.n
+        Sort Method: quicksort  Memory: 97kB
+        ->  Append (actual rows=2299.00 loops=1)
+              ->  Seq Scan on a361s_big (actual rows=299.00 loops=1)
+                    Filter: (id < 300)
+                    Rows Removed by Filter: 1701
+              ->  Seq Scan on a361s_big a361s_big_1 (actual rows=2000.00 loops=1)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT c FROM a361s_big WHERE id < 300 UNION SELECT c FROM a361s_big ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: a361s_big.c
+        ->  Append
+              ->  Seq Scan on a361s_big
+                    Filter: (id < 300)
+              ->  Seq Scan on a361s_big a361s_big_1
+-- EXPLAIN
+
+> SELECT c, octet_length(c) FROM (SELECT c FROM a361s_big WHERE id < 300 UNION SELECT c FROM a361s_big ORDER BY 1) z
+c:bpchar | octet_length:int4
+x  0 | 4
+x  1 | 4
+x  2 | 4
+x  3 | 4
+x  4 | 4
+x 0  | 4
+x 1  | 4
+x 2  | 4
+x 3  | 4
+x 4  | 4
+x0   | 4
+x1   | 4
+x2   | 4
+x3   | 4
+x4   | 4
+-- SELECT 15
+
+> EXPLAIN (COSTS OFF) SELECT c FROM a361s_c WHERE id < 20 UNION SELECT c FROM a361s_c ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: a361s_c.c COLLATE a361s_ci
+        ->  Append
+              ->  Seq Scan on a361s_c
+                    Filter: (id < 20)
+              ->  Seq Scan on a361s_c a361s_c_1
+-- EXPLAIN
+
+> SELECT c FROM a361s_c WHERE id < 20 UNION SELECT c FROM a361s_c ORDER BY 1
+c:text
+abc
+XYZ
+-- SELECT 2
+
+> SELECT c FROM a361s_c WHERE id > 40 UNION SELECT c FROM a361s_c WHERE id < 30 ORDER BY 1
+c:text
+abc
+XYZ
+-- SELECT 2
+
+> EXPLAIN (COSTS OFF) SELECT b FROM (SELECT b FROM a361s_p WHERE id < 8 UNION SELECT b FROM a361s_p) s ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Sort
+        Sort Key: a361s_p.b
+        ->  Append
+              ->  Seq Scan on a361s_p
+                    Filter: (id < 8)
+              ->  Seq Scan on a361s_p a361s_p_1
+-- EXPLAIN
+
+> SELECT b, octet_length(b) FROM (SELECT b FROM (SELECT b FROM a361s_p WHERE id < 8 UNION SELECT b FROM a361s_p) s ORDER BY 1) z
+b:bpchar | octet_length:int4
+aa | 2
+ab   | 4
+cd   | 4
+x    | 4
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT b, octet_length(b) FROM (SELECT b FROM a361s_p WHERE id < 8 UNION SELECT b FROM a361s_p) s ORDER BY 1
+QUERY PLAN:text
+Subquery Scan on s
+  ->  Unique
+        ->  Sort
+              Sort Key: a361s_p.b
+              ->  Append
+                    ->  Seq Scan on a361s_p
+                          Filter: (id < 8)
+                    ->  Seq Scan on a361s_p a361s_p_1
+-- EXPLAIN
+
+> SELECT b, octet_length(b) FROM (SELECT b FROM a361s_p WHERE id < 8 UNION SELECT b FROM a361s_p) s ORDER BY 1
+b:bpchar | octet_length:int4
+aa | 2
+ab   | 4
+cd   | 4
+x    | 4
+-- SELECT 4
+
+> SELECT n, n::text FROM (SELECT n FROM a361s_p WHERE id < 10 UNION SELECT n FROM a361s_p) s ORDER BY 1
+n:numeric | n:text
+1.0 | 1.0
+2.0 | 2.0
+3.0 | 3.0
+4.00 | 4.00
+-- SELECT 4
+
+> SELECT b, n FROM a361s_p WHERE id < 8 UNION SELECT b, n FROM a361s_p ORDER BY 1, 2
+b:bpchar | n:numeric
+aa | 3
+ab  | 1.000
+ab | 3.0
+cd | 2.00
+x  | 1.00
+x | 2.0
+x  | 3.00
+x  | 4.00
+-- SELECT 8
+
+> EXPLAIN (COSTS OFF) SELECT n FROM (SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2) s ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: a361s_big.n
+        ->  Sort
+              Sort Key: a361s_big.n
+              ->  Seq Scan on a361s_big
+        ->  Sort
+              Sort Key: a361s_big2.n
+              ->  Seq Scan on a361s_big2
+-- EXPLAIN
+
+> SELECT n FROM (SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2) s ORDER BY 1
+n:numeric
+1.000
+2.0
+3.0
+4.00
+5.0
+6.0
+7.00
+8.00
+9.00
+-- SELECT 9
+
+> EXPLAIN (COSTS OFF) SELECT n, n + 1 AS m FROM (SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2) s ORDER BY 1
+QUERY PLAN:text
+Subquery Scan on s
+  ->  Unique
+        ->  Merge Append
+              Sort Key: a361s_big.n
+              ->  Sort
+                    Sort Key: a361s_big.n
+                    ->  Seq Scan on a361s_big
+              ->  Sort
+                    Sort Key: a361s_big2.n
+                    ->  Seq Scan on a361s_big2
+-- EXPLAIN
+
+> SELECT n, n + 1 AS m FROM (SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2) s ORDER BY 1
+n:numeric | m:numeric
+1.000 | 2.000
+2.0 | 3.0
+3.0 | 4.0
+4.00 | 5.00
+5.0 | 6.0
+6.0 | 7.0
+7.00 | 8.00
+8.00 | 9.00
+9.00 | 10.00
+-- SELECT 9
+
+> EXPLAIN (COSTS OFF) SELECT n FROM (SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2) s WHERE n > 3 ORDER BY 1
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: a361s_big.n
+        ->  Sort
+              Sort Key: a361s_big.n
+              ->  Seq Scan on a361s_big
+                    Filter: (n > '3'::numeric)
+        ->  Sort
+              Sort Key: a361s_big2.n
+              ->  Seq Scan on a361s_big2
+                    Filter: (n > '3'::numeric)
+-- EXPLAIN
+
+> SELECT n FROM (SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2) s WHERE n > 3 ORDER BY 1
+n:numeric
+4.000
+5.00
+6.00
+7.0
+8.00
+9.00
+-- SELECT 6
+
+> EXPLAIN (COSTS OFF) SELECT a, b, a + b AS ab FROM (SELECT id % 5 AS a, id % 7 AS b FROM a361s_big UNION SELECT id % 5, id % 6 FROM a361s_big2) s ORDER BY 1
+QUERY PLAN:text
+Subquery Scan on s
+  ->  Unique
+        ->  Merge Append
+              Sort Key: ((a361s_big.id % 5)), ((a361s_big.id % 7))
+              ->  Sort
+                    Sort Key: ((a361s_big.id % 5)), ((a361s_big.id % 7))
+                    ->  Seq Scan on a361s_big
+              ->  Sort
+                    Sort Key: ((a361s_big2.id % 5)), ((a361s_big2.id % 6))
+                    ->  Seq Scan on a361s_big2
+-- EXPLAIN
+
+> SELECT a, b, a + b AS ab FROM (SELECT id % 5 AS a, id % 7 AS b FROM a361s_big UNION SELECT id % 5, id % 6 FROM a361s_big2) s ORDER BY 1
+a:int4 | b:int4 | ab:int4
+0 | 0 | 0
+0 | 1 | 1
+0 | 2 | 2
+0 | 3 | 3
+0 | 4 | 4
+0 | 5 | 5
+0 | 6 | 6
+1 | 0 | 1
+1 | 1 | 2
+1 | 2 | 3
+1 | 3 | 4
+1 | 4 | 5
+1 | 5 | 6
+1 | 6 | 7
+2 | 0 | 2
+2 | 1 | 3
+2 | 2 | 4
+2 | 3 | 5
+2 | 4 | 6
+2 | 5 | 7
+2 | 6 | 8
+3 | 0 | 3
+3 | 1 | 4
+3 | 2 | 5
+3 | 3 | 6
+3 | 4 | 7
+3 | 5 | 8
+3 | 6 | 9
+4 | 0 | 4
+4 | 1 | 5
+4 | 2 | 6
+4 | 3 | 7
+4 | 4 | 8
+4 | 5 | 9
+4 | 6 | 10
+-- SELECT 35
+
+> EXPLAIN (COSTS OFF) SELECT c, n FROM a361s_a UNION SELECT c, n FROM a361s_b ORDER BY 2, 1
+QUERY PLAN:text
+Sort
+  Sort Key: a361s_a.n, a361s_a.c
+  ->  HashAggregate
+        Group Key: a361s_a.c, a361s_a.n
+        ->  Append
+              ->  Seq Scan on a361s_a
+              ->  Seq Scan on a361s_b
+-- EXPLAIN
+
+> SELECT c, n FROM a361s_a UNION SELECT c, n FROM a361s_b ORDER BY 2, 1
+c:bpchar | n:numeric
+cd   | 1.0
+ab   | 2.00
+zz   | 3
+-- SELECT 3
+
+> EXPLAIN (COSTS OFF) SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2 ORDER BY 1 DESC
+QUERY PLAN:text
+Sort
+  Sort Key: a361s_big.n DESC
+  ->  HashAggregate
+        Group Key: a361s_big.n
+        ->  Append
+              ->  Seq Scan on a361s_big
+              ->  Seq Scan on a361s_big2
+-- EXPLAIN
+
+> SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2 ORDER BY 1 DESC
+n:numeric
+9.000
+8.00
+7.0
+6.000
+5.00
+4.0
+3.000
+2.00
+1.00
+-- SELECT 9
+
+> EXPLAIN (COSTS OFF) (SELECT a, b FROM a361s_n1 UNION SELECT a, b FROM a361s_n2) ORDER BY a
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: a361s_n1.a, a361s_n1.b
+        ->  Sort
+              Sort Key: a361s_n1.a, a361s_n1.b
+              ->  Seq Scan on a361s_n1
+        ->  Sort
+              Sort Key: a361s_n2.a, a361s_n2.b
+              ->  Seq Scan on a361s_n2
+-- EXPLAIN
+
+> (SELECT a, b FROM a361s_n1 UNION SELECT a, b FROM a361s_n2) ORDER BY a OFFSET 600
+a:int4 | b:int4
+47 | 9
+47 | 10
+47 | 11
+47 | 12
+48 | 0
+48 | 1
+48 | 2
+48 | 3
+48 | 4
+48 | 5
+48 | 6
+48 | 7
+48 | 8
+48 | 9
+48 | 10
+48 | 11
+48 | 12
+49 | 0
+49 | 1
+49 | 2
+49 | 3
+49 | 4
+49 | 5
+49 | 6
+49 | 7
+49 | 8
+49 | 9
+49 | 10
+49 | 11
+49 | 12
+51 | 0
+51 | 1
+51 | 2
+51 | 3
+51 | 4
+51 | 5
+51 | 6
+51 | 7
+51 | 8
+51 | 9
+51 | 10
+51 | 11
+51 | 12
+52 | 0
+52 | 1
+52 | 2
+52 | 3
+52 | 4
+52 | 5
+52 | 6
+52 | 7
+52 | 8
+52 | 9
+52 | 10
+52 | 11
+52 | 12
+53 | 0
+53 | 1
+53 | 2
+53 | 3
+53 | 4
+53 | 5
+53 | 6
+53 | 7
+53 | 8
+53 | 9
+53 | 10
+53 | 11
+53 | 12
+54 | 0
+54 | 1
+54 | 2
+54 | 3
+54 | 4
+54 | 5
+54 | 6
+54 | 7
+54 | 8
+54 | 9
+54 | 10
+54 | 11
+54 | 12
+56 | 0
+56 | 1
+56 | 2
+56 | 3
+56 | 4
+56 | 5
+56 | 6
+56 | 7
+56 | 8
+56 | 9
+56 | 10
+56 | 11
+56 | 12
+57 | 0
+57 | 1
+57 | 2
+57 | 3
+57 | 4
+57 | 5
+57 | 6
+57 | 7
+57 | 8
+57 | 9
+57 | 10
+57 | 11
+57 | 12
+58 | 0
+58 | 1
+58 | 2
+58 | 3
+58 | 4
+58 | 5
+58 | 6
+58 | 7
+58 | 8
+58 | 9
+58 | 10
+58 | 11
+58 | 12
+59 | 0
+59 | 1
+59 | 2
+59 | 3
+59 | 4
+59 | 5
+59 | 6
+59 | 7
+59 | 8
+59 | 9
+59 | 10
+59 | 11
+59 | 12
+NULL | 0
+NULL | 1
+NULL | 2
+NULL | 3
+NULL | 4
+NULL | 5
+NULL | 6
+NULL | 7
+NULL | 8
+NULL | 9
+NULL | 10
+NULL | 11
+NULL | 12
+-- SELECT 147
+
+> EXPLAIN (COSTS OFF) (SELECT a, b FROM a361s_n1 UNION SELECT a, b FROM a361s_n2) ORDER BY a DESC, b
+QUERY PLAN:text
+Sort
+  Sort Key: a361s_n1.a DESC, a361s_n1.b
+  ->  HashAggregate
+        Group Key: a361s_n1.a, a361s_n1.b
+        ->  Append
+              ->  Seq Scan on a361s_n1
+              ->  Seq Scan on a361s_n2
+-- EXPLAIN
+
+> (SELECT a, b FROM a361s_n1 UNION SELECT a, b FROM a361s_n2) ORDER BY a DESC, b LIMIT 20
+a:int4 | b:int4
+NULL | 0
+NULL | 1
+NULL | 2
+NULL | 3
+NULL | 4
+NULL | 5
+NULL | 6
+NULL | 7
+NULL | 8
+NULL | 9
+NULL | 10
+NULL | 11
+NULL | 12
+59 | 0
+59 | 1
+59 | 2
+59 | 3
+59 | 4
+59 | 5
+59 | 6
+-- SELECT 20
+
+> EXPLAIN (COSTS OFF) (SELECT a, b FROM a361s_n1 UNION SELECT a, b FROM a361s_n2) ORDER BY a NULLS FIRST, b
+QUERY PLAN:text
+Sort
+  Sort Key: a361s_n1.a NULLS FIRST, a361s_n1.b
+  ->  HashAggregate
+        Group Key: a361s_n1.a, a361s_n1.b
+        ->  Append
+              ->  Seq Scan on a361s_n1
+              ->  Seq Scan on a361s_n2
+-- EXPLAIN
+
+> (SELECT a, b FROM a361s_n1 UNION SELECT a, b FROM a361s_n2) ORDER BY a NULLS FIRST, b LIMIT 20
+a:int4 | b:int4
+NULL | 0
+NULL | 1
+NULL | 2
+NULL | 3
+NULL | 4
+NULL | 5
+NULL | 6
+NULL | 7
+NULL | 8
+NULL | 9
+NULL | 10
+NULL | 11
+NULL | 12
+0 | 0
+0 | 1
+0 | 2
+0 | 3
+0 | 4
+0 | 5
+0 | 6
+-- SELECT 20
+
+> SELECT count(*) FROM (SELECT b FROM a361s_p UNION SELECT b FROM a361s_p WHERE id > 1 UNION SELECT b FROM a361s_p WHERE id > 2) s
+count:int8
+4
+-- SELECT 1
+
+> SELECT b, octet_length(b) FROM (SELECT b FROM a361s_p UNION SELECT b FROM a361s_p WHERE id > 1 UNION SELECT b FROM a361s_p WHERE id > 2) s ORDER BY 1
+b:bpchar | octet_length:int4
+aa | 2
+ab | 2
+cd | 2
+x  | 2
+-- SELECT 4
+
+> SELECT count(*) FROM (SELECT b FROM a361s_p WHERE id > 1 UNION (SELECT b FROM a361s_p UNION SELECT b FROM a361s_p WHERE id > 2)) s
+count:int8
+4
+-- SELECT 1
+
+> SET enable_hashagg = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2
+QUERY PLAN:text
+Unique
+  ->  Merge Append
+        Sort Key: a361s_big.n
+        ->  Sort
+              Sort Key: a361s_big.n
+              ->  Seq Scan on a361s_big
+        ->  Sort
+              Sort Key: a361s_big2.n
+              ->  Seq Scan on a361s_big2
+-- EXPLAIN
+
+> SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2
+n:numeric
+1.000
+2.0
+3.0
+4.00
+5.0
+6.0
+7.00
+8.00
+9.00
+-- SELECT 9
+
+> EXPLAIN (COSTS OFF) SELECT b, octet_length(b) FROM (SELECT b FROM a361s_p WHERE id < 8 UNION SELECT b FROM a361s_p) s ORDER BY 1
+QUERY PLAN:text
+Subquery Scan on s
+  ->  Unique
+        ->  Sort
+              Sort Key: a361s_p.b
+              ->  Append
+                    ->  Seq Scan on a361s_p
+                          Filter: (id < 8)
+                    ->  Seq Scan on a361s_p a361s_p_1
+-- EXPLAIN
+
+> SELECT b, octet_length(b) FROM (SELECT b FROM a361s_p WHERE id < 8 UNION SELECT b FROM a361s_p) s ORDER BY 1
+b:bpchar | octet_length:int4
+aa | 2
+ab   | 4
+cd   | 4
+x    | 4
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT n, n::text FROM (SELECT n FROM a361s_p WHERE id < 10 UNION SELECT n FROM a361s_p) s ORDER BY 1
+QUERY PLAN:text
+Subquery Scan on s
+  ->  Unique
+        ->  Sort
+              Sort Key: a361s_p.n
+              ->  Append
+                    ->  Seq Scan on a361s_p
+                          Filter: (id < 10)
+                    ->  Seq Scan on a361s_p a361s_p_1
+-- EXPLAIN
+
+> SELECT n, n::text FROM (SELECT n FROM a361s_p WHERE id < 10 UNION SELECT n FROM a361s_p) s ORDER BY 1
+n:numeric | n:text
+1.0 | 1.0
+2.0 | 2.0
+3.0 | 3.0
+4.00 | 4.00
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT n FROM a361s_big INTERSECT SELECT n FROM a361s_big2 ORDER BY 1
+QUERY PLAN:text
+SetOp Intersect
+  ->  Sort
+        Sort Key: a361s_big.n
+        ->  Seq Scan on a361s_big
+  ->  Sort
+        Sort Key: a361s_big2.n
+        ->  Seq Scan on a361s_big2
+-- EXPLAIN
+
+> SELECT n FROM a361s_big INTERSECT SELECT n FROM a361s_big2 ORDER BY 1
+n:numeric
+1.000
+2.00
+3.0
+4.00
+5.0
+6.00
+7.00
+-- SELECT 7
+
+> SELECT n FROM a361s_big2 INTERSECT SELECT n FROM a361s_big ORDER BY 1
+n:numeric
+1.000
+2.00
+3.0
+4.00
+5.0
+6.00
+7.00
+-- SELECT 7
+
+> EXPLAIN (COSTS OFF) SELECT n FROM a361s_big2 EXCEPT SELECT n FROM a361s_big WHERE n < 5 ORDER BY 1
+QUERY PLAN:text
+SetOp Except
+  ->  Sort
+        Sort Key: a361s_big2.n
+        ->  Seq Scan on a361s_big2
+  ->  Sort
+        Sort Key: a361s_big.n
+        ->  Seq Scan on a361s_big
+              Filter: (n < '5'::numeric)
+-- EXPLAIN
+
+> SELECT n FROM a361s_big2 EXCEPT SELECT n FROM a361s_big WHERE n < 5 ORDER BY 1
+n:numeric
+5.000
+6.0
+7.0
+8.00
+9.00
+-- SELECT 5
+
+> EXPLAIN (COSTS OFF) (SELECT a, b FROM a361s_n1 INTERSECT SELECT a, b FROM a361s_n2) ORDER BY b DESC, a
+QUERY PLAN:text
+Sort
+  Sort Key: a361s_n1.b DESC, a361s_n1.a
+  ->  SetOp Intersect
+        ->  Sort
+              Sort Key: a361s_n1.a, a361s_n1.b
+              ->  Seq Scan on a361s_n1
+        ->  Sort
+              Sort Key: a361s_n2.a, a361s_n2.b
+              ->  Seq Scan on a361s_n2
+-- EXPLAIN
+
+> (SELECT a, b FROM a361s_n1 INTERSECT SELECT a, b FROM a361s_n2) ORDER BY b DESC, a LIMIT 20
+a:int4 | b:int4
+1 | 10
+2 | 10
+3 | 10
+4 | 10
+6 | 10
+7 | 10
+8 | 10
+9 | 10
+11 | 10
+12 | 10
+13 | 10
+14 | 10
+16 | 10
+17 | 10
+18 | 10
+19 | 10
+21 | 10
+22 | 10
+23 | 10
+24 | 10
+-- SELECT 20
+
+> EXPLAIN (COSTS OFF) (SELECT a, b FROM a361s_n1 INTERSECT SELECT a, b FROM a361s_n2) ORDER BY a
+QUERY PLAN:text
+SetOp Intersect
+  ->  Sort
+        Sort Key: a361s_n1.a, a361s_n1.b
+        ->  Seq Scan on a361s_n1
+  ->  Sort
+        Sort Key: a361s_n2.a, a361s_n2.b
+        ->  Seq Scan on a361s_n2
+-- EXPLAIN
+
+> (SELECT a, b FROM a361s_n1 INTERSECT SELECT a, b FROM a361s_n2) ORDER BY a OFFSET 380
+a:int4 | b:int4
+43 | 6
+43 | 7
+43 | 8
+43 | 9
+43 | 10
+44 | 0
+44 | 1
+44 | 2
+44 | 3
+44 | 4
+44 | 5
+44 | 6
+44 | 7
+44 | 8
+44 | 9
+44 | 10
+46 | 0
+46 | 1
+46 | 2
+46 | 3
+46 | 4
+46 | 5
+46 | 6
+46 | 7
+46 | 8
+46 | 9
+46 | 10
+47 | 0
+47 | 1
+47 | 2
+47 | 3
+47 | 4
+47 | 5
+47 | 6
+47 | 7
+47 | 8
+47 | 9
+47 | 10
+48 | 0
+48 | 1
+48 | 2
+48 | 3
+48 | 4
+48 | 5
+48 | 6
+48 | 7
+48 | 8
+48 | 9
+48 | 10
+49 | 0
+49 | 1
+49 | 2
+49 | 3
+49 | 4
+49 | 5
+49 | 6
+49 | 7
+49 | 8
+49 | 9
+49 | 10
+NULL | 0
+NULL | 1
+NULL | 2
+NULL | 3
+NULL | 4
+NULL | 5
+NULL | 6
+NULL | 7
+NULL | 8
+NULL | 9
+NULL | 10
+-- SELECT 71
+
+> RESET enable_hashagg
+-- RESET
+
