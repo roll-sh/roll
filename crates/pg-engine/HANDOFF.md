@@ -31643,6 +31643,41 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
 
+## A projection of columns and NULLs is put in place (agent 360)
+
+BENCH "A projection of columns and NULLs is put in place" has the tables. Measured on origin `95e535beb9` (B1
+landed), handed in as `cand/a360-23`. The coordinator's item after B1: the root fix for agent 361's window candidate
+(W7b, a spare column substituted in `open_node`, was dropped: a MATERIALIZED CTE fills that column, +18.9% on tape).
+
+**What was wrong.** `project_moves` gives a projection's NULL outputs no move (`NOT_MOVED`), so `project_moving`'s
+in-place path (every output a column of the row, a permutation by swaps) never ran for a projection with a NULL: it
+built a new row and evaluated each NULL. Those NULLs are `open_node`'s for outputs nothing above reads (a kept
+subquery's unread column, W1-W6's hidden window key) and the query's own (`SELECT k, NULL, id`).
+
+**The change** (`exec/nodes.rs`).
+
+- `InPlace::of` (with `moves`, at the first row): where every output is a moved column or a NULL and one is a NULL,
+  `perm` is `moves` with the smallest column no output moves for each NULL, `nulls` the NULL outputs.
+  `ProjectNode::inplace` keeps it.
+- `project_inplace`: the row permuted as `project_moving` permutes a projection of columns alone (`permute`, now
+  shared), then each NULL output set (the spare column's value dropped); `project_moving` where the row hasn't every
+  spare column or its storage is much wider than the result. `project_moving`'s `moves` still give the NULLs no move,
+  so its slow path evaluates them.
+- `moves` and `project_moving` are unchanged (asm identical): `compute_below` hands `moves` to `project_columns` as a
+  column list when every output is moved in order, and a spare there would pass a real column through unNULLed. The
+  two call sites (`projected_item`, `ProjectNode::next`) choose by `inplace`; `restart` resets it with `moves`.
+
+**Measured.** The 22 65.086 -> 65.088 G (+0.00%, q11 -0.08%, hashes equal). Agent 361's 13 window cells level
+(+0.04% to +0.14%) but a window over a kept subquery, -7.2% (on tape -2.3%). As context for 361's candidate: with this
+under W1-W6, every cell is at -5.0% to +3.0% of W1-W6's binder off, the CTE cells +2.2% / +2.3%; the rest (wtape
++3.0%, wmem +2.5%) is the hidden key's column carried through the sort (perf split in BENCH), W1-W6's design.
+
+**Correctness.** Golden `a360_project_null`, recorded from PostgreSQL 18.6: the query's NULLs (untyped, typed, cast)
+before, between and after columns over a scan, beside a window function's result in memory and on tape, over a join,
+a MATERIALIZED CTE and a sort, and a one-column row with two NULLs (no spare column). The mutant that leaves the spare
+column's value in the NULL output fails it on 5 statements (the window ones, their hash, the CTE, the sort); the scan
+and join statements don't come in place and guard the fallback. `QC_CHECKED=1` on this head: see the hand-in report.
+
 ## A range scan begins at its first read, not at its open (B1) (agent 360)
 
 BENCH "A range scan begins at its first read, not at its open (B1)" has the tables. Measured on origin `8e8de74587`, handed in as
