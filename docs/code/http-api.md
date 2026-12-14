@@ -286,7 +286,9 @@ GET /landings?after=&limit=&latest= → {events: [/* a `landed` event's data */ 
      newest place (400 with `after`). MCP Events' `code.landed` reads it.
 GET /tree/{rev}/{*path} → {rev, changeset, path,
       entries: [{name, path, kind: "file" | "dir" | "symlink" | "submodule", mode /* "100644" */, size: number | null,
-                 last_change: null | {changeset, message, time}}]}
+                 last_change: null | {changeset, message, time}}],
+      last_change_limit: null | "entries" /* a folder of more than 200: none looked up */ | "history" /* some
+      changed before the newest 5,000 changesets the scan reads: theirs are null */}
 GET /paths/{rev} → {changeset, paths: string[] /* every file path, for the file finder */, truncated: bool /* capped at 50k */}
 GET /blob/{rev}/{*path} → raw bytes (Content-Type sniffed; X-Roll-Changeset header). `HEAD` answers the same headers
     without reading the file (Content-Length its size, Content-Type by its name): the dashboard asks before it downloads
