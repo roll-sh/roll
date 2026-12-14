@@ -2099,7 +2099,7 @@ The twentieth review (of #2699-#2711) found, and this fixes:
   ⌘F in the bar is the browser's.
 - A token reader's middle click on Raw or a download saves it (the bare address needs the token).
 
-## A name's places from the keyboard and by touch (#SYMKEYS)
+## A name's places from the keyboard and by touch (#2720)
 
 - `r` on a name selected in a file (a double click, or shift and the arrows) opens where it's
   defined and used, as ⌘/Ctrl-click does; the `?` sheet lists it.
