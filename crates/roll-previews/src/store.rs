@@ -1831,6 +1831,18 @@ impl Store {
             return Ok(());
         }
         self.start_reseal_heartbeat();
+        self.seal_what_is_clear(|| {})
+    }
+
+    /// What's kept in the clear from before `set_sealer`, sealed: read, sealed outside the write,
+    /// then each value written back only where it's still the one read (a compare-and-swap). One
+    /// changed in between (the reseal sweep moving a project's rules onto a newer key, a person's
+    /// edit) is left as it is: written since the sealer was set, it's sealed already. `between`
+    /// runs after the reads (tests interleave a write there).
+    fn seal_what_is_clear(&self, between: impl FnOnce()) -> Result<()> {
+        /// A branch's credentials kept in the clear: (table, its copy's column, preview, copy,
+        /// kind, parent, sealed, as read).
+        type ClearKept = (&'static str, &'static str, String, String, String, String, String, String);
         let settings: Vec<(String, String)> = self.db.read(|c| c.query("SELECT project_id, json FROM settings", (), |r| Ok((r.get(0)?, r.get(1)?))))?;
         let vars: Vec<(String, String)> = self.db.read(|c| c.query("SELECT id, vars FROM previews WHERE vars IS NOT NULL AND vars NOT LIKE 'v1:%'", (), |r| Ok((r.get(0)?, r.get(1)?))))?;
         let mut rules = Vec::new();
@@ -1838,41 +1850,42 @@ impl Store {
             let Ok(s) = serde_json::from_str::<Settings>(&json) else { continue };
             let sealed = serde_json::to_string(&self.rules_values(&project, s, false)?).expect("JSON");
             if sealed != json {
-                rules.push((project, sealed));
+                rules.push((project, sealed, json));
             }
         }
         let sealer = self.sealer.get().expect("set above").clone();
-        let vars: Vec<(String, String)> = vars.into_iter().map(|(id, plain)| (id.clone(), sealer.seal(&vars_aad(&id), &plain))).collect();
+        let vars: Vec<(String, String, String)> = vars.into_iter().map(|(id, plain)| (id.clone(), sealer.seal(&vars_aad(&id), &plain), plain)).collect();
         let key: Option<String> = self.db.read(|c| c.query_row("SELECT value FROM keys WHERE name = 'screenshots' AND value NOT LIKE 'v1:%'", (), |r| r.get(0)).optional())?;
-        let key = key.map(|k| sealer.seal(SIGNING_AAD, &k));
+        let key = key.map(|k| (sealer.seal(SIGNING_AAD, &k), k));
         // `kept` of the live branches, earlier pushes' copies and restore points: (table, its
         // copy's column, preview, copy, kind, parent, sealed).
-        let mut kept: Vec<(&str, &str, String, String, String, String, String)> = Vec::new();
+        let mut kept: Vec<ClearKept> = Vec::new();
         for (table, of) in [("resources", "''"), ("pinned_data", "revision"), ("restore_points", "point")] {
             let rows: Vec<(String, String, String, String, String)> = self.db.read(|c| c.query(&format!("SELECT preview_id, {of}, kind, parent, kept FROM {table} WHERE kept IS NOT NULL AND kept NOT LIKE 'v1:%'"), (), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))))?;
             for (id, copy, k, parent, plain) in rows {
                 let Ok(kind) = Kind::parse(&k) else { continue };
-                kept.push((table, of, id.clone(), copy.clone(), k, parent.clone(), sealer.seal(&kept_aad(&id, kind, &parent, &copy), &plain)));
+                kept.push((table, of, id.clone(), copy.clone(), k, parent.clone(), sealer.seal(&kept_aad(&id, kind, &parent, &copy), &plain), plain));
             }
         }
         if rules.is_empty() && vars.is_empty() && key.is_none() && kept.is_empty() {
             return Ok(());
         }
+        between();
         self.db.write_erasing(|c| {
-            for (project, json) in &rules {
-                c.execute("UPDATE settings SET json = ? WHERE project_id = ?", params![json, project])?;
+            for (project, json, was) in &rules {
+                c.execute("UPDATE settings SET json = ? WHERE project_id = ? AND json = ?", params![json, project, was])?;
             }
-            for (id, sealed) in &vars {
-                c.execute("UPDATE previews SET vars = ? WHERE id = ?", params![sealed, id])?;
+            for (id, sealed, was) in &vars {
+                c.execute("UPDATE previews SET vars = ? WHERE id = ? AND vars = ?", params![sealed, id, was])?;
             }
-            if let Some(k) = &key {
-                c.execute("UPDATE keys SET value = ? WHERE name = 'screenshots'", [k.as_str()])?;
+            if let Some((k, was)) = &key {
+                c.execute("UPDATE keys SET value = ? WHERE name = 'screenshots' AND value = ?", [k.as_str(), was.as_str()])?;
             }
-            for (table, _, id, copy, kind, parent, sealed) in &kept {
+            for (table, _, id, copy, kind, parent, sealed, was) in &kept {
                 match *table {
-                    "resources" => c.execute("UPDATE resources SET kept = ? WHERE preview_id = ? AND kind = ? AND parent = ?", params![sealed, id, kind, parent])?,
-                    "pinned_data" => c.execute("UPDATE pinned_data SET kept = ? WHERE preview_id = ? AND revision = ? AND kind = ? AND parent = ?", params![sealed, id, copy, kind, parent])?,
-                    _ => c.execute("UPDATE restore_points SET kept = ? WHERE preview_id = ? AND point = ? AND kind = ? AND parent = ?", params![sealed, id, copy, kind, parent])?,
+                    "resources" => c.execute("UPDATE resources SET kept = ? WHERE preview_id = ? AND kind = ? AND parent = ? AND kept = ?", params![sealed, id, kind, parent, was])?,
+                    "pinned_data" => c.execute("UPDATE pinned_data SET kept = ? WHERE preview_id = ? AND revision = ? AND kind = ? AND parent = ? AND kept = ?", params![sealed, id, copy, kind, parent, was])?,
+                    _ => c.execute("UPDATE restore_points SET kept = ? WHERE preview_id = ? AND point = ? AND kind = ? AND parent = ? AND kept = ?", params![sealed, id, copy, kind, parent, was])?,
                 };
             }
             Ok::<_, Error>(())
