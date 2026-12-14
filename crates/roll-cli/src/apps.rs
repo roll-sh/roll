@@ -71,13 +71,18 @@ pub struct Deploy {
     /// Deploy this public image instead of the service's source.
     #[arg(long)]
     pub image: Option<String>,
-    /// Deploy an image built on this machine, with no registry (Fly's `--local-only`):
-    /// `docker save` runs here and its archive is uploaded.
+    /// Deploy an image built on this machine (Fly's `--local-only`): `docker save` runs here and
+    /// its layers go to the service's package in roll's registry, only the ones it lacks (where
+    /// the node has roll packages; else the archive is uploaded).
     #[arg(long, conflicts_with_all = ["image", "revision", "image_file"])]
     pub local_image: Option<String>,
-    /// Or an archive `docker save` wrote (`.tar`, gzipped or not).
+    /// Or an archive `docker save` wrote (`.tar`, gzipped or not; a gzipped one is uploaded).
     #[arg(long, conflicts_with_all = ["image", "revision"])]
     pub image_file: Option<PathBuf>,
+    /// With `--local-image` or `--image-file`: upload the whole archive, not through roll's
+    /// registry.
+    #[arg(long, conflicts_with_all = ["image", "revision"])]
+    pub tar: bool,
     /// Build and health-check it without putting it live: it answers on its own URL
     /// (`<id>--<host>`), and `roll apps rollback <id>` puts it live.
     #[arg(long)]
@@ -3929,9 +3934,10 @@ fn git_ignores(path: &std::path::Path) -> bool {
 }
 
 pub async fn deploy(api: &Api, json_out: bool, d: Deploy) -> anyhow::Result<()> {
+    anyhow::ensure!(!d.tar || d.local_image.is_some() || d.image_file.is_some(), "--tar goes with --local-image or --image-file");
     let svc = service(api, &d.target).await?;
     let dep = if d.local_image.is_some() || d.image_file.is_some() {
-        upload_image(api, &svc, &d).await?
+        local_image(api, &svc, &d).await?
     } else {
         let body = json!({ "revision": d.revision, "image": d.image, "no_traffic": d.no_traffic.then_some(true), "no_cache": d.no_cache.then_some(true) });
         overriding(api, d.override_freeze).post(&format!("{}/deploys", env_path(&svc, &d.target.env)), body).await?
@@ -3943,23 +3949,50 @@ pub async fn deploy(api: &Api, json_out: bool, d: Deploy) -> anyhow::Result<()> 
     watch(api, &svc, &d.target.env, &dep).await
 }
 
-/// An image from this machine as a deploy: `docker save`'s archive (or the file given), sent
-/// as it is; rolld takes its names out before loading it.
-async fn upload_image(api: &Api, svc: &Value, d: &Deploy) -> anyhow::Result<Value> {
-    const MAX: usize = 512 << 20;
-    let bytes = match (&d.local_image, &d.image_file) {
+/// An image from this machine as a deploy: `docker save`'s archive (or the file given), on disk.
+/// Through roll's registry where the node has it (only the layers its package lacks, then the
+/// digest deployed), else uploaded whole (rolld takes its names out before loading it).
+async fn local_image(api: &Api, svc: &Value, d: &Deploy) -> anyhow::Result<Value> {
+    let dir = tempfile::tempdir().context("can't make a temporary directory")?;
+    let archive = match (&d.local_image, &d.image_file) {
         (Some(image), _) => {
             eprintln!("saving {image}…");
-            let out = tokio::process::Command::new("docker").args(["save", image]).output().await.context("can't run docker here")?;
+            let path = dir.path().join("image.tar");
+            let out = tokio::process::Command::new("docker").arg("save").arg("-o").arg(&path).arg(image).output().await.context("can't run docker here")?;
             anyhow::ensure!(out.status.success(), "docker save {image} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-            out.stdout
+            path
         }
-        (None, Some(path)) => std::fs::read(path).with_context(|| format!("can't read {}", path.display()))?,
-        (None, None) => unreachable!("an image to upload"),
+        (None, Some(path)) => path.clone(),
+        (None, None) => unreachable!("an image to deploy"),
     };
-    anyhow::ensure!(bytes.len() <= MAX, "the image is {} MiB: at most {} MiB goes up this way (push it to a registry and deploy it with --image)", bytes.len() >> 20, MAX >> 20);
+    let env = env_path(svc, &d.target.env);
+    if d.tar {
+        return upload_archive(api, &env, d, &archive).await;
+    }
+    if crate::image_push::gzipped(&archive)? {
+        eprintln!("{} is gzipped: uploading it whole (gunzip it first to send only what roll's registry lacks)", archive.display());
+        return upload_archive(api, &env, d, &archive).await;
+    }
+    match crate::image_push::push(api, &env, &archive).await? {
+        crate::image_push::Outcome::Pushed(p) => {
+            let body = json!({ "image": p.image, "no_traffic": d.no_traffic.then_some(true) });
+            let dep = overriding(api, d.override_freeze).post(&format!("{env}/deploys"), body).await?;
+            eprintln!("pushed {} of {} layers ({}), deployed {} ({})", p.sent_layers, p.layers, crate::image_push::size(p.sent_bytes), p.digest, s(&dep["id"]));
+            return Ok(dep);
+        }
+        crate::image_push::Outcome::Elsewhere(why) => eprintln!("{why}: uploading the archive instead"),
+    }
+    upload_archive(api, &env, d, &archive).await
+}
+
+/// `docker save`'s archive as it is, in the deploy's body.
+async fn upload_archive(api: &Api, env: &str, d: &Deploy, archive: &Path) -> anyhow::Result<Value> {
+    const MAX: u64 = 512 << 20;
+    let len = std::fs::metadata(archive).with_context(|| format!("can't read {}", archive.display()))?.len();
+    anyhow::ensure!(len <= MAX, "the image is {} MiB: at most {} MiB goes up this way (push it to a registry and deploy it with --image)", len >> 20, MAX >> 20);
+    let bytes = tokio::fs::read(archive).await.with_context(|| format!("can't read {}", archive.display()))?;
     eprintln!("uploading {} MiB…", bytes.len() >> 20);
-    let mut req = api.http.post(format!("{}{}/deploys", api.base, env_path(svc, &d.target.env))).header("content-type", "application/x-docker-image").body(bytes);
+    let mut req = api.http.post(format!("{}{env}/deploys", api.base)).header("content-type", "application/x-docker-image").body(bytes);
     if d.override_freeze {
         req = req.header("x-roll-override", "1");
     }

@@ -925,7 +925,9 @@ impl Secrets {
             (false, true) => return Err(Error::BadRequest(format!("{} syncs are made through roll secrets", n.kind))),
             _ => {}
         }
-        caller.need(self.sync_needs(&n.kind), &Scope::at(project, &n.environment, &path))?;
+        let at = Scope::at(project, &n.environment, &path);
+        caller.need(self.sync_needs(&n.kind), &at)?;
+        caller.need_registration(&at, "choosing where a sync pushes values as you")?;
         self.project(project)?;
         if !n.target.is_object() || json(&n.target).len() > TARGET_MAX {
             return Err(Error::BadRequest(format!("target is a JSON object of at most {TARGET_MAX} bytes")));
@@ -1210,6 +1212,9 @@ impl Secrets {
         } else if !caller.allows(Action::Admin, &scope) {
             caller.need(self.sync_needs(&r.info.kind), &scope)?;
         }
+        if !change.paused {
+            caller.need_registration(&scope, "resuming a sync that pushes values as its maker")?;
+        }
         // One restored from a backup has no maker: whoever resumes it (an admin, as it's paused
         // with a reason) becomes it (backup.rs).
         let maker = if !change.paused && r.info.created_by.is_empty() { self.maker_of(caller)? } else { String::new() };
@@ -1245,7 +1250,9 @@ impl Secrets {
         caller.need(Action::Read, &Scope::project(project))?;
         self.project(project)?;
         let r = self.sync_row(project, id)?;
-        caller.need(self.sync_needs(&r.info.kind), &Scope::at(project, &r.info.environment, &r.info.path))?;
+        let scope = Scope::at(project, &r.info.environment, &r.info.path);
+        caller.need(self.sync_needs(&r.info.kind), &scope)?;
+        caller.need_registration(&scope, "forcing a push of a sync that pushes values as its maker")?;
         if r.info.paused_at.is_some() {
             return Err(Error::Conflict("paused", format!("sync {id} is paused: resume it first")));
         }

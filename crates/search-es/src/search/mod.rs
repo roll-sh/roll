@@ -553,7 +553,7 @@ pub(crate) const THROUGH_ALIAS: &str = "through a filtered alias unless the call
 /// filters of the aliases a reader reaches the index only through are part of it
 /// ([`crate::xpack::security::dls`]'s alias rule): the request's runtime fields can't shadow
 /// what they read either.
-pub(crate) fn reader_documents(cluster: &Cluster, req: &SearchRequest, index: &str) -> EsResult<Option<crate::query::Query>> {
+pub(crate) fn reader_documents(cluster: &Cluster, req: &SearchRequest, index: &str) -> EsResult<Option<query::Restrictions>> {
     use crate::xpack::security::dls::READ;
     let security = match &req.security {
         Some(sec) => sec.documents(cluster, READ, index)?,
@@ -958,6 +958,10 @@ fn might_match(q: &QueryRef, field: &dyn Fn(u32) -> bool, join: &dyn Fn(&search_
     }
     if let Some(i) = a.downcast_ref::<IndexOrDocValuesQuery>() {
         return might_match(&i.index, field, join);
+    }
+    // A reader's restriction reads the fields of the query it holds.
+    if let Some(r) = a.downcast_ref::<query::Restriction>() {
+        return might_match(r.inner(), field, join);
     }
     // Lucene's `IndexSortSortedNumericDocValuesRangeQuery` (integral `term` and `range`
     // queries) isn't one of the shapes `NestedHelper` looks into: it may match anything.
@@ -5007,16 +5011,16 @@ pub(crate) fn lookup_source(ctx: &QueryCtx, action: &str, requested: Option<&str
 /// field, [`QueryCtx::for_security`]). The reader reads nothing of the index then, so the
 /// document is not found whether or not it exists: an error only for the ids that do exist
 /// would tell which those are. Any other failure to build stays an error.
-fn id_filter(qctx: &QueryCtx, q: &crate::query::Query) -> EsResult<Option<QueryRef>> {
+fn id_filter(qctx: &QueryCtx, q: &query::Restrictions) -> EsResult<Option<QueryRef>> {
     let own = qctx.for_security()?;
-    match own.to_filter(q) {
+    match q.build_in(&own) {
         Ok(f) => Ok(Some(f)),
         Err(_) if own.runtime_only.borrow().is_some() => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-fn doc_allowed(cluster: &Cluster, st: &ClusterState, idx: &Arc<IndexMeta>, table: &Arc<crate::engine::fields::FieldTable>, searcher: &Searcher, doc: u32, filter: Option<&crate::query::Query>) -> EsResult<bool> {
+fn doc_allowed(cluster: &Cluster, st: &ClusterState, idx: &Arc<IndexMeta>, table: &Arc<crate::engine::fields::FieldTable>, searcher: &Searcher, doc: u32, filter: Option<&query::Restrictions>) -> EsResult<bool> {
     let Some(q) = filter else { return Ok(true) };
     let qctx = QueryCtx::new(cluster, st, idx, table, searcher, crate::time::now_millis(), query::Reader::Unset);
     let Some(query) = id_filter(&qctx, q)? else { return Ok(false) };
@@ -5027,7 +5031,7 @@ fn doc_allowed(cluster: &Cluster, st: &ClusterState, idx: &Arc<IndexMeta>, table
 /// holds what is written but not yet refreshed, without refreshing the shard) matches `q`, the
 /// owner's document level security query.
 #[allow(clippy::too_many_arguments)]
-pub fn matches_doc(cluster: &Cluster, st: &ClusterState, idx: &Arc<IndexMeta>, engine: &Arc<IndexEngine>, shard: &Arc<ShardEngine>, id: &str, q: &crate::query::Query, realtime: bool) -> EsResult<bool> {
+pub fn matches_doc(cluster: &Cluster, st: &ClusterState, idx: &Arc<IndexMeta>, engine: &Arc<IndexEngine>, shard: &Arc<ShardEngine>, id: &str, q: &query::Restrictions, realtime: bool) -> EsResult<bool> {
     let searcher = match realtime {
         true => shard.shard.realtime_searcher(id.as_bytes()).map_err(crate::engine::convert::index_error)?,
         false => shard.searcher(),

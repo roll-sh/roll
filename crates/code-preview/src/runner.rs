@@ -437,15 +437,17 @@ const STOP_DRAIN: Duration = Duration::from_secs(5);
 pub const PREPARE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// [`run_check`] on `network` (a preview's own, with no route out) when one is given, with the
-/// flags roll previews' seeds always had (hardening them is roll previews' call).
+/// flags roll previews' seeds always had (hardening them is roll previews' call). Its whole
+/// output goes to `watch` as it comes, when one is given.
 pub async fn run_check_on<T: AsRef<Path>>(
     isolation: &Arc<dyn Isolation>,
     spec: &CheckSpec,
     tree: impl Future<Output = anyhow::Result<T>>,
     env: &[(String, String)],
     network: Option<crate::isolation::Network>,
+    watch: Option<crate::docker::Watch>,
 ) -> RunOutput {
-    let tail = Arc::new(Mutex::new(Tail::new(SUMMARY_BYTES)));
+    let tail = Arc::new(Mutex::new(Tail::new(SUMMARY_BYTES).watching(watch)));
     run_job(isolation, spec, tree, env, network, false, &tail).await
 }
 

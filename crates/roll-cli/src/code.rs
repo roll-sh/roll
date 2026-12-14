@@ -943,6 +943,7 @@ fn print_files(files: &Value, patches: bool) {
         let mark = match f["change"].as_str() {
             Some("added") => paint(on, "32", "A"),
             Some("deleted") => paint(on, "31", "D"),
+            Some("renamed") => paint(on, "36", "R"),
             _ => paint(on, "33", "M"),
         };
         let path = match f["old_path"].as_str() {

@@ -172,6 +172,9 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(&format!("{P}/cas/{{id}}/acme"), get(acme_settings).patch(set_acme))
         .route(&format!("{P}/cas/{{id}}/acme/eab"), post(add_acme_binding))
         .route(&format!("{P}/cas/{{id}}/acme/eab/{{eab}}"), axum::routing::delete(revoke_acme_binding))
+        .route(&format!("{P}/cas/{{id}}/est"), get(est_settings))
+        .route(&format!("{P}/cas/{{id}}/est/bindings"), post(add_est_binding))
+        .route(&format!("{P}/cas/{{id}}/est/bindings/{{binding}}"), axum::routing::delete(revoke_est_binding))
         .route("/v1/secrets/crl/{id}", get(crl))
         .route("/v1/secrets/ocsp/{id}", post(ocsp_post).layer(axum::extract::DefaultBodyLimit::max(crate::ocsp::REQUEST_MAX)))
         .route("/v1/secrets/ocsp/{id}/{*request}", get(ocsp_get))
@@ -209,6 +212,7 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route("/v1/secrets/value-requests/{token}", get(peek_value_request))
         .route("/v1/secrets/value-requests/{token}/answer", post(answer_value_request))
         .merge(crate::acme::routes())
+        .merge(crate::est::routes())
         // A deployment key that opens none of the store's data keys serves nothing (lib.rs).
         .route_layer(axum::middleware::from_fn_with_state(s.clone(), refuse_wrong_key))
         .with_state(s)
@@ -2139,6 +2143,22 @@ async fn add_acme_binding(State(s): S, Who(c): Who, Path((project, id)): Path<(S
 
 async fn revoke_acme_binding(State(s): S, Who(c): Who, Path((project, id, eab)): Path<(String, String, String)>) -> crate::Result<Response> {
     blocking(s, move |s| s.revoke_acme_binding(&project, &id, &eab, &c)).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// A CA's EST base and enrolment bindings.
+async fn est_settings(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>) -> crate::Result<Response> {
+    Ok(ok(blocking(s, move |s| s.est_settings(&project, &id, &c)).await?))
+}
+
+/// A new EST enrolment binding: its password is in this answer only.
+async fn add_est_binding(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    let n: crate::est::NewBinding = body(&b)?;
+    Ok(secret_response(created(blocking(s, move |s| s.add_est_binding(&project, &id, n, &c)).await?)))
+}
+
+async fn revoke_est_binding(State(s): S, Who(c): Who, Path((project, id, binding)): Path<(String, String, String)>) -> crate::Result<Response> {
+    blocking(s, move |s| s.revoke_est_binding(&project, &id, &binding, &c)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

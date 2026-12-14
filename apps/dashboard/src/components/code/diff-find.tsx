@@ -21,6 +21,8 @@ export function FindBar({
   onStep,
   onClose,
   input,
+  label: name = "Find in diff",
+  top = "top-2",
 }: {
   query: DiffQuery;
   onQuery: (q: DiffQuery) => void;
@@ -29,10 +31,14 @@ export function FindBar({
   onStep: (by: 1 | -1) => void;
   onClose: () => void;
   input: RefObject<HTMLInputElement | null>;
+  /** What the field says it finds in. */
+  label?: string;
+  /** Where the bar sticks (a class): under whatever else sticks above it. */
+  top?: string;
 }) {
   const label = !query.text ? "" : count === 0 ? "No results" : `${current + 1} of ${count >= MAX_MATCHES ? `${MAX_MATCHES}+` : count}`;
   return (
-    <div className="sticky top-2 z-20 flex h-0 justify-end">
+    <div className={`sticky ${top} z-20 flex h-0 justify-end`}>
       <div role="search" className="flex h-9 items-center gap-1 rounded-lg border border-line-2 bg-panel py-1 pr-1 pl-2.5 text-[12.5px]">
         <input
           ref={input}
@@ -48,8 +54,8 @@ export function FindBar({
               onClose();
             }
           }}
-          placeholder="Find in diff"
-          aria-label="Find in diff"
+          placeholder={name}
+          aria-label={name}
           spellCheck={false}
           autoComplete="off"
           className="w-40 min-w-0 bg-transparent text-fg outline-none placeholder:text-subtle"

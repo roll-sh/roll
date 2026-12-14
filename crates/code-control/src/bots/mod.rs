@@ -198,7 +198,9 @@ CREATE TABLE IF NOT EXISTS comments (
     key TEXT,
     created_at INTEGER NOT NULL,
     edited_at INTEGER,
-    deleted_at INTEGER
+    deleted_at INTEGER,
+    -- Its author couldn't push to the repo when they wrote it (comments.rs, `outside`).
+    outside INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS comments_subject ON comments (subject_kind, subject_id, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS comments_key ON comments (subject_kind, subject_id, author, key) WHERE key IS NOT NULL;
@@ -304,6 +306,9 @@ CREATE INDEX IF NOT EXISTS bot_schedules_bot ON bot_schedules (bot_id, created_a
 /// turn's token stops working; a turn's report, the messages that steered it, who stopped it and
 /// what its end said (`reason_text`); the bot a machine's git grant pushes for.
 pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
+    // Comments from before they kept whether their author could push (comments.rs, `outside`):
+    // a list still marks one whose author can't push now.
+    ("comments", "outside", "INTEGER NOT NULL DEFAULT 0"),
     ("owner_tokens", "bot_id", "TEXT"),
     ("owner_tokens", "turn_id", "TEXT"),
     ("owner_tokens", "expires_at", "INTEGER"),

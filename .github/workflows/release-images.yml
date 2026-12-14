@@ -1,7 +1,10 @@
 name: release-images
 
 # Publishes a release's container images to ghcr.io, for linux/amd64 and linux/arm64, tagged with
-# the version (cli-v0.3.0: 0.3.0) and `latest` (not for a prerelease, as install.sh skips those):
+# the version (cli-v0.3.0: 0.3.0) and `latest` (only when GitHub marks that release Latest, so a
+# re-publish of an older one leaves `latest` alone, and never for a prerelease, as install.sh skips
+# those). Every image needs the release to exist, and is built from the tag's own commit
+# (`refs/tags/<tag>`, checked against GitHub's tag: a branch of the same name is never built):
 #
 # - ghcr.io/roll-sh/roll: the release's own Linux `roll` binaries (deploy/cli/Dockerfile), checked
 #   against its SHA256SUMS and build provenance first (deploy/cli/image-context.sh), never
@@ -25,6 +28,11 @@ name: release-images
 # `gh workflow run release-images.yml --ref cli-vX.Y.Z -f tag=cli-vX.Y.Z`.
 #
 # A package's first push makes it private: make each one public once in its package settings.
+#
+# It holds packages, id-token and attestations write, so its supply chain is pinned: every action by
+# commit (the version beside it), the images' bases by digest (deploy/cli/Dockerfile,
+# sdk/kubernetes-operator/Dockerfile, sdk/csi-provider/Dockerfile), and no build cache (a cache the
+# default branch wrote never feeds a release).
 
 on:
   workflow_call:
@@ -76,22 +84,44 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          ref: ${{ env.TAG }}
+          # Fully qualified: a bare name is a branch first, then a tag.
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      # The release, and the commit its tag names on GitHub now, before anything is built.
+      - name: The release and its tag
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          [[ $TAG =~ ^cli-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::$TAG isn't cli-v<version>"; exit 1; }
+          release=$(gh release view "$TAG" --repo "$REPO" --json tagName,isDraft,isLatest) || { echo "::error::$TAG has no release"; exit 1; }
+          [[ $(jq -r .tagName <<<"$release") == "$TAG" && $(jq -r .isDraft <<<"$release") == false ]] || { echo "::error::$TAG's release isn't published"; exit 1; }
+          ref=$(gh api "repos/$REPO/git/ref/tags/$TAG" --jq '"\(.object.type) \(.object.sha)"')
+          type=${ref% *} want=${ref#* }
+          # An annotated tag names a tag object; the commit is behind it.
+          [[ $type == tag ]] && read -r type want < <(gh api "repos/$REPO/git/tags/$want" --jq '"\(.object.type) \(.object.sha)"')
+          [[ $type == commit && $want =~ ^[0-9a-f]{40}$ ]] || { echo "::error::refs/tags/$TAG names a $type, not a commit"; exit 1; }
+          head=$(git rev-parse HEAD)
+          tagged=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          [[ $head == "$want" && $tagged == "$want" ]] || { echo "::error::checked out $head (local tag $tagged), but GitHub's $TAG is $want"; exit 1; }
+          echo "latest=$(jq -r .isLatest <<<"$release")" >> "$GITHUB_OUTPUT"
       - name: Names, tags and labels
         id: meta
         env:
           OWNER: ${{ github.repository_owner }}
           IMAGE: ${{ matrix.image }}
           CHARTS: ${{ matrix.charts }}
+          LATEST: ${{ steps.release.outputs.latest }}
         run: |
+          # Docker's tag alphabet (the step above checked it): no semver build metadata (`+`).
           version=${TAG#cli-v}
-          # Docker's tag alphabet: no semver build metadata (`+`).
-          [[ $TAG == cli-v* && $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::$TAG isn't cli-v<version>"; exit 1; }
           name=ghcr.io/${OWNER,,}/$IMAGE
           tags=$name:$version
-          [[ $version == *-* ]] || tags+=$'\n'"$name:latest"
+          # `latest` only for the release GitHub marks Latest, and never a prerelease's version.
+          [[ $LATEST == true && $version != *-* ]] && tags+=$'\n'"$name:latest"
           revision=$(git rev-parse HEAD)
           source=${{ github.server_url }}/${{ github.repository }}
           {
@@ -122,11 +152,11 @@ jobs:
           out=$(roll-image/linux/amd64/roll --version)
           echo "$out"
           [[ $out == *" ${{ steps.meta.outputs.version }}" ]] || echo "::warning::$TAG's roll says $out"
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       # The image as a pod runs it, before anything is pushed: read-only, as another user.
       - name: Build (linux/amd64, to check)
         if: matrix.image == 'roll'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
@@ -149,7 +179,7 @@ jobs:
         run: echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
       - name: Build and push
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
@@ -161,9 +191,8 @@ jobs:
           # The signed attestation below is the provenance; buildx's own would add unsigned
           # entries to the index.
           provenance: false
-          cache-from: type=gha,scope=release-images-${{ matrix.image }}
-          cache-to: type=gha,mode=max,scope=release-images-${{ matrix.image }}
-      - uses: actions/attest-build-provenance@v2
+          # No cache-from/cache-to: a release builds from nothing but its tag and pinned bases.
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-name: ${{ steps.meta.outputs.name }}
           subject-digest: ${{ steps.build.outputs.digest }}
