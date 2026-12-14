@@ -331,9 +331,9 @@ impl Brancher for FakeData {
         anyhow::ensure!(self.branches.lock().contains(from), "no branch {from} to branch from");
         let id = format!("{parent}~{name}");
         // Copy-on-write: what the branch it came from holds.
-        if self.branches.lock().insert(id.clone())
-            && let Some(rows) = self.rows.lock().get(from).cloned()
-        {
+        let new = self.branches.lock().insert(id.clone());
+        let rows = self.rows.lock().get(from).cloned();
+        if let (true, Some(rows)) = (new, rows) {
             self.rows.lock().insert(id.clone(), rows);
         }
         self.from.lock().insert(id.clone(), from.to_string());
