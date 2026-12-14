@@ -44,7 +44,9 @@ impl DocFilter {
             None => None,
         };
         Ok(match (alias, security) {
-            (Some(a), Some(s)) => Some(arc(BooleanQuery::new().add(Occur::Filter, a).add(Occur::Filter, s))),
+            // The two as one clause that merges with nothing: a plain `bool` of them would be
+            // dropped beside a reader's `bool` of the same text.
+            (Some(a), Some(s)) => Some(Restriction::all([a, s])),
             (a, s) => a.or(s),
         })
     }
@@ -67,7 +69,7 @@ impl Restrictions {
         }
         Ok(match built.len() {
             1 => built.remove(0),
-            _ => arc(built.into_iter().fold(BooleanQuery::new(), |b, q| b.add(Occur::Filter, q))),
+            _ => Restriction::all(built),
         })
     }
 }
@@ -93,6 +95,16 @@ impl Restriction {
     /// whoever built it, and callers ask for those by type.
     pub(crate) fn of(q: QueryRef) -> QueryRef {
         if q.as_any().is::<MatchNoneQuery>() || q.as_any().is::<MatchAllQuery>() { q } else { arc(Restriction(q)) }
+    }
+
+    /// Filters a document must match, every one, as one clause that merges with nothing: the
+    /// sets of a reader's restriction, or the filter of the alias an index is read through
+    /// beside the reader's restriction. A `bool` of them is a `bool` like any a request
+    /// builds, and a request's `bool` that prints alike would stand in for it; held in a
+    /// restriction it is no request's clause. The filters inside stay what they were (each
+    /// set its own restriction, which never merge with one another).
+    pub(crate) fn all(filters: impl IntoIterator<Item = QueryRef>) -> QueryRef {
+        arc(Restriction(arc(filters.into_iter().fold(BooleanQuery::new(), |b, q| b.add(Occur::Filter, q)))))
     }
 
     /// The query it holds, for what looks at a built query's shape (which fields it reads).

@@ -1200,6 +1200,12 @@ impl search_index::Query for LuceneKnnLeaf {
         if self.explain.bytes { "OSKnnByteVectorQuery".into() } else { "OSKnnFloatVectorQuery".into() }
     }
 
+    /// A query that holds queries is identified by its text only when each of them is
+    /// (a restriction inside never is).
+    fn merges_by_text(&self) -> bool {
+        self.inner.merges_by_text()
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -1268,6 +1274,12 @@ impl search_index::Query for KnnHits {
 
     fn profile_name(&self) -> String {
         if self.explain.lucene { "LuceneEngineKnnVectorQuery".into() } else { "KNNQuery".into() }
+    }
+
+    /// A query that holds queries is identified by its text only when each of them is
+    /// (a restriction inside never is).
+    fn merges_by_text(&self) -> bool {
+        self.inner.merges_by_text()
     }
 
     fn as_any(&self) -> &dyn Any {

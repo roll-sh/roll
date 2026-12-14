@@ -573,6 +573,127 @@ async fn a_restriction_is_never_merged_with_a_clause_of_its_text() {
     assert!(s == 200 && v.get("count").and_then(Value::as_i64) == Some(1), "the key, count: {s} {}", v.to_json());
 }
 
+/// A restriction is never merged away inside the `bool` roll builds around it: beside the
+/// filter of the alias the index is read through, or beside another permission set's
+/// restriction (an API key's own descriptor and its owner's role query). The reader sends
+/// a `bool` of that text whose second clause is wider than the restriction: a script with
+/// its params typed another way, or a `term` on a runtime field of the request.
+#[tokio::test]
+async fn a_restriction_inside_a_bool_is_never_merged() {
+    let c = Cluster::in_memory("rs").await;
+    let script = |params: &str| format!(r#"{{"script":{{"script":{{"source":"doc['tenant'].value != params.x","params":{params}}}}}}}"#);
+    let (role, twin) = (script(r#"{"x":"b","y":"c"}"#), script(r#"{"x":"b, y=c"}"#));
+    let (eu, own) = (r#"{"term":{"region":"eu"}}"#, r#"{"term":{"tenant":"a"}}"#);
+    let setup = [
+        ("PUT", "/cm", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"},"region":{"type":"keyword"}}}}"#.to_string()),
+        ("PUT", "/cm/_doc/a?refresh=true", r#"{"tenant":"a","note":"a-only","region":"eu"}"#.to_string()),
+        ("PUT", "/cm/_doc/b?refresh=true", r#"{"tenant":"b","note":"b-only","region":"eu"}"#.to_string()),
+        ("POST", "/_aliases", format!(r#"{{"actions":[{{"add":{{"index":"cm","alias":"cma","filter":{eu}}}}}]}}"#)),
+        ("PUT", "/_security/role/cs", format!(r#"{{"cluster":["manage_own_api_key"],"indices":[{{"names":["cm","cma"],"privileges":["read","delete"],"query":{role}}}]}}"#)),
+        ("PUT", "/_security/user/cs", r#"{"password":"cs-password-1","roles":["cs"]}"#.to_string()),
+        ("PUT", "/_security/role/ct", format!(r#"{{"cluster":["manage_own_api_key"],"indices":[{{"names":["cm","cma"],"privileges":["read"],"query":{own}}}]}}"#)),
+        ("PUT", "/_security/user/ct", r#"{"password":"ct-password-1","roles":["ct"]}"#.to_string()),
+    ];
+    for (m, u, b) in setup {
+        let (s, v) = call(&c, m, u, &b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    let mut wrong = Vec::new();
+    let mut only_a = |who: &str, (s, v): (u16, Value)| {
+        let t = v.to_json();
+        if !(s == 200 && t.contains("a-only") && !t.contains("b-only")) {
+            wrong.push(format!("{who}: {s} {}", t.chars().take(160).collect::<String>()));
+        }
+    };
+    let both = |first: &str, second: &str, beside: &str| format!(r#"{{{beside}"query":{{"bool":{{"filter":[{first},{second}]}}}}}}"#);
+    let rt = r#""runtime_mappings":{"tenant":{"type":"keyword","script":"emit('a')"}},"#;
+    // Through the filtered alias: the alias's filter and the restriction.
+    only_a("the alias's filter and the twin", call(&c, "POST", "/cma/_search", &both(eu, &twin, ""), Some("cs")).await);
+    only_a("the alias's filter and a term on a request runtime field", call(&c, "POST", "/cma/_search", &both(eu, own, rt), Some("ct")).await);
+    // An API key: its own descriptor and its owner's role query.
+    let key = format!(r#"{{"name":"k","role_descriptors":{{"r":{{"indices":[{{"names":["cm"],"privileges":["read"],"query":{eu}}}]}}}}}}"#);
+    for (owner, second, beside) in [("cs", twin.as_str(), ""), ("ct", own, rt)] {
+        let (s, v) = call(&c, "POST", "/_security/api_key", &key, Some(owner)).await;
+        assert_eq!(s, 200, "{}", v.to_json());
+        let auth = v.get("encoded").and_then(Value::as_str).map(|e| format!("ApiKey {e}"));
+        only_a(&format!("{owner}'s key, its descriptor and the wider clause"), call_as(&c, "POST", "/cm/_search", &both(eu, second, beside), auth).await);
+    }
+    let (s, v) = call(&c, "POST", "/cma/_count", &both(eu, &twin, ""), Some("cs")).await;
+    if !(s == 200 && v.get("count").and_then(Value::as_i64) == Some(1)) {
+        wrong.push(format!("count through the alias: {s} {}", v.to_json()));
+    }
+    // A delete by query deletes what the reader sees, never the hidden tenant's document.
+    let (s, v) = call(&c, "POST", "/cma/_delete_by_query", &both(eu, &twin, ""), Some("cs")).await;
+    if !(s == 200 && v.get("deleted").and_then(Value::as_i64) == Some(1)) {
+        wrong.push(format!("delete by query through the alias: {s} {}", v.to_json().chars().take(120).collect::<String>()));
+    }
+    assert!(call(&c, "POST", "/cm/_refresh", "", None).await.0 < 300);
+    let (s, v) = call(&c, "POST", "/cm/_search", r#"{"query":{"match_all":{}}}"#, None).await;
+    if !(s == 200 && v.to_json().contains("b-only")) {
+        wrong.push(format!("the hidden document after the delete by query: {s} {}", v.to_json().chars().take(160).collect::<String>()));
+    }
+    assert!(wrong.is_empty(), "a restriction merged away:\n{}", wrong.join("\n"));
+}
+
+/// The bit sets a segment keeps for filters (zero-count buckets, join sides, the knn
+/// pre-filter, a function score's filters) are the segment's, shared by every request. They
+/// are kept by what a filter matches, never by its text: a reader's own filter that prints as
+/// its restriction (a `term` on a runtime field of its request, named and valued to print the
+/// restriction's text) is never what the restriction's buckets are counted over, whoever sent
+/// it first; and a filter on a runtime field is counted anew after the field is redefined.
+#[tokio::test]
+async fn a_cached_filter_never_answers_for_a_restriction_of_its_text() {
+    let c = Cluster::in_memory("rs").await;
+    let role = r#"{"indices":[{"names":["bc","bd"],"privileges":["read"],"query":{"term":{"tenant":"a"}}}]}"#;
+    let mapping = r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"}}}}"#;
+    let mut setup = vec![("PUT", "/_security/role/bt".to_string(), role), ("PUT", "/_security/user/bt".to_string(), r#"{"password":"bt-password-1","roles":["bt"]}"#)];
+    for index in ["bc", "bd", "be"] {
+        setup.push(("PUT", format!("/{index}"), mapping));
+        setup.push(("PUT", format!("/{index}/_doc/a?refresh=true"), r#"{"tenant":"a","note":"a-only"}"#));
+        setup.push(("PUT", format!("/{index}/_doc/b?refresh=true"), r#"{"tenant":"b","note":"b-only"}"#));
+    }
+    for (m, u, b) in setup {
+        let (s, v) = call(&c, m, &u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    // The restriction's filter prints `(tenant:a)~1` (the set's `should` of its one query). A
+    // `term` on a runtime field prints `field:value`: field `(tenant`, value `a)~1`.
+    let seed = r#"{"runtime_mappings":{"(tenant":{"type":"keyword","script":"emit('a)~1')"}},"query":{"function_score":{"query":{"match_all":{}},"functions":[{"filter":{"term":{"(tenant":"a)~1"}},"weight":2}]}}}"#;
+    let zero = |field: &str| format!(r#"{{"size":0,"aggs":{{"t":{{"terms":{{"field":"{field}","min_doc_count":0}}}}}}}}"#);
+    let keys = |v: &Value| -> Vec<String> {
+        let buckets = v.pointer(&["aggregations", "t", "buckets"]).and_then(Value::as_array).cloned().unwrap_or_default();
+        buckets.iter().filter_map(|b| b.get("key").map(Value::to_es_string)).collect()
+    };
+    // The reader's own request first in each segment (`bc`), and another caller's (`bd`).
+    for (index, seeder) in [("bc", Some("bt")), ("bd", None)] {
+        let (s, v) = call(&c, "POST", &format!("/{index}/_search"), seed, seeder).await;
+        assert!(s == 200 && v.to_json().contains("a-only"), "the seeding request on {index}: {s} {}", v.to_json());
+        for (field, own) in [("note", "a-only"), ("tenant", "a")] {
+            let (s, v) = call(&c, "POST", &format!("/{index}/_search"), &zero(field), Some("bt")).await;
+            assert!(s == 200 && keys(&v) == [own], "{index}, zero-count buckets of [{field}] after the seeding request: {s} {}", v.to_json());
+        }
+        let (s, v) = call(&c, "POST", &format!("/{index}/_search"), r#"{"query":{"match_all":{}}}"#, Some("bt")).await;
+        assert!(s == 200 && v.to_json().contains("a-only") && !v.to_json().contains("b-only"), "{index}, match_all after it: {s} {}", v.to_json());
+    }
+    // A filter on a mapping runtime field, then the field redefined: the same request's filter
+    // matches what the field says now (the text of the filter is the same, what it matches isn't).
+    let hidden = |script: &str| format!(r#"{{"runtime":{{"hidden":{{"type":"keyword","script":{{"source":"{script}"}}}}}}}}"#);
+    let boosted = r#"{"query":{"function_score":{"query":{"match_all":{}},"functions":[{"filter":{"term":{"hidden":"no"}},"weight":2}]}}}"#;
+    let scores = |v: &Value| -> Vec<(String, String)> {
+        let hits = v.pointer(&["hits", "hits"]).and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut out: Vec<(String, String)> = hits.iter().map(|h| (h.get("_id").map(Value::to_es_string).unwrap_or_default(), h.get("_score").map(Value::to_json).unwrap_or_default())).collect();
+        out.sort();
+        out
+    };
+    let pair = |a: &str, b: &str| vec![("a".to_string(), a.to_string()), ("b".to_string(), b.to_string())];
+    assert_eq!(call(&c, "PUT", "/be/_mapping", &hidden("emit('no')"), None).await.0, 200);
+    let (s, v) = call(&c, "POST", "/be/_search", boosted, None).await;
+    assert!(s == 200 && scores(&v) == pair("2.0", "2.0"), "before the field is redefined: {s} {}", v.to_json());
+    assert_eq!(call(&c, "PUT", "/be/_mapping", &hidden("emit(doc['note'].value == 'b-only' ? 'yes' : 'no')"), None).await.0, 200);
+    let (s, v) = call(&c, "POST", "/be/_search", boosted, None).await;
+    assert!(s == 200 && scores(&v) == pair("2.0", "1.0"), "after the field is redefined: {s} {}", v.to_json());
+}
+
 /// A term-level restriction on an indexed field holds whatever the reader sends beside it: its
 /// own term repeated, the hidden tenant's term, and a `term` whose field and value print as the
 /// restriction's (`a` with `b:c`, `a:b` with `c`), on a field a reader that may also index maps
