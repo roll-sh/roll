@@ -36,6 +36,9 @@ pub trait Home: Send + Sync {
     async fn beacon(&self) -> Result<u64, String>;
 }
 
+/// A product's table: where a request (its method and path) is answered.
+pub type Classify = fn(&Method, &str) -> Served;
+
 /// The replica's own beacon `seq` (a blocking database read).
 pub type Replica = Arc<dyn Fn() -> Result<u64, String> + Send + Sync>;
 /// This node's monotonic clock (a test's can be moved on).
@@ -147,11 +150,11 @@ fn refuse(status: StatusCode, code: &str, message: &str) -> Response {
 }
 
 /// `router` as a read region serves it: `served` says where each request is answered.
-pub fn layer(router: Router, region: Arc<Region>, served: fn(&Method, &str) -> Served) -> Router {
+pub fn layer(router: Router, region: Arc<Region>, served: Classify) -> Router {
     router.layer(axum::middleware::from_fn_with_state((region, served), serve))
 }
 
-async fn serve(State((region, served)): State<(Arc<Region>, fn(&Method, &str) -> Served)>, req: Request, next: Next) -> Response {
+async fn serve(State((region, served)): State<(Arc<Region>, Classify)>, req: Request, next: Next) -> Response {
     let class = served(req.method(), req.uri().path());
     if class == Served::Always {
         return next.run(req).await;

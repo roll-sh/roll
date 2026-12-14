@@ -765,17 +765,32 @@ mod read_only_tests {
             ran.set(true);
             c.execute("INSERT INTO t (x) VALUES (2)", ()).map(drop)
         })));
-        assert!(refused(replica.write_with(Isolation::ReadCommitted, |_| Ok::<_, Error>(ran.set(true)))));
-        assert!(refused(replica.write_unsynced(|_| Ok::<_, Error>(ran.set(true)))));
-        assert!(refused(replica.write_erasing(|_| Ok::<_, Error>(ran.set(true)))));
+        assert!(refused(replica.write_with(Isolation::ReadCommitted, |_| {
+            ran.set(true);
+            Ok::<_, Error>(())
+        })));
+        assert!(refused(replica.write_unsynced(|_| {
+            ran.set(true);
+            Ok::<_, Error>(())
+        })));
+        assert!(refused(replica.write_erasing(|_| {
+            ran.set(true);
+            Ok::<_, Error>(())
+        })));
         assert!(refused(replica.execute("DELETE FROM t", ()).map(drop)));
         assert!(refused(replica.add_column("t", "y", "INTEGER")));
-        assert!(refused(replica.migrate("second", |_| Ok(ran.set(true)))), "a migration the home hasn't run");
+        assert!(refused(replica.migrate("second", |_| {
+            ran.set(true);
+            Ok(())
+        })), "a migration the home hasn't run");
         assert!(!ran.get(), "no write closure ran");
         assert!(started.elapsed() < std::time::Duration::from_secs(1), "nothing waited for the writer");
         drop(lock);
         // What the home already did passes; schema changes are the home's, so nothing is made.
-        replica.migrate("first", |_| Ok(ran.set(true))).unwrap();
+        replica.migrate("first", |_| {
+            ran.set(true);
+            Ok(())
+        }).unwrap();
         replica.ensure_schema("CREATE TABLE made_here (x INTEGER)").unwrap();
         assert!(!ran.get());
         assert_eq!(replica.query_row("SELECT COUNT(*) FROM t", (), |r| r.get::<_, i64>(0)).unwrap(), 1);
