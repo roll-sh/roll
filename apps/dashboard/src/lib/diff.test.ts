@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { diffLines, parsePatch, splitRows, expandAll } from "./diff";
+import { diffLines, expandAll, hideWhitespace, parsePatch, splitRows } from "./diff";
 
 const patch = [
   "diff --git a/x b/x",
@@ -79,6 +79,20 @@ describe("expandAll", () => {
       "ctx:7:7:g",
       "ctx:8:8:h",
       "add:-:9:i",
+    ]);
+  });
+});
+
+describe("hideWhitespace", () => {
+  it("reads lines that differ only in whitespace as unchanged, and keeps real changes", () => {
+    const patch = "@@ -1,3 +1,3 @@\n-if (a) {\n-  run();\n-}\n+if (a)  {\n+    run(b);\n+}\n";
+    const quiet = hideWhitespace(parsePatch(patch));
+    expect(quiet.map((l) => `${l.kind}:${l.old ?? "-"}:${l.new ?? "-"}:${l.text}`)).toEqual([
+      "hunk:-:-:@@ -1,3 +1,3 @@",
+      "ctx:1:1:if (a)  {",
+      "del:2:-:  run();",
+      "add:-:2:    run(b);",
+      "ctx:3:3:}",
     ]);
   });
 });
