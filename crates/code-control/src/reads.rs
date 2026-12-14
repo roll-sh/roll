@@ -23,28 +23,42 @@ const MAX_PATCH_BLOB: u64 = 1 << 20;
 /// Files in a diff that get patches; the rest are listed without.
 const MAX_PATCH_FILES: usize = 300;
 
+/// The most files a changeset may change for blame to look in it for where a file was moved from.
+const RENAME_SCAN: usize = 1000;
+
 /** A file's diff, and the deleted file it was renamed from when the two hold the same bytes. */
 pub(crate) type Renamed = (FileDiff, Option<FileDiff>);
 
 /// Exact renames (git's at 100% similarity): a deleted file and an added one with the same blob
-/// are one move, the added one keeping the deleted one's place. Empty files aren't paired (a repo
-/// holds many alike). Each deleted file pairs at most once; order is kept otherwise.
+/// are one move, the added one keeping the deleted one's place. As git pairs them: only the same
+/// kind (a file with a file, a symlink with a symlink; never a submodule), the same name first when
+/// several deleted files hold those bytes, and never empty files (a repo holds many alike). Each
+/// deleted file pairs at most once; order is kept otherwise.
 pub(crate) fn renames(diffs: Vec<FileDiff>) -> Vec<Renamed> {
     let empty = code_store::Oid::hash_object("blob", b"");
-    let mut gone: HashMap<code_store::Oid, VecDeque<usize>> = HashMap::new();
+    let kind = |m: Option<code_store::Mode>| match m {
+        Some(code_store::Mode::Regular | code_store::Mode::Executable) => Some(0u8),
+        Some(code_store::Mode::Symlink) => Some(1),
+        _ => None,
+    };
+    let base = |d: &FileDiff| d.path.as_str().rsplit('/').next().unwrap_or("").to_string();
+    let mut gone: HashMap<(code_store::Oid, u8), Vec<usize>> = HashMap::new();
     for (i, d) in diffs.iter().enumerate() {
-        if let (FileStatus::Deleted, Some(o)) = (d.status, d.old_oid)
+        if let (FileStatus::Deleted, Some(o), Some(k)) = (d.status, d.old_oid, kind(d.old_mode))
             && o != empty
         {
-            gone.entry(o).or_default().push_back(i);
+            gone.entry((o, k)).or_default().push(i);
         }
     }
     let mut from: HashMap<usize, usize> = HashMap::new();
     let mut taken: HashSet<usize> = HashSet::new();
     for (i, d) in diffs.iter().enumerate() {
-        if let (FileStatus::Added, Some(o)) = (d.status, d.new_oid)
-            && let Some(j) = gone.get_mut(&o).and_then(VecDeque::pop_front)
+        if let (FileStatus::Added, Some(o), Some(k)) = (d.status, d.new_oid, kind(d.new_mode))
+            && let Some(left) = gone.get_mut(&(o, k)).filter(|l| !l.is_empty())
         {
+            let name = base(d);
+            let at = left.iter().position(|&j| base(&diffs[j]) == name).unwrap_or(0);
+            let j = left.remove(at);
             from.insert(i, j);
             taken.insert(j);
         }
@@ -61,6 +75,7 @@ pub(crate) fn renames(diffs: Vec<FileDiff>) -> Vec<Renamed> {
     }
     out
 }
+
 /// A compare's changesets at most (`changesets_truncated` past it).
 const MAX_COMPARE_CHANGESETS: usize = 250;
 /// A compare's files at most (`files_total` counts them all, `files_truncated` says so).
@@ -341,10 +356,15 @@ impl Code {
                         let parent = i.parents.first().copied();
                         let (before, before_path) = match parent {
                             Some(p) if self.store.entry(&r.id, &p, &path)?.is_some_and(|e| e.file_mode().is_some()) => (Some(cs_id(&p)), None),
-                            Some(p) => match renames(self.store.diff(&r.id, &x.changeset)?).into_iter().find(|(d, from)| d.path.as_str() == path && from.is_some()) {
-                                Some((_, Some(from))) => (Some(cs_id(&p)), Some(from.path.as_str().to_string())),
-                                _ => (None, None),
-                            },
+                            // Looked for only in a changeset of a bounded size (a vendor drop of 50,000
+                            // files isn't diffed for every blame that reaches it).
+                            Some(p) if self.store.meta(&r.id, &x.changeset)?.is_some_and(|m| m.cs.files.len() <= RENAME_SCAN) => {
+                                match renames(self.store.diff(&r.id, &x.changeset)?).into_iter().find(|(d, from)| d.path.as_str() == path && from.is_some()) {
+                                    Some((_, Some(from))) => (Some(cs_id(&p)), Some(from.path.as_str().to_string())),
+                                    _ => (None, None),
+                                }
+                            }
+                            Some(_) => (None, None),
                             None => (None, None),
                         };
                         json!({
@@ -674,9 +694,11 @@ impl Code {
         let meeting = if self.store.is_fp_ancestor(&r.id, &b, &h)? {
             None
         } else {
-            let (store, repo, own) = (self.store.clone(), r.id.clone(), self.config.merge_base_walk);
+            // Not reviews' limit on head's own commits: a release branch against a main 5,000 ahead is
+            // still a compare (its list stops at 250 anyway); only the total bounds the work.
+            let (store, repo) = (self.store.clone(), r.id.clone());
             Some(
-                tokio::task::spawn_blocking(move || store.meet(&repo, &b, &h, own, crate::review::MAX_MEET_VISITS))
+                tokio::task::spawn_blocking(move || store.meet(&repo, &b, &h, crate::review::MAX_MEET_VISITS, crate::review::MAX_MEET_VISITS))
                     .await
                     .map_err(|e| Error::Internal(e.into()))??,
             )
@@ -694,12 +716,15 @@ impl Code {
         let mut truncated = false;
         let mut cur = Some(h);
         while let Some(id) = cur {
-            let base_has = id == b || Some(id) == mb || meeting.as_ref().is_some_and(|m| m.a_has(&id) != Some(false));
+            // With no shared history base has none of head's line; a walk that stopped early knows
+            // that line only as far as it read.
+            let read = meeting.as_ref().map(|m| (m.base.is_none() && !m.too_far, m.a_has(&id)));
+            let unknown = missing == Some("too_far") && matches!(read, Some((_, None)));
+            let base_has = id == b || Some(id) == mb || matches!(read, Some((false, Some(true))) | Some((false, None)) if !unknown);
             if base_has {
                 break;
             }
-            // A walk that stopped early knows head's line only as far as it read.
-            if changesets.len() == MAX_COMPARE_CHANGESETS || (missing == Some("too_far") && meeting.as_ref().is_some_and(|m| m.a_has(&id).is_none())) {
+            if unknown || changesets.len() == MAX_COMPARE_CHANGESETS {
                 truncated = true;
                 break;
             }
@@ -720,7 +745,7 @@ impl Code {
             // Base's changesets head lacks (all parents'): 0 when base is on head's line; null when unknown.
             "behind": match &meeting {
                 None => Some(0),
-                Some(m) if !m.too_far => Some(m.theirs),
+                Some(m) if m.base.is_some() => Some(m.theirs),
                 Some(_) => None,
             },
             "changesets": changesets,
@@ -729,5 +754,39 @@ impl Code {
             "files_total": total,
             "files_truncated": total > MAX_COMPARE_FILES,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use code_store::{Mode, Oid, RepoPath};
+
+    fn diff(path: &str, status: FileStatus, mode: Mode, content: &[u8]) -> FileDiff {
+        let (oid, m) = (Some(Oid::hash_object("blob", content)), Some(mode));
+        match status {
+            FileStatus::Deleted => FileDiff { path: RepoPath::new(path).unwrap(), status, old_mode: m, old_oid: oid, new_mode: None, new_oid: None },
+            _ => FileDiff { path: RepoPath::new(path).unwrap(), status, old_mode: None, old_oid: None, new_mode: m, new_oid: oid },
+        }
+    }
+
+    /// Pairs as git does: the same name first, the same kind only, never empty files.
+    #[test]
+    fn renames_pair_as_git_does() {
+        use FileStatus::{Added, Deleted};
+        let pairs = |ds: Vec<FileDiff>| -> Vec<(String, Option<String>)> {
+            renames(ds).into_iter().map(|(d, f)| (d.path.as_str().to_string(), f.map(|f| f.path.as_str().to_string()))).collect()
+        };
+        let same = vec![
+            diff("a/x.txt", Deleted, Mode::Regular, b"same"),
+            diff("b/LICENSE", Deleted, Mode::Regular, b"same"),
+            diff("c/LICENSE", Added, Mode::Regular, b"same"),
+            diff("d/x.txt", Added, Mode::Executable, b"same"),
+        ];
+        assert_eq!(pairs(same), [("c/LICENSE".into(), Some("b/LICENSE".into())), ("d/x.txt".into(), Some("a/x.txt".into()))]);
+        let kinds = vec![diff("link", Deleted, Mode::Symlink, b"target"), diff("file", Added, Mode::Regular, b"target")];
+        assert_eq!(pairs(kinds), [("link".into(), None), ("file".into(), None)]);
+        let empty = vec![diff("a/__init__.py", Deleted, Mode::Regular, b""), diff("b/__init__.py", Added, Mode::Regular, b"")];
+        assert_eq!(pairs(empty).iter().filter(|(_, f)| f.is_some()).count(), 0);
     }
 }
