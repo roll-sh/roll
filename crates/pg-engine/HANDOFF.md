@@ -32017,6 +32017,77 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
 
+## A bitmap heap scan begins at its first read (B2, candidate 1) (agent 360)
+
+BENCH "A bitmap heap scan begins at its first read" has the tables. Measured on origin `f0168834b7`, handed in as
+`cand/a360-24`. B2's first candidate, the coordinator's order by user exposure (B2 design: the mechanism and bitmap heap
+scans; GiST / SP-GiST searched and KNN next; TID, extension AMs and a range scan's run-time keys last). Agent 356's
+file, reviewed by 356 (two changes, applied).
+
+**What was wrong.** B1 made a range scan begin at its first read; a bitmap heap scan still did everything at open:
+`open_scan`'s bitmap path ran `bitmap_rows` (every bitmap index scan, counted, its SSI locks, the index read and the
+rows its conditions are checked on, the keys sorted by TID). PostgreSQL 18.6 does that at the first fetch
+(BitmapHeapNext -> BitmapTableScanSetup: MultiExecProcNode of the bitmap index scans; their counts in _bt_first,
+gistgetbitmap, ginNewScanKey, _hash_first, bringetbitmap; btree / GiST / GIN / hash lock the index pages they read, the
+heap tuples PredicateLockTID as each page is read). So a bitmap scan never fetched (a hash join's outer side over an
+empty inner side, a nested loop's inner side under an empty outer side) was counted in pg_stat_user_indexes and
+SIRead-locked in roll and not in 18.6: under SERIALIZABLE its lock could close a cycle and fail a transaction with 40001
+where 18.6 commits (`roll-bitmap-begin`), and its index work was done for nothing (pi-bnf: 67.6% of the statement).
+
+**The change** (`exec/scan.rs`).
+
+- `Keys::Pending(Box<BitmapRun>)`: the bitmap node is built with its keys not found yet. `BitmapRun` holds the scan's
+  node in the shared plan (`PlanRef::Shared`, which open_node always passes), so the run reads the bitmap's quals at
+  their addresses, which key EXPLAIN ANALYZE's counts per bitmap node. `ScanNode::begin` runs `run_bitmap`: the keys
+  (Visible or List), the rows the index scans read, and the heap side's filter without the conditions they checked,
+  `need` narrowed with it (only while nothing has been compiled from the filter; a debug assert says when it was).
+- `Keys::take` and `Keys::into_list` take the `Begun` proof: the keyed reader (`next_raw`) and `start_parallel_keys`
+  can't read keys they didn't begin. `next` begins a pending bitmap in its first-call block (before the parallel
+  decision and any filter compile, no per-row test), `count_rest` before its Visible fast path. The Drop guard fails a
+  pending bitmap that read rows.
+- What 18.6 takes as the plan starts stays at open (`bitmap_at_init`): an index whose access method takes no page locks
+  (SP-GiST, BRIN: ampredlocks false) is SIRead-locked whole by index_beginscan_bitmap, fetched or not, and SP-GiST counts
+  its scan in spgrescan, which ExecInitBitmapIndexScan calls when the scan's keys are all constants
+  (`locked_at_init`, `counted_at_init`; `bitmap_keys` skips both). It runs before the dense decision (356's point).
+- `dense_bitmap_scan` (a table past the model selecting many of its rows) counts as it begins: `StatTarget::Dense`
+  holds its index scans' counts (but those counted at the plan's start) until then, its node begun at its first read
+  with nothing else of a scan's (`Begin { only }`). It still reads its entries at open to decide its shape: time only
+  (no lock, nothing counted, never under SSI), what's left of pi-bnf.
+- A rescan of a bitmap scan opens it again (`rescan_index` answers false for keyed scans): a new pending node, begun
+  at its next read.
+- `ScanNode` keeps its 2,272 bytes (`StatTarget` grew to 16): `rb_max` and `batch` as u32 (bounded by 256 and 128).
+
+**Still begun at open (B2's next candidates).** GiST / SP-GiST searched scans (`searched_rows`), GiST point_ops
+(`gist_point_scan` / `keyed_scan`), KNN (`knn_scan`): the next candidate. TID scans (`tid_keys`: only an error's
+timing), extension AMs (`ScanState::open`, pgvector's count and lock points read first), a range scan's run-time keys
+(`ranges`, evaluated at open where 18.6 evaluates them at the first fetch) and `ctx.searched` (skipcount): the last.
+
+**Measured.** The bitmap side never fetched (pi-bnf, 20 2% bitmaps under an empty-inner hash join over 1M rows): 73.76
+-> 23.93 M user instructions a statement (-67.6%); fetched (pi-bft): 139.45 -> 139.31 M (-0.1%). The 22 65.097 ->
+65.092 G (-0.01%, hashes equal); the bitmap queries (q04 q06 q10 q11 q14 q15 q17 q20 q21) within 0.11%, q17's rescans
++0.04%.
+
+**Correctness.**
+
+- *Golden* `a360_bitmap_begin`, recorded from PostgreSQL 18.6, pg_stat_user_indexes deltas: btree, GIN and BRIN bitmaps
+  under an empty-inner hash join (0), an SP-GiST bitmap of constant keys never fetched (1, counted as the plan starts),
+  a parameterized bitmap inner side under an empty nested-loop outer side (0), the same rescanned under 40 outer rows
+  (40), fetched (1), rows and count(*). Mutants: m36-1, begun at open, fails it (btree, GIN, BRIN 1 against 0); m36-2,
+  a begun scan's rescan kept begun, fails it (207 rows against 8,258, 1 scan against 40).
+- *big_tables* `bitmap_scans_past_the_model_count_as_they_begin` (the golden can't reach a table past the model): a
+  dense bitmap never fetched counts 0 (`exec::scan::DENSE_BITMAPS` says it was dense), fetched 1, an SP-GiST bitmap
+  never fetched 1. Mutant m36-3, dense counts at open, fails it (1 against 0).
+- *Isolation spec* `roll-bitmap-begin`: two SERIALIZABLE sessions in a write skew that exists only if s1's
+  never-fetched bitmap heap scan locks its btree pages (18.6 commits both, either order); and over SP-GiST, locked whole
+  as the plan starts, where 18.6 fails one too. m36-1 fails it (40001 on s1's COMMIT, 2 of 3 permutations).
+- The whole isolation suite (upstream schedule and every roll-* spec) against a verify-checked roll-engine: 1,899 /
+  1,900, the one the upstream schedule's known `intra-grant-inplace`. `QC_CHECKED=1` on this head: see the hand-in.
+
+**Open, found on the way.** PostgreSQL 18.6's planner probes a btree for a column's actual end
+(get_actual_variable_range) when a range bound falls in a histogram's first or last bin, and that index scan is counted
+in pg_stat_user_indexes: `SELECT ... WHERE id BETWEEN 100 AND 400` over 20,000 rows is the pkey +1 on 18.6, 0 on roll
+(the golden's first draft; its BRIN case moved to a column without a btree, bounds mid-range).
+
 ## A projection of columns and NULLs is put in place (agent 360)
 
 BENCH "A projection of columns and NULLs is put in place" has the tables. Measured on origin `95e535beb9` (B1
