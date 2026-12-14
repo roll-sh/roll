@@ -47,7 +47,7 @@ async fn settings(State(code): S, caller: Caller, Path((owner, repo)): Path<(Str
 async fn codeowners(State(code): S, caller: Caller, Path((owner, repo, path)): Path<(String, String, String)>) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
     // A file's path, as review rules match one (a folder isn't: a rule for `/src/` owns what's in it).
-    let path = path.trim_matches('/');
+    let path = path.trim_start_matches('/');
     if path.is_empty() || path.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
         return Err(Error::Invalid("a file's path is required (no empty, . or .. parts)".into()));
     }
