@@ -701,7 +701,7 @@ impl Host {
             }
             Command::BotStart { project, provider, model, effort, title, prompt, thread, branch, mcp, isolated, pool, gateway, lead, agents, private_to } => {
                 let spec = threads::NewThread {
-                    // A lead's turn runs in a directory of its own (`bot_start`); a worker's needs its repo's.
+                    // A turn with no checkout (`lead`) runs in a directory of its own (`bot_start`); a worker's needs its repo's.
                     project: project.unwrap_or_else(|| ProjectId(String::new())),
                     provider,
                     model,

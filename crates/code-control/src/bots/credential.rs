@@ -159,14 +159,18 @@ fn person(who: Option<&str>) -> Option<&str> {
 }
 
 /// The owner whose members' plans a turn may run on: the bot's own for an org bot, the repo's
-/// owner for a personal bot working in it.
-fn plans_owner<'a>(bot: &'a BotRow, repo: &'a RepoRow) -> &'a str {
-    if bot.personal() { &repo.owner_id } else { &bot.owner_id }
+/// owner for a personal bot working in it (its own, in a chat with no repo).
+pub(crate) fn plans_owner<'a>(bot: &'a BotRow, repo: Option<&'a RepoRow>) -> &'a str {
+    match repo {
+        Some(r) if bot.personal() => &r.owner_id,
+        _ => &bot.owner_id,
+    }
 }
 
 /// The turn's credential (§3.4), reading every setting now. `t.choice` is a person's answer to a
-/// `credential` request (step 2).
-pub(crate) fn decide(code: &Code, bot: &BotRow, t: &TurnRow, repo: &RepoRow) -> Result<Decision> {
+/// `credential` request (step 2). `repo` is the turn's; a chat may have none, and then only the
+/// bot's owner's settings count.
+pub(crate) fn decide(code: &Code, bot: &BotRow, t: &TurnRow, repo: Option<&RepoRow>) -> Result<Decision> {
     let db = code.db.sql();
     let owner = owner_settings(db, &bot.owner_id)?;
     let owner_name = code.owner_name_of(&bot.owner_id);
@@ -175,11 +179,12 @@ pub(crate) fn decide(code: &Code, bot: &BotRow, t: &TurnRow, repo: &RepoRow) -> 
     if owner.estop {
         return Ok(refuse(None, "estop", format!("Bots are stopped for {owner_name}. {fixer} can turn them back on in Settings → Bots.")));
     }
-    let repo_settings = if repo.owner_id == bot.owner_id { owner.clone() } else { owner_settings(db, &repo.owner_id)? };
-    let repo_owner = code.db.owner_by_id(&repo.owner_id)?;
-    let repo_owner_name = repo_owner.as_ref().map_or_else(|| repo.owner_id.clone(), |o| o.name.clone());
+    let repo_owner_id = repo.map_or(bot.owner_id.as_str(), |r| r.owner_id.as_str());
+    let repo_settings = if repo_owner_id == bot.owner_id { owner.clone() } else { owner_settings(db, repo_owner_id)? };
+    let repo_owner = code.db.owner_by_id(repo_owner_id)?;
+    let repo_owner_name = repo_owner.as_ref().map_or_else(|| repo_owner_id.to_string(), |o| o.name.clone());
     if repo_settings.estop {
-        return Ok(refuse(None, "estop", format!("Bots are stopped for {repo_owner_name}. {} can turn them back on in Settings → Bots.", code.fixer(&repo.owner_id, true))));
+        return Ok(refuse(None, "estop", format!("Bots are stopped for {repo_owner_name}. {} can turn them back on in Settings → Bots.", code.fixer(repo_owner_id, true))));
     }
     if bot.estop {
         return Ok(refuse(None, "estop", format!("@{} is stopped (its emergency stop is on). {fixer} can turn it off on its page.", bot.handle)));
@@ -190,7 +195,7 @@ pub(crate) fn decide(code: &Code, bot: &BotRow, t: &TurnRow, repo: &RepoRow) -> 
         _ => {}
     }
     // A member's own bot in an org's repo, when the org doesn't take them (§3.1, `personal_bots`).
-    if bot.personal() && repo.owner_id != bot.owner_id && repo_owner.as_ref().is_some_and(|o| o.kind == OwnerKind::Org) && !repo_settings.personal_bots {
+    if bot.personal() && repo_owner_id != bot.owner_id && repo_owner.as_ref().is_some_and(|o| o.kind == OwnerKind::Org) && !repo_settings.personal_bots {
         return Ok(refuse(None, "personal_bots_off", format!("{repo_owner_name} doesn't let members' own bots work in its repos. Mention a @{repo_owner_name} bot instead.")));
     }
     let person_of_bot = bot.owner_user.as_deref();
@@ -327,7 +332,7 @@ pub(crate) fn pool_fallback(code: &Code, bot: &BotRow, endpoint: &str) -> Value 
 
 /// The decided mode's own checks (§6.6, 5 to 7).
 #[allow(clippy::too_many_arguments)]
-fn mode(code: &Code, bot: &BotRow, t: &TurnRow, repo: &RepoRow, mode: &str, by: &str, endpoint: Option<String>, asker: Option<&str>) -> Result<Decision> {
+fn mode(code: &Code, bot: &BotRow, t: &TurnRow, repo: Option<&RepoRow>, mode: &str, by: &str, endpoint: Option<String>, asker: Option<&str>) -> Result<Decision> {
     let db = code.db.sql();
     let plans = plans_owner(bot, repo);
     let plans_name = code.owner_name_of(plans);
