@@ -55,10 +55,23 @@ pub struct Entry {
 
 /// Stored result `id` of `kind` if the request's caller opened it: anyone else's answers as a
 /// missing one (`AsyncTaskIndexService.ensureAuthenticatedUserIsSame`), whatever its roles.
-/// A deferred result is read back first ([`crate::Cluster::kept_result`]): the breaker's 429
-/// while there is no room for it.
+/// Its opener is checked first ([`opened`]); then a deferred result is read back
+/// ([`crate::Cluster::kept_result`]): the breaker's 429 while there is no room for it, for its
+/// opener alone.
 pub fn get_own(ctx: &crate::rest::Ctx, id: &str, kind: Kind) -> crate::error::EsResult<Option<Entry>> {
+    if opened(ctx, id, kind) != Some(true) {
+        return Ok(None);
+    }
     Ok(ctx.cluster.kept_result(id, kind, ctx.now_ms)?.filter(|e| opened_by_caller(ctx, e)))
+}
+
+/// Whether the caller opened stored result `id` of `kind` (`None`: nothing is stored under it),
+/// from what memory holds, which for a deferred result is its opener and no more
+/// ([`Results::owner_of`]). So whoever may not have a result finds it missing before it is read
+/// back and charged, and before the breaker's 429 tells them it exists.
+fn opened(ctx: &crate::rest::Ctx, id: &str, kind: Kind) -> Option<bool> {
+    let owner = ctx.cluster.xpack.results.owner_of(id, kind, ctx.now_ms)?;
+    Some(owned_by_caller(ctx, owner.as_deref()))
 }
 
 /// The cluster action of `GET _async_search/status/{id}` (`GetAsyncStatusAction`). Holding it
@@ -75,17 +88,18 @@ pub const STATUS_ACTION: &str = "cluster:monitor/async_search/status";
 /// itself, and its delete, stay the opener's ([`get_own`], [`remove_own`]).
 pub fn get_for_status(ctx: &crate::rest::Ctx, id: &str, kind: Kind) -> crate::error::EsResult<Option<Entry>> {
     let any = crate::xpack::security::allows_cluster_action(ctx, STATUS_ACTION);
+    // Before a deferred result is read back, as [`get_own`].
+    if !any && opened(ctx, id, kind) != Some(true) {
+        return Ok(None);
+    }
     Ok(ctx.cluster.kept_result(id, kind, ctx.now_ms)?.filter(|e| any || opened_by_caller(ctx, e)))
 }
 
 /// Removes stored result `id` of `kind` if the caller opened it, or may cancel tasks
 /// (`cancel_task`); `false` when it's missing to the caller.
 pub fn remove_own(ctx: &crate::rest::Ctx, id: &str, kind: Kind) -> bool {
-    // A deferred result is read back to check its owner (missing while there's no room for it).
-    let may = match ctx.cluster.kept_result(id, kind, ctx.now_ms).ok().flatten() {
-        Some(e) => opened_by_caller(ctx, &e) || crate::xpack::security::allows_cluster_action(ctx, "cluster:admin/tasks/cancel"),
-        None => false,
-    };
+    // A deferred result goes without being read back: its opener is in memory.
+    let may = opened(ctx, id, kind).is_some_and(|own| own || crate::xpack::security::allows_cluster_action(ctx, "cluster:admin/tasks/cancel"));
     may && ctx.cluster.xpack.results.remove(id, kind)
 }
 
@@ -96,8 +110,12 @@ pub fn owner(ctx: &crate::rest::Ctx) -> Option<String> {
 
 /// Whether the caller opened `e`. A result stored before owners were recorded has none: only the
 /// cluster's superuser reaches it (to read, extend or delete).
-fn opened_by_caller(ctx: &crate::rest::Ctx, e: &Entry) -> bool {
-    match e.owner.as_deref() {
+pub fn opened_by_caller(ctx: &crate::rest::Ctx, e: &Entry) -> bool {
+    owned_by_caller(ctx, e.owner.as_deref())
+}
+
+fn owned_by_caller(ctx: &crate::rest::Ctx, owner: Option<&str>) -> bool {
+    match owner {
         Some(o) => o == crate::xpack::security::resource_owner(ctx),
         None => crate::xpack::security::principal(ctx).is_superuser(),
     }
@@ -136,13 +154,21 @@ struct Inner {
     bytes: usize,
     /// What the budget holds for the entries (`bytes`, once [`Results::settle`] ran).
     charged: usize,
-    /// Durable results not read back yet (the budget had no room on the wake): kind and
-    /// expiry. Their stored copies stay.
-    deferred: HashMap<String, (Kind, i64)>,
+    /// Durable results not read back yet (the budget had no room on the wake). Their stored
+    /// copies stay.
+    deferred: HashMap<String, Deferred>,
     /// Note changed ids ([`Results::track_changes`]); in memory nobody would take them.
     track: bool,
     /// Ids put, touched or removed since the last [`Results::take_changes`].
     dirty: HashSet<String>,
+}
+
+/// What memory keeps of a deferred result: enough to say whose it is and when it ends without
+/// reading it back.
+struct Deferred {
+    kind: Kind,
+    expiration_ms: i64,
+    owner: Option<String>,
 }
 
 impl Inner {
@@ -154,7 +180,7 @@ impl Inner {
                 self.note(&k);
             }
         }
-        let dead: Vec<String> = self.deferred.iter().filter(|(_, (_, exp))| *exp <= now).map(|(k, _)| k.clone()).collect();
+        let dead: Vec<String> = self.deferred.iter().filter(|(_, d)| d.expiration_ms <= now).map(|(k, _)| k.clone()).collect();
         for k in dead {
             self.deferred.remove(&k);
             self.note(&k);
@@ -346,7 +372,20 @@ impl Results {
         g.expire(now);
         self.settle(&mut g);
         self.flag(&g);
-        g.deferred.get(id).is_some_and(|(k, _)| *k == kind)
+        g.deferred.get(id).is_some_and(|d| d.kind == kind)
+    }
+
+    /// Who opened live result `id` of `kind` (`Some(None)`: stored before owners were recorded),
+    /// a deferred one too, which this never reads back. `None`: nothing live is stored under it.
+    pub fn owner_of(&self, id: &str, kind: Kind, now: i64) -> Option<Option<String>> {
+        let mut g = self.inner.lock();
+        g.expire(now);
+        self.settle(&mut g);
+        self.flag(&g);
+        if let Some(e) = g.entries.get(id) {
+            return (e.kind == kind).then(|| e.owner.clone());
+        }
+        g.deferred.get(id).filter(|d| d.kind == kind).map(|d| d.owner.clone())
     }
 
     /// Reads back a deferred result now that it is asked for: charged and kept (its stored copy
@@ -379,7 +418,20 @@ impl Results {
         g.entries.get(id).filter(|e| e.kind == kind).cloned()
     }
 
-    /// Extends a result's life (`keep_alive` on get).
+    /// Moves a result's expiry, sooner as well as later (`keep_alive` on an async search's get
+    /// and status: `AsyncTaskIndexService.updateExpirationTime`).
+    pub fn set_expiry(&self, id: &str, expiration_ms: i64) {
+        let mut g = self.inner.lock();
+        if let Some(e) = g.entries.get_mut(id)
+            && expiration_ms != e.expiration_ms
+        {
+            e.expiration_ms = expiration_ms;
+            g.note(id);
+            self.flag(&g);
+        }
+    }
+
+    /// Extends a result's life (`keep_alive` on an EQL get).
     pub fn touch(&self, id: &str, expiration_ms: i64) {
         let mut g = self.inner.lock();
         if let Some(e) = g.entries.get_mut(id)
@@ -393,7 +445,7 @@ impl Results {
 
     pub fn remove(&self, id: &str, kind: Kind) -> bool {
         let mut g = self.inner.lock();
-        if g.deferred.get(id).is_some_and(|(k, _)| *k == kind) {
+        if g.deferred.get(id).is_some_and(|d| d.kind == kind) {
             g.deferred.remove(id);
             g.note(id);
             self.flag(&g);
@@ -498,7 +550,7 @@ impl Results {
         if self.charge_in(&mut g, entry.bytes).is_err() {
             // No room now: it evicted nobody and stays stored, read back when asked for
             // ([`Results::admit`]).
-            g.deferred.insert(id, (entry.kind, entry.expiration_ms));
+            g.deferred.insert(id, Deferred { kind: entry.kind, expiration_ms: entry.expiration_ms, owner: entry.owner });
             self.flag(&g);
             return;
         }
@@ -560,10 +612,15 @@ mod tests {
     /// action without `monitor` lets its holder in and shows it nothing of anyone else's. The
     /// results themselves and their deletes stay the opener's, and a missing id answers a
     /// `monitor` user as somebody else's answers everyone else: 404. A status holds
-    /// Elasticsearch's fields and no more: never the search's error or its shards' failures. An
-    /// API key reads what its own descriptors and its owner's both allow, and a request run as
-    /// another user what that user may.
-    #[tokio::test]
+    /// Elasticsearch's fields and no more: never the search's error or its shards' failures; a
+    /// failed search's has the shards it had and when it ended, one that failed before its shards
+    /// were known zeros and no end. An API key reads what its own descriptors and its owner's both
+    /// allow, and a request run as another user what that user may. A raw action name in a role
+    /// is a prefix. `keep_alive` moves the expiry for the opener, sooner as well as later, and
+    /// for nobody else.
+    // On a runtime that takes a search off the reactor, as the server's does: a failed search's
+    // shards are noted for the task that asked from in there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn monitor_reads_anyones_status_and_nothing_more() {
         use base64::Engine;
         let c = crate::Cluster::in_memory("status").await;
@@ -602,8 +659,10 @@ mod tests {
             ("PUT", "/i/_doc/1?refresh=true", r#"{"@timestamp":"2026-01-01T00:00:00Z","event":{"category":"process"},"n":1}"#),
             ("PUT", "/j", r#"{"mappings":{"properties":{"n":{"type":"keyword"}}}}"#),
             ("PUT", "/j/_doc/1?refresh=true", r#"{"n":"one"}"#),
-            ("PUT", "/_security/role/rd", r#"{"indices":[{"names":["i","j"],"privileges":["read"]}]}"#),
+            ("PUT", "/_security/role/rd", r#"{"indices":[{"names":["i","j","missing*"],"privileges":["read"]}]}"#),
             ("PUT", "/_security/role/mon", r#"{"cluster":["monitor"]}"#),
+            ("PUT", "/_security/role/stat", r#"{"cluster":["cluster:monitor/async_search/stat"]}"#),
+            ("PUT", "/_security/role/sub", r#"{"indices":[{"names":["i"],"privileges":["indices:data/read/async_search/sub"]}]}"#),
             ("PUT", "/_security/role/rdk", r#"{"cluster":["manage_own_api_key"],"indices":[{"names":["i"],"privileges":["read"]}]}"#),
             ("PUT", "/_security/role/monk", r#"{"cluster":["monitor","manage_own_api_key"]}"#),
             ("PUT", "/_security/role/ras", r#"{"cluster":["monitor"],"run_as":["plain"]}"#),
@@ -614,7 +673,7 @@ mod tests {
             let (s, b) = call(m, uri, body, "").await;
             assert!(s < 300, "{m} {uri}: {s} {b}");
         }
-        for (user, role) in [("owner", "rd"), ("plain", "rd"), ("monu", "mon"), ("cancu", "canc"), ("kinds", "kinds"), ("writer", "wr"), ("rdkeys", "rdk"), ("monkeys", "monk"), ("runner", "ras")] {
+        for (user, role) in [("owner", "rd"), ("plain", "rd"), ("monu", "mon"), ("statu", "stat"), ("subu", "sub"), ("cancu", "canc"), ("kinds", "kinds"), ("writer", "wr"), ("rdkeys", "rdk"), ("monkeys", "monk"), ("runner", "ras")] {
             let (s, b) = call("PUT", &format!("/_security/user/{user}"), &format!(r#"{{"password":"pw123456","roles":["{role}"]}}"#), "").await;
             assert_eq!(s, 200, "{user}: {b}");
         }
@@ -648,6 +707,11 @@ mod tests {
         // run as `plain` is `plain`'s, whatever the user behind it holds.
         for (who, want) in [
             ("monu", [200, 200, 200]),
+            // A raw action name is a prefix, as on Elasticsearch: the status action by its start
+            // reads anyone's async search (SQL's and EQL's ask for their own action first), and
+            // the submit action by its start lets its holder in.
+            ("statu", [200, 403, 403]),
+            ("subu", [404, 403, 403]),
             ("", [200, 200, 200]),
             ("owner", [200, 403, 403]),
             ("plain", [404, 403, 403]),
@@ -680,6 +744,13 @@ mod tests {
             assert_eq!((field(&b, "is_running"), field(&b, "is_partial")), ("false".to_string(), "false".to_string()), "{b}");
             assert_eq!(v.get("_shards").map(|s| s.to_json()), Some(r#"{"total":1,"successful":1,"skipped":0,"failed":0}"#.to_string()), "{b}");
         }
+        // SQL's and EQL's, of a finished query: no times but the expiry.
+        for uri in &statuses[1..] {
+            let (_, b) = call("GET", uri, "", "monu").await;
+            let v = crate::json::parse(b.as_bytes()).unwrap().unwrap();
+            let fields: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+            assert_eq!(fields, ["id", "is_running", "is_partial", "expiration_time_in_millis", "completion_status"], "{uri}: {b}");
+        }
         // A search that failed, and one that failed on one of its shards: the status says so
         // (`completion_status`, the counts) and holds nothing of the error, which quotes the
         // query, for `monitor` or for the opener.
@@ -688,6 +759,15 @@ mod tests {
             let (s, b) = call("POST", "/i/_async_search?keep_on_completion=true&wait_for_completion_timeout=10s", failing, "owner").await;
             assert_eq!((s, b.contains("SECRETVALUE_abc")), (400, true), "{b}");
             let failed = field(&b, "id");
+            // Its opener gets, beside the error, the response Elasticsearch had by then.
+            assert!(b.contains(r#""hits":{"total":{"value":0,"relation":"gte"},"max_score":null,"hits":[]}"#) && b.contains(r#""_shards":{"total":1,"successful":0,"skipped":0,"failed":1,"failures":[{"shard":0,"index":"i","#), "{b}");
+            // One that failed in the reduce (no shard failed), and one before its shards were known.
+            let (s, b) = call("POST", "/i/_async_search?keep_on_completion=true&wait_for_completion_timeout=10s", r#"{"size":0,"aggs":{"a":{"terms":{"field":"n","size":1},"aggs":{"b":{"bucket_script":{"buckets_path":{"x":"_count"},"script":"1/0"}}}}}}"#, "owner").await;
+            assert_eq!(s, 400, "{b}");
+            let reduced = field(&b, "id");
+            let (s, b) = call("POST", "/missing-idx/_async_search?keep_on_completion=true&wait_for_completion_timeout=10s", r#"{"query":{"match_all":{}}}"#, "owner").await;
+            assert_eq!((s, b.contains("index_not_found_exception"), b.contains("completion_time_in_millis"), b.contains("\"response\"")), (404, true, false, false), "{b}");
+            let early = field(&b, "id");
             let (s, b) = call("POST", "/i,j/_async_search?keep_on_completion=true&wait_for_completion_timeout=10s", failing, "owner").await;
             assert_eq!((s, b.contains("\"failures\""), b.contains("SECRETVALUE_abc")), (200, true, true), "{b}");
             let partial = field(&b, "id");
@@ -696,6 +776,20 @@ mod tests {
                 assert_eq!((s, field(&b, "completion_status"), field(&b, "is_partial")), (200, "400".to_string(), "true".to_string()), "{who}: {b}");
                 status_fields_only(&b);
                 assert!(!b.contains("error") && !b.contains("failures") && !b.contains("SECRETVALUE"), "{who}: {b}");
+                // Elasticsearch's fields, in its order: the shards it had and when it ended.
+                let fields_and_shards = |b: &str| {
+                    let v = crate::json::parse(b.as_bytes()).unwrap().unwrap();
+                    (v.as_object().unwrap().keys().cloned().collect::<Vec<_>>().join(","), v.get("_shards").map(|s| s.to_json()).unwrap_or_default())
+                };
+                let ended = "id,is_running,is_partial,start_time_in_millis,expiration_time_in_millis,completion_time_in_millis,_shards,completion_status";
+                assert_eq!(fields_and_shards(&b), (ended.to_string(), r#"{"total":1,"successful":0,"skipped":0,"failed":1}"#.to_string()), "{who}: {b}");
+                let (s, b) = call("GET", &format!("/_async_search/status/{reduced}"), "", who).await;
+                assert_eq!((s, field(&b, "completion_status")), (200, "400".to_string()), "{who}: {b}");
+                assert_eq!(fields_and_shards(&b), (ended.to_string(), r#"{"total":1,"successful":0,"skipped":0,"failed":0}"#.to_string()), "{who}: {b}");
+                let (s, b) = call("GET", &format!("/_async_search/status/{early}"), "", who).await;
+                assert_eq!((s, field(&b, "completion_status")), (200, "404".to_string()), "{who}: {b}");
+                assert_eq!(fields_and_shards(&b), (ended.replace("completion_time_in_millis,", ""), r#"{"total":0,"successful":0,"skipped":0,"failed":0}"#.to_string()), "{who}: {b}");
+                assert!(!b.contains("error") && !b.contains("missing-idx"), "{who}: {b}");
                 let (s, b) = call("GET", &format!("/_async_search/status/{partial}"), "", who).await;
                 assert_eq!((s, field(&b, "completion_status")), (200, "200".to_string()), "{who}: {b}");
                 status_fields_only(&b);
@@ -717,10 +811,61 @@ mod tests {
             assert_eq!((s, field(&b, "status")), (404, "404".to_string()), "{kind}: {b}");
             assert!(b.contains("resource_not_found_exception"), "{b}");
         }
-        // `monitor` reads no result and deletes none, and its `keep_alive` moves no expiry.
+        // `keep_alive` on a status or a get moves the opener's result to end that long from now,
+        // sooner as well as later, a time under a second too; 0 and `-1` leave it.
+        let expiry_of = |b: &str| field(b, "expiration_time_in_millis").parse::<i64>().unwrap();
+        let from_now = |b: &str| expiry_of(b) - crate::time::now_millis();
+        let (hour, day, slack) = (3_600_000i64, 86_400_000i64, 60_000i64);
+        for (uri, keep_alive, want) in [
+            (statuses[0].clone(), "30d", Some(30 * day)),
+            (statuses[0].clone(), "2h", Some(2 * hour)),
+            (format!("/_async_search/{search}"), "10d", Some(10 * day)),
+            (format!("/_async_search/{search}"), "1h", Some(hour)),
+            (statuses[0].clone(), "0", None),
+            (statuses[0].clone(), "-1", None),
+            (format!("/_async_search/{search}"), "0", None),
+        ] {
+            let before = expiry_of(&call("GET", &statuses[0], "", "owner").await.1);
+            let (s, b) = call("GET", &format!("{uri}?keep_alive={keep_alive}"), "", "owner").await;
+            assert_eq!(s, 200, "{uri} {keep_alive}: {b}");
+            match want {
+                Some(ms) => assert!((ms - slack..=ms).contains(&from_now(&b)), "{uri} {keep_alive}: ends in {} ms: {b}", from_now(&b)),
+                None => assert_eq!(expiry_of(&b), before, "{uri} {keep_alive}: {b}"),
+            }
+            // Kept, not only answered.
+            assert_eq!(expiry_of(&call("GET", &statuses[0], "", "owner").await.1), expiry_of(&b), "{uri} {keep_alive}");
+        }
+        let (s, b) = call("GET", &format!("{}?keep_alive=nope", statuses[0]), "", "owner").await;
+        assert_eq!(s, 400, "{b}");
+        // Under a second too (only the submit asks for one): on a result nothing reads again.
+        let (_, b) = call("POST", "/i/_async_search?keep_on_completion=true&wait_for_completion_timeout=10s", r#"{"query":{"match_all":{}}}"#, "owner").await;
+        let (s, b) = call("GET", &format!("/_async_search/status/{}?keep_alive=900ms", field(&b, "id")), "", "owner").await;
+        assert!(s == 200 && from_now(&b) <= 900, "{s} {b}");
+        // A time past the clock's range keeps the result (the sum saturates), on the submit, the
+        // status and the get.
+        let (s, b) = call("POST", "/i/_async_search?keep_on_completion=true&wait_for_completion_timeout=10s&keep_alive=106751991167d", r#"{"query":{"match_all":{}}}"#, "owner").await;
+        assert_eq!(s, 200, "{b}");
+        let (kept, far) = (field(&b, "id"), expiry_of(&b));
+        assert!(far > crate::time::now_millis(), "{b}");
+        for uri in [format!("/_async_search/status/{kept}"), format!("/_async_search/{kept}")] {
+            let (s, b) = call("GET", &format!("{uri}?keep_alive=9223372036854775807ms"), "", "owner").await;
+            assert_eq!((s, expiry_of(&b)), (200, i64::MAX), "{uri}: {b}");
+        }
+        assert_eq!(call("GET", &format!("/_async_search/status/{kept}"), "", "owner").await.0, 200);
+        // Nobody else's does, whatever they're answered: `monitor`'s 200 (Elasticsearch moves it
+        // for both, before it checks who asks), another reader's 404, a refused caller's 403.
         let expiry = field(&call("GET", &statuses[0], "", "owner").await.1, "expiration_time_in_millis");
-        let (s, b) = call("GET", &format!("{}?keep_alive=30d", statuses[0]), "", "monu").await;
-        assert_eq!((s, field(&b, "expiration_time_in_millis")), (200, expiry.clone()), "{b}");
+        for (who, uri, want) in [("monu", statuses[0].clone(), 200), ("statu", statuses[0].clone(), 200), ("plain", statuses[0].clone(), 404), ("plain", format!("/_async_search/{search}"), 404), ("monu", format!("/_async_search/{search}"), 404), ("writer", statuses[0].clone(), 403)] {
+            for keep_alive in ["30d", "1s"] {
+                let (s, b) = call("GET", &format!("{uri}?keep_alive={keep_alive}"), "", who).await;
+                assert_eq!(s, want, "{who} {uri} {keep_alive}: {b}");
+                if s == 200 {
+                    assert_eq!(field(&b, "expiration_time_in_millis"), expiry, "{who} {uri} {keep_alive}: {b}");
+                }
+                assert_eq!(field(&call("GET", &statuses[0], "", "owner").await.1, "expiration_time_in_millis"), expiry, "{who} {uri} {keep_alive}");
+            }
+        }
+        // `monitor` reads no result and deletes none.
         let results = [format!("/_async_search/{search}"), format!("/_sql/async/{sql}?format=json"), format!("/_eql/search/{eql}"), format!("/_query/async/{esql}")];
         let deletes = [format!("/_async_search/{search}"), format!("/_sql/async/delete/{sql}"), format!("/_eql/search/{eql}"), format!("/_query/async/{esql}")];
         for user in ["monu", "plain"] {
@@ -737,6 +882,84 @@ mod tests {
         assert_eq!(field(&call("GET", &statuses[0], "", "owner").await.1, "expiration_time_in_millis"), expiry);
         assert_eq!(call("DELETE", &deletes[1], "", "cancu").await.0, 200);
         assert_eq!(call("GET", &statuses[1], "", "monu").await.0, 404);
+    }
+
+    /// A durable result a wake found no room for answers its opener the breaker's 429, and
+    /// anyone who may not have it the 404 any other id answers: it isn't read back or charged for
+    /// them, and `cancel_task` deletes it without reading it back.
+    #[tokio::test]
+    async fn a_deferred_result_is_missing_to_others_before_it_is_read_back() {
+        use base64::Engine;
+        let c = crate::Cluster::in_memory("deferred").await;
+        c.xpack.results.track_changes();
+        let call = async |m: &str, uri: &str, body: &str, who: &str| {
+            let mut req = if body.is_empty() { crate::EsRequest::new(m, uri) } else { crate::EsRequest::json(m, uri, body.to_string()) };
+            if !who.is_empty() {
+                req.headers.push(("Authorization".into(), format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{who}:pw123456")))));
+            }
+            let r = crate::rest::handle(&c, req).await;
+            (r.status, String::from_utf8_lossy(&r.body).into_owned())
+        };
+        for (m, uri, body) in [
+            ("PUT", "/i/_doc/1?refresh=true", r#"{"n":1}"#),
+            ("PUT", "/_security/role/rd", r#"{"indices":[{"names":["i"],"privileges":["read"]}]}"#),
+            ("PUT", "/_security/role/mon", r#"{"cluster":["monitor"]}"#),
+            ("PUT", "/_security/role/canc", r#"{"cluster":["cancel_task"]}"#),
+            ("PUT", "/_security/user/owner", r#"{"password":"pw123456","roles":["rd"]}"#),
+            ("PUT", "/_security/user/plain", r#"{"password":"pw123456","roles":["rd"]}"#),
+            ("PUT", "/_security/user/monu", r#"{"password":"pw123456","roles":["mon"]}"#),
+            ("PUT", "/_security/user/cancu", r#"{"password":"pw123456","roles":["canc"]}"#),
+        ] {
+            let (s, b) = call(m, uri, body, "").await;
+            assert!(s < 300, "{m} {uri}: {s} {b}");
+        }
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let (s, b) = call("POST", "/i/_async_search?keep_on_completion=true&wait_for_completion_timeout=10s", r#"{"query":{"match_all":{}}}"#, "owner").await;
+            assert_eq!(s, 200, "{b}");
+            ids.push(crate::json::parse(b.as_bytes()).unwrap().unwrap().get("id").and_then(Value::as_str).unwrap().to_string());
+        }
+        c.sync_async_results().await.unwrap();
+        // As a wake with no room does: the stored copies stay, memory keeps whose they are.
+        let limit = async |v: &str| {
+            let (s, b) = call("PUT", "/_cluster/settings", &format!(r#"{{"persistent":{{"indices.breaker.request.limit":{v}}}}}"#), "").await;
+            assert_eq!(s, 200, "{b}");
+            c.breakers.request(&c, &c.state())
+        };
+        let now = crate::time::now_millis();
+        let kept: Vec<Entry> = ids.iter().map(|id| c.xpack.results.get(id, Kind::Search, now).unwrap()).collect();
+        for id in &ids {
+            assert!(c.xpack.results.remove(id, Kind::Search));
+        }
+        let budget = limit(r#""1b""#).await;
+        for (id, e) in ids.iter().zip(kept) {
+            c.xpack.results.restore(id.clone(), e, now);
+            assert!(c.xpack.results.is_deferred(id, Kind::Search, now));
+        }
+        let used = budget.used();
+        let (a, b) = (&ids[0], &ids[1]);
+        let others = [("plain", "GET", format!("/_async_search/{a}")), ("plain", "GET", format!("/_async_search/status/{a}")), ("plain", "DELETE", format!("/_async_search/{a}")), ("monu", "GET", format!("/_async_search/{a}")), ("monu", "DELETE", format!("/_async_search/{a}"))];
+        for (who, m, uri) in &others {
+            let (s, body) = call(m, uri, "", who).await;
+            assert_eq!((s, body.contains("resource_not_found_exception")), (404, true), "{who} {m} {uri}: {body}");
+        }
+        // Its opener, and `monitor` for the status it may read, are told there's no room.
+        for (who, uri) in [("owner", format!("/_async_search/{a}")), ("owner", format!("/_async_search/status/{a}")), ("monu", format!("/_async_search/status/{a}"))] {
+            let (s, body) = call("GET", &uri, "", who).await;
+            assert_eq!((s, body.contains("circuit_breaking_exception")), (429, true), "{who} {uri}: {body}");
+        }
+        // `cancel_task` deletes one as it is.
+        assert_eq!(call("DELETE", &format!("/_async_search/{b}"), "", "cancu").await.0, 200);
+        assert_eq!((budget.used(), c.xpack.results.is_deferred(a, Kind::Search, now), c.xpack.results.is_deferred(b, Kind::Search, now)), (used, true, false));
+        // With room again it still isn't read back for anyone else: only for its opener.
+        let budget = limit("null").await;
+        for (who, m, uri) in &others[..2] {
+            assert_eq!(call(m, uri, "", who).await.0, 404, "{who} {m} {uri}");
+        }
+        assert_eq!((budget.used(), c.xpack.results.is_deferred(a, Kind::Search, now)), (used, true));
+        let (s, body) = call("GET", &format!("/_async_search/{a}"), "", "owner").await;
+        assert_eq!(s, 200, "{body}");
+        assert!(budget.used() > used && !c.xpack.results.is_deferred(a, Kind::Search, now));
     }
 
     use super::*;

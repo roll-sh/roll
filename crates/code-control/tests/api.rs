@@ -205,6 +205,15 @@ async fn land_merge_and_conflict() {
     assert_eq!(more["cursor"], serde_json::Value::Null);
     let hist = a.ok("GET", &format!("{p}/log?path=notes.txt"), None).await;
     assert_eq!(hist["items"].as_array().unwrap().len(), 3);
+    // Filtered by the message (any case), the author's name, a time; history read to its end: no cursor.
+    let messages = |v: &serde_json::Value| v["items"].as_array().unwrap().iter().map(|i| i["message"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(messages(&a.ok("GET", &format!("{p}/log?q=IN"), None).await), ["init"]);
+    let name = log["items"][0]["author"]["name"].as_str().unwrap().to_uppercase();
+    assert_eq!(messages(&a.ok("GET", &format!("{p}/log?author={}", &name[..2.min(name.len())]), None).await), ["c", "b", "a", "init"]);
+    let after = log["items"][0]["author"]["time"].as_i64().unwrap() + 1;
+    let none = a.ok("GET", &format!("{p}/log?since={after}&author=x"), None).await;
+    assert_eq!((none["items"].as_array().unwrap().len(), &none["cursor"]), (0, &serde_json::Value::Null));
+    assert_eq!(messages(&a.ok("GET", &format!("{p}/log?until={after}&q=b"), None).await), ["b"]);
 
     let head = a.ok("GET", p, None).await;
     let head_id = head["head"].as_str().unwrap().to_string();

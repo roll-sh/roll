@@ -5,6 +5,7 @@
  * API's host ever sees that cookie. Each returns `now` so relative times match on both sides.
  */
 
+import { filterQuery, type CommitFilter } from "./commit-filter";
 import { ApiError, isNotFound, type ChangesetSummary, type CodeApi, type Owner, type OwnerProfile, type Repo, type RunFilter, type Tree } from "./code-api";
 import { topRepos } from "./owner-page";
 import type { ReleasesApi } from "./releases-api";
@@ -162,8 +163,8 @@ export async function readBlob(code: CodeApi, repo: string, rev: string, path: s
   return { ...base, view: { kind: "code", info, text, tokens: lit?.tokens ?? null, outline: lit?.outline ?? [] } };
 }
 
-export async function readCommits(code: CodeApi, repo: string, rev: string, path?: string, cursor?: string) {
-  return { page: await orNull(code.log(repo, { rev, path, limit: PAGE, cursor })), now: nowSeconds() };
+export async function readCommits(code: CodeApi, repo: string, rev: string, path?: string, cursor?: string, filter: CommitFilter = {}) {
+  return { page: await orNull(code.log(repo, { rev, path, limit: PAGE, cursor, ...filterQuery(filter) })), now: nowSeconds(), limit: PAGE };
 }
 
 /** The most refs the Branches page reads the latest changeset of (one read each, eight at a time). */

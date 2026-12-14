@@ -672,7 +672,7 @@ impl Effective {
         };
         let whole = |set: &[Permission]| {
             let granting: Vec<&privileges::IndexGrant> =
-                set.iter().flat_map(|p| p.indices.iter()).filter(|g| (!restricted || g.allow_restricted) && privileges::grant_names(g, index) && g.privileges.iter().any(|p| privileges::index_grants(p, action))).collect();
+                set.iter().flat_map(|p| p.indices.iter()).filter(|g| (!restricted || g.allow_restricted) && privileges::grant_names(g, index) && g.grants(action)).collect();
             granting.iter().any(|g| g.query.is_none()) && granting.iter().any(|g| g.field_security.as_ref().is_none_or(|fs| !hides_fields(fs))) && granting.iter().all(|g| g.masked.is_empty())
         };
         whole(&self.own) && self.limited_by.as_deref().is_none_or(whole) && self.also.iter().all(|set| whole(set))
@@ -682,7 +682,7 @@ impl Effective {
     /// how Elasticsearch authorizes the request of a composite action, whose items are then
     /// authorized one by one.
     pub fn allows_index_action(&self, action: &str) -> bool {
-        self.allows(|p| p.indices.iter().any(|g| g.privileges.iter().any(|x| privileges::index_grants(x, action))))
+        self.allows(|p| p.indices.iter().any(|g| g.grants(action)))
     }
 
     /// Whether a `run_as` pattern names `user` (`RunAsPermission`).
@@ -1825,6 +1825,20 @@ fn refuse_updates(ctx: &Ctx, p: &Principal, items: &[WriteItem], out: &mut [Opti
     for i in refused {
         out[i] = Some(e.clone().with_suppressed(vec![e.clone()]));
     }
+}
+
+/// The bulk request a delete or update by query sends as its caller once its scan found
+/// something to write, authorized as `_bulk` itself is: on Elasticsearch by the action's name
+/// (some role grants `indices:data/write/bulk` on some index, as `index`, `delete`, `write` and
+/// `all` do and a raw `…/write/update` or `…/write/delete` doesn't), on OpenSearch as a cluster
+/// permission (`cluster_composite_ops`). A 403 naming the bulk otherwise, as both answer (9.5.5
+/// and 3.9, observed).
+pub fn authorize_bulk_request(ctx: &Ctx) -> EsResult<()> {
+    const BULK: &str = "indices:data/write/bulk";
+    let Some(p) = ctx.principal.get().filter(|p| !p.is_superuser()) else { return Ok(()) };
+    let eff = effective(&file_roles(ctx.cluster), &ctx.state(), p);
+    let allowed = if p.os().is_some() { eff.allows_cluster(BULK) } else { eff.allows_index_action(BULK) };
+    if allowed { Ok(()) } else { Err(denied(p, BULK, None)) }
 }
 
 /// Elasticsearch's checks of the writes of a request whose own action was authorized by name
