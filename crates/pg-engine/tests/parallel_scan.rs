@@ -1930,7 +1930,8 @@ fn text_min_max_in_batches_body() {
 /// rows no longer in key order: `sizing::EstOrder::Placed`), keeps its parts for a min / max
 /// with no groups over a type whose equal values are identical (`AggNode::parts_unordered`),
 /// as for a count: whole batches. A float's or a numeric's min / max, which shows which of two equal values
-/// came later, is still read in the heap's order, a row at a time. Each gives what the
+/// came later, is still read in the heap's order (a row at a time, or in batches with the
+/// rows out of place put in their places, `ScanNode::est_displaced`). Each gives what the
 /// serial path gives.
 #[test]
 fn min_max_keeps_its_parts_after_updates() {
@@ -1989,26 +1990,25 @@ fn min_max_after_updates_body() {
         assert_eq!(a, without_vectors(|| out(&mut s, q)), "{q}");
         assert_eq!(a, pg_engine::exec::parscan::without_serial_inline(|| out(&mut s, q)), "{q}: serial");
     }
-    // (With groups a min / max stays a row at a time, even under a plan that groups sorted in
-    // memory, where a count's parts may come in any order: such a plan is one of many groups,
-    // where the parts cost more than the rows and a worker held `HELD_GROUPS` groups. The
-    // counter is every test's: another's batches can only add to it, so one quiet run in
-    // fifty shows it.)
+    // (With groups a min / max is not exact whatever the rows' order, even under a plan that
+    // groups sorted in memory, where a count's parts may come in any order: such a plan is
+    // one of many groups, where unordered parts cost more than the rows and a worker held
+    // `HELD_GROUPS` groups. Its rows are read in the heap's order: in batches all the same
+    // where the groups are few beside the rows, the rows out of place listed and put in
+    // their places (`ScanNode::est_displaced`), which a count's scan has no need of.)
+    use pg_engine::exec::scan::EST_DISPLACED_SCANS;
     s.query("SET enable_hashagg = off").unwrap();
     s.query("SET work_mem = '64MB'").unwrap();
     let q = "SELECT n, count(*), sum(id) FROM u GROUP BY n ORDER BY n";
-    let before = RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+    let (before, listed) = (RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed), EST_DISPLACED_SCANS.load(std::sync::atomic::Ordering::Relaxed));
     let counted = out(&mut s, q);
     assert!(RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed) > before, "{q}: aggregated a batch at a time");
+    assert_eq!(EST_DISPLACED_SCANS.load(std::sync::atomic::Ordering::Relaxed), listed, "{q}: in any order, nothing listed");
     assert_eq!(counted, without_vectors(|| out(&mut s, q)), "{q}");
     let q = "SELECT n, max(id), min(d) FROM u GROUP BY n ORDER BY n";
+    let listed = EST_DISPLACED_SCANS.load(std::sync::atomic::Ordering::Relaxed);
     let rows = out(&mut s, q);
-    let quiet = (0..50).any(|_| {
-        let before = RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(out(&mut s, q), rows, "{q}");
-        RUN_ROWS.load(std::sync::atomic::Ordering::Relaxed) == before
-    });
-    assert!(quiet, "{q}: a row at a time");
+    assert!(EST_DISPLACED_SCANS.load(std::sync::atomic::Ordering::Relaxed) > listed, "{q}: in the heap's order, its rows out of place listed");
     assert_eq!(rows, without_vectors(|| out(&mut s, q)), "{q}");
     assert_eq!(rows, pg_engine::exec::parscan::without_serial_inline(|| out(&mut s, q)), "{q}: serial");
     s.query("RESET enable_hashagg").unwrap();
@@ -2112,6 +2112,140 @@ fn sorted_string_min_max_body() {
         assert!(quiet, "{q}: sorted first, a row at a time");
         assert_eq!(rows, without_serial_inline(|| out(&mut s, q)), "{q}: serial");
     }
+}
+
+/// A serial aggregation that sees its rows' order (a HashAggregate's groups come out as they
+/// were met, a float sum adds as they come) over a table past the model's size whose rows
+/// UPDATEs put out of key order (`sizing::EstOrder::Placed`): the scan keeps its parts, the
+/// chunks read as stored with the rows out of place moved to their places
+/// (`ScanNode::est_displaced`), and gives what the serial path gives, row for row. With one
+/// row in ten out of place the serial path keeps them.
+#[test]
+fn an_ordered_aggregation_keeps_its_parts_after_updates() {
+    on_session_thread(|| pg_engine::exec::sizing::with_max_versions(10_000, ordered_after_updates_body));
+}
+
+fn ordered_after_updates_body() {
+    use pg_engine::exec::parscan::{DISPLACED_ROWS, RUN_ROWS, without_serial_inline};
+    use pg_engine::exec::scan::{EST_DISPLACED_SCANS, EST_RANKS_HANDED, HEAP_ORDER_HELD, HEAP_ORDER_STREAMED};
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    // (Groups met early and again late, the hash table's order of two that collide depending
+    // on which came first: 1,000 by `n`, and 9,000 by `k`, too many beside the rows for the
+    // parts. Floats whose sum depends on their order.)
+    s.query("CREATE TABLE u (id int, k int, n int, f float8, t text)").unwrap();
+    s.query(
+        "INSERT INTO u SELECT i, CASE WHEN i <= 9000 THEN i * 7 % 9000 ELSE i % 9000 END, i % 1000, \
+         CASE WHEN i % 3 = 0 THEN 0.1 * i ELSE 1e-3 / i END, 'k' || (i * 7919 % 9973) FROM generate_series(1, 36000) i",
+    )
+    .unwrap();
+    last_level_only(&s);
+    // (New versions at the heap's end: early rows of their groups come last now, and a
+    // float of another magnitude is added after the rest.)
+    s.query("UPDATE u SET n = n + 5000, f = 1e17 WHERE id % 1201 = 5").unwrap();
+    s.query("UPDATE u SET n = n + 1 WHERE id BETWEEN 2 AND 40").unwrap();
+    s.query("DELETE FROM u WHERE id % 997 = 0").unwrap();
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    let ordered = [
+        "SELECT n, count(*), sum(id) FROM u GROUP BY n",
+        "SELECT n, max(id), min(t) FROM u GROUP BY n",
+        "SELECT n, count(*), sum(f) FROM u GROUP BY n",
+        "SELECT sum(f), avg(f), count(*) FROM u",
+        "SELECT sum(f) FROM u WHERE n < 500",
+        "SELECT max(f), min(f), sum(n) FROM u",
+    ];
+    let (listed, put) = (EST_DISPLACED_SCANS.load(Relaxed), DISPLACED_ROWS.load(Relaxed));
+    for q in ordered {
+        let before = RUN_ROWS.load(Relaxed);
+        let parts = out(&mut s, q);
+        assert!(RUN_ROWS.load(Relaxed) > before, "{q}: aggregated a batch at a time");
+        assert_eq!(parts, without_serial_inline(|| out(&mut s, q)), "{q}: the serial path's rows, in its order");
+    }
+    assert!(EST_DISPLACED_SCANS.load(Relaxed) >= listed + ordered.len() as u64, "each scan listed its displaced rows");
+    assert!(DISPLACED_ROWS.load(Relaxed) > put, "and put them in their places");
+    // (A grouping the batches don't take, by a computed key: the serial path's rows, as
+    // before; nothing listed.)
+    let listed = EST_DISPLACED_SCANS.load(Relaxed);
+    let q = "SELECT n % 7, max(f), count(*), sum(f) FROM u GROUP BY 1";
+    assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}");
+    assert_eq!(EST_DISPLACED_SCANS.load(Relaxed), listed, "{q}: not in batches, not listed");
+    // (Nor a grouping of many groups beside its rows, 9,000 here: a part would hold about a
+    // group a row. Seen in the rows read, the table never analyzed (200 groups by the
+    // planner's default) and once it is; the ranks made are handed over.)
+    let handed = EST_RANKS_HANDED.load(Relaxed);
+    for q in ["SELECT k, sum(f) FROM u GROUP BY k", "SELECT k, count(*), max(n) FROM u GROUP BY k"] {
+        assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}");
+        assert_eq!(EST_DISPLACED_SCANS.load(Relaxed), listed, "{q}: many groups, not listed");
+    }
+    assert!(EST_RANKS_HANDED.load(Relaxed) >= handed + 2, "their ranks handed over");
+    s.query("ANALYZE u").unwrap();
+    let q = "SELECT k, sum(f) FROM u GROUP BY k";
+    assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}");
+    assert_eq!(EST_DISPLACED_SCANS.load(Relaxed), listed, "{q}: analyzed, not listed");
+    // (With workers on nothing is listed: the workers read chunks as stored, as before, a
+    // table under min_parallel_table_scan_size too. What doesn't depend on the rows' order
+    // is the serial path's.)
+    s.query("RESET max_parallel_workers_per_gather").unwrap();
+    let listed = EST_DISPLACED_SCANS.load(Relaxed);
+    for q in ordered {
+        out(&mut s, q);
+    }
+    assert_eq!(EST_DISPLACED_SCANS.load(Relaxed), listed, "workers on: chunks as stored");
+    let q = "SELECT count(*), sum(n), max(n), min(t) FROM u";
+    assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}: workers on");
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    // (More rows in, more out of place, and the transaction's own.)
+    s.query("INSERT INTO u SELECT i, i % 9000, i % 1000, 0.5, 'new' FROM generate_series(36001, 37000) i").unwrap();
+    s.query("BEGIN").unwrap();
+    s.query("UPDATE u SET f = -1e17, n = 7 WHERE id % 2003 = 11").unwrap();
+    for q in ordered {
+        assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}: with its own updates");
+    }
+    s.query("COMMIT").unwrap();
+    // (Run again for each row of an outer query, the scan started anew each time.)
+    let q = "SELECT x, (SELECT sum(f) FROM u WHERE n < x), (SELECT count(*) FROM (SELECT k FROM u WHERE n < x GROUP BY k) g) FROM (VALUES (300), (700), (5200)) o(x)";
+    assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}: rescanned");
+    // (One row in ten out of place: read by the serial path as before, the same rows; its
+    // heap-order stream takes the ranks the listing pass made, and makes none again.)
+    s.query("UPDATE u SET n = n + 1 WHERE id % 10 = 3").unwrap();
+    let (listed, handed) = (EST_DISPLACED_SCANS.load(Relaxed), EST_RANKS_HANDED.load(Relaxed));
+    let (streamed, held) = (HEAP_ORDER_STREAMED.load(Relaxed), HEAP_ORDER_HELD.load(Relaxed));
+    for q in ordered {
+        assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}: many rows out of place");
+    }
+    assert_eq!(EST_DISPLACED_SCANS.load(Relaxed), listed, "too many to list: the serial path");
+    assert!(EST_RANKS_HANDED.load(Relaxed) >= handed + ordered.len() as u64, "each scan handed its ranks over");
+    // (The stream holds the rows out of place by those ranks, about one in ten of 37,000:
+    // ranks made again after the ones handed over would have it hold every row and more.)
+    let per_scan = (HEAP_ORDER_HELD.load(Relaxed) - held) / (HEAP_ORDER_STREAMED.load(Relaxed) - streamed).max(1);
+    assert!(per_scan < 12_000, "the stream held {per_scan} rows a scan");
+    assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}: rescanned, many rows out of place");
+    // (Rows whose places aren't known, space a VACUUM freed taken by new rows: the rows come
+    // as stored, nothing listed and nothing handed over.)
+    s.query("DELETE FROM u WHERE id % 5 = 1").unwrap();
+    s.query("VACUUM u").unwrap();
+    s.query("INSERT INTO u SELECT i, i % 9000, i % 1000, 0.25, 'late' FROM generate_series(40001, 42000) i").unwrap();
+    let (listed, handed) = (EST_DISPLACED_SCANS.load(Relaxed), EST_RANKS_HANDED.load(Relaxed));
+    for q in ordered {
+        assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}: after a VACUUM");
+    }
+    assert_eq!((EST_DISPLACED_SCANS.load(Relaxed), EST_RANKS_HANDED.load(Relaxed)), (listed, handed), "unplaced rows: as stored");
+    // (Few keys among a table's first rows and many after: the keys are counted again
+    // further on, and the float sum left to the serial path with the ranks made.)
+    s.query("CREATE TABLE adv (id int, k int, f float8, g int)").unwrap();
+    s.query("INSERT INTO adv SELECT i, CASE WHEN i <= 60000 THEN i % 10 ELSE i END, CASE WHEN i % 3 = 0 THEN 0.1 * i ELSE 1e-3 / i END, i % 10 FROM generate_series(1, 80000) i").unwrap();
+    last_level_only(&s);
+    s.query("UPDATE adv SET f = 1e17 WHERE id % 9001 = 5").unwrap();
+    let (listed, handed) = (EST_DISPLACED_SCANS.load(Relaxed), EST_RANKS_HANDED.load(Relaxed));
+    let q = "SELECT k, sum(f) FROM adv GROUP BY k";
+    assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}");
+    assert_eq!(EST_DISPLACED_SCANS.load(Relaxed), listed, "{q}: many keys further on, not listed");
+    assert!(EST_RANKS_HANDED.load(Relaxed) > handed, "{q}: its ranks handed over");
+    let q = "SELECT g, count(*), sum(f) FROM adv GROUP BY g";
+    assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}");
+    assert!(EST_DISPLACED_SCANS.load(Relaxed) > listed, "{q}: few keys throughout, listed");
 }
 
 fn vector_batches_match_rows_inner() {

@@ -690,7 +690,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             need: if matches!(s.access, Access::Bitmap(..)) && s.index.is_none() { need } else { None },
             above: None,
             plan: super::planref::PlanRef::Own(Box::new(plan)),
-            ranges: Vec::new(),
+            phase: Phase::Begun(Vec::new()),
             cur_range: 0,
             iter: None,
             rb: Default::default(),
@@ -805,7 +805,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             need: None,
             above: None,
             plan: super::planref::PlanRef::Own(Box::new(plan)),
-            ranges: Vec::new(),
+            phase: Phase::Begun(Vec::new()),
             cur_range: 0,
             iter: None,
             rb: Default::default(),
@@ -904,7 +904,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             need: need.clone(),
             above: None,
             plan: super::planref::PlanRef::Own(Box::new(plan)),
-            ranges: Vec::new(),
+            phase: Phase::Begun(Vec::new()),
             cur_range: 0,
             iter: None,
             rb: Default::default(),
@@ -1056,16 +1056,15 @@ fn open_scan_as(
     // A `roll_pk_clustered` table's rows come in key order, as stored (read as they come,
     // its pages pruned as a sequential scan's are).
     let clustered = s.table.storage_pkey().is_some() && s.table.pk_clustered();
-    if clustered && only.is_none() && s.index.is_none() && s.sample.is_none() {
-        super::sizing::scanned_pages(s.table.oid, 0, None, ctx);
-    }
     let heap_read = s
         .index
         .as_ref()
         .is_some_and(|(ix, _)| !matches!(ix.method.as_str(), "btree" | "hash"));
     let tid_order =
         !clustered && only.is_none() && (s.index.is_none() || secondary || heap_read);
-    let Bound { ranges, kills, ios_entries, skip, stat } = bind_scan(s, ranges, only.is_some(), rev, None, ctx)?;
+    let Bound { ranges, kills, ios_entries, skip, stat, mut begin } = bind_scan(s, ranges, only.is_some(), rev, None, ctx)?;
+    // (Its pages pruned as it begins, as a sequential scan's are.)
+    begin.prune = clustered && only.is_none() && s.index.is_none() && s.sample.is_none();
     let ios = matches!(s.access, Access::Index { only: true, .. }) && ctx.instrumented();
     let implied = secondary && only.is_none() && filter_implied(s, ctx);
     let rest = if secondary && only.is_none() && !implied && ctx.snapshot().is_some() { filter_rest_plan(s) } else { None };
@@ -1080,7 +1079,7 @@ fn open_scan_as(
         plan: shared
             .and_then(super::planref::scan)
             .unwrap_or_else(|| super::planref::PlanRef::Own(Box::new(s.clone()))),
-        ranges,
+        phase: Phase::Bound { ranges, begin },
         cur_range: 0,
         iter: None,
         rb: Default::default(),
@@ -1281,6 +1280,19 @@ fn implied_conjuncts(s: &ScanPlan) -> Option<Vec<bool>> {
     Some(conjuncts(f).iter().map(|c| quals.iter().any(|q| q.orig.same_as(c) && exact(q))).collect())
 }
 
+/// (Checked builds: a scan that read, returned rows or not, began first, `Phase`; a path that
+/// reached its rows some other way than its ranges' bounds would have counted and locked
+/// nothing.)
+#[cfg(debug_assertions)]
+impl Drop for ScanNode {
+    fn drop(&mut self) {
+        let read = self.emitted > 0 || self.cur_range > 0 || self.iter.is_some();
+        if read && matches!(self.phase, Phase::Bound { .. }) && !std::thread::panicking() {
+            panic!("a scan of table {} read rows without beginning", self.plan.table.oid);
+        }
+    }
+}
+
 /// What a scan over its ranges starts with, at open and again at each rescan.
 struct Bound {
     ranges: Vec<(Vec<u8>, Vec<u8>)>,
@@ -1288,52 +1300,83 @@ struct Bound {
     ios_entries: Option<IosEntries>,
     skip: Option<Box<Skip>>,
     stat: StatTarget,
+    begin: Begin,
 }
 
-/// A scan of `s` starting over `ranges` (`only`: WHERE CURRENT OF's one key; `rev`: read
-/// backward): its ranges in the order it reads them, its LP_DEAD marks (or EXPLAIN
-/// ANALYZE's entries), its skip scan, the scan counted in the statistics, its SSI locks.
-fn bind_scan(
-    s: &ScanPlan,
-    mut ranges: Vec<(Vec<u8>, Vec<u8>)>,
+/// A range scan's ranges, and whether it has begun. PostgreSQL begins a scan at its first
+/// fetch (SeqNext -> table_beginscan -> heap_beginscan: pgstat_count_heap_scan,
+/// PredicateLockRelation; _bt_first: pgstat_count_index_scan and the pages it locks), not
+/// when its node is made, and a rescan at its next fetch. Roll opens every node with the
+/// tree, so a scan never fetched (a hash join's outer side over an empty inner side, a
+/// nested loop's inner side under an empty outer side, the side a merge join leaves unread)
+/// begins only when one of its ranges is first read: their bounds are reachable only with
+/// `Begun`, which `ScanNode::begin` alone makes. (How many there are, `ScanNode::range_count`,
+/// doesn't begin it.)
+enum Phase {
+    Bound { ranges: Vec<(Vec<u8>, Vec<u8>)>, begin: Begin },
+    Begun(Vec<(Vec<u8>, Vec<u8>)>),
+}
+
+/// What beginning a range scan does besides its ranges (`begin_scan`): `only`, WHERE CURRENT
+/// OF's one key (neither counted nor locked); `prune`, a clustered table's pages pruned as a
+/// sequential scan's are; `ios`, an index-only btree scan under EXPLAIN ANALYZE's entries over
+/// its whole ranges (`ScanNode::ios_entries`, `sizing::index_scanned`, which marks them).
+#[derive(Clone, Copy)]
+struct Begin {
     only: bool,
-    rev: bool,
-    last_kills: Option<super::sizing::Kills>,
-    ctx: &ExecCtx,
-) -> Result<Bound> {
-    if rev {
-        ranges.reverse();
+    prune: bool,
+    ios: bool,
+}
+
+/// Proof that a scan has begun (`ScanNode::begin`): its ranges' bounds are read with it only.
+#[derive(Clone, Copy)]
+struct Begun(());
+
+/// A range's bounds for a size decision only (`ScanNode::reads_little`): it measures, it reads
+/// no row, so a scan asks it without beginning (`Phase`): one that then declines its workers
+/// and is never read (a hash join's outer side over an empty table) isn't begun by asking.
+#[derive(Clone, Copy)]
+struct RangeSize<'a> {
+    start: &'a [u8],
+    end: &'a [u8],
+}
+
+impl RangeSize<'_> {
+    /// Whether it holds the whole of the rows under key prefix `t`.
+    fn covers(&self, t: &[u8]) -> bool {
+        self.start <= t && (self.end.is_empty() || self.end >= prefix_end(t).as_slice())
     }
-    // A btree index scan marks the dead entries it passes (kill_prior_tuple): as it passes
-    // them, or (an index-only scan under EXPLAIN ANALYZE, which counts the heap fetches of
-    // the entries it passes) the whole of its ranges now.
-    let ios = matches!(s.access, Access::Index { only: true, .. }) && ctx.instrumented();
-    let mut ios_entries = None;
-    let mut kills = None;
-    if let (Some((ix, _)), false) = (&s.index, only)
-        && ix.method == "btree"
-        && matches!(s.access, Access::Index { .. } | Access::Unplanned)
-    {
-        let prefix = index_prefix(s.table.oid, ix.id);
-        if ios {
-            ios_entries = super::sizing::index_scanned(s.table.oid, ix.oid, &prefix, &ranges, true, ctx)
-                .map(IosEntries::new);
-        } else {
-            kills = super::sizing::Kills::again(last_kills, s.table.oid, ix.oid, &prefix, &ranges, rev, ctx);
+
+    /// Whether the store holds at least `bytes` in it (`Store::range_at_least`).
+    fn at_least(&self, bytes: u64, ctx: &ExecCtx) -> bool {
+        ctx.sess.db.store.range_at_least(self.start, self.end, bytes)
+    }
+}
+
+/// The ranges of a scan that has begun (a field's borrow, so the node's other fields stay free).
+fn ranges_of(phase: &Phase, _: Begun) -> &[(Vec<u8>, Vec<u8>)] {
+    match phase {
+        Phase::Begun(r) => r,
+        Phase::Bound { ranges, .. } => {
+            debug_assert!(false, "a scan's ranges read before it began");
+            ranges
         }
     }
-    // (An index-only scan under EXPLAIN ANALYZE counts what its whole ranges hold.)
-    let skip = match (&s.index, only) {
-        (Some((ix, b)), false) if ix.method == "btree" && !ios && s.sample.is_none() => b.skip.as_ref().map(|sk| {
-            Box::new(Skip { scan: (**sk).clone(), main: (Vec::new(), Vec::new()), pre: None, targets: Default::default(), misses: 0, plain: false })
-        }),
-        _ => None,
-    };
-    // pgstat_count_heap_scan / pgstat_count_index_scan (a sample scan isn't counted as a
-    // scan, its rows are).
-    let stat = if only || !super::pgstat::scan_counts(ctx) {
-        StatTarget::Off
-    } else {
+}
+
+/// Begins a range scan of `s` over `ranges` (`Phase`): the scan counted in the statistics
+/// (pgstat_count_heap_scan / pgstat_count_index_scan; a sample scan isn't counted as a scan,
+/// its rows are), its modelled blocks' reads, a clustered table's pages pruned, its SSI
+/// locks: a sequential scan predicate-locks the whole relation as it starts, and meets every
+/// tuple concurrent transactions wrote there; an index scan locks the index pages it reads
+/// (the relation, for an index without pages modelled) and meets the entries concurrent
+/// transactions added in its ranges; the tuples it fetches are locked as it fetches them
+/// (`ssi_fetched`; a TID scan's too).
+fn begin_scan(s: &ScanPlan, ranges: &[(Vec<u8>, Vec<u8>)], begin: Begin, ctx: &ExecCtx) -> Result<()> {
+    if begin.prune {
+        super::sizing::scanned_pages(s.table.oid, 0, None, ctx);
+    }
+    if !begin.only && super::pgstat::scan_counts(ctx) {
         match &s.index {
             Some((ix, _)) => {
                 // (A btree scan whose conditions can't hold, a NULL key among them, ends
@@ -1341,7 +1384,6 @@ fn bind_scan(
                 if !(ranges.is_empty() && ix.method == "btree") {
                     super::pgstat::count_index_scan(ctx, ix.oid);
                 }
-                StatTarget::Index(ix.oid)
             }
             None => {
                 if s.sample.is_none() {
@@ -1350,16 +1392,10 @@ fn bind_scan(
                     super::pgstat::count_blocks(ctx, s.table.oid, n);
                     super::pgstat::io_scan(ctx, s.table.oid, n);
                 }
-                StatTarget::Seq(s.table.oid)
             }
         }
-    };
-    // SSI: a sequential scan predicate-locks the whole relation as it starts, and meets
-    // every tuple concurrent transactions wrote there; an index scan locks the index pages
-    // it reads (the relation, for an index without pages modelled) and meets the entries
-    // concurrent transactions added in its ranges; the tuples it fetches are locked as it
-    // fetches them (`ssi_fetched`; a TID scan's too).
-    if !only
+    }
+    if !begin.only
         && !matches!(s.access, Access::Tid { .. } | Access::TidRange(_))
         && predicate_locked(&s.table, ctx)
     {
@@ -1375,7 +1411,7 @@ fn bind_scan(
                 // (The pages need the models: a kept table's planned from its record's sizes.)
                 super::sizing::heap_blocks(&s.table, ctx)?;
                 let pages = match ix.method.as_str() {
-                    "btree" => super::sizing::btree_leaf_pages(s.table.oid, ix.oid, &prefix, &ranges, &ctx.sess.db),
+                    "btree" => super::sizing::btree_leaf_pages(s.table.oid, ix.oid, &prefix, ranges, &ctx.sess.db),
                     "hash" => hash_scan_buckets(s, ix, ctx)?,
                     _ => None,
                 };
@@ -1387,12 +1423,65 @@ fn bind_scan(
                     }
                     _ => ctx.txn.borrow_mut().predicate_lock(ix.oid, None),
                 }
-                ssi.read_entries(me, ix.oid, &ranges)?;
+                ssi.read_entries(me, ix.oid, ranges)?;
             }
             Some(_) => {}
         }
     }
-    Ok(Bound { ranges, kills, ios_entries, skip, stat })
+    Ok(())
+}
+
+/// A scan of `s` starting over `ranges` (`only`: WHERE CURRENT OF's one key; `rev`: read
+/// backward): its ranges in the order it reads them, its LP_DEAD marks (or EXPLAIN
+/// ANALYZE's entries), its skip scan, what its rows count towards, and what beginning it
+/// does (`begin_scan`, run at its first range read).
+fn bind_scan(
+    s: &ScanPlan,
+    mut ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    only: bool,
+    rev: bool,
+    last_kills: Option<super::sizing::Kills>,
+    ctx: &ExecCtx,
+) -> Result<Bound> {
+    if rev {
+        ranges.reverse();
+    }
+    // A btree index scan marks the dead entries it passes (kill_prior_tuple): as it passes
+    // them, or (an index-only scan under EXPLAIN ANALYZE, which counts the heap fetches of
+    // the entries it passes) the whole of its ranges as it begins (`Begin::ios`).
+    let ios = matches!(s.access, Access::Index { only: true, .. }) && ctx.instrumented();
+    let ios_entries = None;
+    let mut ios_begin = false;
+    let mut kills = None;
+    if let (Some((ix, _)), false) = (&s.index, only)
+        && ix.method == "btree"
+        && matches!(s.access, Access::Index { .. } | Access::Unplanned)
+    {
+        let prefix = index_prefix(s.table.oid, ix.id);
+        if ios {
+            ios_begin = true;
+        } else {
+            kills = super::sizing::Kills::again(last_kills, s.table.oid, ix.oid, &prefix, &ranges, rev, ctx);
+        }
+    }
+    // (An index-only scan under EXPLAIN ANALYZE counts what its whole ranges hold.)
+    let skip = match (&s.index, only) {
+        (Some((ix, b)), false) if ix.method == "btree" && !ios && s.sample.is_none() => b.skip.as_ref().map(|sk| {
+            Box::new(Skip { scan: (**sk).clone(), main: (Vec::new(), Vec::new()), pre: None, targets: Default::default(), misses: 0, plain: false })
+        }),
+        _ => None,
+    };
+    // (What the scan's rows count towards in the statistics; the scan itself is counted, and
+    // its SSI locks taken, as it begins: `begin_scan`, at its first range read.)
+    let stat = if only || !super::pgstat::scan_counts(ctx) {
+        StatTarget::Off
+    } else {
+        match &s.index {
+            Some((ix, _)) => StatTarget::Index(ix.oid),
+            None => StatTarget::Seq(s.table.oid),
+        }
+    };
+    Ok(Bound { ranges, kills, ios_entries, skip, stat, begin: Begin { only, prune: false, ios: ios_begin } })
 }
 
 /// An index or bitmap heap scan fetched row `key` (stored as `bytes`): PredicateLockTID on
@@ -2408,7 +2497,7 @@ fn dense_bitmap_scan(
         need,
         above: None,
         plan: super::planref::PlanRef::Own(Box::new(plan)),
-        ranges: vec![(p.clone(), prefix_end(&p))],
+        phase: Phase::Begun(vec![(p.clone(), prefix_end(&p))]),
         cur_range: 0,
         iter: None,
         rb: Default::default(),
@@ -2925,7 +3014,8 @@ struct ScanNode {
     above: Option<Rc<[bool]>>,
     stat: StatTarget,
     plan: super::planref::PlanRef<ScanPlan>,
-    ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Its ranges, and whether it has begun (`Phase`): their bounds read with `begin` only.
+    phase: Phase,
     cur_range: usize,
     iter: Option<StoreIter>,
     /// The rows `iter` gave and the plain path hasn't returned yet, by reference into the
@@ -3674,6 +3764,41 @@ fn backward_order(s: &ScanPlan, key: &[u8], run: &mut Vec<(Vec<u8>, bytes::Bytes
 }
 
 impl ScanNode {
+    /// How many ranges it reads (a decision's, before or after it begins: doesn't begin it).
+    fn range_count(&self) -> usize {
+        match &self.phase {
+            Phase::Bound { ranges, .. } | Phase::Begun(ranges) => ranges.len(),
+        }
+    }
+
+    /// Its first range, for a size decision (`RangeSize`): doesn't begin it.
+    fn first_range_size(&self) -> Option<RangeSize<'_>> {
+        let (Phase::Bound { ranges, .. } | Phase::Begun(ranges)) = &self.phase;
+        ranges.first().map(|(start, end)| RangeSize { start, end })
+    }
+
+    /// Begins the scan, once (`Phase`, `begin_scan`): what reading its ranges' bounds needs.
+    fn begin(&mut self, ctx: &ExecCtx) -> Result<Begun> {
+        if let Phase::Bound { .. } = self.phase {
+            let Phase::Bound { ranges, begin } = std::mem::replace(&mut self.phase, Phase::Begun(Vec::new())) else {
+                unreachable!()
+            };
+            // (Failed, it stays to begin: the statement ends with the error anyway.)
+            if let Err(e) = begin_scan(&self.plan, &ranges, begin, ctx) {
+                self.phase = Phase::Bound { ranges, begin };
+                return Err(e);
+            }
+            if begin.ios
+                && let Some((ix, _)) = &self.plan.index
+            {
+                let prefix = index_prefix(self.plan.table.oid, ix.id);
+                self.ios_entries = super::sizing::index_scanned(self.plan.table.oid, ix.oid, &prefix, &ranges, true, ctx).map(IosEntries::new);
+            }
+            self.phase = Phase::Begun(ranges);
+        }
+        Ok(Begun(()))
+    }
+
     /// `Node::rescan` (ExecReScanIndexScan): a btree or hash index scan's ranges bound again
     /// to the enclosing rows pushed now, and read from their start. What it compiled,
     /// decided and allocated stays (the plan, `need`, the masks, the row buffers); what it
@@ -3694,11 +3819,16 @@ impl ScanNode {
         {
             return Ok(false);
         }
-        let r = ranges_again(&s.table, ix, b, std::mem::take(&mut self.ranges), ctx)?;
+        // (Its ranges taken from the field, the plan still borrowed: bound again below.)
+        let taken = match std::mem::replace(&mut self.phase, Phase::Begun(Vec::new())) {
+            Phase::Bound { ranges, .. } | Phase::Begun(ranges) => ranges,
+        };
+        let r = ranges_again(&s.table, ix, b, taken, ctx)?;
         // (The entries the last scan passed are marked as it goes; its marker starts over.)
         let last = self.kills.take();
         let bound = bind_scan(s, r, false, self.rev, last, ctx)?;
-        self.ranges = bound.ranges;
+        // (Begun again at its next read, as _bt_first counts a rescan.)
+        self.phase = Phase::Bound { ranges: bound.ranges, begin: bound.begin };
         self.kills = bound.kills;
         self.ios_entries = bound.ios_entries;
         self.skip = bound.skip;
@@ -3729,9 +3859,11 @@ impl ScanNode {
 
     /// Starts reading the next range (false: none left), in descending key order for a
     /// backward scan.
-    fn open_range(&mut self, ctx: &ExecCtx) -> bool {
-        let Some((start, end)) = self.ranges.get(self.cur_range).cloned() else {
-            return false;
+    fn open_range(&mut self, ctx: &ExecCtx) -> Result<bool> {
+        let i = self.cur_range;
+        let b = self.begin(ctx)?;
+        let Some((start, end)) = ranges_of(&self.phase, b).get(i).cloned() else {
+            return Ok(false);
         };
         if let Some(sk) = &mut self.skip {
             sk.main = (start.clone(), end.clone());
@@ -3741,11 +3873,12 @@ impl ScanNode {
         }
         self.seek(&start, &end, ctx);
         self.cur_range += 1;
-        true
+        Ok(true)
     }
 
     /// Reads entries `[start, end)` next, in the scan's direction.
     fn seek(&mut self, start: &[u8], end: &[u8], ctx: &ExecCtx) {
+        debug_assert!(matches!(self.phase, Phase::Begun(_)), "a scan read before it began");
         let txn = ctx.txn.borrow();
         let snap = ctx.snapshot();
         // (The last range's iterator read on over this one, when it can be: its sources keep
@@ -3862,7 +3995,7 @@ impl ScanNode {
                     && self.only.is_none()
                     && self.sample.is_none()
                     && self.plan.index.is_none()
-                    && self.ranges.len() <= 1;
+                    && self.range_count() <= 1;
                 let placed = matches!(super::sizing::estimated_order(&self.plan.table, ctx), Some((super::sizing::EstOrder::Placed, _)));
                 if plain && placed && ctx.snapshot().is_some() {
                     self.in_order = Some(false);
@@ -3871,7 +4004,7 @@ impl ScanNode {
                 }
             } else {
                 // (A plain sequential scan's: other reads take their rows in another order.)
-                let plain = self.keys.is_none() && self.only.is_none() && self.sample.is_none() && self.plan.index.is_none() && self.ranges.len() <= 1;
+                let plain = self.keys.is_none() && self.only.is_none() && self.sample.is_none() && self.plan.index.is_none() && self.range_count() <= 1;
                 self.in_order = Some(plain && super::sizing::heap_in_key_order(&self.plan.table, ctx));
             }
         }
@@ -4068,7 +4201,7 @@ impl ScanNode {
             return Ok(!self.erb.is_empty());
         }
         while self.erb.len() < want {
-            if self.iter.is_none() && !self.open_range(ctx) {
+            if self.iter.is_none() && !self.open_range(ctx)? {
                 break;
             }
             // (A forward range's entries a batch at a time, by reference: `fill_batch`.)
@@ -4193,7 +4326,7 @@ impl ScanNode {
                 i += 1;
             }
         }
-        let continues = !distinct && i == n && (self.iter.is_some() || self.cur_range < self.ranges.len());
+        let continues = !distinct && i == n && (self.iter.is_some() || self.cur_range < self.range_count());
         if more.is_empty() && !continues {
             self.rb.set_pos(self.erow[j] as usize);
             if let Some(k) = &mut self.kills {
@@ -4419,7 +4552,7 @@ impl ScanNode {
                 i += 1;
             }
         }
-        let continues = !distinct && i == n && (self.iter.is_some() || self.cur_range < self.ranges.len());
+        let continues = !distinct && i == n && (self.iter.is_some() || self.cur_range < self.range_count());
         if more.is_empty() && !continues {
             self.rb.set_pos(self.erow[j] as usize);
             if let Some(k) = &mut self.kills {
@@ -4614,7 +4747,7 @@ impl ScanNode {
             || self.rev
             || self.cur_range != 0
             || self.iter.is_some()
-            || self.ranges.len() != 1
+            || self.range_count() != 1
             || self.skip.is_some()
             || self.ios_cols.is_some()
         {
@@ -4623,7 +4756,8 @@ impl ScanNode {
         let Some(snap) = ctx.snapshot() else {
             return Ok(false);
         };
-        let (start, end) = &self.ranges[0];
+        let b = self.begin(ctx)?;
+        let (start, end) = &ranges_of(&self.phase, b)[0];
         let Some(found) = ctx.txn.borrow().first_snap(start, end, &snap)? else {
             return Ok(false);
         };
@@ -4739,7 +4873,7 @@ impl ScanNode {
     fn refill(&mut self, ctx: &ExecCtx) -> Result<bool> {
         self.rb.clear();
         loop {
-            if self.iter.is_none() && !self.open_range(ctx) {
+            if self.iter.is_none() && !self.open_range(ctx)? {
                 return Ok(false);
             }
             match &mut self.iter {
@@ -4881,7 +5015,7 @@ impl ScanNode {
                 && self.only.is_none()
                 && self.sample.is_none()
                 && self.kills.is_none()
-                && self.ranges.len() <= 1
+                && self.range_count() <= 1
                 && self.cur_range == 0
                 && self.iter.is_none()
                 && (super::sizing::estimated_order(&self.plan.table, ctx).is_some()
@@ -4914,9 +5048,13 @@ impl ScanNode {
                     let mut rejected = 0u32;
                     // (A kept hot range's rows read with those the comparisons reject left
                     // where they are, counted here: none copied into the batch.)
-                    let kept = early && kept_ok && self.open_kept(ctx, &mut rejected);
+                    let kept = early && kept_ok && self.open_kept(ctx, &mut rejected)?;
+                    // (Every row's rank handed over by `start_parallel`, which read the range
+                    // for them and found too many rows out of place for its chunks
+                    // (`est_displaced`): the pass isn't made again.)
+                    let ready = est.is_some() && !tids.is_empty();
                     // (The batch's rows read where they are.)
-                    while self.next_plain(ctx)? {
+                    while !ready && self.next_plain(ctx)? {
                         ctx.check()?;
                         loop {
                             let t = match est {
@@ -5085,6 +5223,13 @@ impl ScanNode {
                             met.push((t.unwrap_or(u64::MAX), k.to_vec(), bytes::Bytes::copy_from_slice(v)));
                         }
                     }
+                    // (The ranks are by position, one for every row of the range: the pass that
+                    // made them and this one read the same range at the same snapshot.)
+                    debug_assert!(
+                        next.is_some() || ranks.is_empty() || at == ranks.len(),
+                        "{at} rows read, {} ranks: the rank pass and this read differ in snapshot or range",
+                        ranks.len()
+                    );
                     let Stream::Merge { bits: b, early_bits: eb, pos, ready, late, ranks: rk, .. } = self.hstream.as_deref_mut().expect("a stream") else {
                         unreachable!()
                     };
@@ -5094,6 +5239,224 @@ impl ScanNode {
                 }
             }
         }
+    }
+}
+
+/// What `ScanNode::est_displaced` found of a table too big to model.
+enum EstDisplaced {
+    /// The rows outside the longest run whose places rise with their keys, each with its
+    /// place and the key of the run row after it in heap order (None: after them all): what
+    /// `sizing::displaced_inserts` lists of a modelled heap.
+    Rows(crate::catalog::heapsim::Displaced),
+    /// None is out of place, or a row has no place: the rows come as stored (the estimate is
+    /// told which, as the serial path tells it).
+    AsStored,
+    /// More than one row in `EST_DISPLACED_SHARE`: each would be read by its key. The serial
+    /// path, with every row's rank by position when the pass made them all (the heap-order
+    /// stream takes them for its own first pass, `Stream::Tids`).
+    Serial(Option<Vec<u64>>),
+}
+
+/// The share of a table's rows (one in so many) `ScanNode::est_displaced` lists at most.
+const EST_DISPLACED_SHARE: usize = 64;
+
+/// The distinct keys, among `EST_PROBE_ROWS` rows read one after another, a grouping may have
+/// for its scan's rows to be listed (`ScanNode::est_displaced`): half of them. Such a window
+/// of rows is looked at from the range's first row and again every `EST_PROBE_EVERY` rows
+/// (one row in sixteen hashed).
+const EST_WINDOW_GROUPS: usize = 2048;
+const EST_PROBE_ROWS: usize = 4096;
+const EST_PROBE_EVERY: usize = 65_536;
+
+/// A hash of the stored values of columns `cols` (ascending) of the stored row `bytes`, as
+/// they are encoded: equal for equal encodings (None: not a row read in place).
+fn stored_cols_hash(bytes: &[u8], cols: &[usize]) -> Option<u64> {
+    let data = row_data_fast(bytes)?;
+    let mut pos = 0;
+    let n = crate::storage::sst::get_varint(data, &mut pos).ok()? as usize;
+    let (mut at, mut h) = (0usize, 0xcbf2_9ce4_8422_2325u64);
+    for &c in cols {
+        if c >= n {
+            // (A column added after the row: one value for all such rows.)
+            h = (h ^ 0xff).wrapping_mul(0x0100_0000_01b3);
+            continue;
+        }
+        crate::storage::cols::skip_cols(data, &mut pos, c - at).ok()?;
+        let from = pos;
+        crate::storage::cols::skip_cols(data, &mut pos, 1).ok()?;
+        at = c + 1;
+        for &b in data.get(from..pos)? {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    Some(h)
+}
+
+/// Scans whose rows `ScanNode::est_displaced` listed (tests).
+pub static EST_DISPLACED_SCANS: crate::counter::Counter = crate::counter::Counter::new();
+
+/// Scans whose ranks `ScanNode::est_displaced` handed to the heap-order stream (tests).
+pub static EST_RANKS_HANDED: crate::counter::Counter = crate::counter::Counter::new();
+
+impl ScanNode {
+    /// The rows of the range out of their places in heap order, by the estimate of a table
+    /// too big to model (`sizing::estimated_rank`, the places `next_heap_ordered` merges by):
+    /// the range read once at the statement's snapshot for every row's place (8 bytes a
+    /// row, dropped here), and once more, when some rows are out of place, for those rows'
+    /// keys and the keys they come before.
+    ///
+    /// `probe`: a grouping's key columns. Where a window of `EST_PROBE_ROWS` rows holds more
+    /// than `EST_WINDOW_GROUPS` distinct keys (or a row that can't be read in place) the
+    /// scan is left to the serial path, with the ranks this pass goes on to make
+    /// (nothing is listed, and the heap-order stream doesn't rank again). The first rows
+    /// alone could hold few keys where the rest hold many: a window every `EST_PROBE_EVERY`.
+    fn est_displaced(&self, start: &[u8], end: &[u8], snap: &crate::txn::Snap, probe: Option<&[usize]>, ctx: &ExecCtx) -> Result<EstDisplaced> {
+        use super::heaporder::{displaced, is_set};
+        use super::sizing::EstOrder;
+        use crate::storage::batch::{FillRows, RowBatch};
+        const FILL: usize = 4096;
+        let table = &self.plan.table;
+        let Some((_, writes)) = super::sizing::estimated_order(table, ctx) else {
+            return Ok(EstDisplaced::AsStored);
+        };
+        let txn = ctx.txn.borrow();
+        let mut batch = RowBatch::default();
+        let mut ranks: Vec<u64> = Vec::new();
+        // (Where each fill began, its row's position and key: the second pass reads from
+        // the fills that hold a wanted row, not the range again.)
+        let mut fills: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut last = None;
+        // (Rows of a lesser rank than the row before. A run of L rows each of a lesser rank
+        // than the one before holds one row of the longest rising run at most: as many rows
+        // out of place as this count, at least.)
+        let (mut descents, mut before) = (0usize, 0u64);
+        // (The window of rows whose keys are being counted: a bit for each key's hash, 65,536
+        // of them (two keys in a window share one about once in thirty: the count is that
+        // much under), the bits set, its rows so far, and where the next window opens. A
+        // hash set of the keys cost 420 instructions a row hashed, 1.7% of a grouping of
+        // 1.2M rows.)
+        let mut seen: Vec<u64> = if probe.is_some() { vec![0; 1024] } else { Vec::new() };
+        let mut distinct = 0usize;
+        let (mut win, mut next_win, mut many_keys) = (0usize, 0usize, false);
+        let mut scan = txn.scan_snap(start, end, snap).raw();
+        loop {
+            ctx.check()?;
+            batch.clear();
+            scan.fill(&mut batch, FILL)?;
+            if batch.is_empty() {
+                break;
+            }
+            fills.push((ranks.len(), batch.key(0).to_vec()));
+            if let Some(cols) = probe
+                && !many_keys
+                && (win > 0 || ranks.len() >= next_win)
+            {
+                let n = batch.len().min(EST_PROBE_ROWS - win);
+                for i in 0..n {
+                    let Some(h) = stored_cols_hash(batch.get(i).1, cols) else {
+                        many_keys = true;
+                        break;
+                    };
+                    let bit = (h >> 24) as usize & 0xffff;
+                    let (word, mask) = (bit >> 6, 1u64 << (bit & 63));
+                    distinct += usize::from(seen[word] & mask == 0);
+                    seen[word] |= mask;
+                }
+                win += n;
+                if win == EST_PROBE_ROWS {
+                    many_keys |= distinct > EST_WINDOW_GROUPS;
+                    seen.fill(0);
+                    (win, next_win, distinct) = (0, next_win + EST_PROBE_EVERY, 0);
+                }
+            }
+            for i in 0..batch.len() {
+                let (k, v) = batch.get(i);
+                let Some(t) = super::sizing::estimated_rank(table, k, v, &mut last, &ctx.sess.db) else {
+                    // (A row without a place: the table's rows as stored, having no other.)
+                    super::sizing::estimated_order_found(table, EstOrder::Unplaced, writes, &ctx.sess.db);
+                    return Ok(EstDisplaced::AsStored);
+                };
+                descents += usize::from(t < before);
+                before = t;
+                ranks.push(t);
+            }
+        }
+        // (A last window cut short by the range's end, by its own rows.)
+        many_keys |= win >= 512 && distinct > win / 2;
+        // (Too many by that count alone: the longest rising run isn't looked for here, the
+        // heap-order stream that takes the ranks finds it. Half a table's rows updated:
+        // 360.4 -> 370.9 M with the run found twice.)
+        if many_keys || descents > ranks.len() / EST_DISPLACED_SHARE {
+            return Ok(EstDisplaced::Serial(Some(ranks)));
+        }
+        let (bits, _) = displaced(&ranks);
+        let n: usize = bits.iter().map(|w| w.count_ones() as usize).sum();
+        if n == 0 {
+            // (In heap order after all.)
+            super::sizing::estimated_order_found(table, EstOrder::InOrder, writes, &ctx.sess.db);
+            return Ok(EstDisplaced::AsStored);
+        }
+        if n > ranks.len() / EST_DISPLACED_SHARE {
+            // (Every row has its rank here: one without went the other way above.)
+            return Ok(EstDisplaced::Serial(Some(ranks)));
+        }
+        // The displaced rows by place, each with the position of the run row after it: the
+        // run's places rise with its positions, so one walk of both gives them.
+        let mut moved: Vec<(u64, usize, Option<usize>)> =
+            (0..ranks.len()).filter(|&i| is_set(&bits, i)).map(|i| (ranks[i], i, None)).collect();
+        moved.sort_unstable();
+        let mut m = 0;
+        for (i, &t) in ranks.iter().enumerate() {
+            if m == moved.len() {
+                break;
+            }
+            if !is_set(&bits, i) {
+                while m < moved.len() && moved[m].0 < t {
+                    moved[m].2 = Some(i);
+                    m += 1;
+                }
+            }
+        }
+        drop(ranks);
+        // The keys at those positions: the rows' own and their anchors'.
+        let mut want: Vec<usize> = moved.iter().flat_map(|&(_, i, a)| std::iter::once(i).chain(a)).collect();
+        want.sort_unstable();
+        want.dedup();
+        let mut keys: Vec<Vec<u8>> = Vec::with_capacity(want.len());
+        // (Read on from where the last wanted row was while the next is near; else from the
+        // fill it is in. The rows out of place are few: a table of 1.2M rows with twelve
+        // read 24 fills of its 293.)
+        let mut scan = txn.scan_snap(start, end, snap).raw();
+        let mut at = 0;
+        batch.clear();
+        while keys.len() < want.len() {
+            ctx.check()?;
+            let w = want[keys.len()];
+            if w < at + batch.len() {
+                keys.push(batch.key(w - at).to_vec());
+                continue;
+            }
+            at += batch.len();
+            if w >= at + 2 * FILL {
+                let f = fills.partition_point(|f| f.0 <= w) - 1;
+                scan = txn.scan_snap(&fills[f].1, end, snap).raw();
+                at = fills[f].0;
+            }
+            batch.clear();
+            scan.fill(&mut batch, FILL)?;
+            if batch.is_empty() {
+                break;
+            }
+        }
+        if keys.len() < want.len() {
+            // (The range read again gave fewer rows: not at one snapshot. The serial path.)
+            return Ok(EstDisplaced::Serial(None));
+        }
+        let key = |i: usize| keys[want.binary_search(&i).expect("a wanted position")].clone();
+        EST_DISPLACED_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // (Each one's place as its turn among them: rows of one place come in key order, as
+        // the serial path's merge gives them.)
+        Ok(EstDisplaced::Rows(moved.iter().enumerate().map(|(turn, &(_, i, a))| (key(i), turn as u64, a.map(key))).collect()))
     }
 }
 
@@ -5363,13 +5726,15 @@ impl ScanNode {
     /// comparisons don't reject (`stored_rejects`), the others counted in `rejected`. A row
     /// without its TID is taken (the pass then reads them all its other way). False: not
     /// opened (no kept range holds it, or our writes may be in it).
-    fn open_kept(&mut self, ctx: &ExecCtx, rejected: &mut u32) -> bool {
-        if self.iter.is_some() || self.cur_range != 0 || self.ranges.len() != 1 || self.rev || self.skip.is_some() {
-            return false;
+    fn open_kept(&mut self, ctx: &ExecCtx, rejected: &mut u32) -> Result<bool> {
+        // (Its ranges' bounds read below: the scan begins now.)
+        let b = self.begin(ctx)?;
+        if self.iter.is_some() || self.cur_range != 0 || self.range_count() != 1 || self.rev || self.skip.is_some() {
+            return Ok(false);
         }
-        let Some(snap) = ctx.snapshot() else { return false };
-        let Some(Some((_, Some(c)))) = &self.kfilter else { return false };
-        let (start, end) = &self.ranges[0];
+        let Some(snap) = ctx.snapshot() else { return Ok(false) };
+        let Some(Some((_, Some(c)))) = &self.kfilter else { return Ok(false) };
+        let (start, end) = &ranges_of(&self.phase, b)[0];
         let mut keep = |v: &[u8]| {
             if !matches!(v.first(), Some(&(ROW_HEADER_TID | ROW_HEADER_TID_EXT))) {
                 return true;
@@ -5379,7 +5744,7 @@ impl ScanNode {
             !rejects
         };
         let Some(it) = ctx.txn.borrow().scan_snap_kept(start, end, &snap, &mut keep) else {
-            return false;
+            return Ok(false);
         };
         // (As `seek` reads a plain scan's rows: as stored.)
         let plain = self.plan.mark.is_none()
@@ -5394,10 +5759,11 @@ impl ScanNode {
             }
             _ => it,
         };
+        debug_assert!(matches!(self.phase, Phase::Begun(_)), "a scan read before it began");
         self.iter = Some(StoreIter::Fwd(Box::new(it)));
         self.cur_range = 1;
         HEAP_ORDER_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        true
+        Ok(true)
     }
 
     fn early_filter(&mut self, ctx: &ExecCtx) -> bool {
@@ -5939,13 +6305,13 @@ impl ScanNode {
     /// (`Store::range_at_least`), against 8 kB pages. (A prepared statement's generic plan
     /// doesn't know its range: pgbench's 100-row ranges of a 3.2 M-row table, and `aid >= $1
     /// ORDER BY aid LIMIT 100`, were cut into chunks for workers, 3-9 M user instructions.)
-    fn reads_little(&self, start: &[u8], end: &[u8], table: Option<&[u8]>, ctx: &ExecCtx) -> bool {
+    fn reads_little(&self, range: RangeSize<'_>, table: Option<&[u8]>, ctx: &ExecCtx) -> bool {
         let rows = self.plan.est.1;
         let fraction = match self.bound {
             Some(n) if rows > n as f64 => n as f64 / rows,
             _ => 1.0,
         };
-        let whole = table.is_some_and(|t| start <= t && (end.is_empty() || end >= prefix_end(t).as_slice()));
+        let whole = table.is_some_and(|t| range.covers(t));
         if whole && fraction >= 1.0 {
             return false;
         }
@@ -5955,7 +6321,7 @@ impl ScanNode {
             return false;
         }
         let bytes = (pages * 8192.0 / fraction).min(u64::MAX as f64) as u64;
-        !ctx.sess.db.store.range_at_least(start, end, bytes)
+        !range.at_least(bytes, ctx)
     }
 
     /// A sequential scan of a big table (its heap not modelled: rows in storage order)
@@ -5991,7 +6357,7 @@ impl ScanNode {
             || p.mark.is_some()
             || p.sys
             || p.limit.is_some()
-            || self.ranges.len() != 1
+            || self.range_count() != 1
             || ctx.instrumented()
             || super::sizing::reads_tracked(&p.table)
         {
@@ -6050,6 +6416,12 @@ impl ScanNode {
         // read here and put in heap order, as the serial scan puts them (`heap_order`), and
         // the workers take runs of them (filters, probes and lookups above in parallel).
         let mut reordered = false;
+        // (A table too big to model, its rows placed out of key order, aggregated on this
+        // thread by something that sees their order: `est_displaced` below.)
+        let mut est_ordered = false;
+        // (A grouping's key columns: `est_displaced` counts their distinct values among rows it
+        // reads.)
+        let mut est_probe: Option<Vec<usize>> = None;
         if super::sizing::heap_modelled_or_kept(&p.table, ctx) {
             // A modelled heap's rows are read so only when no page would be pruned as the
             // scan reaches it, and not by the scan that found it unmodelled (its pages unknown
@@ -6081,10 +6453,39 @@ impl ScanNode {
             let (table_pages, _) = ctx.sess.settings.borrow().hot().min_parallel_pages;
             let serial_scan = serial || super::sizing::estimated_pages(&p.table, ctx).is_some_and(|n| f64::from(n) < table_pages);
             let must_order = (serial && spec.as_ref().is_some_and(|s| !s.unordered)) || (spec.is_none() && !computed.any_order && serial_scan);
+            // (An aggregation on this thread that sees the order needn't leave its parts: the
+            // chunks read as stored with the rows out of place moved to their places,
+            // `est_displaced` below, are in heap order too. `streamed` only once the chunks
+            // are taken: the serial path decides its heap order itself, `heap_mode`.)
+            // (Only an aggregation the batches take, `AggPlan`: the rows of one they don't go
+            // through the parts' row path, which costs a grouping by a computed key more than
+            // the serial path's rows do: `a % 100, max(c), count(*)` over 100,000 rows
+            // 366.9 -> 391.1 M instructions.)
+            // (Nor a grouping whose groups are many beside its rows: a part then holds about a
+            // group a row, and costs more than the rows did. A float sum by a key of 100,000
+            // rows: 1,563 groups 380.6 -> 284.9 M, 3,125 -8.1%, 4,167 +5.8%, 6,250 +29.4% (a
+            // part keeps each group's floats in their order, a value at a time once the groups
+            // outnumber a batch's rows); an int min / max of 300,000 groups of two rows,
+            // sorted, +25.9%. Decided on the rows, not the planner's estimate (a table never
+            // analyzed has 200 groups by its default): `est_displaced` counts the keys'
+            // distinct values in windows of the rows it reads.)
+            let ordered = serial && spec.as_ref().is_some_and(|s| !s.unordered);
             if must_order && matches!(super::sizing::estimated_order(&p.table, ctx), Some((super::sizing::EstOrder::Placed, _))) {
-                return Ok(None);
+                let types: Vec<_> = p.table.columns.iter().map(|c| c.ty.clone()).collect();
+                if !ordered || super::vector::AggPlan::compile(&types, filter.as_ref(), p.filter.is_some(), spec.as_deref(), None).is_none() {
+                    return Ok(None);
+                }
+                if spec.as_ref().is_some_and(|s| !s.keys.is_empty()) {
+                    // (The batch plan's keys are plain columns.)
+                    let mut cols: Vec<usize> = spec.iter().flat_map(|s| &s.keys).filter_map(|k| if let super::kernel::K::Col(c) = k { Some(*c) } else { None }).collect();
+                    cols.sort_unstable();
+                    cols.dedup();
+                    est_probe = Some(cols);
+                }
+                est_ordered = true;
+            } else {
+                self.streamed = true;
             }
-            self.streamed = true;
         }
         // A modelled heap stored in heap order under 8 MB of pages (min_parallel_table_
         // scan_size's default, as for PostgreSQL's parallel scans) runs the workers' way of
@@ -6093,10 +6494,15 @@ impl ScanNode {
         // are known (else it stays serial). So does any aggregating scan with workers off
         // (`serial`), modelled or not.
         let inline = serial || rows_only || self.nblocks.is_some_and(|n| n < INLINE_MAX_PAGES);
-        let (start, end) = self.ranges[0].clone();
-        if self.reads_little(&start, &end, Some(&index_prefix(p.table.oid, 0)), ctx) {
+        // (Decided over the range's size before the scan begins: one that declines here may
+        // never be read.)
+        let table_rows = index_prefix(self.plan.table.oid, 0);
+        if self.first_range_size().is_some_and(|r| self.reads_little(r, Some(&table_rows), ctx)) {
             return Ok(None);
         }
+        let b = self.begin(ctx)?;
+        let p = &self.plan;
+        let (start, end) = ranges_of(&self.phase, b)[0].clone();
         // (A heap whose rows only inserts put out of key order, as a COPY puts some in an
         // earlier page's free space: the model names them, and the chunks read keys with those
         // rows moved to their places in heap order (`DisplacedFill`). Else the rows are read
@@ -6112,7 +6518,34 @@ impl ScanNode {
         if reordered && filtering && filter.as_ref().is_some_and(super::kernel::StoredCmps::covers) {
             return Ok(None);
         }
-        let displaced = if reordered { super::sizing::displaced_inserts(&p.table, ctx) } else { None };
+        let displaced = if reordered {
+            super::sizing::displaced_inserts(&p.table, ctx)
+        } else if est_ordered {
+            // (The estimate's places: the rows outside their longest rising run listed as a
+            // modelled heap's displaced inserts are, the chunks below reading the rest as
+            // stored. Too many of them, and the serial path's merge is the cheaper way.)
+            match self.est_displaced(&start, &end, &snap, est_probe.as_deref(), ctx)? {
+                EstDisplaced::Rows(d) => {
+                    self.streamed = true;
+                    Some(Arc::new(d))
+                }
+                EstDisplaced::AsStored => {
+                    self.streamed = true;
+                    None
+                }
+                EstDisplaced::Serial(ranks) => {
+                    // (The serial path's heap-order stream, `heap_mode` choosing it by the
+                    // test that brought the scan here, starts from these ranks.)
+                    if let Some(ranks) = ranks {
+                        EST_RANKS_HANDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.hstream = Some(Box::new(super::heaporder::Stream::Tids(ranks)));
+                    }
+                    return Ok(None);
+                }
+            }
+        } else {
+            None
+        };
         let listed = reordered && displaced.is_none();
         if listed && (inline || filtering) {
             return Ok(None);
@@ -6286,7 +6719,7 @@ impl ScanNode {
             || p.mark.is_some()
             || p.sys
             || p.limit.is_some()
-            || self.ranges.len() != 1
+            || self.range_count() != 1
             || ctx.instrumented()
             || super::sizing::tracked(p.table.oid)
             || predicate_locked(&p.table, ctx)
@@ -6336,6 +6769,15 @@ impl ScanNode {
         if serial && vis.is_none() {
             return Ok(None);
         }
+        // (Decided over the range's size before the scan begins: one that declines here may
+        // never be read.)
+        if self.first_range_size().is_some_and(|r| self.reads_little(r, None, ctx)) {
+            return Ok(None);
+        }
+        // (Its range's bounds read below: the scan begins, before the transaction is borrowed
+        // for the reads, as beginning takes its SSI locks through it.)
+        let b = self.begin(ctx)?;
+        let p = &self.plan;
         let txn = ctx.txn.borrow();
         let fetch = match &ios_cols {
             Some(_) => None,
@@ -6344,10 +6786,7 @@ impl ScanNode {
                 None => return Ok(None),
             },
         };
-        let (start, end) = self.ranges[0].clone();
-        if self.reads_little(&start, &end, None, ctx) {
-            return Ok(None);
-        }
+        let (start, end) = ranges_of(&self.phase, b)[0].clone();
         // (Inline: the range as one chunk, no seeks for its ends or cuts.)
         let bounds = if serial {
             vec![start, end]
@@ -6783,6 +7222,8 @@ impl Node for ScanNode {
     /// return them: as stored where its filter is decided over the stored values (or it has
     /// none) and nothing is out of line, else as `emit` makes them.
     fn each_keyed(&mut self, f: &mut dyn FnMut(&[u8], super::Stored<'_>) -> Result<()>, mut rest: Option<&mut dyn super::Rest>, ctx: &ExecCtx) -> Result<Option<()>> {
+        // (A fetch: the scan begins, as its first range read would begin it, `Phase`.)
+        let b = self.begin(ctx)?;
         let p = &self.plan;
         if self.par.is_some()
             || self.emitted > 0
@@ -6823,7 +7264,8 @@ impl Node for ScanNode {
         // forward, a batch at a time from the store, `next_plain`: told once when it doesn't.)
         if let Some(r) = &mut rest {
             let rows = index_prefix(p.table.oid, 0);
-            let whole = self.ranges.len() == 1 && self.ranges[0].0 == rows && self.ranges[0].1 == prefix_end(&rows);
+            let rg = ranges_of(&self.phase, b);
+            let whole = rg.len() == 1 && rg[0].0 == rows && rg[0].1 == prefix_end(&rows);
             if !whole || self.cur_range != 0 || self.iter.is_some() || self.rev || self.skip.is_some() || p.current_of.is_some() {
                 r.none();
                 rest = None;
@@ -7056,7 +7498,7 @@ impl Node for ScanNode {
             || ix.method != "btree"
             || !b.order.is_empty()
             || b.colls.iter().any(Option::is_some)
-            || self.ranges.len() != 1
+            || self.range_count() != 1
             || self.keys.is_some()
             || self.am.is_some()
             || self.sample.is_some()
@@ -7273,7 +7715,7 @@ impl Node for ScanNode {
             above: _,
             stat: _,
             plan,
-            ranges,
+            phase,
             cur_range,
             iter,
             rb,
@@ -7340,8 +7782,11 @@ impl Node for ScanNode {
         } = self;
         *keyset = None;
         *ios_vis = None;
-        // (One range's buffers stay for the restart to write its key into: `ranges_again`.)
-        ranges.truncate(1);
+        // (One range's buffers stay for the restart to write its key into: `ranges_again`,
+        // which binds it again, so the next execution begins it at its first read.)
+        match phase {
+            Phase::Bound { ranges, .. } | Phase::Begun(ranges) => ranges.truncate(1),
+        }
         *cur_range = 0;
         *iter = None;
         rb.clear();
@@ -7537,7 +7982,7 @@ impl ScanNode {
     /// A unique key's one visible row was returned: the range is done, its entries after it
     /// name versions the snapshot doesn't see.
     fn end_point_range(&mut self) {
-        self.cur_range = self.ranges.len();
+        self.cur_range = self.range_count();
         self.fetched.clear();
         self.erow.clear();
         self.epos = 0;
@@ -7891,7 +8336,7 @@ impl ScanNode {
             || self.rev
             || self.cur_range != 0
             || self.iter.is_some()
-            || self.ranges.len() != 1
+            || self.range_count() != 1
             || self.skip.is_some()
             || self.ios_cols.is_some()
             || self.emitted != 0
@@ -7905,8 +8350,9 @@ impl ScanNode {
         let Some(snap) = ctx.snapshot() else {
             return Ok(None);
         };
+        let b = self.begin(ctx)?;
         let found = {
-            let (start, end) = &self.ranges[0];
+            let (start, end) = &ranges_of(&self.phase, b)[0];
             ctx.txn.borrow().first_snap(start, end, &snap)?
         };
         let Some(found) = found else {
@@ -7915,7 +8361,7 @@ impl ScanNode {
         // (Debug builds: what the range's scan finds first.)
         #[cfg(debug_assertions)]
         {
-            let (start, end) = &self.ranges[0];
+            let (start, end) = &ranges_of(&self.phase, b)[0];
             let mut it = ctx.txn.borrow().scan_snap(start, end, &snap);
             let scanned = it.next().transpose()?;
             assert_eq!(found.as_ref().map(|(k, v)| (k.as_slice(), &v[..])), scanned.as_ref().map(|(k, v)| (k.as_slice(), &v[..])), "a point probe's entry");
@@ -7948,7 +8394,7 @@ impl ScanNode {
             || self.rev
             || self.cur_range != 0
             || self.iter.is_some()
-            || self.ranges.len() != 1
+            || self.range_count() != 1
             || self.skip.is_some()
             || self.ios_cols.is_some()
             || self.emitted != 0
@@ -7962,8 +8408,9 @@ impl ScanNode {
         let Some(snap) = ctx.snapshot() else {
             return Ok(None);
         };
+        let b = self.begin(ctx)?;
         let found = {
-            let (start, end) = &self.ranges[0];
+            let (start, end) = &ranges_of(&self.phase, b)[0];
             ctx.txn.borrow().first_snap(start, end, &snap)?
         };
         let Some(found) = found else {
@@ -7972,7 +8419,7 @@ impl ScanNode {
         // (Debug builds: what the range's scan finds first.)
         #[cfg(debug_assertions)]
         {
-            let (start, end) = &self.ranges[0];
+            let (start, end) = &ranges_of(&self.phase, b)[0];
             let mut it = ctx.txn.borrow().scan_snap(start, end, &snap);
             let scanned = it.next().transpose()?;
             assert_eq!(found.as_ref().map(|(k, v)| (k.as_slice(), &v[..])), scanned.as_ref().map(|(k, v)| (k.as_slice(), &v[..])), "a point probe's entry");
@@ -8898,7 +9345,7 @@ fn keyed_scan(s: &ScanPlan, plan: ScanPlan, ix: &Index, keys: Keys, ctx: &ExecCt
         need: None,
         above: None,
         plan: super::planref::PlanRef::Own(Box::new(plan)),
-        ranges: Vec::new(),
+        phase: Phase::Begun(Vec::new()),
         cur_range: 0,
         iter: None,
         rb: Default::default(),

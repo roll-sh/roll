@@ -633,6 +633,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                 tried: false,
                 topk: None,
                 moves: None,
+                inplace: None,
                 piped: false,
                 passed: false,
                 plain: None,
@@ -2821,6 +2822,9 @@ struct ProjectNode {
     /// moved out of the input row rather than copied (`NOT_MOVED`: evaluated). None: every
     /// expression is evaluated (decided at the first row, `project_moves`).
     moves: Option<Box<[u32]>>,
+    /// `moves` with a spare column for each NULL among the outputs, where every other output
+    /// is moved (`project_inplace`). None: there is no NULL, or an output is evaluated.
+    inplace: Option<Box<InPlace>>,
     /// The input runs a pipeline for an aggregation above (`pipeline_projected`): its
     /// parts pass through, its rows are projected.
     piped: bool,
@@ -2903,9 +2907,10 @@ fn projected_item(p: &mut ProjectNode, ctx: &ExecCtx) -> Result<Option<super::pi
         None => None,
         Some(Item::Part(x)) => Some(Item::Part(x)),
         Some(Item::Row(r, l)) => Some(Item::Row(
-            match &p.moves {
-                Some(m) => project_moving(&p.exprs, m, p.kernels.as_deref(), r, ctx)?,
-                None => eval_all(&p.exprs, &r, ctx)?,
+            match (&p.moves, &p.inplace) {
+                (Some(m), None) => project_moving(&p.exprs, m, p.kernels.as_deref(), r, ctx)?,
+                (Some(m), Some(ip)) => project_inplace(&p.exprs, m, ip, p.kernels.as_deref(), r, ctx)?,
+                (None, _) => eval_all(&p.exprs, &r, ctx)?,
             },
             l,
         )),
@@ -2976,19 +2981,9 @@ fn project_moving(exprs: &[Expr], moves: &[u32], kernels: Option<&[Option<super:
     if r.capacity() <= moves.len().saturating_mul(3) && moves.iter().all(|&m| m != NOT_MOVED && (m as usize) < r.len()) {
         // Every output a column of the row, in any order (a window function's result between
         // two columns: `id, r, k` over `id, k, …, r`, a new row each time before, 400 to 480
-        // instructions): each put in its place by a swap, a permutation applied cycle by
-        // cycle. An output's column already swapped away by an earlier output (`k < i`) went
-        // to where that output's column was: followed until it is at or after `i`, which it
-        // is after as many steps as outputs before it at most (the sources are distinct).
-        // Truncation drops every unselected value.
-        for i in 0..moves.len() {
-            let mut k = moves[i] as usize;
-            while k < i {
-                k = moves[k] as usize;
-            }
-            r.swap(i, k);
-        }
-        r.truncate(moves.len());
+        // instructions): each put in its place by a swap (`permute`), the unselected values
+        // dropped.
+        permute(&mut r, moves);
         return Ok(r);
     }
     let mut out = Vec::with_capacity(exprs.len());
@@ -3006,6 +3001,64 @@ fn project_moving(exprs: &[Expr], moves: &[u32], kernels: Option<&[Option<super:
         }
     }
     Ok(out)
+}
+
+/// `r`'s columns at `from` put in its first places, in order, by swaps, the rest dropped: a
+/// permutation applied cycle by cycle. An output's column already swapped away by an earlier
+/// output (`k < i`) went to where that output's column was: followed until it is at or after
+/// `i`, which it is after as many steps as outputs before it at most (`from` are distinct
+/// columns of `r`). Truncation drops every unselected value.
+#[inline(always)]
+fn permute(r: &mut Row, from: &[u32]) {
+    for i in 0..from.len() {
+        let mut k = from[i] as usize;
+        while k < i {
+            k = from[k] as usize;
+        }
+        r.swap(i, k);
+    }
+    r.truncate(from.len());
+}
+
+/// A projection whose outputs are its input's columns, each read by that output alone, and
+/// NULLs (`open_node`'s, for an output nothing above reads, and the query's own): `perm` is
+/// `moves` with a column no output moves for each NULL, so the row is put in place as
+/// `project_moving` puts a projection of columns alone; `nulls` are the NULL outputs, set
+/// after it. 361's windows: a sort's hidden key, `id, r, NULL` over `id, k, …, r`, made a
+/// new row each time.
+struct InPlace {
+    perm: Box<[u32]>,
+    nulls: Box<[u32]>,
+}
+
+impl InPlace {
+    /// Of `exprs` and their `moves` (`project_moves`): None unless every output is a moved
+    /// column or a NULL, and one is a NULL.
+    fn of(exprs: &[Expr], moves: &[u32]) -> Option<Box<InPlace>> {
+        let nulls: Box<[u32]> = (0..moves.len() as u32).filter(|&i| moves[i as usize] == NOT_MOVED).collect();
+        if nulls.is_empty() || !nulls.iter().all(|&i| matches!(exprs[i as usize], Expr::Const(Value::Null, _))) {
+            return None;
+        }
+        let mut spare = (0u32..).filter(|c| !moves.contains(c));
+        let perm = moves.iter().map(|&m| if m == NOT_MOVED { spare.next().unwrap() } else { m }).collect();
+        Some(Box::new(InPlace { perm, nulls }))
+    }
+}
+
+/// `project_moving` of a projection with `InPlace` outputs: in place where the row has every
+/// spare column and its storage isn't much wider than the result (as there), else by
+/// `project_moving`, whose `moves` leave the NULLs evaluated.
+#[inline(never)]
+fn project_inplace(exprs: &[Expr], moves: &[u32], ip: &InPlace, kernels: Option<&[Option<super::kernel::K>]>, mut r: Row, ctx: &ExecCtx) -> Result<Row> {
+    let p = &ip.perm[..];
+    if r.capacity() <= p.len().saturating_mul(3) && p.iter().all(|&m| (m as usize) < r.len()) {
+        permute(&mut r, p);
+        for &i in &ip.nulls {
+            r[i as usize] = Value::Null;
+        }
+        return Ok(r);
+    }
+    project_moving(exprs, moves, kernels, r, ctx)
 }
 
 #[cfg(test)]
@@ -3187,7 +3240,7 @@ mod projection_tests {
             };
             let mut p = ProjectNode {
                 input: Box::new(Items([Item::Part(part), Item::Row(row, 2)].into())),
-                exprs: vec![col(0), col(2)], moves: Some(vec![0, 2].into_boxed_slice()),
+                exprs: vec![col(0), col(2)], moves: Some(vec![0, 2].into_boxed_slice()), inplace: None,
                 computed: None, tried: true, topk: None, piped: true, passed: false, plain: None, whole: false, run: None, kernels: None,
             };
             match projected_item(&mut p, ctx).unwrap().unwrap() {
@@ -3219,11 +3272,17 @@ fn direct_numeric_col(e: &Expr) -> bool {
 }
 
 impl ProjectNode {
+    /// `moves` and `inplace` of `exprs`.
+    fn set_moves(&mut self) {
+        self.moves = project_moves(&self.exprs);
+        self.inplace = self.moves.as_deref().and_then(|m| InPlace::of(&self.exprs, m));
+    }
+
     /// Hand pgvector distances, or a bounded sort's whole numeric column projection, to
     /// a parallel scan below, when there is one.
     fn compute_below(&mut self, ctx: &ExecCtx) -> Result<()> {
         self.tried = true;
-        self.moves = project_moves(&self.exprs);
+        self.set_moves();
         // (Every expression a column of the input's, each read once, in their order: the
         // input's rows made of just those.)
         if self.topk.is_none()
@@ -3233,7 +3292,7 @@ impl ProjectNode {
             && m.iter().enumerate().all(|(i, &c)| c != NOT_MOVED && (i == 0 || m[i - 1] < c))
             && self.input.project_columns(m, ctx)
         {
-            self.moves = None;
+            (self.moves, self.inplace) = (None, None);
             self.passed = true;
             return Ok(());
         }
@@ -3255,7 +3314,7 @@ impl ProjectNode {
                 && self.input.project_columns(&n.cols, ctx)
             {
                 self.plain = Some(std::mem::replace(&mut self.exprs, mapped.clone()));
-                self.moves = project_moves(&self.exprs);
+                self.set_moves();
             } else if self.whole
                 && !n.cols.is_empty()
                 && let Some(mapped) = mapped
@@ -3271,7 +3330,11 @@ impl ProjectNode {
                     Some(w) if w == n.cols.len() => {
                         self.passed = mapped.len() == w && mapped.iter().enumerate().all(|(i, e)| matches!(e, Expr::Col(c, _) if *c == i));
                         self.plain = Some(std::mem::replace(&mut self.exprs, mapped));
-                        self.moves = if self.passed { None } else { project_moves(&self.exprs) };
+                        if self.passed {
+                            (self.moves, self.inplace) = (None, None);
+                        } else {
+                            self.set_moves();
+                        }
                         self.run = Some(Vec::new());
                         return Ok(());
                     }
@@ -3499,7 +3562,7 @@ impl Node for ProjectNode {
     }
 
     fn restart(&mut self, ctx: &ExecCtx) -> Result<()> {
-        let ProjectNode { input, exprs, computed, tried, topk, moves, piped, passed, plain, whole, run, kernels } = self;
+        let ProjectNode { input, exprs, computed, tried, topk, moves, inplace, piped, passed, plain, whole, run, kernels } = self;
         if let Some(p) = plain.take() {
             *exprs = p;
         }
@@ -3511,6 +3574,7 @@ impl Node for ProjectNode {
         *tried = false;
         *topk = None;
         *moves = None;
+        *inplace = None;
         *piped = false;
         input.restart(ctx)
     }
@@ -3555,7 +3619,11 @@ impl Node for ProjectNode {
             return Ok(Some(out));
         }
         if let Some(m) = &self.moves {
-            return project_moving(&self.exprs, m, self.kernels.as_deref(), r, ctx).map(Some);
+            return match &self.inplace {
+                None => project_moving(&self.exprs, m, self.kernels.as_deref(), r, ctx),
+                Some(ip) => project_inplace(&self.exprs, m, ip, self.kernels.as_deref(), r, ctx),
+            }
+            .map(Some);
         }
         let Some(ks) = &self.kernels else {
             return Ok(Some(eval_all(&self.exprs, &r, ctx)?));
@@ -3613,7 +3681,7 @@ impl Node for ProjectNode {
         if r.is_some() {
             self.tried = true;
             self.piped = true;
-            self.moves = project_moves(&self.exprs);
+            self.set_moves();
         }
         Ok(r)
     }
@@ -9335,7 +9403,13 @@ impl HashJoinNode {
                 Err(e) if outer_first && self.first.is_none() => return self.outer_empty_or(e, ctx).map(Break),
                 p => p?,
             };
+            // (The stage built the table. An empty one that needs no NULL-extended outer row
+            // ends the join below, before its outer side is read: its parallel scan isn't
+            // started, and so not begun, as ExecHashJoin begins the probe side after the
+            // build: `exec/scan.rs`'s `Phase`.)
+            let ended = !self.merge && matches!(self.kind, JoinKind::Inner | JoinKind::Semi | JoinKind::Right) && self.inner_empty();
             if let Some(p) = p
+                && !ended
                 && let Some(l) = self.left.pipeline(vec![p], None, ctx)?
             {
                 self.level = l + 1;

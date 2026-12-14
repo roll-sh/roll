@@ -3994,6 +3994,46 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A query string of several statements: each read through its template (2026-12-14, agent 361)
+
+cand/a361-30 (HANDOFF "A query string of several statements is read a statement at a time"). A simple-query
+message of several statements was parsed whole and each statement bound and planned every time; its
+statements are now read one at a time through their templates and the plans kept for them.
+
+Builds: verify (the coordinator's call), v15 = the candidate's tree with origin 7be0a48a04's
+`sql/literals.rs`, `sql/parse.rs`, `session/mod.rs` and `session/litplan.rs` (the whole-string parse), v16 =
+the candidate (cafc15972d), both `cargo build --profile verify --bin roll-engine`. Lane a
+(`bench/ptpipe-b.sh`: a server on a copy of the probe data, pgbench from the lane's client, perf stat of the
+server's cgroup around each rep), user instructions a statement, a group a server start. The table is
+100,000 rows, 12 MB.
+
+| statements | v15, before | v16, after | |
+|---|---|---|---|
+| point selects by primary key, the value in the text, 50 a Query message (`pi-sel50.pgb`, -M simple, 2,000 messages a rep) | 225,342 225,770 224,833 / 225,299 225,913 225,083 | 42,078 41,908 41,910 / 42,041 41,867 41,867 | -81% |
+| TPC-B transactions, values in the text, 8 a message (`pi-tpcb8.pgb`, 400 messages a rep) | 180,360 180,042 180,014 / 180,411 179,925 180,513 | 50,029 49,300 48,931 / 49,954 49,271 48,957 | -73% |
+| one point select and an empty statement a message (`SELECT ... ;` then `;`: `pi-selsc.pgb`, 10,000 a rep; the first rep of a start warms up) | 249,435 244,188 239,962 | 65,544 65,541 64,738 | -73% |
+| one point select a message, templated, its plan kept (`pi-sel.pgb`, 10,000 a rep) | 59,107 59,141 59,889 / 59,747 61,537 59,112 | 61,383 60,677 59,724 / 60,092 60,355 60,171 | level |
+| the same in extended-protocol pipelines of 50 (`bench/ptpipe-ext.sh`), four starts | 53,147 53,148 53,148 / 53,119 53,119 53,117 / 53,148 53,150 53,148 / 53,151 53,149 53,148 | 53,139 53,143 53,140 / 53,174 53,170 / 52,494 52,492 52,351 / 53,171 53,175 53,174 | level |
+| one point select a message whose text the templates refuse (`pi-fresh.pgb`, 10,000 a rep) | 314,360 293,552 282,405 276,567 | 331,924 291,226 282,334 274,838 | level |
+
+The one-a-message figures carry the round trips' wakeups (a spread of 2 to 3%); the refused text's fall rep
+by rep in both builds as its parse trees, kept by text, repeat.
+
+Three things on the way that the figures above don't show:
+
+- The split's own look at every query string. In the candidate's first form `parse_pieces` looked at every
+  string for a `;` before the one-statement path: 53,147 -> 53,366 a pipelined point select (+219: a byte
+  at a time), +134 with memchr and a check of what follows the first `;`. The final form asks the scan a
+  one-statement string has anyway (`literals::scan_why`), and a templated or literal-free statement is not
+  looked at twice: level, above.
+- One statement beside an empty one was not templated by the first form either (`scan` refuses a second
+  `;`): 250,055 -> 253,769, a little worse than before. `split` gives the one piece for such a string: the
+  third row.
+- A binary to beware of: quick-check leaves in `target/verify` the roll-engine of its last build, which is
+  the crash tests' (`--features powerloss`). Copied as the pair's "after" it read 56,700 to 57,500 a
+  pipelined point select against 53,150, on every path alike; built as the "before" was, the candidate is
+  level. A pair's two builds are made the same way.
+
 ## Statements bound afresh: the EXPLAIN tree no longer built to count Gathers a shape can't have (2026-12-13, agent 361)
 
 cand/a361-29 (HANDOFF "A statement's Gathers counted without its EXPLAIN tree where its shape has none").
@@ -6623,6 +6663,160 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
 
+## A projection of columns and NULLs is put in place (2026-12-14, agent 360)
+
+HANDOFF "A projection of columns and NULLs is put in place" has what it means. Plain dist builds: **c35b** = origin
+`95e535beb9`, **c35n** = + this (`cand/a360-23`'s code); **woff35** = c35b + agent 361's W1-W6 (`work-a361-38`, a
+window's hidden sort key kept through the nodes above it) with its binder off (361's mutant m1), **wfix35** = c35b +
+W1-W6 + this. Agent 361's window cells (`pi-w*.sql`, their `mm145.sh` / `mm150.sh` statements, over a361g_t: 1M rows,
+and a361ww: 300,000 rows of a 96-character key), M user instructions a statement, two passes an arm (alternated,
+repeats within 0.05%), every output hash equal.
+
+### The fix alone (c35b -> c35n, one pass each)
+
+| cell | c35b | c35n | |
+|---|---:|---:|---:|
+| wmem | 5159.0 | 5163.1 | +0.08% |
+| wtape | 6948.9 | 6952.9 | +0.06% |
+| wwide | 1815.8 | 1817.0 | +0.07% |
+| wwidefull | 2066.4 | 2067.7 | +0.06% |
+| wwidetape | 2792.8 | 2794.0 | +0.04% |
+| wplain | 5232.8 | 5236.9 | +0.08% |
+| wperm | 5235.8 | 5239.3 | +0.07% |
+| wjoin | 6810.3 | 6813.7 | +0.05% |
+| wjointape | 9614.8 | 9621.5 | +0.07% |
+| wcte | 5969.8 | 5978.4 | +0.14% |
+| wctetape | 9527.7 | 9535.6 | +0.08% |
+| wsub | 5538.7 | 5140.0 | -7.20% |
+| wsubtape | 8188.3 | 8000.9 | -2.29% |
+
+`wsub` / `wsubtape` read a window over a kept subquery (`FROM (SELECT id, k, t FROM a361g_t OFFSET 0) s`): `open_node`
+makes its unread `t` a NULL, which sent every row down `project_moving`'s evaluated path; the rest have no NULL
+output (the `inplace` test on each projected row, +0.04% to +0.14%).
+
+### Context for agent 361's window candidate: W1-W6 with this (woff35 -> wfix35, two passes each)
+
+| cell | woff35 (binder off) | wfix35 | |
+|---|---:|---:|---:|
+| wmem | 5159.2 | 5287.2 | +2.48% |
+| wtape | 6948.9 | 7159.8 | +3.04% |
+| wwide | 1815.8 | 1838.7 | +1.26% |
+| wwidefull | 2066.4 | 2104.8 | +1.86% |
+| wwidetape | 2792.8 | 2858.6 | +2.36% |
+| wplain | 5232.9 | 5236.6 | +0.07% |
+| wperm | 5235.4 | 5239.9 | +0.09% |
+| wjoin | 6809.7 | 6938.6 | +1.89% |
+| wjointape | 9617.1 | 9828.6 | +2.20% |
+| wcte | 5970.0 | 6102.1 | +2.21% |
+| wctetape | 9527.6 | 9742.8 | +2.26% |
+| wsub | 5539.3 | 5264.0 | -4.97% |
+| wsubtape | 8187.7 | 8208.2 | +0.25% |
+
+These numbers are W1-W6's (361's candidate), not this one's; c35b equals woff35 on every cell. With this under it,
+W1-W6 is at -5.0% to +3.0% of its binder off, the CTE cells at +2.2% / +2.3% (W7b, a spare column substituted in
+`open_node`, had the MATERIALIZED CTE on tape at +18.9%: the CTE fills the column). What remains (wtape +3.0%, wmem
++2.5%, wwidetape +2.4%) is the hidden key's column carried through the sort. perf of wmem (self samples, woff35 / wfix35,
++2.3% in all): `project_inplace` 100 against `project_moving` 59 (one more column moved, the hidden key W1-W6 keeps,
+and NULLed), the sort carrying that column (`minimal_tuple_len_of` 70 / 90, `decode_row_need_spare` 87 / 107,
+`Value::clone` 12 / 27); wtape the same with `decode_spilled` 162 / 203 and `WindowNode::next` 104 / 142. Whether the
+column can be dropped or narrowed is W1-W6's design.
+
+### TPC-H SF1, the 22, serial tree (lane C, both orders; hashes equal in every pass)
+
+| | c35b -> c35n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9126 -> 5.9125 (-0.00%) | 2 / 2 |
+| q02 | 1.5330 -> 1.5337 (+0.05%) | 2 / 2 |
+| q03 | 3.2200 -> 3.2203 (+0.01%) | 2 / 2 |
+| q04 | 0.9192 -> 0.9192 (+0.00%) | 2 / 2 |
+| q05 | 1.7799 -> 1.7799 (+0.00%) | 2 / 2 |
+| q06 | 2.6919 -> 2.6918 (-0.00%) | 2 / 2 |
+| q07 | 2.1693 -> 2.1696 (+0.01%) | 2 / 2 |
+| q08 | 0.9966 -> 0.9968 (+0.03%) | 2 / 2 |
+| q09 | 6.7823 -> 6.7819 (-0.01%) | 2 / 2 |
+| q10 | 4.2181 -> 4.2172 (-0.02%) | 2 / 2 |
+| q11 | 0.4768 -> 0.4764 (-0.08%) | 2 / 2 |
+| q12 | 5.7053 -> 5.7053 (+0.00%) | 2 / 2 |
+| q13 | 3.5025 -> 3.5044 (+0.06%) | 2 / 2 |
+| q14 | 0.9675 -> 0.9675 (-0.00%) | 2 / 2 |
+| q15 | 1.0540 -> 1.0540 (+0.01%) | 2 / 2 |
+| q16 | 1.9631 -> 1.9633 (+0.01%) | 2 / 2 |
+| q17 | 1.3180 -> 1.3184 (+0.03%) | 2 / 2 |
+| q18 | 13.8561 -> 13.8566 (+0.00%) | 2 / 2 |
+| q19 | 0.3599 -> 0.3599 (+0.01%) | 2 / 2 |
+| q20 | 0.5370 -> 0.5371 (+0.03%) | 2 / 2 |
+| q21 | 4.6780 -> 4.6761 (-0.04%) | 2 / 2 |
+| q22 | 0.4453 -> 0.4454 (+0.01%) | 2 / 2 |
+| sum | 65.086 -> 65.088 (+0.00%) | |
+
+### Code
+
+`bench/asm.sh c35b c35n`: `project_moving` and `project_moves` identical; `projected_item` 172 -> 188 instructions,
+`ProjectNode::next` 679 -> 693 (the `inplace` test and the second call; the fields after `moves` one slot on).
+
+## A range scan begins at its first read, not at its open (B1) (2026-12-13, agent 360)
+
+HANDOFF "A range scan begins at its first read, not at its open (B1)" has what it means.
+- **Plain dist builds:** **c34b** = origin `8e8de74587`, **c34n** = + B1 (`cand/a360-22`'s code).
+
+### Point reads: agent 361's `pi-bsel`
+
+4,000 primary-key point selects on one connection over agent 361's `a361b_accounts` (100,000 rows); thousands of user
+instructions a statement, the arms alternated.
+
+| | runs | mean |
+|---|---|---:|
+| c34b | 54.163 / 52.809 / 56.512 / 55.673 / 52.185 / 55.451 | 54.465 |
+| c34n | 52.852 / 53.779 / 54.068 / 55.268 / 56.089 / 55.121 | 54.530 (+0.12%) |
+
+Each arm's runs spread about 4% (the server's other threads in the count); the means are level. pgbench select-only
+(8 clients, `bench/oltp.sh` S8) as a second look, user instructions a read, c34b / c34n / c34n / c34b:
+
+| run | c34b | c34n | c34n | c34b |
+|---|---:|---:|---:|---:|
+| iu | 32,768 | 37,619 | 36,251 | 36,930 |
+| tps | 51,923 | 66,831 | 51,166 | 53,239 |
+
+The first c34b run's 32,768 is that cell's own spread (the other c34b run 36,930): it decides nothing either way.
+
+### TPC-H SF1, the 22, serial tree (lane C, both orders; hashes equal in every pass)
+
+| | c34b -> c34n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9124 -> 5.9126 (+0.00%) | 2 / 2 |
+| q02 | 1.5346 -> 1.5329 (-0.11%) | 2 / 2 |
+| q03 | 3.2200 -> 3.2196 (-0.01%) | 2 / 2 |
+| q04 | 0.9197 -> 0.9192 (-0.05%) | 2 / 2 |
+| q05 | 1.7799 -> 1.7799 (-0.00%) | 2 / 2 |
+| q06 | 2.6919 -> 2.6920 (+0.00%) | 2 / 2 |
+| q07 | 2.1697 -> 2.1725 (+0.13%) | 2 / 2 |
+| q08 | 0.9966 -> 0.9970 (+0.03%) | 2 / 2 |
+| q09 | 6.7823 -> 6.7816 (-0.01%) | 2 / 2 |
+| q10 | 4.2169 -> 4.2208 (+0.09%) | 2 / 2 |
+| q11 | 0.4769 -> 0.4766 (-0.07%) | 2 / 2 |
+| q12 | 5.7049 -> 5.7094 (+0.08%) | 2 / 2 |
+| q13 | 3.5035 -> 3.5128 (+0.27%) | 2 / 2 |
+| q14 | 0.9679 -> 0.9675 (-0.05%) | 2 / 2 |
+| q15 | 1.0540 -> 1.0540 (-0.00%) | 2 / 2 |
+| q16 | 1.9631 -> 1.9633 (+0.01%) | 2 / 2 |
+| q17 | 1.3179 -> 1.3182 (+0.02%) | 2 / 2 |
+| q18 | 13.8574 -> 13.8570 (-0.00%) | 2 / 2 |
+| q19 | 0.3598 -> 0.3599 (+0.03%) | 2 / 2 |
+| q20 | 0.5363 -> 0.5367 (+0.08%) | 2 / 2 |
+| q21 | 4.6760 -> 4.6766 (+0.01%) | 2 / 2 |
+| q22 | 0.4453 -> 0.4455 (+0.05%) | 2 / 2 |
+| sum | 65.087 -> 65.106 (+0.03%) | |
+
+### TPC-B (`bench/oltp.sh` T8; user instructions a transaction, runs c34b / c34n / c34n / c34b)
+
+| run | c34b | c34n | c34n | c34b |
+|---|---:|---:|---:|---:|
+| iu | 386,724 | 377,542 | 447,471 | 390,549 |
+| tps | 4,311 | 3,114 | 3,099 | 3,707 |
+
+The second c34n run is the plan mix's other mode (BENCH's TPC-B notes); the other three are its usual one (377,542
+against 386,724 and 390,549), level within that mode's spread.
+
 ## A projection moves distinct columns in place in any order (2026-12-12, agent 360)
 
 HANDOFF "A projection moves distinct columns in place in any order" has what it means.
@@ -8226,6 +8420,104 @@ Level: each cell's pairs cross or follow the order (the second server of a hold 
 read's path but its projection's open.
 
 `tools/crash-binary.py` on n11 (seed 1, 7 rounds): ok.
+
+## Sorts and groupings, round 43: an ordered aggregation's scan keeps its parts over an updated table (2026-12-13, agent 362)
+
+HANDOFF "Sorts and groupings, round 43" has what it means. Plain dist builds, exact user
+instructions a statement, results equal in every cell: **b54** origin `3faf931583`, **n58**
+the change on origin `bdbdc94b59` (one landing later: agent 360's projection of distinct
+columns, `exec/nodes.rs`); the 22 against **b58**, `bdbdc94b59` itself. Workers off unless said.
+
+**A table of 1.2M rows past the model** (G a statement, alternated twice in a lane-C hold;
+`bulkh` loaded once, `bulkhu` with one row in 100,000 updated; 1,000 groups hashed,
+`work_mem = '1GB'`; peak MB of the server):
+
+| statement | b54 | n58 | | peak MB |
+|---|---|---|---|---|
+| `k2, count(*), sum(a) FROM bulkhu` | 3.9102 | 1.9907 | -49.09% | 592, 590 -> 575, 591 |
+| `k2, max(a), min(id) FROM bulkhu` | 4.1770 | 2.3218 | -44.41% | |
+| `k2, max(a), min(b) FROM bulkhu` | 4.7148 | 2.7706 | -41.24% | 588, 590 -> 581, 579 |
+| the three over `bulkh` (loaded once) | 1.3026, 1.6308, 2.0797 | 1.3025, 1.6306, 2.0795 | -0.01% each | |
+| the six with workers on (never refused) | | | within 0.02% | |
+| `SELECT max(c), min(c) FROM bulku` (a float's, 1M rows) | 2.7363 | 0.9556 | -65.08% | 458, 463 -> 456, 464 |
+| `k2, max(a), min(b) FROM bulkhu`, `enable_hashagg = off` (round 42's cell; against b58) | 4.3349 | 2.6487 | -38.90% | 577, 595 -> 571, 564 |
+| `k2, max(b), min(b) FROM bulkhu`, `enable_hashagg = off` (against b58) | 4.3264 | 3.0105 | -30.41% | |
+| the first at `work_mem` 4 MB (against b58) | 4.3356 | 2.6417 | -39.07% | |
+| the same over `bulkh`, and its count twin over `bulkhu` (against b58) | 1.9601, 1.1658 | 1.9600, 1.1656 | -0.01%, -0.02% | |
+| `k, max(a), min(a) FROM bulkg`, sorted, 300,000 groups of two rows | 2.8659 | 2.8423 | -0.82% | 538 -> 534 |
+| the a362-33 cells besides (int, text, count, filtered, parallel, insert-only) | | | within 0.09% | |
+
+**A table of 811 pages under min_parallel_table_scan_size** (agent 351's aggregate cell:
+100,000 rows of `(id, a, c float8)`, the model's limit 20,000, never analyzed; M a statement,
+the least of three runs; workers on in the first two rows):
+
+| updated | statement | b54 | n58 | |
+|---|---|---|---|---|
+| half the rows | `sum(c)` / `a % 100, sum(c)`, workers on | 36.5 / 259.9 | 36.4 / 260.2 | -0.1% / +0.1% |
+| one in 500 | the same, workers on | 35.6 / 259.0 | 35.6 / 259.3 | +0.0% / +0.1% |
+| one in 500 | `sum(c)` | 276.4 | 154.2 | -44.2% |
+| one in 500 | `a % 100, sum(c)` (a computed key: no batch plan) | 348.4 | 348.4 | -0.0% |
+| one in 500 | `a % 100, max(c), count(*)` | 366.0 | 366.0 | -0.0% |
+| one in 500 | `a, sum(c)` (100,000 groups) | 571.8 | 567.8 | -0.7% |
+| half the rows | `sum(c)` | 320.3 | 316.0 | -1.4% |
+| half the rows | `a % 100, sum(c)` | 392.3 | 392.4 | +0.0% |
+| one in 50 (just over one in 64) | `sum(c)` | 277.1 | 272.6 | -1.6% |
+| one in 50 | `a, sum(c)` | 574.2 | 570.3 | -0.7% |
+
+**Groups beside rows** (the same table with plain key columns, one row in 500 updated; a float
+sum by the key unless said; "analyzed": the same table after ANALYZE):
+
+| groups (rows a group) | b54 | n58 | | analyzed |
+|---|---|---|---|---|
+| 391 (256) | 378.5 | 240.0 | -36.6% | 378.8 -> 240.3, -36.6% |
+| 1,563 (64) | 379.8 | 287.8 | -24.2% | |
+| 2,083 (48) | 383.4 | 380.5 | -0.7% | 383.3 -> 380.5 |
+| 3,125 (32) | 387.5 | 384.5 | -0.8% | |
+| 4,167 (24) | 384.8 | 381.8 | -0.8% | 384.5 -> 381.5 |
+| 6,250 (16) | 386.9 | 383.6 | -0.8% | 386.5 -> 383.3 |
+| 25,000 (4) | 424.1 | 420.8 | -0.8% | 420.3 -> 417.0 |
+| 100,000 (1) | 624.1 | 620.6 | -0.6% | 591.6 -> 591.5 |
+| 6,250, `count(*)` | 380.4 | 377.2 | -0.9% | |
+| 25,000, `count(*), max(a)` | 426.7 | 423.5 | -0.7% | |
+| 100,000, `count(*)` | 595.4 | 591.9 | -0.6% | |
+| ten keys in the first 4,096 rows, then 50,000: a float sum | 461.7 | 458.9 | -0.6% | |
+| the same: `count(*)` | 455.1 | 452.3 | -0.6% | |
+
+(From 2,083 groups on the windows of keys send the statement back to the serial path: the
+figures are that path's, the pass's ranks handed to it.)
+
+**What was measured on the way and dropped** (M; the same cells, earlier builds of the change):
+
+| | base | the build | |
+|---|---|---|---|
+| too many rows out of place, the ranks made twice: half updated, `sum(c)` | 360.4 | 452.6 | +25.6% |
+| after the handover, the rising run searched twice | 360.4 | 370.9 | +2.9% |
+| a computed key through the parts' row path: `a % 100, max(c), count(*)` | 366.9 | 391.5 | +6.7% |
+| a float sum of 6,250 / 25,000 / 100,000 groups in parts | 377.2 / 412.6 / 577.0 | 488.1 / 523.4 / 689.7 | +29.4% / +26.9% / +19.5% |
+| the same at 4,167 / 3,125 / 2,083 groups | 385.7 / 388.3 / 384.2 | 407.9 / 356.7 / 313.4 | +5.8% / -8.1% / -18.4% |
+| counts of 6,250 / 25,000 / 100,000 groups in parts | 381.2 / 433.0 / 594.5 | 337.2 / 390.1 / 545.7 | -11.6% / -9.9% / -8.2% |
+| an int min / max of 300,000 groups of two rows, sorted, in parts (G) | 2.8662 | 3.6064 | +25.9% |
+| the planner's group estimate asked for every spec: q19 (G) | 0.360 | 0.365 | +1.49% |
+| the windows' keys in a hash set, not a bitmap: `k2, count(*), sum(a)` (G) | 3.9107 | 2.0063 | -48.69% (-49.09% now) |
+
+**Many-group cells have more than one level.** The same statement on the same binary reads
+differently by what the server ran before it: the ten-then-50,000-keys float sum on b54 is
+452.4 M alone in a fresh server (eight starts, 452.39 to 452.44) and 461.7 M after eight
+other many-group cells (+2.1%; three runs each, equal to 0.01%); n56 read 452.7 and 461.9 in
+the same two places. The first run of these cells showed `a, sum(c)` over the one-in-50
+table at 600.4 M where three later starts gave 579.5 (+4.0% against the base's 577.0), once,
+not seen again. The cause is not known (the allocator's state is a guess; a profile of the
+two levels shows no function over 0.4% of the statement apart). Such cells are compared
+alone in a fresh server, or at the same place in the same order of cells, as above.
+
+TPC-H SF1's 22 (a warm-up pass, each query in its own window; b58 against n58, each arm
+twice in one hold): 65.089, 65.072 -> 65.073, 65.085 G (-0.02% and +0.02%), every result
+hash equal. Past 0.1% in either pair: q08 -0.04% and +0.42%, q11 -0.15% and +0.02%, q13
+-0.22% and -0.02%, q16 +0.06% and +0.12%, q17 +0.05% and +0.10%. (Against b54, a landing
+behind, q13 had read +0.56%, +0.67% and +0.94% in three holds of three builds; its profile
+put the difference in `parscan::partial_chunk` and memchr's searcher, neither changed, and
+against the same origin it is gone: q13 has levels by server start, as the many-group cells
+do. None of the 22 takes the changed path: their tables are loaded once.)
 
 ## Sorts and groupings, round 42: a string's min / max doesn't pre-sort a sorted grouping (2026-12-12, agent 362)
 

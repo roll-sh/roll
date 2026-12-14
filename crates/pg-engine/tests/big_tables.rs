@@ -875,6 +875,7 @@ fn sizes_and_heap_order_past_the_model() {
         let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
         past_model_checks(&mut s, "after a restart");
         let after = past_model_update(&mut s);
+        ordered_aggregates_as_serial(&mut s, "after a restart and an UPDATE");
         drop(s);
         eng.shutdown();
         let eng = open(dir.path());
@@ -910,12 +911,29 @@ fn sizes_and_heap_order_past_the_model() {
         let eng = open(tmp.path());
         let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
         past_model_checks(&mut s, "after a crash");
+        ordered_aggregates_as_serial(&mut s, "after a crash");
         // (A crash leaves no pages record: as a clean restart without it, everything else
         // restored alike; HANDOFF "Tables past the model: the pages updates changed kept".)
         assert_eq!(past_model_update(&mut s), dropped_after, "an UPDATE after a crash");
+        ordered_aggregates_as_serial(&mut s, "after a crash and an UPDATE");
         drop(s);
         eng.shutdown();
     });
+}
+
+/// Aggregations that see their rows' order (a float sum, a hashed grouping's groups) with
+/// workers off: whichever way the scan takes (its chunks with the rows out of place moved to
+/// their places, `ScanNode::est_displaced`, or the heap-order stream, with or without that
+/// pass's ranks), the serial path's rows, row for row. After a crash the estimate's places
+/// are those its records restored: a row the estimate can't place makes the scan read as
+/// stored, never by ranks short of a row.
+fn ordered_aggregates_as_serial(s: &mut Session, when: &str) {
+    run(s, "SET max_parallel_workers_per_gather = 0");
+    for q in ["SELECT sum(c), count(*) FROM t", "SELECT a % 100, count(*), sum(c) FROM t GROUP BY 1", "SELECT a, max(id), sum(c) FROM t GROUP BY a"] {
+        let serial = pg_engine::exec::parscan::without_serial_inline(|| rows(s, q));
+        assert_eq!(rows(s, q), serial, "{q} {when}");
+    }
+    run(s, "RESET max_parallel_workers_per_gather");
 }
 
 /// A copy of a closed engine's directory `from` into `to`.

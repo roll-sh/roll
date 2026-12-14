@@ -1,0 +1,155 @@
+> CREATE TABLE a362_ou (id int, k int, n int, f float8)
+-- CREATE TABLE
+
+> INSERT INTO a362_ou SELECT i, CASE WHEN i <= 9000 THEN i * 7 % 9000 ELSE i % 9000 END, i % 1000,
+>   CASE WHEN i % 3 = 0 THEN 0.1 * i ELSE 1e-3 / i END FROM generate_series(1, 420000) i
+-- INSERT 0 420000
+
+> ANALYZE a362_ou
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SELECT sum(f), avg(f), count(*) FROM a362_ou
+sum:float8 | avg:float8 | count:int8
+2940021000.00838 | 7000.050000019953 | 420000
+-- SELECT 1
+
+> SELECT md5(string_agg(k::text || ':' || c::text, ',')) FROM (SELECT k, count(*) AS c FROM a362_ou GROUP BY k) g
+md5:text
+bee80a43542e91da9f7085f800b98154
+-- SELECT 1
+
+> SELECT k, c, s FROM (SELECT k, count(*) AS c, sum(n) AS s FROM a362_ou GROUP BY k) g LIMIT 12
+k:int4 | c:int8 | s:int8
+2466 | 47 | 22074
+2520 | 47 | 24280
+273 | 47 | 12597
+3936 | 47 | 43904
+4321 | 47 | 15669
+4326 | 47 | 15614
+4790 | 47 | 37310
+5468 | 47 | 22452
+5697 | 47 | 32733
+5761 | 47 | 35829
+6114 | 46 | 5432
+7662 | 46 | 30456
+-- SELECT 12
+
+> UPDATE a362_ou SET n = n + 5000, f = 1e17 WHERE id % 12007 = 5
+-- UPDATE 35
+
+> UPDATE a362_ou SET n = n + 1 WHERE id BETWEEN 2 AND 40
+-- UPDATE 39
+
+> DELETE FROM a362_ou WHERE id % 99991 = 0
+-- DELETE 4
+
+> SELECT sum(f), avg(f), count(*) FROM a362_ou
+sum:float8 | avg:float8 | count:int8
+3.500000002939739e+18 | 8333412706168.009 | 419996
+-- SELECT 1
+
+> SELECT sum(f) FROM a362_ou WHERE n < 500
+sum:float8
+1468036347.006473
+-- SELECT 1
+
+> SELECT max(f), min(f), sum(n) FROM a362_ou
+max:float8 | min:float8 | sum:int8
+1e+17 | 2.380958049900119e-09 | 209961129
+-- SELECT 1
+
+> SELECT md5(string_agg(k::text || ':' || c::text, ',')) FROM (SELECT k, count(*) AS c FROM a362_ou GROUP BY k) g
+md5:text
+981adbc09a498782479962948c5aab23
+-- SELECT 1
+
+> SELECT md5(string_agg(n::text || ':' || s::text, ',')) FROM (SELECT n, sum(f) AS s FROM a362_ou GROUP BY n) g
+md5:text
+274164ee4e877701ea2c180a36f5baed
+-- SELECT 1
+
+> SELECT k, c, s FROM (SELECT k, count(*) AS c, sum(n) AS s FROM a362_ou GROUP BY k) g LIMIT 12
+k:int4 | c:int8 | s:int8
+2466 | 47 | 22074
+2520 | 47 | 24280
+273 | 47 | 12598
+3936 | 47 | 43904
+4321 | 47 | 15669
+4326 | 47 | 15614
+4790 | 47 | 37310
+5468 | 47 | 22452
+5697 | 47 | 32733
+5761 | 47 | 35829
+6114 | 46 | 5432
+7662 | 46 | 30456
+-- SELECT 12
+
+> SELECT k, x, y FROM (SELECT k, max(n) AS x, min(id) AS y FROM a362_ou GROUP BY k) g LIMIT 12
+k:int4 | x:int4 | y:int4
+2466 | 638 | 1638
+2520 | 520 | 360
+273 | 273 | 39
+3936 | 936 | 1848
+4321 | 903 | 1903
+4326 | 618 | 618
+4790 | 970 | 1970
+5468 | 924 | 5924
+5697 | 697 | 4671
+5761 | 823 | 823
+6114 | 302 | 7302
+7662 | 666 | 3666
+-- SELECT 12
+
+> INSERT INTO a362_ou SELECT i, i % 9000, i % 1000, 0.5 FROM generate_series(420001, 421000) i
+-- INSERT 0 1000
+
+> UPDATE a362_ou SET f = -1e17, n = 7 WHERE id % 20011 = 11
+-- UPDATE 22
+
+> SELECT sum(f), avg(f), count(*) FROM a362_ou
+sum:float8 | avg:float8 | count:int8
+1.200000002939605e+18 | 2850383383546.649 | 420996
+-- SELECT 1
+
+> SELECT md5(string_agg(k::text || ':' || c::text, ',')) FROM (SELECT k, count(*) AS c FROM a362_ou GROUP BY k) g
+md5:text
+d91f2f0be9fbcda140c4eec5d26945ec
+-- SELECT 1
+
+> SELECT md5(string_agg(n::text || ':' || s::text, ',')) FROM (SELECT n, sum(f) AS s FROM a362_ou GROUP BY n) g
+md5:text
+30f17f589696b34a3c42a1dad0073fcd
+-- SELECT 1
+
+> UPDATE a362_ou SET n = n + 1 WHERE id % 10 = 3
+-- UPDATE 42099
+
+> SELECT count(*), sum(n) FROM a362_ou
+count:int8 | sum:int8
+420996 | 210495098
+-- SELECT 1
+
+> SELECT sum(f), avg(f), count(*) FROM a362_ou
+sum:float8 | avg:float8 | count:int8
+1.2000000029395932e+18 | 2850383383546.621 | 420996
+-- SELECT 1
+
+> SELECT md5(string_agg(n::text || ':' || s::text, ',')) FROM (SELECT n, sum(f) AS s FROM a362_ou GROUP BY n) g
+md5:text
+5f2450f4ddabee043190381a708503b3
+-- SELECT 1
+
+> SELECT md5(string_agg(k::text || ':' || c::text, ',')) FROM (SELECT k, count(*) AS c FROM a362_ou GROUP BY k) g
+md5:text
+fc112e1cdcbe5071fae187dccf3d38fa
+-- SELECT 1
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> DROP TABLE a362_ou
+-- DROP TABLE
+
