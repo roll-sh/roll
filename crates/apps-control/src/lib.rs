@@ -43,6 +43,7 @@ pub mod template_previews;
 pub mod template_rotate;
 pub mod template_data;
 pub mod template_saved;
+pub mod template_stream;
 pub mod udp;
 pub mod refs;
 pub mod feedback;
@@ -168,6 +169,10 @@ pub enum Error {
     /// For a moment only (the service is moving between nodes): a 503, worth a retry.
     #[error("{0}")]
     Unavailable(String),
+    /// Too soon after the last time (a link's run within its floor): a 429, its `Retry-After` the
+    /// seconds to wait.
+    #[error("{1}")]
+    TooSoon(u64, String),
     /// A database failure, as the reference its own words were logged with where it was made
     /// (`From<code_sql::Error>`). Those words are SQL, table names and values, so the error
     /// never holds them: whatever prints it (an answer, a deployment's `error`, an event, a log
