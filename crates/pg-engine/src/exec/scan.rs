@@ -5482,16 +5482,17 @@ impl ScanNode {
                     (win, next_win, distinct) = (0, next_win + EST_PROBE_EVERY, 0);
                 }
             }
-            for i in 0..batch.len() {
-                let (k, v) = batch.get(i);
-                let Some(t) = super::sizing::estimated_rank(table, k, v, &mut last, &ctx.sess.db) else {
-                    // (A row without a place: the table's rows as stored, having no other.)
-                    super::sizing::estimated_order_found(table, EstOrder::Unplaced, writes, &ctx.sess.db);
-                    return Ok(EstDisplaced::AsStored);
-                };
+            // (The batch's rows ranked a few hundred under one hold of the estimate's lock,
+            // each one's run looked for from the row before's: `sizing::estimated_ranks`.)
+            let from = ranks.len();
+            if !super::sizing::estimated_ranks(table, &batch, &mut last, &ctx.sess.db, &mut ranks) {
+                // (A row without a place: the table's rows as stored, having no other.)
+                super::sizing::estimated_order_found(table, EstOrder::Unplaced, writes, &ctx.sess.db);
+                return Ok(EstDisplaced::AsStored);
+            }
+            for &t in &ranks[from..] {
                 descents += usize::from(t < before);
                 before = t;
-                ranks.push(t);
             }
         }
         // (A last window cut short by the range's end, by its own rows.)

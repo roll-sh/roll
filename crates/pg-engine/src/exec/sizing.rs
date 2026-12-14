@@ -642,6 +642,34 @@ impl EstHeap {
         *last = Some(tid);
         Some(tid)
     }
+
+    /// `rank` for rows that come one after another in storage order (`estimated_ranks`):
+    /// `run` is the run the row before was found in (any number past them: none yet), and
+    /// the row's own is looked for from there on, its key being at or after that row's. A
+    /// key before that run's (rows not in key order) is searched for as `rank` does.
+    fn rank_on(&self, key: &[u8], last: &mut Option<Tid>, run: &mut usize) -> Option<Tid> {
+        if !self.moved.is_empty()
+            && let Some(t) = self.moved.get(&key_hash(key))
+        {
+            return Some(*t);
+        }
+        let mut i = *run;
+        if self.runs.get(i).is_none_or(|r| r.0.as_slice() > key) {
+            i = self.runs.partition_point(|r| r.0.as_slice() <= key).checked_sub(1)?;
+        } else {
+            while self.runs.get(i + 1).is_some_and(|r| r.0.as_slice() <= key) {
+                i += 1;
+            }
+        }
+        *run = i;
+        let (_, page, off) = &self.runs[i];
+        let tid = match *last {
+            Some((p, o)) if p == *page && o >= *off => (p, o + 1),
+            _ => (*page, *off),
+        };
+        *last = Some(tid);
+        Some(tid)
+    }
 }
 
 impl EstHeap {
@@ -6978,6 +7006,45 @@ pub fn estimated_rank(t: &Table, key: &[u8], bytes: &[u8], last: &mut Option<Tid
     }
     let rf = db.relfiles.of(t.oid).read();
     rf.estimated.get(&t.oid).and_then(|e| e.rank(key, last)).map(super::heaporder::tid_rank)
+}
+
+/// The rows `estimated_ranks` ranks under one hold of the files' lock: a commit that wrote
+/// an estimated table takes that lock for writing inside the commit lock (`estkeep::take`),
+/// and waits out a hold with every other commit behind it. 256 rows are about 25 µs.
+const RANKS_HOLD: usize = 256;
+
+/// `estimated_rank` of each of `batch`'s rows (read already: in storage order), appended to
+/// `out`: the table's estimate found and its lock taken once for `RANKS_HOLD` rows, and each
+/// row's run looked for from the row before's (`EstHeap::rank_on`; from the start again
+/// after each hold, the estimate being another's to change between two). `estimated_rank` a
+/// row cost a pass over 100,000 rows 615 instructions each. False at the first row that
+/// can't be placed, nothing appended for it or after it.
+///
+/// (Nothing under the lock reads but the batch's own bytes: a second read of the same
+/// files' lock from inside the hold would wait for ever behind a writer waiting on the
+/// first.)
+pub fn estimated_ranks(t: &Table, batch: &crate::storage::batch::RowBatch, last: &mut Option<Tid>, db: &Database, out: &mut Vec<u64>) -> bool {
+    let mut at = 0;
+    while at < batch.len() {
+        let rf = db.relfiles.of(t.oid).read();
+        let est = rf.estimated.get(&t.oid);
+        let mut run = usize::MAX;
+        let end = (at + RANKS_HOLD).min(batch.len());
+        for i in at..end {
+            let (key, bytes) = batch.get(i);
+            if let Some(tid) = super::scan::stored_tid(bytes) {
+                *last = None;
+                out.push(super::heaporder::tid_rank(tid));
+                continue;
+            }
+            let Some(tid) = est.and_then(|e| e.rank_on(key, last, &mut run)) else {
+                return false;
+            };
+            out.push(super::heaporder::tid_rank(tid));
+        }
+        at = end;
+    }
+    true
 }
 
 /// Whether the rows of table `t`, too big to model, are stored in its heap order
