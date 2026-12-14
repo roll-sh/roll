@@ -2148,6 +2148,31 @@ The twenty-first review (of #2716-#2721) found, and this fixes:
   it's defined and used at once, several come as a small menu (the arrows and Enter), the keyboard
   going back to the number after. A selection the keyboard can't make in code text isn't needed.
 
+## The twenty-second review's fixes (#2731)
+
+The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, and this fixes:
+
+- A review file (`.roll/review.yaml`, CODEOWNERS) that couldn't be read let a push land without the
+  owners' review, and a change could be judged by the previous head's looser rules: a failed read is
+  now `rules_unread`, a blocker on every change and on direct landings (which then open a change),
+  read again on the next ask.
+- Every release read scanned all the repo's refs (joined and derived): a release's `previous` reads
+  only the tag refs (`Store::tag_changesets`).
+- A change that merged a big side branch on top of main still flipped to too far apart when main
+  moved (the first-parent count missed second parents): a change on top of main is walked (its own
+  changesets only), as it is once main moves.
+- On an ancestor changeset, a release published later (`v1-lts` after `v2`) became the previous:
+  only one published before it counts.
+- `…/codeowners/src/` answered a folder as a file: a trailing slash is refused.
+- ⌘F and ⌘G took Dvorak's Ctrl+U and Ctrl+I: a key's place counts only where the layout types no
+  Latin letter (`lib/letter-key.ts`); an owner listed twice no longer repeats a React key.
+
+## A changeset leads to its change (#2734)
+
+- A changeset's page says "Landed from #12 …" and links the change it landed as (the API's
+  `change` on `GET /changesets/{id}`, found by `landed_as`, now indexed).
+- Its git id copies whole (a button on the short one): roll's own Copy gives the `cs_…` id.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2156,13 +2181,35 @@ Ranked by what a person notices first. The top item is in progress.
    since #2719 (releases' `previous` comes from the API), kept until then because the land check
    (`scripts/pr-reverts.mjs`) refuses deleting a file another pull request added in the last three
    days, #2708's.
-2. **The twenty-first review's rest** (#2716-#2721):
+2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
+   GitLab), most often hit first:
+   - A changeset's message's `#123` and URLs aren't links; blame and history reach the change only
+     through the changeset's page.
+   - A diff's file header is a dead end: no link to the file at that revision, no copying the path,
+     no expanding a hunk's context, no hiding whitespace.
+   - README code blocks aren't highlighted or copyable; `> [!NOTE]` alerts and `:emoji:` print as
+     written; a README only in `.github/` or `docs/` isn't found.
+   - No editing from the browser (edit, new file, upload, delete).
+   - Commits can't be filtered (author, date, message), rows have no branch or tag marks.
+   - A file's history doesn't follow renames, and stops at 20,000 changesets without saying so.
+   - GitHub-shaped addresses (`/commit/<sha>`, `/blame/…`, `/pull/N`, `/issues/N`, `/tags`) are 404s.
+   - Download ZIP is the default branch only (no archive on a branch's or a tag's page).
+   - Search shows no context lines, no page past its cap, code only.
+   - Branches can't be deleted or made; a branch doesn't link its open change; tags sort by time.
+   - PDF, CSV, notebooks and video get "binary"; an SVG has no source view.
+   - Single-child folders aren't folded (`src/main/java/com/acme`); a submodule row is plain text.
+   - No fork for a reader of a public repo; clone is HTTPS only.
+3. **The twenty-second review's rest** (#2723-#2724): a failed review-file read has no test (blob
+   reads have no fault hook to make one fail); "Owned by" links names no roll owner may have;
+   `RepoIndex::lookup` repeats `definitions` and `references`' SQL; the touch button hides on a
+   sideways pan too.
+4. **The twenty-first review's rest** (#2716-#2721):
    - Names outside ASCII: the index reads only ASCII names (`[A-Za-z_$][A-Za-z0-9_$]*`), so the
      lookup stays ASCII until the index reads any script's (a rebuild of every index).
-3. **The twentieth review's rest** (#2699-#2711), most harmful first:
+5. **The twentieth review's rest** (#2699-#2711), most harmful first:
    - The symbol panel answers only for the default branch (a change's head or an old tag shows the
      default branch's places, saying so).
-4. **The nineteenth review's rest** (#2680-#2697), most harmful first:
+6. **The nineteenth review's rest** (#2680-#2697), most harmful first:
    - A file windowed past 2,000 lines can't be selected whole (⌘A copies what's drawn): Copy is
      the way, and says so nowhere.
    - "Unrelated" histories on a repo past 200,000 changesets read as too far apart, and a first
@@ -2172,14 +2219,14 @@ Ranked by what a person notices first. The top item is in progress.
      is a guess (22 px) rather than a measured row; a long file's server page holds its first 128
      lines only.
    - Renames with edits (under 100% similar) still read as a delete and an add.
-5. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
+7. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
    harmful first:
    - Blame's way back leads to a "binary" page when the older file was.
    - Compare: the list is first-parent only (a merge of 40 reads as one); the branches page has no ahead and behind (a
      walk per branch: wants a cached count).
-6. **The seventeenth review's rest**, most harmful first:
+8. **The seventeenth review's rest**, most harmful first:
    - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
-7. **The twelfth review's rest**, most harmful first:
+9. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and

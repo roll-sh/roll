@@ -216,24 +216,25 @@ fn view(code: &Code, r: &crate::model::RepoRow, x: &Row, latest: Option<&str>, t
 
 /// Published releases' tags by the changeset each names, newest published first (as release notes
 /// read them): read once per request, for every release's `previous`.
-struct Tagged(std::collections::HashMap<code_store::ChangesetId, Vec<String>>, u64);
+struct Tagged(std::collections::HashMap<code_store::ChangesetId, Vec<String>>, u64, std::collections::HashMap<String, usize>);
 
 fn tagged(code: &Code, repo_id: &str) -> Result<Tagged> {
     let tags: Vec<String> = code.db.sql().query("SELECT tag FROM releases WHERE repo_id = ? AND draft = 0 ORDER BY published_ms DESC, id DESC", params![repo_id], |a| a.get(0))?;
     // Every tag's changeset in one read of the refs, not one lookup a release.
-    let at_ref: std::collections::HashMap<String, code_store::ChangesetId> =
-        code.store.refs(repo_id)?.into_iter().filter_map(|i| i.name.strip_prefix("refs/tags/").map(|t| (t.to_string(), i.changeset))).collect();
+    let at_ref: std::collections::HashMap<String, code_store::ChangesetId> = code.store.tag_changesets(repo_id)?.into_iter().collect();
     let mut at: std::collections::HashMap<code_store::ChangesetId, Vec<String>> = std::collections::HashMap::new();
     // What every answer depends on (which releases are published, in what order, at which
     // changesets): a `previous` remembered under it is never stale.
     let mut print = std::hash::DefaultHasher::new();
+    // Each tag's place, newest published first: a release follows only one published before it.
+    let rank: std::collections::HashMap<String, usize> = tags.iter().enumerate().map(|(i, t)| (t.clone(), i)).collect();
     for t in tags {
         if let Some(cs) = at_ref.get(&t) {
             std::hash::Hash::hash(&(&t, cs), &mut print);
             at.entry(*cs).or_default().push(t);
         }
     }
-    Ok(Tagged(at, std::hash::Hasher::finish(&print)))
+    Ok(Tagged(at, std::hash::Hasher::finish(&print), rank))
 }
 
 /// The release before `tag`'s, as its notes take it: the nearest published release in its tag's
@@ -263,7 +264,8 @@ fn walk_back(code: &Code, repo_id: &str, tag: &str, mut cur: code_store::Changes
             Some(p) => p,
             None => break,
         };
-        if let Some(t) = tagged.0.get(&cur).and_then(|ts| ts.first()) {
+        let mine = tagged.2.get(tag).copied().unwrap_or(0);
+        if let Some(t) = tagged.0.get(&cur).and_then(|ts| ts.iter().find(|t| tagged.2.get(*t).is_some_and(|r| *r > mine))) {
             return Ok(Some(t.clone()));
         }
     }

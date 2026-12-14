@@ -221,17 +221,12 @@ POST /v1/code/agents/{owner}/bots/{handle}/actions/{id}/undo                    
 GET /v1/code/owners/{owner}/bots                                                the public profile's bots (list_bots is the owner's own)
 GET /v1/code/owners/{owner}/bots/{handle}                                       the public profile's bot page
 GET /v1/code/owners/{owner}/bots/{handle}/activity                              the public profile's bot page
-GET /v1/code/work/{id}/blockers                                                 no tool yet (set_work_blockers writes them; get_work's caller reads the issue)
 GET /v1/code/work/{id}/plan                                                     no tool yet (update_work_plan writes it; a lead's turn is told the revision it builds on)
 POST /v1/code/work/{id}/plan/approve                                            a person's call, in their signed-in session: approving a plan is never a token's (an agent's, a bot's or their own)
 GET /v1/code/work/{id}/goal                                                     the team view's read (the dashboard); a lead's sweep turn carries the same digest
 GET /v1/code/work/{id}/bot-sessions                                             no tool yet (bot_session reads one)
 DELETE /v1/code/work/{id}/comments/{cid}                                        a person's: removing a comment on an issue
 PATCH /v1/code/work/{id}/comments/{cid}                                         a person's: editing their comment (a bot's tracking comment is edited by roll)
-GET /v1/code/review-requests                                                    a person's own inbox, read by the dashboard's Home; an agent reads a change's requests through get_change
-GET /v1/code/inbox                                                              a person's own inbox, read by the dashboard; an agent token has none
-GET /v1/code/me/changes                                                         a person's own open pull requests across repos, read by the dashboard; an agent lists changes per repo
-GET /v1/code/me/work                                                            a person's own open issues across repos, read by the dashboard; an agent claims work per repo
 GET /v1/code/repos/{owner}/{repo}/archive/{*spec}                               a download for a browser (zip or tar.gz); an agent reads files with read_file or clones
 GET /v1/code/repos/{owner}/{repo}/releases/latest                               the release page's "Latest"; list_releases marks it
 GET /v1/code/repos/{owner}/{repo}/releases/watch                                a person's own watch of a repo's releases, on its Releases page

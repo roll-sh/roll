@@ -78,12 +78,13 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `revise_change` | a new revision of a change | `POST /changes/{id}/revise` |
 | `update_change` | a change's title, description, labels or work item; mark a draft ready (back to draft would dequeue it: `dequeue_change`) | `PATCH /changes/{id}` |
 | `land` | land a change, or edits directly | `POST /changes/{id}/land`, `POST /repos/{r}/land` |
-| `get_change` | a change with its blockers, checks, review status, reviews (with what each reviewer wrote), threads and review requests | `GET /changes/{id}` + `/review-status` + `/reviews` + `/threads` + `/review-requests` |
-| `list_changes` | a repo's changes | `GET /repos/{r}/changes` |
+| `get_change` | a pull request (change) with its blockers, checks, review status, reviews (with what each reviewer wrote), threads and review requests | `GET /changes/{id}` + `/review-status` + `/reviews` + `/threads` + `/review-requests` |
+| `list_changes` | a repo's pull requests (changes) | `GET /repos/{r}/changes` |
 | `claim_work` | claim the highest-priority open work item (a lease) | `POST /repos/{r}/work/claim` |
 | `heartbeat_work`, `release_work`, `complete_work` | keep, give back or finish a claimed item | `POST /work/{id}/…` |
-| `list_work`, `create_work` | work items | `GET`/`POST /repos/{r}/work` |
-| `get_work`, `update_work` | one work item; change its title, body, labels, priority, `parent_id` or `acceptance` (its state moves through claim, release and complete) | `GET`/`PATCH /work/{id}` |
+| `list_work`, `create_work` | issues (work items) | `GET`/`POST /repos/{r}/work` |
+| `get_work`, `update_work` | one issue (work item), with what it waits on (`blocked_by`: each issue's id, number, title, state and `outside`) and, closed as a duplicate, the issue it duplicates (`duplicate`, the same fields); change its title, body, labels, priority, `parent_id` or `acceptance` (its state moves through claim, release and complete) | `GET`/`PATCH /work/{id}`, `GET /work/{id}/blockers`, `GET /repos/{r}/work/{number}` |
+| `my_work` | for a person's own token, across the repos they read: the pull requests waiting on their review, their open pull requests, the open issues given to them and their unread inbox, each inbox row with an excerpt of the comment that caused it; a title or excerpt `outside` when its author can't push, which lockdown withholds. An agent's token gets 403 (it has no inbox); marking the inbox read or done stays the person's, in the dashboard | `GET /inbox?unread=true` (first: its 403 stops an agent's token) + `/review-requests` + `/me/changes` + `/me/work` |
 | `delegate_work`, `set_work_blockers`, `update_work_plan` | a goal's lead (docs/code/bots.md §5.7): hand an issue to a bot (or take it back), set the issues it waits for, write the goal's next plan revision (a lead's asks the person who answers for the goal to approve it). A lead makes the goal's issues with `create_work`'s `parent_id` and `acceptance` | `PATCH /work/{id}` (`delegate`), `PUT /work/{id}/blockers`, `PUT /work/{id}/plan` |
 | `comment` | reply in a thread, or start one on a line of a change | `POST /threads/{id}/comments`, `POST /changes/{id}/threads` |
 | `comment_change`, `comment_work` | post in a change's conversation or an issue's comments; an `@bot` in it summons that bot when the caller may write the repo (the answer's `acks`), and the same `key` answers the comment it made (docs/code/bots.md) | `POST /changes/{id}/comments`, `POST /work/{id}/comments` |

@@ -48,7 +48,7 @@ function Owners({ repo, path, off }: { repo: string; path: string; off: string |
       <span className="truncate font-sans" title={`${owners.file}, line ${owners.rule.line}: ${owners.rule.pattern}`}>
         Owned by{" "}
         {owners.owners.map((o, i) => (
-          <Fragment key={o}>
+          <Fragment key={`${i}:${o}`}>
             {i > 0 && ", "}
             {ownerLink(owner, o) ? (
               <Link href={ownerLink(owner, o)!} className="hover:text-fg hover:underline">
