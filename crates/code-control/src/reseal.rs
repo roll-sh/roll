@@ -22,7 +22,10 @@
 //! `reseal_cursors` (`code:reseal-kept:<key id>`) as the database's are. The reseal's status is
 //! both: its counts summed, and `all` only once each pass is done. The kept pass follows the
 //! heartbeats as the sweep does: it counts as done only if it started after every node on the old
-//! key stopped being live, and begins again once they have.
+//! key stopped being live, and begins again once they have; and, as the sweep's, a pass that
+//! resealed anything is followed by another, and only one that resealed nothing counts (a start
+//! that read an object before the pass and wrote it back after may have put the old key's bytes
+//! back).
 //!
 //! [`SandboxBackend::reseal_kept`]: crate::agents::sandbox::SandboxBackend::reseal_kept
 
@@ -93,7 +96,11 @@ const KEPT: &str = "code:reseal-kept";
 struct KeptCursor {
     /// The last entry a page did.
     after: Option<String>,
+    /// Moved onto the key by every pass under it.
     resealed: u64,
+    /// Moved by this pass alone; none: a cursor from before passes counted their own, never clean.
+    #[serde(default)]
+    pass: Option<u64>,
     unopened: u64,
     started_at: i64,
     finished_at: Option<i64>,
@@ -120,7 +127,7 @@ impl Code {
         let kept = kept.and_then(|v| serde_json::from_str::<KeptCursor>(&v).ok());
         Ok(Some(match kept {
             Some(k) => Status {
-                all: db.all && k.finished_at.is_some() && k.unopened == 0 && live_until.is_none_or(|l| k.started_at > l),
+                all: db.all && k.finished_at.is_some() && k.unopened == 0 && k.pass == Some(0) && live_until.is_none_or(|l| k.started_at > l),
                 resealed: db.resealed + k.resealed,
                 unopened: db.unopened + k.unopened,
                 finished_at: db.finished_at.zip(k.finished_at).map(|(a, b)| a.max(b)),
@@ -156,12 +163,13 @@ impl Code {
         let at = format!("{KEPT}:{key}");
         let now = self.db.sql().now_ms()?;
         let (read, live_until) = self.db.sql().read(|c| Ok::<_, code_sql::Error>((kept_cursor(c, &at)?, sweep(sealer).old_keys_live_until(c)?)))?;
-        let fresh = || KeptCursor { started_at: now, opening: opening.clone(), ..Default::default() };
+        let fresh = || KeptCursor { started_at: now, opening: opening.clone(), pass: Some(0), ..Default::default() };
         let mut cur = read.as_deref().and_then(|v| serde_json::from_str::<KeptCursor>(v).ok()).unwrap_or_else(fresh);
         if cur.finished_at.is_some() {
-            // As the database's: wait while a node on the old key may be live, then once more.
-            match roll_keyring::reseal::again(cur.started_at, &cur.opening, cur.unopened, &opening, live_until, now) {
-                Some(had) => cur = KeptCursor { opening: had, ..fresh() },
+            // As the database's: wait while a node on the old key may be live, then once more; and
+            // after a pass that moved anything, once more to confirm.
+            match roll_keyring::reseal::again(cur.started_at, &cur.opening, cur.pass, cur.unopened, &opening, live_until, now) {
+                Some(had) => cur = KeptCursor { opening: had, resealed: cur.resealed, ..fresh() },
                 None => return Ok(false),
             }
         }
@@ -171,6 +179,7 @@ impl Code {
         };
         let page = page.unwrap_or_default();
         cur.resealed += page.resealed;
+        cur.pass = cur.pass.map(|p| p + page.resealed);
         cur.unopened += page.unopened;
         cur.after = page.last;
         if cur.after.is_none() {

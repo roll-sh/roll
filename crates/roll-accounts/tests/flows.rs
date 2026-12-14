@@ -644,6 +644,8 @@ async fn a_rotated_key_reseals_seeds_and_sso_secrets_so_the_previous_key_can_go(
     rotated.accounts.backdate_reseal_heartbeats().unwrap();
     assert_eq!(reseal(&rotated).await["resealed"], 0, "not yet");
     while rotated.accounts.reseal_page().unwrap() {}
+    assert_ne!(reseal(&rotated).await["resealed"], "all", "a pass that moved values is confirmed by one that moves none");
+    while rotated.accounts.reseal_page().unwrap() {}
     let r = reseal(&rotated).await;
     assert_eq!((&r["resealed"], &r["unopened"]), (&json!("all"), &json!(0)), "{r}");
 
@@ -659,6 +661,7 @@ async fn a_rotated_key_reseals_seeds_and_sso_secrets_so_the_previous_key_can_go(
     assert_ne!(reseal(&last).await["resealed"], "all", "the unmoved node may still be sealing with the old key");
     assert!(!last.accounts.reseal_page().unwrap(), "no pass while it may be live");
     last.accounts.backdate_reseal_heartbeats().unwrap();
+    while last.accounts.reseal_page().unwrap() {}
     while last.accounts.reseal_page().unwrap() {}
     let r = reseal(&last).await;
     assert_eq!((&r["resealed"], &r["unopened"]), (&json!("all"), &json!(0)), "{r}");
@@ -701,6 +704,7 @@ async fn a_blue_green_rotation_waits_for_the_old_nodes_before_all() {
     let dir = blue._dir.clone();
     drop(blue);
     green.accounts.backdate_reseal_heartbeats().unwrap();
+    while green.accounts.reseal_page().unwrap() {}
     while green.accounts.reseal_page().unwrap() {}
     let r = reseal(&green).await;
     assert_eq!((&r["resealed"], &r["unopened"]), (&json!("all"), &json!(0)), "{r}");
