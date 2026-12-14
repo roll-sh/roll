@@ -2194,6 +2194,14 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   diff's revision and fills every gap between hunks with its unchanged lines, numbered on both sides
   by the offset the hunks leave (`expandAll` in `lib/diff.ts`); threads keep their lines.
 
+## A diff hides whitespace (#2745)
+
+- "Hide whitespace" beside the diff's layout switch (remembered like it): in each run of removed
+  then added lines, the pairs that are the same once whitespace is gone read as unchanged
+  (`hideWhitespace` in `lib/diff.ts`, from the patch alone; a run past 500 by 500 lines is left as
+  it is). A reformatting change reads as what it changed.
+- "Show all lines" isn't offered on an added or deleted file, which shows every line already.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2206,9 +2214,7 @@ Ranked by what a person notices first. The top item is in progress.
    GitLab), most often hit first:
    - A changeset's message's `#123` and URLs aren't links; blame and history reach the change only
      through the changeset's page.
-   - A diff's whitespace can't be hidden (`lib/diff.ts` has `diffLines`: the old and new texts
-     compared with whitespace folded would do it in the browser); a hunk expands all at once, not
-     twenty lines at a time.
+   - A hunk expands all at once, not twenty lines at a time.
    - README code blocks aren't highlighted or copyable; `> [!NOTE]` alerts and `:emoji:` print as
      written; a README only in `.github/` or `docs/` isn't found.
    - No editing from the browser (edit, new file, upload, delete).

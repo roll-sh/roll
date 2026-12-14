@@ -2,7 +2,7 @@ import { Check, ChevronDown, ChevronRight, Copy, FileText, MessageSquare, Search
 import { Fragment, memo, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { markViewed, readViewed, viewedState, writeViewed, type Viewed, type ViewedMap } from "@/lib/diff-viewed";
 import { codeApi, type FileDiff, type Thread, type ThreadSide } from "@/lib/code-api";
-import { expandAll, parsePatch, splitRows, type Line, type Side } from "@/lib/diff";
+import { expandAll, hideWhitespace, parsePatch, splitRows, type Line, type Side } from "@/lib/diff";
 import {
   draftsOnRow,
   endsSelection,
@@ -421,10 +421,13 @@ export function FileDiffView({
   viewed,
   onViewed,
   at,
+  quiet = false,
 }: {
   file: FileDiff;
   /** The file at its revision, from the header (and copying its path). */
   at?: DiffAt;
+  /** Whitespace hidden: lines that differ only in it read as unchanged. */
+  quiet?: boolean;
   mode?: DiffMode;
   review?: DiffReview;
   focused?: string | null;
@@ -442,7 +445,8 @@ export function FileDiffView({
   const [whole, setWhole] = useState<string | null>(null);
   const [expanding, setExpanding] = useState(false);
   const expand =
-    at && file.patch && file.change !== "deleted" && !file.binary && whole === null
+    // (An added or deleted file shows every line already.)
+    at && file.patch && file.change !== "deleted" && file.change !== "added" && !file.binary && whole === null
       ? () => {
           setExpanding(true);
           codeApi.blob(at.repo, at.rev, file.path).then(
@@ -451,7 +455,11 @@ export function FileDiffView({
           ).finally(() => setExpanding(false));
         }
       : undefined;
-  const lines = useMemo(() => (open && file.patch ? (whole !== null ? expandAll(parsePatch(file.patch), whole) : parsePatch(file.patch)) : []), [open, file.patch, whole]);
+  const lines = useMemo(() => {
+    if (!open || !file.patch) return [];
+    const parsed = whole !== null ? expandAll(parsePatch(file.patch), whole) : parsePatch(file.patch);
+    return quiet ? hideWhitespace(parsed) : parsed;
+  }, [open, file.patch, whole, quiet]);
   const placement = useMemo(() => (review ? placeUnified(lines, threads) : null), [lines, threads, review]);
   const [showOutdated, setShowOutdated] = useState(false);
   const focusedHere = focused != null && threads.some((t) => t.id === focused);
@@ -589,9 +597,11 @@ export function DiffList({
   viewed,
   onViewed,
   at,
+  quiet = false,
 }: {
   files: FileDiff[];
   at?: DiffAt;
+  quiet?: boolean;
   mode?: DiffMode;
   review?: DiffReview;
   focused?: string | null;
@@ -615,6 +625,7 @@ export function DiffList({
           viewed={viewed ? viewedState(viewed, f) : undefined}
           onViewed={onViewed && ((on) => onViewed(f, on))}
           at={at}
+          quiet={quiet}
         />
       ))}
     </div>
@@ -622,6 +633,7 @@ export function DiffList({
 }
 
 const MODE_KEY = "roll.diff-mode";
+const QUIET_KEY = "roll.diff-hide-whitespace";
 
 /**
  * Diff with a unified/split toggle and a file summary; the choice is remembered. With `review`,
@@ -656,6 +668,25 @@ export function DiffViewer({ files, review, viewedScope, at }: { files: FileDiff
   const choose = (m: DiffMode) => {
     setMode(m);
     localStorage.setItem(MODE_KEY, m);
+  };
+  // Whitespace hidden, remembered like the layout.
+  const [quiet, setQuiet] = useState(false);
+  useEffect(() => {
+    try {
+      setQuiet(localStorage.getItem(QUIET_KEY) === "1");
+    } catch {
+      // No storage: shown.
+    }
+  }, []);
+  const toggleQuiet = () => {
+    setQuiet((q) => {
+      try {
+        localStorage.setItem(QUIET_KEY, q ? "0" : "1");
+      } catch {
+        // No storage: this page only.
+      }
+      return !q;
+    });
   };
 
   const order = useMemo(() => (review ? threadOrder(files, review.threads) : []), [files, review]);
@@ -802,6 +833,15 @@ export function DiffViewer({ files, review, viewedScope, at }: { files: FileDiff
           >
             <Search className="size-3.5" strokeWidth={1.5} />
           </button>
+          <button
+            type="button"
+            onClick={toggleQuiet}
+            aria-pressed={quiet}
+            title="Lines that differ only in whitespace read as unchanged"
+            className={`rounded-lg border border-line px-2.5 py-1 text-[12px] transition hover:text-fg ${quiet ? "bg-panel-2 text-fg" : "bg-panel text-subtle"}`}
+          >
+            Hide whitespace
+          </button>
           <div className="flex rounded-lg border border-line bg-panel p-0.5" role="radiogroup" aria-label="Diff layout">
             {(["unified", "split"] as const).map((m) => (
               <button
@@ -844,7 +884,7 @@ export function DiffViewer({ files, review, viewedScope, at }: { files: FileDiff
       )}
       <div>
         {query && <FindBar query={query} onQuery={setQuery} count={matches.length} current={Math.min(current, matches.length - 1)} onStep={step} onClose={closeFind} input={input} />}
-        <DiffList files={files} mode={mode} review={review} focused={focused} found={found} viewed={viewedScope ? viewed : undefined} onViewed={viewedScope ? markFile : undefined} at={at} />
+        <DiffList files={files} mode={mode} review={review} focused={focused} found={found} viewed={viewedScope ? viewed : undefined} onViewed={viewedScope ? markFile : undefined} at={at} quiet={quiet} />
       </div>
       {elsewhere.length > 0 && (
         <div className="space-y-2">

@@ -59,6 +59,47 @@ export function expandAll(lines: Line[], newText: string): Line[] {
   return out;
 }
 
+/**
+ * Whitespace hidden (GitHub's "Hide whitespace", `git diff -w` within a hunk): in each run of
+ * removed then added lines, the pairs that are the same once whitespace is gone read as unchanged
+ * (the new line's text, both numbers); the rest stay removed and added. A run of more than 500 by
+ * 500 lines is left as it is.
+ */
+export function hideWhitespace(lines: Line[]): Line[] {
+  const out: Line[] = [];
+  const bare = (t: string) => t.replace(/\s+/g, "");
+  let i = 0;
+  while (i < lines.length) {
+    if (lines[i].kind !== "del" && lines[i].kind !== "add") {
+      out.push(lines[i++]);
+      continue;
+    }
+    const dels: Line[] = [];
+    const adds: Line[] = [];
+    while (i < lines.length && lines[i].kind === "del") dels.push(lines[i++]);
+    while (i < lines.length && lines[i].kind === "add") adds.push(lines[i++]);
+    const [n, m] = [dels.length, adds.length];
+    if (!n || !m || n * m > 250_000) {
+      out.push(...dels, ...adds);
+      continue;
+    }
+    const x = dels.map((l) => bare(l.text));
+    const y = adds.map((l) => bare(l.text));
+    const lcs = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+    for (let a = n - 1; a >= 0; a--) for (let b = m - 1; b >= 0; b--) lcs[a][b] = x[a] === y[b] ? lcs[a + 1][b + 1] + 1 : Math.max(lcs[a + 1][b], lcs[a][b + 1]);
+    let [a, b] = [0, 0];
+    while (a < n || b < m) {
+      if (a < n && b < m && x[a] === y[b]) {
+        out.push({ kind: "ctx", text: adds[b].text, old: dels[a].old, new: adds[b].new });
+        a++;
+        b++;
+      } else if (a < n && (b === m || lcs[a + 1][b] >= lcs[a][b + 1])) out.push(dels[a++]);
+      else out.push(adds[b++]);
+    }
+  }
+  return out;
+}
+
 export type Side = Line | null;
 
 /** Pair deletions with the additions that follow them, so a split view lines changes up. */
