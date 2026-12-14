@@ -124,7 +124,7 @@ async fn a_repo_without_a_preview_section_gets_one_suggested() {
     let services: Vec<(Option<&str>, Option<&str>, &str)> = parsed.services.iter().map(|s| (s.name.as_deref(), s.dir.as_deref(), s.run.as_str())).collect();
     assert_eq!(services.len(), 2, "{toml}");
     assert!(services.contains(&(Some("site"), Some("apps/site"), "npm install && npm run build && npm run start")), "{toml}");
-    assert!(services.contains(&(Some("server"), Some("apps/server"), "npm install && npm run start")), "{toml}");
+    assert!(services.contains(&(Some("server"), Some("apps/server"), "npm install && node server.js")), "{toml}");
 }
 
 /// A roll code event wakes only the previews of the projects whose repo it names: another
