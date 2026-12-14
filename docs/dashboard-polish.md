@@ -2044,14 +2044,22 @@ The nineteenth review (of #2680-#2697) found `Store::meet` correct, and these ar
 - End or Home on a long file scroll to the line as they focus it; the window forgets heights it
   measured with wrap or the blame gutter when those change; blame follows the address on Back.
 
+## A long file has a find of its own (#2705)
+
+A file windowed past 2,000 lines hid what wasn't drawn from the browser's find.
+
+- ⌘F on such a file opens the diff's find (`FindBar`, `findInText` over the file's text): every
+  match counted, rows not drawn included; stepping draws the match's block and brings it to the
+  middle; matches are painted with the CSS Custom Highlight API, so no row draws again for them.
+  Shorter files keep the browser's own find.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
 1. **The nineteenth review's rest** (#2680-#2697), most harmful first:
-   - A file windowed past 2,000 lines can't be searched with the browser's find past what's drawn,
-     nor selected whole: a find of its own (GitHub ships one), or every row kept with
-     `content-visibility`.
+   - A file windowed past 2,000 lines can't be selected whole (⌘A copies what's drawn): Copy is
+     the way, and says so nowhere.
    - "Unrelated" histories on a repo past 200,000 changesets read as too far apart; and
      `merge_base_of` (review status, the push scan, the secrets check) walks on the async runtime,
      uncached: `spawn_blocking` and an LRU by the two ids.
