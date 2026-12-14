@@ -2241,7 +2241,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - What's shown is held by the diff with the file's text (`Expansion`), so find in the diff reads
   the same rows.
 
-## A README's code blocks and alerts (#READMEBLOCKS)
+## A README's code blocks and alerts (#2755)
 
 - A README's (or a markdown file's) code blocks are highlighted by their fence's language, with
   shiki's classes as a file's view, in the loader, and have a copy button (shown on hover or
