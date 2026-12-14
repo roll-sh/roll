@@ -2001,7 +2001,9 @@ fn searched_scans_decide_as_the_search_does() {
         rows(&mut s, q);
         assert!(INDEX_RUNS_BEGUN.load(Ordering::Relaxed) > begun, "{q}: a point_ops or KNN scan");
     }
-    // Each never fetched: no search, nothing begun, nothing counted.
+    // Each never fetched, the probe side of a hash join over an empty inner side: no search,
+    // nothing begun, nothing counted.
+    run(&mut s, "SET enable_nestloop = off;\nSET enable_mergejoin = off");
     let idx = |s: &mut Session| rows(s, "SELECT string_agg(indexrelname || '=' || idx_scan, ',' ORDER BY indexrelname) FROM pg_stat_user_indexes WHERE relname = 'gs'").concat();
     for (never, ix) in [
         ("SELECT count(*) FROM gs a JOIN ge e ON e.k = a.k WHERE a.b && box '((10,10),(20,20))'", "gs_b"),
