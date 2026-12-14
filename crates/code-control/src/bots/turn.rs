@@ -756,7 +756,7 @@ impl Code {
     /// The credential step of `bot.prepare` (§3.4, §6.6): [`super::credential::decide`], then
     /// what it means for the turn. The credential is recorded on the turn whatever happens, and
     /// a new one (or a refusal) goes in the audit log with the setting that chose it (§7.7).
-    fn credential_for(&self, bot: &BotRow, t: &TurnRow, s: &SessionRow, repo: &RepoRow) -> Result<Chosen> {
+    fn credential_for(&self, bot: &BotRow, t: &TurnRow, s: &SessionRow, repo: Option<&RepoRow>) -> Result<Chosen> {
         use super::credential::Decision;
         // A request of this turn past its deadline has expired (§5.6: that's a decline).
         self.in_write(|c, p| super::requests::expire_turn(c, p, &t.id))?;
@@ -774,8 +774,8 @@ impl Code {
             Decision::Refuse { credential, reason, text, offer } => {
                 self.record_credential(bot, t, credential.as_ref(), Some(reason))?;
                 if let (Some(endpoint), Some(asker)) = (offer, t.asked_by.as_deref()) {
-                    let owner = if bot.personal() { repo.owner_id.clone() } else { bot.owner_id.clone() };
-                    let payload = super::credential::offer_payload(self, &owner, &endpoint);
+                    let owner = super::credential::plans_owner(bot, repo);
+                    let payload = super::credential::offer_payload(self, owner, &endpoint);
                     self.in_write(|c, p| super::requests::open(c, p, &s.id, Some(&t.id), "credential", Some(asker), &payload, None, None, &format!("offer:{}", t.id)))?;
                 }
                 Ok(Chosen::Done(match refused(self, t, reason, text) {
@@ -993,24 +993,24 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         code.hold_until(&t, &s, &reason, &text, Some(resume_at)).map_err(retry)?;
         return Ok(StepOutcome::Wait { after: Duration::from_secs((resume_at - now()).clamp(0, 3600) as u64 + 1) });
     }
-    // A chat works in the bot's best repo within its asker's rights now (§2.1).
-    if s.subject_kind == "chat" {
-        match super::sessions::chat_repo(code, &bot, &t.principal) {
-            Ok(r) if s.repo_id.as_deref() != Some(r.id.as_str()) => {
-                code.db.sql().execute("UPDATE bot_sessions SET repo_id = ? WHERE id = ?", params![r.id, s.id]).map_err(retry)?;
-                s.repo_id = Some(r.id);
-            }
-            Ok(_) => {}
-            Err(Error::Coded(_, _, text)) => return refused(code, &t, "no_access", text),
-            Err(e) => return Err(retry(e)),
+    // A chat works in the bot's best repo within its asker's rights now, or in none (§2.1).
+    let chat = s.subject_kind == "chat";
+    if chat {
+        let r = super::sessions::chat_repo(code, &bot, &t.principal).map_err(retry)?.map(|r| r.id);
+        if s.repo_id != r {
+            code.db.sql().execute("UPDATE bot_sessions SET repo_id = ? WHERE id = ?", params![r, s.id]).map_err(retry)?;
+            s.repo_id = r;
         }
     }
     // 1. Rights, now (§4.1).
-    let Some(repo) = s.repo_id.as_deref().and_then(|r| code.db.repo_by_id(r).ok().flatten()) else {
+    let repo = s.repo_id.as_deref().and_then(|r| code.db.repo_by_id(r).ok().flatten());
+    if repo.is_none() && !chat {
         return refused(code, &t, "no_repo", "the repository this is about is gone.".into());
-    };
+    }
     let (rights, caller) = code.turn_caller(&bot, &t).map_err(retry)?;
-    if !rights.repos.contains_key(&repo.id) {
+    if let Some(repo) = &repo
+        && !rights.repos.contains_key(&repo.id)
+    {
         let who = code.owner_name_of(&t.principal);
         let granted = code.db.sql().query_row("SELECT 1 FROM bot_access WHERE bot_id = ? AND repo_id = ?", params![bot.id, repo.id], |_| Ok(())).optional().map_err(retry)?.is_some();
         let fix = match granted {
@@ -1027,7 +1027,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         return Ok(StepOutcome::Wait { after: HELD_RETRY });
     }
     // 2. The credential (§3.4), every setting read now.
-    let (mut credential, member) = match code.credential_for(&bot, &t, &s, &repo).map_err(retry)? {
+    let (mut credential, member) = match code.credential_for(&bot, &t, &s, repo.as_ref()).map_err(retry)? {
         Chosen::Run(c, member) => (c, member),
         Chosen::Done(o) => return Ok(o),
     };
@@ -1058,7 +1058,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // sealed to this home; or the pool's key when every account is limited and it falls back.
     let mut pool = None;
     if credential["mode"] == "pool" {
-        let pool_owner = if bot.personal() { repo.owner_id.as_str() } else { bot.owner_id.as_str() };
+        let pool_owner = super::credential::plans_owner(&bot, repo.as_ref());
         match super::pool::dispatch(code, pool_owner, &t.id, &m).await.map_err(retry)? {
             super::pool::OnPool::Run(p) => pool = Some(p),
             super::pool::OnPool::Fallback(endpoint) => {
@@ -1106,10 +1106,12 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     if t.state == "held" {
         code.db.sql().execute("UPDATE bot_turns SET state = 'dispatching', reason = NULL, reason_text = NULL, resume_at = NULL WHERE id = ? AND state = 'held'", [t.id.as_str()]).map_err(retry)?;
     }
-    // 4. The repo on the home; a lead gets none, and no branch (§7.5).
-    let project = match bot.can_lead {
-        true => None,
-        false => match project_on(code, ctx, &m, &repo, &caller, &t).await? {
+    // 4. The repo on the home; a lead gets none, and no branch (§7.5), and neither does a chat
+    // with no repo (§2.1).
+    let checkout = repo.as_ref().filter(|_| !bot.can_lead);
+    let project = match checkout {
+        None => None,
+        Some(r) => match project_on(code, ctx, &m, r, &caller, &t).await? {
             Some(p) => Some(ProjectId(p)),
             None => return Ok(StepOutcome::Wait { after: Duration::from_secs(2) }),
         },
@@ -1120,13 +1122,14 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // 5. The branch: the session's, the change's when the bot may push it, else its own. A chat's
     // new conversation gets one of its own (`…-<turn>`): the last one's worktree keeps its branch.
     let own = format!("bot/{}/{}", bot.handle, s.id.trim_start_matches("bss_").chars().take(8).collect::<String>());
-    let branch = match &s.branch {
-        _ if bot.can_lead => String::new(),
-        Some(_) if s.subject_kind == "chat" && continuing.is_none() => format!("{own}-{}", t.id.trim_start_matches("btn_").chars().take(8).collect::<String>()),
-        Some(b) => b.clone(),
-        None => {
+    // A lead's turn and a chat's with no repo had none (an empty one).
+    let branch = match (checkout, s.branch.as_deref()) {
+        (None, _) => String::new(),
+        (Some(_), Some(_)) if s.subject_kind == "chat" && continuing.is_none() => format!("{own}-{}", t.id.trim_start_matches("btn_").chars().take(8).collect::<String>()),
+        (Some(_), Some(b)) if !b.is_empty() => b.to_string(),
+        (Some(repo), _) => {
             let change = (s.subject_kind == "change").then(|| code.db.change(&s.subject_id).ok().flatten()).flatten();
-            match change.and_then(|c| c.branch).filter(|b| rights.may_push(code, &repo, &code_store::full_ref(b))) {
+            match change.and_then(|c| c.branch).filter(|b| rights.may_push(code, repo, &code_store::full_ref(b))) {
                 Some(b) => b,
                 None => own,
             }
@@ -1147,8 +1150,8 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     };
     let chat_with = (s.subject_kind == "chat").then(|| code.owner_name_of(&s.subject_id));
     // Agents it may start on its home (docs/code/bots.md, "Agents a bot starts"): the owner's
-    // setting, read now; a lead starts none.
-    let agents = if bot.can_lead { 0 } else { super::credential::owner_settings(code.db.sql(), &bot.owner_id).map_err(retry)?.agents_per_turn.clamp(0, super::credential::AGENTS_MAX) };
+    // setting, read now; a turn with no checkout (a lead's, a chat's with no repo) starts none.
+    let agents = if checkout.is_none() { 0 } else { super::credential::owner_settings(code.db.sql(), &bot.owner_id).map_err(retry)?.agents_per_turn.clamp(0, super::credential::AGENTS_MAX) };
     let ask = super::prompt::Ask {
         agents,
         bot: &bot,
@@ -1159,7 +1162,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         turn: &t.id,
         kind: &s.subject_kind,
         subject_id: &s.subject_id,
-        repo: &repo,
+        repo: repo.as_ref(),
         branch: &branch,
         asked_by,
         message: &t.message,
@@ -1187,7 +1190,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     let title = match crate::bots::api::subject_of(code, &s.subject_kind, &s.subject_id).ok().flatten() {
         Some((r, v)) => format!("@{} on {}#{}", bot.handle, r.full_name(), v["number"]),
         None if s.subject_kind == "chat" => format!("@{} with @{}", bot.handle, code.owner_name_of(&s.subject_id)),
-        None => format!("@{} in {}", bot.handle, repo.full_name()),
+        None => format!("@{} in {}", bot.handle, repo.as_ref().map_or_else(String::new, |r| r.full_name())),
     };
     let api = code.config.api_url.trim_end_matches('/');
     let gateway_client = gateway.as_ref().map(|g| g.client.clone());
@@ -1204,13 +1207,14 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         isolated: true,
         pool,
         gateway: gateway.map(Box::new),
-        lead: bot.can_lead,
+        // No checkout: the daemon's `lead` turn (an empty directory of its own, no agents).
+        lead: checkout.is_none(),
         agents: agents as u8,
         // A person's chat is theirs alone, and so are the agents it starts.
         private_to: (s.subject_kind == "chat").then(|| s.subject_id.clone()),
     };
     let grant = match crate::agents::grant_for(code, &caller, &m, &cmd).await {
-        Ok(g) => g.filter(|(_, r)| r.id == repo.id).map(|(grant, _)| grant),
+        Ok(g) => g.filter(|(_, r)| checkout.is_some_and(|repo| r.id == repo.id)).map(|(grant, _)| grant),
         Err(e) => return failed(code, &t, "home_refused", e.to_string()),
     };
     let thread = match code.machine_command(&m, format!("bot_{}", t.id), "roll".into(), cmd, grant).await {
@@ -1274,12 +1278,14 @@ fn fresh_after(code: &Code, session: &str) -> code_sql::Result<i64> {
 }
 
 /// The session's thread on `m`, when this turn goes on in its conversation: the thread is still
-/// there with the bot's provider and the repo's project, and no fresh start came after the last
-/// turn that ran on it. `None`: the turn starts a new conversation.
+/// there with the bot's provider and the repo's project (no checkout, for a turn with none), and
+/// no fresh start came after the last turn that ran on it. `None`: the turn starts a new
+/// conversation.
 fn continuing_thread(code: &Code, s: &SessionRow, bot: &BotRow, m: &MachineRow, project: Option<&ProjectId>) -> code_sql::Result<Option<String>> {
     let Some(thread) = s.thread_id.clone().filter(|_| s.machine_id.as_deref() == Some(m.id.as_str())) else { return Ok(None) };
     let Some((machine, th)) = crate::agents::store::thread_of(code.db.sql(), &m.owner_id, &thread)? else { return Ok(None) };
-    if machine != m.id || th.provider.0 != bot.provider || project.is_some_and(|p| *p != th.project) {
+    // A turn with no checkout doesn't go on in a thread that had one (a chat whose repo went).
+    if machine != m.id || th.provider.0 != bot.provider || project.map_or(th.worktree.is_some(), |p| *p != th.project) {
         return Ok(None);
     }
     let last_ran: i64 = code.db.sql().query_row("SELECT COALESCE(MAX(seq), 0) FROM bot_turns WHERE session_id = ? AND thread_id = ?", params![s.id, thread], |r| r.get(0))?;

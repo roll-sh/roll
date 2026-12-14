@@ -4070,6 +4070,8 @@ previews and packages are listed once those products are on.
 | `apps_template_queries` | A template database's saved queries (id, name, text) in an environment; run one with `apps_template_query`'s `saved` (reveal). | `GET /v1/apps/services/{service}/environments/{env}/template/queries` |
 | `apps_save_template_query` | Keep a read under a name, its text sealed, checked as a query is (reveal). | `POST /v1/apps/services/{service}/environments/{env}/template/queries` |
 | `apps_update_template_query` | Rename a saved query or change its text, checked and sealed again as a save is; its links run the new text (reveal). | `PATCH /v1/apps/services/{service}/environments/{env}/template/queries/{q}` |
+| `apps_template_query_versions` | A saved query's earlier texts' versions (id, number, who and when), never the text (reveal). | `GET /v1/apps/services/{service}/environments/{env}/template/queries/{q}/versions` |
+| `apps_template_query_version` | One earlier version of a saved query, with its text (reveal). | `GET /v1/apps/services/{service}/environments/{env}/template/queries/{q}/versions/{v}` |
 | `apps_delete_template_query` | Delete a saved query and its links (reveal). | `DELETE /v1/apps/services/{service}/environments/{env}/template/queries/{q}` |
 | `apps_traces` | Recent traces (root span, duration, failures); `min_ms` keeps the slow ones. | `GET /v1/apps/services/{service}/environments/{env}/traces` |
 | `apps_get_trace` | One trace's spans, in start order. | `GET /v1/apps/services/{service}/environments/{env}/traces/{trace}` |

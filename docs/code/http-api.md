@@ -334,7 +334,7 @@ and `changesets` that aren't on the default branch; `/blob` and `?format=diff` a
 ChangesetSummary = {id, git_commit: sha | null, generation, parents: string[],
                     author: {name, email, time}, message, files_changed}
 Changeset = ChangesetSummary & {committer: {name, email, time}, files: FileDiff[],
-            change?: {number, title} | null /* GET /changesets/{id}: the change it landed as, where one did */}
+            change?: {number, title, outside} | null /* GET /changesets/{id}: the change it landed as, where one did (a pull request a host merged: the one whose head it is); outside: an outsider's title (lockdown) */}
 FileDiff = {path, old_path: string | null /* a renamed file's old name */, change: "added" | "modified" | "deleted" | "renamed" /* the
             same bytes under a new name (git's exact rename: the same kind of file, the same name first, never an
       empty one): one entry, patch "" */,
@@ -1299,9 +1299,12 @@ GET    /v1/code/agents/{owner}/bots/{handle}/memory?repo= → MemoryEntry[]     
 POST   /v1/code/agents/{owner}/bots/{handle}/memory {text, repo: string | null} → 201 MemoryEntry
        the bot itself with a turn's token (its source is that turn), or an admin (its source is them). An admin's `repo` is
        one the bot has access to (400 otherwise), null for everywhere; a turn's is always its turn's repo (null or that repo;
-       400 any other), and `untrusted` when the turn held anything untrusted (bots.md §7.8). Private when it names a private
-       repo, or the bot learned it in one (its turn's subject) or in a chat of a members-only bot. 413 `too_large` (2 KiB),
-       429 `memory_full` (500). The audit row (`memory.add`) says whether it's `untrusted`.
+       400 any other), and `untrusted` when the turn held anything untrusted (bots.md §7.8). An admin's from a token (a
+       scoped or OAuth grant, the operator's too, or an owner token) is `untrusted` and must name `repo` (400 for null:
+       confirming it with `owner_wide` makes it owner-wide); only an admin's session (or the operator's own token) adds a
+       trusted or owner-wide one. Private when it names a private repo, or the bot learned it in one (its turn's subject)
+       or in a chat of a members-only bot. 413 `too_large` (2 KiB), 429 `memory_full` (500). The audit row (`memory.add`)
+       says whether it's `untrusted`, and names a token's grant or owner token (`by`).
 PATCH  /v1/code/agents/{owner}/bots/{handle}/memory/{id} {text} → MemoryEntry         admin; `edited_by` is them
 POST   /v1/code/agents/{owner}/bots/{handle}/memory/{id}/confirm {owner_wide?: boolean} → MemoryEntry
        admin: no longer `untrusted` (`confirmed_by` is them), and with `owner_wide` for every repo (`repo: null`). 400 a
@@ -1347,8 +1350,8 @@ POST   /v1/code/agents/{owner}/bots/{handle}/chat {message, key, model?} → 201
        a message to the bot in the caller's chat (made at the first): a steer when their own turn's run is under
        way (running or waiting; 200, the turn steered: its `steers`), else a turn queued after the ones before it (201). The same `key` again
        answers the same turn (200). Writing to the chat reads it (`unread` 0). Turns run one at a time, in order,
-       in the repo the bot may write first (then by name) of those it may act in within the caller's rights.
-       403 `cannot_summon`, 413 `too_large`.
+       in the repo the bot may write first (then by name) of those it may act in within the caller's rights, or
+       in none (no checkout: it still answers). 403 `cannot_summon` (a bot the allow list doesn't name), 413 `too_large`.
 POST   /v1/code/agents/{owner}/bots/{handle}/chat/stop → Chat
        the caller's turn under way is interrupted (as `…/sessions/{id}/stop` does) and what's queued behind it stops;
        the chat stays, reads `stopped`, and the next message is a new turn.
