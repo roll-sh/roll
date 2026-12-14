@@ -2173,7 +2173,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   `change` on `GET /changesets/{id}`, found by `landed_as`, now indexed).
 - Its git id copies whole (a button on the short one): roll's own Copy gives the `cs_…` id.
 
-## A diff's file leads to the file (#DIFFLINKS)
+## A diff's file leads to the file (#2737)
 
 - Every file in a diff (a changeset, a change, a compare) has two actions beside its name: the file
   at the diff's revision (not for a deleted one) and copying its path.
