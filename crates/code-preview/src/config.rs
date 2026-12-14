@@ -708,6 +708,25 @@ mod tests {
         assert!(super::watch_pattern_ok("web/**") && !super::watch_pattern_ok("!web/**") && !super::watch_pattern_ok(""));
     }
 
+    /// `[preview]` is one service and `[[preview.services]]` several: both at once, a name used
+    /// twice, a service with no name or more than the cap are config errors that say so; a list
+    /// within those rules reads as its services, each `dir` kept.
+    #[test]
+    fn preview_and_preview_services_together_is_a_config_error() {
+        let service = |name: &str| format!("[[preview.services]]\nname = \"{name}\"\ndir = \"apps/{name}/\"\nimage = \"node:22\"\nrun = \"node app.js\"\nport = 3000\n");
+        let both = format!("[preview]\nimage = \"node:22\"\nrun = \"node app.js\"\nport = 3000\n\n{}", service("api"));
+        assert!(RollToml::parse(&both).unwrap_err().contains("[preview] is one service and [[preview.services]] several"));
+        let twice = format!("{}{}", service("web"), service("web"));
+        assert!(RollToml::parse(&twice).unwrap_err().contains("two services are named \"web\""));
+        let unnamed = "[[preview.services]]\nimage = \"node:22\"\nrun = \"node app.js\"\nport = 3000\n";
+        assert!(RollToml::parse(unnamed).unwrap_err().contains("#1: name is required"));
+        let many: String = (0..=MAX_SERVICES).map(|i| service(&format!("s{i}"))).collect();
+        assert!(RollToml::parse(&many).unwrap_err().contains("1 to 8 services"));
+        let t = RollToml::parse(&format!("{}{}", service("web"), service("api"))).unwrap();
+        let read: Vec<(Option<&str>, Option<&str>)> = t.preview_services().iter().map(|p| (p.name.as_deref(), p.dir.as_deref())).collect();
+        assert_eq!(read, [(Some("web"), Some("apps/web")), (Some("api"), Some("apps/api"))]);
+    }
+
     #[test]
     fn refuses_huge_files() {
         let big = format!("# {}", "x".repeat(MAX_BYTES));

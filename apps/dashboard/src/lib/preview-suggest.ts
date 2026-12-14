@@ -11,9 +11,9 @@ export function withPreview(existing: string | null, section: string): string {
   return `${existing.trimEnd()}\n\n${body}`;
 }
 
-/** A `[preview]` table already in `text` (the suggestion was read before someone added one). */
+/** A `[preview]` table or `[[preview.services]]` already in `text` (the suggestion was read before someone added one). */
 export function hasPreview(text: string): boolean {
-  return /^\s*\[preview\]\s*(#.*)?$/m.test(text);
+  return /^\s*(\[preview\]|\[\[preview\.services\]\])\s*(#.*)?$/m.test(text);
 }
 
 /**
