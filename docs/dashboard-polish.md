@@ -2230,7 +2230,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - History's rows link a title's `#N` to its change, the rest of the title to the changeset
   (GitHub's commit list).
 
-## A diff's gaps open twenty lines at a time (#HUNKSTEPS)
+## A diff's gaps open twenty lines at a time (#2753)
 
 - Each hunk row has buttons in its number columns (GitHub's): twenty more unchanged lines below the
   change above, twenty more above the change below, or the rest when twenty or fewer are left; the
