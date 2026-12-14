@@ -2002,7 +2002,7 @@ A file showed every row it had (up to 50,000), and each selection step went over
   (`last_change_limit`: `entries` or `history`), and a line under the listing says it.
 - Go to line has a button in the file's toolbar (`#`, "Go to line (l)"): a phone has no `l`.
 
-## A move is a move (#RENAMES)
+## A move is a move (#2697)
 
 A file moved (or renamed) showed in every diff as one deleted and one added, its whole content
 twice, and blame's way back stopped at the new name.
