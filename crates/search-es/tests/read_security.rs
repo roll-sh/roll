@@ -1656,3 +1656,142 @@ async fn tenant_rules_follow_resolved_names() {
     let r = search_es::handle(&c, req).await;
     assert_eq!((r.status, String::from_utf8_lossy(&r.body).into_owned()), (200, r#"{"responses":[{"hits":{"hits":[{"_index":".kibana_108430_mst_1"}]}}]}"#.to_string()));
 }
+
+/// A delete or update by query scans as a search its caller may make. The request's own action
+/// lets it write; without `indices:data/read/search` on every index it names it is refused
+/// (403 naming the search), so a caller who may write and not read learns nothing from `total`.
+/// Named `index`, `delete` and `write` alone are refused, and run with `read`; a role shaped as
+/// roll's `append` and `otel` keys (`create_doc`, `auto_configure`) still writes and never ran a
+/// by-query. A wildcard isn't narrowed to what the caller may search; `ignore_unavailable`
+/// drops what it may not. The scan applies the caller's document and field level security. An
+/// API key needs the search on its own descriptors too. As observed on Elasticsearch 9.5.5;
+/// OpenSearch 3.9 refuses the same three.
+#[tokio::test]
+async fn a_by_query_scan_is_a_search_its_caller_may_make() {
+    let c = Cluster::in_memory("byq").await;
+    let mapping = r#"{"mappings":{"properties":{"n":{"type":"long"},"tenant":{"type":"keyword"},"secret":{"type":"keyword"}}}}"#;
+    let (doc1, doc2) = (r#"{"n":1,"tenant":"a","secret":"s3cr3t"}"#, r#"{"n":2,"tenant":"b","secret":"other"}"#);
+    let seed = async || set_up(&c, &[("PUT", "/a1/_doc/1?refresh=true", doc1), ("PUT", "/a1/_doc/2?refresh=true", doc2)]).await;
+    set_up(&c, &[("PUT", "/a1", mapping), ("PUT", "/a2", mapping), ("PUT", "/a2/_doc/1?refresh=true", doc1), ("PUT", "/a2/_doc/2?refresh=true", doc2)]).await;
+    seed().await;
+    let mut roles: Vec<(String, String)> = Vec::new();
+    for p in ["index", "delete", "write"] {
+        roles.push((format!("w_{p}"), format!(r#"{{"indices":[{{"names":["a1"],"privileges":["{p}"]}}]}}"#)));
+        roles.push((format!("rw_{p}"), format!(r#"{{"indices":[{{"names":["a1"],"privileges":["{p}","read"]}}]}}"#)));
+    }
+    for (name, role) in [
+        ("ingest", r#"{"indices":[{"names":["a1"],"privileges":["create_doc","auto_configure"]}]}"#),
+        ("mixed", r#"{"indices":[{"names":["a*"],"privileges":["write"]},{"names":["a1"],"privileges":["read"]}]}"#),
+        ("dls", r#"{"indices":[{"names":["a1"],"privileges":["read","write"],"query":{"term":{"tenant":"a"}}}]}"#),
+        ("fls", r#"{"indices":[{"names":["a1"],"privileges":["read","write"],"field_security":{"grant":["*"],"except":["secret"]}}]}"#),
+        ("keyer", r#"{"cluster":["manage_own_api_key"],"indices":[{"names":["a1"],"privileges":["read","write"]}]}"#),
+    ] {
+        roles.push((name.to_string(), role.to_string()));
+    }
+    for (name, role) in &roles {
+        set_up(&c, &[("PUT", &format!("/_security/role/{name}"), role), ("PUT", &format!("/_security/user/{name}"), &format!(r#"{{"password":"{name}-password-1","roles":["{name}"]}}"#))]).await;
+    }
+    const SEARCH: &str = "action [indices:data/read/search] is unauthorized";
+    let count = async |index: &str| call(&c, "POST", &format!("/{index}/_count"), "", None).await.1.get("count").and_then(Value::as_i64);
+    // What a refusal says, or the `total` a run answers.
+    let outcome = |(s, v): (u16, Value)| match s {
+        200 => format!("total {}", v.get("total").map(Value::to_json).unwrap_or_default()),
+        _ => format!("{s} {}", v.pointer(&["error", "reason"]).and_then(Value::as_str).and_then(|r| r.split(" is unauthorized").next()).unwrap_or_default()),
+    };
+    // A query that tells whether a secret starts with `s3`: one document does.
+    let probe = r#"{"query":{"prefix":{"secret":"s3"}}}"#;
+    let (no_search, no_update, no_delete) = ("403 action [indices:data/read/search]", "403 action [indices:data/write/update/byquery]", "403 action [indices:data/write/delete/byquery]");
+    for (who, update, delete) in [
+        ("w_index", no_search, no_delete),
+        ("w_delete", no_update, no_search),
+        ("w_write", no_search, no_search),
+        // roll's `append` and `otel` keys: no by-query before, none now.
+        ("ingest", no_update, no_delete),
+        ("rw_index", "total 1", no_delete),
+        ("rw_delete", no_update, "total 1"),
+        ("rw_write", "total 1", "total 1"),
+    ] {
+        assert_eq!(outcome(call(&c, "POST", "/a1/_update_by_query", probe, Some(who)).await), update, "{who} _update_by_query");
+        // Written again and refreshed by the owner between runs (these roles may not refresh).
+        seed().await;
+        assert_eq!(outcome(call(&c, "POST", "/a1/_delete_by_query", probe, Some(who)).await), delete, "{who} _delete_by_query");
+        seed().await;
+        assert_eq!(count("a1").await, Some(2), "{who}");
+    }
+    // A refusal names the search and the index, and nothing ran.
+    let (s, v) = call(&c, "POST", "/a1/_update_by_query", probe, Some("w_write")).await;
+    assert!(s == 403 && v.to_json().contains(&format!("{SEARCH} for user [w_write] with effective roles [w_write] on indices [a1]")) && !v.to_json().contains("total"), "{s} {}", v.to_json());
+    let (s, v) = call(&c, "PUT", "/a1/_create/9?refresh=true", doc2, Some("ingest")).await;
+    assert_eq!(s, 201, "{}", v.to_json());
+    set_up(&c, &[("DELETE", "/a1/_doc/9?refresh=true", "")]).await;
+    // An index the caller writes and may not search: named, or through a wildcard (which is
+    // resolved for the request's own action, then searched as named).
+    for (uri, want) in [
+        ("/a*/_update_by_query", no_search),
+        ("/_all/_update_by_query", no_search),
+        ("/a1,a2/_update_by_query", no_search),
+        ("/a2/_update_by_query", no_search),
+        ("/a*/_delete_by_query", no_search),
+        ("/a1/_update_by_query", "total 2"),
+        ("/a2/_update_by_query?ignore_unavailable=true", "total 0"),
+        ("/a*/_update_by_query?ignore_unavailable=true", "total 2"),
+        ("/a1,a2/_delete_by_query?ignore_unavailable=true", "total 2"),
+    ] {
+        let (s, v) = call(&c, "POST", uri, MATCH_ALL, Some("mixed")).await;
+        let t = v.to_json();
+        assert_eq!(outcome((s, v)), want, "mixed {uri}: {t}");
+        assert!(s == 200 || t.contains("on indices [a2]"), "mixed {uri}: {t}");
+        set_up(&c, &[("POST", "/a1,a2/_refresh", "")]).await;
+    }
+    assert_eq!((count("a1").await, count("a2").await), (Some(0), Some(2)));
+    seed().await;
+    // The scan reads under the caller's document and field level security, as its search does.
+    for (who, m, body, want) in [
+        ("dls", "/a1/_update_by_query", r#"{"query":{"term":{"secret":"other"}}}"#, "total 0"),
+        ("dls", "/a1/_delete_by_query", MATCH_ALL, "total 1"),
+        ("fls", "/a1/_delete_by_query", r#"{"query":{"term":{"secret":"other"}}}"#, "total 0"),
+    ] {
+        assert_eq!(outcome(call(&c, "POST", m, body, Some(who)).await), want, "{who} {m} {body}");
+        set_up(&c, &[("POST", "/a1/_refresh", "")]).await;
+    }
+    let (_, v) = call(&c, "POST", "/a1/_search", MATCH_ALL, None).await;
+    assert!(v.to_json().contains(r#""tenant":"b""#) && !v.to_json().contains(r#""tenant":"a""#), "{}", v.to_json());
+    seed().await;
+    // An API key: its owner's `read` doesn't stand in for the search its own descriptors lack.
+    let (s, v) = call(&c, "POST", "/_security/api_key", r#"{"name":"w","role_descriptors":{"r":{"indices":[{"names":["a1"],"privileges":["write"]}]}}}"#, Some("keyer")).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let key = Some(format!("ApiKey {}", v.get("encoded").and_then(Value::as_str).unwrap()));
+    for uri in ["/a1/_delete_by_query", "/a1/_update_by_query"] {
+        assert_eq!(outcome(call_as(&c, "POST", uri, probe, key.clone()).await), no_search, "the key, {uri}");
+    }
+    assert_eq!(outcome(call(&c, "POST", "/a1/_delete_by_query", probe, Some("keyer")).await), "total 1");
+
+    // An OpenSearch-flavor cluster: the same three are refused, on the search.
+    let cfg = search_es::ClusterConfig { dialect: search_es::Dialect::OpenSearch, unsealed_secrets: true, ..search_es::ClusterConfig::new("byqos") };
+    let os = Cluster::open(cfg, std::sync::Arc::new(search_es::MemoryStore::new())).await.unwrap();
+    let mut setup: Vec<(&str, String, String)> = vec![("PUT", "/a1".into(), mapping.into()), ("PUT", "/a1/_doc/1?refresh=true".into(), doc1.into()), ("PUT", "/a1/_doc/2?refresh=true".into(), doc2.into())];
+    for (name, actions) in [("o_write", r#"["write"]"#), ("o_delete", r#"["delete"]"#), ("o_index", r#"["index"]"#), ("o_crud", r#"["crud"]"#)] {
+        setup.push(("PUT", format!("/_plugins/_security/api/roles/{name}"), format!(r#"{{"cluster_permissions":["cluster_composite_ops"],"index_permissions":[{{"index_patterns":["a1"],"allowed_actions":{actions}}}]}}"#)));
+        setup.push(("PUT", format!("/_plugins/_security/api/internalusers/{name}"), format!(r#"{{"password":"Mt-pass-1234!","opendistro_security_roles":["{name}"]}}"#)));
+    }
+    for (m, u, b) in &setup {
+        let (s, v) = call_as(&os, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    let basic = |user: &str| Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:Mt-pass-1234!"))));
+    for (who, uri, want) in [
+        ("o_write", "/a1/_update_by_query", Err("indices:data/read/search")),
+        ("o_write", "/a1/_delete_by_query", Err("indices:data/read/search")),
+        ("o_delete", "/a1/_delete_by_query", Err("indices:data/read/search")),
+        ("o_delete", "/a1/_update_by_query", Err("indices:data/write/update/byquery")),
+        ("o_index", "/a1/_update_by_query", Err("indices:data/read/search")),
+        ("o_index", "/a1/_delete_by_query", Err("indices:data/write/delete/byquery")),
+        ("o_crud", "/a1/_update_by_query", Ok(1)),
+    ] {
+        let (s, v) = call_as(&os, "POST", uri, probe, basic(who)).await;
+        match want {
+            Ok(total) => assert_eq!((s, v.get("total").and_then(Value::as_i64)), (200, Some(total)), "{who} {uri}: {}", v.to_json()),
+            Err(action) => assert!(s == 403 && v.to_json().contains(&format!("no permissions for [{action}]")) && !v.to_json().contains("total"), "{who} {uri}: {s} {}", v.to_json()),
+        }
+    }
+}

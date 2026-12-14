@@ -1816,7 +1816,15 @@ Checked against Elasticsearch 9.5.5 (captures in
   index), then its source searched as the caller (wildcards narrowed to what it may read, its
   document and field level security applied, so only what it sees is copied) and each write
   authorized as a bulk item at the index it goes to (a script's `_index` and `ctx.op = 'delete'`
-  too); a remote source is read with its own credentials. An update reads the whole document
+  too); a remote source is read with its own credentials. A `_delete_by_query` and an
+  `_update_by_query` need their own action on the indices they name and, because their scan is
+  a search made as the caller, `indices:data/read/search` on each of them too: 403 naming the
+  search otherwise, as on Elasticsearch 9.5.5 and OpenSearch 3.9. So `index`, `delete` or `write`
+  without `read` runs neither (a caller who may write and not read would learn what an index
+  holds from `total`), and an API key needs the search on its own descriptors as well as its
+  owner's. A wildcard is resolved for the request's own action and then searched as named: one
+  index the caller writes and may not search refuses the request, unless `ignore_unavailable`
+  drops it. The scan applies the caller's document and field level security. An update reads the whole document
   and writes it back, so where the caller's document or field level security restricts the
   index, `_update` (an upsert too) answers 400 `security_exception` "Can't execute an update
   request if field or document level security is enabled" and a bulk update item fails the
