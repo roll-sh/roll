@@ -2099,6 +2099,12 @@ The twentieth review (of #2699-#2711) found, and this fixes:
   ⌘F in the bar is the browser's.
 - A token reader's middle click on Raw or a download saves it (the bare address needs the token).
 
+## A name's places from the keyboard and by touch (#SYMKEYS)
+
+- `r` on a name selected in a file (a double click, or shift and the arrows) opens where it's
+  defined and used, as ⌘/Ctrl-click does; the `?` sheet lists it.
+- On a touch screen, a name a long press selects gets a "Where it's used" button by it.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2108,8 +2114,8 @@ Ranked by what a person notices first. The top item is in progress.
    (`scripts/pr-reverts.mjs`) refuses deleting a file another pull request added in the last three
    days, #2708's.
 2. **The twentieth review's rest** (#2699-#2711), most harmful first:
-   - The symbol panel can't be opened from the keyboard or by touch, and answers only for the
-     default branch (a change's head or an old tag shows the default branch's places, saying so).
+   - The symbol panel answers only for the default branch (a change's head or an old tag shows the
+     default branch's places, saying so).
    - A change of over 5,000 commits on main's line flips from known to too far apart when anything
      else lands (the first-parent shortcut).
    - The name under the pointer is ASCII only (`naïve` looks up `na`), and read from one text node.
