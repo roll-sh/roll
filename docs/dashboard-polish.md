@@ -2103,7 +2103,11 @@ The twentieth review (of #2699-#2711) found, and this fixes:
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The twentieth review's rest** (#2699-#2711), most harmful first:
+1. **Delete `apps/dashboard/src/lib/release-since.ts` and its test** on or after 2026-12-17: unused
+   since #2719 (releases' `previous` comes from the API), kept until then because the land check
+   (`scripts/pr-reverts.mjs`) refuses deleting a file another pull request added in the last three
+   days, #2708's.
+2. **The twentieth review's rest** (#2699-#2711), most harmful first:
    - The symbol panel can't be opened from the keyboard or by touch, and answers only for the
      default branch (a change's head or an old tag shows the default branch's places, saying so).
    - A change of over 5,000 commits on main's line flips from known to too far apart when anything
@@ -2111,7 +2115,7 @@ Ranked by what a person notices first. The top item is in progress.
    - The name under the pointer is ASCII only (`naïve` looks up `na`), and read from one text node.
    - Compare can walk 200,000 changesets for any pair, uncached; the find paints nothing where the
      browser lacks the CSS Highlight API, saying nothing.
-2. **The nineteenth review's rest** (#2680-#2697), most harmful first:
+3. **The nineteenth review's rest** (#2680-#2697), most harmful first:
    - A file windowed past 2,000 lines can't be selected whole (⌘A copies what's drawn): Copy is
      the way, and says so nowhere.
    - "Unrelated" histories on a repo past 200,000 changesets read as too far apart, and a first
@@ -2121,14 +2125,14 @@ Ranked by what a person notices first. The top item is in progress.
      is a guess (22 px) rather than a measured row; a long file's server page holds its first 128
      lines only.
    - Renames with edits (under 100% similar) still read as a delete and an add.
-3. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
+4. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
    harmful first:
    - Blame's way back leads to a "binary" page when the older file was.
    - Compare: the list is first-parent only (a merge of 40 reads as one); the branches page has no ahead and behind (a
      walk per branch: wants a cached count).
-4. **The seventeenth review's rest**, most harmful first:
+5. **The seventeenth review's rest**, most harmful first:
    - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
-5. **The twelfth review's rest**, most harmful first:
+6. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
