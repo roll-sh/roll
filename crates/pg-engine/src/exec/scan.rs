@@ -636,10 +636,10 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
     let mut pending = false;
     let keyed = match (&s.access, &s.current_of) {
         (Access::Bitmap(q, _), None) => {
+            bitmap_at_init(&s.table, q, ctx)?;
             if let Some(node) = dense_bitmap_scan(s, q, raw_need, ctx)? {
                 return Ok(node);
             }
-            bitmap_at_init(&s.table, q, ctx)?;
             let stat = if super::pgstat::scan_counts(ctx) {
                 StatTarget::Fetched(s.table.oid)
             } else {
@@ -683,10 +683,14 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             emitted: 0,
             keys: Some(if pending {
                 Keys::Pending(Box::new(BitmapRun {
-                    // (Its node in the shared plan; open_node always has one.)
+                    // (Its node in the shared plan, which open_node always passes. A copy would key
+                    // EXPLAIN ANALYZE's counts per bitmap node at its own addresses, lost.)
                     src: match shared {
                         Some(src) => super::planref::PlanRef::Shared(src.clone()),
-                        None => super::planref::PlanRef::Own(Box::new(s.clone())),
+                        None => {
+                            debug_assert!(!ctx.instrumented(), "a bitmap scan under EXPLAIN ANALYZE without its shared plan");
+                            super::planref::PlanRef::Own(Box::new(s.clone()))
+                        }
                     },
                     above: raw_need.map(<[bool]>::to_vec),
                 }))
@@ -2334,6 +2338,9 @@ fn probe_keys(s: &ScanPlan, stages: &[Arc<super::pipe::Stage>], ctx: &ExecCtx) -
     Ok(Some(Arc::new(set.ready())))
 }
 
+/// Bitmap heap scans read as dense scans (`dense_bitmap_scan`), for tests.
+pub static DENSE_BITMAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A bitmap heap scan selecting many rows of a table too big to model, run as a
 /// sequential scan of the table checking the bitmap's conditions and the filter: the same
 /// rows in the same (heap) order, read in the table's order (and in parallel) rather than
@@ -2367,7 +2374,7 @@ fn dense_bitmap_scan(
         t: &Arc<Table>,
         q: &BitmapQual,
         ctx: &ExecCtx,
-        counted: &mut Vec<(u32, i64)>,
+        counted: &mut Vec<(u32, i64, bool)>,
         keys: &mut Option<Option<super::parscan::KeySet>>,
     ) -> Result<Option<(f64, crate::sql::expr::Expr)>> {
         use crate::sql::expr::Expr;
@@ -2448,7 +2455,8 @@ fn dense_bitmap_scan(
                         }
                     }
                 }
-                counted.push((index.oid, n));
+                // (Its scan counted as it begins, unless its plan's start counted it: `bitmap_at_init`.)
+                counted.push((index.oid, n, !counted_at_init(index, quals)));
                 Some((n as f64, Expr::And(quals.iter().map(|x| x.orig.clone()).collect())))
             }
             BitmapQual::And(list) | BitmapQual::Or(list) => {
@@ -2496,6 +2504,7 @@ fn dense_bitmap_scan(
     // (Rows the bitmap doesn't select are passed over by their keys before they're decoded,
     // by the workers' chunks: `KeyedFill`.)
     let keyset = keys.flatten().map(|k| Arc::new(k.ready()));
+    DENSE_BITMAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // (Counted as it begins, at its first read: `ScanNode::begin`.)
     let stat = if super::pgstat::scan_counts(ctx) {
         StatTarget::Dense(Box::new(DenseCounts { indexes: counted, table: s.table.oid, fetched: n.min(tuples) as i64 }))
@@ -2896,10 +2905,11 @@ enum StatTarget {
     Fetched(u32),
 }
 
-/// A dense bitmap scan's counts (`StatTarget::Dense`): per index scan its oid and the
-/// entries it returned, and the table's heap tuples fetched.
+/// A dense bitmap scan's counts (`StatTarget::Dense`): per index scan its oid, the entries it
+/// returned and whether its scan is counted here (not by its plan's start, `bitmap_at_init`),
+/// and the table's heap tuples fetched.
 struct DenseCounts {
-    indexes: Vec<(u32, i64)>,
+    indexes: Vec<(u32, i64, bool)>,
     table: u32,
     fetched: i64,
 }
@@ -3881,8 +3891,10 @@ impl ScanNode {
             if let StatTarget::Dense(_) = self.stat
                 && let StatTarget::Dense(c) = std::mem::replace(&mut self.stat, StatTarget::Off)
             {
-                for &(ix, rows) in &c.indexes {
-                    super::pgstat::count_index_scan(ctx, ix);
+                for &(ix, rows, scan) in &c.indexes {
+                    if scan {
+                        super::pgstat::count_index_scan(ctx, ix);
+                    }
                     super::pgstat::count_returned(ctx, ix, rows);
                     super::pgstat::count_blocks(ctx, ix, 1);
                 }
