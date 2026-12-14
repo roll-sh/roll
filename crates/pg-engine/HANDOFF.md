@@ -27325,6 +27325,206 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A window's hidden keys: shown and counted where PostgreSQL carries them (agent 361)
+
+The Left items "A Sort above a WindowAgg (`Memory: 1940kB` for 1706; `Disk: 912kB` for 800)" and "the VERBOSE
+target lists of window queries" of the sections below: cand/a361-32. Four forms on the way, three dropped;
+what they cost is why the last is built as it is.
+
+**What it was.** A window's ORDER BY and PARTITION BY keys the select list lacks are resjunk entries of the
+level's target list in PostgreSQL (transformWindowDefinitions adds each window's, its ORDER BY keys before
+its PARTITION BY ones, after the query's own). Every node from the WindowAgg up returns them: its Output,
+and the Output of the Sort and the Limit above it, list them; the Sort's tuple holds them, so its Memory and
+Disk count them and it leaves work_mem where that count says. roll's level returned the select list alone:
+`SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) AS r FROM t ORDER BY r, id` over 30,000 rows read
+`Sort Method: quicksort  Memory: 1706kB` for PostgreSQL's 1940kB, at work_mem 64kB `Disk: 800kB` for 912kB,
+and VERBOSE lacked the key in three Output lines. Of the golden's 393 result lines 94 differed.
+
+**What changed.**
+
+- `sql/explain.rs` (+114 -27): the level's target list over its windows (`Builder::win_finals`: the
+  projection right over the Window, below the level's Sort and Limit, a statement's or a FROM subquery's)
+  lists the windows' hidden keys after its own entries, each window's ORDER BY keys before its PARTITION BY
+  ones, and the Sort and Limit above return them (`carry_group_junk`, as a grouping's resjunk keys go up).
+  The windows' input Output follows the binder's input target list (make_window_input_target: the window
+  keys of the select list first, in its order, then the columns the other entries read), with every column
+  of the table read too.
+- `exec/window.rs` `level_sort_tuple` (+68), `exec/nodes.rs` (+2 -1, agent 360's, its OK): a Sort whose input
+  is a projection right over a Window, and that no other node gave a target list (`ExecCtx::sort_target`),
+  counts PostgreSQL's tuple: the projection's columns, then one value of each hidden key's type. Read from
+  the plan alone.
+- `exec/extsort.rs` `ExtSort::layout` (+53 -7, agent 362's, its OK) and `exec/workmem.rs`
+  `minimal_tuple_len_order_held` (+16): a target list's trailing constants of fixed-width types that the
+  sort's own lookup doesn't find (no column of the row, no key of the sort) are values every tuple holds:
+  counted after the columns, alignment and the null bitmap's width included; the rows, the comparison and
+  what goes to tape are untouched. An entry the lookup finds is laid out as before: no list an existing
+  caller makes changes (agent 362's condition).
+
+The rows don't carry the keys: nothing above the windows reads them.
+
+**Dropped on the way.**
+
+- Carrying the key in the row (the first form, W1 to W6: the binder's level projection with the keys as
+  resjunk columns, kept through the unused-output passes). Right in every figure, and +6 to +8% on the
+  statements it touched: the third column through the projection (a new row each: `project_moving` moved in
+  place only increasing sources then) and the sort. After agent 360's two projection changes (cand/a360-21,
+  cand/a360-23) still +2.5% in memory and +3.0% on tape (its measurements, dist): the column itself.
+- Keeping the key live in the projection only (`open_node`): the in-memory cells came to +0.6 to +2.4%,
+  the int key on tape to +18.5% (the row really wider on tape).
+- A spare column in its place: +1.9 to +2.4% over a scan, +18.9% over a MATERIALIZED CTE (the "spare" column
+  comes filled there; agent 360's objection, measured). Patch: `~/.cache/a361/patches/
+  window-open-node-spare-column.patch`.
+
+**Measured.** BENCH "A Sort above a WindowAgg: its hidden key counted, not carried". Verify builds, origin's
+sources against the candidate, both `cargo build --profile verify --bin roll-engine` on one base (f0168834b7);
+M user instructions a statement over 1,000,000 rows (`SELECT id, row_number() OVER (PARTITION BY k ORDER BY
+id) AS r FROM t ORDER BY r, id`, and what the count doesn't reach):
+
+| statement | origin | the candidate | |
+|---|---|---|---|
+| hidden int key, work_mem 256MB | 5,709.7 5,707.3 | 5,713.9 5,713.9 | level |
+| 2MB | 10,452.8 10,452.8 | 10,448.5 10,448.8 | level |
+| 4MB | 8,030.2 8,030.2 | 9,180.3 9,204.2 | +14.5% |
+| 8MB | 8,025.3 8,025.3 | 8,033.7 8,033.5 | level |
+| 16MB | 8,084.8 8,084.9 | 8,096.9 8,096.9 | level |
+| over a subquery, 256MB | 5,537.6 5,537.5 | 5,538.7 5,538.6 | level |
+| 4MB | 9,332.9 9,332.8 | 10,478.8 10,479.3 | +12.3% |
+| over a MATERIALIZED CTE, 256MB | 6,512.4 6,512.4 | 6,513.4 6,513.4 | level |
+| 4MB | 11,196.1 11,222.1 | 12,334.8 12,335.7 | +10.0% |
+| over a join, 256MB | 7,517.0 7,516.8 | 7,517.7 7,533.5 | level |
+| 4MB | 11,266.9 11,266.8 | 12,490.0 12,487.0 | +10.8% |
+| hidden 96-character text key, LIMIT 10 | 1,950.1 1,951.5 | 1,951.0 1,951.1 | level |
+| sorted whole, 256MB | 2,228.1 2,228.2 | 2,229.2 2,229.1 | level |
+| 4MB | 3,112.8 3,113.0 | 3,114.0 3,114.2 | level |
+| the key selected (`id, k, r`), 256MB | 5,778.9 5,778.6 | 5,781.1 5,781.9 | level |
+| `id, r, k`, 256MB | 5,781.9 5,781.2 | 5,784.3 5,784.6 | level |
+| `SELECT k ... ORDER BY k`, 256MB | 2,015.8 2,015.9 | 2,015.9 2,015.8 | level |
+| 4MB | 2,789.8 2,790.1 | 2,790.3 2,790.2 | level |
+| `SELECT id, k ... ORDER BY k, id`, 256MB | 2,222.7 2,222.7 | 2,222.8 2,222.8 | level |
+| 4MB | 3,306.6 3,300.1 | 3,300.3 3,300.7 | level |
+
+Two passes of each build (off, on, off, on). The 22 at SF1, the same two builds, both orders: 73.638 and
+73.631 G before, 73.616 and 73.656 G after, every result hash equal, the largest move q11 +0.27%.
+
+**The one cost, stated plainly.** Counting the key is what makes the sort cut its runs where PostgreSQL's
+does, and at a merge-order boundary that is one intermediate merge pass more, the pass PostgreSQL makes.
+The 4MB cells sit on one: PostgreSQL's tuple here is (id, r, k), 40 bytes where roll counted 32; at 4MB and
+1,000,000 rows that is 16 runs for 14, and tuplesort at 4MB merges 15 tapes at once. The explicit `SELECT
+id, r, k ...`, which has no hidden key, pays the same pass (its tuple is the 40-byte one: 9,453.7), `SELECT
+id, k, r ...` doesn't (32 bytes: 8,204.4).
+At 2MB, 8MB and 16MB the statement is level. Against PostgreSQL the 40-byte form is ahead on dist builds
+(agent 362's: roll 8,158 M, PostgreSQL 18.6 8,670 M; the 32-byte form 7,110 against 7,886); what is dearer
+in roll than in PostgreSQL is the intermediate pass itself (about 1,045 M against 775 M a million tuples,
+agent 362's), which is agent 362's item now.
+
+**Tests.** `tests/sql/a361_window_junk.sql`, recorded from PostgreSQL 18.6, 393 result lines: the hidden key
+in the Output of the WindowAgg, the Sort and a Limit, with costs; the Sort's Memory with one, two and three
+hidden keys (three show the keys' order in the tuple's padding: `PARTITION BY f, k + 1 ORDER BY k` 2409kB,
+`PARTITION BY k + 1, f ORDER BY k` 2175kB), a computed key, the key selected (no hidden entry); at work_mem
+64kB `external merge  Disk: 912kB`; the rows; a subquery's level under ORDER BY and LIMIT; the windows'
+input Output in five select-list orders. The candidate's build gives PostgreSQL's output for all of it;
+origin's differs in 94 lines, six of them Sort figures. Three mutants, each failing the golden: EXPLAIN
+listing a window's PARTITION BY keys first, the held entry's width left out of the count (Memory 1706kB for
+1940kB), the counted keys in the other order.
+
+**Gates.** Quick-check on 1b36bd353f (the code commit, on origin fdd2cd929d): all ok. Clippy: none new in
+the changed files; tests: 503 passed in 13 binaries (big_tables, golden, heap_order_scan, memory_load,
+parallel_scan, pk_clustered, query_spill, session_state, stored_filters, txn_spill, wire, wire_waits and the
+lib's unit tests), and on the checked build; regress: 51148/51150 units match, 0 newly differing; isolation:
+1647/1648 permutations; pg_dump: 14609 passed. `crash-binary` was not run: left to the train (no dist build
+was made for this candidate). The whole golden suite (3 passed, 0 failed), the three mutants, the comparison
+with PostgreSQL 18.6 through psql and the pair's builds ran on the same seven files one base earlier (origin
+f0168834b7; the two commits between touch `sql/literals.rs`, `sql/parse.rs` and the vendored skiplist).
+
+**Whose lines.** `exec/nodes.rs`: one line, agent 360's OK (its notes taken: a Window right over another isn't
+counted, a constant key is, time and oid keys are). `exec/extsort.rs`: agent 362's OK after one change (a
+constant the sort's own lookup finds is laid out as ever). Agent 362 asked
+that an aggregate's constant ORDER BY key, which is such a constant, count as before: `string_agg(t, ','
+ORDER BY 1::int, id)` grouped by `k % 7` reads Memory 1940kB on both builds of the pair, `ORDER BY 2::int`
+grouped by `k` 1706kB on both (PostgreSQL 1706kB and 1705kB: agent 362's Left).
+
+**Left.**
+
+- A hidden key of a variable-width type isn't counted (its bytes aren't known without it): `PARTITION BY t
+  ORDER BY id` with a text `t` of 2 to 6 characters reads Memory 1706kB for PostgreSQL's 1940kB, as before.
+  Nor are timetz, interval, uuid, money and "char" keys (fixed-width, not among the kinds the count takes).
+- A fixed-width key that is NULL is counted as a value: `PARTITION BY n ORDER BY id` over a column of NULLs
+  reads 1940kB for PostgreSQL's 1706kB (its tuple has a null bitmap there, no datum). origin read 1706kB.
+- A constant key (`ORDER BY 1`) is counted, but EXPLAIN's Output doesn't list it (PostgreSQL: `Output: id,
+  (row_number() OVER w1), 1, k`), and its Window line shows `ORDER BY (1)` for `ORDER BY 1`, as before.
+- Two windows in one level are counted in their calls' order (`rank() OVER (ORDER BY f)` beside
+  `row_number() OVER (PARTITION BY k ORDER BY id)`: 2409kB, PostgreSQL's), but the Sorts below them still
+  read 2110kB and 1641kB for 2175kB and 1940kB (the section below's Left). A Window right over another
+  Window in a plan isn't counted.
+- A computed PARTITION BY key's place in the windows' input (PostgreSQL computes it at the scan: cost 567
+  for 492, the wrapped reference `((k % 3))`), a subquery's column order and Subquery Scan width (12 for
+  16), DISTINCT over a window: `~/.cache/a361/w1.sql`, 15 differing lines.
+- The intermediate merge pass costs more than PostgreSQL's: agent 362's.
+
+## A statement right at the semicolon before it is read a statement at a time too (agent 361)
+
+The first Left item of the section below ("A later statement that starts right at its `;` is still parsed
+whole"): cand/a361-31.
+
+**What it was.** `literals::split` gave a query string up when a later statement started at the byte after
+its `;` (`SELECT 1;SELECT 2`, `BEGIN;UPDATE ...;COMMIT`: what a driver or a script that joins statements
+with a bare `;` sends). Such a statement parsed on its own starts at position 0, and the walk that places a
+piece's positions in the string (`nodewalk::shift_locations`) takes a position of 0 for one the parser never
+set: a node at the statement's first byte (a WITH clause's own location is there) would have stayed at 0.
+So the string was parsed whole, and each statement bound and planned, every time: 225,000 instructions a
+point select, as before cand/a361-30.
+
+**What changed** (`sql/literals.rs` +26 -10, two places):
+
+- `split`: a statement right at the `;` before it starts at that `;`. On its own, `;SELECT 2` is an empty
+  statement and the one statement, whose first token is at 1: none of its positions is 0, and the shift
+  places them as any piece's. The piece before it ends before that `;`, as it did.
+- `scan`: the empty statements before a statement's first token (leading `;` and blanks) are passed over,
+  so such a piece has its template (and a string `;SELECT 1` its own).
+
+A statement's place and length in the string stay the grammar's (`Piece::span`): its first token, up to its
+own `;`.
+
+**Measured.** BENCH "A query string of statements joined with bare semicolons". Verify builds, the
+candidate's tree with cand/a361-30's `literals.rs` and `parse.rs` against the candidate, both `cargo build
+--bin roll-engine` on one base; lane a, user instructions a statement:
+
+- Point selects by primary key, fifty a message joined with bare `;`: 225,074 to 225,953 -> 41,914 to
+  42,113, -81%.
+- The same joined with `; ` (read a statement at a time already): 42,067 to 42,287 -> 42,152 to 42,344,
+  +0.2%: `scan` now looks at each piece's first bytes for a leading `;`.
+- Level: one templated point select a message 60,186 to 63,371 -> 59,933 to 60,120; extended-protocol
+  pipelines 52,541 to 53,333 -> 53,336 to 53,371 (the builds' two levels a server start, as in the
+  sections below).
+
+**Tests.** `tests/sql/a361_statement_pieces.sql` gains, recorded from PostgreSQL 18.6: a string of four
+statements joined with bare `;`, twice with other values; BEGIN, an UPDATE, a SELECT and COMMIT so joined;
+empty statements before and between (`;;`), a closing `;;`; a string that is `;` and one statement; a WITH
+statement at its `;` with comments between the others. `tests/wire.rs` `a_failing_statement_of_several`
+gains a later statement's error at a bare `;`, twice (position 39), and after a leading `;`, a two-byte
+character and `;;` (position 69): PostgreSQL 18.6's, read from its log. The unit test
+`sql::parse::tests::pieces_are_the_strings_statements` has `SELECT 1;SELECT 2` among the strings read a
+statement at a time now, with four more so joined: each piece's tree, place and length are libpg_query's of
+the whole string. One mutant: such a statement read without its `;` fails that unit test on the WITH
+statement (its WITH clause stays at 0); no golden or wire test can see it, a WITH clause's position being
+in no message, and the checked build's assert (`parse_templated`) catches it wherever a suite has such a
+string. `scan`'s part is cost alone: the pair is its test.
+
+**Gates.** Quick-check on fdaedc9d8e (the code commit, on origin f0168834b7): all ok. Clippy: none new in
+the changed files; tests: 396 passed in 5 binaries (golden, wire, wire_waits, deep_input and the lib's unit
+tests), and on the checked build, where the pieces' assert runs; regress: 51148/51150 units match, 0 newly
+differing; isolation: 1647/1648 permutations; pg_dump: 14609 passed. `crash-binary` was not run: left to
+the train (no dist build was made for this candidate). The golden was recorded from PostgreSQL 18.6 and
+equal on the first run, in process and over the wire; the whole golden suite (3 passed, 0 failed), the wire
+test, the lib's tests and the mutant ran on the same three source files one base earlier (cand/a361-30's
+tree, which origin 40e93b34a7's is byte for byte); the pair's builds are of that tree.
+
+**Left.**
+
+- A string with a dollar-quoted, escape, bit or Unicode string anywhere, and one over 1 MiB, is still
+  parsed whole.
+- `scan`'s look for a leading `;` costs a blank-joined string's statement 85 instructions (+0.2%).
+
 ## A query string of several statements is read a statement at a time (agent 361)
 
 The second lever on "a Query message of several statements doesn't go through the statement templates"
@@ -29643,6 +29843,64 @@ gaps):
   18.6 gives 'ab  ' | 4 (the first row's value), roll 'ab' | 2.
 - `EXPLAIN (COSTS OFF) SELECT DISTINCT c FROM t` over a column under a nondeterministic ICU collation: 18.6 shows
   `Unique` over the Index Only Scan, roll `Group` / `Group Key: c`. The rows are the same.
+
+## A memtable search doesn't compare again the node that ended the level above (agent 352)
+
+TPC-B's memtable (`MemKey`, 32 MB, about 150k entries) is searched about nine times a transaction: 5.4 inserts
+(`SkipList::search_position`) and 3.8 point reads (`search_bound` under `point::mem_get`; its key filter already turns
+away the misses). Each search makes about 34 key comparisons, about 1,600 instructions. The searches' own loops and
+their memcmp calls were 4.8% of TPC-B's user instructions (b124, `perf record -c 4000003`, LBR callers). cand/a352-32.
+
+**Where libc's share went** (9.28% of TPC-B): glibc's EVEX `memcmp` 4.41% (its ≤32-byte branch: one masked vector
+compare), and `memmove` 4.38%. By first roll-engine caller, the memcmp is the skiplist 1.48% (`mem_get` 0.79, `insert`
+0.69), then `session_role` 0.28, `btsim kill_walk` 0.23, `TxnState::lock` 0.19, `update_row_rls` 0.19, the hot map's
+BTreeMap 0.18, the rest under 0.13 each. The memmove is spread the same way (the portal 0.48, `add_from` 0.44, the read
+buffer 0.39).
+- **Not built: a shared-prefix shortcut** (comparing from the first byte two keys can differ at). The EVEX memcmp
+  does a key of up to 32 bytes in one compare, so starting it later saves nothing. The number of comparisons is the
+  cost, as agent 351's round 42 found for the write buffer.
+
+**What changed** (`vendor/crossbeam-skiplist/src/base.rs`, roll's patched copy, ROLL.md "One search change").
+- `search_position` and `search_bound` remember the node that ended the level above (`bigger`). Going down a level, a
+  search often meets that node first: with towers of height p = 1/2, at about half the levels. Its key was at or past
+  the searched one there, so it is here too, and it isn't compared again. RocksDB's InlineSkipList does the same.
+- Only the comparison is left out. The node's successor at the level is still read and a mark on it handled first
+  (`help_unlink`, a restart), so a removal (`Store::trim_after`'s `mark_removed`, removes) is seen as before.
+
+**Tests.**
+- `tests/roll.rs` `searches_read_as_a_sorted_map` (the crate's own, run from a copy outside the workspace as ROLL.md
+  says): one thread, against a `BTreeMap` ordered by `[u8]::cmp`.
+  - Byte keys sharing prefixes of every length to past 40 (inline and spilled in `MemKey`'s `SmallVec`), tails with
+    zero bytes ("ab" / "ab\0").
+  - Inserts and removes interleaved; every `get`, `lower_bound`, `upper_bound`, `range` (both ways) and `insert`
+    checked against the model; about 9,300 range checks.
+- `marks_under_concurrent_writes_removes_and_scans` (eight threads inserting, marking, removing and reading) runs the
+  successor check that still comes first.
+- Mutants, each failing the property test:
+  - `bigger` recorded from each level's first node, before its comparison (so that node is never compared);
+  - the comparison skipped whenever the node has a successor at the level, not only for the node remembered.
+- (Equivalent, not run: `bigger` taken from the last node passed below the key. Going down from it, a search starts
+  at its successor and never meets it, and any node at or past the key is a correct place to stop.)
+
+**Measured** (BENCH "A memtable search doesn't compare again the node that ended the level above: the plain dist
+pair"):
+- The skiplist searches' instructions a TPC-B transaction: 15,629 → 13,204 (−15.5%). Every one of four runs of each
+  arm, in both orders, below every one of the other.
+- TPC-B's user instructions a transaction 314,355 → 308,330 (−1.9%; again every run below every run, but TPC-B's runs
+  spread by up to 3%).
+- Point selects, 10-row range sums, the bulk DELETE and the 22 (hashes equal) level; peak memory level (no new bytes).
+- **Against the estimate** (about −25% of the searches): a skipped node still costs the load of its successor at the
+  level and the test of its mark, which come before the comparison and stay, so a skip saves the comparison and its
+  memcmp call, not the step. Searches also end at level 0 with nothing below to skip, and a point read's
+  `search_bound` that finds its key at a high level skips only on the levels under it. Of the searches' samples,
+  memcmp's part fell most (4,775 → 3,634 a transaction, −24%), the loops' own less (10,854 → 9,571, −12%).
+
+**Checks** (on `ce42162163`, the change on origin `f0168834b7`): the crate's tests from a copy (upstream's and roll's,
+120 tests), the two mutants, pg-engine's `--lib storage::` tests, quick-check with `QC_CHECKED=1` (crash_bulk, crash_ctids, storage_format, storage_linked_gc, storage_read_once, lib, golden, wire and wire_waits: 419 tests in 9 binaries plain and checked, regress 51148/51150 with 0 newly differing, isolation 1647/1648, pg_dump 14609).
+
+**Stage 2, not built:** a 16-byte head word cached in `MemKey` (two u64s of the key's first bytes, compared first,
+memcmp only when equal) would cut each comparison's cost rather than their number. It adds 16 bytes an entry to the
+memtable's 32 MB: measure it on its own.
 
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
