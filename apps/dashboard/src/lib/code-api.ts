@@ -416,6 +416,9 @@ export interface Release {
   created_at: number;
   /** Null for a draft. */
   published_at: number | null;
+  /** On reads: the release before it as its notes take it (the nearest published one in its tag's
+   *  history), for "Changes since"; null without one. */
+  previous?: string | null;
 }
 
 /** A file uploaded to a release (GitHub's release assets). */
