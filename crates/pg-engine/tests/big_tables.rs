@@ -1958,7 +1958,9 @@ fn bitmap_scans_past_the_model_count_as_they_begin() {
 /// box scan does (its structure made by a first run, current for the next), a GiST index with
 /// no structure (a tsvector's) takes the general route, and neither reads every row as it began
 /// (`scan::every_row_checked`, for a structure changed between alone). The rows are the
-/// sequential scan's either way.
+/// sequential scan's either way. Never fetched (a hash join's outer side over an empty inner
+/// side), the box scan neither searches nor counts in pg_stat_user_indexes, as PostgreSQL's
+/// index scan begins at its first fetch.
 #[test]
 fn searched_scans_decide_as_the_search_does() {
     use pg_engine::exec::scan::{SEARCHED_EVERY_ROW, SEARCHED_SCANS};
@@ -1968,10 +1970,12 @@ fn searched_scans_decide_as_the_search_does() {
     run(
         &mut s,
         "CREATE TABLE gs (id int PRIMARY KEY, b box, d tsvector) WITH (autovacuum_enabled = off);
+         CREATE TABLE ge (id int PRIMARY KEY, k int);
          CREATE INDEX gs_b ON gs USING gist (b);
          CREATE INDEX gs_d ON gs USING gist (d);
          INSERT INTO gs SELECT i, box(point(i % 100, i / 100), point(i % 100 + 1, i / 100 + 1)), to_tsvector('simple', 'w' || (i % 300)) FROM generate_series(1, 5000) i;
-         ANALYZE gs",
+         ANALYZE gs;
+         ANALYZE ge",
     );
     // (Each query, whether it read through the structure.)
     let queries = [("SELECT count(*), sum(id) FROM gs WHERE b && box '((10,10),(20,20))'", true), ("SELECT count(*), sum(id) FROM gs WHERE d @@ 'w7'::tsquery", false)];
@@ -1986,4 +1990,15 @@ fn searched_scans_decide_as_the_search_does() {
         assert_eq!(SEARCHED_SCANS.load(Ordering::Relaxed) > scans, *searched, "{q}: read through its structure");
         assert_eq!(SEARCHED_EVERY_ROW.load(Ordering::Relaxed), every, "{q}: read every row as it began");
     }
+    // The box scan never fetched: no search, nothing counted.
+    let idx = |s: &mut Session| rows(s, "SELECT idx_scan FROM pg_stat_user_indexes WHERE indexrelname = 'gs_b'").concat();
+    let never = "SELECT count(*) FROM gs a JOIN ge e ON e.k = a.id WHERE a.b && box '((10,10),(20,20))'";
+    let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {never}")).join("\n");
+    assert!(plan.contains("Index Scan using gs_b"), "{plan}");
+    rows(&mut s, "SELECT pg_stat_force_next_flush()");
+    let (before, scans) = (idx(&mut s), SEARCHED_SCANS.load(Ordering::Relaxed));
+    assert_eq!(rows(&mut s, never), ["[Int8(0)]"]);
+    rows(&mut s, "SELECT pg_stat_force_next_flush()");
+    assert_eq!(idx(&mut s), before, "never fetched: counted");
+    assert_eq!(SEARCHED_SCANS.load(Ordering::Relaxed), scans, "never fetched: searched");
 }
