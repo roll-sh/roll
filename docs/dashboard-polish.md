@@ -2062,7 +2062,7 @@ A file windowed past 2,000 lines hid what wasn't drawn from the browser's find.
   after `v2.0.0` is since `v1.2.3`; a release candidate before its release), else the release made
   before, as it was.
 
-## Where a name is defined and used (#SYMBOLS)
+## Where a name is defined and used (#2711)
 
 The index had every repo's definitions and references (roll's reviewer reads them) and nothing
 showed them: following a function to where it's defined, or seeing who calls it, meant code search.
