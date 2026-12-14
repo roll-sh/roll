@@ -902,6 +902,14 @@ mod tests {
             ("PUT", "/_security/role/keyer", r#"{"cluster":["manage_own_api_key","monitor"],"indices":[{"names":["i"],"privileges":["read","create_doc"]}]}"#),
             ("PUT", "/_security/role/rawowner", r#"{"cluster":["manage_own_api_key","cluster:monitor/heal"],"indices":[{"names":["i"],"privileges":["indices:data/read/sear"]}]}"#),
             ("PUT", "/_security/role/ctpl", r#"{"cluster":["indices:admin/template/ge"]}"#),
+            ("PUT", "/_security/role/rupd", r#"{"indices":[{"names":["i"],"privileges":["indices:data/write/update"]}]}"#),
+            ("PUT", "/_security/role/rdel", r#"{"indices":[{"names":["i"],"privileges":["indices:data/write/delete"]}]}"#),
+            ("PUT", "/_security/role/rupdr", r#"{"indices":[{"names":["i"],"privileges":["indices:data/write/update","read"]}]}"#),
+            ("PUT", "/_security/role/rdelr", r#"{"indices":[{"names":["i"],"privileges":["indices:data/write/delete","read"]}]}"#),
+            ("PUT", "/_security/user/rupd", r#"{"password":"pw123456","roles":["rupd"]}"#),
+            ("PUT", "/_security/user/rdel", r#"{"password":"pw123456","roles":["rdel"]}"#),
+            ("PUT", "/_security/user/rupdr", r#"{"password":"pw123456","roles":["rupdr"]}"#),
+            ("PUT", "/_security/user/rdelr", r#"{"password":"pw123456","roles":["rdelr"]}"#),
             ("PUT", "/_security/role/mg", r#"{"cluster":["manage"]}"#),
             ("PUT", "/_security/role/ms", r#"{"cluster":["manage_security"]}"#),
             ("PUT", "/_security/role/mc", r#"{"cluster":["manage_connector"]}"#),
@@ -949,6 +957,22 @@ mod tests {
             let (s, b) = call(m, uri, body, who).await;
             assert_eq!(s, want, "{who} {m} {uri}: {b}");
         }
+        // A raw write action is a prefix of its by-query action and of nothing else a by-query
+        // needs: without the search it is refused on the search, and with `read` on the bulk its
+        // writes are (the named `index`, `delete` and `write` hold that one).
+        for (who, uri, action) in [
+            ("rupd", "/i/_update_by_query", "indices:data/read/search"),
+            ("rdel", "/i/_delete_by_query", "indices:data/read/search"),
+            ("rupdr", "/i/_update_by_query", "indices:data/write/bulk"),
+            ("rdelr", "/i/_delete_by_query", "indices:data/write/bulk"),
+            ("rupd", "/i/_delete_by_query", "indices:data/write/delete/byquery"),
+            ("rdel", "/i/_update_by_query", "indices:data/write/update/byquery"),
+        ] {
+            let (s, b) = call("POST", uri, r#"{"query":{"term":{"n":1}}}"#, who).await;
+            assert!(s == 403 && b.contains(&format!("action [{action}] is unauthorized for user [{who}] with effective roles [{who}]")) && !b.contains("\"total\""), "{who} {uri}: {s} {b}");
+        }
+        let (s, b) = call("GET", "/i/_doc/1", "", "").await;
+        assert!(s == 200 && b.contains(r#""_version":1,"#), "{b}");
         // `_has_privileges`: a raw name asked about is that prefix, held when all of it is.
         let has = async |who: &str, body: &str, kind: &str| {
             let (s, b) = call("POST", "/_security/user/_has_privileges", body, who).await;

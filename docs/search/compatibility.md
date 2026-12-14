@@ -1824,7 +1824,11 @@ Checked against Elasticsearch 9.5.5 (captures in
   holds from `total`), and an API key needs the search on its own descriptors as well as its
   owner's. A wildcard is resolved for the request's own action and then searched as named: one
   index the caller writes and may not search refuses the request, unless `ignore_unavailable`
-  drops it. The scan applies the caller's document and field level security. An update reads the whole document
+  drops it. The scan applies the caller's document and field level security. Once it finds
+  something to write, the run also needs `indices:data/write/bulk`, as the `_bulk` its writes
+  are does (by name on Elasticsearch, a cluster permission on OpenSearch): `index`, `delete`,
+  `write` and `all` hold it, and a raw `indices:data/write/update` or `…/delete` with `read` is
+  403 naming the bulk, as on both. An update reads the whole document
   and writes it back, so where the caller's document or field level security restricts the
   index, `_update` (an upsert too) answers 400 `security_exception` "Can't execute an update
   request if field or document level security is enabled" and a bulk update item fails the

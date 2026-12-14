@@ -1717,6 +1717,20 @@ fn refuse_updates(ctx: &Ctx, p: &Principal, items: &[WriteItem], out: &mut [Opti
     }
 }
 
+/// The bulk request a delete or update by query sends as its caller once its scan found
+/// something to write, authorized as `_bulk` itself is: on Elasticsearch by the action's name
+/// (some role grants `indices:data/write/bulk` on some index, as `index`, `delete`, `write` and
+/// `all` do and a raw `…/write/update` or `…/write/delete` doesn't), on OpenSearch as a cluster
+/// permission (`cluster_composite_ops`). A 403 naming the bulk otherwise, as both answer (9.5.5
+/// and 3.9, observed).
+pub fn authorize_bulk_request(ctx: &Ctx) -> EsResult<()> {
+    const BULK: &str = "indices:data/write/bulk";
+    let Some(p) = ctx.principal.get().filter(|p| !p.is_superuser()) else { return Ok(()) };
+    let eff = effective(&file_roles(ctx.cluster), &ctx.state(), p);
+    let allowed = if p.os().is_some() { eff.allows_cluster(BULK) } else { eff.allows_index_action(BULK) };
+    if allowed { Ok(()) } else { Err(denied(p, BULK, None)) }
+}
+
 /// Elasticsearch's checks of the writes of a request whose own action was authorized by name
 /// (`TransportBulkAction`, `AuthorizationService.authorizeBulkItems`), in its order:
 /// `indices:admin/auto_create` on an index a write creates; `indices:data/write/bulk[s]` on
