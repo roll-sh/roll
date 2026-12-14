@@ -1,0 +1,13 @@
+The roll secrets injector adds the local agent to pods that ask for it.
+
+1. Label the namespace:  kubectl label namespace <namespace> secrets.roll.sh/injection=enabled
+2. Make an identity for the pod's service account, with the audience {{ .Values.roll.audience | default .Values.roll.apiUrl }}:
+     roll secrets identities add web --issuer <the cluster's issuer> --audience {{ .Values.roll.audience | default .Values.roll.apiUrl }} \
+       --subject system:serviceaccount:<namespace>:<service account> --for-env production
+3. In the pod template: the label secrets.roll.sh/inject: "true", and the annotations
+     secrets.roll.sh/identity: idn_…
+     secrets.roll.sh/environment: production
+   and a runAsUser (the agent's token file is 0600: it runs as the app's user).
+
+The app reads http://127.0.0.1:2773 ($ROLL_AGENT_URL) with the header X-Roll-Token set to the
+contents of $ROLL_AGENT_TOKEN_FILE. A bad annotation is a denied pod naming it.

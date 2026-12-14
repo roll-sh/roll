@@ -460,6 +460,8 @@ export interface Tree {
   changeset: string;
   path: string;
   entries: TreeEntry[];
+  /** Why some entries have no last change: a folder of more than 200, or older than the scan. */
+  last_change_limit?: "entries" | "history" | null;
 }
 
 export interface Readme {
@@ -514,8 +516,17 @@ export interface Changeset extends ChangesetSummary {
 export interface Compare {
   base: string;
   head: string;
-  /** Where head left base: `files` are against it (null: no common history, base's tree). */
+  /** Where head left base: `files` are against it (null: base's tree, for `merge_base_missing`). */
   merge_base: string | null;
+  /** Why there's no merge base: no shared history, or too far apart for the walk to find it. */
+  merge_base_missing: "unrelated" | "too_far" | null;
+  /** Base's changesets head lacks: 0 when base is on head's line; null past the walk. */
+  behind: number | null;
+  /** More changesets than the answer lists (250). */
+  changesets_truncated: boolean;
+  /** Every file that differs; `files` holds the first 1,000. */
+  files_total: number;
+  files_truncated: boolean;
   changesets: ChangesetSummary[];
   files: FileDiff[];
 }
@@ -2135,6 +2146,8 @@ export function createCodeApi(
     tree: (repo: string, rev: string, path = "") => call<Tree>("GET", `${rp(repo)}/tree/${enc(rev)}/${filePath(path)}`),
     /** Raw file bytes; fetch it directly or link to it. */
     blobUrl: (repo: string, rev: string, path: string) => `${base}${rp(repo)}/blob/${enc(rev)}/${filePath(path)}`,
+    /** A compare's unified diffs as one text file (`?format=diff`). */
+    compareDiffUrl: (repo: string, from: string, to: string) => `${base}${rp(repo)}/compare/${enc(from)}...${enc(to)}?format=diff`,
     /** Raw file and the changeset it was read at (`X-Roll-Changeset`); null when missing. */
     blob: async (repo: string, rev: string, path: string) => {
       const res = await request("GET", `${rp(repo)}/blob/${enc(rev)}/${filePath(path)}`);

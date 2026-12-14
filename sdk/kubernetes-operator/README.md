@@ -122,4 +122,50 @@ a RollSecret with `spec.serviceAccountName` stops syncing until that service acc
    `create events`; Helm does that, or `deploy/operator.yaml`). With the old CRD the condition is
    dropped, and `status.error` and the event still say it.
 
-Tests: `go test ./...` (a fake Kubernetes API and a fake rolld).
+## The injector
+
+`operator inject` runs the same image as a mutating admission webhook: it adds roll secrets' local
+agent to each pod that asks for it, as a native sidecar, as Vault Agent Injector does. It holds no
+roll credential and never calls roll: the sidecar logs in as the pod's own service account through
+the identity the pod names. It needs Kubernetes 1.29 or later.
+
+```yaml
+metadata:
+  labels:
+    secrets.roll.sh/inject: "true"             # in a namespace labelled secrets.roll.sh/injection=enabled
+  annotations:
+    secrets.roll.sh/identity: idn_…            # subject system:serviceaccount:<namespace>:<service account>
+    secrets.roll.sh/environment: production
+spec:
+  securityContext: { runAsUser: 10001 }        # the agent runs as the app's user
+```
+
+The app gets `ROLL_AGENT_URL` and `ROLL_AGENT_TOKEN_FILE`; with `secrets.roll.sh/write: dotenv`
+(or `json`) also `ROLL_SECRETS_FILE`, the folder as a file the agent rewrites when it changes. A
+bad annotation is a denied pod whose message names it.
+
+```
+helm install roll-secrets-injector injector-chart -n roll-system --create-namespace \
+  --set roll.apiUrl=https://api.roll.example
+```
+
+Or `kubectl apply -f deploy/injector.yaml` after setting `ROLL_API_URL` and `ROLL_INJECTOR_IMAGE`
+in it. By default the injector makes its own CA at start and writes it into its own
+`MutatingWebhookConfiguration` (RBAC on that one object only), so it runs one replica; with
+`certManager.enabled=true` cert-manager owns the certificate and the injector needs no RBAC. Every
+annotation and rule: docs/secrets.md, "A Kubernetes injector".
+
+It's a mode of the operator rather than a module of its own because it shares the operator's
+Kubernetes client, image and release, and needs nothing from roll's Go client.
+
+## Images
+
+Each `cli-v*` release pushes `ghcr.io/roll-sh/roll-secrets-operator` (this directory's
+`Dockerfile`, built from `sdk/`: `docker build -f kubernetes-operator/Dockerfile .`) and the
+sidecar's `ghcr.io/roll-sh/roll` (the release's own `roll`), for linux/amd64 and linux/arm64,
+tagged with its version and `latest` (`.github/workflows/release-images.yml`). The charts default to
+their `appVersion`'s images.
+
+Tests: `go test ./...` (a fake Kubernetes API and a fake rolld; the injector's AdmissionReview
+fixtures are in `testdata/`, and `ROLL_FIXTURES=write go test -run TestInjector` rewrites the
+expected patch after a deliberate change).

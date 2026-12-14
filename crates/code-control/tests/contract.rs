@@ -383,6 +383,13 @@ async fn paths_are_capped() {
     assert_eq!(v["truncated"], false, "exactly the cap isn't truncated");
     let (s, _) = a.req("GET", "/v1/code/repos/acme/fits/paths/nope", None, None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+    // A folder too big to look up its entries' last changes says so, rather than leaving them blank.
+    let wide = (0..201).map(|i| (format!("w/f{i}.txt"), json!({ "content": "x" }))).collect::<serde_json::Map<_, _>>();
+    a.ok("POST", "/v1/code/repos/acme/fits/land", Some(json!({ "message": "wide", "files": wide }))).await;
+    let v = a.ok("GET", "/v1/code/repos/acme/fits/tree/main/w", None).await;
+    assert_eq!((v["entries"][0]["last_change"].clone(), v["last_change_limit"].clone()), (json!(null), json!("entries")));
+    let v = a.ok("GET", "/v1/code/repos/acme/fits/tree/main/d0", None).await;
+    assert_eq!(v["last_change_limit"], json!(null), "every entry found");
 }
 
 #[tokio::test]

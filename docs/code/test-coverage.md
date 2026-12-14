@@ -614,7 +614,7 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | Behaviour | Tests |
 | --- | --- |
 | rename: 301 with `{redirect}` and `Location`, the name can be reused (409 while a project's required previews rules hold the renamed repo), survives a restart | `api.rs::repos_rename_and_visibility`, `contract.rs::state_survives_a_restart` |
-| refs, tree (kinds, modes, sizes, `last_change`), blob (content types, CSP, `nosniff`, ETag, immutable caching by full id), paths (cap, `truncated`), log (cursor, path), changeset by id, prefix or git commit, compare (from the merge base, `merge_base`) | `api.rs::land_merge_and_conflict`, `contract.rs::writes_binary_content_deletes_and_blob_caching`, `contract.rs::paths_are_capped` |
+| refs, tree (kinds, modes, sizes, `last_change`), blob (content types, CSP, `nosniff`, ETag, immutable caching by full id), paths (cap, `truncated`), a folder too big for last changes (`last_change_limit`), log (cursor, path), changeset by id, prefix or git commit, compare (from the merge base, `merge_base`, `merge_base_missing`; two dots tree to tree) | `api.rs::land_merge_and_conflict`, `contract.rs::writes_binary_content_deletes_and_blob_caching`, `contract.rs::paths_are_capped` |
 | readme: rendering, sanitizing, relative links and images (markdown and raw HTML, `srcset`), README in a subdirectory | `api.rs::readme_is_rendered_and_sanitized`, `code-control/src/render.rs` tests |
 | `POST /changesets`, then land `{changeset}`; `content_b64`, `delete`, modes | `contract.rs::writes_binary_content_deletes_and_blob_caching` |
 | `POST /land`: fast-forward, rebase, server-side merge, 409 conflict body, `ref` | `api.rs::land_merge_and_conflict` |
@@ -1596,6 +1596,7 @@ otherwise. The module docs give the client retry policy and exactly what is asse
 | path index: floor for side-branch bases, reset on non-fast-forward moves | `lander.rs::side_branch_base_is_merged_not_overwritten`, `lander.rs::ref_compare_and_swap` |
 | refs CAS, resolve by ref, prefix and git commit, `NotFound` | `lander.rs::ref_compare_and_swap`, `store.rs::blobs_diffs_compare_and_ancestry` |
 | blobs (git ids, size, missing), `Edit::Blob`, diff, unified diff, compare, ancestry (all parents and first-parent only) | `store.rs::blobs_diffs_compare_and_ancestry` |
+| where two histories meet (`Store::meet`): a branch that merged main meets it at what it merged, either way round, an ancestor, no shared history, past the branch's own limit and past the visit limit | `store.rs::where_histories_meet` |
 | stats, `land_daily`, `land_rate`, `queue_depth`, global feed, concurrent refs | `store.rs::stats_feeds_and_concurrent_refs` |
 | LRU, paths, encodings | `code-store/src/{lru,path,model,git}.rs` tests |
 | 40,000 merges, 64 agents, with hot-file overlap | `throughput.rs::land_40k_merges` (release, `pnpm test:code --stress`) |
@@ -2080,6 +2081,7 @@ Every `roll-access/tests` file runs on SQLite, and again on Postgres 18 in `pnpm
 | offboarding a person (roll accounts' outbox, which runs access's sponsor and approval hooks, secrets', the gateway's): a hook that outlasts the claim runs once while another node runs the outbox, a hook that failed is retried alone once the claim lapses, and losing rights again runs every hook again | `roll-accounts/tests/flows.rs::an_offboarding_hook_that_outlasts_the_claim_runs_once`, `roll-accounts/tests/flows.rs::a_failed_offboarding_hook_is_retried_alone` |
 | a storage request runs in the account the gate decided it by: one reader for both (`roll_auth::account_named`, its table of header and query forms), so an empty `X-Roll-Account` beside `?account=`, a repeated or mixed one is a 400 before anything runs, and a default-account bucket token never reads, writes or lists another account's bucket of the same name | `rolld/tests/auth.rs::a_default_account_bucket_token_never_reaches_another_accounts_bucket`, `roll-auth/src/lib.rs::a_storage_account_is_named_once_or_refused` |
 | the deployment key reaches every product: wrapped by a key service, it seals an apps variable and an authenticator seed that open after a restart and after a rotation with the old key as `ROLL_SECRET_KEY_PREVIOUS`, apps makes no key of its own, and without the previous key the old variable no longer opens (docs/secrets.md, "Encryption", "Key rotation") | `rolld/tests/auth.rs::a_wrapped_deployment_key_reaches_apps_and_accounts_through_a_restart_and_a_rotation` |
+| a rotated deployment key: what roll-access sealed (audit sinks, MCP Events webhooks, the gateway's upstream credentials) sealed again with the new one; the checkup's `reseal` says `0` before the sweep and `"all"` only from a pass that began after a node still sealing with the old key stopped beating (a webhook's rotation there after the first pass is moved by the next); with the previous key gone every value opens; a person's own checkup has no `reseal` | `roll-access/tests/access.rs::a_rotated_key_reseals_what_access_keeps_under_the_new_key` |
 | measured by hand (ignored tests): the gate's latency, `tools/list`'s cost | `roll-access/tests/access.rs::gate_latency`, `roll-mcp/tests/mcp.rs::tools_list_cost` |
 
 ## Security regressions
@@ -2932,6 +2934,8 @@ Every provider URL goes to one mock; no test reaches a real provider.
   runs only in `release-cli.yml`'s `windows-check`, on pull requests that touch roll-cli.
 - **The CLI release workflow** (`.github/workflows/release-cli.yml`) runs only on a `cli-v*` tag;
   its builds are smoke-tested in the workflow itself (`roll --version`, `roll agent --help`), and
-  the install script is tested against a local release by `pnpm test:agents`.
+  the install script is tested against a local release by `pnpm test:agents`. Its last job,
+  `release-images.yml` (the container images), runs the `roll` image read-only as two users
+  before pushing anything.
 - **Share pages in a browser**: the replay is tested in jsdom (`share.test.tsx`) and the page and
   preview image over HTTP (`pnpm test:agents`); how it looks was checked by hand.

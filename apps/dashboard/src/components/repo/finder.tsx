@@ -125,6 +125,7 @@ const KEYS: [string[], string][] = [
   [["l"], "Go to a line, on a file (or path:12 in the finder)"],
   [["b"], "Blame, on a file"],
   [["w"], "Wrap long lines, on a file"],
+  [["↑", "↓"], "Move along a file's line numbers (shift selects)"],
   [["esc"], "Clear the selected lines"],
   [["?"], "These keys"],
 ];
@@ -164,7 +165,7 @@ export function RepoKeys({ repo, defaultRev, children }: { repo: string; default
         navigate({ href: rev === defaultRev ? `/${repo}/search` : `/${repo}/search?rev=${encodeURIComponent(rev)}` });
       } else if (e.key === "y" && permalink) {
         e.preventDefault();
-        navigate({ href: `${permalink}${window.location.search}${window.location.hash}`, replace: true, resetScroll: false });
+        navigate({ href: `${permalink}${window.location.search}${window.location.hash}`, replace: true, resetScroll: false, hashScrollIntoView: false });
       } else if (e.key === "?") {
         e.preventDefault();
         setHelp((h) => !h);
