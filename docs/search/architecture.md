@@ -692,7 +692,8 @@ key is set. Search keeps sealed values in two places, and each gets a pass that 
 
 - **The catalog.** Clusters' passwords, remotes' credentials, export targets' headers and alert
   rules' webhook secrets go through roll-keyring's shared sweep (`roll_keyring::reseal`). It takes
-  pages of 250 rows in one write each, and replaces each value only while it's still the one read.
+  pages of 250 rows in one write each, and replaces each value only while it's still the one read;
+  a pass that moved anything is confirmed by another, and only a pass that moves nothing counts.
   Each write leaves nothing of the values it replaced in the SQLite file (`write_erasing`). It
   keeps a cursor per current key in `search_reseal`. Every node may take a page. On a single node,
   values its own former key (`<home>/search/key`) sealed move onto the deployment's key the same
@@ -726,6 +727,20 @@ key is set. Search keeps sealed values in two places, and each gets a pass that 
       state's families are copy-on-write, so one the update didn't touch is the very allocation
       the published state holds, and is skipped. What it holds is the cluster's own reseal's to
       do, which goes over everything.
+    - **But for notification accounts' secure settings**, gone over in every update (a handful a
+      cluster). A secure setting's seal is bound to state outside its family: an SMTP credential
+      to the server its account names, which is a cluster setting (Watcher) or a notification
+      config (OpenSearch). An account pointed at another server when the cluster's reseal ran has
+      a credential no key opens, counted `unopened`. The update that points it back changes no
+      sealed family, and the credential opens again from then on: that update seals it with the
+      new key, where it would otherwise open with the previous key only until the cluster's next
+      load. The cluster's record keeps the `unopened` it counted until its next reseal.
+    - **A new place a value is sealed** goes in the one walk (`seal::each_sealed`), which the
+      cluster's reseal and every update share. In debug builds a state update that leaves a
+      sealed value in a family the walk doesn't go over is refused, naming the family, so the
+      test that stores one fails. `seal.rs`'s fixture (`one_of_everything_sealed`) gets a line
+      for it too: its test fails on a sealed value in the saved state that the walk doesn't
+      visit.
     - **Cost**, only while the previous key is set. Measured once (2026-12-14, a release build,
       an in-memory store, a 412 KB state with 30 indices, 200 API keys, 20 watches and 69 sealed
       values; `seal.rs::reseal_in_every_update_cost`, the fastest of three rounds of 200 updates,

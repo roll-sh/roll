@@ -290,7 +290,8 @@ impl Code {
         if let Some(n) = patch.get("name").and_then(Value::as_str) {
             a.name = app_name(n)?;
         }
-        if let Some(u) = patch.get("webhook_url").and_then(Value::as_str) {
+        let url = patch.get("webhook_url").and_then(Value::as_str);
+        if let Some(u) = url {
             a.webhook_url = Kept::seal(sealer, Field::Url, &a.id, check_url(u)?.as_str());
         }
         if let Some(e) = Self::app_events(patch.get("events"))? {
@@ -305,7 +306,7 @@ impl Code {
         if let Some(b) = Self::bool_field(patch.get("active"), "active")? {
             a.active = b;
         }
-        if !self.db.update_app(&a)? {
+        if !self.db.update_app(&a, url.is_some())? {
             return Err(Error::Conflict(format!("{} already has a review app called {}", o.name, a.name)));
         }
         self.audit_app(&a, caller, "review_app_update")?;

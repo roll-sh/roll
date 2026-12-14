@@ -4868,6 +4868,8 @@ async fn a_rotated_key_reseals_what_apps_keeps_so_the_previous_key_can_go() {
     drop(unmoved);
     rotated.backdate_reseal_heartbeats().unwrap();
     while rotated.reseal_page().unwrap() {}
+    assert!(!rotated.resealed().unwrap().all, "a pass that moved values is confirmed by one that moves none");
+    while rotated.reseal_page().unwrap() {}
     let r = rotated.resealed().unwrap();
     assert!(r.all && r.resealed >= 1 && r.unopened == 0, "{r:?}");
     // The previous key gone: all of it still opens.

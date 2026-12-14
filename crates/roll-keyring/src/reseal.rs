@@ -33,13 +33,31 @@
 //! as live for [`LIVE_MS`] (five of its minute beats) after its last heartbeat, and may have
 //! sealed until then: it beats once a minute, so it can write for up to a minute after its last
 //! word. "All" ([`Sweep::status`])
-//! needs a finished pass with every value opened that started after every node on another key
-//! stopped being live (its newest heartbeat plus the window). A finished pass that started
+//! needs a finished pass that resealed nothing ("A clean confirming pass" below), with every
+//! value opened, that started after every node on another key stopped being live (its newest heartbeat plus the window). A finished pass that started
 //! earlier waits ([`Sweep::page`] does nothing) while such a node is live, and once none is,
 //! begins again: after everything they sealed. Heartbeats a day old go in the same writes. This
 //! sees only nodes that write heartbeats: deploy a build that has them before rotating (and a node
 //! whose heartbeat fails for longer than the window while it still seals isn't seen either).
 //! Times are the database's clock.
+//!
+//! **A clean confirming pass.** A pass replaces each value only while it's still the one read, but
+//! a request that read a sealed value before the pass reached it, and writes those same bytes back
+//! after the pass passed it, puts the old key's ciphertext back where no pass looks again. So a
+//! pass that resealed anything (or that finished from a cursor that didn't count its own: one from
+//! before passes did) is followed by another, and "all" needs a finished pass that resealed nothing
+//! and opened everything ([`Sweep::status`]). The first pass after a rotation reseals what the old
+//! key sealed, so "all" then takes at least two passes, and a late writer gets past only by
+//! outliving the sweep's visits to its row in both. A pass that resealed nothing but left values
+//! no key opens stays finished, as before: going over them again changes nothing until a key that
+//! opens them is back.
+//!
+//! **Writing back what was read.** Anything that writes back sealed bytes it read earlier does it
+//! inside the same write as the read (a write closure: the pass's compare-and-swap then sees one or
+//! the other), writes a sealed column only when the caller set it, or passes the bytes through
+//! [`Resealer::fresh`] first: on a rotating node it gives them sealed with the current key, and it
+//! refuses bytes no key here opens rather than store them. A holder that keeps sealed bytes past a
+//! request (a cache, a cluster's state written back whole) does the last.
 
 use crate::{Reseal, Resealer};
 use code_sql::OptionalExtension as _;
@@ -115,7 +133,12 @@ struct Cursor {
     column: usize,
     /// The last row's keys done in it.
     after: Option<Vec<String>>,
+    /// Moved onto the key by every pass under it.
     resealed: u64,
+    /// Moved onto the key by this pass alone. None: a cursor from before passes counted their own
+    /// (or one that continued one), never clean.
+    #[serde(default)]
+    pass: Option<u64>,
     /// Values no key here opens: they stay as they are (and fail as they do now).
     unopened: u64,
     started_at: i64,
@@ -131,9 +154,10 @@ struct Cursor {
 pub struct Status {
     /// The current deployment key's id ([`Resealer::key_id`]).
     pub key: String,
-    /// A finished pass under it with every value opened: nothing needs another key.
+    /// A finished pass under it that resealed nothing and opened every value, begun after every
+    /// node on another key stopped being live: nothing needs another key.
     pub all: bool,
-    /// Moved onto it so far.
+    /// Moved onto it so far, by every pass under it.
     pub resealed: u64,
     /// Opened by no key this node has (a key dropped too soon).
     pub unopened: u64,
@@ -179,7 +203,7 @@ impl<R: Resealer> Sweep<'_, R> {
             // Begun once every node on another key had stopped (so none is live now either).
             Some(c) => {
                 let after = live_until.is_none_or(|l| c.started_at > l);
-                Status { all: c.finished_at.is_some() && c.unopened == 0 && after, key, resealed: c.resealed, unopened: c.unopened, finished_at: c.finished_at }
+                Status { all: c.finished_at.is_some() && c.unopened == 0 && c.pass == Some(0) && after, key, resealed: c.resealed, unopened: c.unopened, finished_at: c.finished_at }
             }
             None => Status { all: !self.sealer.rotating() && live_until.is_none_or(|l| now > l), key, resealed: 0, unopened: 0, finished_at: None },
         })
@@ -212,12 +236,12 @@ impl<R: Resealer> Sweep<'_, R> {
         let (key, opening) = (self.sealer.key_id(), self.sealer.opening_ids());
         let at = self.cursor_key(&key);
         let kept: Option<String> = c.query_row(&format!("SELECT value FROM {} WHERE key = ?", self.table), [at.as_str()], |r| r.get(0)).optional()?;
-        let fresh = || Cursor { key: key.clone(), started_at: now, opening: opening.clone(), ..Default::default() };
+        let fresh = || Cursor { key: key.clone(), started_at: now, opening: opening.clone(), pass: Some(0), ..Default::default() };
         let mut cur = kept.as_deref().and_then(|v| serde_json::from_str::<Cursor>(v).ok()).unwrap_or_else(fresh);
         if cur.finished_at.is_some() {
             let live_until = self.others_live_until(c, &key)?;
-            match again(cur.started_at, &cur.opening, cur.unopened, &opening, live_until, now) {
-                Some(had) => cur = Cursor { opening: had, ..fresh() },
+            match again(cur.started_at, &cur.opening, cur.pass, cur.unopened, &opening, live_until, now) {
+                Some(had) => cur = Cursor { opening: had, resealed: cur.resealed, ..fresh() },
                 None => return Ok(false),
             }
         }
@@ -242,7 +266,9 @@ impl<R: Resealer> Sweep<'_, R> {
                         args.push(v);
                     }
                     args.push(sealed);
-                    cur.resealed += c.execute(&sql, &args[..])? as u64;
+                    let n = c.execute(&sql, &args[..])? as u64;
+                    cur.resealed += n;
+                    cur.pass = cur.pass.map(|p| p + n);
                 }
             }
         }
@@ -280,10 +306,12 @@ impl<R: Resealer> Sweep<'_, R> {
 }
 
 /// What a finished pass under the current key does next (the sweep's, or one a product keeps
-/// beside it): the keys a new pass starts with, or `None` to stay finished. `started_at`, `had`
-/// and `unopened` are the finished pass's; `opening` this node's keys ([`Resealer::opening_ids`]);
-/// `live_until` [`Sweep::old_keys_live_until`]'s.
-pub fn again(started_at: i64, had: &[String], unopened: u64, opening: &[String], live_until: Option<i64>, now: i64) -> Option<Vec<String>> {
+/// beside it): the keys a new pass starts with, or `None` to stay finished. `started_at`, `had`,
+/// `resealed` (what the pass alone moved; none: not counted, never clean) and `unopened` are the
+/// finished pass's; `opening` this node's keys ([`Resealer::opening_ids`]); `live_until`
+/// [`Sweep::old_keys_live_until`]'s. Clean (nothing resealed, nothing unopened, begun after every
+/// node on another key stopped being live) is the only finished pass that counts as "all".
+pub fn again(started_at: i64, had: &[String], resealed: Option<u64>, unopened: u64, opening: &[String], live_until: Option<i64>, now: i64) -> Option<Vec<String>> {
     if let Some(until) = live_until.filter(|l| *l >= started_at) {
         // A node on another key may have sealed after the pass began, under the old key. Wait
         // while it may be live; then once more, after it stopped.
@@ -291,13 +319,17 @@ pub fn again(started_at: i64, had: &[String], unopened: u64, opening: &[String],
     }
     // Values no key opened, and a key here no pass had (put back, or this node's own former key
     // file): once more, counting every key the passes had.
-    let new: Vec<&String> = opening.iter().filter(|k| !had.contains(k)).collect();
-    if unopened == 0 || new.is_empty() {
+    let new: Vec<&String> = if unopened == 0 { Vec::new() } else { opening.iter().filter(|k| !had.contains(k)).collect() };
+    // It moved values: a request that read one before the pass and wrote it back after may have
+    // put the old key's bytes back. Once more, to confirm with a pass that moves nothing.
+    if new.is_empty() && resealed == Some(0) {
         return None;
     }
     let mut all = had.to_vec();
-    all.extend(new.into_iter().cloned());
-    all.sort();
+    if !new.is_empty() {
+        all.extend(new.into_iter().cloned());
+        all.sort();
+    }
     Some(all)
 }
 
@@ -441,4 +473,80 @@ fn page<W>(c: &code_sql::Conn<'_>, column: &Column<W>, after: Option<&[String]>)
     let rows = c.query(&sql, &args[..], |r| (0..n).map(|i| r.get::<_, String>(i)).collect::<code_sql::Result<Vec<_>>>())?;
     let full = more.unwrap_or(rows.len() as i64 == PAGE);
     Ok((rows, full))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DeploymentKeys, Ring};
+
+    /// A sealer whose values are `<key>:<plain>`.
+    struct Fake(Ring<String>);
+
+    impl Resealer for Fake {
+        type Which = ();
+        fn key_id(&self) -> String {
+            self.0.sealing().clone()
+        }
+        fn opening_ids(&self) -> Vec<String> {
+            self.0.iter().cloned().collect()
+        }
+        fn rotating(&self) -> bool {
+            self.0.rotating()
+        }
+        fn reseal(&self, _: (), _: &str, sealed: &str) -> Reseal {
+            self.0.reseal(|k| sealed.strip_prefix(k.as_str()).and_then(|r| r.strip_prefix(':')).map(str::to_string), |k, p| format!("{k}:{p}"))
+        }
+    }
+
+    const COLUMNS: &[Column<()>] = &[Column::new("kept", &["id"], "v", (), |v| v[0].clone())];
+    const PREV: &str = "fake-previous-key-0123456789abcde";
+    const CUR: &str = "fake-current-key-0123456789abcdef";
+
+    fn passes(db: &code_sql::Db, s: &Sweep<'_, Fake>) -> Status {
+        while db.write(|c| s.page(c, code_sql::now_ms())).unwrap() {}
+        db.read(|c| s.status(c)).unwrap()
+    }
+
+    #[test]
+    fn a_value_written_back_under_the_old_key_after_the_pass_is_caught_by_a_clean_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = code_sql::Db::open_sqlite(&dir.path().join("t.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 2048 }).unwrap();
+        db.write(|c| {
+            c.execute("CREATE TABLE kept (id TEXT PRIMARY KEY, v TEXT)", ())?;
+            c.execute("CREATE TABLE cursors (key TEXT PRIMARY KEY, value TEXT NOT NULL)", ())?;
+            for id in ["a", "b"] {
+                c.execute("INSERT INTO kept (id, v) VALUES (?, ?)", [id, format!("{PREV}:{id}").as_str()])?;
+            }
+            Ok::<_, code_sql::Error>(())
+        })
+        .unwrap();
+        let sealer = Fake(DeploymentKeys::new(zeroize::Zeroizing::new(CUR.into()), Some(zeroize::Zeroizing::new(PREV.into())), None).unwrap().ring(|k| Ok::<_, ()>(k.to_string())).unwrap());
+        let _beat = Heartbeat::start(db.clone(), "cursors", "test:reseal", &sealer);
+        let s = Sweep { sealer: &sealer, columns: COLUMNS, table: "cursors", prefix: "test:reseal" };
+        let v = |id: &str| db.read(|c| c.query_row("SELECT v FROM kept WHERE id = ?", [id], |r| r.get::<_, String>(0))).unwrap();
+
+        // A request reads `a` before the first pass reaches it, and writes it back after: the
+        // pass finished, but it moved values, so it isn't "all".
+        let read = v("a");
+        let first = passes(&db, &s);
+        assert_eq!((first.all, first.resealed, first.unopened), (false, 2, 0));
+        assert!(first.finished_at.is_some());
+        db.write(|c| c.execute("UPDATE kept SET v = ? WHERE id = 'a'", [read.as_str()])).unwrap();
+
+        // The confirming pass moves it again (still not clean); the one after moves nothing.
+        let second = passes(&db, &s);
+        assert_eq!((second.all, second.resealed), (false, 3));
+        assert_eq!(v("a"), format!("{CUR}:a"));
+        let third = passes(&db, &s);
+        assert_eq!((third.all, third.resealed), (true, 3));
+        assert_eq!(third.json()["resealed"], "all");
+
+        // A cursor from before passes counted their own reads as not yet clean, and makes another.
+        let at = format!("test:reseal:{CUR}");
+        let old = serde_json::json!({"key": CUR, "column": 1, "after": null, "resealed": 3, "unopened": 0, "started_at": 0, "finished_at": 1, "opening": [CUR, PREV]});
+        db.write(|c| c.execute("UPDATE cursors SET value = ? WHERE key = ?", [old.to_string().as_str(), at.as_str()])).unwrap();
+        assert!(!db.read(|c| s.status(c)).unwrap().all);
+        assert!(passes(&db, &s).all);
+    }
 }
