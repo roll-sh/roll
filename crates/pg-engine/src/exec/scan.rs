@@ -802,14 +802,14 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             kills: None,
             secondary: false,
             emitted: 0,
-            keys: Some(Keys::Pending(Box::new(Run::Searched(SearchedRun {
+            keys: Some(Keys::Pending(Box::new(Run::Searched(Box::new(SearchedRun {
                 src: match shared {
                     Some(src) => super::planref::PlanRef::Shared(src.clone()),
                     None => super::planref::PlanRef::Own(Box::new(s.clone())),
                 },
                 searched: sd,
                 prep: Some(prep),
-            })))),
+            }))))),
             ios: false,
             ios_entries: None,
             tid_order: false,
@@ -9460,7 +9460,8 @@ enum Run {
     /// A bitmap heap scan's bitmap index scans (BitmapHeapNext).
     Bitmap(BitmapRun),
     /// A GiST or SP-GiST index scan's search (`ScanNode::run_searched`): the rows found, counted.
-    Searched(SearchedRun),
+    /// (Boxed: its structure, conditions and prepared search are the largest of the three.)
+    Searched(Box<SearchedRun>),
     /// An index scan whose keys are made already, read as it goes (a GiST point_ops scan's,
     /// a KNN scan's): counted as it begins (gistgettuple's first call, spgrescan after
     /// IndexNext's index_beginscan), and SIRead-locked then where `lock` says, over those
