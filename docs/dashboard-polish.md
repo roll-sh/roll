@@ -2073,11 +2073,38 @@ showed them: following a function to where it's defined, or seeing who calls it,
 - ⌘/Ctrl-click a name in a file: a small panel by the click lists both, each a link to its line.
   The `?` sheet says so.
 
+## A file says who owns it (#OWNERS)
+
+- `GET …/codeowners/{*path}` answers who CODEOWNERS (at the default branch's head) says owns a path:
+  its last matching rule, as review rules read it; MCP's `file_owners` is the same, for agents
+  choosing reviewers.
+- A file's toolbar line says "Owned by @acme/core, agent:fixer" (GitHub's "Owned by"), the rule and
+  its line in the hover.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The nineteenth review's rest** (#2680-#2697), most harmful first:
+1. **The twentieth review's rest** (#2699-#2711), most harmful first:
+   - A release past the newest 100 links "Changes since" a newer release (the page reads the newest
+     100, not the ones before it); the list picks within its page of 10. The server should answer
+     the previous release, as release notes find it.
+   - Version tags: a monorepo's `web@2.0.0` compares with `api@1.9.9`; `rc.10` sorts before `rc.9`;
+     `+build` and four-part versions misparse.
+   - The symbol panel says nothing defines or uses names the index never stores (`id`, `new`,
+     `String`, under 3 characters, common words); it answers for the default branch whatever
+     revision is read, without saying so; it's on for prose and files the index has no language for.
+   - ⌘F on a long file takes Ctrl-F in inputs on macOS and ⌘⇧F, and never lets the browser's own
+     find through; Escape with the symbol panel open also clears the line selection.
+   - The symbol panel can't be opened from the keyboard or by touch, doesn't give focus back, stays
+     put on scroll and overflows a phone.
+   - A change of over 5,000 commits on main's line flips from known to too far apart when anything
+     else lands (the first-parent shortcut).
+   - `references` sorts every row for a name (no `(name, count)` index) under the repo index's one
+     connection; the merge-base cache clears whole at 4,096 rather than forgetting the oldest; a
+     symbol answer's head can be older than its lines.
+   - A token reader's ⌘-click or middle-click on Raw saves instead of opening.
+2. **The nineteenth review's rest** (#2680-#2697), most harmful first:
    - A file windowed past 2,000 lines can't be selected whole (⌘A copies what's drawn): Copy is
      the way, and says so nowhere.
    - "Unrelated" histories on a repo past 200,000 changesets read as too far apart, and a first
@@ -2087,16 +2114,14 @@ Ranked by what a person notices first. The top item is in progress.
      is a guess (22 px) rather than a measured row; a long file's server page holds its first 128
      lines only.
    - Renames with edits (under 100% similar) still read as a delete and an add.
-2. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
+3. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
    harmful first:
    - Blame's way back leads to a "binary" page when the older file was.
    - Compare: the list is first-parent only (a merge of 40 reads as one); the branches page has no ahead and behind (a
      walk per branch: wants a cached count).
-3. **The seventeenth review's rest**, most harmful first:
+4. **The seventeenth review's rest**, most harmful first:
    - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
-   - CODEOWNERS isn't shown on a file; a name's lookup is ⌘/Ctrl-click only (no keyboard way in),
-     and reads the default branch's index whatever revision the file is at.
-4. **The twelfth review's rest**, most harmful first:
+5. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
