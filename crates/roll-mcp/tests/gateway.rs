@@ -1924,9 +1924,10 @@ async fn an_upstream_that_needs_more_scope_waits_for_its_person_to_approve_more(
     assert!(refused["error"].as_str().unwrap().contains("(it asked for 5 more scopes)") && !refused["error"].as_str().unwrap().contains("postgres"), "{refused}");
     let hers = d.connection("usr_alice").await;
     assert_eq!((hers["state"].as_str(), hers["why"].as_str()), (Some("step_up"), Some("it asked for 5 more scopes")), "{hers}");
-    let called = d.tool(&alice, "work__create_issue").await;
+    // Through MCP, by tokens that read nothing yet (the flow guard would ask alice's).
+    let called = d.tool(&d.token_of("usr_alice").await, "work__create_issue").await;
     assert!(called["isError"] == true && called["structuredContent"]["wanted_scopes"]["upstream_text"] == ASKS && !called["content"].to_string().contains("postgres"), "{called}");
-    let locked = d.rpc(&alice, "/v1/mcp?lockdown=1", "tools/call", json!({ "name": "work__create_issue", "arguments": {} })).await;
+    let locked = d.rpc(&d.token_of("usr_alice").await, "/v1/mcp?lockdown=1", "tools/call", json!({ "name": "work__create_issue", "arguments": {} })).await;
     assert!(locked["structuredContent"]["wanted_scopes"]["upstream_text"] == roll_mcp::lockdown::WITHHELD_UPSTREAM && !locked.to_string().contains("postgres"), "{locked}");
 }
 
