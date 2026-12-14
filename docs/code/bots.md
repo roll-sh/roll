@@ -185,7 +185,7 @@ CREATE TABLE bot_memory (
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   edited_by  TEXT,                           -- last person to edit it, if any
-  untrusted  INTEGER NOT NULL DEFAULT 0,     -- 1 when a turn wrote it while it held untrusted text (§7.8)
+  untrusted  INTEGER NOT NULL DEFAULT 0,     -- 1 when a turn wrote it while it held untrusted text, or a token added it (§7.8)
   confirmed_by TEXT                          -- the admin who confirmed it, if any
 );
 
@@ -1783,7 +1783,7 @@ Owner admins read it at Bot → Audit and Settings → Bots → Audit.
 | Layer | Who writes | Where | Loads when |
 | --- | --- | --- | --- |
 | Instructions | people who manage the bot; every edit a revision | `bot_instructions` | every turn (the latest revision) |
-| Memory | the bot (`remember`, for its turn's repo); admins add (owner-wide too), edit, confirm and delete | `bot_memory` | every turn: the owner-wide entries, plus the subject's repo's entries; untrusted ones fenced |
+| Memory | the bot (`remember`, for its turn's repo); admins add (owner-wide too, in their session), edit, confirm and delete | `bot_memory` | every turn: the owner-wide entries, plus the subject's repo's entries; untrusted ones fenced |
 | Repo rules | the repo, on its default branch | `AGENTS.md`, `CLAUDE.md`, `.roll/bots/<handle>.md` at the default branch's head | every turn in that repo |
 
 Every memory entry shows its provenance:
@@ -1812,6 +1812,15 @@ own. So:
   under "your own notes", until an admin confirms it on the bot's Memory page. The `memory.add`
   audit row says which. Notes turns wrote before this are untrusted, and the owner-wide ones
   became their turn's repo's.
+- **Only a person in their session writes a trusted note** (decided 2026-12-14). An admin's token
+  (a scoped or OAuth grant, the operator's too, or an owner token) can be held by an agent that
+  just read an outsider's comment, so a note any token adds is `untrusted`, fenced in turns until
+  an admin confirms it as a turn's is, and is one repo's: `repo` is required (400 for `null`,
+  naming the confirm's `owner_wide` as the way to make it owner-wide). Only an admin's signed-in
+  session (or the operator's own token) adds a trusted or owner-wide note. rolld's gate asks
+  `admin` of a grant for a body with `repo: null`, `write` otherwise; the `memory.add` audit row
+  names the grant (`by: {grant, name}`) or the owner token (`by: {token}`). An agent's token
+  (`agent:<name>`) doesn't manage its owner and adds none.
 
 Each turn records what it loaded in `bot_turns.loaded`:
 
@@ -2435,7 +2444,7 @@ There's no tool for these routes, and each gets a line in `no-tool.txt` saying w
 | --- | --- | --- | --- |
 | §8.1 reads | agents | R | `owner` from the path |
 | bot create, edit, delete, avatar, instructions, memory edit/confirm/delete, access, audit, pause/resume, settings, seats | agents | ADMIN | `owner` |
-| memory add, sessions, messages, stop, report, estop on | agents | W | `owner` |
+| memory add (one repo's; owner-wide, `repo: null`, is ADMIN), sessions, messages, stop, report, estop on | agents | W | `owner` |
 | request answer, undo, `PUT bots/me` | agents | W, `session_only` (naming the inbox, the bot's page, the "You" tab) | `owner` |
 | the pool's reads; sign-ins, accounts (member fields) | agents | R / W | `owner` |
 | `POST/PATCH/DELETE …/bots/pool`, account admin fields | agents | ADMIN | `owner` |

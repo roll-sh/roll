@@ -2229,6 +2229,30 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   comments' references do (one pattern, `REF` in `lib/message-links.ts`).
 - History's rows link a title's `#N` to its change, the rest of the title to the changeset
   (GitHub's commit list).
+
+## A diff's gaps open twenty lines at a time (#2753)
+
+- Each hunk row has buttons in its number columns (GitHub's): twenty more unchanged lines below the
+  change above, twenty more above the change below, or the rest when twenty or fewer are left; the
+  first gap opens upward only, and the one after the last change downward (it has a row once the
+  file is read). The file is read once, on the first press (`expandSome` in `lib/diff.ts`: each
+  hunk row's gap is known from the patch alone, the last one from the file). A gap shown whole
+  loses its row; "Show all lines" still shows every gap at once.
+- What's shown is held by the diff with the file's text (`Expansion`), so find in the diff reads
+  the same rows.
+
+## A README's code blocks and alerts (#2755)
+
+- A README's (or a markdown file's) code blocks are highlighted by their fence's language, with
+  shiki's classes as a file's view, in the loader, and have a copy button (shown on hover or
+  focus, always on touch; `lib/readme-code.ts`). Only the blocks' text is read and written back,
+  escaped again, so the API's sanitizing holds.
+- GitHub's alerts (`> [!NOTE]`, TIP, IMPORTANT, WARNING, CAUTION) render as titled blocks
+  (comrak's `alerts`), warnings and cautions in danger, the rest in the accent. The sanitizer keeps
+  only roll's own classes (`markdown-alert*`, a code block's `language-*`): a README could set any
+  class before, and so take the page's own styles.
+- A repo with no README at its root shows `.github/`'s, else `docs/`'s, as GitHub does (the API's
+  `readme` and `/readme/{rev}` both).
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2240,9 +2264,7 @@ Ranked by what a person notices first. The top item is in progress.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
    - Blame's rows don't link a message's `#123` (history and the changeset's page do).
-   - A hunk expands all at once, not twenty lines at a time.
-   - README code blocks aren't highlighted or copyable; `> [!NOTE]` alerts and `:emoji:` print as
-     written; a README only in `.github/` or `docs/` isn't found.
+   - A README's `:emoji:` shortcodes print as written (comrak's shortcodes need a new crate).
    - No editing from the browser (edit, new file, upload, delete).
    - Commits can't be filtered (author, date, message), rows have no branch or tag marks.
    - A file's history doesn't follow renames, and stops at 20,000 changesets without saying so.
