@@ -3,18 +3,10 @@
  * `ModelListRow`, `ModelPickerSidebar`, and the effort column and footer of `ComposerModelEffort`
  * (`ComposerEffortColumn`, `OptionMenuRow`, `OptionSwitchRow`, `ComposerPickerFooter`'s speed).
  *
- * The trigger shows the provider's logo, the model, its reasoning level, a bolt when it runs fast
- * and its context window (T3's `describeComposerEffort`). The popup is 360px wide and as tall as
- * its tallest tab (T3's), up to a cap, then the list scrolls. A search runs across every provider
- * on top; under it a labelled sidebar (Favorites, Recent, then each provider by logo and name, the
- * shown one a quiet fill; one that isn't ready says why), with no sidebar for a lone provider; the
- * list (favourites first, older models folded, a star and a check on each row, ⌘1–⌘9 on the first
- * nine, the provider named where providers mix); what the shown provider needs (installing, logging
- * in, an update for newer models); and, only for a picked model that has options, one compact row
- * per option under it (a segmented control for a few short choices, a menu for more, a switch for
- * on/off). The user rejected T3's docked effort column (wave 9): it doubled the popup for two
- * levels. Every option is the daemon's description of it (`ModelInfo.options`), so a new provider or
- * option needs nothing here.
+ * Both composers have a fixed-width dropdown with provider marks, searchable models and a
+ * reasoning column. On phones the levels move below the list. Settings pickers use
+ * a labelled sidebar and compact option rows. Both use the same search, favourites, keyboard
+ * navigation and model options from the machine (`ModelInfo.options`).
  *
  * Keyboard as T3: type to search, arrows and Enter in the list, ⌘/Ctrl+1–9 to pick one of the
  * first nine, ← (empty search) or Shift+Tab to the providers, Tab to the options (↑ from the first
@@ -26,8 +18,8 @@
  * multi-model fan-out); the trigger then names the first two and how many more.
  */
 
-import { Check, ChevronDown, ChevronRight, Clock, PencilLine, ShieldCheck, ShieldOff, Star, Zap } from "lucide-react";
-import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { Check, ChevronDown, ChevronRight, Clock, Info, PencilLine, ShieldCheck, ShieldOff, Star, Zap } from "lucide-react";
+import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import type { ModelInfo, ModelOption, ModelOptions, OptionValue, ProviderInfo, RuntimeMode } from "@/lib/agents-api";
 import { modelKey, modelPrefs, searchModels, sortModels, useModelPrefs, type ModelKey, type PickerModel } from "@/lib/agents-models";
 import { acceptedOptions, effortValue, isFast, nextEffort, optionValue, otherOptions, reasoningOf, speedOf, traits, type BooleanOption, type SelectOption } from "@/lib/agents-model-options";
@@ -139,12 +131,13 @@ const isMac = () => typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(n
 const jumpLabel = (i: number) => (isMac() ? `⌘${i + 1}` : `Ctrl ${i + 1}`);
 
 const triggerClass =
-  "group/model-trigger inline-flex h-7 min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-2 text-[12px] font-medium text-fg outline-none transition-colors hover:bg-fg/[0.06] focus-visible:ring-2 focus-visible:ring-accent/60 data-popup-open:bg-fg/[0.06] disabled:cursor-not-allowed disabled:opacity-50";
+  "group/model-trigger inline-flex h-7 min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-2 text-[12px] font-medium text-fg outline-none transition-colors hover:bg-fg/[0.06] focus-visible:ring-2 focus-visible:ring-accent/60 data-popup-open:bg-fg/[0.08] disabled:cursor-not-allowed disabled:opacity-50";
 
-/** A list row and a sidebar row are 28px; the list has 4px of padding above and below. */
-const ROW = 28;
-/** The most the list grows to before it scrolls (T3's 346px popup, less its search row). */
-const LIST_MAX = 304;
+interface ComposerPicker {
+  anchor: RefObject<HTMLDivElement | null>;
+  phone?: boolean;
+  launcher?: { permissions: ReactNode; singleLine: boolean };
+}
 
 /**
  * The provider, model, effort and options of a thread, from the machine's providers. The owner
@@ -159,6 +152,7 @@ export function ModelPicker({
   disabled = false,
   shortcuts = false,
   multi,
+  composer,
   finalFocus,
   unset = "Choose model",
 }: {
@@ -167,16 +161,20 @@ export function ModelPicker({
   onChange: (next: ModelChoice) => void;
   side?: "top" | "bottom";
   disabled?: boolean;
-  /** ⌘/Ctrl+Shift+M opens it, ⌘/Ctrl+Shift+E steps the reasoning level: one picker on the page (the composer's). */
+  /** ⌘/Ctrl+Shift+M opens it, ⌘/Ctrl+Shift+E steps the reasoning level. */
   shortcuts?: boolean;
   /** Several models at once (a new thread's composer). */
   multi?: MultiPick;
+  /** Anchor the model palette to the entire prompt, above a reply and below New agent. */
+  composer?: ComposerPicker;
   /** Where focus goes when it closes (Base UI's; the trigger by default). */
   finalFocus?: FinalFocus;
   /** What it says with nothing chosen ("Machine's" for a default left to the next layer). */
   unset?: string;
 }) {
   const [open, setOpen] = useState(false);
+  const launcher = composer?.launcher;
+  const anchor = composer?.anchor;
   const info = providers.find((p) => p.id === value.provider);
   const current = resolveModel(info, value.model);
   const many = multi?.selected && multi.selected.length > 1 ? multi.selected : null;
@@ -188,7 +186,10 @@ export function ModelPicker({
   useEffect(() => {
     if (!shortcuts) return;
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || !e.shiftKey || e.altKey || latest.current.disabled) return;
+      if (e.defaultPrevented || !(e.metaKey || e.ctrlKey) || !e.shiftKey || e.altKey || latest.current.disabled) return;
+      // A pinned card and the side panel can both have a composer. Only the focused
+      // one (or its open, portalled picker) should ever reconfigure a thread.
+      if (anchor && !open && !(e.target instanceof Node && anchor.current?.contains(e.target))) return;
       const key = e.key.toLowerCase();
       if (key === "m") {
         e.preventDefault();
@@ -203,7 +204,7 @@ export function ModelPicker({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [shortcuts]);
+  }, [shortcuts, anchor, open]);
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -212,12 +213,13 @@ export function ModelPicker({
         render={
           <button
             type="button"
-            className={triggerClass}
+            className={cn(triggerClass, composer && !launcher && "ml-auto @max-[20rem]/composer:gap-1 @max-[20rem]/composer:px-1.5")}
+            data-launch-model-open={launcher && open ? "" : undefined}
             aria-label={many ? `Models: ${label}` : `Model: ${label}${t.detail ? ` · ${t.detail}` : ""}`}
             title={
               many
                 ? `One thread each: ${modelsLabel(many.slice(0, 1), providers)}${many.slice(1).map((c) => `, ${modelsLabel([c], providers)}`).join("")}`
-                : [info?.name, current?.name ?? label, t.detail, shortcuts ? `${isMac() ? "⌘⇧M" : "Ctrl+Shift+M"}` : null].filter(Boolean).join(" · ")
+                : [info?.name, current?.name ?? label, t.detail, shortcuts && (isMac() ? "⌘⇧M" : "Ctrl+Shift+M"), multi && "Shift-click to add a model"].filter(Boolean).join(" · ")
             }
           />
         }
@@ -226,15 +228,19 @@ export function ModelPicker({
           <span className="flex shrink-0 -space-x-1" aria-hidden>
             {[...new Set(many.map((c) => c.provider))].slice(0, 3).map((id) => {
               const p = providers.find((x) => x.id === id);
-              return p ? <ProviderLogo key={id} provider={p} className="size-3.5 rounded-full bg-panel" /> : null;
+              return p ? <ProviderLogo key={id} provider={p} colored className="size-4 rounded-full bg-panel" /> : null;
             })}
           </span>
         ) : (
-          info && <ProviderLogo provider={info} className="size-3.5" />
+          info && <ProviderLogo provider={info} colored={!!composer} className={composer ? "size-4" : "size-3.5"} />
         )}
-        <span className="max-w-48 min-w-0 truncate">{label}</span>
-        {!many && (t.effort || t.fast || t.context) && (
-          <span className="flex shrink-0 items-center gap-1 text-muted group-hover/model-trigger:text-fg group-data-popup-open/model-trigger:text-fg">
+        <span className={cn("max-w-48 min-w-0 truncate", launcher?.singleLine && (many || info) && "@max-[27rem]/composer:hidden")}>
+          {launcher && !launcher.singleLine && many ? `${many.length} models` : label}
+        </span>
+        {launcher?.singleLine && many && <span className="hidden @max-[27rem]/composer:inline">{many.length}</span>}
+        {!many && launcher && t.fast && <Zap aria-hidden className="size-3 shrink-0 fill-current text-accent" />}
+        {!many && !launcher && (t.effort || t.fast || t.context) && (
+          <span className={cn("flex shrink-0 items-center gap-1 text-muted group-hover/model-trigger:text-fg group-data-popup-open/model-trigger:text-fg", !t.fast && !t.context && "@max-[28rem]/composer:hidden")}>
             {/* Narrow: the model's name stays, its effort goes (it read "Medium" alone). */}
             {t.effort && <span className="max-w-24 truncate @max-[28rem]/composer:hidden">{t.effort}</span>}
             {t.fast && <Zap aria-hidden className="size-3 fill-current" />}
@@ -243,8 +249,23 @@ export function ModelPicker({
         )}
         <ChevronDown className="size-3 shrink-0 text-subtle" aria-hidden />
       </PopoverTrigger>
-      <PopoverPopup side={side} align="start" sideOffset={6} aria-label="Choose a model" className="overflow-hidden" finalFocus={finalFocus}>
-        {open && <PickerContent providers={providers} value={value} onChange={onChange} onClose={() => setOpen(false)} multi={multi} />}
+      <PopoverPopup
+        side={side}
+        align={composer?.phone ? "center" : composer ? "end" : "start"}
+        sideOffset={composer ? 8 : 6}
+        anchor={anchor}
+        // A phone keyboard can pan the visual viewport while the search field has focus.
+        positionMethod={composer?.phone && !launcher ? "fixed" : undefined}
+        // The launcher spans the window, including the area over the projects sidebar.
+        collisionBoundary={launcher && []}
+        collisionAvoidance={composer && (launcher || composer.phone
+          ? { side: launcher ? "none" : "shift", align: "shift", fallbackAxisSide: "none" }
+          : { fallbackAxisSide: "none" })}
+        aria-label="Choose a model"
+        className={cn("overflow-hidden", composer && "agent-picker w-[min(31rem,calc(100vw-3rem))]")}
+        finalFocus={finalFocus}
+      >
+        <PickerContent providers={providers} value={value} onChange={onChange} onClose={() => setOpen(false)} multi={multi} composer={composer} />
       </PopoverPopup>
     </Popover>
   );
@@ -256,12 +277,14 @@ function PickerContent({
   onChange,
   onClose,
   multi,
+  composer,
 }: {
   providers: readonly ProviderInfo[];
   value: ModelChoice;
   onChange: (next: ModelChoice) => void;
   onClose: () => void;
   multi?: MultiPick;
+  composer?: ComposerPicker;
 }) {
   // Shift held on the click or Enter that picks: add the model instead (T3's additive pick).
   const additive = useRef(false);
@@ -288,7 +311,8 @@ function PickerContent({
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set(active?.legacy && activeInfo ? [activeInfo.id] : []));
   const searching = query.trim().length > 0;
   const search = useRef<HTMLInputElement>(null);
-  const footer = useRef<HTMLDivElement>(null);
+  const picker = useRef<HTMLDivElement>(null);
+  const column = composer && !composer.phone ? reasoningOf(active) : undefined;
   const highlighted = useRef<string | null>(null);
 
   const tabs: Tab[] = [
@@ -318,24 +342,32 @@ function PickerContent({
     const older = olderOf(tab);
     if (older && typeof tab !== "string") legacyRow = { provider: tab.provider, count: older, open: expanded.has(tab.provider) };
   }
-  // The list keeps the height of its tallest tab, so switching providers never resizes the popup
-  // (T3's `tallestTabUnits`); past `LIST_MAX` it scrolls.
-  // The sidebar's rows are 1px apart, with a 9px divider after Favorites and Recent.
-  const tallest = Math.max(1, ...tabs.map((t) => rowsOf(t).length + (olderOf(t) ? 1 : 0)));
-  const lead = tabs.filter((t) => typeof t === "string").length;
-  const sidebarHeight = sidebar ? tabs.length * (ROW + 1) + (lead ? 9 : 0) + 8 : 0;
-  const bodyMin = Math.min(LIST_MAX, Math.max(tallest * ROW + 8, sidebarHeight));
+  // Keep the search in place between tabs. The palette includes its search in the middle
+  // column. Size to the tallest column, with independent scrolling when space is tight.
+  const longest = Math.max(1, ...tabs.map((t) => rowsOf(t).length + (olderOf(t) ? 1 : 0)));
+  const sidebarHeight = sidebar ? tabs.length * 29 + 8 + (tabs.some((t) => typeof t === "string") ? 9 : 0) : 0;
+  const bodyHeight = composer
+    ? Math.min(346, Math.max(168, sidebar ? tabs.length * 40 + 10 : 0, 62 + Math.max(longest, column?.choices.length ?? 0) * 34))
+    : Math.min(304, Math.max(longest * 28 + 8, sidebarHeight));
   // Rows say their provider wherever providers mix.
   const mixed = searching || typeof tab === "string";
+  // Favourites and recent models can use the mark alone unless the same name occurs twice.
+  const nameCounts = new Map<string, number>();
+  if (composer && mixed && !searching) {
+    for (const m of shown) nameCounts.set(m.name, (nameCounts.get(m.name) ?? 0) + 1);
+  }
   const pickable = (m: PickerModel) => !unavailable(providerOf(m.provider)!);
   const jumps = shown.filter(pickable).slice(0, 9).map((m) => m.key);
   const shownKeys = [...shown.map((m) => m.key), ...(legacyRow ? [legacyKey(legacyRow.provider)] : [])];
   const hasOptions = (active?.options.length ?? 0) > 0;
+  // Only repeat the selected model by its options if a search or another tab hid it.
+  const hiddenModel = active && activeKey && !shown.some((m) => m.key === activeKey) ? active.short_name ?? active.name : undefined;
 
   const focusOptions = () =>
     requestAnimationFrame(() => {
-      const row = footer.current?.querySelector<HTMLElement>("[data-option-row]");
-      if (row) rowControl(row)?.focus();
+      const selected = picker.current?.querySelector<HTMLButtonElement>("[data-effort][aria-pressed=true]");
+      const row = picker.current?.querySelector<HTMLElement>("[data-option-row]");
+      if (row) (selected ?? rowControl(row))?.focus();
     });
   const pick = (key: ModelKey, add = false) => {
     if (key.startsWith("legacy:")) {
@@ -430,9 +462,35 @@ function PickerContent({
   const setOption = (id: string, v: OptionValue) => onChange({ ...value, model: active?.id ?? value.model, options: { ...value.options, [id]: v } });
   const notice = tabProvider && !searching ? providerNotice(tabProvider) : null;
   const updates = (searching ? providers : tabProvider ? [tabProvider] : []).map((p) => updateNotice(p, searching ? query : "")).filter((n): n is string => !!n);
+  const searchField = (
+    <ComboboxSearchInput
+      ref={search}
+      autoFocus
+      inset={!!composer}
+      placeholder={composer ? "Search models…" : "Search models"}
+      aria-label="Search models"
+      value={query}
+      onChange={(e) => setQuery(e.target.value)}
+      onKeyDown={onSearchKey}
+    />
+  );
+  const many = multi?.selected && multi.selected.length > 1 ? multi.selected : null;
 
   return (
-    <div data-model-picker className="flex max-h-[min(var(--available-height),26rem)] w-[min(24rem,var(--available-width))] flex-col">
+    <div
+      ref={picker}
+      data-model-picker
+      className={cn(
+        "flex min-w-0 flex-col overflow-y-auto overscroll-contain",
+        // A phone palette can overlap the draft. Reserve the toolbar, footer and a small gap.
+        !composer
+          ? "max-h-[min(calc(var(--available-height)-2px),26rem)] w-[min(24rem,calc(var(--available-width)-2px))]"
+          : composer.phone && !composer.launcher
+            ? "max-h-[calc(var(--available-height)-5.5rem)] w-full"
+            : "max-h-[calc(var(--available-height)-2px)] w-full",
+      )}
+      onKeyDownCapture={(e) => moveBetweenRows(e, search.current)}
+    >
       <Combobox<string>
         inline
         open
@@ -452,24 +510,31 @@ function PickerContent({
           if (typeof k === "string") pick(k, add);
         }}
       >
-        <ComboboxSearchInput ref={search} autoFocus placeholder="Search models" aria-label="Search models" value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={onSearchKey} />
-        {/* As tall as the tallest tab whatever is shown, so a search or another tab never resizes it. */}
-        <div className="flex min-h-0 flex-1" style={{ minHeight: bodyMin }}>
-          {sidebar && !searching && (
+        {!composer && searchField}
+        <div className={cn("flex", composer ? "min-h-24" : "min-h-16")} style={{ height: bodyHeight }}>
+          {sidebar && (!searching || composer) && (
             <Sidebar
               tabs={tabs}
               tab={tab}
               providers={providers}
+              rail={!!composer}
+              searching={searching}
               onSelect={(t) => {
                 setTab(t);
+                setQuery("");
                 search.current?.focus();
               }}
               onFocusSearch={() => search.current?.focus()}
             />
           )}
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+            {composer && searchField}
             <ComboboxList
               aria-label="Models"
+              className={cn(
+                composer && "not-empty:space-y-0.5 not-empty:px-3 not-empty:py-[11px] [&>[role=option]]:min-h-8 [&>[role=option]]:text-[14px] [&>[role=option]]:tracking-[-0.01em]",
+                "pointer-coarse:[&>[role=option]]:min-h-10",
+              )}
               onPointerDownCapture={(e) => {
                 additive.current = e.shiftKey;
                 handled.current = false;
@@ -478,7 +543,7 @@ function PickerContent({
                 // Base UI doesn't pick the model already picked: with several picked, a click on
                 // it still toggles it (Shift) or makes it the one model.
                 const row = (e.target as HTMLElement).closest<HTMLElement>("[data-model-key]");
-                if (multi?.selected && multi.selected.length > 1 && row?.dataset.modelKey && row.dataset.modelKey === activeKey) {
+                if (many && row?.dataset.modelKey && row.dataset.modelKey === activeKey && !(e.target as HTMLElement).closest("button")) {
                   e.preventDefault();
                   additive.current = false;
                   handled.current = true;
@@ -504,9 +569,11 @@ function PickerContent({
                       info={byKey.get(m.key)!.info}
                       provider={p}
                       mixed={mixed}
+                      rail={!!composer}
+                      showProvider={mixed && (nameCounts.get(m.name) !== 1 || !!via)}
                       favorite={favorites.has(m.key)}
-                      selected={multi?.selected && multi.selected.length > 1 ? multi.selected.some((c) => modelKey(c.provider, c.model ?? "") === m.key) : m.key === activeKey}
-                      starOnHover={tab === "favorites" && !searching}
+                      selected={many ? many.some((c) => modelKey(c.provider, c.model ?? "") === m.key) : m.key === activeKey}
+                      starOnHover={!composer && tab === "favorites" && !searching}
                       jump={jump >= 0 ? jumpLabel(jump) : null}
                     />
                   </Fragment>
@@ -521,7 +588,7 @@ function PickerContent({
             </ComboboxList>
             <ComboboxEmpty className="py-4">{tab === "favorites" && !searching ? "No favorites yet" : notice ? null : "No models found"}</ComboboxEmpty>
             {(notice || updates.length > 0) && (
-              <div className="max-h-28 shrink-0 space-y-1.5 overflow-y-auto border-t border-line px-3 py-2 text-[11.5px] leading-snug text-muted" data-model-picker-notices>
+              <div className="max-h-[45%] shrink-0 space-y-1.5 overflow-y-auto border-t border-line px-3 py-2 text-[11.5px] leading-snug text-muted" data-model-picker-notices>
                 {notice && (
                   <p className={cn(notice.checking && "shimmer")}>
                     {notice.text}
@@ -529,40 +596,52 @@ function PickerContent({
                   </p>
                 )}
                 {updates.map((u) => (
-                  <p key={u}>{u}</p>
+                  <p key={u} className="flex gap-1.5"><Info aria-hidden className="mt-0.5 size-3.5 shrink-0" />{u}</p>
                 ))}
               </div>
             )}
           </div>
+          {active && column && (
+            <ReasoningColumn
+              option={column}
+              name={hiddenModel}
+              selected={effortValue(active, value.effort)}
+              onChange={setEffort}
+            />
+          )}
         </div>
       </Combobox>
-      {active && hasOptions && (
-        <div ref={footer} data-model-picker-options className="shrink-0 border-t border-line p-1" onKeyDownCapture={(e) => moveBetweenRows(e, search.current)}>
-          {/* Whose options these are, said only when the picked model isn't in sight (a search, another tab). */}
-          {activeKey && !shown.some((m) => m.key === activeKey) && (
+      {(composer?.launcher || (active && hasOptions)) && (
+        <div data-model-picker-options className={cn("shrink-0 overflow-y-auto border-t border-line", composer?.launcher ? "max-h-36" : "max-h-40 p-1.5 empty:hidden")}>
+          {hasOptions && !column && hiddenModel && (
             <p className="truncate px-2 pt-1 text-[11px] text-subtle">
-              {active.short_name ?? active.name}
+              {hiddenModel}
               {activeInfo && ` · ${activeInfo.name}`}
             </p>
           )}
-          <ModelOptionsRows model={active} value={value} onEffort={setEffort} onOption={setOption} />
+          <ModelOptionsRows model={active} value={value} onEffort={setEffort} onOption={setOption} column={!!column} permissions={composer?.launcher?.permissions} />
         </div>
       )}
       {multi && (
-        <p className="border-t border-line px-3 py-1.5 text-[11px] text-subtle max-sm:hidden [@media(hover:none)]:hidden" data-model-picker-multi>
-          {multi.selected && multi.selected.length > 1 ? `${multi.selected.length} models: one thread each, in its own worktree. ` : ""}
-          <kbd className="font-sans">⇧</kbd>-click or <kbd className="font-sans">⇧ Enter</kbd> to add a model
+        <p className={cn("border-t border-line px-3 py-1.5 text-[11.5px] text-muted", composer && !many && "sr-only")} data-model-picker-multi>
+          {many ? `${many.length} models: one thread each, in its own worktree. ` : ""}
+          <span className="max-sm:hidden [@media(hover:none)]:hidden"><kbd className="font-sans">⇧</kbd>-click or <kbd className="font-sans">⇧ Enter</kbd> to add a model</span>
         </p>
       )}
     </div>
   );
 }
 
-/**
- * The tabs (T3's `ModelPickerSidebar`), each labelled: Favorites, Recent, then every provider by
- * its logo and name. The shown one is a quiet fill, as a selected row anywhere on the surface.
- */
-function Sidebar({ tabs, tab, providers, onSelect, onFocusSearch }: { tabs: Tab[]; tab: Tab; providers: readonly ProviderInfo[]; onSelect: (t: Tab) => void; onFocusSearch: () => void }) {
+/** Favorites, Recent, then every provider. The composers show just the marks. */
+function Sidebar({ tabs, tab, providers, rail, searching, onSelect, onFocusSearch }: {
+  tabs: Tab[];
+  tab: Tab;
+  providers: readonly ProviderInfo[];
+  rail: boolean;
+  searching: boolean;
+  onSelect: (t: Tab) => void;
+  onFocusSearch: () => void;
+}) {
   const box = useRef<HTMLDivElement>(null);
   const lead = tabs.filter((t) => typeof t === "string").length;
   const move = (e: KeyboardEvent, by: number) => {
@@ -575,16 +654,19 @@ function Sidebar({ tabs, tab, providers, onSelect, onFocusSearch }: { tabs: Tab[
       key={typeof t === "string" ? t : t.provider}
       type="button"
       onClick={() => onSelect(t)}
-      aria-pressed={sameTab(t, tab)}
+      aria-pressed={!searching && sameTab(t, tab)}
       aria-label={extra?.hint ? `${label}: ${extra.hint}` : label}
       title={extra?.hint ? `${label}: ${extra.hint}` : label}
       className={cn(
-        "flex h-7 w-full shrink-0 cursor-pointer items-center gap-2 rounded-sm px-2 text-left text-[12.5px] text-muted outline-none transition-colors hover:bg-fg/[0.05] hover:text-fg focus-visible:bg-fg/[0.08] focus-visible:text-fg aria-pressed:bg-fg/[0.07] aria-pressed:text-fg [&_svg]:shrink-0",
-        extra?.dim && "text-subtle",
+        "relative flex w-full shrink-0 cursor-pointer items-center rounded-md outline-none transition-colors hover:bg-fg/[0.06] hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/60 pointer-coarse:h-10 [&_svg]:shrink-0",
+        rail
+          ? "h-10 justify-center text-fg aria-pressed:after:absolute aria-pressed:after:end-0 aria-pressed:after:h-5 aria-pressed:after:w-[3px] aria-pressed:after:rounded-full aria-pressed:after:bg-accent"
+          : "h-7 gap-2 px-2 text-left text-[12.5px] text-soft aria-pressed:bg-fg/[0.08] aria-pressed:font-medium aria-pressed:text-fg",
+        extra?.dim && "opacity-55",
       )}
     >
       {icon}
-      <span className="min-w-0 flex-1 truncate">{label}</span>
+      {!rail && <span className="min-w-0 flex-1 truncate">{label}</span>}
     </button>
   );
   // T3's sidebar tooltip: "Name: Unavailable. <why>".
@@ -604,7 +686,10 @@ function Sidebar({ tabs, tab, providers, onSelect, onFocusSearch }: { tabs: Tab[
       role="toolbar"
       aria-orientation="vertical"
       aria-label="Providers"
-      className="flex w-40 shrink-0 flex-col gap-px overflow-y-auto overscroll-contain border-e border-line p-1 [scrollbar-width:none]"
+      className={cn(
+        "flex shrink-0 flex-col overflow-y-auto overscroll-contain border-e border-line",
+        rail ? "w-[45px] px-1 py-0.5 [scrollbar-width:none]" : "w-40 gap-px p-1 [scrollbar-width:none]",
+      )}
       onKeyDown={(e) => {
         if (e.altKey || e.ctrlKey || e.metaKey) return;
         if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -616,10 +701,10 @@ function Sidebar({ tabs, tab, providers, onSelect, onFocusSearch }: { tabs: Tab[
         }
       }}
     >
-      {tabs.includes("favorites") && button("favorites", "Favorites", <Star className="size-3.5" />)}
-      {tabs.includes("recent") && button("recent", "Recent", <Clock className="size-3.5" />)}
-      {lead > 0 && <div className="mx-2 my-1 h-px shrink-0 bg-line" aria-hidden />}
-      {providers.map((p) => button({ provider: p.id }, p.name, <ProviderLogo provider={p} className="size-3.5" />, status(p)))}
+      {tabs.includes("favorites") && button("favorites", "Favorites", <Star className={rail ? "size-5 fill-current" : "size-3.5"} />)}
+      {tabs.includes("recent") && button("recent", "Recent", <Clock className={rail ? "size-5" : "size-3.5"} />)}
+      {lead > 0 && <div className={cn("h-px shrink-0 bg-line", rail ? "my-0.5" : "mx-2 my-1")} aria-hidden />}
+      {providers.map((p) => button({ provider: p.id }, p.name, <ProviderLogo provider={p} colored={rail} className={rail ? "size-5" : "size-3.5"} />, status(p)))}
     </div>
   );
 }
@@ -629,6 +714,8 @@ function ModelRow({
   info,
   provider,
   mixed,
+  rail,
+  showProvider,
   favorite,
   selected,
   starOnHover,
@@ -639,6 +726,8 @@ function ModelRow({
   provider: ProviderInfo;
   /** Providers mix here (Favorites, Recent, a search): the row names its own. */
   mixed: boolean;
+  rail: boolean;
+  showProvider: boolean;
   favorite: boolean;
   selected: boolean;
   starOnHover: boolean;
@@ -652,16 +741,19 @@ function ModelRow({
       value={model.key}
       disabled={!!why}
       data-model-key={model.key}
-      className="group relative w-full min-w-0 data-disabled:cursor-not-allowed data-disabled:opacity-60"
+      className={cn("group relative w-full min-w-0 data-disabled:cursor-not-allowed data-disabled:opacity-60", rail && selected && "bg-fg/[0.08]")}
       aria-selected={selected}
       title={why ? `${provider.name}: ${why}` : limit === "Limit reached" ? (usageSummary(provider, Date.now()) ?? undefined) : undefined}
     >
-      {mixed && <ProviderLogo provider={provider} className="size-3.5 text-muted" />}
-      <span className="flex min-w-0 flex-1 items-center gap-1.5">
+      {mixed && <span className="shrink-0 text-muted"><ProviderLogo provider={provider} colored={rail} className={rail ? "size-4" : "size-3.5"} /></span>}
+      <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5">
         {/* The name keeps its room; a "via" tag gives way first. */}
-        <span className="min-w-0 max-w-full shrink-0 truncate leading-snug" title={model.name}>
-          {model.name}
-          <span className="sr-only">, {model.providerName}</span>
+        <span className="flex min-w-0 max-w-full items-center gap-2 leading-snug">
+          <span className="truncate" title={model.name}>
+            {model.name}
+            <span className="sr-only">, {model.providerName}</span>
+          </span>
+          {rail && selected && <Check className="size-3.5 text-muted" aria-hidden />}
         </span>
         {/* T3's "New" chip, after the name and before what limits it. */}
         {info.badge === "new" && (
@@ -670,22 +762,21 @@ function ModelRow({
           </span>
         )}
         {info.custom && <span className="shrink-0 rounded border border-line-2 px-1 text-[10px] leading-4 text-subtle">Custom</span>}
-        {!mixed && info.images === false && <span className="shrink-0 text-[11px] text-subtle">Text only</span>}
+        {!showProvider && info.images === false && <span className="shrink-0 text-[11px] text-subtle">Text only</span>}
         {/* One line of where it comes from: the provider, what it can't take, then the endpoint that lists it. */}
-        {mixed && (
-          <span aria-hidden className="min-w-0 shrink truncate text-[11px] text-subtle" title={info.via ? `${provider.name}, listed by the endpoint ${info.via}` : undefined}>
+        {showProvider && (
+          <span aria-hidden className="w-full truncate text-[11px] leading-snug font-normal text-muted" title={info.via ? `${provider.name}, listed by the endpoint ${info.via}` : undefined}>
             {[provider.name, info.images === false ? "Text only" : null, info.via ? `via ${info.via}` : null].filter(Boolean).join(" · ")}
           </span>
         )}
       </span>
       {limit && <span className="shrink-0 text-[11px] text-subtle">{limit}</span>}
-      <span className="flex shrink-0 items-center gap-1.5">
-        {jump && !limit && !selected && <kbd className="font-mono text-[10px] text-subtle opacity-0 group-hover:opacity-100 group-data-highlighted:opacity-100 max-sm:hidden [@media(hover:none)]:hidden">{jump}</kbd>}
+      <span className="flex shrink-0 items-center gap-2">
         <button
           type="button"
           aria-label={label}
           title={label}
-          className="grid size-4 place-items-center rounded text-subtle outline-none hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/60"
+          className="grid size-5 place-items-center rounded text-muted outline-none hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/60 pointer-coarse:size-7"
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => {
             e.stopPropagation();
@@ -696,13 +787,18 @@ function ModelRow({
         >
           <Star
             className={cn(
-              "size-3",
-              favorite && "fill-current text-fg",
+              "size-3.5",
+              favorite && (rail ? "fill-current text-(--star)" : "fill-current text-fg"),
               (!favorite || starOnHover) && "opacity-0 group-hover:opacity-100 group-data-highlighted:opacity-100 in-focus-visible:opacity-100 [@media(hover:none)]:opacity-100",
             )}
           />
         </button>
-        <Check className={cn("size-3.5", !selected && "invisible")} aria-hidden />
+        {jump && !limit && (rail || !selected) && (
+          <kbd aria-hidden className={cn("max-sm:hidden [@media(hover:none)]:hidden", rail ? "rounded bg-fg/[0.07] px-1 font-sans text-[12px] leading-5 text-muted" : "font-mono text-[10px] text-subtle opacity-0 group-hover:opacity-100 group-data-highlighted:opacity-100")}>
+            {jump}
+          </kbd>
+        )}
+        {!rail && <Check className={cn("size-3.5", !selected && "invisible")} aria-hidden />}
       </span>
     </ComboboxItem>
   );
@@ -728,35 +824,96 @@ function moveBetweenRows(e: KeyboardEvent<HTMLElement>, search: HTMLInputElement
 /** Where focus goes in an option's row: the picked segment, else its control. */
 const rowControl = (row: HTMLElement) => row.querySelector<HTMLElement>("button[data-pressed]") ?? row.querySelector<HTMLElement>("button, [role=switch]");
 
+function ReasoningColumn({ option, name, selected, onChange }: {
+  option: SelectOption;
+  name?: string;
+  selected: string | undefined;
+  onChange: (choice: string) => void;
+}) {
+  return (
+    <div role="group" aria-label={option.label} className="flex w-[35%] shrink-0 flex-col border-s border-line px-3 text-[14px] tracking-[-0.01em]">
+      <div className="flex h-[42px] shrink-0 flex-col justify-center border-b border-line leading-tight text-muted" title={option.description}>
+        <span className="truncate">{option.label}</span>
+        {name && <span className="truncate text-[11px] text-subtle" title={name}>{name}</span>}
+      </div>
+      <div className="min-h-0 overflow-y-auto overscroll-contain py-2.5">
+        {option.choices.map((choice) => (
+          <div key={choice.id} data-option-row>
+            <button
+              type="button"
+              data-effort
+              aria-label={choice.label}
+              aria-pressed={choice.id === selected}
+              title={choice.description}
+              onClick={() => onChange(choice.id)}
+              className="flex h-[34px] w-full cursor-pointer items-center justify-between gap-1 rounded px-1 text-left outline-none hover:bg-fg/[0.06] focus-visible:bg-fg/[0.08] focus-visible:ring-1 focus-visible:ring-accent/70 focus-visible:ring-inset"
+            >
+              <span className="truncate">{choice.label}</span>
+              {choice.id === selected ? <Check aria-hidden className="size-3.5 shrink-0" /> : choice.id === option.default && <span className="text-[12px] text-subtle">Default</span>}
+            </button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 /** Labels short enough to sit side by side in a row (Low · High, Standard · Fast); more takes a menu. */
 const fitsSegmented = (labels: string[]) => labels.length <= 4 && labels.join("").length <= 22;
 
-/**
- * The picked model's options, one compact row each, only what it declares (`ModelInfo.options`):
- * its reasoning levels, its speed, then the rest. A few short choices are a segmented control; more
- * open a menu (T3's `OptionMenuRow`); on or off is a switch.
- */
-function ModelOptionsRows({ model, value, onEffort, onOption }: { model: ModelInfo; value: ModelChoice; onEffort: (effort: string) => void; onOption: (id: string, v: OptionValue) => void }) {
+/** The launcher pairs short speed controls with permissions. Other options get a row each. */
+function ModelOptionsRows({ model, value, onEffort, onOption, column, permissions }: {
+  model: ModelInfo | undefined;
+  value: ModelChoice;
+  onEffort: (effort: string) => void;
+  onOption: (id: string, v: OptionValue) => void;
+  column: boolean;
+  permissions?: ReactNode;
+}) {
   const reasoning = reasoningOf(model);
   const speed = speedOf(model);
-  const others = otherOptions(model);
+  const footerSpeed = permissions && speed && (speed.type === "boolean" || (speed.choices.length === 2 && fitsSegmented(speed.choices.map((c) => c.label)))) ? speed : undefined;
+  const rows = otherOptions(model);
+  if (speed && !footerSpeed) rows.unshift(speed);
   return (
     <>
-      {reasoning && <ChoiceRow option={reasoning} value={effortValue(model, value.effort)} onChange={onEffort} />}
-      {speed &&
-        (speed.type === "boolean" ? (
-          <SwitchRow option={speed} value={optionValue(speed, value.options) === true} onChange={(v) => onOption(speed.id, v)} />
-        ) : (
-          <ChoiceRow option={speed} value={optionValue(speed, value.options) as string | undefined} onChange={(v) => onOption(speed.id, v)} fast />
-        ))}
-      {others.map((o) =>
+      {reasoning && !column && <ChoiceRow option={reasoning} value={effortValue(model, value.effort)} onChange={onEffort} />}
+      {rows.map((o) =>
         o.type === "boolean" ? (
           <SwitchRow key={o.id} option={o} value={optionValue(o, value.options) === true} onChange={(v) => onOption(o.id, v)} />
         ) : (
-          <ChoiceRow key={o.id} option={o} value={optionValue(o, value.options) as string | undefined} onChange={(v) => onOption(o.id, v)} />
+          <ChoiceRow key={o.id} option={o} value={optionValue(o, value.options) as string | undefined} onChange={(v) => onOption(o.id, v)} fast={o === speed} />
         ),
       )}
+      {permissions && (
+        <div className="flex min-h-[45px] flex-wrap items-center justify-between gap-1 px-3 py-2 max-sm:px-2">
+          {footerSpeed && <SpeedControl option={footerSpeed} value={optionValue(footerSpeed, value.options)} onChange={(v) => onOption(footerSpeed.id, v)} />}
+          <div className="ms-auto" data-option-row>{permissions}</div>
+        </div>
+      )}
     </>
+  );
+}
+
+/** Some machines expose a Fast Mode switch, others a pair of named service tiers. */
+function SpeedControl({ option, value, onChange }: { option: ModelOption; value: OptionValue | undefined; onChange: (v: OptionValue) => void }) {
+  const choices = option.type === "boolean"
+    ? [{ id: "false", label: "Standard", description: undefined }, { id: "true", label: "Fast", description: option.description }]
+    : option.choices;
+  return (
+    <div data-option-row title={option.description}>
+      <Segmented
+        label={option.label}
+        value={String(value ?? choices[0].id)}
+        onChange={(v) => onChange(option.type === "boolean" ? v === "true" : v)}
+        className="[&_button]:gap-1 [&_button]:px-2"
+        options={choices.map((c, i) => ({
+          value: c.id,
+          title: c.description,
+          label: <>{i === 1 && <Zap aria-hidden className="fill-current" />}{c.label}</>,
+        }))}
+      />
+    </div>
   );
 }
 
@@ -873,7 +1030,7 @@ export function PermissionsMenu({
         }
       >
         <Icon aria-hidden className="size-3.5 text-muted" />
-        {current.label}
+        <span>{current.label}</span>
         <ChevronDown aria-hidden className="size-3 text-subtle" />
       </MenuTrigger>
       <MenuPopup side={side} align="start" className="w-72" finalFocus={finalFocus}>

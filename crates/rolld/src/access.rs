@@ -180,6 +180,16 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
     workspace.set_grants(access.clone() as Arc<dyn roll_auth::Grants>);
     let a = access.clone();
     workspace.on_event(Box::new(move |e| a.member_event(e).map_err(|e| e.to_string())));
+    // The evaluator, and the audit log products' own events go to (`roll_auth::Audit::on(&ext).record(…)`).
+    auth.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())), Arc::new(roll_access::audit::Products(access.clone())));
+    // People's sessions from allowed networks only: the same client address the evaluator reads.
+    let a = access.clone();
+    auth.set_client_ip(Arc::new(move |req| roll_access::evaluate::client_ip(req, &a.config)));
+    // A read region's replica (docs/secrets/multi-region.md) writes nothing: the home's nodes run
+    // the work below. This node only decides requests.
+    if crate::region::read_region(&args.region) {
+        return Ok(access);
+    }
     // What a crash left between a change and its event's effects, now and then; and the groups of
     // SSO connections that are gone (a removal that stopped before its groups went), from the
     // first tick at start.
@@ -216,11 +226,6 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
     // A rotated deployment key: what only the previous one opens, sealed again with the current one
     // (roll_access::reseal), a few pages a minute on every node.
     access.start_reseal();
-    // The evaluator, and the audit log products' own events go to (`roll_auth::Audit::on(&ext).record(…)`).
-    auth.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())), Arc::new(roll_access::audit::Products(access.clone())));
-    // People's sessions from allowed networks only: the same client address the evaluator reads.
-    let a = access.clone();
-    auth.set_client_ip(Arc::new(move |req| roll_access::evaluate::client_ip(req, &a.config)));
     // A tool whose server errors jumped: the admins mailed (one node, once in six hours per tool).
     let a = access.clone();
     tokio::spawn(async move {

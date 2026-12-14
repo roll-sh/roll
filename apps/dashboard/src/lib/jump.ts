@@ -94,6 +94,7 @@ export const PAGES: { label: string; href: string; kind?: ResourceKind; also?: s
   { label: "Home", href: "/dashboard" },
   { label: "Repositories", href: "/dashboard/code", kind: "repo" },
   { label: "Inbox", href: "/dashboard/inbox", kind: "repo", also: "notifications mentions replies assigned" },
+  { label: "Your previews", href: "/dashboard/previews", also: "deployments my changes pull requests" },
   { label: "MCP and access", href: "/dashboard/access", also: "tokens keys oauth connections" },
   { label: "New token", href: "/dashboard/access/new", also: "api key" },
   { label: "Approvals", href: "/dashboard/access/approvals" },

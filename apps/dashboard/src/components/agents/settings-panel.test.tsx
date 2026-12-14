@@ -117,6 +117,10 @@ describe("the owner's agents settings", () => {
     await waitFor(() => expect(services.settings.save).toHaveBeenLastCalledWith("acme", expect.objectContaining({ confirm_delete: false, follow_up: "steer" }), 3));
     expect(screen.getByRole("switch", { name: "Confirm before deleting a thread" })).not.toBeChecked();
     expect(within(within(chat).getByRole("group", { name: "While a run is going" })).getByRole("button", { name: "Steer" })).toHaveAttribute("aria-pressed", "true");
+    const layout = within(screen.getByRole("group", { name: "New agent layout" }));
+    expect(layout.getByRole("button", { name: "Command bar" })).toHaveAttribute("aria-pressed", "true");
+    await userEvent.click(layout.getByRole("button", { name: "Single line" }));
+    await waitFor(() => expect(services.settings.save).toHaveBeenLastCalledWith("acme", expect.objectContaining({ launcher_layout: "single_line", confirm_delete: false }), 4));
   });
 });
 
@@ -154,7 +158,7 @@ describe("what the settings change", () => {
     const m = machine({
       info: { ...machine().info!, providers: [provider(), provider({ id: "codex", name: "Codex", models: [] })], settings: machineConfig({ defaults: { runtime_mode: "ask" } }) },
     });
-    const prefs = { settings: { ...DEFAULT_OWNER_SETTINGS, defaults: { provider: "codex", interaction_mode: "plan" as const } }, revision: 1, loaded: true, error: null, save: vi.fn() };
+    const prefs = { settings: { ...DEFAULT_OWNER_SETTINGS, launcher_layout: "single_line" as const, defaults: { provider: "codex", interaction_mode: "plan" as const } }, revision: 1, loaded: true, error: null, save: vi.fn() };
     renderAgents(<Composer mode={{ kind: "new", project: projectFixture(), machine: m }} onSubmit={onSubmit} />, agentsHarness({ ctx: { prefs } }));
     expect(screen.getByRole("button", { name: /^Model: Codex/ })).toBeInTheDocument();
     await userEvent.type(screen.getByRole("textbox", { name: "Message" }), "go{Enter}");

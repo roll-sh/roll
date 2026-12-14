@@ -6,7 +6,7 @@ import { useMarkActions, useMarkStateValue } from "./mark-state";
 import { PublicShell } from "./repo/public-header";
 import { reportFor, sendReport, type ReportKind } from "@/lib/client-errors";
 import { isStaleChunkError } from "@/lib/stale-build";
-import { copyPlain } from "@/lib/clipboard";
+import { copyPlain } from "@/lib/copy-plain";
 
 /**
  * How the dashboard fails (docs/dashboard-polish.md, "Failing"): a page that broke shows what

@@ -55,6 +55,7 @@ import type {
 } from "./agents-api";
 import { DEFAULT_AUTO_SETTLE, EMPTY_INBOX, NO_SETTINGS, POOL_ENDPOINT, reachable } from "./agents-api";
 import type { AgentsTransport } from "./agents-client";
+import { promptWithNames } from "./agents-compose";
 import { DemoAutomations } from "./automations-demo";
 import { memoryCanvas, memoryEndpoints, memorySettings, type AgentsServices, type ProjectChoice, type RepoChoice, type RepoGroup } from "./agents-services";
 import { offeredProviders, settingsError } from "./machine-settings";
@@ -1407,7 +1408,7 @@ export class DemoOwner implements AgentsTransport {
   /** A demo machine's providers and settings (none set yet), keeping the full list for `machine.configure`. */
   private catalog(mid: MachineId, home: string, all: ProviderInfo[], fileEnv?: Record<string, string[]>) {
     this.allProviders.set(mid, all);
-    return demoConfig(home, all, {}, fileEnv);
+    return { ...demoConfig(home, all, {}, fileEnv), file_attachments: true };
   }
 
   // ── seed ──
@@ -2206,7 +2207,7 @@ export class DemoOwner implements AgentsTransport {
         // A compaction can't be steered: the message waits behind it (T3).
         if (c.mode === "steer" && !this.sims.get(c.thread)?.compacting) {
           const r = t.active_run && this.get<Run>("run", t.active_run);
-          if (r) this.patchRun(r.id, { steers: [...r.steers, c.text] });
+          if (r) this.patchRun(r.id, { steers: [...r.steers, promptWithNames(c.text, c.attachments)] });
           return { type: "ok" };
         }
         const q = { id: id("q_"), text: c.text, attachments: c.attachments ?? [], at: now() };
@@ -2250,7 +2251,7 @@ export class DemoOwner implements AgentsTransport {
           return { type: "ok" };
         }
         const r = t.active_run && this.get<Run>("run", t.active_run);
-        if (r) this.patchRun(r.id, { steers: [...r.steers, q.text] });
+        if (r) this.patchRun(r.id, { steers: [...r.steers, promptWithNames(q.text, q.attachments)] });
         return { type: "ok" };
       }
       case "run.interrupt": {
@@ -2284,7 +2285,9 @@ export class DemoOwner implements AgentsTransport {
         const p = this.get<Project>("project", c.project);
         if (!p) return notFound("project");
         const tid = id("thr_");
-        const title = c.title ?? (c.prompt ? c.prompt.split("\n")[0].slice(0, 60) : "New thread");
+        const prompt = c.prompt ?? "";
+        const attachments = c.attachments ?? [];
+        const title = c.title ?? (prompt ? promptWithNames(prompt, attachments).split("\n")[0].slice(0, 60) : attachments[0]?.name ?? "New thread");
         this.put(
           "thread",
           {
@@ -2322,7 +2325,7 @@ export class DemoOwner implements AgentsTransport {
           machine,
         );
         const providers = (this.machines.get(machine)?.info?.providers ?? []).filter((p) => p.installed).map((p) => p.id);
-        if (c.prompt) this.after(300, () => this.begin(tid, c.prompt!, c.orchestrator ? orchestratorScript(c.prompt!, providers) : this.reply(c.prompt!, c.interaction_mode), c.attachments ?? []));
+        if (prompt || attachments.length) this.after(300, () => this.begin(tid, prompt, c.orchestrator ? orchestratorScript(prompt, providers) : this.reply(prompt, c.interaction_mode), attachments));
         return { type: "created", id: tid };
       }
       case "thread.configure": {

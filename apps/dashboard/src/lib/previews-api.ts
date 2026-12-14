@@ -1249,7 +1249,14 @@ export const previewsApi = {
   browse: (id: string, resource: string, table?: string) =>
     call<Browse>("GET", `${one(id)}/data/${encodeURIComponent(resource)}${table ? `?table=${encodeURIComponent(table)}` : ""}`),
   /** Newest first. */
-  list: (filter: { project?: string; state?: PreviewState; /** Only those with open notes, or with notes nobody answered. */ notes?: "open" | "unanswered" } = {}) =>
+  list: (
+    filter: {
+      project?: string;
+      state?: PreviewState;
+      /** Only those with open notes, or with notes nobody answered. */ notes?: "open" | "unanswered";
+      /** Only the previews of the caller's own changes, in the projects they're on (a person's). */ by?: "me";
+    } = {},
+  ) =>
     call<Preview[]>("GET", `/v1/previews${query(filter)}`),
   /** A project's open notes across its previews (those the caller reads), newest first, a page
    * at a time: `next` is the `after` of the page that follows (`null`: the last). */

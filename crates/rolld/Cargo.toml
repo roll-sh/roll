@@ -78,6 +78,7 @@ instant-acme.workspace = true
 roll-workspace.workspace = true
 roll-billing.workspace = true
 roll-secrets.workspace = true
+roll-region.workspace = true
 # Its `fips` feature: no X25519 sealed box anywhere in a FIPS build (roll-secrets, agent-proto).
 roll-seal.workspace = true
 # The deployment key wrapped by a cloud KMS: the interface, its settings and Google Cloud KMS.

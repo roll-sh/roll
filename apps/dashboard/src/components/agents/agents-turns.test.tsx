@@ -1,4 +1,4 @@
-import { screen, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { Command } from "@/lib/agents-api";
@@ -47,6 +47,29 @@ describe("the queue (T3's queued messages)", () => {
     expect(sent(h).at(-1)).toEqual({ type: "message.edit", thread: "thr_1", message: "q3", text: "and a CHANGELOG entry", attachments: [] });
     // The draft it pushed aside comes back.
     await vi.waitFor(() => expect(box).toHaveValue("my draft"));
+  });
+
+  it("edits inline attachments without losing their positions or the draft it set aside", async () => {
+    const readme = { name: "README.md", mime: "text/markdown", data: btoa("abc"), text_offset: 6 };
+    const queued = { ...q("q4", "Check  against this"), attachments: [readme] };
+    const t = { ...busy, queued: [queued] };
+    const h = agentsHarness({ machines: [m], entities: [mirrored("thread", t, 1)] });
+    renderAgents(<Composer mode={{ kind: "thread", thread: t, machine: m }} />, h);
+    const message = () => screen.getByRole("textbox", { name: "Message" });
+    await userEvent.type(message(), "my draft");
+    await userEvent.click(screen.getByRole("button", { name: "Edit in the composer" }));
+    expect(message().textContent).toBe("Check README.md against this");
+    const after = message().lastChild!;
+    const at = after.textContent!.indexOf("this");
+    window.getSelection()!.setBaseAndExtent(after, at, after, at + "this".length);
+    fireEvent.paste(message(), { clipboardData: { files: [new File(["png"], "example.png", { type: "image/png" })] } });
+    expect(message().textContent).toBe("Check README.md against example.png");
+    await userEvent.click(screen.getByRole("button", { name: "Update queued message" }));
+    await waitFor(() => expect(message()).toHaveValue("my draft"));
+    expect(sent(h).at(-1)).toEqual({
+      type: "message.edit", thread: t.id, message: queued.id, text: "Check  against ",
+      attachments: [readme, { name: "example.png", mime: "image/png", data: btoa("png"), text_offset: queued.text.indexOf("this") }],
+    });
   });
 });
 
