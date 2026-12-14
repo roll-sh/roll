@@ -1,0 +1,149 @@
+# The roll secrets injector (`operator inject`; docs/secrets.md, "A Kubernetes injector"): a
+# mutating admission webhook that adds the local agent to pods that ask for it, as a native sidecar
+# (Kubernetes 1.29+). It holds no roll credential. Before applying, set ROLL_API_URL (the sidecars'
+# roll API) and ROLL_INJECTOR_IMAGE (an image whose entrypoint is roll) below. Generated from
+# injector-chart with its defaults (helm template roll-secrets-injector injector-chart -n roll-system).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: roll-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: roll-secrets-injector
+  namespace: roll-system
+  labels:
+    app.kubernetes.io/name: roll-secrets-injector
+    app.kubernetes.io/instance: roll-secrets-injector
+---
+# The injector writes its CA into its own MutatingWebhookConfiguration, and nothing else: no pods,
+# no Secrets, no service accounts.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: roll-secrets-injector
+  labels:
+    app.kubernetes.io/name: roll-secrets-injector
+    app.kubernetes.io/instance: roll-secrets-injector
+rules:
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [mutatingwebhookconfigurations]
+    resourceNames: [roll-secrets-injector]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: roll-secrets-injector
+  labels:
+    app.kubernetes.io/name: roll-secrets-injector
+    app.kubernetes.io/instance: roll-secrets-injector
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: roll-secrets-injector
+subjects:
+  - kind: ServiceAccount
+    name: roll-secrets-injector
+    namespace: roll-system
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: roll-secrets-injector
+  namespace: roll-system
+  labels:
+    app.kubernetes.io/name: roll-secrets-injector
+    app.kubernetes.io/instance: roll-secrets-injector
+spec:
+  selector:
+    app.kubernetes.io/name: roll-secrets-injector
+    app.kubernetes.io/instance: roll-secrets-injector
+  ports:
+    - { name: https, port: 443, targetPort: https }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: roll-secrets-injector
+  namespace: roll-system
+  labels:
+    app.kubernetes.io/name: roll-secrets-injector
+    app.kubernetes.io/instance: roll-secrets-injector
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: roll-secrets-injector
+      app.kubernetes.io/instance: roll-secrets-injector
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: roll-secrets-injector
+        app.kubernetes.io/instance: roll-secrets-injector
+    spec:
+      serviceAccountName: roll-secrets-injector
+      securityContext: { runAsNonRoot: true, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: injector
+          image: "ghcr.io/roll-sh/roll-secrets-operator:0.1.0"
+          imagePullPolicy: IfNotPresent
+          args: [inject]
+          ports:
+            - { name: https, containerPort: 8443 }
+          env:
+            - { name: ROLL_API_URL, value: "https://api.roll.example" }
+            - { name: ROLL_INJECTOR_AUDIENCE, value: "https://api.roll.example" }
+            - { name: ROLL_INJECTOR_IMAGE, value: "ghcr.io/roll-sh/roll:0.1.0" }
+            - { name: ROLL_INJECTOR_CPU_REQUEST, value: "10m" }
+            - { name: ROLL_INJECTOR_CPU_LIMIT, value: "" }
+            - { name: ROLL_INJECTOR_MEMORY_REQUEST, value: "32Mi" }
+            - { name: ROLL_INJECTOR_MEMORY_LIMIT, value: "128Mi" }
+            - { name: ROLL_INJECTOR_WEBHOOK, value: roll-secrets-injector }
+            - { name: ROLL_INJECTOR_SERVICE, value: roll-secrets-injector }
+            - { name: ROLL_INJECTOR_NAMESPACE, value: roll-system }
+          readinessProbe:
+            httpGet: { path: /healthz, port: https, scheme: HTTPS }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          resources:
+            limits:
+              memory: 64Mi
+            requests:
+              cpu: 10m
+              memory: 16Mi
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: roll-secrets-injector
+  labels:
+    app.kubernetes.io/name: roll-secrets-injector
+    app.kubernetes.io/instance: roll-secrets-injector
+webhooks:
+  - name: pods.injector.secrets.roll.sh
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    failurePolicy: Fail
+    timeoutSeconds: 10
+    # Never: the injector adds its sidecar once; a pod it already changed is left alone anyway.
+    reinvocationPolicy: Never
+    clientConfig:
+      # caBundle: written by the injector at start (or by cert-manager's cainjector).
+      service:
+        name: roll-secrets-injector
+        namespace: roll-system
+        path: /mutate
+    rules:
+      - operations: [CREATE]
+        apiGroups: [""]
+        apiVersions: [v1]
+        resources: [pods]
+        scope: Namespaced
+    namespaceSelector:
+      matchExpressions:
+        - { key: secrets.roll.sh/injection, operator: In, values: [enabled] }
+        - { key: kubernetes.io/metadata.name, operator: NotIn, values: [kube-system, roll-system] }
+    objectSelector:
+      matchLabels:
+        secrets.roll.sh/inject: "true"

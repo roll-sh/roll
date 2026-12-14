@@ -90,6 +90,12 @@ pub struct Row {
     pub path_query: Option<&'static str>,
     /// Fields of the answer that are credentials: replaced unless the grant may `reveal`.
     pub reveals: &'static [&'static str],
+    /// Fields of the request's JSON body (not its answer: that's [`Row::reveals`]) that can hold a
+    /// value (apps' saved `query`): the access audit keeps only their length (`[redacted, N
+    /// bytes]`), and so does every place an approval leaves roll (a chat card); the approval
+    /// itself keeps them whole for the person deciding in the dashboard, and its request hash
+    /// binds the exact text ([`crate::redact`]).
+    pub redacts_body: &'static [&'static str],
     /// Where the request names another environment of the same resource whose values it copies
     /// (apps' `variables_from`, secrets' promote `?from=`): it also needs `reveal` there.
     pub copies_from: Option<CopyFrom>,
@@ -444,7 +450,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -480,6 +486,10 @@ impl Row {
     }
     const fn reveals(mut self, f: &'static [&'static str]) -> Row {
         self.reveals = f;
+        self
+    }
+    const fn redacts_body(mut self, f: &'static [&'static str]) -> Row {
+        self.redacts_body = f;
         self
     }
     const fn path_query(mut self, q: &'static str) -> Row {
@@ -1635,7 +1645,10 @@ static ROWS: &[Row] = &[
     // SQL that isn't read-only runs as a role that owns the database's objects but is never the
     // superuser (pg-control's `SqlAs::Writer`), unless the grant may `admin` the endpoint; it
     // drops objects only if the grant may `delete` there.
+    // SQL text can carry a value (`INSERT … 'sk_live_…'`): whole on an approval for the person
+    // deciding, its length only in audit rows and cards that leave roll (`redacts_body`).
     row("POST", "/v1/endpoints/{id}/query", "postgres", Act::Body(sql_action), one(PG, "endpoint"))
+        .redacts_body(&["sql"])
         .capable(&[Action::Admin, Action::Delete])
         .reads_with("read_only", "`roll db sql --read-only`, the postgres_query tool, or `\"read_only\": true` in the body"),
     // Makes one of roll's short list of extensions that need a superuser (pg_stat_statements), as
@@ -1835,7 +1848,8 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/nosql/databases/{id}/imports", "nosql", D, one(PG, "nosql-database")),
     // A new superuser password: admin, with reveal for the answer (`capable`), as redis's.
     row("POST", "/v1/nosql/databases/{id}/password", "nosql", ADMIN, one(PG, "nosql-database")).capable(&[Action::Reveal]),
-    row("POST", "/v1/nosql/databases/{id}/cql", "nosql", Act::Body(cql_action), one(PG, "nosql-database")),
+    // CQL text can carry a value too: kept whole only for the approver, as SQL's is.
+    row("POST", "/v1/nosql/databases/{id}/cql", "nosql", Act::Body(cql_action), one(PG, "nosql-database")).redacts_body(&["query"]),
     row("GET", "/v1/nosql/databases/{id}/schema", "nosql", R, one(PG, "nosql-database")),
     row("GET", "/v1/nosql/databases/{id}/usage", "nosql", R, one(PG, "nosql-database")),
     row("GET", "/v1/nosql/databases/{id}/alternator", "nosql", REVEAL, one(PG, "nosql-database")),
@@ -2420,14 +2434,14 @@ static ROWS: &[Row] = &[
     // A template database's data tab: its tables' names and sizes are read; its rows are data, as
     // variables' values are (a query only reads: the server's session is read-only).
     row("GET", "/v1/apps/services/{id}/environments/{env}/template/tables", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
-    row("POST", "/v1/apps/services/{id}/environments/{env}/template/query", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
+    row("POST", "/v1/apps/services/{id}/environments/{env}/template/query", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")).redacts_body(&["query"]),
     // Saved queries: their text can hold a value and running one reads rows, so all of it is
     // reveal, as a query is. A link hands one saved query's rows to whoever holds its URL (its
     // path holds its token, `rlk_…`): made, listed and revoked as admin, as a deploy hook is. The
     // link's own URL isn't behind the gate (rolld's `RULES`: the token decides it).
     row("GET", "/v1/apps/services/{id}/environments/{env}/template/queries", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
-    row("POST", "/v1/apps/services/{id}/environments/{env}/template/queries", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
-    row("PATCH", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
+    row("POST", "/v1/apps/services/{id}/environments/{env}/template/queries", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")).redacts_body(&["query"]),
+    row("PATCH", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")).redacts_body(&["query"]),
     row("DELETE", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}/links", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     row("POST", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}/links", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")).reveals(&["path"]).needs_too(mints_credential),

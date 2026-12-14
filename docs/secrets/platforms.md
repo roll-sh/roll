@@ -162,14 +162,21 @@ Pick the way that fits what the pod needs:
 | a Kubernetes Secret that follows the environment | [the operator](#the-operator) |
 | files in the pod, and no Secret in etcd | [the CSI provider](#the-csi-provider) |
 | to keep the External Secrets Operator you already run | [External Secrets Operator](#external-secrets-operator) |
-| values over HTTP inside the pod, as on a VM | [a sidecar](#a-sidecar) |
+| values over HTTP inside the pod, as on a VM, without writing the sidecar | [the injector](#the-injector) |
+| values over HTTP inside the pod, with a sidecar you write | [a sidecar](#a-sidecar) |
 
-The operator, the CSI provider and the sidecar log in with a service account's own token. roll
+The operator, the CSI provider and the sidecar (yours or the injector's) log in with a service
+account's own token. roll
 fetches the cluster's keys from its service account issuer. EKS, GKE and AKS publish theirs. For a
 cluster whose issuer roll can't reach, pin its keys on the identity: `--jwks <(kubectl get --raw
 /openid/v1/jwks)`.
 
 The rules for all of them are in ["Kubernetes"](../secrets.md#kubernetes).
+
+Their images are on ghcr.io (`roll-sh/roll`, `roll-sh/roll-secrets-operator`,
+`roll-sh/roll-secrets-csi-provider`), for linux/amd64 and linux/arm64, published with each `cli-v*`
+release and tagged with its version and `latest`. The charts default to the images of their own
+version. ["Kubernetes"](../secrets.md#kubernetes) says how to check an image's build provenance.
 
 ### The operator
 
@@ -248,6 +255,63 @@ The dashboard's **Export** menu has the same, as "External Secrets Operator…".
 roll, and roll never calls the cluster, so this works for a cluster with a private API server. See
 ["Pulling instead: External Secrets Operator"](../secrets.md#pulling-instead-external-secrets-operator).
 
+### The injector
+
+The injector adds the [sidecar below](#a-sidecar) to each pod that asks for it. It needs Kubernetes
+1.29 or later.
+
+1. Install it. It holds no roll credential, so it needs only roll's URL:
+
+   ```sh
+   helm install roll-secrets-injector sdk/kubernetes-operator/injector-chart -n roll-system \
+     --create-namespace --set roll.apiUrl=https://roll.example.com
+   ```
+
+   To use cert-manager for the webhook's certificate, add `--set certManager.enabled=true`.
+   Without a chart: set `ROLL_API_URL` and `ROLL_INJECTOR_IMAGE` in
+   `sdk/kubernetes-operator/deploy/injector.yaml`, then `kubectl apply -f` it.
+
+2. Label each namespace whose pods may ask:
+
+   ```sh
+   kubectl label namespace shop secrets.roll.sh/injection=enabled
+   ```
+
+3. Make an identity for the pod's service account. Its audience is roll's URL:
+
+   ```sh
+   roll secrets identities add web --issuer <the cluster's issuer> --audience https://roll.example.com \
+     --subject system:serviceaccount:shop:web --for-env production
+   ```
+
+4. Add the label and the annotations to the pod template, and a `runAsUser` (the agent runs as the
+   app's user):
+
+   ```yaml
+   template:
+     metadata:
+       labels:
+         secrets.roll.sh/inject: "true"
+       annotations:
+         secrets.roll.sh/identity: idn_…
+         secrets.roll.sh/environment: production
+         secrets.roll.sh/write: dotenv      # optional: also /run/roll/secrets.env
+     spec:
+       serviceAccountName: web
+       securityContext: { runAsUser: 10001 }
+   ```
+
+5. Read values from the app as on a VM ([step 4](#a-vm-or-a-server)), with the token file and
+   address the app's environment names:
+
+   ```sh
+   curl -sH "X-Roll-Token: $(cat $ROLL_AGENT_TOKEN_FILE)" $ROLL_AGENT_URL/secrets/DATABASE_URL
+   ```
+
+A pod with a bad annotation isn't created, and the message names the annotation:
+`kubectl describe replicaset` or the Deployment's events show it. Every annotation and rule is in
+["A Kubernetes injector"](../secrets.md#a-kubernetes-injector).
+
 ### A sidecar
 
 The local agent runs beside the app in the pod, as a native sidecar. It logs in as the pod's
@@ -274,7 +338,7 @@ spec:
       emptyDir: { medium: Memory }
   initContainers:
     - name: roll-secrets-agent
-      image: ghcr.io/roll-sh/roll:latest       # any image with the roll binary
+      image: ghcr.io/roll-sh/roll:latest       # or a version (0.3.0), or any image with the roll binary
       restartPolicy: Always                    # a native sidecar: up before the app starts
       args: [secrets, -p, shop, -e, production, agent, --token-file, /run/roll/agent-token, --prefetch, "production:/"]
       env:
@@ -292,7 +356,8 @@ spec:
 ```
 
 The kubelet's `httpGet` probes come from the node, which can't reach the pod's `127.0.0.1`. To
-probe the agent, use an `exec` probe. The app reads values as on a VM (next section).
+probe the agent, use an `exec` probe: `[roll, secrets, agent, --health]`. The app reads values as
+on a VM (next section).
 
 ## A VM or a server
 

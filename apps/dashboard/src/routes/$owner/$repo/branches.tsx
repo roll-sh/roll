@@ -40,6 +40,7 @@ function Branches() {
   const full = repo.full_name;
   const tags = refs.filter((r) => isTag(r.name));
   const branches = refs.filter((r) => !isTag(r.name)).sort((a, b) => Number(b.name === repo.default_branch) - Number(a.name === repo.default_branch) || (b.latest?.author.time ?? 0) - (a.latest?.author.time ?? 0));
+  const branchNames = new Set(branches.map((r) => r.name));
   const list = (tab === "tags" ? [...tags].sort((a, b) => (b.latest?.author.time ?? 0) - (a.latest?.author.time ?? 0)) : branches).filter((r) => !q.trim() || short(r.name).toLowerCase().includes(q.trim().toLowerCase()));
   return (
     <div className="space-y-4">
@@ -93,8 +94,14 @@ function Branches() {
                   )
                 ))}
               {r.name !== repo.default_branch && (
-                <Link href={compareHref(full, repo.default_branch, short(r.name))} className="shrink-0 text-[12px] text-subtle hover:text-fg">
-                  Compare
+                // A branch: what it brings to the default one. A tag: what landed since it (named in
+                // full where a branch has its name, which a short name would mean).
+                <Link
+                  href={isTag(r.name) ? compareHref(full, branchNames.has(short(r.name)) ? r.name : short(r.name), repo.default_branch) : compareHref(full, repo.default_branch, short(r.name))}
+                  rel="nofollow"
+                  className="shrink-0 text-[12px] text-subtle hover:text-fg"
+                >
+                  {isTag(r.name) ? "Since" : "Compare"}
                 </Link>
               )}
               <Link href={commitsHref(full, r.name)} className="shrink-0 text-[12px] text-subtle hover:text-fg">

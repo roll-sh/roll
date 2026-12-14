@@ -1,0 +1,330 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+var testInjector = injectorConfig{
+	apiURL:    "https://roll.example.test",
+	audience:  "https://roll.example.test",
+	image:     "ghcr.io/roll-sh/roll:0.0.0-fake",
+	resources: map[string]string{"cpu-request": "10m", "memory-request": "32Mi", "memory-limit": "128Mi"},
+}
+
+// admit posts the fixture (or review) to the injector's handler and returns its answer.
+func admit(t *testing.T, in *injector, review []byte) admissionResponse {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	in.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/mutate", bytes.NewReader(review)))
+	if rec.Code != 200 {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	var out admissionReview
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.Response == nil {
+		t.Fatalf("not an AdmissionReview answer: %v %s", err, rec.Body)
+	}
+	if out.APIVersion != "admission.k8s.io/v1" || out.Kind != "AdmissionReview" {
+		t.Fatalf("answered as %s %s", out.APIVersion, out.Kind)
+	}
+	return *out.Response
+}
+
+func fixture(t *testing.T, name string) []byte {
+	t.Helper()
+	b, err := os.ReadFile("testdata/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// applyPatch applies RFC 6902 add and test operations, the only ones the injector sends.
+func applyPatch(t *testing.T, doc any, ops []patchOp) any {
+	t.Helper()
+	for _, op := range ops {
+		parts := strings.Split(strings.TrimPrefix(op.Path, "/"), "/")
+		for i, p := range parts {
+			parts[i] = strings.NewReplacer("~1", "/", "~0", "~").Replace(p)
+		}
+		// Round-trip the value so it's plain JSON (maps and slices of any).
+		var v any
+		b, _ := json.Marshal(op.Value)
+		_ = json.Unmarshal(b, &v)
+		parent := doc
+		for _, p := range parts[:len(parts)-1] {
+			switch c := parent.(type) {
+			case map[string]any:
+				parent = c[p]
+			case []any:
+				i, _ := strconv.Atoi(p)
+				parent = c[i]
+			}
+		}
+		last := parts[len(parts)-1]
+		set := func(nv any) {
+			// Write the changed slice back into its parent.
+			grand := doc
+			for _, p := range parts[:len(parts)-2] {
+				switch c := grand.(type) {
+				case map[string]any:
+					grand = c[p]
+				case []any:
+					i, _ := strconv.Atoi(p)
+					grand = c[i]
+				}
+			}
+			key := parts[len(parts)-2]
+			switch g := grand.(type) {
+			case map[string]any:
+				g[key] = nv
+			case []any:
+				i, _ := strconv.Atoi(key)
+				g[i] = nv
+			}
+		}
+		switch c := parent.(type) {
+		case map[string]any:
+			if op.Op == "test" {
+				if fmt.Sprint(c[last]) != fmt.Sprint(v) {
+					t.Fatalf("test %s failed", op.Path)
+				}
+				continue
+			}
+			if _, exists := c[last]; exists {
+				t.Fatalf("add %s: replaces a member (the injector only adds)", op.Path)
+			}
+			c[last] = v
+		case []any:
+			if last == "-" {
+				set(append(c, v))
+			} else {
+				i, err := strconv.Atoi(last)
+				if err != nil || i > len(c) {
+					t.Fatalf("add %s: no such index", op.Path)
+				}
+				set(append(c[:i], append([]any{v}, c[i:]...)...))
+			}
+		default:
+			t.Fatalf("add %s: no parent", op.Path)
+		}
+	}
+	return doc
+}
+
+// checkPod is what the API server would refuse in what the injector made: a volume mount without
+// its volume, a name or mount path twice, an env name twice.
+func checkPod(t *testing.T, pod map[string]any) {
+	t.Helper()
+	spec := pod["spec"].(map[string]any)
+	volumes := map[string]bool{}
+	for _, v := range spec["volumes"].([]any) {
+		name := v.(map[string]any)["name"].(string)
+		if volumes[name] {
+			t.Fatalf("volume %s twice", name)
+		}
+		volumes[name] = true
+	}
+	names := map[string]bool{}
+	for _, list := range []string{"initContainers", "containers"} {
+		for _, c := range spec[list].([]any) {
+			c := c.(map[string]any)
+			if names[c["name"].(string)] {
+				t.Fatalf("container %s twice", c["name"])
+			}
+			names[c["name"].(string)] = true
+			paths, envs := map[string]bool{}, map[string]bool{}
+			for _, m := range asList(c["volumeMounts"]) {
+				m := m.(map[string]any)
+				if !volumes[m["name"].(string)] || paths[m["mountPath"].(string)] {
+					t.Fatalf("container %s: mount %v", c["name"], m)
+				}
+				paths[m["mountPath"].(string)] = true
+			}
+			for _, e := range asList(c["env"]) {
+				n := e.(map[string]any)["name"].(string)
+				if envs[n] {
+					t.Fatalf("container %s: env %s twice", c["name"], n)
+				}
+				envs[n] = true
+			}
+		}
+	}
+}
+
+func asList(v any) []any {
+	l, _ := v.([]any)
+	return l
+}
+
+// An opted-in pod gets exactly this patch, and the pod after it is valid: the agent first among
+// the init containers as a native sidecar with an exec startup probe, its token in a memory volume
+// both share, the app's containers told where it is, the pod marked. A second admission of the
+// pod it made (a reinvocation, or a copy) changes nothing.
+func TestInjectorInjectsAnOptedInPodOnce(t *testing.T) {
+	in := &injector{cfg: testInjector}
+	res := admit(t, in, fixture(t, "admission-inject.json"))
+	if !res.Allowed || res.PatchType == nil || *res.PatchType != "JSONPatch" || res.UID != "00000000-0000-4000-8000-000000000001" {
+		t.Fatalf("not a patch: %+v", res)
+	}
+	var got, want any
+	_ = json.Unmarshal(res.Patch, &got)
+	if os.Getenv("ROLL_FIXTURES") == "write" {
+		g, _ := json.MarshalIndent(got, "", "  ")
+		_ = os.WriteFile("testdata/inject-patch.json", append(g, '\n'), 0o644)
+	}
+	if err := json.Unmarshal(fixture(t, "inject-patch.json"), &want); err != nil {
+		t.Fatal(err)
+	}
+	g, _ := json.MarshalIndent(got, "", "  ")
+	w, _ := json.MarshalIndent(want, "", "  ")
+	if !bytes.Equal(g, w) {
+		t.Fatalf("patch:\n%s\nwant (testdata/inject-patch.json):\n%s", g, w)
+	}
+
+	var review map[string]any
+	_ = json.Unmarshal(fixture(t, "admission-inject.json"), &review)
+	var ops []patchOp
+	_ = json.Unmarshal(res.Patch, &ops)
+	pod := applyPatch(t, review["request"].(map[string]any)["object"], ops).(map[string]any)
+	checkPod(t, pod)
+	spec := pod["spec"].(map[string]any)
+	inits := spec["initContainers"].([]any)
+	agent := inits[0].(map[string]any)
+	if agent["name"] != agentName || agent["restartPolicy"] != "Always" || inits[1].(map[string]any)["name"] != "migrate" {
+		t.Fatalf("the agent isn't the first init container, as a native sidecar: %v", inits)
+	}
+	if _, ok := agent["securityContext"].(map[string]any)["runAsUser"]; ok {
+		t.Fatal("the pod's runAsUser covers the agent: it sets none of its own")
+	}
+
+	// Again, on the pod it made.
+	review["request"].(map[string]any)["object"] = pod
+	again, _ := json.Marshal(review)
+	if res := admit(t, in, again); !res.Allowed || res.Patch != nil {
+		t.Fatalf("a second admission changed the pod: %+v", res)
+	}
+
+	// A cluster before native sidecars is refused, saying why, never given a pod whose sidecar
+	// would be a plain init container that never ends.
+	old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"major":"1","minor":"28","gitVersion":"v1.28.9"}`)
+	}))
+	defer old.Close()
+	in.ready = nativeSidecars(&kube{api: old.URL, http: old.Client()})
+	if res := admit(t, in, fixture(t, "admission-inject.json")); res.Allowed || !strings.Contains(res.Result.Message, "1.29") {
+		t.Fatalf("a 1.28 cluster wasn't refused: %+v", res)
+	}
+}
+
+// A pod without the label is left alone, whatever its annotations say; so is anything in
+// kube-system.
+func TestInjectorLeavesAPodThatDidntOptInAlone(t *testing.T) {
+	in := &injector{cfg: testInjector}
+	if res := admit(t, in, fixture(t, "admission-no-opt-in.json")); !res.Allowed || res.Patch != nil || res.Result != nil {
+		t.Fatalf("touched a pod that didn't opt in: %+v", res)
+	}
+	var review map[string]any
+	_ = json.Unmarshal(fixture(t, "admission-inject.json"), &review)
+	review["request"].(map[string]any)["namespace"] = "kube-system"
+	b, _ := json.Marshal(review)
+	if res := admit(t, in, b); !res.Allowed || res.Patch != nil {
+		t.Fatalf("touched a pod in kube-system: %+v", res)
+	}
+}
+
+// A bad annotation denies the pod with a message naming it: never a pod half injected.
+func TestInjectorDeniesABadAnnotationNamingIt(t *testing.T) {
+	in := &injector{cfg: testInjector}
+	res := admit(t, in, fixture(t, "admission-bad-annotation.json"))
+	if res.Allowed || res.Patch != nil || res.Result == nil || !strings.Contains(res.Result.Message, "secrets.roll.sh/port") {
+		t.Fatalf("not denied, naming the annotation: %+v", res)
+	}
+}
+
+// The injector's TLS: a CA and serving certificate it made, which the API server verifies for its
+// Service's name, written into its own MutatingWebhookConfiguration's caBundle: only that object,
+// only the webhook that calls its Service, and not again once it's there.
+func TestInjectorTLSBootstrapPatchesOnlyItsOwnWebhook(t *testing.T) {
+	const own = "/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations/roll-secrets-injector"
+	var mu sync.Mutex
+	var seen []string
+	cfg := map[string]any{"webhooks": []any{
+		map[string]any{"name": "pods.secrets.roll.sh", "clientConfig": map[string]any{"service": map[string]any{"name": "roll-secrets-injector", "namespace": "roll-system"}}},
+		map[string]any{"name": "other.example.test", "clientConfig": map[string]any{"caBundle": "ZmFrZQ==", "service": map[string]any{"name": "other", "namespace": "roll-system"}}},
+	}}
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		seen = append(seen, r.Method+" "+r.URL.Path)
+		if r.URL.Path != own {
+			w.WriteHeader(403)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(cfg)
+		case http.MethodPatch:
+			if r.Header.Get("Content-Type") != "application/json-patch+json" {
+				w.WriteHeader(415)
+				return
+			}
+			var ops []patchOp
+			_ = json.NewDecoder(r.Body).Decode(&ops)
+			applyPatch(t, cfg, ops)
+			_ = json.NewEncoder(w).Encode(cfg)
+		}
+	}))
+	defer api.Close()
+	k := &kube{api: api.URL, http: api.Client()}
+
+	cert, caPEM, err := selfSigned("roll-secrets-injector", "roll-system", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := patchCABundle(context.Background(), k, "roll-secrets-injector", "roll-secrets-injector", "roll-system", caPEM); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := strings.Join(seen, ", "); got != "GET "+own+", PATCH "+own+", GET "+own {
+		t.Fatalf("calls: %s", got)
+	}
+	hooks := cfg["webhooks"].([]any)
+	ours := hooks[0].(map[string]any)["clientConfig"].(map[string]any)["caBundle"]
+	if ours != base64.StdEncoding.EncodeToString(caPEM) || hooks[1].(map[string]any)["clientConfig"].(map[string]any)["caBundle"] != "ZmFrZQ==" {
+		t.Fatalf("caBundles: %v", hooks)
+	}
+
+	// The API server's side: the caBundle verifies the webhook for its Service's name, and the
+	// webhook answers a review over it.
+	srv := httptest.NewUnstartedServer(&injector{cfg: testInjector})
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	srv.StartTLS()
+	defer srv.Close()
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(caPEM)
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "roll-secrets-injector.roll-system.svc"}}}
+	res, err := client.Post(srv.URL+"/mutate", "application/json", bytes.NewReader(fixture(t, "admission-no-opt-in.json")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("status %d", res.StatusCode)
+	}
+}

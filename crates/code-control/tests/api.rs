@@ -245,11 +245,29 @@ async fn land_merge_and_conflict() {
     // three-dot compare), never main's own changes listed as removed.
     let cmp = a.ok("GET", &format!("{p}/compare/main...release"), None).await;
     assert_eq!(cmp["merge_base"], base.as_str());
+    assert_eq!(cmp["behind"], 3, "main's a, b and c since");
     assert_eq!(cmp["changesets"].as_array().unwrap().len(), 1);
     let files: Vec<&str> = cmp["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
     assert_eq!(files, ["r.txt"]);
+    assert_eq!((cmp["merge_base_missing"].clone(), cmp["changesets_truncated"].clone(), cmp["files_total"].clone()), (json!(null), json!(false), json!(1)));
+    // Two dots: base's files against head's, main's own changes coming back as removed.
+    let trees = a.ok("GET", &format!("{p}/compare/main..release"), None).await;
+    let files: Vec<&str> = trees["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+    assert_eq!(files, ["a.txt", "notes.txt", "r.txt"]);
+    assert_eq!(trees["changesets"].as_array().unwrap().len(), 1);
     let back = a.ok("GET", &format!("{p}/compare/release...{base}"), None).await;
     assert_eq!((back["merge_base"].as_str(), back["files"].as_array().unwrap().len()), (Some(base.as_str()), 0));
+
+    // A move is one renamed file (the same bytes under a new name), in the JSON and the patch text,
+    // and blame's way back follows it to the old name.
+    let moved = a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "move", "files": { "a.txt": { "delete": true }, "docs/a.txt": { "content": "a\n" } } }))).await;
+    let cs = a.ok("GET", &format!("{p}/changesets/{}", moved["changeset"].as_str().unwrap()), None).await;
+    assert_eq!(cs["files"], json!([{ "path": "docs/a.txt", "old_path": "a.txt", "change": "renamed", "mode": "100644", "old_mode": "100644", "binary": false, "additions": 0, "deletions": 0, "patch": "" }]));
+    let (_, text) = a.raw("GET", &format!("{p}/compare/{head_id}...main?format=diff"), None, None).await;
+    assert!(String::from_utf8(text).unwrap().contains("diff --git a/a.txt b/docs/a.txt\nrename from a.txt\nrename to docs/a.txt\n"));
+    let b = a.ok("GET", &format!("{p}/blame/main/docs/a.txt"), None).await;
+    assert_eq!((b["ranges"][0]["message"].clone(), b["ranges"][0]["before_path"].clone()), (json!("move"), json!("a.txt")));
+    assert!(b["ranges"][0]["before"].as_str().unwrap().starts_with("cs_"));
 }
 
 #[tokio::test]

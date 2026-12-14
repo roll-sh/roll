@@ -1,0 +1,187 @@
+[
+  {
+    "op": "add",
+    "path": "/spec/initContainers/0/volumeMounts",
+    "value": [
+      {
+        "mountPath": "/run/roll",
+        "name": "roll-secrets-agent",
+        "readOnly": true
+      }
+    ]
+  },
+  {
+    "op": "add",
+    "path": "/spec/initContainers/0/env/-",
+    "value": {
+      "name": "ROLL_AGENT_TOKEN_FILE",
+      "value": "/run/roll/agent-token"
+    }
+  },
+  {
+    "op": "add",
+    "path": "/spec/initContainers/0/env/-",
+    "value": {
+      "name": "ROLL_AGENT_URL",
+      "value": "http://127.0.0.1:2773"
+    }
+  },
+  {
+    "op": "add",
+    "path": "/spec/initContainers/0/env/-",
+    "value": {
+      "name": "ROLL_SECRETS_FILE",
+      "value": "/run/roll/secrets.env"
+    }
+  },
+  {
+    "op": "add",
+    "path": "/spec/containers/0/volumeMounts/-",
+    "value": {
+      "mountPath": "/run/roll",
+      "name": "roll-secrets-agent",
+      "readOnly": true
+    }
+  },
+  {
+    "op": "add",
+    "path": "/spec/containers/0/env",
+    "value": [
+      {
+        "name": "ROLL_AGENT_TOKEN_FILE",
+        "value": "/run/roll/agent-token"
+      },
+      {
+        "name": "ROLL_AGENT_URL",
+        "value": "http://127.0.0.1:2773"
+      },
+      {
+        "name": "ROLL_SECRETS_FILE",
+        "value": "/run/roll/secrets.env"
+      }
+    ]
+  },
+  {
+    "op": "add",
+    "path": "/spec/volumes/-",
+    "value": {
+      "name": "roll-secrets-oidc",
+      "projected": {
+        "sources": [
+          {
+            "serviceAccountToken": {
+              "audience": "https://roll.example.test",
+              "expirationSeconds": 3600,
+              "path": "token"
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "op": "add",
+    "path": "/spec/volumes/-",
+    "value": {
+      "emptyDir": {
+        "medium": "Memory"
+      },
+      "name": "roll-secrets-agent"
+    }
+  },
+  {
+    "op": "add",
+    "path": "/spec/initContainers/0",
+    "value": {
+      "args": [
+        "secrets",
+        "-e",
+        "production",
+        "--path",
+        "/api",
+        "agent",
+        "--port",
+        "2773",
+        "--token-file",
+        "/run/roll/agent-token",
+        "--prefetch",
+        "production:/api",
+        "--write",
+        "/run/roll/secrets.env",
+        "--write-format",
+        "dotenv"
+      ],
+      "env": [
+        {
+          "name": "ROLL_API_URL",
+          "value": "https://roll.example.test"
+        },
+        {
+          "name": "ROLL_IDENTITY",
+          "value": "idn_fakefakefake"
+        },
+        {
+          "name": "ROLL_OIDC_TOKEN_FILE",
+          "value": "/var/run/secrets/roll/token"
+        }
+      ],
+      "image": "ghcr.io/roll-sh/roll:0.0.0-fake",
+      "imagePullPolicy": "IfNotPresent",
+      "name": "roll-secrets-agent",
+      "resources": {
+        "limits": {
+          "memory": "96Mi"
+        },
+        "requests": {
+          "cpu": "10m",
+          "memory": "32Mi"
+        }
+      },
+      "restartPolicy": "Always",
+      "securityContext": {
+        "allowPrivilegeEscalation": false,
+        "capabilities": {
+          "drop": [
+            "ALL"
+          ]
+        },
+        "readOnlyRootFilesystem": true,
+        "runAsNonRoot": true,
+        "seccompProfile": {
+          "type": "RuntimeDefault"
+        }
+      },
+      "startupProbe": {
+        "exec": {
+          "command": [
+            "roll",
+            "secrets",
+            "agent",
+            "--health",
+            "--port",
+            "2773"
+          ]
+        },
+        "failureThreshold": 120,
+        "periodSeconds": 1,
+        "timeoutSeconds": 5
+      },
+      "volumeMounts": [
+        {
+          "mountPath": "/var/run/secrets/roll",
+          "name": "roll-secrets-oidc",
+          "readOnly": true
+        },
+        {
+          "mountPath": "/run/roll",
+          "name": "roll-secrets-agent"
+        }
+      ]
+    }
+  },
+  {
+    "op": "add",
+    "path": "/metadata/annotations/secrets.roll.sh~1injected",
+    "value": "true"
+  }
+]

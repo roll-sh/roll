@@ -1433,7 +1433,7 @@ fn envelope_call(msg: &Value) -> (String, Value) {
         Some(t) if search::is_run(name) => (t, &p["arguments"]["arguments"]),
         _ => (name, &p["arguments"]),
     };
-    (name.to_string(), roll_access::redact::value(args, tool_product(name)))
+    (name.to_string(), kept_args(name, args))
 }
 
 /// A token's tool call that sent nothing through the gate (an unknown tool, a refusal on the
@@ -1902,7 +1902,7 @@ async fn inspect_call(ctx: &Arc<Ctx>, name: &str, args: &Value) -> Option<Value>
         Principal::Grant(g) => json!({ "grant": g.id.to_string(), "name": g.name.to_string() }),
         Principal::Operator => json!({ "operator": true }),
     };
-    let look = json!({ "phase": "call", "tool": name, "arguments": roll_access::redact::value(args, tool_product(name)), "connection": who, "client": ctx.client.as_deref() });
+    let look = json!({ "phase": "call", "tool": name, "arguments": kept_args(name, args), "connection": who, "client": ctx.client.as_deref() });
     if let Verdict::Block(why) = i.inspect(look).await {
         tracing::info!(tool = name, "the operator's inspector refused a call");
         return Some(tool_error(format!("not run: the operator's inspector refused this call ({why})"), json!({ "refused": "inspector", "reason": why })));
@@ -1965,7 +1965,7 @@ fn on_connection(ctx: &Ctx, ext: &mut Extensions, mut call: McpCall) {
 async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, via: Option<&'static str>) -> Option<Value> {
     let label = quiet;
     let quiet = label.is_some();
-    let redacted = roll_access::redact::value(&args, tool_product(name));
+    let redacted = kept_args(name, &args);
     let mut ext = Extensions::new();
     // The audit log says a completion was one (a person typing), not the agent listing.
     let tool: Arc<str> = match label {
@@ -2086,7 +2086,7 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, v
     }
     // The operator's calls don't pass the evaluator: the audit row is written here.
     let status = result["structuredContent"]["http_status"].as_u64().unwrap_or(if result["isError"] == true { 400 } else { 200 }) as u16;
-    operator_audit(ctx, row, name, &route, status, roll_access::redact::value(&args, tool_product(name)), started).await;
+    operator_audit(ctx, row, name, &route, status, kept_args(name, &args), started).await;
     Some(result)
 }
 
@@ -2887,6 +2887,14 @@ fn rejection(s: &str) -> String {
         Some((head, tail)) if tail.split_once(" column ").is_some_and(|(l, c)| l.parse::<u64>().is_ok() && c.parse::<u64>().is_ok()) => head.to_string(),
         _ => rest.to_string(),
     }
+}
+
+/// A call's arguments as the audit log and the operator's inspector keep them: secrets replaced
+/// (`roll_access::redact::value`), and the body fields its route's row says can hold a value
+/// (`Row::redacts_body`: apps' saved `query`) only as their length.
+fn kept_args(name: &str, args: &Value) -> Value {
+    let hidden = tools::by_name(name).and_then(|t| roll_access::catalog::find(t.method, t.path, t.path)).map_or(&[][..], |f| f.row.redacts_body);
+    roll_access::redact::value_hiding(args, tool_product(name), hidden)
 }
 
 /// A tool's product, from its name's first word (`apps_logs` is apps'): roll code's `search` and

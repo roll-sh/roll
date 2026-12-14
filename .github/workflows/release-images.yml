@@ -1,0 +1,177 @@
+name: release-images
+
+# Publishes a release's container images to ghcr.io, for linux/amd64 and linux/arm64, tagged with
+# the version (cli-v0.3.0: 0.3.0) and `latest` (not for a prerelease, as install.sh skips those):
+#
+# - ghcr.io/roll-sh/roll: the release's own Linux `roll` binaries (deploy/cli/Dockerfile), checked
+#   against its SHA256SUMS and build provenance first (deploy/cli/image-context.sh), never
+#   recompiled. The injector's sidecar (sdk/kubernetes-operator/injector.go) and any pod's agent.
+# - ghcr.io/roll-sh/roll-secrets-operator: sdk/kubernetes-operator/Dockerfile (the operator and
+#   `operator inject`).
+# - ghcr.io/roll-sh/roll-secrets-csi-provider: sdk/csi-provider/Dockerfile.
+#
+# Each image carries OCI labels (source, revision, version) and build provenance signed with this
+# workflow's OIDC identity, kept by GitHub and pushed next to the image:
+# `gh attestation verify oci://ghcr.io/roll-sh/roll:<version> --repo roll-sh/roll
+# --signer-workflow roll-sh/roll/.github/workflows/release-images.yml`.
+#
+# release-cli.yml calls it as its last job, once the release (tarballs, SHA256SUMS, provenance)
+# exists, rather than a workflow of its own on the same `cli-v*` tag: that one would start with
+# release-cli and have to poll the release for up to its builds' 150 minutes, and a `workflow_run`
+# on release-cli runs the default branch's copy of this file rather than the tag's, after pull
+# request runs too. Called, it only reads the release, so release-cli stays its one writer (one
+# SHA256SUMS; its header says why). A dispatch re-publishes an existing release's images without
+# rebuilding it, from the tag itself as release-cli's re-publish is:
+# `gh workflow run release-images.yml --ref cli-vX.Y.Z -f tag=cli-vX.Y.Z`.
+#
+# A package's first push makes it private: make each one public once in its package settings.
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: 'The cli-v* tag whose images to build and push'
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'An existing cli-v* release whose images to (re)build and push'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  images:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: roll
+            file: deploy/cli/Dockerfile
+            context: roll-image
+            # The charts whose default tag is this image's: the injector's sidecar.
+            charts: sdk/kubernetes-operator/injector-chart
+          - image: roll-secrets-operator
+            file: sdk/kubernetes-operator/Dockerfile
+            context: sdk
+            charts: sdk/kubernetes-operator/chart sdk/kubernetes-operator/injector-chart
+          - image: roll-secrets-csi-provider
+            file: sdk/csi-provider/Dockerfile
+            context: sdk
+            charts: sdk/csi-provider/chart
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: release-images-${{ inputs.tag }}-${{ matrix.image }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
+      - name: Names, tags and labels
+        id: meta
+        env:
+          OWNER: ${{ github.repository_owner }}
+          IMAGE: ${{ matrix.image }}
+          CHARTS: ${{ matrix.charts }}
+        run: |
+          version=${TAG#cli-v}
+          # Docker's tag alphabet: no semver build metadata (`+`).
+          [[ $TAG == cli-v* && $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::$TAG isn't cli-v<version>"; exit 1; }
+          name=ghcr.io/${OWNER,,}/$IMAGE
+          tags=$name:$version
+          [[ $version == *-* ]] || tags+=$'\n'"$name:latest"
+          revision=$(git rev-parse HEAD)
+          source=${{ github.server_url }}/${{ github.repository }}
+          {
+            echo "name=$name"
+            echo "version=$version"
+            echo "tags<<EOF"; echo "$tags"; echo EOF
+            echo "labels<<EOF"
+            printf 'org.opencontainers.image.%s\n' "source=$source" "revision=$revision" "version=$version" "title=$IMAGE"
+            echo EOF
+            echo "annotations<<EOF"
+            printf 'index:org.opencontainers.image.%s\n' "source=$source" "revision=$revision" "version=$version" "title=$IMAGE"
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+          # The charts (their appVersion) and the plain manifests name a version of this image.
+          for chart in $CHARTS; do
+            v=$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\} *$/\1/p' "$chart/Chart.yaml")
+            [[ $v == "$version" ]] || echo "::warning file=$chart/Chart.yaml::appVersion is $v: this release pushes $IMAGE:$version, not the chart's default tag"
+          done
+          grep -Hno "ghcr.io/roll-sh/$IMAGE:[0-9A-Za-z.-]*" sdk/*/deploy/*.yaml | while IFS=: read -r f line ref; do
+            [[ $ref == *":$version" ]] || echo "::warning file=$f,line=$line::$ref: this release pushes $version"
+          done
+      - name: The release's binaries
+        if: matrix.image == 'roll'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          deploy/cli/image-context.sh roll-image "$TAG"
+          out=$(roll-image/linux/amd64/roll --version)
+          echo "$out"
+          [[ $out == *" ${{ steps.meta.outputs.version }}" ]] || echo "::warning::$TAG's roll says $out"
+      - uses: docker/setup-buildx-action@v3
+      # The image as a pod runs it, before anything is pushed: read-only, as another user.
+      - name: Build (linux/amd64, to check)
+        if: matrix.image == 'roll'
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          platforms: linux/amd64
+          load: true
+          tags: roll-image-check
+          provenance: false
+      - name: Check
+        if: matrix.image == 'roll'
+        run: |
+          for user in 65532 10001; do
+            docker run --rm --read-only --user "$user" roll-image-check --version
+            docker run --rm --read-only --user "$user" roll-image-check secrets agent --help >/dev/null
+            docker run --rm --read-only --user "$user" --entrypoint roll roll-image-check secrets agent --help >/dev/null
+          done
+      - name: Log in to ghcr.io
+        env:
+          TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          # The signed attestation below is the provenance; buildx's own would add unsigned
+          # entries to the index.
+          provenance: false
+          cache-from: type=gha,scope=release-images-${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=release-images-${{ matrix.image }}
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ steps.meta.outputs.name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - name: Check the attestation as a user would
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh attestation verify "oci://${{ steps.meta.outputs.name }}@${{ steps.build.outputs.digest }}" --repo "${{ github.repository }}" \
+            --signer-workflow "${{ github.repository }}/.github/workflows/release-images.yml" --deny-self-hosted-runners
+          echo "${{ steps.meta.outputs.name }}@${{ steps.build.outputs.digest }}" | tee -a "$GITHUB_STEP_SUMMARY"

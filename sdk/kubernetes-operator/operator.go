@@ -651,6 +651,11 @@ func (o *operator) pass(ctx context.Context) error {
 }
 
 func main() {
+	// `operator inject` is the injector (injector.go): the same image, a Deployment of its own.
+	if len(os.Args) > 1 && os.Args[1] == "inject" {
+		injectMain()
+		return
+	}
 	env := func(k string) string { return strings.TrimSpace(os.Getenv(k)) }
 	k, err := kubeFromEnv()
 	if err != nil {
