@@ -351,6 +351,36 @@ pub fn order_with<'a>(
     same: impl Fn(usize, usize) -> bool,
     bound: Option<usize>,
 ) -> Option<Vec<usize>> {
+    // (A bpchar key's values encoded without trailing spaces: a copy of its own, the usual one
+    // as it was.)
+    if keys.iter().any(|k| k.expr.is_bpchar()) {
+        return order_bpchar(n, keys, key, same, bound);
+    }
+    order_as::<false>(n, keys, key, same, bound)
+}
+
+/// `order_with` where a key is of type bpchar.
+#[cold]
+#[inline(never)]
+fn order_bpchar<'a>(
+    n: usize,
+    keys: &[SortKey],
+    key: impl Fn(usize, usize) -> &'a Value,
+    same: impl Fn(usize, usize) -> bool,
+    bound: Option<usize>,
+) -> Option<Vec<usize>> {
+    order_as::<true>(n, keys, key, same, bound)
+}
+
+/// `order_with`; `BPCHAR`: some key is of type bpchar (`encode_bpchar` for its values).
+#[inline(always)]
+fn order_as<'a, const BPCHAR: bool>(
+    n: usize,
+    keys: &[SortKey],
+    key: impl Fn(usize, usize) -> &'a Value,
+    same: impl Fn(usize, usize) -> bool,
+    bound: Option<usize>,
+) -> Option<Vec<usize>> {
     if n < 2 || n > u32::MAX as usize || keys.is_empty() || keys.iter().any(|k| k.using.is_some()) {
         return None;
     }
@@ -402,26 +432,15 @@ pub fn order_with<'a>(
     }
     let mut buf: Vec<u8> = Vec::with_capacity(n * 10 * keys.len());
     let mut ends: Vec<usize> = Vec::with_capacity(n);
-    // (A bpchar key's values without trailing spaces: its own loop, the usual one as it was.)
-    let bpchar: Vec<bool> = keys.iter().map(|k| k.expr.is_bpchar()).collect();
-    if bpchar.iter().any(|&b| b) {
-        for i in 0..n {
-            for (k, sk) in keys.iter().enumerate() {
-                if bpchar[k] {
-                    encode_bpchar(key(i, k), sk.desc, sk.nulls_first, &mut buf);
-                } else {
-                    encode(key(i, k), sk.desc, sk.nulls_first, &mut buf);
-                }
-            }
-            ends.push(buf.len());
-        }
-    } else {
-        for i in 0..n {
-            for (k, sk) in keys.iter().enumerate() {
+    for i in 0..n {
+        for (k, sk) in keys.iter().enumerate() {
+            if BPCHAR && sk.expr.is_bpchar() {
+                encode_bpchar(key(i, k), sk.desc, sk.nulls_first, &mut buf);
+            } else {
                 encode(key(i, k), sk.desc, sk.nulls_first, &mut buf);
             }
-            ends.push(buf.len());
         }
+        ends.push(buf.len());
     }
     let bytes = |i: u32| {
         let i = i as usize;

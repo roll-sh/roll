@@ -839,14 +839,21 @@ impl Merge {
             if j >= n {
                 break;
             }
-            let c = |a: &Row, b: &Row| match self.bpchar.is_empty() {
-                true => cmp(a, b, keys, ctx),
-                false => cmp_bpchar(a, b, keys, &self.bpchar, ctx),
-            };
-            if j + 1 < n && c(&self.heap[j].0, &self.heap[j + 1].0)? == Ordering::Greater {
+            if j + 1 < n
+                && if self.bpchar.is_empty() {
+                    cmp(&self.heap[j].0, &self.heap[j + 1].0, keys, ctx)?
+                } else {
+                    cmp_bpchar(&self.heap[j].0, &self.heap[j + 1].0, keys, &self.bpchar, ctx)?
+                } == Ordering::Greater
+            {
                 j += 1;
             }
-            if c(&t.0, &self.heap[j].0)? != Ordering::Greater {
+            let o = if self.bpchar.is_empty() {
+                cmp(&t.0, &self.heap[j].0, keys, ctx)?
+            } else {
+                cmp_bpchar(&t.0, &self.heap[j].0, keys, &self.bpchar, ctx)?
+            };
+            if o != Ordering::Greater {
                 break;
             }
             self.heap.swap(i, j);
