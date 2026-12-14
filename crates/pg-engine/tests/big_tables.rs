@@ -1970,14 +1970,14 @@ fn searched_scans_decide_as_the_search_does() {
     let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
     run(
         &mut s,
-        "CREATE TABLE gs (id int PRIMARY KEY, b box, d tsvector, p point) WITH (autovacuum_enabled = off);
+        "CREATE TABLE gs (id int PRIMARY KEY, k int, b box, d tsvector, p point) WITH (autovacuum_enabled = off);
          CREATE TABLE ge (id int PRIMARY KEY, k int);
          CREATE INDEX gs_b ON gs USING gist (b);
          CREATE INDEX gs_d ON gs USING gist (d);
          CREATE INDEX gs_p ON gs USING gist (p);
-         INSERT INTO gs SELECT i, box(point(i % 100, i / 100), point(i % 100 + 1, i / 100 + 1)), to_tsvector('simple', 'w' || (i % 300)), point(i % 100, i / 100) FROM generate_series(1, 5000) i;
-         ANALYZE gs;
-         ANALYZE ge",
+         INSERT INTO gs SELECT i, i % 500, box(point(i % 100, i / 100), point(i % 100 + 1, i / 100 + 1)), to_tsvector('simple', 'w' || (i % 300)), point(i % 100, i / 100) FROM generate_series(1, 5000) i;
+         VACUUM ANALYZE gs;
+         VACUUM ANALYZE ge",
     );
     // (Each query, whether it read through the structure.)
     let queries = [("SELECT count(*), sum(id) FROM gs WHERE b && box '((10,10),(20,20))'", true), ("SELECT count(*), sum(id) FROM gs WHERE d @@ 'w7'::tsquery", false)];
@@ -2004,12 +2004,12 @@ fn searched_scans_decide_as_the_search_does() {
     // Each never fetched: no search, nothing begun, nothing counted.
     let idx = |s: &mut Session| rows(s, "SELECT string_agg(indexrelname || '=' || idx_scan, ',' ORDER BY indexrelname) FROM pg_stat_user_indexes WHERE relname = 'gs'").concat();
     for (never, ix) in [
-        ("SELECT count(*) FROM gs a JOIN ge e ON e.k = a.id WHERE a.b && box '((10,10),(20,20))'", "gs_b"),
-        ("SELECT count(*) FROM gs a JOIN ge e ON e.k = a.id WHERE a.p <@ box '((10,10),(20,20))'", "gs_p"),
-        ("SELECT count(*) FROM (SELECT id FROM gs ORDER BY p <-> point '(3,3)' LIMIT 10) x JOIN ge e ON e.k = x.id", "gs_p"),
+        ("SELECT count(*) FROM gs a JOIN ge e ON e.k = a.k WHERE a.b && box '((10,10),(20,20))'", "gs_b"),
+        ("SELECT count(*) FROM gs a JOIN ge e ON e.k = a.k WHERE a.p <@ box '((10,10),(20,20))'", "gs_p"),
+        ("SELECT count(*) FROM (SELECT id, k FROM gs ORDER BY p <-> point '(3,3)' LIMIT 10) x JOIN ge e ON e.k = x.k", "gs_p"),
     ] {
         let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {never}")).join("\n");
-        assert!(plan.contains(&format!("Index Scan using {ix}")), "{never}: {plan}");
+        assert!(plan.contains("Hash Join") && plan.contains(&format!("Index Scan using {ix}")), "{never}: {plan}");
         rows(&mut s, "SELECT pg_stat_force_next_flush()");
         let (before, scans, begun) = (idx(&mut s), SEARCHED_SCANS.load(Ordering::Relaxed), INDEX_RUNS_BEGUN.load(Ordering::Relaxed));
         assert_eq!(rows(&mut s, never), ["[Int8(0)]"]);
