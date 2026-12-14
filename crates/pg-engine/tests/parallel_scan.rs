@@ -2246,6 +2246,17 @@ fn ordered_after_updates_body() {
     let q = "SELECT g, count(*), sum(f) FROM adv GROUP BY g";
     assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}");
     assert!(EST_DISPLACED_SCANS.load(Relaxed) > listed, "{q}: few keys throughout, listed");
+    // (One row in 80 out of place, just under the one in 64 the pass lists at most, over
+    // ten of its batches: each is one descent in the ranks, counted once however many
+    // batches the ranks come in.)
+    s.query("CREATE TABLE den (id int, g int, f float8)").unwrap();
+    s.query("INSERT INTO den SELECT i, i % 10, CASE WHEN i % 3 = 0 THEN 0.1 * i ELSE 1e-3 / i END FROM generate_series(1, 40000) i").unwrap();
+    last_level_only(&s);
+    s.query("UPDATE den SET f = 1e17 WHERE id % 80 = 7").unwrap();
+    let listed = EST_DISPLACED_SCANS.load(Relaxed);
+    let q = "SELECT g, count(*), sum(f) FROM den GROUP BY g";
+    assert_eq!(out(&mut s, q), without_serial_inline(|| out(&mut s, q)), "{q}");
+    assert!(EST_DISPLACED_SCANS.load(Relaxed) > listed, "{q}: one row in 80 out of place, listed");
 }
 
 fn vector_batches_match_rows_inner() {

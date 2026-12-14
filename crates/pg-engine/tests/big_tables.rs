@@ -936,6 +936,79 @@ fn ordered_aggregates_as_serial(s: &mut Session, when: &str) {
     run(s, "RESET max_parallel_workers_per_gather");
 }
 
+/// `sizing::estimated_ranks` ranks a batch's rows as `estimated_rank` ranks them one at a
+/// time, the state between rows as it leaves it: over a table that crossed the model's size
+/// (its first rows written with their TIDs, the rest placed by the estimate, some updated),
+/// in storage order and with rows that have a TID put among those that don't (each ends the
+/// run of estimated places before it), in batches that end inside a hold of the lock. At a
+/// row the estimate has no place for it says so, with the ranks of the rows before it and
+/// nothing for that row or any after.
+#[test]
+fn a_batchs_ranks_are_its_rows_ranks() {
+    use pg_engine::exec::scan::stored_tid;
+    use pg_engine::exec::sizing::{estimated_rank, estimated_ranks};
+    use pg_engine::storage::batch::RowBatch;
+    use pg_engine::storage::keys;
+    let dir = tempfile::tempdir().unwrap();
+    with_max_versions(2000, || {
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE m (id int, c float8) WITH (autovacuum_enabled = off)");
+        run(&mut s, "INSERT INTO m SELECT i, i / 7.0 FROM generate_series(1, 1500) i");
+        run(&mut s, "INSERT INTO m SELECT i, i / 7.0 FROM generate_series(1501, 9000) i");
+        run(&mut s, "UPDATE m SET c = c + 1 WHERE id % 500 = 3");
+        let oid = table_oid(&mut s, "m");
+        let db = s.state.db.clone();
+        let cat = db.catalog();
+        let t = cat.table(oid).unwrap().clone();
+        let mut prefix = Vec::new();
+        keys::put_u32(&mut prefix, oid);
+        let store = db.store.clone();
+        let all: Vec<_> = store
+            .scan_raw(&prefix, &keys::prefix_end(&prefix), store.visible_ts())
+            .map(|r| r.unwrap())
+            .filter(|(k, _)| keys::rowid_of(k).is_some())
+            .collect();
+        assert_eq!(all.len(), 9000);
+        let (with_tid, placed): (Vec<_>, Vec<_>) = all.iter().cloned().partition(|(_, v)| stored_tid(v).is_some());
+        assert!(with_tid.len() > 1000 && placed.len() > 7000, "{} rows with a TID, {} without", with_tid.len(), placed.len());
+        // (Rows with a TID among the placed ones, every third.)
+        let mut mixed = Vec::new();
+        for (i, r) in placed.iter().enumerate() {
+            mixed.push(r.clone());
+            if i % 3 == 0 {
+                mixed.push(with_tid[i % with_tid.len()].clone());
+            }
+        }
+        for (what, rows) in [("in storage order", &all), ("rows with a TID among the others", &mixed)] {
+            let mut last = None;
+            let one: Vec<u64> = rows.iter().map(|(k, v)| estimated_rank(&t, k, v, &mut last, &db).expect("a place for every row")).collect();
+            let (mut last_b, mut ranks) = (None, Vec::new());
+            for part in rows.chunks(700) {
+                let mut b = RowBatch::default();
+                for (k, v) in part {
+                    b.push_in(k, v, 0, v.len());
+                }
+                assert!(estimated_ranks(&t, &b, &mut last_b, &db, &mut ranks), "{what}");
+            }
+            assert_eq!(ranks, one, "{what}");
+            assert_eq!(last_b, last, "{what}: the state after the last row");
+        }
+        // (A key before the table's first row: no place.)
+        let low = keys::index_prefix(oid, 0);
+        assert_eq!(estimated_rank(&t, &low, &placed[0].1, &mut None, &db), None);
+        let mut b = RowBatch::default();
+        for (k, v) in [(&placed[0].0, &placed[0].1), (&placed[1].0, &placed[1].1), (&low, &placed[2].1), (&placed[3].0, &placed[3].1)] {
+            b.push_in(k, v, 0, v.len());
+        }
+        let mut ranks = Vec::new();
+        assert!(!estimated_ranks(&t, &b, &mut None, &db, &mut ranks), "a row without a place");
+        assert_eq!(ranks.len(), 2, "the ranks of the rows before it, none for it or after");
+        drop(s);
+        eng.shutdown();
+    });
+}
+
 /// A copy of a closed engine's directory `from` into `to`.
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
     for e in std::fs::read_dir(from).unwrap() {
