@@ -15,6 +15,7 @@ import { CodeLines, TOOL, TOOL_ON, TOOLBAR } from "./code-lines";
 import { KeysTarget } from "./finder";
 import { blobHref, changesetHref, commitsHref } from "./paths";
 import { LastChangeBar, Readme } from "./sections";
+import { DownloadLink } from "@/components/code/download-link";
 
 const INFO = "mr-auto flex min-w-0 items-center gap-x-2 overflow-hidden pl-1 font-mono text-[11.5px] whitespace-nowrap text-subtle";
 /** Languages that are words: their lines wrap unless the viewer says otherwise. */
@@ -54,7 +55,20 @@ function TextFacts({ info, size }: { info: TextInfo; size: number }) {
  * rendered with a way to its source and an outline of its headings, a picture on a checkerboard
  * with its size, or, for what can't be shown, the way to download it.
  */
-export function FileView({ repo, rev, path, data: { changeset, last, now, size, view } }: { repo: string; rev: string; path: string; data: FileData }) {
+export function FileView({
+  repo,
+  rev,
+  path,
+  open = false,
+  data: { changeset, last, now, size, view },
+}: {
+  repo: string;
+  rev: string;
+  path: string;
+  /** The repo is public: its raw file and download are plain links (`DownloadLink`). */
+  open?: boolean;
+  data: FileData;
+}) {
   const permalink = changeset ? blobHref(repo, changeset, path) : null;
   const raw = codeApi.blobUrl(repo, changeset ?? rev, path);
   const [picture, setPicture] = useState<{ w: number; h: number } | null>(null);
@@ -68,10 +82,10 @@ export function FileView({ repo, rev, path, data: { changeset, last, now, size, 
     </>
   );
   const rawLink = (
-    <a href={raw} aria-label="Raw" className={TOOL} title="The file alone, as it is">
+    <DownloadLink href={raw} open={open} view label="Raw" className={TOOL} title="The file alone, as it is">
       <FileDown className="size-3.5" />
       <span className="max-sm:hidden">Raw</span>
-    </a>
+    </DownloadLink>
   );
   // The outline is a pane beside the file where there's room, and a menu in the toolbar where there isn't.
   const outline = entries.length >= 2;
@@ -120,9 +134,9 @@ export function FileView({ repo, rev, path, data: { changeset, last, now, size, 
           <p className="text-[13.5px] font-medium">{binary ? "This is a binary file" : "This file is too large to show"}</p>
           <p className="mt-1 font-mono text-[11.5px] text-subtle">{formatBytes(size)}</p>
         </div>
-        <a href={raw} className={btn}>
+        <DownloadLink href={raw} open={open} className={btn}>
           <FileDown className="size-3.5" /> Download
-        </a>
+        </DownloadLink>
       </div>,
     );
   }
