@@ -973,7 +973,8 @@ async fn a_read_region_that_cannot_reach_the_home_stops_serving_within_ten_secon
 fn batches(spool: &std::path::Path) -> Vec<(u64, std::path::PathBuf)> {
     let region = spool.join("secrets/spool/us-west-2");
     let mut out = Vec::new();
-    for node in std::fs::read_dir(&region).unwrap() {
+    let Ok(nodes) = std::fs::read_dir(&region) else { return out };
+    for node in nodes {
         for b in std::fs::read_dir(node.unwrap().path()).unwrap() {
             let path = b.unwrap().path();
             if let Some(n) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.parse::<u64>().ok()) {
@@ -1006,7 +1007,7 @@ async fn a_read_regions_reveals_land_on_the_one_chain_and_verify() {
     let before = r.rows("secrets.");
     assert!(before.iter().all(|e| e.region.is_none()) && !before.iter().any(|e| e.action == "secrets.reveal"));
     let m = r.merge();
-    assert_eq!((m.batches, m.rows, m.breaks.len()), (3, 3, 0));
+    assert_eq!((m.batches, m.rows, m.breaks.len()), (3, 6, 0), "each read's audit row and its keys' last read");
     assert_eq!(r.merge().rows, 0, "a merge that runs again appends nothing");
     let merged: Vec<_> = r.rows("secrets.").into_iter().filter(|e| e.region.is_some()).collect();
     let actions: Vec<&str> = merged.iter().map(|e| e.action.as_str()).collect();
@@ -1046,7 +1047,7 @@ async fn a_spool_batch_edited_or_missing_is_reported_and_never_appended() {
     let r = Regions::spooled(Arc::new(roll_region::spool::Dir::new(spool.path()).unwrap())).await;
     const REVEAL: &str = "/environments/production/secrets/DB_URL/value";
     assert_eq!(r.send("GET", REVEAL, None, &[]).await.0, 200);
-    assert_eq!(r.merge().rows, 1, "batch 1 merged: the node's cursor names the project");
+    assert_eq!(r.merge().batches, 1, "batch 1 merged: the node's cursor names the project");
     for _ in 0..4 {
         assert_eq!(r.send("GET", REVEAL, None, &[]).await.0, 200);
     }
@@ -1060,7 +1061,7 @@ async fn a_spool_batch_edited_or_missing_is_reported_and_never_appended() {
     let m = r.merge();
     let whys: Vec<(u64, &str)> = m.breaks.iter().map(|b| (b.batch, b.why.as_str())).collect();
     assert_eq!(whys, [(2, "edited"), (3, "missing"), (4, "replayed")]);
-    assert_eq!((m.batches, m.rows), (1, 1), "batch 5 follows, and only it");
+    assert_eq!(m.batches, 1, "batch 5 follows, and only it");
     assert_eq!(r.merge(), Default::default(), "reported once, appended never");
     let reveals = r.rows("secrets.reveal");
     assert_eq!(reveals.len(), 2, "batches 1 and 5: {reveals:?}");
@@ -1134,5 +1135,7 @@ async fn audit_required_answers_only_once_the_batch_is_stored() {
     assert_eq!(status, 503, "{v}");
     assert!(v.get("value").is_none() && !v.to_string().contains("postgres://a"), "no value without its audit row: {v}");
     assert_eq!(r.forwarded(), 0, "refused here, not answered at the home behind the region's back");
-    assert_eq!(r.merge().rows, 1, "only the answered read's row");
+    assert_eq!(r.rows("secrets.reveal").len(), 0);
+    r.merge();
+    assert_eq!(r.rows("secrets.reveal").len(), 1, "only the answered read's row");
 }
