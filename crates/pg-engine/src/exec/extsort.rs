@@ -88,6 +88,9 @@ pub struct ExtSort {
     /// The sorted tuple's columns where a target list says them (`layout`), in its order:
     /// places in a row with its appended keys. The tuple is counted over these.
     order: Option<Vec<usize>>,
+    /// The values the sorted tuple holds after those columns that the rows don't (`layout`'s
+    /// trailing constants): counted with each tuple.
+    held: Vec<(Value, DataType)>,
     /// tuplesort_begin_datum (PostgreSQL's sort input is one column, the one read): that
     /// column; its values aren't counted in memory.
     datum: Option<usize>,
@@ -189,6 +192,7 @@ impl ExtSort {
             },
             mask,
             order: None,
+            held: Vec::new(),
             types,
             mem: SortMem::new(workmem::work_mem(ctx)),
             rows: Vec::new(),
@@ -214,21 +218,41 @@ impl ExtSort {
             }
             e
         }
-        let order: Option<Vec<usize>> = target
-            .iter()
-            .map(|e| match bare(e) {
-                Expr::Col(i, _) => (*i < self.full).then_some(*i),
-                e => self
-                    .given
-                    .iter()
-                    .zip(&self.cols)
-                    .find(|(k, c)| **c >= self.width && bare(&k.expr).same_as(e))
-                    .map(|(_, c)| self.full + (c - self.width)),
-            })
-            .collect();
+        // Where an entry is in a row with its appended keys: a column, or a key of the sort.
+        let resolve = |e: &Expr| match bare(e) {
+            Expr::Col(i, _) => (*i < self.full).then_some(*i),
+            e => self
+                .given
+                .iter()
+                .zip(&self.cols)
+                .find(|(k, c)| **c >= self.width && bare(&k.expr).same_as(e))
+                .map(|(_, c)| self.full + (c - self.width)),
+        };
+        // (Trailing constants of fixed-width types that are no key of the sort: entries of
+        // PostgreSQL's target list that the rows here don't carry, each standing for a value
+        // of its type that every tuple holds. A window's PARTITION BY / ORDER BY key the
+        // select list lacks, which the level's Sort holds as a resjunk column:
+        // `window::level_sort_tuple`. An entry the lookup finds, a constant key of the sort
+        // among them, is laid out as ever. A list of such constants alone changes nothing:
+        // no Sort's target list is that.)
+        let fixed = |e: &Expr| {
+            matches!(e, Expr::Const(v, _) if matches!(v,
+                Value::Bool(_) | Value::Int2(_) | Value::Int4(_) | Value::Int8(_) | Value::Float4(_) | Value::Float8(_)
+                    | Value::Date(_) | Value::Timestamp(_) | Value::Timestamptz(_) | Value::Time(_) | Value::Oid(_)))
+        };
+        let cut = target.iter().rposition(|e| !(fixed(e) && resolve(e).is_none())).map_or(0, |p| p + 1);
+        let (target, held) = target.split_at(cut);
+        let order: Option<Vec<usize>> = target.iter().map(resolve).collect();
         if let Some(order) = order.filter(|o| !o.is_empty()) {
-            self.datum = if let [c] = order[..] { Some(c) } else { None };
+            self.datum = if let ([c], true) = (&order[..], held.is_empty()) { Some(*c) } else { None };
             self.order = Some(order);
+            self.held = held
+                .iter()
+                .filter_map(|e| match e {
+                    Expr::Const(v, t) => Some((v.clone(), t.clone())),
+                    _ => None,
+                })
+                .collect();
         }
     }
 
@@ -347,7 +371,8 @@ impl ExtSort {
             return (0, 4 + n + trail);
         }
         let len = match &self.order {
-            Some(order) => workmem::minimal_tuple_len_order(row, &self.types, order, ctx),
+            Some(order) if self.held.is_empty() => workmem::minimal_tuple_len_order(row, &self.types, order, ctx),
+            Some(order) => workmem::minimal_tuple_len_order_held(row, &self.types, order, &self.held, ctx),
             None => workmem::minimal_tuple_len_of(row, &self.types, self.mask.as_deref(), ctx),
         };
         let mem = if self.bounded { workmem::aset_chunk(len) } else { workmem::maxalign(len) };

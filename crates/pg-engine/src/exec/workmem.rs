@@ -85,6 +85,22 @@ pub fn minimal_tuple_len_order(row: &[Value], types: &[DataType], order: &[usize
     hoff + data_len(order.iter().map(|&i| (&row[i], &types[i])), ctx)
 }
 
+/// `minimal_tuple_len_order` of a tuple that holds, after the row's columns `order` lists,
+/// the values `held` (never NULL) that the row doesn't: a Sort's target list entries the
+/// engine doesn't carry in its rows (`ExtSort::layout`).
+pub fn minimal_tuple_len_order_held(
+    row: &[Value],
+    types: &[DataType],
+    order: &[usize],
+    held: &[(Value, DataType)],
+    ctx: &super::ExecCtx,
+) -> i64 {
+    let has_null = order.iter().any(|&i| row[i].is_null());
+    let bitmap = if has_null { (order.len() + held.len()).div_ceil(8) as i64 } else { 0 };
+    let hoff = maxalign(15 + bitmap + 8) - 8;
+    hoff + data_len(order.iter().map(|&i| (&row[i], &types[i])).chain(held.iter().map(|(v, t)| (v, t))), ctx)
+}
+
 /// `minimal_tuple_len_order` of rows read one after another whose leading columns (in
 /// `order`) stay from one row to the next (`hashjoin::same_value`: a nested loop's outer
 /// columns in each of an outer row's joined rows): the tuple's bytes up to the last of them
