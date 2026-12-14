@@ -2178,6 +2178,16 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - Every file in a diff (a changeset, a change, a compare) has two actions beside its name: the file
   at the diff's revision (not for a deleted one) and copying its path.
 
+## Addresses pasted from GitHub land (#GHALIAS)
+
+- `/commit/<sha>` (a git commit id resolves to its changeset), `/pull/<n>` (and `/pull/<n>/files`),
+  `/pulls`, `/issues/<n>`, `/issues`, `/blame/<rev>/<path>` and `/tags` under a repo redirect to
+  roll's pages; anything else under a repo is still a 404. One catch-all route does it (`$.tsx`):
+  the route tree is in every page.
+- To make room for it on the repo page (at its budget), the queue's blocker copy and live strip
+  summary are their own small modules (`queue-blockers.ts`, `queue-live.ts`): a repo page loaded the
+  whole queue module (9.7 KB) for them. Repo page: 587 of 590 KiB.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2196,7 +2206,7 @@ Ranked by what a person notices first. The top item is in progress.
    - No editing from the browser (edit, new file, upload, delete).
    - Commits can't be filtered (author, date, message), rows have no branch or tag marks.
    - A file's history doesn't follow renames, and stops at 20,000 changesets without saying so.
-   - GitHub-shaped addresses (`/commit/<sha>`, `/blame/…`, `/pull/N`, `/issues/N`, `/tags`) are 404s.
+   - A branch with a `/` in a GitHub-shaped `/tree/feature/login/src` reads as `feature`.
    - Download ZIP is the default branch only (no archive on a branch's or a tag's page).
    - Search shows no context lines, no page past its cap, code only.
    - Branches can't be deleted or made; a branch doesn't link its open change; tags sort by time.
