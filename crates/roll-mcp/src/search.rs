@@ -396,13 +396,23 @@ fn query_words(query: &str, pool: &[&Value]) -> Vec<String> {
 }
 
 /// What people call a product besides its name.
-const ALSO: &[(&str, &[&str])] = &[("apps", &["app", "service"]), ("postgres", &["postgresql"]), ("streams", &["kafka"]), ("nosql", &["cassandra", "scylla"]), ("search", &["elasticsearch", "opensearch"])];
+const ALSO: &[(&str, &[&str])] = &[
+    ("apps", &["app", "service"]),
+    ("postgres", &["postgresql"]),
+    ("streams", &["kafka"]),
+    ("nosql", &["cassandra", "scylla"]),
+    ("search", &["elasticsearch", "opensearch"]),
+    ("code", &["repo", "issue", "pull", "pr"]),
+    ("agents", &["bot"]),
+    ("packages", &["registry", "image", "container", "docker", "helm"]),
+];
 
 /// A query that names one product ("deploy my app", "service health") searches only that
 /// product's tools, without the word naming it, when one of them holds every other word of the
-/// query in its name or title. Otherwise that word is a word like any other: "search logs for an
-/// error" is a search of logs (`apps_logs`), not roll search's audit log, and "pause a task queue"
-/// names two products in a task queue's words.
+/// query in its name or title; with it, when one holds that word too ("my pull requests": `pull`
+/// names roll code, and `code_my_work` says pull requests). Otherwise that word is a word like any
+/// other: "search logs for an error" is a search of logs (`apps_logs`), not roll search's audit
+/// log, and "pause a task queue" names two products in a task queue's words.
 fn narrow<'a>(pool: &[&'a Value], query: Vec<String>) -> (Vec<&'a Value>, Vec<String>) {
     let names = |w: &str, p: &str| words(p).iter().any(|n| n == w) || ALSO.iter().any(|(q, also)| *q == p && also.contains(&w));
     let products = products(pool.iter().copied());
@@ -412,14 +422,18 @@ fn narrow<'a>(pool: &[&'a Value], query: Vec<String>) -> (Vec<&'a Value>, Vec<St
     let [p] = named[..] else { return (pool.to_vec(), query) };
     let rest: Vec<String> = query.iter().filter(|w| !names(w, p)).cloned().collect();
     let own: Vec<&Value> = pool.iter().copied().filter(|t| product(t) == p).collect();
-    let answers = own.iter().any(|t| {
-        let d = Doc::of(t);
-        rest.iter().all(|w| d.has(0, w) > 0.0 || d.has(1, w) > 0.0)
-    });
-    match (answers, rest.is_empty()) {
-        (true, false) => (own, rest),
-        (true, true) => (own, query),
-        (false, _) => (pool.to_vec(), query),
+    let holds = |words: &[String]| {
+        own.iter().any(|t| {
+            let d = Doc::of(t);
+            words.iter().all(|w| d.has(0, w) > 0.0 || d.has(1, w) > 0.0)
+        })
+    };
+    if rest.is_empty() || holds(&query) {
+        (own, query)
+    } else if holds(&rest) {
+        (own, rest)
+    } else {
+        (pool.to_vec(), query)
     }
 }
 
@@ -453,8 +467,12 @@ fn tools(all: &[Value], search: bool, args: &Value) -> Value {
                 rank(&pool, &words)
             }
         };
-        // Best first; a tie by name, so the same query answers the same list.
-        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1["name"].as_str().cmp(&b.1["name"].as_str())));
+        // Best first; a tie by the query's small words its name says ("my pull requests": three
+        // titles say pull requests, `code_my_work` says my), then by name, so the same query
+        // answers the same list.
+        let small: Vec<String> = words(&query).into_iter().filter(|w| STOP.contains(&w.as_str())).collect();
+        let says = |t: &Value| words(t["name"].as_str().unwrap_or("")).iter().filter(|w| small.contains(w)).count();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| says(b.1).cmp(&says(a.1))).then_with(|| a.1["name"].as_str().cmp(&b.1["name"].as_str())));
         let mut picked: Vec<&Value> = Vec::new();
         for (_, t) in &scored {
             if picked.len() >= limit {
@@ -613,14 +631,33 @@ mod tests {
 }
 
 /// Search mode works only if `roll_find_tools` puts the tool a person means first: these are
-/// queries an agent sends, across every product, against the real catalogue (roll code's tools
-/// are another crate's). A new tool that takes one of these over needs a title that says what it's
-/// for, not a lower bar here.
+/// queries an agent sends, across every product, against the real catalogue, roll code's tools
+/// named as rolld fronts them. A new tool that takes one of these over needs a title that says
+/// what it's for, not a lower bar here.
 #[cfg(test)]
 mod finds {
+    /// roll code's tools as rolld lists them (rolld's `access.rs`, `rename`).
+    fn fronted() -> Vec<serde_json::Value> {
+        code_control::mcp::tools()
+            .into_iter()
+            .map(|mut t| {
+                let name = t["name"].as_str().unwrap_or_default().to_string();
+                let (new, product) = match name.as_str() {
+                    n if n.contains("_agent_") => (format!("agents_{}", n.replacen("_agent_", "_", 1)), "agents"),
+                    "search_code" => ("code_search".into(), "code"),
+                    "search" | "fetch" => (name.clone(), "code"),
+                    n => (format!("code_{n}"), "code"),
+                };
+                t["name"] = new.into();
+                t["_meta"] = serde_json::json!({ "roll/product": product });
+                t
+            })
+            .collect()
+    }
+
     #[test]
     fn everyday_queries_find_their_tool_first() {
-        let all: Vec<serde_json::Value> = crate::tools::all().iter().map(crate::tools::Tool::definition).collect();
+        let all: Vec<serde_json::Value> = crate::tools::all().iter().map(crate::tools::Tool::definition).chain(fronted()).collect();
         let wrong: Vec<String> = [
             ("create a postgres branch", "postgres_create_branch"),
             ("run a sql query", "postgres_query"),
@@ -707,6 +744,11 @@ mod finds {
             ("search logs for an error", "apps_logs"),
             ("service health", "apps_get_environment"),
             ("is my app healthy", "apps_get_environment"),
+            // roll code says issue and pull request, bots are agents, and packages are a registry.
+            ("list open issues", "code_list_work"),
+            ("my pull requests", "code_my_work"),
+            ("ask the reviewer bot", "code_ask_bot"),
+            ("delete an old image tag", "packages_untag"),
         ]
         .iter()
         .filter_map(|(q, want)| {

@@ -1131,7 +1131,7 @@ static TOOLS: &[Tool] = &[
     t("storage_delete_bucket", "Delete a bucket", "Delete an empty bucket (force deletes every object too, irreversibly).", "storage", "DELETE", "/v1/storage/buckets/{bucket}", &[BUCKET, q("force", Ty::Bool, "Delete every object and the trash too")]),
     t(
         "storage_list_objects",
-        "List objects (a bucket's files)",
+        "List objects (show a bucket's files)",
         "Objects in a bucket, by prefix; with delimiter \"/\" it lists one level like a folder.",
         "storage",
         "GET",
@@ -1286,7 +1286,7 @@ static TOOLS: &[Tool] = &[
     t("queues_replay", "Replay a queue's messages", "Move up to count messages (default 1000) out of a queue, usually a dead-letter queue, and publish each again: to where it was dead-lettered from (its x-death), or to target_exchange with target_routing_key. Answers how many went and how many were skipped.", "queues", "POST", "/v1/queues/vhosts/{vhost}/queues/{queue}/replay", &[VHOST, req("queue", "Queue to replay from"), b("count", Ty::Int, "At most this many (1-100000, default 1000)"), b("target_exchange", Ty::Str, "Publish here instead of where each came from"), b("target_routing_key", Ty::Str, "With target_exchange")]),
     t("queues_peek", "Peek messages", "Messages in a queue, without consuming them.", "queues", "GET", "/v1/queues/vhosts/{vhost}/queues/{queue}/messages", &[VHOST, QUEUE, q("count", Ty::Int, "At most 500")]),
     t("queues_publish", "Publish a message", "Publish to an exchange with a routing key.", "queues", "POST", "/v1/queues/vhosts/{vhost}/publish", &[VHOST, breq("exchange", Ty::Str, "Exchange (\"\" for the default)"), breq("routing_key", Ty::Str, "Routing key"), breq("body", Ty::Str, "Message body")]),
-    t("queues_list_connections", "List connections", "Open client connections: who, from where, and their channels.", "queues", "GET", "/v1/queues/connections", &[]),
+    t("queues_list_connections", "List connections (who is connected)", "Open client connections: who, from where, and their channels.", "queues", "GET", "/v1/queues/connections", &[]),
     t("queues_close_connection", "Close a connection", "Close a client's connection (it may reconnect).", "queues", "DELETE", "/v1/queues/connections/{id}", &[req("id", "Connection id or name")]).destructive(),
     t("queues_list_channels", "List channels", "Open channels with their prefetch and unacknowledged messages.", "queues", "GET", "/v1/queues/channels", &[]),
     t("queues_list_policies", "List policies", "Policies (message TTL, dead-lettering, length limits) and the queues they match.", "queues", "GET", "/v1/queues/policies", &[]),
@@ -2310,7 +2310,7 @@ static TOOLS: &[Tool] = &[
         "/v1/packages/owners/{owner}/packages/{name}/tags",
         &[PKG_OWNER, PKG_NAME, q("limit", Ty::Int, "At most this many (1-200, default 50)"), q("after", Ty::Str, "The last tag of the previous page")],
     ),
-    t("packages_untag", "Remove a tag", "Remove one tag from a package; the version it pointed at stays (retention may delete it later once it's untagged).", "packages", "DELETE", "/v1/packages/owners/{owner}/packages/{name}/tags/{tag}", &[PKG_OWNER, PKG_NAME, req("tag", "The tag")]),
+    t("packages_untag", "Delete a tag (an image's or a chart's)", "Remove one tag from a package (an old one, say); the version it pointed at stays (retention may delete it later once it's untagged).", "packages", "DELETE", "/v1/packages/owners/{owner}/packages/{name}/tags/{tag}", &[PKG_OWNER, PKG_NAME, req("tag", "The tag")]),
     t("packages_pulls", "A package's pulls", "Pulls of a package a day, for the last days, and by version.", "packages", "GET", "/v1/packages/owners/{owner}/packages/{name}/pulls", &[PKG_OWNER, PKG_NAME, q("days", Ty::Int, "Days back (1-365, default 30)")]),
     t(
         "packages_set_retention",

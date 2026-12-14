@@ -515,6 +515,8 @@ export interface FileDiff {
 export interface Changeset extends ChangesetSummary {
   committer: Signature;
   files: FileDiff[];
+  /** `GET /changesets/{id}`: the change it landed as, where one did. */
+  change?: { number: number; title: string } | null;
 }
 
 /** Who CODEOWNERS (at the default branch's head) says owns a path. */
@@ -1419,10 +1421,12 @@ export interface InboxItem {
   /** The next page's `before`, from the last row. */
   cursor: number;
   repo: string;
-  /** A release's `number` is 0; its `tag` names it. */
-  subject: { kind: "change" | "work" | "release"; id: string; number: number; title: string; state: string; tag?: string | null };
+  /** A release's `number` is 0; its `tag` names it. `outside`: an issue anyone opened or a fork's pull request. */
+  subject: { kind: "change" | "work" | "release"; id: string; number: number; title: string; state: string; tag?: string | null; outside?: boolean };
   actor: { kind: "person"; user: string; name: string } | { kind: "bot"; bot: string; handle: string; owner: string };
   comment: string | null;
+  /** The start of that comment (280 characters at most), `outside` when its author can't push: roll's MCP `my_work` reads it. */
+  excerpt?: { text: string; outside: boolean } | null;
   /** The person muted this pull request or issue: only a mention writes its row now. */
   muted: boolean;
 }

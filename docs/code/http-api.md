@@ -333,7 +333,8 @@ and `changesets` that aren't on the default branch; `/blob` and `?format=diff` a
 
 ChangesetSummary = {id, git_commit: sha | null, generation, parents: string[],
                     author: {name, email, time}, message, files_changed}
-Changeset = ChangesetSummary & {committer: {name, email, time}, files: FileDiff[]}
+Changeset = ChangesetSummary & {committer: {name, email, time}, files: FileDiff[],
+            change?: {number, title} | null /* GET /changesets/{id}: the change it landed as, where one did */}
 FileDiff = {path, old_path: string | null /* a renamed file's old name */, change: "added" | "modified" | "deleted" | "renamed" /* the
             same bytes under a new name (git's exact rename: the same kind of file, the same name first, never an
       empty one): one entry, patch "" */,
@@ -893,8 +894,8 @@ POST  /v1/code/threads/{id}/apply {comment?} → {change: Change, thread: Thread
       writers; applies the comment's (default: the latest) suggestion as a new revision and resolves the thread.
       409 when its lines changed since (outdated, or for an older revision); 422 without a suggestion or on the old side
 GET   /v1/code/inbox?all=&done=&unread=&reason=&repo=&before=&before_id=&limit= → [{id, reason: "mention" | "reply" | "assigned" | "review_requested" | "reviewed" | "released" | "subscribed" | "landed" | "closed" | "failed", read: bool, done: bool,
-      updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work" | "release", id, number /* 0 for a release */, title, state, tag /* a release's */}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
-      comment: string | null, muted: bool}]
+      updated_at /* unix seconds */, cursor, repo: "owner/name", subject: {kind: "change" | "work" | "release", id, number /* 0 for a release */, title, state, tag /* a release's */, outside: bool}, actor: {kind: "person", user, name} | {kind: "bot", bot, handle, owner},
+      comment: string | null, excerpt: {text, outside: bool} | null, muted: bool}]
       a signed-in person's inbox (GitHub's Notifications): one row per pull request or issue, written with what caused it
       (a comment @mentioning them; a comment on a pull request or issue they opened, where they commented before, or on an
       issue assigned to them; roll's own
@@ -909,7 +910,10 @@ GET   /v1/code/inbox?all=&done=&unread=&reason=&repo=&before=&before_id=&limit= 
       reaches only people who read the repo when it's written, a reply never overwrites an unread mention, issue
       given to them, review asked of them or failed check, and a pull request's outcome never reaches the person who did it (closing their
       own) nor comes twice (closing a closed one). Only rows in repos the caller
-      reads now; anyone else (an agent's or the operator's token) has none ([])
+      reads now. `subject.outside`: an issue anyone opened or a fork's pull request; `excerpt`: the start of the comment
+      that caused the row (280 characters at most; none when it's gone), `outside` when its author couldn't push when
+      they wrote it or can't now (roll's MCP lockdown withholds both). An agent's token (`agent:<name>`, a bot's turn's)
+      gets 403; the operator's has none ([])
 GET   /v1/code/{changes|work}/{id}/reactions → {subject: Reaction[], comments: {[comment id]: Reaction[]}}    readers;
       Reaction = {emoji, count, mine: bool, people: string[] /* the first 10 names */}, in the order below
 PUT|DELETE /v1/code/{changes|work}/{id}[/comments/{cid}]/reactions/{emoji} → 204    a signed-in person who reads the repo
@@ -939,7 +943,7 @@ POST  /v1/code/inbox/read {ids?: string[], upto?: number, unread?, reason?, repo
       `ids`, only the rows the list's same filters show    the caller's rows: `ids` (at most 200), or
       without them every row up to `upto` (the newest `cursor` they saw; none: all of them); done marks read too and leaves the list until something new happens there; ids that
       aren't the caller's change nothing. 403 for a caller with no inbox
-GET   /v1/code/review-requests → [{repo: "owner/name", change, number, title, required, requested_at}]    what waits on the caller's review (GitHub's review-requested:@me): open changes asking the person (an agent token: its agent) about their current head, newest request first, 100 at most, only in repos the caller reads; nobody else waits on anything ([])
+GET   /v1/code/review-requests → [{repo: "owner/name", change, number, title, outside /* a fork's */, required, requested_at}]    what waits on the caller's review (GitHub's review-requested:@me): open changes asking the person (an agent token: its agent) about their current head, newest request first, 100 at most, only in repos the caller reads; nobody else waits on anything ([])
 GET   /v1/code/changes/{id}/review-requests → [{reviewer: Reviewer, head, current: bool /* for the change's head */, required,
       requested_at, done_at: number | null}]
 POST  /v1/code/changes/{id}/review-requests {reviewer: "@name" | "agent:name" | "app:name" | "roll", required?} → 201 (the list)

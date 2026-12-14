@@ -54,6 +54,8 @@ pub struct FakeCode {
     pub no_preview: Mutex<Option<roll_previews::suggest::RepoSuggestion>>,
     /// The `health` path every service says it has.
     pub health: Mutex<Option<String>>,
+    /// The `build` every service says it has.
+    pub build: Mutex<Option<String>>,
     /// The page states every service's `roll.toml` names (`[[preview.states]]`).
     pub repo_states: Mutex<Vec<roll_previews::settings::StateRule>>,
     /// What every roll apps service's `[app.previews.screenshots]` says, and the roots it was read at.
@@ -160,7 +162,7 @@ impl Source for FakeCode {
             return Ok(Vec::new());
         }
         let name = repo.rsplit('/').next().unwrap().to_string();
-        Ok(vec![ServiceSpec { name, image: "node:22".into(), run: "node app.js".into(), port: 3000, memory_mb: 512, cpus: 0.5, env: vec![], health: self.health.lock().clone(), skew_protection: false, states: self.repo_states.lock().clone(), pages: vec![], hide: vec![], watch: self.watch.lock().clone() }])
+        Ok(vec![ServiceSpec { name, image: "node:22".into(), build: self.build.lock().clone(), run: "node app.js".into(), port: 3000, memory_mb: 512, cpus: 0.5, env: vec![], health: self.health.lock().clone(), skew_protection: false, states: self.repo_states.lock().clone(), pages: vec![], hide: vec![], watch: self.watch.lock().clone() }])
     }
     async fn report(&self, p: &Preview, _s: &Settings) {
         self.reports.lock().push(p.clone());
