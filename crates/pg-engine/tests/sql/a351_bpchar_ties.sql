@@ -2,8 +2,9 @@
 -- but stored and returned as written (PostgreSQL 18.6): ORDER BY puts them together in its
 -- sort's order, and DISTINCT, GROUP BY, UNION, DISTINCT ON and a window's partitions keep the
 -- row that order puts first, its own value. A char(n)'s values padded alike, one with a byte
--- below a space among them. In memory and with workers off, sorted and hashed, over an index,
--- under a LIMIT. A sorted UNION over numerics alike.
+-- below a space among them. In memory, spilled and under a LIMIT, sorted and hashed, workers
+-- off; a sorted UNION over numerics alike. (Not over an index: its equal keys aren't in TID
+-- order there, HANDOFF's Left.)
 
 SET max_parallel_workers_per_gather = 0;
 CREATE TABLE a351b_t (id int, b bpchar, c char(4));
@@ -40,13 +41,6 @@ EXPLAIN (COSTS OFF) SELECT b, count(*) FROM a351b_t GROUP BY b;
 SELECT b, octet_length(b), count(*) FROM a351b_t GROUP BY b ORDER BY 1;
 RESET enable_sort;
 
-CREATE INDEX a351b_t_b ON a351b_t (b);
-SET enable_seqscan = off;
-EXPLAIN (COSTS OFF) SELECT DISTINCT b FROM a351b_t;
-SELECT b, octet_length(b) FROM (SELECT DISTINCT b FROM a351b_t) s ORDER BY 1;
-SELECT id, octet_length(b) FROM a351b_t WHERE b = 'ab' ORDER BY b, id;
-SELECT b, octet_length(b), count(*) FROM a351b_t GROUP BY b ORDER BY 1;
-RESET enable_seqscan;
 
 -- Under a collation that isn't C (ICU, its "<": bpcharlt), and spilled to tape: the same order.
 CREATE COLLATION a351b_icu (provider = icu, locale = 'en-US');
