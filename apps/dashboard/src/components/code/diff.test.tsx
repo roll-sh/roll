@@ -98,6 +98,15 @@ describe("DiffViewer: find", () => {
   });
 });
 
+describe("DiffViewer: a file's header", () => {
+  it("leads to the file at the diff's revision (not a deleted one)", () => {
+    render(<DiffViewer files={[fileDiff(), { ...fileDiff(), path: "gone.ts", change: "deleted" }]} at={{ repo: "acme/web", rev: "cs_head" }} />);
+    const views = screen.getAllByRole("link", { name: /^View .* at this revision$/ });
+    expect(views.map((a) => a.getAttribute("href"))).toEqual([`/acme/web/blob/cs_head/${fileDiff().path}`]);
+    expect(screen.getAllByRole("button", { name: /^Copy the path / })).toHaveLength(2);
+  });
+});
+
 describe("DiffViewer: Viewed", () => {
   it("folds a file marked Viewed, counts it, and remembers it for the pull request", async () => {
     localStorage.clear();

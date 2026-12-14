@@ -5,8 +5,8 @@
 //! here; the Data tab's own table stays [`Apps::run_query`]'s 500 rows and 1 MiB.
 //!
 //! A run reads its first `head` bytes before it answers anything. One that ends there is answered
-//! whole ([`Download::Whole`]): its errors are its status, its cut the `cut` field or CSV's
-//! `X-Roll-Cut` header, as before. One that goes past it streams ([`Download::Streamed`]): it's
+//! whole ([`Download::Whole`]): its errors are its status, its cut the `cut` field, or CSV's
+//! `X-Roll-Cut` header and the same last line a streamed one ends with. One that goes past it streams ([`Download::Streamed`]): it's
 //! 200 from then on, so how it ended is its last words, never a header: JSON's `cut` field comes
 //! after its rows (and `columns` with it: a MongoDB document can bring a field after the first
 //! rows, so a row may be shorter than `columns`, the rest null), and a CSV that's cut ends with one
@@ -19,7 +19,7 @@
 
 use crate::runtime::VolumeStream;
 use crate::template::Template;
-use crate::template_data::{Answer, Cut, Format, MAX_BYTES, MAX_ROWS, MONGO_QUERY, MYSQL, TIMEOUT, csv_row, mysql_xml};
+use crate::template_data::{Answer, Cut, Format, MAX_BYTES, MAX_ROWS, MONGO_QUERY, MYSQL, TIMEOUT, csv_row, cut_line, mysql_xml};
 use crate::{Apps, Error, Result};
 use bytes::Bytes;
 use serde_json::{Map, Value, json};
@@ -444,19 +444,7 @@ impl Out {
         self.done = true;
         match self.f {
             Format::Json => out.push_str(&format!("],\"columns\":{},\"cut\":{},\"took_ms\":{took_ms}}}", json!(self.s.columns), json!(cut))),
-            Format::Csv => {
-                let why = match cut {
-                    Some(Cut::Rows) => Some(format!("cut at {} rows: there are more", self.s.limit)),
-                    Some(Cut::Bytes) => Some(format!("cut at {} MiB of output (or a row past {} MiB): there are more", STREAM_BYTES >> 20, MAX_ROW >> 20)),
-                    Some(Cut::Stopped) => Some(format!("the query stopped before its end (it ran past {} s, or failed): the rows read by then", TIMEOUT.as_secs())),
-                    None => None,
-                };
-                let fields = (!self.left_out.is_empty()).then(|| format!("fields that came after the first rows aren't in this file: {}", self.left_out.join(", ")));
-                let words: Vec<String> = why.into_iter().chain(fields).collect();
-                if !words.is_empty() {
-                    out.push_str(&format!("# roll: {}\r\n", words.join("; ")));
-                }
-            }
+            Format::Csv => out.push_str(&cut_line(cut, self.s.limit, &self.left_out)),
         }
     }
 }
@@ -495,14 +483,17 @@ mod tests {
         let file = |f: Format| async move {
             let (tx, rx) = mpsc::channel(4);
             tx.send(Piece::Rows(vec![vec![json!(1)]])).await.unwrap();
-            tx.send(Piece::Columns(vec!["a".into(), "b".into()])).await.unwrap();
+            // A field name holding a line break and a formula, as a user's key can (review 27, finding 1).
+            tx.send(Piece::Columns(vec!["a".into(), "b\r\n=1+1".into(), "=c,d".into()])).await.unwrap();
             tx.send(Piece::Rows(vec![vec![json!(2), json!("=x")]])).await.unwrap();
             tx.send(Piece::End { cut: Some(Cut::Rows), took_ms: 3 }).await.unwrap();
             let s = Streamed { template: "mongodb", limit: 2, columns: vec!["a".into()], began: Instant::now(), rx };
             s.body(f).map(|c| String::from_utf8(c.unwrap().to_vec()).unwrap()).collect::<String>().await
         };
-        assert_eq!(file(Format::Csv).await, "\"a\"\r\n\"1\"\r\n\"2\"\r\n# roll: cut at 2 rows: there are more; fields that came after the first rows aren't in this file: b\r\n");
+        let csv = file(Format::Csv).await;
+        assert_eq!(csv, "\"a\"\r\n\"1\"\r\n\"2\"\r\n# roll: cut at 2 rows: there are more; fields that came after the first rows aren't in this file: b\\u{d}\\u{a}=1+1, '=c\\u{2c}d\r\n");
+        assert!(csv.split(['\r', '\n']).all(|l| !l.starts_with(['=', '+', '-', '@'])), "{csv}");
         let j: Value = serde_json::from_str(&file(Format::Json).await).unwrap();
-        assert_eq!(j, json!({ "template": "mongodb", "limit": 2, "rows": [[1], [2, "=x"]], "columns": ["a", "b"], "cut": "rows", "took_ms": 3 }));
+        assert_eq!(j, json!({ "template": "mongodb", "limit": 2, "rows": [[1], [2, "=x"]], "columns": ["a", "b\r\n=1+1", "=c,d"], "cut": "rows", "took_ms": 3 }));
     }
 }

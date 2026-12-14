@@ -1,196 +1,202 @@
-import { Bell, BellOff, Check, CircleDot, GitPullRequest, Mail, Tag } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import { Link } from "@/components/link";
-import { releaseHref } from "@/components/repo/paths";
+import { ChevronDown, CircleCheck, CircleDot, GitPullRequest, Inbox, ListFilter, Mail, type LucideIcon } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { cn } from "@/components/agents/ui/cn";
+import { AppShell } from "@/components/app-shell";
+import { Loaded, LoadFailed, Skeleton } from "@/components/loading";
+import { btn, ErrorNote } from "@/components/ui";
 import { codeApi, type Change, type InboxItem, type WorkItem } from "@/lib/code-api";
-import { useReviewAsks } from "@/lib/home-waiting";
-import { refreshInboxCount, useInboxLatest } from "@/lib/inbox-count";
-import { showNotice } from "@/lib/notice";
-import { CodeShell } from "./shell";
-import { ago, btn, Connecting, ErrorNote } from "../ui";
+import { useReviewAsks, type ReviewAsk } from "@/lib/home-waiting";
+import { refreshInboxCount, useInboxCount, useInboxLatest } from "@/lib/inbox-count";
+import { noticeFailed, showNotice } from "@/lib/notice";
+import { label, NotificationRow, ReviewRow, WorkRow } from "./inbox-rows";
+import { InboxActions, InboxViews, type InboxView } from "./inbox-bar";
+import { useNow } from "./shared";
 
-const sheet = "rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
-
-/** How often an open inbox asks whether anything new came in. */
 const LIVE_MS = 15_000;
+const PAGE = 50;
+const heading = "flex min-h-8 items-center gap-1.5 border-b border-line bg-sheet px-4 text-[12px] font-medium tracking-[-0.01em] text-muted sm:px-5";
+const list = "divide-y divide-line";
+const message = (e: unknown) => e instanceof Error ? e.message : String(e);
 
-// The comment that wrote the row, when one did: its page lands on it. A release opens its page.
-const href = (i: InboxItem) =>
-  i.subject.kind === "release" ? releaseHref(i.repo, i.subject.tag ?? "") : `/${i.repo}/${i.subject.kind === "work" ? "work" : "changes"}/${i.subject.number}${i.comment ? `#${i.comment}` : ""}`;
-
-/** A row's subject as it's named: `owner/repo#12`, or a release's `owner/repo v1.0.0`. */
-const label = (i: InboxItem) => (i.subject.kind === "release" ? `${i.repo} ${i.subject.tag ?? ""}` : `${i.repo}#${i.subject.number}`);
-
-/** Why it's here, in the words a row reads. */
-function why(i: InboxItem) {
-  const who = i.actor.kind === "bot" ? `@${i.actor.handle || "a bot"}` : i.actor.name || i.actor.user;
-  if (i.reason === "landed") return "Your pull request landed";
-  if (i.reason === "closed") return "Your pull request was closed";
-  if (i.reason === "failed") return "A check failed on your pull request";
-  if (i.reason === "mention") return `${who} mentioned you`;
-  if (i.reason === "assigned") return `${who} assigned it to you`;
-  if (i.reason === "review_requested") return `${who} asked for your review`;
-  if (i.reason === "reviewed") return `${who} reviewed your pull request`;
-  if (i.reason === "released") return `${who} published a release you watch`;
-  if (i.reason === "subscribed") return i.subject.state === "landed" ? "A pull request you subscribe to landed" : "A pull request you subscribe to was closed";
-  return `${who} replied`;
+/** The server pages by time. Only the displayed order changes: a pending review absorbs its
+ * notification and keeps its unread state, actions and link. The keyboard follows this order. */
+function arrange(items: InboxItem[], asks: ReviewAsk[], folded: boolean, now: number) {
+  const waiting = new Set(asks.map((a) => a.change));
+  const matches = new Map<string, InboxItem>();
+  const days = new Map<string, InboxItem[]>();
+  const midnight = new Date(now * 1000);
+  const today = midnight.setHours(0, 0, 0, 0) / 1000;
+  const yesterday = midnight.setDate(midnight.getDate() - 1) / 1000;
+  for (const i of items) {
+    if (i.subject.kind === "change" && waiting.has(i.subject.id)) {
+      matches.set(i.subject.id, i);
+      continue;
+    }
+    const day = i.updated_at >= today ? "Today" : i.updated_at >= yesterday ? "Yesterday" : "Earlier";
+    const rows = days.get(day) ?? [];
+    rows.push(i);
+    days.set(day, rows);
+  }
+  const visible = folded ? [] : asks.flatMap((a) => matches.get(a.change) ?? []);
+  for (const rows of days.values()) visible.push(...rows);
+  return { matches, days, visible };
 }
 
-/** The list's reason filter: one cause, or a pull request's outcomes together. */
-const REASONS = [
-  ["", "Any reason"],
-  ["mention", "Mentions"],
-  ["reply", "Replies"],
-  ["assigned", "Assigned"],
-  ["review_requested", "Review requests"],
-  ["released", "Releases"],
-  ["reviewed,landed,closed,failed", "Your pull requests"],
-] as const;
+function Empty({ icon: Icon, title, children }: { icon: LucideIcon; title: string; children: ReactNode }) {
+  return (
+    <div className="flex min-h-full flex-col items-center justify-center gap-1.5 px-6 pt-10 pb-20 text-center">
+      <Icon aria-hidden strokeWidth={1.25} className="mb-2.5 size-9 text-subtle" />
+      <h2 className="text-[16px] font-semibold tracking-[-0.03em]">{title}</h2>
+      <div className="max-w-sm text-[13px] text-balance text-muted">{children}</div>
+    </div>
+  );
+}
 
-/**
- * The signed-in person's inbox (GitHub's Notifications, Linear's Inbox): the pull requests waiting
- * on their review first, then every pull request and issue where they were mentioned, answered or
- * given an issue, newest first. Opening one marks it read; Done takes it away until something new
- * happens there.
- */
-export function CodeInbox() {
-  const asks = useReviewAsks();
+function LoadingRows() {
+  return (
+    <>
+      <div className={heading}><Skeleton className="h-2.5 w-16" /></div>
+      <div className={list}>
+        {[58, 42, 51, 35].map((width) => (
+          <div key={width} className="flex h-[60px] items-center gap-3.5 pr-5 pl-8">
+            <Skeleton className="size-4 shrink-0" />
+            <div className="min-w-0 flex-1 space-y-2">
+              <Skeleton className="h-3" style={{ width: `${width}%` }} />
+              <Skeleton className="h-2.5 w-1/4" />
+            </div>
+            <Skeleton className="hidden h-2.5 w-32 @2xl:block" />
+            <Skeleton className="h-2.5 w-10" />
+          </div>
+        ))}
+      </div>
+    </>
+  );
+}
+
+function useInboxPage(done: boolean, unread: boolean | undefined, reason: string | undefined) {
   const [items, setItems] = useState<InboxItem[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // The inbox, its done rows, or your own work across repos (GitHub's Pull requests and Issues pages).
-  const [view, setView] = useState<"inbox" | "changes" | "work" | "done">("inbox");
-  const done = view === "done";
   const [more, setMore] = useState(false);
-  // Filters (GitHub's): only unread rows, and one kind of cause.
-  const [unreadOnly, setUnreadOnly] = useState(false);
-  const [reason, setReason] = useState("");
-  const filters = { unread: unreadOnly && !done ? true : undefined, reason: reason || undefined };
-  const PAGE = 50;
-  // Read again when the tab comes back (what happened while it was away), as long as only the
-  // first page is shown: an older page read further down stays as it is.
+  const count = useInboxCount();
+  // Refresh only the first page in place. A filter change always starts a new list, even if a
+  // previous visit loaded older pages or an "Older" request is still in flight.
   const [fresh, setFresh] = useState(0);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const paged = useRef(false);
+  const request = useRef(0);
   useEffect(() => {
     const back = () => document.visibilityState === "visible" && setFresh((n) => n + 1);
+    const timer = setInterval(() => document.visibilityState === "visible" && refreshInboxCount(), LIVE_MS);
     document.addEventListener("visibilitychange", back);
-    return () => document.removeEventListener("visibilitychange", back);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", back);
+    };
   }, []);
-  // Live while it's open: the count is looked at every 15 s while the tab shows (every minute
-  // elsewhere), and when its newest row moved (a new row, or a new reply on one unread already)
-  // the list is read again, as coming back does.
   const latest = useInboxLatest();
   const counted = useRef(latest);
   useEffect(() => {
-    if (latest > counted.current && counted.current > 0) setFresh((n) => n + 1);
+    if (latest > counted.current && (counted.current > 0 || items?.length === 0)) setFresh((n) => n + 1);
     counted.current = latest;
-  }, [latest]);
-  useEffect(() => {
-    const timer = setInterval(() => document.visibilityState === "visible" && refreshInboxCount(), LIVE_MS);
-    return () => clearInterval(timer);
-  }, []);
+  }, [latest, items]);
 
   useEffect(() => {
-    // Back in the tab with an older page open: what's shown stays.
-    if (fresh > 0 && (items?.length ?? 0) > PAGE) return;
-    let live = true;
-    if (fresh === 0) setItems(null);
-    codeApi.inbox({ done, unread: unreadOnly && !done ? true : undefined, reason: reason || undefined, limit: PAGE }).then(
-      (list) => live && (setItems(list), setMore(list.length === PAGE), setError(null)),
-      (e) => live && setError(e instanceof Error ? e.message : String(e)),
+    paged.current = false;
+    setLoadingMore(false);
+    setItems(null);
+    setError(null);
+    setMore(false);
+  }, [done, unread, reason]);
+
+  useEffect(() => {
+    if (paged.current) return;
+    const id = ++request.current;
+    codeApi.inbox({ done, unread, reason, limit: PAGE }).then(
+      (list) => {
+        if (id !== request.current) return;
+        setItems(list);
+        setMore(list.length === PAGE);
+        setError(null);
+      },
+      (e) => id === request.current && setError(message(e)),
     );
-    return () => {
-      live = false;
-    };
-    // `fresh` reads again in place (no loading state); `items` is read only to know the page count.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [done, unreadOnly, reason, fresh]);
+  }, [done, unread, reason, fresh]);
 
   const older = async () => {
-    const last = items?.[items.length - 1];
-    if (!last) return;
+    const last = items?.at(-1);
+    if (!last || loadingMore) return;
+    const id = ++request.current;
+    paged.current = true;
+    setLoadingMore(true);
     try {
-      const list = await codeApi.inbox({ done, ...filters, before: last.cursor, before_id: last.id, limit: PAGE });
+      const list = await codeApi.inbox({ done, unread, reason, before: last.cursor, before_id: last.id, limit: PAGE });
+      if (id !== request.current) return;
       setItems((cur) => [...(cur ?? []), ...list]);
       setMore(list.length === PAGE);
+      setError(null);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (id === request.current) setError(message(e));
+    } finally {
+      if (id === request.current) setLoadingMore(false);
     }
   };
 
-  /** Marks rows as the server will have them, then tells it (and the sidebar's count). */
-  const mark = async (kind: "read" | "done", ids?: string[]) => {
-    const hit = (i: InboxItem) => !ids || ids.includes(i.id);
-    setItems((cur) => cur && (kind === "done" && !done ? cur.filter((i) => !hit(i)) : cur.map((i) => (hit(i) ? { ...i, read: true } : i))));
+  // Keep the original page boundaries even when the last visible row is read or marked done.
+  // Undo can then change just that row, without inserting a copy into a different filter.
+  const shown = items?.filter((i) => i.done === done && (!unread || !i.read)) ?? [];
+  const totalUnread = items && !done && !reason && !more ? shown.filter((i) => !i.read).length : count;
+  const undo = async (item: InboxItem, page: number) => {
     try {
-      // Without ids: only what this page has shown (its newest row and older, under its filters),
-      // never rows that came since or that the filters hide.
-      const which = ids ? { ids } : { upto: items?.[0]?.cursor ?? 0, ...filters };
-      await (kind === "read" ? codeApi.inboxRead(which) : codeApi.inboxDone(which));
-      // Done is undone in one press (Linear's): back in the list, where it was.
-      if (kind === "done" && ids && !done) {
-        const gone = items?.filter((i) => ids.includes(i.id)) ?? [];
-        showNotice({
-          text: gone.length === 1 ? `Done: ${label(gone[0])}` : `${ids.length} done`,
-          action: {
-            label: "Undo",
-            run: () =>
-              void codeApi.inboxUndone(ids).then(
-                () => (setItems((cur) => cur && [...gone, ...cur].sort((a, b) => b.cursor - a.cursor || (a.id < b.id ? 1 : -1))), refreshInboxCount()),
-                (e) => setError(e instanceof Error ? e.message : String(e)),
-              ),
-          },
-        });
-      }
+      await codeApi.inboxUndone([item.id]);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      noticeFailed("Couldn’t restore the notification", e);
+      return;
     }
+    // Done marks read too. Undo must put an unread row back under the Unread filter.
+    let read = item.read;
+    if (!read) {
+      try {
+        await codeApi.inboxUnread([item.id]);
+      } catch (e) {
+        read = true;
+        noticeFailed("Restored to Inbox but couldn’t mark unread", e);
+      }
+    }
+    setItems((cur) => cur && cur.map((i) => i.id === item.id && i.done ? { ...i, done: false, read } : i));
+    // A refresh while the notice was open may have dropped the row from the page.
+    if (page !== request.current) setFresh((n) => n + 1);
     refreshInboxCount();
   };
 
-  /** A read row back to unread (GitHub's Mark as unread): shown at once, then told. */
-  const markUnread = async (i: InboxItem) => {
-    setItems((cur) => cur && cur.map((x) => (x.id === i.id ? { ...x, read: false } : x)));
+  const mark = async (kind: "read" | "unread" | "done", item?: InboxItem) => {
+    const page = request.current;
+    const before = new Map((item ? [item] : shown).map((i) => [i.id, i]));
+    const allUnread = !item && unread;
+    setItems((cur) => cur && cur.map((i) => before.has(i.id) ? { ...i, read: kind !== "unread", done: kind === "done" || i.done } : i));
+    if (allUnread) setMore(false);
     try {
-      await codeApi.inboxUnread([i.id]);
+      if (!item) {
+        // Mark all stops at the newest cursor the server sent, even when a review moved above it.
+        await codeApi.inboxRead({ upto: items?.[0]?.cursor ?? 0, unread, reason });
+      } else if (kind === "done") {
+        await codeApi.inboxDone({ ids: [item.id] });
+        showNotice({ text: `Done: ${label(item)}`, action: { label: "Undo", run: () => void undo(item, page) } });
+      } else if (kind === "read") {
+        await codeApi.inboxRead({ ids: [item.id] });
+      } else {
+        await codeApi.inboxUnread([item.id]);
+      }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setItems((cur) => cur && cur.map((i) => {
+        const old = before.get(i.id);
+        return old?.cursor === i.cursor ? { ...i, read: old.read, done: old.done } : i;
+      }));
+      if (allUnread && page === request.current) setMore(more);
+      noticeFailed("Couldn’t update your inbox", e);
     }
     refreshInboxCount();
   };
-
-  // Keyboard triage (GitHub's and Linear's): j/k move, o or Enter opens, e is Done, u flips
-  // read and unread, m mutes. Never while typing in a field or with a dialog open.
-  // The selected row by its id (a re-read puts new rows above it), none on a new view or filter.
-  const [atId, setAtId] = useState<string | null>(null);
-  useEffect(() => setAtId(null), [view, unreadOnly, reason]);
-  const at = items?.findIndex((i) => i.id === atId) ?? -1;
-  useEffect(() => {
-    if (!items || (view !== "inbox" && view !== "done")) return;
-    const key = (e: KeyboardEvent) => {
-      const el = e.target instanceof HTMLElement ? e.target : null;
-      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.closest("[role=dialog]")))) return;
-      const cur = at >= 0 ? items[at] : undefined;
-      // Enter belongs to a focused button or link: it opens the selected row only from the page.
-      const onControl = !!el?.closest("button, a, summary, [role=button], [role=menuitem], [role=tab]");
-      if (e.key === "j" || e.key === "k") {
-        e.preventDefault();
-        const next = Math.max(0, Math.min(items.length - 1, at + (e.key === "j" ? 1 : -1)));
-        setAtId(items[next]?.id ?? null);
-        document.querySelector(`[data-inbox-row="${next}"]`)?.scrollIntoView({ block: "nearest" });
-      } else if (cur && (e.key === "o" || (e.key === "Enter" && !onControl))) {
-        e.preventDefault();
-        // Its own link: marked read and opened as a click on it would.
-        document.querySelector<HTMLAnchorElement>(`[data-inbox-row="${at}"] a`)?.click();
-      } else if (cur && e.key === "e" && !cur.done) {
-        void mark("done", [cur.id]);
-      } else if (cur && e.key === "u") {
-        void (cur.read ? markUnread(cur) : mark("read", [cur.id]));
-      } else if (cur && e.key === "m") {
-        void mute(cur);
-      }
-    };
-    window.addEventListener("keydown", key);
-    return () => window.removeEventListener("keydown", key);
-  });
+  const toggleRead = (i: InboxItem) => mark(i.read ? "unread" : "read", i);
 
   /** Mute or unmute a row's pull request or issue: shown at once, said if it failed. */
   const mute = async (i: InboxItem) => {
@@ -204,236 +210,191 @@ export function CodeInbox() {
       await codeApi.setMuted(kind, i.subject.id, on);
     } catch (e) {
       flip(!on);
-      setError(e instanceof Error ? e.message : String(e));
+      noticeFailed("Couldn’t update notifications", e);
     }
   };
 
-  const unread = items?.filter((i) => !i.read).length ?? 0;
+  const retry = () => {
+    setError(null);
+    setFresh((n) => n + 1);
+  };
+  return { shown, ready: items !== null, error, retry, more, loadingMore, older, totalUnread, mark, mute, toggleRead };
+}
+
+export function CodeInbox() {
+  const asks = useReviewAsks();
+  const [view, setView] = useState<InboxView>("inbox");
+  const [folded, setFolded] = useState(false);
+  const [reason, setReason] = useState("");
+  const done = view === "done";
+  const notifications = view !== "changes" && view !== "work";
+  const unread = view === "unread";
+  const filtered = unread || !!reason;
+  const reviews = view === "inbox" && !reason ? asks : [];
+  const { shown, ready, error, retry, more, loadingMore, older, totalUnread, mark, mute, toggleRead } = useInboxPage(done, unread || undefined, reason || undefined);
+  const now = useNow(60_000);
+  const { matches, days, visible } = arrange(shown, reviews, folded, now);
+
+  // Keyboard triage (GitHub's and Linear's): j/k move, o or Enter opens, e is Done, u flips
+  // read and unread, m mutes. Never while typing in a field or with a dialog open.
+  // The selected row by its id (a re-read puts new rows above it), none on a new view or filter.
+  const [atId, setAtId] = useState<string | null>(null);
+  useEffect(() => setAtId(null), [view, reason]);
+  const at = visible.findIndex((i) => i.id === atId);
+  useEffect(() => {
+    if (!notifications || !visible.length) return;
+    const key = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+      const el = e.target instanceof HTMLElement ? e.target : null;
+      if (el?.isContentEditable || el?.closest("input, textarea, select, [role=dialog], [role=menu], [role=listbox]")) return;
+      // The trigger can still have focus while its popup is opening.
+      if (document.querySelector("[data-popup-open]")) return;
+      const cur = visible[at];
+      // Enter belongs to a focused button or link: it opens the selected row only from the page.
+      const onControl = !!el?.closest("button, a, summary, [role=button], [role=menuitem], [role=tab]");
+      if (e.key === "j" || e.key === "k") {
+        e.preventDefault();
+        const next = Math.max(0, Math.min(visible.length - 1, at + (e.key === "j" ? 1 : -1)));
+        setAtId(visible[next]?.id ?? null);
+        document.querySelector(`[data-inbox-row="${next}"]`)?.scrollIntoView({ block: "nearest" });
+      } else if (cur && (e.key === "o" || (e.key === "Enter" && !onControl))) {
+        e.preventDefault();
+        // Its own link: marked read and opened as a click on it would.
+        document.querySelector<HTMLAnchorElement>(`[data-inbox-row="${at}"] a`)?.click();
+      } else if (cur && e.key === "e" && !cur.done) {
+        void mark("done", cur);
+      } else if (cur && e.key === "u") {
+        void toggleRead(cur);
+      } else if (cur && e.key === "m") {
+        void mute(cur);
+      }
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  });
+
+  const positions = new Map(visible.map((i, index) => [i.id, index]));
+  const row = (i: InboxItem, required = false) => (
+    <NotificationRow
+      key={i.id}
+      item={i}
+      index={positions.get(i.id)!}
+      selected={atId === i.id}
+      required={required}
+      onRead={() => void toggleRead(i)}
+      onMute={() => void mute(i)}
+      onDone={() => void mark("done", i)}
+    />
+  );
   return (
-    <CodeShell crumb="Inbox">
-      <div className="flex flex-wrap items-end justify-between gap-x-4 gap-y-3">
-        <div className="min-w-0">
-          <h1 className="text-2xl font-semibold tracking-[-0.04em]">Inbox</h1>
-          <p className="mt-1 text-[13px] text-muted">
-            Reviews asked of you, mentions, replies and issues given to you, across your repositories.{" "}
-            <span className="text-subtle max-sm:hidden">
-              <kbd className="font-mono">j</kbd>/<kbd className="font-mono">k</kbd> move, <kbd className="font-mono">o</kbd> opens, <kbd className="font-mono">e</kbd> done,{" "}
-              <kbd className="font-mono">u</kbd> unread, <kbd className="font-mono">m</kbd> mute.
-            </span>
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {view === "inbox" && unread > 0 && (
-            <button type="button" onClick={() => void mark("read")} className={btn}>
-              Mark all read
-            </button>
-          )}
-          <div className="flex rounded-lg border border-line-2 bg-canvas p-0.5" role="group" aria-label="Show">
-            {(
-              [
-                ["Inbox", "inbox"],
-                ["Pull requests", "changes"],
-                ["Issues", "work"],
-                ["Done", "done"],
-              ] as const
-            ).map(([label, v]) => (
-              <button
-                key={v}
-                type="button"
-                aria-pressed={view === v}
-                title={v === "changes" ? "Your open pull requests, in every repo" : v === "work" ? "The open issues given to you, in every repo" : undefined}
-                onClick={() => setView(v)}
-                className={`h-6 rounded-md px-2 text-[11.5px] whitespace-nowrap transition-colors duration-150 ${view === v ? "bg-raised text-fg inset-shadow-highlight" : "text-muted hover:text-fg"}`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      {view === "changes" || view === "work" ? (
-        <YourWork kind={view} />
-      ) : (
-      <>
-      <div className="mt-5 flex flex-wrap items-center gap-2 text-[12px]">
-        {!done && (
-          <button type="button" aria-pressed={unreadOnly} onClick={() => setUnreadOnly((u) => !u)} className={`${btn} ${unreadOnly ? "border-line-2 text-fg" : ""}`}>
-            Unread only
-          </button>
-        )}
-        <label className="flex items-center gap-1.5 text-muted">
-          <span className="sr-only">Reason</span>
-          <select value={reason} onChange={(e) => setReason(e.target.value)} className="h-7 rounded-lg border border-line bg-panel px-2 text-[12px] text-fg outline-none focus:border-line-2">
-            {REASONS.map(([v, label]) => (
-              <option key={v} value={v}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </label>
-      </div>
-      <ErrorNote error={error} />
-
-      {!done && asks.length > 0 && (
-        <section aria-label="Waiting on your review" className={`${sheet} mt-6`}>
-          <h2 className="px-4 pt-3 pb-1 text-[12px] font-medium text-muted">Waiting on your review</h2>
-          <ul>
-            {asks.map((a) => (
-              <li key={a.change}>
-                <Link href={`/${a.repo}/changes/${a.number}`} className="flex items-center gap-3 px-4 py-2 transition-colors hover:bg-fg/[0.03]">
-                  <GitPullRequest className="size-4 shrink-0 text-accent" strokeWidth={1.5} />
-                  <span className="min-w-0 flex-1 truncate text-[13px] text-fg">
-                    <span className="font-mono text-[12px] text-muted">
-                      {a.repo}#{a.number}
-                    </span>{" "}
-                    {a.title}
-                  </span>
-                  {a.required && <span className="text-[11.5px] text-muted">required</span>}
-                  <span className="shrink-0 text-[11.5px] text-subtle">{ago(a.requested_at)}</span>
-                </Link>
-              </li>
-            ))}
-          </ul>
-        </section>
+    <AppShell
+      bleed
+      crumbOnPhone
+      crumb={<InboxViews view={view} unread={totalUnread} onChange={setView} />}
+      actions={notifications && (
+        <InboxActions
+          reason={reason}
+          onReason={setReason}
+          markAll={!done && shown.some((i) => !i.read) ? () => void mark("read") : undefined}
+          shortcuts={visible.length > 0}
+        />
       )}
-
-      {items === null && !error ? (
-        <div className="mt-6">
-          <Connecting shape="lines" rows={3} label="Loading your inbox…" />
-        </div>
-      ) : items && items.length === 0 ? (
-        <p className="mt-10 text-center text-[13px] text-subtle">
-          {unreadOnly || reason ? "Nothing matches these filters." : done ? "Nothing marked done yet." : "Nothing new. Mentions, replies and issues given to you show up here."}
-        </p>
-      ) : (
-        items && (
-          <ul className={`${sheet} mt-6 divide-y divide-line`}>
-            {items.map((i, n) => {
-              const Icon = i.subject.kind === "work" ? CircleDot : i.subject.kind === "release" ? Tag : GitPullRequest;
-              return (
-                <li key={i.id} data-inbox-row={n} aria-current={n === at || undefined} className={`group flex items-center gap-3 px-4 py-2.5 ${n === at ? "bg-fg/[0.04]" : ""}`}>
-                  <i aria-hidden className={`size-1.5 shrink-0 rounded-full ${i.read ? "bg-transparent" : "bg-accent"}`} />
-                  <Icon className="size-4 shrink-0 text-subtle" strokeWidth={1.5} />
-                  <Link href={href(i)} onClick={() => !i.read && void mark("read", [i.id])} className="min-w-0 flex-1">
-                    <span className={`block truncate text-[13px] ${i.read ? "text-muted" : "font-medium text-fg"}`}>
-                      <span className="font-mono text-[12px] font-normal text-muted">
-                        {label(i)}
-                      </span>{" "}
-                      {i.subject.title}
-                    </span>
-                    <span className="block truncate text-[12px] text-subtle">
-                      {why(i)}
-                      {!i.read && <span className="sr-only"> (unread)</span>}
-                    </span>
-                  </Link>
-                  <span className="shrink-0 text-[11.5px] text-subtle">{ago(i.updated_at)}</span>
-                  {i.read && (
-                    <button
-                      type="button"
-                      onClick={() => void markUnread(i)}
-                      aria-label={`Mark unread: ${label(i)}`}
-                      title="Mark unread"
-                      className="grid size-6 shrink-0 place-items-center rounded-md text-subtle transition-colors hover:bg-fg/[0.06] hover:text-fg sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
-                    >
-                      <Mail className="size-3.5" strokeWidth={1.5} />
-                    </button>
-                  )}
-                  {/* GitHub's Unsubscribe: muted, only a mention brings it back (a release has no mute). */}
-                  {i.subject.kind === "release" ? (
-                    <span aria-hidden className="size-6 shrink-0" />
+    >
+      <div key={`${view}/${reason}`} className="@container flex h-full flex-col overflow-y-auto overscroll-contain">
+        <h1 className="sr-only">Inbox</h1>
+        {view === "changes" || view === "work" ? (
+          <YourWork kind={view} />
+        ) : (
+          <>
+            {reviews.length > 0 && (
+              <section aria-label="Waiting on your review">
+                <h2>
+                  <button type="button" aria-expanded={!folded} onClick={() => setFolded((f) => !f)} className={cn(heading, "w-full hover:bg-panel hover:text-fg pointer-coarse:min-h-10")}>
+                    <ChevronDown className={cn("size-3.5 transition-transform duration-150 motion-reduce:transition-none", folded && "-rotate-90")} />
+                    Review requests
+                    <span className="font-mono text-[11px] font-normal text-subtle">{reviews.length}</span>
+                  </button>
+                </h2>
+                {!folded && (
+                  <ul className={list}>
+                    {reviews.map((a) => {
+                      const match = matches.get(a.change);
+                      return match ? row(match, a.required) : <ReviewRow key={a.change} ask={a} />;
+                    })}
+                  </ul>
+                )}
+              </section>
+            )}
+            <Loaded className="flex-1" ready={ready || error !== null} skeleton={<LoadingRows />}>
+              {error && !ready ? (
+                <LoadFailed className="m-5" what="Inbox" error={error} onRetry={retry} />
+              ) : (
+                <>
+                  {error && <div className="mx-5"><ErrorNote error={error} /></div>}
+                  {[...days].map(([day, rows], index) => (
+                    <section key={day} className={reviews.length > 0 || index > 0 ? "border-t border-line" : undefined}>
+                      <h2 className={heading}>{day}</h2>
+                      <ul className={list}>{rows.map((i) => row(i))}</ul>
+                    </section>
+                  ))}
+                  {!shown.length && !reviews.length && !more && (filtered ? (
+                    <Empty icon={reason ? ListFilter : Mail} title={reason ? "No matching notifications" : "No unread notifications"}>
+                      <button type="button" className={cn(btn, "mt-2")} onClick={() => { if (unread) setView("inbox"); setReason(""); }}>Clear filters</button>
+                    </Empty>
+                  ) : done ? (
+                    <Empty icon={CircleCheck} title="Nothing marked done">Notifications you mark done will appear here.</Empty>
                   ) : (
-                    <button
-                      type="button"
-                      onClick={() => void mute(i)}
-                      aria-pressed={i.muted}
-                      aria-label={`${i.muted ? "Unmute" : "Mute"}: ${label(i)}`}
-                      title={i.muted ? "Muted: only a mention of you brings it back. Unmute" : "Mute: only a mention of you brings it back"}
-                      className={`grid size-6 shrink-0 place-items-center rounded-md transition-colors hover:bg-fg/[0.06] hover:text-fg ${i.muted ? "text-fg" : "text-subtle"}`}
-                    >
-                      {i.muted ? <BellOff className="size-3.5" strokeWidth={1.5} /> : <Bell className="size-3.5" strokeWidth={1.5} />}
-                    </button>
+                    <Empty icon={Inbox} title="You’re all caught up">Mentions, replies and review requests will appear here.</Empty>
+                  ))}
+                  {more && (
+                    <div className="flex justify-center border-t border-line py-4">
+                      <button type="button" onClick={() => void older()} disabled={loadingMore} className={btn}>
+                        {loadingMore ? "Loading…" : "Older"} <ChevronDown className="size-3.5" />
+                      </button>
+                    </div>
                   )}
-                  {!i.done && (
-                    <button
-                      type="button"
-                      onClick={() => void mark("done", [i.id])}
-                      aria-label={`Done: ${label(i)}`}
-                      title="Done"
-                      className="grid size-6 shrink-0 place-items-center rounded-md text-subtle transition-colors hover:bg-fg/[0.06] hover:text-fg"
-                    >
-                      <Check className="size-3.5" strokeWidth={1.5} />
-                    </button>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        )
-      )}
-      {more && items && items.length > 0 && (
-        <div className="mt-3 flex justify-center">
-          <button type="button" onClick={() => void older()} className={btn}>
-            Older
-          </button>
-        </div>
-      )}
-      </>
-      )}
-    </CodeShell>
+                </>
+              )}
+            </Loaded>
+          </>
+        )}
+      </div>
+    </AppShell>
   );
 }
 
-/** Your own open pull requests or issues across the repos you read, the most recently moved first. */
+/** Your own open pull requests or issues across repos, the most recently moved first. */
 function YourWork({ kind }: { kind: "changes" | "work" }) {
   const [rows, setRows] = useState<(Change | WorkItem)[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [retry, setRetry] = useState(0);
   useEffect(() => {
     let live = true;
-    setRows(null);
-    setError(null);
     (kind === "changes" ? codeApi.myChanges() : codeApi.myWork()).then(
       (r) => live && setRows(r),
-      (e) => live && setError(e instanceof Error ? e.message : String(e)),
+      (e) => live && setError(message(e)),
     );
     return () => {
       live = false;
     };
-  }, [kind]);
-  const Icon = kind === "work" ? CircleDot : GitPullRequest;
-  if (error) return <ErrorNote error={error} />;
-  if (rows === null)
-    return (
-      <div className="mt-6">
-        <Connecting shape="lines" rows={3} label={kind === "work" ? "Loading your issues…" : "Loading your pull requests…"} />
-      </div>
-    );
-  if (rows.length === 0)
-    return (
-      <p className="mt-10 text-center text-[13px] text-subtle">
-        {kind === "work" ? "No open issue is assigned to you." : "You have no open pull request. Push a branch, and it's here."}
-      </p>
-    );
+  }, [kind, retry]);
+  const issues = kind === "work";
   return (
-    <ul className={`${sheet} mt-6 divide-y divide-line`}>
-      {rows.map((r) => {
-        const state = "draft" in r && r.draft ? "draft" : r.state;
-        return (
-          <li key={r.id}>
-            <Link href={`/${r.repo}/${kind === "work" ? "work" : "changes"}/${r.number}`} className="flex items-center gap-3 px-4 py-2.5 transition-colors hover:bg-fg/[0.03]">
-              <Icon className="size-4 shrink-0 text-subtle" strokeWidth={1.5} />
-              <span className="min-w-0 flex-1 truncate text-[13px] text-fg">
-                <span className="font-mono text-[12px] text-muted">
-                  {r.repo}#{r.number}
-                </span>{" "}
-                {r.title}
-              </span>
-              <span className="shrink-0 text-[11.5px] text-muted">{state}</span>
-              <span className="shrink-0 text-[11.5px] text-subtle">{ago(r.updated_at)}</span>
-            </Link>
-          </li>
-        );
-      })}
-    </ul>
+    <Loaded className="flex-1" ready={!!rows || !!error} skeleton={<LoadingRows />}>
+      {error ? (
+        <LoadFailed className="m-5" what={issues ? "Issues" : "Pull requests"} error={error} onRetry={() => { setError(null); setRetry((n) => n + 1); }} />
+      ) : rows?.length ? (
+        <section>
+          <h2 className={heading}>{issues ? "Assigned to you" : "Opened by you"}</h2>
+          <ul className={list}>
+            {rows.map((r) => <WorkRow key={r.id} row={r} kind={kind} />)}
+          </ul>
+        </section>
+      ) : issues ? (
+        <Empty icon={CircleDot} title="No open issues">Open issues assigned to you will appear here.</Empty>
+      ) : (
+        <Empty icon={GitPullRequest} title="No open pull requests">Pull requests you open across your repositories will appear here.</Empty>
+      )}
+    </Loaded>
   );
 }

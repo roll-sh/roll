@@ -585,7 +585,9 @@ async fn put_manifest(pk: &Packages, req: Req, name: &str, reference: &str) -> R
         }
     }
     let learned = learn(pk, &p, &m, &bytes, &reference, child_total, child_platforms).await;
-    let repo = auto_link(pk, &a.caller, &t, &p, &learned.annotations).await;
+    // roll apps' push login adds versions and nothing else: no tag moved, no repo linked.
+    let only_adds = matches!(a.caller.subject, crate::Subject::App { push: true, .. });
+    let repo = if only_adds { None } else { auto_link(pk, &a.caller, &t, &p, &learned.annotations).await };
     // The manifest's bytes are a blob of the package.
     let existing: Option<String> = match pk.db.read(|c| c.query_row("SELECT object_key FROM blobs WHERE digest = ?", [digest.as_str()], |r| r.get(0)).optional()) {
         Ok(x) => x,
@@ -653,6 +655,12 @@ async fn put_manifest(pk: &Packages, req: Req, name: &str, reference: &str) -> R
             c.execute("INSERT INTO manifest_refs (package_id, manifest, child, role) VALUES (?, ?, ?, 'manifest') ON CONFLICT DO NOTHING", params![p.id, d, ch.digest.as_str()])?;
         }
         if let Some(tag) = &tag {
+            if only_adds {
+                let at: Option<String> = c.query_row("SELECT digest FROM tags WHERE package_id = ? AND tag = ?", [p.id.as_str(), tag.as_str()], |r| r.get(0)).optional()?;
+                if at.is_some_and(|at| at != d) {
+                    return Ok(Err(create_only(&format!("the tag {tag} names another version"))));
+                }
+            }
             c.execute("INSERT INTO tags (package_id, tag, digest, updated_at, updated_by) VALUES (?, ?, ?, ?, ?) ON CONFLICT (package_id, tag) DO UPDATE SET digest = excluded.digest, updated_at = excluded.updated_at, updated_by = excluded.updated_by", params![p.id, tag, d, now, who])?;
         }
         let kind = (tag.is_some() && !matches!(learned.kind, media::Kind::Signature | media::Kind::Sbom | media::Kind::Attestation)).then(|| learned.kind.package_kind());
@@ -713,6 +721,13 @@ async fn learn(pk: &Packages, p: &PackageRow, m: &manifest::Manifest, bytes: &[u
     Learned { kind, platforms, annotations, total }
 }
 
+/// What roll apps' push login (`apps-push:`) is refused: it only adds versions under new tags
+/// (review 27, finding 2), so a staging deploy's login can't untag or re-point what production
+/// runs, nor untag it for retention to take.
+fn create_only(why: &str) -> OciError {
+    OciError::msg(Code::Denied, format!("roll apps' push login only adds: {why}"))
+}
+
 /// The repo a push links an unlinked package to: its `org.opencontainers.image.source` names a
 /// repo of the same owner on roll's web host, and the pusher may write it now.
 async fn auto_link(pk: &Packages, caller: &Caller, t: &Target, p: &PackageRow, annotations: &BTreeMap<String, String>) -> Option<String> {
@@ -764,10 +779,13 @@ async fn delete_manifest(pk: &Packages, req: Req, name: &str, reference: &str) -
     };
     // Untagging is a push; deleting a manifest is a delete.
     let action = if matches!(r, Reference::Tag(_)) { Action::Push } else { Action::Delete };
-    let (_, t) = match auth_for(pk, &req.parts, name, action).await {
+    let (a, t) = match auth_for(pk, &req.parts, name, action).await {
         Ok(x) => x,
         Err(r) => return r,
     };
+    if matches!(a.caller.subject, crate::Subject::App { push: true, .. }) {
+        return oci(create_only("it deletes nothing"));
+    }
     let p = match readable(&t) {
         Ok(p) => p.clone(),
         Err(r) => return r,
@@ -1205,15 +1223,19 @@ impl Packages {
     }
 
     /// A push login for roll apps' service `service` (`roll deploy --local-image`): handle
-    /// `apps-push:<svc>`, pull and push on `full` only, five minutes. Every request made with it
-    /// re-checks the trust rule, as the pull login's do.
-    pub fn mint_app_push_token(&self, service: &str, full: &str) -> anyhow::Result<String> {
+    /// `apps-push:<svc>[:<actor>]` (`actor`, who asked apps for it, names what it pushes), pull and
+    /// push on `full` only, five minutes. Every request made with it re-checks the trust rule, as
+    /// the pull login's do. It only adds: a new tag, never one moved or removed ([`create_only`]).
+    pub fn mint_app_push_token(&self, service: &str, full: &str, actor: Option<&str>) -> anyhow::Result<String> {
         let t = roll_auth::credentials::new_secret(TOKEN_PREFIX);
         let now = self.now();
         let access = serde_json::to_string(&[Granted { name: full.to_string(), actions: vec![Action::Pull, Action::Push] }])?;
-        self.db.write(|c| {
-            c.execute("INSERT INTO tokens (hash, kind, principal, access, target, internal, created_at, expires_at) VALUES (?, 'bearer', ?, ?, NULL, 0, ?, ?)", params![Packages::hash(&t), format!("apps-push:{service}"), access, now, now + crate::TOKEN_SECONDS * 1000])
-        })?;
+        let actor: Option<String> = actor.map(|a| a.chars().filter(|c| !c.is_control()).take(200).collect::<String>()).filter(|a| !a.is_empty());
+        let handle = match actor {
+            Some(a) => format!("apps-push:{service}:{a}"),
+            None => format!("apps-push:{service}"),
+        };
+        self.db.write(|c| c.execute("INSERT INTO tokens (hash, kind, principal, access, target, internal, created_at, expires_at) VALUES (?, 'bearer', ?, ?, NULL, 0, ?, ?)", params![Packages::hash(&t), handle, access, now, now + crate::TOKEN_SECONDS * 1000]))?;
         Ok(t)
     }
 

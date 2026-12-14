@@ -57,13 +57,13 @@ impl apps_control::integrations::Packages for Registry {
         Ok(Some(apps_control::integrations::Pull { pinned: format!("{}/{full}@{digest}", self.host), login: None }))
     }
 
-    async fn push_login(&self, _project: &str, service: &str) -> anyhow::Result<Result<apps_control::integrations::PushLogin, String>> {
+    async fn push_login(&self, _project: &str, service: &str, actor: Option<&str>) -> anyhow::Result<Result<apps_control::integrations::PushLogin, String>> {
         let full = format!("acme/apps/{service}");
-        let handle = format!("apps-push:{service}");
+        let handle = actor.map_or_else(|| format!("apps-push:{service}"), |a| format!("apps-push:{service}:{a}"));
         let who = packages_control::Subject::App { service: service.into(), push: true };
         self.owners.allow(&packages_control::fake::subject_key(&who), &self.acme, packages_control::Perm::Write);
         self.creds.add_handle(&handle, packages_control::Caller { subject: who, grant: None, handle: Some(handle.clone()), internal: false });
-        let password = self.pk.mint_app_push_token(service, &full)?;
+        let password = self.pk.mint_app_push_token(service, &full, actor)?;
         let login = apps_control::runtime::RegistryLogin { server: self.host.clone(), username: "roll-apps".into(), password };
         Ok(Ok(apps_control::integrations::PushLogin { repository: format!("{}/{full}", self.host), url: self.url.clone(), expires_in: 300, login }))
     }
@@ -100,6 +100,8 @@ async fn start_with(registry: bool) -> T {
         let owners = Arc::new(packages_control::fake::FakeOwners::new());
         let creds = Arc::new(packages_control::fake::FakeCredentials::new());
         let acme = owners.add_owner("acme", "org");
+        // An open daemon, as the apps API here is: no credential is the operator's.
+        creds.open(true);
         let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(data.path().join("packages.db")), "packages").unwrap();
         let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(data.path().join("objects"))).unwrap();
         let pk = packages_control::Packages::open(packages_control::Config::new(&api, "https://roll.test"), db, objects, owners.clone(), creds.clone()).unwrap();
@@ -1319,13 +1321,14 @@ fn oci_archive(path: &std::path::Path) -> String {
 }
 
 /// `roll deploy --image-file` where the node has roll packages: the image goes to the service's
-/// package, only what it lacks (pushed again, no layer is sent), and its digest is deployed.
+/// package, its layers gzipped, only what it lacks (pushed again, no layer is sent: the gzip is
+/// the same every time), and its digest is deployed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_local_image_goes_through_roll_packages_sending_only_missing_layers() {
     let t = start_with(true).await;
     t.ok(&["create", "web", "-p", "acme", "--port", "80"]).await;
     let archive = t.work.path().join("image.tar");
-    let digest = oci_archive(&archive);
+    oci_archive(&archive);
     let deploy = || async {
         let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_roll")).args(["deploy", "-s", "web", "-p", "acme", "-d", "--image-file"]).arg(&archive).current_dir(t.work.path()).env("ROLL_API_URL", &t.api).env_remove("ROLL_API_KEY").stdin(Stdio::null()).output().await.unwrap();
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -1333,10 +1336,15 @@ async fn a_local_image_goes_through_roll_packages_sending_only_missing_layers() 
         (serde_json::from_slice::<Value>(&out.stdout).unwrap(), err)
     };
     let (first, said) = deploy().await;
-    assert!(said.contains(&format!("pushed 2 of 2 layers (47 B), deployed {digest}")), "{said}");
+    assert!(said.contains("pushed 2 of 2 layers ("), "{said}");
+    let digest = said.split("deployed ").nth(1).and_then(|r| r.split_whitespace().next()).unwrap().to_string();
     let host = t.api.trim_start_matches("http://");
     let svc = t.json(&["show", "-s", "web", "-p", "acme"]).await;
-    assert_eq!(first["image"].as_str(), Some(format!("{host}/acme/apps/{}@{digest}", svc["id"].as_str().unwrap()).as_str()), "{first}");
+    let name = format!("acme/apps/{}", svc["id"].as_str().unwrap());
+    assert_eq!(first["image"].as_str(), Some(format!("{host}/{name}@{digest}").as_str()), "{first}");
+    // The manifest names gzipped layers (the config as it was).
+    let m: Value = reqwest::Client::new().get(format!("{}/v2/{name}/manifests/{digest}", t.api)).header("accept", "application/vnd.oci.image.manifest.v1+json").send().await.unwrap().json().await.unwrap();
+    assert!(m["layers"].as_array().is_some_and(|l| l.len() == 2 && l.iter().all(|l| l["mediaType"] == "application/vnd.oci.image.layer.v1.tar+gzip")), "{m}");
     let (second, said) = deploy().await;
     assert!(said.contains(&format!("pushed 0 of 2 layers (0 B), deployed {digest}")), "{said}");
     assert_eq!(second["image"], first["image"]);

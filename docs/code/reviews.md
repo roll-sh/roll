@@ -95,7 +95,8 @@ reviewer:                        # roll's own reviewer
 ```
 
 `Code::mergeable` adds these blockers: `needs_approval`, `needs_codeowner` (with the owners
-named), `paths_unknown` (too far from the default branch to know its paths, below), `changes_requested`, `unresolved_threads` (when required, outdated threads included) and
+named), `rules_unread` (the review files at the default branch's head couldn't be read: nothing
+lands until they can be), `paths_unknown` (too far from the default branch to know its paths, below), `changes_requested`, `unresolved_threads` (when required, outdated threads included) and
 `review_pending`. roll previews' `required` rules add `visual`, `notes`, `release`, `browser` and
 `regressions`: every project's with the repo on its canvas, kept on the repo (never read from
 the change), from a change's first head, whether it has a preview or not, and each at the

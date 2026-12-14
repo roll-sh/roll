@@ -344,6 +344,9 @@ impl ChangeInfo {
 pub struct ServiceSpec {
     pub name: String,
     pub image: String,
+    /// Run once per revision, its result kept as an image a start runs `run` from (`roll.toml`
+    /// `build`; [`crate::runtime::Runtime`]). None: `run` does everything at each start.
+    pub build: Option<String>,
     pub run: String,
     pub port: u16,
     pub memory_mb: u32,

@@ -2,10 +2,10 @@ import { useReducedMotion } from "@roll/brand";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { Avatar, DisplayState } from "@/lib/bots-api";
 import type { Activity } from "@/lib/bot-activity";
-import { botFace, type Expression } from "@/lib/bot-face";
-import { colorVars, seedOf, useBotColor } from "@/lib/bot-color";
+import { botFace, type Expression, type FaceRect } from "@/lib/bot-face";
+import { colorVars, seedOf, useBotLook } from "@/lib/bot-color";
 import { Head, type HeadSpec } from "@/lib/bot-head";
-import { hexPath } from "@/lib/bot-hex";
+import { hexPath, type HexProfile } from "@/lib/bot-hex";
 import { type Behaviour, behaviourOf, frameOf, restPose, rigOf, temperament } from "@/lib/bot-motion";
 import { STATES } from "@/lib/bot-state";
 
@@ -20,6 +20,10 @@ const TONE: Partial<Record<DisplayState, string>> = {
 
 /** What the lids say (`data-eyes`): half shut on hold, shut when it failed or sleeps. */
 const LIDS: Partial<Record<Behaviour, Expression>> = { blocked: "low", failed: "shut", asleep: "shut" };
+
+// Keep a single readable ring around the outermost points, including detached pieces
+// such as the halo. A ring around each individual part would close the gaps at 24px.
+const FRAME: HexProfile = [50, -1, 10, 90, 101, 14];
 
 /** Whether a class list sets the box's size (`size-24`, `lg:w-64`), so the picture scales to it rather than to `size`. */
 const sizedBy = (className?: string) => !!className && /(^|\s)([\w-]+:)*(size|w|h)-/.test(className);
@@ -56,9 +60,9 @@ function useHead(root: React.RefObject<HTMLSpanElement | null>, spec: HeadSpec, 
 
 /**
  * A bot's picture (docs/code/bots.md §10.1). A person is a round field of dots and an org a
- * rounded square of them; a bot is a **face in a hexagon** in its own colour (`useBotColor`: the
- * one picked, else one its neighbours don't have), its features (`botFace`: eyes, a top mark,
- * brows, a mouth) in that colour's ink, so it reads as a bot at 16 px and as *this* bot at 28. An
+ * rounded square of them; a bot is a **face in a hexagon** in its own colour (`useBotLook`: the
+ * one picked, else one its neighbours don't have). Each build has its own hexagon and plates,
+ * with light features on ink and ink on colour. The ring surrounds the entire silhouette. An
  * uploaded image is clipped to the same hexagon, and is the face.
  *
  * It's a teammate at the next desk: the head (the hexagon and everything in it) moves as one body,
@@ -110,9 +114,7 @@ export function BotAvatar({
   const id = useId().replace(/:/g, "");
   const s = size;
   const root = useRef<HTMLSpanElement>(null);
-  const image = avatar?.kind === "image" ? avatar.url : null;
-  const seed = seedOf(owner, handle, avatar);
-  const color = useBotColor(owner, handle, avatar);
+  const { seed, image, color } = useBotLook(owner, handle, avatar);
   const tint = colorVars(color);
   const behaviour = behaviourOf({ state, activity, asleep, waiting });
   const face = useMemo(() => (image ? null : botFace(seed, s)), [image, seed, s]);
@@ -138,7 +140,12 @@ export function BotAvatar({
   const gap = s >= 64 ? 3 : 2;
   const busy = state && !waiting ? STATES[state].busy : false;
   const px = (n: number) => (n * s).toFixed(2);
-  let mouthDot = 0;
+  const outline = hexPath(s, face?.design.body ? 0 : -0.5, face?.design.profile);
+  const plateScale = `scale(${s / 100})`;
+  const cutout = face?.design.cutout;
+  const mouthColor = face?.design.inset || cutout === "mouth" ? tint.fill : tint.ink;
+  const lightEyes = face?.design.inset || !!face?.design.mask || cutout === "eyes";
+  const rect = (r: FaceRect) => ({ x: px(r.x), y: px(r.y), width: px(r.w), height: px(r.h), rx: px(r.r) });
   // Generous: the image moves inside its hexagon as the head turns, so it's drawn a little larger.
   const bleed = 0.07 * s;
   return (
@@ -159,53 +166,60 @@ export function BotAvatar({
                   <path d={hexPath(s)} />
                 </clipPath>
               </defs>
-              <path data-part="shell" transform={frame.shell || undefined} d={hexPath(s, -0.5)} className="fill-panel" />
+              <path data-part="shell" transform={frame.shell || undefined} d={outline} className="fill-panel" />
               <g data-part="shell" transform={frame.shell || undefined} clipPath={`url(#hex${id})`}>
                 <g data-part="features" transform={frame.features || undefined}>
                   <image href={image} x={-bleed} y={-bleed} width={s + 2 * bleed} height={s + 2 * bleed} preserveAspectRatio="xMidYMid slice" />
                 </g>
               </g>
-              <path data-part="shell" transform={frame.shell || undefined} d={hexPath(s, -0.5)} fill="none" className="stroke-line-2" strokeWidth={1} vectorEffect="non-scaling-stroke" />
+              <path data-part="shell" transform={frame.shell || undefined} d={outline} fill="none" className="stroke-line-2" strokeWidth={1} vectorEffect="non-scaling-stroke" />
             </>
           ) : (
             face && (
               <>
-                <defs>
-                  <clipPath id={`hex${id}`}>
-                    <path d={hexPath(s, -0.5)} />
-                  </clipPath>
-                </defs>
-                <path data-part="shell" transform={frame.shell || undefined} d={hexPath(s, -0.5)} fill={tint.fill} data-color={color} />
-                {/* One shade in its own hue under the face, so the head has a little volume. */}
-                <g data-part="shell" transform={frame.shell || undefined} clipPath={`url(#hex${id})`}>
-                  <rect x={0} y={s * 0.7} width={s} height={s * 0.35} fill={tint.ink} opacity={0.08} />
-                  {face.plate?.on === "shell" && <rect x={px(face.plate.rect.x)} y={px(face.plate.rect.y)} width={px(face.plate.rect.w)} height={px(face.plate.rect.h)} fill={tint.ink} opacity={face.plate.opacity} />}
+                <g data-part="shell" transform={frame.shell || undefined}>
+                  {face.design.body && <path d={face.design.body} transform={plateScale} fill={tint.fill} fillRule="evenodd" />}
+                  <path d={outline} fill={face.design.inset ? tint.ink : tint.fill} data-color={color} />
+                  {face.design.detail && <path d={face.design.detail} transform={plateScale} fill={tint.ink} />}
+                  {(face.design.shell || face.mark) && (
+                    <>
+                      <defs>
+                        <clipPath id={`hex${id}`}>
+                          <path d={outline} />
+                        </clipPath>
+                      </defs>
+                      <g clipPath={`url(#hex${id})`}>
+                        {/* A little fill shows through the outer plate, so its edge reads on a dark sidebar. */}
+                        {face.design.shell && <path d={face.design.shell} transform={plateScale} fill={tint.ink} opacity={0.88} />}
+                        {face.mark && <path d={face.mark} transform={plateScale} fill={cutout === "mark" ? tint.fill : tint.ink} />}
+                      </g>
+                    </>
+                  )}
                 </g>
-                <g data-part="features" transform={frame.features || undefined} fill={tint.ink}>
-                  {face.plate?.on === "features" && <rect x={px(face.plate.rect.x)} y={px(face.plate.rect.y)} width={px(face.plate.rect.w)} height={px(face.plate.rect.h)} rx={px(face.plate.rect.r)} opacity={face.plate.opacity} />}
-                  {face.notch && <path d={face.notch} transform={`scale(${s})`} />}
-                  {face.marks.map((m, i) => (
-                    <rect key={`m${i}`} x={px(m.x)} y={px(m.y)} width={px(m.w)} height={px(m.h)} rx={px(m.r)} />
+                <g data-part="features" transform={frame.features || undefined} fill={mouthColor}>
+                  {face.design.mask && <path d={face.design.mask} transform={plateScale} fill={tint.ink} />}
+                  {face.dots.map((d, i) => (
+                    <circle key={i} data-part="mouth" transform={frame.mouth[i] || undefined} cx={px(d.x)} cy={px(d.y)} r={px(d.r)} />
                   ))}
-                  {face.brows.map((m, i) => (
-                    <rect key={`b${i}`} x={px(m.x)} y={px(m.y)} width={px(m.w)} height={px(m.h)} rx={px(m.r)} transform={m.rot ? `rotate(${m.rot} ${px(m.x + m.w / 2)} ${px(m.y + m.h / 2)})` : undefined} />
-                  ))}
-                  {face.dots.map((d, i) => {
-                    const m = d.part === "mouth" ? mouthDot++ : -1;
-                    return <circle key={i} data-part={m >= 0 ? "mouth" : undefined} transform={(m >= 0 && frame.mouth[m]) || undefined} cx={px(d.x)} cy={px(d.y)} r={px(d.r)} opacity={d.opacity} />;
-                  })}
                   {face.bars.map((m, i) => (
-                    <rect key={`g${i}`} data-part="mouth" transform={frame.mouth[i] || undefined} x={px(m.x)} y={px(m.y)} width={px(m.w)} height={px(m.h)} rx={px(m.r)} />
+                    <rect key={`g${i}`} data-part="mouth" transform={frame.mouth[i] || undefined} {...rect(m)} />
                   ))}
-                  {face.mouth && <rect data-part="mouth" transform={frame.mouth[0] || undefined} x={px(face.mouth.x)} y={px(face.mouth.y)} width={px(face.mouth.w)} height={px(face.mouth.h)} rx={px(face.mouth.r)} />}
+                  {face.mouth && <rect data-part="mouth" transform={frame.mouth[0] || undefined} {...rect(face.mouth)} />}
                   {face.smile && (
                     <g data-part="mouth" transform={frame.mouth[0] || undefined}>
-                      <path d={face.smile.d} transform={`scale(${s})`} fill="none" stroke={tint.ink} strokeWidth={face.smile.w} strokeLinecap="round" />
+                      <path d={face.smile.d} transform={`scale(${s})`} fill="none" stroke={mouthColor} strokeWidth={face.smile.w} strokeLinecap="round" />
                     </g>
                   )}
                   <g data-part="eyes" transform={frame.eyes || undefined} data-eyes={LIDS[behaviour] ?? "rest"}>
                     {face.eyes.map((e, i) => (
-                      <rect key={i} data-part="eye" transform={frame.eye[i] || undefined} x={px(e.x)} y={px(e.y)} width={px(e.w)} height={px(e.h)} rx={px(e.r)} />
+                      <g key={i} data-part="eye" fill={lightEyes || (cutout === "left" && i === 0) ? tint.fill : tint.ink} transform={frame.eye[i] || undefined}>
+                        {e.lid && <rect {...rect(e.lid)} />}
+                        {face.eyeKind === "arc" ? (
+                          <path d="M0.03 0.65Q0.5 -0.65 0.97 0.65C1.1 1 0.8 1.15 0.69 0.87Q0.5 0.35 0.31 0.87C0.2 1.15 -0.1 1 0.03 0.65Z" transform={`translate(${px(e.x)} ${px(e.y)}) scale(${px(e.w)} ${px(e.h)})`} />
+                        ) : (
+                          <rect {...rect(e)} transform={e.angle ? `rotate(${e.angle} ${px(e.x + e.w / 2)} ${px(e.y + e.h / 2)})` : undefined} />
+                        )}
+                      </g>
                     ))}
                   </g>
                 </g>
@@ -216,7 +230,7 @@ export function BotAvatar({
         {ring && (
           <g className={`transition-opacity duration-200 ease-out motion-reduce:transition-none ${tone ? "" : "opacity-0"}`}>
             <path
-              d={hexPath(s, gap + 0.75, s * 0.11)}
+              d={hexPath(s, gap + 0.75, face?.design.body ? FRAME : face?.design.profile)}
               fill="none"
               stroke="currentColor"
               strokeWidth={1.5}

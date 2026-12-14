@@ -37,6 +37,8 @@ export function FindBar({
   top?: string;
 }) {
   const label = !query.text ? "" : count === 0 ? "No results" : `${current + 1} of ${count >= MAX_MATCHES ? `${MAX_MATCHES}+` : count}`;
+  // Matches are painted with the CSS Custom Highlight API: where a browser lacks it, say so.
+  const unpainted = count > 0 && (typeof CSS === "undefined" || !("highlights" in CSS));
   return (
     <div className={`sticky ${top} z-20 flex h-0 justify-end`}>
       <div role="search" className="flex h-9 items-center gap-1 rounded-lg border border-line-2 bg-panel py-1 pr-1 pl-2.5 text-[12.5px]">
@@ -63,6 +65,11 @@ export function FindBar({
         <span className="min-w-14 text-right font-mono text-[11px] text-subtle tabular-nums" aria-live="polite">
           {label}
         </span>
+        {unpainted && (
+          <span className="text-[11px] text-subtle" title="This browser can't highlight the matches: stepping still goes to each">
+            not highlighted
+          </span>
+        )}
         <button
           type="button"
           className={`${btn} font-mono text-[11px] ${query.caseSensitive ? "bg-panel-2 text-fg" : ""}`}

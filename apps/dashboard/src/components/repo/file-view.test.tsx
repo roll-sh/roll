@@ -33,6 +33,8 @@ it("doesn't carry a line selection to the next file", () => {
 it("says who owns the file", async () => {
   api.codeowners.mockResolvedValue({ path: "src/a.ts", owners: ["@acme/core", "agent:fixer"], rule: { pattern: "/src/", line: 2 }, file: "CODEOWNERS", at: "cs_1" });
   render(<FileView repo="acme/web" rev="main" path="src/a.ts" data={file("a\n")} />);
-  expect(await screen.findByText("Owned by @acme/core, agent:fixer")).toHaveAttribute("title", "CODEOWNERS, line 2: /src/ (on the default branch)");
+  const line = await screen.findByTitle("CODEOWNERS, line 2: /src/");
+  expect(line).toHaveTextContent("Owned by @acme/core, agent:fixer");
+  expect([...line.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual(["/acme", "/acme/@fixer"]);
   expect(api.codeowners).toHaveBeenCalledWith("acme/web", "src/a.ts");
 });

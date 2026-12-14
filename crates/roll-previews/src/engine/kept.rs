@@ -12,7 +12,7 @@ const LIVE_LAG: usize = 1024;
 
 /// A job running on this node: its output so far (its end, [`KEPT_OUTPUT_BYTES`] at most) and
 /// its lines to whoever follows it.
-pub(super) struct LiveJob {
+pub struct LiveJob {
     out: Mutex<Output>,
 }
 
@@ -85,9 +85,14 @@ impl Engine {
     /// preview's head and attempt; `tail`, the backend's answer, where nothing came through the
     /// watch.
     pub(super) async fn job_ended(&self, r: &Row, what: &str, live: &Arc<LiveJob>, ok: bool, tail: &str) {
+        self.job_ended_at(&r.id, r.build(), what, live, ok, tail).await;
+    }
+
+    /// [`Engine::job_ended`] for `head`: the output it kept (before masking).
+    async fn job_ended_at(&self, id: &str, head: &str, what: &str, live: &Arc<LiveJob>, ok: bool, tail: &str) -> String {
         {
             let mut jobs = self.jobs_live.lock();
-            let key = (r.id.clone(), what.to_string());
+            let key = (id.to_string(), what.to_string());
             if jobs.get(&key).is_some_and(|l| Arc::ptr_eq(l, live)) {
                 jobs.remove(&key);
             }
@@ -97,7 +102,25 @@ impl Engine {
             let text = o.end();
             (text, o.any, o.cut)
         };
-        if any { self.keep_text(&r.id, r.build(), what, ok, &text, cut).await } else { self.keep_text(&r.id, r.build(), what, ok, tail, false).await }
+        let (text, cut) = if any { (text, cut) } else { (tail.to_string(), false) };
+        self.keep_text(id, head, what, ok, &text, cut).await;
+        text
+    }
+
+    /// A service's `build` starts (the runtime's, docs/previews.md "Services"): followed as
+    /// `…/logs?job=build:<service>` while it runs, then [`Engine::build_ended`].
+    pub fn build_started(&self, id: &str, service: &str) -> (Arc<LiveJob>, code_preview::docker::Watch) {
+        self.job_started(id, &format!("build:{service}"))
+    }
+
+    /// A service's `build` ended (`ok`: it exited 0 and was kept): its output kept for the head
+    /// the start was at, as a job's is, and sent to the project's build drains.
+    pub async fn build_ended(&self, id: &str, service: &str, head: &str, live: &Arc<LiveJob>, ok: bool, tail: &str) {
+        let what = format!("build:{service}");
+        let text = self.job_ended_at(id, head, &what, live, ok, tail).await;
+        if let Ok(r) = self.store.row(id) {
+            self.drain_job(&r.project_id, id, &what, &text).await;
+        }
     }
 
     /// A service's output until its container went (`ok`: it had come up; a failed start, a

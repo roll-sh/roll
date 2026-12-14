@@ -15,8 +15,10 @@
 //! cached results): kept in the store, sealed for the link, when the whole result came within
 //! [`RESULT_BYTES`] of the client's output; one bigger runs every read. Its query's edit, the
 //! query, the link or its environment going, a key rotation, or the query run in the Data tab (the
-//! admin's refresh) drops it. A link runs its query at most once every [`FLOOR`] (a 429 sooner; a
-//! kept result doesn't count), on the service's owner, where every read runs.
+//! admin's refresh) drops it, and a run of a query edited meanwhile keeps nothing. A link runs its
+//! query at most once every [`FLOOR`] (a 429 sooner; a kept result doesn't count) and answers at
+//! most [`READS_A_MINUTE`] reads a minute of any kind, on the service's owner, where every read
+//! runs.
 
 use crate::integrations::Acting;
 use crate::template::Template;
@@ -49,12 +51,16 @@ pub const MAX_AGE: i64 = 300;
 pub const MAX_MAX_AGE: i64 = 86_400;
 /// The most of the client's output a kept result came from: a bigger result isn't kept.
 pub const RESULT_BYTES: usize = 2 << 20;
-/// The most kept results hold, sealed, in an environment, and in all (on one node, its store; on a
-/// fleet, the catalog every node shares): the oldest go first.
-pub const RESULTS_ENV_BYTES: i64 = 16 << 20;
+/// The most kept results hold, sealed, in a project, and in all (on one node, its store; on a
+/// fleet, the catalog every node shares): a project's oldest go first, and past the whole cap the
+/// biggest project's, so one tenant never empties another's (review 27, finding 6).
+pub const RESULTS_PROJECT_BYTES: i64 = 16 << 20;
 pub const RESULTS_NODE_BYTES: i64 = 256 << 20;
 /// The least time between two runs of one link's query.
 pub const FLOOR: Duration = Duration::from_secs(2);
+/// The most reads one link answers in a minute, kept or run: past it a 429 with `Retry-After`.
+pub const READS_A_MINUTE: u32 = 60;
+const MINUTE: Duration = Duration::from_secs(60);
 
 /// No `Debug`: its text can hold a value.
 #[derive(Serialize, Clone)]
@@ -114,11 +120,54 @@ struct Keeping<'a> {
 }
 
 /// The links whose query runs now (one run a link at a time, so a link passed around wakes one
-/// read, not a crowd's), and when each last started one (at most one every [`FLOOR`]).
+/// read, not a crowd's), when each last started one (at most one every [`FLOOR`]), and each one's
+/// reads this minute.
 #[derive(Default)]
 struct Runs {
     running: HashSet<String>,
     started: HashMap<String, Instant>,
+    minutes: HashMap<String, Minute>,
+}
+
+/// A link's reads in its current minute (from `began`), and its kept reads not yet in an audit
+/// entry: the first kept read of a minute writes one entry that counts them, so a link read in a
+/// loop adds one entry a minute, not one a read.
+struct Minute {
+    began: Instant,
+    reads: u32,
+    kept_unaudited: u32,
+    /// Whether this minute's entry is written.
+    audited: bool,
+}
+
+/// One more read of `link` now: the 429 past [`READS_A_MINUTE`] in its minute.
+fn count_read(link: &str) -> Result<()> {
+    let mut r = RUNS.lock();
+    let now = Instant::now();
+    // Forgotten after an hour without a read: what they hadn't audited is in the link's `reads`.
+    r.minutes.retain(|_, m| now.duration_since(m.began) < MINUTE * 60);
+    let m = r.minutes.entry(link.to_string()).or_insert(Minute { began: now, reads: 0, kept_unaudited: 0, audited: false });
+    if now.duration_since(m.began) >= MINUTE {
+        (m.began, m.reads, m.audited) = (now, 0, false);
+    }
+    if m.reads >= READS_A_MINUTE {
+        let wait = (MINUTE.saturating_sub(now.duration_since(m.began))).as_secs_f64().ceil().max(1.0) as u64;
+        return Err(Error::TooSoon(wait, format!("this link was read {READS_A_MINUTE} times in the last minute: try again in a moment")));
+    }
+    m.reads += 1;
+    Ok(())
+}
+
+/// A kept read of `link`: `Some(n)` when it writes the audit entry, standing for `n` kept reads
+/// (this one and those since the last entry); `None` when its minute has one already.
+fn kept_read(link: &str) -> Option<u32> {
+    let mut r = RUNS.lock();
+    let Some(m) = r.minutes.get_mut(link) else { return Some(1) };
+    m.kept_unaudited += 1;
+    if std::mem::replace(&mut m.audited, true) {
+        return None;
+    }
+    Some(std::mem::take(&mut m.kept_unaudited))
 }
 
 static RUNS: LazyLock<Mutex<Runs>> = LazyLock::new(Default::default);
@@ -290,6 +339,7 @@ impl Apps {
     /// [`LINK_FAILED`] with the status it had, never the server's words; it's never kept.
     pub async fn shared_query(self: &Arc<Self>, service: &str, token: &str, format: Option<Format>) -> Result<LinkRead> {
         let (env, link) = self.query_link_live(service, token).await?;
+        count_read(&link.id)?;
         let (sid, e, q) = (service.to_string(), env.clone(), link.saved.clone());
         let saved = self.db(move |s| s.saved_query(&sid, &e, &q)).await.map_err(|_| Error::NotFound("no such link".into()))?;
         let fit = |a: Answer| match format {
@@ -307,11 +357,13 @@ impl Apps {
             {
                 let id = link.id.clone();
                 let _ = self.db(move |s| s.query_link_read(&id)).await;
-                let mut data = json!({ "template": t.name(), "rows": k.rows.len(), "cut": k.cut, "failed": false, "kept": true });
-                for (k, v) in &more {
-                    data[*k] = v.clone();
+                if let Some(reads) = kept_read(&link.id) {
+                    let mut data = json!({ "template": t.name(), "rows": k.rows.len(), "cut": k.cut, "failed": false, "kept": true, "reads": reads });
+                    for (k, v) in &more {
+                        data[*k] = v.clone();
+                    }
+                    self.audit("template.queried", service, &env, Some("query link".into()), data).await;
                 }
-                self.audit("template.queried", service, &env, Some("query link".into()), data).await;
                 let a = Answer { template: t.name(), columns: k.columns, rows: k.rows, cut: k.cut, limit: STREAM_ROWS, took_ms: 0 };
                 return Ok(LinkRead { name: saved.name, at, rows: fit(a) });
             }
@@ -328,8 +380,8 @@ impl Apps {
                 let at = code_sql::now_ms();
                 if link.max_age > 0 {
                     let value = serde_json::to_string(&Keeping { template: a.template, columns: &a.columns, rows: &a.rows, cut: a.cut }).expect("rows serialize");
-                    let (sid, e, q, l) = (service.to_string(), env.clone(), saved.id.clone(), link.id.clone());
-                    if let Err(e) = self.db(move |s| s.keep_query_result(&sid, &e, &q, &l, &value, at)).await {
+                    let (sid, e, q, l, ran) = (service.to_string(), env.clone(), saved.id.clone(), link.id.clone(), saved.updated_at);
+                    if let Err(e) = self.db(move |s| s.keep_query_result(&sid, &e, &q, &l, ran, &value, at)).await {
                         tracing::warn!(link = %link.id, error = %e, "apps: keeping a link's result");
                     }
                 }
