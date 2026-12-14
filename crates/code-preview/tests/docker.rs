@@ -578,7 +578,7 @@ async fn a_kept_build_holds_its_outputs_and_none_of_its_values() {
     docker.remove(&build).await;
     let env = docker::docker(&["image", "inspect", "--format", "{{json .Config.Env}} {{index .Config.Labels \"sh.roll.code\"}}", &image]).await.unwrap();
     assert!(!env.contains("s3cr3t") && env.contains("\"SECRET_TOKEN=\"") && !env.contains("/roll-extra") && env.ends_with(" preview-image-test"), "{env}");
-    docker.create(&job(&run, "cat out.txt; echo \"[$SECRET_TOKEN]\"", vec![])).await.unwrap();
+    docker.create(&code_preview::Job { image: image.clone(), ..job(&run, "cat out.txt; echo \"[$SECRET_TOKEN]\"", vec![]) }).await.unwrap();
     let out = Arc::new(parking_lot::Mutex::new(docker::Tail::new(4096)));
     let code = docker.attach(&run, out.clone()).await.unwrap();
     docker.remove(&run).await;
