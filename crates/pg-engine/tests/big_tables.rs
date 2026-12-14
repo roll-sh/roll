@@ -1937,7 +1937,7 @@ fn bitmap_scans_past_the_model_count_as_they_begin() {
             run(s, "SELECT pg_stat_force_next_flush();\nDELETE FROM bs;\nINSERT INTO bs SELECT indexrelname, idx_scan FROM pg_stat_user_indexes WHERE relname = 'bd'");
             rows(s, sql);
             rows(s, "SELECT pg_stat_force_next_flush()");
-            rows(s, "SELECT string_agg(i.indexrelname || '=' || (i.idx_scan - b.n), ',' ORDER BY 1) FROM pg_stat_user_indexes i JOIN bs b ON b.name = i.indexrelname WHERE i.indexrelname <> 'bd_pkey'").concat()
+            rows(s, "SELECT string_agg(i.indexrelname || '=' || (i.idx_scan - b.n), ',' ORDER BY i.indexrelname) FROM pg_stat_user_indexes i JOIN bs b ON b.name = i.indexrelname WHERE i.indexrelname <> 'bd_pkey'").concat()
         };
         let never = "SELECT count(*) FROM bd a JOIN be e ON e.k = a.k WHERE a.v < 100";
         let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {never}")).join("\n");
