@@ -33,6 +33,7 @@ SELECT count(*), sum(id) FROM a360_gb_a WHERE p <@ box '((10,10),(20,20))';
 SELECT count(*), sum(id) FROM a360_gb_a WHERE q <@ box '((10,10),(20,20))';
 SELECT count(*), sum(id) FROM a360_gb_a WHERE t = 'w7';
 SELECT id, p FROM a360_gb_a ORDER BY p <-> point '(3,3)', id LIMIT 5;
+SELECT id FROM a360_gb_a ORDER BY b <-> point '(3,3)', id LIMIT 5;
 SELECT pg_stat_force_next_flush();
 SELECT i.indexrelname, i.idx_scan - s.n AS scans FROM pg_stat_user_indexes i JOIN a360_gb_s s ON s.name = i.indexrelname ORDER BY 1;
 
@@ -42,6 +43,7 @@ EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_gb_a a JOIN a360_gb_e e ON e.k = a
 EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_gb_a a JOIN a360_gb_e e ON e.k = a.k WHERE a.q <@ box '((10,10),(20,20))';
 EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_gb_a a JOIN a360_gb_e e ON e.k = a.k WHERE a.t = 'w7';
 EXPLAIN (COSTS OFF) SELECT count(*) FROM (SELECT id, k FROM a360_gb_a ORDER BY p <-> point '(3,3)' LIMIT 10) x JOIN a360_gb_e e ON e.k = x.k;
+EXPLAIN (COSTS OFF) SELECT count(*) FROM (SELECT id, k FROM a360_gb_a ORDER BY b <-> point '(3,3)' LIMIT 10) x JOIN a360_gb_e e ON e.k = x.k;
 SELECT pg_stat_force_next_flush();
 DELETE FROM a360_gb_s;
 INSERT INTO a360_gb_s SELECT indexrelname, idx_scan FROM pg_stat_user_indexes WHERE relname LIKE 'a360_gb_%';
@@ -50,6 +52,7 @@ SELECT count(*) FROM a360_gb_a a JOIN a360_gb_e e ON e.k = a.k WHERE a.p <@ box 
 SELECT count(*) FROM a360_gb_a a JOIN a360_gb_e e ON e.k = a.k WHERE a.q <@ box '((10,10),(20,20))';
 SELECT count(*) FROM a360_gb_a a JOIN a360_gb_e e ON e.k = a.k WHERE a.t = 'w7';
 SELECT count(*) FROM (SELECT id, k FROM a360_gb_a ORDER BY p <-> point '(3,3)' LIMIT 10) x JOIN a360_gb_e e ON e.k = x.k;
+SELECT count(*) FROM (SELECT id, k FROM a360_gb_a ORDER BY b <-> point '(3,3)' LIMIT 10) x JOIN a360_gb_e e ON e.k = x.k;
 SELECT pg_stat_force_next_flush();
 SELECT i.indexrelname, i.idx_scan - s.n AS scans FROM pg_stat_user_indexes i JOIN a360_gb_s s ON s.name = i.indexrelname ORDER BY 1;
 

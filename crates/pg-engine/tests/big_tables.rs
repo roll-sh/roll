@@ -1958,8 +1958,8 @@ fn bitmap_scans_past_the_model_count_as_they_begin() {
 /// box scan does (its structure made by a first run, current for the next), a GiST index with
 /// no structure (a tsvector's) takes the general route, and neither reads every row as it began
 /// (`scan::every_row_checked`, for a structure changed between alone). The rows are the
-/// sequential scan's either way. A GiST point_ops and a KNN scan read through theirs, begun as
-/// they're read. Never fetched (a hash join's outer side over an empty inner side), none of
+/// sequential scan's either way. A GiST point_ops scan and a KNN scan of a box (`knn_scan`; a
+/// point's KNN is a point_ops scan) read through theirs, begun as they're read. Never fetched (a hash join's outer side over an empty inner side), none of
 /// them searches, begins or counts in pg_stat_user_indexes, as PostgreSQL's index scan begins at
 /// its first fetch.
 #[test]
@@ -1992,10 +1992,11 @@ fn searched_scans_decide_as_the_search_does() {
         assert_eq!(SEARCHED_SCANS.load(Ordering::Relaxed) > scans, *searched, "{q}: read through its structure");
         assert_eq!(SEARCHED_EVERY_ROW.load(Ordering::Relaxed), every, "{q}: read every row as it began");
     }
-    // A point_ops scan and a KNN scan read through their structures, begun as they're read.
-    for q in ["SELECT count(*), sum(id) FROM gs WHERE p <@ box '((10,10),(20,20))'", "SELECT id FROM gs ORDER BY p <-> point '(3,3)', id LIMIT 5"] {
+    // A point_ops scan (a point's KNN is one too) and a KNN scan of a box read through their
+    // structures, begun as they're read.
+    for (q, ix) in [("SELECT count(*), sum(id) FROM gs WHERE p <@ box '((10,10),(20,20))'", "gs_p"), ("SELECT id FROM gs ORDER BY b <-> point '(3,3)' LIMIT 5", "gs_b")] {
         let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
-        assert!(plan.contains("Index Scan using gs_p"), "{q}: {plan}");
+        assert!(plan.contains(&format!("Index Scan using {ix}")), "{q}: {plan}");
         rows(&mut s, q);
         let begun = INDEX_RUNS_BEGUN.load(Ordering::Relaxed);
         rows(&mut s, q);
@@ -2008,7 +2009,7 @@ fn searched_scans_decide_as_the_search_does() {
     for (never, ix) in [
         ("SELECT count(*) FROM gs a JOIN ge e ON e.k = a.k WHERE a.b && box '((10,10),(20,20))'", "gs_b"),
         ("SELECT count(*) FROM gs a JOIN ge e ON e.k = a.k WHERE a.p <@ box '((10,10),(20,20))'", "gs_p"),
-        ("SELECT count(*) FROM (SELECT id, k FROM gs ORDER BY p <-> point '(3,3)' LIMIT 10) x JOIN ge e ON e.k = x.k", "gs_p"),
+        ("SELECT count(*) FROM (SELECT id, k FROM gs ORDER BY b <-> point '(3,3)' LIMIT 10) x JOIN ge e ON e.k = x.k", "gs_b"),
     ] {
         let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {never}")).join("\n");
         assert!(plan.contains("Hash Join") && plan.contains(&format!("Index Scan using {ix}")), "{never}: {plan}");
