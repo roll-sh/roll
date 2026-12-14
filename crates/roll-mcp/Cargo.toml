@@ -33,6 +33,7 @@ url.workspace = true
 
 [dev-dependencies]
 apps-control.workspace = true
+code-control.workspace = true
 code-sql.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 roll-cluster.workspace = true
