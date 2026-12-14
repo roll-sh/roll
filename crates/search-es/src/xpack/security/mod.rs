@@ -1555,11 +1555,12 @@ impl RuntimeGuard {
     }
 
     /// A data stream's own mappings (`PUT _data_stream/<name>/_mappings`), which every later
-    /// backing index takes on top of its template's: `body` as sent, `before` and `after`
-    /// the mapping a new backing index gets without and with it, `write` the stream's write
-    /// index. Decided as a mapping update of the stream is, for a caller whose reads of the
-    /// stream are restricted.
-    pub fn check_stream(&self, cluster: &Cluster, st: &crate::meta::ClusterState, stream: &str, write: &crate::meta::IndexMeta, body: &crate::json::Map, before: &crate::mapping::Mapping, after: &crate::mapping::Mapping) -> EsResult<()> {
+    /// backing index takes on top of its template's: `body` as sent, `effective` the mapping
+    /// a new backing index gets without and with it, `write` the stream's write index.
+    /// Decided as a mapping update of the stream is, for a caller whose reads of the stream
+    /// are restricted.
+    pub fn check_stream(&self, cluster: &Cluster, st: &crate::meta::ClusterState, stream: &str, write: &crate::meta::IndexMeta, body: &crate::json::Map, effective: (&crate::mapping::Mapping, &crate::mapping::Mapping)) -> EsResult<()> {
+        let (before, after) = effective;
         if !self.restricted(stream) && !self.restricted(&write.name) {
             return Ok(());
         }
@@ -1629,7 +1630,7 @@ fn field_under_runtime(
     };
     let under = |t: &crate::engine::fields::FieldTable, n: &str| t.get(n).is_some() || t.keyed(n).is_some();
     let after = table(after)?;
-    let before = before.map(&table).transpose()?;
+    let before = before.map(table).transpose()?;
     Ok(runtime.into_iter().find(|n| under(&after, n) && !before.as_ref().is_some_and(|b| under(b, n))))
 }
 

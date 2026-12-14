@@ -1264,7 +1264,7 @@ pub async fn put_mappings(ctx: &Ctx<'_>) -> EsResult<Reply> {
                 if let Some(write) = ds.indices.last().and_then(|i| st.metadata.indices.get(i)).cloned()
                     && let (Ok(Some((before, _))), Ok(Some((after, _)))) = (effective_mapping_parsed(st, &ds), effective_mapping_parsed(st, &d))
                 {
-                    guard.check_stream(ctx.cluster, st, &n, &write, &body, &before, &after)?;
+                    guard.check_stream(ctx.cluster, st, &n, &write, &body, (&before, &after))?;
                 }
                 let effective = match effective_mapping(st, &d) {
                     Ok(v) => v,
