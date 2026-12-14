@@ -2055,7 +2055,7 @@ A file windowed past 2,000 lines hid what wasn't drawn from the browser's find.
 
 ## Merge bases remembered; "Changes since" by version (#2708)
 
-- Where two changesets' histories meet is remembered (an LRU of 4,096, keyed by the repo and the
+- Where two changesets' histories meet is remembered (4,096 answers, keyed by the repo and the
   two ids, which never change): review status, the push scan and the secrets check asked again on
   every read of a change, walking each time.
 - A release's "Changes since" is the previous version where the tags are versions (`v1.2.4` cut
@@ -2081,30 +2081,41 @@ showed them: following a function to where it's defined, or seeing who calls it,
 - A file's toolbar line says "Owned by @acme/core, agent:fixer" (GitHub's "Owned by"), the rule and
   its line in the hover.
 
+## The twentieth review's fixes (#2719)
+
+The twentieth review (of #2699-#2711) found, and this fixes:
+
+- "Changes since" was guessed in the browser: a release past the newest 100 linked a newer one,
+  the list chose within its page of 10, and version tags misparsed (`web@2.0.0` against
+  `api@1.9.9`, `rc.10` before `rc.9`). The API now answers each release's `previous` as its notes
+  take it (the nearest published release in its tag's first-parent history), and the guess is gone.
+- A common name's lookup sorted every row for it under the repo index's one connection: an index on
+  `(name, count, file)` lets the limit stop the read. A symbol answer's head is the index's own,
+  read with its places.
+- The symbol panel says it answers for the default branch and why a short or common name isn't
+  found; it opens only on code, gives the keyboard back, closes on scroll, fits a phone, and its
+  Escape no longer clears the line selection.
+- ⌘F takes only the platform's find key (not ⌘⇧F, not a Mac's Ctrl-F in a field), and a second
+  ⌘F in the bar is the browser's.
+- A token reader's middle click on Raw or a download saves it (the bare address needs the token).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The twentieth review's rest** (#2699-#2711), most harmful first:
-   - A release past the newest 100 links "Changes since" a newer release (the page reads the newest
-     100, not the ones before it); the list picks within its page of 10. The server should answer
-     the previous release, as release notes find it.
-   - Version tags: a monorepo's `web@2.0.0` compares with `api@1.9.9`; `rc.10` sorts before `rc.9`;
-     `+build` and four-part versions misparse.
-   - The symbol panel says nothing defines or uses names the index never stores (`id`, `new`,
-     `String`, under 3 characters, common words); it answers for the default branch whatever
-     revision is read, without saying so; it's on for prose and files the index has no language for.
-   - ⌘F on a long file takes Ctrl-F in inputs on macOS and ⌘⇧F, and never lets the browser's own
-     find through; Escape with the symbol panel open also clears the line selection.
-   - The symbol panel can't be opened from the keyboard or by touch, doesn't give focus back, stays
-     put on scroll and overflows a phone.
+1. **Delete `apps/dashboard/src/lib/release-since.ts` and its test** on or after 2026-12-17: unused
+   since #2719 (releases' `previous` comes from the API), kept until then because the land check
+   (`scripts/pr-reverts.mjs`) refuses deleting a file another pull request added in the last three
+   days, #2708's.
+2. **The twentieth review's rest** (#2699-#2711), most harmful first:
+   - The symbol panel can't be opened from the keyboard or by touch, and answers only for the
+     default branch (a change's head or an old tag shows the default branch's places, saying so).
    - A change of over 5,000 commits on main's line flips from known to too far apart when anything
      else lands (the first-parent shortcut).
-   - `references` sorts every row for a name (no `(name, count)` index) under the repo index's one
-     connection; the merge-base cache clears whole at 4,096 rather than forgetting the oldest; a
-     symbol answer's head can be older than its lines.
-   - A token reader's ⌘-click or middle-click on Raw saves instead of opening.
-2. **The nineteenth review's rest** (#2680-#2697), most harmful first:
+   - The name under the pointer is ASCII only (`naïve` looks up `na`), and read from one text node.
+   - Compare can walk 200,000 changesets for any pair, uncached; the find paints nothing where the
+     browser lacks the CSS Highlight API, saying nothing.
+3. **The nineteenth review's rest** (#2680-#2697), most harmful first:
    - A file windowed past 2,000 lines can't be selected whole (⌘A copies what's drawn): Copy is
      the way, and says so nowhere.
    - "Unrelated" histories on a repo past 200,000 changesets read as too far apart, and a first
@@ -2114,14 +2125,14 @@ Ranked by what a person notices first. The top item is in progress.
      is a guess (22 px) rather than a measured row; a long file's server page holds its first 128
      lines only.
    - Renames with edits (under 100% similar) still read as a delete and an add.
-3. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
+4. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
    harmful first:
    - Blame's way back leads to a "binary" page when the older file was.
    - Compare: the list is first-parent only (a merge of 40 reads as one); the branches page has no ahead and behind (a
      walk per branch: wants a cached count).
-4. **The seventeenth review's rest**, most harmful first:
+5. **The seventeenth review's rest**, most harmful first:
    - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
-5. **The twelfth review's rest**, most harmful first:
+6. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and

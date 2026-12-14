@@ -240,8 +240,13 @@ export function CodeLines({
   const revealing = useRef(false);
   useEffect(() => {
     if (!windowed) return;
+    const mac = /Mac|iPhone|iPad/.test(navigator.platform);
     const onFind = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.key.toLowerCase() !== "f") return;
+      // The platform's own find key alone (⌘F on a Mac, Ctrl+F elsewhere): not ⌘⇧F, not Ctrl-F
+      // (forward a character) on a Mac. Pressed again in the bar, it's the browser's find.
+      if (!(mac ? e.metaKey : e.ctrlKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== "f") return;
+      if (document.activeElement === findInput.current) return;
+      if (typing(e.target)) return;
       e.preventDefault();
       setFinding(true);
       requestAnimationFrame(() => findInput.current?.select());

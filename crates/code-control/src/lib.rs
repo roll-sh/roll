@@ -580,7 +580,7 @@ pub struct Code {
     pub(crate) blames: Cache<(String, ChangesetId, String), Arc<Value>>,
     /// Where two changesets' histories meet (`Code::merge_base_with`): ids never change, and the
     /// walk's limits are the config's. Review status, the push scan and the secrets check ask
-    /// again for every read of a change.
+    /// again for every read of a change. A [`Cache`]: it forgets everything when full, not the oldest.
     pub(crate) merge_bases: Cache<(String, ChangesetId, ChangesetId), review::MergeBase>,
     pub previews: RwLock<Option<Arc<dyn PreviewBackend>>>,
     pub runner: RwLock<Option<Arc<dyn Runner>>>,
