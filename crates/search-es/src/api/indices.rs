@@ -826,8 +826,9 @@ pub async fn put_mapping(ctx: &Ctx<'_>) -> EsResult<Reply> {
             let mut updated = Vec::new();
             for idx in &indices {
                 let mctx = idx.mapping_ctx();
+                guard.check_body(idx, &body)?;
                 let merged = mapping::for_update(&idx.mapping, &body, &mctx)?;
-                guard.check_update(ctx.cluster, st, idx, &merged, &body)?;
+                guard.check_update(ctx.cluster, st, idx, &merged)?;
                 if merged.runtime != idx.mapping.runtime {
                     crate::search::runtime::check_mapping_scripts(&ctx.cluster.scripts, st, &merged)?;
                 }

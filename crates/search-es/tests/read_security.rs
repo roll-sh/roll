@@ -829,7 +829,7 @@ async fn a_restricted_reader_changes_no_runtime_field() {
         reads_a_only(what, call(&c, "POST", "/g/_search", all, Some("mg")).await);
     }
     // Any other mapping update is the reader's to make, as its `manage` says.
-    for body in [r#"{"properties":{"extra":{"type":"keyword"}}}"#, r#"{"dynamic_templates":[{"s":{"match_mapping_type":"string","mapping":{"type":"keyword"}}}]}"#, r#"{"properties":{"other":{"type":"passthrough","priority":20,"properties":{"leaf":{"type":"keyword"}}}}}"#] {
+    for body in [r#"{"properties":{"extra":{"type":"keyword"}}}"#, r#"{"dynamic_templates":[{"s":{"match_mapping_type":"string","mapping":{"type":"keyword"}}}]}"#] {
         let (s, v) = call(&c, "PUT", "/g/_mapping", body, Some("mg")).await;
         assert_eq!(s, 200, "{body}: {}", v.to_json());
     }

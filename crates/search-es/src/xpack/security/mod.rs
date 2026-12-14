@@ -1450,26 +1450,51 @@ impl RuntimeGuard {
         )
     }
 
-    /// A mapping update of `idx` that would leave `merged`, sent as `body`. Refused for a
-    /// restricted caller when it
-    /// - changes the runtime section (a new field, a redefinition, a removal: a removed field
-    ///   is unmapped, and a negated clause on it shows every document), or names one at all;
-    /// - sets dynamic templates of which one maps runtime fields (a write would then make the
+    /// A mapping update of `idx` as it was sent, before it is parsed (what its body says is
+    /// refused whether or not the mapping it describes is a valid one). Refused for a
+    /// restricted caller when the body
+    /// - has a `runtime` section at all (a new field, a redefinition, a removal: a removed
+    ///   field is unmapped, and a negated clause on it shows every document);
+    /// - sets a dynamic template that maps runtime fields (a write would then make the
     ///   caller's script the field);
-    /// - leaves an indexed field under a runtime field's name that had none, decided on the
-    ///   field table the mapping makes, by the restriction's own rule: a property or
-    ///   multi-field of that path, a field alias, a `passthrough` object's leaf, a sub-field a
-    ///   type makes (`pattern_text`'s `template_id`), a `flattened` field's key.
-    pub fn check_update(&self, cluster: &Cluster, st: &crate::meta::ClusterState, idx: &crate::meta::IndexMeta, merged: &crate::mapping::Mapping, body: &crate::json::Map) -> EsResult<()> {
+    /// - maps a property, sub-property or multi-field whose path is a runtime field's name.
+    pub fn check_body(&self, idx: &crate::meta::IndexMeta, body: &crate::json::Map) -> EsResult<()> {
         if !self.restricted(&idx.name) {
             return Ok(());
         }
+        let runtime = runtime_names(&idx.mapping);
         // A body may still wrap the mapping in its `_doc` type.
-        let names = |key: &str| body.contains_key(key) || body.get("_doc").and_then(Value::as_object).is_some_and(|m| m.contains_key(key));
-        if names("runtime") || merged.runtime != idx.mapping.runtime {
+        for root in [Some(body), body.get("_doc").and_then(Value::as_object)].into_iter().flatten() {
+            if root.contains_key("runtime") {
+                return Err(Self::refused(&idx.name, "changes the index's runtime fields"));
+            }
+            let templates = root.get("dynamic_templates").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+            if templates.iter().filter_map(Value::as_object).flat_map(|named| named.values()).any(|t| t.get("runtime").is_some()) {
+                return Err(Self::refused(&idx.name, "sets a dynamic template that maps runtime fields"));
+            }
+            if let Some(f) = root.get("properties").and_then(|p| mapped_under(p, "", &runtime)) {
+                return Err(Self::refused(&idx.name, &format!("maps a field under runtime field [{f}]")));
+            }
+        }
+        Ok(())
+    }
+
+    /// The same update once parsed: `merged` is the mapping it would leave. Refused for a
+    /// restricted caller when the runtime section or a runtime dynamic template changed
+    /// after all, or when it leaves an indexed field under a runtime field's name that had
+    /// none. That is decided on the field table the mapping makes, by the restriction's own
+    /// rule, so it holds for fields no property path spells: a field alias, a `passthrough`
+    /// object's leaf, a sub-field a type makes (`pattern_text`'s `template_id`), a
+    /// `flattened` field's key.
+    pub fn check_update(&self, cluster: &Cluster, st: &crate::meta::ClusterState, idx: &crate::meta::IndexMeta, merged: &crate::mapping::Mapping) -> EsResult<()> {
+        if !self.restricted(&idx.name) {
+            return Ok(());
+        }
+        if merged.runtime != idx.mapping.runtime {
             return Err(Self::refused(&idx.name, "changes the index's runtime fields"));
         }
-        if names("dynamic_templates") && merged.dynamic_templates.iter().flatten().any(|t| t.runtime) {
+        let runtime_templates = |m: &crate::mapping::Mapping| m.dynamic_templates.iter().flatten().filter(|t| t.runtime).cloned().collect::<Vec<_>>();
+        if runtime_templates(merged) != runtime_templates(&idx.mapping) {
             return Err(Self::refused(&idx.name, "sets a dynamic template that maps runtime fields"));
         }
         let runtime = runtime_names(merged);
@@ -1504,6 +1529,24 @@ impl RuntimeGuard {
         }
         Ok(())
     }
+}
+
+/// The first field `properties` maps (a property, a sub-property or a multi-field, by its
+/// full path) whose path is one of `names`.
+fn mapped_under(properties: &Value, prefix: &str, names: &[String]) -> Option<String> {
+    for (name, def) in properties.as_object()? {
+        let path = format!("{prefix}{name}");
+        if names.contains(&path) {
+            return Some(path);
+        }
+        let below = format!("{path}.");
+        for key in ["properties", "fields"] {
+            if let Some(found) = def.get(key).and_then(|p| mapped_under(p, &below, names)) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 /// The names a search sees for `mapping`'s runtime fields: each one's, and a composite's
