@@ -147,6 +147,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/config/rotate"), post(rotate_config))
         .route(&format!("{env}/template/rotate"), post(rotate_template))
         .route(&format!("{env}/template/tables"), get(template_tables))
+        .route(&format!("{env}/template/tables/{{table}}/columns"), get(template_columns))
         .route(&format!("{env}/template/query"), post(template_query))
         .route(&format!("{env}/template/queries"), get(saved_queries).post(save_query))
         .route(&format!("{env}/template/queries/{{q}}"), axum::routing::patch(change_saved_query).delete(delete_saved_query))
@@ -781,6 +782,19 @@ async fn rotate_template(State(apps): S, Path((id, env)): Path<(String, String)>
 /// queues (RabbitMQ), read in its live instance (`template_data.rs`).
 async fn template_tables(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {
     ok(apps.template_tables(&id, &env).await?)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ColumnsQuery {
+    /// The table's database (MySQL's schema), when it isn't the app's.
+    database: Option<String>,
+}
+
+/// `GET …/template/tables/{table}/columns?database=`: a table's columns (MySQL) or a collection's
+/// fields (MongoDB), the Data tab's editor's completion (`template_data.rs`).
+async fn template_columns(State(apps): S, Path((id, env, table)): Path<(String, String, String)>, Query(q): Query<ColumnsQuery>) -> R {
+    ok(apps.template_columns(&id, &env, &table, q.database.as_deref()).await?)
 }
 
 /// `POST …/template/query {query | saved, limit, format?}`: one read run in a MySQL or MongoDB

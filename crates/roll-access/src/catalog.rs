@@ -2434,6 +2434,7 @@ static ROWS: &[Row] = &[
     // A template database's data tab: its tables' names and sizes are read; its rows are data, as
     // variables' values are (a query only reads: the server's session is read-only).
     row("GET", "/v1/apps/services/{id}/environments/{env}/template/tables", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
+    row("GET", "/v1/apps/services/{id}/environments/{env}/template/tables/{table}/columns", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
     row("POST", "/v1/apps/services/{id}/environments/{env}/template/query", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")).redacts_body(&["query"]),
     // Saved queries: their text can hold a value and running one reads rows, so all of it is
     // reveal, as a query is. A link hands one saved query's rows to whoever holds its URL (its
