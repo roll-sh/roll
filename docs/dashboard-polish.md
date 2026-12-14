@@ -2073,7 +2073,7 @@ showed them: following a function to where it's defined, or seeing who calls it,
 - ⌘/Ctrl-click a name in a file: a small panel by the click lists both, each a link to its line.
   The `?` sheet says so.
 
-## A file says who owns it (#OWNERS)
+## A file says who owns it (#2716)
 
 - `GET …/codeowners/{*path}` answers who CODEOWNERS (at the default branch's head) says owns a path:
   its last matching rule, as review rules read it; MCP's `file_owners` is the same, for agents
