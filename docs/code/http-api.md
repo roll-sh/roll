@@ -425,7 +425,9 @@ Release = {id /* rel_… */, tag, name /* the tag when it has no title */, body 
            changeset: string | null /* its tag's now; null once the tag is gone, or a draft's before it's made */,
            git: sha | null, target: string | null /* a draft's: where its tag is made when published */,
            assets: Asset[] /* oldest first */,
-           created_at, published_at: number | null /* null for a draft */}
+           created_at, published_at: number | null /* null for a draft */,
+           previous?: string | null /* on reads: the release before it as its notes take it, the nearest published one
+                                     in its tag's first-parent history (1,000 changesets back); null without one */}
 ```
 
 ## Writing and landing

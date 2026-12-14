@@ -211,7 +211,8 @@ export function FileView({
         </span>
       }
       blame={{ repo, rev: changeset ?? rev, path }}
-      symbols={repo}
+      // Names in code only: prose has none to look up.
+      symbols={!view.info.lang || WORDS.test(view.info.lang) ? undefined : repo}
       actions={
         <>
           {menu}
