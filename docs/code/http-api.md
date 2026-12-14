@@ -199,7 +199,7 @@ Repo = {
                            behind: number, error: string | null}},
   import: null | {state: "importing" | "done" | "error", commits, total: number | null, error: string | null},
   languages: {[name: string]: number /* bytes */},
-  readme: string | null /* path of the README at head, if any */,
+  readme: string | null /* path of the README at head, if any: the root's, else .github/'s, else docs/'s */,
   stats: {merges_today, merges_per_s, queue_depth, changesets, open_changes, open_work, contributors,
           merges_daily: number[] /* 30 daily counts, oldest first */,
           queue_batch: number /* changes in the merge queue's batch being tested now; 0 when none */},
@@ -297,7 +297,7 @@ GET /archive/{rev}.zip | /archive/{rev}.tar.gz → the files at rev under `<repo
      is left out); past 100,000 files or 2 GiB, 413 `archive_too_large` (clone it); 404 for a rev that isn't one;
      429 with `Retry-After` past 8 being built on a node or the caller's stream slots (each download takes one, as an
      event stream does); a client that takes nothing for 30 s ends its download
-GET /readme/{rev}?path= → {path, html /* rendered GitHub-flavoured markdown, sanitized, relative links rewritten to roll.sh */}
+GET /readme/{rev}?path= → {path, html /* rendered GitHub-flavoured markdown (alerts too: div.markdown-alert), sanitized (classes only markdown-alert* and a code block's language-*), relative links rewritten to roll.sh; no path: the root's README, else .github/'s, else docs/'s */}
 GET /log?rev=&path=&limit=&cursor= → {items: ChangesetSummary[], cursor: string | null}
 GET /blame/{rev}/{*path} → {rev /* as asked */, changeset /* resolved */, path, lines, complete: bool, binary: bool,
       ranges: [{start, end /* 1-based, inclusive */, changeset, git_commit: sha | null, author: {name, email, time},

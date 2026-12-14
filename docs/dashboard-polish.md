@@ -2240,6 +2240,34 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   loses its row; "Show all lines" still shows every gap at once.
 - What's shown is held by the diff with the file's text (`Expansion`), so find in the diff reads
   the same rows.
+
+## A README's code blocks and alerts (#2755)
+
+- A README's (or a markdown file's) code blocks are highlighted by their fence's language, with
+  shiki's classes as a file's view, in the loader, and have a copy button (shown on hover or
+  focus, always on touch; `lib/readme-code.ts`). Only the blocks' text is read and written back,
+  escaped again, so the API's sanitizing holds.
+- GitHub's alerts (`> [!NOTE]`, TIP, IMPORTANT, WARNING, CAUTION) render as titled blocks
+  (comrak's `alerts`), warnings and cautions in danger, the rest in the accent. The sanitizer keeps
+  only roll's own classes (`markdown-alert*`, a code block's `language-*`): a README could set any
+  class before, and so take the page's own styles.
+- A repo with no README at its root shows `.github/`'s, else `docs/`'s, as GitHub does (the API's
+  `readme` and `/readme/{rev}` both).
+
+## Editing a file in the browser (#2756)
+
+- Edit (a pencil) beside Raw on a file, and Add file on a folder and the repo's home, for whoever
+  can change the repo, open `/<repo>/edit/<rev>/<path>` (GitHub's address; `?new=1`: a new file in
+  that folder, its name typed, folders too). The file is read at the changeset its folder was
+  listed at, which is the write's base, so a landing since merges in or comes back as a conflict,
+  never overwritten. Its mode is kept (a write without one is 100644, so a script would lose its
+  `x`), and a file written with `\r\n` throughout goes back so (a text box reads every break as
+  `\n`). Binary, non-UTF-8 and files over 1 MB say why they can't be edited here.
+- Commit directly to the branch (land: landed opens the file, a queue repo's write becomes its
+  change in the queue, a conflict or blockers say so) or open a pull request with it; a tag or a
+  changeset only takes a pull request. Tab indents (the file's own tab or spaces); Esc then Tab
+  leaves the box. Leaving with changes asks first.
+- The repo page is at its budget (590 of 590 KiB) with Add file on it.
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2251,9 +2279,9 @@ Ranked by what a person notices first. The top item is in progress.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
    - Blame's rows don't link a message's `#123` (history and the changeset's page do).
-   - README code blocks aren't highlighted or copyable; `> [!NOTE]` alerts and `:emoji:` print as
-     written; a README only in `.github/` or `docs/` isn't found.
-   - No editing from the browser (edit, new file, upload, delete).
+   - A README's `:emoji:` shortcodes print as written (comrak's shortcodes need a new crate).
+   - No upload or delete from the browser (editing and new files are there); the editor is a text
+     box (no highlighting or line numbers).
    - Commits can't be filtered (author, date, message), rows have no branch or tag marks.
    - A file's history doesn't follow renames, and stops at 20,000 changesets without saying so.
    - A branch with a `/` in a GitHub-shaped `/tree/feature/login/src` reads as `feature`.
