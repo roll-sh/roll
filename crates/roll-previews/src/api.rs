@@ -2550,6 +2550,10 @@ async fn usage(AxState(e): S, Path(project): Path<String>) -> crate::Result<Json
             n += 1;
             total.add(&e.store.view(r)?.cost);
         }
+        // Its seeded bases (`seed.base`) are kept for its previews like their branches.
+        let (bytes, usd_month) = e.store.seed_base_usage(&project)?;
+        total.bytes += bytes;
+        total.sleeping_usd_month += usd_month;
         let t = total.rounded();
         // This month against the budget: live previews and the ones deleted this month.
         let now = e.store.now_ms()?;

@@ -1665,6 +1665,86 @@ async fn the_seed_runs_once_on_fresh_data_before_services_deploy() {
     assert_eq!(e.apps.seeds.lock().len(), seeded + 1, "reset data is seeded again");
 }
 
+/// `seed.base` on a project whose only data is Postgres, the seed reading `seed/data.sql`, which
+/// is `main_sql` at the default branch's head; each seed writes a row naming its DATABASE_URL.
+fn seeded_base_env(main_sql: &str) -> Env {
+    let e = env(json!({ "enabled": true, "resources": { "redis:rdb_cache": "skip" }, "seed": { "image": "postgres:18-alpine", "run": "psql \"$DATABASE_URL\" -f seed/data.sql", "base": true, "inputs": ["seed/data.sql"] } }));
+    e.code.texts.lock().insert("cs_web0:seed/data.sql".into(), main_sql.into());
+    let pg = e.pg.clone();
+    *e.apps.on_seed.lock() = Some(Box::new(move |db: &str| {
+        pg.rows.lock().insert(db.trim_start_matches("fake://").to_string(), vec![format!("seeded by {db}")]);
+    }));
+    e
+}
+
+/// Passes until every one of `changes`' previews is ready (or none moves on), each due at once.
+async fn settle(e: &Env, changes: &[&str]) -> Vec<roll_previews::store::Row> {
+    for _ in 0..6 {
+        e.engine.pass().await.unwrap();
+        let rows: Vec<_> = changes.iter().map(|c| e.engine.store.row_by_change(c).unwrap().unwrap()).collect();
+        if rows.iter().all(|r| r.state == State::Ready) {
+            return rows;
+        }
+        for r in &rows {
+            e.engine.store.update(&r.id, |x| x.next_at = 0).unwrap();
+        }
+    }
+    panic!("not ready: {:?}", changes.iter().map(|c| e.engine.store.row_by_change(c).unwrap().unwrap()).map(|r| (r.state, r.error)).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn with_seed_base_the_seed_runs_once_and_every_preview_branches_its_rows() {
+    let e = seeded_base_env("insert into users values ('ada');");
+    for (id, n) in [("chg_b1", 1), ("chg_b2", 2)] {
+        e.code.texts.lock().insert(format!("cs_{n}a:seed/data.sql"), "insert into users values ('ada');".into());
+        e.code.open(change(id, n));
+        settle(&e, &[id]).await;
+    }
+    let seeds = e.apps.seeds.lock().clone();
+    assert_eq!(seeds.len(), 1, "seeded once, into its base: {seeds:?}");
+    let base = seeds[0].trim_start_matches("fake://").to_string();
+    assert!(base.starts_with("prj_db~pvseed-"), "{base}");
+    for id in ["chg_b1", "chg_b2"] {
+        let p = e.engine.store.row_by_change(id).unwrap().unwrap();
+        let branch = e.engine.store.resources(&p.id).unwrap().into_iter().find(|x| x.kind == Kind::Postgres).and_then(|x| x.r#ref).unwrap();
+        assert_eq!(e.pg.from.lock().get(&branch), Some(&base), "{id}'s branch comes from the seeded base");
+        assert_eq!(e.pg.rows.lock().get(&branch).cloned(), Some(vec![format!("seeded by fake://{base}")]), "{id} sees the seed's rows");
+    }
+}
+
+#[tokio::test]
+async fn a_change_that_edits_the_seeds_inputs_runs_its_own_seed() {
+    let e = seeded_base_env("insert into users values ('ada');");
+    e.code.texts.lock().insert("cs_1a:seed/data.sql".into(), "insert into users values ('ada');".into());
+    e.code.open(change("chg_b1", 1));
+    settle(&e, &["chg_b1"]).await;
+    // Its own seed file: never the base seeded from main's.
+    e.code.texts.lock().insert("cs_2a:seed/data.sql".into(), "insert into users values ('bob');".into());
+    e.code.open(change("chg_b2", 2));
+    let [p] = <[_; 1]>::try_from(settle(&e, &["chg_b2"]).await).unwrap();
+    let branch = e.engine.store.resources(&p.id).unwrap().into_iter().find(|x| x.kind == Kind::Postgres).and_then(|x| x.r#ref).unwrap();
+    let seeds = e.apps.seeds.lock().clone();
+    assert_eq!(seeds.len(), 2, "{seeds:?}");
+    assert_eq!(seeds[1], format!("fake://{branch}"), "its seed ran on its own branch");
+    assert!(!e.pg.from.lock().contains_key(&branch), "not branched from the seeded base: {:?}", e.pg.from.lock());
+}
+
+#[tokio::test]
+async fn concurrent_first_previews_make_one_seeded_base() {
+    let e = seeded_base_env("insert into users values ('ada');");
+    // A slow seed: the second preview converges while the first one's runs.
+    e.apps.seed_ms.store(300, Ordering::SeqCst);
+    for (id, n) in [("chg_b1", 1), ("chg_b2", 2), ("chg_b3", 3)] {
+        e.code.texts.lock().insert(format!("cs_{n}a:seed/data.sql"), "insert into users values ('ada');".into());
+        e.code.open(change(id, n));
+    }
+    let rows = settle(&e, &["chg_b1", "chg_b2", "chg_b3"]).await;
+    assert_eq!(e.apps.seeds.lock().len(), 1, "one seed: {:?}", e.apps.seeds.lock());
+    assert_eq!(e.engine.store.seed_bases(None).unwrap().len(), 1, "one base");
+    let waited = rows.iter().filter(|r| e.engine.store.activity(&r.id).unwrap().iter().any(|a| a.message == "waiting for the seeded base another preview is making")).count();
+    assert!(waited >= 1, "the others waited for it");
+}
+
 #[tokio::test]
 async fn the_release_runs_at_each_new_head_before_services_and_its_schema_changes_show() {
     let e = env(json!({ "enabled": true, "release": { "image": "node:22", "run": "npm run migrate" } }));
