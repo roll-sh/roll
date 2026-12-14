@@ -2280,6 +2280,7 @@ export const APPS_ERROR_CODES = [
   "already_offered",
   "limit_reached",
   "idempotency_key_reused",
+  "no_registry",
 ] as const;
 export type AppsErrorCode = (typeof APPS_ERROR_CODES)[number];
 

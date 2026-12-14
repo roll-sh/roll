@@ -7,6 +7,10 @@
 //! HKDF-SHA256 of the secret [`keys`] picks, with the file's own salt and info `roll-fallback-v1`;
 //! AES-256-GCM seals the values with everything else in the file as associated data, so none of it
 //! can be swapped or edited.
+//!
+//! A dynamic credential (a lease's) is kept only until its lease ends ([`lease_ends`], under
+//! [`LEASE_ENDS`] among the values), and never served after: an outage doesn't make a short-lived
+//! credential outlive what roll issued it for. A file from before has no ends, and reads as it did.
 
 use roll_crypto::aead::Aes256Gcm;
 use anyhow::{Context, bail};
@@ -131,6 +135,30 @@ pub fn read(file: &Path, keys: &[Key], want: &Header, now: i64, max_age_ms: i64)
     let plain = keys.iter().find_map(|k| cipher(k, &salt).open_with_nonce(&nonce, &aad(h), &ct)).ok_or_else(|| anyhow::anyhow!("{} doesn't open with this credential (or ROLL_FALLBACK_KEY), or was changed", file.display()))?;
     let values: Map<String, Value> = serde_json::from_slice(&plain).context("the fallback file is damaged")?;
     Ok((values, f.header))
+}
+
+/// Where `roll run`'s file keeps its dynamic credentials' [`lease_ends`] among the values: no
+/// variable's name or `roll://…` reference is spelt so.
+pub const LEASE_ENDS: &str = "roll:lease_ends";
+
+/// When each of a values answer's dynamic credentials (`dynamic`, ending with their lease) ends,
+/// in Unix ms, for a fallback file that never serves one past it. The answer says when each lease
+/// ends (`lease_ends`) but not whose it is, so each takes the soonest: one renewed since ends
+/// later, and the file errs early. With no end said (a server before `lease_ends`), 0: never kept.
+pub fn lease_ends(dynamic: impl IntoIterator<Item = String>, ends: impl IntoIterator<Item = i64>) -> std::collections::BTreeMap<String, i64> {
+    let soonest = ends.into_iter().min().unwrap_or(0);
+    dynamic.into_iter().map(|k| (k, soonest)).collect()
+}
+
+/// [`lease_ends`] of a values answer as JSON.
+pub fn lease_ends_of(answer: &Value) -> std::collections::BTreeMap<String, i64> {
+    let dynamic = answer["dynamic"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string);
+    lease_ends(dynamic, answer["lease_ends"].as_object().into_iter().flatten().filter_map(|(_, t)| t.as_i64()))
+}
+
+/// Why a fallback leaves a key out: it's a dynamic credential whose lease ended at `end`.
+pub fn ended(end: i64, now: i64) -> String {
+    format!("a dynamic credential whose lease ended {} minutes ago: roll issues a new one once it answers", (now - end).max(0) / 60_000)
 }
 
 /// `72h`, `30m`, `7d`, or seconds.

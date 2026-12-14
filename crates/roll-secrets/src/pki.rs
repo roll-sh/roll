@@ -1056,8 +1056,10 @@ pub(crate) type Crls = Arc<std::sync::Mutex<CrlCache>>;
 /// An OCSP answer kept: when it was made, the CA's revocation count then, and its DER.
 pub(crate) type KeptAnswer = (i64, u64, Arc<Vec<u8>>);
 
-/// The most certificates from CSRs one CA keeps valid at once (each is on its list, and a revoked
-/// one on its CRL, until it expires).
+/// The most unrevoked certificates from CSRs one CA keeps valid at once (each is on its list until
+/// it expires). Revoked ones don't count: an EST reenroll revokes what it renews, so counting them
+/// would let one binding's loop stop every CSR, ACME and EST signing on the CA (est.rs bounds its
+/// reenrolls instead).
 const CSR_MAX: i64 = 10_000;
 
 /// A CSR's key is what its signature algorithm says (rcgen reads the key's type from the
@@ -1385,7 +1387,7 @@ impl Secrets {
         }
         let ca_key = rcgen::KeyPair::from_pem(ca.key.expose()).map_err(|e| Error::Internal(format!("the CA's key: {e}")))?;
         let issuer = rcgen::Issuer::from_ca_cert_pem(&ca.certificate, &ca_key).map_err(|e| Error::Internal(format!("the CA's certificate: {e}")))?;
-        let live: i64 = self.db.read(|c| c.query_row("SELECT COUNT(*) FROM ca_certs WHERE ca_id = ? AND source IN ('csr', 'acme', 'est') AND not_after >= ?", params![id, self.db.now_ms()?], |r| r.get(0)))?;
+        let live: i64 = self.db.read(|c| c.query_row("SELECT COUNT(*) FROM ca_certs WHERE ca_id = ? AND source IN ('csr', 'acme', 'est') AND not_after >= ? AND revoked_at IS NULL", params![id, self.db.now_ms()?], |r| r.get(0)))?;
         if live >= CSR_MAX {
             return Err(Error::Conflict("limit", format!("{ca_name} has {CSR_MAX} certificates from CSRs still valid: that's the most one CA keeps")));
         }
