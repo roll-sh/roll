@@ -2501,9 +2501,9 @@ export const appsApi = {
   },
   deleteQueryLink: (id: string, e: string, q: string, link: string) => call<void>("DELETE", `${env(id, e)}/template/queries/${enc(q)}/links/${enc(link)}`),
   /**
-   * The rows as a file (`format`): up to 50,000 rows and 50 MiB, streamed past its first MiB. Answered
-   * whole, a CSV's cut is its `X-Roll-Cut` header; streamed, JSON's `cut` comes after its rows and a
-   * cut CSV's last line starts `# roll: `.
+   * The rows as a file (`format`): up to 50,000 rows and 50 MiB, streamed past its first MiB. A cut
+   * CSV's last line starts `# roll: ` (answered whole, its `X-Roll-Cut` header says it too);
+   * streamed, JSON's `cut` comes after its rows.
    */
   downloadQuery: async (id: string, e: string, ask: QueryAsk, format: "csv" | "json"): Promise<Blob> => {
     const res = await fetch(apiUrl(`${env(id, e)}/template/query`), withSession({ method: "POST", headers: { ...apiHeaders(), "content-type": "application/json" }, body: JSON.stringify({ ...ask, format }) }));

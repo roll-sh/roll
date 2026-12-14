@@ -47,8 +47,7 @@ export function useInboxCount(): number {
   return useSyncExternalStore(subscribe, () => count, () => 0);
 }
 
-/** When the newest row that isn't done changed, kept with the count (read as `useInboxCount`). */
+/** The inbox reads this alongside `useInboxCount`, which already polls for both values. */
 export function useInboxLatest(): number {
-  useInboxCount();
   return useSyncExternalStore(subscribe, () => latest, () => 0);
 }

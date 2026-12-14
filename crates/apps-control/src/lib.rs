@@ -7006,10 +7006,16 @@ impl Apps {
     /// A push login for `service`'s image (`roll deploy --local-image`, README "An image built on
     /// your machine"): its own package in roll's registry and a token that pushes there only. A
     /// service this can't be for is `no_registry`, which the CLI takes as "upload the archive".
-    pub async fn registry_login(self: &Arc<Self>, service: &str, env: &str) -> Result<serde_json::Value> {
+    /// Audited as `registry.login_made` by `actor`, who the token names (never the token).
+    pub async fn registry_login(self: &Arc<Self>, service: &str, env: &str, actor: Option<String>) -> Result<serde_json::Value> {
         crate::model::check_name("an environment", env)?;
-        let sid = service.to_string();
-        let svc = self.db(move |s| s.service(&sid)).await?;
+        let (sid, e) = (service.to_string(), env.to_string());
+        let svc = self
+            .db(move |s| {
+                s.environment(&sid, &e)?;
+                s.service(&sid)
+            })
+            .await?;
         if matches!(svc.source, Source::Upload { function: true }) {
             return Err(Error::BadRequest(crate::function::NOT_AN_IMAGE.into()));
         }
@@ -7017,10 +7023,11 @@ impl Apps {
         if self.deps.runtime.name() == "fargate" {
             return Err(Error::Refused(Code::NoRegistry, "Fargate can't pull from roll's registry yet".into()));
         }
-        let login = match p.push_login(&svc.project, service).await.map_err(|e| Error::Internal(format!("{e:#}")))? {
+        let login = match p.push_login(&svc.project, service, actor.as_deref()).await.map_err(|e| Error::Internal(format!("{e:#}")))? {
             Ok(l) => l,
             Err(why) => return Err(Error::Refused(Code::NoRegistry, why)),
         };
+        self.audit("registry.login_made", service, env, actor, serde_json::json!({ "repository": login.repository, "expires_in": login.expires_in })).await;
         Ok(serde_json::json!({
             "repository": login.repository,
             "url": login.url,

@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronRight, MessageSquare, Search } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Copy, FileText, MessageSquare, Search } from "lucide-react";
 import { Fragment, memo, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { markViewed, readViewed, viewedState, writeViewed, type Viewed, type ViewedMap } from "@/lib/diff-viewed";
 import type { FileDiff, Thread, ThreadSide } from "@/lib/code-api";
@@ -25,6 +25,13 @@ import { findInDiff, matchFrom, type DiffMatch, type DiffQuery } from "@/lib/dif
 import { FindBar, firstVisibleLine, revealMatch, usePaintMatches } from "./diff-find";
 import { BLOCK, codeOf, useHighlight, useRowWindow } from "./diff-window";
 import { ThreadCard, type ThreadActions } from "./thread";
+import { isLetter } from "@/lib/letter-key";
+import { Link } from "@/components/link";
+import { blobHref } from "@/components/repo/paths";
+import { useCopy } from "@/components/ui";
+
+/** Where a diff's files are: their repo and the revision they're read at (the file links). */
+export type DiffAt = { repo: string; rev: string };
 
 /** Files over this many diff lines start collapsed (unless they have threads). */
 const COLLAPSE_LINES = 400;
@@ -413,8 +420,11 @@ export function FileDiffView({
   findLine = null,
   viewed,
   onViewed,
+  at,
 }: {
   file: FileDiff;
+  /** The file at its revision, from the header (and copying its path). */
+  at?: DiffAt;
   mode?: DiffMode;
   review?: DiffReview;
   focused?: string | null;
@@ -483,6 +493,7 @@ export function FileDiffView({
             <span className="text-ok">+{file.additions}</span> <span className="text-danger">−{file.deletions}</span>
           </span>
         </button>
+        <FileActions file={file} at={at} />
         {onViewed && (
           <label className="mr-3 flex shrink-0 cursor-pointer items-center gap-1.5 text-[11.5px] text-muted hover:text-fg">
             {viewed === "changed" && <span className="text-accent">changed since you viewed</span>}
@@ -533,6 +544,24 @@ export function FileDiffView({
   );
 }
 
+/** A file's header actions: the file at the diff's revision (not for a deleted one) and copying its path. */
+function FileActions({ file, at }: { file: FileDiff; at?: DiffAt }) {
+  const { copied, copy } = useCopy();
+  const btn = "grid size-6 shrink-0 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg";
+  return (
+    <span className="mr-2 flex items-center">
+      {at && file.change !== "deleted" && (
+        <Link href={blobHref(at.repo, at.rev, file.path)} aria-label={`View ${file.path} at this revision`} title="View the file" className={btn}>
+          <FileText className="size-3.5" strokeWidth={1.5} />
+        </Link>
+      )}
+      <button type="button" onClick={() => copy("path", file.path)} aria-label={`Copy the path ${file.path}`} title="Copy the path" className={btn}>
+        {copied === "path" ? <Check className="size-3.5 text-ok" strokeWidth={1.5} /> : <Copy className="size-3.5" strokeWidth={1.5} />}
+      </button>
+    </span>
+  );
+}
+
 export function DiffList({
   files,
   mode = "unified",
@@ -541,8 +570,10 @@ export function DiffList({
   found = null,
   viewed,
   onViewed,
+  at,
 }: {
   files: FileDiff[];
+  at?: DiffAt;
   mode?: DiffMode;
   review?: DiffReview;
   focused?: string | null;
@@ -565,6 +596,7 @@ export function DiffList({
           findLine={found?.file === i ? found.line : null}
           viewed={viewed ? viewedState(viewed, f) : undefined}
           onViewed={onViewed && ((on) => onViewed(f, on))}
+          at={at}
         />
       ))}
     </div>
@@ -578,7 +610,7 @@ const MODE_KEY = "roll.diff-mode";
  * threads sit at their lines and `n`/`p` walk them. With `viewedScope` (a pull request's id), files
  * are marked Viewed in this browser, as on GitHub (`lib/diff-viewed.ts`).
  */
-export function DiffViewer({ files, review, viewedScope }: { files: FileDiff[]; review?: DiffReview; viewedScope?: string }) {
+export function DiffViewer({ files, review, viewedScope, at }: { files: FileDiff[]; review?: DiffReview; viewedScope?: string; at?: DiffAt }) {
   const [viewed, setViewed] = useState<ViewedMap>({});
   useEffect(() => {
     if (viewedScope) setViewed(readViewed(viewedScope));
@@ -693,11 +725,10 @@ export function DiffViewer({ files, review, viewedScope }: { files: FileDiff[]; 
   };
   const onKeyDown = (e: React.KeyboardEvent) => {
     const mod = e.metaKey || e.ctrlKey;
-    const key = e.key.toLowerCase();
-    if (mod && !e.altKey && !e.shiftKey && (key === "f" || e.code === "KeyF")) {
+    if (mod && !e.altKey && !e.shiftKey && isLetter(e, "f")) {
       e.preventDefault();
       openFind();
-    } else if (finding && mod && !e.altKey && (key === "g" || e.code === "KeyG")) {
+    } else if (finding && mod && !e.altKey && isLetter(e, "g")) {
       e.preventDefault();
       step(e.shiftKey ? -1 : 1);
     } else if (finding && e.key === "Escape" && !(e.target as HTMLElement).closest("input, textarea, [role=dialog]")) {
@@ -795,7 +826,7 @@ export function DiffViewer({ files, review, viewedScope }: { files: FileDiff[]; 
       )}
       <div>
         {query && <FindBar query={query} onQuery={setQuery} count={matches.length} current={Math.min(current, matches.length - 1)} onStep={step} onClose={closeFind} input={input} />}
-        <DiffList files={files} mode={mode} review={review} focused={focused} found={found} viewed={viewedScope ? viewed : undefined} onViewed={viewedScope ? markFile : undefined} />
+        <DiffList files={files} mode={mode} review={review} focused={focused} found={found} viewed={viewedScope ? viewed : undefined} onViewed={viewedScope ? markFile : undefined} at={at} />
       </div>
       {elsewhere.length > 0 && (
         <div className="space-y-2">

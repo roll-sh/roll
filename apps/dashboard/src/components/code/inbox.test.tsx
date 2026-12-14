@@ -1,6 +1,8 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import type { InboxItem } from "@/lib/code-api";
+import { showNotice } from "@/lib/notice";
 import { api, resetApi } from "@/test/api";
 import { CodeInbox } from "./inbox";
 
@@ -30,6 +32,7 @@ const row = (id: string, over: Partial<InboxItem>): InboxItem => ({
 
 beforeEach(() => {
   resetApi();
+  showNotice(null);
   api.inboxRead.mockResolvedValue(null);
   api.inboxDone.mockResolvedValue(null);
 });
@@ -40,7 +43,9 @@ it("lists what needs you and marks it done or read", async () => {
   api.inbox.mockResolvedValue([row("ibx_1", {}), row("ibx_2", { reason: "assigned", comment: null, subject: { kind: "work", id: "wrk_1", number: 3, title: "Flaky test", state: "open" }, actor: { kind: "person", user: "bo", name: "Bo" } })]);
   render(<CodeInbox />);
 
-  expect(screen.getByRole("region", { name: "Waiting on your review" }).textContent).toContain("acme/web#7 Retry the upload");
+  const review = within(screen.getByRole("region", { name: "Waiting on your review" })).getByRole("link", { name: /Retry the upload/ });
+  expect(review).toHaveTextContent("acme/web#7");
+  expect(review).toHaveAttribute("href", "/acme/web/changes/7");
   expect(await screen.findByText("Ana mentioned you")).toBeTruthy();
   expect(screen.getByText("Bo assigned it to you").closest("a")?.getAttribute("href")).toBe("/acme/web/work/3");
   expect(screen.getByText("Ana mentioned you").closest("a")?.getAttribute("href")).toBe("/acme/web/changes/12#cmt_1");
@@ -60,6 +65,27 @@ it("lists what needs you and marks it done or read", async () => {
   expect(screen.queryByRole("button", { name: "Mark all read" })).toBeNull();
 });
 
+it("keeps a review and its notification together, including the comment link and triage actions", async () => {
+  api.inbox.mockResolvedValue([
+    row("ibx_1", {}),
+    row("ibx_2", { reason: "reply", cursor: 80_000, subject: { kind: "change", id: "chg_1", number: 7, title: "Retry the upload", state: "open" } }),
+  ]);
+  render(<CodeInbox />);
+  await screen.findByText("Ana replied");
+  const review = screen.getByRole("link", { name: /Retry the upload/ });
+  expect(review).toHaveAttribute("href", "/acme/web/changes/7#cmt_1");
+  expect(review).toHaveTextContent("Ana replied");
+  expect(screen.getByRole("region", { name: "Waiting on your review" })).toContainElement(review);
+  fireEvent.keyDown(window, { key: "j" });
+  fireEvent.keyDown(window, { key: "u" });
+  expect(api.inboxRead).toHaveBeenCalledWith({ ids: ["ibx_2"] });
+  fireEvent.click(screen.getByRole("button", { name: "Mark all read" }));
+  expect(api.inboxRead).toHaveBeenLastCalledWith({ upto: 100_000 });
+  fireEvent.keyDown(window, { key: "j" });
+  fireEvent.keyDown(window, { key: "e" });
+  expect(api.inboxDone).toHaveBeenCalledWith({ ids: ["ibx_1"] });
+});
+
 /** Keyboard triage (GitHub's, Linear's): j moves to a row, u reads it, u again makes it unread, e is Done. */
 it("triages from the keyboard", async () => {
   api.inbox.mockResolvedValue([row("ibx_1", {}), row("ibx_2", { subject: { kind: "change", id: "chg_3", number: 13, title: "Second", state: "open" } })]);
@@ -68,6 +94,10 @@ it("triages from the keyboard", async () => {
   await screen.findByText("Fix the login");
   fireEvent.keyDown(window, { key: "j" });
   expect(document.querySelector('[data-inbox-row="0"]')).toHaveAttribute("aria-current", "true");
+  await userEvent.click(screen.getByRole("button", { name: "Inbox shortcuts" }));
+  fireEvent.keyDown(window, { key: "e" });
+  expect(api.inboxDone).not.toHaveBeenCalled();
+  await userEvent.keyboard("{Escape}");
   fireEvent.keyDown(window, { key: "u" });
   expect(api.inboxRead).toHaveBeenCalledWith({ ids: ["ibx_1"] });
   fireEvent.keyDown(window, { key: "u" });
@@ -79,11 +109,27 @@ it("triages from the keyboard", async () => {
 /** Filters (GitHub's): only unread rows, and one kind of cause, asked of the server. */
 it("filters by unread and reason", async () => {
   api.inbox.mockResolvedValue([row("ibx_1", {})]);
+  api.inboxUndone.mockResolvedValue(null);
+  api.inboxUnread.mockResolvedValue(null);
   render(<CodeInbox />);
   await screen.findByText("Ana mentioned you");
-  fireEvent.click(screen.getByRole("button", { name: "Unread only" }));
-  fireEvent.change(screen.getByRole("combobox", { name: "Reason" }), { target: { value: "reviewed,landed,closed,failed" } });
+  fireEvent.click(screen.getByRole("button", { name: /^Unread/ }));
+  fireEvent.click(await screen.findByRole("button", { name: "Done: acme/web#12" }));
+  expect(screen.queryByText("Ana mentioned you")).toBeNull();
+  fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
+  await screen.findByText("Ana mentioned you");
+  expect(api.inboxUndone).toHaveBeenCalledWith(["ibx_1"]);
+  expect(api.inboxUnread).toHaveBeenCalledWith(["ibx_1"]);
+  fireEvent.click(await screen.findByRole("button", { name: "Mark read: acme/web#12" }));
+  expect(screen.queryByText("Ana mentioned you")).toBeNull();
+  api.inbox.mockResolvedValue([]);
+  await userEvent.click(screen.getByRole("combobox", { name: "Reason" }));
+  await userEvent.click(await screen.findByRole("option", { name: "Your pull requests" }));
   await vi.waitFor(() => expect(api.inbox).toHaveBeenLastCalledWith({ done: false, unread: true, reason: "reviewed,landed,closed,failed", limit: 50 }));
+  expect(screen.queryByRole("region", { name: "Waiting on your review" })).toBeNull();
+  fireEvent.click(await screen.findByRole("button", { name: "Clear filters" }));
+  expect(api.inbox).toHaveBeenLastCalledWith({ done: false, limit: 50 });
+  expect(screen.getByRole("link", { name: /Retry the upload/ })).toBeInTheDocument();
 });
 
 /** Your own open pull requests across repos, a view of the inbox (GitHub's Pull requests page). */
@@ -91,7 +137,8 @@ it("lists your open pull requests across repos", async () => {
   api.inbox.mockResolvedValue([]);
   api.myChanges.mockResolvedValue([{ id: "chg_9", repo: "acme/api", number: 9, title: "Paginate", state: "open", draft: true, updated_at: 100 } as never]);
   render(<CodeInbox />);
-  fireEvent.click(screen.getByRole("button", { name: "Pull requests" }));
+  await userEvent.click(screen.getByRole("button", { name: /Switch view/ }));
+  await userEvent.click(await screen.findByRole("menuitemradio", { name: "Pull requests" }));
   const row = await screen.findByText("Paginate");
   expect(row.closest("a")?.getAttribute("href")).toBe("/acme/api/changes/9");
   expect(row.closest("a")?.textContent).toContain("draft");
@@ -101,7 +148,8 @@ it("lists your open pull requests across repos", async () => {
 it("shows a release you watch", async () => {
   api.inbox.mockResolvedValue([row("ibx_r", { reason: "released", comment: null, subject: { kind: "release", id: "rel_1", number: 0, title: "First", state: "published", tag: "v1.0.0" } })]);
   render(<CodeInbox />);
-  const link = await screen.findByRole("link", { name: /acme\/web v1\.0\.0 First/ });
+  const link = await screen.findByRole("link", { name: /First/ });
+  expect(link).toHaveTextContent("acme/web v1.0.0");
   expect(link).toHaveAttribute("href", "/acme/web/releases/tag/v1.0.0");
   expect(screen.getByText("Ana published a release you watch")).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: /^Mute/ })).toBeNull();

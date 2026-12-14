@@ -136,6 +136,34 @@ fn outside_now(code: &Code, r: &RepoRow, author: &str) -> bool {
     !writes().unwrap_or(false)
 }
 
+/// Most characters of a comment an inbox row quotes.
+const EXCERPT: usize = 280;
+
+/// The start of comment `id` (a conversation's, or a pull request's diff thread's) for an inbox
+/// row: `{text, outside}`, `outside` as a read of it answers (its author couldn't push then or
+/// can't now), so lockdown withholds an outsider's words. None for one deleted since.
+pub(crate) fn excerpt(code: &Code, r: &RepoRow, id: &str) -> Result<Option<Value>> {
+    let said: Option<(String, String, bool)> =
+        code.db.sql().query_row("SELECT author, body, outside FROM comments WHERE id = ?", [id], |x| Ok((x.get(0)?, x.get(1)?, x.get::<_, i64>(2)? != 0))).optional()?;
+    let (body, outside) = match said {
+        Some((author, body, kept)) => (body, kept || outside_now(code, r, &author)),
+        None => match code
+            .db
+            .sql()
+            .query_row("SELECT body, outside FROM review_comments WHERE id = ? AND deleted = 0", [id], |x| Ok((x.get::<_, String>(0)?, x.get::<_, i64>(1)? != 0)))
+            .optional()?
+        {
+            Some(found) => found,
+            None => return Ok(None),
+        },
+    };
+    let mut text: String = body.chars().take(EXCERPT).collect();
+    if text.len() < body.len() {
+        text.push('…');
+    }
+    Ok(Some(json!({ "text": text, "outside": outside })))
+}
+
 /// `Comment` (§10.6) from its parts.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn comment_value(id: &str, kind: &str, subject: &str, repo: &str, author: Value, body: &str, tracking: bool, acks: Value, created_at: i64, edited_at: Option<i64>) -> Value {

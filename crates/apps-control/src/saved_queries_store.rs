@@ -5,7 +5,7 @@
 //! link or its environment.
 
 use super::*;
-use crate::template_saved::{MAX_LINKS, MAX_SAVED, QueryLink, RESULTS_ENV_BYTES, RESULTS_NODE_BYTES, SavedQuery};
+use crate::template_saved::{MAX_LINKS, MAX_SAVED, QueryLink, RESULTS_NODE_BYTES, RESULTS_PROJECT_BYTES, SavedQuery};
 
 fn aad(service: &str, env: &str, id: &str) -> String {
     format!("saved-query:{service}/{env}/{id}")
@@ -85,15 +85,17 @@ impl Store {
         there.map(|_| ()).ok_or_else(|| Error::NotFound(format!("no saved query {id}")))
     }
 
-    /// A saved query renamed, its text changed (sealed again for its row), or both.
+    /// A saved query renamed, its text changed (sealed again for its row), or both. Its
+    /// `updated_at` always moves forward, by a millisecond when the clock didn't: a result kept for
+    /// the text before is told apart by it ([`Store::keep_query_result`]).
     pub fn change_saved_query(&self, service: &str, env: &str, id: &str, name: Option<&str>, query: Option<&str>) -> Result<SavedQuery> {
         let now = self.now()?;
         let sealed = query.map(|q| self.sealer.seal(&aad(service, env, id), q));
         // Its links' kept results go with the edit, in the same write.
         let changed = self.write(|c| {
             let n = c.execute(
-                "UPDATE saved_queries SET name = COALESCE(CAST(? AS TEXT), name), sealed = COALESCE(CAST(? AS TEXT), sealed), updated_at = ? WHERE service = ? AND env = ? AND id = ?",
-                params![name, sealed, now, service, env, id],
+                "UPDATE saved_queries SET name = COALESCE(CAST(? AS TEXT), name), sealed = COALESCE(CAST(? AS TEXT), sealed), updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END WHERE service = ? AND env = ? AND id = ?",
+                params![name, sealed, now, now, service, env, id],
             )?;
             c.execute("DELETE FROM query_results WHERE service = ? AND env = ? AND saved = ?", [service, env, id])?;
             Ok::<_, Error>(n)
@@ -191,13 +193,22 @@ impl Store {
     }
 
     /// A link's last result (`value`, sealed for the link) and when it was read, in place of the
-    /// one before. Then the oldest go until its environment's keep at most [`RESULTS_ENV_BYTES`]
-    /// sealed, and every environment's [`RESULTS_NODE_BYTES`]; none for a link that's gone.
-    pub fn keep_query_result(&self, service: &str, env: &str, saved: &str, link: &str, value: &str, at: i64) -> Result<()> {
+    /// one before: none for a link that's gone, or a query changed since its run read it (`ran`,
+    /// the `updated_at` the run read: review 27, finding 3). Then the oldest go until its project's
+    /// keep at most [`RESULTS_PROJECT_BYTES`] sealed, and over [`RESULTS_NODE_BYTES`] in all, the
+    /// biggest project's oldest first, so one project's results never push out another's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn keep_query_result(&self, service: &str, env: &str, saved: &str, link: &str, ran: i64, value: &str, at: i64) -> Result<()> {
         let (sealed, key_id) = (self.sealer.seal(&result_aad(service, env, saved, link), value), self.sealer.key_id());
         let bytes = sealed.len() as i64;
         self.write(|c| {
-            let there: Option<i64> = c.query_row("SELECT 1 FROM query_links WHERE id = ? AND service = ? AND env = ? AND saved = ?", [link, service, env, saved], |r| r.get(0)).optional()?;
+            let there: Option<i64> = c
+                .query_row(
+                    "SELECT 1 FROM query_links l JOIN saved_queries q ON q.service = l.service AND q.env = l.env AND q.id = l.saved WHERE l.id = ? AND l.service = ? AND l.env = ? AND l.saved = ? AND q.updated_at = ?",
+                    params![link, service, env, saved, ran],
+                    |r| r.get(0),
+                )
+                .optional()?;
             if there.is_none() {
                 return Ok(());
             }
@@ -205,23 +216,33 @@ impl Store {
                 "INSERT INTO query_results (link, service, env, saved, sealed, bytes, at, key_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (link) DO UPDATE SET sealed = excluded.sealed, bytes = excluded.bytes, at = excluded.at, key_id = excluded.key_id",
                 params![link, service, env, saved, sealed, bytes, at, key_id],
             )?;
-            let rows: Vec<(String, i64)> = c.query("SELECT link, bytes FROM query_results WHERE service = ? AND env = ? ORDER BY at DESC, link", [service, env], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let rows: Vec<(String, i64)> = c.query(
+                "SELECT r.link, r.bytes FROM query_results r JOIN services s ON s.id = r.service WHERE s.project = (SELECT project FROM services WHERE id = ?) ORDER BY r.at DESC, r.link",
+                [service],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
             let mut kept = 0;
             for (l, b) in rows {
                 kept += b;
-                if kept > RESULTS_ENV_BYTES {
+                if kept > RESULTS_PROJECT_BYTES {
                     c.execute("DELETE FROM query_results WHERE link = ?", [l])?;
                 }
             }
             let total: i64 = c.query_row("SELECT COALESCE(SUM(bytes), 0) FROM query_results", (), |r| r.get(0))?;
             if total > RESULTS_NODE_BYTES {
-                let rows: Vec<(String, i64)> = c.query("SELECT link, bytes FROM query_results ORDER BY at, link", (), |r| Ok((r.get(0)?, r.get(1)?)))?;
+                let rows: Vec<(String, String, i64)> = c.query("SELECT s.project, r.link, r.bytes FROM query_results r JOIN services s ON s.id = r.service ORDER BY r.at, r.link", (), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                let mut by_project: HashMap<String, (i64, std::collections::VecDeque<(String, i64)>)> = HashMap::new();
+                for (p, l, b) in rows {
+                    let e = by_project.entry(p).or_default();
+                    e.0 += b;
+                    e.1.push_back((l, b));
+                }
                 let mut over = total - RESULTS_NODE_BYTES;
-                for (l, b) in rows {
-                    if over <= 0 {
-                        break;
-                    }
+                while over > 0 {
+                    let Some((_, (sum, oldest))) = by_project.iter_mut().filter(|(_, (_, q))| !q.is_empty()).max_by(|a, b| a.1.0.cmp(&b.1.0).then_with(|| b.0.cmp(a.0))) else { break };
+                    let Some((l, b)) = oldest.pop_front() else { break };
                     c.execute("DELETE FROM query_results WHERE link = ?", [l])?;
+                    *sum -= b;
                     over -= b;
                 }
             }

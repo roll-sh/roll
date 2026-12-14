@@ -3307,7 +3307,7 @@ async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() 
     assert_eq!((resp.status(), resp.headers().get("x-roll-cut").map(|v| v.to_str().unwrap().to_string())), (StatusCode::OK, Some("rows".into())));
     assert!(resp.headers()["content-type"].to_str().unwrap().starts_with("text/csv") && resp.headers()["cache-control"] == "private, no-store");
     let csv = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
-    assert_eq!(csv, "\"email\",\"note\",\"balance\"\r\n\"'=HYPERLINK(\"\"http://x\"\")\",,\"-5\"\r\n", "a formula cell starts with ', quotes doubled, a null empty, a number as it is");
+    assert_eq!(csv, "\"email\",\"note\",\"balance\"\r\n\"'=HYPERLINK(\"\"http://x\"\")\",,\"-5\"\r\n# roll: cut at 1 rows: there are more\r\n", "a formula cell starts with ', quotes doubled, a null empty, a number as it is; cut, it says so in the file");
     let (_, command, env) = w.fake.commands_env.lock().last().cloned().unwrap();
     assert!(command.contains("-uroll_read") && !command.contains("-uroot") && !command.contains("hunter2"), "{command}");
     assert_eq!(env.iter().find(|(k, _)| k == "ROLL_QUERY").map(|(_, v)| v.clone()), Some(format!("{text}\\0012")), "the saved text, on one line");
@@ -3343,6 +3343,8 @@ async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() 
     // Read again within its max_age: its kept result, nothing run (Dataclips' cached results).
     let (st, h2, again) = read(format!("{path}?format=csv")).await;
     assert_eq!((st, runs(), h2.get("x-roll-result-at")), (StatusCode::OK, before + 1, h.get("x-roll-result-at")), "{again}");
+    // Kept reads add one audit entry a minute a link, not one a read (review 27, finding 6).
+    assert_eq!(read(path.clone()).await.0, StatusCode::OK);
     // Its query's edit drops it; the next run within the floor is a 429 saying when to come back.
     let (st, _) = call(&w.api, "PATCH", &format!("{base}/queries/{sq}"), Some(json!({ "query": format!("{text} AND 1 = 1") }))).await;
     assert_eq!(st, StatusCode::OK);
@@ -4830,6 +4832,8 @@ async fn a_rotated_key_reseals_what_apps_keeps_so_the_previous_key_can_go() {
     unmoved.set_registry(&id, "ghcr.io", "me", "registry-pw-2", None).unwrap();
     drop(unmoved);
     rotated.backdate_reseal_heartbeats().unwrap();
+    while rotated.reseal_page().unwrap() {}
+    assert!(!rotated.resealed().unwrap().all, "a pass that moved values is confirmed by one that moves none");
     while rotated.reseal_page().unwrap() {}
     let r = rotated.resealed().unwrap();
     assert!(r.all && r.resealed >= 1 && r.unopened == 0, "{r:?}");

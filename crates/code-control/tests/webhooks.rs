@@ -647,7 +647,9 @@ async fn clear_webhooks_are_sealed_and_erased_and_none_is_made_without_a_key() {
 /// A rotated deployment key (docs/secrets.md, "Key rotation"): what roll code sealed with the old
 /// key (here a webhook's URL and signing secret, and a review app's) is sealed again with the new
 /// one, so the old key can go: the webhook still gets its pings at its whole URL, signed with the
-/// secret it had, and the operator reads `"resealed": "all"` in `GET /v1/code`.
+/// secret it had, and the operator reads `"resealed": "all"` in `GET /v1/code`, only after a pass
+/// that moved nothing. A webhook edited from a read taken before the reseal, its secret left out,
+/// keeps the resealed secret rather than writing back what only the old key opens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rotated_key_reseals_what_code_keeps_so_the_previous_key_can_go() {
     let rx = receiver().await;
@@ -683,12 +685,23 @@ async fn a_rotated_key_reseals_what_code_keeps_so_the_previous_key_can_go() {
     let rotated = {
         let a = open(new_key, Some(old_key));
         assert_eq!(a.ok("GET", "/v1/code", None).await["reseal"]["resealed"], 0, "not yet");
+        // A request reads the webhook before the reseal reaches it.
+        let repo = a.code.find_repo("acme", "api").unwrap();
+        let stale = a.code.db.webhook(&hook).unwrap().unwrap();
         // The process on the old key stopped a while ago.
         a.code.backdate_reseal_heartbeats().unwrap();
         while a.code.reseal_page().unwrap() {}
         while a.code.reseal_kept_page().await.unwrap() {}
         let r = a.ok("GET", "/v1/code", None).await["reseal"].clone();
+        assert_eq!((&r["resealed"], &r["unopened"]), (&json!(4), &json!(0)), "the pass moved values, so another confirms: {r}");
+        while a.code.reseal_page().unwrap() {}
+        let r = a.ok("GET", "/v1/code", None).await["reseal"].clone();
         assert_eq!((&r["resealed"], &r["unopened"]), (&json!("all"), &json!(0)), "{r}");
+        // It writes after: what it read of the secret stays out of the row.
+        let secret_of = || -> String { a.code.db.sql().query_row("SELECT secret FROM repo_webhooks WHERE id = ?", [hook.as_str()], |r| r.get(0)).unwrap() };
+        let resealed = secret_of();
+        a.code.update_webhook_as_read(&code_control::Caller::Admin, &repo, stale, &json!({ "events": ["landed"] })).unwrap();
+        assert_eq!(secret_of(), resealed, "the secret as resealed, not as read");
         Arc::downgrade(&a.code)
     };
     gone(rotated).await;
@@ -709,6 +722,7 @@ async fn a_rotated_key_reseals_what_code_keeps_so_the_previous_key_can_go() {
         assert!(!a.code.reseal_page().unwrap(), "no pass while it may be live");
         assert!(!a.code.reseal_kept_page().await.unwrap(), "nor the sandbox backend's");
         a.code.backdate_reseal_heartbeats().unwrap();
+        while a.code.reseal_page().unwrap() {}
         while a.code.reseal_page().unwrap() {}
         let r = a.ok("GET", "/v1/code", None).await["reseal"].clone();
         assert_ne!(r["resealed"], "all", "the sandbox backend's pass began while the unmoved node was live: {r}");

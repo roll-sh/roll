@@ -134,7 +134,8 @@ one write that replaces a value only while it's still the one it read, with its 
 `reseal_cursors`; a node that still has `ROLL_SECRET_KEY_NEXT` set reseals nothing. `GET
 /v1/accounts` answers the operator and admins `reseal: {key, resealed, unopened, finished_at}`:
 `resealed` is `"all"` once a pass under the current key (`key`, its id: a hash, never the key)
-finished with every value opened, else how many it sealed again so far; `unopened` counts values no
+finished that resealed nothing and opened every value (a pass that moved anything is confirmed by
+another, so at least two after a rotation), else how many it sealed again so far; `unopened` counts values no
 key opens (a key dropped too soon), `null` without a deployment key. Every node also writes a
 heartbeat each minute saying which key it seals with; a node on the old key (not yet restarted, or
 an old blue/green node still serving) counts as live for 5 minutes after its last one, and `"all"`

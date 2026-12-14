@@ -110,8 +110,8 @@ impl apps_control::integrations::Packages for AppsPulls {
         .await?
     }
 
-    async fn push_login(&self, project: &str, service: &str) -> anyhow::Result<Result<apps_control::integrations::PushLogin, String>> {
-        let (packages, owners, project, service) = (self.packages.clone(), self.owners.clone(), project.to_string(), service.to_string());
+    async fn push_login(&self, project: &str, service: &str, actor: Option<&str>) -> anyhow::Result<Result<apps_control::integrations::PushLogin, String>> {
+        let (packages, owners, project, service, actor) = (self.packages.clone(), self.owners.clone(), project.to_string(), service.to_string(), actor.map(str::to_string));
         tokio::task::spawn_blocking(move || {
             let Some(apps) = owners.apps.get() else { return Ok(Err("roll apps isn't connected to roll's registry yet".into())) };
             let svc = apps.store.service(&service).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -128,7 +128,7 @@ impl apps_control::integrations::Packages for AppsPulls {
             if !owners.service_trusted(&service, &owner_id).map_err(|e| anyhow::anyhow!(e))? {
                 return Ok(Err(format!("the project {} doesn't stand for {}", p.name, owner.name)));
             }
-            let password = packages.mint_app_push_token(&service, &full)?;
+            let password = packages.mint_app_push_token(&service, &full, actor.as_deref())?;
             let host = packages.config.host();
             Ok(Ok(apps_control::integrations::PushLogin {
                 repository: format!("{host}/{full}"),
@@ -430,9 +430,10 @@ impl packages_control::Credentials for RollCredentials {
             .await
             .map_err(|e| e.to_string())?;
         }
+        // A push login's handle names who asked for it after the service (`apps-push:<svc>:<actor>`).
         let app = match (handle.strip_prefix("apps:"), handle.strip_prefix("apps-push:")) {
             (Some(s), _) => Some((s, false)),
-            (_, Some(s)) => Some((s, true)),
+            (_, Some(s)) => Some((s.split_once(':').map_or(s, |(svc, _)| svc), true)),
             _ => None,
         };
         if let Some((service, push)) = app {

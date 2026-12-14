@@ -380,6 +380,9 @@ async fn changes_and_work() {
     a.code.start_queues().unwrap();
     let c = a.wait_change(&id, "landed").await;
     assert!(c["landed_as"].as_str().unwrap().starts_with("cs_"));
+    // Its changeset names the change it landed from (GitHub's "merged in #N").
+    let cs = a.ok("GET", &format!("{p}/changesets/{}", c["landed_as"].as_str().unwrap()), None).await;
+    assert_eq!((cs["change"]["number"].clone(), cs["change"]["title"].clone()), (c["number"].clone(), c["title"].clone()));
     assert_eq!(c["queue"]["state"], "landed");
     assert_eq!(c["queue"]["position"], serde_json::Value::Null);
     let w = a.ok("GET", &format!("/v1/code/work/{wid}"), None).await;
