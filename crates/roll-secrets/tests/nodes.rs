@@ -817,6 +817,8 @@ struct Regions {
     dir: tempfile::TempDir,
     project: String,
     home: Arc<Secrets>,
+    /// The region's spool, when it has one (phase 2).
+    spool: Option<Arc<dyn roll_region::spool::Store>>,
     link: Arc<LinkToHome>,
     region: Arc<roll_region::Region>,
     app: axum::Router,
@@ -824,8 +826,22 @@ struct Regions {
     clock: Arc<std::sync::atomic::AtomicU64>,
 }
 
+/// The spool keys of the tests' deployment key (`common::keyring`'s).
+fn spool_keys() -> roll_region::spool::SpoolKeys {
+    roll_region::spool::SpoolKeys::derive(&roll_keyring::DeploymentKeys::new("k".repeat(32).into(), None, None).unwrap())
+}
+
 impl Regions {
     async fn new() -> Regions {
+        Regions::with(None).await
+    }
+
+    /// A read region whose node spools its reads' audit rows to `store` (phase 2).
+    async fn spooled(store: Arc<dyn roll_region::spool::Store>) -> Regions {
+        Regions::with(Some(store)).await
+    }
+
+    async fn with(spool: Option<Arc<dyn roll_region::spool::Store>>) -> Regions {
         let dir = scratch();
         let ws_db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
         let ws = Arc::new(roll_workspace::Workspace::new(ws_db).unwrap());
@@ -837,6 +853,9 @@ impl Regions {
         let opts = Options { keyring: Ok(common::keyring()), key_source: roll_secrets::KeySource::Env, links: Default::default(), syncs: Default::default(), open: true, trust_forwarded_for: false, web_url: None, deliver: None, grants: None, people: None, kms: None, sts: None, outside: None, directory: None, github: None, clouds: None, workloads: None, gateways: None };
         let reader = Arc::new(Secrets::new(replica, ws, opts).unwrap());
         assert!(reader.read_only() && !home.read_only());
+        if let Some(store) = &spool {
+            reader.set_spool(Arc::new(roll_region::spool::Writer::start(store.clone(), spool_keys(), roll_secrets::region::SPOOL_PRODUCT, "us-west-2", "node-1").unwrap()));
+        }
         let link = Arc::new(LinkToHome { router: roll_secrets::router(home.clone()), secrets: home.clone(), down: Default::default(), forwarded: Default::default(), seen: Default::default() });
         let (clock, offset) = test_clock();
         let r = reader.clone();
@@ -844,7 +863,20 @@ impl Regions {
         let region = Arc::new(roll_region::Region::new("us-west-2", link.clone(), replica).clock(clock));
         region.poll().await;
         let app = roll_region::layer(roll_secrets::router(reader), region.clone(), roll_secrets::region::served);
-        Regions { dir, project, home, link, region, app, frozen, clock: offset }
+        Regions { dir, project, home, spool, link, region, app, frozen, clock: offset }
+    }
+
+    /// The home merges the region's spool, as its `secrets:spool-merge:us-west-2` singleton does.
+    fn merge(&self) -> roll_region::spool::Merged {
+        let reader = roll_region::spool::Reader { store: self.spool.clone().expect("a spool"), keys: spool_keys(), product: roll_secrets::region::SPOOL_PRODUCT.into(), region: "us-west-2".into() };
+        self.home.merge_spool(&reader).unwrap()
+    }
+
+    /// The home's rows of `action`, oldest first.
+    fn rows(&self, action: &str) -> Vec<roll_secrets::AuditEntry> {
+        let mut rows = self.home.audit(&self.project, roll_secrets::AuditFilter { action: Some(action.into()), limit: Some(10_000), ..Default::default() }, &Caller::operator()).unwrap();
+        rows.reverse();
+        rows
     }
 
     async fn send(&self, method: &str, path: &str, body: Option<serde_json::Value>, headers: &[(&str, &str)]) -> (u16, axum::http::HeaderMap, serde_json::Value) {
@@ -903,7 +935,8 @@ async fn a_read_region_lists_from_its_replica_and_forwards_a_write() {
     let (_, headers, list) = r.send("GET", LIST, None, &[]).await;
     assert_eq!((keys_in(&list), headers["x-roll-seq"].to_str().unwrap()), (vec!["API_KEY".to_string(), "DB_URL".to_string()], "2"));
     assert_eq!(r.forwarded(), 2, "listed from the replica");
-    // A value is never served from the replica in phase 1: a reveal, the values and a digest go home.
+    // With no spool, no value is served from the replica: a reveal and the values go home (their
+    // reads can't be audited here), and so does a digest (a live link's fingerprint is the home's).
     for path in ["/environments/production/secrets/DB_URL/value", "/environments/production/values", "/environments/production/digest"] {
         let before = r.forwarded();
         let (status, headers, v) = r.send("GET", path, None, &[]).await;
@@ -934,4 +967,172 @@ async fn a_read_region_that_cannot_reach_the_home_stops_serving_within_ten_secon
     r.link.down.store(false, Ordering::SeqCst);
     r.region.poll().await;
     assert_eq!(r.send("GET", LIST, None, &[]).await.0, 200);
+}
+
+/// The region's spooled batches, by number: (number, path).
+fn batches(spool: &std::path::Path) -> Vec<(u64, std::path::PathBuf)> {
+    let region = spool.join("secrets/spool/us-west-2");
+    let mut out = Vec::new();
+    for node in std::fs::read_dir(&region).unwrap() {
+        for b in std::fs::read_dir(node.unwrap().path()).unwrap() {
+            let path = b.unwrap().path();
+            if let Some(n) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.parse::<u64>().ok()) {
+                out.push((n, path));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Phase 2 (docs/secrets/multi-region.md, 5): a read region answers reveals and an export of
+/// values from its replica, each audited through its spool; the home merges the spool onto the
+/// project's one chain (v3 rows that name the region, among its own), signs it, and the chain
+/// verifies online and as an export walked offline (the code `roll secrets audit verify --file`
+/// runs; `roll-cli/tests/secrets.rs` runs the CLI on such an export).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_regions_reveals_land_on_the_one_chain_and_verify() {
+    let spool = scratch();
+    let r = Regions::spooled(Arc::new(roll_region::spool::Dir::new(spool.path()).unwrap())).await;
+    for path in ["/environments/production/secrets/DB_URL/value", "/environments/production/values", "/environments/production/values?format=dotenv"] {
+        let (status, headers, v) = r.send("GET", path, None, &[]).await;
+        assert_eq!(status, 200, "{path}: {v}");
+        assert_eq!(headers.get("x-roll-region").map(|h| h.to_str().unwrap()), Some("us-west-2"), "{path} answered in the region: {v}");
+        assert!(v.to_string().contains("postgres://a"), "{path}: {v}");
+    }
+    assert_eq!(r.forwarded(), 0, "nothing went home");
+    assert_eq!(batches(spool.path()).len(), 3, "each read answered once its batch was stored");
+    // Spooled, not yet the home's: the chain has the write's rows only.
+    let before = r.rows("secrets.");
+    assert!(before.iter().all(|e| e.region.is_none()) && !before.iter().any(|e| e.action == "secrets.reveal"));
+    let m = r.merge();
+    assert_eq!((m.batches, m.rows, m.breaks.len()), (3, 3, 0));
+    assert_eq!(r.merge().rows, 0, "a merge that runs again appends nothing");
+    let merged: Vec<_> = r.rows("secrets.").into_iter().filter(|e| e.region.is_some()).collect();
+    let actions: Vec<&str> = merged.iter().map(|e| e.action.as_str()).collect();
+    assert_eq!(actions, ["secrets.reveal", "secrets.export", "secrets.export"], "{merged:?}");
+    assert!(merged.iter().all(|e| e.region.as_deref() == Some("us-west-2") && e.keys == ["DB_URL"] && e.actor == "operator"), "{merged:?}");
+    // The home goes on writing after them, then signs: one chain, which verifies.
+    r.home.batch(&r.project, "production", Batch { path: None, message: None, ops: vec![set("API_KEY", "sk_1")], if_seq: None, confirm: None }, &Caller::operator()).unwrap();
+    r.home.sweep_audit_chain(i64::MAX / 2).unwrap();
+    let v = r.home.verify_audit(&r.project, Default::default(), &Caller::operator()).unwrap();
+    assert!(v.ok && v.broken.is_none(), "{v:?}");
+    assert!(v.rows >= 6 && v.through == v.head.map(|h| h - 1), "the digest covers the region's rows: {v:?}");
+    // The export, walked offline with the saved digest keys.
+    let mut export = r.home.audit(&r.project, roll_secrets::AuditFilter { limit: Some(10_000), ..Default::default() }, &Caller::operator()).unwrap();
+    export.sort_by_key(|e| e.seq);
+    let keys = roll_secrets::chain::Keys::from_jwks(&[serde_json::to_value(r.home.audit_jwks().unwrap()).unwrap()]);
+    let lines: Vec<String> = export.iter().map(|e| serde_json::to_string(e).unwrap()).collect();
+    let walk = |lines: &[String]| {
+        let mut w = roll_secrets::chain::Walk::new(&r.project, true);
+        for l in lines {
+            w.push(&roll_secrets::chain::AuditEntry::from_export(l).unwrap(), &keys);
+        }
+        w.finish()
+    };
+    assert!(walk(&lines).ok, "{:?}", walk(&lines));
+    assert!(lines.iter().any(|l| l.contains(r#""region":"us-west-2""#)) && lines.iter().any(|l| !l.contains("region")), "v1 and v3 rows in one export");
+    // The region is hashed: a row moved to another region doesn't verify.
+    let moved: Vec<String> = lines.iter().map(|l| l.replacen(r#""region":"us-west-2""#, r#""region":"eu-west-1""#, 1)).collect();
+    assert_eq!(walk(&moved).broken.map(|b| b.reason), Some("edited".to_string()));
+}
+
+/// A spooled batch changed after it was written (its MAC), one missing between two that are there,
+/// and one copied into another's place are each reported (health, and a row in the project's chain)
+/// and never appended; the node's next good batch still is, and the chain verifies.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spool_batch_edited_or_missing_is_reported_and_never_appended() {
+    let spool = scratch();
+    let r = Regions::spooled(Arc::new(roll_region::spool::Dir::new(spool.path()).unwrap())).await;
+    const REVEAL: &str = "/environments/production/secrets/DB_URL/value";
+    assert_eq!(r.send("GET", REVEAL, None, &[]).await.0, 200);
+    assert_eq!(r.merge().rows, 1, "batch 1 merged: the node's cursor names the project");
+    for _ in 0..4 {
+        assert_eq!(r.send("GET", REVEAL, None, &[]).await.0, 200);
+    }
+    let b = batches(spool.path());
+    assert_eq!(b.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
+    // Batch 2 edited (its MAC no longer checks), 3 deleted, 4 replaced by a copy of 1.
+    let two = std::fs::read_to_string(&b[1].1).unwrap();
+    std::fs::write(&b[1].1, two.replace("revealed DB_URL", "revealed nothing")).unwrap();
+    std::fs::remove_file(&b[2].1).unwrap();
+    std::fs::copy(&b[0].1, &b[3].1).unwrap();
+    let m = r.merge();
+    let whys: Vec<(u64, &str)> = m.breaks.iter().map(|b| (b.batch, b.why.as_str())).collect();
+    assert_eq!(whys, [(2, "edited"), (3, "missing"), (4, "replayed")]);
+    assert_eq!((m.batches, m.rows), (1, 1), "batch 5 follows, and only it");
+    assert_eq!(r.merge(), Default::default(), "reported once, appended never");
+    let reveals = r.rows("secrets.reveal");
+    assert_eq!(reveals.len(), 2, "batches 1 and 5: {reveals:?}");
+    assert!(!r.rows("secrets.").iter().any(|e| e.summary.contains("nothing")), "the edited row never landed");
+    let gaps = r.rows("audit.spool_gap");
+    assert_eq!(gaps.len(), 3, "a row for each break in the project's chain: {gaps:?}");
+    assert!(gaps.iter().all(|g| g.region.as_deref() == Some("us-west-2") && g.summary.contains("never appended")), "{gaps:?}");
+    let health = r.home.health().unwrap();
+    let broken = health["region"]["spool"]["spool_broken"].as_array().cloned().unwrap_or_default();
+    assert_eq!(broken.len(), 3, "{health}");
+    assert_eq!(health["region"]["spool"]["regions"]["us-west-2"]["nodes"][0]["batch"], 5, "{health}");
+    r.home.sweep_audit_chain(i64::MAX / 2).unwrap();
+    let v = r.home.verify_audit(&r.project, Default::default(), &Caller::operator()).unwrap();
+    assert!(v.ok, "the breaks are rows on the chain, not breaks in it: {v:?}");
+}
+
+/// A store the test holds shut: a put waits until it's opened, or fails while it's down.
+struct Held {
+    dir: roll_region::spool::Dir,
+    open: std::sync::Mutex<bool>,
+    opened: std::sync::Condvar,
+    down: std::sync::atomic::AtomicBool,
+}
+
+impl roll_region::spool::Store for Held {
+    fn put_new(&self, key: &str, bytes: &[u8]) -> Result<bool, String> {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("the spool's store is down (the test's fault switch)".into());
+        }
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.opened.wait(open).unwrap();
+        }
+        drop(open);
+        self.dir.put_new(key, bytes)
+    }
+    fn get(&self, key: &str, max: usize) -> Result<roll_region::spool::Fetched, String> {
+        self.dir.get(key, max)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
+        self.dir.list(prefix)
+    }
+    fn delete(&self, key: &str) -> Result<(), String> {
+        self.dir.delete(key)
+    }
+}
+
+/// In a read region a reveal answers only once the batch holding its audit row is stored in the
+/// spool (the design's `audit_required`, always on there); a spool that can't be written refuses
+/// the reveal with a 503, which a client takes to another region.
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_required_answers_only_once_the_batch_is_stored() {
+    let spool = scratch();
+    let held = Arc::new(Held { dir: roll_region::spool::Dir::new(spool.path()).unwrap(), open: false.into(), opened: Default::default(), down: false.into() });
+    let r = Arc::new(Regions::spooled(held.clone()).await);
+    const REVEAL: &str = "/environments/production/secrets/DB_URL/value";
+    let asked = {
+        let r = r.clone();
+        tokio::spawn(async move { r.send("GET", REVEAL, None, &[]).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!asked.is_finished(), "the reveal waits for its batch");
+    assert!(batches(spool.path()).is_empty());
+    *held.open.lock().unwrap() = true;
+    held.opened.notify_all();
+    let (status, _, v) = asked.await.unwrap();
+    assert_eq!((status, batches(spool.path()).len()), (200, 1), "{v}");
+    assert_eq!(v["value"], "postgres://a");
+    held.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, _, v) = r.send("GET", REVEAL, None, &[]).await;
+    assert_eq!(status, 503, "{v}");
+    assert!(v.get("value").is_none() && !v.to_string().contains("postgres://a"), "no value without its audit row: {v}");
+    assert_eq!(r.forwarded(), 0, "refused here, not answered at the home behind the region's back");
+    assert_eq!(r.merge().rows, 1, "only the answered read's row");
 }

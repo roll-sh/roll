@@ -1,8 +1,9 @@
 # roll secrets in several regions
 
-Status: phase 1 is built (section 5: a read region that forwards and serves metadata; how it
-works and its limits are in [docs/secrets.md](../secrets.md), "In several regions"). Phases 2–7
-are design, not built. Nothing here changes how a single node or a one-region fleet works. The
+Status: phases 1 and 2 are built (section 5: a read region that forwards and serves metadata, then
+reveals audited through its spool and merged onto the one chain; how they work and their limits,
+including phase 2's 5 s bound on values standing in for the ledger, are in
+[docs/secrets.md](../secrets.md), "In several regions"). Phases 3–7 are design, not built. Nothing here changes how a single node or a one-region fleet works. The
 reference is [docs/secrets.md](../secrets.md); this page names its sections in quotes.
 
 Today every node of a fleet shares one system database (`ROLL_SYSTEM_DATABASE`, Postgres, the
