@@ -353,7 +353,7 @@ const REASON: Record<string, (handle: string) => string> = {
   bot_stopped: (h) => `@${h} is stopped.`,
   home_offline: (h) => `@${h}'s home is offline. It starts when it's back.`,
   no_unattended: () => "Nothing is set to pay for work no one is waiting for. An admin can set it in Settings → Bots.",
-  no_repo: (h) => `@${h} has no repo it may work in here.`,
+  no_repo: () => "The repo this was about is gone.",
   no_access: (h) => `@${h} can't work in this repo.`,
   no_home: (h) => `@${h} has no home to run on.`,
   declined: () => "The plan's owner said no.",

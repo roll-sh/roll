@@ -85,17 +85,14 @@ fn subject_for(code: &Code, caller: &Caller, bot: &BotRow, a: &Asker, v: Option<
     Ok((kind.to_string(), sid, r))
 }
 
-/// A chat's repo: the bot's best within `rights` (the repos it may write first, then by name).
-fn best_repo(code: &Code, bot: &BotRow, rights: &super::BotCaller) -> Result<RepoRow> {
+/// A chat's repo for a bot acting within `principal`'s rights now: its best (the repos it may
+/// write first, then by name), or none. A chat needs no repo: with none, the bot talks and uses
+/// roll's tools, with no checkout (§2.1).
+pub(crate) fn chat_repo(code: &Code, bot: &BotRow, principal: &str) -> Result<Option<RepoRow>> {
+    let rights = code.bot_caller_with(bot.clone(), None, Some(principal.to_string()))?;
     let mut repos: Vec<(RepoRow, crate::RepoPermission)> = rights.repos.iter().filter_map(|(id, p)| code.db.repo_by_id(id).ok().flatten().map(|r| (r, *p))).collect();
     repos.sort_by(|(a, pa), (b, pb)| pb.cmp(pa).then_with(|| a.full_name().cmp(&b.full_name())));
-    repos.into_iter().next().map(|(r, _)| r).ok_or_else(|| cannot_summon(format!("@{} has no repo it may work in: {} can give it access to one.", bot.handle, code.fixer(&bot.owner_id, false))))
-}
-
-/// A chat's repo for a bot acting within `principal`'s rights now.
-pub(crate) fn chat_repo(code: &Code, bot: &BotRow, principal: &str) -> Result<RepoRow> {
-    let rights = code.bot_caller_with(bot.clone(), None, Some(principal.to_string()))?;
-    best_repo(code, bot, &rights)
+    Ok(repos.into_iter().next().map(|(r, _)| r))
 }
 
 fn message_of(b: &Value) -> Result<String> {
@@ -373,7 +370,7 @@ pub(crate) fn chat_send(code: &Code, a: &ChatAsk<'_>) -> Result<Sent> {
             None => {
                 c.execute(
                     "INSERT INTO bot_sessions (id, bot_id, subject_kind, subject_id, repo_id, started_by, created_at, updated_at) VALUES (?, ?, 'chat', ?, ?, ?, ?, ?)",
-                    params![made, a.bot.id, a.person, repo.id, a.person, t, t],
+                    params![made, a.bot.id, a.person, repo.as_ref().map(|r| r.id.as_str()), a.person, t, t],
                 )?;
                 (made.clone(), true)
             }

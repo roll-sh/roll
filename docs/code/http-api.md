@@ -1347,8 +1347,8 @@ POST   /v1/code/agents/{owner}/bots/{handle}/chat {message, key, model?} → 201
        a message to the bot in the caller's chat (made at the first): a steer when their own turn's run is under
        way (running or waiting; 200, the turn steered: its `steers`), else a turn queued after the ones before it (201). The same `key` again
        answers the same turn (200). Writing to the chat reads it (`unread` 0). Turns run one at a time, in order,
-       in the repo the bot may write first (then by name) of those it may act in within the caller's rights.
-       403 `cannot_summon`, 413 `too_large`.
+       in the repo the bot may write first (then by name) of those it may act in within the caller's rights, or
+       in none (no checkout: it still answers). 403 `cannot_summon` (a bot the allow list doesn't name), 413 `too_large`.
 POST   /v1/code/agents/{owner}/bots/{handle}/chat/stop → Chat
        the caller's turn under way is interrupted (as `…/sessions/{id}/stop` does) and what's queued behind it stops;
        the chat stays, reads `stopped`, and the next message is a new turn.
