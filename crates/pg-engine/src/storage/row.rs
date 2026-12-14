@@ -799,6 +799,33 @@ pub fn stored_tuple_len_with(
     null: &[bool],
     mut check: impl FnMut(usize, u8, usize) -> bool,
 ) -> Option<usize> {
+    match stored_tuple_len_in::<false>(b, types, null, &mut check) {
+        Some(len) => Some(len),
+        None => stored_tuple_len_num(b, types, null, &mut check),
+    }
+}
+
+/// `stored_tuple_len_with` of a row the loop without numerics (`NUM` false: the code every
+/// other row runs, as it was before numerics were sized here) left unsized, again with them
+/// (`NUM` true): None at once where no column is a numeric. Out of line, so the first loop's
+/// code is as it was (a numeric case in it cost the bulk script's VACUUM +0.7%).
+#[inline(never)]
+fn stored_tuple_len_num(b: &[u8], types: &[DataType], null: &[bool], check: &mut impl FnMut(usize, u8, usize) -> bool) -> Option<usize> {
+    if !types.iter().any(|t| matches!(t, DataType::Numeric(_))) {
+        return None;
+    }
+    stored_tuple_len_in::<true>(b, types, null, check)
+}
+
+/// `stored_tuple_len_with`'s loop: with `NUM`, numerics sized too (`numeric_len`), else a
+/// numeric left unsized (None) as any value of a type not sized here.
+#[inline(always)]
+fn stored_tuple_len_in<const NUM: bool>(
+    b: &[u8],
+    types: &[DataType],
+    null: &[bool],
+    check: &mut impl FnMut(usize, u8, usize) -> bool,
+) -> Option<usize> {
     use crate::catalog::relsize::{datum_len_at, tuple_header};
     let mut pos = 0;
     let n = get_varint(b, &mut pos).ok()? as usize;
@@ -898,10 +925,12 @@ pub fn stored_tuple_len_with(
                 let (len, al) = crate::catalog::relsize::type_layout(ty);
                 (skip, len.max(0) as usize, al)
             }
-            // (Any other value isn't sized here, but a numeric: its datum's bytes from its stored
-            // parts, `numeric_len`, in this arm and out of line: a numeric arm of its own changed
-            // the match's code for every value, the bulk script's VACUUM +0.8%.)
+            // (Any other value isn't sized here, but with `NUM` a numeric: its datum's bytes from
+            // its stored parts, `numeric_len`.)
             _ => {
+                if !NUM {
+                    return None;
+                }
                 let len = match ty {
                     DataType::Numeric(_) => numeric_len(b, &mut pos, t, off, ty),
                     _ => None,

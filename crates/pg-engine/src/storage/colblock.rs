@@ -1098,6 +1098,29 @@ impl ColDir {
     /// text, varchar or char(n) column, a numeric of one scale (`Kind::Num`). None: one isn't (the
     /// row is made and sized as stored).
     pub fn tuple_len(&self, d: &[u8], r: usize, types: &[crate::types::DataType], null: &[bool]) -> Option<usize> {
+        match self.tuple_len_in::<false>(d, r, types, null) {
+            Some(len) => Some(len),
+            None => self.tuple_len_num(d, r, types, null),
+        }
+    }
+
+    /// `tuple_len` of a row the loop without numerics (`NUM` false: the code every other row
+    /// runs, as it was before numerics were sized here; `measure_rows_with` inlines it) left
+    /// unsized, again with them: None at once where no column is a numeric of one scale. Out
+    /// of line, so the first loop's code is as it was (a numeric case in it cost VACUUM's measure
+    /// +0.5%).
+    #[inline(never)]
+    fn tuple_len_num(&self, d: &[u8], r: usize, types: &[crate::types::DataType], null: &[bool]) -> Option<usize> {
+        if !self.cols.iter().any(|c| matches!(c.kind, Kind::Num { .. })) {
+            return None;
+        }
+        self.tuple_len_in::<true>(d, r, types, null)
+    }
+
+    /// `tuple_len`'s loop: with `NUM`, numerics of one scale sized too (`num_datum`), else
+    /// left unsized (None) as any value of a kind not sized here.
+    #[inline(always)]
+    fn tuple_len_in<const NUM: bool>(&self, d: &[u8], r: usize, types: &[crate::types::DataType], null: &[bool]) -> Option<usize> {
         use crate::catalog::relsize::tuple_header;
         use crate::types::DataType as T;
         if (self.ncols as usize) < types.len() {
@@ -1146,10 +1169,12 @@ impl ColDir {
                     }
                     continue;
                 }
-                // (Anything else isn't sized here, but a numeric of one scale: its datum's bytes
-                // from its parts, `num_datum`, in this arm and out of line: an arm of its own grew
-                // the loop `measure_rows_with` inlines this into, VACUUM's measure +0.5%.)
+                // (Anything else isn't sized here, but with `NUM` a numeric of one scale: its
+                // datum's bytes from its parts, `num_datum`.)
                 _ => {
+                    if !NUM {
+                        return None;
+                    }
                     let n = match (col.kind, ty) {
                         (Kind::Num { scale, w }, T::Numeric(_)) => num_datum(sint(d, at + r * w as usize, w), scale, off),
                         _ => None,
