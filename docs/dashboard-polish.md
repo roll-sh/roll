@@ -2025,7 +2025,7 @@ link carries a cookie, never a token.
   reading with the viewer's credentials.
 - The repo page is at its budget (590 of 590 KiB): the next weight on it needs room made first.
 
-## The nineteenth review's fixes (#REVIEW19)
+## The nineteenth review's fixes (#2702)
 
 The nineteenth review (of #2680-#2697) found `Store::meet` correct, and these around it:
 
