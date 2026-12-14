@@ -1247,6 +1247,7 @@ impl Code {
                 "change": c.id,
                 "number": c.number,
                 "title": c.title,
+                "outside": c.outside,
                 "required": required,
                 "requested_at": requested_at,
             }));

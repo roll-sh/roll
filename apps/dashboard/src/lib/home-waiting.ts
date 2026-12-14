@@ -160,6 +160,8 @@ export interface ReviewAsk {
   change: string;
   number: number;
   title: string;
+  /** A fork's pull request: its title is its author's. */
+  outside?: boolean;
   required: boolean;
   requested_at: number;
 }

@@ -202,8 +202,8 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | `GET /v1/code/changes/{id}/threads` | 200, 401, 404 | `review.rs::every_review_route_answers_every_status` |
 | `POST /v1/code/changes/{id}/threads` | 201, 400, 401, 404, 409 | `review.rs::every_review_route_answers_every_status`, `review.rs::threads_suggestions_and_carry_forward` |
 | `GET /v1/code/changes/{id}/review-status` | 200, 401, 404 | `review.rs::every_review_route_answers_every_status` |
-| `GET /v1/code/review-requests` | 200 | `review.rs::review_requests_and_pending_reviews`, `routes.rs::bad_tokens_are_401_on_every_route` |
-| `GET /v1/code/inbox` | 200, 400 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `bots.rs::rows_in_a_repo_left_never_hide_the_rest`, `bots.rs::watched_releases_reach_the_inbox`, `bots.rs::review_requests_and_verdicts_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `GET /v1/code/review-requests` | 200 | `review.rs::review_requests_and_pending_reviews`, `mcp.rs::what_needs_a_person_and_what_an_issue_waits_on`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `GET /v1/code/inbox` | 200, 400, 403 (an agent's token); a comment's excerpt marked by its author | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `mcp.rs::what_needs_a_person_and_what_an_issue_waits_on`, `bots.rs::rows_in_a_repo_left_never_hide_the_rest`, `bots.rs::watched_releases_reach_the_inbox`, `bots.rs::review_requests_and_verdicts_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `GET /v1/code/changes/{id}/mute` | 200, 404 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `bots.rs::a_subscriber_hears_of_a_pull_request`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `PUT /v1/code/changes/{id}/mute` | 204, 403, 404 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `DELETE /v1/code/changes/{id}/mute` | 204, 403, 404 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
@@ -224,8 +224,8 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | `DELETE /v1/code/work/{id}/reactions/{emoji}` | 204, 400, 403, 404 | `bots.rs::reactions_on_issues_pull_requests_and_comments`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `PUT /v1/code/work/{id}/comments/{cid}/reactions/{emoji}` | 204, 400, 403, 404 | `bots.rs::reactions_on_issues_pull_requests_and_comments`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `DELETE /v1/code/work/{id}/comments/{cid}/reactions/{emoji}` | 204, 400, 403, 404 | `bots.rs::reactions_on_issues_pull_requests_and_comments`, `routes.rs::bad_tokens_are_401_on_every_route` |
-| `GET /v1/code/me/changes` | 200 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
-| `GET /v1/code/me/work` | 200 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `GET /v1/code/me/changes` | 200 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `mcp.rs::what_needs_a_person_and_what_an_issue_waits_on`, `routes.rs::bad_tokens_are_401_on_every_route` |
+| `GET /v1/code/me/work` | 200 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `mcp.rs::what_needs_a_person_and_what_an_issue_waits_on`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `GET /v1/code/inbox/count` | 200 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `POST /v1/code/inbox/read` | 204, 403 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
 | `POST /v1/code/inbox/done` | 204, 403 | `bots.rs::mentions_replies_and_assignments_reach_the_inbox`, `routes.rs::bad_tokens_are_401_on_every_route` |
@@ -545,7 +545,7 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | `GET /v1/code/repos/{owner}/{repo}/mentionable` | 200 (`Mentionable[]`: bots only when the caller's mention would summon them, with `busy` and `hold`; the owner's people), 401, 404 | `bots.rs::the_mention_list_offers_only_bots_the_caller_may_summon`, `mcp.rs::every_tool_is_authorized_like_its_route`, `routes.rs::bot_routes_follow_the_auth_matrix` |
 | `GET /v1/code/changes/{id}/bot-sessions` | 200 (whole sessions: turns, the tracking comment; acks name them), 401, 404 | `bots.rs::a_writers_mention_acks_in_its_own_request`, `bots.rs::a_readers_mention_starts_nothing`, `routes.rs::bot_routes_follow_the_auth_matrix` |
 | `GET /v1/code/work/{id}/bot-sessions` | 200, 401, 404 | `mcp.rs::bot_tools_map_onto_their_routes`, `routes.rs::bot_routes_follow_the_auth_matrix` |
-| `GET /v1/code/work/{id}/blockers` | 200, 401, 404 | `routes.rs::every_repo_route_follows_the_auth_matrix`, `bots.rs::the_sweep_wakes_a_lead_only_when_its_subtree_changed` |
+| `GET /v1/code/work/{id}/blockers` | 200, 401, 404 | `routes.rs::every_repo_route_follows_the_auth_matrix`, `mcp.rs::what_needs_a_person_and_what_an_issue_waits_on`, `bots.rs::the_sweep_wakes_a_lead_only_when_its_subtree_changed` |
 | `PUT /v1/code/work/{id}/blockers` | 200, 400 `cycle`, 401, 403 (`not_a_lead`, `not_your_goal`), 404 | `bots.rs::the_sweep_wakes_a_lead_only_when_its_subtree_changed`, `mcp.rs::every_tool_is_authorized_like_its_route`, `routes.rs::every_repo_route_follows_the_auth_matrix` |
 | `GET /v1/code/work/{id}/plan` | 200, 401, 404 (none) | `bots.rs::a_lead_cannot_publish_code`, `routes.rs::bot_routes_follow_the_auth_matrix` |
 | `PUT /v1/code/work/{id}/plan` | 200 (a new revision; a lead's opens the plan request), 400, 401, 403, 404, 409 `stale_rev`, 413, 429 `cap` | `bots.rs::a_lead_cannot_publish_code`, `bots.rs::the_sweep_wakes_a_lead_only_when_its_subtree_changed`, `mcp.rs::every_tool_is_authorized_like_its_route`, `routes.rs::every_repo_route_follows_the_auth_matrix` |
@@ -758,7 +758,8 @@ envelope `{event, delivery, webhook, repo{id, full_name, default_branch, visibil
 | `reopen_thread` | open again; auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
 | `apply_suggestion` | a new revision holding the suggestion, its thread resolved; auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
 | `request_review` | the change's requests, equal to `GET /review-requests` and `get_change`'s; auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
-| `get_work` | by `owner/repo#N`, same JSON as `GET /work/{id}`; auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
+| `get_work` | by `owner/repo#N`, `GET /work/{id}`'s JSON with `blocked_by`; what it waits on and the issue it duplicates, each with its `outside`, an outsider's title withheld in lockdown; auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::what_needs_a_person_and_what_an_issue_waits_on`, `mcp.rs::every_tool_is_authorized_like_its_route` |
+| `my_work` | a person's reviews asked of them, open pull requests, issues given to them and unread inbox, an outsider's excerpt marked and withheld in lockdown; an agent's token 403 | `mcp.rs::what_needs_a_person_and_what_an_issue_waits_on` |
 | `update_work` | title and labels, equal to `GET /work/{id}` after; auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
 | `list_refs` | same JSON as `GET /refs`; auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
 | `list_releases` | same JSON as `GET /releases`; auth | `mcp.rs::tools_map_onto_their_routes`, `mcp.rs::every_tool_is_authorized_like_its_route` |
