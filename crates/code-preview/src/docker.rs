@@ -371,6 +371,132 @@ pub fn start_refused(exit_code: i64, error: &str, why: String) -> Couldnt {
     if ci_runner::docker::start_refused_by_image(exit_code, error) { Couldnt::spec(About::Image, why) } else { Couldnt::roll(why) }
 }
 
+/// Make a job's container (nothing copied in yet): its image pulled when `pull` and missing, else
+/// only one this host has.
+async fn create(job: &Job, pull: bool) -> anyhow::Result<()> {
+    let (cpus, memory) = node_size().await?;
+    if job.cpus > cpus || u64::from(job.memory_mb) << 20 > memory {
+        let why = format!("it asks for {} CPUs and {} MiB; this node has {cpus} CPUs and {} MiB", job.cpus, job.memory_mb, memory >> 20);
+        return Err(Couldnt::spec(About::Size, why).into());
+    }
+    if pull {
+        ensure_image(&job.image).await?;
+    }
+    let workdir = job.kind.workdir();
+    let mut args: Vec<String> = vec!["create".into(), "--name".into(), job.name.clone(), "--label".into(), format!("{LABEL}={}", job.kind.as_str())];
+    if !pull {
+        args.extend(["--pull".into(), "never".into()]);
+    }
+    if let Some(c) = &job.change {
+        args.extend(["--label".into(), format!("{LABEL}.change={c}")]);
+    }
+    if let Some(h) = home_label() {
+        args.extend(["--label".into(), h]);
+    }
+    // The app's port, said on the container: on a network of its own nothing is published,
+    // and what the image exposes may be more than the app.
+    if let (Kind::Preview, Some(port)) = (job.kind, job.port) {
+        args.extend(["--label".into(), format!("{LABEL}.port={port}")]);
+    }
+    match &job.network {
+        // Its own network, no route out: nothing published (the host reaches it at its
+        // address there), roll's products at the network's gateway. Its resolver is
+        // TEST-NET-1 (RFC 5737, never routed): Docker's embedded DNS still answers the
+        // network's own names, and an outside name (`<secret>.attacker.example`) is never
+        // forwarded anywhere it could be read, whatever the Docker version (from 26 Docker
+        // doesn't forward from an internal network; before, it did, from the host).
+        Some(n) => args.extend([
+            "--network".into(),
+            n.name.clone(),
+            "--dns".into(),
+            "192.0.2.1".into(),
+            "--workdir".into(),
+            workdir.into(),
+            "--add-host".into(),
+            format!("host.docker.internal:{}", n.gateway),
+        ]),
+        None => {
+            if let (Kind::Preview, Some(port)) = (job.kind, job.port) {
+                args.extend(["--publish".into(), format!("127.0.0.1::{port}")]);
+            }
+            args.extend(["--workdir".into(), workdir.into(), "--add-host".into(), "host.docker.internal:host-gateway".into()]);
+        }
+    }
+    if job.hardened {
+        args.extend(Hardening::current().args(job.network.is_none()).await?);
+    }
+    args.extend(limits(job.memory_mb, job.cpus));
+    let mut env: Vec<(String, String)> = Vec::new();
+    if let Some(cache) = &job.cache {
+        ensure_cache(cache).await?;
+        args.extend(["--volume".into(), format!("{cache}:{}", crate::isolation::CACHE_DIR)]);
+        // The cache's variables first: the job's own env wins.
+        env.extend(crate::isolation::CACHE_ENV.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    }
+    env.extend(job.env.iter().cloned());
+    // Values never go on the command line. Names docker itself reads (DOCKER_HOST, PATH,
+    // proxies…) go in a private env file; every other is passed by name, its value in the
+    // docker CLI's environment (which keeps multi-line values, as env files can't).
+    let (own, by_name): (Vec<_>, Vec<_>) = env.into_iter().partition(|(k, _)| docker_reads(k));
+    let file = match own.is_empty() {
+        true => None,
+        false => Some(private_env_file(&own)?),
+    };
+    if let Some(f) = &file {
+        args.extend(["--env-file".into(), f.path().display().to_string()]);
+    }
+    for (k, _) in &by_name {
+        args.push("--env".into());
+        args.push(k.clone());
+    }
+    args.extend(["--entrypoint".into(), "sh".into(), job.image.clone(), "-c".into(), job.run.clone()]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    // The name can still be taken by a container whose removal is under way (a stop just
+    // before this start: `rm -f` returns while Docker is still removing it): removed again
+    // and tried twice more, a moment apart, before the start fails.
+    let mut tries = 0;
+    loop {
+        match docker_with_env(&argv, &by_name).await {
+            Ok(_) => break,
+            Err(e) if tries < 2 && e.to_string().contains("is already in use") => {
+                tries += 1;
+                remove(&job.name).await;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    drop(file);
+    Ok(())
+}
+
+/// What a committed image keeps of its container's environment (`docker commit --change`): each
+/// variable the job set back to the base image's value, or blank where the base has none. A value
+/// a start was given (a secret, a branch's password) never stays in the image, and a variable
+/// dropped since reads as empty rather than as its old value in later starts.
+fn kept_env(base: &[(String, String)], own: &[(String, String)]) -> Vec<String> {
+    own.iter()
+        .filter_map(|(k, v)| match base.iter().find(|(b, _)| b == k) {
+            Some((_, b)) if b == v => None,
+            Some((_, b)) if !b.contains('\n') => Some(format!("ENV {k}={}", dockerfile_quoted(b))),
+            _ => Some(format!("ENV {k}=\"\"")),
+        })
+        .collect()
+}
+
+/// A value in a Dockerfile instruction: double-quoted, with no variable substituted.
+fn dockerfile_quoted(v: &str) -> String {
+    let mut out = String::from("\"");
+    for c in v.chars() {
+        if matches!(c, '"' | '\\' | '$') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
 /// Containers on this host through the `docker` CLI. A tree is copied in (`docker cp`, never
 /// bind-mounted, so a run can't write to the host and leaves nothing root-owned behind); data
 /// URLs on loopback are rewritten to `host.docker.internal`.
@@ -383,96 +509,73 @@ impl Isolation for Docker {
     }
 
     async fn prepare(&self, job: &Job, tree: &Path) -> anyhow::Result<()> {
-        let (cpus, memory) = node_size().await?;
-        if job.cpus > cpus || u64::from(job.memory_mb) << 20 > memory {
-            let why = format!("it asks for {} CPUs and {} MiB; this node has {cpus} CPUs and {} MiB", job.cpus, job.memory_mb, memory >> 20);
-            return Err(Couldnt::spec(About::Size, why).into());
-        }
-        ensure_image(&job.image).await?;
-        let workdir = job.kind.workdir();
-        let mut args: Vec<String> = vec!["create".into(), "--name".into(), job.name.clone(), "--label".into(), format!("{LABEL}={}", job.kind.as_str())];
-        if let Some(c) = &job.change {
-            args.extend(["--label".into(), format!("{LABEL}.change={c}")]);
-        }
-        if let Some(h) = home_label() {
-            args.extend(["--label".into(), h]);
-        }
-        // The app's port, said on the container: on a network of its own nothing is published,
-        // and what the image exposes may be more than the app.
-        if let (Kind::Preview, Some(port)) = (job.kind, job.port) {
-            args.extend(["--label".into(), format!("{LABEL}.port={port}")]);
-        }
-        match &job.network {
-            // Its own network, no route out: nothing published (the host reaches it at its
-            // address there), roll's products at the network's gateway. Its resolver is
-            // TEST-NET-1 (RFC 5737, never routed): Docker's embedded DNS still answers the
-            // network's own names, and an outside name (`<secret>.attacker.example`) is never
-            // forwarded anywhere it could be read, whatever the Docker version (from 26 Docker
-            // doesn't forward from an internal network; before, it did, from the host).
-            Some(n) => args.extend([
-                "--network".into(),
-                n.name.clone(),
-                "--dns".into(),
-                "192.0.2.1".into(),
-                "--workdir".into(),
-                workdir.into(),
-                "--add-host".into(),
-                format!("host.docker.internal:{}", n.gateway),
-            ]),
-            None => {
-                if let (Kind::Preview, Some(port)) = (job.kind, job.port) {
-                    args.extend(["--publish".into(), format!("127.0.0.1::{port}")]);
-                }
-                args.extend(["--workdir".into(), workdir.into(), "--add-host".into(), "host.docker.internal:host-gateway".into()]);
-            }
-        }
-        if job.hardened {
-            args.extend(Hardening::current().args(job.network.is_none()).await?);
-        }
-        args.extend(limits(job.memory_mb, job.cpus));
-        let mut env: Vec<(String, String)> = Vec::new();
-        if let Some(cache) = &job.cache {
-            ensure_cache(cache).await?;
-            args.extend(["--volume".into(), format!("{cache}:{}", crate::isolation::CACHE_DIR)]);
-            // The cache's variables first: the job's own env wins.
-            env.extend(crate::isolation::CACHE_ENV.iter().map(|(k, v)| (k.to_string(), v.to_string())));
-        }
-        env.extend(job.env.iter().cloned());
-        // Values never go on the command line. Names docker itself reads (DOCKER_HOST, PATH,
-        // proxies…) go in a private env file; every other is passed by name, its value in the
-        // docker CLI's environment (which keeps multi-line values, as env files can't).
-        let (own, by_name): (Vec<_>, Vec<_>) = env.into_iter().partition(|(k, _)| docker_reads(k));
-        let file = match own.is_empty() {
-            true => None,
-            false => Some(private_env_file(&own)?),
-        };
-        if let Some(f) = &file {
-            args.extend(["--env-file".into(), f.path().display().to_string()]);
-        }
-        for (k, _) in &by_name {
-            args.push("--env".into());
-            args.push(k.clone());
-        }
-        args.extend(["--entrypoint".into(), "sh".into(), job.image.clone(), "-c".into(), job.run.clone()]);
-        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-        // The name can still be taken by a container whose removal is under way (a stop just
-        // before this start: `rm -f` returns while Docker is still removing it): removed again
-        // and tried twice more, a moment apart, before the start fails.
-        let mut tries = 0;
-        loop {
-            match docker_with_env(&argv, &by_name).await {
-                Ok(_) => break,
-                Err(e) if tries < 2 && e.to_string().contains("is already in use") => {
-                    tries += 1;
-                    remove(&job.name).await;
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        drop(file);
-        docker(&["cp", &format!("{}/.", tree.display()), &format!("{}:{workdir}", job.name)]).await?;
+        create(job, true).await?;
+        docker(&["cp", &format!("{}/.", tree.display()), &format!("{}:{}", job.name, job.kind.workdir())]).await?;
         Ok(())
+    }
+
+    fn keeps_images(&self) -> bool {
+        true
+    }
+
+    async fn commit(&self, name: &str, image: &str, labels: &[(String, String)]) -> anyhow::Result<()> {
+        // The bytes it adds: the container's own layer.
+        let bytes = docker(&["container", "inspect", "--size", "--format", "{{.SizeRw}}", name]).await?;
+        let (own, base) = (docker(&["container", "inspect", "--format", "{{json .Config.Env}}", name]).await?, docker(&["container", "inspect", "--format", "{{.Config.Image}}", name]).await?);
+        let base_env = docker(&["image", "inspect", "--format", "{{json .Config.Env}}", &base]).await?;
+        let parse = |j: &str| -> Vec<(String, String)> {
+            serde_json::from_str::<Option<Vec<String>>>(j).ok().flatten().unwrap_or_default().into_iter().filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect()
+        };
+        let mut changes: Vec<String> = labels.iter().map(|(k, v)| format!("LABEL {k}={}", dockerfile_quoted(v))).collect();
+        changes.push(format!("LABEL {LABEL}.bytes={}", bytes.trim()));
+        changes.extend(kept_env(&parse(&base_env), &parse(&own)));
+        let mut args: Vec<&str> = vec!["commit"];
+        for c in &changes {
+            args.extend(["--change", c]);
+        }
+        args.extend([name, image]);
+        docker(&args).await.map(|_| ())
+    }
+
+    async fn has_image(&self, image: &str) -> bool {
+        docker(&["image", "inspect", "--format", "{{.Id}}", image]).await.is_ok()
+    }
+
+    async fn create(&self, job: &Job) -> anyhow::Result<()> {
+        create(job, false).await
+    }
+
+    async fn images(&self, label: &str, value: &str) -> Vec<crate::isolation::KeptImage> {
+        let mut args = vec!["image".to_string(), "ls".into(), "-q".into(), "--no-trunc".into(), "--filter".into(), format!("label={label}={value}")];
+        if let Some(h) = home_label() {
+            args.extend(["--filter".into(), format!("label={h}")]);
+        }
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        let Ok(ids) = docker(&argv).await else { return Vec::new() };
+        let mut ids: Vec<&str> = ids.split_whitespace().collect();
+        ids.dedup();
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let mut argv = vec!["image", "inspect", "--format", "{{.Id}} {{json .RepoTags}} {{json .Config.Labels}}"];
+        argv.extend(&ids);
+        let Ok(out) = docker(&argv).await else { return Vec::new() };
+        out.lines()
+            .filter_map(|l| {
+                let mut parts = l.splitn(3, ' ');
+                let (id, names, labels) = (parts.next()?, parts.next()?, parts.next()?);
+                Some(crate::isolation::KeptImage {
+                    id: id.to_string(),
+                    names: serde_json::from_str::<Option<_>>(names).ok().flatten().unwrap_or_default(),
+                    labels: serde_json::from_str::<Option<_>>(labels).ok().flatten().unwrap_or_default(),
+                })
+            })
+            .collect()
+    }
+
+    async fn remove_image(&self, image: &str) -> bool {
+        // Never forced: an image a container still uses stays.
+        docker(&["image", "rm", image]).await.is_ok()
     }
 
     async fn attach(&self, name: &str, tail: Arc<Mutex<Tail>>) -> anyhow::Result<i32> {
