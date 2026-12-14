@@ -894,6 +894,8 @@ impl Secrets {
         // ACME on a CA (acme.rs): whether its bindings' names are pre-authorized.
         db.ensure_schema(acme::SCHEMA)?;
         db.ensure_schema(est::SCHEMA)?;
+        // When a certificate was reenrolled: it's renewed at most once.
+        db.add_column("est_certs", "renewed_at", "INTEGER")?;
         db.add_column("cas", "acme_preauthorize", "INTEGER")?;
         db.ensure_schema(ssh::SCHEMA)?;
         db.ensure_schema(public_certs::SCHEMA)?;

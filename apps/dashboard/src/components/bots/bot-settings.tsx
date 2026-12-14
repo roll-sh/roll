@@ -8,7 +8,7 @@ import { Select } from "@/components/agents/ui/select";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Switch } from "@/components/ui";
 import { sameHome, viewerBots, type AuditEntry, type BotAccess, type BotCredential, type BotPatch, type BotRow, type ScheduledAsk, type Teammates } from "@/lib/bots-api";
-import { botColor, faceSeeds, type BotColor } from "@/lib/bot-color";
+import { botColor, type BotColor } from "@/lib/bot-color";
 import { KEY_MONTHLY_USD, modelLabel, providerName, runsOn } from "@/lib/bot-state";
 import { cronText } from "@/lib/automations-ui";
 import { routineWhen } from "@/lib/bot-together";
@@ -18,7 +18,7 @@ import { BudgetAlert, errorText, Failed, field, ghost, Rows, SavedNote, sheet, u
 import { BotAvatar } from "./bot-avatar";
 import { BotChip } from "./bot-chip";
 import { BotCredentialPicker } from "./credential-picker";
-import { ColorRow, FaceRow } from "./look";
+import { ColorRow, faceChoices, FaceRow } from "./look";
 import { MemoryList } from "./memory-list";
 import { InstructionsEditor } from "./instructions-editor";
 import { predict, type OwnerContext } from "./owner-context";
@@ -93,7 +93,8 @@ function Identity({ bot: b, onChanged }: { bot: BotRow; onChanged: (b: BotRow) =
   const face = useTeamFace(b.owner, b.handle);
   const own = b.avatar.kind === "generated" ? (b.avatar.seed ?? null) : null;
   const color = botColor(b.owner, b.handle, b.avatar);
-  const [seeds, setSeeds] = useState<(string | null)[]>(() => [own, ...faceSeeds(9)]);
+  const team = useTeam();
+  const [choices, setChoices] = useState(() => faceChoices(b.owner, team.bots, b));
   const [note, setNote] = useState<{ at: number; undo: { body: BotPatch; was: BotRow } | null; error: string | null } | null>(null);
   const apply = async (body: BotPatch, was: BotRow, undoable = true): Promise<boolean> => {
     onChanged({ ...b, ...body } as BotRow);
@@ -136,10 +137,7 @@ function Identity({ bot: b, onChanged }: { bot: BotRow; onChanged: (b: BotRow) =
       />
       <Applied note={note} onUndo={(u) => void apply(u.body, { ...b, ...u.was }, false)} />
       <div className="mt-3 w-full space-y-4 text-left">
-        <div>
-          <p className="mb-1.5 text-[11.5px] font-medium text-subtle">Face</p>
-          <FaceRow owner={b.owner} handle={b.handle} seeds={seeds} value={own} color={color} onPick={(s) => look(s, color)} onShuffle={() => setSeeds([own, ...faceSeeds(9)])} size={36} />
-        </div>
+        <FaceRow owner={b.owner} handle={b.handle} choices={choices} value={own} color={color} onPick={(s) => look(s, color)} onShuffle={() => setChoices(faceChoices(b.owner, team.bots, b, choices))} />
         <div>
           <p className="mb-1.5 text-[11.5px] font-medium text-subtle">Colour</p>
           <ColorRow value={color} onPick={(c) => look(own, c)} size={32} />

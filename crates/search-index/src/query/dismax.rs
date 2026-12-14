@@ -174,6 +174,12 @@ impl Query for DisMaxQuery {
         self.disjuncts.iter().all(|d| d.cache_identity(h))
     }
 
+    /// A query that holds queries is identified by its text only when each of them is
+    /// (a restriction inside never is).
+    fn merges_by_text(&self) -> bool {
+        self.disjuncts.iter().all(|q| q.merges_by_text())
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

@@ -56,6 +56,12 @@ export function DownloadLink({
         e.preventDefault();
         if (!busy) void save();
       }}
+      // A middle click opens the bare address, which a token reader can't: it saves too.
+      onAuxClick={(e) => {
+        if (e.button !== 1 || open || !getToken()) return;
+        e.preventDefault();
+        if (!busy) void save();
+      }}
     >
       {children}
       {busy && pct !== null && <span className="ml-1 font-mono text-[11px] text-subtle tabular-nums">{pct}%</span>}

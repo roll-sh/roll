@@ -16,6 +16,7 @@ pub fn routes() -> Router<Arc<Code>> {
     let repo = |p: &str| format!("/v1/code/repos/{{owner}}/{{repo}}{p}");
     Router::new()
         .route(&repo("/review-settings"), get(settings).patch(patch_settings))
+        .route(&repo("/codeowners/{*path}"), get(codeowners))
         .route("/v1/code/changes/{id}/reviews", get(list_reviews).post(submit))
         .route("/v1/code/changes/{id}/reviews/{rid}/dismiss", post(dismiss))
         .route("/v1/code/changes/{id}/threads", get(list_threads).post(create_thread))
@@ -39,6 +40,26 @@ pub fn routes() -> Router<Arc<Code>> {
 async fn settings(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
     Ok(Json(code.review_settings_view(&r).await?))
+}
+
+/// `GET …/codeowners/{*path}`: who owns a path by the CODEOWNERS file at the default branch's head
+/// (its last matching rule, as review rules read it), for the file page and agents choosing reviewers.
+async fn codeowners(State(code): S, caller: Caller, Path((owner, repo, path)): Path<(String, String, String)>) -> Result<Json<Value>> {
+    let r = code.readable(&caller, &owner, &repo)?;
+    // A file's path, as review rules match one (a folder isn't: a rule for `/src/` owns what's in it).
+    let path = path.trim_matches('/');
+    if path.is_empty() || path.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+        return Err(Error::Invalid("a file's path is required (no empty, . or .. parts)".into()));
+    }
+    let cfg = code.review_config(&r).await;
+    let rule = cfg.codeowners.rule_for(path);
+    Ok(Json(serde_json::json!({
+        "path": path,
+        "owners": rule.map(|r| r.owners.clone()).unwrap_or_default(),
+        "rule": rule.map(|r| serde_json::json!({ "pattern": r.pattern, "line": r.line })),
+        "file": cfg.codeowners.path,
+        "at": cfg.at.map(|h| crate::cs_id(&h)),
+    })))
 }
 
 async fn patch_settings(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, B(b): B) -> Result<Json<Value>> {

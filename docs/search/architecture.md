@@ -703,9 +703,51 @@ key is set. Search keeps sealed values in two places, and each gets a pass that 
   secrets, connectors' sensitive configuration and repositories' credentials (`search-es`
   `seal::reseal_cluster`, which lists every place). Only the cluster's owner may write that state,
   through its fenced state updates. So every load on a rotating node reseals the cluster in one
-  state update, before the cluster serves, and records it in `search_reseal_clusters` under the
-  key's id. A load that finds nothing to do on a cluster with a record that counts (below) writes
-  nothing.
+  state update and records it in `search_reseal_clusters` under the key's id. A load that finds
+  nothing to do on a cluster with a record that counts (below) writes nothing.
+  - **After the cluster serves.** The reseal runs once the instance is published, on the task
+    that reconciles the load, so the request that woke the cluster never waits for the walk over
+    its state (or for the state's write to object storage).
+  - **Until it has run.** The old-key values in the state open with the previous key, as they did
+    before the load: nothing reads differently. The cluster has no record, so it counts as
+    `pending` and `resealed` isn't `"all"`. The record is written only after the state update.
+  - **While requests run.** A cluster's state changes only in its state updates, one at a time.
+    The reseal is one of them, over the state as it is then: a value sealed before it is replaced
+    there, and a new value sealed after it is the new key's already.
+  - **A value an update keeps.** Some updates carry a stored value they read before their own
+    state update: a watch put back as `GET` showed it (its secrets redacted, with `if_seq_no`),
+    an inference endpoint updated without its key. One prepared before the reseal and saved after
+    it would put the previous key's value back, in a cluster already recorded as done. A JWT
+    realm put back with its secrets redacted keeps one the same way. So on a rotating node every
+    state update seals again what it changed of the state it's about to save
+    (`seal::reseal_changed`, in `Cluster::update`): no update saves a value under the previous
+    key, whatever it carried.
+    - **What an update goes over.** Only the sealed families and repositories it changed. The
+      state's families are copy-on-write, so one the update didn't touch is the very allocation
+      the published state holds, and is skipped. What it holds is the cluster's own reseal's to
+      do, which goes over everything.
+    - **Cost**, only while the previous key is set. Measured once (2026-12-14, a release build,
+      an in-memory store, a 412 KB state with 30 indices, 200 API keys, 20 watches and 69 sealed
+      values; `seal.rs::reseal_in_every_update_cost`, the fastest of three rounds of 200 updates,
+      on a shared host where the same case varies by about 8%):
+
+      | One update that changes | Not rotating | Rotating |
+      | --- | --- | --- |
+      | nothing sealed (a mapping, an index, a setting) | 5.6 ms | 5.1 ms |
+      | the watches' family | 5.2 ms | 5.9 ms (+14%) |
+      | the API keys' family | 9.5 ms | 11.3 ms (+19%) |
+
+      Going over every sealed value in every update instead took 2.6 ms more each (6.8 ms to
+      10.4 ms, +54%, in the first run), whatever the update changed.
+    - An ordinary update can so move values before the cluster's own reseal runs. Those aren't
+      in the `resealed` count shown before `"all"`. The record and `"all"` are right.
+  - **Only the loaded instance is recorded.** A reseal that waited for its turn can run on an
+    instance unloaded meanwhile (a look that finds nothing to change saves nothing, so it
+    succeeds there): it writes no record.
+  - **One at a time.** A cluster's reseals take turns (its load's, the pass's for a loaded
+    cluster, the pass's own wake): the second finds the state resealed and writes nothing.
+  - **Unloaded first.** A cluster that unloads before its reseal ran, or under it, isn't a
+    failure: it stays `pending` for its next load or the pass.
 - **Sleeping clusters.** A sleeping cluster's saved state is written only by its owner, so it
   can't be rewritten without loading it. Every minute each node walks the catalog's live clusters
   that have no record that counts, by id. It reseals the ones loaded on it, and wakes the ones placed on
@@ -715,9 +757,21 @@ key is set. Search keeps sealed values in two places, and each gets a pass that 
     it takes at least N / 6 minutes: about 2.8 hours for 1,000, and 2.3 days for 20,000. Slow
     loads stretch that.
   - **Room.** A node with a memory budget wakes one only while it has room for it without
-    unloading another cluster. When it has no room or no wakes left, the pass still reseals the
-    loaded clusters further on, and the next pass goes on from the first one it skipped. The pace
-    is at least 1.
+    unloading another cluster. The room is the cluster's own size: what its shards held when the
+    meter last measured it loaded (the newest `search_usage` interval with loaded time, less the
+    16 MiB the meter adds for the cluster itself, which the node's budget doesn't count), and at
+    least the 1 MiB any wake asks for. A cluster never measured (never loaded but by roll's own
+    unbilled loads, as a branch nobody opened) is taken at the bytes it stores, the meter's own
+    estimate for a cluster it can't see. A node with no cluster loaded wakes one whatever its
+    size: there is nobody to take room from.
+    - No room for one cluster doesn't hold up the others: the pass goes on to the sleeping ones
+      there's room for while it has wakes left, and it still reseals the loaded clusters further
+      on. The next pass goes on from the first cluster left.
+    - A page (250) of the node's clusters with room for none moves the pass on to the next page,
+      or back to the first at the catalog's end. They come round again.
+    - A cluster larger than the room the node ever has free waits for its own next load, which
+      reseals it. Until then it's `pending`.
+    - The pace is at least 1.
   - **Billing.** These wakes are roll's, never the tenant's. No loaded time is billed unless the
     cluster does work of its own while it's up. A request, CPU or tokens are billed from the
     metering pass that counts them, so a request that joined the reseal's load goes unbilled for
@@ -725,11 +779,20 @@ key is set. Search keeps sealed values in two places, and each gets a pass that 
     loaded is billed from the reseal's end. So is a load that roll's own background work (the
     load's reconcile, lease renewal, a memory-budget pass) holds for more than the 2 s the unload
     waits: billed until it idles out. A spend-capped cluster is woken too, as managing it is.
-  - **Sleep again.** Each woken cluster is unloaded again (the instance it woke, capped ones
-    included) when nothing used it: no request since it woke or in flight, no task, job, sync,
-    run or follower, and no one else holding it. That's checked again once it's closed. Otherwise
-    it sleeps when idle, as any cluster does. An always-on cluster under no cap is woken billed,
-    and stays loaded.
+  - **At a spend cap.** A cluster at its spend cap stays at its cap while it's up for its reseal.
+    The node holds a capped cluster's job scheduler on every load (the reseal's, and a load one
+    of the control plane's exempt reads makes): no watch, monitor, transform, rollup, lifecycle
+    or snapshot policy runs and no connector sync starts, whatever came due while it slept. The
+    jobs stay due in its state. Raising or removing the cap lets the scheduler go at once, on an
+    instance that's loaded too, and it runs what came due; so does the cluster's next load once
+    the cap has lifted. Anything else of its own that would keep it loaded after its reseal (a
+    follower's reads, a restore going on) ends as the cap's own pass ends it: the cluster
+    unloads, unbilled, unless a request is in flight.
+  - **Sleep again.** Each woken cluster is resealed by the pass that woke it, then unloaded
+    again (the instance it woke, capped ones included) when nothing used it: no request since it
+    woke or in flight, no task, job, sync, run or follower, and no one else holding it. That's
+    checked again once it's closed. Otherwise it sleeps when idle, as any cluster does. An
+    always-on cluster under no cap is woken billed, and stays loaded.
   - **Failures.** A cluster whose wake or reseal fails is tried again after a minute, doubling,
     at most an hour, and counted as `failing`.
   - **Elsewhere.** A cluster loaded or placed on another node is that node's to do. A cluster

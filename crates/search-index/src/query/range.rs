@@ -1034,6 +1034,12 @@ impl Query for IndexOrDocValuesQuery {
         self.index.cache_identity(h)
     }
 
+    /// A query that holds queries is identified by its text only when each of them is
+    /// (a restriction inside never is).
+    fn merges_by_text(&self) -> bool {
+        self.index.merges_by_text() && self.dv.merges_by_text()
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -1227,6 +1233,12 @@ impl Query for IndexSortRangeQuery {
         h.write_i64(self.upper);
         true
     }
+    /// A query that holds queries is identified by its text only when each of them is
+    /// (a restriction inside never is).
+    fn merges_by_text(&self) -> bool {
+        self.fallback.merges_by_text()
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

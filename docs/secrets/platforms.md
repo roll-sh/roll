@@ -582,7 +582,9 @@ its private key. The examples use a CA named `devices` for `dev.internal`, whose
    ```
 
 3. Before the certificate ends (30 days, or the CA's `max_days` if shorter), the device renews it
-   with `simplereenroll`, the same names and the same binding. A renewal takes no use.
+   with `simplereenroll`, the same names and the same binding. A renewal takes no use, and revokes
+   the certificate it renews: install the new one as soon as it arrives
+   ([EST](../secrets.md#est)).
 
 4. When the batch is enrolled, or a password leaks, revoke the binding:
    `roll secrets cas est rm devices est_example`. Certificates it issued stay valid until they end;

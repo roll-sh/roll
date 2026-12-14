@@ -433,6 +433,8 @@ impl Code {
             return c.clone();
         }
         let mut cfg = ReviewConfig { at: head, ..Default::default() };
+        // A file that couldn't be read (object storage down) isn't remembered as absent for the head.
+        let mut failed = false;
         if let Some(h) = head {
             match self.store.read_file(&r.id, &h, rules::FILE).await {
                 Ok(None) => {}
@@ -440,7 +442,10 @@ impl Code {
                     cfg.file = Some(ReviewFile { path: rules::FILE.into(), errors: vec![format!("{} must be a regular file", rules::FILE)], ..Default::default() })
                 }
                 Ok(Some(f)) => cfg.file = Some(rules::parse_file(&String::from_utf8_lossy(&f.data))),
-                Err(e) => cfg.file = Some(ReviewFile { path: rules::FILE.into(), errors: vec![format!("{}: {e}", rules::FILE)], ..Default::default() }),
+                Err(e) => {
+                    failed = true;
+                    cfg.file = Some(ReviewFile { path: rules::FILE.into(), errors: vec![format!("{}: {e}", rules::FILE)], ..Default::default() })
+                }
             }
             for path in codeowners::PATHS {
                 match self.store.read_file(&r.id, &h, path).await {
@@ -450,6 +455,7 @@ impl Code {
                     }
                     Ok(_) => {}
                     Err(e) => {
+                        failed = true;
                         cfg.codeowners.errors.push(format!("{path}: {e}"));
                         break;
                     }
@@ -457,7 +463,9 @@ impl Code {
             }
         }
         let cfg = Arc::new(cfg);
-        self.review_configs.lock().insert(r.id.clone(), cfg.clone());
+        if !failed {
+            self.review_configs.lock().insert(r.id.clone(), cfg.clone());
+        }
         cfg
     }
 
@@ -525,7 +533,11 @@ impl Code {
         // One on the other's first-parent line (a change on top of main, main past a landed one):
         // the skip pointers say so in O(log n), no walk.
         if self.store.is_fp_ancestor(&r.id, main, head)? {
-            return Ok(MergeBase::At(*main));
+            // Held to the walk's limit on head's own changesets all the same (its first-parent line
+            // counts them): a change past it is too far whether or not main has moved since.
+            let depth = |id: &ChangesetId| -> Result<u64> { Ok(self.store.meta(&r.id, id)?.map_or(0, |m| m.depth)) };
+            let own = depth(head)?.saturating_sub(depth(main)?);
+            return Ok(if own > self.config.merge_base_walk as u64 { MergeBase::TooFar } else { MergeBase::At(*main) });
         }
         if self.store.is_fp_ancestor(&r.id, head, main)? {
             return Ok(MergeBase::At(*head));
