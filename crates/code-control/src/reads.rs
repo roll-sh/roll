@@ -631,8 +631,26 @@ impl Code {
             None => None,
         };
         let limit = if limit == 0 { 50 } else { limit.min(500) };
-        let page = self.store.log_page(&r.id, &from, &LogQuery { path: path.map(str::to_string).filter(|p| !p.is_empty()), limit, cursor, ..filter })?;
-        Ok(json!({ "items": page.items.iter().map(summary).collect::<Vec<_>>(), "cursor": page.next.as_ref().map(cs_id) }))
+        let path = path.map(|p| p.trim_matches('/').to_string()).filter(|p| !p.is_empty());
+        let page = self.store.log_page(&r.id, &from, &LogQuery { path: path.clone(), limit, cursor, ..filter })?;
+        // Following a file: each item the file had another name in says it, and so does the cursor.
+        let items = page
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, info)| {
+                let mut v = summary(info);
+                if let Some(p) = page.paths.get(i).filter(|p| Some(*p) != path.as_ref()) {
+                    v["path"] = json!(p);
+                }
+                v
+            })
+            .collect::<Vec<_>>();
+        let mut v = json!({ "items": items, "cursor": page.next.as_ref().map(cs_id) });
+        if let Some(p) = page.next_path.filter(|p| Some(p) != path.as_ref()) {
+            v["cursor_path"] = json!(p);
+        }
+        Ok(v)
     }
 
     async fn file_diffs(&self, r: &RepoRow, diffs: Vec<Renamed>) -> Result<Vec<Value>> {

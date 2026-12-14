@@ -164,7 +164,8 @@ export async function readBlob(code: CodeApi, repo: string, rev: string, path: s
 }
 
 export async function readCommits(code: CodeApi, repo: string, rev: string, path?: string, cursor?: string, filter: CommitFilter = {}) {
-  return { page: await orNull(code.log(repo, { rev, path, limit: PAGE, cursor, ...filterQuery(filter) })), now: nowSeconds(), limit: PAGE };
+  // A path's history follows its renames (`path` is where this page starts: the cursor's name).
+  return { page: await orNull(code.log(repo, { rev, path, limit: PAGE, cursor, ...filterQuery(filter), follow: path ? 1 : undefined })), now: nowSeconds(), limit: PAGE };
 }
 
 /** The most refs the Branches page reads the latest changeset of (one read each, eight at a time). */

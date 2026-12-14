@@ -2279,6 +2279,16 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   last changeset read, matching or not), and the page says it stopped and Older looks on. A page
   that ends with history gives no cursor (it gave one leading to an empty page when the last page
   was full).
+
+## A file's history follows its renames (#FOLLOW)
+
+- A file's history goes on past the changeset that added it, under the name it was renamed from
+  there (`follow=1` on `GET …/log`, and MCP's `log`: the same bytes and kind deleted in that
+  changeset, one of the same name first; `git log --follow`'s exact renames). Rows under the older
+  name say "as old/name.rs", and their file link opens that name; the cursor carries the name the
+  next page goes on with (`cursor_path`, the page's `at`).
+- A path's history that read 20,000 changesets without one said "No changesets." above Older: it
+  says it read that many, and Older goes on.
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2294,7 +2304,8 @@ Ranked by what a person notices first. The top item is in progress.
    - No upload or delete from the browser (editing and new files are there); the editor is a text
      box (no highlighting or line numbers).
    - History's rows have no branch or tag marks.
-   - A file's history doesn't follow renames.
+   - A file's history follows exact renames only (a rename with edits stops it, as the diff's
+     renames do).
    - A branch with a `/` in a GitHub-shaped `/tree/feature/login/src` reads as `feature`.
    - Download ZIP is the default branch only (no archive on a branch's or a tag's page).
    - Search shows no context lines, no page past its cap, code only.
