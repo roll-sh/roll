@@ -20,7 +20,10 @@
 //!   the cap included.
 //! - **Stopped**: what it's running (cancellable tasks: a by-query run in the background, a
 //!   restore) is cancelled and it unloads (always-on ones too), so its own scheduled jobs stop
-//!   with it; it isn't woken for its jobs, nor loaded as always-on, until the cap lifts.
+//!   with it; it isn't woken for its jobs, nor loaded as always-on, until the cap lifts. Up at
+//!   its cap all the same (an exempt read below, roll's reseal after a key rotation), its job
+//!   scheduler is held by the node (`search_server::Node`, from
+//!   `ClusterSpec::spend_capped`): what came due starts when the cap lifts.
 //! - A key only a loaded cluster could check is checked against the cluster's own API keys as the
 //!   node kept them when the cap unloaded it (`search_server::Node`'s `capped_keys`): one of its
 //!   keys gets the 429 and why; anyone else a missing cluster's 401, with no cap, id or amount.

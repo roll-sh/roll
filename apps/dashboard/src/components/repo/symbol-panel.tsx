@@ -26,14 +26,27 @@ export function SymbolPanel({ repo, name, at, onClose }: { repo: string; name: s
     };
   }, [repo, name]);
   useEffect(() => {
+    // The keyboard comes here, and goes back where it was when the panel closes.
+    const before = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     panel.current?.focus({ preventScroll: true });
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    // Escape closes this alone (in the capture phase: the file's own Escape would clear its selection).
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.stopPropagation();
+      e.preventDefault();
+      onClose();
+    };
     const onDown = (e: PointerEvent) => panel.current && !panel.current.contains(e.target as Node) && onClose();
-    window.addEventListener("keydown", onKey);
+    // It sits by the click: scrolling the page away from it closes it.
+    const onScroll = (e: Event) => !(e.target instanceof Node && panel.current?.contains(e.target)) && onClose();
+    window.addEventListener("keydown", onKey, true);
     window.addEventListener("pointerdown", onDown);
+    window.addEventListener("scroll", onScroll, true);
     return () => {
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("scroll", onScroll, true);
+      if (before?.isConnected) before.focus({ preventScroll: true });
     };
   }, [onClose]);
   // By the click, kept inside the window.
@@ -49,11 +62,12 @@ export function SymbolPanel({ repo, name, at, onClose }: { repo: string; name: s
       tabIndex={-1}
       role="dialog"
       aria-label={`Where ${name} is defined and used`}
-      className="pop pop-in fixed z-40 max-h-[50vh] overflow-y-auto rounded-lg py-2 text-[12.5px] outline-none motion-reduce:animate-none"
+      className="pop pop-in fixed z-40 max-h-[50vh] max-w-[calc(100vw-16px)] overflow-y-auto rounded-lg py-2 text-[12.5px] outline-none motion-reduce:animate-none"
       style={{ left, width, ...place }}
     >
       <div className="flex items-center gap-2 px-3 pb-1.5">
         <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-fg">{name}</span>
+        <span className="shrink-0 text-[11px] text-subtle">on the default branch</span>
         <button type="button" onClick={onClose} aria-label="Close" className="grid size-5 place-items-center rounded text-subtle hover:bg-fg/[0.06] hover:text-fg">
           <X className="size-3.5" />
         </button>
@@ -65,7 +79,7 @@ export function SymbolPanel({ repo, name, at, onClose }: { repo: string; name: s
           <Connecting shape="lines" rows={2} label="Looking it up…" />
         </div>
       ) : found.definitions.length === 0 && found.references.length === 0 ? (
-        <p className="px-3 py-1 text-subtle">Nothing on the default branch defines or uses it.</p>
+        <p className="px-3 py-1 text-subtle">Not found on the default branch. Names under 3 characters and very common ones aren&apos;t indexed: code search finds those.</p>
       ) : (
         <>
           {found.definitions.length > 0 && (
@@ -121,8 +135,10 @@ export function wordAt(x: number, y: number): string | null {
   if (!node || node.nodeType !== Node.TEXT_NODE) return null;
   const t = node.textContent ?? "";
   let [a, b] = [off, off];
-  while (a > 0 && /[\w$]/.test(t[a - 1])) a--;
-  while (b < t.length && /[\w$]/.test(t[b])) b++;
+  // Letters of any script (`naïve`, `größe`), digits, `_` and `$`.
+  const part = /[\p{L}\p{N}_$]/u;
+  while (a > 0 && part.test(t[a - 1])) a--;
+  while (b < t.length && part.test(t[b])) b++;
   const w = t.slice(a, b);
-  return /^[A-Za-z_$][\w$]*$/.test(w) ? w : null;
+  return /^[\p{L}_$][\p{L}\p{N}_$]{0,199}$/u.test(w) ? w : null;
 }

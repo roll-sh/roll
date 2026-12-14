@@ -266,6 +266,28 @@ mod tests {
         s
     }
 
+    /// Sealing what's in the clear at start writes back only what's still as it read it: the
+    /// reseal sweep (or an edit) rewriting a project's rules between that read and the write
+    /// keeps its value, never the start's older copy.
+    #[test]
+    fn sealing_at_start_never_overwrites_rules_rewritten_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap();
+        // Rules an older roll kept in the clear (a store with no sealer refuses pasted values now).
+        let mut rules: serde_json::Value = serde_json::to_value(Settings::default()).unwrap();
+        rules["env"] = serde_json::json!({ "TOKEN": "tok_clear_42" });
+        let clear = rules.to_string();
+        s.db.write(|c| c.execute("INSERT INTO settings (project_id, json, updated_at) VALUES ('prj_1', ?, 0)", [clear.as_str()])).unwrap();
+        let _ = s.sealer.set(std::sync::Arc::new(code_review::secret::Sealer::with_keys(&DeploymentKeys::from(NEW)).unwrap()));
+        let meanwhile = r#"{"written":"meanwhile"}"#;
+        s.seal_what_is_clear(|| {
+            s.db.write(|c| c.execute("UPDATE settings SET json = ? WHERE project_id = 'prj_1'", [meanwhile])).unwrap();
+        })
+        .unwrap();
+        let json: String = s.db.read(|c| c.query_row("SELECT json FROM settings WHERE project_id = 'prj_1'", (), |r| r.get(0))).unwrap();
+        assert_eq!(json, meanwhile, "the rules written meanwhile stay");
+    }
+
     /// After a rotation, the reseal seals again with the new key what only the previous one
     /// opened: a preview's variables, the rules' pasted values and sign-in body, and a flow's
     /// typed value read back as written through it, and then with the new key alone.
