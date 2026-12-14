@@ -891,15 +891,6 @@ pub fn stored_tuple_len_with(
                 }
                 continue;
             }
-            // (A numeric: its payload from its stored parts, `numeric_payload`.)
-            DataType::Numeric(_) if matches!(t, tag::NUMERIC | tag::NUM_NAN | tag::NUM_PINF | tag::NUM_NINF) => {
-                let payload = numeric_payload(b, &mut pos, t)?;
-                match as_null {
-                    true => has_null = true,
-                    false => off += datum_len_at(off, ty, Some(payload)),
-                }
-                continue;
-            }
             // (A fixed-size geometric value: its kind, then its floats.)
             DataType::Point | DataType::Lseg | DataType::GBox | DataType::Line | DataType::Circle if t == tag::GEO => {
                 pos += 1;
@@ -907,7 +898,21 @@ pub fn stored_tuple_len_with(
                 let (len, al) = crate::catalog::relsize::type_layout(ty);
                 (skip, len.max(0) as usize, al)
             }
-            _ => return None,
+            // (Any other value isn't sized here, but a numeric: its datum's bytes from its stored
+            // parts, `numeric_len`, in this arm and out of line: a numeric arm of its own changed
+            // the match's code for every value, the bulk script's VACUUM +0.8%.)
+            _ => {
+                let len = match ty {
+                    DataType::Numeric(_) => numeric_len(b, &mut pos, t, off, ty),
+                    _ => None,
+                };
+                let Some(len) = len else { return None };
+                match as_null {
+                    true => has_null = true,
+                    false => off += len,
+                }
+                continue;
+            }
         };
         pos += skip;
         match as_null {
@@ -931,13 +936,13 @@ pub fn stored_tuple_len_with(
     Some(off)
 }
 
-/// `relsize::varlena_payload` of a numeric stored as tag `t` at `pos` (moved past it): a short
-/// numeric's 2-byte header and 2 bytes a base-10000 digit, the digits from its stored parts
-/// (`relsize::scaled_numeric_digits`); NaN and the infinities have none. None (the value
-/// decoded and sized instead): one whose digits are counted from its text. Out of line: inlined,
-/// `stored_tuple_len_with`'s loop cost every other value too (the bulk script's VACUUM +0.6%).
+/// A numeric stored as tag `t` at `pos` (moved past it), its datum's bytes at offset `off` of a
+/// tuple (`relsize::datum_len_at` of `relsize::varlena_payload`'s payload: a short numeric's 2-byte
+/// header and 2 bytes a base-10000 digit, the digits from its stored parts,
+/// `relsize::scaled_numeric_digits`; NaN and the infinities have none). None (the value decoded
+/// and sized instead): another tag, or one whose digits are counted from its text.
 #[inline(never)]
-fn numeric_payload(b: &[u8], pos: &mut usize, t: u8) -> Option<usize> {
+fn numeric_len(b: &[u8], pos: &mut usize, t: u8, off: usize, ty: &DataType) -> Option<usize> {
     let digits = match t {
         tag::NUMERIC => {
             let scale = get_varint(b, pos).ok()?;
@@ -952,9 +957,10 @@ fn numeric_payload(b: &[u8], pos: &mut usize, t: u8) -> Option<usize> {
             w[..v.len()].copy_from_slice(v);
             crate::catalog::relsize::scaled_numeric_digits(i128::from_le_bytes(w).unsigned_abs(), scale as u32)?
         }
-        _ => 0,
+        tag::NUM_NAN | tag::NUM_PINF | tag::NUM_NINF => 0,
+        _ => return None,
     };
-    Some(2 + 2 * digits)
+    Some(crate::catalog::relsize::datum_len_at(off, ty, Some(2 + 2 * digits)))
 }
 
 /// Rows `stored_tuple_len` sized, in debug builds (tests read it).
