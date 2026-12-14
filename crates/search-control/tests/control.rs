@@ -11311,7 +11311,7 @@ async fn a_capped_cluster_woken_for_its_reseal_runs_no_job() {
 
 /// The reseal wakes a sleeping cluster only when the node has room for what it last held loaded:
 /// one last measured over the node's free memory waits (no cluster in use is unloaded for it)
-/// while a small one behind or before it is done, and it's woken once the node is empty.
+/// while a small one behind it is done, and it's woken once the node is empty.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reseal_wakes_a_cluster_only_when_the_node_has_room_for_its_size() {
     let mut e = old_key_test_env().await;
@@ -11324,10 +11324,12 @@ async fn a_reseal_wakes_a_cluster_only_when_the_node_has_room_for_its_size() {
     }
     // Unloading meters each at its size (a few MiB over the meter's base).
     e.control.shutdown().await.unwrap();
-    // `big` was last measured at 4 GiB, by an interval after that.
+    // One of the two was last measured at 4 GiB, by an interval after that: the one the pass
+    // comes to first (it goes by id), so the small one is behind a cluster there's no room for.
     let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + 60;
     let sample = search_control::store::UsageSample { at, seconds: 60, loaded_bytes: 4 << 30, ..Default::default() };
-    e.control.store.record_usage(&ids[0].0, &sample).await.unwrap();
+    let first = ids[..2].iter().map(|(id, ..)| id).min().unwrap();
+    e.control.store.record_usage(first, &sample).await.unwrap();
 
     // The rotated node holds at most 1 GiB.
     e.cfg.memory_budget = Some(1 << 30);

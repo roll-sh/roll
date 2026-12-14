@@ -2105,6 +2105,10 @@ on the watchdog's machine, are folded in):
     so old-key values it brings back are resealed;
   - crawler site verification tokens checked under the previous key too while it's set, so a
     rotation doesn't unverify sites until their new tokens are published;
+  - nothing shows which clusters wait for room: one larger than its node ever has free keeps
+    `clusters.pending` above 0 until something loads it (any read of it does), and neither the
+    answer nor the log says why. A `clusters.waiting_for_room` count in `GET /v1/search`'s
+    `reseal`, or a log line an hour per cluster;
 - the review LOWs left open: #1299's L-3 and L-8, #1354's H2, a pattern in
   `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote, #1551's
   LOW-5 (a drop recorded in the index's metadata), #1632's mapping cache rebuilt on every state

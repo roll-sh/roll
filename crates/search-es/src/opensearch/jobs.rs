@@ -166,8 +166,9 @@ impl Jobs {
             return;
         }
         match on {
-            // Its task, asleep until the next due time, ends now.
-            true => self.shared.wake.notify_one(),
+            // Its task, asleep until the next due time, ends now (without one, nothing to wake).
+            true if self.shared.started.load(Ordering::SeqCst) => self.shared.wake.notify_one(),
+            true => {}
             false => self.kick(cluster),
         }
     }

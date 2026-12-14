@@ -713,7 +713,20 @@ key is set. Search keeps sealed values in two places, and each gets a pass that 
     `pending` and `resealed` isn't `"all"`. The record is written only after the state update.
   - **While requests run.** A cluster's state changes only in its state updates, one at a time.
     The reseal is one of them, over the state as it is then: a value sealed before it is replaced
-    there, and one sealed after it is the new key's already.
+    there, and a new value sealed after it is the new key's already.
+  - **A value an update keeps.** Some updates carry a stored value they read before their own
+    state update: a watch put back as `GET` showed it (its secrets redacted, with `if_seq_no`),
+    an inference endpoint updated without its key. One prepared before the reseal and saved after
+    it would put the previous key's value back, in a cluster already recorded as done. So on a
+    rotating node every state update seals again what it's about to save (`seal::reseal_state`,
+    in `Cluster::update`): no update saves a value under the previous key, whatever it carried.
+    That's one more walk over the sealed values per state update, only while the previous key is
+    set (measured below).
+    - An ordinary update can so move values before the cluster's own reseal runs. Those aren't
+      in the `resealed` count shown before `"all"`. The record and `"all"` are right.
+  - **Only the loaded instance is recorded.** A reseal that waited for its turn can run on an
+    instance unloaded meanwhile (a look that finds nothing to change saves nothing, so it
+    succeeds there): it writes no record.
   - **One at a time.** A cluster's reseals take turns (its load's, the pass's for a loaded
     cluster, the pass's own wake): the second finds the state resealed and writes nothing.
   - **Unloaded first.** A cluster that unloads before its reseal ran, or under it, isn't a

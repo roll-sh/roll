@@ -646,20 +646,25 @@ pub async fn reseal_cluster(cluster: &Cluster) -> EsResult<Resealed> {
     if changed.is_empty() && repos.is_empty() {
         return Ok(Resealed { resealed: 0, unopened: r.unopened.load(std::sync::atomic::Ordering::Relaxed) });
     }
+    cluster.update(|st| Ok(reseal_state(cluster, st))).await
+}
+
+/// Seals again with the current key what cluster state `st` holds under an older one, on a node
+/// that's rotating. Every state update runs it on the state it's about to save
+/// ([`Cluster::update`]): an update that carries a value it read before the cluster's reseal (a
+/// watch kept by `if_seq_no`, an inference endpoint's secrets across its validation) never puts
+/// the previous key's value back after it.
+pub(crate) fn reseal_state(cluster: &Cluster, st: &mut crate::meta::ClusterState) -> Resealed {
+    let Some(sealer) = cluster.config.sealer.clone().filter(|s| s.rotating()) else { return Resealed::default() };
     let r = Resealing { sealer: &sealer, resealed: Default::default(), unopened: Default::default() };
-    cluster
-        .update(|st| {
-            let (changed, repos) = each_sealed(cluster, st, &|k, s| r.one(k, s));
-            for (family, id, rec) in changed {
-                crate::xpack::store::family_mut(st, family).insert(id, rec);
-            }
-            for (name, repo) in repos {
-                st.metadata.repositories.insert(name, Arc::new(repo));
-            }
-            Ok(())
-        })
-        .await?;
-    Ok(Resealed { resealed: r.resealed.load(std::sync::atomic::Ordering::Relaxed), unopened: r.unopened.load(std::sync::atomic::Ordering::Relaxed) })
+    let (changed, repos) = each_sealed(cluster, st, &|k, s| r.one(k, s));
+    for (family, id, rec) in changed {
+        crate::xpack::store::family_mut(st, family).insert(id, rec);
+    }
+    for (name, repo) in repos {
+        st.metadata.repositories.insert(name, Arc::new(repo));
+    }
+    Resealed { resealed: r.resealed.load(std::sync::atomic::Ordering::Relaxed), unopened: r.unopened.load(std::sync::atomic::Ordering::Relaxed) }
 }
 
 /// The value of an entry [`seal_value`] made.
@@ -827,5 +832,150 @@ mod tests {
         let got = call(&c, "GET", &format!("/_connector/_secret/{id}"), "").await;
         assert!(String::from_utf8_lossy(&got.body).contains("conn-3"), "{}", String::from_utf8_lossy(&got.body));
         assert_eq!(count(&c, &Sealer::from_secret(old).unwrap()).1, n, "and none with the old one");
+    }
+
+    const OLD: &str = "0123456789abcdef0123456789abcdef-old";
+    const NEW: &str = "0123456789abcdef0123456789abcdef-new";
+
+    /// A sealer after the rotation from [`OLD`] to [`NEW`].
+    fn rotated() -> Arc<Sealer> {
+        let z = |k: &str| zeroize::Zeroizing::new(k.to_string());
+        Sealer::from_keys(&roll_keyring::DeploymentKeys::new(z(NEW), Some(z(OLD)), None).unwrap()).unwrap()
+    }
+
+    async fn open_on(store: &Arc<crate::cluster::MemoryStore>, sealer: Option<Arc<Sealer>>) -> Cluster {
+        let mut cfg = crate::cluster::ClusterConfig::new("c");
+        cfg.catalog_id = Some("srch_c".into());
+        cfg.sealer = sealer;
+        Cluster::open(cfg, store.clone()).await.unwrap()
+    }
+
+    async fn send(c: &Cluster, method: &str, uri: &str, body: &str) -> crate::EsResponse {
+        crate::rest::handle(c, crate::EsRequest::json(method, uri, body.to_string())).await
+    }
+
+    /// An update that keeps a stored secret never puts the previous key's value back after the
+    /// cluster's reseal. A watch edited as `GET` showed it (its secrets redacted, `if_seq_no`)
+    /// reads the stored value before its state update, and the reseal doesn't move the watch's
+    /// `_seq_no`: prepared before the reseal and saved after it, the update still leaves nothing
+    /// under the previous key, because every state update on a rotating node reseals what it
+    /// saves.
+    #[tokio::test]
+    async fn an_update_that_keeps_a_secret_never_undoes_the_reseal() {
+        let store = Arc::new(crate::cluster::MemoryStore::new());
+        let watch = r#"{"trigger":{"schedule":{"interval":"1h"}},"input":{"http":{"request":{"url":"http://h.example/x","auth":{"basic":{"username":"u","password":"pw-1"}}}}},"actions":{}}"#;
+        let c = open_on(&store, Sealer::from_secret(OLD)).await;
+        assert_eq!(send(&c, "PUT", "/_watcher/watch/w?active=false", watch).await.status, 201);
+        drop(c);
+
+        let c = open_on(&store, Some(rotated())).await;
+        let got = send(&c, "GET", "/_watcher/watch/w", "").await;
+        let got = crate::json::parse(&got.body).unwrap().unwrap();
+        let seq = got.get("_seq_no").and_then(crate::json::Value::as_i64).unwrap();
+        // As a client edits a watch: what GET showed (its secrets redacted), put back as it is.
+        let (uri, body) = (format!("/_watcher/watch/w?active=false&if_seq_no={seq}&if_primary_term=1"), got.get("watch").unwrap().to_json());
+        assert!(body.contains("::es_redacted::"), "{body}");
+        // State updates wait here. The reseal has looked (an old-key value: it goes to its update)
+        // and queues first; the client's update has read the stored watch and queues behind it.
+        let gate = c.hold_changes().await;
+        let (first, put, ()) = tokio::join!(reseal_cluster(&c), send(&c, "PUT", &uri, &body), async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            drop(gate);
+        });
+        let first = first.unwrap();
+        assert!(first.resealed >= 1 && first.unopened == 0, "the reseal ran and moved the watch's values: {first:?}");
+        assert_eq!(put.status, 200, "the update passed its if_seq_no check after the reseal: {}", String::from_utf8_lossy(&put.body));
+        // The cluster is recorded as resealed now (`search-control`'s `reseal_in_turn`).
+        assert_eq!(reseal_cluster(&c).await.unwrap(), Resealed::default(), "a value under the previous key is in the state after the reseal that gets recorded");
+        drop(c);
+        // The previous key gone: the watch's password still opens, and it's the one it kept.
+        let alone = Sealer::from_secret(NEW).unwrap();
+        let c = open_on(&store, Some(alone.clone())).await;
+        let r = Resealing { sealer: &alone, resealed: Default::default(), unopened: Default::default() };
+        each_sealed(&c, &c.state(), &|k, s| r.one(k, s));
+        assert_eq!(r.unopened.load(std::sync::atomic::Ordering::Relaxed), 0, "every value opens with the new key alone");
+    }
+
+    /// What resealing in every state update costs on a rotating node (while the previous key is
+    /// set): one update of a cluster with 30 indices, 200 API keys, 20 watches, 6 connector and
+    /// Fleet secrets, a secure setting and a repository, everything already under the new key, on
+    /// a node that isn't rotating and on one that is, and the walk alone.
+    /// `cargo test --release -p search-es --lib reseal_in_every_update_cost -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn reseal_in_every_update_cost() {
+        use crate::cluster::MetaStore;
+        let store = Arc::new(crate::cluster::MemoryStore::new());
+        let c = open_on(&store, Sealer::from_secret(NEW)).await;
+        for i in 0..30 {
+            let mapping = r#"{"mappings":{"properties":{"title":{"type":"text"},"tags":{"type":"keyword"},"at":{"type":"date"},"n":{"type":"long"},"body":{"type":"text","fields":{"raw":{"type":"keyword","ignore_above":256}}}}}}"#;
+            assert_eq!(send(&c, "PUT", &format!("/logs-{i}"), mapping).await.status, 200);
+        }
+        for i in 0..200 {
+            let key = format!(r#"{{"name":"app-{i}","role_descriptors":{{"r":{{"indices":[{{"names":["logs-*"],"privileges":["read"]}}]}}}}}}"#);
+            assert_eq!(send(&c, "POST", "/_security/api_key", &key).await.status, 200);
+        }
+        for i in 0..20 {
+            let watch = format!(
+                r#"{{"trigger":{{"schedule":{{"interval":"1h"}}}},"input":{{"http":{{"request":{{"url":"http://h{i}.example/x","auth":{{"basic":{{"username":"u","password":"pw-{i}"}}}},"headers":{{"Authorization":"Bearer tok-{i}"}}}}}}}},"actions":{{}}}}"#
+            );
+            assert_eq!(send(&c, "PUT", &format!("/_watcher/watch/w{i}?active=false"), &watch).await.status, 201);
+        }
+        for i in 0..3 {
+            assert_eq!(send(&c, "POST", "/_connector/_secret", &format!(r#"{{"value":"conn-{i}"}}"#)).await.status, 200);
+            assert_eq!(send(&c, "POST", "/_fleet/secret", &format!(r#"{{"value":"fleet-{i}"}}"#)).await.status, 200);
+        }
+        assert_eq!(send(&c, "PUT", "/_cluster/settings", r#"{"persistent":{"xpack.notification.slack.account.ops.secure_url":"https://hooks.example/slack"}}"#).await.status, 200);
+        let sealer = c.config.sealer.clone().unwrap();
+        let kind = crate::api::snapshots::secret_kind("s3");
+        let secrets = [("access_key", "ak"), ("secret_key", "sk")].into_iter().map(|(k, v)| (k.to_string(), sealer.seal_text(kind, v))).collect();
+        let repo = crate::meta::snapshots::Repository { ty: "s3".into(), settings: Default::default(), secrets, refs_by: None };
+        c.update(move |st| Ok(st.metadata.repositories.insert("r".into(), Arc::new(repo)))).await.unwrap();
+        drop(c);
+        let saved = store.load().await.unwrap().unwrap();
+
+        // The same saved state under a node that isn't rotating, and under one that is.
+        let on_copy = |sealer: Option<Arc<Sealer>>| {
+            let saved = saved.clone();
+            async move {
+                let store = Arc::new(crate::cluster::MemoryStore::new());
+                store.save(0, saved).await.unwrap();
+                open_on(&store, sealer).await
+            }
+        };
+        let (plain, rotating) = (on_copy(Sealer::from_secret(NEW)).await, on_copy(Some(rotated())).await);
+        let values = {
+            let n = std::sync::atomic::AtomicU64::new(0);
+            each_sealed(&rotating, &rotating.state(), &|_, _| _ = n.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+            n.into_inner()
+        };
+        const UPDATES: u32 = 300;
+        async fn per_update(c: &Cluster) -> std::time::Duration {
+            let t = std::time::Instant::now();
+            for _ in 0..UPDATES {
+                c.update(|_| Ok(())).await.unwrap();
+            }
+            t.elapsed() / UPDATES
+        }
+        // Interleaved, the fastest of five rounds each (the host is shared).
+        let (mut a, mut b) = (std::time::Duration::MAX, std::time::Duration::MAX);
+        for _ in 0..5 {
+            a = a.min(per_update(&plain).await);
+            b = b.min(per_update(&rotating).await);
+        }
+        let mut walk = std::time::Duration::MAX;
+        for _ in 0..5 {
+            let mut st = (*rotating.state()).clone();
+            let t = std::time::Instant::now();
+            for _ in 0..UPDATES {
+                assert_eq!(reseal_state(&rotating, &mut st), Resealed::default());
+            }
+            walk = walk.min(t.elapsed() / UPDATES);
+        }
+        println!(
+            "state {} bytes, {values} sealed values; one update: {a:?} not rotating, {b:?} rotating ({:+.1}%); the walk alone {walk:?}",
+            saved.len(),
+            (b.as_secs_f64() / a.as_secs_f64() - 1.0) * 100.0
+        );
     }
 }

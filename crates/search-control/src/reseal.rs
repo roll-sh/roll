@@ -19,7 +19,12 @@
 //!   one update and records it in `search_reseal_clusters` under the current key
 //!   ([`Control::reseal_loaded`]): once the instance is published and serves, so the request that
 //!   woke it never waits for the walk. Until that update the state's old-key values open with the
-//!   previous key as they did, and the cluster has no record: it counts as pending. One reseal of
+//!   previous key as they did, and the cluster has no record: it counts as pending. A request
+//!   served meanwhile can carry a value it read before the reseal into an update after it (a
+//!   watch put back with its secrets redacted, an inference endpoint's kept key), so on a
+//!   rotating node every state update seals again what it's about to save
+//!   (`search_es::seal::reseal_state`, in `Cluster::update`): none saves a value under the
+//!   previous key. One reseal of
 //!   a cluster runs at a time (the load's and the pass's take turns). A sleeping cluster's state
 //!   can't be rewritten without loading
 //!   it (its saved state is written only by its owner), so each node walks the catalog's clusters
@@ -337,8 +342,12 @@ impl Control {
     ///
     /// The cluster serves meanwhile. Its state changes only in state updates, one at a time, and
     /// the reseal is one of them over the state as it is then: a value sealed before it is
-    /// replaced there, one sealed after is the current key's already. The record is written only
-    /// after that update, so a cluster whose reseal hasn't run (or failed) never counts as done.
+    /// replaced there, and a new one sealed after is the current key's already. A value an update
+    /// kept (read before the reseal, saved after it) is sealed again by that update: on a
+    /// rotating node every state update reseals what it saves (`search_es::seal::reseal_state`),
+    /// so nothing under the previous key comes back once the reseal ran. The record is written
+    /// only after that update, and only for the instance that is the loaded one, so a cluster
+    /// whose reseal hasn't run (or failed) never counts as done.
     pub(crate) async fn reseal_loaded(&self, cluster: &Arc<Cluster>) {
         if !cluster.config.sealer.as_ref().is_some_and(|s| s.rotating()) {
             return;
@@ -369,7 +378,13 @@ impl Control {
         if self.wakes.is_deleting(&cluster.name) {
             return;
         }
+        // Whether this instance is still the loaded one: it waited for its turn, and the reseal
+        // runs while the cluster serves, so it may have been unloaded meanwhile.
+        let loaded = || self.node.get_loaded(&cluster.name).is_some_and(|l| Arc::ptr_eq(&l.cluster, cluster));
         match Box::pin(search_es::seal::reseal_cluster(cluster)).await {
+            // A look that found nothing to change saves nothing, so it succeeds on an instance
+            // unloaded meanwhile too: that says nothing about the cluster as it is now.
+            Ok(_) if !loaded() => {}
             Ok(r) => {
                 if r.resealed > 0 || r.unopened > 0 {
                     tracing::info!(cluster = cluster.name, resealed = r.resealed, unopened = r.unopened, "resealed the cluster's secrets under the current deployment key");
@@ -381,9 +396,9 @@ impl Control {
                     tracing::warn!(cluster = cluster.name, error = %e, "recording a search cluster's reseal failed");
                 }
             }
-            // Unloaded under the reseal (it runs while the cluster serves): no failure of the
-            // cluster's, and its next load, or the pass, does it.
-            Err(_) if !self.node.get_loaded(&cluster.name).is_some_and(|l| Arc::ptr_eq(&l.cluster, cluster)) => {}
+            // Unloaded under the reseal: no failure of the cluster's, and its next load, or the
+            // pass, does it.
+            Err(_) if !loaded() => {}
             Err(e) => {
                 tracing::warn!(cluster = cluster.name, error = %e.reason(), "resealing a search cluster's secrets failed: tried again later");
                 if let Err(e) = self.store.note_reseal_failed(id, &key) {
@@ -527,14 +542,13 @@ impl Control {
             Ok(_) if always_on => {}
             Ok(l) => {
                 let mut asleep = self.node.unload_if_unused(&l).await;
-                // As the instance has it now: the cap may have lifted while it was up.
-                let capped = l.spec().spend_capped.is_some();
-                drop(l);
-                // At its cap, what came up with it that isn't the scheduler's (a follower's reads,
-                // a restore going on) ends as the cap's own pass ends it: it unloads.
-                if !asleep && capped {
-                    asleep = self.node.unload(&c.name).await;
+                // At its cap (as the instance has it now: the cap may have lifted while it was
+                // up), what came up with it that isn't the scheduler's (a follower's reads, a
+                // restore going on) ends as the cap's own pass ends it: this instance unloads.
+                if !asleep && l.spec().spend_capped.is_some() {
+                    asleep = self.node.unload_instance(&l).await;
                 }
+                drop(l);
                 if !asleep {
                     self.meter.bill_from_now(&c.id);
                 }

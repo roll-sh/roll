@@ -2075,6 +2075,11 @@ impl Node {
         self.unload_with(name, true, None).await
     }
 
+    /// [`Node::unload`] of instance `l` only: a load of its cluster since is left alone.
+    pub async fn unload_instance(&self, l: &Arc<Loaded>) -> bool {
+        self.unload_with(&l.name, true, Some(l)).await
+    }
+
     /// [`Node::unload`] because the cluster's lease is moving to another node (a drain, a
     /// rebalance): the tasks it stops report [`HANDED_OVER`] as why.
     pub async fn hand_over(&self, name: &str) -> bool {
