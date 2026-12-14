@@ -5156,6 +5156,33 @@ service's: "Notes on every preview", below).
   link to the person's settings (`/dashboard/account`, on roll's own URL). Its route is public at
   rolld's gate; `/v1/previews/mail/me` is a person's session's only (roll-access's
   `OPERATOR_ONLY`: no token sets someone's mail). `a_persons_own_mail_setting_and_one_click_unsubscribe`.
+- **Told when your push broke its preview** (Vercel mails a deployment's author when it fails).
+  When a preview's converge fails, its change's author is mailed, once a head: the preview keeps
+  the head it told of (`previews.failed_told`), moved in the same write that queues the mail (a
+  compare-and-swap), so a retry that fails again at the same head, or a second node that saw the
+  same failure, queues nothing, and the next push's failure is told again. The author is a roll
+  account: a pull request's author as its host checked it (`verified_author`, a GitHub login one
+  account linked, `Visitors::account_of_github`; a login two accounts claim names nobody), never
+  the name a change gives itself; a roll change's own author (its handle) only when the change is
+  trusted, since a fork's names whoever its pusher wrote, so a fork's preview mails only a person
+  its host vouched for; a preview of no change, the branch's last pusher (or its maker), as a
+  note's mail does. Nobody else is told (the project's watchers have the `failed` event and the
+  "Tell me when a pull request's preview fails" automation). The mail says the preview's
+  change (`acme/web #4`) and title, its project's name, the head, the error's first 10 lines and
+  the end (20 lines) of the newest output kept for that head that didn't come up ("Kept output"),
+  each line at most 300 characters with control characters dropped, all masked as its logs are,
+  together and again (a value that became a secret since is masked too; when the masks can't be
+  read, no details at all), then a link to its sheet (`/dashboard/projects/{project}/previews?preview=`,
+  on roll's own URL). It goes through the tells' queue (`note_tells`, `why = 'failed'`, to the
+  account), claimed by `next_at` and dropped once sent, to the person's own address only while
+  their own role in the project opens its previews (`Visitors::mail`, checked when it goes), with
+  their one-click unsubscribe link: the same link and signing as the mail about notes, its token
+  signing a scope of its own (`previews-failed-mail`), which turns only `preview_mail` off (the GET
+  page says so). `preview_mail` is each person's own (`note_mail_prefs.preview_mail`, on by
+  default, `GET`/`PUT /v1/previews/mail/me`, the Account page's Failed previews switch), read
+  when the mail goes, so turning it off holds back what's queued. There's no project switch: it's
+  one mail a push, to the person who pushed. `a_failed_preview_mails_its_changes_author_once_a_head`,
+  `preview_mail_off_sends_nothing`.
 - Notes as Slack threads (Vercel's comments in Slack), both ways, through roll code's chat ops
   (docs/code/chatops.md): the "Preview notes as Slack threads" automation template (trigger
   `code` on `review` events, step `slack.note` with a channel) posts each new note as a message
@@ -5286,10 +5313,10 @@ every route rolld serves under `/v1/previews` with one.
 | `POST /v1/previews` | `{project, repo, branch? , change?}` | 201 `Preview` (or 200 with the project's existing one). 404 unless the repo is on the project's canvas and the project stands for it (`Workspace::trusts`, as for the previews it makes itself: a preview builds and runs the repo). 409 when the change's preview is another project's (a change has one; it's never handed to another project); 400 when `X-Roll-Project` (the project roll-access decided the create on) names another project than the body |
 | `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "note" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head; `note` is a note or a reply said on the preview's pages (a branch's, main's or a Git URL service's own, in the write that keeps it; a change's, as roll code takes its review, once a review), `data: {head, id, reply_to: string \| null, path: string \| null, branch: string \| null, by, outside, note, mentions: string[]}`: `id` the note's or reply's (a change's: its review's), `reply_to` the note a reply answers, `path` its page, `note` its words on one line, cut to 280 characters (`…` where cut), `mentions` the handles it mentions that name someone who can open the project's previews (at most 10; never one that names nobody, and none from outside the team); `outside` a share link's guest's, a reader's who can't push, or any on a fork's preview, which roll MCP's lockdown withholds (`note`, `path`, a guest's name). Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
 | `GET /v1/previews/health` | | `{reseal: {key, resealed: "all" \| n, unopened, finished_at} \| null}`: the reseal after a deployment-key rotation ("Credentials at rest", "Key rotation"); null with no deployment key. The operator's and an admin account's (roll-access's catalogue: a token or another person gets 403) |
-| `GET /v1/previews/mail/me` | | `{note_mail: "all" \| "threads" \| "off"}`: the signed-in person's own setting for the mail about notes, in every project ("Your own mail"); 400 for the operator (no person). Never a token's (403) |
-| `PUT /v1/previews/mail/me` | `{note_mail: "all" \| "threads" \| "off"}` | `{note_mail}`: what of the mail about notes reaches the caller from now on, queued mail too |
+| `GET /v1/previews/mail/me` | | `{note_mail: "all" \| "threads" \| "off", preview_mail: boolean}`: the signed-in person's own settings for the mail about notes ("Your own mail") and about their pushes' failed previews ("Told when your push broke its preview", `true` until they turn it off), in every project; 400 for the operator (no person). Never a token's (403) |
+| `PUT /v1/previews/mail/me` | `{note_mail?: "all" \| "threads" \| "off", preview_mail?: boolean}` (one at least; 400 with neither) | `{note_mail, preview_mail}`: what of previews' mail reaches the caller from now on, queued mail too |
 | `GET /v1/previews/unsubscribe?t=` | | An HTML page that asks (it never acts); 400 for a link roll didn't sign, that expired, or made before the person last changed their setting (while their mail is on). Public: the token is the credential |
-| `POST /v1/previews/unsubscribe?t=` | (`List-Unsubscribe=One-Click`, not read) | An HTML page: the link's person's previews mail is `off` now (RFC 8058); 400 for a bad, expired or superseded link |
+| `POST /v1/previews/unsubscribe?t=` | (`List-Unsubscribe=One-Click`, not read) | An HTML page: the mail the link is about is off now for its person (RFC 8058): `note_mail` `off` from a mail about notes, `preview_mail` `false` from a failed preview's; 400 for a bad, expired or superseded link |
 | `GET /v1/previews/{id}` | | `Preview` |
 | `DELETE /v1/previews/{id}` | | 202 `Preview` (`desired: "deleted"`) |
 | `POST /v1/previews/{id}/refresh` | | `Preview`: redeploy now |
@@ -6894,20 +6921,20 @@ Then build once, start fast: `[preview] build` runs once per revision and is kep
 start (a wake, a restart, an earlier push) runs only `run` ("`[preview]`").
 Then a fork approved from GitHub: `roll/approve`'s Approve and run on the head it's on, and
 `@roll preview approve` on every host that says who can push ("Forks").
+Then told when your push broke its preview: a failed preview mails its change's author once a
+head, under their own `preview_mail` ("Told when your push broke its preview").
 
 1. **Several services from one repo**: `[[preview.services]]`, each with its own `dir`;
    `[preview]` stays the one-service shorthand.
 2. **Your previews in one place**: `GET /v1/previews?by=me` and a list across projects.
-3. **Told when your push broke its preview**: a per-person `preview_mail`, on by default as
-   `note_mail` is.
-4. **Seeded once, branched many**: `seed.base`.
-5. **A failed flow's run as a replay**: flows recorded with session replay's recorder, the
+3. **Seeded once, branched many**: `seed.base`.
+4. **A failed flow's run as a replay**: flows recorded with session replay's recorder, the
    recording kept when one fails.
-6. **SQL on a preview's branch**: a query console as the branch's own role, as `reveal`, with an
+5. **SQL on a preview's branch**: a query console as the branch's own role, as `reveal`, with an
    MCP tool.
-7. **Check settings named for what they are**: `github.*`'s check rules move to `checks.*`, the
+6. **Check settings named for what they are**: `github.*`'s check rules move to `checks.*`, the
    old names kept as an alias.
-8. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+7. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the

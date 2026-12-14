@@ -1921,7 +1921,7 @@ impl Engine {
     /// failed as the sheet shows it (the error's first lines and the newest output kept for the
     /// head that didn't come up, masked as its logs are) and a link to its sheet. Queued with the
     /// mail about notes ([`Engine::tend_tells`], their own `preview_mail` and role read again when
-    /// it goes); nothing when they turned it off, or roll knows no person for the change.
+    /// it goes: nothing when they turned it off); nothing when roll knows no person for the change.
     pub(super) async fn tell_failed(&self, r: &Row) {
         if let Err(e) = self.queue_failed(r).await {
             warn!(preview = %r.id, error = %format!("{e:#}"), "previews: queueing the mail about its failure");
@@ -1933,10 +1933,8 @@ impl Engine {
             return Ok(());
         }
         let Some(visitors) = self.visitors.get().cloned() else { return Ok(()) };
+        // Their `preview_mail` is read when it goes, as a note's setting is.
         let Some(user) = self.failed_author(r, &visitors).await? else { return Ok(()) };
-        if !self.store.preview_mail(&user)? {
-            return Ok(());
-        }
         let project = {
             let (v, id) = (visitors.clone(), r.project_id.clone());
             tokio::task::spawn_blocking(move || v.project_name(&id)).await?.unwrap_or_else(|| r.project_id.clone())

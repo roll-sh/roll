@@ -5,14 +5,14 @@ import { accountsApi, peopleCsv, activityText, phishingResistant, sessionMethod,
 import type { SshInfo } from "@/lib/apps-api";
 import { sshInfo } from "@/lib/apps-services";
 import type { NoteMail } from "@/lib/previews-api";
-import { myMail, setMyMail } from "@/lib/previews-mail";
+import { myMail, setMyMail, type MyMail } from "@/lib/previews-mail";
 import { creationOptions, credentialJSON, passkeyProblem, passkeysSupported } from "@/lib/webauthn";
 import { Link } from "./link";
 import { GitHubMark, GoogleMark } from "./agents/brand-icons";
 import { onDemand } from "./on-demand";
 import { AppShell } from "./app-shell";
 import { LoadFailed } from "./loading";
-import { Connecting, EmptyPanel } from "./ui";
+import { Connecting, EmptyPanel, Switch } from "./ui";
 import { copyPlain } from "@/lib/clipboard";
 import { confirmAction } from "@/components/confirm-dialog";
 
@@ -941,22 +941,19 @@ const NOTE_MAIL: { value: NoteMail; label: string; note: string }[] = [
   { value: "off", label: "Off", note: "No mail about notes. Every mail's unsubscribe link sets this too." },
 ];
 
-/** Your own previews mail (docs/previews.md, "Your own mail"): what of the mail about notes reaches you, in every project. */
-function PreviewMail() {
-  const [mail, setMail] = useState<NoteMail | null>(null);
+/** Your own previews mail (docs/previews.md, "Your own mail"): what of the mail about notes reaches you, and whether a preview of your push failing does, in every project. */
+export function PreviewMail() {
+  const [mail, setMail] = useState<MyMail | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
-    myMail().then(
-      (m) => setMail(m.note_mail),
-      (e: unknown) => setError(errorText(e)),
-    );
+    myMail().then(setMail, (e: unknown) => setError(errorText(e)));
   }, []);
-  const choose = async (value: NoteMail) => {
+  const change = async (to: Partial<MyMail>) => {
     setBusy(true);
     setError(null);
     try {
-      setMail((await setMyMail(value)).note_mail);
+      setMail(await setMyMail(to));
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -964,25 +961,33 @@ function PreviewMail() {
     }
   };
   return (
-    <Section title="Preview notes mail" lead="What of roll previews' mail about notes and replies reaches you, in every project. A project's own setting can still turn it off for everyone.">
+    <Section title="Previews mail" lead="What of roll previews' mail reaches you, in every project. A project's own setting can still turn the mail about notes off for everyone.">
       <div className={`${card} p-4`}>
-        <div role="radiogroup" aria-label="Preview notes mail" className="flex flex-wrap gap-1.5">
+        <p className="text-[12.5px] font-medium">Notes</p>
+        <div role="radiogroup" aria-label="Preview notes mail" className="mt-1.5 flex flex-wrap gap-1.5">
           {NOTE_MAIL.map((o) => (
             <button
               key={o.value}
               role="radio"
-              aria-checked={mail === o.value}
+              aria-checked={mail?.note_mail === o.value}
               disabled={busy || mail === null}
-              onClick={() => void choose(o.value)}
-              className={`${btn} ${mail === o.value ? "border-accent/60 text-fg" : "text-muted"}`}
+              onClick={() => void change({ note_mail: o.value })}
+              className={`${btn} ${mail?.note_mail === o.value ? "border-accent/60 text-fg" : "text-muted"}`}
             >
-              {mail === o.value && <Check size={12} strokeWidth={1.5} />}
+              {mail?.note_mail === o.value && <Check size={12} strokeWidth={1.5} />}
               {o.label}
             </button>
           ))}
         </div>
-        <p className="mt-2 text-[12px] text-muted">{NOTE_MAIL.find((o) => o.value === mail)?.note ?? "\u00a0"}</p>
-        {error && <p className="mt-1 text-[12px] text-danger">{error}</p>}
+        <p className="mt-2 text-[12px] text-muted">{NOTE_MAIL.find((o) => o.value === mail?.note_mail)?.note ?? "\u00a0"}</p>
+        <label className="mt-4 flex items-start gap-2.5 border-t border-line pt-4">
+          <Switch checked={mail?.preview_mail ?? false} disabled={busy || mail === null} onChange={(on) => void change({ preview_mail: on })} />
+          <span>
+            <span className="block text-[12.5px] font-medium">Failed previews</span>
+            <span className="block text-[12px] text-muted">Mail when a preview of your push fails, once a push, with its error and a link to it. Its unsubscribe link turns this off.</span>
+          </span>
+        </label>
+        {error && <p className="mt-2 text-[12px] text-danger">{error}</p>}
       </div>
     </Section>
   );
