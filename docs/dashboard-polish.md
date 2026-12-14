@@ -2013,7 +2013,7 @@ twice, and blame's way back stopped at the new name.
   before a compare's file cap, so a pair isn't split by it.
 - Blame's "Blame before" follows a move: `before_path` names the file at the changeset before.
 
-## A file's Raw and Download work when read with a token (#TOKENRAW)
+## A file's Raw and Download work when read with a token (#2699)
 
 A private repo read with a token (not a session) couldn't follow a file's Raw or Download: a plain
 link carries a cookie, never a token.
