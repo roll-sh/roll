@@ -30,6 +30,9 @@ use tracing::{info, warn};
 /// Puts a revision's tree into a prepared job's container (roll code's pooled work trees).
 #[async_trait]
 pub trait Trees: Send + Sync {
+    /// `dir`, the service's folder its commands run in (`[[preview.services]]`), is checked to
+    /// be a real folder of the tree first ([`code_preview::config::dir_in`]): its error fails the
+    /// start.
     async fn prepare(&self, iso: &dyn Isolation, job: &Job, repo: &str, revision: &str, dir: Option<&str>) -> anyhow::Result<()>;
     /// Run a check-like job on a revision's tree (seeds): a pooled work tree, leased while the
     /// job's container is made.
