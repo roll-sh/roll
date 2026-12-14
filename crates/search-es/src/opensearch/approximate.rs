@@ -90,6 +90,12 @@ impl Query for ApproximateScoreQuery {
         "ApproximateScoreQuery".into()
     }
 
+    /// A query that holds queries is identified by its text only when each of them is
+    /// (a restriction inside never is).
+    fn merges_by_text(&self) -> bool {
+        self.original.merges_by_text()
+    }
+
     fn as_any(&self) -> &dyn Any {
         self.original.as_any()
     }

@@ -318,6 +318,12 @@ impl Query for JoinQuery {
         format!("LateParsingQuery {{joinField={}}}", schema.name(self.join_field))
     }
 
+    /// A query that holds queries is identified by its text only when each of them is
+    /// (a restriction inside never is).
+    fn merges_by_text(&self) -> bool {
+        self.from.merges_by_text() && self.to.merges_by_text()
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -366,6 +372,12 @@ impl Query for ResolvedJoin {
         } else {
             format!("GlobalOrdinalsQuery{{joinField={field},min={},max={},fromQuery={}}}", q.min, q.max, q.from.lucene_string(schema))
         }
+    }
+
+    /// A query that holds queries is identified by its text only when each of them is
+    /// (a restriction inside never is).
+    fn merges_by_text(&self) -> bool {
+        self.q.merges_by_text()
     }
 
     fn as_any(&self) -> &dyn Any {

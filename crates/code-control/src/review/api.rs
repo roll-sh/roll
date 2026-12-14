@@ -46,9 +46,10 @@ async fn settings(State(code): S, caller: Caller, Path((owner, repo)): Path<(Str
 /// (its last matching rule, as review rules read it), for the file page and agents choosing reviewers.
 async fn codeowners(State(code): S, caller: Caller, Path((owner, repo, path)): Path<(String, String, String)>) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
+    // A file's path, as review rules match one (a folder isn't: a rule for `/src/` owns what's in it).
     let path = path.trim_matches('/');
-    if path.is_empty() {
-        return Err(Error::Invalid("a path is required".into()));
+    if path.is_empty() || path.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+        return Err(Error::Invalid("a file's path is required (no empty, . or .. parts)".into()));
     }
     let cfg = code.review_config(&r).await;
     let rule = cfg.codeowners.rule_for(path);

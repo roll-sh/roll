@@ -1,28 +1,15 @@
 /**
- * A bot's generated face (docs/code/bots.md §10.1). A person's portrait is a field of dots; a bot's
- * is a face in its hexagon, in the bot's colour (`bot-color.ts`), its features in that colour's
- * ink. Two bots are told apart at 24 px without their colour, so the seed picks four things that
- * each change the picture's shape, not just its detail:
- *
- * - its **build**: a bare head, a screen its eyes sit on, a band across them, a cap or a jaw (a
- *   shade of the ink over part of the hexagon);
- * - its **eyes**: round, tall, wide, square, small, sleepy (lids), a visor bar or one big eye;
- * - what's at its **top**: an antenna, a notch, a seam, a bar, ears at its sides, or nothing;
- * - its **mouth**: a line, a smile, an o, a grill, dots, or none.
- *
- * Then how far apart and how high its eyes sit, its brows and cheeks. The seed draws them in the
- * same order at every size, so the eyes are the same eyes at 16 px and at 256. Everything is in a
- * box one unit wide; the hexagon's sides are at x 0.067 and 0.933.
+ * A bot's seeded face (docs/code/bots.md §10.1). The outline and the large areas of ink carry
+ * its identity down to 16px. Smaller details drop away, but the seed always makes the same
+ * choices in the same order. Outlines and plate paths use a 100 × 100 box, moving features a
+ * unit box.
  */
-
+import { REGULAR, type HexProfile } from "./bot-hex";
+import { SHAPES, SHAPE_KINDS, type EyeKind, type MouthKind, type Shape, type ShapeKind } from "./bot-shapes";
 import { random } from "./portrait";
 
-export type EyeKind = "round" | "tall" | "wide" | "square" | "dot" | "sleepy" | "visor" | "cyclops";
-export type MouthKind = "none" | "line" | "smile" | "o" | "grill" | "dots";
+export type { EyeKind, MouthKind };
 export type TopKind = "none" | "antenna" | "notch" | "seam" | "bar" | "ears";
-export type BuildKind = "bare" | "screen" | "band" | "cap" | "jaw";
-export type BrowKind = "none" | "flat" | "tilt" | "high";
-/** What a face is doing; `rest` is the seed's own eyes. */
 export type Expression = "rest" | "low" | "shut";
 
 export interface FaceRect {
@@ -30,133 +17,283 @@ export interface FaceRect {
   y: number;
   w: number;
   h: number;
-  /** Corner radius. */
   r: number;
-  /** Degrees about its centre (a brow's slant). */
-  rot?: number;
 }
 
-export interface FaceDot {
-  x: number;
-  y: number;
-  r: number;
-  opacity: number;
-  /** The mouth's (it moves while the bot writes), the top's (an antenna's tip) or a cheek's. */
-  part: "mouth" | "top" | "cheek";
+const CLASSICS = ["bare", "soft", "headset", "goggles", "screen", "hood", "band", "wings", "cap", "split", "jaw", "lens"] as const;
+export const BUILDS = [...SHAPE_KINDS, ...CLASSICS] as const;
+export type BuildKind = (typeof BUILDS)[number];
+
+interface Design extends Partial<Shape> {
+  profile: HexProfile;
+  /** A mask turns with the face. A plate drawn on the shell stays clipped to its outline. */
+  mask?: string;
+  /** Features that lie over the ink of the shell. Inset masks always surround the eyes. */
+  cutout?: "eyes" | "left" | "mouth" | "mark";
+  /** Room to look around inside a lens or on one side of a split face. */
+  gaze?: number;
 }
 
-export interface BotFace {
-  eyeKind: EyeKind;
+const DESIGNS: Record<BuildKind, Design> = {
+  ...SHAPES,
+  bare: { profile: REGULAR },
+  soft: { profile: [47, 7, 21, 76, 93, 19] },
+  headset: {
+    profile: [45, 1, 21, 81, 99, 14],
+    shell: "M0 34H10Q16 34 16 40V55Q16 61 10 61H0Z M100 34H90Q84 34 84 40V55Q84 61 90 61H100Z",
+    eyeGap: 0.28,
+    eyeScale: 0.85,
+    gaze: 0.7,
+  },
+  goggles: {
+    profile: [47, 4, 29, 72, 96, 17],
+    mask: "M16 45a17.5 17.5 0 1 0 35 0a17.5 17.5 0 1 0-35 0 M49 45a17.5 17.5 0 1 0 35 0a17.5 17.5 0 1 0-35 0",
+    eyeY: 0.45,
+    eyeGap: 0.33,
+    eyeScale: 0.85,
+    mouthY: 0.73,
+    gaze: 0.6,
+  },
+  lens: {
+    profile: [38, 0, 23, 76, 100, 14],
+    mask: "M25 42a25 25 0 1 0 50 0a25 25 0 1 0-50 0",
+    eyeY: 0.42,
+    mouthY: 0.77,
+  },
+  screen: {
+    profile: [47, 7, 18, 79, 93, 14],
+    mask: "M28 24H72Q87 24 87 39V51Q87 66 72 66H28Q13 66 13 51V39Q13 24 28 24Z",
+    eyeY: 0.45,
+    mouthY: 0.75,
+    gaze: 0.8,
+  },
+  hood: {
+    profile: [42, 0, 30, 82, 98, 17],
+    mask: "M17 53Q17 45 26 40L43 30Q50 26 57 30L74 40Q83 45 83 53V67Q83 76 74 76H26Q17 76 17 67Z",
+    eyeY: 0.55,
+    eyeGap: 0.28,
+    eyeScale: 0.85,
+    gaze: 0.75,
+  },
+  band: {
+    profile: [44, 4, 29, 71, 96, 6],
+    shell: "M0 28H100V64H0Z",
+    cutout: "eyes",
+    eyeY: 0.46,
+    eyeScale: 0.85,
+    mouthY: 0.75,
+    gaze: 0.6,
+  },
+  wings: {
+    profile: [47, 5, 17, 66, 96, 11],
+    shell: "M0 22L42 28Q50 29 58 28L100 22V54L64 63Q50 65 36 63L0 54Z",
+    cutout: "eyes",
+    eyeY: 0.45,
+    eyeGap: 0.3,
+    eyeScale: 0.85,
+    mouthY: 0.75,
+    gaze: 0.5,
+  },
+  cap: {
+    profile: [43, 0, 24, 80, 96, 14],
+    shell: "M0 0H100V35L56 27Q50 26 44 27L0 35Z",
+    cutout: "mark",
+    eyeY: 0.51,
+    mouthY: 0.76,
+    gaze: 0.75,
+  },
+  split: {
+    profile: [39, 0, 17, 72, 100, 12],
+    shell: "M0 0H50V100H0Z",
+    cutout: "left",
+    eyeY: 0.49,
+    eyeGap: 0.34,
+    eyeScale: 0.85,
+    gaze: 0.4,
+  },
+  jaw: {
+    profile: [45, 3, 22, 73, 98, 10],
+    shell: "M0 52L29 61Q35 63 40 63H60Q65 63 71 61L100 52V100H0Z",
+    cutout: "mouth",
+    eyeY: 0.43,
+    eyeScale: 0.92,
+    gaze: 0.55,
+    mouthY: 0.75,
+  },
+};
+
+interface Traits {
   build: BuildKind;
+  eyeKind: EyeKind;
   top: TopKind;
   mouthKind: MouthKind;
-  /** One (a visor, one big eye) or two. */
-  eyes: FaceRect[];
-  /** Brows, or a sleepy face's lids. */
-  brows: FaceRect[];
-  /**
-   * The build's shade: `shell` ones (a band, a cap, a jaw) are part of the head and clipped to the
-   * hexagon; a `features` one (the screen) moves with the face.
-   */
-  plate: { rect: FaceRect; opacity: number; on: "shell" | "features" } | null;
-  /** A mouth that's one shape: a line, an o. */
-  mouth: FaceRect | null;
-  /** A grill's bars, left to right (each moves while it talks). */
-  bars: FaceRect[];
-  /** A smile: a stroked curve, as a path in the unit box, and its stroke's width. */
-  smile: { d: string; w: number; y: number } | null;
-  /** The mouth's dots, an antenna's tip, the cheeks'. */
-  dots: FaceDot[];
-  /** What's at the top: an antenna's stem, a seam, a bar, ears. */
-  marks: FaceRect[];
-  notch: string | null;
-  /** Seconds into the blink's cycle this face starts at, so a list of bots doesn't blink as one. */
-  blink: number;
 }
 
-const EYES: Record<Exclude<EyeKind, "visor" | "cyclops">, [w: number, h: number, r: number]> = {
-  round: [0.15, 0.15, 0.075],
-  tall: [0.1, 0.2, 0.05],
-  wide: [0.2, 0.1, 0.05],
-  square: [0.145, 0.145, 0.03],
-  dot: [0.095, 0.095, 0.0475],
-  sleepy: [0.17, 0.085, 0.0425],
+export interface BotFace extends Traits {
+  design: Design;
+  eyes: (FaceRect & { lid?: FaceRect; angle?: number })[];
+  mouth: FaceRect | null;
+  bars: FaceRect[];
+  smile: { d: string; w: number; y: number } | null;
+  dots: { x: number; y: number; r: number }[];
+  mark?: string;
+}
+
+/** Fixed to the shell, so a turn of the head never carries a mark over its edge. */
+const MARKS: Record<Exclude<TopKind, "none">, string> = {
+  antenna: "M48 18a5 5 0 1 1 4 0v5a2 2 0 0 1-4 0Z",
+  notch: "M39 0H61L50 20Z",
+  seam: "M47.5 0h5v19a2.5 2.5 0 0 1-5 0Z",
+  bar: "M40 16h20a2.5 2.5 0 0 1 0 5H40a2.5 2.5 0 0 1 0-5Z",
+  ears: "M11 41a3 3 0 0 1 6 0v12a3 3 0 0 1-6 0Z M83 41a3 3 0 0 1 6 0v12a3 3 0 0 1-6 0Z",
 };
-const EYE_KINDS: EyeKind[] = ["round", "tall", "wide", "square", "dot", "sleepy", "visor", "cyclops"];
-const BUILDS: BuildKind[] = ["bare", "bare", "screen", "band", "cap", "jaw"];
+
+const EYES: Record<EyeKind, [w: number, h: number, r: number, angle?: number]> = {
+  round: [0.15, 0.15, 0.075],
+  tall: [0.105, 0.2, 0.055],
+  wide: [0.19, 0.105, 0.055],
+  square: [0.145, 0.145, 0.035],
+  dot: [0.11, 0.11, 0.055],
+  sleepy: [0.16, 0.09, 0.045],
+  visor: [0.48, 0.11, 0.055],
+  cyclops: [0.23, 0.23, 0.115],
+  slant: [0.11, 0.21, 0.055, 16],
+  diamond: [0.132, 0.132, 0.022, 45],
+  slash: [0.32, 0.11, 0.055, -38],
+  arc: [0.19, 0.125, 0],
+};
+const PAIRS: EyeKind[] = ["round", "tall", "wide", "square", "dot", "sleepy"];
+const SINGLES: EyeKind[] = ["visor", "cyclops"];
+const EYE_KINDS = [...PAIRS, ...SINGLES];
 const TOPS: TopKind[] = ["none", "antenna", "notch", "seam", "bar", "ears"];
 const MOUTHS: MouthKind[] = ["line", "smile", "o", "grill", "dots", "none"];
-const BROWS: BrowKind[] = ["none", "none", "flat", "tilt", "high"];
 
-const pick = <T>(list: readonly T[], n: number): T => list[Math.min(list.length - 1, Math.floor(n * list.length))];
+const pick = <T>(list: readonly T[], n: number): T => list[Math.floor(n * list.length)];
 
-/** What tells a face from another at a glance: two seeds with the same key look alike at 24 px without colour. */
-export function faceKey(seed: string): string {
-  const f = botFace(seed, 64);
-  return `${f.build}/${f.eyeKind}/${f.top}/${f.mouthKind}`;
+export const isShape = (name: BuildKind): name is ShapeKind => Object.hasOwn(SHAPES, name);
+const isBuild = (name: string): name is BuildKind => Object.hasOwn(DESIGNS, name);
+
+/** A saved silhouette carries its name so adding a new one won't move a person's choice.
+ * The owner/handle default can draw any build. Earlier picks keep the original twelve. */
+function traits(seed: string, next: () => number): Traits {
+  const eyes = next();
+  const head = next();
+  const mark = next();
+  const mouth = next();
+  const named = /^bot:shape_([a-z]+)_[a-z0-9]+$/i.exec(seed)?.[1].toLowerCase();
+  const chosen = named && isBuild(named) ? named : undefined;
+  let build = chosen ?? pick(seed.includes("/") ? BUILDS : CLASSICS, head);
+  if (isShape(build)) {
+    const shape: Shape = SHAPES[build];
+    return { build, eyeKind: pick(shape.eyes, eyes), top: "none", mouthKind: shape.mouths ? pick(shape.mouths, mouth) : "none" };
+  }
+  // A named build determines which eyes fit. For older seeds the eyes chose the build.
+  let eyeKind = pick(EYE_KINDS, eyes);
+  if (chosen === "lens") eyeKind = pick(SINGLES, eyes);
+  if (chosen === "goggles" || chosen === "split") eyeKind = pick(PAIRS, eyes);
+  if (!chosen) {
+    const single = SINGLES.includes(eyeKind);
+    if (single && (build === "goggles" || build === "split")) build = "lens";
+    if (build === "lens" && !single) build = "goggles";
+  }
+  let top = pick(TOPS, mark);
+  let mouthKind = pick(MOUTHS, mouth);
+  // Leave the large shapes room. A split face has just the two contrasting eyes.
+  if (build === "split" || build === "screen" || build === "lens" || build === "hood") top = "none";
+  if (top === "ears" && build !== "bare" && build !== "soft") top = "none";
+  if (build === "split" || build === "hood") mouthKind = "none";
+  return { build, eyeKind, top, mouthKind };
+}
+
+const faceRandom = (seed: string) => random(`face:${seed.toLowerCase()}`);
+
+export const faceTraits = (seed: string) => traits(seed, faceRandom(seed));
+
+/** Identity at 24px, independent of colour, motion and the size of the picture. */
+export function faceKey(face: string | Traits): string {
+  const { build, eyeKind, top, mouthKind } = typeof face === "string" ? faceTraits(face) : face;
+  return `${build}/${eyeKind}/${top}/${mouthKind}`;
 }
 
 /**
- * `seed`'s face for a picture `size` px wide. Under 28 px the eyes are a little larger and the marks
- * heavier; the mouth and the top from 20 px; brows from 36; cheeks from 40. The build shows at every
- * size: it's what still tells two heads apart at 16.
+ * One seed per build. Mix two silhouettes for each classic, preferring builds the picker
+ * hasn't shown yet, then ones the team hasn't taken. The profile supplies its own first face.
  */
-export function botFace(seed: string, size: number, expression: Expression = "rest"): BotFace {
-  const next = random(`face:${seed.toLowerCase()}`);
-  const eyeKind = pick(EYE_KINDS, next());
-  const build = pick(BUILDS, next());
-  const top = pick(TOPS, next());
-  const mouthKind = pick(MOUTHS, next());
-  const gap = 0.26 + next() * 0.14;
-  const eyeY = 0.44 + next() * 0.05;
-  const browKind = pick(BROWS, next());
-  const cheeks = next() < 0.3;
-  const blink = next() * 5.6;
-  const mouthY = 0.69 + next() * 0.03;
+export function faceSeeds(taken: readonly string[], selected?: string, recent: readonly string[] = []): string[] {
+  const team = taken.map(faceTraits);
+  const shown = recent.map(faceTraits);
+  const seen = new Set([...team, ...shown].map(faceKey));
+  const visited = new Set(shown.map((f) => f.build));
+  const familiar = new Set(team.map((f) => f.build));
+  const current = selected ? faceTraits(selected) : null;
+  const eyes = new Set(current ? [current.eyeKind] : []);
+  const remaining = BUILDS.filter((b) => b !== current?.build);
+  const prefer = (list: BuildKind[], test: (b: BuildKind) => boolean) => {
+    const matches = list.filter(test);
+    return matches.length ? matches : list;
+  };
+  const out: string[] = [];
+  let suffix = Math.floor(Math.random() * 36 ** 8);
+  while (remaining.length) {
+    const unseen = prefer(remaining, (b) => !visited.has(b));
+    const fresh = prefer(unseen, (b) => !familiar.has(b));
+    const mixed = prefer(fresh, (b) => isShape(b) === (out.length % 3 !== 2));
+    const build = mixed[Math.floor(Math.random() * mixed.length)];
+    remaining.splice(remaining.indexOf(build), 1);
+
+    // Vary the expression without changing the silhouette. Even if every expression is
+    // taken, that build must still be available in the full picker.
+    const sample = () => {
+      const seed = `shape_${build}_${(suffix++).toString(36)}`;
+      return { seed, face: faceTraits(`bot:${seed}`) };
+    };
+    let choice = sample();
+    for (let i = 0; i < 24; i++) {
+      if (!seen.has(faceKey(choice.face)) && !eyes.has(choice.face.eyeKind)) break;
+      const next = sample();
+      if (!seen.has(faceKey(next.face))) choice = next;
+    }
+    eyes.add(choice.face.eyeKind);
+    out.push(choice.seed);
+  }
+  return out;
+}
+
+/** Give narrow masks room for the eyes to look around even on a small, moving head. */
+export function botFace(seed: string, size: number): BotFace {
+  const next = faceRandom(seed);
+  const identity = traits(seed, next);
+  const { build, eyeKind, top, mouthKind } = identity;
+  const gap = 0.27 + next() * 0.1;
+  const design = DESIGNS[build];
+  const { eyeY = 0.47, mouthY = eyeKind === "cyclops" ? 0.73 : 0.7 } = design;
   const mouthW = 0.85 + next() * 0.3;
-
   const small = size < 28;
-  // Heavier strokes as the picture shrinks, so a 1 px line is still there at 24.
-  const heavy = size < 32 ? 1.5 : size < 56 ? 1.25 : 1;
-  const grow = small ? 1.18 : 1;
-  const single = eyeKind === "visor" || eyeKind === "cyclops";
-  let [w, h, r] = eyeKind === "visor" ? [Math.max(0.5, gap + 0.22), 0.115, 0.0575] : eyeKind === "cyclops" ? [0.24, 0.24, 0.12] : EYES[eyeKind];
-  w *= single ? (small ? 1.06 : 1) : grow;
-  h *= grow;
-  r *= grow;
-  if (expression === "low") {
-    h = Math.max(0.05, h * 0.42);
-    r = Math.min(r, h / 2);
-  } else if (expression === "shut") {
-    w = Math.max(w, 0.15) * 1.04;
-    h = small ? 0.06 : 0.04;
-    r = h / 2;
-  }
-  const half = single ? 0 : Math.max(gap, small ? 0.34 : 0) / 2;
-  const eye = (cx: number): FaceRect => ({ x: cx - w / 2, y: eyeY - h / 2, w, h, r });
-  const eyes = single ? [eye(0.5)] : [eye(0.5 - half), eye(0.5 + half)];
+  const heavy = size < 32 ? 1.4 : size < 56 ? 1.2 : 1;
+  const single = eyeKind === "visor" || eyeKind === "cyclops" || eyeKind === "slash";
+  const scale = top === "ears" ? 0.85 : design.eyeScale ?? 1;
+  // Only pairs need enlarging at small sizes. A single eye needs the gap to the mouth
+  // when looking down, and a full-width visor needs room to turn inside the screen.
+  const grow = (small && !single ? 1.13 : 1) * scale;
+  const [width, height, radius, rotation] = EYES[eyeKind];
+  const visor = eyeKind === "visor";
+  const w = (visor && build === "lens" ? 0.29 : visor && design.body ? 0.4 : width) * grow;
+  const h = height * grow;
+  const r = radius * grow;
+  const half = (top === "ears" ? 0.28 : design.eyeGap ?? Math.max(gap, small ? 0.32 : 0)) / 2;
   const at = single ? [0.5] : [0.5 - half, 0.5 + half];
+  const lidH = eyeKind === "sleepy" ? 0.034 * Math.min(heavy, 1.3) : 0;
+  const lidSpace = lidH ? lidH + 0.024 : 0;
+  const angle = build === "lens" && eyeKind === "visor" ? -36 : build === "wings" && eyeKind === "tall" ? 16 : rotation;
+  const eyes = at.map((cx) => {
+    const x = cx - w / 2;
+    // Centre the eye and its lid together, including on the narrowest bands.
+    const y = eyeY + (lidSpace - h) / 2;
+    const lid = lidH ? { x, y: y - lidSpace, w, h: lidH, r: lidH / 2 } : undefined;
+    return { x, y, w, h, r, lid, angle };
+  });
 
-  const brows: FaceRect[] = [];
-  if (eyeKind === "sleepy" && expression === "rest") {
-    // The lids: flat, just over the eyes, at every size (they're what makes it sleepy).
-    const lh = 0.034 * Math.min(heavy, 1.3);
-    for (const cx of at) brows.push({ x: cx - (w * 1.12) / 2, y: eyeY - h / 2 - lh - 0.018, w: w * 1.12, h: lh, r: lh / 2 });
-  } else if (size >= 36 && browKind !== "none" && expression === "rest") {
-    const by = eyeY - h / 2 - (browKind === "high" ? 0.1 : 0.065);
-    const bw = single ? Math.min(0.34, w * 0.9) : Math.min(0.16, Math.max(0.1, w * 0.95));
-    at.forEach((cx, i) => brows.push({ x: cx - bw / 2, y: by - 0.016, w: bw, h: 0.032, r: 0.016, rot: browKind === "tilt" && !single ? (i === 0 ? -9 : 9) : 0 }));
-  }
-
-  let plate: BotFace["plate"] = null;
-  if (build === "screen") {
-    const pw = Math.min(0.72, (single ? w : 2 * half + w) + 0.2);
-    plate = { rect: { x: 0.5 - pw / 2, y: eyeY - 0.15, w: pw, h: 0.3, r: 0.08 }, opacity: 0.2, on: "features" };
-  } else if (build === "band") plate = { rect: { x: 0, y: eyeY - 0.11, w: 1, h: 0.22, r: 0 }, opacity: 0.2, on: "shell" };
-  else if (build === "cap") plate = { rect: { x: 0, y: -0.1, w: 1, h: 0.4, r: 0 }, opacity: 0.3, on: "shell" };
-  else if (build === "jaw") plate = { rect: { x: 0, y: 0.6, w: 1, h: 0.5, r: 0 }, opacity: 0.2, on: "shell" };
-
-  const dots: FaceDot[] = [];
+  const dots: BotFace["dots"] = [];
   const bars: FaceRect[] = [];
   let mouth: FaceRect | null = null;
   let smile: BotFace["smile"] = null;
@@ -166,7 +303,7 @@ export function botFace(seed: string, size: number, expression: Expression = "re
     if (mouthKind === "line") {
       const mw = 0.2 * mouthW;
       mouth = { x: 0.5 - mw / 2, y: y - 0.02 * m, w: mw, h: 0.04 * m, r: 0.02 * m };
-    } else if (mouthKind === "o") mouth = { x: 0.5 - 0.05 * m, y: y - 0.05 * m, w: 0.1 * m, h: 0.1 * m, r: 0.05 * m };
+    } else if (mouthKind === "o") mouth = { x: 0.5 - 0.04 * m, y: y - 0.04 * m, w: 0.08 * m, h: 0.08 * m, r: 0.04 * m };
     else if (mouthKind === "smile") {
       const sw = 0.11 * mouthW;
       smile = { d: `M ${0.5 - sw} ${y - 0.03} Q 0.5 ${y + 0.07} ${0.5 + sw} ${y - 0.03}`, w: 0.036 * m, y: y + 0.01 };
@@ -174,23 +311,10 @@ export function botFace(seed: string, size: number, expression: Expression = "re
       const n = size < 32 ? 3 : 4;
       const bw = 0.04 * Math.min(m, 1.3);
       const step = size < 32 ? 0.085 : 0.066;
-      for (let i = 0; i < n; i++) bars.push({ x: 0.5 + (i - (n - 1) / 2) * step - bw / 2, y: y - 0.055, w: bw, h: 0.11, r: bw / 2 });
-    } else if (mouthKind === "dots") for (const dx of [-0.085, 0, 0.085]) dots.push({ x: 0.5 + dx, y, r: 0.024 * m, opacity: 1, part: "mouth" });
+      for (let i = 0; i < n; i++) bars.push({ x: 0.5 + (i - (n - 1) / 2) * step - bw / 2, y: y - 0.045, w: bw, h: 0.09, r: bw / 2 });
+    } else if (mouthKind === "dots") for (const dx of [-0.085, 0, 0.085]) dots.push({ x: 0.5 + dx, y, r: 0.024 * m });
   }
 
-  const marks: FaceRect[] = [];
-  let notch: string | null = null;
-  if (size >= 20) {
-    const t = Math.min(heavy, 1.3);
-    if (top === "antenna") {
-      marks.push({ x: 0.5 - 0.018 * t, y: 0.13, w: 0.036 * t, h: 0.13, r: 0.018 * t });
-      dots.push({ x: 0.5, y: 0.125, r: 0.05 * t, opacity: 1, part: "top" });
-    } else if (top === "notch") notch = "M 0.43 0.07 L 0.57 0.07 L 0.5 0.19 Z";
-    else if (top === "seam") marks.push({ x: 0.5 - 0.02 * t, y: 0.06, w: 0.04 * t, h: 0.17, r: 0.02 * t });
-    else if (top === "bar") marks.push({ x: 0.37, y: 0.22, w: 0.26, h: 0.045 * t, r: 0.0225 * t });
-    else if (top === "ears") for (const x of [0.085, 0.915 - 0.06 * t]) marks.push({ x, y: eyeY - 0.09, w: 0.06 * t, h: 0.18, r: 0.03 * t });
-  }
-  if (size >= 40 && cheeks) for (const dx of [-0.28, 0.28]) dots.push({ x: 0.5 + dx, y: mouthY - 0.07, r: 0.04, opacity: 0.18, part: "cheek" });
-
-  return { eyeKind, build, top, mouthKind, eyes, brows, plate, mouth, bars, smile, dots, marks, notch, blink };
+  const mark = size >= 20 && top !== "none" ? MARKS[top] : undefined;
+  return { ...identity, design, eyes, mouth, bars, smile, dots, mark };
 }

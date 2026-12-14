@@ -1,5 +1,5 @@
 import { FileArchive, FileDown, History, ListTree, Search } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { codeApi, type ChangesetSummary, type PathOwners } from "@/lib/code-api";
 import { firstLine, shortId } from "@/lib/code-names";
@@ -27,7 +27,7 @@ const Dot = () => <span aria-hidden>·</span>;
  * Who owns the file, by CODEOWNERS on the default branch (GitHub's "Owned by"): read after the page
  * shows, nothing when no rule owns it or there's no CODEOWNERS.
  */
-function Owners({ repo, path }: { repo: string; path: string }) {
+function Owners({ repo, path, off }: { repo: string; path: string; off: string | null }) {
   const [owners, setOwners] = useState<PathOwners | null>(null);
   useEffect(() => {
     let live = true;
@@ -41,14 +41,37 @@ function Owners({ repo, path }: { repo: string; path: string }) {
     };
   }, [repo, path]);
   if (!owners?.owners.length || !owners.rule) return null;
+  const owner = repo.split("/")[0];
   return (
     <>
       <Dot />
-      <span className="truncate font-sans" title={`${owners.file}, line ${owners.rule.line}: ${owners.rule.pattern} (on the default branch)`}>
-        Owned by {owners.owners.join(", ")}
+      <span className="truncate font-sans" title={`${owners.file}, line ${owners.rule.line}: ${owners.rule.pattern}`}>
+        Owned by{" "}
+        {owners.owners.map((o, i) => (
+          <Fragment key={o}>
+            {i > 0 && ", "}
+            {ownerLink(owner, o) ? (
+              <Link href={ownerLink(owner, o)!} className="hover:text-fg hover:underline">
+                {o}
+              </Link>
+            ) : (
+              o
+            )}
+          </Fragment>
+        ))}
+        {/* CODEOWNERS is read from the default branch's head: said in words off it. */}
+        {off && ` (on ${off})`}
       </span>
     </>
   );
+}
+
+/** Where an owner as CODEOWNERS names it lives: `@name`, `@org/team` (the org's page), a bot (`agent:x`); an email has none. */
+function ownerLink(repoOwner: string, o: string): string | null {
+  const bot = /^agent:([\w.-]+)$/.exec(o);
+  if (bot) return `/${encodeURIComponent(repoOwner)}/@${encodeURIComponent(bot[1])}`;
+  const at = /^@([\w.-]+)(?:\/[\w.-]+)?$/.exec(o);
+  return at ? `/${encodeURIComponent(at[1])}` : null;
 }
 
 /** What a text file is, in a line: the language in its own colour, how long and how big. */
@@ -88,6 +111,7 @@ export function FileView({
   rev,
   path,
   open = false,
+  defaultBranch = null,
   data: { changeset, last, now, size, view },
 }: {
   repo: string;
@@ -95,6 +119,8 @@ export function FileView({
   path: string;
   /** The repo is public: its raw file and download are plain links (`DownloadLink`). */
   open?: boolean;
+  /** The repo's default branch: what CODEOWNERS is read at. */
+  defaultBranch?: string | null;
   data: FileData;
 }) {
   const permalink = changeset ? blobHref(repo, changeset, path) : null;
@@ -179,7 +205,7 @@ export function FileView({
           <ViewToggle preview />
           <div className={INFO}>
             {facts}
-            <Owners repo={repo} path={path} />
+            <Owners repo={repo} path={path} off={defaultBranch && rev !== defaultBranch ? defaultBranch : null} />
           </div>
           {menu}
           {rawLink}
@@ -207,7 +233,7 @@ export function FileView({
       info={
         <span className="flex items-center gap-x-2 overflow-hidden whitespace-nowrap">
           {facts}
-          <Owners repo={repo} path={path} />
+          <Owners repo={repo} path={path} off={defaultBranch && rev !== defaultBranch ? defaultBranch : null} />
         </span>
       }
       blame={{ repo, rev: changeset ?? rev, path }}
