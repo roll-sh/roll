@@ -2188,6 +2188,12 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   summary are their own small modules (`queue-blockers.ts`, `queue-live.ts`): a repo page loaded the
   whole queue module (9.7 KB) for them. Repo page: 587 of 590 KiB.
 
+## A diff's file shows all its lines (#2742)
+
+- "Show all lines" beside a file in a diff (not a deleted or binary one) reads the file at the
+  diff's revision and fills every gap between hunks with its unchanged lines, numbered on both sides
+  by the offset the hunks leave (`expandAll` in `lib/diff.ts`); threads keep their lines.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2200,7 +2206,9 @@ Ranked by what a person notices first. The top item is in progress.
    GitLab), most often hit first:
    - A changeset's message's `#123` and URLs aren't links; blame and history reach the change only
      through the changeset's page.
-   - A diff's hunks can't be expanded for more context, and whitespace can't be hidden.
+   - A diff's whitespace can't be hidden (`lib/diff.ts` has `diffLines`: the old and new texts
+     compared with whitespace folded would do it in the browser); a hunk expands all at once, not
+     twenty lines at a time.
    - README code blocks aren't highlighted or copyable; `> [!NOTE]` alerts and `:emoji:` print as
      written; a README only in `.github/` or `docs/` isn't found.
    - No editing from the browser (edit, new file, upload, delete).

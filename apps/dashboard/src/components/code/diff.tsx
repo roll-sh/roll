@@ -1,8 +1,8 @@
-import { Check, ChevronDown, ChevronRight, Copy, FileText, MessageSquare, Search } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Copy, FileText, MessageSquare, Search, UnfoldVertical } from "lucide-react";
 import { Fragment, memo, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { markViewed, readViewed, viewedState, writeViewed, type Viewed, type ViewedMap } from "@/lib/diff-viewed";
-import type { FileDiff, Thread, ThreadSide } from "@/lib/code-api";
-import { parsePatch, splitRows, type Line, type Side } from "@/lib/diff";
+import { codeApi, type FileDiff, type Thread, type ThreadSide } from "@/lib/code-api";
+import { expandAll, parsePatch, splitRows, type Line, type Side } from "@/lib/diff";
 import {
   draftsOnRow,
   endsSelection,
@@ -438,7 +438,20 @@ export function FileDiffView({
 }) {
   const threads = useMemo(() => (review ? threadsForFile(file, review.threads) : []), [file, review]);
   const [open, setOpen] = useState(() => !file.patch || patchRows(file.patch) <= COLLAPSE_LINES || threads.length > 0);
-  const lines = useMemo(() => (open && file.patch ? parsePatch(file.patch) : []), [open, file.patch]);
+  // "Show all lines": the new file's text, read once asked for (not a deleted file's).
+  const [whole, setWhole] = useState<string | null>(null);
+  const [expanding, setExpanding] = useState(false);
+  const expand =
+    at && file.patch && file.change !== "deleted" && !file.binary && whole === null
+      ? () => {
+          setExpanding(true);
+          codeApi.blob(at.repo, at.rev, file.path).then(
+            (b) => b && setWhole(new TextDecoder().decode(b.bytes)),
+            () => {},
+          ).finally(() => setExpanding(false));
+        }
+      : undefined;
+  const lines = useMemo(() => (open && file.patch ? (whole !== null ? expandAll(parsePatch(file.patch), whole) : parsePatch(file.patch)) : []), [open, file.patch, whole]);
   const placement = useMemo(() => (review ? placeUnified(lines, threads) : null), [lines, threads, review]);
   const [showOutdated, setShowOutdated] = useState(false);
   const focusedHere = focused != null && threads.some((t) => t.id === focused);
@@ -493,7 +506,7 @@ export function FileDiffView({
             <span className="text-ok">+{file.additions}</span> <span className="text-danger">−{file.deletions}</span>
           </span>
         </button>
-        <FileActions file={file} at={at} />
+        <FileActions file={file} at={at} onExpand={expand} expanding={expanding} />
         {onViewed && (
           <label className="mr-3 flex shrink-0 cursor-pointer items-center gap-1.5 text-[11.5px] text-muted hover:text-fg">
             {viewed === "changed" && <span className="text-accent">changed since you viewed</span>}
@@ -545,11 +558,16 @@ export function FileDiffView({
 }
 
 /** A file's header actions: the file at the diff's revision (not for a deleted one) and copying its path. */
-function FileActions({ file, at }: { file: FileDiff; at?: DiffAt }) {
+function FileActions({ file, at, onExpand, expanding = false }: { file: FileDiff; at?: DiffAt; onExpand?: () => void; expanding?: boolean }) {
   const { copied, copy } = useCopy();
-  const btn = "grid size-6 shrink-0 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg";
+  const btn = "grid size-6 shrink-0 place-items-center rounded-md text-subtle hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40";
   return (
     <span className="mr-2 flex items-center">
+      {onExpand && (
+        <button type="button" onClick={onExpand} disabled={expanding} aria-label={`Show all lines of ${file.path}`} title="Show all lines" className={btn}>
+          <UnfoldVertical className="size-3.5" strokeWidth={1.5} />
+        </button>
+      )}
       {at && file.change !== "deleted" && (
         <Link href={blobHref(at.repo, at.rev, file.path)} aria-label={`View ${file.path} at this revision`} title="View the file" className={btn}>
           <FileText className="size-3.5" strokeWidth={1.5} />
