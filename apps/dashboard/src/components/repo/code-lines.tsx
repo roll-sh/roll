@@ -17,6 +17,50 @@ import { SymbolPanel, wordAt } from "./symbol-panel";
 
 type Range = [number, number] | null;
 
+/** A line's names as the index reads them (ASCII, 3 characters or more), each once, at most 12. */
+export function lineNames(line: string): string[] {
+  const seen = new Set<string>();
+  for (const m of line.matchAll(/[A-Za-z_$][\w$]*/g)) if (m[0].length >= 3 && seen.size < 12) seen.add(m[0]);
+  return [...seen];
+}
+
+/** `r` on a line number with several names: one to look up, chosen with the arrows and Enter. */
+function NamePicker({ names, at, onPick, onClose }: { names: string[]; at: { x: number; y: number }; onPick: (name: string) => void; onClose: () => void }) {
+  const list = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const before = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    list.current?.querySelector<HTMLElement>("button")?.focus();
+    return () => {
+      if (before?.isConnected) before.focus({ preventScroll: true });
+    };
+  }, []);
+  return (
+    <div
+      ref={list}
+      role="menu"
+      aria-label="Look up a name on this line"
+      onKeyDown={(e) => {
+        const items = [...(list.current?.querySelectorAll<HTMLElement>("button") ?? [])];
+        const i = items.indexOf(document.activeElement as HTMLElement);
+        if (e.key === "Escape") onClose();
+        else if (e.key === "ArrowDown" || e.key === "ArrowUp") items[(i + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus();
+        else return;
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+      onBlur={(e) => !list.current?.contains(e.relatedTarget as Node) && onClose()}
+      className="pop pop-in fixed z-40 flex max-h-[50vh] max-w-[calc(100vw-16px)] flex-col overflow-y-auto rounded-lg py-1 text-[12.5px] motion-reduce:animate-none"
+      style={{ left: Math.max(8, at.x + 8), top: at.y }}
+    >
+      {names.map((n) => (
+        <button key={n} type="button" role="menuitem" onClick={() => onPick(n)} className="px-3 py-1 text-left font-mono text-[12px] outline-none hover:bg-fg/[0.06] focus-visible:bg-fg/[0.06]">
+          {n}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 /** The name selected in `box`'s code, and where it is on screen; null for anything else. */
 function selectedName(box: HTMLElement | null): { name: string; x: number; y: number } | null {
   const sel = typeof window.getSelection === "function" ? window.getSelection() : null;
@@ -128,6 +172,7 @@ export function CodeLines({
   const { copied, copy } = useCopy();
   const [jumping, setJumping] = useState(false);
   const [lookup, setLookup] = useState<{ name: string; x: number; y: number } | null>(null);
+  const [picking, setPicking] = useState<{ names: string[]; x: number; y: number } | null>(null);
   const closeLookup = useCallback(() => setLookup(null), []);
   /** Where the keyboard was before `l`: it goes back there if nothing was asked for. */
   const before = useRef<HTMLElement | null>(null);
@@ -235,6 +280,17 @@ export function CodeLines({
     const cell = e.target instanceof Element ? e.target.closest<HTMLElement>("td[data-n]") : null;
     if (!cell || e.metaKey || e.ctrlKey || e.altKey) return;
     const n = Number(cell.dataset.n);
+    if (e.key === "r" && symbols && !e.shiftKey) {
+      // From a focused line number: the line's names to choose from (one opens at once).
+      const names = lineNames(plain[n - 1] ?? "");
+      if (!names.length) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const r = cell.getBoundingClientRect();
+      if (names.length === 1) setLookup({ name: names[0], x: r.right, y: r.top });
+      else setPicking({ names, x: r.right, y: r.top });
+      return;
+    }
     const step: Record<string, number> = { ArrowDown: 1, ArrowUp: -1, PageDown: 20, PageUp: -20, Home: -Infinity, End: Infinity };
     if (!(e.key in step)) return;
     e.preventDefault();
@@ -421,6 +477,17 @@ export function CodeLines({
         >
           Where it&apos;s used
         </button>
+      )}
+      {picking && (
+        <NamePicker
+          names={picking.names}
+          at={picking}
+          onPick={(name) => {
+            setPicking(null);
+            setLookup({ name, x: picking.x, y: picking.y });
+          }}
+          onClose={() => setPicking(null)}
+        />
       )}
       {lookup && symbols && <SymbolPanel repo={symbols} name={lookup.name} at={{ x: lookup.x, y: lookup.y }} onClose={closeLookup} />}
       {range && (
