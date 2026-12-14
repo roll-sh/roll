@@ -132,6 +132,25 @@ describe("DiffViewer: Show all lines", () => {
   });
 });
 
+describe("DiffViewer: a gap's lines, twenty at a time", () => {
+  it("reads the file once, shows twenty lines from either end, then the few left", async () => {
+    const text = Array.from({ length: 60 }, (_, i) => `n${i + 1}`).join("\n") + "\n";
+    const blob = vi.spyOn(codeApi, "blob").mockResolvedValue({ bytes: new TextEncoder().encode(text), changeset: "cs_head" });
+    render(<DiffViewer files={[fileDiff({ patch: "@@ -27,7 +27,7 @@\n n27\n n28\n n29\n-o30\n+n30\n n31\n n32\n n33" })]} at={{ repo: "acme/web", rev: "cs_head" }} />);
+    await userEvent.click(screen.getByRole("button", { name: /^Show 20 more lines above the change below/ }));
+    expect(await screen.findByText("n7")).toBeInTheDocument();
+    expect(screen.queryByText("n6")).toBeNull();
+    // Below the last change: known once the file's read.
+    await userEvent.click(screen.getByRole("button", { name: /^Show 20 more lines below the change above/ }));
+    expect(screen.getByText("n53")).toBeInTheDocument();
+    expect(screen.queryByText("n54")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: /^Show 6 hidden lines/ }));
+    expect(screen.getByText("n1")).toBeInTheDocument();
+    expect(blob).toHaveBeenCalledTimes(1);
+    blob.mockRestore();
+  });
+});
+
 describe("DiffViewer: Viewed", () => {
   it("folds a file marked Viewed, counts it, and remembers it for the pull request", async () => {
     localStorage.clear();

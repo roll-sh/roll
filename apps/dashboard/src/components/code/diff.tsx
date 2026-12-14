@@ -1,8 +1,8 @@
-import { Check, ChevronDown, ChevronRight, Copy, FileText, FoldVertical, MessageSquare, Search, UnfoldVertical } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, ChevronsUpDown, ChevronUp, Copy, FileText, FoldVertical, MessageSquare, Search, UnfoldVertical } from "lucide-react";
 import { Fragment, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { markViewed, readViewed, viewedState, writeViewed, type Viewed, type ViewedMap } from "@/lib/diff-viewed";
 import { codeApi, type FileDiff, type Thread, type ThreadSide } from "@/lib/code-api";
-import { fileLines, splitRows, type Line, type Side } from "@/lib/diff";
+import { fileLines, splitRows, type Expansion, type Gap, type Line, type Side } from "@/lib/diff";
 import {
   draftsOnRow,
   endsSelection,
@@ -93,6 +93,33 @@ interface FileCtx {
   lines: Line[];
   review?: DiffReview;
   focused: string | null;
+  /** Show more of a gap's unchanged lines (a file whose text can be read). */
+  onGap?: (gap: Gap, step: GapStep) => void;
+}
+
+type GapStep = "up" | "down" | "all";
+/** How many lines a step shows (GitHub's). */
+const GAP_STEP = 20;
+
+/**
+ * A hunk row's buttons for the unchanged lines above it: twenty more from the change above (down),
+ * twenty more up from the change below (up), or all of them when that's twenty or fewer.
+ */
+function GapButtons({ gap, onGap, path }: { gap: Gap; onGap: (gap: Gap, step: GapStep) => void; path: string }) {
+  if (gap.hidden <= 0) return null;
+  const btn = "grid h-5 w-6 place-items-center rounded text-subtle hover:bg-fg/[0.08] hover:text-accent";
+  const steps: GapStep[] = gap.hidden <= GAP_STEP ? ["all"] : gap.at === "start" ? ["up"] : gap.at === "end" ? ["down"] : ["down", "up"];
+  const label = (s: GapStep) =>
+    s === "all" ? `Show ${gap.hidden} hidden line${gap.hidden === 1 ? "" : "s"}` : `Show ${GAP_STEP} more lines ${s === "down" ? "below the change above" : "above the change below"}`;
+  return (
+    <span className="inline-flex items-center gap-0.5 align-middle">
+      {steps.map((s) => (
+        <button key={s} type="button" onClick={() => onGap(gap, s)} aria-label={`${label(s)} in ${path}`} title={label(s)} className={btn}>
+          {s === "all" ? <ChevronsUpDown className="size-3.5" strokeWidth={1.5} /> : s === "down" ? <ChevronDown className="size-3.5" strokeWidth={1.5} /> : <ChevronUp className="size-3.5" strokeWidth={1.5} />}
+        </button>
+      ))}
+    </span>
+  );
 }
 
 /** A line number; on the dashboard it selects the line (shift-click for a range). */
@@ -200,8 +227,16 @@ const UnifiedBlock = memo(function UnifiedBlock({ ctx, start, end, live, seen, h
         return (
           <Fragment key={i}>
             <tr className={isSel ? selected : rowCls[l.kind]}>
-              <NumCell n={l.kind === "hunk" || l.kind === "note" ? null : l.old} side="old" ctx={ctx} />
-              <NumCell n={l.kind === "hunk" || l.kind === "note" ? null : l.new} side="new" ctx={ctx} />
+              {l.gap && ctx.onGap && l.gap.hidden > 0 ? (
+                <td colSpan={2} className="border-r border-line px-1 text-right select-none">
+                  <GapButtons gap={l.gap} onGap={ctx.onGap} path={ctx.file.path} />
+                </td>
+              ) : (
+                <>
+                  <NumCell n={l.kind === "hunk" || l.kind === "note" ? null : l.old} side="old" ctx={ctx} />
+                  <NumCell n={l.kind === "hunk" || l.kind === "note" ? null : l.new} side="new" ctx={ctx} />
+                </>
+              )}
               <td className={`w-4 select-none pl-2 ${signCls(l.kind)}`}>{sign[l.kind]}</td>
               <td className="pr-4 pl-1 whitespace-pre" data-l={`${ctx.index}:${i}`}>
                 <Code l={l} />
@@ -294,6 +329,11 @@ const SplitBlock = memo(function SplitBlock({
     if (l.kind === "hunk" || l.kind === "note") {
       return side === "old" ? (
         <td colSpan={4} className={`px-3 ${rowCls[l.kind]}`}>
+          {l.gap && ctx.onGap && l.gap.hidden > 0 && (
+            <span className="mr-2 select-none">
+              <GapButtons gap={l.gap} onGap={ctx.onGap} path={ctx.file.path} />
+            </span>
+          )}
           {l.text}
         </td>
       ) : null;
@@ -422,17 +462,17 @@ export function FileDiffView({
   onViewed,
   at,
   quiet = false,
-  whole = null,
-  onWhole,
+  expansion = null,
+  onExpansion,
 }: {
   file: FileDiff;
   /** The file at its revision, from the header (and copying its path). */
   at?: DiffAt;
   /** Whitespace hidden: lines that differ only in it read as unchanged. */
   quiet?: boolean;
-  /** "Show all lines": the new file's text, held by the viewer (find reads the same lines). */
-  whole?: string | null;
-  onWhole?: (text: string | null) => void;
+  /** The file's text read to show its unchanged lines, and how many, held by the viewer (find reads the same lines). */
+  expansion?: Expansion | null;
+  onExpansion?: (e: Expansion | null) => void;
   mode?: DiffMode;
   review?: DiffReview;
   focused?: string | null;
@@ -446,14 +486,14 @@ export function FileDiffView({
 }) {
   const threads = useMemo(() => (review ? threadsForFile(file, review.threads) : []), [file, review]);
   const [open, setOpen] = useState(() => !file.patch || patchRows(file.patch) <= COLLAPSE_LINES || threads.length > 0);
-  // "Show all lines": the new file's text, read when asked for. Not an added or deleted file's (it
-  // shows every line already), nor a submodule's (no lines).
+  // Unchanged lines shown (all, or a gap's twenty at a time): the new file's text, read when first
+  // asked for. Not an added or deleted file's (it shows every line already), nor a submodule's.
   const [expanding, setExpanding] = useState(false);
   const [unread, setUnread] = useState(false);
-  const expandable = !!(at && onWhole && file.patch && file.change !== "deleted" && file.change !== "added" && !file.binary && file.mode !== "160000");
-  const toggleWhole = () => {
-    if (!at || !onWhole || expanding) return;
-    if (whole !== null) return onWhole(null);
+  const expandable = !!(at && onExpansion && file.patch && file.change !== "deleted" && file.change !== "added" && !file.binary && file.mode !== "160000");
+  const withText = (then: (text: string) => void) => {
+    if (!at || expanding) return;
+    if (expansion) return then(expansion.text);
     setExpanding(true);
     setUnread(false);
     codeApi
@@ -461,14 +501,29 @@ export function FileDiffView({
       .then(
         (b) => {
           if (!b) return setUnread(true);
-          onWhole(new TextDecoder().decode(b.bytes));
+          then(new TextDecoder().decode(b.bytes));
           setOpen(true);
         },
         () => setUnread(true),
       )
       .finally(() => setExpanding(false));
   };
-  const lines = useMemo(() => (open && file.patch ? fileLines(file.patch, whole, quiet) : []), [open, file.patch, whole, quiet]);
+  const toggleAll = () => {
+    if (expansion?.reveal === "all") onExpansion?.(null);
+    else withText((text) => onExpansion?.({ text, reveal: "all" }));
+  };
+  const step = (gap: Gap, s: GapStep) =>
+    withText((text) => {
+      const reveal = expansion && expansion.reveal !== "all" ? expansion.reveal : {};
+      const was = reveal[gap.index] ?? { top: 0, bottom: 0 };
+      const next = s === "up" ? { ...was, bottom: was.bottom + GAP_STEP } : { ...was, top: was.top + (s === "all" ? gap.hidden : GAP_STEP) };
+      onExpansion?.({ text, reveal: { ...reveal, [gap.index]: next } });
+    });
+  // Stable for the memoized blocks; the latest `step` is read when a button is pressed.
+  const stepRef = useRef(step);
+  stepRef.current = step;
+  const onGap = useCallback((gap: Gap, s: GapStep) => stepRef.current(gap, s), []);
+  const lines = useMemo(() => (open && file.patch ? fileLines(file.patch, expansion, quiet) : []), [open, file.patch, expansion, quiet]);
   const placement = useMemo(() => (review ? placeUnified(lines, threads) : null), [lines, threads, review]);
   const [showOutdated, setShowOutdated] = useState(false);
   const focusedHere = focused != null && threads.some((t) => t.id === focused);
@@ -483,7 +538,7 @@ export function FileDiffView({
     if (viewed === "viewed") setOpen(false);
   }, [viewed]);
 
-  const ctx: FileCtx = useMemo(() => ({ file, index, lines, review, focused }), [file, index, lines, review, focused]);
+  const ctx: FileCtx = useMemo(() => ({ file, index, lines, review, focused, onGap: expandable ? onGap : undefined }), [file, index, lines, review, focused, expandable, onGap]);
   const kind = file.change === "added" ? "A" : file.change === "deleted" ? "D" : file.change === "renamed" ? "R" : "M";
   const unresolved = threads.filter((t) => !t.resolved).length;
   const offDiff = placement?.offDiff ?? [];
@@ -523,7 +578,7 @@ export function FileDiffView({
             <span className="text-ok">+{file.additions}</span> <span className="text-danger">−{file.deletions}</span>
           </span>
         </button>
-        <FileActions file={file} at={at} whole={expandable ? { shown: whole !== null, busy: expanding, unread, toggle: toggleWhole } : undefined} />
+        <FileActions file={file} at={at} whole={expandable ? { shown: expansion?.reveal === "all", busy: expanding, unread, toggle: toggleAll } : undefined} />
         {onViewed && (
           <label className="mr-3 flex shrink-0 cursor-pointer items-center gap-1.5 text-[11.5px] text-muted hover:text-fg">
             {viewed === "changed" && <span className="text-accent">changed since you viewed</span>}
@@ -624,15 +679,15 @@ export function DiffList({
   onViewed,
   at,
   quiet = false,
-  wholes,
-  onWhole,
+  expansions,
+  onExpansion,
 }: {
   files: FileDiff[];
   at?: DiffAt;
   quiet?: boolean;
-  /** Each expanded file's new text, by path. */
-  wholes?: (f: FileDiff) => string | null;
-  onWhole?: (f: FileDiff, text: string | null) => void;
+  /** Each expanded file's text and how far it's expanded. */
+  expansions?: (f: FileDiff) => Expansion | null;
+  onExpansion?: (f: FileDiff, e: Expansion | null) => void;
   mode?: DiffMode;
   review?: DiffReview;
   focused?: string | null;
@@ -657,8 +712,8 @@ export function DiffList({
           onViewed={onViewed && ((on) => onViewed(f, on))}
           at={at}
           quiet={quiet}
-          whole={wholes?.(f) ?? null}
-          onWhole={onWhole && ((text) => onWhole(f, text))}
+          expansion={expansions?.(f) ?? null}
+          onExpansion={onExpansion && ((e) => onExpansion(f, e))}
         />
       ))}
     </div>
@@ -722,23 +777,23 @@ export function DiffViewer({ files, review, viewedScope, at }: { files: FileDiff
     });
   };
 
-  // Files shown whole ("Show all lines"): each new text with the revision and patch it was read for,
-  // so a new revision or patch of the file shows its changes again.
-  const [wholes, setWholes] = useState<Record<string, { rev: string; patch: string; text: string }>>({});
-  const wholeOf = useCallback(
-    (f: FileDiff) => {
-      const w = wholes[f.path];
-      return w && at && w.rev === at.rev && w.patch === f.patch ? w.text : null;
+  // Files' unchanged lines shown: each file's text with the revision and patch it was read for, so a
+  // new revision or patch of the file shows its changes again.
+  const [expansions, setExpansions] = useState<Record<string, Expansion & { rev: string; patch: string }>>({});
+  const rev = at?.rev;
+  const expansionOf = useCallback(
+    (f: FileDiff): Expansion | null => {
+      const x = expansions[f.path];
+      return x && x.rev === rev && x.patch === f.patch ? x : null;
     },
-    [wholes, at],
+    [expansions, rev],
   );
-  const setWhole = (f: FileDiff, text: string | null) => {
-    if (!at) return;
-    const rev = at.rev;
-    setWholes((m) => {
+  const setExpansion = (f: FileDiff, e: Expansion | null) => {
+    if (!rev) return;
+    setExpansions((m) => {
       const next = { ...m };
-      if (text === null || !f.patch) delete next[f.path];
-      else next[f.path] = { rev, patch: f.patch, text };
+      if (e === null || !f.patch) delete next[f.path];
+      else next[f.path] = { ...e, rev, patch: f.patch };
       return next;
     });
   };
@@ -796,7 +851,7 @@ export function DiffViewer({ files, review, viewedScope, at }: { files: FileDiff
   const [current, setCurrent] = useState(0);
   const finding = query != null;
   // The same lines the files show (expanded, whitespace hidden), so a match's index is its row's.
-  const parsed = useMemo(() => (finding ? files.map((f) => (f.patch && !f.binary ? fileLines(f.patch, wholeOf(f), quiet) : [])) : null), [finding, files, wholeOf, quiet]);
+  const parsed = useMemo(() => (finding ? files.map((f) => (f.patch && !f.binary ? fileLines(f.patch, expansionOf(f), quiet) : [])) : null), [finding, files, expansionOf, quiet]);
   const deferred = useDeferredValue(query);
   const matches = useMemo(() => (parsed && deferred ? findInDiff(parsed, deferred) : []), [parsed, deferred]);
   const found = matches.length ? matches[Math.min(current, matches.length - 1)] : null;
@@ -939,7 +994,7 @@ export function DiffViewer({ files, review, viewedScope, at }: { files: FileDiff
       )}
       <div>
         {query && <FindBar query={query} onQuery={setQuery} count={matches.length} current={Math.min(current, matches.length - 1)} onStep={step} onClose={closeFind} input={input} />}
-        <DiffList files={files} mode={mode} review={review} focused={focused} found={found} viewed={viewedScope ? viewed : undefined} onViewed={viewedScope ? markFile : undefined} at={at} quiet={quiet} wholes={wholeOf} onWhole={setWhole} />
+        <DiffList files={files} mode={mode} review={review} focused={focused} found={found} viewed={viewedScope ? viewed : undefined} onViewed={viewedScope ? markFile : undefined} at={at} quiet={quiet} expansions={expansionOf} onExpansion={setExpansion} />
       </div>
       {elsewhere.length > 0 && (
         <div className="space-y-2">
