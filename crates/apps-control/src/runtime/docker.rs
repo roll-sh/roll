@@ -138,8 +138,9 @@ pub struct Docker {
     metadata: Arc<Mutex<MetadataEndpoint>>,
     /// Where every network it makes takes its subnet (`ROLL_APPS_NETWORKS`; [`super::subnets`]).
     networks: super::subnets::NetworkPool,
-    /// `sh.roll.apps.home=<dir>` on every network it makes: this home's, told from another
-    /// rolld's on the same host (and pruned at start when nothing is on them).
+    /// `sh.roll.apps.home=<dir>` on every container, volume and network it makes: this home's,
+    /// told from another rolld's on the same host (its networks pruned at start when nothing is
+    /// on them). BuildKit's builders can't take a label (buildx makes their containers).
     home_label: String,
     /// Where each sandbox's traffic counter writes ([`super::flows`]): `<dir>/<instance>/`.
     /// Kept across restarts, as the helpers are.
@@ -148,7 +149,7 @@ pub struct Docker {
     flows_pulling: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// The label naming the rolld home a network was made by.
+/// The label naming the rolld home a container, volume or network was made by.
 pub const HOME_LABEL: &str = "sh.roll.apps.home";
 
 /// A network `name` on a free `/size` of `pool`, labelled `home_label`, with `args` (labels,
@@ -207,8 +208,12 @@ impl Docker {
             // Only ports this node serves: those come from roll's own link URLs, on ports roll's
             // products listen on. A variable can name any `roll-link-<port>:`; that makes no relay.
             for port in super::links::ports(&spec.vars).into_iter().filter(|p| links.serves(*p)) {
-                ensure_relay(links, net, port).await?;
+                ensure_relay(links, net, port, &self.home_label).await?;
             }
+        }
+        // Its volume made here, labelled, rather than by Docker as it mounts it (unlabelled).
+        if let Some((vol, _)) = &spec.volume {
+            self.ensure_volume(vol, Some(&spec.service)).await?;
         }
         // A closed instance publishes nothing (Docker publishes no port from a network with no
         // route out): it's reached at its address there, and the host at the network's gateway.
@@ -240,7 +245,7 @@ impl Docker {
                 };
                 let ing = ingress.as_ref().map(|(d, u, g)| (d.as_path(), *u, *g));
                 let made = async {
-                    let config = sandbox_config(spec, host_port, &extra, host_gateway.as_deref(), ing);
+                    let config = self.homed(sandbox_config(spec, host_port, &extra, host_gateway.as_deref(), ing));
                     match engine.create(&sandbox, &config).await {
                         // The relay's image isn't here yet: pulled once.
                         Err(e) if ing.is_some() && e.to_string().contains("No such image") => {
@@ -255,11 +260,11 @@ impl Docker {
                 }
                 .await;
                 match made {
-                    Ok(()) => match engine.create(&spec.name, &self.under_runtime(joined(engine_config(spec, None, &[], None)?, &sandbox))).await {
+                    Ok(()) => match engine.create(&spec.name, &self.homed(self.under_runtime(joined(engine_config(spec, None, &[], None)?, &sandbox)))).await {
                         Ok(id) => {
                             self.known.lock().containers.insert(spec.name.clone(), (id, host_port, Some(nanos(spec.cpu))));
                             // Without a waker a stopped instance only wakes through rolld.
-                            if let Err(e) = engine.create(&waker_name(&spec.name), &waker_config(spec, &sandbox)).await {
+                            if let Err(e) = engine.create(&waker_name(&spec.name), &self.homed(waker_config(spec, &sandbox))).await {
                                 tracing::debug!(instance = %spec.name, error = %e, "apps: no waker; private callers can't wake it");
                             }
                             self.create_flows(engine, spec, &sandbox);
@@ -285,7 +290,7 @@ impl Docker {
                     }
                 }
             }
-            match engine.create(&spec.name, &self.under_runtime(engine_config(spec, host_port, &extra, host_gateway.as_deref())?)).await {
+            match engine.create(&spec.name, &self.homed(self.under_runtime(engine_config(spec, host_port, &extra, host_gateway.as_deref())?))).await {
                 Ok(id) => {
                     self.known.lock().containers.insert(spec.name.clone(), (id, host_port, Some(nanos(spec.cpu))));
                     return Ok(());
@@ -305,6 +310,8 @@ impl Docker {
             format!("{LABEL}.env={}", spec.env),
             "--label".into(),
             format!("{LABEL}.deployment={}", spec.deployment),
+            "--label".into(),
+            self.home_label.clone(),
             "--memory".into(),
             format!("{}m", spec.memory_mb),
             "--memory-swap".into(),
@@ -448,7 +455,7 @@ impl Docker {
         };
         // Made and started off the instance's create path: a new instance never waits on its
         // counter. Removed with its instance (`remove`); one made after that has no sandbox to join.
-        let (name, config, instance) = (flows_name(&spec.name), flows_config(spec, sandbox, &dir), spec.name.clone());
+        let (name, config, instance) = (flows_name(&spec.name), self.homed(flows_config(spec, sandbox, &dir)), spec.name.clone());
         let (engine, pulling) = (engine.clone(), self.flows_pulling.clone());
         tokio::spawn(async move {
             match engine.create(&name, &config).await {
@@ -513,7 +520,7 @@ impl Docker {
         let digest = proxies.serve(key, &hosts, false)?;
         let relay = super::egress::relay_name(key, &digest);
         let args = super::links::relay_args_as(&relay, network, &super::egress::alias(&digest), super::egress::PORT, &proxies.socket_dir(&digest), "egress");
-        run_relay(&relay, &args).await.map_err(|e| e.context("the build proxy's relay"))?;
+        run_relay(&relay, &args, &self.home_label).await.map_err(|e| e.context("the build proxy's relay"))?;
         let ip = docker(&["inspect", "-f", &format!("{{{{(index .NetworkSettings.Networks \"{network}\").IPAddress}}}}"), &relay]).await?;
         let ip = ip.trim().parse::<std::net::IpAddr>().map_err(|_| anyhow::anyhow!("the build's proxy has no address on {network}"))?;
         Ok(Some(super::BuildEgress { network: network.to_string(), proxy: format!("http://{ip}:{}", super::egress::PORT), builder: builder.to_string() }))
@@ -545,6 +552,29 @@ impl Docker {
             config["HostConfig"]["Runtime"] = serde_json::json!(r);
         }
         config
+    }
+
+    /// An Engine API create config labelled with this home ([`HOME_LABEL`]).
+    fn homed(&self, mut config: serde_json::Value) -> serde_json::Value {
+        if let Some((k, v)) = self.home_label.split_once('=') {
+            config["Labels"][k] = serde_json::json!(v);
+        }
+        config
+    }
+
+    /// Volume `name` there, made labelled with this home (and `service`'s) when it isn't: Docker
+    /// would make one a mount names with no label. One already there keeps its labels.
+    async fn ensure_volume(&self, name: &str, service: Option<&str>) -> anyhow::Result<()> {
+        if !name.starts_with(super::PREFIX) || volume_exists(name).await? {
+            return Ok(());
+        }
+        let of = service.map(|s| format!("{LABEL}={s}"));
+        let mut args = vec!["volume", "create", "--label", &self.home_label];
+        if let Some(l) = &of {
+            args.extend(["--label", l]);
+        }
+        args.push(name);
+        docker(&args).await.map(drop).with_context(|| format!("volume {name}"))
     }
 
     /// With or without network sandboxes, whatever `ROLL_APPS_NETNS` says (a measurement
@@ -765,7 +795,7 @@ impl Docker {
         let mut made = Vec::new();
         for sc in &spec.sidecars {
             let name = super::sidecar_name(&spec.name, &sc.name);
-            let config = self.under_runtime(sidecar_config(spec, sc, &holder)?);
+            let config = self.homed(self.under_runtime(sidecar_config(spec, sc, &holder)?));
             let r = match engine.create(&name, &config).await {
                 // Pulled when the deployment was made; a host that's lost it since pulls it again.
                 Err(e) if e.to_string().contains("No such image") => {
@@ -810,23 +840,31 @@ impl Docker {
 }
 
 /// A link's relay for `port` on `network`, running (made, or started again after a stop).
-async fn ensure_relay(links: &super::links::Links, network: &str, port: u16) -> anyhow::Result<()> {
+async fn ensure_relay(links: &super::links::Links, network: &str, port: u16, home_label: &str) -> anyhow::Result<()> {
     let args = super::links::relay_args(network, port, &links.socket_dir(port));
-    run_relay(&super::links::relay_name(network, port), &args).await.map_err(|e| e.context(format!("the link relay for port {port}")))
+    run_relay(&super::links::relay_name(network, port), &args, home_label).await.map_err(|e| e.context(format!("the link relay for port {port}")))
 }
 
-/// Relay `name` running: made with `args`, or started again after a stop.
-async fn run_relay(name: &str, args: &[String]) -> anyhow::Result<()> {
+/// Relay `name` running: made with `args` (a `docker run`'s) labelled `home_label`, or started
+/// again after a stop.
+async fn run_relay(name: &str, args: &[String], home_label: &str) -> anyhow::Result<()> {
     match docker(&["inspect", "-f", "{{.State.Running}}", name]).await {
         Ok(r) if r.trim() == "true" => Ok(()),
         Ok(_) => docker(&["start", name]).await.map(drop),
-        Err(_) => match docker(&args.iter().map(String::as_str).collect::<Vec<_>>()).await {
+        Err(_) => match docker(&labelled(args, home_label)).await {
             Ok(_) => Ok(()),
             // Another instance's create made it meanwhile.
             Err(e) if e.to_string().contains("already in use") => Ok(()),
             Err(e) => Err(e),
         },
     }
+}
+
+/// `docker run` arguments `args` with `--label <label>` after `run`.
+fn labelled<'a>(args: &'a [String], label: &'a str) -> Vec<&'a str> {
+    let mut argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    argv.splice(1.min(argv.len())..1.min(argv.len()), ["--label", label]);
+    argv
 }
 
 /// A network's gateway: where its containers reach the host (`host.docker.internal` on a closed
@@ -1463,7 +1501,7 @@ impl Runtime for Docker {
             }
         }
         self.remove_peer(&spec.name, &spec.service, &spec.env).await;
-        let labels = [format!("{LABEL}={}", spec.service), format!("{LABEL}.env={}", spec.env), format!("{LABEL}.role=peer"), format!("{LABEL}.peer={digest}")];
+        let labels = [format!("{LABEL}={}", spec.service), format!("{LABEL}.env={}", spec.env), format!("{LABEL}.role=peer"), format!("{LABEL}.peer={digest}"), self.home_label.clone()];
         let (addrs, routes, mtu) = (format!("ADDRS={}", spec.addresses.join(" ")), format!("ROUTES={}", spec.routes.join(" ")), format!("MTU={}", spec.mtu.map(|m| m.to_string()).unwrap_or_default()));
         let mut args: Vec<&str> = vec!["create", "--name", &spec.name, "--network", &spec.network];
         for (alias, _, _) in &spec.forwards {
@@ -1586,7 +1624,7 @@ impl Runtime for Docker {
         docker(&["volume", "inspect", name]).await.ok()?;
         let mount = format!("{name}:/data:ro");
         let label = format!("{LABEL}=usage");
-        let mut args = vec!["run", "--rm", "--network", "none", "--label", &label, "-v", &mount];
+        let mut args = vec!["run", "--rm", "--network", "none", "--label", &label, "--label", &self.home_label, "-v", &mount];
         args.extend(self.runtime_args());
         args.extend([VOLUME_IMAGE, "du", "-skx", "/data"]);
         let out = docker(&args).await.ok()?;
@@ -1610,7 +1648,7 @@ impl Runtime for Docker {
             }
         };
         let mut child = Command::new("docker")
-            .args(["run", "-i", "--rm", "--network", &network, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--memory", "32m", "--pids-limit", "16", "--label", &format!("{LABEL}.role=dial")])
+            .args(["run", "-i", "--rm", "--network", &network, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--memory", "32m", "--pids-limit", "16", "--label", &format!("{LABEL}.role=dial"), "--label", &self.home_label])
             .args([super::links::IMAGE, "-", &to])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1726,7 +1764,7 @@ impl Runtime for Docker {
         anyhow::ensure!(name.starts_with(super::PREFIX), "{name} isn't a roll apps volume");
         let mount = format!("{name}:/data:ro");
         let mut child = Command::new("docker")
-            .args(["run", "--rm", "--network", "none", "--label", &format!("{LABEL}=backup")])
+            .args(["run", "--rm", "--network", "none", "--label", &format!("{LABEL}=backup"), "--label", &self.home_label])
             .args(self.runtime_args())
             .args(["-v", &mount, VOLUME_IMAGE, "tar", "c", "-C", "/data", "."])
             .stdin(Stdio::null())
@@ -1743,7 +1781,7 @@ impl Runtime for Docker {
         anyhow::ensure!(dir.starts_with('/') && !dir.contains(".."), "{dir} isn't an absolute path");
         // The image's own tar (a static plan's is busybox), no network, its entrypoint replaced.
         let mut child = Command::new("docker")
-            .args(["run", "--rm", "--network", "none", "--label", &format!("{LABEL}=export")])
+            .args(["run", "--rm", "--network", "none", "--label", &format!("{LABEL}=export"), "--label", &self.home_label])
             .args(self.runtime_args())
             .args(["--entrypoint", "tar", image, "c", "-C", dir, "."])
             .stdin(Stdio::null())
@@ -1758,9 +1796,10 @@ impl Runtime for Docker {
 
     async fn write_volume(&self, name: &str, mut tar: super::VolumeStream) -> anyhow::Result<()> {
         anyhow::ensure!(name.starts_with(super::PREFIX), "{name} isn't a roll apps volume");
+        self.ensure_volume(name, None).await?;
         let mount = format!("{name}:/data");
         let mut child = Command::new("docker")
-            .args(["run", "--rm", "-i", "--network", "none", "--label", &format!("{LABEL}=restore")])
+            .args(["run", "--rm", "-i", "--network", "none", "--label", &format!("{LABEL}=restore"), "--label", &self.home_label])
             .args(self.runtime_args())
             .args(["-v", &mount, VOLUME_IMAGE, "sh", "-c", RESTORE])
             .stdin(Stdio::piped())
@@ -1796,7 +1835,7 @@ impl Runtime for Docker {
         let digest = proxies.serve(network, hosts, true)?;
         let name = super::egress::relay_name(network, &digest);
         let args = super::links::relay_args_as(&name, network, &super::egress::alias(&digest), super::egress::PORT, &proxies.socket_dir(&digest), "egress");
-        run_relay(&name, &args).await.map_err(|e| e.context("the egress proxy's relay"))?;
+        run_relay(&name, &args, &self.home_label).await.map_err(|e| e.context("the egress proxy's relay"))?;
         Ok(super::egress::proxy_url(network, hosts))
     }
 
@@ -1840,7 +1879,7 @@ impl Runtime for Docker {
         let name = super::egress::relay_name(&key, &format!("layers-{port}"));
         // As the proxy's relay is labelled, so a dead home's goes with its (`drop_dead_relays`).
         let args = super::links::relay_args_as(&name, OPEN_BUILD_NETWORK, &alias, port, &links.socket_dir(port), "egress");
-        run_relay(&name, &args).await.map_err(|e| e.context("the layer cache's relay"))?;
+        run_relay(&name, &args, &self.home_label).await.map_err(|e| e.context("the layer cache's relay"))?;
         let mut reached = parsed.clone();
         reached.set_host(Some(&alias)).context("the layer cache's relay")?;
         Ok((reached.as_str().trim_end_matches('/').to_string(), Some(alias)))
@@ -2524,7 +2563,7 @@ async fn metadata_probe(runtime: Option<&str>, pool: &super::subnets::NetworkPoo
     let name = format!("{}probe-{}", super::PREFIX, crate::model::random(10));
     let label = format!("{LABEL}=probe");
     create_network(pool, home_label, &name, super::subnets::SMALL, &["--label", &label]).await.context("the probe's network")?;
-    let mut args = vec!["run", "--rm", "--name", &name, "--label", &label, "--network", &name, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--memory", "32m", "--pids-limit", "64"];
+    let mut args = vec!["run", "--rm", "--name", &name, "--label", &label, "--label", home_label, "--network", &name, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--memory", "32m", "--pids-limit", "64"];
     let runtime_args: Vec<&str> = runtime.iter().flat_map(|r| ["--runtime", *r]).collect();
     args.extend(runtime_args);
     args.extend([VOLUME_IMAGE, "sh", "-c", METADATA_PROBE]);

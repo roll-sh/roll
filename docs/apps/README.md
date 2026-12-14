@@ -1277,6 +1277,11 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   minutes old, with their relays (an environment that went while rolld was down, a sandbox's
   left behind). It never removes another home's network, nor `roll-apps-build`, which every
   rolld on the host shares.
+  Containers (instances, sandboxes, sidecars, relays, helpers, the metadata probe) and volumes
+  carry the same label, so `docker ps -a`, `docker volume ls` and `docker network ls` with
+  `--filter label=sh.roll.apps.home=<rolld home>/apps` list everything a home made but
+  BuildKit's builders (buildx makes those), the image scanner's short-lived containers and the
+  images it built.
 - A service's variables reach only its own instances. They're stored sealed
   (the deployment key rolld holds, `ROLL_SECRET_KEY` or the same key wrapped or sealed, AES-256-GCM;
   a rotation's previous and next keys open them too, docs/secrets.md "Key rotation"; only a node
