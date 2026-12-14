@@ -1275,6 +1275,8 @@ async fn every_tool_is_authorized_like_its_route() {
             for (tool, args, (method, path, body), reads) in cases {
                 seen.insert(tool);
                 let (status, route) = a.req(method, &path, body, token).await;
+                // Each call starts unmarked: what the flow guard refuses after reads is its own test's.
+                a.code.db.sql().execute("DELETE FROM mcp_flow_marks", ()).unwrap();
                 let res = c.call(tool, args.clone()).await;
                 let ctx = format!("{who} {vis} {tool} {args}: route {status} {route}, tool {res}");
                 assert_eq!(res["isError"], !status.is_success(), "{ctx}");
@@ -1397,6 +1399,9 @@ async fn bot_tools_map_onto_their_routes() {
     assert_eq!(person.tool("list_routines", json!({ "owner": "ada", "bot": "rev" })).await["items"][0]["id"].as_str(), Some(id));
     let off = person.tool("change_routine", json!({ "owner": "ada", "bot": "rev", "id": id, "enabled": false })).await;
     assert_eq!(off["enabled"].as_bool(), Some(false), "{off}");
+    // bot_session marked the token untrusted, and a delete is then the flow guard's to refuse (its
+    // own test): forgotten here.
+    a.code.db.sql().execute("DELETE FROM mcp_flow_marks", ()).unwrap();
     person.tool("remove_routine", json!({ "owner": "ada", "bot": "rev", "id": id })).await;
     assert_eq!(person.tool("list_routines", json!({ "owner": "ada", "bot": "rev" })).await["items"], json!([]));
     person.tool("delete_bot", json!({ "owner": "ada", "bot": "scribe" })).await;
