@@ -343,6 +343,9 @@ impl ChangeInfo {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServiceSpec {
     pub name: String,
+    /// The folder of its repo its `build` and `run` run in (`[[preview.services]]`' `dir`, its
+    /// `watch` already made relative to the repo's root). None: the root.
+    pub dir: Option<String>,
     pub image: String,
     /// Run once per revision, its result kept as an image a start runs `run` from (`roll.toml`
     /// `build`; [`crate::runtime::Runtime`]). None: `run` does everything at each start.

@@ -465,6 +465,14 @@ async fn readme_is_rendered_and_sanitized() {
     assert!(html.contains("src=\"https://api.roll.sh/v1/code/repos/acme/docs/blob/main/img/s.png\""), "{html}");
     let (s, _) = a.req("GET", &format!("{p}/readme/main?path=lib.ts"), None, None).await;
     assert_eq!(s, StatusCode::OK);
+    // None at the root: `.github/`'s, else `docs/`'s, its links from its own folder.
+    a.repo("acme", "tucked").await;
+    let t = "/v1/code/repos/acme/tucked";
+    a.ok("POST", &format!("{t}/land"), Some(json!({ "message": "m", "files": { "docs/README.md": { "content": "[setup](setup.md)\n" }, "src/a.rs": { "content": "\n" } } }))).await;
+    let v = a.ok("GET", &format!("{t}/readme/main"), None).await;
+    assert_eq!(v["path"], "docs/README.md");
+    assert!(v["html"].as_str().unwrap().contains("/blob/main/docs/setup.md\""), "{v}");
+    assert_eq!(a.ok("GET", t, None).await["readme"], "docs/README.md");
 
     // Raw files are never served as HTML.
     a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "page", "files": { "x.html": { "content": "<script>1</script>" } } }))).await;

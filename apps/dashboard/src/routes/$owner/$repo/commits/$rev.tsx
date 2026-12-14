@@ -3,6 +3,7 @@ import { FileCode, GitCommitHorizontal, X } from "lucide-react";
 import { Link } from "@/components/link";
 import { KeysTarget } from "@/components/repo/finder";
 import { blobHref, changesetHref, commitsHref } from "@/components/repo/paths";
+import { MessageTitle } from "@/components/repo/message-text";
 import { RefPicker } from "@/components/repo/ref-picker";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import type { ChangesetSummary } from "@/lib/code-api";
@@ -73,9 +74,7 @@ function Commits() {
               {items.map((c) => (
                 <li key={c.id} className="flex items-center gap-4 border-b border-line px-4 py-3 last:border-0 hover:bg-panel-2/40">
                   <div className="min-w-0 flex-1">
-                    <Link href={changesetHref(repo, c.id)} className="block truncate text-[13px] font-medium hover:text-accent">
-                      {firstLine(c.message) || "(no message)"}
-                    </Link>
+                    <MessageTitle text={firstLine(c.message) || "(no message)"} repo={repo} href={changesetHref(repo, c.id)} className="text-[13px] font-medium hover:text-accent" />
                     <p className="mt-0.5 truncate text-[12px] text-subtle">
                       <span className="text-muted">{c.author.name}</span> committed {ago(c.author.time, now)}
                       {c.parents.length > 1 && " · merge"} · {c.files_changed} file{c.files_changed === 1 ? "" : "s"}

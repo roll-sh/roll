@@ -78,8 +78,9 @@ async fn a_preview_with_no_services_says_so() {
 }
 
 /// A repo with only a `package.json` (Next.js) gets a suggested `[preview]` from roll apps'
-/// detector, read on its default branch through real roll code; one whose `roll.toml` has a
-/// `[preview]` gets none.
+/// detector, read on its default branch through real roll code; a monorepo with an app in each of
+/// two folders gets `[[preview.services]]`, one in each; one whose `roll.toml` has a `[preview]`
+/// gets none.
 #[tokio::test]
 async fn a_repo_without_a_preview_section_gets_one_suggested() {
     let dir = tempfile::tempdir().unwrap();
@@ -89,14 +90,19 @@ async fn a_repo_without_a_preview_section_gets_one_suggested() {
     code.create_owner(&admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
     let package = r#"{"scripts": {"build": "next build", "start": "next start"}, "dependencies": {"next": "15.0.0", "react": "19.0.0"}}"#;
     let configured = "[preview]\nimage = \"node:22\"\nrun = \"node app.js\"\nport = 3000\n";
+    let server = r#"{"scripts": {"start": "node server.js"}}"#;
     // The same app in both; only `api` says how its previews run it.
-    for (name, files) in [("web", json!({ "package.json": { "content": package } })), ("api", json!({ "package.json": { "content": package }, "roll.toml": { "content": configured } }))] {
+    for (name, files) in [
+        ("web", json!({ "package.json": { "content": package } })),
+        ("api", json!({ "package.json": { "content": package }, "roll.toml": { "content": configured } })),
+        ("mono", json!({ "apps/site/package.json": { "content": package }, "apps/server/package.json": { "content": server }, "apps/server/server.js": { "content": "" } })),
+    ] {
         let repo = code.create_repo(&admin, &json!({ "owner": "acme", "name": name })).await.unwrap();
         code.land_api(&repo, &admin, &serde_json::from_value(json!({ "message": "one", "files": files })).unwrap(), None, false).await.unwrap();
     }
     let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
     let shop = ws.create("", "shop", "", None).unwrap();
-    for repo in ["acme/web", "acme/api"] {
+    for repo in ["acme/web", "acme/api", "acme/mono"] {
         ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, repo, 0.0, 0.0).unwrap();
     }
     let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
@@ -112,6 +118,13 @@ async fn a_repo_without_a_preview_section_gets_one_suggested() {
     assert_eq!((spec.image.as_str(), spec.run.as_str(), spec.port), ("node:22-slim", "npm install && npm run build && npm run start", 8080), "{toml}");
     assert_eq!(web["base"], code.store.get_ref(&code.find_repo_following("acme", "web").unwrap().id, "main").unwrap().unwrap().to_string());
     assert_eq!(of("acme/api")["toml"], json!(null), "a repo with a [preview] gets none");
+    let mono = of("acme/mono");
+    let toml = mono["toml"].as_str().unwrap_or_else(|| panic!("a suggestion for the monorepo: {mono}"));
+    let parsed = code_preview::RollToml::parse(toml).unwrap();
+    let services: Vec<(Option<&str>, Option<&str>, &str)> = parsed.services.iter().map(|s| (s.name.as_deref(), s.dir.as_deref(), s.run.as_str())).collect();
+    assert_eq!(services.len(), 2, "{toml}");
+    assert!(services.contains(&(Some("site"), Some("apps/site"), "npm install && npm run build && npm run start")), "{toml}");
+    assert!(services.contains(&(Some("server"), Some("apps/server"), "npm install && node server.js")), "{toml}");
 }
 
 /// A roll code event wakes only the previews of the projects whose repo it names: another
@@ -174,6 +187,127 @@ async fn a_roll_code_event_wakes_only_its_repos_previews() {
     e.engine.tick().await.unwrap();
     assert!(e.engine.store.row_by_change("chg_blog").unwrap().is_none_or(|r| r.desired == Desired::Deleted), "a repo off the canvas takes its previews with it on the next pass");
     assert_eq!(e.engine.store.row(&web.id).unwrap().desired, Desired::Active);
+}
+
+/// A container made with a tree copied in: its name, its command and its environment.
+type Prepared = (String, String, Vec<(String, String)>);
+
+/// A fake Docker that records what each container a tree went into runs, with what environment;
+/// a started service answers at `at`.
+struct Dirs {
+    prepared: parking_lot::Mutex<Vec<Prepared>>,
+    at: std::net::SocketAddr,
+}
+
+#[async_trait::async_trait]
+impl code_preview::Isolation for Dirs {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+    async fn prepare(&self, job: &code_preview::Job, _: &std::path::Path) -> anyhow::Result<()> {
+        self.prepared.lock().push((job.name.clone(), job.run.clone(), job.env.clone()));
+        Ok(())
+    }
+    async fn attach(&self, _: &str, _: Arc<parking_lot::Mutex<code_preview::docker::Tail>>) -> anyhow::Result<i32> {
+        anyhow::bail!("no builds here")
+    }
+    async fn start(&self, _: &str, _: u16) -> anyhow::Result<std::net::SocketAddr> {
+        Ok(self.at)
+    }
+    async fn running(&self, _: &str) -> bool {
+        true
+    }
+    async fn logs_tail(&self, _: &str, _: usize) -> String {
+        String::new()
+    }
+    async fn remove(&self, _: &str) {}
+    async fn release(&self, _: &str) {}
+    async fn remove_leftovers(&self, _: code_preview::Kind) {}
+    fn reach(&self, url: &str) -> String {
+        url.to_string()
+    }
+}
+
+/// Real roll code in process with `acme/shop` holding `files` on its branch `feat-x`, in a project
+/// with previews on, a preview of that branch converged, and roll's runtime over [`Dirs`] taking
+/// its trees from the real `CodeSource`.
+async fn monorepo(dir: &std::path::Path, files: serde_json::Value) -> (Arc<roll_previews::Engine>, Arc<roll_previews::runtime::Runtime>, Arc<Dirs>, String) {
+    let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.join("objects"))).unwrap();
+    let code = code_control::Code::open(code_control::Config::local(dir.to_path_buf()), objects).unwrap();
+    let admin = code_control::Caller::Admin;
+    code.create_owner(&admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
+    let repo = code.create_repo(&admin, &json!({ "owner": "acme", "name": "shop" })).await.unwrap();
+    code.land_api(&repo, &admin, &serde_json::from_value(json!({ "message": "one", "files": files })).unwrap(), None, false).await.unwrap();
+    let head = code.store.get_ref(&repo.id, "main").unwrap().unwrap();
+    code.store.update_ref(&repo.id, "refs/heads/feat-x", code_store::Expect::Absent, Some(head)).await.unwrap();
+    let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.join("ws.db")), Default::default()).unwrap());
+    let shop = ws.create("", "shop", "", None).unwrap();
+    ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, "acme/shop", 0.0, 0.0).unwrap();
+    let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.join("previews.db")), Default::default()).unwrap());
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true })).unwrap()).unwrap();
+    let source = roll_previews::code::CodeSource::new(code.clone());
+    let config = roll_previews::engine::Config { domain: "preview.test".into(), discover_every: std::time::Duration::from_secs(3600), ..Default::default() };
+    let engine = roll_previews::Engine::new(config, store, ws, source.clone(), Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
+    let (p, _) = engine.create(&shop.id, "acme/shop", Some("feat-x"), None, "ada").await.unwrap();
+    engine.tick().await.unwrap();
+    engine.tick().await.unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        while let Ok((mut s, _)) = l.accept().await {
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n").await;
+        }
+    });
+    let iso = Arc::new(Dirs { prepared: Default::default(), at });
+    let rt = roll_previews::runtime::Runtime::new(roll_previews::runtime::RuntimeConfig { domain: "preview.test".into(), ..Default::default() }, iso.clone(), source, engine.store.clone());
+    rt.attach(&engine);
+    (engine, rt, iso, p.id)
+}
+
+/// A monorepo's `[[preview.services]]` run side by side in one preview, each from its own `dir`
+/// of the repo's tree, each at a host of its own that the others find in
+/// `ROLL_PREVIEW_URL_<NAME>`. Real roll code, read through the real `CodeSource`.
+#[tokio::test]
+async fn several_services_from_one_repo_run_each_in_its_own_dir() {
+    use roll_previews::ports::Apps;
+    let dir = tempfile::tempdir().unwrap();
+    let toml = "[[preview.services]]\nname = \"web\"\ndir = \"apps/web\"\nimage = \"node:22\"\nrun = \"node server.js\"\nport = 3000\n\n[[preview.services]]\nname = \"api\"\ndir = \"apps/api\"\nimage = \"node:22\"\nrun = \"node api.js\"\nport = 4000\n";
+    let files = json!({ "roll.toml": { "content": toml }, "apps/web/server.js": { "content": "web" }, "apps/api/api.js": { "content": "api" } });
+    let (engine, rt, iso, id) = monorepo(dir.path(), files).await;
+    let services = engine.store.services(&id).unwrap();
+    let urls: std::collections::BTreeMap<String, String> = services.iter().map(|s| (s.name.clone(), s.url.clone())).collect();
+    assert_eq!(urls.keys().map(String::as_str).collect::<Vec<_>>(), ["api", "web"], "{services:?}");
+    assert_ne!(urls["web"], urls["api"], "a host each");
+    rt.wake(&id, "web").await.unwrap();
+    rt.wake(&id, "api").await.unwrap();
+    let prepared = iso.prepared.lock().clone();
+    let runs: Vec<&str> = prepared.iter().map(|(_, run, _)| run.as_str()).collect();
+    assert_eq!(runs, ["cd 'apps/web' && { node server.js\n}", "cd 'apps/api' && { node api.js\n}"], "each runs in its own folder of the tree");
+    for (_, _, env) in &prepared {
+        let get = |k: &str| env.iter().rfind(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!((get("ROLL_PREVIEW_URL_WEB"), get("ROLL_PREVIEW_URL_API")), (Some(urls["web"].clone()), Some(urls["api"].clone())), "each finds the other");
+    }
+}
+
+/// A service's `dir` stays inside its repo: one that climbs out (`..`) is a config error, and one
+/// that is a link in the pushed tree (out of it, here) or isn't there fails that service's start
+/// saying so, before any tree is copied anywhere.
+#[tokio::test]
+async fn a_services_dir_never_leaves_its_tree() {
+    use roll_previews::ports::Apps;
+    let service = |name: &str, dir: &str| format!("[[preview.services]]\nname = \"{name}\"\ndir = \"{dir}\"\nimage = \"node:22\"\nrun = \"node app.js\"\nport = 3000\n");
+    let err = code_preview::RollToml::parse(&service("web", "../etc")).unwrap_err();
+    assert!(err.contains("[[preview.services]] \"web\": dir is a folder inside the repo"), "{err}");
+    let dir = tempfile::tempdir().unwrap();
+    let toml = format!("{}\n{}", service("out", "apps/out"), service("gone", "apps/gone"));
+    let files = json!({ "roll.toml": { "content": toml }, "apps/out": { "content": "../..", "mode": "120000" }, "apps/web/app.js": { "content": "web" } });
+    let (_engine, rt, iso, id) = monorepo(dir.path(), files).await;
+    let out = rt.wake(&id, "out").await.unwrap_err().to_string();
+    assert!(out.contains("apps/out is a link"), "{out}");
+    let gone = rt.wake(&id, "gone").await.unwrap_err().to_string();
+    assert!(gone.contains("apps/gone isn't in the tree"), "{gone}");
+    assert!(iso.prepared.lock().is_empty(), "no tree copied for either");
 }
 
 /// A branch that moves with no change on it (a GitHub mirror's branch, set as `github/sync.rs`
@@ -3123,7 +3257,7 @@ async fn a_branch_previews_notes_are_its_own() {
     struct NoTrees;
     #[async_trait::async_trait]
     impl roll_previews::runtime::Trees for NoTrees {
-        async fn prepare(&self, _: &dyn code_preview::isolation::Isolation, _: &code_preview::isolation::Job, _: &str, _: &str) -> anyhow::Result<()> {
+        async fn prepare(&self, _: &dyn code_preview::isolation::Isolation, _: &code_preview::isolation::Job, _: &str, _: &str, _: Option<&str>) -> anyhow::Result<()> {
             anyhow::bail!("not in this test")
         }
         async fn run(&self, _: &Arc<dyn code_preview::isolation::Isolation>, _: &code_preview::config::CheckSpec, _: &str, _: &str, _: &[(String, String)], _: Option<code_preview::isolation::Network>, _: Option<code_preview::docker::Watch>) -> anyhow::Result<code_preview::runner::RunOutput> {
@@ -4761,7 +4895,7 @@ async fn a_failed_starts_output_is_kept_masked_after_its_container_and_capped() 
     struct Trees;
     #[async_trait::async_trait]
     impl roll_previews::runtime::Trees for Trees {
-        async fn prepare(&self, _: &dyn Isolation, _: &Job, _: &str, _: &str) -> anyhow::Result<()> {
+        async fn prepare(&self, _: &dyn Isolation, _: &Job, _: &str, _: &str, _: Option<&str>) -> anyhow::Result<()> {
             Ok(())
         }
         async fn run(&self, _: &Arc<dyn Isolation>, _: &code_preview::config::CheckSpec, _: &str, _: &str, _: &[(String, String)], _: Option<code_preview::isolation::Network>, _: Option<code_preview::docker::Watch>) -> anyhow::Result<code_preview::runner::RunOutput> {
@@ -4901,7 +5035,7 @@ async fn building(e: &Env) -> (Arc<roll_previews::runtime::Runtime>, Arc<Builder
     struct Trees;
     #[async_trait::async_trait]
     impl roll_previews::runtime::Trees for Trees {
-        async fn prepare(&self, iso: &dyn code_preview::Isolation, job: &code_preview::Job, _: &str, _: &str) -> anyhow::Result<()> {
+        async fn prepare(&self, iso: &dyn code_preview::Isolation, job: &code_preview::Job, _: &str, _: &str, _: Option<&str>) -> anyhow::Result<()> {
             iso.prepare(job, std::path::Path::new("/nonexistent")).await
         }
         async fn run(&self, _: &Arc<dyn code_preview::Isolation>, _: &code_preview::config::CheckSpec, _: &str, _: &str, _: &[(String, String)], _: Option<code_preview::isolation::Network>, _: Option<code_preview::docker::Watch>) -> anyhow::Result<code_preview::runner::RunOutput> {
