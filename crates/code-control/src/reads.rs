@@ -502,10 +502,22 @@ impl Code {
         Ok((cs, f))
     }
 
-    /// The README to show at the root of `cs`.
+    /// The README to show at the root of `cs`: the root's, else `.github/`'s, else `docs/`'s (where
+    /// GitHub looks too).
     pub(crate) fn readme_path(&self, r: &RepoRow, cs: &ChangesetId) -> Result<Option<String>> {
-        let entries = self.store.list_tree(&r.id, cs, "")?.unwrap_or_default();
-        Ok(render::pick_readme(entries.iter().filter(|e| e.kind == EntryKind::File).map(|e| e.name.as_str())).map(str::to_string))
+        let root = self.store.list_tree(&r.id, cs, "")?.unwrap_or_default();
+        let pick = |entries: &[code_store::DirEntry]| render::pick_readme(entries.iter().filter(|e| e.kind == EntryKind::File).map(|e| e.name.as_str())).map(str::to_string);
+        if let Some(name) = pick(&root) {
+            return Ok(Some(name));
+        }
+        for dir in [".github", "docs"] {
+            if root.iter().any(|e| e.kind == EntryKind::Dir && e.name == dir)
+                && let Some(name) = pick(&self.store.list_tree(&r.id, cs, dir)?.unwrap_or_default())
+            {
+                return Ok(Some(format!("{dir}/{name}")));
+            }
+        }
+        Ok(None)
     }
 
     pub async fn readme(&self, r: &RepoRow, rev: &str, path: Option<&str>) -> Result<Value> {
