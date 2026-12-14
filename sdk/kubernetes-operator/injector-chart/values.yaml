@@ -36,7 +36,8 @@ timeoutSeconds: 10
 
 # TLS for the webhook. Left off (the default, as Vault's injector does): the injector makes its own
 # CA and serving certificate at every start, in memory, and writes the CA into its own
-# MutatingWebhookConfiguration's caBundle (its RBAC: get and patch on that one object). That makes
+# MutatingWebhookConfiguration's caBundle (its RBAC: get and patch on that one object, and a
+# ValidatingAdmissionPolicy that refuses any change of its but the caBundle). That makes
 # one replica: each start's CA replaces the last. With cert-manager, the certificate is cert-manager's
 # (rotated by it; the CA injected by its cainjector), the injector needs no RBAC at all, and it can
 # run more than one replica.
