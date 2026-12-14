@@ -1365,8 +1365,9 @@ pub fn get_async_status(ctx: &Ctx) -> EsResult<Reply> {
     async_results::check_id(id)?;
     // Also somebody else's, to a caller with cluster `monitor` (`async_results::get_for_status`).
     let Some(e) = crate::xpack::async_results::get_for_status(ctx, id, Kind::Sql)? else { return Err(EsError::resource_not_found(id.to_string())) };
+    // Elasticsearch's fields for a finished query: `start_time_in_millis` is a running one's.
     Reply::ok(obj! {
-        "id" => id, "is_running" => false, "is_partial" => false, "start_time_in_millis" => e.start_ms,
+        "id" => id, "is_running" => false, "is_partial" => false,
         "expiration_time_in_millis" => e.expiration_ms, "completion_status" => 200,
     })
 }

@@ -672,7 +672,7 @@ impl Effective {
         };
         let whole = |set: &[Permission]| {
             let granting: Vec<&privileges::IndexGrant> =
-                set.iter().flat_map(|p| p.indices.iter()).filter(|g| (!restricted || g.allow_restricted) && privileges::grant_names(g, index) && g.privileges.iter().any(|p| privileges::index_grants(p, action))).collect();
+                set.iter().flat_map(|p| p.indices.iter()).filter(|g| (!restricted || g.allow_restricted) && privileges::grant_names(g, index) && g.grants(action)).collect();
             granting.iter().any(|g| g.query.is_none()) && granting.iter().any(|g| g.field_security.as_ref().is_none_or(|fs| !hides_fields(fs))) && granting.iter().all(|g| g.masked.is_empty())
         };
         whole(&self.own) && self.limited_by.as_deref().is_none_or(whole) && self.also.iter().all(|set| whole(set))
@@ -682,7 +682,7 @@ impl Effective {
     /// how Elasticsearch authorizes the request of a composite action, whose items are then
     /// authorized one by one.
     pub fn allows_index_action(&self, action: &str) -> bool {
-        self.allows(|p| p.indices.iter().any(|g| g.privileges.iter().any(|x| privileges::index_grants(x, action))))
+        self.allows(|p| p.indices.iter().any(|g| g.grants(action)))
     }
 
     /// Whether a `run_as` pattern names `user` (`RunAsPermission`).

@@ -1836,9 +1836,9 @@ Checked against Elasticsearch 9.5.5 (captures in
   | The caller's roles | `_async_search/status` | `_sql/async/status`, `_eql/search/status` |
   |---|---|---|
   | cluster `monitor`, `manage` or `all` (no other built-in cluster privilege), or the superuser | anyone's: 200 | anyone's: 200 |
-  | the API's own action and `cluster:monitor/async_search/status`, both by name | anyone's: 200 | anyone's: 200 |
+  | the API's own action and `cluster:monitor/async_search/status`, both by name (or by a prefix: below) | anyone's: 200 | anyone's: 200 |
   | the API's own action alone (`cluster:monitor/xpack/sql/async/status`, `cluster:monitor/eql/async/status`) | | its own: 200; anyone else's: 404 |
-  | index `read` or `all` on any name, or `indices:data/read/async_search/submit` there | its own: 200; anyone else's: 404 | 403 |
+  | index `read` or `all` on any name, or `indices:data/read/async_search/submit` (or a prefix of it) there | its own: 200; anyone else's: 404 | 403 |
   | anything else (`cancel_task`, index `write`, `indices:data/read/search` alone, no role) | 403 | 403 |
 
   So an owner with only an index's `read` reads its async search's status and gets 403 for its
@@ -1851,22 +1851,54 @@ Checked against Elasticsearch 9.5.5 (captures in
   `_query/async/{id}` and for their deletes, as on Elasticsearch (`manage` deletes through its
   `cancel_task`).
 
+  A raw action name in a role, or in an API key's role descriptors, is a prefix, as on
+  Elasticsearch 9.5.5 (which resolves one to the pattern `<name>*`), for cluster and index
+  actions alike: `cluster:monitor/async_search/stat` grants `…/status`, `cluster:monitor/heal`
+  grants `_cluster/health` and not `_cluster/stats`, `indices:data/read/search` grants
+  `indices:data/read/search/template` too, and `indices:data/read/ge` a get and not an `_mget`.
+  A named privilege is its own patterns and no more. `_has_privileges` asked about a raw name
+  answers the same way: the name stands for that prefix and is held when all of it is, so a
+  holder of `…/async_search/stat` has `…/status` and `…/statusx` and not `…/sta`, and `monitor`
+  has `cluster:monitor/health` and not `indices:admin/template/get` (which it grants as that one
+  action). An OpenSearch-flavor role's action patterns match whole names, as OpenSearch
+  Security's do. Differences left: Elasticsearch lowercases a privilege name before it resolves
+  it (`CLUSTER:MONITOR/HEAL`, `MONITOR`), which roll refuses as unknown, and reads `?` (one
+  character) and `\` (an escape) in a raw name, which roll matches as written.
+
   A status holds Elasticsearch's fields and no more, since `monitor` reads anyone's: `id`,
   `is_running`, `is_partial`, the times, `completion_status` and, for an async search, `_shards`
   as its four counts (`total`, `successful`, `skipped`, `failed`). Never the search's `error` or
   its shards' `failures` (they quote the query, a script's source, index names and uuids), for
   the opener either: those are in the result, which is the opener's. An API key reads what its
   own descriptors and its owner's roles both allow (`monitor` on one side alone is 403), and a
-  request run as another user (`es-security-runas-user`) what that user may. Differences left:
-  a failed async search's status has no `_shards` or `completion_time_in_millis` (Elasticsearch
-  has both), and SQL's has a `start_time_in_millis` Elasticsearch's hasn't.
+  request run as another user (`es-security-runas-user`) what that user may. SQL's and EQL's
+  status of a finished query has `id`, `is_running`, `is_partial`, `expiration_time_in_millis`
+  and `completion_status` (no start time, which is a running query's). An async search's always
+  has `_shards`. One that failed once its shards were known has the shards it had (`total`,
+  `skipped`, every `failed` one counted, `successful` 0, as Elasticsearch keeps them) and
+  `completion_time_in_millis`: all its shards failing, a failure with partial results not
+  allowed, a failed reduce (`failed` 0). One that failed before that (a missing index: 404) has
+  zeros and no completion time. The opener's `GET _async_search/{id}` of a failed search holds,
+  beside `error`, the `response` Elasticsearch has by then (no hits, `_shards` with the grouped
+  `failures`), and `completion_time_in_millis`, in the same cases. Differences left: a search
+  whose body doesn't parse is Elasticsearch's plain 400 with nothing stored, and on roll a stored
+  failure (an id, zeros in its status); a cross-cluster search that fails on a linked cluster
+  reports zeros and no completion time (not checked against Elasticsearch).
 
-  A difference that's stricter, and safe: Elasticsearch applies `keep_alive` of
-  `GET _async_search/status/{id}` and `GET _async_search/{id}` before it checks who asks, so
-  there any caller let in (index `read` somewhere is enough) moves the expiry of somebody
-  else's async search, to a millisecond from now too, while it's answered 404. roll applies a
-  `keep_alive` only on the opener's `GET _async_search/{id}`, and only to extend; on the status
-  call it is checked (400 for a bad one) and changes nothing, for the opener too.
+  `keep_alive` on `GET _async_search/status/{id}` and `GET _async_search/{id}` moves the
+  opener's result to end that long from now, sooner as well as later, as on Elasticsearch: any
+  time over 0 ms (a second at least is the submit's rule; `0`, `-1` and a time under a
+  millisecond leave it), 400 for one that doesn't parse, and the answer shows the new expiry. A
+  result past its expiry is gone (404). A difference that's stricter, and safe: Elasticsearch
+  applies it before it checks who asks, so there any caller let in (index `read` somewhere is
+  enough, and `monitor`) moves the expiry of somebody else's async search, to a millisecond
+  from now too, while a reader is answered 404. On roll nobody's `keep_alive` but the opener's
+  changes anything: `monitor` reads the status it asked for with the expiry as it was.
+
+  A durable result a wake found no room for (roll's own state: it stays stored until its opener
+  asks) answers its opener the breaker's 429 while there is still no room, and `monitor` for its
+  status too; anyone who may not have it gets the 404 any other id answers, without it being
+  read back or charged, and `cancel_task` deletes it as it is.
 - Slow logs: `index.search.slowlog.threshold.{query,fetch}.*` and
   `index.indexing.slowlog.threshold.index.*` log a shard's query or fetch phase, or an index
   operation on the primary, that took longer than a threshold (`took > threshold`, the highest

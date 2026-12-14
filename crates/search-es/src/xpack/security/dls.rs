@@ -452,7 +452,7 @@ impl ReadSecurity {
         let entries = |names: &dyn Fn(&str) -> bool| -> Vec<&'a IndexGrant> {
             set.iter()
                 .flat_map(|r| r.indices.iter())
-                .filter(|g| (!restricted || g.allow_restricted) && g.privileges.iter().any(|x| privileges::index_grants(x, action)) && g.names.iter().any(|n| names(n)))
+                .filter(|g| (!restricted || g.allow_restricted) && g.grants(action) && g.names.iter().any(|n| names(n)))
                 .collect()
         };
         let direct = entries(&|n| privileges::index_pattern_matches(n, index) || parent.is_some_and(|ds| privileges::index_pattern_matches(n, ds)));
