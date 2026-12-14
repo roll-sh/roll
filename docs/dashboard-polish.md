@@ -2253,6 +2253,32 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   class before, and so take the page's own styles.
 - A repo with no README at its root shows `.github/`'s, else `docs/`'s, as GitHub does (the API's
   `readme` and `/readme/{rev}` both).
+
+## Editing a file in the browser (#2756)
+
+- Edit (a pencil) beside Raw on a file, and Add file on a folder and the repo's home, for whoever
+  can change the repo, open `/<repo>/edit/<rev>/<path>` (GitHub's address; `?new=1`: a new file in
+  that folder, its name typed, folders too). The file is read at the changeset its folder was
+  listed at, which is the write's base, so a landing since merges in or comes back as a conflict,
+  never overwritten. Its mode is kept (a write without one is 100644, so a script would lose its
+  `x`), and a file written with `\r\n` throughout goes back so (a text box reads every break as
+  `\n`). Binary, non-UTF-8 and files over 1 MB say why they can't be edited here.
+- Commit directly to the branch (land: landed opens the file, a queue repo's write becomes its
+  change in the queue, a conflict or blockers say so) or open a pull request with it; a tag or a
+  changeset only takes a pull request. Tab indents (the file's own tab or spaces); Esc then Tab
+  leaves the box. Leaving with changes asks first.
+- The repo page is at its budget (590 of 590 KiB) with Add file on it.
+
+## History filtered (#2759)
+
+- The commits page filters by words in the message, the author's name or email (any case) and a
+  range of days (UTC, both ends kept), held in its address and kept by its links (`lib/commit-filter.ts`);
+  `GET …/log` takes `author`, `q`, `since` and `until`, and so does MCP's `log`.
+- A page reads at most 20,000 changesets (`LOG_SCAN`). It used to end there without a word, the
+  cursor dropped once a page came back short: now the cursor goes on whenever history does (the
+  last changeset read, matching or not), and the page says it stopped and Older looks on. A page
+  that ends with history gives no cursor (it gave one leading to an empty page when the last page
+  was full).
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2265,9 +2291,10 @@ Ranked by what a person notices first. The top item is in progress.
    GitLab), most often hit first:
    - Blame's rows don't link a message's `#123` (history and the changeset's page do).
    - A README's `:emoji:` shortcodes print as written (comrak's shortcodes need a new crate).
-   - No editing from the browser (edit, new file, upload, delete).
-   - Commits can't be filtered (author, date, message), rows have no branch or tag marks.
-   - A file's history doesn't follow renames, and stops at 20,000 changesets without saying so.
+   - No upload or delete from the browser (editing and new files are there); the editor is a text
+     box (no highlighting or line numbers).
+   - History's rows have no branch or tag marks.
+   - A file's history doesn't follow renames.
    - A branch with a `/` in a GitHub-shaped `/tree/feature/login/src` reads as `feature`.
    - Download ZIP is the default branch only (no archive on a branch's or a tag's page).
    - Search shows no context lines, no page past its cap, code only.

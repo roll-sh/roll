@@ -166,6 +166,10 @@ pub enum Error {
     /// Allowed into the route, but not to what it would show (another product's rule).
     #[error("{0}")]
     Forbidden(String),
+    /// 403 `step_up_required`: a signed-in person's session that hasn't proved who it is lately,
+    /// asked for what step-up guards (`api::need_fresh`), as roll secrets answers it.
+    #[error("{0}")]
+    StepUpRequired(String),
     /// For a moment only (the service is moving between nodes): a 503, worth a retry.
     #[error("{0}")]
     Unavailable(String),

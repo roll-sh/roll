@@ -2200,7 +2200,9 @@ export function createCodeApi(
     readme: (repo: string, rev: string, path?: string) =>
       call<Readme>("GET", `${rp(repo)}/readme/${enc(rev)}${qs({ path })}`),
     paths: (repo: string, rev: string) => call<Paths>("GET", `${rp(repo)}/paths/${enc(rev)}`),
-    log: (repo: string, q: { rev?: string; path?: string; limit?: number; cursor?: string | null } = {}) =>
+    /** `author`: the author's name or email holds it; `q`: the message holds it; `since`/`until`: unix
+     *  seconds. A page short of `limit` with a cursor stopped at the API's read cap (20,000). */
+    log: (repo: string, q: { rev?: string; path?: string; limit?: number; cursor?: string | null; author?: string; q?: string; since?: number; until?: number } = {}) =>
       call<Page<ChangesetSummary>>("GET", `${rp(repo)}/log${qs(q)}`),
     changeset: (repo: string, id: string) => call<Changeset>("GET", `${rp(repo)}/changesets/${enc(id)}`),
     blame: (repo: string, rev: string, path: string) => call<Blame>("GET", `${rp(repo)}/blame/${enc(rev)}/${filePath(path)}`),

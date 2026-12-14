@@ -298,7 +298,10 @@ GET /archive/{rev}.zip | /archive/{rev}.tar.gz → the files at rev under `<repo
      429 with `Retry-After` past 8 being built on a node or the caller's stream slots (each download takes one, as an
      event stream does); a client that takes nothing for 30 s ends its download
 GET /readme/{rev}?path= → {path, html /* rendered GitHub-flavoured markdown (alerts too: div.markdown-alert), sanitized (classes only markdown-alert* and a code block's language-*), relative links rewritten to roll.sh; no path: the root's README, else .github/'s, else docs/'s */}
-GET /log?rev=&path=&limit=&cursor= → {items: ChangesetSummary[], cursor: string | null}
+GET /log?rev=&path=&author=&q=&since=&until=&limit=&cursor= → {items: ChangesetSummary[], cursor: string | null}
+     author: the author's name or email holds it; q: the message holds it (any case); since/until: authored at or
+     after / before (unix seconds). A page reads at most 20,000 changesets: cursor is where the next one starts whenever
+     history goes on, so a page shorter than limit with a cursor stopped there (the filters matched nothing more in it).
 GET /blame/{rev}/{*path} → {rev /* as asked */, changeset /* resolved */, path, lines, complete: bool, binary: bool,
       ranges: [{start, end /* 1-based, inclusive */, changeset, git_commit: sha | null, author: {name, email, time},
                 time, message /* first line */, before: id | null, before_path: string | null}]}
