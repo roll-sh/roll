@@ -314,14 +314,16 @@ const MAX_WORKFLOWS: usize = 3;
 
 /// [`FIND`]'s answer over the tools the connection may use (`all`, the run tools' targets) and the
 /// workflows those tools offer it (`prompts/list`'s), or one workflow's text (`workflow`).
+/// `held`: upstreams' pinned tools held since a change (`_meta["roll/held"]` says why), which a
+/// query that matches one says are held rather than offering the next best name.
 /// `search`: whether the connection runs tools through the run tools.
-pub fn find(all: &[Value], search: bool, args: &Value) -> Value {
+pub fn find(all: &[Value], held: &[Value], search: bool, args: &Value) -> Value {
     let names: Vec<String> = all.iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
     if let Some(name) = args.get("workflow").filter(|w| !w.is_null()) {
         return workflow(name.as_str().unwrap_or(""), args.get("arguments").unwrap_or(&Value::Null), &names, search);
     }
     let workflows = crate::prompts::list(&names)["prompts"].as_array().cloned().unwrap_or_default();
-    let mut found = tools(all, search, args);
+    let mut found = tools(all, held, search, args);
     let query = args["query"].as_str().unwrap_or("").trim();
     let matched: Vec<Value> = if query.is_empty() {
         workflows.iter().map(|w| json!({ "name": w["name"], "title": w["title"] })).collect()
@@ -438,9 +440,14 @@ fn narrow<'a>(pool: &[&'a Value], query: Vec<String>) -> (Vec<&'a Value>, Vec<St
 }
 
 /// The tools part of [`find`]'s answer.
-fn tools(all: &[Value], search: bool, args: &Value) -> Value {
+fn tools(all: &[Value], held: &[Value], search: bool, args: &Value) -> Value {
     let only = args["product"].as_str();
     let pool: Vec<&Value> = all.iter().filter(|t| t["name"] != FIND && !t["name"].as_str().is_some_and(is_run) && only.is_none_or(|p| product(t) == p)).collect();
+    // Held pins are ranked with the tools, so what was asked for is found held, not swapped for
+    // the next best name (a held `create_issue` for its upstream's `delete_issue`).
+    let held_of = |t: &Value| t["_meta"]["roll/held"].as_str().map(str::to_string);
+    let with_held: Vec<&Value> = pool.iter().copied().chain(held.iter().filter(|t| only.is_none_or(|p| product(t) == p))).collect();
+    let mut held_found: Vec<Value> = Vec::new();
     let query: String = args["query"].as_str().unwrap_or("").chars().take(300).collect();
     let limit = args["limit"].as_u64().map_or(DEFAULT_FOUND, |n| (n as usize).clamp(1, MAX_FOUND));
     let entry = |t: &Value| {
@@ -458,12 +465,12 @@ fn tools(all: &[Value], search: bool, args: &Value) -> Value {
     let structured = if query.trim().is_empty() {
         json!({ "tools": pool.iter().map(|t| entry(t)).collect::<Vec<_>>(), "total": pool.len() })
     } else {
-        let exact = pool.iter().find(|t| t["name"].as_str() == Some(query.trim()));
+        let exact = with_held.iter().find(|t| t["name"].as_str() == Some(query.trim()));
         let mut scored: Vec<(f64, &Value)> = match exact {
             Some(t) => vec![(f64::MAX, *t)],
             None => {
-                let words = query_words(&query, &pool);
-                let (pool, words) = if only.is_some() { (pool.clone(), words) } else { narrow(&pool, words) };
+                let words = query_words(&query, &with_held);
+                let (pool, words) = if only.is_some() { (with_held.clone(), words) } else { narrow(&with_held, words) };
                 rank(&pool, &words)
             }
         };
@@ -478,6 +485,12 @@ fn tools(all: &[Value], search: bool, args: &Value) -> Value {
             if picked.len() >= limit {
                 break;
             }
+            if let Some(why) = held_of(t) {
+                if held_found.len() < limit {
+                    held_found.push(json!({ "name": t["name"], "held": why }));
+                }
+                continue;
+            }
             if !picked.iter().any(|p| p["name"] == t["name"]) {
                 picked.push(*t);
             }
@@ -489,7 +502,7 @@ fn tools(all: &[Value], search: bool, args: &Value) -> Value {
                 picked.push(*w);
             }
         }
-        let more = scored.iter().filter(|(_, t)| !picked.iter().any(|p| p["name"] == t["name"])).count();
+        let more = scored.iter().filter(|(_, t)| held_of(t).is_none() && !picked.iter().any(|p| p["name"] == t["name"])).count();
         let found: Vec<Value> = picked
             .into_iter()
             .map(|t| {
@@ -501,10 +514,19 @@ fn tools(all: &[Value], search: bool, args: &Value) -> Value {
             .collect();
         json!({ "tools": found, "more": more })
     };
+    let mut structured = structured;
     let text = if structured["tools"].as_array().is_some_and(Vec::is_empty) {
         format!("No tool matches {query:?}{}. Try other words, or call {FIND} with no query for every tool's name.", only.map(|p| format!(" in {p}")).unwrap_or_default())
     } else {
         structured.to_string()
+    };
+    // Held first: the tool asked for exists and can't run now, which the user should hear.
+    let text = if held_found.is_empty() {
+        text
+    } else {
+        let lines: Vec<String> = held_found.iter().map(|h| format!("{} matches, but can't be called: {}. Tell the user rather than using another tool for it.", h["name"].as_str().unwrap_or_default(), h["held"].as_str().unwrap_or_default())).collect();
+        structured["held"] = Value::Array(held_found);
+        format!("{}\n{text}", lines.join("\n"))
     };
     json!({ "content": [{ "type": "text", "text": text }], "structuredContent": structured, "isError": false })
 }
@@ -590,7 +612,7 @@ mod tests {
         let shown = listed(&all);
         let ann = |n: &str| shown.iter().find(|t| t["name"] == n).unwrap()["annotations"].clone();
         assert_eq!((ann(RUN_READ)["readOnlyHint"].clone(), ann(RUN)["destructiveHint"].clone(), ann(RUN_DESTRUCTIVE)["destructiveHint"].clone()), (json!(true), json!(false), json!(true)));
-        let found = find(&all, true, &json!({ "query": "delete a project" }));
+        let found = find(&all, &[], true, &json!({ "query": "delete a project" }));
         assert_eq!(found["structuredContent"]["tools"][0]["run_with"], RUN_DESTRUCTIVE);
     }
 
@@ -599,17 +621,17 @@ mod tests {
     #[test]
     fn finds_by_words_and_runs_only_what_the_connection_has() {
         {
-            let found = find(&sample(), true, &json!({ "query": "create a postgres branch" }));
+            let found = find(&sample(), &[], true, &json!({ "query": "create a postgres branch" }));
             let names: Vec<&str> = found["structuredContent"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
             assert_eq!(names[0], "postgres_create_branch");
             assert!(!names.contains(&"access_check"), "nothing it doesn't match");
             // Access's tools that search mode doesn't list are found as any product's are.
-            let audit = find(&sample(), true, &json!({ "query": "audit log" }));
+            let audit = find(&sample(), &[], true, &json!({ "query": "audit log" }));
             assert_eq!((&audit["structuredContent"]["tools"][0]["name"], &audit["structuredContent"]["tools"][0]["run_with"]), (&json!("access_audit_log"), &json!(RUN_READ)));
             assert_eq!(found["structuredContent"]["tools"][0]["run_with"], RUN);
-            let by_name = find(&sample(), true, &json!({ "query": "redis_keys" }));
+            let by_name = find(&sample(), &[], true, &json!({ "query": "redis_keys" }));
             assert_eq!(by_name["structuredContent"]["tools"].as_array().unwrap().len(), 1);
-            let none = find(&sample(), true, &json!({ "query": "kafka" }));
+            let none = find(&sample(), &[], true, &json!({ "query": "kafka" }));
             assert!(none["content"][0]["text"].as_str().unwrap().starts_with("No tool matches"));
         }
         {
@@ -752,7 +774,7 @@ mod finds {
         ]
         .iter()
         .filter_map(|(q, want)| {
-            let r = super::find(&all, true, &serde_json::json!({ "query": q, "limit": 3 }));
+            let r = super::find(&all, &[], true, &serde_json::json!({ "query": q, "limit": 3 }));
             let got: Vec<&str> = r["structuredContent"]["tools"].as_array().map(|a| a.iter().filter_map(|t| t["name"].as_str()).collect()).unwrap_or_default();
             (got.first() != Some(want)).then(|| format!("{q:?}: wanted {want}, got {got:?}"))
         })
@@ -778,13 +800,13 @@ mod finds {
         ]
         .iter()
         .filter_map(|(q, want)| {
-            let r = super::find(&all, true, &json!({ "query": q }));
+            let r = super::find(&all, &[], true, &json!({ "query": q }));
             let got: Vec<&str> = r["structuredContent"]["workflows"].as_array().map(|a| a.iter().filter_map(|w| w["name"].as_str()).collect()).unwrap_or_default();
             (got.first() != Some(want)).then(|| format!("{q:?}: wanted {want}, got {got:?}"))
         })
         .collect();
         assert!(wrong.is_empty(), "roll_find_tools ranks these workflows wrong:\n{}", wrong.join("\n"));
-        let found = super::find(&all, true, &json!({ "query": "deploy my app and check it's healthy" }));
+        let found = super::find(&all, &[], true, &json!({ "query": "deploy my app and check it's healthy" }));
         assert_eq!(found["structuredContent"]["workflows"][0]["arguments"][0]["name"], "project");
         assert!(found["content"][0]["text"].as_str().unwrap().starts_with("Workflows"), "workflows first: {found}");
         // The text is prompts/get's for the same arguments, an id quoted as data.
@@ -800,7 +822,7 @@ mod finds {
         }
         // Without apps' tools it isn't offered: neither found nor read, as an unknown one.
         let narrow: Vec<Value> = all.iter().filter(|t| !t["name"].as_str().unwrap().starts_with("apps_")).cloned().collect();
-        let found = super::find(&narrow, true, &json!({ "query": "deploy my app and check it's healthy" }));
+        let found = super::find(&narrow, &[], true, &json!({ "query": "deploy my app and check it's healthy" }));
         assert!(!found["structuredContent"]["workflows"].as_array().into_iter().flatten().any(|w| w["name"] == "ship_a_service"), "{found}");
         let refused = read(&narrow, "ship_a_service", json!({ "project": "prj_a" }));
         let unknown = read(&narrow, "ship_a_servic", json!({ "project": "prj_a" }));
@@ -843,7 +865,7 @@ mod finds {
         }
         assert!(checked >= 7, "the contract's 202 rows went unread ({checked})");
         // Found together: the deploy, then its wait.
-        let r = super::find(&all, true, &json!({ "query": "deploy my app", "limit": 3 }));
+        let r = super::find(&all, &[], true, &json!({ "query": "deploy my app", "limit": 3 }));
         let tools = r["structuredContent"]["tools"].as_array().unwrap();
         assert_eq!((&tools[0]["name"], &tools[0]["then"], &tools[1]["name"]), (&json!("apps_deploy"), &json!("apps_wait_deploy"), &json!("apps_wait_deploy")), "{r}");
     }
