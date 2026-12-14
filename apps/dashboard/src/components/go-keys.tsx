@@ -17,7 +17,7 @@ const PLACES: { key: string; label: string; href: (project: string | null) => st
   { key: "a", label: "MCP and access", href: () => "/dashboard/access" },
   { key: "p", label: "The project's canvas", href: (p) => p && `/dashboard/projects/${p}` },
   { key: "s", label: "The project's secrets", href: (p) => p && `/dashboard/projects/${p}/secrets` },
-  { key: "v", label: "The project's previews (outside one, yours)", href: (p) => (p ? `/dashboard/projects/${p}/previews` : "/dashboard/previews") },
+  { key: "v", label: "Previews", href: (p) => (p ? `/dashboard/projects/${p}/previews` : "/dashboard/previews") },
   { key: "l", label: "The project's logs", href: (p) => p && `/dashboard/projects/${p}/logs` },
   { key: "m", label: "The project's metrics", href: (p) => p && `/dashboard/projects/${p}/metrics` },
 ];
