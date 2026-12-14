@@ -5903,6 +5903,29 @@ impl Builder<'_, '_> {
         }
     }
 
+    /// Notes the level's target list over its windows (`win_finals`), where `p`, the level's
+    /// top, has one: below the level's Sort and Limit and the projection that drops its resjunk
+    /// sort columns. The parser put the windows' ORDER BY and PARTITION BY keys the select list
+    /// lacks into that list, resjunk, and every node from the WindowAgg up returns them. (Not
+    /// under a DISTINCT, whose rows are the select list's.)
+    fn mark_win_final(&mut self, p: &Arc<Plan>) -> bool {
+        let mut q = p;
+        loop {
+            match &**q {
+                Plan::Sort { input, .. } | Plan::Limit { input, .. } => q = input,
+                Plan::Project { input, .. } if matches!(&**input, Plan::Sort { .. } | Plan::Limit { .. }) => q = input,
+                _ => break,
+            }
+        }
+        match &**q {
+            Plan::Project { input, .. } if matches!(&**input, Plan::Window { .. }) => {
+                self.win_finals.insert(addr(q));
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// `level`; `shared`: its InitPlans are the enclosing level's.
     fn level_in(&mut self, p: &Arc<Plan>, shared: bool) -> ExNode {
         if !shared {
@@ -5910,26 +5933,7 @@ impl Builder<'_, '_> {
         }
         let saved_depth = std::mem::take(&mut self.proj_depth);
         self.level_tops.insert(addr(p));
-        // (The level's target list over its windows, below the level's Sort and Limit and the
-        // projection that drops its resjunk sort columns: the parser put the windows' ORDER BY
-        // and PARTITION BY keys the select list lacks into that list, resjunk, and every node
-        // from the WindowAgg up returns them. Not under a DISTINCT, whose rows are the select
-        // list's.)
-        {
-            let mut q = p;
-            loop {
-                match &**q {
-                    Plan::Sort { input, .. } | Plan::Limit { input, .. } => q = input,
-                    Plan::Project { input, .. } if matches!(&**input, Plan::Sort { .. } | Plan::Limit { .. }) => q = input,
-                    _ => break,
-                }
-            }
-            if let Plan::Project { input, .. } = &**q
-                && matches!(&**input, Plan::Window { .. })
-            {
-                self.win_finals.insert(addr(q));
-            }
-        }
+        self.mark_win_final(p);
         self.group_tops.insert(grouping_top(p));
         self.push_level(false);
         let mut node = self.node(p).node;
@@ -6382,11 +6386,17 @@ impl Builder<'_, '_> {
                 if !alias.is_empty() && (!*secure || self.shown.get(&key) == Some(&true)) =>
             {
                 let junk = barrier_junk(input, *sorted);
+                // (A subquery's level over its windows: their hidden keys go up through its
+                // Sort and Limit, as a statement's do, `level_in`.)
+                let win = self.o.verbose && self.mark_win_final(junk.map_or(input, |(pin, _)| pin));
                 let Some(&demand) = self.shown.get(&key) else {
                     // (Its plan returns its resjunk columns as well, past the ones the
                     // query above reads.)
                     if let Some((pin, exprs)) = junk {
                         let mut c = self.node(pin);
+                        if win {
+                            carry_group_junk(&mut c.node);
+                        }
                         if let Some(sp) = path {
                             let map: Vec<usize> =
                                 exprs.iter().map(|e| if let Expr::Col(j, _) = e { *j } else { usize::MAX }).collect();
@@ -6424,6 +6434,9 @@ impl Builder<'_, '_> {
                     // (Its scan trivial, the order it offers is still the subquery's: its
                     // ORDER BY's keys, truncate_useless_pathkeys.)
                     let mut b = self.convert(input);
+                    if win {
+                        carry_group_junk(&mut b.node);
+                    }
                     // (cost_subqueryscan charges cpu_tuple_cost a row unless the query reads
                     // the subquery's columns as they are, trivial_pathtarget; setrefs drops
                     // the scan either way when it returns the physical target list. Taken
@@ -6468,6 +6481,9 @@ impl Builder<'_, '_> {
                     Some((pin, _)) => self.node(pin),
                     None => self.node(input),
                 };
+                if win {
+                    carry_group_junk(&mut c.node);
+                }
                 // (Its level's LockRows returns its rows' marks, and so do the Limits over it.)
                 if self.o.verbose {
                     lock_junk(&mut c.node);
