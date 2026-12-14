@@ -166,7 +166,8 @@ reuse_hours = 24       # how long a pass may stand for another run (1-168)
 
 [preview]
 image = "node:22"
-run = "pnpm i && pnpm dev --port $PORT"
+build = "pnpm i && pnpm build"  # before run (optional): once per revision in a project's previews (docs/previews.md)
+run = "pnpm start --port $PORT"
 port = 3000
 postgres = "prj_…"     # roll Postgres project to branch
 redis = "rdb_…"        # roll Redis database to branch

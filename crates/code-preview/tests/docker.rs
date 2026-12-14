@@ -541,6 +541,51 @@ async fn a_jobs_background_process_is_gone_with_its_container() {
     assert_eq!(docker::docker(&["ps", "-aq", "--filter", &running, "--filter", "label=sh.roll.code=check"]).await.unwrap(), "");
 }
 
+/// A preview's `build` kept as an image (roll previews' build once): a container made from it
+/// holds the tree and what the build wrote with nothing copied in, and the image keeps none of the
+/// values the build was given (each variable back to the base image's value, or blank).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_build_holds_its_outputs_and_none_of_its_values() {
+    use code_preview::Isolation;
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("src.txt"), "source\n").unwrap();
+    let id = docker::random_suffix();
+    let (build, run, image) = (format!("roll-check-kept-{id}"), format!("roll-check-from-{id}"), format!("roll-previews-build-test-{id}:r1"));
+    let job = |name: &str, run: &str, env: Vec<(String, String)>| code_preview::Job {
+        kind: code_preview::Kind::Check,
+        name: name.to_string(),
+        image: IMAGE.to_string(),
+        run: run.to_string(),
+        env,
+        memory_mb: 128,
+        cpus: 0.5,
+        port: None,
+        change: None,
+        deadline: Duration::from_secs(60),
+        cache: None,
+        network: None,
+        hardened: false,
+    };
+    let given = vec![("SECRET_TOKEN".to_string(), "s3cr3t-kept-build".to_string()), ("PATH".to_string(), "/roll-extra:/bin:/usr/bin".to_string())];
+    let docker = docker::Docker;
+    docker.prepare(&job(&build, "cat src.txt > out.txt && [ \"$SECRET_TOKEN\" = s3cr3t-kept-build ] && echo saw >> out.txt", given), tree.path()).await.unwrap();
+    assert_eq!(docker.attach(&build, Arc::new(parking_lot::Mutex::new(docker::Tail::new(4096)))).await.unwrap(), 0);
+    docker.commit(&build, &image, &[("sh.roll.code".into(), "preview-image-test".into())]).await.unwrap();
+    docker.remove(&build).await;
+    let env = docker::docker(&["image", "inspect", "--format", "{{json .Config.Env}} {{index .Config.Labels \"sh.roll.code\"}}", &image]).await.unwrap();
+    assert!(!env.contains("s3cr3t") && env.contains("\"SECRET_TOKEN=\"") && !env.contains("/roll-extra") && env.ends_with(" preview-image-test"), "{env}");
+    docker.create(&code_preview::Job { image: image.clone(), ..job(&run, "cat out.txt; echo \"[$SECRET_TOKEN]\"", vec![]) }).await.unwrap();
+    let out = Arc::new(parking_lot::Mutex::new(docker::Tail::new(4096)));
+    let code = docker.attach(&run, out.clone()).await.unwrap();
+    docker.remove(&run).await;
+    assert!(docker.remove_image(&image).await, "nothing uses it any more");
+    assert_eq!((code, out.lock().text()), (0, "source\nsaw\n[]".to_string()));
+}
+
 /// A check printing as fast as it can: everything it printed is kept, and past the cap the log is
 /// cut and says so, never short and unmarked; the summary ends with its last line either way.
 #[tokio::test(flavor = "multi_thread")]

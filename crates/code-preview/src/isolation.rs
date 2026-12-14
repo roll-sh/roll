@@ -79,6 +79,16 @@ pub struct Network {
     pub gateway: String,
 }
 
+/// An image an isolation keeps ([`Isolation::images`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeptImage {
+    /// Its id, which removes it whatever its names.
+    pub id: String,
+    /// Its names (`repo:tag`): none for one a later image of the same name replaced.
+    pub names: Vec<String>,
+    pub labels: std::collections::BTreeMap<String, String>,
+}
+
 /// Where a job's cache is mounted, and the package managers' variables that point into it.
 pub const CACHE_DIR: &str = "/roll-cache";
 pub const CACHE_ENV: [(&str, &str); 9] = [
@@ -176,6 +186,33 @@ pub trait Isolation: Send + Sync {
     fn reach(&self, url: &str) -> String;
     /// Drop a job cache ([`Job::cache`]); nothing where caches aren't kept.
     async fn drop_cache(&self, _name: &str) {}
+    /// Whether it keeps images made from a job's container ([`Isolation::commit`]): a preview's
+    /// `build` run once and started from (Docker). Fargate keeps none: a start builds again.
+    fn keeps_images(&self) -> bool {
+        false
+    }
+    /// Keep a finished job's container as the image `image`, with `labels`. The container's
+    /// environment's values aren't kept in it (each is reset to the base image's, or blank).
+    async fn commit(&self, _name: &str, _image: &str, _labels: &[(String, String)]) -> anyhow::Result<()> {
+        anyhow::bail!("{} keeps no image", self.name())
+    }
+    /// Whether it keeps `image` (made by [`Isolation::commit`]).
+    async fn has_image(&self, _image: &str) -> bool {
+        false
+    }
+    /// Make a job's container from an image it keeps, as [`Isolation::prepare`] does but with
+    /// nothing copied in (the image holds its tree) and nothing pulled.
+    async fn create(&self, _job: &Job) -> anyhow::Result<()> {
+        anyhow::bail!("{} keeps no image", self.name())
+    }
+    /// The images it keeps labelled `label=value`: this daemon's only, none when it can't tell.
+    async fn images(&self, _label: &str, _value: &str) -> Vec<KeptImage> {
+        Vec::new()
+    }
+    /// Remove a kept image (a name or an id), unless a container still uses it: whether it went.
+    async fn remove_image(&self, _image: &str) -> bool {
+        false
+    }
     /// Whether a finished job's container was killed for its memory limit.
     async fn oom_killed(&self, _name: &str) -> bool {
         false

@@ -105,8 +105,8 @@ export function keptGroups<K extends { head: string; attempt: number; what: stri
   return groups;
 }
 
-/** A kept output in the picker: "attempt 2 · release · failed", "attempt 1 · web's start". */
+/** A kept output in the picker: "attempt 2 · release · failed", "attempt 1 · web's start", "web's build". */
 export function keptLabel(k: { attempt: number; what: string; ok: boolean }): string {
-  const what = k.what.startsWith("service:") ? `${k.what.slice("service:".length)}'s start` : k.what;
+  const what = k.what.startsWith("service:") ? `${k.what.slice("service:".length)}'s start` : k.what.startsWith("build:") ? `${k.what.slice("build:".length)}'s build` : k.what;
   return `attempt ${k.attempt} · ${what}${k.ok ? "" : " · failed"}`;
 }

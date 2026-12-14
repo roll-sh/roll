@@ -321,6 +321,14 @@ pub struct ReviewConfig {
     pub at: Option<ChangesetId>,
     pub file: Option<ReviewFile>,
     pub codeowners: Codeowners,
+    /// `.roll/review.yaml` or CODEOWNERS couldn't be read (object storage down): the rules aren't
+    /// known, so every landing they could govern is blocked until they are (`rules_unread`).
+    pub failed: bool,
+}
+
+/// What a change, or a direct landing, can't pass while its repo's review files can't be read.
+fn rules_unread() -> Blocker {
+    Blocker::new("rules_unread", "couldn't read the review rules (.roll/review.yaml, CODEOWNERS) at the default branch's head: try again in a moment")
 }
 
 /// A thread to open: on `path`, lines `start_line..=line` of `side`.
@@ -429,6 +437,7 @@ impl Code {
         let head = self.head(r).ok().flatten();
         if let Some(c) = self.review_configs.lock().get(&r.id)
             && c.at == head
+            && !c.failed
         {
             return c.clone();
         }
@@ -462,10 +471,10 @@ impl Code {
                 }
             }
         }
+        // A failed read is remembered too (cached readers then block on it), and read again next time.
+        cfg.failed = failed;
         let cfg = Arc::new(cfg);
-        if !failed {
-            self.review_configs.lock().insert(r.id.clone(), cfg.clone());
-        }
+        self.review_configs.lock().insert(r.id.clone(), cfg.clone());
         cfg
     }
 
@@ -530,15 +539,9 @@ impl Code {
     /// Where `head` left `main` (any revision; [`Code::merge_base_of`] takes the default branch's
     /// head), walking at most `Config::merge_base_walk` of `head`'s own commits.
     pub fn merge_base_with(&self, r: &RepoRow, main: &ChangesetId, head: &ChangesetId) -> Result<MergeBase> {
-        // One on the other's first-parent line (a change on top of main, main past a landed one):
-        // the skip pointers say so in O(log n), no walk.
-        if self.store.is_fp_ancestor(&r.id, main, head)? {
-            // Held to the walk's limit on head's own changesets all the same (its first-parent line
-            // counts them): a change past it is too far whether or not main has moved since.
-            let depth = |id: &ChangesetId| -> Result<u64> { Ok(self.store.meta(&r.id, id)?.map_or(0, |m| m.depth)) };
-            let own = depth(head)?.saturating_sub(depth(main)?);
-            return Ok(if own > self.config.merge_base_walk as u64 { MergeBase::TooFar } else { MergeBase::At(*main) });
-        }
+        // Head on main's first-parent line (a change that landed): the skip pointers say so in
+        // O(log n), where the walk would read all of main since. A change on top of main is walked
+        // (its own changesets only, merges' too, counted against the limit as when main moves on).
         if self.store.is_fp_ancestor(&r.id, head, main)? {
             return Ok(MergeBase::At(*head));
         }
@@ -674,7 +677,7 @@ impl Code {
             .collect();
         let unresolved = self.db.count_unresolved(&c.id)?;
         let pending = self.db.pending_reviews(&c.id, &c.head)?;
-        Ok(rules::evaluate(&rules::Input {
+        let mut s = rules::evaluate(&rules::Input {
             rules: &rules,
             codeowners: &cfg.codeowners,
             facts,
@@ -683,7 +686,11 @@ impl Code {
             reviews: &reviews,
             unresolved_threads: unresolved,
             pending: &pending,
-        }))
+        });
+        if cfg.failed {
+            s.blockers.push(rules_unread());
+        }
+        Ok(s)
     }
 
     /// Do the rules need to know which paths a change touches?
@@ -769,13 +776,16 @@ impl Code {
         let cfg = self.review_config(r).await;
         let rules = self.effective_rules(&r.id, &cfg)?;
         let owners_needed = rules.require_codeowners && !cfg.codeowners.rules.is_empty();
-        Ok(rules.required_approvals > 0 || owners_needed || self.apps_for_repo(r)?.iter().any(|a| a.required && a.active))
+        Ok(cfg.failed || rules.required_approvals > 0 || owners_needed || self.apps_for_repo(r)?.iter().any(|a| a.required && a.active))
     }
 
     /// Landing straight on `r`'s default branch (not through a change): the review blockers it
     /// would have as a change nobody reviewed yet. Empty when nothing requires a review.
     pub(crate) async fn direct_land_blockers(&self, r: &RepoRow, cs: &ChangesetId) -> Result<Vec<Blocker>> {
         let cfg = self.review_config(r).await;
+        if cfg.failed {
+            return Ok(vec![rules_unread()]);
+        }
         let rules = self.effective_rules(&r.id, &cfg)?;
         let required_apps: Vec<Reviewer> =
             self.apps_for_repo(r)?.into_iter().filter(|a| a.required && a.active).map(|a| apps::app_reviewer(&a)).collect();
@@ -1259,6 +1269,7 @@ impl Code {
                 "change": c.id,
                 "number": c.number,
                 "title": c.title,
+                "outside": c.outside,
                 "required": required,
                 "requested_at": requested_at,
             }));

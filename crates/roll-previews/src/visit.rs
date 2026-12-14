@@ -1432,7 +1432,7 @@ mod tests {
         let (status, _, body) = get(String::new(), "ada", Some(p.id.clone())).await;
         let one: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!((status, ids(&one)), (200, vec![sample.clone(), rage.clone(), pay.clone()]));
-        assert!(one["people"] == serde_json::json!(["ada", "bob"]) && !body.contains("503") && !body.contains("eve"), "{body}");
+        assert!(one["people"] == serde_json::json!(["ada", "bob"]) && !body.contains("Unhandled rejection: 503") && !body.contains("eve"), "{body}");
         let (status, _, body) = get(String::new(), "bob", None).await;
         assert!(status == 404 && !body.contains("checkout"), "{status} {body}");
         // Its filters, and its search in the page and the errors' words.

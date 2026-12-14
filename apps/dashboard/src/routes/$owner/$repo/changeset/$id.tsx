@@ -3,7 +3,8 @@ import { DiffViewer } from "@/components/code/diff";
 import { Link } from "@/components/link";
 import { CopyLine } from "@/components/repo/clone-box";
 import { KeysTarget } from "@/components/repo/finder";
-import { changesetHref, treeHref } from "@/components/repo/paths";
+import { changeHref, changesetHref, treeHref } from "@/components/repo/paths";
+import { useCopy } from "@/components/ui";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { firstLine, shortGit, shortId } from "@/lib/code-names";
 import { repoHead } from "@/lib/code-meta";
@@ -32,12 +33,21 @@ function ChangesetView() {
   const body = cs.message.slice(cs.message.indexOf("\n") + 1).trim();
   const hasBody = cs.message.includes("\n") && body.length > 0;
   const sameCommitter = cs.committer.name === cs.author.name && cs.committer.email === cs.author.email;
+  const { copied, copy } = useCopy();
   return (
     <div className="space-y-8">
       <KeysTarget rev={cs.id} permalink={changesetHref(repo, cs.id)} />
       <header className="overflow-hidden rounded-xl border border-line bg-panel">
         <div className="px-6 py-5">
           <h1 className="text-[20px] leading-snug font-semibold tracking-[-0.035em]">{title}</h1>
+          {cs.change && (
+            <p className="mt-1.5 text-[13px] text-muted">
+              Landed from{" "}
+              <Link href={changeHref(repo, cs.change.number)} className="text-accent hover:underline">
+                #{cs.change.number} {cs.change.title}
+              </Link>
+            </p>
+          )}
           {hasBody && <pre className="mt-3 font-sans text-[13px] leading-relaxed whitespace-pre-wrap text-muted">{body}</pre>}
         </div>
         <div className="flex flex-wrap items-center gap-x-6 gap-y-3 border-t border-line bg-panel-2/40 px-6 py-3 text-[12px]">
@@ -68,7 +78,15 @@ function ChangesetView() {
               </>
             )}
             {" · "}gen {cs.generation.toLocaleString("en-US")}
-            {cs.git_commit && <> · git {shortGit(cs.git_commit)}</>}
+            {cs.git_commit && (
+              <>
+                {" · "}
+                {/* The whole git id, for `git cherry-pick` or `revert` (the Copy beside is roll's). */}
+                <button type="button" onClick={() => copy("git", cs.git_commit!)} title={`Copy ${cs.git_commit}`} className="text-muted hover:text-fg">
+                  {copied === "git" ? "git id copied" : `git ${shortGit(cs.git_commit)}`}
+                </button>
+              </>
+            )}
           </p>
           <div className="ml-auto flex items-center gap-2">
             <CopyLine text={cs.id} className="w-56" />

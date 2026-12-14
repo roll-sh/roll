@@ -4638,6 +4638,171 @@ async fn only_the_last_three_heads_output_is_kept() {
     assert_eq!(lines, ["seed output"]);
 }
 
+/// A fake Docker that keeps images (`[preview] build`): what each container ran, and the images
+/// its builds were kept as. A build exits with `build_exit`; a started service answers at `at`.
+struct Builder {
+    /// Containers made with a tree copied in: (name, command).
+    prepared: parking_lot::Mutex<Vec<(String, String)>>,
+    /// Containers made from a kept image: (image, command).
+    created: parking_lot::Mutex<Vec<(String, String)>>,
+    images: parking_lot::Mutex<Vec<code_preview::isolation::KeptImage>>,
+    build_exit: std::sync::atomic::AtomicI32,
+    at: std::net::SocketAddr,
+}
+
+#[async_trait::async_trait]
+impl code_preview::Isolation for Builder {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+    async fn prepare(&self, job: &code_preview::Job, _: &std::path::Path) -> anyhow::Result<()> {
+        self.prepared.lock().push((job.name.clone(), job.run.clone()));
+        Ok(())
+    }
+    async fn attach(&self, _: &str, tail: Arc<parking_lot::Mutex<code_preview::docker::Tail>>) -> anyhow::Result<i32> {
+        let code = self.build_exit.load(Ordering::SeqCst);
+        tail.lock().push(b"installing\n");
+        if code != 0 {
+            tail.lock().push(b"boom: STRIPE_KEY=sk_test_51Hx9 rejected\n");
+        }
+        Ok(code)
+    }
+    async fn start(&self, _: &str, _: u16) -> anyhow::Result<std::net::SocketAddr> {
+        Ok(self.at)
+    }
+    async fn running(&self, _: &str) -> bool {
+        true
+    }
+    async fn logs_tail(&self, _: &str, _: usize) -> String {
+        String::new()
+    }
+    async fn remove(&self, _: &str) {}
+    async fn release(&self, _: &str) {}
+    async fn remove_leftovers(&self, _: code_preview::Kind) {}
+    fn reach(&self, url: &str) -> String {
+        url.to_string()
+    }
+    fn keeps_images(&self) -> bool {
+        true
+    }
+    async fn commit(&self, _: &str, image: &str, labels: &[(String, String)]) -> anyhow::Result<()> {
+        let labels = labels.iter().cloned().collect();
+        self.images.lock().push(code_preview::isolation::KeptImage { id: image.to_string(), names: vec![image.to_string()], labels });
+        Ok(())
+    }
+    async fn has_image(&self, image: &str) -> bool {
+        self.images.lock().iter().any(|i| i.id == image)
+    }
+    async fn create(&self, job: &code_preview::Job) -> anyhow::Result<()> {
+        self.created.lock().push((job.image.clone(), job.run.clone()));
+        Ok(())
+    }
+    async fn images(&self, label: &str, value: &str) -> Vec<code_preview::isolation::KeptImage> {
+        self.images.lock().iter().filter(|i| i.labels.get(label).map(String::as_str) == Some(value)).cloned().collect()
+    }
+    async fn remove_image(&self, image: &str) -> bool {
+        let mut images = self.images.lock();
+        let before = images.len();
+        images.retain(|i| i.id != image);
+        images.len() < before
+    }
+}
+
+/// roll's runtime over [`Builder`], attached to `e`'s engine, its services answering on a port
+/// of their own.
+async fn building(e: &Env) -> (Arc<roll_previews::runtime::Runtime>, Arc<Builder>) {
+    struct Trees;
+    #[async_trait::async_trait]
+    impl roll_previews::runtime::Trees for Trees {
+        async fn prepare(&self, iso: &dyn code_preview::Isolation, job: &code_preview::Job, _: &str, _: &str) -> anyhow::Result<()> {
+            iso.prepare(job, std::path::Path::new("/nonexistent")).await
+        }
+        async fn run(&self, _: &Arc<dyn code_preview::Isolation>, _: &code_preview::config::CheckSpec, _: &str, _: &str, _: &[(String, String)], _: Option<code_preview::isolation::Network>, _: Option<code_preview::docker::Watch>) -> anyhow::Result<code_preview::runner::RunOutput> {
+            anyhow::bail!("not in this test")
+        }
+    }
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        while let Ok((mut s, _)) = l.accept().await {
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n").await;
+        }
+    });
+    let iso = Arc::new(Builder { prepared: Default::default(), created: Default::default(), images: Default::default(), build_exit: Default::default(), at });
+    let rt = roll_previews::runtime::Runtime::new(roll_previews::runtime::RuntimeConfig { domain: "preview.test".into(), ..Default::default() }, iso.clone(), Arc::new(Trees), e.engine.store.clone());
+    rt.attach(&e.engine);
+    (rt, iso)
+}
+
+/// With `build`, a revision is built once and kept as an image: every later start of it (a wake
+/// after a sleep) runs only `run`, from that image, with no tree copied in.
+#[tokio::test]
+async fn a_build_runs_once_per_revision_and_starts_run_only_run() {
+    use roll_previews::ports::Apps;
+    let e = env(json!({ "enabled": true }));
+    *e.code.build.lock() = Some("npm ci && npm run build".into());
+    e.code.open(change("chg_bd", 7));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_bd").unwrap().unwrap();
+    let (rt, iso) = building(&e).await;
+    rt.wake(&p.id, "web").await.unwrap();
+    rt.sleep(&p.id, "web").await;
+    rt.wake(&p.id, "web").await.unwrap();
+    let image = roll_previews::runtime::image_name(&p.id, "web", "cs_7a");
+    let built: Vec<String> = iso.prepared.lock().iter().map(|(_, run)| run.clone()).collect();
+    assert_eq!(built, ["npm ci && npm run build"], "built once, the only container a tree went into");
+    assert_eq!(*iso.created.lock(), [(image.clone(), "node app.js".to_string()), (image.clone(), "node app.js".to_string())], "both starts ran only run, from the build");
+    let (kept, lines) = e.engine.kept_lines(&p.id, p.build(), None, "build:web").unwrap();
+    assert!(kept.ok && lines == ["installing"], "{kept:?} {lines:?}");
+}
+
+/// A build that fails fails the start: its output is kept (masked) as the head's `build:<service>`
+/// job, and its end is the service's error; nothing is kept as an image or started.
+#[tokio::test]
+async fn a_failed_build_fails_the_start_with_its_output_kept() {
+    use roll_previews::ports::Apps;
+    let e = env(json!({ "enabled": true }));
+    e.secrets.values.lock().push(("STRIPE_KEY".into(), "sk_test_51Hx9".into()));
+    *e.code.build.lock() = Some("npm ci && npm run build".into());
+    e.code.open(change("chg_bf", 7));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_bf").unwrap().unwrap();
+    let (rt, iso) = building(&e).await;
+    iso.build_exit.store(2, Ordering::SeqCst);
+    let err = rt.wake(&p.id, "web").await.unwrap_err().to_string();
+    assert!(err.contains("the build failed with exit code 2") && err.contains("STRIPE_KEY=*** rejected") && !err.contains("sk_test_51Hx9"), "{err}");
+    let (kept, lines) = e.engine.kept_lines(&p.id, p.build(), None, "build:web").unwrap();
+    assert!(!kept.ok, "{kept:?}");
+    assert_eq!(lines, ["installing", "boom: STRIPE_KEY=*** rejected"]);
+    assert!(iso.images.lock().is_empty() && iso.created.lock().is_empty(), "nothing kept, nothing started");
+}
+
+/// A service's kept builds go with the pushes they belong to: its current head's and its kept
+/// earlier pushes' (the last 3) stay, an older head's image is removed.
+#[tokio::test]
+async fn only_the_builds_of_pushes_it_keeps_stay() {
+    use roll_previews::ports::Apps;
+    let e = env(json!({ "enabled": true }));
+    *e.code.build.lock() = Some("npm ci && npm run build".into());
+    e.code.open(change("chg_bk", 8));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_bk").unwrap().unwrap();
+    let (rt, iso) = building(&e).await;
+    rt.wake(&p.id, "web").await.unwrap();
+    for head in ["cs_8b", "cs_8c", "cs_8d", "cs_8e"] {
+        e.code.edit("chg_bk", |c| c.head = head.into());
+        e.engine.pass().await.unwrap();
+        e.engine.pass().await.unwrap();
+        rt.sleep(&p.id, "web").await;
+        rt.wake(&p.id, "web").await.unwrap();
+    }
+    assert_eq!(iso.prepared.lock().len(), 5, "each head built once");
+    let mut revisions: Vec<String> = iso.images.lock().iter().map(|i| i.labels["sh.roll.code.revision"].clone()).collect();
+    revisions.sort();
+    assert_eq!(revisions, ["cs_8b", "cs_8c", "cs_8d", "cs_8e"], "the first head's build went with its push");
+}
+
 /// A failed preview says how many tries failed in a row and when the next is, on the backoff:
 /// 15 s after the first failure, 30 s after the second.
 #[tokio::test]

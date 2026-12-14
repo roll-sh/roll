@@ -288,6 +288,8 @@ pub fn start(
             networks: args.previews_networks,
             // Local development only: a private TLS echo host for the live check.
             intercept_private: intercept_private(),
+            // Kept builds (`[preview] build`) on this node, in GiB: the oldest go past it.
+            images_max_bytes: std::env::var("ROLL_PREVIEWS_IMAGES_MAX_GB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(20).min(10_000) << 30,
             ..Default::default()
         },
         code.isolation.clone(),

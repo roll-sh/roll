@@ -619,7 +619,8 @@ each job's output is kept per head and attempt (`kept_output`, `engine/kept.rs`)
   (a start that failed, a sleep, a redeploy, a removal; `docker logs --tail 20000`), under the
   head the container started at. `ok` is false for a start that never came up.
 - **A job**: the project's `release`, `seed`, a rehearsal and `teardown` (gone with its preview),
-  its whole output as it comes (code-preview's `Tail::watching`), not only the tail the error
+  and a service's `build` (`build:<service>`, at the head its start was at; `[preview]`), its
+  whole output as it comes (code-preview's `Tail::watching`), not only the tail the error
   quotes. roll apps' `run.preview_seed` runs in roll apps, whose deployment logs keep it.
 - **Masked** as the preview's logs are, with the same masks, in the engine before it's stored
   (nothing is kept when they can't be read), and stored as the preview's error is (its tail was
@@ -910,6 +911,71 @@ behind the `Apps` trait:
   (a Docker volume `roll-previews-cache-<repo>`, at `/roll-cache`), shared by every preview of
   the repo. npm, pnpm, yarn, bun, pip, uv, cargo and go are pointed into it, so the second
   preview installs from what the first downloaded. The cache goes with the repo's last preview.
+  It saves downloads; `build` saves the install and the build themselves ("`[preview]`").
+
+### `[preview]`
+
+A repo's `roll.toml` describes its service in `[preview]` (parsed strictly by code-preview's
+`config.rs`: an unknown key is an error naming it):
+
+```toml
+[preview]
+name = "web"                 # the service's name (the repo's by default)
+image = "node:22-slim"
+build = "corepack enable && pnpm i --frozen-lockfile && pnpm build"  # once per revision (optional)
+run = "pnpm start --port $PORT"                                      # every start
+port = 3000
+health = "/healthz"          # ready once this answers 2xx/3xx (optional)
+memory = 512                 # MiB (default 1024); cpus = 0.5 (default 1)
+env = { NODE_ENV = "production" }
+watch = ["web/**", "package.json", "pnpm-lock.yaml"]  # a push touching none keeps the build it runs
+skew_protection = true       # a page loaded before a push keeps reaching that push
+pages = ["/pricing"]         # more pages for its screenshots; hide = [".clock"]; [[preview.states]]
+```
+
+`image`, `run` and `port` are required; `build` and `run` are shell commands (`sh -c`, 8 KiB at
+most).
+
+**Build once, start fast** (Vercel, Render and Railway build once per commit and wake from the
+result). Without `build`, `run` does everything at every start: the first visit, every push and
+every wake after the freeze window pays for the whole install and build. With `build`, roll's
+runtime runs it once per preview, service and revision, and keeps the result:
+
+- **The build** runs in a container of its own, made as a start's would be: the same image, the
+  tree copied in (never bind-mounted), the repo's package cache mounted, the same network and
+  egress, and exactly the start's environment, so it holds no secret a start wouldn't (a fork's
+  build gets what a fork's start gets). Its output is the preview's `build:<service>` job at the
+  head the start was at (followed while it runs, then kept: "Kept output"), and its time counts as
+  a job's (`runs_usd`), at the service's `memory`. It has an hour (`build_timeout`).
+- **The image.** A build that exits 0 is kept as a Docker image (`docker commit`):
+  `roll-previews-build-<preview>-<service>:<revision>`, labelled `sh.roll.code=preview-image`
+  with its preview (`sh.roll.code.change`), service, revision, bytes and when it was made, and
+  this daemon's home, as roll previews' containers are. The environment it was given isn't kept
+  in it: each variable is reset to the base image's value, or blank, so no value of a start's
+  stays in the image, and a variable dropped since reads as empty rather than as its old value.
+- **Starts** (the first request, a wake, a restart after a push to the same revision, an earlier
+  push, a run on a copy such as `web@flows`) run only `run`, from that image, with no tree copied
+  in. Concurrent starts of one revision wait for one build, never two.
+- **A failed build** fails the start: the service's error is its exit code and its last 30 lines
+  (masked), its whole output is kept, and nothing is kept as an image. The next start builds
+  again.
+- **What a build reads from the environment stays in the image.** The build runs with the
+  environment of the start that needed it; a later start of the same revision (after a reset, on
+  a copy of the data) runs from that image with its own environment. Read data and URLs at
+  runtime, as on Vercel (a static page generated at build time shows what the build read).
+- **Eviction.** Images go with the pushes they belong to: a service keeps its current
+  revision's and its kept earlier pushes' (the last 3: "Earlier pushes"), and an image of any
+  other revision goes when the next build of the service is kept, or when the earlier push it
+  belongs to goes. They all go with their service, their preview (and so with their repo), and
+  from a node the preview moved away from. A node keeps at most `ROLL_PREVIEWS_IMAGES_MAX_GB`
+  (20 by default) of builds, by the bytes each adds to its base image, the oldest out. An image a
+  container still uses is never removed (Docker refuses; it goes at a later sweep). A daemon
+  that starts sweeps what a previous one left by label: images of previews that are gone, and
+  ones a newer image of the same name replaced.
+- **Runtimes that keep no image** (Fargate) build at every start, as before (`build`, then
+  `run`), said once in the preview's activity ("web builds each start: this runtime keeps no
+  image"). So do roll code's own single-container previews. A roll apps service builds through
+  roll apps, once per deploy.
 
 ### A repo without `[preview]`
 
@@ -2638,8 +2704,8 @@ own rates (the same ones its usage page shows).
   with the branches' usage (`service_spend`). roll's runtime never runs them, so they have no
   running time here; until 2026-11-25 their whole bill was missing from `month_to_date_usd`, and
   `max_usd_month` couldn't hold a project whose previews run on roll apps.
-  `a_previews_roll_apps_bill_is_in_its_cost`. A `roll.toml` service builds inside its own
-  container (`run`), so its build is in its running time.
+  `a_previews_roll_apps_bill_is_in_its_cost`. A `roll.toml` service without `build` builds inside
+  its own container (`run`), so its build is in its running time; its `build` is a job (above).
 - Every preview shows `cost: {sleeping_usd_month, active_usd_hour, month_to_date_usd, runs_usd}`,
   and the project shows the total.
 
@@ -2685,6 +2751,25 @@ preview's own variable, a kept build and `[skip preview]`.
 
 So a hundred sleeping previews of this project cost about 7 cents a month, and an hour of
 someone clicking through one costs about a cent.
+
+**Build once** (`[preview] build`), measured 2026-12-14 on ai-server (load 23–31 from other
+sessions, debug build): a small Next.js app (Next 15.1, React 19, one server-rendered page, a
+custom `node app.js` server) on roll's runtime over real Docker (`node:22`, 2 GiB, 2 CPUs, the
+repo's package cache), each start timed from the wake to its first answer (harness
+`~/.cache/rpv/bo/measure_build.rs`, through the engine's own environment; 3 runs with `build`, 2
+without). With `build = "npm install && npm run build"` and `run = "node app.js"`, against the same
+app with `run = "npm install && npm run build && node app.js"`:
+
+| Start | With `build` | Without |
+| --- | --- | --- |
+| First start of a revision | 45.5–49.3 s (56.9 s with an empty package cache) | 30.5–30.7 s |
+| Restart after a push to the same revision | 1.1–1.2 s, from the image | 28.4–29.2 s |
+| Wake after the freeze window | 1.1–1.2 s, from the image | 27.2–32.7 s |
+
+The first start pays the build once plus keeping it: `docker commit` of the app's ~530 MB layer
+(`node_modules` and `.next`) took 19.3 s on its own here (making a container from the image 1.2 s,
+reading its size 0.1 s). Every later start of the revision skips the install and the build. No
+image was left after the previews went.
 
 **With roll apps** (a scratch merge of `feature/roll-apps`, `wip/previews-on-apps`): a repo with
 a Dockerfile as a roll apps service, plus a Redis database. Since 2026-11-13 a preview is ready
@@ -5251,8 +5336,8 @@ every route rolld serves under `/v1/previews` with one.
 | `POST /v1/previews/{id}/regressions/accept` | `{head?}` (the push looked at; a newer one is a 409) | `Preview`: its regressions against main accepted at its head (`regressions_accepted`), the change reported again. Not by the change's author; a `required` rule's only by a person (403 for a token). 400 for a branch's preview. Admin on the preview's project |
 | `POST /v1/previews/{id}/visual/accept` | `{head?, path?, group?}` (the screenshot's looked at, `visual_review.head`; `path`: that page only, `""` the first; `group`: every page changed the same way, `visual_review.pages[].group`; `stories:untaken`: the stories the change touched its run didn't take, accepted as not taken; else every page and those) | `Preview`: how a change's pages look at its latest screenshot is accepted (`visual_review`, `roll/visual`); 404 for a page it has no screenshot of; 409 with no screenshot yet, 400 for a branch's preview, 403 from the change's author (under any name they go by) or from a token or the operator's token when the review is required, 409 when the change's author isn't known or `head` isn't the latest screenshot's (a newer one came in) |
 | `POST /v1/previews/{id}/visual/refuse` | `{head?, path?, group?, reason?}` (as accept's; `reason`: why, one line of 200 characters at most) | `Preview`: how a change's pages look at its latest screenshot is refused (`visual_review.state` `refused`, `roll/visual` fails) until a new head or an accept; 400 for a longer reason, 404 for a page it has no screenshot of, 409 when a newer screenshot came in (`head`) |
-| `GET /v1/previews/{id}/logs?service=&lines=&job=&head=&attempt=` | | `{service, lines: string[], kept: KeptOutput[]}`, `kept` what it keeps of its starts' and jobs' output, newest first (`type KeptOutput = {head, attempt, what, at, ok, cut, chars}`: `what` `service:<name>`, `release`, `seed`, `rehearsal` or `teardown`; "Kept output"). With `head`, one kept output instead: `{kept: KeptOutput, lines}`, a start's (`service`, the first by default) or a job's (`job`), at `attempt` (the head's newest by default); 404 when none is kept, 400 for an unknown `job`, both `service` and `job`, or `attempt` without `head`. The lines, live or kept, are masked: every value the preview got from roll secrets, the project's `env` and the preview's own variables, and its branches' credentials (a password, key or token, a URL's password) are `***`, as checks' output is (each line of 6 characters or more). A preview's code, a fork's too, can print what it was given, and anyone who reads the preview reads its logs. 409 when what they must hide can't be read. A seed's, release's or teardown's output (the preview's error, a teardown's in the pull request's comment), what its page said in a screenshot run (its errors and failed requests, broken links, words, markup and API operations: the comment's "What went wrong") and the hosts its egress proxy refused (a name is its code's to choose) are masked the same way (a picture can't be: a page that renders a secret shows it). Masking matches values as written, so code that prints a secret encoded (base64, hex) gets it through, as with every log masker (GitHub Actions' too). It hides what a preview shows, not what its code sends: with egress open (the default) its code reaches the internet, DNS included. Under "Roll only" it can't: the preview's network is `--internal`, where Docker's embedded DNS doesn't forward outside names (SERVFAIL; checked on Docker 29.9) and no resolver is reachable, and the egress proxy checks a name against `egress_hosts` before it resolves it, so `<secret>.attacker.example` is never looked up; on roll apps, every variable previews sets in the `pv-` environment is sealed, so apps' own logs hide it and its API never returns it (`…/connect` and `…/env` reveal them) |
-| `GET /v1/previews/{id}/logs?service=&lines=&follow=1` | | `text/event-stream`: `event: service` (its name), then one event per line (with `job` in `service`'s place, a running `release`'s, `seed`'s, `rehearsal`'s or `teardown`'s output, `event: job` first; 404 when none runs, 400 with `head`), the last `lines` first and then as they come; a line the service wrote on stderr is `event: stderr` (a stdout one the default event; `roll preview logs -f` writes them to its own stderr and stdout). `docker logs -f` for `roll.toml` services; for others the tail is read every 2 s (2,000 lines wide after the first read) and only new lines are sent, with a line saying so when some were missed. Runs on the preview's holder; the stream ends when the client goes |
+| `GET /v1/previews/{id}/logs?service=&lines=&job=&head=&attempt=` | | `{service, lines: string[], kept: KeptOutput[]}`, `kept` what it keeps of its starts' and jobs' output, newest first (`type KeptOutput = {head, attempt, what, at, ok, cut, chars}`: `what` `service:<name>`, `build:<service>`, `release`, `seed`, `rehearsal` or `teardown`; "Kept output"). With `head`, one kept output instead: `{kept: KeptOutput, lines}`, a start's (`service`, the first by default) or a job's (`job`), at `attempt` (the head's newest by default); 404 when none is kept, 400 for an unknown `job`, both `service` and `job`, or `attempt` without `head`. The lines, live or kept, are masked: every value the preview got from roll secrets, the project's `env` and the preview's own variables, and its branches' credentials (a password, key or token, a URL's password) are `***`, as checks' output is (each line of 6 characters or more). A preview's code, a fork's too, can print what it was given, and anyone who reads the preview reads its logs. 409 when what they must hide can't be read. A seed's, release's or teardown's output (the preview's error, a teardown's in the pull request's comment), what its page said in a screenshot run (its errors and failed requests, broken links, words, markup and API operations: the comment's "What went wrong") and the hosts its egress proxy refused (a name is its code's to choose) are masked the same way (a picture can't be: a page that renders a secret shows it). Masking matches values as written, so code that prints a secret encoded (base64, hex) gets it through, as with every log masker (GitHub Actions' too). It hides what a preview shows, not what its code sends: with egress open (the default) its code reaches the internet, DNS included. Under "Roll only" it can't: the preview's network is `--internal`, where Docker's embedded DNS doesn't forward outside names (SERVFAIL; checked on Docker 29.9) and no resolver is reachable, and the egress proxy checks a name against `egress_hosts` before it resolves it, so `<secret>.attacker.example` is never looked up; on roll apps, every variable previews sets in the `pv-` environment is sealed, so apps' own logs hide it and its API never returns it (`…/connect` and `…/env` reveal them) |
+| `GET /v1/previews/{id}/logs?service=&lines=&follow=1` | | `text/event-stream`: `event: service` (its name), then one event per line (with `job` in `service`'s place, a running `release`'s, `seed`'s, `rehearsal`'s, `teardown`'s or a service's `build:<service>`'s output, `event: job` first; 404 when none runs, 400 with `head`), the last `lines` first and then as they come; a line the service wrote on stderr is `event: stderr` (a stdout one the default event; `roll preview logs -f` writes them to its own stderr and stdout). `docker logs -f` for `roll.toml` services; for others the tail is read every 2 s (2,000 lines wide after the first read) and only new lines are sent, with a line saying so when some were missed. Runs on the preview's holder; the stream ends when the client goes |
 | `POST /v1/previews/{id}/shell/sessions` | `{ service?, cols?, rows? }` (the preview's first service without one; 120×32) | 201 `{ id }`: a login shell (bash where the image has it, else sh) in the running `roll.toml` service's container, started or thawed if it sleeps (up to 60 s), kept awake while the shell is open, its opener in the activity ("ana opened a shell in web"). At most 4 a preview (409); a roll apps service's is 409 (its own shell is on its `pv-` environment in roll apps). Runs on the preview's holder. A terminal isn't masked: it's an admin's, as roll apps' shells are, and reaches what the service does (the preview's branches and variables, never a parent's) |
 | `GET /v1/previews/{id}/shell/sessions/{sh}/screen` | | `text/event-stream`: base64 chunks (the scrollback first, at most 256 KiB), then `event: closed` when the shell ends (its `exit`, a close, the preview going, a minute with nobody watching: a closed tab gives its place back) |
 | `POST /v1/previews/{id}/shell/sessions/{sh}/keys` | `{ data }` (base64, at most 64 KiB) | 204; 404 once it's closed |
@@ -6805,25 +6890,25 @@ answer's `Server-Timing`, as previews' own proxy does.
 Then a repo without `roll.toml` getting a working preview: roll apps' detector reads its default
 branch and suggests a `[preview]`, "Add this to roll.toml" opens the change that adds it as the
 person, and a preview with no services says so ("A repo without `[preview]`").
+Then build once, start fast: `[preview] build` runs once per revision and is kept as an image, so a
+start (a wake, a restart, an earlier push) runs only `run` ("`[preview]`").
 Then a fork approved from GitHub: `roll/approve`'s Approve and run on the head it's on, and
 `@roll preview approve` on every host that says who can push ("Forks").
 
-1. **Build once, start fast**: `[preview] build` runs once per revision and is kept as an image,
-   so a start (a wake, a restart, a reset) runs only `run`.
-2. **Several services from one repo**: `[[preview.services]]`, each with its own `dir`;
+1. **Several services from one repo**: `[[preview.services]]`, each with its own `dir`;
    `[preview]` stays the one-service shorthand.
-3. **Your previews in one place**: `GET /v1/previews?by=me` and a list across projects.
-4. **Told when your push broke its preview**: a per-person `preview_mail`, on by default as
+2. **Your previews in one place**: `GET /v1/previews?by=me` and a list across projects.
+3. **Told when your push broke its preview**: a per-person `preview_mail`, on by default as
    `note_mail` is.
-5. **Seeded once, branched many**: `seed.base`.
-6. **A failed flow's run as a replay**: flows recorded with session replay's recorder, the
+4. **Seeded once, branched many**: `seed.base`.
+5. **A failed flow's run as a replay**: flows recorded with session replay's recorder, the
    recording kept when one fails.
-7. **SQL on a preview's branch**: a query console as the branch's own role, as `reveal`, with an
+6. **SQL on a preview's branch**: a query console as the branch's own role, as `reveal`, with an
    MCP tool.
-8. **Check settings named for what they are**: `github.*`'s check rules move to `checks.*`, the
+7. **Check settings named for what they are**: `github.*`'s check rules move to `checks.*`, the
    old names kept as an alias.
-9. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
-    left out because roll can't do it soundly today, so those pushes replay:
+8. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+   left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the
       run's end (Node writes it only on a clean exit, so roll would need its own preload calling
