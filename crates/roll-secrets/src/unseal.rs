@@ -166,7 +166,8 @@ pub(crate) fn record_key(db: &Db, keys: &Keyring) -> Result<Option<String>> {
     // A store already on this node's next key (`ROLL_SECRET_KEY_NEXT`: other nodes moved first)
     // keeps that record; this node's older key isn't written back over it.
     let recorded: Option<String> = db.read(|c| c.query_row("SELECT key_check FROM deployment_key WHERE id = 1", (), |r| r.get(0)).optional())?.flatten();
-    if recorded.is_some() && recorded.as_deref() == keys.next_check() {
+    // A read region's replica records nothing: the home's nodes do.
+    if db.is_read_only() || (recorded.is_some() && recorded.as_deref() == keys.next_check()) {
         return Ok(None);
     }
     let now = db.now_ms()?;

@@ -30,6 +30,35 @@ export function parsePatch(patch: string): Line[] {
   return out;
 }
 
+/**
+ * A file's whole diff from its hunks and its new text (GitHub's "Expand all"): every line between
+ * hunks is unchanged, so it's read from the new file, numbered on both sides by the offset the
+ * hunks before it leave. Hunk headers go; added, deleted and context lines stay as they were.
+ */
+export function expandAll(lines: Line[], newText: string): Line[] {
+  const file = newText.split("\n");
+  if (file.length && file[file.length - 1] === "") file.pop();
+  const out: Line[] = [];
+  // The next line on each side, before the first hunk the same on both.
+  let nextOld = 1;
+  let nextNew = 1;
+  const fill = (upto: number) => {
+    for (; nextNew < upto && nextNew <= file.length; nextNew++, nextOld++) out.push({ kind: "ctx", text: file[nextNew - 1], old: nextOld, new: nextNew });
+  };
+  for (const l of lines) {
+    if (l.kind === "hunk") {
+      const m = /@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(l.text);
+      if (m) fill(Number(m[2]));
+      continue;
+    }
+    out.push(l);
+    if (l.old !== null) nextOld = l.old + 1;
+    if (l.new !== null) nextNew = l.new + 1;
+  }
+  fill(file.length + 1);
+  return out;
+}
+
 export type Side = Line | null;
 
 /** Pair deletions with the additions that follow them, so a split view lines changes up. */

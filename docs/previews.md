@@ -5282,7 +5282,7 @@ every route rolld serves under `/v1/previews` with one.
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/previews?project=&state=&notes=` | | `Preview[]`, newest first, light (`Preview::light`): each with `notes: {open, unanswered}` when it has open notes (counted for all rows in one read; `notes=open`: only those with any, `notes=unanswered`: only those with one nobody answered; 400 for another word), and every count and state a row reads, without each page's accessibility issues, links and comparison, the first page's issues' markup and axe-core's words, or the words against main (by the bounds, about 130 KB a preview whose pages have the most violations, down to a few KB); `GET …/{id}` has all of it |
+| `GET /v1/previews?project=&state=&notes=&by=` | | `Preview[]`, newest first, light (`Preview::light`): each with `notes: {open, unanswered}` when it has open notes (counted for all rows in one read; `notes=open`: only those with any, `notes=unanswered`: only those with one nobody answered; 400 for another word); `by=me`: only the previews of the caller's own changes ("Your previews": the change's author by roll handle or a linked GitHub login, roll code's `author` or a pull request's checked opener; a preview made by hand without a change, by who made it), the person signed in or behind their token, in the projects they're on (a person's token: its person's memberships, as their session's); 400 for the operator (no person) and for another word, and every count and state a row reads, without each page's accessibility issues, links and comparison, the first page's issues' markup and axe-core's words, or the words against main (by the bounds, about 130 KB a preview whose pages have the most violations, down to a few KB); `GET …/{id}` has all of it |
 | `POST /v1/previews` | `{project, repo, branch? , change?}` | 201 `Preview` (or 200 with the project's existing one). 404 unless the repo is on the project's canvas and the project stands for it (`Workspace::trusts`, as for the previews it makes itself: a preview builds and runs the repo). 409 when the change's preview is another project's (a change has one; it's never handed to another project); 400 when `X-Roll-Project` (the project roll-access decided the create on) names another project than the body |
 | `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "note" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head; `note` is a note or a reply said on the preview's pages (a branch's, main's or a Git URL service's own, in the write that keeps it; a change's, as roll code takes its review, once a review), `data: {head, id, reply_to: string \| null, path: string \| null, branch: string \| null, by, outside, note, mentions: string[]}`: `id` the note's or reply's (a change's: its review's), `reply_to` the note a reply answers, `path` its page, `note` its words on one line, cut to 280 characters (`…` where cut), `mentions` the handles it mentions that name someone who can open the project's previews (at most 10; never one that names nobody, and none from outside the team); `outside` a share link's guest's, a reader's who can't push, or any on a fork's preview, which roll MCP's lockdown withholds (`note`, `path`, a guest's name). Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
 | `GET /v1/previews/health` | | `{reseal: {key, resealed: "all" \| n, unopened, finished_at} \| null}`: the reseal after a deployment-key rotation ("Credentials at rest", "Key rotation"); null with no deployment key. The operator's and an admin account's (roll-access's catalogue: a token or another person gets 403) |
@@ -6183,6 +6183,13 @@ type Settings = {
     expiry is 30 days after it was taken) and works only while the preview is live and public,
     so a project that turns private takes its old comments' images down at once.
     It wakes the service once per push, so it's off by default.
+- **Your previews** (`/dashboard/previews`, Vercel's Deployments list filtered by its author):
+  the previews of the signed-in person's own changes in every project they're on
+  (`GET /v1/previews?by=me`), newest first, in the Previews tab's rows and filter
+  (`components/workspace/preview-rows.tsx`), each naming its project; a row opens the preview in
+  its project's tab. A page rather than a Home section: Home's sections say what waits in each
+  project, and this is a list to filter. The project's tab links it ("Yours in every project"),
+  and `G` then `V` outside a project opens it.
 - **Dashboard**: a Previews tab on each project, with the list (a filter once there are four or
   more: every word against title, branch, slug, repo or `#number`, and All, Needs you, Has notes,
   Failed, Awake, Asleep with their counts; `lib/preview-filter.ts`), status, cost, how many errors
@@ -6894,20 +6901,20 @@ Then build once, start fast: `[preview] build` runs once per revision and is kep
 start (a wake, a restart, an earlier push) runs only `run` ("`[preview]`").
 Then a fork approved from GitHub: `roll/approve`'s Approve and run on the head it's on, and
 `@roll preview approve` on every host that says who can push ("Forks").
+Then your previews in one place: `GET /v1/previews?by=me` and "Your previews" across projects.
 
 1. **Several services from one repo**: `[[preview.services]]`, each with its own `dir`;
    `[preview]` stays the one-service shorthand.
-2. **Your previews in one place**: `GET /v1/previews?by=me` and a list across projects.
-3. **Told when your push broke its preview**: a per-person `preview_mail`, on by default as
+2. **Told when your push broke its preview**: a per-person `preview_mail`, on by default as
    `note_mail` is.
-4. **Seeded once, branched many**: `seed.base`.
-5. **A failed flow's run as a replay**: flows recorded with session replay's recorder, the
+3. **Seeded once, branched many**: `seed.base`.
+4. **A failed flow's run as a replay**: flows recorded with session replay's recorder, the
    recording kept when one fails.
-6. **SQL on a preview's branch**: a query console as the branch's own role, as `reveal`, with an
+5. **SQL on a preview's branch**: a query console as the branch's own role, as `reveal`, with an
    MCP tool.
-7. **Check settings named for what they are**: `github.*`'s check rules move to `checks.*`, the
+6. **Check settings named for what they are**: `github.*`'s check rules move to `checks.*`, the
    old names kept as an alias.
-8. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+7. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the
