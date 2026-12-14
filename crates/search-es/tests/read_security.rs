@@ -641,7 +641,7 @@ async fn a_cached_filter_never_answers_for_a_restriction_of_its_text() {
     let boosted = r#"{"query":{"function_score":{"query":{"match_all":{}},"functions":[{"filter":{"term":{"hidden":"no"}},"weight":2}]}}}"#;
     let scores = |v: &Value| -> Vec<(String, String)> {
         let hits = v.pointer(&["hits", "hits"]).and_then(Value::as_array).cloned().unwrap_or_default();
-        let mut out: Vec<(String, String)> = hits.iter().map(|h| (h.get("_id").map(Value::to_es_string).unwrap_or_default(), h.get("_score").map(Value::to_es_string).unwrap_or_default())).collect();
+        let mut out: Vec<(String, String)> = hits.iter().map(|h| (h.get("_id").map(Value::to_es_string).unwrap_or_default(), h.get("_score").map(Value::to_json).unwrap_or_default())).collect();
         out.sort();
         out
     };
