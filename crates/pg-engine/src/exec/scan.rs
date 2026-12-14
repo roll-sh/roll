@@ -3902,7 +3902,7 @@ impl ScanNode {
     /// Begins the scan, once (`Phase`, `begin_scan`): what reading its ranges' bounds needs.
     fn begin(&mut self, ctx: &ExecCtx) -> Result<Begun> {
         if let Some(Keys::Pending(_)) = self.keys {
-            let Some(Keys::Pending(run)) = self.keys.take() else { unreachable!() };
+            let Some(Keys::Pending(mut run)) = self.keys.take() else { unreachable!() };
             let done = match &mut *run {
                 Run::Bitmap(b) => self.run_bitmap(b, ctx),
                 Run::Searched(r) => self.run_searched(r, ctx),
