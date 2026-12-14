@@ -850,6 +850,9 @@ impl Code {
                 });
                 return Ok(None);
             }
+            // A host's comment approves before it gets here (`hosts::commands`); in roll it's the
+            // change's approve-run, which needs a manager of the repo.
+            ApproveRun => "Approve running this head on the change in roll (approve-run), or with `@roll preview approve` on its pull request.".into(),
             Explain | Fix | Ask(_) => {
                 let Some(th) = th else {
                     return Ok(Some("`@roll explain`, `@roll fix` and questions work in an inline comment on the lines you mean.".into()));

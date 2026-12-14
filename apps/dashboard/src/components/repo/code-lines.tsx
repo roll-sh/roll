@@ -206,10 +206,20 @@ export function CodeLines({
   // On a touch screen, a name a long press selected gets a button by it (there's no ⌘-click or `r`).
   const [touchPick, setTouchPick] = useState<{ name: string; x: number; y: number } | null>(null);
   useEffect(() => {
-    if (!symbols || typeof window.matchMedia !== "function" || !window.matchMedia("(pointer: coarse)").matches) return;
-    const onSelect = () => setTouchPick(selectedName(box.current));
+    if (!symbols || typeof window.matchMedia !== "function" || !window.matchMedia("(any-pointer: coarse)").matches) return;
+    // A new pick only when it changed: dragging a selection's handle fires this many times a second.
+    const onSelect = () => {
+      const p = selectedName(box.current);
+      setTouchPick((was) => (was?.name === p?.name && was?.x === p?.x && was?.y === p?.y ? was : p));
+    };
+    // It sits by the name: scrolling away hides it until the selection moves again.
+    const onScroll = () => setTouchPick(null);
     document.addEventListener("selectionchange", onSelect);
-    return () => document.removeEventListener("selectionchange", onSelect);
+    window.addEventListener("scroll", onScroll, true);
+    return () => {
+      document.removeEventListener("selectionchange", onSelect);
+      window.removeEventListener("scroll", onScroll, true);
+    };
   }, [symbols]);
 
   const bl = useBlame(blame, lines.length);
@@ -270,7 +280,7 @@ export function CodeLines({
     const onFind = (e: KeyboardEvent) => {
       // The platform's own find key alone (⌘F on a Mac, Ctrl+F elsewhere): not ⌘⇧F, not Ctrl-F
       // (forward a character) on a Mac. Pressed again in the bar, it's the browser's find.
-      if (!(mac ? e.metaKey : e.ctrlKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== "f") return;
+      if (!(mac ? e.metaKey : e.ctrlKey) || e.shiftKey || e.altKey || (e.key.toLowerCase() !== "f" && e.code !== "KeyF")) return;
       if (document.activeElement === findInput.current) return;
       if (typing(e.target)) return;
       e.preventDefault();

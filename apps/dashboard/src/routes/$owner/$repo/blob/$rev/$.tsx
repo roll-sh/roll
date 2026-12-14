@@ -27,6 +27,6 @@ function BlobPage() {
   const { rev, _splat: path = "" } = Route.useParams();
   const data = Route.useLoaderData();
   return (
-    <FileView repo={r.full_name} rev={rev} path={path} open={r.visibility === "public"} data={data} />
+    <FileView repo={r.full_name} rev={rev} path={path} open={r.visibility === "public"} defaultBranch={r.default_branch} data={data} />
   );
 }

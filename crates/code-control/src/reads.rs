@@ -26,6 +26,16 @@ const MAX_PATCH_FILES: usize = 300;
 /// The most files a changeset may change for blame to look in it for where a file was moved from.
 const RENAME_SCAN: usize = 1000;
 
+/// What a compare remembers of where its two revisions meet ([`Code::compare_line`]).
+pub(crate) struct CompareLine {
+    merge_base: Option<ChangesetId>,
+    missing: Option<&'static str>,
+    behind: Option<usize>,
+    /// Head's own first-parent line, newest first (250 at most).
+    ids: Vec<ChangesetId>,
+    truncated: bool,
+}
+
 /** A file's diff, and the deleted file it was renamed from when the two hold the same bytes. */
 pub(crate) type Renamed = (FileDiff, Option<FileDiff>);
 
@@ -683,12 +693,13 @@ impl Code {
         Ok(v)
     }
 
-    /// `GET /compare/{base}...{head}` (`three`: what head did since it left base, GitHub's
-    /// three-dot compare) or `{base}..{head}` (base's tree against head's). The changesets are
-    /// head's first-parent line down to base's history either way. Where the two meet is one walk
-    /// down both histories ([`crate::Code::meet`], bounded), off the async runtime.
-    pub async fn compare_view(&self, r: &RepoRow, base: &str, head: &str, three: bool) -> Result<Value> {
-        let (b, h) = (self.resolve_rev(r, base)?, self.resolve_rev(r, head)?);
+    /// Where `h` left `b` and head's own line down to it, remembered by the two ids (they never
+    /// change): the walk can read 200,000 changesets, and a compare page is read again and again.
+    async fn compare_line(&self, r: &RepoRow, b: ChangesetId, h: ChangesetId) -> Result<Arc<CompareLine>> {
+        let key = (r.id.clone(), b, h);
+        if let Some(line) = self.compare_lines.get(&key) {
+            return Ok(line);
+        }
         // Base on head's first-parent line (a branch against what it was cut from, an older tag):
         // the skip pointers say so at once, and that's where they meet.
         let meeting = if self.store.is_fp_ancestor(&r.id, &b, &h)? {
@@ -712,7 +723,7 @@ impl Code {
             },
         };
         // Head's own line, newest first, down to the first changeset base has.
-        let mut changesets = Vec::new();
+        let mut ids = Vec::new();
         let mut truncated = false;
         let mut cur = Some(h);
         while let Some(id) = cur {
@@ -724,14 +735,38 @@ impl Code {
             if base_has {
                 break;
             }
-            if unknown || changesets.len() == MAX_COMPARE_CHANGESETS {
+            if unknown || ids.len() == MAX_COMPARE_CHANGESETS {
                 truncated = true;
                 break;
             }
-            let Some(info) = self.store.info(&r.id, &id)? else { break };
-            cur = info.parents.first().copied();
-            changesets.push(summary(&info));
+            let Some(m) = self.store.meta(&r.id, &id)? else { break };
+            cur = m.cs.parents.first().copied();
+            ids.push(id);
         }
+        let behind = match &meeting {
+            None => Some(0),
+            Some(m) if m.base.is_some() => Some(m.theirs),
+            Some(_) => None,
+        };
+        let line = Arc::new(CompareLine { merge_base: mb, missing, behind, ids, truncated });
+        self.compare_lines.put(key, line.clone());
+        Ok(line)
+    }
+
+    /// `GET /compare/{base}...{head}` (`three`: what head did since it left base, GitHub's
+    /// three-dot compare) or `{base}..{head}` (base's tree against head's). The changesets are
+    /// head's first-parent line down to base's history either way. Where the two meet is one walk
+    /// down both histories ([`crate::Code::meet`], bounded), off the async runtime.
+    pub async fn compare_view(&self, r: &RepoRow, base: &str, head: &str, three: bool) -> Result<Value> {
+        let (b, h) = (self.resolve_rev(r, base)?, self.resolve_rev(r, head)?);
+        let line = self.compare_line(r, b, h).await?;
+        let mut changesets = Vec::with_capacity(line.ids.len());
+        for id in &line.ids {
+            if let Some(info) = self.store.info(&r.id, id)? {
+                changesets.push(summary(&info));
+            }
+        }
+        let (mb, missing, behind, truncated) = (line.merge_base, line.missing, line.behind, line.truncated);
         let from = if three { mb.unwrap_or(b) } else { b };
         let mut diffs = renames(self.store.compare(&r.id, &from, &h)?);
         let total = diffs.len();
@@ -743,11 +778,7 @@ impl Code {
             "merge_base": mb.map(|m| cs_id(&m)),
             "merge_base_missing": missing,
             // Base's changesets head lacks (all parents'): 0 when base is on head's line; null when unknown.
-            "behind": match &meeting {
-                None => Some(0),
-                Some(m) if m.base.is_some() => Some(m.theirs),
-                Some(_) => None,
-            },
+            "behind": behind,
             "changesets": changesets,
             "changesets_truncated": truncated,
             "files": files,
