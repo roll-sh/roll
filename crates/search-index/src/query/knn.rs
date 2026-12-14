@@ -383,6 +383,12 @@ impl Query for KnnQuery {
         b
     }
 
+    /// A query that holds queries is identified by its text only when each of them is
+    /// (a restriction inside never is).
+    fn merges_by_text(&self) -> bool {
+        self.filter.as_ref().is_none_or(|q| q.merges_by_text()) && self.parent_filter.as_ref().is_none_or(|q| q.merges_by_text())
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
