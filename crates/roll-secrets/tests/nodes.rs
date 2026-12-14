@@ -856,7 +856,7 @@ impl Regions {
         let r = self.app.clone().oneshot(req.body(axum::body::Body::from(body.map(|b| b.to_string()).unwrap_or_default())).unwrap()).await.unwrap();
         let (status, headers) = (r.status().as_u16(), r.headers().clone());
         let bytes = http_body_util::BodyExt::collect(r.into_body()).await.unwrap().to_bytes();
-        (status, headers, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+        (status, headers, serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())))
     }
 
     fn forwarded(&self) -> usize {

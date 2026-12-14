@@ -126,7 +126,11 @@ impl Region {
     }
 
     async fn forward(&self, req: Request<Bytes>, client: Option<String>) -> Response {
-        match self.home.forward(req, client).await {
+        // The request as it came: its method, URI, headers and body. Nothing this node attached
+        // (its router's path parameters, its peer) goes along.
+        let (mut parts, body) = req.into_parts();
+        parts.extensions = Default::default();
+        match self.home.forward(Request::from_parts(parts, body), client).await {
             Ok(r) => r,
             // Never the request's path or anything it carried: only why the hop failed.
             Err(e) => {
