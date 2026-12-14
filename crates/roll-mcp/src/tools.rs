@@ -1969,6 +1969,8 @@ static TOOLS: &[Tool] = &[
     t("apps_template_queries", "A template database's saved queries", "The reads kept in an environment of a MySQL or MongoDB service made from a template (the data tab's saved queries, Heroku's Dataclips): each one's id, name and text, by name. Run one with apps_template_query's saved.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/template/queries", &[SERVICE, ENV]),
     t("apps_save_template_query", "Save a template database's query", "Keep a read under a name in an environment of a MySQL or MongoDB template service, its text sealed (it can hold a value): checked as apps_template_query checks a query (400 for one that doesn't only read). At most 100 an environment. Answers its id.", "apps", "POST", "/v1/apps/services/{service}/environments/{env}/template/queries", &[SERVICE, ENV, breq("name", Ty::Str, "Its name, 1-100 characters on one line"), breq("query", Ty::Str, "A MySQL statement, or a MongoDB query as JSON")]),
     t("apps_update_template_query", "Change a saved query", "Rename a template database's saved query (its id from apps_template_queries), change its text, or both. New text is checked as apps_save_template_query checks it (400 for one that doesn't only read) and sealed again; its links run the new text from then on. Audited, never the text.", "apps", "PATCH", "/v1/apps/services/{service}/environments/{env}/template/queries/{q}", &[SERVICE, ENV, req("q", "The saved query's id"), b("name", Ty::Str, "Its new name, 1-100 characters on one line"), b("query", Ty::Str, "Its new text: a MySQL statement, or a MongoDB query as JSON")]),
+    t("apps_template_query_versions", "A saved query's earlier versions", "The texts a template database's saved query (its id from apps_template_queries) had before its edits, newest first, at most 50: each one's id, number (the version it was), when it was written and by whom, never the text (apps_template_query_version has one's). A link's audit entries name the version they ran.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/template/queries/{q}/versions", &[SERVICE, ENV, req("q", "The saved query's id")]),
+    t("apps_template_query_version", "One earlier version of a saved query", "One of a saved query's earlier texts (its id from apps_template_query_versions), with who wrote it and when. apps_update_template_query with its text brings it back.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/template/queries/{q}/versions/{v}", &[SERVICE, ENV, req("q", "The saved query's id"), req("v", "The version's id")]),
     t("apps_delete_template_query", "Delete a saved query", "Delete a template database's saved query (its id from apps_template_queries); its links stop working with it.", "apps", "DELETE", "/v1/apps/services/{service}/environments/{env}/template/queries/{q}", &[SERVICE, ENV, req("q", "The saved query's id")]).destructive(),
     t("apps_traces", "Traces of slow requests", "An environment's recent traces (traces on), newest first, at most 100: each one's root span, service, duration, span count and whether any span failed; min_ms keeps the slow ones. apps_get_trace has one's spans.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/traces", &[SERVICE, ENV, q("minutes", Ty::Int, "How far back (default 60)"), q("min_ms", Ty::Int, "Only traces at least this slow")]),
     t("apps_get_trace", "Get a trace", "One trace by its id (from apps_traces): its spans in start order, from the last week.", "apps", "GET", "/v1/apps/services/{service}/environments/{env}/traces/{trace}", &[SERVICE, ENV, req("trace", "Trace id")]),
@@ -2116,7 +2118,7 @@ static TOOLS: &[Tool] = &[
     t("apps_verify_preview_domain", "Check a preview domain", "Check a project's preview domain's DNS now: active once it checks out, else pending with what DNS answered.", "apps", "POST", "/v1/apps/projects/{project}/preview-domain/verify", &[req("project", "Workspace project")]).open_world(),
     t("apps_remove_preview_domain", "Remove a preview domain", "Remove a project's preview domain: its names answer nothing after.", "apps", "DELETE", "/v1/apps/projects/{project}/preview-domain", &[req("project", "Workspace project")]),
     // ── previews (roll previews) ──
-    t("previews_list", "List previews", "Preview environments with their counts and states (checks, visual review, pages); previews_get has one preview's issues, broken links and diffs.", "previews", "GET", "/v1/previews", &[q("project", Ty::Str, "Workspace project"), q("state", Ty::Choice(&["queued", "awaiting_approval", "creating", "ready", "sleeping", "updating", "failed", "deleting"]), "Only previews in this state"), q("notes", Ty::Choice(&["open", "unanswered"]), "Only previews with open notes on their pages (unanswered: with notes nobody has answered); each row's notes says how many")]),
+    t("previews_list", "List previews", "Preview environments with their counts and states (checks, visual review, pages); previews_get has one preview's issues, broken links and diffs.", "previews", "GET", "/v1/previews", &[q("project", Ty::Str, "Workspace project"), q("state", Ty::Choice(&["queued", "awaiting_approval", "creating", "ready", "sleeping", "updating", "failed", "deleting"]), "Only previews in this state"), q("notes", Ty::Choice(&["open", "unanswered"]), "Only previews with open notes on their pages (unanswered: with notes nobody has answered); each row's notes says how many"), q("by", Ty::Choice(&["me"]), "me: only the previews of your own changes (you authored the change, or made the preview by hand), in the projects you're on; a person's token only")]),
     t(
         "previews_get",
         "Get a preview",
@@ -2337,7 +2339,7 @@ const PKG_DIGEST: P = req("digest", "A version's digest (sha256:…)");
 pub const DATA: &[&str] = &[
     "apps_analytics", "apps_check_screenshot", "apps_cron_run_logs", "apps_csp_reports", "apps_deploy_commits", "apps_deploy_logs", "apps_deploy_output", "apps_deploy_source", "apps_errors", "apps_events",
     "apps_explain_deploy", "apps_fetch", "apps_function_code",
-    "apps_form_submissions", "apps_get_trace", "apps_job_logs", "apps_logs", "apps_template_queries", "apps_template_query", "apps_template_tables", "apps_visitors", "apps_wait_cron_run",
+    "apps_form_submissions", "apps_get_trace", "apps_job_logs", "apps_logs", "apps_template_queries", "apps_template_query", "apps_template_query_version", "apps_template_tables", "apps_visitors", "apps_wait_cron_run",
     "nosql_diff",
     "postgres_query",
     "previews_connect", "previews_env", "previews_errors", "previews_fetch", "previews_get_trace", "previews_list_mail", "previews_logs", "previews_note_crop", "previews_read_mail", "previews_screenshot",
@@ -2561,6 +2563,7 @@ mod tests {
                 ("apps_deploy_vulnerabilities", "severity", severity),
                 ("storage_presign", "method", after(between(include_str!("../../s3-control/src/control.rs"), "pub fn presign(", "\n    }\n"), "!= \"")),
                 ("previews_screenshot", "diff", list(between(include_str!("../../roll-previews/src/api.rs"), "Some(d @ (", "))"))),
+                ("previews_list", "by", after(between(include_str!("../../roll-previews/src/api.rs"), "match q.by.as_deref() {", "Some(other) =>"), "Some(\"")),
                 ("packages_list", "kind", list(between(include_str!("../../packages-control/src/api.rs"), "pub const KINDS", "];"))),
                 ("packages_list_versions", "kind", list(between(include_str!("../../packages-control/src/api.rs"), "pub const KINDS", "];"))),
                 ("packages_list", "visibility", list(between(include_str!("../../packages-control/src/api.rs"), "pub const VISIBILITIES", "];"))),
@@ -3404,6 +3407,7 @@ mod tests {
             ("apps_traces", "route names and timings"),
             ("apps_wait_deploy", "a deploy's state"),
             ("apps_list_environments", "names"),
+            ("apps_template_query_versions", "versions' numbers, times and authors, never the text"),
             ("previews_traces", "route names and timings"),
             ("previews_requests", "paths and timings"),
             ("postgres_explain", "a plan, not rows"),

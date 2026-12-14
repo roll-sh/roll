@@ -1,6 +1,6 @@
 import { Download, Link2, Pencil, Play, Save, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { appsApi, type QueryAsk, type QueryLink, type SavedQuery, type ServiceTemplate, type TemplateQuery, type TemplateTable } from "@/lib/apps-api";
+import { appsApi, type QueryAsk, type QueryLink, type QueryVersion, type SavedQuery, type ServiceTemplate, type TemplateQuery, type TemplateTable } from "@/lib/apps-api";
 import { btn, CopyButton, input, LoadError, Panel, panel, primary, useCopy } from "../ui";
 import { SkeletonLines } from "../loading";
 import { QueryBox } from "./query-box";
@@ -227,6 +227,17 @@ export function DataTab({ service, env, template }: { service: string; env: stri
                   >
                     <Trash2 className="size-3.5" strokeWidth={1.5} />
                   </button>
+                  {current === q.id && q.version > 1 && (
+                    <History
+                      service={service}
+                      env={env}
+                      saved={q}
+                      onRestored={(r) => {
+                        setSaved((l) => l.map((x) => (x.id === r.id ? r : x)));
+                        setQuery(r.query);
+                      }}
+                    />
+                  )}
                   {current === q.id && <Links service={service} env={env} saved={q.id} />}
                 </li>
               ))}
@@ -304,6 +315,99 @@ export function DataTab({ service, env, template }: { service: string; env: stri
   );
 }
 
+/**
+ * "Edited N times · History" under a loaded saved query: its earlier versions in a `pop` list (who
+ * wrote each and when), one's text read-only on a click, and Restore (its text back, the one it
+ * has kept as a version).
+ */
+function History({ service, env, saved, onRestored }: { service: string; env: string; saved: SavedQuery; onRestored: (q: SavedQuery) => void }) {
+  const [open, setOpen] = useState(false);
+  const [versions, setVersions] = useState<QueryVersion[] | null>(null);
+  const [shown, setShown] = useState<QueryVersion | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    setVersions(null);
+    setShown(null);
+    setError(null);
+    appsApi.queryVersions(service, env, saved.id).then(setVersions, (e: unknown) => setError(message(e)));
+    const away = (e: MouseEvent) => {
+      if (!box.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const esc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", away);
+    document.addEventListener("keydown", esc);
+    return () => {
+      document.removeEventListener("mousedown", away);
+      document.removeEventListener("keydown", esc);
+    };
+  }, [open, service, env, saved.id, saved.version]);
+  const act = (f: () => Promise<unknown>) => {
+    setError(null);
+    f().catch((e: unknown) => setError(message(e)));
+  };
+  const edits = saved.version - 1;
+  return (
+    <div ref={box} className="relative w-full pb-1 pl-5 text-[12px] text-subtle">
+      Edited {edits} {edits === 1 ? "time" : "times"} ·{" "}
+      <button type="button" className="hover:text-fg" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+        History
+      </button>
+      {open && (
+        <div className="pop pop-in absolute left-5 top-full z-20 w-80 max-w-[calc(100vw-2rem)] rounded-lg py-1" style={{ transformOrigin: "top left" }} role="dialog" aria-label={`${saved.name}'s history`}>
+          {error && <p className="px-3 py-1 text-danger">{error}</p>}
+          {shown ? (
+            <div className="px-3 py-1">
+              <p className="pb-1 text-muted">v{shown.number}{shown.created_by ? ` by ${shown.created_by}` : ""}, {clock(shown.created_at, true)}</p>
+              {shown.query === undefined ? (
+                <SkeletonLines rows={2} />
+              ) : (
+                <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-md bg-fg/[0.04] p-2 font-mono text-[11.5px] text-fg">{shown.query}</pre>
+              )}
+              <div className="mt-1.5 flex items-center gap-3">
+                <button type="button" className="hover:text-fg" onClick={() => setShown(null)}>Back</button>
+                <SureButton className="ml-auto hover:text-fg" sure="Restore it?" onSure={() => act(async () => {
+                  const r = await appsApi.restoreQueryVersion(service, env, saved.id, shown.id);
+                  onRestored(r);
+                  setOpen(false);
+                })}>
+                  Restore
+                </SureButton>
+              </div>
+            </div>
+          ) : !versions ? (
+            !error && <div className="px-3 py-1"><SkeletonLines rows={2} /></div>
+          ) : versions.length === 0 ? (
+            <p className="px-3 py-1">No earlier version is kept.</p>
+          ) : (
+            <ul className="max-h-56 overflow-y-auto">
+              {versions.map((v) => (
+                <li key={v.id}>
+                  <button
+                    type="button"
+                    className="flex w-full items-baseline gap-2 px-3 py-1 text-left text-muted hover:bg-fg/[0.06] hover:text-fg"
+                    onClick={() => {
+                      setShown(v);
+                      act(async () => setShown(await appsApi.queryVersion(service, env, saved.id, v.id)));
+                    }}
+                  >
+                    <span className="font-mono tabular-nums">v{v.number}</span>
+                    <span className="min-w-0 truncate">{v.created_by ?? "someone"}</span>
+                    <span className="ml-auto shrink-0 tabular-nums">{clock(v.created_at, true)}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** How long a link's last result answers its reads (`max_age`), the share's choices. */
 const AGES: [number, string][] = [
   [0, "read"],
@@ -348,7 +452,7 @@ function Links({ service, env, saved }: { service: string; env: string; saved: s
         <SkeletonLines rows={1} />
       ) : (
         links.map((l) => (
-          <div key={l.id} className="flex items-center gap-2 py-0.5">
+          <div key={l.id} className="flex flex-wrap items-center gap-x-2 py-0.5">
             <span className="min-w-0 truncate" title={`Made ${clock(l.created_at, true)}${l.created_by ? ` by ${l.created_by}` : ""}, read ${l.reads} times`}>
               {l.created_by ?? "Link"}
             </span>
@@ -360,6 +464,7 @@ function Links({ service, env, saved }: { service: string; env: string; saved: s
             })}>
               Revoke
             </SureButton>
+            {l.stale_from !== null && <span className="w-full">Serving a result from {clock(l.stale_from, true)} while the database wakes</span>}
           </div>
         ))
       )}

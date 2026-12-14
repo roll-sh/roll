@@ -697,3 +697,241 @@ fn a_long_push_keeps_its_hold_against_another_node() {
     let listed = b.list_syncs(&project, &caller).unwrap();
     assert_eq!((listed[0].status.as_str(), listed[0].error.as_deref()), ("ok", None));
 }
+
+/// Every (method, pattern) `router` serves, from its `Debug` (axum lists no routes otherwise; as
+/// rolld's auth.rs reads them): `allow_header: Bytes(b"GET,HEAD")` per route id, and the path map.
+fn routes_of(router: &axum::Router) -> Vec<(String, String)> {
+    let text = format!("{router:?}");
+    let routes = text.split("fallback_router:").next().unwrap_or_default();
+    let (routes, paths) = routes.split_once("node: Node { paths:").unwrap_or((routes, ""));
+    let mut allow: Vec<(String, Vec<String>)> = Vec::new();
+    let mut rest = routes;
+    while let Some(i) = rest.find("RouteId(") {
+        rest = &rest[i + "RouteId(".len()..];
+        let id: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        let entry = rest.find("RouteId(").map_or(rest, |j| &rest[..j]);
+        let methods = entry.split_once("allow_header: Bytes(b\"").and_then(|(_, a)| a.split_once('"')).map(|(a, _)| a.split(',').filter(|m| *m != "HEAD" && !m.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+        allow.push((id, methods));
+    }
+    let mut out = Vec::new();
+    let mut rest = paths;
+    while let Some(i) = rest.find("RouteId(") {
+        rest = &rest[i + "RouteId(".len()..];
+        let id: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        let Some(after) = rest.trim_start_matches(|c: char| c.is_ascii_digit()).strip_prefix("): \"") else { continue };
+        let Some(end) = after.find('"') else { break };
+        let path = &after[..end];
+        if path.starts_with('/') && !path.contains("__private__") {
+            let methods = allow.iter().find(|(a, _)| *a == id).map(|(_, m)| m.clone()).unwrap_or_default();
+            assert!(!methods.is_empty(), "no methods read for {path}");
+            out.extend(methods.into_iter().map(|m| (m, path.to_string())));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[test]
+fn every_secrets_route_says_where_it_is_served() {
+    let dir = scratch();
+    let ws = Arc::new(roll_workspace::Workspace::new(code_sql::Db::open(&code_sql::Target::Sqlite(dir.path().join("workspace.db"))).unwrap()).unwrap());
+    let routes = routes_of(&roll_secrets::router(node(dir.path(), ws)));
+    assert!(routes.len() > 200, "the router's routes were read: {}", routes.len());
+    let rows: Vec<(String, String)> = roll_secrets::region::ROUTES.iter().map(|(m, p, _)| (m.to_string(), p.to_string())).collect();
+    let missing: Vec<String> = routes.iter().filter(|r| !rows.contains(r)).map(|(m, p)| format!("    (\"{m}\", \"{p}\", Home),")).collect();
+    assert!(missing.is_empty(), "routes with no row in roll_secrets::region::ROUTES (say where a read region answers each):\n{}", missing.join("\n"));
+    let stale: Vec<&(String, String)> = rows.iter().filter(|r| !routes.contains(r)).collect();
+    assert!(stale.is_empty(), "rows for routes the router doesn't serve: {stale:?}");
+    let mut seen = std::collections::HashSet::new();
+    assert!(rows.iter().all(|r| seen.insert(r)), "a route has two rows");
+}
+
+/// A frozen replica of `dir`'s secrets database, taken now (5, "Phase 1"): SQLite's backup API
+/// into `replica.db`, so a test picks where the replica stops; [`replicate`] moves it on. On
+/// Postgres, the home's own schema on a read-only handle: a replica that never lags.
+fn replica_of(dir: &std::path::Path) -> (code_sql::Db, bool) {
+    if let Ok(url) = std::env::var(code_sql::TEST_DATABASE_ENV).map(|u| u.trim().to_string()).and_then(|u| if u.is_empty() { Err(std::env::VarError::NotPresent) } else { Ok(u) }) {
+        let schema = std::fs::read_to_string(dir.join("secrets.db.pg-schema")).unwrap();
+        return (code_sql::Db::connect_read_only(&url, schema.trim(), code_sql::PgOptions { max_connections: 4, ..Default::default() }).unwrap(), false);
+    }
+    replicate(dir);
+    (code_sql::Db::open_sqlite_read_only(&dir.join("replica.db"), code_sql::SqliteOptions::default()).unwrap(), true)
+}
+
+/// The replica catches up with the home (SQLite; on Postgres it always has).
+fn replicate(dir: &std::path::Path) {
+    if std::env::var(code_sql::TEST_DATABASE_ENV).is_ok_and(|u| !u.trim().is_empty()) {
+        return;
+    }
+    let from = rusqlite::Connection::open(dir.join("secrets.db")).unwrap();
+    let mut to = rusqlite::Connection::open(dir.join("replica.db")).unwrap();
+    to.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    rusqlite::backup::Backup::new(&from, &mut to).unwrap().run_to_completion(1024, std::time::Duration::ZERO, None).unwrap();
+}
+
+/// The home as a read region reaches it here: its router in process, behind a fault switch.
+struct LinkToHome {
+    router: axum::Router,
+    secrets: Arc<Secrets>,
+    down: std::sync::atomic::AtomicBool,
+    forwarded: std::sync::atomic::AtomicUsize,
+    /// What each forward's `authorization` and `x-roll-region-*` headers were as the home got them.
+    seen: std::sync::Mutex<Vec<(Option<String>, bool)>>,
+}
+
+#[async_trait::async_trait]
+impl roll_region::Home for LinkToHome {
+    async fn forward(&self, req: axum::http::Request<bytes::Bytes>, _client: Option<String>) -> Result<axum::response::Response, String> {
+        use std::sync::atomic::Ordering;
+        use tower::ServiceExt;
+        if self.down.load(Ordering::SeqCst) {
+            return Err("the link to the home is down (the test's fault switch)".into());
+        }
+        self.forwarded.fetch_add(1, Ordering::SeqCst);
+        let (parts, body) = req.into_parts();
+        let auth = parts.headers.get("authorization").map(|v| v.to_str().unwrap().to_string());
+        self.seen.lock().unwrap().push((auth, roll_region::carries(&parts.headers)));
+        self.router.clone().oneshot(axum::http::Request::from_parts(parts, axum::body::Body::from(body))).await.map_err(|e| e.to_string())
+    }
+
+    async fn beacon(&self) -> Result<u64, String> {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("the link to the home is down (the test's fault switch)".into());
+        }
+        let s = self.secrets.clone();
+        tokio::task::spawn_blocking(move || s.beacon()).await.unwrap().map_err(|e| e.to_string())
+    }
+}
+
+/// A clock the test moves on, from now.
+fn test_clock() -> (roll_region::Clock, Arc<std::sync::atomic::AtomicU64>) {
+    let (start, offset) = (std::time::Instant::now(), Arc::new(std::sync::atomic::AtomicU64::new(0)));
+    let o = offset.clone();
+    (Arc::new(move || start + std::time::Duration::from_millis(o.load(std::sync::atomic::Ordering::SeqCst))), offset)
+}
+
+/// A home and a read region on a frozen replica of its database, the region's router served as
+/// rolld serves it there.
+struct Regions {
+    dir: tempfile::TempDir,
+    project: String,
+    home: Arc<Secrets>,
+    link: Arc<LinkToHome>,
+    region: Arc<roll_region::Region>,
+    app: axum::Router,
+    frozen: bool,
+    clock: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Regions {
+    async fn new() -> Regions {
+        let dir = scratch();
+        let ws_db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
+        let ws = Arc::new(roll_workspace::Workspace::new(ws_db).unwrap());
+        let project = ws.create("", "shop", "", None).unwrap().id;
+        let home = node(dir.path(), ws.clone());
+        home.batch(&project, "production", Batch { path: None, message: None, ops: vec![set("DB_URL", "postgres://a")], if_seq: None, confirm: None }, &Caller::operator()).unwrap();
+        assert_eq!(home.beacon_beat().unwrap(), 1);
+        let (replica, frozen) = replica_of(dir.path());
+        let opts = Options { keyring: Ok(common::keyring()), key_source: roll_secrets::KeySource::Env, links: Default::default(), syncs: Default::default(), open: true, trust_forwarded_for: false, web_url: None, deliver: None, grants: None, people: None, kms: None, sts: None, outside: None, directory: None, github: None, clouds: None, workloads: None, gateways: None };
+        let reader = Arc::new(Secrets::new(replica, ws, opts).unwrap());
+        assert!(reader.read_only() && !home.read_only());
+        let link = Arc::new(LinkToHome { router: roll_secrets::router(home.clone()), secrets: home.clone(), down: Default::default(), forwarded: Default::default(), seen: Default::default() });
+        let (clock, offset) = test_clock();
+        let r = reader.clone();
+        let replica: roll_region::Replica = Arc::new(move || r.beacon().map_err(|e| e.to_string()));
+        let region = Arc::new(roll_region::Region::new("us-west-2", link.clone(), replica).clock(clock));
+        region.poll().await;
+        let app = roll_region::layer(roll_secrets::router(reader), region.clone(), roll_secrets::region::served);
+        Regions { dir, project, home, link, region, app, frozen, clock: offset }
+    }
+
+    async fn send(&self, method: &str, path: &str, body: Option<serde_json::Value>, headers: &[(&str, &str)]) -> (u16, axum::http::HeaderMap, serde_json::Value) {
+        use tower::ServiceExt;
+        let mut req = axum::http::Request::builder().method(method).uri(format!("/v1/secrets/projects/{}{path}", self.project)).header("content-type", "application/json");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let r = self.app.clone().oneshot(req.body(axum::body::Body::from(body.map(|b| b.to_string()).unwrap_or_default())).unwrap()).await.unwrap();
+        let (status, headers) = (r.status().as_u16(), r.headers().clone());
+        let bytes = http_body_util::BodyExt::collect(r.into_body()).await.unwrap().to_bytes();
+        (status, headers, serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())))
+    }
+
+    fn forwarded(&self) -> usize {
+        self.link.forwarded.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn at(&self, ms: u64) {
+        self.clock.store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn keys_in(v: &serde_json::Value) -> Vec<String> {
+    v.as_array().unwrap().iter().map(|s| s["key"].as_str().unwrap().to_string()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_region_lists_from_its_replica_and_forwards_a_write() {
+    let r = Regions::new().await;
+    const LIST: &str = "/environments/production/secrets";
+    // Metadata from the replica, saying where it stands; the home isn't asked.
+    let (status, headers, list) = r.send("GET", LIST, None, &[]).await;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(keys_in(&list), ["DB_URL"]);
+    assert_eq!((headers["x-roll-seq"].to_str().unwrap(), headers["x-roll-region"].to_str().unwrap(), headers["x-roll-stale-ms"].to_str().unwrap()), ("1", "us-west-2", "0"));
+    assert_eq!(r.forwarded(), 0);
+    // A write goes to the home as it came: the caller's credential unchanged, for the home's own
+    // gate to decide (rolld's; this home is the bare router, open to the operator), and no hop
+    // header the client made up.
+    let (_, headers, v) = r.send("PUT", "/environments/production/secrets/API_KEY", Some(serde_json::json!({ "value": "sk_live_1" })), &[("authorization", "Bearer rlt_the-callers-own"), ("x-roll-region-from", "made-up")]).await;
+    assert_eq!(r.forwarded(), 1);
+    assert_eq!(r.link.seen.lock().unwrap().last().cloned(), Some((Some("Bearer rlt_the-callers-own".to_string()), false)));
+    assert!(headers.get("x-roll-seq").is_none(), "the home's answer, not the region's: {v}");
+    let (status, _, v) = r.send("PUT", "/environments/production/secrets/API_KEY", Some(serde_json::json!({ "value": "sk_live_1" })), &[]).await;
+    assert_eq!((status, r.forwarded()), (200, 2), "{v}");
+    assert!(r.home.secrets(&r.project, "production", "/", &Caller::operator()).unwrap().iter().any(|s| s.key == "API_KEY"), "written at the home");
+    // The replica shows it once it has replayed it, and says so.
+    let (_, headers, list) = r.send("GET", LIST, None, &[]).await;
+    if r.frozen {
+        assert_eq!((keys_in(&list), headers["x-roll-seq"].to_str().unwrap()), (vec!["DB_URL".to_string()], "1"), "a frozen replica");
+    }
+    assert_eq!(r.home.beacon_beat().unwrap(), 2);
+    replicate(r.dir.path());
+    r.region.poll().await;
+    let (_, headers, list) = r.send("GET", LIST, None, &[]).await;
+    assert_eq!((keys_in(&list), headers["x-roll-seq"].to_str().unwrap()), (vec!["API_KEY".to_string(), "DB_URL".to_string()], "2"));
+    assert_eq!(r.forwarded(), 2, "listed from the replica");
+    // A value is never served from the replica in phase 1: a reveal, the values and a digest go home.
+    for path in ["/environments/production/secrets/DB_URL/value", "/environments/production/values", "/environments/production/digest"] {
+        let before = r.forwarded();
+        let (status, headers, v) = r.send("GET", path, None, &[]).await;
+        assert_eq!((status, r.forwarded()), (200, before + 1), "{path}: {v}");
+        assert!(headers.get("x-roll-region").is_none(), "{path} answered by the home");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_region_that_cannot_reach_the_home_stops_serving_within_ten_seconds() {
+    use std::sync::atomic::Ordering;
+    let r = Regions::new().await;
+    const LIST: &str = "/environments/production/secrets";
+    assert_eq!(r.send("GET", LIST, None, &[]).await.0, 200);
+    // The link to the home goes down (the fault switch): forwards fail at once, as 503s a client
+    // moves on from; reads go on from the replica while its last confirmation is under 10 s old.
+    r.link.down.store(true, Ordering::SeqCst);
+    r.at(5_000);
+    r.region.poll().await;
+    let (status, _, v) = r.send("PUT", "/environments/production/secrets/API_KEY", Some(serde_json::json!({ "value": "x" })), &[]).await;
+    assert_eq!((status, v["code"].as_str()), (503, Some("home_unreachable")), "{v}");
+    r.at(9_999);
+    assert_eq!(r.send("GET", LIST, None, &[]).await.0, 200, "fresh until 10 s after the last confirmation was asked");
+    r.at(10_000);
+    let (status, _, v) = r.send("GET", LIST, None, &[]).await;
+    assert_eq!((status, v["code"].as_str()), (503, Some("region_isolated")), "{v}");
+    // The home answers again: serving again from the next poll.
+    r.link.down.store(false, Ordering::SeqCst);
+    r.region.poll().await;
+    assert_eq!(r.send("GET", LIST, None, &[]).await.0, 200);
+}

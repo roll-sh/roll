@@ -590,10 +590,10 @@ fn launch_flags_follow_the_session_config() {
         o.mcp = vec![McpServer { name: "roll".into(), url: "http://localhost:9/mcp".into(), headers: vec![("Authorization".into(), "Bearer rlx_thread_secret".into())] }];
         o.env = vec![("ROLL_FAKE_SESSION_ENV".into(), "1".into())];
         let mut r = Replay::start("attachments", o).await;
-        let image = Attachment { name: "a.png".into(), mime: "image/png".into(), data: "aGk=".into() };
+        let image = Attachment { name: "a.png".into(), mime: "image/png".into(), data: "aGk=".into(), text_offset: None };
         r.session.send(TurnInput { text: "Look".into(), attachments: vec![image] }).await.unwrap();
         r.turn().await;
-        let bad = Attachment { name: "a.zip".into(), mime: "application/zip".into(), data: "aGk=".into() };
+        let bad = Attachment { name: "a.zip".into(), mime: "application/zip".into(), data: "aGk=".into(), text_offset: None };
         assert!(r.session.send(TurnInput { text: "zip".into(), attachments: vec![bad] }).await.is_err());
         // roll's MCP server and its bearer token are in a private file, never on the command
         // line (`ps` shows every user's argv).

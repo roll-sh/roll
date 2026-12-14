@@ -16,6 +16,7 @@
 //!   as started before it runs and its reply is stored after, so the same sender and id get that
 //!   reply again (also after a restart), and a command a crash cut short never runs twice.
 
+mod attachments;
 mod cleanup;
 mod endpoints;
 mod forwards;
@@ -354,6 +355,7 @@ impl Host {
                 arch: std::env::consts::ARCH.into(),
                 version: env!("CARGO_PKG_VERSION").into(),
                 home: String::new(),
+                file_attachments: true,
                 providers: Vec::new(),
                 settings: None,
                 seal_key: None,
@@ -656,6 +658,12 @@ impl Host {
     }
 
     async fn execute(&self, by: &str, command: Command, grant: Option<CodeGrant>) -> Res<Reply> {
+        match &command {
+            Command::ThreadCreate { attachments, .. }
+            | Command::MessageSend { attachments, .. }
+            | Command::MessageEdit { attachments: Some(attachments), .. } => attachments::check(attachments)?,
+            _ => {}
+        }
         match command {
             Command::ProjectAdd { background: true, path, name, clone: Some(repo) } => self.start_clone(path, name, repo, grant).await,
             Command::ProjectAdd { path, name, clone, .. } => self.project_add(path, name, clone, grant).await,
@@ -693,7 +701,7 @@ impl Host {
             }
             Command::BotStart { project, provider, model, effort, title, prompt, thread, branch, mcp, isolated, pool, gateway, lead, agents, private_to } => {
                 let spec = threads::NewThread {
-                    // A lead's turn runs in a directory of its own (`bot_start`); a worker's needs its repo's.
+                    // A turn with no checkout (`lead`) runs in a directory of its own (`bot_start`); a worker's needs its repo's.
                     project: project.unwrap_or_else(|| ProjectId(String::new())),
                     provider,
                     model,
@@ -1033,6 +1041,14 @@ pub(crate) fn hostname() -> String {
 /// A thread title from a prompt (T3's `deriveThreadTitleSeed`: whitespace collapsed, 50
 /// characters then `...`).
 pub(crate) fn title_from(text: &str, attachments: &[Attachment]) -> String {
+    let text = if text.trim().is_empty() {
+        match attachments {
+            [file] if !file.mime.starts_with("image/") => file.name.as_str().into(),
+            _ => "".into(),
+        }
+    } else {
+        attachments::with_names(text, attachments)
+    };
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if !collapsed.is_empty() {
         let chars: Vec<char> = collapsed.chars().collect();
@@ -1040,8 +1056,10 @@ pub(crate) fn title_from(text: &str, attachments: &[Attachment]) -> String {
     }
     match attachments.len() {
         0 => "New thread".into(),
-        1 => "Attached image".into(),
-        _ => "Attached images".into(),
+        1 if attachments[0].mime.starts_with("image/") => "Attached image".into(),
+        1 => "Attached file".into(),
+        _ if attachments.iter().all(|a| a.mime.starts_with("image/")) => "Attached images".into(),
+        _ => "Attached files".into(),
     }
 }
 
