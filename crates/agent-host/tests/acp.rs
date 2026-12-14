@@ -1238,7 +1238,7 @@ async fn a_v2_agent() {
         cfg.mcp = vec![McpServer { name: "roll".into(), url: "https://roll.test/mcp".into(), headers: vec![("Authorization".into(), "Bearer t".into())] }];
     })
     .await;
-    let image = agent_proto::Attachment { name: "a.png".into(), mime: "image/png".into(), data: "iVBO".into() };
+    let image = agent_proto::Attachment { name: "a.png".into(), mime: "image/png".into(), data: "iVBO".into(), text_offset: None };
     h.session.send(TurnInput { text: "hi".into(), attachments: vec![image] }).await.unwrap();
     assert_eq!(h.turn_end().await, TurnEnd::Completed);
     let (events, _) = h.finish().await;

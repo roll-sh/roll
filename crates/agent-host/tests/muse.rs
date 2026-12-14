@@ -848,7 +848,7 @@ async fn steering_and_instructions() {
         c.effort = Some("max".into());
     })
     .await;
-    let image = agent_proto::Attachment { name: "a.png".into(), mime: "image/png".into(), data: "QUJD".into() };
+    let image = agent_proto::Attachment { name: "a.png".into(), mime: "image/png".into(), data: "QUJD".into(), text_offset: None };
     h.session.send(TurnInput { text: "write a poem".into(), attachments: vec![image] }).await.unwrap();
     h.session.steer(text_input("make it short")).await.unwrap();
     assert_eq!(h.turn_end().await, TurnEnd::Completed);

@@ -659,6 +659,20 @@ How a conversation moves while an agent works, as T3 Code does it (its orchestra
 mapping, and the web's `QueuedRunsControl.tsx`, `ContextWindowMeter.tsx`, `V2LifecycleRow.tsx`,
 `ProviderSubagentBar.tsx`, `ProposedPlanCard.tsx`, `proposedPlan.ts`).
 
+- **Attachments.** Paste files or screenshots with ⌘V or Ctrl+V, drop them or choose them with
+  the paperclip. A file appears at the cursor or replaces a selection. Typing continues after it.
+  The editor uses a native textarea for plain text and a flat ProseMirror document of text and
+  file references once a file is attached. It saves only the plain text of unsent drafts in the
+  browser. A copied path stays text. A message takes up to 32 files, 5 MiB each and 10 MiB in total.
+  The queue has the same 10 MiB budget because it travels in one relay frame. A message can
+  consist of files alone.
+  A machine with `file_attachments` in its hello accepts files beyond images. Older machines
+  keep image paste for models that support it. The daemon keeps the bytes in `attachments` so
+  a shared transcript can omit them. On the way to a provider, the daemon puts a numbered
+  reference to each file in its place in the prompt. This distinguishes even two screenshots
+  with the same name. It passes supported images and Claude PDFs through natively. Small UTF-8 files go as named text in the provider's input
+  (48 KiB combined). Larger or binary files get private temporary paths on the agent machine
+  for the duration of the run. The provider needs file access to read those paths.
 - **Queue and steer.** While a run goes, Enter steers it and ⌘/Ctrl+Enter queues (the owner's
   "While a run is going" swaps the two, T3's `followUpBehavior`; with ⌘Enter to send, ⌘⇧Enter
   is the opposite for one message). Queued messages sit on top of the composer (`queue.tsx`):
@@ -678,7 +692,7 @@ mapping, and the web's `QueuedRunsControl.tsx`, `ContextWindowMeter.tsx`, `V2Lif
 - **Messages.** A sent message has T3's "Edit from here" (`useTimelineRewind.ts`): after asking,
   the thread goes back to the checkpoint before it (`checkpoint.rollback`: the files, and the
   conversation where the provider can) and the message comes back in the composer, appended to
-  what's typed, images too (`lib/agents-compose.ts`); not while the thread runs, and not without a
+  what's typed, files too (`lib/agents-compose.ts`); not while the thread runs, and not without a
   checkpoint (a project outside git). Copy, and Fork on a finished run, are T3's; T3 has no retry
   either (Resume continues a stopped thread). T3's rollback without restoring files isn't
   offered: a checkpoint is the files.
@@ -1333,7 +1347,7 @@ Code: `agent-host/src/orchestrator/settle.rs`; the threads sidebar is
   you, failed, woke, done and unread), then a collapsed "Snoozed" shelf with each thread's time
   left, then a collapsed "Settled" shelf, newest first, ten at a time and then 25 more per "Show
   more" (the older settled). A shelf's open state is remembered; a collapsed shelf still shows the
-  open thread. Clicking a row opens the conversation in the side panel. A row's menu and the
+  open thread. Clicking a row opens the conversation. A row's menu and the
   conversation's menu settle, un-settle, snooze (T3's presets: in 1 hour, in 3 hours, this evening,
   tomorrow, next week, or a custom time or duration) and wake. ⌘⇧S settles the open thread and
   opens the next one in the sidebar's order (wrapping, skipping settled and snoozed ones; the
@@ -1635,6 +1649,7 @@ dashboard or desktop app already decides, or features roll doesn't have.
 | Custom models (`customModels`), hidden models, model order | custom models; hiding and ordering: not applicable (the picker sorts favourites first) | machine |
 | Claude's "Auto-compact after" (`autoCompactWindow`), idle compaction (`idleCompaction`, per instance over Providers > Advanced) | `auto_compact_window`, `idle_compaction` on the provider (Claude), over the machine's `idle_compaction` | machine |
 | Favourite models (`favorites`) and roll's recent models | `favorite_models`, `recent_models` (localStorage is the cache; `agents-models.ts`) | owner |
+| New agent layout | `launcher_layout` selects Command bar (`command_bar`, the default) or Single line (`single_line`) | owner |
 | Default model (`defaultModelSelection`), permissions (`defaultRuntimeMode`), workspace (`defaultThreadEnvMode`), plan mode | new-thread defaults: project, then machine, then owner (`newThreadDefaults`) | project, machine, owner |
 | Worktrees: `worktreesDirectory`, `branchNamePrefix` | worktree folder, branch prefix | machine |
 | `branchNamingMode`, `newWorktreesStartFromOrigin`, `worktreeSubmodules` | not a setting: branches are `<prefix>/<title>`, from the checkout's HEAD, or from its upstream as last fetched when HEAD is only behind it (auto-pull refused over local changes; a stale base made every first publish conflict) | — |
@@ -2278,7 +2293,7 @@ The surface has three views:
   the page, opened where it was asked for. A card's tools (pins, Fork, ⋯) are one toolbar with
   tooltips.
 - **Pinned cards.** A thread's conversation or diff, or a terminal, can be pinned onto a view
-  (the pin buttons over a card, or the pin in the side panel's title bar) as a big live card
+  (the pin buttons over a card or More in the conversation) as a live card
   beside its thread: a pinned conversation shows its newest runs as they stream, answers its
   requests in place (they leave the canvas beside the thread) and has its composer, so a view can
   show several agents working side by side without the side panel. Pinned cards are children in
@@ -2293,55 +2308,65 @@ The surface has three views:
   the canvas) or runs, one run (its threads' cards highlighted on the canvas), and a conversation
   that run started, with Back to the run. Back and Escape go up one level, from the list Escape,
   ⚡ and A close it. docs/code/automations-ui.md has the details.
-- **A conversation.** Clicking a thread opens it in a panel docked beside the canvas (resizable, remembered; on a phone it covers the canvas), its card selected on the canvas. A machine's or project's settings open in the same panel (`/dashboard/agents/settings/<key>`, from its card), and so do the owner's (`/dashboard/agents/settings/owner`, the header's gear or ⌘,; "Machine settings", "Owner settings"). Unsaved project settings hold the panel: closing it, or opening anything else (a card, a row, ⌘K, Back or a dashboard link), says "Save or discard your changes first" and keeps the edit; Discard throws the edit away and goes on (where the held move was going, else the panel closes), with focus back on what opened the settings. Finished subagents (a done provider subagent, a delegated thread that's done) leave the canvas; their results stay in the parent's transcript, and an orchestrator's chip (on its card and in its header) is a menu of every agent it started, each opening its conversation. The conversation is T3's chat
+- **A conversation.** A thread opens in the resizable right panel beside the canvas. The
+  canvas and header stay available. Drag the panel’s left edge to change its width. The device
+  remembers the width. On a phone the conversation fills the working area. Resizing keeps
+  the draft, pasted files and queue editor intact.
+  A machine's or project's settings open in the right panel (`/dashboard/agents/settings/<key>`, from its card), and so do the owner's (`/dashboard/agents/settings/owner`, the header's gear or ⌘,; "Machine settings", "Owner settings"). Unsaved project settings hold the panel: closing it, or opening anything else (a card, a row, ⌘K, Back or a dashboard link), says "Save or discard your changes first" and keeps the edit; Discard throws the edit away and goes on (where the held move was going, else the panel closes), with focus back on what opened the settings. Finished subagents (a done provider subagent, a delegated thread that's done) leave the canvas; their results stay in the parent's transcript, and an orchestrator's chip (on its card and in its header) is a menu of every agent it started, each opening its conversation. The conversation is T3's chat
   view (`session.tsx`, `transcript.tsx`, `work-log.tsx`, `composer.tsx`; the grouping is
   `lib/agents-worklog.ts`): a header that is a breadcrumb (the project, the title, T3's status
-  pill) with Diff, Terminal and Share and the rest under More; the transcript in a 46 rem column
-  (the user's turn a bubble on the right, the agent's words bare, its steps a calm work log: a
-  group of tool calls and thinking reads as one sentence, "Ran 3 commands and read 2 files", a
-  live one shows the step it's on, and a finished run folds into "Worked for 2m 13s" above its
-  answer, with the files it changed in a card and copy, fork and roll back under it); approvals as
-  rows in the work log; the composer under it (T3's: a message to a running agent steers it,
-  ⌘/Ctrl queues it, the send button says which; the agent's questions sit on top of the composer
-  and what's typed is your own answer; queued messages, a ready plan, compaction and subagents
-  as in "Turns") with the machine, branch and cost in a strip below; the
-  thread's terminals in a resizable drawer under it all (while it's open they're only there, not
-  cards on the canvas too); the diff (of the thread or one run)
-  beside the chat when the panel is wide enough, else sliding over it. Everything is managed from
-  there: fork, roll
-  back, publish, share, rename, archive, delete, take a work item. The title is a switcher to the
+  pill) with Diff, Terminal, Share and More. On desktop, More includes Pin to canvas.
+  The latest turn sits above the composer. Scroll up to pause following new work. The user's turn sits on
+  the right. The agent's reply names the model that answered, even after a switch. A live
+  work log shows the current step and approvals. A finished run folds its steps into
+  "Worked for 2m 13s". Open it to see the steps, grouped when there are many. Click a changed
+  file for its diff. Under the answer are copy, fork and roll back. The time opens that run's
+  duration, model, input, output, cached tokens and cost when available.
+  A message to a running agent steers it, ⌘/Ctrl queues it and the send button says which.
+  The composer keeps short replies on one line. The controls move underneath for longer
+  messages or attachments. Open **Run settings** beside Send to change permissions or
+  switch between Build and Plan. Shift+Tab switches modes from the prompt.
+  Questions sit on top of the composer and what's typed is your own answer. See "Turns" for
+  queued messages, a ready plan, compaction and subagents. Below the composer, open the machine
+  or branch to see the full working directory and whether the thread uses a worktree. Thread
+  totals and the context meter sit beside it. Terminals open in a resizable drawer underneath
+  and leave the canvas while open. The diff opens beside the chat when both fit, or over it
+  in a narrow panel. From here you can fork, roll back, publish, share, rename, archive,
+  delete and take a work item. The title is a switcher to the
   other conversations (the ones waiting on you first; type to find one, ↑↓ and Enter), so there's no need to go back to the
-  canvas; Escape (or ←) goes back, after closing what's open inside it first (the diff or a
-  terminal beside it, a confirm, a form; the newest first). The canvas stays mounted underneath, so going back is instant.
-- **A new agent: the launcher** (`new-agent.tsx`). A small composer pops over the canvas (the
-  canvas stays live under it): the machine and project as pickers (the asked-for one, else the
-  last used; adding a project is right there), the model picker, permissions, plan and worktree
-  from the project's defaults. Enter starts it: the popup closes and the new thread opens in the
-  side panel, selected on the canvas. It opens from "New agent" (the surface's header and the
+  canvas. Escape closes one layer at a time, starting with the last open confirmation,
+  form, diff or terminal. The canvas stays mounted underneath.
+- **New agent** (`new-agent.tsx`). A command bar opens in the centre of the window over a dimmed
+  canvas. Choose **Agents settings → New threads → New agent layout** to switch to Single line.
+  Both layouts stay still on short prompts and widen in steps as a line fills up. The model
+  menu keeps its own width below the bar. The launcher restores the draft for the requested or last used project. The project picker also
+  offers Add a project. Click **Worktree on** or **Worktree off** beside the machine to change
+  where the thread runs. Selecting multiple models keeps worktrees on until you return to one
+  model. Run settings has the same switch alongside permissions and Build or Plan.
+  The send key starts the agent, closes the launcher and opens the conversation. It opens from "New agent" (the surface's header and the
   header pill), ⌘N or ⌘⇧O (T3's `chat.new` bindings; not in a terminal), `/dashboard/agents/new`, the + on
   a machine card (preset to that machine) or a project card (preset to that project). **Drag to
   launch:** the same + is a handle: dragged out of the card it draws a calm dashed accent line
   to the pointer ("New agent here"), and dropped on empty canvas it opens the launcher there for
   that project or machine (on a card nothing starts; Escape cancels). A thread card's fork
   handle does the same with `thread.fork` (T3's fork from the latest point): click or drop, and
-  the fork opens beside the canvas. The canvas keeps its own card drag (reordering siblings);
+  the fork opens in the same layout. The canvas keeps its own card drag (reordering siblings);
   launch handles are buttons, so the two never mix. The line has no animation, so reduced
   motion changes nothing.
 - **The model picker** (`model-picker.tsx`, T3's `ProviderModelPicker`, `ModelPickerContent`,
   `ModelListRow`, `ModelPickerSidebar` and the option rows of `ComposerModelEffort`; its look is
-  in agents-design.md, "The model picker").
-  The trigger names the provider, the model and its effort. The popup has a search across every
-  provider on top (T3's ranking: exact name, prefix, word start, substring, fuzzy from three
-  letters; favourites boosted), a labelled sidebar (Favorites, Recent, then each provider of the
-  machine by logo and name), the list (favourites first in a provider; a star on each row, a check
-  on the picked one) and, under it, the picked model's options, only those it declares. It opens on
+  in agents-design.md, "New agent and the model picker").
+  The picker opens below New agent and above the conversation's composer. Provider marks sit on
+  the left, search and models in the middle and reasoning levels on the right. In New agent,
+  speed and permissions share the bottom row. On a phone,
+  reasoning moves under the list. Only the options the selected model declares appear.
+  Search spans all providers and ranks exact names before prefixes, word starts, substrings and
+  fuzzy matches from three letters, with a boost for favourites. The picker opens on
   Favorites when there are some, else on the provider in use. Keyboard as T3's: type to search,
   arrows and Enter, ← or Shift+Tab to the providers, Tab to the options, ⌘/Ctrl+Shift+↑/↓ to switch
-  providers. Picking a model with options moves to them; picking a level closes it. Unlike T3's
-  docked picker, the options aren't a column (the user's call: it doubled the popup's size).
-  Permissions are a menu beside it (T3's `PermissionsMenu`). Favourites and the last five picked
-  models are kept in this browser (`lib/agents-models.ts`, `modelPrefs`); T3 keeps favourites in
-  its server settings, and moving them to an owner-level record is the one seam to change.
+  providers. Picking a model with options moves to them. Picking a level closes the picker.
+  Favourites and the last five picked models follow the owner and are cached in this browser
+  (`lib/agents-models.ts`, `modelPrefs`).
 - **Controls.** The agents surface uses T3's own controls, never native `<select>`s or
   checkboxes: `components/agents/ui/` ports T3's `components/ui` (Base UI) to roll's colours —
   `Select`, `Menu`, `Popover`, `Combobox`, `Switch` and `Segmented`. The small action menus (`menu.tsx`: a

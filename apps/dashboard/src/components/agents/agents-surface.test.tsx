@@ -1,4 +1,4 @@
-import { act, screen, within } from "@testing-library/react";
+import { act, fireEvent, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { agentsSurface, resetAgentsSurface, setAgentsView } from "@/lib/agents-surface";
@@ -53,6 +53,26 @@ describe("the agents in the header", () => {
     expect(card()).toHaveTextContent("Running `cargo test`");
     act(() => h.client.enqueue({ type: "entity", ...mirrored("thread", { ...busy, activity: "Running `pnpm lint`" }, 6) }));
     expect(card()).toHaveTextContent("Running `pnpm lint`");
+  });
+
+  it("keeps a file in the middle of a reply while using the canvas controls", async () => {
+    const h = setup();
+    await userEvent.click(screen.getByRole("button", { name: /Agents: 1 running/ }));
+    const message = () => screen.getByRole("textbox", { name: "Message" });
+    await userEvent.type(message(), "Compare this with main");
+    (message() as HTMLTextAreaElement).setSelectionRange(8, 12);
+    fireEvent.paste(message(), { clipboardData: { files: [new File(["abc"], "notes.md", { type: "text/markdown" })] } });
+
+    await userEvent.click(screen.getByRole("button", { name: "Command palette" }));
+    expect(await screen.findByRole("dialog", { name: "Command palette" })).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    await vi.waitFor(() => expect(screen.queryByRole("dialog", { name: "Command palette" })).toBeNull());
+    expect(message()).toHaveTextContent("Compare notes.md with main");
+    await userEvent.click(screen.getByRole("button", { name: "Steer message" }));
+    await vi.waitFor(() => expect(h.command.mock.calls.map((call) => call[2])).toContainEqual({
+      type: "message.send", thread: waiting.id, mode: "steer", text: "Compare  with main",
+      attachments: [{ name: "notes.md", mime: "text/markdown", data: btoa("abc"), text_offset: 8 }],
+    }));
   });
 
   it("opens a conversation whose record comes after the reply (a fork), and leaves one that's deleted", async () => {

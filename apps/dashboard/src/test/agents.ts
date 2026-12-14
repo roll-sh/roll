@@ -74,7 +74,7 @@ export function machine(over: Partial<Machine> = {}): Machine {
     id: M1,
     name: "ada-mbp",
     online: true,
-    info: { hostname: "ada-mbp", os: "macos", arch: "aarch64", version: "0.1.0", home: "/Users/ada", providers: [provider()], settings: null },
+    info: { hostname: "ada-mbp", os: "macos", arch: "aarch64", version: "0.1.0", home: "/Users/ada", file_attachments: true, providers: [provider()], settings: null },
     sandbox: null,
     appearance: {},
     created_at: T0,
