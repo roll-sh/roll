@@ -1045,7 +1045,15 @@ pub fn get_settings(ctx: &Ctx) -> EsResult<Reply> {
 
 /// The mapping new backing indices of `ds` get.
 fn effective_mapping(st: &ClusterState, ds: &DataStream) -> EsResult<Value> {
-    let Some((_, t)) = current_template(st, ds) else { return Ok(obj! {}) };
+    Ok(match effective_mapping_parsed(st, ds)? {
+        Some((mapping, mctx)) => mapping.to_value(&mctx, false),
+        None => obj! {},
+    })
+}
+
+/// [`effective_mapping`] as a mapping (`None`: the stream's template is gone).
+fn effective_mapping_parsed(st: &ClusterState, ds: &DataStream) -> EsResult<Option<(crate::mapping::Mapping, crate::mapping::MappingCtx)>> {
+    let Some((_, t)) = current_template(st, ds) else { return Ok(None) };
     let composed = templates::compose(&st.metadata, t)?;
     let custom_routing = t.data_stream.as_ref().and_then(|d| d.get("allow_custom_routing")).and_then(Value::as_bool).unwrap_or(false);
     let mut sources = vec![super::indices::default_timestamp_mapping(custom_routing)];
@@ -1057,7 +1065,7 @@ fn effective_mapping(st: &ClusterState, ds: &DataStream) -> EsResult<Value> {
     let settings = effective_settings(st, ds);
     let mctx = crate::mapping::MappingCtx::from_settings_in(st.dialect, &settings);
     let mapping = templates::compose_mappings(&sources, &mctx)?;
-    Ok(mapping.to_value(&mctx, false))
+    Ok(Some((mapping, mctx)))
 }
 
 /// `GET _data_stream/<name>/_mappings`.
@@ -1227,6 +1235,9 @@ pub async fn put_mappings(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let body = ctx.body_map()?.unwrap_or_default();
     let opts = ctx.indices_options(IndicesOptions::STRICT_EXPAND_OPEN)?;
     let exprs = names(ctx);
+    // A data stream's mappings are every later backing index's: a caller that reads the
+    // stream under a document restriction gives it no runtime field, as by a mapping update.
+    let guard = crate::xpack::security::RuntimeGuard::of(ctx);
     let out = ctx
         .cluster
         .update(move |st| {
@@ -1250,6 +1261,11 @@ pub async fn put_mappings(ctx: &Ctx<'_>) -> EsResult<Reply> {
                 let mapping = crate::mapping::unwrap_type(&body);
                 let mut d = (*ds).clone();
                 d.mappings = (!mapping.is_empty()).then(|| mapping.clone());
+                if let Some(write) = ds.indices.last().and_then(|i| st.metadata.indices.get(i)).cloned()
+                    && let (Ok(Some((before, _))), Ok(Some((after, _)))) = (effective_mapping_parsed(st, &ds), effective_mapping_parsed(st, &d))
+                {
+                    guard.check_stream(ctx.cluster, st, &n, &write, &body, (&before, &after))?;
+                }
                 let effective = match effective_mapping(st, &d) {
                     Ok(v) => v,
                     Err(e) => {

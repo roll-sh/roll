@@ -12,6 +12,12 @@ describe("an address pasted from GitHub", () => {
     expect(at("issues/")).toBe("/acme/web/work");
     expect(at("blame/main/src/a b.ts")).toBe("/acme/web/blob/main/src/a%20b.ts?blame=1");
     expect(at("tags")).toBe("/acme/web/branches?tab=tags");
+    expect(at("commit/9fceb02.patch")).toBe("/acme/web/changeset/9fceb02");
+    expect(at("pull/12/commits/9fceb02")).toBe("/acme/web/changeset/9fceb02");
+    expect(at("commits/main/src/a.ts")).toBe("/acme/web/commits/main?path=src%2Fa.ts");
+    expect(at("-/merge_requests/3")).toBe("/acme/web/changes/3");
+    expect(at("-/blob/main/src/a.ts")).toBe("/acme/web/blob/main/src/a.ts");
+    expect(at("-/commit/9fceb02")).toBe("/acme/web/changeset/9fceb02");
     expect(at("wiki")).toBeNull();
     expect(at("pull/x")).toBeNull();
   });

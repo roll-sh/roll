@@ -1386,6 +1386,12 @@ impl search_index::Query for OsKnnQuery {
         if self.explain.lucene { "LuceneEngineKnnVectorQuery".into() } else { "KNNQuery".into() }
     }
 
+    /// A query that holds queries is identified by its text only when each of them is (the
+    /// `knn` query it holds carries the reader's restrictions as its pre-filter).
+    fn merges_by_text(&self) -> bool {
+        search_index::Query::merges_by_text(&self.inner)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

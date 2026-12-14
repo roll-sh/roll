@@ -2262,7 +2262,7 @@ pub enum Command {
     /// (the commands route refuses it); answers `Reply::Created` with the thread.
     #[serde(rename = "bot.start")]
     BotStart {
-        /// The repo's project on this machine; none for a lead (`lead`).
+        /// The repo's project on this machine; none for a turn with no checkout (`lead`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<ProjectId>,
         provider: ProviderId,
@@ -2290,8 +2290,9 @@ pub enum Command {
         /// it with the bot's own client key on this home. Unset: as `pool` says.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gateway: Option<Box<BotGateway>>,
-        /// A lead's turn (docs/code/bots.md §7.5): it writes no code, so it gets no checkout. It
-        /// runs in an empty directory of its thread's own (no project, no worktree, no branch).
+        /// A turn with no checkout: a lead's (docs/code/bots.md §7.5), which writes no code, or a
+        /// chat's with no repo (§2.1). It runs in an empty directory of its thread's own (no
+        /// project, no worktree, no branch).
         #[serde(default, skip_serializing_if = "is_false")]
         lead: bool,
         /// How many agents the turn may run at once (docs/code/bots.md, "Agents a bot starts"):

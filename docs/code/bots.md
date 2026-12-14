@@ -196,7 +196,7 @@ CREATE TABLE bot_sessions (
   bot_id        TEXT NOT NULL,
   subject_kind  TEXT NOT NULL,               -- change | work | chat
   subject_id    TEXT NOT NULL,               -- chg_… | wrk_… | own_… (a chat's person, or a bot that asks)
-  repo_id       TEXT,                        -- a chat's: the repo its next turn runs in, chosen again each turn
+  repo_id       TEXT,                        -- a chat's: the repo its next turn runs in, chosen again each turn; NULL: none
   open          INTEGER NOT NULL DEFAULT 1,
   ended         TEXT,                        -- done | stopped | failed | closed (subject closed)
   tracking      TEXT,                        -- the tracking comment's id, on a change or an issue
@@ -411,8 +411,9 @@ closed), a person stops it, or it fails three turns running. A new mention on a 
 subject's bot opens a new session.
 
 **A chat** is the exception, like a direct message: one per (bot, person), and it never ends.
-Stop ends the turn under way and what's queued behind it, never the chat; a failed or refused
-turn doesn't close it, and `session_closed` can't happen to one. Its turns run one at a time, in
+It needs no repo: a bot with access to none still answers, with no checkout (§8.6). Stop ends
+the turn under way and what's queued behind it, never the chat; a failed or refused turn doesn't
+close it, and `session_closed` can't happen to one. Its turns run one at a time, in
 order; a message from its person while their turn runs steers it. Everything else writing into
 someone's chat writes into theirs: a scheduled ask into its maker's (origin `schedule`, so it never
 reads as their own words), ⌘K and Slack or Discord into the asker's (a thread's turns remember it
@@ -1684,7 +1685,7 @@ Use the same wording for OpenAI ("your ChatGPT plan", `codex`), Google and Copil
 | Source | Starts a turn when |
 | --- | --- |
 | A mention, a delegate, a review request, a stop | the author has write access to the repo now, and the bot may act there (§4.1) |
-| A chat | the person may use the bot: its owner's members (org) or its person (personal); it writes only into their own chat, and its turn acts within their rights in the repo it runs in |
+| A chat | the person may use the bot: its owner's members (org) or its person (personal); it writes only into their own chat, and its turn acts within their rights, in the repo it runs in if it has one |
 | Another bot or an app | it's in the target's `allow` list, and the target's owner allowed it |
 | A check, a land, a schedule, a webhook | the bot is set up for it: `fix_checks`, an automation the owner made |
 | Slack / Discord | only the install's members, as the roll account they linked their chat identity to, through the API (`Code::as_person`, docs/code/chatops.md "Asking a bot") |
@@ -2045,11 +2046,17 @@ Where the build differs from this design, both here and in `http-api.md`:
   turns (`?before=` its `older`, at most 100), the page's requests and every open one; `fresh`,
   `read_at` and `summary` (`ChatSummary`).
 - A chat's repo is the bot's best one within the asker's rights: the repo it may write first, then
-  by name, chosen again for each turn (a person who lost a repo's access gets the next best, or
-  the turn refused `no_access`).
+  by name, chosen again for each turn (a person who lost a repo's access gets the next best). A
+  chat needs no repo: with none, the bot still answers. Its turn runs like a lead's (no project,
+  no branch, no `rlg_` grant, no agents; `bot.start` with `lead`), with its roll MCP token, and
+  its prompt says it has no repo here: it talks, plans and uses roll's tools within its asker's
+  rights, and names the repo access that would let it do what needs code. It loads owner-wide
+  memory only, reads no repo's files and keeps no note (a turn's note is its repo's). The next
+  turn after it gains a repo picks that repo up, in a new conversation with the recap. A routine
+  with `only_if` and no repo is skipped. `no_repo` is only a change's or an issue's repo gone.
 - A chat's turn goes on in the conversation of the last one that ran (`bot.start` with `thread`):
-  same machine, the thread still in the mirror with the bot's provider and the repo's project, and
-  no fresh start since. Otherwise a new thread, its prompt carrying `chat_recap`: the last 6 ended
+  same machine, the thread still in the mirror with the bot's provider and the repo's project (no
+  checkout, for a turn with no repo), and no fresh start since. Otherwise a new thread, its prompt carrying `chat_recap`: the last 6 ended
   turns since the latest fresh start (done, failed, stopped), each asked side at most 500
   characters and each answer 1,500. A chat's thread is titled "@bot with @person". A new
   conversation in a chat that had one gets a branch of its own (`bot/<handle>/<chat>-<turn>`):
