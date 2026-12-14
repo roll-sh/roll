@@ -2046,7 +2046,7 @@ Checked against Elasticsearch 9.5.5 (captures in
     `_terms_enum` answers no terms;
   - a change to the index's mapping or settings through the alias is refused (403).
 - Document level security, a role's query or an alias bound alike, differs from Elasticsearch
-  9.5.5 in six places, each checked against it:
+  9.5.5 in seven places, each checked against it:
   - **Runtime fields in a restriction.** A role query, or the filter of an alias that bounds
     the reader, runs the script of a runtime field of the mapping, as Elasticsearch's role
     queries do (`dls_runtime_fields.json`): a term-level or `match` query on its name, a
@@ -2133,6 +2133,22 @@ Checked against Elasticsearch 9.5.5 (captures in
     bare name is then that leaf's, for every reader (a role's query that must not move
     names the leaf by its full path); a template that maps a field over a name another
     template's leaf answers to; and analysis settings changed on a closed index.
+  - **Role entries on one index, split across privileges.** Each action is restricted by the
+    role entries that grant it. A `write`, `index`, `delete`, `manage` or `monitor` entry with
+    no query beside a `read` entry with one leaves reads under the query: searches, counts,
+    gets and a by-query's scan (a delete by query then deletes the documents the caller's
+    searches read). Field level security splits the same way. Elasticsearch first merges the
+    entries of a user's roles that name the same set of indices into one, privileges and
+    queries alike, and an entry without a query (or without `field_security`) lifts the
+    restriction for every action. So there such a role reads every document and field of the
+    index, and two entries with different queries read both queries' documents whatever each
+    grants (checked on 9.5.5, 19 shapes). roll reads the same or less in every one of them:
+    the same where the entries both grant the read (a union, and an entry without a query
+    lifts it, which is what Elasticsearch documents for several roles), where one entry holds
+    both privileges, and where the entries name the index differently (a pattern and a name),
+    which Elasticsearch keeps apart too. A role that relied on a write entry to lift its read
+    entry's query reads less on roll: give the read entry no query, or add `read` to the
+    other.
   - **Term vectors' statistics.** `term_statistics`, `field_statistics` and `filter` are refused
     (400) for a reader some documents are hidden from, and `field_statistics` is off by default
     for it. Elasticsearch answers the shard's numbers, which say how many hidden documents hold

@@ -1298,6 +1298,111 @@ async fn a_restricted_reader_writes_no_template_with_a_runtime_field() {
     }
 }
 
+/// Role entries on one index split across privileges, one with a query and one without. Each
+/// action is restricted by the entries that grant it: a `write`, `index`, `delete`, `manage` or
+/// `monitor` entry with no query beside a `read` entry with one leaves reads under the query,
+/// in a search, a count, a get and a by-query's scan. Two entries that both grant the read are
+/// a union, and one without a query lifts the restriction, as Elasticsearch documents.
+///
+/// Elasticsearch 9.5.5 first merges the entries of a user's roles that name the same set of
+/// indices (`CompositeRolesStore`, `MergeableIndicesPrivilege`): their privileges become one
+/// entry's, and so do their queries, an entry without one lifting the restriction for every
+/// action. So there a `monitor` entry with no query beside `read` with one reads every
+/// document; entries with different names stay apart and are asked per action, as on roll.
+/// `es` is what it answered for each shape (`~/.cache/rsearch/dlsfu/es-oracle2.log` in the
+/// pull request): roll never reads more.
+#[tokio::test]
+async fn split_role_entries_restrict_each_action_by_the_entries_granting_it() {
+    let c = Cluster::in_memory("rs").await;
+    let entry = |privileges: &str, query: Option<&str>| format!(r#"{{"names":["INDEX"],"privileges":[{privileges}]{}}}"#, query.map(|q| format!(r#","query":{q}"#)).unwrap_or_default());
+    let a = Some(r#"{"term":{"tenant":"a"}}"#);
+    let b = Some(r#"{"term":{"tenant":"b"}}"#);
+    let read = r#""read""#;
+    // (shape, the role's entries, whether a search reads the other tenant on roll, a get
+    // of its document, and a search on Elasticsearch)
+    let shapes: Vec<(&str, Vec<String>, bool, bool, bool)> = vec![
+        ("read with a query", vec![entry(read, a)], false, false, false),
+        ("write, and read with a query", vec![entry(r#""write""#, None), entry(read, a)], false, false, true),
+        ("read with a query, and write", vec![entry(read, a), entry(r#""write""#, None)], false, false, true),
+        ("index, and read with a query", vec![entry(r#""index""#, None), entry(read, a)], false, false, true),
+        ("delete, and read with a query", vec![entry(r#""delete""#, None), entry(read, a)], false, false, true),
+        ("manage, and read with a query", vec![entry(r#""manage""#, None), entry(read, a)], false, false, true),
+        ("monitor, and read with a query", vec![entry(r#""monitor""#, None), entry(read, a)], false, false, true),
+        ("read and write in one entry with a query", vec![entry(r#""read","write""#, a)], false, false, false),
+        ("write with another query, and read with a query", vec![entry(r#""write""#, b), entry(read, a)], false, false, true),
+        ("write by a pattern, and read with a query", vec![entry(r#""write""#, None).replace("INDEX", "sp-*"), entry(read, a)], false, false, false),
+        // A get's own entry decides the get; the search stays under the search's entry.
+        ("gets, and read with a query", vec![entry(r#""indices:data/read/get""#, None), entry(read, a)], false, true, true),
+        // Entries that both grant the read: a union, and none without a query restricts.
+        ("read, and read with a query", vec![entry(read, None), entry(read, a)], true, true, true),
+        ("read with a query, and read", vec![entry(read, a), entry(read, None)], true, true, true),
+        ("read with a query, and read with another", vec![entry(read, a), entry(read, b)], true, true, true),
+        ("all, and read with a query", vec![entry(r#""all""#, None), entry(read, a)], true, true, true),
+    ];
+    let props = format!(r#"{{"mappings":{{"properties":{{{TENANT_NOTE}}}}}}}"#);
+    for (i, (shape, entries, sees_b, gets_b, es)) in shapes.iter().enumerate() {
+        let (index, user) = (format!("sp-{i}"), format!("sp{i}"));
+        let role = format!(r#"{{"indices":[{}]}}"#, entries.join(",")).replace("INDEX", &index);
+        set_up(&c, &[
+            ("PUT", &format!("/{index}"), &props),
+            ("PUT", &format!("/{index}/_doc/a?refresh=true"), DOC_A),
+            ("PUT", &format!("/{index}/_doc/b?refresh=true"), DOC_B),
+            ("PUT", &format!("/_security/role/{user}"), &role),
+            ("PUT", &format!("/_security/user/{user}"), &format!(r#"{{"password":"{user}-password-1","roles":["{user}"]}}"#)),
+        ])
+        .await;
+        assert!(*es || !*sees_b, "{shape}: roll reads no more than Elasticsearch");
+        let (s, v) = call(&c, "POST", &format!("/{index}/_search"), MATCH_ALL, Some(&user)).await;
+        let t = v.to_json();
+        assert!(s == 200 && t.contains("a-only") && t.contains("b-only") == *sees_b, "{shape}, search: {s} {t}");
+        let (s, v) = call(&c, "POST", &format!("/{index}/_count"), MATCH_ALL, Some(&user)).await;
+        assert!(s == 200 && v.get("count").and_then(Value::as_i64) == Some(if *sees_b { 2 } else { 1 }), "{shape}, count: {s} {}", v.to_json());
+        let (s, v) = call(&c, "GET", &format!("/{index}/_doc/b"), "", Some(&user)).await;
+        assert_eq!(s, if *gets_b { 200 } else { 404 }, "{shape}, get: {}", v.to_json());
+    }
+
+    // The same split over two roles of one user.
+    set_up(&c, &[
+        ("PUT", "/sp-two", &props),
+        ("PUT", "/sp-two/_doc/a?refresh=true", DOC_A),
+        ("PUT", "/sp-two/_doc/b?refresh=true", DOC_B),
+        ("PUT", "/_security/role/sp-two-w", r#"{"indices":[{"names":["sp-two"],"privileges":["write"]}]}"#),
+        ("PUT", "/_security/role/sp-two-r", r#"{"indices":[{"names":["sp-two"],"privileges":["read"],"query":{"term":{"tenant":"a"}}}]}"#),
+        ("PUT", "/_security/user/sptwo", r#"{"password":"sptwo-password-1","roles":["sp-two-w","sp-two-r"]}"#),
+    ])
+    .await;
+    reads_only_a("two roles, write and read with a query", call(&c, "POST", "/sp-two/_search", MATCH_ALL, Some("sptwo")).await);
+    assert_eq!(call(&c, "GET", "/sp-two/_doc/b", "", Some("sptwo")).await.0, 404, "two roles, get");
+
+    // A by-query's scan is a search: it reads what the caller's searches read, so the write
+    // entry beside the read's query deletes the caller's own tenant alone (Elasticsearch's
+    // scan reads both documents there). Indices 1 (write, and read with a query), 7 (one
+    // entry) and 14 (all, and read with a query).
+    for (i, left) in [(1, vec!["b-only"]), (7, vec!["b-only"]), (14, vec![])] {
+        let (s, v) = call(&c, "POST", &format!("/sp-{i}/_delete_by_query"), MATCH_ALL, Some(&format!("sp{i}"))).await;
+        assert_eq!(s, 200, "{}, delete by query: {}", shapes[i].0, v.to_json());
+        assert!(call(&c, "POST", &format!("/sp-{i}/_refresh"), "", None).await.0 < 300);
+        let (s, v) = call(&c, "POST", &format!("/sp-{i}/_search"), MATCH_ALL, None).await;
+        let t = v.to_json();
+        let seen: Vec<&str> = ["a-only", "b-only"].into_iter().filter(|n| t.contains(n)).collect();
+        assert!(s == 200 && seen == left, "{}, what a delete by query left: {s} {t}", shapes[i].0);
+    }
+    // A caller with no write entry scans nothing: the request is refused.
+    assert_eq!(call(&c, "POST", "/sp-0/_delete_by_query", MATCH_ALL, Some("sp0")).await.0, 403, "delete by query with read alone");
+
+    // Field level security splits the same way: the write entry grants no field of a read.
+    set_up(&c, &[
+        ("PUT", "/sp-fls", &props),
+        ("PUT", "/sp-fls/_doc/a?refresh=true", DOC_A),
+        ("PUT", "/_security/role/spfls", r#"{"indices":[{"names":["sp-fls"],"privileges":["write"]},{"names":["sp-fls"],"privileges":["read"],"field_security":{"grant":["tenant"]}}]}"#),
+        ("PUT", "/_security/user/spfls", r#"{"password":"spfls-password-1","roles":["spfls"]}"#),
+    ])
+    .await;
+    let (s, v) = call(&c, "POST", "/sp-fls/_search", MATCH_ALL, Some("spfls")).await;
+    let t = v.to_json();
+    assert!(s == 200 && t.contains(r#""tenant":"a""#) && !t.contains("a-only"), "fields, write and read with field security: {s} {t}");
+}
+
 /// A search on a point in time reads under its reader's role as it is now, as Elasticsearch's
 /// do: a role query or field restriction added after the point in time opened applies to its
 /// next search, and a role that lost the index can't search it.
