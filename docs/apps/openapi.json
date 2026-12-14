@@ -6884,6 +6884,61 @@
         "x-roll-action": "read"
       }
     },
+    "/v1/apps/services/{id}/environments/{env}/template/tables/{table}/columns": {
+      "get": {
+        "description": "Answers `{ template, columns: string[], cut }`: one table's columns in their order (MySQL, from `information_schema.columns`; the names reach the server as hex literals) or the top-level fields of a collection's first 100 documents in the order they first come (MongoDB), in `database` when it isn't the app's (`MYSQL_DATABASE`, `MONGO_INITDB_DATABASE`): the Data tab editor's completion (README, \"Data tab\"). Read as `roll_read` in the live instance (woken first) as `…/template/tables` is, and not audited (names, never rows). At most 1,000; `cut` says more were left out. Empty for a table that isn't there. 400 for a name that's empty, longer than 256 bytes or holds a control character, a RabbitMQ, or a service not made from a template; 409 as `…/template/tables`.",
+        "operationId": "getServicesIdEnvironmentsEnvTemplateTablesTableColumns",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "table",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "description": "`?database=`"
+        },
+        "responses": {
+          "200": {
+            "description": "`{ template, columns: string[], cut }`: one table's columns in their order (MySQL, from `information_schema.columns`; the names reach the server as hex literals) or the top-level fields of a collection's first 100 documents in the order they first come (MongoDB), in `database` when it isn't the app's (`MYSQL_DATABASE`, `MONGO_INITDB_DATABASE`): the Data tab editor's completion (README, \"Data tab\"). Read as `roll_read` in the live instance (woken first) as `…/template/tables` is, and not audited (names, never rows). At most 1,000; `cut` says more were left out. Empty for a table that isn't there. 400 for a name that's empty, longer than 256 bytes or holds a control character, a RabbitMQ, or a service not made from a template; 409 as `…/template/tables`"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List columns",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "reveal (a collection's field names can be its data, as a map keyed by email's are)"
+      }
+    },
     "/v1/apps/services/{id}/environments/{env}/traces": {
       "get": {
         "description": "Answers `{ minutes, traces: TraceSummary[], cut }`: recent traces (5–10,080 minutes, default 60), newest first, at most 100; `min_ms` keeps the slower ones.",

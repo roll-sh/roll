@@ -1401,6 +1401,24 @@ async fn search_is_unprocessable_without_the_index() {
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
     assert!(v["error"].as_str().unwrap().contains("code search is off"));
     assert!(ok(&t.a, "GET", "/v1/code/repos/acme/api/reviewer", None).await["index"].is_null());
+    let (s, _) = call(&t.a, "GET", "/v1/code/repos/acme/api/symbols/parse_header", None, Some(ROOT)).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+/// `GET …/symbols/{name}` (200, 400, 404): where a name is defined and the files that use it, from
+/// the default branch's index, for the repo's readers.
+#[tokio::test]
+async fn symbols_show_where_a_name_is_defined_and_used() {
+    let t = setup_with("private", |_, _| {}).await;
+    let v = ok(&t.a, "GET", "/v1/code/repos/acme/api/symbols/parse_header", None).await;
+    assert_eq!((v["definitions"][0]["path"].clone(), v["definitions"][0]["line"].clone()), (json!("src/parse.rs"), json!(1)), "{v}");
+    let users: Vec<&str> = v["references"].as_array().unwrap().iter().map(|r| r["path"].as_str().unwrap()).collect();
+    assert!(users.contains(&"src/server.rs") && users.contains(&"tests/parse.rs"), "{v}");
+    assert_eq!((v["definitions_truncated"].clone(), v["head"].as_str().map(|h| h.starts_with("cs_"))), (json!(false), Some(true)));
+    let (s, _) = call(&t.a, "GET", "/v1/code/repos/acme/api/symbols/parse%20header", None, Some(ROOT)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = call(&t.a, "GET", "/v1/code/repos/acme/api/symbols/parse_header", None, Some(t.mallory.as_str())).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "a private repo's symbols are its readers'");
 }
 
 /// `POST /changes/{id}/ai-review` (202, 400, 401, 403, 404, 409) and `GET /changes/{id}/ai-jobs`
