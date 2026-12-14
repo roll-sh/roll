@@ -313,14 +313,20 @@ pub fn outcome_as(sent: Result<Answered, String>, otlp: Option<(Signal, usize)>,
     };
     if (200..300).contains(&a.status) {
         let Some((signal, records)) = otlp else { return Outcome::Taken(None) };
-        let said = if binary(&a.body) { proto::partial(&a.body) } else { rejected(&a.body, signal) };
-        return Outcome::Taken(match said {
+        let (n, why) = if binary(&a.body) { proto::partial(&a.body) } else { rejected(&a.body, signal) };
+        // A collector's count is its own word: never under none, never over what it was sent, so
+        // nothing a caller adds it to can be driven past its range.
+        let n = n.clamp(0, i64::try_from(records).unwrap_or(i64::MAX));
+        return Outcome::Taken(match (n, why) {
             (0, _) => None,
             (n, why) => Some((n, format!("{host} rejected {n} of {records} {}{}", signal.records(), why.and_then(|w| words(&w, headers)).map(|w| format!(": {w}")).unwrap_or_default()))),
         });
     }
     let status = reqwest::StatusCode::from_u16(a.status).map_or_else(|_| a.status.to_string(), |s| s.to_string());
-    let said = otlp.and_then(|_| Some(&a.body).filter(|b| binary(b)).and_then(|b| proto::status_message(b)).or_else(|| collector_message(&a.body))).and_then(|m| words(&m, headers)).map(|m| format!(": {m}")).unwrap_or_default();
+    // A protobuf status says what its `message` says, or nothing: its other fields (`details`)
+    // aren't words. A body that isn't one is read as a JSON batch's answer is.
+    let status_said = |body: &[u8]| Some(body).filter(|b| binary(b)).and_then(proto::status_message).unwrap_or_else(|| collector_message(body));
+    let said = otlp.and_then(|_| status_said(&a.body)).and_then(|m| words(&m, headers)).map(|m| format!(": {m}")).unwrap_or_default();
     let wait = matches!(a.status, 429 | 503).then(|| a.retry_after.as_deref().and_then(|r| retry_after_ms(r, now_ms))).flatten();
     Outcome::Held(format!("{host} answered {status}{said}"), wait)
 }
@@ -368,12 +374,14 @@ fn rejected(answer: &[u8], signal: Signal) -> (i64, Option<String>) {
 }
 
 /// A JSON value as an OTLP `AnyValue` (JSON encoding: 64-bit integers are strings); objects and
-/// lists go as their JSON text. `None` for a null.
+/// lists go as their JSON text, and so does an integer past int64 (as its digits): `intValue` is
+/// an int64, and a strict receiver refuses the whole batch over one that isn't. `None` for a null.
 pub fn any_value(v: &Value) -> Option<Value> {
     Some(match v {
         Value::Null => return None,
         Value::Bool(b) => json!({ "boolValue": b }),
-        Value::Number(n) if n.is_i64() || n.is_u64() => json!({ "intValue": n.to_string() }),
+        Value::Number(n) if n.is_i64() => json!({ "intValue": n.to_string() }),
+        Value::Number(n) if n.is_u64() => json!({ "stringValue": n.to_string() }),
         Value::Number(n) => json!({ "doubleValue": n.as_f64() }),
         Value::String(s) => json!({ "stringValue": s }),
         other => json!({ "stringValue": other.to_string() }),
@@ -458,6 +466,10 @@ mod tests {
         assert_ne!(Encoding::Protobuf.encode(Signal::Logs, &body).unwrap(), serde_json::to_vec(&body).unwrap());
         assert_eq!((Encoding::parse("protobuf"), Encoding::parse("json"), Encoding::parse("PROTOBUF")), (Some(Encoding::Protobuf), Some(Encoding::Json), None));
         assert_eq!((Encoding::Json.content_type(), Encoding::Protobuf.content_type()), ("application/json", "application/x-protobuf"));
+        // An integer OTLP's int64 holds is an `intValue`; one past it goes as its digits, which
+        // both encodings and a strict receiver take.
+        assert_eq!(any_value(&json!(i64::MAX)), Some(json!({ "intValue": i64::MAX.to_string() })));
+        assert_eq!(any_value(&json!(u64::MAX)), Some(json!({ "stringValue": u64::MAX.to_string() })));
 
         let h = Headers::check(&given(&[("dd-api-key", "0123456789abcdef-key")])).unwrap();
         let a = |status: u16, body: &[u8]| Ok(Answered { status, retry_after: None, body: body.to_vec() });
@@ -465,6 +477,12 @@ mod tests {
         // ExportLogsServiceResponse{partial_success{rejected_log_records: 2, error_message: "too old"}}.
         assert_eq!(read(a(200, b"\x0a\x0b\x08\x02\x12\x07too old")), Outcome::Taken(Some((2, "c.example rejected 2 of 5 log records: too old".into()))));
         assert_eq!(read(a(200, b"")), Outcome::Taken(None));
+        // A count is never under none or over the batch (review of #2664): int64's -1 (the
+        // varint of u64::MAX) is none rejected, and its top is all 5, in either encoding.
+        assert_eq!(read(a(200, b"\x0a\x0b\x08\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01")), Outcome::Taken(None));
+        assert_eq!(read(a(200, b"\x0a\x0a\x08\xff\xff\xff\xff\xff\xff\xff\xff\x7f")), Outcome::Taken(Some((5, "c.example rejected 5 of 5 log records".into()))));
+        assert_eq!(outcome(a(200, br#"{"partialSuccess":{"rejectedLogRecords":"9223372036854775807"}}"#), Some((Signal::Logs, 5)), "c.example", 0, &h), Outcome::Taken(Some((5, "c.example rejected 5 of 5 log records".into()))));
+        assert_eq!(outcome(a(200, br#"{"partialSuccess":{"rejectedLogRecords":-3}}"#), Some((Signal::Logs, 5)), "c.example", 0, &h), Outcome::Taken(None));
         assert_eq!(read(a(200, b"{}")), Outcome::Taken(None));
         assert_eq!(read(a(200, br#" {"partialSuccess":{"rejectedLogRecords":1}}"#)), Outcome::Taken(Some((1, "c.example rejected 1 of 5 log records".into()))));
         // google.rpc.Status{code: 16, message}, echoing the key.
@@ -472,6 +490,9 @@ mod tests {
         status.extend_from_slice(b"bad key 0123456789abcdef-key !");
         assert_eq!(read(a(401, &status)), Outcome::Held("c.example answered 401 Unauthorized: bad key [redacted] !".into(), None));
         assert_eq!(read(a(403, b"Forbidden")), Outcome::Held("c.example answered 403 Forbidden: Forbidden".into(), None));
+        // A status with no message (code 16 and a `details` entry) says nothing more: its
+        // framing isn't shown as words.
+        assert_eq!(read(a(401, b"\x08\x10\x1a\x13\x0a\x11type.example/Info")), Outcome::Held("c.example answered 401 Unauthorized".into(), None));
         assert_eq!(read(a(400, br#"{"message":"bad attribute"}"#)), Outcome::Held("c.example answered 400 Bad Request: bad attribute".into(), None));
         // The same status to a JSON batch reads as it did: plain words, whatever they are.
         assert_eq!(outcome(a(403, b"Forbidden"), Some((Signal::Logs, 5)), "c.example", 0, &h), Outcome::Held("c.example answered 403 Forbidden: Forbidden".into(), None));

@@ -1321,8 +1321,9 @@ async fn a_protobuf_target_sends_the_same_records_as_a_json_one() {
     assert_eq!(sent, expected);
 
     // The protobuf collector takes a batch in part, in protobuf: the stream counts what it
-    // rejected, in its words, and the batch isn't sent again.
-    let partial = ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess { rejected_log_records: 1, error_message: "too old".into() }) };
+    // rejected, in its words, and the batch isn't sent again. Its count is its own word: more
+    // than the batch held counts as the batch (review of #2664).
+    let partial = ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess { rejected_log_records: i64::MAX, error_message: "too old".into() }) };
     *pb_answer.lock().unwrap() = (200, partial.encode_to_vec());
     e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("2ms"))]).await.unwrap();
     e.control.deliver_exports_at(later_ms()).await;
@@ -1330,6 +1331,15 @@ async fn a_protobuf_target_sends_the_same_records_as_a_json_one() {
     assert_eq!((&pb["state"], &pb["rejected"]), (&json!("partial"), &json!(1)), "{pb}");
     assert!(pb["last_error"].as_str().unwrap().ends_with("rejected 1 of 1 log records: too old"), "{pb}");
     assert_eq!(e.get(&path).await["export"]["streams"]["slowlog"]["state"], "ok");
+    // A total that a collector drove to the top before counts were clamped stays there: one
+    // more rejected record doesn't pass it, and the export still reads.
+    let catalog = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(e.home.join("search.db")), "search").unwrap();
+    catalog.write(|x| x.execute("UPDATE search_export_target_streams SET rejected = ?2 WHERE cluster_id = ?1 AND target = 'pb' AND stream = 'slowlog'", code_sql::params![id, i64::MAX])).unwrap();
+    drop(catalog);
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("20ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    let pb = e.get(&pb_path).await["export"]["streams"]["slowlog"].clone();
+    assert_eq!((&pb["state"], &pb["rejected"], &pb["records"]), (&json!("partial"), &json!(i64::MAX), &json!(3)), "{pb}");
     // It refuses one with a `google.rpc.Status` that echoes the key: held, in its words, without
     // the key.
     let message = format!("bad key {PB_KEY}");
