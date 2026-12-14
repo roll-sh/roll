@@ -2008,12 +2008,12 @@ impl Engine {
             None => self.branch_person(r).map(Who::Handle),
         };
         let v = visitors.clone();
-        Ok(tokio::task::spawn_blocking(move || match who {
+        tokio::task::spawn_blocking(move || match who {
             Some(Who::Handle(h)) if !h.is_empty() && !h.contains(':') => v.account(&h),
             Some(Who::Github(login)) if !login.is_empty() => v.account_of_github(&login),
             _ => Ok(None),
         })
-        .await??)
+        .await?
     }
 
     /// Send the mail about notes that's due (a few at a time; each claimed first, so one node
