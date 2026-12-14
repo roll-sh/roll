@@ -2202,7 +2202,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   it is). A reformatting change reads as what it changed.
 - "Show all lines" isn't offered on an added or deleted file, which shows every line already.
 
-## The twenty-third review's fixes (#R23)
+## The twenty-third review's fixes (#2746)
 
 - Find in a diff reads the lines the files show: after "Show all lines" and with whitespace hidden
   its matches were counted on the patch alone, and landed on the wrong rows (`fileLines` in
