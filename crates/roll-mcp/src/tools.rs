@@ -2561,6 +2561,7 @@ mod tests {
                 ("apps_deploy_vulnerabilities", "severity", severity),
                 ("storage_presign", "method", after(between(include_str!("../../s3-control/src/control.rs"), "pub fn presign(", "\n    }\n"), "!= \"")),
                 ("previews_screenshot", "diff", list(between(include_str!("../../roll-previews/src/api.rs"), "Some(d @ (", "))"))),
+                ("previews_list", "by", keys(between(include_str!("../../roll-previews/src/api.rs"), "match q.by.as_deref() {", "Some(other) =>"))),
                 ("packages_list", "kind", list(between(include_str!("../../packages-control/src/api.rs"), "pub const KINDS", "];"))),
                 ("packages_list_versions", "kind", list(between(include_str!("../../packages-control/src/api.rs"), "pub const KINDS", "];"))),
                 ("packages_list", "visibility", list(between(include_str!("../../packages-control/src/api.rs"), "pub const VISIBILITIES", "];"))),

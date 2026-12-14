@@ -2107,9 +2107,15 @@ async fn by_me_lists_only_your_changes_previews_in_your_projects() {
             (status, ids)
         }
     };
-    let ada = vec![id("chg_pr"), id("chg_ada")];
-    assert_eq!(list(Some("usr_ada"), true).await, (200, ada.clone()), "hers by her handle and by her GitHub login, newest first; never carol's");
-    assert_eq!(list(Some("usr_ada"), false).await, (200, ada), "her token's the same");
+    // Both were made in one pass (one `created_at`), so their order is the store's tie-break: compared as sets.
+    let sorted = |(status, mut ids): (u16, Vec<String>)| {
+        ids.sort();
+        (status, ids)
+    };
+    let mut ada = vec![id("chg_pr"), id("chg_ada")];
+    ada.sort();
+    assert_eq!(sorted(list(Some("usr_ada"), true).await), (200, ada.clone()), "hers by her handle and by her GitHub login; never carol's");
+    assert_eq!(sorted(list(Some("usr_ada"), false).await), (200, ada), "her token's the same");
     assert_eq!(list(Some("usr_bob"), true).await, (200, vec![]), "bob's change is in a project he isn't on");
     assert_eq!(list(Some("usr_bob"), false).await, (200, vec![]), "nor through his token");
     assert_eq!(list(None, false).await.0, 400, "the operator has no previews of their own");
