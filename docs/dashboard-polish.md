@@ -1995,7 +1995,7 @@ A file showed every row it had (up to 50,000), and each selection step went over
   (`#L15000`), Go to line, End and the arrows reach lines far down; scrolling and focus wait for
   the line's block.
 
-## A folder says why a last change is missing; Go to line has a button (#TREEHONEST)
+## A folder says why a last change is missing; Go to line has a button (#2694)
 
 - A folder of more than 200 entries showed no last changes, and entries changed before the
   newest 5,000 changesets showed none, both without a word. The tree answer says which
