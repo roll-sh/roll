@@ -2044,7 +2044,7 @@ Checked against Elasticsearch 9.5.5 (captures in
     queries do (`dls_runtime_fields.json`): a term-level or `match` query on its name, a
     composite's sub-field (`comp.flag`), a `fields` pattern or free text over the default
     fields (`query_string`, `multi_match`, `simple_query_string`), and `doc['f']` in a `script`
-    query. A request's `runtime_mappings` never reach it, as on Elasticsearch. Three things
+    query. A request's `runtime_mappings` never reach it, as on Elasticsearch. These
     differ, each on the closed side:
     - **A runtime field mapped over an indexed field never stands in for it.** The restriction
       reads the indexed field, by its name and in a script or another runtime field's script
