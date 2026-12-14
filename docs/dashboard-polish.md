@@ -2221,7 +2221,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   `tree`, `commit`, …).
 
 
-## A changeset's message links (#MSGLINKS)
+## A changeset's message links (#2750)
 
 - On a changeset's page, its message's web addresses and `#123` are links (a message isn't
   Markdown: only those two; `C#1`, `a#2` and `&#3` stay text, and an address ends before the
