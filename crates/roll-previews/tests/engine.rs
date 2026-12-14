@@ -2678,7 +2678,10 @@ async fn a_persons_own_mail_setting_and_one_click_unsubscribe() {
 /// The mailbox of the failed-preview mail's tests: a pull request's author `carol-gh` on GitHub
 /// is roll's `usr_carol`; every roll handle names an account too (`usr_<handle>`).
 #[derive(Default)]
-struct FailedMailbox(parking_lot::Mutex<Vec<(String, String, String, Option<String>)>>);
+struct FailedMailbox(parking_lot::Mutex<Vec<Sent>>);
+
+/// A mail [`FailedMailbox`] took: to, subject, text and its one-click link.
+type Sent = (String, String, String, Option<String>);
 
 impl roll_previews::ports::Visitors for FailedMailbox {
     fn may_open(&self, _: &str, _: &str, _: &str) -> bool {
