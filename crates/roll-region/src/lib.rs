@@ -17,8 +17,8 @@ mod serve;
 mod sign;
 
 pub use freshness::{Freshness, Position, Refusal};
-pub use serve::{Clock, Home, Region, Replica, Served, layer};
-pub use sign::{Keys, Verified, VerifyError};
+pub use serve::{ClientOf, Clock, Home, Region, Replica, Served, layer};
+pub use sign::{Keys, Verified, VerifyError, carries};
 
 use std::time::Duration;
 

@@ -792,6 +792,11 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
         let hours: u32 = hours.trim().parse().map_err(|_| anyhow::anyhow!("ROLL_SECRETS_PURGE_SINK_GRACE_HOURS is a number of hours, not {hours:?}"))?;
         secrets.set_purge_sink_grace_hours(hours).map_err(|e| anyhow::anyhow!("ROLL_SECRETS_PURGE_SINK_GRACE_HOURS: {e}"))?;
     }
+    // A read region's replica writes nothing: the home's nodes watch and sweep
+    // (docs/secrets/multi-region.md).
+    if secrets.read_only() {
+        return Ok(secrets);
+    }
     secrets.watch_workspace();
     // Two sweepers: work in roll (expired leases and environments, due rotations, old audit
     // rows), and deliveries outside it (notices, syncs, backups), so a slow platform holds up neither.

@@ -245,6 +245,8 @@ pub fn status_of(e: &Error) -> (StatusCode, Option<&'static str>) {
         Error::KeyDenied(_) => (StatusCode::LOCKED, Some("kms_denied")),
         Error::Frozen(_) => (StatusCode::LOCKED, Some("frozen")),
         Error::Link(_) | Error::Throttled(..) => (StatusCode::BAD_GATEWAY, Some("link")),
+        // A read region's replica asked to write: rolld's region layer asks the home instead.
+        Error::Db(code_sql::Error::ReadOnly(_)) => (StatusCode::SERVICE_UNAVAILABLE, Some("region_read_only")),
         Error::Db(_) | Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, None),
     }
 }
@@ -259,7 +261,11 @@ impl IntoResponse for Error {
         if let Some(c) = code {
             body["code"] = json!(c);
         }
-        (status, Json(body)).into_response()
+        let mut r = (status, Json(body)).into_response();
+        if let Error::Db(code_sql::Error::ReadOnly(_)) = self {
+            r.headers_mut().insert(roll_region::READ_ONLY_HEADER, HeaderValue::from_static("1"));
+        }
+        r
     }
 }
 

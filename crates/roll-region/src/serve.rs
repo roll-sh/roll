@@ -40,6 +40,9 @@ pub trait Home: Send + Sync {
 pub type Replica = Arc<dyn Fn() -> Result<u64, String> + Send + Sync>;
 /// This node's monotonic clock (a test's can be moved on).
 pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+/// The caller's address as this node decides it (rolld: its trusted proxies'); the connection's
+/// peer when unset.
+pub type ClientOf = Arc<dyn Fn(&Request) -> Option<String> + Send + Sync>;
 
 /// A read-region node: its region, the home, and how fresh its replica is.
 pub struct Region {
@@ -47,16 +50,25 @@ pub struct Region {
     home: Arc<dyn Home>,
     replica: Replica,
     clock: Clock,
+    client: Option<ClientOf>,
     fresh: Mutex<Freshness>,
 }
 
 impl Region {
-    pub fn new(name: impl Into<String>, home: Arc<dyn Home>, replica: Replica) -> Arc<Region> {
-        Region::with_clock(name, home, replica, Arc::new(Instant::now))
+    pub fn new(name: impl Into<String>, home: Arc<dyn Home>, replica: Replica) -> Region {
+        Region { name: name.into(), home, replica, clock: Arc::new(Instant::now), client: None, fresh: Mutex::new(Freshness::default()) }
     }
 
-    pub fn with_clock(name: impl Into<String>, home: Arc<dyn Home>, replica: Replica, clock: Clock) -> Arc<Region> {
-        Arc::new(Region { name: name.into(), home, replica, clock, fresh: Mutex::new(Freshness::default()) })
+    /// Another clock than [`Instant::now`] (a test's).
+    pub fn clock(mut self, clock: Clock) -> Region {
+        self.clock = clock;
+        self
+    }
+
+    /// How the caller's address is found (else the connection's peer).
+    pub fn client(mut self, client: ClientOf) -> Region {
+        self.client = Some(client);
+        self
     }
 
     pub fn name(&self) -> &str {
@@ -144,7 +156,10 @@ async fn serve(State((region, served)): State<(Arc<Region>, fn(&Method, &str) ->
     if class == Served::Always {
         return next.run(req).await;
     }
-    let client = req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip().to_string());
+    let client = match &region.client {
+        Some(f) => f(&req),
+        None => req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip().to_string()),
+    };
     let (mut parts, body) = req.into_parts();
     // A hop's headers are this node's to add: a client's own never reach the home, nor roll-cluster's.
     let theirs: Vec<_> = parts.headers.keys().filter(|k| k.as_str().starts_with(sign::PREFIX) || k.as_str().starts_with("x-roll-code-")).cloned().collect();

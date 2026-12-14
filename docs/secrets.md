@@ -1195,6 +1195,56 @@ roll secrets is always on, like workspace projects: it is not a product in `ROLL
   product switches, `ROLL_EDGE`, and a `DIR` that isn't empty and wasn't made by `--eval`.
   Without `--eval`, none of this applies.
 
+### In several regions
+
+The design is [roll secrets in several regions](secrets/multi-region.md): one home writes, and read
+regions serve from a replica of the system database. **Phase 1 is built**: a read region that
+serves metadata and forwards everything else. All of it is off unless `ROLL_REGION` is set: a
+single node and a one-region fleet get no new route, layer or background work.
+
+- **Settings.** `ROLL_REGION` names the node's region, `ROLL_HOME_REGION` the home, and
+  `ROLL_REGIONS` lists every region as `name=https://internal-url` (`http://` only to a loopback
+  host: a forward carries the caller's credential). A read region needs `ROLL_SYSTEM_DATABASE`,
+  pointing at its replica, and runs no other product (`ROLL_PRODUCTS` and the product switches are
+  refused). Every region needs the deployment key.
+- **What a read region serves itself**: names and metadata only (`roll_secrets::region::ROUTES`):
+  environments and the project's overview, folders, folder policies, imports and exports, a
+  folder's secrets and one secret's metadata, its versions, the grid, insights, the change history
+  and `GET /v1/secrets/health`. Each such answer carries `X-Roll-Seq` (the beacon `seq` its replica
+  had reached), `X-Roll-Stale-Ms` (how long ago the home showed the oldest `seq` the replica still
+  lacks; `0` when it has them all) and `X-Roll-Region`. A local read that would have to write (a
+  project's first touch, a data key resealed during a rotation) goes to the home instead.
+- **Everything else goes to the home** as it came: values, reveals, `…/values`, resolves,
+  exports, digests (a live link's fingerprint comes from its product, which runs at the home),
+  logins, anything that issues, every write, and every route of another product. The home checks
+  the caller's credential again; a region decides nothing for it. The forward is signed (below),
+  connects within 2 s and answers within 30 s or answers 503 `home_unreachable`, follows no
+  redirect, holds at most 32 MiB of request and 64 MiB of answer, and logs no path, header or body.
+- **Fresh.** A read-region node asks the home's beacon (`GET /internal/region/beacon`, signed) every
+  second and reads its replica's. It serves locally while its last confirmation was asked under
+  10 s ago (else 503 `region_isolated`) and its replica has every `seq` the home showed over 60 s
+  ago (else 503 `region_behind`). Clients move to another region on any 5xx.
+- **Signed hops.** A forward and a beacon ask carry an HMAC-SHA256 over the method, path, query, the
+  client's address and the body's SHA-256, with a key derived from the deployment key (HKDF, info
+  `roll-region-forward-v1`): every region holds that key already, while each region's cluster
+  secret is its own. It rotates with the deployment key, in the same two steps across every region
+  (a node signs with the current key and accepts the previous and next). The home refuses a hop
+  that doesn't check out (401 `bad_hop`) and takes a good one's client address as the request's.
+- **The beacon.** The home's `secrets:beacon` singleton bumps the one row of `region_beacon` every
+  second. The row replicates with everything else, so a replica's copy says how far it has
+  replayed, on any Postgres.
+
+**Phase 1's limits.**
+
+- Reads stop 10 s into a home outage, or a cut link: there's no ledger yet (phase 3), so a node
+  can't tell a dead home from being cut off while it revokes.
+- A local read is decided on the replica's grants, sessions and memberships. A revocation reaches a
+  read region with the replica (under 60 s while the home is alive), not within the design's 10 s
+  bound, which needs the ledger.
+- No value is served in a read region, so nothing there is audited; reveals there are phase 2's
+  (the spool).
+- Gateways' connections, live links and every other product stay at the home.
+
 ## Encryption
 
 Values are encrypted at rest with envelope encryption:
