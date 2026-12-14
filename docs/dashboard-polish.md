@@ -2268,6 +2268,17 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   changeset only takes a pull request. Tab indents (the file's own tab or spaces); Esc then Tab
   leaves the box. Leaving with changes asks first.
 - The repo page is at its budget (590 of 590 KiB) with Add file on it.
+
+## History filtered (#2759)
+
+- The commits page filters by words in the message, the author's name or email (any case) and a
+  range of days (UTC, both ends kept), held in its address and kept by its links (`lib/commit-filter.ts`);
+  `GET …/log` takes `author`, `q`, `since` and `until`, and so does MCP's `log`.
+- A page reads at most 20,000 changesets (`LOG_SCAN`). It used to end there without a word, the
+  cursor dropped once a page came back short: now the cursor goes on whenever history does (the
+  last changeset read, matching or not), and the page says it stopped and Older looks on. A page
+  that ends with history gives no cursor (it gave one leading to an empty page when the last page
+  was full).
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2282,8 +2293,8 @@ Ranked by what a person notices first. The top item is in progress.
    - A README's `:emoji:` shortcodes print as written (comrak's shortcodes need a new crate).
    - No upload or delete from the browser (editing and new files are there); the editor is a text
      box (no highlighting or line numbers).
-   - Commits can't be filtered (author, date, message), rows have no branch or tag marks.
-   - A file's history doesn't follow renames, and stops at 20,000 changesets without saying so.
+   - History's rows have no branch or tag marks.
+   - A file's history doesn't follow renames.
    - A branch with a `/` in a GitHub-shaped `/tree/feature/login/src` reads as `feature`.
    - Download ZIP is the default branch only (no archive on a branch's or a tag's page).
    - Search shows no context lines, no page past its cap, code only.
