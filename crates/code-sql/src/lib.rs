@@ -24,6 +24,9 @@
 //!   reads and uncommitted writes re-run, backing off for up to about 10 s. Idle connections
 //!   opened before one was found dead are dropped rather than reused.
 //!
+//! - A read-only handle ([`Db::connect_read_only`], a read region's replica) refuses every write
+//!   with [`Error::ReadOnly`] before it touches the database; schema changes are the home's.
+//!
 //! The API is synchronous and callable from any thread, async tasks included (as rusqlite
 //! was). Postgres connections are driven by a runtime of their own, so a caller blocking on one
 //! never stalls the runtime that called it.
@@ -34,7 +37,7 @@ mod sqlite;
 pub mod translate;
 mod value;
 
-pub use pg::{ConnectionLimit, limit_connections, pg_config};
+pub use pg::{ConnectionLimit, limit_connections, pg_config, read_only_server};
 pub use sqlite::uncounted_allocations;
 pub use value::{FromValue, Params, ToValue, Value, ValueRef};
 
@@ -60,6 +63,10 @@ pub enum Error {
     CommitUnknown(String),
     #[error("timed out after {0:?} waiting for a database connection")]
     PoolTimeout(Duration),
+    /// A write on a read-only handle (a read region's replica): nothing ran. What's written goes
+    /// to the home.
+    #[error("this database is a read-only replica: {0}")]
+    ReadOnly(String),
     #[error("{0}")]
     Other(String),
 }
@@ -168,7 +175,19 @@ impl Default for PgOptions {
 
 /// A database: a pool of connections. Cheap to clone.
 #[derive(Clone)]
-pub struct Db(Arc<Inner>);
+pub struct Db(Arc<Inner>, Option<Arc<ReadOnly>>);
+
+/// A read-only handle's own state: wake-ups that never fire (a replica takes no `LISTEN`, and
+/// nothing is written here to wake anyone).
+struct ReadOnly {
+    quiet: tokio::sync::watch::Sender<u64>,
+}
+
+impl ReadOnly {
+    fn new() -> Option<Arc<ReadOnly>> {
+        Some(Arc::new(ReadOnly { quiet: tokio::sync::watch::channel(0).0 }))
+    }
+}
 
 enum Inner {
     Sqlite(Arc<sqlite::Sqlite>),
@@ -188,19 +207,49 @@ impl Db {
     }
 
     pub fn open_sqlite(path: &Path, opts: SqliteOptions) -> Result<Db> {
-        Ok(Db(Arc::new(Inner::Sqlite(sqlite::Sqlite::open(path, &opts)?))))
+        Ok(Db(Arc::new(Inner::Sqlite(sqlite::Sqlite::open(path, &opts)?)), None))
+    }
+
+    /// A SQLite file opened read-only: a frozen replica in tests (a copy taken with SQLite's
+    /// backup API). Writes refuse as [`Db::connect_read_only`]'s do.
+    pub fn open_sqlite_read_only(path: &Path, opts: SqliteOptions) -> Result<Db> {
+        Ok(Db(Arc::new(Inner::Sqlite(sqlite::Sqlite::open(path, &opts)?)), ReadOnly::new()))
     }
 
     /// Connect to Postgres (`postgres://user:pass@host:5432/db?sslmode=require`) and create
-    /// `schema` if it doesn't exist. Connections are opened as they're needed.
+    /// `schema` if it doesn't exist. Connections are opened as they're needed. Read-only when
+    /// the process said so of this server ([`read_only_server`]).
     pub fn connect(url: &str, schema: &str, opts: PgOptions) -> Result<Db> {
-        Ok(Db(Arc::new(Inner::Pg(pg::Pool::connect(url, schema, opts, false)?))))
+        match pg::is_read_only_server(url) {
+            true => Db::connect_read_only(url, schema, opts),
+            false => Ok(Db(Arc::new(Inner::Pg(pg::Pool::connect(url, schema, opts, false, false)?)), None)),
+        }
+    }
+
+    /// A read region's handle on its replica (docs/secrets/multi-region.md, 4.1): every session
+    /// is `default_transaction_read_only`, the schema is neither created nor migrated here, and
+    /// [`Db::write`] refuses before it takes a connection ([`Error::ReadOnly`]).
+    pub fn connect_read_only(url: &str, schema: &str, opts: PgOptions) -> Result<Db> {
+        Ok(Db(Arc::new(Inner::Pg(pg::Pool::connect(url, schema, opts, false, true)?)), ReadOnly::new()))
     }
 
     /// The cluster's membership and lease pool. When this server has a
     /// connection limit, reserve one session inside it for this pool alone.
     pub fn connect_membership(url: &str, schema: &str, opts: PgOptions) -> Result<Db> {
-        Ok(Db(Arc::new(Inner::Pg(pg::Pool::connect(url, schema, opts, true)?))))
+        Ok(Db(Arc::new(Inner::Pg(pg::Pool::connect(url, schema, opts, true, false)?)), None))
+    }
+
+    /// Whether writes refuse here (a read region's replica).
+    pub fn is_read_only(&self) -> bool {
+        self.1.is_some()
+    }
+
+    /// [`Error::ReadOnly`] on a read-only handle, before anything runs.
+    fn writable(&self, what: &str) -> Result<()> {
+        match &self.1 {
+            Some(_) => Err(Error::ReadOnly(format!("{what} goes to the home region"))),
+            None => Ok(()),
+        }
     }
 
     /// `target` unless [`TEST_DATABASE_ENV`] names a Postgres URL and `target` is SQLite: then
@@ -253,6 +302,7 @@ impl Db {
     }
 
     pub fn write_with<T, E: From<Error>>(&self, iso: Isolation, mut f: impl FnMut(&Conn<'_>) -> Result<T, E>) -> Result<T, E> {
+        self.writable("a write")?;
         match &*self.0 {
             Inner::Sqlite(s) => s.with_wakes(|wakes| s.write(true, |c| f(&Conn(ConnRef::Sqlite(c), Some(wakes))))),
             Inner::Pg(p) => p.write(iso, |c| f(&Conn(ConnRef::Pg(c), Some(&c.wakes)))),
@@ -266,6 +316,7 @@ impl Db {
     /// on Postgres an ordinary write: the old row versions stay as dead tuples until (auto)vacuum
     /// reuses their pages.
     pub fn write_erasing<T, E: From<Error>>(&self, mut f: impl FnMut(&Conn<'_>) -> Result<T, E>) -> Result<T, E> {
+        self.writable("a write")?;
         match &*self.0 {
             Inner::Sqlite(s) => s.with_wakes(|wakes| s.write_erasing(|c| f(&Conn(ConnRef::Sqlite(c), Some(wakes))))),
             Inner::Pg(p) => p.write(Isolation::Serializable, |c| f(&Conn(ConnRef::Pg(c), Some(&c.wakes)))),
@@ -273,6 +324,7 @@ impl Db {
     }
 
     pub fn write_unsynced<T, E: From<Error>>(&self, mut f: impl FnMut(&Conn<'_>) -> Result<T, E>) -> Result<T, E> {
+        self.writable("a write")?;
         match &*self.0 {
             Inner::Sqlite(s) => s.with_wakes(|wakes| s.write(false, |c| f(&Conn(ConnRef::Sqlite(c), Some(wakes))))),
             Inner::Pg(p) => p.write(Isolation::Serializable, |c| f(&Conn(ConnRef::Pg(c), Some(&c.wakes)))),
@@ -322,8 +374,13 @@ impl Db {
 
     /// Create the tables and indexes of a SQLite schema (translated for Postgres) if they
     /// don't exist. On Postgres, every node may run this at once: it runs in one transaction
-    /// under an advisory lock.
+    /// under an advisory lock. Nothing on a read-only handle: a replica's schema is the home's,
+    /// and its DDL arrives with the rest (a home not yet migrated shows in [`Db::migrate`] and
+    /// [`Db::add_column`], which check).
     pub fn ensure_schema(&self, ddl: &str) -> Result<()> {
+        if self.is_read_only() {
+            return Ok(());
+        }
         match &*self.0 {
             Inner::Sqlite(s) => s.write(true, |c| c.execute_batch(ddl).map_err(Error::from)),
             Inner::Pg(p) => p.ensure_schema(&translate::pg_ddl(ddl)?),
@@ -334,6 +391,11 @@ impl Db {
     /// it under the same lock as [`Db::ensure_schema`].
     pub fn migrate(&self, name: &str, mut f: impl FnMut(&Conn<'_>) -> Result<()>) -> Result<()> {
         const TABLE: &str = "CREATE TABLE IF NOT EXISTS code_migrations (name TEXT PRIMARY KEY, at INTEGER NOT NULL)";
+        // A replica only checks the home ran it: a node newer than its home doesn't serve.
+        if self.is_read_only() {
+            let ran = self.read(|c| c.query_row("SELECT 1 FROM code_migrations WHERE name = ?", [name], |_| Ok(())).optional())?;
+            return ran.map(drop).ok_or_else(|| Error::ReadOnly(format!("the home hasn't run the migration {name} yet")));
+        }
         self.ensure_schema(TABLE)?;
         let mut run = |c: &Conn<'_>| -> Result<()> {
             if c.query_row("SELECT 1 FROM code_migrations WHERE name = ?", [name], |_| Ok(())).optional()?.is_some() {
@@ -360,6 +422,7 @@ impl Db {
         if self.has_column(table, column)? {
             return Ok(());
         }
+        self.writable(&format!("adding {table}.{column} (the home hasn't yet)"))?;
         match &*self.0 {
             // Checked again under the writer's lock: another thread may have just added it.
             Inner::Sqlite(s) => s.write(true, |c| {
@@ -403,6 +466,9 @@ impl Db {
     /// [`Db::notify_after_commit`] on this file in this process. Wake-ups are
     /// hints: readers must also poll.
     pub fn listen(&self, channel: &str) -> Option<tokio::sync::watch::Receiver<u64>> {
+        if let Some(r) = &self.1 {
+            return Some(r.quiet.subscribe());
+        }
         match &*self.0 {
             Inner::Pg(p) => Some(p.listen(channel)),
             Inner::Sqlite(s) => Some(s.listen(channel)),
@@ -411,6 +477,9 @@ impl Db {
 
     /// Subscribe before reading the queue, so a change during the read stays pending.
     pub fn worker(&self, channel: &str) -> Worker {
+        if let Some(r) = &self.1 {
+            return Worker(r.quiet.subscribe());
+        }
         Worker(match &*self.0 {
             Inner::Pg(p) => p.worker(channel),
             Inner::Sqlite(s) => s.listen(channel),
@@ -659,5 +728,61 @@ impl Worker {
         let Some(at) = next else { return Self::SAFETY };
         let millis = at.saturating_sub(now).max(250) as u64;
         std::time::Duration::from_millis(millis).min(Self::SAFETY)
+    }
+}
+
+#[cfg(test)]
+mod read_only_tests {
+    use super::*;
+
+    /// A read region's handle refuses every kind of write before it touches the database: the
+    /// closure never runs, and on SQLite no writer is even waited for (another connection holds
+    /// the file's write lock throughout). Reads still work. On Postgres
+    /// (`ROLL_CODE_TEST_DATABASE`) the session is read-only too, so a write slipped into a read
+    /// is refused by Postgres itself.
+    #[test]
+    fn a_read_only_db_refuses_write_before_touching_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Db::open_or_test(&Target::Sqlite(dir.path().join("home.db")), "readonly").unwrap();
+        home.ensure_schema("CREATE TABLE t (x INTEGER NOT NULL)").unwrap();
+        home.execute("INSERT INTO t (x) VALUES (1)", ()).unwrap();
+        home.migrate("first", |_| Ok(())).unwrap();
+        let replica = match home.pg_schema() {
+            Some(schema) => Db::connect_read_only(&std::env::var(TEST_DATABASE_ENV).unwrap(), schema, PgOptions { max_connections: 2, ..PgOptions::default() }).unwrap(),
+            None => Db::open_sqlite_read_only(&dir.path().join("home.db"), SqliteOptions::default()).unwrap(),
+        };
+        assert!(replica.is_read_only() && !home.is_read_only());
+        // Hold SQLite's write lock: a write that went near the file would wait, then fail busy.
+        let lock = (home.backend() == Backend::Sqlite).then(|| {
+            let c = rusqlite::Connection::open(dir.path().join("home.db")).unwrap();
+            c.execute_batch("BEGIN IMMEDIATE").unwrap();
+            c
+        });
+        let ran = std::cell::Cell::new(false);
+        let refused = |r: Result<()>| matches!(r, Err(Error::ReadOnly(_)));
+        let started = std::time::Instant::now();
+        assert!(refused(replica.write(|c| {
+            ran.set(true);
+            c.execute("INSERT INTO t (x) VALUES (2)", ()).map(drop)
+        })));
+        assert!(refused(replica.write_with(Isolation::ReadCommitted, |_| Ok::<_, Error>(ran.set(true)))));
+        assert!(refused(replica.write_unsynced(|_| Ok::<_, Error>(ran.set(true)))));
+        assert!(refused(replica.write_erasing(|_| Ok::<_, Error>(ran.set(true)))));
+        assert!(refused(replica.execute("DELETE FROM t", ()).map(drop)));
+        assert!(refused(replica.add_column("t", "y", "INTEGER")));
+        assert!(refused(replica.migrate("second", |_| Ok(ran.set(true)))), "a migration the home hasn't run");
+        assert!(!ran.get(), "no write closure ran");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "nothing waited for the writer");
+        drop(lock);
+        // What the home already did passes; schema changes are the home's, so nothing is made.
+        replica.migrate("first", |_| Ok(ran.set(true))).unwrap();
+        replica.ensure_schema("CREATE TABLE made_here (x INTEGER)").unwrap();
+        assert!(!ran.get());
+        assert_eq!(replica.query_row("SELECT COUNT(*) FROM t", (), |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert!(home.query_row("SELECT COUNT(*) FROM made_here", (), |r| r.get::<_, i64>(0)).is_err(), "ensure_schema made nothing");
+        if replica.backend() == Backend::Postgres {
+            let e = replica.read(|c| c.execute("INSERT INTO t (x) VALUES (3)", ())).unwrap_err();
+            assert_eq!(e.code(), Some("25006"), "Postgres refuses a write on a read-only session: {e}");
+        }
     }
 }

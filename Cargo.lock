@@ -8907,6 +8907,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "roll-region"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "hex",
+ "roll-crypto",
+ "roll-keyring",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "roll-seal"
 version = "0.1.0"
 dependencies = [

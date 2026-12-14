@@ -1,0 +1,176 @@
+//! A read region's router: each request answered from the replica where its product says
+//! [`Served::Local`] and the node is fresh, sent to the home everywhere else.
+
+use crate::freshness::{Freshness, Position, Refusal};
+use crate::{BODY_MAX, POLL_EVERY, READ_ONLY_HEADER, REGION_HEADER, SEQ_HEADER, STALE_HEADER, sign};
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+/// Where a route is answered in a read region (docs/secrets/multi-region.md, 4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Served {
+    /// From the replica, while the node is fresh.
+    Local,
+    /// Forwarded to the home, as it came.
+    Home,
+    /// Here whatever the node's freshness: health and `/v1/info`, which say what this node is.
+    Always,
+}
+
+/// The home region, as a read region reaches it: rolld's signed HTTPS client, or a test's
+/// in-process home behind a fault switch.
+#[async_trait::async_trait]
+pub trait Home: Send + Sync {
+    /// Send a request to the home as it came (its own credentials, never a decision made here);
+    /// the home's answer, or why there's none. `client`: the caller's address as this node saw it.
+    async fn forward(&self, req: Request<Bytes>, client: Option<String>) -> Result<Response, String>;
+
+    /// The home's beacon `seq`, asked now.
+    async fn beacon(&self) -> Result<u64, String>;
+}
+
+/// The replica's own beacon `seq` (a blocking database read).
+pub type Replica = Arc<dyn Fn() -> Result<u64, String> + Send + Sync>;
+/// This node's monotonic clock (a test's can be moved on).
+pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+/// A read-region node: its region, the home, and how fresh its replica is.
+pub struct Region {
+    name: String,
+    home: Arc<dyn Home>,
+    replica: Replica,
+    clock: Clock,
+    fresh: Mutex<Freshness>,
+}
+
+impl Region {
+    pub fn new(name: impl Into<String>, home: Arc<dyn Home>, replica: Replica) -> Arc<Region> {
+        Region::with_clock(name, home, replica, Arc::new(Instant::now))
+    }
+
+    pub fn with_clock(name: impl Into<String>, home: Arc<dyn Home>, replica: Replica, clock: Clock) -> Arc<Region> {
+        Arc::new(Region { name: name.into(), home, replica, clock, fresh: Mutex::new(Freshness::default()) })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn fresh(&self) -> std::sync::MutexGuard<'_, Freshness> {
+        self.fresh.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// One round: ask the home's beacon, then read the replica's.
+    pub async fn poll(&self) {
+        let asked = (self.clock)();
+        match self.home.beacon().await {
+            Ok(seq) => self.fresh().confirm(seq, asked),
+            Err(e) => tracing::debug!(region = %self.name, error = %e, "the home's beacon didn't answer"),
+        }
+        let replica = self.replica.clone();
+        match tokio::task::spawn_blocking(move || replica()).await.map_err(|e| e.to_string()).and_then(|r| r) {
+            Ok(seq) => self.fresh().replica(seq),
+            Err(e) => tracing::warn!(region = %self.name, error = %e, "reading the replica's beacon"),
+        }
+    }
+
+    /// Poll every [`POLL_EVERY`] until the runtime stops. Warns when the node stops being fresh,
+    /// and when it is again.
+    pub fn spawn(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let region = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(POLL_EVERY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut was = None;
+            loop {
+                tick.tick().await;
+                region.poll().await;
+                let now = region.check().err();
+                if now != was {
+                    match now {
+                        Some(r) => tracing::warn!(region = %region.name, code = r.code(), "not serving from the replica: {}", r.message()),
+                        None => tracing::info!(region = %region.name, "serving from the replica"),
+                    }
+                    was = now;
+                }
+            }
+        })
+    }
+
+    /// Whether this node serves from its replica now.
+    pub fn check(&self) -> Result<Position, Refusal> {
+        let now = (self.clock)();
+        self.fresh().check(now)
+    }
+
+    async fn forward(&self, req: Request<Bytes>, client: Option<String>) -> Response {
+        match self.home.forward(req, client).await {
+            Ok(r) => r,
+            // Never the request's path or anything it carried: only why the hop failed.
+            Err(e) => {
+                tracing::warn!(region = %self.name, error = %e, "forwarding to the home region");
+                refuse(StatusCode::SERVICE_UNAVAILABLE, "home_unreachable", "this region can't reach the home region: ask another region")
+            }
+        }
+    }
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        refuse(StatusCode::SERVICE_UNAVAILABLE, self.code(), self.message())
+    }
+}
+
+fn refuse(status: StatusCode, code: &str, message: &str) -> Response {
+    let mut r = (status, axum::Json(serde_json::json!({ "error": message, "code": code }))).into_response();
+    r.headers_mut().insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+/// `router` as a read region serves it: `served` says where each request is answered.
+pub fn layer(router: Router, region: Arc<Region>, served: fn(&Method, &str) -> Served) -> Router {
+    router.layer(axum::middleware::from_fn_with_state((region, served), serve))
+}
+
+async fn serve(State((region, served)): State<(Arc<Region>, fn(&Method, &str) -> Served)>, req: Request, next: Next) -> Response {
+    let class = served(req.method(), req.uri().path());
+    if class == Served::Always {
+        return next.run(req).await;
+    }
+    let client = req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip().to_string());
+    let (mut parts, body) = req.into_parts();
+    // A hop's headers are this node's to add: a client's own never reach the home, nor roll-cluster's.
+    let theirs: Vec<_> = parts.headers.keys().filter(|k| k.as_str().starts_with(sign::PREFIX) || k.as_str().starts_with("x-roll-code-")).cloned().collect();
+    for k in theirs {
+        parts.headers.remove(k);
+    }
+    let Ok(body) = axum::body::to_bytes(body, BODY_MAX).await else {
+        return refuse(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "the request body is larger than a region forwards");
+    };
+    if class == Served::Home {
+        return region.forward(Request::from_parts(parts, body), client).await;
+    }
+    let at = match region.check() {
+        Ok(at) => at,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let mut answer = next.run(Request::from_parts(parts.clone(), Body::from(body.clone()))).await;
+    // The replica couldn't answer without a write: the home can.
+    if answer.headers().contains_key(READ_ONLY_HEADER) {
+        return region.forward(Request::from_parts(parts, body), client).await;
+    }
+    let h = answer.headers_mut();
+    h.insert(SEQ_HEADER, HeaderValue::from(at.seq));
+    h.insert(STALE_HEADER, HeaderValue::from(at.stale.as_millis() as u64));
+    if let Ok(v) = HeaderValue::from_str(&region.name) {
+        h.insert(REGION_HEADER, v);
+    }
+    answer
+}

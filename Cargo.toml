@@ -229,6 +229,7 @@ roll-crypto = { path = "crates/roll-crypto" }
 roll-debug-scan = { path = "crates/roll-debug-scan" }
 roll-keyshares = { path = "crates/roll-keyshares" }
 roll-keyring = { path = "crates/roll-keyring" }
+roll-region = { path = "crates/roll-region" }
 code-store = { path = "crates/code-store" }
 code-git = { path = "crates/code-git" }
 code-forge = { path = "crates/code-forge" }

@@ -165,6 +165,9 @@ struct PoolInner {
     /// The process's cap on connections to this server, shared with every other pool to it
     /// ([`limit_connections`]).
     cap: Option<Arc<Cap>>,
+    /// Every session is `default_transaction_read_only` (a read region's replica: lib.rs,
+    /// [`crate::Db::connect_read_only`]).
+    read_only: bool,
 }
 
 struct PoolState {
@@ -176,7 +179,7 @@ struct PoolState {
 }
 
 impl Pool {
-    pub(crate) fn connect(url: &str, schema: &str, opts: PgOptions, membership: bool) -> Result<Pool> {
+    pub(crate) fn connect(url: &str, schema: &str, opts: PgOptions, membership: bool, read_only: bool) -> Result<Pool> {
         let (mut config, tls) = pg_config(url, opts.ca.as_deref())?;
         config
             .connect_timeout(Duration::from_secs(10))
@@ -206,14 +209,19 @@ impl Pool {
                 freed: Condvar::new(),
                 listeners,
                 cap,
+                read_only,
             }),
         };
         if let Some(cap) = &pool.inner.cap {
             cap.pools.lock().push(Arc::downgrade(&pool.inner));
         }
         // Connect now, so a bad URL fails at startup, and make sure the schema exists. Nodes
-        // starting together may race to create it.
+        // starting together may race to create it. A read-only pool creates nothing: the schema
+        // is the home's, and a replica can't.
         let first = pool.inner.open_conn(false, 0)?;
+        if read_only {
+            return Ok(pool);
+        }
         let create = format!("CREATE SCHEMA IF NOT EXISTS {}", quote_ident(schema));
         if let Err(e) = wait(first.client.batch_execute(&create))
             && !matches!(e.code().map(|c| c.code()), Some("23505" | "42P06"))
@@ -699,6 +707,8 @@ impl PoolInner {
             timeout * 2
         );
         let setup = if pooled { setup } else { format!("SET statement_timeout = {timeout}") };
+        // Postgres refuses a write too, whatever a caller sends through `read`.
+        let setup = if self.read_only { format!("{setup}; SET default_transaction_read_only = on") } else { setup };
         let url = self.url.clone();
         let client = run(async move {
             let client = match tls {
@@ -786,6 +796,25 @@ pub fn limit_connections(url: &str, limit: usize) -> Result<ConnectionLimit> {
 
 /// Controls the same cap even for pools that are already open.
 pub struct ConnectionLimit(Arc<Cap>);
+
+fn read_only_servers() -> &'static Mutex<std::collections::HashSet<String>> {
+    static SERVERS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    SERVERS.get_or_init(Default::default)
+}
+
+/// Every pool this process connects to the server and database of `url` from now on is
+/// read-only, whichever product opens it ([`crate::Db::connect_read_only`]): a read region's
+/// system database is a replica, written only at the home (docs/secrets/multi-region.md).
+pub fn read_only_server(url: &str) -> Result<()> {
+    let (config, _) = pg_config(url, None)?;
+    read_only_servers().lock().insert(server_key(&config));
+    Ok(())
+}
+
+pub(crate) fn is_read_only_server(url: &str) -> bool {
+    let servers = read_only_servers().lock();
+    !servers.is_empty() && pg_config(url, None).is_ok_and(|(config, _)| servers.contains(&server_key(&config)))
+}
 
 impl ConnectionLimit {
     /// Stop new opens above the new limit immediately. Wait for excess leases to
