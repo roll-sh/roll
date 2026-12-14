@@ -13,7 +13,7 @@ type Pending = { resolve: () => void; reject: (e: Error) => void; why: ReauthRea
 /** What the proof is for, said under the title. */
 const LEAD: Record<ReauthReason, string> = {
   reauth_required: "This changes how your account is reached. roll asks again after two hours.",
-  step_up_required: "This environment asks for a recent sign-in before its values are revealed or its protection is set aside. roll asks again after two hours.",
+  step_up_required: "Revealing or handing out a protected environment's values, setting its protection aside, and deleting or giving away a service ask for a recent sign-in. roll asks again after two hours.",
 };
 
 /** The accounts client, loaded when a change first asks for a proof: the shell mounts this dialog on every page. */

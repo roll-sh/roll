@@ -111,6 +111,7 @@ import { Route as DashboardStorageChar91Char93IamRouteImport } from './routes/da
 import { Route as DashboardStorageChar91Char93SigninRouteImport } from './routes/dashboard/storage/[-]/signin'
 import { Route as OwnerRepoBlobRevSplatRouteImport } from './routes/$owner/$repo/blob/$rev/$'
 import { Route as OwnerRepoChangesNumberOpengraphImageRouteImport } from './routes/$owner/$repo/changes/$number/opengraph-image'
+import { Route as OwnerRepoEditRevSplatRouteImport } from './routes/$owner/$repo/edit/$rev/$'
 import { Route as OwnerRepoTreeRevSplatRouteImport } from './routes/$owner/$repo/tree/$rev/$'
 import { Route as OwnerRepoWorkNumberOpengraphImageRouteImport } from './routes/$owner/$repo/work/$number/opengraph-image'
 import { Route as DashboardBotsOwnerHandleIndexRouteImport } from './routes/dashboard/bots/$owner/$handle/index'
@@ -643,6 +644,11 @@ const OwnerRepoChangesNumberOpengraphImageRoute =
     path: '/opengraph-image',
     getParentRoute: () => OwnerRepoChangesNumberRoute,
   } as any)
+const OwnerRepoEditRevSplatRoute = OwnerRepoEditRevSplatRouteImport.update({
+  id: '/edit/$rev/$',
+  path: '/edit/$rev/$',
+  getParentRoute: () => OwnerRepoRouteRoute,
+} as any)
 const OwnerRepoTreeRevSplatRoute = OwnerRepoTreeRevSplatRouteImport.update({
   id: '/tree/$rev/$',
   path: '/tree/$rev/$',
@@ -782,6 +788,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/queues/queues/': typeof DashboardQueuesQueuesIndexRoute
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
   '/$owner/$repo/changes/$number/opengraph-image': typeof OwnerRepoChangesNumberOpengraphImageRoute
+  '/$owner/$repo/edit/$rev/$': typeof OwnerRepoEditRevSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
   '/$owner/$repo/work/$number/opengraph-image': typeof OwnerRepoWorkNumberOpengraphImageRoute
   '/dashboard/queues/queues/$vhost/$name': typeof DashboardQueuesQueuesVhostNameRoute
@@ -891,6 +898,7 @@ export interface FileRoutesByTo {
   '/dashboard/queues/queues': typeof DashboardQueuesQueuesIndexRoute
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
   '/$owner/$repo/changes/$number/opengraph-image': typeof OwnerRepoChangesNumberOpengraphImageRoute
+  '/$owner/$repo/edit/$rev/$': typeof OwnerRepoEditRevSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
   '/$owner/$repo/work/$number/opengraph-image': typeof OwnerRepoWorkNumberOpengraphImageRoute
   '/dashboard/queues/queues/$vhost/$name': typeof DashboardQueuesQueuesVhostNameRoute
@@ -1002,6 +1010,7 @@ export interface FileRoutesById {
   '/dashboard/queues/queues/': typeof DashboardQueuesQueuesIndexRoute
   '/$owner/$repo/blob/$rev/$': typeof OwnerRepoBlobRevSplatRoute
   '/$owner/$repo/changes/$number/opengraph-image': typeof OwnerRepoChangesNumberOpengraphImageRoute
+  '/$owner/$repo/edit/$rev/$': typeof OwnerRepoEditRevSplatRoute
   '/$owner/$repo/tree/$rev/$': typeof OwnerRepoTreeRevSplatRoute
   '/$owner/$repo/work/$number/opengraph-image': typeof OwnerRepoWorkNumberOpengraphImageRoute
   '/dashboard/queues/queues/$vhost/$name': typeof DashboardQueuesQueuesVhostNameRoute
@@ -1114,6 +1123,7 @@ export interface FileRouteTypes {
     | '/dashboard/queues/queues/'
     | '/$owner/$repo/blob/$rev/$'
     | '/$owner/$repo/changes/$number/opengraph-image'
+    | '/$owner/$repo/edit/$rev/$'
     | '/$owner/$repo/tree/$rev/$'
     | '/$owner/$repo/work/$number/opengraph-image'
     | '/dashboard/queues/queues/$vhost/$name'
@@ -1223,6 +1233,7 @@ export interface FileRouteTypes {
     | '/dashboard/queues/queues'
     | '/$owner/$repo/blob/$rev/$'
     | '/$owner/$repo/changes/$number/opengraph-image'
+    | '/$owner/$repo/edit/$rev/$'
     | '/$owner/$repo/tree/$rev/$'
     | '/$owner/$repo/work/$number/opengraph-image'
     | '/dashboard/queues/queues/$vhost/$name'
@@ -1333,6 +1344,7 @@ export interface FileRouteTypes {
     | '/dashboard/queues/queues/'
     | '/$owner/$repo/blob/$rev/$'
     | '/$owner/$repo/changes/$number/opengraph-image'
+    | '/$owner/$repo/edit/$rev/$'
     | '/$owner/$repo/tree/$rev/$'
     | '/$owner/$repo/work/$number/opengraph-image'
     | '/dashboard/queues/queues/$vhost/$name'
@@ -2139,6 +2151,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OwnerRepoChangesNumberOpengraphImageRouteImport
       parentRoute: typeof OwnerRepoChangesNumberRoute
     }
+    '/$owner/$repo/edit/$rev/$': {
+      id: '/$owner/$repo/edit/$rev/$'
+      path: '/edit/$rev/$'
+      fullPath: '/$owner/$repo/edit/$rev/$'
+      preLoaderRoute: typeof OwnerRepoEditRevSplatRouteImport
+      parentRoute: typeof OwnerRepoRouteRoute
+    }
     '/$owner/$repo/tree/$rev/$': {
       id: '/$owner/$repo/tree/$rev/$'
       path: '/tree/$rev/$'
@@ -2234,6 +2253,7 @@ interface OwnerRepoRouteRouteChildren {
   OwnerRepoCommitsIndexRoute: typeof OwnerRepoCommitsIndexRoute
   OwnerRepoWorkIndexRoute: typeof OwnerRepoWorkIndexRoute
   OwnerRepoBlobRevSplatRoute: typeof OwnerRepoBlobRevSplatRoute
+  OwnerRepoEditRevSplatRoute: typeof OwnerRepoEditRevSplatRoute
   OwnerRepoTreeRevSplatRoute: typeof OwnerRepoTreeRevSplatRoute
 }
 
@@ -2260,6 +2280,7 @@ const OwnerRepoRouteRouteChildren: OwnerRepoRouteRouteChildren = {
   OwnerRepoCommitsIndexRoute: OwnerRepoCommitsIndexRoute,
   OwnerRepoWorkIndexRoute: OwnerRepoWorkIndexRoute,
   OwnerRepoBlobRevSplatRoute: OwnerRepoBlobRevSplatRoute,
+  OwnerRepoEditRevSplatRoute: OwnerRepoEditRevSplatRoute,
   OwnerRepoTreeRevSplatRoute: OwnerRepoTreeRevSplatRoute,
 }
 

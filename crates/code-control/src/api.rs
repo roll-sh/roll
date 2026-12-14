@@ -830,11 +830,19 @@ struct LogQuery {
     path: Option<String>,
     limit: Option<usize>,
     cursor: Option<String>,
+    /// The author's name or email holds it (any case).
+    author: Option<String>,
+    /// The message holds it (any case).
+    q: Option<String>,
+    /// Authored at or after / before (unix seconds).
+    since: Option<i64>,
+    until: Option<i64>,
 }
 
 async fn log(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Q(q): Q<LogQuery>) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
-    let mut v = code.log_view(&r, q.rev.as_deref(), q.path.as_deref(), q.limit.unwrap_or(0), q.cursor.as_deref())?;
+    let filter = code_store::LogQuery { author: q.author.clone(), text: q.q.clone(), since: q.since, until: q.until, ..Default::default() };
+    let mut v = code.log_view(&r, q.rev.as_deref(), q.path.as_deref(), q.limit.unwrap_or(0), q.cursor.as_deref(), filter)?;
     // A fork's own changesets' messages are its author's (MCP's lockdown); landed ones aren't.
     code.mark_at(&r, q.rev.as_deref(), &mut v, &[], Some(("items", "id")));
     Ok(Json(v))
