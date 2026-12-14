@@ -3994,6 +3994,46 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A query string of several statements: each read through its template (2026-12-14, agent 361)
+
+cand/a361-30 (HANDOFF "A query string of several statements is read a statement at a time"). A simple-query
+message of several statements was parsed whole and each statement bound and planned every time; its
+statements are now read one at a time through their templates and the plans kept for them.
+
+Builds: verify (the coordinator's call), v15 = the candidate's tree with origin 7be0a48a04's
+`sql/literals.rs`, `sql/parse.rs`, `session/mod.rs` and `session/litplan.rs` (the whole-string parse), v16 =
+the candidate (cafc15972d), both `cargo build --profile verify --bin roll-engine`. Lane a
+(`bench/ptpipe-b.sh`: a server on a copy of the probe data, pgbench from the lane's client, perf stat of the
+server's cgroup around each rep), user instructions a statement, a group a server start. The table is
+100,000 rows, 12 MB.
+
+| statements | v15, before | v16, after | |
+|---|---|---|---|
+| point selects by primary key, the value in the text, 50 a Query message (`pi-sel50.pgb`, -M simple, 2,000 messages a rep) | 225,342 225,770 224,833 / 225,299 225,913 225,083 | 42,078 41,908 41,910 / 42,041 41,867 41,867 | -81% |
+| TPC-B transactions, values in the text, 8 a message (`pi-tpcb8.pgb`, 400 messages a rep) | 180,360 180,042 180,014 / 180,411 179,925 180,513 | 50,029 49,300 48,931 / 49,954 49,271 48,957 | -73% |
+| one point select and an empty statement a message (`SELECT ... ;` then `;`: `pi-selsc.pgb`, 10,000 a rep; the first rep of a start warms up) | 249,435 244,188 239,962 | 65,544 65,541 64,738 | -73% |
+| one point select a message, templated, its plan kept (`pi-sel.pgb`, 10,000 a rep) | 59,107 59,141 59,889 / 59,747 61,537 59,112 | 61,383 60,677 59,724 / 60,092 60,355 60,171 | level |
+| the same in extended-protocol pipelines of 50 (`bench/ptpipe-ext.sh`), four starts | 53,147 53,148 53,148 / 53,119 53,119 53,117 / 53,148 53,150 53,148 / 53,151 53,149 53,148 | 53,139 53,143 53,140 / 53,174 53,170 / 52,494 52,492 52,351 / 53,171 53,175 53,174 | level |
+| one point select a message whose text the templates refuse (`pi-fresh.pgb`, 10,000 a rep) | 314,360 293,552 282,405 276,567 | 331,924 291,226 282,334 274,838 | level |
+
+The one-a-message figures carry the round trips' wakeups (a spread of 2 to 3%); the refused text's fall rep
+by rep in both builds as its parse trees, kept by text, repeat.
+
+Three things on the way that the figures above don't show:
+
+- The split's own look at every query string. In the candidate's first form `parse_pieces` looked at every
+  string for a `;` before the one-statement path: 53,147 -> 53,366 a pipelined point select (+219: a byte
+  at a time), +134 with memchr and a check of what follows the first `;`. The final form asks the scan a
+  one-statement string has anyway (`literals::scan_why`), and a templated or literal-free statement is not
+  looked at twice: level, above.
+- One statement beside an empty one was not templated by the first form either (`scan` refuses a second
+  `;`): 250,055 -> 253,769, a little worse than before. `split` gives the one piece for such a string: the
+  third row.
+- A binary to beware of: quick-check leaves in `target/verify` the roll-engine of its last build, which is
+  the crash tests' (`--features powerloss`). Copied as the pair's "after" it read 56,700 to 57,500 a
+  pipelined point select against 53,150, on every path alike; built as the "before" was, the candidate is
+  level. A pair's two builds are made the same way.
+
 ## Statements bound afresh: the EXPLAIN tree no longer built to count Gathers a shape can't have (2026-12-13, agent 361)
 
 cand/a361-29 (HANDOFF "A statement's Gathers counted without its EXPLAIN tree where its shape has none").

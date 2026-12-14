@@ -27325,6 +27325,112 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A query string of several statements is read a statement at a time (agent 361)
+
+The second lever on "a Query message of several statements doesn't go through the statement templates"
+(Left of the section below, and of "A system column anywhere in a statement"): cand/a361-30.
+
+**What it was.** Statement templates (`sql/literals.rs`: a query's text with its literals taken out, its
+parse tree kept by that key) and the plans kept for them (`session/litplan.rs`) were for a string of one
+statement. A simple-query message of several (a driver's batch, psql's `\;`, a migration's line) was parsed
+whole by libpg_query, by its whole text, so sent again with other constants it was parsed, and each of its
+statements bound and planned, every time: 225,000 instructions a point select (after cand/a361-29) where the
+same statement sent alone costs 61,000. By design, not a defect: `literals::scan` gave up at anything after
+the first `;`.
+
+**What changed.**
+
+- `sql/literals.rs` `split`: the string cut at its top-level `;` into the grammar's statements (the ones
+  of only blanks and comments left out), with the scanner rules `scan` has for strings, quoted identifiers
+  and comments. It gives nothing, and the string is parsed whole as before, for what this scanner doesn't
+  read as the grammar's does (dollar quotes, escape, bit and Unicode strings), a `;` inside parentheses (a
+  rule's action list; or a syntax error), and a later statement that starts right at its `;` (below).
+- `sql/parse.rs` `parse_pieces`: each piece read as a string of that one statement is (`parse_one`: its
+  template, or the parse tree cache by its own text). Unless every piece parses on its own as exactly one
+  statement, the string is parsed whole: its syntax error with its position, and a `BEGIN ATOMIC` body,
+  whose statements are no pieces. PostgreSQL parses the whole string before it runs any of it; so does
+  this: a piece that doesn't parse stops the string before any statement runs.
+- `sql/literals.rs` `Piece`, `Stmts::Pieces`; `session/mod.rs` `Session::parse` makes a statement of each
+  piece as it made one of a one-statement string: a templated piece keeps its template and literals
+  (`litplan::LitStmt`, with where its text starts, `base`), so its plan is one kept for the template's
+  shape, and its tree is made only if something reads it.
+- Positions. A piece's tree counts from the piece. `tools/gen_nodewalk.py` generates a third walk,
+  `nodewalk::shift_locations` (every `location` and `*_location`, `list_start` / `list_end`,
+  `rexpr_list_start` / `_end`, `stmt_location` of a tree moved by an offset; +1,748 generated lines), and a
+  piece's tree is placed with it where the piece stands when it is made (`Piece::place`, `StmtTree`'s
+  deref): error positions, DDL's text, pg_stat_statements' offsets read what they read before. A position
+  of 0 is one the parser never set, which is why a later piece must start with a blank: no real position in
+  it is 0 then. A statement's own place and length are the grammar's (`Piece::span`): PostgreSQL 18's
+  grammar places a RawStmt at its first token and counts its length up to its `;`.
+- One scan. `parse_templated` asks `literals::scan_why` once: a templated statement, or one without a
+  literal (a pipelined Parse's), is never looked at a second time for a `;`. (The second look cost a
+  pipelined point select 134 to 219 instructions on the way: BENCH.)
+
+What a string of several statements does is otherwise as it was: each statement is bound when it comes to
+run (what an earlier one made, changed or dropped is what it finds), the string is one transaction unless a
+statement of it ends one, and a failing statement stops the rest.
+
+**What stands behind it.** In builds with debug assertions `parse_templated` asserts that the pieces'
+trees, placed, are libpg_query's trees of the whole string, for every string it reads so: quick-check's
+checked build runs the golden suite, wire and the regression's multi-statement strings under it. The unit
+test `sql::parse::tests::pieces_are_the_strings_statements` names the forms read so, the forms left to the
+whole parse, and three syntax errors with their positions; it caught the one defect on the way (a
+statement placed just after the `;` before it, where the grammar places it at its first token).
+
+**Measured.** BENCH "A query string of several statements: each read through its template". Verify builds
+(the coordinator's call for this line of work), the candidate's tree with the base's four files against the
+candidate, both built as `cargo build --bin roll-engine` on origin 7be0a48a04; lane a, user instructions a
+statement over a table of 12 MB:
+
+- Point selects by primary key, the value in the text, fifty a Query message: 224,833 to 225,913 -> 41,867
+  to 42,078, -81%.
+- TPC-B's transactions (BEGIN, three UPDATEs, a SELECT, an INSERT, END), the values in the text, eight a
+  message: 179,925 to 180,513 -> 48,931 to 50,029, -73%.
+- One statement and an empty one (`SELECT ... ;` then `;`, what pgbench's `\;` at a line's end sends):
+  239,962 to 249,435 -> 64,738 to 65,544, -73%.
+- Level where there is nothing to split: one templated point select a message 59,107 to 61,537 -> 59,724
+  to 61,383; the same in extended-protocol pipelines 53,117 to 53,151 -> 52,351 to 53,175 (four server
+  starts each); one statement a message whose text the templates refuse 276,567 to 293,552 -> 274,838 to
+  291,226.
+
+**Tests.** `tests/sql/a361_statement_pieces.sql`, recorded from PostgreSQL 18.6: one statement four times
+in a string with literals of several lengths, the string three times; writes and reads of them; statements
+without literals, blanks, comments and empty statements between; the forms parsed whole; a syntax error in
+a later statement (nothing of the string has run); COMMIT and ROLLBACK inside; DDL and its use in one
+string; SELECT INTO and a prepared statement's use. `tests/wire.rs` `a_failing_statement_of_several`, the
+replies PostgreSQL 18.6 gives (recorded through the golden recorder): a later statement's error after the
+earlier ones answered, its position counted in characters from the string's start (after two-byte
+characters too), the same the second time through the template; a later error taking the earlier writes
+with it; COMMIT inside; a dropped table's later use. It is a wire test because a session without a
+connection returns the error alone (`Session::query_copy`: on the code before too), so the in-process
+golden can't show such a string. Two mutants, each failing the wire test: a templated piece's tree left
+unshifted (`StmtTree`'s deref: `error 42703 at 9` for `at 41`), a cached piece's (`Piece::place`).
+
+**Gates.** Quick-check on cafc15972d (the code commit, on origin 7be0a48a04): all ok. Clippy: none new in
+the changed files; tests: 510 passed in 12 binaries (golden, wire, wire_waits, deep_input, kept_plans,
+models_kept, session_state, parallel_scan, big_tables, heap_order_scan, query_spill and the lib's unit
+tests), and on the checked build, where the pieces' assert runs; regress: 51148/51150 units match, 0 newly
+differing; isolation: 1647/1648 permutations; pg_dump: 14609 passed. `crash-binary` was not run: left to
+the train (no dist build was made for this candidate). The golden was recorded from PostgreSQL 18.6 and
+equal on the first run, in process and over the wire, two commits before the squash; the whole golden suite
+passed there and in quick-check. The two mutants ran on that earlier code (before a statement's place and
+length were made the grammar's, which changes a RawStmt's location and length alone). The pair's builds are
+of cafc15972d and of its tree with the base's four files. Rebased onto origin 01a7217f64 (six commits
+landed meanwhile; no conflict, the same patch) as ceacebe6f3: nothing run again there.
+
+**Left.**
+
+- A later statement that starts right at its `;` (`SELECT 1;SELECT 2`) is still parsed whole, and so
+  bound and planned each time. Its first token would be at position 0 of its piece, which the shift takes
+  for "never set". A piece cut one byte earlier (with its `;`) would do; not made.
+- A string over 1 MiB, and one with a dollar-quoted or escape string anywhere, is parsed whole.
+- An embedded session (`Session::query_copy`) returns only the error of a string whose later statement
+  fails, without the earlier statements' results; PostgreSQL and the wire server send them. On the
+  coordinator's harness-gap list.
+- The statements of a string still plan apart: a string of 50 point selects costs 41,500 instructions a
+  statement where 50 pipelined ones cost 53,100 and one sent alone 60,000; what is left is each
+  statement's own run.
+
 ## A statement's Gathers counted without its EXPLAIN tree where its shape has none (agent 361)
 
 The first of two levers on the Left item "a Query message of several statements doesn't go through the
