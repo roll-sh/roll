@@ -127,7 +127,8 @@ a RollSecret with `spec.serviceAccountName` stops syncing until that service acc
 `operator inject` runs the same image as a mutating admission webhook: it adds roll secrets' local
 agent to each pod that asks for it, as a native sidecar, as Vault Agent Injector does. It holds no
 roll credential and never calls roll: the sidecar logs in as the pod's own service account through
-the identity the pod names. It needs Kubernetes 1.29 or later.
+the identity the pod names. It needs Kubernetes 1.30 or later (native sidecars from 1.29, the
+ValidatingAdmissionPolicy that holds its RBAC to the `caBundle` from 1.30).
 
 ```yaml
 metadata:
@@ -151,8 +152,10 @@ helm install roll-secrets-injector injector-chart -n roll-system --create-namesp
 
 Or `kubectl apply -f deploy/injector.yaml` after setting `ROLL_API_URL` and `ROLL_INJECTOR_IMAGE`
 in it. By default the injector makes its own CA at start and writes it into its own
-`MutatingWebhookConfiguration` (RBAC on that one object only), so it runs one replica; with
-`certManager.enabled=true` cert-manager owns the certificate and the injector needs no RBAC. Every
+`MutatingWebhookConfiguration` (RBAC on that one object only, and a ValidatingAdmissionPolicy that
+refuses any change of its there but the `caBundle`), so it runs one replica; with
+`certManager.enabled=true` cert-manager owns the certificate and the injector needs no RBAC (nor the
+policy). Every
 annotation and rule: docs/secrets.md, "A Kubernetes injector".
 
 It's a mode of the operator rather than a module of its own because it shares the operator's
