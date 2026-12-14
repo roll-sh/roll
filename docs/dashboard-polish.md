@@ -2025,23 +2025,53 @@ link carries a cookie, never a token.
   reading with the viewer's credentials.
 - The repo page is at its budget (590 of 590 KiB): the next weight on it needs room made first.
 
+## The nineteenth review's fixes (#REVIEW19)
+
+The nineteenth review (of #2680-#2697) found `Store::meet` correct, and these around it:
+
+- A change over 1,000 files was cut without a word, on its page and in the text diff review apps
+  read. The change page says how many more there are, and the text diff ends with a line saying it
+  (and `X-Roll-Files-Total`).
+- Compare gave up past 5,000 of head's own changesets (reviews' limit), so a release branch against
+  a main far ahead read as too far apart, its cherry-picks as removals: only the walk's total bounds
+  a compare now. Reviews, the push scan and the secrets check skip the walk when one side is on the
+  other's first-parent line (the skip pointers say so at once).
+- A compare past the walk said its changeset list was whole when it wasn't.
+- Renames pair as git does: the same kind of file only (a symlink never pairs with a file), the same
+  name first when several deleted files hold those bytes; the text diff has git's `similarity index`
+  and mode lines; `roll code` prints an R. Blame looks for a move only in a changeset of at most
+  1,000 files.
+- End or Home on a long file scroll to the line as they focus it; the window forgets heights it
+  measured with wrap or the blame gutter when those change; blame follows the address on Back.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
+1. **The nineteenth review's rest** (#2680-#2697), most harmful first:
+   - A file windowed past 2,000 lines can't be searched with the browser's find past what's drawn,
+     nor selected whole: a find of its own (GitHub ships one), or every row kept with
+     `content-visibility`.
+   - "Unrelated" histories on a repo past 200,000 changesets read as too far apart; and
+     `merge_base_of` (review status, the push scan, the secrets check) walks on the async runtime,
+     uncached: `spawn_blocking` and an LRU by the two ids.
+   - "Changes since" takes the release made before, not the nearest older one in its history (a
+     patch release cut after a major links the major).
+   - Compare finds the head branch's change among the newest 200 open ones: ask by branch.
+   - A selection as long as the file keeps every one of its blocks drawn; the window's row height
+     is a guess (22 px) rather than a measured row; a long file's server page holds its first 128
+     lines only.
+   - Renames with edits (under 100% similar) still read as a delete and an add.
+2. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
    harmful first:
-   - Blame's way back leads to a "binary" page when the older file was; renames with edits (git's
-     similarity, under 100%) still read as a delete and an add.
+   - Blame's way back leads to a "binary" page when the older file was.
    - Compare: the list is first-parent only (a merge of 40 reads as one); the branches page has no ahead and behind (a
      walk per branch: wants a cached count).
-2. **The seventeenth review's rest**, most harmful first:
-   - A long file (windowed past 2,000 lines) can't be searched with the browser's find past what's
-     drawn: a find of its own, as the diff has.
+3. **The seventeenth review's rest**, most harmful first:
    - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
    - No definitions or references (the index has them; no route shows them), and CODEOWNERS isn't
      shown on a file.
-3. **The twelfth review's rest**, most harmful first:
+4. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
 2. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and

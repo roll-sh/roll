@@ -201,6 +201,8 @@ export function CodeLines({
     }
     setStop(next);
     focusTo.current = next;
+    // A line that isn't drawn yet (End on a long file) is scrolled to once it is.
+    if (!document.getElementById(`L${next}`)) scrollTo.current = next;
     // Drawn already when it's near; otherwise once its block is (the effect below).
     document.getElementById(`L${next}`)?.querySelector<HTMLElement>("td[data-n] a")?.focus();
   };
@@ -225,7 +227,7 @@ export function CodeLines({
     if (r0 && r1) for (let b = Math.floor((r0 - 1) / BLOCK); b <= Math.floor((r1 - 1) / BLOCK) && s.size < 64; b++) s.add(b);
     return s;
   }, [stop, r0, r1]);
-  const win = useRowWindow(forced, ROW_PX);
+  const win = useRowWindow(forced, ROW_PX, `${wrap}:${!!bl.rows}`);
   useEffect(() => {
     if (scrollTo.current != null) {
       const row = document.getElementById(`L${scrollTo.current}`);
@@ -516,6 +518,12 @@ export interface BlameState {
 export function useBlame(blame: { repo: string; rev: string; path: string } | undefined, lines: number): BlameState {
   const asked = useLocation({ select: (l) => (l.search as Record<string, unknown>).blame === "1" });
   const [on, setOn] = useState(!!blame && asked);
+  // The address moving on its own (Back to it without `?blame=1`) turns it on or off with it.
+  useEffect(() => {
+    if (blame) setOn(asked);
+    // Only the address: `blame` is a new object on every draw.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [asked]);
   const navigate = useNavigate();
   const first = useRef(true);
   useEffect(() => {

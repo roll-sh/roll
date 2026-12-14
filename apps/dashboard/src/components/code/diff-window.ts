@@ -39,10 +39,12 @@ export interface RowWindow {
   height: (b: number, rows: number) => number;
 }
 
-export function useRowWindow(forced: ReadonlySet<number>, rowPx = ROW_PX): RowWindow {
+export function useRowWindow(forced: ReadonlySet<number>, rowPx = ROW_PX, layout = ""): RowWindow {
   const [near, setNear] = useState<ReadonlySet<number> | null>(null);
   const [frameEl, setFrame] = useState<HTMLDivElement | null>(null);
   const heights = useRef(new Map<number, number>()).current;
+  // Heights measured under another layout (wrapped lines, a gutter) are wrong now: estimate again.
+  useEffect(() => heights.clear(), [heights, layout]);
   const index = useRef(new Map<Element, number>()).current;
   const refs = useRef(new Map<number, (el: HTMLTableSectionElement | null) => void>()).current;
   const io = useRef<IntersectionObserver | null>(null);
