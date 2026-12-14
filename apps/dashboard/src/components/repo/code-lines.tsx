@@ -17,6 +17,18 @@ import { SymbolPanel, wordAt } from "./symbol-panel";
 
 type Range = [number, number] | null;
 
+/** The name selected in `box`'s code, and where it is on screen; null for anything else. */
+function selectedName(box: HTMLElement | null): { name: string; x: number; y: number } | null {
+  const sel = typeof window.getSelection === "function" ? window.getSelection() : null;
+  if (!box || !sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
+  const name = sel.toString().trim();
+  const at = sel.anchorNode instanceof Element ? sel.anchorNode : sel.anchorNode?.parentElement;
+  if (!/^[A-Za-z_$][\w$]{0,199}$/.test(name) || !at?.closest("td[data-l]") || !box.contains(at)) return null;
+  const range = sel.getRangeAt(0);
+  const r = typeof range.getBoundingClientRect === "function" ? range.getBoundingClientRect() : { left: 0, bottom: 0 };
+  return { name, x: r.left, y: r.bottom };
+}
+
 /** Files longer than this draw only the blocks of rows near the screen. */
 const WINDOW_FROM = 2_000;
 /** A line's height (13 px at 1.7), the window's guess for a block it hasn't measured. */
@@ -171,6 +183,12 @@ export function CodeLines({
         e.preventDefault();
         before.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
         setJumping(true);
+      } else if (e.key === "r" && symbols) {
+        // A name selected in the code (a double click, shift and the arrows): where it's defined and used.
+        const p = selectedName(box.current);
+        if (!p) return;
+        e.preventDefault();
+        setLookup(p);
       } else if (e.key === "Escape" && selected) show(null, true);
     };
     const onUp = () => {
@@ -184,7 +202,15 @@ export function CodeLines({
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("pointerup", onUp);
     };
-  }, [prose, selected, show]);
+  }, [prose, selected, show, symbols]);
+  // On a touch screen, a name a long press selected gets a button by it (there's no ⌘-click or `r`).
+  const [touchPick, setTouchPick] = useState<{ name: string; x: number; y: number } | null>(null);
+  useEffect(() => {
+    if (!symbols || typeof window.matchMedia !== "function" || !window.matchMedia("(pointer: coarse)").matches) return;
+    const onSelect = () => setTouchPick(selectedName(box.current));
+    document.addEventListener("selectionchange", onSelect);
+    return () => document.removeEventListener("selectionchange", onSelect);
+  }, [symbols]);
 
   const bl = useBlame(blame, lines.length);
   // The numbers are one tab stop (a roving one): the selection's first line, else the line the
@@ -372,6 +398,20 @@ export function CodeLines({
       </div>
       <BlameNoteBar blame={bl} />
       {/* Fixed at the window's foot, but first after the toolbar for Tab: a long file's lines don't stand before it. */}
+      {touchPick && symbols && !lookup && (
+        <button
+          type="button"
+          onPointerDown={(e) => e.preventDefault()}
+          onClick={() => {
+            setLookup(touchPick);
+            setTouchPick(null);
+          }}
+          className="pop pop-in fixed z-30 rounded-full px-3 py-1.5 text-[12.5px] motion-reduce:animate-none"
+          style={{ left: Math.max(8, touchPick.x - 60), top: touchPick.y + 8 }}
+        >
+          Where it&apos;s used
+        </button>
+      )}
       {lookup && symbols && <SymbolPanel repo={symbols} name={lookup.name} at={{ x: lookup.x, y: lookup.y }} onClose={closeLookup} />}
       {range && (
         <div role="toolbar" aria-label="Selected lines" className="pop pop-in fixed bottom-6 left-1/2 z-30 flex -translate-x-1/2 items-center gap-0.5 rounded-full py-1 pr-1 pl-1 text-[12.5px] motion-reduce:animate-none sm:pl-4">
