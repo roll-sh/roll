@@ -390,6 +390,14 @@ async fn paths_are_capped() {
     assert_eq!((v["entries"][0]["last_change"].clone(), v["last_change_limit"].clone()), (json!(null), json!("entries")));
     let v = a.ok("GET", "/v1/code/repos/acme/fits/tree/main/d0", None).await;
     assert_eq!(v["last_change_limit"], json!(null), "every entry found");
+    // A compare past its 1,000 files says so, in the JSON and at the end of the text diff.
+    let before = a.ok("GET", "/v1/code/repos/acme/fits", None).await["head"].as_str().unwrap().to_string();
+    let many = (0..1001).map(|i| (format!("m/f{i}.txt"), json!({ "content": format!("{i}\n") }))).collect::<serde_json::Map<_, _>>();
+    a.ok("POST", "/v1/code/repos/acme/fits/land", Some(json!({ "message": "many", "files": many }))).await;
+    let v = a.ok("GET", &format!("/v1/code/repos/acme/fits/compare/{before}...main"), None).await;
+    assert_eq!((v["files"].as_array().unwrap().len(), v["files_total"].clone(), v["files_truncated"].clone()), (1000, json!(1001), json!(true)));
+    let (_, text) = a.raw("GET", &format!("/v1/code/repos/acme/fits/compare/{before}...main?format=diff"), None, None).await;
+    assert!(String::from_utf8(text).unwrap().ends_with("# roll: 1 more changed files aren't in this diff (a compare holds the first 1000)\n"));
 }
 
 #[tokio::test]

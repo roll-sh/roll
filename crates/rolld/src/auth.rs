@@ -164,6 +164,11 @@ pub const RULES: &[Rule] = &[
     // ACME (RFC 8555) on a project's CA: the account key's JWS, made with an External Account
     // Binding an admin of the project issued, and looked up on every request.
     Rule { route: "/v1/secrets/acme", access: Access::Public("ACME on a project's CA: the account key's signature and its External Account Binding are the credential") },
+    // EST (RFC 7030) on a project's CA, at roll's path and the RFC's own: HTTP Basic with an
+    // enrolment binding an admin of the project issued, looked up on every request (`cacerts`
+    // takes none: it's the CA's certificates).
+    Rule { route: "/v1/secrets/est", access: Access::Public("EST on a project's CA: an enrolment binding's id and password (HTTP Basic) are the credential") },
+    Rule { route: "/.well-known/est", access: Access::Public("EST on a project's CA at RFC 7030's path: an enrolment binding's id and password (HTTP Basic) are the credential") },
     // Machine identities' exchanges (`/login/bootstrap`, `/login/refresh`) too: the bootstrap token
     // or machine credential in the body is the credential, checked by roll-access on every use.
     Rule { route: "/v1/secrets/login", access: Access::Public("a workload's OIDC token, or a machine's bootstrap token or machine credential, is the credential (workload identities)") },

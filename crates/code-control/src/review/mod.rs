@@ -522,6 +522,14 @@ impl Code {
     /// Where `head` left `main` (any revision; [`Code::merge_base_of`] takes the default branch's
     /// head), walking at most `Config::merge_base_walk` of `head`'s own commits.
     pub fn merge_base_with(&self, r: &RepoRow, main: &ChangesetId, head: &ChangesetId) -> Result<MergeBase> {
+        // One on the other's first-parent line (a change on top of main, main past a landed one):
+        // the skip pointers say so in O(log n), no walk.
+        if self.store.is_fp_ancestor(&r.id, main, head)? {
+            return Ok(MergeBase::At(*main));
+        }
+        if self.store.is_fp_ancestor(&r.id, head, main)? {
+            return Ok(MergeBase::At(*head));
+        }
         Ok(MergeBase::from(&self.meet(r, main, head)?))
     }
 
