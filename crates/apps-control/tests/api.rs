@@ -3783,7 +3783,9 @@ async fn an_environment_with_its_own_data_gets_a_branch_of_each_database() {
     assert_eq!(call(&w.api, "PUT", &format!("{base}/production"), Some(json!({"data": "branch"}))).await.0, StatusCode::BAD_REQUEST, "production's is the database itself");
     let (st, e) = call(&w.api, "PUT", &format!("{base}/staging"), Some(json!({"data": "branch"}))).await;
     assert_eq!(st, StatusCode::OK, "{e}");
-    assert_eq!(e["data"], json!({"mode": "branch", "branches": [{"kind": "postgres", "ref": "main"}]}), "{e}");
+    // Named by its id and name (where the Data tab opens it), never what it hands out.
+    let made = &e["data"]["branches"][0];
+    assert!(e["data"]["mode"] == "branch" && made["kind"] == "postgres" && made["ref"] == "main" && made["branch"].as_str().is_some_and(|b| b.starts_with("br_")) && made["name"].as_str().is_some() && made.as_object().map(|o| o.len()) == Some(4), "{e}");
     let (_, v) = call(&w.api, "GET", &format!("{base}/staging/variables/values"), None).await;
     let url = v["DATABASE_URL"].as_str().unwrap_or_default().to_string();
     assert!(url.starts_with("postgres://branch:own@db.roll.test:5432/main?branch=roll-apps-"), "its branch's own login: {v}");
