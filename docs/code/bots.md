@@ -2026,7 +2026,11 @@ Where the build differs from this design, both here and in `http-api.md`:
   again on the org's key, or a question's or blocked bot's words as the session's next turn, asked
   by whoever answered); a stop or a closed session withdraws its open ones. `needs_input` opens a
   `question` for whoever asked (else the session's starter). `{owner}` in the answer's path is the
-  bot's owner or the session repo's. Answers in words have `answer.option: null`.
+  bot's owner or the session repo's. Answers in words have `answer.option: null`. A report
+  question's `answer.turn` identifies the turn that carries it. In a chat, recording the answer,
+  queuing the person's message and waking the bot share one transaction, even without a repo.
+  The new turn gets the original question as bounded context unless the person started fresh.
+  A saved answer from before this fix can have `answer.turn: null` if it never reached the bot.
 - `GET …/bots/me` for a bot, an org's token or the operator answers an empty `MemberSetup`.
 - `GET …/bots/options` lists the owner's machines (no sandbox machines) and a sandbox when this
   server runs them; a person's repos include those of the orgs they reach.
@@ -2660,7 +2664,11 @@ below Projects; the phone's drawer has it too)
   - empty: a greeting at the foot ("Hi, I'm Rev." and its role) with three suggestions that fill
     the composer, not a recorded message,
   - the composer, a pill ("Message Rev"), with at most one hint line ("Sent. It reads it after
-    this step.") and Stop while it works.
+    this step.") and Stop while it works. A single current question takes replies in this same
+    box. Its choices stay beside it. The transcript keeps both a provider's question and the
+    person's answer when that run resumes. An answer to a report appears once as the next
+    message. A saved reply that never reached the bot can be copied and sent again. Approvals
+    and choices of whose plan pays still need a decision on their own card.
 - Open and shown (the tab visible), the chat is marked read (`POST …/chat/read`); the roster's
   count goes at once, since reading sends no event.
 - Its work elsewhere is one slim line under the header ("Working on #12 · PR #40", each a link to
@@ -3094,10 +3102,10 @@ export interface BotRequest {
   manage: { action: "delete" | "access" | "can_lead"; bot: string | null; by: string | null; lead: boolean | null } | null; // §4.4, by handles
   title: string; body: string; options: { id: string; label: string; primary: boolean }[];
   state: "open" | "answered" | "expired" | "withdrawn";
-  answer: { option: string | null; text: string | null } | null; answered_by: string | null;  // option null: answered in words
+  answer: { option: string | null; text: string | null; turn?: string | null } | null; answered_by: string | null;
   deadline: number | null; on_deadline: string | null; created_at: number; answered_at: number | null;
 }
-export interface RequestAnswer { option: string; text?: string | null }
+export interface RequestAnswer { option?: string; text?: string | null }
 
 export interface OwnerBotSettings {
   default_credential: "auto" | CredentialMode; default_endpoint: string | null;

@@ -2,17 +2,19 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BotRow, Chat } from "@/lib/bots-api";
-import { logOf, session, step, T0, turn } from "@/test/bots";
+import { logOf, request, session, step, T0, turn } from "@/test/bots";
+import { forgetDrafts } from "@/lib/drafts";
 
-const bots = vi.hoisted(() => ({ chat: vi.fn(), readChat: vi.fn(), undoAction: vi.fn() }));
+const bots = vi.hoisted(() => ({ chat: vi.fn(), readChat: vi.fn(), undoAction: vi.fn(), say: vi.fn(), answer: vi.fn() }));
 vi.mock("@/lib/bots-api", async (orig) => ({ ...(await orig()), viewerBots: bots }));
 vi.mock("@/lib/bots-live", async (orig) => ({ ...(await orig()), useBotStream: () => true }));
 
 const { useChat } = await import("./use-chat");
 const { ChatTranscript } = await import("./chat");
+const { Conversation } = await import("./teammate");
 const { MarkStateProvider } = await import("../mark-state");
 
-const rev = { id: "bot_rev", owner: "acme", handle: "rev", display_name: "Rev", avatar: { kind: "generated" }, chat: null } as unknown as BotRow;
+const rev = { id: "bot_rev", owner: "acme", handle: "rev", display_name: "Rev", state: "active", avatar: { kind: "generated" }, chat: null } as unknown as BotRow;
 const summary = { id: "bss_c", display: "done" as const, updated_at: T0 + 60, last: { text: "Fixed.", at: T0 + 60, from: "bot" as const, by: null }, unread: 1 };
 const chat = (): Chat =>
   ({
@@ -28,20 +30,24 @@ const chat = (): Chat =>
   }) as unknown as Chat;
 
 const changed = vi.fn();
-function Open() {
+function Open({ composer }: { composer: boolean }) {
   const c = useChat(rev, "ada");
+  if (composer) return <Conversation bot={rev} c={c} ctx={null} form="dock" />;
   if (!c.chat) return <p>Loading</p>;
   return <ChatTranscript ctx={{ owner: "acme", handle: "rev", chat: c.chat, plan: { turn: null, items: [] }, routine: () => null, onChanged: changed }} fresh={c.chat.fresh} empty={<p>Say hi</p>} start={null} />;
 }
-const show = () =>
+const show = (composer = false) =>
   render(
     <MarkStateProvider>
-      <Open />
+      <Open composer={composer} />
     </MarkStateProvider>,
   );
 const visibility = (v: "visible" | "hidden") => Object.defineProperty(document, "visibilityState", { value: v, configurable: true });
 
 beforeEach(() => {
+  forgetDrafts("bot-message:");
+  bots.say.mockReset();
+  bots.answer.mockReset();
   bots.chat.mockReset().mockImplementation(async () => chat());
   bots.readChat.mockReset().mockResolvedValue(null);
   bots.undoAction.mockReset();
@@ -70,6 +76,97 @@ describe("a bot's one chat", () => {
     visibility("visible");
     act(() => void document.dispatchEvent(new Event("visibilitychange")));
     await waitFor(() => expect(bots.readChat).toHaveBeenCalledWith("acme", "rev"));
+  });
+});
+
+describe("replying to a bot's question", () => {
+  const first = turn({ session: "bss_c", origin: "chat", message: "Plan a feature", state: "waiting" });
+  const question = request({ session: first.session, turn: first.id, thread_request: "req_1", title: "@rev needs your answer", body: "Which feature?" });
+  const pending = { ...chat(), turns: [first], requests: [question], fresh: [] };
+
+  it("keeps a draft when a question arrives mid-send and confirms a lost acknowledgment from the chat", async () => {
+    const { ApiError } = await import("@/lib/code-call");
+    const answered = { ...question, state: "answered", answer: { option: null, text: "Offline search" } };
+    bots.chat.mockResolvedValueOnce({ ...pending, requests: [], turns: [{ ...first, state: "running" }] })
+      .mockResolvedValueOnce(pending)
+      .mockResolvedValue({ ...pending, requests: [answered], turns: [{ ...first, state: "done", reply: "Here is the plan." }] });
+    bots.say.mockRejectedValueOnce(new ApiError("Check the question.", 409, { code: "answer_required" }));
+    bots.answer.mockRejectedValueOnce(new Error("network timeout"));
+    show(true);
+    await screen.findByText("Plan a feature");
+    const box = screen.getByRole("textbox");
+    await userEvent.type(box, "Offline search{Enter}");
+    await screen.findByText("Which feature?");
+    expect(box).toHaveValue("Offline search");
+    expect(bots.answer).not.toHaveBeenCalled();
+    await userEvent.type(box, "{Enter}");
+    await screen.findByText("Here is the plan.");
+    await waitFor(() => expect(box).toHaveValue(""));
+    expect(bots.say).toHaveBeenCalledTimes(1);
+    expect(bots.answer).toHaveBeenCalledExactlyOnceWith("acme", question.id, { text: "Offline search" });
+    expect(screen.getAllByText("Offline search")).toHaveLength(1);
+    expect(screen.queryByText(/network timeout/)).toBeNull();
+  });
+
+  it("sends a typed reply to the waiting bot, keeps a failed draft and shows the answer through a stale read", async () => {
+    const { ApiError } = await import("@/lib/code-call");
+    bots.chat.mockResolvedValue(pending);
+    bots.answer.mockRejectedValueOnce(new ApiError("Home offline. Try again.", 503, { code: "home_offline" }))
+      .mockResolvedValueOnce({ ...question, state: "answered", answer: { option: null, text: "Offline search" } });
+    show(true);
+    await screen.findByText("Which feature?");
+    const box = screen.getByRole("textbox");
+    await userEvent.type(box, "Offline search{Enter}");
+    expect(await screen.findByText(/Home offline/)).toBeInTheDocument();
+    expect(box).toHaveValue("Offline search");
+    await userEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(bots.answer).toHaveBeenLastCalledWith("acme", question.id, { text: "Offline search" });
+    expect(bots.say).not.toHaveBeenCalled();
+    await waitFor(() => expect(box).toHaveValue(""));
+    expect(screen.getAllByText("Offline search")).toHaveLength(1);
+    expect(screen.getAllByText("Which feature?")).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "Keep it" })).toBeNull();
+  });
+
+  it("keeps a picked answer with its question when the same turn resumes and finishes", async () => {
+    const answered = { ...question, state: "answered", answer: { option: "keep", text: null } };
+    bots.chat.mockResolvedValueOnce(pending).mockResolvedValue({ ...pending, requests: [answered], turns: [{ ...first, state: "done", reply: "Kept it." }] });
+    bots.answer.mockResolvedValue(answered);
+    show(true);
+    await userEvent.click(await screen.findByRole("button", { name: "Keep it" }));
+    expect(await screen.findByText("Kept it.")).toBeInTheDocument();
+    expect(screen.getByText("Which feature?")).toBeInTheDocument();
+    expect(screen.getByText("Keep it").closest('[aria-label="You said"]')).not.toBeNull();
+    expect(bots.answer).toHaveBeenCalledWith("acme", question.id, { option: "keep", text: null });
+    expect(bots.say).not.toHaveBeenCalled();
+  });
+
+  it("answers a report once in the main box and shows its follow-up once", async () => {
+    const ask = { ...question, thread_request: null, options: [] };
+    const done = { ...first, state: "done", reply: ask.body, report: { status: "needs_input", summary: ask.body, changed: null, left: [] } };
+    const next = turn({ id: "btn_2", seq: 2, session: first.session, origin: "chat", message: "Offline search", state: "done", reply: "Here is the plan." });
+    const answered = { ...ask, state: "answered", answer: { option: null, text: next.message, turn: next.id } };
+    bots.chat.mockResolvedValueOnce({ ...pending, requests: [ask], turns: [done] }).mockResolvedValue({ ...pending, requests: [answered], turns: [done, next] });
+    bots.answer.mockResolvedValue(answered);
+    show(true);
+    expect(await screen.findAllByText(ask.body)).toHaveLength(1);
+    await userEvent.type(screen.getByRole("textbox"), "Offline search{Enter}");
+    expect(await screen.findByText("Here is the plan.")).toBeInTheDocument();
+    expect(screen.getAllByText("Offline search")).toHaveLength(1);
+    expect(bots.answer).toHaveBeenCalledExactlyOnceWith("acme", ask.id, { text: next.message });
+    expect(bots.say).not.toHaveBeenCalled();
+  });
+
+  it("lets the person recover a previously undelivered reply without sending it on their behalf", async () => {
+    const ask = { ...question, thread_request: null, options: [], state: "answered", answer: { option: null, text: "Offline search", turn: null } };
+    bots.chat.mockResolvedValue({ ...pending, requests: [ask], turns: [{ ...first, state: "done", reply: ask.body }] });
+    const user = userEvent.setup();
+    show(true);
+    expect(await screen.findByText("Offline search")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Copy reply" }));
+    expect(await navigator.clipboard.readText()).toBe("Offline search");
+    expect(bots.answer).not.toHaveBeenCalled();
+    expect(bots.say).not.toHaveBeenCalled();
   });
 });
 

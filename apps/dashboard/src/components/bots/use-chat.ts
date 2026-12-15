@@ -2,21 +2,42 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { newKey, viewerBots, type BotRequest, type BotRow, type Chat, type Turn } from "@/lib/bots-api";
 import { activeTurn, turnGoing } from "@/lib/bot-state";
 import { useBotStream } from "@/lib/bots-live";
+import { dropInboxItem } from "@/lib/bots-inbox";
 import { markChatRead, onChatChanged, putTeamChat } from "@/lib/bots-team";
+import { answerError, submitAnswer } from "./request-answer";
 
 export type ChatState = { status: "loading" } | { status: "error"; error: string } | { status: "ready"; chat: Chat };
 
 /** Turns by id, newest record of each, in order. */
 export function mergeTurns(a: readonly Turn[], b: readonly Turn[]): Turn[] {
   const by = new Map(a.map((t) => [t.id, t]));
-  for (const t of b) by.set(t.id, t);
+  for (const t of b) {
+    const seen = by.get(t.id);
+    // A message POST can finish after the stream has already delivered the bot's report.
+    if ((seen?.report && !t.report) || (seen?.ended_at != null && t.ended_at == null)) continue;
+    by.set(t.id, seen && seen.steers.length > t.steers.length ? { ...t, steers: seen.steers } : t);
+  }
   return [...by.values()].sort((x, y) => x.seq - y.seq);
 }
 const mergeRequests = (a: readonly BotRequest[], b: readonly BotRequest[]) => {
   const by = new Map(a.map((r) => [r.id, r]));
-  for (const r of b) by.set(r.id, r);
+  // An answer can arrive before an earlier read of the same question. Closed requests never reopen.
+  for (const r of b) {
+    const seen = by.get(r.id);
+    if (r.state === "open" && seen && seen.state !== "open") continue;
+    by.set(r.id, r);
+  }
   return [...by.values()].sort((x, y) => x.created_at - y.created_at);
 };
+
+/** Only a single current question takes over the message box. A stale card, an approval or a
+ * choice of whose plan pays still needs an explicit answer on that card. */
+export function composerQuestion(chat: Pick<Chat, "turns" | "requests" | "fresh">): BotRequest | null {
+  const current = chat.turns.findLast((t) => t.state === "waiting" && !t.report) ?? chat.turns.at(-1);
+  if (!current || chat.fresh.some((m) => m.after >= current.seq)) return null;
+  const pending = chat.requests.filter((r) => r.turn === current.id && r.state === "open");
+  return pending.length === 1 && pending[0].kind === "question" ? pending[0] : null;
+}
 
 /**
  * A newer read (or event) of the chat over the one shown: its record wins, while the older pages
@@ -35,7 +56,7 @@ export function mergeChat(shown: Chat | null, next: Partial<Chat> & Pick<Chat, "
     turns: fresher ? mergeTurns(shown.turns, next.turns) : mergeTurns(next.turns, shown.turns),
     requests: fresher ? mergeRequests(shown.requests, next.requests ?? []) : mergeRequests(next.requests ?? [], shown.requests),
     older: shown.older,
-    fresh: next.fresh ?? shown.fresh,
+    fresh: base.fresh ?? shown.fresh,
     read_at: next.read_at ?? shown.read_at,
     summary: next.summary ?? shown.summary,
   };
@@ -62,9 +83,12 @@ export function useChat(b: BotRow, viewer: string | null) {
   );
   const load = useCallback(async () => {
     try {
-      put(await viewerBots.chat(b.owner, b.handle));
+      const next = await viewerBots.chat(b.owner, b.handle);
+      put(next);
+      return next;
     } catch (e) {
       setState((s) => (s.status === "ready" ? s : { status: "error", error: e instanceof Error ? e.message : String(e) }));
+      return null;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, put]);
@@ -83,11 +107,19 @@ export function useChat(b: BotRow, viewer: string | null) {
   const turn = chat ? activeTurn(chat.turns) : null;
   const going = !!turn && turnGoing(turn);
   const held = turn?.state === "held";
+  const question = chat && composerQuestion(chat);
+  // The run can start waiting before its question arrives, or still be waiting just after an
+  // answer. Don't send a steer in that gap. Re-read until the matching record arrives.
+  const waiting = chat?.turns.findLast((t) => t.state === "waiting" && !t.report);
+  const pending = waiting && chat?.requests.some((r) => r.turn === waiting.id && r.state === "open");
+  const finishing = turn?.report?.status === "needs_input" && !question;
+  const pause = question ? null : pending ? "Answer above" : finishing ? "Loading question…" : waiting ? "Waiting for a response…" : null;
+  const settling = finishing || (!!waiting && !pending) || !!chat?.requests.some((r) => r.answer?.turn && !chat.turns.some((t) => t.id === r.answer?.turn));
   useEffect(() => {
-    if (streamed || (!going && !held)) return;
-    const t = window.setInterval(() => document.visibilityState === "visible" && void load(), going ? 3000 : 15_000);
+    if (!settling && (streamed || (!going && !held))) return;
+    const t = window.setInterval(() => document.visibilityState === "visible" && void load(), going || settling ? 3000 : 15_000);
     return () => window.clearInterval(t);
-  }, [streamed, going, held, load]);
+  }, [streamed, going, held, settling, load]);
   // Back from a hidden tab or a dropped stream: read once, in case an event was missed.
   const was = useRef(streamed);
   useEffect(() => {
@@ -112,8 +144,33 @@ export function useChat(b: BotRow, viewer: string | null) {
     }
   }, [b.owner, b.handle, olderBusy]);
 
+  const answered = (saved: BotRequest) => {
+    setState((s) => (s.status === "ready" ? { status: "ready", chat: { ...s.chat, requests: mergeRequests(s.chat.requests, [saved]) } } : s));
+    markChatRead(b.id);
+    void load();
+  };
   const send = async (message: string, model?: string | null) => {
-    const t = await viewerBots.say(b.owner, b.handle, { message, key: newKey(), ...(model ? { model } : {}) });
+    if (question) {
+      try {
+        answered(await submitAnswer(b.owner, question, { text: message }));
+      } catch (e) {
+        // The reply may have reached the bot even if the response never reached this tab.
+        // Clear only the exact reply confirmed in the transcript. Anything else stays a draft.
+        const latest = await load();
+        const saved = (latest ?? chatRef.current)?.requests.find((r) => r.id === question.id);
+        if (saved?.state !== "answered" || saved.answer?.text !== message || saved.answer.option || !(saved.thread_request || saved.answer.turn)) {
+          throw new Error(answerError(e));
+        }
+        dropInboxItem(question.id);
+        markChatRead(b.id);
+      }
+      return;
+    }
+    const t = await viewerBots.say(b.owner, b.handle, { message, key: newKey(), ...(model ? { model } : {}) }).catch((e) => {
+      // The bot may have asked for input while the person was typing. Show it with their draft.
+      void load();
+      throw e;
+    });
     setState((s) => (s.status === "ready" ? { status: "ready", chat: { ...s.chat, id: s.chat.id ?? t.session, turns: mergeTurns(s.chat.turns, [t]) } } : s));
     markChatRead(b.id);
     void load();
@@ -137,7 +194,7 @@ export function useChat(b: BotRow, viewer: string | null) {
   const unread = Math.max(b.chat?.unread ?? 0, chat?.summary?.unread ?? 0);
   useReadWhileShown(b, unread);
 
-  return { state, chat, going, turn, stopping, streamed, send, stop, fresh, older, olderBusy, reload: load };
+  return { state, chat, going, turn, question, pause, answered, stopping, streamed, send, stop, fresh, older, olderBusy, reload: load };
 }
 
 /** Marks the chat read while it's open and the tab shows, each time something new comes in. */

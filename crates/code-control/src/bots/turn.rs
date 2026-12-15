@@ -136,6 +136,8 @@ pub(crate) struct TurnRow {
     pub choice: Option<String>,
     /// The credential it was decided to run on (§3.4's JSON).
     pub credential: Option<String>,
+    /// The request that started this turn, if it was queued as an answer.
+    answer_to: Option<String>,
 }
 
 /// A session's row, as the steps read it.
@@ -151,8 +153,7 @@ pub(crate) struct SessionRow {
     pub thread_id: Option<String>,
 }
 
-const TURN_COLS: &str =
-    "t.id, t.session_id, t.asked_by, t.principal, t.attended, t.message, t.model, t.state, t.report, t.steers, t.stopped_by, t.automation_run, t.thread_id, t.run_id, t.created_at, t.started_at, t.origin, t.choice, t.credential";
+const TURN_COLS: &str = "t.id, t.session_id, t.asked_by, t.principal, t.attended, t.message, t.model, t.state, t.report, t.steers, t.stopped_by, t.automation_run, t.thread_id, t.run_id, t.created_at, t.started_at, t.origin, t.choice, t.credential, t.key";
 
 fn turn_row(r: &code_sql::Row<'_>) -> code_sql::Result<TurnRow> {
     Ok(TurnRow {
@@ -175,11 +176,16 @@ fn turn_row(r: &code_sql::Row<'_>) -> code_sql::Result<TurnRow> {
         origin: r.get(16)?,
         choice: r.get(17)?,
         credential: r.get(18)?,
+        answer_to: r.get::<_, String>(19)?.strip_prefix("answer:").map(str::to_owned),
     })
 }
 
 pub(crate) fn turn_by_id(db: &code_sql::Db, id: &str) -> code_sql::Result<Option<TurnRow>> {
-    db.query_row(&format!("SELECT {TURN_COLS} FROM bot_turns t WHERE t.id = ?"), [id], turn_row).optional()
+    db.read(|c| turn_on(c, id))
+}
+
+pub(crate) fn turn_on(c: &Conn<'_>, id: &str) -> code_sql::Result<Option<TurnRow>> {
+    c.query_row(&format!("SELECT {TURN_COLS} FROM bot_turns t WHERE t.id = ?"), [id], turn_row).optional()
 }
 
 pub(crate) fn session_by_id(db: &code_sql::Db, id: &str) -> code_sql::Result<Option<SessionRow>> {
@@ -1203,6 +1209,12 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         _ => None,
     };
     let chat_with = (s.subject_kind == "chat").then(|| code.owner_name_of(&s.subject_id));
+    // A short reply like "the second one" needs its question even when a provider lost its
+    // conversation. Keep the person's own message intact, and respect Start fresh.
+    let question = match (&chat_with, &t.answer_to) {
+        (Some(_), Some(id)) => answered_question(code, &s.id, id).map_err(retry)?,
+        _ => None,
+    };
     // Agents it may start on its home (docs/code/bots.md, "Agents a bot starts"): the owner's
     // setting, read now; a turn with no checkout (a lead's, a chat's with no repo) starts none.
     let agents = if checkout.is_none() { 0 } else { super::credential::owner_settings(code.db.sql(), &bot.owner_id).map_err(retry)?.agents_per_turn.clamp(0, super::credential::AGENTS_MAX) };
@@ -1210,6 +1222,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         agents,
         bot: &bot,
         chat_with: chat_with.as_deref(),
+        question: question.as_deref(),
         recap: recap.as_deref(),
         owner: &owner_name,
         session: &s.id,
@@ -1366,6 +1379,20 @@ fn winding_down(code: &Code, s: &SessionRow, m: &MachineRow) -> code_sql::Result
 const RECAP_TURNS: i64 = 6;
 const RECAP_ASKED: usize = 500;
 const RECAP_ANSWER: usize = 1500;
+
+fn answered_question(code: &Code, session: &str, request: &str) -> code_sql::Result<Option<String>> {
+    let payload: Option<String> = code
+        .db
+        .sql()
+        .query_row(
+            "SELECT q.payload FROM bot_requests q JOIN bot_turns t ON t.id = q.turn_id AND t.session_id = q.session_id \
+         WHERE q.id = ? AND q.session_id = ? AND q.kind = 'question' AND q.state = 'answered' AND t.seq > ?",
+            params![request, session, fresh_after(code, session)?],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(payload.and_then(|p| parse_json(&p, Value::Null)["body"].as_str().map(|q| q.chars().take(RECAP_ANSWER).collect())))
+}
 
 /// What a chat's new conversation is told of the one it can't go on in (§2.1): the chat's last
 /// exchanges since its latest fresh start, oldest first and bounded. `None` with nothing to tell.

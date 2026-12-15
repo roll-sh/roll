@@ -1010,6 +1010,114 @@ async fn a_bot_with_no_repo_still_answers_its_chat() {
     assert!(branch.starts_with("bot/rev/") && !prompt.contains("No repo in this chat") && prompt.contains("I talk, plan"), "{branch}: {prompt}");
 }
 
+/// A report asking for input ends the run. Answering its question starts exactly one more
+/// turn in the same chat, even when the bot has no repo.
+#[tokio::test]
+async fn answering_a_chat_question_continues_the_conversation() {
+    for with_repo in [false, true] {
+        let w = world().await;
+        w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+        let url = w.a.serve().await;
+        let home = Home::start(&w, &url).await;
+        if !with_repo {
+            let (s, v) = w.a.req("PUT", "/v1/code/agents/acme/bots/rev/access", Some(json!([])), A).await;
+            assert!(s.is_success(), "{v}");
+        }
+        let (chat, first) = w.say("ana", "Plan a feature", "plan").await;
+        let Command::BotStart { mcp, project, .. } = home.nth("bot.start", 1).await.1 else { unreachable!() };
+        assert_eq!(project.is_some(), with_repo);
+        let token = mcp.headers["Authorization"].strip_prefix("Bearer ").unwrap();
+        assert_eq!(w.report(&chat, token, json!({ "status": "needs_input", "summary": "What feature?" })).await, StatusCode::NO_CONTENT);
+        if !with_repo {
+            home.finish("thr_bot1", 1, "completed");
+        }
+        let inbox = w.needs_you(1).await;
+        let request = &inbox[0]["request"];
+        assert_eq!(request["turn"], first);
+        let path = format!("/v1/code/agents/acme/bots/requests/{}/answer", request["id"].as_str().unwrap());
+        let answer = json!({ "text": "Offline search for docs" });
+        assert_eq!(w.as_person("bo", "POST", &path, Some(answer.clone())).await.0, StatusCode::NOT_FOUND);
+        let (s, r) = w.as_person("ana", "POST", &path, Some(answer.clone())).await;
+        assert_eq!((s, r["state"].as_str()), (StatusCode::OK, Some("answered")), "{r}");
+        assert_eq!(w.as_person("ana", "POST", &path, Some(answer)).await.0, StatusCode::CONFLICT);
+        w.needs_you(0).await;
+        let (_, v) = w.as_person("ana", "GET", "/v1/code/agents/acme/bots/rev/chat", None).await;
+        assert_eq!(v["turns"].as_array().unwrap().len(), 2, "an accepted answer must be a turn");
+        let next = &v["turns"][1];
+        assert_eq!(next["session"], chat);
+        assert_eq!(next["asked_by"], "ana");
+        assert_eq!(next["message"], r["answer"]["text"]);
+        assert_eq!(r["answer"]["turn"], next["id"]);
+        assert_eq!(v["requests"][0]["answer"], r["answer"]);
+        if with_repo {
+            // A fast answer came in as soon as the report landed, while its run was winding down.
+            home.finish("thr_bot1", 1, "completed");
+        }
+        let Command::BotStart { thread, prompt, mcp, .. } = home.nth("bot.start", 2).await.1 else { unreachable!() };
+        assert_eq!(thread.as_ref().map(|t| t.as_str()), Some("thr_bot1"));
+        assert!(prompt.contains("What feature?") && prompt.contains("Offline search for docs"), "{prompt}");
+        let token = mcp.headers["Authorization"].strip_prefix("Bearer ").unwrap();
+        assert_eq!(w.report(&chat, token, json!({ "status": "done", "summary": "Here is the plan." })).await, StatusCode::NO_CONTENT);
+        home.finish("thr_bot1", 2, "completed");
+        let v = w.chat_until("ana", "the plan", |v| v["turns"][1]["state"] == "done").await;
+        assert_eq!(v["turns"][1]["reply"], "Here is the plan.");
+    }
+}
+
+/// A provider can ask another question without leaving the waiting state. The person's chat
+/// hears it on their stream even with no repo to send webhooks to.
+#[tokio::test]
+async fn a_chat_streams_the_next_question_while_the_bot_still_waits() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    assert!(w.a.req("PUT", "/v1/code/agents/acme/bots/rev/access", Some(json!([])), A).await.0.is_success());
+    w.say("ana", "Plan a feature", "p1").await;
+    home.nth("bot.start", 1).await;
+    let (thread, run) = ("thr_bot1", "run_thr_bot1_1");
+    let question = |id: &str, body: &str| {
+        json!({
+            "kind": "request", "id": id, "thread": thread, "run": run, "node": "nod_q", "status": "pending", "created_at": 1,
+            "body": { "type": "questions", "questions": [{ "id": "q", "header": "Plan", "question": body, "options": [] }] }
+        })
+    };
+    send(&home.out, &home.seq, vec![question("req_first", "Which feature?"), kept_private(thread_json(thread, "waiting", Some(run), 1), &home.private)]);
+    let chat = w.chat_until("ana", "a question", |v| v["turns"][0]["state"] == "waiting" && v["requests"][0]["state"] == "open").await;
+    // The question beat a regular message to the server. It mustn't be swallowed as a steer.
+    let (s, conflict) = w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/chat", Some(json!({ "message": "Offline search", "key": "p2" }))).await;
+    assert_eq!((s, conflict["code"].as_str()), (StatusCode::CONFLICT, Some("answer_required")));
+    let path = format!("/v1/code/agents/acme/bots/requests/{}/answer", chat["requests"][0]["id"].as_str().unwrap());
+    let (s, a) = w.as_person("ana", "POST", &path, Some(json!({ "text": "Offline search" }))).await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    assert!(a["answer"].get("turn").is_none());
+    let (_, cmd) = home.nth("request.respond", 1).await;
+    let Command::RequestRespond { request, response } = cmd else { unreachable!() };
+    assert_eq!(request.as_str(), "req_first");
+    assert_eq!(serde_json::to_value(response).unwrap()["answers"]["q"], "Offline search");
+    let req = axum::http::Request::get("/v1/code/agents/ana/events").header("authorization", "Bearer root").body(axum::body::Body::empty()).unwrap();
+    let resp = w.a.send(req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut stream = resp.into_body().into_data_stream();
+    stream.next().await.unwrap().unwrap();
+    send(&home.out, &home.seq, vec![question("req_second", "Who is it for?")]);
+    tokio::time::timeout(PATIENCE, async {
+        while let Some(data) = stream.next().await {
+            let data = data.unwrap();
+            if String::from_utf8_lossy(&data).contains("req_second") {
+                return;
+            }
+        }
+        panic!("the chat stream ended");
+    })
+    .await
+    .expect("the next question never reached the chat");
+    let (_, v) = w.as_person("ana", "GET", "/v1/code/agents/acme/bots/rev/chat", None).await;
+    assert_eq!(v["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(v["turns"][0]["steers"], json!([]));
+    assert!(v["requests"].as_array().unwrap().iter().any(|r| r["thread_request"] == "req_first" && r["answer"]["text"] == "Offline search"));
+}
+
 // ── slice 5: delegating, reviews, checks ──
 
 /// §5.3: a writer delegates an issue to a bot: in one write the item names the bot (and the

@@ -2,6 +2,7 @@ import { ArrowUp, CalendarClock, ChevronRight, CircleAlert, Square } from "lucid
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useDraft } from "@/lib/drafts";
 import { Markdown } from "@/components/code/markdown";
+import { CopyButton, useCopy } from "@/components/ui";
 import { useReducedMotion, type MarkState } from "@roll/brand";
 import { useMarkActions, useMarkBusy } from "@/components/mark-state";
 import type { Avatar, BotRequest, Chat, LiveStep, PlanItem, Turn } from "@/lib/bots-api";
@@ -34,9 +35,10 @@ export type ChatLine =
 
 /**
  * The transcript's lines from a chat: its turns in order, a day line where the day changes, a
- * "started fresh" line after the turn each marker follows, and its open requests at the end.
+ * "started fresh" line after the turn each marker follows, and open cards at the end. The
+ * question the composer answers is already part of the bot's message.
  */
-export function chatLines(c: Pick<Chat, "turns" | "requests" | "fresh">): ChatLine[] {
+export function chatLines(c: Pick<Chat, "turns" | "requests" | "fresh">, question?: BotRequest | null): ChatLine[] {
   const out: ChatLine[] = [];
   const marks = [...c.fresh].sort((a, b) => a.after - b.after);
   let m = 0;
@@ -57,7 +59,7 @@ export function chatLines(c: Pick<Chat, "turns" | "requests" | "fresh">): ChatLi
     out.push({ kind: "turn", key: t.id, turn: t });
   }
   for (; m < marks.length; m++) out.push({ kind: "fresh", key: `fresh:${marks[m].after}`, at: marks[m].at });
-  for (const r of c.requests) if (r.state === "open") out.push({ kind: "ask", key: r.id, request: r });
+  for (const r of c.requests) if (r.state === "open" && r.id !== question?.id) out.push({ kind: "ask", key: r.id, request: r });
   return out;
 }
 
@@ -75,10 +77,12 @@ export interface ChatContext {
   issueHref?: (n: number, goal: number | null) => string | null;
   /** The turn a link landed on: it shows a faint wash as it scrolls into view. */
   landed?: string | null;
+  question?: BotRequest | null;
+  onAnswered?: (saved: BotRequest) => void;
   onChanged?: () => void;
 }
 
-const LINES: { [K in ChatLine["kind"]]: (p: { line: Extract<ChatLine, { kind: K }>; ctx: ChatContext; last: boolean }) => ReactNode } = {
+const LINES: { [K in ChatLine["kind"]]: (p: { line: Extract<ChatLine, { kind: K }>; ctx: ChatContext }) => ReactNode } = {
   day: ({ line }) => <Quiet>{dayWord(line.at)}</Quiet>,
   fresh: ({ line }) => (
     <div role="separator" aria-label="Started fresh" className="flex items-center gap-3 py-1 text-[11.5px] text-subtle">
@@ -87,8 +91,8 @@ const LINES: { [K in ChatLine["kind"]]: (p: { line: Extract<ChatLine, { kind: K 
       <span className="h-px flex-1 bg-line" />
     </div>
   ),
-  turn: ({ line, ctx, last }) => <TurnLines turn={line.turn} ctx={ctx} asked={last && ctx.chat.requests.some((r) => r.state === "open")} />,
-  ask: ({ line, ctx }) => <ChatAsk request={line.request} owner={ctx.owner} handle={ctx.handle} onChanged={ctx.onChanged} />,
+  turn: ({ line, ctx }) => <TurnLines turn={line.turn} ctx={ctx} />,
+  ask: ({ line, ctx }) => <ChatAsk request={line.request} ctx={ctx} />,
 };
 
 export function ChatTranscript({ ctx, fresh, empty, start }: { ctx: ChatContext; fresh: Chat["fresh"]; empty: ReactNode; start: ReactNode }) {
@@ -109,18 +113,17 @@ export function ChatTranscript({ ctx, fresh, empty, start }: { ctx: ChatContext;
         <div ref={end} />
       </>
     );
-  const lines = chatLines({ turns: s.turns, requests: s.requests, fresh });
-  const lastTurn = lines.findLast((l) => l.kind === "turn");
+  const lines = chatLines({ turns: s.turns, requests: s.requests, fresh }, ctx.question);
   return (
     <>
       {start}
       <ol className="space-y-6">
         {lines.map((l) => {
-          const Line = LINES[l.kind] as (p: { line: ChatLine; ctx: ChatContext; last: boolean }) => ReactNode;
+          const Line = LINES[l.kind] as (p: { line: ChatLine; ctx: ChatContext }) => ReactNode;
           const turn = l.kind === "turn" ? l.turn.id : undefined;
           return (
             <li key={l.key} data-turn={turn} className={turn && turn === ctx.landed ? "bot-landed -mx-2 rounded-xl px-2 py-1" : undefined}>
-              <Line line={l} ctx={ctx} last={l === lastTurn} />
+              <Line line={l} ctx={ctx} />
             </li>
           );
         })}
@@ -162,9 +165,12 @@ function Mine({ children }: { children: ReactNode }) {
  * answers coming back), what was said while it ran, and the bot's side. roll's line about a
  * manager's goal is the whole turn.
  */
-function TurnLines({ turn: t, ctx, asked }: { turn: Turn; ctx: ChatContext; asked: boolean }) {
+function TurnLines({ turn: t, ctx }: { turn: Turn; ctx: ChatContext }) {
   const first = t.message.split("\n").find((l) => l.trim())?.trim() ?? "";
   const start = carriesOn(t) ? ({ kind: "carry_on" } as const) : turnStart(t);
+  const requests = ctx.chat.requests.filter((r) => r.turn === t.id);
+  const replies = requests.filter((r) => r.kind === "question" && r.state === "answered" && r.answer);
+  const asked = requests.some((r) => r.state === "open");
   if (start.kind === "progress") return <ProgressCard message={t.reply?.trim() || t.message} at={t.ended_at ?? t.created_at} goalHref={ctx.goalHref ?? (() => null)} issueHref={ctx.issueHref ?? (() => null)} />;
   return (
     <div className="space-y-3">
@@ -187,29 +193,81 @@ function TurnLines({ turn: t, ctx, asked }: { turn: Turn; ctx: ChatContext; aske
       {t.steers.map((m, i) => (
         <Mine key={i}>{m.text}</Mine>
       ))}
-      <BotTurn turn={t} ctx={ctx} steps={stepsOf(ctx.chat, t.id)} plan={ctx.plan.turn === t.id ? ctx.plan.items : []} asked={asked} />
+      {replies
+        .filter((r) => r.thread_request)
+        .map((r) => (
+          <div key={r.id} className="space-y-3">
+            <div className="flex items-start gap-3 text-[13.5px] leading-relaxed">
+              <span className="mt-0.5 shrink-0">
+                <BotAvatar owner={ctx.owner} handle={ctx.handle} avatar={ctx.avatar} size={24} />
+              </span>
+              <Markdown source={r.body || r.title} className="min-w-0 text-fg/90" />
+            </div>
+            <Mine>{answerText(r)}</Mine>
+          </div>
+        ))}
+      <BotTurn turn={t} ctx={ctx} steps={stepsOf(ctx.chat, t.id)} plan={ctx.plan.turn === t.id ? ctx.plan.items : []} asked={asked} answered={replies.length > 0} />
+      {/* A report's answer normally appears as the next turn. Keep it here until that turn arrives. */}
+      {replies
+        .filter((r) => r.answer?.turn !== undefined && !ctx.chat.turns.some((turn) => turn.id === r.answer?.turn))
+        .map((r) => (
+          <div key={r.id} className="space-y-1">
+            <Mine>{answerText(r)}</Mine>
+            {r.answer?.turn === null ? <Unsent request={r} handle={ctx.handle} /> : <Quiet>Queued</Quiet>}
+          </div>
+        ))}
       {/* A yes or a no to its change to bots: no turn follows, so the line is the record. */}
-      {ctx.chat.requests.map((r) => (r.turn === t.id ? manageOutcome(r) : null)).map((line, i) => line && <Quiet key={i}>{line}</Quiet>)}
+      {requests.map(manageOutcome).map((line, i) => line && <Quiet key={i}>{line}</Quiet>)}
     </div>
   );
 }
 
-/** A request of the chat, answered in the chat with the same card as everywhere else. */
-function ChatAsk({ request: r, owner, handle, onChanged }: { request: BotRequest; owner: string; handle: string; onChanged?: () => void }) {
-  const x = useAnswer(r, owner, () => onChanged?.());
+function answerText(r: BotRequest) {
+  const label = r.options.find((o) => o.id === r.answer?.option)?.label;
+  return [label, r.answer?.text].filter(Boolean).join(": ");
+}
+
+function Unsent({ request, handle }: { request: BotRequest; handle: string }) {
+  const { copied, copy } = useCopy();
+  return (
+    <div className="flex items-center justify-end gap-1 text-[12px] text-muted">
+      This reply didn’t reach @{handle}.
+      <CopyButton id={request.id} label="Copy reply" text={answerText(request)} copied={copied} onCopy={copy} />
+    </div>
+  );
+}
+
+/** A current question takes words from the message box. Other cards have their own input. */
+function ChatAsk({ request: r, ctx, reply }: { request: BotRequest; ctx: ChatContext; reply?: string | null }) {
+  const { owner, handle, onChanged, onAnswered } = ctx;
+  const x = useAnswer(r, owner, (_, saved) => (onAnswered ? onAnswered(saved) : onChanged?.()), onChanged);
+  if (ctx.question?.id === r.id) {
+    // A report already says the question. Only show words and choices still missing.
+    const body = r.body.trim() || r.title;
+    if (body === reply?.trim() && !r.options.length) return null;
+    return (
+      <div role="group" aria-label={`@${handle} asks`} className="space-y-2 text-[13.5px] leading-relaxed">
+        {body !== reply?.trim() && <Markdown source={body} className="text-fg/90" />}
+        {r.options.length > 0 && <RequestChoices answering={x} size="inline" />}
+        {x.error && <p role="alert" className="text-[12px] text-danger">{x.error}</p>}
+      </div>
+    );
+  }
   return (
     <div role="group" aria-label={`@${handle} asks`} className="bot-arrive ml-9 rounded-xl border border-accent/30 bg-accent/[0.04] px-3.5 py-3">
       <RequestWords request={r} handle={handle} owner={owner} size="inline" />
-      <div className="mt-3">
-        <RequestChoices answering={x} size="inline" />
-        <DenialNote request={r} />
-      </div>
+      {r.options.length > 0 && (
+        <div className="mt-3">
+          <RequestChoices answering={x} size="inline" />
+          <DenialNote request={r} />
+        </div>
+      )}
       <RequestWordsBox answering={x} handle={handle} className="mt-2.5" />
     </div>
   );
 }
 
-function BotTurn({ turn: t, ctx, steps, plan, asked }: { turn: Turn; ctx: ChatContext; steps: LiveStep[]; plan: PlanItem[]; asked: boolean }) {
+function BotTurn({ turn: t, ctx, steps, plan, asked, answered }: { turn: Turn; ctx: ChatContext; steps: LiveStep[]; plan: PlanItem[]; asked: boolean; answered: boolean }) {
   const { owner, handle, avatar } = ctx;
   const going = turnGoing(t);
   // The agents it started: live while it runs, what the turn kept after.
@@ -241,9 +299,10 @@ function BotTurn({ turn: t, ctx, steps, plan, asked }: { turn: Turn; ctx: ChatCo
             {arriving && <span className="caret inline-block" aria-hidden />}
           </div>
         )}
-        {going && t.state !== "waiting" && <LiveLine turn={t} step={step} writing={arriving} />}
+        {ctx.question?.turn === t.id && <ChatAsk key={ctx.question.id} request={ctx.question} ctx={ctx} reply={reply} />}
+        {going && t.state !== "waiting" && !asked && <LiveLine turn={t} step={step} writing={arriving} />}
         <Receipts owner={owner} handle={handle} actions={t.actions ?? []} onChanged={ctx.onChanged} />
-        {t.state === "waiting" && going && !asked && <p className="text-[13px] text-muted">Waiting for an answer</p>}
+        {t.state === "waiting" && going && !asked && <p className="text-[13px] text-muted">{answered ? "Resuming…" : "Waiting for an answer"}</p>}
         {t.state === "failed" &&
           (hitLimit(t) ? (
             <p className="text-[13px] leading-relaxed text-muted">{t.reason_text ? <TurnWhy turn={t} owner={owner} handle={handle} /> : "It failed."}</p>
@@ -420,6 +479,7 @@ export function useSuccessWhenDone(going: boolean) {
  */
 export function Composer({
   running,
+  answering = false,
   onSend,
   onStop,
   stopping = false,
@@ -431,6 +491,7 @@ export function Composer({
   draft,
 }: {
   running: boolean;
+  answering?: boolean;
   onSend: (text: string) => Promise<void> | void;
   onStop?: () => void;
   stopping?: boolean;
@@ -470,8 +531,8 @@ export function Composer({
     setError(null);
     try {
       await onSend(message);
-      setText("");
-      setNote(running ? "Sent. It reads it after this step." : null);
+      setText((current) => (current === text ? "" : current));
+      setNote(running && !answering ? "Sent. It reads it after this step." : null);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
