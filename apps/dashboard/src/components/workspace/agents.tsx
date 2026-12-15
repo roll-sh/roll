@@ -7,8 +7,8 @@ import { useAgentsSnapshot, useHold } from "../agents/use-agents";
 import { useAgentsConnection, useDemoParam } from "../agents/use-connection";
 
 /**
- * The agents where the work is (docs/code/agents.md): the live ones as rows in the sidebar, a
- * project's own agents on its canvas. A row opens its conversation on the agents page.
+ * The agents where the work is (docs/code/agents.md): recent threads on Home and a project's
+ * own agents on its canvas. A row opens its conversation on the agents page.
  * A project's agents are the threads in agent projects whose repository the project holds.
  */
 export function useAgents(): AgentsData | null {
@@ -64,7 +64,7 @@ function Dot({ status }: { status: Thread["status"] }) {
 
 const LABEL: Record<Thread["status"], string> = { running: "Working", starting: "Starting", waiting: "Waiting for you", error: "Failed", idle: "Done" };
 
-export function AgentRow({ thread, compact = false }: { thread: Thread; compact?: boolean }) {
+export function AgentRow({ thread }: { thread: Thread }) {
   const busy = thread.status === "running" || thread.status === "starting";
   const line = thread.status === "waiting" ? LABEL.waiting : (busy && thread.activity) || LABEL[thread.status];
   return (
@@ -77,7 +77,7 @@ export function AgentRow({ thread, compact = false }: { thread: Thread; compact?
         <Dot status={thread.status} />
       </span>
       <span className="min-w-0 flex-1 leading-tight">
-        <span className={`block truncate ${compact ? "text-[12px]" : "text-[12.5px]"} ${thread.status === "idle" ? "text-muted" : "text-fg"}`}>{thread.title || "New agent"}</span>
+        <span className={`block truncate text-[12.5px] ${thread.status === "idle" ? "text-muted" : "text-fg"}`}>{thread.title || "New agent"}</span>
         <span className={`mt-0.5 block truncate text-[10.5px] ${busy ? "shimmer text-muted" : thread.status === "waiting" ? "text-accent" : "text-subtle"}`}>{line}</span>
       </span>
     </button>
@@ -87,32 +87,6 @@ export function AgentRow({ thread, compact = false }: { thread: Thread; compact?
 /** The threads that are live: waiting on you, working or failed. */
 export function liveThreads(data: AgentsData): Thread[] {
   return threadsOf(data).filter((t) => t.status !== "idle");
-}
-
-/**
- * The sidebar's live agents, under the projects: what's working, waiting or failed right now, each
- * row opening its conversation. Nothing while nothing is live: the nav's Agents row
- * is the way in.
- */
-export function SidebarAgents() {
-  const data = useAgents();
-  const threads = data ? liveThreads(data) : [];
-  if (!threads.length) return null;
-  return (
-    <div className="fade-in mt-4">
-      <div className="px-2 pb-1 text-[11px] font-medium text-subtle">Active</div>
-      <div className="space-y-px">
-        {threads.slice(0, 4).map((t) => (
-          <AgentRow key={t.id} thread={t} compact />
-        ))}
-        {threads.length > 4 && (
-          <button onClick={() => showAgents({ kind: "canvas" })} className="px-2 py-1 text-[11px] text-subtle hover:text-fg">
-            {threads.length - 4} more
-          </button>
-        )}
-      </div>
-    </div>
-  );
 }
 
 /** No machine has these repos yet: the agents, with the dialog that clones the first onto a machine or a sandbox. */

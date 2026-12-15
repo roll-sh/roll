@@ -6,6 +6,7 @@
 //! (`GET /v1/code/bots/inbox`) lists the open ones a person may answer, across every owner.
 
 use super::comments::{Kept, emit_comments};
+use super::sessions::{ChatAsk, queue_chat_turn};
 use super::ways::{Queue, queue_turn};
 use super::{bot_by_id, parse_json};
 use crate::agents::automations::registry::wake_run;
@@ -36,6 +37,9 @@ pub(crate) struct RequestRow {
     pub payload: Value,
     pub state: String,
     pub answer: Option<Value>,
+    /// The turn queued by a report question's answer, looked up by its unique key. Before chats
+    /// could answer without a repo, a saved answer could have no turn at all.
+    answer_turn: Option<String>,
     pub answered_by: Option<String>,
     pub deadline: Option<i64>,
     pub on_deadline: Option<String>,
@@ -43,7 +47,9 @@ pub(crate) struct RequestRow {
     pub answered_at: Option<i64>,
 }
 
-const COLS: &str = "id, session_id, turn_id, kind, for_user, payload, state, answer, answered_by, deadline, on_deadline, created_at, answered_at";
+const COLS: &str = "id, session_id, turn_id, kind, for_user, payload, state, answer, answered_by, deadline, on_deadline, created_at, answered_at, \
+    CASE WHEN state = 'answered' AND key LIKE 'question:%' THEN \
+      (SELECT t.id FROM bot_turns t WHERE t.key = 'answer:' || bot_requests.id AND t.session_id = bot_requests.session_id) END";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<RequestRow> {
     Ok(RequestRow {
@@ -60,6 +66,7 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<RequestRow> {
         on_deadline: r.get(10)?,
         created_at: r.get(11)?,
         answered_at: r.get(12)?,
+        answer_turn: r.get(13)?,
     })
 }
 
@@ -233,17 +240,21 @@ fn thread_answer(r: &agent_proto::Request) -> Value {
                 [q] => answers.get(&q.id).and_then(|a| q.options.iter().position(|o| &o.label == a)).map(|i| format!("o{i}")),
                 _ => None,
             };
-            let text = option.is_none().then(|| answers.values().cloned().collect::<Vec<_>>().join("; "));
+            let text = option.is_none().then(|| {
+                // One reply in the chat answers every part of a grouped question. The mirror
+                // confirms it once per id. Keep the person's words once, just as the POST does.
+                let mut words = answers.values();
+                if let Some(first) = words.next()
+                    && words.all(|v| v == first)
+                {
+                    return first.clone();
+                }
+                answers.values().cloned().collect::<Vec<_>>().join("; ")
+            });
             json!({ "option": option, "text": text })
         }
         _ => json!({ "option": null, "text": null }),
     }
-}
-
-/// The open rows of a turn's thread requests: `(id, the thread request's id)`.
-fn open_thread_rows(c: &Conn<'_>, turn: &str) -> code_sql::Result<Vec<(String, String)>> {
-    let rows: Vec<(String, String)> = c.query("SELECT id, payload FROM bot_requests WHERE turn_id = ? AND state = 'open' AND key LIKE 'thread:%'", [turn], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok(rows.into_iter().filter_map(|(id, p)| parse_json(&p, json!({}))["data"]["request"].as_str().map(|r| (id, r.to_string()))).collect())
 }
 
 /// Inside a write: a resolved thread request's row is answered (by whoever the daemon says
@@ -296,21 +307,32 @@ pub(crate) fn sync_thread(code: &Code, on: &OnThread<'_>) -> Result<bool> {
             _ => None,
         })
         .collect();
-    let (kept, mut promised) = code.db.sql().write(|c| -> code_sql::Result<(Vec<Kept>, Promises)> {
+    if mirrored.is_empty() {
+        return Ok(false);
+    }
+    let (changed, kept, mut promised) = code.db.sql().write(|c| -> code_sql::Result<_> {
+        // A chat without a repo has no webhook events. Its stream still needs every change,
+        // including a second question while the turn stays in the waiting state.
+        let rows: Vec<(String, String, String)> = c.query("SELECT key, id, state FROM bot_requests WHERE turn_id = ? AND key LIKE 'thread:%'", [on.turn], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let mut changed = false;
         let mut promised = Promises::default();
         let mut kept = Vec::new();
-        for r in mirrored.iter().filter(|r| r.status == agent_proto::RequestStatus::Pending) {
-            let (kind, payload) = thread_payload(on.handle, on.machine, r);
-            kept.extend(open(c, &mut promised, on.session, Some(on.turn), kind, on.for_user, &payload, None, None, &thread_key(r.id.as_str()))?);
-        }
-        for (id, request) in open_thread_rows(c, on.turn)? {
-            if let Some(r) = mirrored.iter().find(|r| r.id.as_str() == request) {
-                kept.extend(close_thread_row(c, &mut promised, on.session, &id, r)?);
+        for r in &mirrored {
+            let key = thread_key(r.id.as_str());
+            let existing = rows.iter().find(|(k, ..)| k == &key);
+            match (existing, r.status) {
+                (None, agent_proto::RequestStatus::Pending) => {
+                    let (kind, payload) = thread_payload(on.handle, on.machine, r);
+                    kept.extend(open(c, &mut promised, on.session, Some(on.turn), kind, on.for_user, &payload, None, None, &key)?);
+                }
+                (_, agent_proto::RequestStatus::Pending) => continue,
+                (Some((_, id, state)), _) if state == "open" => kept.extend(close_thread_row(c, &mut promised, on.session, id, r)?),
+                _ => continue,
             }
+            changed = true;
         }
-        Ok((kept, promised))
+        Ok((changed, kept, promised))
     })?;
-    let changed = !kept.is_empty();
     emit_comments(code, &mut promised, kept);
     Ok(changed)
 }
@@ -318,7 +340,7 @@ pub(crate) fn sync_thread(code: &Code, on: &OnThread<'_>) -> Result<bool> {
 /// Inside a write: a turn that ended withdraws its thread requests still open (its run, and so
 /// the provider's question, is over).
 pub(crate) fn withdraw_thread(c: &Conn<'_>, promised: &mut Promises, turn: &str) -> code_sql::Result<Vec<Kept>> {
-    let ids: Vec<String> = open_thread_rows(c, turn)?.into_iter().map(|(id, _)| id).collect();
+    let ids: Vec<String> = c.query("SELECT id FROM bot_requests WHERE turn_id = ? AND state = 'open' AND key LIKE 'thread:%'", [turn], |r| r.get(0))?;
     let kept = super::events::requests(c, promised, &ids, "withdrawn")?;
     for id in &ids {
         c.execute("UPDATE bot_requests SET state = 'withdrawn' WHERE id = ? AND state = 'open'", [id.as_str()])?;
@@ -385,11 +407,18 @@ pub(crate) fn request_json(code: &Code, r: &RequestRow) -> Value {
     let p = &r.payload;
     let options: Vec<Value> = p["options"].as_array().cloned().unwrap_or_default().into_iter().map(|o| json!({ "id": o["id"], "label": o["label"], "primary": o["primary"].as_bool().unwrap_or(false) })).collect();
     let thread_request = (p["data"]["for"] == "thread").then(|| p["data"]["request"].clone());
+    let answer = r.answer.as_ref().map(|a| {
+        let mut v = json!({ "option": a["option"], "text": a["text"] });
+        if r.kind == "question" && thread_request.is_none() {
+            v["turn"] = json!(r.answer_turn);
+        }
+        v
+    });
     json!({
         "id": r.id, "session": r.session, "turn": r.turn, "kind": r.kind, "thread_request": thread_request, "manage": super::manage::manage_json(code, &p["data"]),
         "for_user": r.for_user.as_deref().map(|u| code.owner_name_of(u)),
         "title": p["title"].as_str().unwrap_or_default(), "body": p["body"].as_str().unwrap_or_default(), "options": options,
-        "state": r.shown_state(), "answer": r.answer.as_ref().map(|a| json!({ "option": a["option"], "text": a["text"] })),
+        "state": r.shown_state(), "answer": answer,
         "answered_by": r.answered_by.as_deref().map(|u| code.owner_name_of(u)), "deadline": r.deadline, "on_deadline": r.on_deadline,
         "created_at": r.created_at, "answered_at": r.answered_at,
     })
@@ -479,7 +508,8 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
     let o = code.owner_or_404(&owner)?;
     let not_found = || Error::NotFound(format!("request {id}"));
     let r = by_id(&code, &id)?.ok_or_else(not_found)?;
-    let (bot_id, repo_id): (String, Option<String>) = code.db.sql().query_row("SELECT bot_id, repo_id FROM bot_sessions WHERE id = ?", [r.session.as_str()], |x| Ok((x.get(0)?, x.get(1)?)))?;
+    let (bot_id, repo_id, kind): (String, Option<String>, String) =
+        code.db.sql().query_row("SELECT bot_id, repo_id, subject_kind FROM bot_sessions WHERE id = ?", [r.session.as_str()], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))?;
     let bot = bot_by_id(code.db.sql(), &bot_id)?.ok_or_else(not_found)?;
     // The request is the bot owner's, or names a person in this owner (a personal bot's teammate).
     if bot.owner_id != o.id && repo_id.as_deref().and_then(|r| code.db.repo_by_id(r).ok().flatten()).is_none_or(|r| r.owner_id != o.id) {
@@ -515,31 +545,35 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
     if r.payload["data"]["for"] == "thread" {
         return answer_thread(&code, &caller, &bot.handle, &r, option.as_deref(), text.as_deref(), &me).await;
     }
+    // Work and endpoint offers use the subject's repo. A chat message picks its repo at dispatch.
+    let repo = if kind == "chat" && r.payload["data"]["for"] != "offer" { None } else { repo_id.as_deref().map(|id| code.db.repo_by_id(id)).transpose()?.flatten() };
+    // On an open daemon the operator sends a message as the bot's maker, just like POST …/chat.
+    let author = if me == super::OPERATOR { super::sessions::asker(&code, &caller, &bot)?.by } else { me.clone() };
     // A plan is approved or sent back by a person who writes the goal's repo (§8.3).
     let plan = match r.kind.as_str() {
         "plan" => {
-            let repo = repo_id.as_deref().and_then(|x| code.db.repo_by_id(x).ok().flatten()).ok_or_else(not_found)?;
+            let repo = repo.as_ref().ok_or_else(not_found)?;
             let work = r.payload["data"]["work"].as_str().and_then(|w| code.db.work(w).ok().flatten()).ok_or_else(not_found)?;
-            if !Code::writes(&caller, &repo) {
+            if !Code::writes(&caller, repo) {
                 return Err(Error::Coded(403, "not_a_writer", "A person who writes the repo approves a plan or asks for changes.".into()));
             }
             Some((repo, work))
         }
         _ => None,
     };
-    let done = code.db.sql().write(|c| -> code_sql::Result<std::result::Result<Answered, Error>> {
+    let done = code.db.sql().write(|c| -> Result<Answered> {
         let mut promised = Promises::default();
         let at = now();
-        let Some(cur) = c.query_row(&format!("SELECT {COLS} FROM bot_requests WHERE id = ?"), [id.as_str()], row).optional()? else { return Ok(Err(not_found())) };
+        let cur = c.query_row(&format!("SELECT {COLS} FROM bot_requests WHERE id = ?"), [id.as_str()], row).optional()?.ok_or_else(not_found)?;
         match cur.state.as_str() {
             "open" if cur.deadline.is_some_and(|d| d <= at) => {
                 let kept = super::events::request(c, &mut promised, &cur.session, "expired", &cur.id)?.into_iter().collect();
                 c.execute("UPDATE bot_requests SET state = 'expired' WHERE id = ? AND state = 'open'", [id.as_str()])?;
-                return Ok(Ok(Answered { owner: bot.owner_id.clone(), session: cur.session.clone(), kept, promised, expired: true }));
+                return Ok(Answered { owner: bot.owner_id.clone(), session: cur.session.clone(), kept, promised, expired: true });
             }
             "open" => {}
-            "expired" => return Ok(Err(Error::Coded(410, "expired", "This request expired before it was answered.".into()))),
-            _ => return Ok(Err(Error::Coded(409, "answered", "This request was answered already.".into()))),
+            "expired" => return Err(Error::Coded(410, "expired", "This request expired before it was answered.".into())),
+            _ => return Err(Error::Coded(409, "answered", "This request was answered already.".into())),
         }
         let answer = json!({ "option": option, "text": text });
         c.execute(
@@ -547,7 +581,7 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
             params![answer.to_string(), me, at, id],
         )?;
         let mut kept: Vec<Kept> = Vec::new();
-        let turn = cur.turn.as_deref().and_then(|t| super::turn::turn_by_id(code.db.sql(), t).ok().flatten());
+        let turn = cur.turn.as_deref().map(|t| super::turn::turn_on(c, t)).transpose()?.flatten();
         let purpose = cur.payload["data"]["for"].as_str().unwrap_or_default().to_string();
         match (cur.kind.as_str(), purpose.as_str()) {
             // A teammate's turn on a person's plan (§5.6): the choice goes on the waiting turn.
@@ -567,26 +601,33 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
             }
             // A refused turn's asker runs it on the org's key (§6.4): the same ask, again, chosen.
             ("credential", "offer") => {
-                let (Some(t), Some(repo)) = (&turn, repo_id.as_deref().and_then(|r| code.db.repo_by_id(r).ok().flatten())) else { return Ok(Err(not_found())) };
+                let t = turn.as_ref().ok_or_else(not_found)?;
+                let repo = repo.as_ref().ok_or_else(not_found)?;
                 let (kind, subject): (String, String) = c.query_row("SELECT subject_kind, subject_id FROM bot_sessions WHERE id = ?", [cur.session.as_str()], |x| Ok((x.get(0)?, x.get(1)?)))?;
                 let key = format!("answer:{}", cur.id);
-                let q = Queue { bot: &bot, kind: &kind, subject: &subject, repo: &repo, origin: &t.origin, asked_by: t.asked_by.as_deref(), principal: &t.principal, attended: true, message: &t.message, key: &key };
+                let q = Queue {
+                    bot: &bot,
+                    kind: &kind,
+                    subject: &subject,
+                    repo,
+                    origin: &t.origin,
+                    asked_by: t.asked_by.as_deref(),
+                    principal: &t.principal,
+                    attended: true,
+                    message: &t.message,
+                    key: &key,
+                };
                 kept.extend(queue_turn(&code, c, &mut promised, &q)?.kept);
                 let choice = json!({ "mode": "endpoint", "request": cur.id, "by": me, "endpoint_id": cur.payload["data"]["endpoint"] });
                 c.execute("UPDATE bot_turns SET choice = ? WHERE key = ?", params![choice.to_string(), key])?;
             }
             // A lead's plan (§5.7, 3): approved, or sent back with the person's words.
             ("plan", _) => {
-                let Some((repo, work)) = &plan else { return Ok(Err(not_found())) };
+                let (repo, work) = plan.as_ref().ok_or_else(not_found)?;
                 let rev = cur.payload["data"]["rev"].as_i64().unwrap_or(0);
                 if option.as_deref() == Some("approve") {
-                    match super::goals::approve_on(&code, c, &mut promised, repo, work, Some(&bot), rev, &me)? {
-                        Ok(q) => kept.extend(q.into_iter().flat_map(|q| q.kept)),
-                        Err(e) => {
-                            c.execute("UPDATE bot_requests SET state = 'open', answer = NULL, answered_by = NULL, answered_at = NULL WHERE id = ?", [id.as_str()])?;
-                            return Ok(Err(e));
-                        }
-                    }
+                    let queued = super::goals::approve_on(&code, c, &mut promised, repo, work, Some(&bot), rev, &me)??;
+                    kept.extend(queued.into_iter().flat_map(|q| q.kept));
                 } else {
                     let key = format!("answer:{}", cur.id);
                     kept.extend(super::goals::revise_on(&code, c, &mut promised, repo, work, &bot, rev, &me, text.as_deref(), &key)?.into_iter().flat_map(|q| q.kept));
@@ -598,13 +639,23 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
             // A question, or a bot that's stuck: the answer's words are the session's next turn.
             _ => {
                 let words = text.clone().or(option.clone()).unwrap_or_default();
-                let open: Option<(String, String, Option<String>)> =
-                    c.query_row("SELECT subject_kind, subject_id, repo_id FROM bot_sessions WHERE id = ? AND open = 1", [cur.session.as_str()], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?))).optional()?;
-                if let Some((kind, subject, Some(repo))) = open
-                    && let Some(repo) = code.db.repo_by_id(&repo).ok().flatten()
-                    && me != super::OPERATOR
-                {
-                    let key = format!("answer:{}", cur.id);
+                let open: Option<(String, String, Option<String>)> = c
+                    .query_row("SELECT subject_kind, subject_id, repo_id FROM bot_sessions WHERE id = ? AND open = 1", [cur.session.as_str()], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))
+                    .optional()?;
+                let (kind, subject, current_repo) = open.ok_or_else(not_found)?;
+                let key = format!("answer:{}", cur.id);
+                if kind == "chat" {
+                    // This is the person's own message, even if a routine or a teammate prompted
+                    // the question. Use the same identity and queue as a message from their chat.
+                    if author != subject || !Code::bot_member(&caller, &bot.owner_id) {
+                        return Err(not_found());
+                    }
+                    let ask =
+                        ChatAsk { bot: &bot, person: &subject, asked_by: Some(&author), principal: &author, attended: true, origin: "chat", message: &words, model: bot.model.clone(), key: &key };
+                    let (_, event) = queue_chat_turn(c, &mut promised, &cur.session, false, &ask)?;
+                    kept.extend(event);
+                } else {
+                    let repo = repo.as_ref().filter(|r| current_repo.as_ref() == Some(&r.id)).ok_or_else(not_found)?;
                     // A carry-on's answer is the ask it carried on.
                     let origin = match turn.as_ref().map(|t| t.origin.as_str()) {
                         Some(super::turn::CARRY_ON_ORIGIN) => c
@@ -615,20 +666,20 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
                         None => "chat".to_string(),
                     };
                     let origin = origin.as_str();
-                    let q = Queue { bot: &bot, kind: &kind, subject: &subject, repo: &repo, origin, asked_by: Some(&me), principal: &me, attended: true, message: &words, key: &key };
+                    let q = Queue { bot: &bot, kind: &kind, subject: &subject, repo, origin, asked_by: Some(&author), principal: &author, attended: true, message: &words, key: &key };
                     kept.extend(queue_turn(&code, c, &mut promised, &q)?.kept);
-                    // Asked from a Slack or Discord thread: the answer's turn reports there too.
-                    if let Some(t) = &turn {
-                        c.execute("UPDATE bot_turns SET chat_thread = (SELECT chat_thread FROM bot_turns WHERE id = ?) WHERE key = ? AND chat_thread IS NULL", params![t.id, key])?;
-                    }
+                }
+                // Asked from a Slack or Discord thread: the answer's turn reports there too.
+                if let Some(t) = &turn {
+                    c.execute("UPDATE bot_turns SET chat_thread = (SELECT chat_thread FROM bot_turns WHERE id = ?) WHERE key = ? AND chat_thread IS NULL", params![t.id, key])?;
                 }
             }
         }
-        // Answered (not put back open above): its event first.
+        // Its event first. A failed action rolls back the answer with it.
         let mut all: Vec<Kept> = super::events::request(c, &mut promised, &cur.session, "answered", &cur.id)?.into_iter().collect();
         all.extend(kept);
-        Ok(Ok(Answered { owner: bot.owner_id.clone(), session: cur.session.clone(), kept: all, promised, expired: false }))
-    })??;
+        Ok(Answered { owner: bot.owner_id.clone(), session: cur.session.clone(), kept: all, promised, expired: false })
+    })?;
     let Answered { owner, session, kept, mut promised, expired } = done;
     emit_comments(&code, &mut promised, kept);
     // A bot's change that waited for the person (§4.4): theirs to make now, through its route.

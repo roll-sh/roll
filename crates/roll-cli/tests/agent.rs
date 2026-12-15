@@ -1195,6 +1195,35 @@ async fn a_bots_turn_runs_on_its_home_and_reports_through_mcp() {
     let turn = &v["turns"][0];
     assert_eq!((turn["state"].as_str(), turn["report"]["status"].as_str()), (Some("done"), Some("done")), "{v}");
     assert!(turn["report"]["summary"].as_str().is_some_and(|s| s.contains("echo: say hello")), "{v}");
+    // The provider asks mid-run. Answer through the bot's chat, then check its report actually
+    // reflects the choice. The question and answer stay on this turn.
+    let (s, v) = e.req("POST", session, Some(json!({ "message": "roll:ask plan a feature", "key": "k2" }))).await;
+    assert_eq!(s, 201, "{v}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut answered = false;
+    loop {
+        let (_, chat) = e.req("GET", session, None).await;
+        let question = &chat["requests"][0];
+        if !answered && question["state"] == "open" {
+            let path = format!("/v1/code/agents/acme/bots/requests/{}/answer", question["id"].as_str().unwrap());
+            let (s, v) = e.req("POST", &path, Some(json!({ "text": "Stop here" }))).await;
+            assert_eq!(s, 200, "{v}");
+            answered = true;
+        }
+        let turn = &chat["turns"][1];
+        if turn["state"] == "done" {
+            assert_eq!(chat["turns"].as_array().unwrap().len(), 2);
+            // The mirror can confirm the choice before the HTTP handler stores the typed words.
+            assert_eq!(question["state"], "answered", "{question}");
+            let answer = &question["answer"];
+            let label = question["options"].as_array().unwrap().iter().find(|o| o["id"] == answer["option"]).and_then(|o| o["label"].as_str());
+            assert_eq!(answer["text"].as_str().or(label), Some("Stop here"), "{question}");
+            assert!(turn["reply"].as_str().is_some_and(|s| s.starts_with("Stopped here, as asked")), "{chat}");
+            break;
+        }
+        assert!(Instant::now() < deadline && turn["state"] != "failed", "the bot didn't continue after the answer: {chat}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     // The thread is on the home, in a worktree on the bot's own branch.
     let (_, state) = e.req("GET", "/v1/code/agents/acme/state", None).await;
     let threads: Vec<&Value> = state["entities"].as_array().unwrap().iter().map(|m| &m["entity"]).filter(|t| t["kind"] == "thread").collect();

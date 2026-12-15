@@ -10,11 +10,12 @@
 //! itself before it ends and after a 401 (`Relogin`). What a preview's or sandbox's identity may
 //! read is roll's to decide: the agent asks for nothing more.
 //!
-//! With `--write FILE` (opt-in) it writes its own folder to a file, dotenv, JSON or rendered from
-//! `--template` (`agent_template`), for an app that reads only a file (as Vault Agent's templates
-//! are used), and writes it again when the folder's digest moves; a Kubernetes injector's sidecar
-//! puts it in a memory volume. The files it writes are 0600, or with `--file-group` readable by a
-//! group (0640), for a pod whose containers run as different users and share its `fsGroup`.
+//! With `--write FILE` and `--render TEMPLATE=FILE` (opt-in, `writer`) it writes its own folder to
+//! files, dotenv, JSON or rendered from a template (`agent_template`), for an app that reads only a
+//! file (as Vault Agent's templates are used), writes them again when the folder's digest moves,
+//! and with `--on-render` runs a command after; a Kubernetes injector's sidecar puts them in a
+//! memory volume. The files it writes are 0600, or with `--file-group` readable by a group (0640),
+//! for a pod whose containers run as different users and share its `fsGroup`.
 //!
 //! With `--fallback FILE` (opt-in) it also keeps each folder's last good read in `FILE`, encrypted
 //! as `roll run --fallback` keeps its (`crate::fallback`), and answers from it when roll can't be
@@ -34,6 +35,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+mod writer;
 
 /// Serve an environment's values on 127.0.0.1 from a cache, as the Lambda extension does
 /// (`GET /secrets?env=&path=`, `GET /secrets/KEY?env=&path=`, `GET /health`). Every request
@@ -92,6 +95,19 @@ pub struct LocalAgent {
     /// file or the environment, or runs anything.
     #[arg(long, value_name = "FILE", requires = "write", conflicts_with = "write_format")]
     template: Option<std::path::PathBuf>,
+    /// Also render the template `TEMPLATE` to the file `OUT`, as `--template` renders `--write`'s
+    /// (its tags, and `{{ range . }}{{ .Key }}={{ .Value | shell }}{{ end }}` over every key).
+    /// Repeatable, with `--write` or without: every file is rendered from one read of the agent's
+    /// own folder, written again (0600, renamed over) when what it holds changes; 32 files at most.
+    #[arg(long, value_name = "TEMPLATE=OUT", conflicts_with = "install_service")]
+    render: Vec<String>,
+    /// Run this command after the agent replaced a file it writes with something else, once a burst
+    /// of changes has been still for 2 s (at most 10 s after it began). Its words are split as a
+    /// shell would, but no shell runs it (write `sh -c '…'` for one); it gets no value, only
+    /// `ROLL_RENDERED` (the files that changed, as `PATH` lists folders), this environment without
+    /// roll's credentials, and 30 s before it's killed. Its exit status is logged, never its output.
+    #[arg(long, value_name = "COMMAND", conflicts_with = "install_service")]
+    on_render: Option<String>,
     /// Unix: the group (a number) the files the agent writes belong to, the token file it makes
     /// and `--write`'s, and which may read them (`--file-mode`, 0640 with a group): for apps that
     /// run as other users with this group, as the containers of a Kubernetes pod with an `fsGroup`.
@@ -215,7 +231,12 @@ type Manager<'a> = Option<&'a std::convert::Infallible>;
 async fn serve(api: &Api, args: &super::AtArgs, a: LocalAgent, scm: Manager<'_>) -> anyhow::Result<()> {
     let access = Access::from(a.file_group, a.file_mode.as_deref())?;
     // Read once, before anything else: a template that doesn't parse stops the agent at start.
-    let template = a.template.as_deref().map(super::agent_template::Template::read).transpose()?;
+    let outputs = outputs(&a)?;
+    let on_render = match &a.on_render {
+        None => None,
+        Some(_) if outputs.is_empty() => anyhow::bail!("--on-render runs after a file changes: name one with --write or --render"),
+        Some(line) => Some(writer::OnRender::parse(line, &outputs.iter().map(|o| o.file()).collect::<Vec<_>>())?),
+    };
     let token = request_token(a.token_file.as_deref(), access)?;
     let ttl = Duration::from_millis(crate::fallback::duration_ms(&a.ttl).context("--ttl")?.max(0) as u64);
     let (at, project) = match &a.fallback {
@@ -269,28 +290,22 @@ async fn serve(api: &Api, args: &super::AtArgs, a: LocalAgent, scm: Manager<'_>)
     }
     let defaults = defaults(&at);
     let mut served = prefetch;
-    // `--write`: the agent's own folder, written before the agent says it's ready.
-    let written = match a.write.clone() {
-        None => None,
-        Some(file) => {
-            let env = defaults.0.clone().context("--write writes the agent's own folder: name its environment with -e (or ROLL_ENV)")?;
-            let f = Folder { env, path: defaults.1.clone() };
-            if !served.contains(&f) {
-                served.push(f.clone());
-            }
-            let render = match template {
-                Some(t) => Render::Template(t),
-                None => Render::Format(a.write_format.unwrap_or(if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) { super::mount::Format::Json } else { super::mount::Format::Dotenv })),
-            };
-            let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let mut w = Writer { store: store.clone(), folder: f, file, render, access, written: written.clone(), last: None, told: Default::default() };
-            // A template naming a key the folder hasn't got stops the agent at start.
-            if let Err(why) = w.pass().await {
-                anyhow::bail!("--template {}: {why}", a.template.as_deref().map(|t| t.display().to_string()).unwrap_or_default());
-            }
-            tokio::spawn(async move { w.run().await });
-            Some(written)
+    // `--write` and `--render`: the agent's own folder, written before the agent says it's ready.
+    let written = if outputs.is_empty() {
+        None
+    } else {
+        let env = defaults.0.clone().context("--write and --render write the agent's own folder: name its environment with -e (or ROLL_ENV)")?;
+        let f = Folder { env, path: defaults.1.clone() };
+        if !served.contains(&f) {
+            served.push(f.clone());
         }
+        let mut w = writer::Writer::new(store.clone(), f, outputs, access, on_render);
+        // A template naming a key the folder hasn't got stops the agent at start.
+        let problems = w.pass().await;
+        anyhow::ensure!(problems.is_empty(), "{}", problems.join("; "));
+        let written = w.written();
+        tokio::spawn(async move { w.run().await });
+        Some(written)
     };
     let agent = Arc::new(Agent { store, token, defaults, written, served, checked: Default::default() });
     let router = axum::Router::new()
@@ -316,6 +331,46 @@ async fn serve(api: &Api, args: &super::AtArgs, a: LocalAgent, scm: Manager<'_>)
         })
         .await?;
     Ok(())
+}
+
+/// The files `--write` and `--render` name, each template read and parsed, every file named once
+/// and none the token file or the fallback; at most [`writer::MAX_OUTPUTS`].
+fn outputs(a: &LocalAgent) -> anyhow::Result<Vec<writer::Output>> {
+    use super::agent_template::Template;
+    use writer::{Output, Render};
+    let mut outputs = vec![];
+    if let Some(file) = a.write.clone() {
+        let flag = format!("--write {}", file.display());
+        let render = match &a.template {
+            Some(t) => Render::Template(Template::read(t).context("--template")?),
+            None => Render::Format(a.write_format.unwrap_or(if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) { super::mount::Format::Json } else { super::mount::Format::Dotenv })),
+        };
+        outputs.push(Output::new(file, flag, render));
+    }
+    for pair in &a.render {
+        let (template, out) = pair.split_once('=').filter(|(t, o)| !t.is_empty() && !o.is_empty()).with_context(|| format!("--render {pair}: TEMPLATE=OUT, a template's file and the file it renders to"))?;
+        let t = Template::read(std::path::Path::new(template)).with_context(|| format!("--render {pair}"))?;
+        outputs.push(Output::new(out.into(), format!("--render {pair}"), Render::Template(t)));
+    }
+    anyhow::ensure!(outputs.len() <= writer::MAX_OUTPUTS, "--write and --render name {} files: {} at most", outputs.len(), writer::MAX_OUTPUTS);
+    let absolute = |p: &std::path::Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut taken: Vec<(std::path::PathBuf, &str)> = vec![];
+    // The token file, given or the default one (an output there would overwrite the agent's own
+    // request token).
+    if let Some(t) = a.token_file.clone().or_else(default_token_file) {
+        taken.push((absolute(&t), "the token file"));
+    }
+    if let Some(f) = &a.fallback {
+        taken.push((absolute(f), "the fallback"));
+    }
+    for o in &outputs {
+        let at = absolute(o.file());
+        if let Some((_, what)) = taken.iter().find(|(p, _)| *p == at) {
+            anyhow::bail!("{} is {what} already: name another file", o.file().display());
+        }
+        taken.push((at, "written by another --write or --render"));
+    }
+    Ok(outputs)
 }
 
 /// The environment and folder a request that names none reads: `-e`, `ROLL_ENV` or the setup's
@@ -923,98 +978,6 @@ struct Checked {
     at: std::time::Instant,
     seen: (u64, bool),
     ready: Ready,
-}
-
-/// `--write`: the agent's own folder as a file, written again whenever it changes.
-struct Writer {
-    store: Arc<Store>,
-    folder: Folder,
-    file: std::path::PathBuf,
-    render: Render,
-    access: Access,
-    written: Arc<std::sync::atomic::AtomicBool>,
-    /// What the file holds now (the agent holds the values in memory anyway).
-    last: Option<zeroize::Zeroizing<String>>,
-    /// Steering names left out were named once.
-    told: std::sync::atomic::AtomicBool,
-}
-
-/// What `--write`'s file holds: the folder as dotenv or JSON, or a `--template` rendered.
-enum Render {
-    Format(super::mount::Format),
-    Template(super::agent_template::Template),
-}
-
-impl Writer {
-    /// Reads the folder (from memory while it's fresh) and writes the file when it differs from
-    /// what's there; removes the file when roll refuses the folder. A template naming a key the
-    /// folder hasn't got is the error (which keys), and the file keeps what it had.
-    async fn pass(&mut self) -> Result<(), String> {
-        let (f, file) = (&self.folder, self.file.display());
-        match tokio::time::timeout(READ_TIMEOUT, self.store.read(f)).await {
-            Ok(Ok(r)) if r.problems.is_empty() => {
-                let text = zeroize::Zeroizing::new(match &self.render {
-                    Render::Format(format) => super::mount::render(&r.values, *format, &[], &self.told),
-                    Render::Template(t) => t.render(&r.values, &r.withheld)?,
-                });
-                if self.last.as_ref().is_some_and(|l| **l == *text) {
-                    return Ok(());
-                }
-                match write_atomic(&self.file, &text, self.access) {
-                    Ok(()) => {
-                        eprintln!("roll secrets agent: wrote {file} ({f}, {} keys)", r.values.len());
-                        self.last = Some(text);
-                        self.written.store(true, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    Err(e) => eprintln!("roll secrets agent: --write {file}: {e:#}"),
-                }
-            }
-            Ok(Ok(r)) => eprintln!("roll secrets agent: --write {file}: {}; the file keeps what it had", unresolved(f, &r)),
-            Ok(Err(e)) if refused(&e) => {
-                match std::fs::remove_file(&self.file) {
-                    Ok(()) => eprintln!("roll secrets agent: roll refused {f} ({e:#}); removed {file}"),
-                    Err(x) if x.kind() == std::io::ErrorKind::NotFound => eprintln!("roll secrets agent: --write {file}: roll refused {f} ({e:#})"),
-                    Err(x) => eprintln!("roll secrets agent: roll refused {f} ({e:#}), and removing {file} failed: {x}"),
-                }
-                self.last = None;
-                self.written.store(false, std::sync::atomic::Ordering::SeqCst);
-            }
-            Ok(Err(e)) => eprintln!("roll secrets agent: --write {file}: {e:#}; the file keeps what it had"),
-            Err(_) => eprintln!("roll secrets agent: --write {file}: no answer from roll in {} s; the file keeps what it had", READ_TIMEOUT.as_secs()),
-        }
-        Ok(())
-    }
-
-    /// A pass each time a kept folder changes, and every 30 s (a folder roll stopped confirming is
-    /// read again, and one that failed is tried again).
-    async fn run(mut self) {
-        let mut changes = self.store.changes.subscribe();
-        loop {
-            tokio::select! {
-                _ = changes.changed() => {}
-                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
-            }
-            if let Err(why) = self.pass().await {
-                eprintln!("roll secrets agent: --template: {why}; {} keeps what it had", self.file.display());
-            }
-        }
-    }
-}
-
-/// `text` in `file`: a new file beside it, 0600 or as `access` says (owner-only on Windows), renamed
-/// over the old one, so a reader sees the old file or the new one, never part of one.
-fn write_atomic(file: &std::path::Path, text: &str, access: Access) -> anyhow::Result<()> {
-    let dir = file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(dir).with_context(|| format!("writing next to {}", file.display()))?;
-    #[cfg(unix)]
-    access.apply(tmp.as_file(), file)?;
-    #[cfg(not(unix))]
-    let _ = access;
-    #[cfg(windows)]
-    crate::sys::acl::private(tmp.as_file()).with_context(|| format!("making {} private", tmp.path().display()))?;
-    std::io::Write::write_all(&mut tmp, text.as_bytes())?;
-    tmp.persist(file).with_context(|| format!("writing {}", file.display()))?;
-    Ok(())
 }
 
 /// Equal, in time that doesn't depend on where they differ.

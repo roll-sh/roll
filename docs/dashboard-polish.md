@@ -2601,6 +2601,47 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   every line link's address for the rare link read after a push. A view of a revision has its own
   address (`?revisions=`), and a line link copied there opens on it.
 
+## Blame says what each change was (#2828)
+
+- A blame run's second line has its changeset's message (its first line), as GitHub's blame does,
+  each `#N` in it a link to that pull request or issue and the rest to the changeset
+  (`MessageTitle`); a one-line run keeps it in the changeset's tooltip.
+
+## Videos and sounds play (#2831)
+
+- A video (mp4, m4v, webm, mov) or a sound (mp3, m4a, ogg, wav, flac) in a repo plays on its file
+  page, as on GitHub: streamed from the API's own address (it's never read whole to be shown), which
+  serves them inert (`render::content_type` names the sound types now; `nosniff`, the sandboxing
+  CSP); where the browser can't load that (a repo only its readers see) it's read as the viewer
+  and played from memory up to 64 MB, else the page says to download it. The dashboard's policy
+  gains `media-src 'self' blob: <API>` (none before: no media played anywhere).
+- PDFs stay a download: the API serves them as attachments (a PDF opens as a document that can hold
+  scripts and links), and showing one inside the dashboard would run a PDF viewer on its origin.
+
+## Notebooks read as notebooks (#2832)
+
+- A Jupyter notebook (`.ipynb`, nbformat 4) reads as one on its file page, as on GitHub: text cells
+  as markdown (raw HTML stays text, `#N` linked), code cells highlighted in the kernel's language
+  with their count, and under them what they printed, their pictures and their errors (colour codes
+  taken out); Preview / Code as Markdown's (`?plain=1`). Nothing in it runs: an output's HTML is left
+  out for its plain text, a picture is a `data:` image only when it's base64 (`lib/notebook.ts`),
+  and code is highlighted only while a file's worth is read.
+
+## A branch with a slash in a pasted address (#2835)
+
+- An address from GitHub puts a branch's slashes in the path (`/tree/feature/login/src`,
+  `/blob/…`, `/commits/feature/login`), which read its first segment as the branch: when that finds
+  nothing, the page tries the branch a segment longer each time (at most four, `lib/slash-rev.ts`)
+  and goes to the first that's there, at roll's own address (`feature%2Flogin`), its query kept. An
+  address that finds nothing either way is still a 404, and a page that reads costs nothing more.
+
+## The editor numbers its lines and renames (#2836)
+
+- The browser's editor has line numbers beside the text (one text node, moved with its scroll, as
+  wide as the last number), and the file's name is a field: a new name renames it, written at the
+  new name and taken from the old in one commit ("Rename a to b" when the message is left empty),
+  never over a file that's there.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2611,16 +2652,14 @@ Ranked by what a person notices first. The top item is in progress.
    days, #2708's.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
-   - Blame's rows don't link a message's `#123` (history and the changeset's page do).
    - A README's `:emoji:` shortcodes print as written (comrak's shortcodes need a new crate).
-   - The browser's editor is a text box (no highlighting or line numbers), and can't rename a file.
+   - The browser's editor doesn't highlight the text (it numbers lines and renames since #2836).
    - A file's history follows exact renames only (a rename with edits stops it, as the diff's
      renames do).
-   - A branch with a `/` in a GitHub-shaped `/tree/feature/login/src` reads as `feature`.
    - Search shows at most 500 matches, and searches code only.
    - No New or Delete branch (decided): in roll a pushed branch opens its pull request, and deleting
      one closes it; a branch made empty here would open an empty one.
-   - PDF, notebooks and video get "binary".
+   - A PDF is a download (see #2831).
    - No fork for a reader of a public repo; clone is HTTPS only.
 3. **A pull request's page, against GitHub's** (#2793's review): label, draft and queue events in the timeline (they keep only their latest state: a
    change-events table); an update/rebase from the page (the files both
@@ -2640,7 +2679,7 @@ Ranked by what a person notices first. The top item is in progress.
    last-change scan it doesn't use.
 7. **The twenty-fourth review's rest** (#2746-#2759): a history filter by `since` reads on to the
    root (author times needn't fall along history); `#N` links whether or not it exists, and a
-   mirrored host's `(#1234)` names roll's 1234; the editor has no rename or line numbers; `/commits/feature/x` reads a slash branch as `feature`.
+   mirrored host's `(#1234)` names roll's 1234;
 8. **The twenty-third review's rest** (#2734-#2745): a squash-merged pull request's changeset has
    no "Landed from" (no head to find it by: the host's merge commit isn't stored); `/raw/…`,
    `/issues/new` and `/actions` from GitHub are 404s; expanding keeps no scroll anchor; the git id
