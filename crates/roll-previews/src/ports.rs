@@ -373,7 +373,7 @@ impl ChangeInfo {
     /// Its author as the change's own word (a roll handle, an API body's name, a pushed commit's
     /// author), not a name its host showed for its opener.
     pub fn own_author(&self) -> Option<&str> {
-        Some(self.author.as_str()).filter(|_| !self.author_from_host)
+        (!self.author_from_host).then_some(self.author.as_str())
     }
 }
 
