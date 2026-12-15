@@ -11185,6 +11185,33 @@ model) and item 2 (nondeterministic DISTINCT).
 - `exec/window.rs`: the partition test's `None => x.cmp_total(y)` (2026-10-25, `f691ed4cfc`);
 - `types/text.rs`: `bpchar_trim`'s body (2026-10-20, `2a71a91a59`).
 
+## Tables past the model: a commit takes the shards whose estimates changed, alone (agent 351)
+
+`Models::est_dirty` was one flag. A commit that found it set write-locked each of the relfiles shards in
+turn (`estkeep::take`) to look for a changed estimate, among them a shard another session's statement
+held: a heap-order scan ranking a placed table's rows holds its table's (`ScanNode::est_displaced`), so
+TPC-B's commits waited behind an analytic pass over a table past the model (agent 362's mixed cell,
+`bench/mixed.sh`). Now `est_dirty` is a bit per shard: `estkeep::note(db, table)` / `note_shard`, set
+where an estimate is touched (`touched` is given the table); `take` swaps the mask and locks the shards
+it names alone; a shard whose table's relfilenode isn't committed yet sets its own bit again for the
+next commit. No record changes. cand/a351-53, a cleanup (the coordinator: it lands if level everywhere).
+
+**Tests:** big_tables `change_records_of_two_tables_in_one_commit` (two tables whose estimates are in
+different shards, written in one transaction: a change record of each). Mutant: `note` always setting
+shard 0's bit fails it. Gates on `be3056f9ff` (origin `4ac15dc251`): check, clippy, big_tables, the crash
+suites (crash_random with powerloss, crash_async_commit, crash_ctids, crash_bulk), golden /
+heap_order_scan / pk_clustered / models_kept, the verify-checked kept_plans, golden, crash_ctids,
+change records after a crash and random crashes.
+
+**Measured** (BENCH "A commit takes the shards whose estimates changed, alone"; no batch train during
+any run, foreign load recorded): user instructions level, TPC-B 32 -0.30% (one N run at foreign 3.26)
+and the mixed cell's TPC-B threads +0.07%. The mixed cell's tps follows foreign load (0.8 to 2.3 across
+its runs); at like load N was ahead (+2.4% at 1.65 / 1.67, +5.1% at 1.19 / 1.22): not claimed.
+
+**Lines replaced** (for the push guard): `exec/sizing.rs` `Models::est_dirty` (its doc and type) and
+`dropped`'s `estkeep::note(db)`; `exec/sizing/estkeep.rs` `touched`, `note`, `gone`'s call, and `take`'s
+flag test and its loop over every shard with `again` (2026-11-16, `1b9f54d64c`).
+
 ## Tables past the model: an update's page enters the pages record as the fill left it (agent 351)
 
 `cand/a351-51`: one code commit and this section. BENCH "An update's page from its line pointers as

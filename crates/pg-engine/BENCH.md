@@ -2092,6 +2092,39 @@ dm seq again, six runs b n n b b n: b49 766.75 / 765.90 / 765.64, n98 766.67 / 7
 
 The 22 (tpch01, G): b49 11.1396 / 11.1394, n98 11.1400 / 11.1407, hashes equal: level.
 
+## A commit takes the shards whose estimates changed, alone (2026-12-15, agent 351)
+
+HANDOFF "Tables past the model: a commit takes the shards whose estimates changed, alone" has what it is.
+Plain dist builds, same day, B/N/N/B; b52 = origin `4ac15dc251`, n101 = `959c717512` (the code of
+`be3056f9ff`). No batch train during any run; `foreign` is the machine's other load (bench/lib.sh).
+
+**TPC-B 32** (`bench/tpcb.sh`: 160,000 warmed, then counted under enable_seqscan=off; user instructions
+a transaction):
+
+| run | b52 | n101 | n101 | b52 |
+|---|---:|---:|---:|---:|
+| instructions | 279,939 | 273,349 | 283,086 | 278,169 |
+| foreign | 2.84 | 1.95 | 3.26 | 2.90 |
+
+Means 279,054 / 278,218: -0.30%, within the runs' spread: level.
+
+**The mixed cell** (`bench/mixed.sh`, agent 362's: TPC-B 32 for 60 s beside a loop summing a placed
+table of 100,000 rows past the model), B/N/N/B twice:
+
+| run | arm | tps | p50 / p99 ms | TPC-B threads' instructions a txn | loop passes | foreign |
+|---:|---|---:|---|---:|---:|---:|
+| 1 | b52 | 1,906 | 11.23 / 90.14 | 283,287 | 1,881 | 2.30 |
+| 2 | n101 | 2,626 | 7.64 / 73.28 | 289,970 | 2,830 | 1.67 |
+| 3 | n101 | 4,256 | 5.36 / 34.79 | 283,526 | 3,562 | 0.82 |
+| 4 | b52 | 2,564 | 9.10 / 57.94 | 277,533 | 2,447 | 1.65 |
+| 5 | b52 | 2,451 | 9.62 / 59.64 | 290,083 | 2,459 | 1.72 |
+| 6 | n101 | 3,702 | 6.41 / 38.08 | 279,885 | 2,963 | 1.22 |
+| 7 | n101 | 3,708 | 6.22 / 40.81 | 278,197 | 3,143 | 1.31 |
+| 8 | b52 | 3,521 | 6.42 / 45.51 | 279,877 | 2,929 | 1.19 |
+
+Instructions: means 282,695 / 282,895, +0.07%: level. Throughput follows the foreign load; at like load
+n101 was ahead (runs 4 / 2: +2.4%; runs 8 / 6: +5.1%), not claimed as a win.
+
 ## An update's page from its line pointers as left, past the model (2026-12-15, agent 351)
 
 HANDOFF "Tables past the model: an update's page enters the pages record as the fill left it" has the
