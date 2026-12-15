@@ -1960,8 +1960,7 @@ settle with them before this is marketed; API keys have no such question.
 
 The Agents row in the dashboard sidebar opens `/dashboard/agents` and stays highlighted on
 every agents view. It shows how many are live (accent when one waits on you). The "+" opens
-`/dashboard/agents/new`. Under the projects, the sidebar lists up to four live threads, then
-"n more". Each opens its conversation at `/dashboard/agents/<thread>`. The teammate panel
+`/dashboard/agents/new`. Individual live threads appear on the canvas. The teammate panel
 docks beside the page as it does elsewhere in the dashboard.
 
 Back and Forward walk the views. The header's × and ⌘J return to the page that opened the
