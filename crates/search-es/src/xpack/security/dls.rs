@@ -284,6 +284,34 @@ impl ReadSecurity {
         })))
     }
 
+    /// The read restrictions of `p` in `st`, outside its request: what the invariant's check
+    /// asks of each caller a change is made for ([`super::invariant`]). `action` is the one
+    /// its request was authorized as. No browser key policy: such a key changes nothing.
+    pub fn of_principal(cluster: &Cluster, st: Arc<crate::meta::ClusterState>, p: &Principal, action: &str) -> Option<ReadSecurity> {
+        if p.is_superuser() {
+            return None;
+        }
+        let eff = super::effective(&super::file_roles(cluster), &st, p);
+        let restricted = eff.own.iter().chain(eff.limited_by.iter().flatten()).chain(eff.also.iter().flatten()).flat_map(|r| r.indices.iter()).any(|g| g.query.is_some() || g.field_security.is_some() || !g.masked.is_empty());
+        let unlimited = || std::sync::atomic::AtomicI64::new(i64::MAX);
+        Some(ReadSecurity(Arc::new(Inner {
+            principal: p.clone(),
+            eff,
+            restricted,
+            st,
+            action: action.to_string(),
+            user: user_params(p),
+            salt: super::opensearch::masking_salt(cluster),
+            browser: None,
+            fetch_left: unlimited(),
+            inference_left: unlimited(),
+            sub_searches_left: unlimited(),
+            highlight_left: unlimited(),
+            highlights_skipped: Default::default(),
+            authorized: Default::default(),
+        })))
+    }
+
     /// The browser key policy its reads run under (`None`: not a browser key).
     pub fn browser(&self) -> Option<&super::browser::Policy> {
         self.0.browser.as_ref()

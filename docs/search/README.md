@@ -2054,14 +2054,11 @@ on the watchdog's machine, are folded in):
   and, since #2657, any stored async result's status (times, shard counts, an HTTP status; it
   needs the id). To decide: a narrowed key without `monitor` (which clients then break), or a
   narrower privilege of roll's own (review 1 of #2657);
-- what a restricted reader can still move under its own restriction (compatibility.md, "A
-  restricted reader changes nothing its restriction reads"; each is open on Elasticsearch
-  too): a template that maps a field over a name another template's leaf answers to; a field
-  a restriction names that isn't mapped yet, which a restricted manager maps its own way
-  first (`ignore_above`, a normalizer); and what shapes later documents' mapping without
-  mapping a field (`dynamic`, `index.mapping.*`, a dynamic template that copies nothing).
-  Also: a by-query that answers 403 for its `refresh` has written by then (review 1 of
-  #2757; not compared with Elasticsearch);
+- the document level security invariant ([dls-invariant.md](dls-invariant.md)) leaves: x-pack
+  records are read by a restriction only where named (inference endpoints, query rulesets,
+  GeoIP databases), and nothing fails when a new family is added; restore, follow,
+  downsample, rollup, a transform's destination, shrink and split are under the check and
+  have no test row;
 - differences from Elasticsearch 9.5.5 the pass-through fixture ran into
   (`passthrough_runtime_name.json` asks around them): a hit's `fields` lists runtime fields
   after the mapped ones, and a field before its multi-field when a pattern reaches both, where

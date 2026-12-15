@@ -659,26 +659,12 @@ pub async fn rollover(ctx: &Ctx<'_>) -> EsResult<Reply> {
     aliases.retain(|a| *a != target);
     let t = target.clone();
     let ni = new_index.clone();
-    let guard = crate::xpack::security::RuntimeGuard::of(ctx);
-    let body_refused = crate::xpack::security::RuntimeGuard::body_refused(create.mappings.as_ref(), &create.settings);
-    let own_mappings = create.mappings.clone().filter(|_| guard.active());
     let (old, new) = ctx
         .cluster
         .update(move |st| {
-            // What the same rollover makes without the body's mappings (its templates'), for
-            // a caller under a restriction that sent some.
-            let templates = own_mappings.as_ref().and_then(|_| {
-                let mut probe = st.clone();
-                let bare = crate::api::indices::CreateRequest { mappings: None, ..create.clone() };
-                let (_, made) = apply(&mut probe, &t, ni.as_deref(), bare, met.clone(), now).ok()?;
-                probe.metadata.indices.get(&made).map(|i| i.mapping.clone())
-            });
             let (old, new) = apply(st, &t, ni.as_deref(), create, met, now)?;
             // On the index the rollover made (its name is the state's), before the state is kept.
             auth.check_new(st, &new, &aliases)?;
-            if let Some(idx) = st.metadata.indices.get(&new).cloned() {
-                guard.check_created(ctx.cluster, st, Some(&old), &idx, body_refused.as_deref(), own_mappings.as_ref(), templates.as_ref())?;
-            }
             Ok((old, new))
         })
         .await?;
