@@ -975,6 +975,13 @@ export interface Egress {
  * `now`: it runs now, else after the next deploy that goes live. */
 export type PreviewSeedAgain = { seed: "due"; now: boolean };
 
+/** A preview's first-deploy command (`run.preview_seed`): where it is; `job` its job (log `job:<id>`); `error` why it failed, was skipped or was cancelled. */
+export interface PreviewSeed {
+  status: "due" | "starting" | "running" | "succeeded" | "failed" | "skipped" | "cancelled";
+  job?: string;
+  error?: string;
+}
+
 export interface Environment extends EnvironmentSummary {
   service: string;
   branch: string | null;
@@ -1099,7 +1106,11 @@ export interface Environment extends EnvironmentSummary {
   /** How each check stands on its owner. */
   check_states?: UptimeCheckState[];
   /** A preview's first-deploy command: where it is (absent: not a preview, or nothing to run). */
-  preview_seed?: { status: "due" | "starting" | "running" | "succeeded" | "failed" | "skipped" | "cancelled"; job?: string; error?: string };
+  preview_seed?: PreviewSeed;
+  /** A template's preview (`pv-`) left out: why it runs nothing (its deploys `inactive`, "skipped") and how it's tried again. Absent: it runs. */
+  left_out?: string;
+  /** A preview's environment with a volume: why a restore into it is refused, whatever the backup. Absent: one may go. */
+  restore_refused?: string;
   heartbeats?: Heartbeat[];
   heartbeat_states?: HeartbeatState[];
   /** When it's paused by the clock (weekly windows). */
@@ -2665,6 +2676,8 @@ export const appsApi = {
   startJob: (id: string, e: string, body: { command: string; timeout_s?: number; tasks?: number; retries?: number; parallelism?: number }) => call<Job>("POST", `${env(id, e)}/jobs`, body),
   job: (id: string, e: string, j: string) => call<Job>("GET", `${env(id, e)}/jobs/${encodeURIComponent(j)}`),
   cancelJob: (id: string, e: string, j: string) => call<Job>("POST", `${env(id, e)}/jobs/${encodeURIComponent(j)}/cancel`),
+  /** A preview's failed, cancelled or skipped seed run again: now, or after the next deploy goes live (`now`). */
+  seedAgain: (id: string, e: string) => call<PreviewSeedAgain>("POST", `${env(id, e)}/preview-seed`),
   privateNetwork: (id: string, e: string) => call<PrivateNetwork>("GET", `${env(id, e)}/private-network`),
   setPrivateNetwork: (id: string, e: string, body: { secret: string; routes: { name: string; target: string }[]; kind?: "wireguard" | "tailscale"; login_server?: string }) => call<PrivateNetwork>("PUT", `${env(id, e)}/private-network`, body),
   deletePrivateNetwork: (id: string, e: string) => call<void>("DELETE", `${env(id, e)}/private-network`),

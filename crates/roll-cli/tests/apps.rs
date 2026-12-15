@@ -303,6 +303,30 @@ async fn settings_through_the_cli() {
     assert!(env["frozen"] != true && env["freeze"].is_null(), "{env}");
 }
 
+/// `roll apps seed --follow`: a preview's failed seed run again, its job's output printed to its
+/// end, and the CLI exiting as the job did (Heroku's `postdeploy` output).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_previews_failed_seed_is_run_again_and_followed() {
+    let t = start().await;
+    t.ok(&["create", "web", "-p", "acme", "--image", "nginx:1.27", "--port", "80"]).await;
+    let id = t.json(&["set", "-s", "web", "-p", "acme", "--preview-seed", "exit 3"]).await["id"].as_str().unwrap().to_string();
+    let (http, pv) = (reqwest::Client::new(), format!("{}/v1/apps/services/{id}/environments/pv-3", t.api));
+    assert!(http.put(&pv).json(&serde_json::json!({"ephemeral": true})).send().await.unwrap().status().is_success());
+    assert!(http.post(format!("{pv}/deploys")).json(&serde_json::json!({})).send().await.unwrap().status().is_success());
+    let mut seed = Value::Null;
+    for _ in 0..400 {
+        seed = http.get(&pv).send().await.unwrap().json::<Value>().await.unwrap()["preview_seed"].clone();
+        if seed["status"] == "failed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(seed["status"], "failed", "{seed}");
+    let (code, out, err) = tokio::time::timeout(Duration::from_secs(60), t.run(&["seed", "--follow", "-s", "web", "-p", "acme", "-e", "pv-3"])).await.expect("the seed ran now and its log ended");
+    assert_eq!(code, Some(3), "{err}\n{out}");
+    assert!(err.contains("it runs now") && out.contains("job ran"), "{err}\n{out}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_local_tree_is_planned_before_anything_is_made() {
     let t = start().await;
