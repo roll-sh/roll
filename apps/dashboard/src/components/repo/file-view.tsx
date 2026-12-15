@@ -1,5 +1,6 @@
 import { FileArchive, FileDown, History, ListTree, Search } from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useNavigate } from "@tanstack/react-router";
 import { Link } from "@/components/link";
 import { codeApi, type ChangesetSummary, type PathOwners } from "@/lib/code-api";
 import { firstLine, shortId } from "@/lib/code-names";
@@ -159,6 +160,7 @@ export function FileView({
     return frame(
       <>
         <div className={TOOLBAR}>
+          {kind === "SVG" && <ViewToggle preview />}
           <div className={INFO}>
             <span className="text-muted">{kind}</span>
             {/* A vector has no size of its own to speak of. */}
@@ -199,6 +201,24 @@ export function FileView({
   const facts = <TextFacts info={view.info} size={size} />;
   const menu = outline && <OutlineMenu entries={entries} />;
 
+  if (view.kind === "table") {
+    return frame(
+      <>
+        <div className={TOOLBAR}>
+          <ViewToggle preview />
+          <div className={INFO}>
+            {facts}
+            <Owners repo={repo} path={path} off={defaultBranch && rev !== defaultBranch ? defaultBranch : null} />
+          </div>
+          <EditLink repo={repo} rev={rev} path={path} className={TOOL} />
+          <EditLink repo={repo} rev={rev} path={path} mode="delete" className={TOOL} />
+          {rawLink}
+        </div>
+        <DataTable table={view.table} />
+      </>,
+    );
+  }
+
   if (view.kind === "markdown") {
     return frame(
       <>
@@ -232,7 +252,7 @@ export function FileView({
       tokens={view.tokens}
       text={view.text}
       permalink={permalink}
-      lead={MARKDOWN.test(path) && <ViewToggle preview={false} />}
+      lead={(MARKDOWN.test(path) || /\.(csv|tsv|svg)$/i.test(path)) && <ViewToggle preview={false} />}
       info={
         <span className="flex items-center gap-x-2 overflow-hidden whitespace-nowrap">
           {facts}
@@ -318,6 +338,49 @@ function Picture({ repo, rev, path, raw, onSize }: { repo: string; rev: string; 
 }
 
 /** Preview / Code for markdown files, as links (`?plain=1`). */
+/** A CSV or TSV file as a table (GitHub's): its first row the header, each row numbered, as wide as it needs. */
+function DataTable({ table }: { table: import("@/lib/csv").Table }) {
+  // A link to a line (`#L12`: a search hit, a permalink) is to the text: the Code view has lines.
+  const navigate = useNavigate();
+  useEffect(() => {
+    if (/^#L\d/.test(window.location.hash)) void navigate({ href: `?plain=1${window.location.hash}`, replace: true });
+  }, [navigate]);
+  const [head, ...rows] = table.rows;
+  if (!head) return <p className="px-6 py-16 text-center text-[13px] text-subtle">This file is empty.</p>;
+  const cols = Math.max(head.length, ...rows.map((r) => r.length));
+  return (
+    <div className="min-w-0">
+      <div className="scroll-fade-x overflow-x-auto focus-visible:outline-1 focus-visible:outline-accent/60" tabIndex={0} role="region" aria-label="The file as a table">
+        <table className="min-w-full border-collapse text-[12.5px]">
+          <thead className="bg-panel-2">
+            <tr>
+              <th scope="col" className="w-10 border-b border-line px-3 py-1.5 text-right font-mono text-[11px] font-normal text-subtle" aria-label="Row" />
+              {Array.from({ length: cols }, (_, i) => (
+                <th key={i} scope="col" className="border-b border-l border-line px-3 py-1.5 text-left font-medium whitespace-nowrap">
+                  {head[i] ?? ""}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r, n) => (
+              <tr key={n} className="border-b border-line last:border-0 hover:bg-fg/[0.03]">
+                <td className="px-3 py-1 text-right font-mono text-[11px] text-subtle tabular-nums select-none">{n + 1}</td>
+                {Array.from({ length: cols }, (_, i) => (
+                  <td key={i} className="max-w-[28rem] truncate border-l border-line px-3 py-1 whitespace-pre" title={r[i] && r[i].length > 60 ? r[i] : undefined}>
+                    {r[i] ?? ""}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {table.truncated && <p className="border-t border-line px-4 py-2 text-[12px] text-subtle">The first 1,000 rows and 50 columns; Code or Raw has the rest.</p>}
+    </div>
+  );
+}
+
 function ViewToggle({ preview }: { preview: boolean }) {
   const cls = (on: boolean) => `rounded-md px-2.5 py-0.5 text-[12px] outline-none transition-colors duration-150 focus-visible:text-fg ${on ? TOOL_ON : "text-muted hover:text-fg"}`;
   return (

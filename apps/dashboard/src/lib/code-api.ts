@@ -456,6 +456,8 @@ export interface TreeEntry {
   mode: string;
   size: number | null;
   last_change: { changeset: string; message: string; time: number } | null;
+  /** A submodule's commit, and where it lives (from `.gitmodules`; null when it isn't a web address). */
+  submodule?: { commit: string; url: string | null };
 }
 
 export interface Tree {
@@ -1665,6 +1667,9 @@ export interface SearchMatch {
   path: string;
   line: number;
   text: string;
+  /** With `context`: the lines just before and after it. */
+  before?: string[];
+  after?: string[];
 }
 
 export interface SearchResult {
@@ -1687,6 +1692,8 @@ export interface SearchQuery {
   limit?: number;
   /** A branch, change head, changeset or commit; the default branch when left out. */
   rev?: string;
+  /** Lines kept around each match (0-3). */
+  context?: number;
 }
 
 // ── blame ──
@@ -2370,7 +2377,7 @@ export function createCodeApi(
     search: (repo: string, q: SearchQuery) =>
       call<SearchResult>(
         "GET",
-        `${rp(repo)}/search${qs({ q: q.q, regex: q.regex ? "true" : undefined, case: q.case ? "true" : undefined, path: q.path, limit: q.limit, rev: q.rev })}`,
+        `${rp(repo)}/search${qs({ q: q.q, regex: q.regex ? "true" : undefined, case: q.case ? "true" : undefined, path: q.path, limit: q.limit, rev: q.rev, context: q.context || undefined })}`,
       ),
     pricing: () => call<Pricing>("GET", "/v1/code/pricing"),
     /** Null when the owner uses roll's hosted reviewer. */

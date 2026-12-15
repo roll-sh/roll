@@ -34,6 +34,10 @@ describe("editing a file in the browser", () => {
     // Shift+Tab with the caret inside a line's indent: the caret stays a caret on that line.
     expect(tabEdit("  x", 0, 0, "  ", true).select).toEqual([0, 0]);
     expect(tabEdit("a\n  x\n  y", 2, 2, "  ", true).select).toEqual([2, 2]);
+    // A selection ending inside the last line's indent keeps its start and ends on that line.
+    expect(tabEdit("a\n    b", 0, 3, "    ", true).select).toEqual([0, 2]);
+    // A file starting with a newline: its first line is the empty one.
+    expect(tabEdit("\n\nx", 0, 1, "  ", false)).toMatchObject({ from: 0 });
     // A tab unit outdents a space-indented line by up to four.
     expect(tabEdit("      x", 0, 7, "\t", true).insert).toBe("  x");
   });

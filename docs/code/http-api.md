@@ -287,7 +287,9 @@ GET /landings?after=&limit=&latest= → {events: [/* a `landed` event's data */ 
      newest place (400 with `after`). MCP Events' `code.landed` reads it.
 GET /tree/{rev}/{*path} → {rev, changeset, path,
       entries: [{name, path, kind: "file" | "dir" | "symlink" | "submodule", mode /* "100644" */, size: number | null,
-                 last_change: null | {changeset, message, time}}],
+                 last_change: null | {changeset, message, time},
+                 submodule?: {commit /* the git commit it pins */, url: string | null /* https://host/path from the root's
+                   .gitmodules (an https, ssh or git@host: address; null for a relative or other one) */}}],
       last_change_limit: null | "entries" /* a folder of more than 200: none looked up */ | "history" /* some
       changed before the newest 5,000 changesets the scan reads: theirs are null */}
 GET /paths/{rev} → {changeset, paths: string[] /* every file path, for the file finder */, truncated: bool /* capped at 50k */}
@@ -1088,8 +1090,8 @@ GET   /v1/code/changes/{id}/ai-jobs → Job[]                                   
 GET   /v1/code/repos/{owner}/{repo}/learnings → Learning[]
 POST  /v1/code/repos/{owner}/{repo}/learnings {text, path?} → 201 Learning          writers
 DELETE /v1/code/repos/{owner}/{repo}/learnings/{id} → 204                           writers; 404 unknown
-GET   /v1/code/repos/{owner}/{repo}/search?q=&regex=&case=&path=&limit=&rev= →
-      {matches: [{path, line, text}], files_scanned, truncated,
+GET   /v1/code/repos/{owner}/{repo}/search?q=&regex=&case=&path=&limit=&rev=&context= →
+      {matches: [{path, line, text, before?: string[], after?: string[] /* with context=1-3: the lines around it */}], files_scanned, truncated,
        head: string | null /* the indexed head (default branch) */,
        rev: string | null /* the changeset searched (cs_…): link results here */,
        overlay: null | {base /* the indexed head */, files /* files of `rev` that differ, searched directly */}}

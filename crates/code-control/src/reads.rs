@@ -438,17 +438,30 @@ impl Code {
             Some(l) if entries.iter().any(|e| !l.contains_key(&e.name)) => Some("history"),
             _ => None,
         };
+        // A submodule's address, from the root's `.gitmodules` (read only when the folder has one).
+        let modules = if entries.iter().any(|e| e.kind == EntryKind::Submodule) {
+            match self.store.read_file(&r.id, &cs, ".gitmodules").await? {
+                Some(f) if f.data.len() <= 256 << 10 => render::gitmodules(&String::from_utf8_lossy(&f.data)),
+                _ => HashMap::new(),
+            }
+        } else {
+            HashMap::new()
+        };
         let entries: Vec<Value> = entries
             .iter()
             .map(|e| {
-                json!({
+                let mut v = json!({
                     "name": e.name,
                     "path": e.path,
                     "kind": entry_kind(e.kind),
                     "mode": mode_str(e),
                     "size": e.size,
                     "last_change": last.as_ref().and_then(|l| l.get(&e.name)).cloned(),
-                })
+                });
+                if e.kind == EntryKind::Submodule {
+                    v["submodule"] = json!({ "commit": e.oid.hex(), "url": modules.get(&e.path).and_then(|u| render::web_url(u)) });
+                }
+                v
             })
             .collect();
         Ok(json!({ "rev": rev, "changeset": cs_id(&cs), "path": path, "entries": entries, "last_change_limit": limit }))

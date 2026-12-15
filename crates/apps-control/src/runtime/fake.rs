@@ -167,6 +167,9 @@ pub struct Fake {
     mcp_images: Mutex<HashMap<String, &'static str>>,
     /// Whether each request to such an instance carried its bearer, in order.
     pub mcp_bearers: Arc<Mutex<Vec<bool>>>,
+    /// How many reads of what a build recorded (`/roll/packages`) answer 401 next, whatever
+    /// bearer they carry: an instance that doesn't hold the gateway's bearers.
+    pub mcp_record_refusals: Arc<Mutex<usize>>,
     /// What an npm package's fresh resolve installs besides it, `(name, version)`: what the
     /// registry would answer now.
     pub mcp_resolves: Mutex<Vec<(String, String)>>,
@@ -545,7 +548,7 @@ async fn serve(spec: InstanceSpec, listener: tokio::net::TcpListener, log: LogSi
 /// A stdio MCP server behind roll's bridge, as its instance answers: `initialize` opens a
 /// session, every other request carries it, and `tools/list` has `echo`; `/roll/packages` is
 /// what its build recorded.
-async fn serve_mcp(listener: tokio::net::TcpListener, killed: tokio_util::sync::CancellationToken, token: Option<String>, record: Option<String>, seen: Arc<Mutex<Vec<bool>>>) {
+async fn serve_mcp(listener: tokio::net::TcpListener, killed: tokio_util::sync::CancellationToken, token: Option<String>, record: Option<String>, seen: Arc<Mutex<Vec<bool>>>, refusals: Arc<Mutex<usize>>) {
     use axum::response::IntoResponse;
     use serde_json::{Value, json};
     let bearer_ok = {
@@ -556,7 +559,13 @@ async fn serve_mcp(listener: tokio::net::TcpListener, killed: tokio_util::sync::
         }
     };
     let packages = axum::routing::get(move |headers: axum::http::HeaderMap| async move {
-        match (&record, bearer_ok(&headers)) {
+        let refused = {
+            let mut left = refusals.lock();
+            let refused = *left > 0;
+            *left = left.saturating_sub(1);
+            refused
+        };
+        match (&record, bearer_ok(&headers) && !refused) {
             (_, false) => axum::http::StatusCode::UNAUTHORIZED.into_response(),
             (Some(r), true) => ([("content-type", "application/json")], r.clone()).into_response(),
             (None, true) => axum::http::StatusCode::NOT_FOUND.into_response(),
@@ -903,7 +912,7 @@ impl Runtime for Fake {
                     Some(var) => {
                         let token = spec.vars.iter().find(|(k, _)| k == var).map(|(_, v)| v.clone());
                         let record = self.mcp_records.lock().get(&spec.image).cloned();
-                        tokio::spawn(serve_mcp(l, killed.clone(), token, record, self.mcp_bearers.clone()))
+                        tokio::spawn(serve_mcp(l, killed.clone(), token, record, self.mcp_bearers.clone(), self.mcp_record_refusals.clone()))
                     }
                     None => tokio::spawn(serve(spec.clone(), l, log, self.sick.clone(), killed.clone())),
                 };

@@ -1,6 +1,7 @@
 import { Link } from "@/components/link";
 import type { SearchResult } from "@/lib/code-api";
 import { groupMatches, highlightRanges, overlayNote, searchLinkRev, splitHighlights } from "@/lib/ai-review";
+import { contextRows } from "@/lib/search-context";
 import { blobHref } from "./paths";
 
 /**
@@ -52,12 +53,19 @@ export function SearchResults({
             <span className="ml-2 text-subtle">{f.matches.length}</span>
           </h3>
           <ol className="py-1 font-mono text-[12px] leading-6">
-            {f.matches.map((m) => (
+            {contextRows(f.matches).map((m, k) =>
+              m.gap ? (
+                <li key={`gap${k}`} aria-hidden className="px-4 text-subtle select-none">
+                  <span className="inline-block w-10 text-right">⋯</span>
+                </li>
+              ) : (
               <li key={m.line}>
-                <Link href={`${blobHref(repo, rev, f.path)}#L${m.line}`} className="flex gap-3 px-4 transition hover:bg-panel-2/60">
-                  <span className="w-10 shrink-0 text-right text-subtle tabular-nums select-none">{m.line}</span>
-                  <span className="min-w-0 truncate whitespace-pre text-muted">
-                    {splitHighlights(m.text, highlightRanges(m.text, query.q, query)).map((s, i) =>
+                {/* A match is a link to its line; the lines around it aren't (one stop a match). */}
+                {m.hit ? (
+                  <Link href={`${blobHref(repo, rev, f.path)}#L${m.line}`} className="flex gap-3 px-4 transition hover:bg-panel-2/60">
+                  <span className={`w-10 shrink-0 text-right tabular-nums select-none ${m.hit ? "text-muted" : "text-subtle"}`}>{m.line}</span>
+                  <span className={`min-w-0 truncate whitespace-pre ${m.hit ? "text-muted" : "text-subtle"}`}>
+                    {(m.hit ? splitHighlights(m.text, highlightRanges(m.text, query.q, query)) : [{ text: m.text, hit: false }]).map((s, i) =>
                       s.hit ? (
                         <mark key={i} className="rounded-sm bg-accent/20 text-fg">
                           {s.text}
@@ -68,8 +76,25 @@ export function SearchResults({
                     )}
                   </span>
                 </Link>
+                ) : (
+                  <div className="flex gap-3 px-4">
+                  <span className={`w-10 shrink-0 text-right tabular-nums select-none ${m.hit ? "text-muted" : "text-subtle"}`}>{m.line}</span>
+                  <span className={`min-w-0 truncate whitespace-pre ${m.hit ? "text-muted" : "text-subtle"}`}>
+                    {(m.hit ? splitHighlights(m.text, highlightRanges(m.text, query.q, query)) : [{ text: m.text, hit: false }]).map((s, i) =>
+                      s.hit ? (
+                        <mark key={i} className="rounded-sm bg-accent/20 text-fg">
+                          {s.text}
+                        </mark>
+                      ) : (
+                        <span key={i}>{s.text}</span>
+                      ),
+                    )}
+                  </span>
+                </div>
+                )}
               </li>
-            ))}
+              ),
+            )}
           </ol>
         </section>
       ))}
