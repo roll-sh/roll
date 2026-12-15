@@ -903,14 +903,17 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             .into_iter()
             .find(|b| b.index.oid == ix.oid)
             .ok_or_else(|| crate::error::internal("index not found"))?;
-        let mut orderbys = Vec::with_capacity(b.order.len());
-        for k in &b.order {
-            orderbys.push(match &k.expr {
-                crate::sql::expr::Expr::Call(_, args, _) if args.len() == 2 => eval(&args[1], &[], ctx)?,
-                _ => Value::Null,
-            });
-        }
-        let mut state = crate::ext::index_am::ScanState::open(r, &s.table, ix, &bix.keys, &orderbys, ctx)?;
+        // (Its ORDER BY arguments are evaluated, the scan opened and counted at its first fetch:
+        // `next_stored`.)
+        let orderbys = b
+            .order
+            .iter()
+            .map(|k| match &k.expr {
+                crate::sql::expr::Expr::Call(_, args, _) if args.len() == 2 => Some(args[1].clone()),
+                _ => None,
+            })
+            .collect();
+        let mut state = crate::ext::index_am::ScanState::pending(r, ix, &bix.keys, orderbys, searches, ctx);
         // (SSI: the index's relation SIRead-locked at the first fetch, as index_beginscan locks
         // an access method's without predicate locks of its own (ampredlocks false: pgvector's
         // HNSW and IVFFlat); each row as it's fetched, before its recheck, as
@@ -919,18 +922,10 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             state.lock = Some((ix.oid, ranges.clone()));
             state.lock_rows = true;
         }
-        // (Its index searches counted here still, with its scan count: B2's last candidate
-        // moves both to its first read.)
-        ctx.searched(s as *const ScanPlan as usize, searches);
         let mut plan = s.clone();
         plan.access = Access::Seq;
         plan.index = None;
-        let stat = if super::pgstat::scan_counts(ctx) {
-            super::pgstat::count_index_scan(ctx, ix.oid);
-            StatTarget::Index(ix.oid)
-        } else {
-            StatTarget::Off
-        };
+        let stat = if super::pgstat::scan_counts(ctx) { StatTarget::Index(ix.oid) } else { StatTarget::Off };
         return Ok(Box::new(ScanNode {
             stat,
             sample: None,
@@ -5007,10 +5002,23 @@ impl ScanNode {
     /// Next (data key, stored row bytes) in storage order.
     fn next_stored(&mut self, ctx: &ExecCtx) -> Result<Option<(Vec<u8>, bytes::Bytes)>> {
         if let Some(am) = &mut self.am {
-            if let Some((ix, ranges)) = am.lock.take() {
-                let me = ctx.txn.borrow().id;
-                ctx.txn.borrow_mut().predicate_lock(ix, None);
-                ctx.sess.db.ssi.read_entries(me, ix, &ranges)?;
+            // (It begins at its first fetch, in PostgreSQL's order: ExecIndexScan's ExecReScan
+            // evaluates its ORDER BY arguments; IndexNext's index_beginscan SIRead-locks the
+            // index; amrescan; amgettuple's first call counts the scan and its search
+            // (hnswgettuple, ivfflatgettuple), then checks the query, `AmScan::next`.)
+            if let Some(p) = am.take_pending() {
+                let orderbys = p.orderbys(ctx)?;
+                if let Some((ix, ranges)) = am.lock.take() {
+                    let me = ctx.txn.borrow().id;
+                    ctx.txn.borrow_mut().predicate_lock(ix, None);
+                    ctx.sess.db.ssi.read_entries(me, ix, &ranges)?;
+                }
+                let searches = p.searches;
+                am.begin(p, &self.plan.table, &orderbys, ctx)?;
+                if let StatTarget::Index(ix) = self.stat {
+                    super::pgstat::count_index_scan(ctx, ix);
+                }
+                ctx.searched(self.key, searches);
             }
             loop {
                 while let Some((check, k, row)) = am.pending.pop_front() {
