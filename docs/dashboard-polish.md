@@ -2627,7 +2627,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   out for its plain text, a picture is a `data:` image only when it's base64 (`lib/notebook.ts`),
   and code is highlighted only while a file's worth is read.
 
-## A branch with a slash in a pasted address (#SLASH)
+## A branch with a slash in a pasted address (#2835)
 
 - An address from GitHub puts a branch's slashes in the path (`/tree/feature/login/src`,
   `/blob/…`, `/commits/feature/login`), which read its first segment as the branch: when that finds
