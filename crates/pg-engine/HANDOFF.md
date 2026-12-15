@@ -11041,6 +11041,34 @@ two B/N/N/B pairs. The bulk script is level except update_half +0.5% and delete_
 
 **Lines replaced:** none (no code lands).
 
+## The bpchar merge heap's trims found once a key, measured and dropped (agent 351)
+
+**Dropped** (2026-12-15, measured on origin `9e9a171aa9` and `5ea65d8960`; approved by the coordinator as
+the tape follow-up of cand/a351-48; the patch is `~/.cache/a351/patches/a351-tape-trim-once-8174366f11.patch`,
+branch `a351-52-code`).
+
+- What it was: the external merge's heap kept, beside its entries, each bpchar key's value's length without
+  trailing spaces (`Merge::lens`, one `u32` a key an entry, moved with the entries), found once as a row
+  entered the heap; an out-of-line `replace_top_bp` chosen once a row in `next_entry` compared by those
+  lengths (`cmp_bp`), and `replace_top` went back to the plain `cmp` loop it was before cand/a351-48 (its
+  source identical to `8856aa7c28`'s). Both mutants failed a351_bpchar_ties' trailing-space tape md5: the
+  lengths not moved with the entries, and the lengths of the untrimmed value.
+- What it gave (BENCH "The bpchar merge heap's trims found once a key"): bpchar ORDER BY on tape +1.73% in
+  the first build, +0.16% in the second, both with no overlap between the arms: a loss, not the 1.81% back.
+  - The first build: `replace_top_bp` called memmove at every heap level (`copy_within` of a length known
+    only at run time) and memcpy once a row, and `cmp_bp` wasn't inlined: a call a comparison.
+  - The second: one key's length moved by a load and a store, the entering row's lengths in a spare slot
+    past the heap's, `cmp_bp` inlined. Still +0.16%: what a row pays to have its lengths found, stored and
+    moved, and the slices' bounds checks, is more than the trims it saves. The cell's values are 'k' and a
+    number with 0 to 2 trailing spaces, so `bpchar_trim` stops after a byte or three.
+- The same lesson as 352's "Dropped: the memtable's keys compared by two words": a cheap per-comparison
+  cost beats bookkeeping kept to avoid it. **Left** (not measured): keys with long padding (a wide char(n)
+  sorted on tape) trim more per comparison and might come out ahead; the patch applies to `5ea65d8960`.
+
+**Lines replaced** (for the push guard): HANDOFF "An unbounded bpchar sorts, partitions and dedups without
+its trailing spaces"' **Next:** paragraph and BENCH "bpchar without its trailing spaces in sorts"' pointer
+to it (2026-12-14, `db918d17c7`, agent 351): now this section.
+
 ## DISTINCT under a nondeterministic collation: a Distinct comparing under it, over its index (agent 351)
 
 `cand/a351-49`: one code commit and this section. BENCH "DISTINCT under a nondeterministic collation"
@@ -11170,9 +11198,8 @@ trimming; fastsort's encoding without it: each fails the golden.
   values (bpchar, numeric, a nondeterministic collation) survives follows PostgreSQL's run
   formation (216 kB of runs against roll's 235 kB on the golden's table), not the comparison.
 
-**Next:** the merge heap's trimming once a key (the tape cell's +1.81%): runs carrying each bpchar
-key's trimmed length, or merging on fastsort's encoded keys. Queued after item 3 (pages past the
-model) and item 2 (nondeterministic DISTINCT).
+**Next, tried:** the merge heap's trimming once a key (the tape cell's +1.81%): measured and dropped,
+"The bpchar merge heap's trims found once a key, measured and dropped".
 
 **Lines replaced** (for the push guard):
 - `exec/nodes.rs`: `compare_values`' `None => a.cmp_total(b)` and its signature line (2026-10-20,
@@ -11184,6 +11211,33 @@ model) and item 2 (nondeterministic DISTINCT).
   2026-12-06, `8f7bb01e2e`);
 - `exec/window.rs`: the partition test's `None => x.cmp_total(y)` (2026-10-25, `f691ed4cfc`);
 - `types/text.rs`: `bpchar_trim`'s body (2026-10-20, `2a71a91a59`).
+
+## Tables past the model: a commit takes the shards whose estimates changed, alone (agent 351)
+
+`Models::est_dirty` was one flag. A commit that found it set write-locked each of the relfiles shards in
+turn (`estkeep::take`) to look for a changed estimate, among them a shard another session's statement
+held: a heap-order scan ranking a placed table's rows holds its table's (`ScanNode::est_displaced`), so
+TPC-B's commits waited behind an analytic pass over a table past the model (agent 362's mixed cell,
+`bench/mixed.sh`). Now `est_dirty` is a bit per shard: `estkeep::note(db, table)` / `note_shard`, set
+where an estimate is touched (`touched` is given the table); `take` swaps the mask and locks the shards
+it names alone; a shard whose table's relfilenode isn't committed yet sets its own bit again for the
+next commit. No record changes. cand/a351-53, a cleanup (the coordinator: it lands if level everywhere).
+
+**Tests:** big_tables `change_records_of_two_tables_in_one_commit` (two tables whose estimates are in
+different shards, written in one transaction: a change record of each). Mutant: `note` always setting
+shard 0's bit fails it. Gates on `be3056f9ff` (origin `4ac15dc251`): check, clippy, big_tables, the crash
+suites (crash_random with powerloss, crash_async_commit, crash_ctids, crash_bulk), golden /
+heap_order_scan / pk_clustered / models_kept, the verify-checked kept_plans, golden, crash_ctids,
+change records after a crash and random crashes.
+
+**Measured** (BENCH "A commit takes the shards whose estimates changed, alone"; no batch train during
+any run, foreign load recorded): user instructions level, TPC-B 32 -0.30% (one N run at foreign 3.26)
+and the mixed cell's TPC-B threads +0.07%. The mixed cell's tps follows foreign load (0.8 to 2.3 across
+its runs); at like load N was ahead (+2.4% at 1.65 / 1.67, +5.1% at 1.19 / 1.22): not claimed.
+
+**Lines replaced** (for the push guard): `exec/sizing.rs` `Models::est_dirty` (its doc and type) and
+`dropped`'s `estkeep::note(db)`; `exec/sizing/estkeep.rs` `touched`, `note`, `gone`'s call, and `take`'s
+flag test and its loop over every shard with `again` (2026-11-16, `1b9f54d64c`).
 
 ## Tables past the model: an update's page enters the pages record as the fill left it (agent 351)
 
@@ -32514,7 +32568,7 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
 ## A scan's keys are evaluated at its first read (B2, candidate 3a) (agent 360)
 
 BENCH "A scan's keys are evaluated at its first read" has the tables. Measured on origin `5ea65d8960` (3-SSI landed),
-replayed onto `4ac15dc251` unchanged (`git range-diff`: `=`), handed in as `cand/a360-27`. Agent 356's file
+replayed onto `c99bf8a052` unchanged (`git range-diff`: `=`), handed in as `cand/a360-27`. Agent 356's file
 (`exec/scan.rs`).
 
 **What was wrong.** PostgreSQL 18.6 evaluates a scan's run-time keys and TID list at its first fetch: ExecIndexScan's

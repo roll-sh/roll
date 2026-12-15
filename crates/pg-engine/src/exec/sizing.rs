@@ -113,8 +113,10 @@ pub struct Models {
     /// untracked: `is_estimated` answers most tables without a shard lock, so a scan of a
     /// table doesn't wait behind writers of its shard to learn it is modelled.
     untracked_maybe: [std::sync::atomic::AtomicU64; 16],
-    /// An estimate changed since the last commit took them (`estkeep`).
-    est_dirty: std::sync::atomic::AtomicBool,
+    /// A bit per shard where an estimate changed since the last commit took them
+    /// (`estkeep`): a commit locks those shards alone, never one another session's statement
+    /// may be reading (a heap-order scan ranking its rows holds its table's).
+    est_dirty: std::sync::atomic::AtomicU64,
     /// A bit per group of table oids, set (for good) once one of them, too big to model, may
     /// keep a row's lock (`estlocks`): writes past the model look no further for the others.
     locks_maybe: [std::sync::atomic::AtomicU64; 16],
@@ -819,7 +821,7 @@ pub fn measured_live(t: u32, live: u32, db: &Database) -> Option<u32> {
     e.reusable = (e.pages - live) as usize * (heapsim::BLCKSZ - heapsim::PAGE_HEADER);
     // (Its new pages are in the free space map now.)
     e.skip_fsm = false;
-    estkeep::touched(db, e);
+    estkeep::touched(db, t, e);
     Some(e.pages)
 }
 
@@ -903,7 +905,7 @@ fn place_past(db: &Database, table: u32, txn: u64, past: &mut Past) {
             let tid = e.add_in(len as usize, past.fillfactor, Some((&mut *bulk, (table, txn))), Put::Row(Some(key)));
             e.placed(Some(key), tid, past.rowid);
         }
-        estkeep::touched(db, e);
+        estkeep::touched(db, table, e);
     }
     for (_, _, entries) in past.rows.drain(..) {
         for (ix, key, size, dup) in entries {
@@ -2555,7 +2557,7 @@ fn set_estimated(db: &Database, t: &Table, est: Option<EstHeap>) -> u32 {
 fn full_next(db: &Database, rf: &mut RelFiles, oid: u32) {
     rf.est_saved.entry(oid).or_default().full_next(true);
     if let Some(e) = rf.estimated.get_mut(&oid) {
-        estkeep::touched(db, e);
+        estkeep::touched(db, oid, e);
     }
 }
 
@@ -2719,7 +2721,7 @@ pub fn inserted_stored(t: &Table, len: usize, ctx: &ExecCtx) -> Option<bool> {
     };
     let tid = e.add_in(len, heap_fillfactor(t), Some((bulk, (t.oid, txn))), Put::Row(None));
     let r = e.placed(None, tid, t.has_rowid());
-    estkeep::touched(&ctx.sess.db, e);
+    estkeep::touched(&ctx.sess.db, t.oid, e);
     Some(r)
 }
 
@@ -2890,7 +2892,7 @@ pub fn inserted_stored_past(t: &Table, rows: &[(&[u8], usize)], ctx: &ExecCtx) -
             r.0 = key.to_vec();
         }
     }
-    estkeep::touched(&ctx.sess.db, e);
+    estkeep::touched(&ctx.sess.db, t.oid, e);
     true
 }
 
@@ -2902,7 +2904,7 @@ pub fn stored_run_key(t: &Table, key: &[u8], db: &Database) {
         && r.0.is_empty()
     {
         r.0 = key.to_vec();
-        estkeep::touched(db, e);
+        estkeep::touched(db, t.oid, e);
     }
 }
 
@@ -3062,7 +3064,7 @@ fn untracked_write(
         reused = tid.is_none() || e.in_place;
         // (A new row of a table keyed by row ids has a key past every other's.)
         e.placed(Some(key), tid, old.is_none() && t.has_rowid());
-        estkeep::touched(db, e);
+        estkeep::touched(db, t.oid, e);
     }
     let hot = reused && old.is_some() && entries.iter().all(|e| e.3);
     if !hot {
@@ -3202,7 +3204,7 @@ pub fn btree_estimated(table: u32, index: u32, est: btest::BtEst, db: &Database)
     if rf.untracked.contains(&table) {
         rf.est_btrees.insert(index, est);
         if let Some(e) = rf.estimated.get_mut(&table) {
-            estkeep::touched(db, e);
+            estkeep::touched(db, table, e);
         }
     }
 }
@@ -3244,7 +3246,7 @@ pub fn est_btrees_vacuumed(t: &Table, partial: &[u32], live: f64, db: &Database)
     if !out.is_empty()
         && let Some(e) = rf.estimated.get_mut(&t.oid)
     {
-        estkeep::touched(db, e);
+        estkeep::touched(db, t.oid, e);
     }
     out
 }
@@ -5722,7 +5724,7 @@ fn gin_cleaned(t: &Table, only: Option<u32>, ctx: &ExecCtx) -> Result<()> {
 pub fn dropped(oids: &[u32], db: &Database) {
     // (In every shard: an index or TOAST relation is in its table's, which the catalog may
     // no longer name.)
-    for shard in db.relfiles.all() {
+    for (i, shard) in db.relfiles.all().enumerate() {
         let mut rf = shard.write();
         for o in oids {
             if rf.estimated.contains_key(o) {
@@ -5731,7 +5733,7 @@ pub fn dropped(oids: &[u32], db: &Database) {
             forget_dropped(&mut rf, o);
         }
         if !rf.est_gone.is_empty() {
-            estkeep::note(db);
+            estkeep::note_shard(db, i);
         }
     }
     for o in oids {
@@ -7128,7 +7130,7 @@ pub fn estimated_order_found(t: &Table, order: EstOrder, writes: u64, db: &Datab
         && e.writes == writes
     {
         e.order = order;
-        estkeep::touched(db, e);
+        estkeep::touched(db, t.oid, e);
     }
 }
 
@@ -7676,7 +7678,7 @@ fn est_inserted(db: &Database, t: u32, entries: Vec<(u32, u128, usize, bool)>) {
         }
     }
     if let Some(e) = rf.estimated.get_mut(&t) {
-        estkeep::touched(db, e);
+        estkeep::touched(db, t, e);
     }
 }
 

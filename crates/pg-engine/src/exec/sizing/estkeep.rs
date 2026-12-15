@@ -273,15 +273,22 @@ fn rec_range(oid: u32) -> (Vec<u8>, Vec<u8>) {
     (start, end)
 }
 
-/// An estimate changed: the next commit makes it durable (`take`).
-pub(super) fn touched(db: &Database, e: &mut EstHeap) {
+/// Table `table`'s estimate changed: the next commit makes it durable (`take`).
+pub(super) fn touched(db: &Database, table: u32, e: &mut EstHeap) {
     e.dirty = true;
-    note(db);
+    note(db, table);
 }
 
-pub(super) fn note(db: &Database) {
-    if !db.relfiles.est_dirty.load(Ordering::Relaxed) {
-        db.relfiles.est_dirty.store(true, Ordering::Release);
+/// Something of table `table`'s estimate is for the next commit to take.
+pub(super) fn note(db: &Database, table: u32) {
+    note_shard(db, table as usize % SHARDS);
+}
+
+/// `note` of shard `i` (`Models::of`'s).
+pub(super) fn note_shard(db: &Database, i: usize) {
+    let b = 1u64 << i;
+    if db.relfiles.est_dirty.load(Ordering::Relaxed) & b == 0 {
+        db.relfiles.est_dirty.fetch_or(b, Ordering::Release);
     }
 }
 
@@ -289,7 +296,7 @@ pub(super) fn note(db: &Database) {
 /// next commit.
 pub(super) fn gone(db: &Database, rf: &mut RelFiles, oid: u32) {
     rf.est_gone.push(oid);
-    note(db);
+    note(db, oid);
 }
 
 /// The estimate in full, its btrees' (`ixs`) summaries with it.
@@ -574,8 +581,14 @@ fn btree_oids(t: &Table) -> Vec<u32> {
 /// time takes them, in commit order). `cat`: the catalog the commit publishes, if it changes
 /// it.
 pub fn take(db: &Database, cat: Option<&Catalog>, writes: &mut Vec<(Vec<u8>, Option<bytes::Bytes>)>) {
-    // (A load first: most commits find nothing, and write no line other sessions read.)
-    if !db.relfiles.est_dirty.load(Ordering::Acquire) || !db.relfiles.est_dirty.swap(false, Ordering::AcqRel) {
+    // (A load first: most commits find nothing, and write no line other sessions read. The
+    // shards whose bits it takes, alone: another's estimate changing now sets its bit for
+    // the next commit.)
+    if db.relfiles.est_dirty.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let dirty = db.relfiles.est_dirty.swap(0, Ordering::AcqRel);
+    if dirty == 0 {
         return;
     }
     let latest;
@@ -586,14 +599,15 @@ pub fn take(db: &Database, cat: Option<&Catalog>, writes: &mut Vec<(Vec<u8>, Opt
             &latest
         }
     };
-    let mut again = false;
-    for shard in db.relfiles.all() {
+    for (i, shard) in db.relfiles.all().enumerate() {
+        if dirty & (1 << i) == 0 {
+            continue;
+        }
         let mut rf = shard.write();
-        again |= take_shard(db, cat, &mut rf, writes, false);
-    }
-    // (A table whose relfilenode isn't committed yet: its estimate waits for that commit.)
-    if again {
-        note(db);
+        // (A table whose relfilenode isn't committed yet: its estimate waits for that commit.)
+        if take_shard(db, cat, &mut rf, writes, false) {
+            note_shard(db, i);
+        }
     }
 }
 
