@@ -1726,7 +1726,8 @@ async fn a_change_that_edits_the_seeds_inputs_runs_its_own_seed() {
     let seeds = e.apps.seeds.lock().clone();
     assert_eq!(seeds.len(), 2, "{seeds:?}");
     assert_eq!(seeds[1], format!("fake://{branch}"), "its seed ran on its own branch");
-    assert!(!e.pg.from.lock().contains_key(&branch), "not branched from the seeded base: {:?}", e.pg.from.lock());
+    let from = e.pg.from.lock().clone();
+    assert!(!from.contains_key(&branch), "not branched from the seeded base: {from:?}");
 }
 
 #[tokio::test]
@@ -1739,7 +1740,8 @@ async fn concurrent_first_previews_make_one_seeded_base() {
         e.code.open(change(id, n));
     }
     let rows = settle(&e, &["chg_b1", "chg_b2", "chg_b3"]).await;
-    assert_eq!(e.apps.seeds.lock().len(), 1, "one seed: {:?}", e.apps.seeds.lock());
+    let seeds = e.apps.seeds.lock().clone();
+    assert_eq!(seeds.len(), 1, "one seed: {seeds:?}");
     assert_eq!(e.engine.store.seed_bases(None).unwrap().len(), 1, "one base");
     let waited = rows.iter().filter(|r| e.engine.store.activity(&r.id).unwrap().iter().any(|a| a.message == "waiting for the seeded base another preview is making")).count();
     assert!(waited >= 1, "the others waited for it");

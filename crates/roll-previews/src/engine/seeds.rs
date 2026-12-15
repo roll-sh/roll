@@ -347,10 +347,10 @@ impl Engine {
                 left = true;
             }
         }
-        if !left {
-            if let Err(e) = self.store.drop_seed_base(&row.project_id, &row.name) {
-                warn!(base = %row.name, error = %e, "previews: forgetting a deleted seeded base");
-            }
+        if !left
+            && let Err(e) = self.store.drop_seed_base(&row.project_id, &row.name)
+        {
+            warn!(base = %row.name, error = %e, "previews: forgetting a deleted seeded base");
         }
     }
 

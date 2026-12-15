@@ -2990,26 +2990,22 @@ impl Store {
     /// Every seeded base (of `project`, or all), newest first.
     pub fn seed_bases(&self, project: Option<&str>) -> Result<Vec<SeedBaseRow>> {
         // A handful a project: read whole.
-        let rows: Vec<(String, String, String, String, String, String, String, i64, i64)> = self.db.read(|c| {
+        let rows: Vec<SeedBaseRow> = self.db.read(|c| {
             c.query("SELECT project_id, name, lineage, repo, inputs, branches, state, made_at, claim_until FROM seed_bases ORDER BY made_at DESC", params![], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+                Ok(SeedBaseRow {
+                    project_id: r.get(0)?,
+                    name: r.get(1)?,
+                    lineage: r.get(2)?,
+                    repo: r.get(3)?,
+                    inputs: r.get(4)?,
+                    branches: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+                    ready: r.get::<_, String>(6)? == "ready",
+                    made_at: r.get(7)?,
+                    claim_until: r.get(8)?,
+                })
             })
         })?;
-        Ok(rows
-            .into_iter()
-            .filter(|row| project.is_none_or(|p| p == row.0))
-            .map(|(project_id, name, lineage, repo, inputs, branches, state, made_at, claim_until)| SeedBaseRow {
-                project_id,
-                name,
-                lineage,
-                repo,
-                inputs,
-                branches: serde_json::from_str(&branches).unwrap_or_default(),
-                ready: state == "ready",
-                made_at,
-                claim_until,
-            })
-            .collect())
+        Ok(rows.into_iter().filter(|row| project.is_none_or(|p| p == row.project_id)).collect())
     }
 
     /// What the seeded base `name`'s branches hold now (the leader reads it).
