@@ -60,7 +60,9 @@ export function SearchResults({
                 </li>
               ) : (
               <li key={m.line}>
-                <Link href={`${blobHref(repo, rev, f.path)}#L${m.line}`} className="flex gap-3 px-4 transition hover:bg-panel-2/60">
+                {/* A match is a link to its line; the lines around it aren't (one stop a match). */}
+                {m.hit ? (
+                  <Link href={`${blobHref(repo, rev, f.path)}#L${m.line}`} className="flex gap-3 px-4 transition hover:bg-panel-2/60">
                   <span className={`w-10 shrink-0 text-right tabular-nums select-none ${m.hit ? "text-muted" : "text-subtle"}`}>{m.line}</span>
                   <span className={`min-w-0 truncate whitespace-pre ${m.hit ? "text-muted" : "text-subtle"}`}>
                     {(m.hit ? splitHighlights(m.text, highlightRanges(m.text, query.q, query)) : [{ text: m.text, hit: false }]).map((s, i) =>
@@ -74,6 +76,22 @@ export function SearchResults({
                     )}
                   </span>
                 </Link>
+                ) : (
+                  <div className="flex gap-3 px-4">
+                  <span className={`w-10 shrink-0 text-right tabular-nums select-none ${m.hit ? "text-muted" : "text-subtle"}`}>{m.line}</span>
+                  <span className={`min-w-0 truncate whitespace-pre ${m.hit ? "text-muted" : "text-subtle"}`}>
+                    {(m.hit ? splitHighlights(m.text, highlightRanges(m.text, query.q, query)) : [{ text: m.text, hit: false }]).map((s, i) =>
+                      s.hit ? (
+                        <mark key={i} className="rounded-sm bg-accent/20 text-fg">
+                          {s.text}
+                        </mark>
+                      ) : (
+                        <span key={i}>{s.text}</span>
+                      ),
+                    )}
+                  </span>
+                </div>
+                )}
               </li>
               ),
             )}

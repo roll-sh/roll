@@ -16,7 +16,7 @@ import { SettingRow, type Setting } from "./settings-ui";
 import { cn, Popover, PopoverPopup, PopoverTrigger } from "./ui";
 import { useAgents } from "./use-agents";
 import { useEscapeLayer } from "./escape-layers";
-import { Connecting } from "@/components/ui";
+import { Connecting } from "@/components/loading";
 
 const trigger = "flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-subtle hover:bg-fg/[0.06] hover:text-fg disabled:opacity-50";
 

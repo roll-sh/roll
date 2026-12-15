@@ -10,9 +10,11 @@
 //! itself before it ends and after a 401 (`Relogin`). What a preview's or sandbox's identity may
 //! read is roll's to decide: the agent asks for nothing more.
 //!
-//! With `--write FILE` (opt-in) it writes its own folder to a file, dotenv or JSON, for an app
-//! that reads only a file (as Vault Agent's templates are mostly used), and writes it again when
-//! the folder's digest moves; a Kubernetes injector's sidecar puts it in a memory volume.
+//! With `--write FILE` (opt-in) it writes its own folder to a file, dotenv, JSON or rendered from
+//! `--template` (`agent_template`), for an app that reads only a file (as Vault Agent's templates
+//! are used), and writes it again when the folder's digest moves; a Kubernetes injector's sidecar
+//! puts it in a memory volume. The files it writes are 0600, or with `--file-group` readable by a
+//! group (0640), for a pod whose containers run as different users and share its `fsGroup`.
 //!
 //! With `--fallback FILE` (opt-in) it also keeps each folder's last good read in `FILE`, encrypted
 //! as `roll run --fallback` keeps its (`crate::fallback`), and answers from it when roll can't be
@@ -83,6 +85,24 @@ pub struct LocalAgent {
     /// else dotenv.
     #[arg(long, value_enum, requires = "write")]
     write_format: Option<super::mount::Format>,
+    /// Render `--write`'s file from this template instead of as dotenv or JSON: read once at start
+    /// (64 KiB at most), its tags `{{ .KEY }}` or `{{ .KEY | json }}` (filters json, yaml, shell,
+    /// dotenv, base64), each naming a key of the agent's own folder. A key the folder hasn't got is
+    /// an error at start and at every render, never rendered empty. Nothing in a template reads a
+    /// file or the environment, or runs anything.
+    #[arg(long, value_name = "FILE", requires = "write", conflicts_with = "write_format")]
+    template: Option<std::path::PathBuf>,
+    /// Unix: the group (a number) the files the agent writes belong to, the token file it makes
+    /// and `--write`'s, and which may read them (`--file-mode`, 0640 with a group): for apps that
+    /// run as other users with this group, as the containers of a Kubernetes pod with an `fsGroup`.
+    /// Anything running with the group can then read the token, so ask the agent for values. The
+    /// agent's user must be in the group. Without it: 0600, the agent's user only.
+    #[arg(long, value_name = "GID", conflicts_with = "install_service")]
+    file_group: Option<u32>,
+    /// Unix: those files' mode, 0600 (the default), 0640 (the default with `--file-group`), 0400 or
+    /// 0440: never writable by another, never readable by everyone.
+    #[arg(long, value_name = "MODE", conflicts_with = "install_service")]
+    file_mode: Option<String>,
     /// Ask the agent running on `--port` whether it's ready (its `/health`) and exit 0 when it
     /// answers 200 (ok, or degraded: answering while roll is unreachable, said on stderr), else 1:
     /// an exec probe, such as a Kubernetes sidecar's startup probe (the
@@ -193,7 +213,10 @@ type Manager<'a> = Option<&'a super::service::Scm>;
 type Manager<'a> = Option<&'a std::convert::Infallible>;
 
 async fn serve(api: &Api, args: &super::AtArgs, a: LocalAgent, scm: Manager<'_>) -> anyhow::Result<()> {
-    let token = request_token(a.token_file.as_deref())?;
+    let access = Access::from(a.file_group, a.file_mode.as_deref())?;
+    // Read once, before anything else: a template that doesn't parse stops the agent at start.
+    let template = a.template.as_deref().map(super::agent_template::Template::read).transpose()?;
+    let token = request_token(a.token_file.as_deref(), access)?;
     let ttl = Duration::from_millis(crate::fallback::duration_ms(&a.ttl).context("--ttl")?.max(0) as u64);
     let (at, project) = match &a.fallback {
         None => locate(api, args).await?,
@@ -255,10 +278,16 @@ async fn serve(api: &Api, args: &super::AtArgs, a: LocalAgent, scm: Manager<'_>)
             if !served.contains(&f) {
                 served.push(f.clone());
             }
-            let format = a.write_format.unwrap_or(if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) { super::mount::Format::Json } else { super::mount::Format::Dotenv });
+            let render = match template {
+                Some(t) => Render::Template(t),
+                None => Render::Format(a.write_format.unwrap_or(if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) { super::mount::Format::Json } else { super::mount::Format::Dotenv })),
+            };
             let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let mut w = Writer { store: store.clone(), folder: f, file, format, written: written.clone(), last: None, told: Default::default() };
-            w.pass().await;
+            let mut w = Writer { store: store.clone(), folder: f, file, render, access, written: written.clone(), last: None, told: Default::default() };
+            // A template naming a key the folder hasn't got stops the agent at start.
+            if let Err(why) = w.pass().await {
+                anyhow::bail!("--template {}: {why}", a.template.as_deref().map(|t| t.display().to_string()).unwrap_or_default());
+            }
             tokio::spawn(async move { w.run().await });
             Some(written)
         }
@@ -296,8 +325,9 @@ fn defaults(at: &At) -> (Option<String>, String) {
 }
 
 /// What requests must send: `ROLL_AGENT_TOKEN`, else the token file's, made with 32 random bytes
-/// (0600) when it doesn't exist yet. Only the file's path is ever printed.
-fn request_token(file: Option<&std::path::Path>) -> anyhow::Result<String> {
+/// (0600, or as `--file-group` and `--file-mode` say) when it doesn't exist yet. Only the file's
+/// path is ever printed.
+fn request_token(file: Option<&std::path::Path>, access: Access) -> anyhow::Result<String> {
     if let Some(t) = std::env::var("ROLL_AGENT_TOKEN").ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
         return Ok(t);
     }
@@ -318,12 +348,77 @@ fn request_token(file: Option<&std::path::Path>) -> anyhow::Result<String> {
             if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
                 std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
             }
-            super::write_private(&file, &format!("{t}\n"))?;
-            let only = if cfg!(windows) { "this user and the Administrators only" } else { "0600" };
-            eprintln!("roll secrets agent: made {} ({only}); requests send its contents in X-Roll-Token", file.display());
+            access.create(&file, &format!("{t}\n"))?;
+            eprintln!("roll secrets agent: made {} ({access}); requests send its contents in X-Roll-Token", file.display());
             Ok(t)
         }
         Err(e) => Err(e).with_context(|| format!("reading {}", file.display())),
+    }
+}
+
+/// Who may read the files the agent writes (the token file it makes, `--write`'s): its user, and
+/// on Unix, with `--file-group`, that group.
+#[derive(Clone, Copy)]
+struct Access {
+    group: Option<u32>,
+    mode: u32,
+}
+
+impl Access {
+    fn from(group: Option<u32>, mode: Option<&str>) -> anyhow::Result<Access> {
+        #[cfg(not(unix))]
+        anyhow::ensure!(group.is_none() && mode.is_none(), "--file-group and --file-mode set a Unix file's group and mode: on Windows the agent's files are this user's and the Administrators' only (as a service, --token-reader names who else may read the token)");
+        anyhow::ensure!(group != Some(0), "--file-group 0 is root's group: name the group the app's users share");
+        let mode = match mode {
+            None if group.is_some() => 0o640,
+            None => 0o600,
+            Some(m) => {
+                let n = u32::from_str_radix(m.strip_prefix("0o").unwrap_or(m), 8).ok().filter(|n| *n <= 0o7777);
+                let ok = n.filter(|n| n & !0o640 == 0 && n & 0o400 != 0);
+                let n = ok.with_context(|| format!("--file-mode {m}: 0600, 0640, 0400 or 0440 (readable by the agent's user, never written by another or read by everyone)"))?;
+                anyhow::ensure!(n & 0o040 == 0 || group.is_some(), "--file-mode {m} lets a group read: name it with --file-group");
+                n
+            }
+        };
+        Ok(Access { group, mode })
+    }
+
+    /// `f`'s group and mode, as asked (Unix; on Windows `f` is already this user's only).
+    #[cfg(unix)]
+    fn apply(self, f: &std::fs::File, path: &std::path::Path) -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(g) = self.group {
+            std::os::unix::fs::fchown(f, None, Some(g)).with_context(|| format!("giving {} to group {g} (--file-group: the agent's user must be in it)", path.display()))?;
+        }
+        f.set_permissions(std::fs::Permissions::from_mode(self.mode)).with_context(|| format!("setting {}'s mode", path.display()))
+    }
+
+    /// Makes `path` (it mustn't exist) holding `text`, private before anything is written to it.
+    fn create(self, path: &std::path::Path, text: &str) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).with_context(|| format!("creating {} (it mustn't exist yet)", path.display()))?;
+            self.apply(&f, path)?;
+            f.write_all(text.as_bytes())?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        super::write_private(path, text)
+    }
+}
+
+impl std::fmt::Display for Access {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if cfg!(windows) {
+            return f.write_str("this user and the Administrators only");
+        }
+        write!(f, "{:04o}", self.mode)?;
+        match self.group {
+            Some(g) => write!(f, ", group {g}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -835,7 +930,8 @@ struct Writer {
     store: Arc<Store>,
     folder: Folder,
     file: std::path::PathBuf,
-    format: super::mount::Format,
+    render: Render,
+    access: Access,
     written: Arc<std::sync::atomic::AtomicBool>,
     /// What the file holds now (the agent holds the values in memory anyway).
     last: Option<zeroize::Zeroizing<String>>,
@@ -843,18 +939,28 @@ struct Writer {
     told: std::sync::atomic::AtomicBool,
 }
 
+/// What `--write`'s file holds: the folder as dotenv or JSON, or a `--template` rendered.
+enum Render {
+    Format(super::mount::Format),
+    Template(super::agent_template::Template),
+}
+
 impl Writer {
     /// Reads the folder (from memory while it's fresh) and writes the file when it differs from
-    /// what's there; removes the file when roll refuses the folder.
-    async fn pass(&mut self) {
+    /// what's there; removes the file when roll refuses the folder. A template naming a key the
+    /// folder hasn't got is the error (which keys), and the file keeps what it had.
+    async fn pass(&mut self) -> Result<(), String> {
         let (f, file) = (&self.folder, self.file.display());
         match tokio::time::timeout(READ_TIMEOUT, self.store.read(f)).await {
             Ok(Ok(r)) if r.problems.is_empty() => {
-                let text = zeroize::Zeroizing::new(super::mount::render(&r.values, self.format, &[], &self.told));
+                let text = zeroize::Zeroizing::new(match &self.render {
+                    Render::Format(format) => super::mount::render(&r.values, *format, &[], &self.told),
+                    Render::Template(t) => t.render(&r.values, &r.withheld)?,
+                });
                 if self.last.as_ref().is_some_and(|l| **l == *text) {
-                    return;
+                    return Ok(());
                 }
-                match write_atomic(&self.file, &text) {
+                match write_atomic(&self.file, &text, self.access) {
                     Ok(()) => {
                         eprintln!("roll secrets agent: wrote {file} ({f}, {} keys)", r.values.len());
                         self.last = Some(text);
@@ -876,6 +982,7 @@ impl Writer {
             Ok(Err(e)) => eprintln!("roll secrets agent: --write {file}: {e:#}; the file keeps what it had"),
             Err(_) => eprintln!("roll secrets agent: --write {file}: no answer from roll in {} s; the file keeps what it had", READ_TIMEOUT.as_secs()),
         }
+        Ok(())
     }
 
     /// A pass each time a kept folder changes, and every 30 s (a folder roll stopped confirming is
@@ -887,21 +994,22 @@ impl Writer {
                 _ = changes.changed() => {}
                 _ = tokio::time::sleep(Duration::from_secs(30)) => {}
             }
-            self.pass().await;
+            if let Err(why) = self.pass().await {
+                eprintln!("roll secrets agent: --template: {why}; {} keeps what it had", self.file.display());
+            }
         }
     }
 }
 
-/// `text` in `file`: a new file beside it, 0600 (owner-only on Windows), renamed over the old one,
-/// so a reader sees the old file or the new one, never part of one.
-fn write_atomic(file: &std::path::Path, text: &str) -> anyhow::Result<()> {
+/// `text` in `file`: a new file beside it, 0600 or as `access` says (owner-only on Windows), renamed
+/// over the old one, so a reader sees the old file or the new one, never part of one.
+fn write_atomic(file: &std::path::Path, text: &str, access: Access) -> anyhow::Result<()> {
     let dir = file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     let mut tmp = tempfile::NamedTempFile::new_in(dir).with_context(|| format!("writing next to {}", file.display()))?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
+    access.apply(tmp.as_file(), file)?;
+    #[cfg(not(unix))]
+    let _ = access;
     #[cfg(windows)]
     crate::sys::acl::private(tmp.as_file()).with_context(|| format!("making {} private", tmp.path().display()))?;
     std::io::Write::write_all(&mut tmp, text.as_bytes())?;

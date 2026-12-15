@@ -4,6 +4,36 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-15 08:00 CET.** Every finding of the eighty-second review is fixed on main, the read-then-write-back race in key rotation is closed for every product, and multi-region phases 1 and 2 are built (off unless `ROLL_REGION` is set). Since #2707:
+- #2709 and #2713, the 82nd's fixes:
+  - **High:** step-up now asks for a recent sign-in when someone makes, edits or forces anything that later reveals at their rights (syncs, `bind_ref`, placeholders, exports, gateways; `Caller::need_registration`).
+  - **EST:** each certificate renews once and the renewal revokes it (superseded); reenrolls are rate-limited; revoked certificates no longer count toward `CSR_MAX`.
+  - **Fallback files** keep each dynamic credential's lease end and stop serving it after.
+  - **Release workflows** check out the tag itself and verify its commit; `latest` moves only for the latest release; actions and base images are pinned.
+  - **The injector's RBAC** is fenced by a ValidatingAdmissionPolicy (Kubernetes 1.30+).
+- #2700: the agent's `/health` is `degraded`, not down, while it answers from its fallback during an outage.
+- #2712, #2735: key rotation could lose a value a request read before the sweep and wrote back after.
+  - Every product's `"all"` now needs a clean confirming pass.
+  - `Resealer::fresh` reseals bytes kept past a request.
+  - roll code's webhook and review-app updates write only what the patch set.
+  - roll search (#2693) and roll previews (#2714) fixed their own paths.
+- #2743, #2787: multi-region phases 1 and 2.
+  - A read region serves metadata and, within 5 s of the home, values from a read-only replica; everything else is forwarded and re-authenticated at the home.
+  - Every read there is audited through a MACed spool before it's answered, and merged onto each project's one chain (v3, naming the region).
+  - A revoked token stops reading values in a read region about 7 s after the revocation.
+- #2764: EST same-key renewal. The CSR's signature proves the old key; it is the default for new bindings.
+- #2778: the injector serves pods whose containers run as different users through a shared group (`--file-group`, 0640), and the agent renders `--write` templates (`{{ .KEY | json }}`, the agent's own folder only).
+
+In flight: the eighty-third review (cold, read only: #2713 to #2787), and key rotation waiting for read regions' audit spools to drain before `"all"` (until then the docs say to check each region's last merge).
+
+Ranked next:
+1. The eighty-third review's findings.
+2. Rotation's `"all"` waits for spools to drain (in flight).
+3. Multi-region phase 3, the deny ledger, and a second region on roll.sh: **the operator's answers to multi-region.md §7 come first** (they decide what runs, and pays, on AWS).
+4. CLI step-up (S): confirm it's you from the terminal, not only the dashboard.
+5. SBOMs for the release images (S); pin release-cli.yml's own actions and drop rust-cache on tag builds (S).
+6. SCEP and CMP beside EST, for Intune and Jamf fleets (L).
+
 **State, 2026-12-14 04:30 CET.** Everything the 81st review ranked has landed, and key rotation is closed out: every product reseals after a deployment-key rotation (#2681). The eighty-second review is done (#2667 to #2704, read together), and its fixes are in flight. Since #2669:
 - #2673, step-up: a protected environment can ask a person's session for a recent sign-in (sudo mode's two hours) before its riskiest calls. `roll_auth::SignedIn` gained `fresh_until` (every thread told). Tokens aren't asked when used; they're checked when they're made or widened.
 - #2681: "Key rotation" closed out. roll-access (#2678), roll previews (#2590) and the edge's ACME account key (#2576) reseal too, so the previous key goes once every product says "all".

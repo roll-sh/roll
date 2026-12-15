@@ -2,6 +2,7 @@
 //! environment variables, and a command run with them in its environment, without files.
 
 mod leases;
+mod agent_template;
 mod local_agent;
 mod mount;
 mod vm_login;

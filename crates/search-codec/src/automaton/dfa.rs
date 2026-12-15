@@ -496,6 +496,11 @@ impl Dfa {
         self.accept.len()
     }
 
+    /// The heap its tables hold, in bytes: what a cache of automata charges for one.
+    pub fn heap_bytes(&self) -> usize {
+        self.trans.len() * std::mem::size_of::<u32>() + self.accept.len() + self.always.len()
+    }
+
     /// Whether the automaton accepts no input at all.
     pub fn is_empty_language(&self) -> bool {
         self.start == DEAD

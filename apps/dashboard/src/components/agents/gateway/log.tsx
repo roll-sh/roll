@@ -12,7 +12,7 @@ import type { LogBody, LogEntry } from "@/lib/agents-api";
 import { compact, isFailover, mergeLog, usd, type GatewayCommands } from "@/lib/agents-gateway";
 import { cn, Switch } from "../ui";
 import { message, Problem, textBtn, usePoll, useVisible } from "./shared";
-import { Connecting } from "../../ui";
+import { Connecting } from "../../loading";
 
 /** How often the tail asks for what's new. */
 export const TAIL_MS = 2000;

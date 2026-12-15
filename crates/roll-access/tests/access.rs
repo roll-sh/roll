@@ -6433,3 +6433,28 @@ async fn a_rotated_key_reseals_what_access_keeps_under_the_new_key() {
     let (_, mine) = d.as_user("usr_ada", Method::GET, "/v1/access/checkup", None).await;
     assert!(mine.get("reseal").is_none(), "{mine}");
 }
+
+/// A read region's gate rows (docs/secrets/multi-region.md, 4.4): spooled there, merged at the home
+/// onto the one chain in order; a batch missing between two is reported (a `spool_gap` row, and
+/// `audit_spool_breaks`) and the chain still verifies.
+#[test]
+fn a_read_regions_spooled_rows_merge_onto_the_chain_and_a_missing_batch_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = roll_access::store::Store::with_audit_key(test_db(dir.path().join("access.db"), "access"), roll_access::audit_chain::AuditKey::new(CHAIN_KEY)).unwrap();
+    let spool: std::sync::Arc<dyn roll_region::spool::Store> = std::sync::Arc::new(roll_region::spool::Dir::new(dir.path().join("spool")).unwrap());
+    let keys = roll_region::spool::SpoolKeys::derive(&roll_keyring::DeploymentKeys::new(CHAIN_KEY.to_string().into(), None, None).unwrap());
+    let node = roll_region::spool::Writer::start(spool.clone(), keys.clone(), roll_access::spool::SPOOL_PRODUCT, "us-west-2", "n1").unwrap();
+    let now = code_sql::now_ms();
+    for n in 0..3 {
+        node.submit_wait(serde_json::json!({ "kind": "audit", "event": audit_row(n, now + n) }), std::time::Duration::from_secs(10)).unwrap();
+    }
+    let second = spool.list("access/spool/us-west-2/").unwrap().into_iter().find(|k| k.ends_with("00000000000000000002")).unwrap();
+    spool.delete(&second).unwrap();
+    let reader = roll_region::spool::Reader { store: spool, keys, product: roll_access::spool::SPOOL_PRODUCT.into(), region: "us-west-2".into() };
+    let m = store.merge_spool(&reader).unwrap();
+    assert_eq!((m.batches, m.rows, m.breaks.len()), (2, 2, 1));
+    assert_eq!(store.merge_spool(&reader).unwrap().rows, 0, "nothing twice");
+    assert_eq!(store.spool_breaks().unwrap().len(), 1);
+    let v = store.verify_audit_chain().unwrap();
+    assert!(v.ok && v.rows == 3, "two merged rows and the gap's: {v:?}");
+}

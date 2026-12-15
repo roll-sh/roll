@@ -7,7 +7,7 @@ use reqwest::Method;
 use roll_previews::Kind;
 use roll_previews::Mode;
 use roll_previews::ports::{Branched, Brancher, PutBack, Usage};
-use roll_previews::MASK_BASE_PREFIX;
+use roll_previews::{MASK_BASE_PREFIX, SEED_BASE_PREFIX};
 use serde_json::{Value, json};
 
 // ── Postgres: a branch of the project's main ──
@@ -352,9 +352,10 @@ impl Brancher for Postgres {
         let branches = p["branches"].as_array().cloned().unwrap_or_default();
         let b = branches.iter().find(|b| b["id"] == branch).ok_or_else(|| anyhow::anyhow!("no Postgres branch {branch}"))?;
         let mut from = branches.iter().find(|x| x["id"] == b["parent_id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {branch} has no parent"))?;
-        // A branch of a masked base is compared with the parent the base was made from, as it is now.
-        while from["name"].as_str().is_some_and(|n| n.starts_with(MASK_BASE_PREFIX)) {
-            from = branches.iter().find(|x| x["id"] == from["parent_id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {branch}'s masked base has no parent"))?;
+        // A branch of a masked or seeded base (a seeded one made on a masked one) is compared with
+        // the parent the bases were made from, as it is now.
+        while from["name"].as_str().is_some_and(|n| n.starts_with(MASK_BASE_PREFIX) || n.starts_with(SEED_BASE_PREFIX)) {
+            from = branches.iter().find(|x| x["id"] == from["parent_id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {branch}'s base has no parent"))?;
         }
         let own = b["app_connection_uri"].is_string();
         Ok(Some((pg_schema_lines(self, s(&from["endpoint"]["id"]), false).await?, pg_schema_lines(self, s(&b["endpoint"]["id"]), own).await?)))
