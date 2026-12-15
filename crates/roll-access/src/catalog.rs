@@ -2757,6 +2757,9 @@ static ROWS: &[Row] = &[
     // A look at a preview's data branch (its tables, a table's first rows): copies of
     // production's (masked or not): reveal.
     row("GET", "/v1/previews/{id}/data/{resource}", "previews", REVEAL, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
+    // SQL on that branch as its own role, writes and all: no more than `…/connect` (reveal) hands
+    // over already, the same role's connection string; a write-only grant never reads the copies.
+    row("POST", "/v1/previews/{id}/data/{resource}/query", "previews", REVEAL, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
     row("PUT", "/v1/previews/{id}/files", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
     // The mail a preview's services sent, caught and never delivered (previews-next): it can hold
     // copies of production's people, so reveal, as the preview's env is.

@@ -765,6 +765,16 @@ async fn rolls_own_superuser_sql_runs_nothing_of_the_owners() {
     let read = h.control.query(&dev_ep.id, "SELECT x FROM public.v", SqlAs::App).await.unwrap();
     assert_eq!(read[0].rows, [[Some("1".to_string())]]);
     assert!(!is_super(&look, &dev.id).await, "SQL as the app role made it a superuser");
+    // Within a bound (roll previews' SQL on a preview's branch): rows past it are let go while
+    // its statements finish (the insert before them stays), and SQL past its time is cancelled,
+    // whatever `statement_timeout` it sets itself.
+    let bound = pg_control::control::Bound { rows: 3, bytes: 1 << 20, ms: 2_000 };
+    let out = h.control.query_bounded(&dev_ep.id, "INSERT INTO public.t VALUES (12, 'y'); SELECT g FROM pg_catalog.generate_series(1, 100000) g", SqlAs::App, "roll-test", bound).await.unwrap();
+    assert!(out.cut && out.results[1].rows.len() == 3, "{:?}", out.results.iter().map(|r| r.rows.len()).collect::<Vec<_>>());
+    assert_eq!(count(&look, "SELECT count(*) FROM public.t WHERE id = 12").await, 1, "a cut answer undid its write");
+    let started = Instant::now();
+    let late = h.control.query_bounded(&dev_ep.id, "SET statement_timeout = 0; SELECT pg_catalog.pg_sleep(60)", SqlAs::App, "roll-test", bound).await.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(late.contains("ran past 2000 ms") && started.elapsed() < Duration::from_secs(20), "{late} after {:?}", started.elapsed());
     let none = h.control.query(&db.ep.id, "SELECT 1", SqlAs::App).await.err().map(|e| e.to_string()).unwrap_or_default();
     assert!(none.contains("no role of its own"), "a branch without a role: {none}");
     h.control.ensure_app_role(&db.project.id, &dev.id).await.unwrap();

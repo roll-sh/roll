@@ -460,6 +460,10 @@ struct QueryBody {
     /// Only for a caller whose SQL may run as the superuser; not with `read_only`.
     #[serde(default)]
     app_role: bool,
+    /// At most `rows` rows and `bytes` bytes of cells kept of the answer (`cut` says some were
+    /// left out), and cancelled past `ms`: roll previews' SQL on a preview's branch.
+    #[serde(default)]
+    bound: Option<crate::control::Bound>,
 }
 
 async fn query(
@@ -500,7 +504,10 @@ async fn query(
         Some(g) => format!("roll {}", g.id),
         None => "roll-console".into(),
     };
-    let out = c.query_tagged(&id, &body.sql, as_, &app).await?;
+    let out = match body.bound {
+        Some(b) => c.query_bounded(&id, &body.sql, as_, &app, b).await?,
+        None => c.query_tagged(&id, &body.sql, as_, &app).await?,
+    };
     let mut answer = json!({ "results": out.results, "took_ms": started.elapsed().as_millis() as u64 });
     // What roll did to the database before the SQL ran (a trigger it disabled): rare, so
     // the field is only there when there's something to say.
@@ -510,6 +517,9 @@ async fn query(
     // Where the superuser isn't the tenants': the role it ran as (the branch's own).
     if let Some(role) = out.ran_as {
         answer["ran_as"] = json!(role);
+    }
+    if out.cut {
+        answer["cut"] = json!(true);
     }
     Ok(Json(answer))
 }

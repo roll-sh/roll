@@ -58,6 +58,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/previews/{id}/restore-points/{point}/restore", post(restore_point))
         .route("/v1/previews/{id}/rehearse", post(rehearse))
         .route("/v1/previews/{id}/data/{resource}", get(browse_data))
+        .route("/v1/previews/{id}/data/{resource}/query", post(query_data))
         // roll's word for a preview's own service: the address is its credential (rolld's gate
         // lets it through, as the trace intake).
         .route("/v1/previews/{id}/oidc/{token}", get(oidc_token))
@@ -1864,6 +1865,26 @@ async fn browse_data(AxState(e): S, Path((id, resource)): Path<(String, String)>
     let key = matches!(browse, crate::Browse::Tables { .. }).then_some("tables");
     mark_outside(&e, &id, &mut v, key);
     Ok(Json(v))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueryBody {
+    sql: String,
+}
+
+/// SQL on one of the preview's data branches, as its own role. Neither the SQL nor what it
+/// answered is logged or kept: its activity says who ran SQL on which branch.
+async fn query_data(AxState(e): S, Path((id, resource)): Path<(String, String)>, ext: axum::http::Extensions, b: Bytes) -> crate::Result<Json<crate::BranchQuery>> {
+    check_id(&id)?;
+    let q: QueryBody = body(&b)?;
+    let who = crate::ports::Asker::of(&ext);
+    let by = match (who.user, who.grant) {
+        (Some(u), _) => u.handle.clone(),
+        (None, Some(g)) => format!("token {}", g.id),
+        (None, None) => "the operator".into(),
+    };
+    Ok(Json(e.query_branch(&id, &resource, &q.sql, &by).await?))
 }
 
 #[derive(serde::Deserialize)]
