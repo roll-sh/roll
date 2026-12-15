@@ -887,11 +887,14 @@ impl Secrets {
 /// appended to their projects' chains with the cursor's move, in one transaction.
 struct SpoolSink<'a>(&'a Secrets);
 
+/// Keys a read region read: (secret id, its project's path) pairs, by whom, and when.
+type Read = (Vec<(String, String)>, String, i64);
+
 /// What a merged batch holds, by kind: audit rows by project (in order), and reads to note.
 #[derive(Default)]
 struct Spooled {
     audit: std::collections::BTreeMap<String, Vec<AuditEntry>>,
-    reads: Vec<(Vec<(String, String)>, String, i64)>,
+    reads: Vec<Read>,
 }
 
 fn spooled(region: &str, rows: &[serde_json::Value]) -> Spooled {

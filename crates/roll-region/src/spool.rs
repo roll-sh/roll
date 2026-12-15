@@ -630,10 +630,12 @@ impl Reader {
         let mut out: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         for k in self.store.list(&prefix)? {
             let Some((node, n)) = k.strip_prefix(&prefix).and_then(|r| r.split_once('/')) else { continue };
-            if name_ok(node) && n.len() == 20 && n.bytes().all(|b| b.is_ascii_digit()) {
-                if let Ok(n) = n.parse::<u64>() {
-                    out.entry(node.to_string()).or_default().push(n);
-                }
+            if name_ok(node)
+                && n.len() == 20
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(n) = n.parse::<u64>()
+            {
+                out.entry(node.to_string()).or_default().push(n);
             }
         }
         for v in out.values_mut() {
