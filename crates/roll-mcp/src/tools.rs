@@ -2206,6 +2206,7 @@ static TOOLS: &[Tool] = &[
     t("previews_restore", "Put a preview's data back", "Put a restore point's data back in the preview, replacing what's there now: the services sleep meanwhile, the seed doesn't run again, and each branch keeps its endpoint. It can take minutes: follow it with previews_wait, not a fixed wait.", "previews", "POST", "/v1/previews/{id}/restore-points/{point}/restore", &[req("id", "Preview id"), req("point", "Restore point id (rp_…, from previews_list_saved_data)")]),
     t("previews_delete_saved_data", "Delete a restore point", "Delete one of a preview's restore points (its saved data goes).", "previews", "DELETE", "/v1/previews/{id}/restore-points/{point}", &[req("id", "Preview id"), req("point", "Restore point id")]),
     t("previews_tables", "A preview's tables", "What a preview's data branch holds, read as the branch's own role, read-only: its tables with row counts (at most 200), or with table, that table's columns and first 50 rows (cells cut at 200 characters; more says there are others). For checking what a change's migration or seed did. resource is kind:parent as previews_get lists its branches (Postgres for now; a branch not ready or masked yet answers 409). It shows copies of production's data, masked: reveal.", "previews", "GET", "/v1/previews/{id}/data/{resource}", &[req("id", "Preview id"), req("resource", "The branched resource, kind:parent (postgres:prj_…)"), q("table", Ty::Str, "A table: its first rows (schema.table or table)")]),
+    t("previews_branch_query", "Query a preview's database branch", "Run SQL on one of a preview's Postgres branches, signed in as the branch's own role (what its code runs as, never a superuser): its masked copy, so writes are fine (they touch only the preview's copy). Answers each statement's columns, rows (cells as text) and rows affected; 500 rows and 1 MiB at most (cut says rows were left out), cancelled after 15 s. Names resolve as the app's do (\"$user\", public). resource is kind:parent as previews_get lists its branches (a branch not ready or masked yet answers 409; another kind 409). A fork's preview takes none (403). The preview's activity says who ran SQL, never the SQL. It reads masked copies of production's data: reveal.", "previews", "POST", "/v1/previews/{id}/data/{resource}/query", &[req("id", "Preview id"), req("resource", "The branched resource, kind:parent (postgres:prj_…)"), breq("sql", Ty::Str, "SQL to run (one or more statements; 64 KiB at most)")]),
     t(
         "previews_share",
         "Share a preview",
@@ -2370,7 +2371,7 @@ pub const CODE_TRANSCRIPTS: &[&str] = &["code_bot_session", "code_bot_chat", "co
 /// (`RETURNING`, a `SELECT` through the tool that also writes) and a Redis command's values.
 /// Read-only connections don't list them, so they aren't in [`DATA`]; their answers are customer
 /// data all the same ([`answers_data`]).
-pub const WRITES_DATA: &[&str] = &["nosql_cql", "postgres_execute", "redis_command"];
+pub const WRITES_DATA: &[&str] = &["nosql_cql", "postgres_execute", "previews_branch_query", "redis_command"];
 
 /// roll apps' tools whose answer is roll's own figures and records about a service but carries text
 /// that visitors, the app or a repo's authors wrote: route paths (vitals, route stats), span, metric
@@ -3384,6 +3385,7 @@ mod tests {
             ("previews_list_hooks", "the project's"),
             ("previews_delete_hook", "the project's"),
             ("previews_list_flows", "the project's, from team members' recordings on its own previews (never a fork's)"),
+            ("previews_branch_query", "a trusted preview's branch (a fork's preview is refused)"),
         ];
         let previews: Vec<&str> = all().iter().filter(|t| t.product == "previews").map(|t| t.name).collect();
         let undecided: Vec<&&str> = previews.iter().filter(|n| !FORK_WORDS.contains(n) && !NONE.iter().any(|(t, _)| t == *n)).collect();

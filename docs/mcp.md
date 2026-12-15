@@ -4279,6 +4279,7 @@ previews and packages are listed once those products are on.
 | `previews_restore` | Put a restore point's data back (destructive: it replaces what's there; the services sleep meanwhile and it can take minutes, so `previews_wait` follows). | `POST /v1/previews/{id}/restore-points/{point}/restore` |
 | `previews_delete_saved_data` | Delete a restore point. | `DELETE /v1/previews/{id}/restore-points/{point}` |
 | `previews_tables` | What a preview's data branch holds, read as the branch's own read-only role: its tables and row counts, or a table's first 50 rows (`resource` is `kind:parent`, Postgres for now); reveal, since it shows masked copies of production's data. | `GET /v1/previews/{id}/data/{resource}` |
+| `previews_branch_query` | SQL on a preview's Postgres branch, signed in as the branch's own role (never a superuser): writes too, since it's the preview's masked copy; 500 rows and 1 MiB at most (`cut`), cancelled after 15 s; a fork's preview takes none (403), another kind a 409. Reveal, as `previews_connect` hands over that role already; the preview's activity says who ran SQL, never the SQL. | `POST /v1/previews/{id}/data/{resource}/query` |
 | `previews_sleep` | Stop a preview's services until it's woken. | `POST /v1/previews/{id}/sleep` |
 | `previews_wake` | Start a sleeping preview's services again. | `POST /v1/previews/{id}/wake` |
 | `previews_usage` | What a project's previews used and cost this month. | `GET /v1/previews/projects/{project}/usage` |

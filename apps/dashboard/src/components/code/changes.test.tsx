@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Change, Compare } from "@/lib/code-api";
 import { pendingKey } from "@/lib/review";
 import { api, resetApi } from "@/test/api";
+import { viewerBots } from "@/lib/bots-api";
 import { change, fileDiff, info, repo, review, T0, thread, user } from "@/test/fixtures";
 import { MarkStateProvider } from "../mark-state";
 import { CodeChange } from "./changes";
@@ -216,6 +217,31 @@ describe("CodeChange: since your review", () => {
     await u.keyboard("{/Shift}");
     expect(api.compareTrees).toHaveBeenLastCalledWith("acme/web", "cs_old000000", "cs_head000000");
     expect(screen.getByRole("button", { name: "Revisions 2–3" })).toBeInTheDocument();
+  });
+});
+
+describe("CodeChange: the conversation's timeline", () => {
+  it("interleaves pushes and reviews with the comments, and a push shows its changes", async () => {
+    const comments = vi.spyOn(viewerBots, "comments").mockResolvedValue([]);
+    const sessions = vi.spyOn(viewerBots, "sessions").mockResolvedValue([]);
+    api.change.mockResolvedValue(change({ revision: 2 }));
+    api.revisions.mockResolvedValue([
+      { revision: 2, base: "cs_base000000", head: "cs_head000000", created_at: T0 + 200 },
+      { revision: 1, base: "cs_base000000", head: "cs_one", created_at: T0 },
+    ]);
+    api.reviews.mockResolvedValue([review({ reviewer: user("ada"), verdict: "request_changes", revision: 1, created_at: T0 + 100 })]);
+    api.compareTrees.mockResolvedValue({ base: "cs_one", head: "cs_head000000", merge_base: null, merge_base_missing: null, behind: 0, changesets: [], changesets_truncated: false, files: [fileDiff({ path: "src/pushed.ts" })], files_total: 1, files_truncated: false });
+    const { u } = await openChange();
+    const conv = screen.getByRole("region", { name: "Conversation" });
+    const push = await within(conv).findByText(/Revision 2 pushed/);
+    const asked = within(conv).getByText(/requested changes/);
+    // The review came before the push.
+    expect(asked.compareDocumentPosition(push) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await u.click(within(conv).getByRole("button", { name: "Show its changes" }));
+    expect(api.compareTrees).toHaveBeenLastCalledWith("acme/web", "cs_one", "cs_head000000");
+    expect(await screen.findByText("src/pushed.ts")).toBeInTheDocument();
+    comments.mockRestore();
+    sessions.mockRestore();
   });
 });
 

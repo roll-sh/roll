@@ -3049,6 +3049,27 @@ a way to show it (connect to it with `roll preview connect`). It's `reveal` (cop
 production's data). `a_previews_data_branch_is_looked_at_from_the_sheet`,
 `a_browsed_tables_name_is_quoted`, `masks_on_real_postgres_run_nothing_a_branch_planted`
 (rolld, Docker), `rolls_own_superuser_sql_runs_nothing_of_the_owners` (pg-control).
+A branch can be queried from the sheet too (Neon's SQL editor per branch, Supabase's): a Postgres
+branch's "SQL" runs what a person types (`POST …/data/{kind:parent}/query` with `{sql}`) signed in
+as the branch's own role through pg-control's `/query` (`app_role`), never the superuser, never
+another branch's role, never the project's root branch. Writes are allowed: it's the preview's copy,
+masked as the preview's is, so a masked column stays masked, and a reset brings the branch back.
+Names resolve as the app's do (`"$user", public`). pg-control keeps the answer within a bound
+(`/query`'s `bound`): 500 rows and 1 MiB of cells across its statements (the rest read and let go,
+so its statements still finish as sent, `cut` saying so), and cancels it after 15 s with
+Postgres's cancel request, which a `SET statement_timeout` in it doesn't outlast; the SQL is 64 KiB
+at most. Postgres's own error on the SQL is a 400. The same branches as the tables' (ready and
+masked with today's rules, 409 otherwise; another kind a 409; one the preview doesn't have a 404),
+but a fork's preview takes none (403 "a fork's preview takes no SQL"): its branch holds what the
+fork's code made (functions, triggers, rules), which a person's statements would run for it, as a
+replay or a flow would (both refused there). Looking at a fork's tables stays read-only. It's
+`reveal`: `…/connect` (reveal) hands over that same role's connection string already, so this is
+no more than that, and a write-only grant never reads the copies. Neither the SQL nor its rows are
+logged or kept; the preview's activity says who ran SQL on which kind of branch ("ada ran SQL on
+its postgres branch"). The MCP tool is `previews_branch_query`.
+`sql_runs_on_the_previews_own_branch_and_a_forks_takes_none`,
+`a_branch_query_runs_as_the_branchs_own_role` (rolld), `preview-sql.test.tsx`
+(dashboard), and pg-control's bound in `rolls_own_superuser_sql_runs_nothing_of_the_owners`.
 A page can be read through roll too (Vercel MCP's `web_fetch_vercel_url`; roll MCP's
 `previews_fetch`): `…/fetch?path=/checkout` (`roll preview fetch <preview> /checkout`) answers its
 status, the headers worth seeing (content type, location, cache control, length), and its text up
@@ -5527,6 +5548,7 @@ every route rolld serves under `/v1/previews` with one.
 | `POST /v1/previews/{id}/try` | `{service?, path, steps}` (a page state's steps, 10 at most) | `{run, status, step_failed?, text, errors, login?}`: the page in a browser after the steps, masked (`login`: how its `checks.login` sign-in went, when the project has one); two at a time per preview (409); `reveal` (roll MCP's `previews_try`; `roll preview try`) |
 | `GET /v1/previews/{id}/try/{run}/screenshot` | | `image/png`, the run's picture, kept 5 minutes; `reveal` (roll MCP's `previews_try_screenshot`) |
 | `GET /v1/previews/{id}/data/{resource}?table=` | | `{tables: [{name, rows}]}` (its tables, as its own role sees them, at most 200) or, with `table`, `{table, columns, rows: (string \| null)[][], more}` (the first 50 rows, cells cut at 200 characters); `resource` is `kind:parent`; read as the branch's own role, read-only, 5 s at most; 409 for a branch not ready or masked yet and for a kind with no way to show it yet (Postgres only for now); `reveal` |
+| `POST /v1/previews/{id}/data/{resource}/query` | `{sql}` (64 KiB at most) | `{results: [{columns, rows: (string \| null)[][], affected}], took_ms, cut?}`: each statement's answer, run signed in as the branch's own role (pg-control's `/query` with `app_role`), writes and all, names resolved as the app's (`"$user", public`); 500 rows and 1 MiB of cells across its statements at most (`cut`: some were left out; its statements still finished), cancelled after 15 s; 400 for SQL Postgres refused (its error) or no `sql`; 403 for a fork's preview ("a fork's preview takes no SQL"); 409 for a branch not ready or masked yet and for a kind with no way to run it (Postgres only); 404 for a branch it doesn't have. The preview's activity says who ran SQL, never the SQL or its rows. `reveal`. MCP: `previews_branch_query` |
 | `POST /v1/previews/{id}/otlp/{token}/v1/traces` | OTLP/HTTP traces: protobuf or JSON (`Content-Type`), gzip or not, at most 8 MiB; at most 4 read and parsed at once on a node (the rest wait, their bodies not yet read) | `{"partialSuccess": {}}`; 404 for anything but the preview's own token (derived from its id with the store's key, as its SMTP password is). Public in rolld's gate: the token in the path is the credential. A service gets it as `OTEL_EXPORTER_OTLP_ENDPOINT` when the project's `traces` is on. Spans are kept on the preview's holder, in memory: its newest 20,000, for 6 hours |
 | `GET /v1/previews/{id}/traces?minutes=` | | `{ minutes, traces: [{ trace, name, service, start_ms, ms, spans, error }] }`: its recent traces (5 to 360 minutes, 60 by default), newest first, at most 100, the root span's name masked as logs are |
 | `GET /v1/previews/{id}/traces/{trace}` | | `{ trace, spans }`: one trace's spans, oldest first, names and attributes masked |
@@ -7123,12 +7145,36 @@ many").
 Then a failed flow's run as a replay: Chromium's flows' runs record their pages with session
 replay's recorder, a failed flow's recording kept beside its run on a change's preview, and
 "Watch the run" opens the player on the step it failed at ("A failed flow's run as a replay").
-Then check settings named for what they are: the check rules moved from `github` to `checks`, the
-old names still read ("Checks").
+Then SQL on a preview's branch: the data sheet's "SQL" runs a person's statements on a Postgres
+branch signed in as its own role, writes and all, bounded, with `previews_branch_query` for agents
+("A shell, files and ports in a preview"). Then check settings named for what they are: the check
+rules moved from `github` to `checks`, the old names still read ("Checks").
 
-1. **SQL on a preview's branch**: a query console as the branch's own role, as `reveal`, with an
-   MCP tool.
-2. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+1. **Built once on the fleet too**: a `build`'s output kept as a bundle in object storage, and a
+   repo's package cache beside it, so a start on Fargate (roll.sh's runtime) runs only `run`
+   instead of installing and building at every wake.
+2. **A suggestion that's ready when it says so**: the detected section splits install and build
+   into `build`, says `health = "/"`, and watches the root lockfile and the workspace's packages.
+3. **One author per host**: a merge request's opener is looked up only on its own host, never as a
+   GitHub login, for failure mail, "Your previews" and `skip_authors`.
+4. **A repo's own Dockerfile**: `[preview] dockerfile` built into the kept image under the build's
+   rules, so a repo that builds from a Dockerfile gets a preview without roll apps.
+5. **Workers in a preview**: a `worker = true` service with no port and no host, started and slept
+   with the preview's web services.
+6. **Waiting on you**: `GET /v1/previews?for=me` and a view on "Your previews": changes you're asked
+   to review, notes that mention you or are assigned to you, across projects.
+7. **Ask a bot**: on a note or a failed preview, a person asks one of the owner's bots on the change
+   through roll code's comment, with the note's crop, replay and logs as its context.
+8. **A budget that stops spending**: `budget_action = "sleep"` puts running previews to sleep and
+   stops optional runs (flows, other browsers, `warm`) at 100%.
+9. **Notes assigned, with a priority**: an assignee from the project's members and a priority on
+   each note, mailed and filterable.
+10. **`seed.base` in the settings**: its switch and inputs in the dashboard, and what would stop it
+    from applying said when it's saved.
+11. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
+    revision and the project's variables, so a new preview doesn't build again what main's baseline
+    built.
+12. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the

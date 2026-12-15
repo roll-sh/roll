@@ -3,7 +3,9 @@ import { Database, ExternalLink, GitMergeConflict, MemoryStick } from "lucide-re
 import { ChangeChecks } from "@/components/code/ci-runs";
 import { Markdown } from "@/components/code/markdown";
 import { DiffViewer } from "@/components/code/diff";
-import { DiffParts, usePart, useRevisions } from "@/components/code/revisions";
+import { DiffParts, showRevision, usePart, useRevisions } from "@/components/code/revisions";
+import { timelineItems } from "@/components/code/timeline";
+import { changeEvents } from "@/lib/change-timeline";
 import { Connecting } from "@/components/loading";
 import { ReviewStatusView, ReviewTimeline } from "@/components/code/review";
 import { SearchForm } from "@/components/code/search";
@@ -77,6 +79,7 @@ function ChangeView() {
     const paths = new Set((part.diff?.files ?? []).map((f) => f.path));
     return threads?.filter((t) => t.side === "new" && paths.has(t.path));
   }, [threads, part.diff]);
+  const events = useMemo(() => timelineItems(changeEvents(c, revisions, reviews), repo, (n) => showRevision(setPick, n)), [c, revisions, reviews, repo]);
   return (
     <div className="space-y-8">
       <KeysTarget rev={c.head} permalink={changeHref(repo, c.number)} />
@@ -132,7 +135,7 @@ function ChangeView() {
               <Markdown source={c.body} className="text-[14px]" repo={c.repo} />
             </section>
           )}
-          <RepoConversation repo={repoRecord} kind="change" id={c.id} />
+          <RepoConversation repo={repoRecord} kind="change" id={c.id} events={events} />
           {diff ? (
             <div>
               <DiffParts revisions={revisions} pick={pick} onPick={setPick} baseMoved={!!span?.baseMoved} defaultBranch={repoRecord.default_branch} />
