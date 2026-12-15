@@ -15,6 +15,7 @@ export const Route = createFileRoute("/$owner/$repo/search")({
     case: flag(sp.case),
     path: (sp.path ?? "").trim(),
     rev: (sp.rev ?? "").trim(),
+    more: flag(sp.more),
   }),
   loader: async ({ context: { repo }, deps: query }) => {
     if (!query.q) return null;
@@ -51,7 +52,15 @@ function SearchPage() {
       ) : "error" in found ? (
         <p className="rounded-xl border border-line bg-panel px-5 py-4 text-[13px] text-danger">{found.error}</p>
       ) : (
-        <SearchResults repo={full} result={found.result} query={query} defaultBranch={branch} what={query.rev ? "this revision" : undefined} />
+        <SearchResults
+          repo={full}
+          result={found.result}
+          query={query}
+          defaultBranch={branch}
+          what={query.rev ? "this revision" : undefined}
+          // Past the first 100: up to the API's 500 (then narrowing the path is the way).
+          more={found.result.truncated && !query.more ? `?${new URLSearchParams({ ...Object.fromEntries(Object.entries({ q: query.q, path: query.path, rev: query.rev, regex: query.regex ? "1" : "", case: query.case ? "1" : "" }).filter(([, v]) => v)), more: "1" })}` : undefined}
+        />
       )}
     </div>
   );

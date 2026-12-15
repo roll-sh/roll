@@ -2509,6 +2509,12 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   line's; a reply's box closes with its row (Resolve shows again), keeping what it says.
 - The AI review menu is placed against the window (the rail scrolls on its own and clipped it), as
   a `pop`. The `#L` redirect keeps the address's other query.
+
+## A search past its first hundred (#2803)
+
+- A code search cut at its first 100 matches offers the rest up to the API's 500 ("show up to
+  500", `?more=1`, the query kept); past that, narrowing the path is still the way.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2525,7 +2531,7 @@ Ranked by what a person notices first. The top item is in progress.
    - A file's history follows exact renames only (a rename with edits stops it, as the diff's
      renames do).
    - A branch with a `/` in a GitHub-shaped `/tree/feature/login/src` reads as `feature`.
-   - Search has no page past its cap, and searches code only.
+   - Search shows at most 500 matches, and searches code only.
    - No New or Delete branch (decided): in roll a pushed branch opens its pull request, and deleting
      one closes it; a branch made empty here would open an empty one.
    - PDF, notebooks and video get "binary".
