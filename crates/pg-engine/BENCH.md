@@ -6921,6 +6921,64 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
 
+## An extension AM's index scan takes SIRead locks (B2, 3-SSI) (2026-12-15, agent 360)
+
+HANDOFF "An extension AM's index scan takes SIRead locks" has what it means. Plain dist builds: **c39b** = origin
+`499c690250`, **c39n** = + this (`cand/a360-26`'s code).
+
+### Under SERIALIZABLE: an HNSW nearest-10 search (`bench/mkdatavec.sh`: a360_vt, 20,000 rows of vector(32), HNSW)
+
+pi-vser: 20 x (BEGIN ISOLATION LEVEL SERIALIZABLE; `ORDER BY v <-> q LIMIT 10`; COMMIT), K user instructions a
+statement, c39b / c39n / c39n / c39b:
+
+| | c39b | c39n | c39n | c39b | means |
+|---|---:|---:|---:|---:|---:|
+| vser | 1,173.3 | 1,194.9 | 1,175.8 | 1,148.5 | 1,160.9 -> 1,185.4 (+2.1%) |
+
+The index's relation lock (`read_entries` over the scan's ranges) and the ten rows' locks: what 18.6 takes too.
+
+### Point reads: agent 361's `pi-bsel` (4 x c39b / c39n / c39n / c39b)
+
+| | runs | mean |
+|---|---|---:|
+| c39b | 53.981 / 53.254 / 56.162 / 53.448 / 53.385 / 52.934 / 54.133 / 53.765 | 53.883 |
+| c39n | 55.068 / 55.346 / 54.140 / 54.093 / 53.787 / 52.724 / 52.918 / 53.593 | 53.959 (+0.14%) |
+
+The first version locked the AM's rows in `ScanNode::emit` (its condition with `self.am.is_some()`): LLVM outlined
+`ssi_fetched` from it (emit 17,008 -> 15,170 bytes) and the same cell read 53.48 / 53.28 / 54.3 / 53.0 / 57.3 / 54.5 /
+54.6 / 55.4 against 55.3 / 60.2 / 55.6 / 58.5 / 54.9 / 55.0 / 53.7 / 54.9 (median +1.3%). As handed in, emit's source is
+the base's (15,760 bytes: its callees have a second caller now).
+
+### TPC-H SF1, the 22, serial tree (lane C, both orders; hashes equal in every pass)
+
+| | c39b -> c39n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9126 -> 5.9127 (+0.00%) | 2 / 2 |
+| q02 | 1.5341 -> 1.5331 (-0.07%) | 2 / 2 |
+| q03 | 3.2206 -> 3.2203 (-0.01%) | 2 / 2 |
+| q04 | 0.9191 -> 0.9191 (+0.00%) | 2 / 2 |
+| q05 | 1.7799 -> 1.7799 (-0.00%) | 2 / 2 |
+| q06 | 2.6921 -> 2.6922 (+0.00%) | 2 / 2 |
+| q07 | 2.1667 -> 2.1657 (-0.05%) | 2 / 2 |
+| q08 | 0.9966 -> 0.9972 (+0.06%) | 2 / 2 |
+| q09 | 6.7821 -> 6.7825 (+0.01%) | 2 / 2 |
+| q10 | 4.2295 -> 4.2275 (-0.05%) | 2 / 2 |
+| q11 | 0.4762 -> 0.4770 (+0.18%) | 2 / 2 |
+| q12 | 5.7004 -> 5.7008 (+0.01%) | 2 / 2 |
+| q13 | 3.5182 -> 3.5046 (-0.39%) | 2 / 2 |
+| q14 | 0.9675 -> 0.9675 (-0.01%) | 2 / 2 |
+| q15 | 1.0543 -> 1.0543 (-0.00%) | 2 / 2 |
+| q16 | 1.9662 -> 1.9669 (+0.04%) | 2 / 2 |
+| q17 | 1.3181 -> 1.3187 (+0.04%) | 2 / 2 |
+| q18 | 13.8730 -> 13.8584 (-0.11%) | 2 / 2 |
+| q19 | 0.3582 -> 0.3582 (-0.00%) | 2 / 2 |
+| q20 | 0.5367 -> 0.5368 (+0.02%) | 2 / 2 |
+| q21 | 4.6768 -> 4.6749 (-0.04%) | 2 / 2 |
+| q22 | 0.4453 -> 0.4453 (-0.01%) | 2 / 2 |
+| sum | 65.124 -> 65.094 (-0.05%) | |
+
+No extension AM in the 22.
+
 ## GiST and SP-GiST index scans begin at their first read (B2, candidate 2) (2026-12-14, agent 360)
 
 HANDOFF "GiST and SP-GiST index scans begin at their first read" has what it means. Plain dist builds: **c37b** = origin
