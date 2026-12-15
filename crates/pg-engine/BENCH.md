@@ -2062,6 +2062,59 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## DISTINCT under a nondeterministic collation (2026-12-15, agent 351)
+
+HANDOFF "DISTINCT under a nondeterministic collation: a Distinct comparing under it, over its index" has
+the change. Plain dist builds, same day, B/N/N/B: **b49** = origin `499c690250`, **n98** = `53ae6c4f96`
+(this candidate's code before its replay onto `839ce10118`: clean; 352's commit since changes
+`index_pathkeys`' `coll` field beside this one's lines, re-gated there).
+
+**Agent 352's DISTINCT cells** (`bench/ios.sh`, a copy of 352's: 300,000 rows, an index on each column, no
+parallel workers; M user instructions an execution, ten counted):
+
+| cell | b49 | n98 | |
+|---|---:|---:|---:|
+| gm seq / idx (`SELECT m, count(*) ... GROUP BY m`) | 304.2 / 412.4 | 304.2 / 412.4 | level |
+| dm seq (`SELECT DISTINCT m`, a hashed Distinct) | 765.8 / 765.7 | 765.5 / 778.8 | below |
+| dm idx (Unique over t_m's IOS) | 375.8 | 375.8 | level |
+| gn seq / idx (`SELECT m ... GROUP BY m`) | 282.0 / 375.4 | 282.0 / 375.4 | level |
+
+dm seq again, six runs b n n b b n: b49 766.75 / 765.90 / 765.64, n98 766.67 / 765.60 / 765.44: level (the
+778.8 was one run's). dm seq is `DistinctNode::next`'s per-row path, the one function whose code differs.
+
+**The nondeterministic column** (`bench/ndcell.sh`: 300,000 rows of 1,000 values in three cases, ICU
+`und-u-ks-level2`, a btree on it, hashing off):
+
+| cell | b49 | n98 | |
+|---|---:|---:|---:|
+| `SELECT DISTINCT c` | 3,351.3 (Group over a Sort of the Seq Scan) | 2,598.0 (Unique over the IOS) | -22.48% |
+| `SELECT c ... GROUP BY c` | 3,360.1 (Group over a Sort) | 2,373.8 (Group over the IOS) | -29.35% |
+
+The 22 (tpch01, G): b49 11.1396 / 11.1394, n98 11.1400 / 11.1407, hashes equal: level.
+
+## An update's page from its line pointers as left, past the model (2026-12-15, agent 351)
+
+HANDOFF "Tables past the model: an update's page enters the pages record as the fill left it" has the
+change. Plain dist builds, same day, B/N/N/B: **b48** = origin `db918d17c7`, **n97** = `b9fc4c5397`
+(this candidate's code before its replay onto `537f17257a`: clean, origin's commits since touch other
+lines of sizing.rs and big_tables.rs; re-gated there).
+
+| cell | b48 | n97 | |
+|---|---|---|---|
+| TPC-B-like, 32 clients, 480,000 seeded: whole run, instructions a transaction | 385,940 / 381,316 | 386,090 / 376,976 | level |
+| the same: connection threads (exact) | 269,962 / 208,312 | 252,664 / 253,535 | (the window's thread split) |
+| bytes written a transaction | 6,835 / 6,299 | 7,044 / 5,823 | level |
+| peak anon + shmem, MB | 771.1 / 802.2 | 696.4 / 720.1 | level (no growth from `left`) |
+| the bulk script (G) | | | level: update_half +0.41%, delete_quarter +0.44%, create_index +0.66%, the rest within 0.15% |
+| the 22 (tpch01, G) | 11.1387 / 11.1378 | 11.1476 / 11.1398 | level, hashes equal |
+| point select, instructions an op | 44,203 / 44,128 | 44,797 / 44,558 | +1.2% (below) |
+
+**Point selects** (`bench/psprof.sh`, instructions:upp, 20 s each): no sizing or estpages symbol in
+either profile; the shares that move are the connection's idle read poll (`IdleRead::read` -0.57 pp,
+`clock_gettime` -0.63 pp, `sub_timespec` -0.46 pp), `Block::seek` +0.58 pp, `catalog_version` +0.34 pp:
+the poll's instructions follow free CPU (foreign load 3.07 / 3.31 cores, a batch train running), and
+the table (100,000 rows) is modelled, which this change doesn't reach.
+
 ## bpchar without its trailing spaces in sorts (2026-12-14, agent 351)
 
 HANDOFF "An unbounded bpchar sorts, partitions and dedups without its trailing spaces" has the change.
@@ -5680,6 +5733,28 @@ recorded one above does.
 TPC-H SF1's 22 (lane C, hashes equal): 65.103 / 65.089 G against 65.131 / 65.107 G, level; peak anon+shmem
 1,620-1,623 MB against 1,608-1,615 MB.
 
+## bpchar index keys compare as bpcharcmp does: the plain dist pair (2026-12-15, agent 352)
+
+HANDOFF "bpchar index keys compare as bpcharcmp does: index key format 4" has what changed. Plain dist builds
+(`tools/dist.sh`): **b130** = origin `a129241897`, **n130** = cand/a352-34's code on it (`c2b25eca5d`). A correctness
+change: the cells show nothing moved. Lane A, `l2prof.sh` with counts only (user instructions of the server's cgroup),
+B N N B:
+
+| cell | b130 | n130 |
+|---|---|---|
+| point selects (`pgbench -S`, scale 8, 8 clients, 200,000) | 6.493 / 6.515 G | 6.491 / 6.513 G |
+| char(12) primary key, 200,000 point selects (`cpsel`) | 37.113 / 37.066 G | 37.082 / 37.119 G |
+| the bulk DELETE (1M rows, two indexes, after an UPDATE of half) | 3.8209 / 3.8215 G | 3.8205 / 3.8205 G |
+
+TPC-B (`split2cg.sh`, scale 32, 32 clients, 480,000 counted, lane A, B N N B): user instructions a transaction 311,711 /
+309,989 → 312,446 / 311,066, roll-conn's 267,968 / 267,137 → 268,104 / 269,184 (inside TPC-B's spread). TPC-H SF1's 22
+(lane C, hashes equal): 65.121 / 65.112 G → 65.100 / 65.090 G; peak anon+shmem 1,613-1,620 MB both.
+
+- The char(12) cells first compared the key with a text expression (`k = 'c' || lpad(…)`), which casts the column
+  (18.6 plans that as a Seq Scan too); they cast to `char(12)` now (`l2prof.sh cpsel|crng`).
+- The 10-row range-sum cell (`crng`, `k BETWEEN …::char(12) AND …::char(12)`) didn't finish in 2,400 s on either arm.
+  It isn't timed here; why a char(12) range by key is that slow is to look at (both arms alike).
+
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds
@@ -6845,6 +6920,64 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
+
+## An extension AM's index scan takes SIRead locks (B2, 3-SSI) (2026-12-15, agent 360)
+
+HANDOFF "An extension AM's index scan takes SIRead locks" has what it means. Plain dist builds: **c39b** = origin
+`499c690250`, **c39n** = + this (`cand/a360-26`'s code).
+
+### Under SERIALIZABLE: an HNSW nearest-10 search (`bench/mkdatavec.sh`: a360_vt, 20,000 rows of vector(32), HNSW)
+
+pi-vser: 20 x (BEGIN ISOLATION LEVEL SERIALIZABLE; `ORDER BY v <-> q LIMIT 10`; COMMIT), K user instructions a
+statement, c39b / c39n / c39n / c39b:
+
+| | c39b | c39n | c39n | c39b | means |
+|---|---:|---:|---:|---:|---:|
+| vser | 1,173.3 | 1,194.9 | 1,175.8 | 1,148.5 | 1,160.9 -> 1,185.4 (+2.1%) |
+
+The index's relation lock (`read_entries` over the scan's ranges) and the ten rows' locks: what 18.6 takes too.
+
+### Point reads: agent 361's `pi-bsel` (4 x c39b / c39n / c39n / c39b)
+
+| | runs | mean |
+|---|---|---:|
+| c39b | 53.981 / 53.254 / 56.162 / 53.448 / 53.385 / 52.934 / 54.133 / 53.765 | 53.883 |
+| c39n | 55.068 / 55.346 / 54.140 / 54.093 / 53.787 / 52.724 / 52.918 / 53.593 | 53.959 (+0.14%) |
+
+The first version locked the AM's rows in `ScanNode::emit` (its condition with `self.am.is_some()`): LLVM outlined
+`ssi_fetched` from it (emit 17,008 -> 15,170 bytes) and the same cell read 53.48 / 53.28 / 54.3 / 53.0 / 57.3 / 54.5 /
+54.6 / 55.4 against 55.3 / 60.2 / 55.6 / 58.5 / 54.9 / 55.0 / 53.7 / 54.9 (median +1.3%). As handed in, emit's source is
+the base's (15,760 bytes: its callees have a second caller now).
+
+### TPC-H SF1, the 22, serial tree (lane C, both orders; hashes equal in every pass)
+
+| | c39b -> c39n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9126 -> 5.9127 (+0.00%) | 2 / 2 |
+| q02 | 1.5341 -> 1.5331 (-0.07%) | 2 / 2 |
+| q03 | 3.2206 -> 3.2203 (-0.01%) | 2 / 2 |
+| q04 | 0.9191 -> 0.9191 (+0.00%) | 2 / 2 |
+| q05 | 1.7799 -> 1.7799 (-0.00%) | 2 / 2 |
+| q06 | 2.6921 -> 2.6922 (+0.00%) | 2 / 2 |
+| q07 | 2.1667 -> 2.1657 (-0.05%) | 2 / 2 |
+| q08 | 0.9966 -> 0.9972 (+0.06%) | 2 / 2 |
+| q09 | 6.7821 -> 6.7825 (+0.01%) | 2 / 2 |
+| q10 | 4.2295 -> 4.2275 (-0.05%) | 2 / 2 |
+| q11 | 0.4762 -> 0.4770 (+0.18%) | 2 / 2 |
+| q12 | 5.7004 -> 5.7008 (+0.01%) | 2 / 2 |
+| q13 | 3.5182 -> 3.5046 (-0.39%) | 2 / 2 |
+| q14 | 0.9675 -> 0.9675 (-0.01%) | 2 / 2 |
+| q15 | 1.0543 -> 1.0543 (-0.00%) | 2 / 2 |
+| q16 | 1.9662 -> 1.9669 (+0.04%) | 2 / 2 |
+| q17 | 1.3181 -> 1.3187 (+0.04%) | 2 / 2 |
+| q18 | 13.8730 -> 13.8584 (-0.11%) | 2 / 2 |
+| q19 | 0.3582 -> 0.3582 (-0.00%) | 2 / 2 |
+| q20 | 0.5367 -> 0.5368 (+0.02%) | 2 / 2 |
+| q21 | 4.6768 -> 4.6749 (-0.04%) | 2 / 2 |
+| q22 | 0.4453 -> 0.4453 (-0.01%) | 2 / 2 |
+| sum | 65.124 -> 65.094 (-0.05%) | |
+
+No extension AM in the 22.
 
 ## GiST and SP-GiST index scans begin at their first read (B2, candidate 2) (2026-12-14, agent 360)
 

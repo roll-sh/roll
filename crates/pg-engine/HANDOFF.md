@@ -8325,6 +8325,13 @@ on a database that is not freshly compacted" has the seven states and what they 
   train's checked stage). The train's result names why a stage failed, keeps every pass's logs
   (`<run>/pass.<N>/`) and records each flake in `~/.cache/pg-engine-train/flakes.tsv`; three of
   one test hold the batch until someone looks (batch-train.sh's header).
+- **The reference image (since 2026-12-15, agent 360, B2's 3-SSI).** The reference containers run
+  `roll-pgref:18.6-vector0.8.7`: the pinned 18.6 image with pgvector v0.8.7 compiled in a build stage
+  and copied over, every package of the pinned image unchanged (`tools/refimage/Dockerfile` names the
+  18.6 digest and pgvector's tag and commit), so isolation specs over vector indexes have a reference.
+  `tools/ref-containers.sh` builds it when it's missing and makes again any container of its own from
+  another image; to rebuild it by hand: `docker build -t roll-pgref:18.6-vector0.8.7
+  crates/pg-engine/tools/refimage`. The pinned image itself is still used by anything that names it.
 - **Benchmark lanes: hold the lock for one pair, through `tools/lane.sh`.** `tools/lane.sh <a|b|c>
   <max-seconds> <command...>` takes `~/.cache/lane-<x>.lock` for that one command, prints who
   holds it and who waits, stops the command's process group when it outlives its limit, and
@@ -11034,6 +11041,72 @@ two B/N/N/B pairs. The bulk script is level except update_half +0.5% and delete_
 
 **Lines replaced:** none (no code lands).
 
+## DISTINCT under a nondeterministic collation: a Distinct comparing under it, over its index (agent 351)
+
+`cand/a351-49`: one code commit and this section. BENCH "DISTINCT under a nondeterministic collation"
+has the runs. From the coordinator's unowned list (found by 352): `EXPLAIN SELECT DISTINCT c` over a
+column under an ICU nondeterministic collation with an index showed `Group / Group Key: c`, 18.6
+`Unique -> Index Only Scan`.
+
+**Two causes, and a wrong result found on the way.**
+- **The plan's name, and an explicit COLLATE grouped by bytes.** The binder made a DISTINCT over a
+  nondeterministic collation's columns a GROUP BY (`Plan::Agg`): `Plan::Distinct { on: None }` compared
+  rows by their bytes. EXPLAIN showed Group where 18.6 shows Unique or HashAggregate, and a key with
+  an explicit COLLATE (`SELECT DISTINCT c, d COLLATE ci`) was keyed by its bytes: 'q' and 'Q' both kept.
+- **The index's order not taken** (a real plan difference: 148.7 against 67.3 estimated, hashing off).
+  `hinted_scan` built the grouping's `Want::merge` from `Expr::Col` keys alone; the binder's key is
+  `Collate(Col c, ci)`, so it was dropped and no index path was asked for in the grouping's order.
+  Only with seq scans off did roll read the index. 18.6 plans Unique / Group over the Index Only Scan.
+
+**What changed** (`sql/plan.rs`, `sql/binder/select.rs`, `sql/paths.rs`, `exec/nodes.rs`; the
+`Plan::Distinct` literals elsewhere):
+1. `Plan::Distinct::nondet`: per output column, the nondeterministic collation it compares under,
+   implicit or explicit (`Binder::collation_of`), as `Plan::SetOp`'s; empty when none does. The
+   GROUP BY form stays only for keys a hash can't take (`INDETERMINATE_HASH`) and composites with such
+   fields (normalized by `agg::nondeterministic_keys`), its collated keys now with explicit COLLATEs
+   too.
+2. The executor: a DISTINCT with `nondet` goes to `DistinctNode`, never `UniqueNode` (which compares
+   neighbours' bytes); its norms take `KeyNorm::Coll` (`Bpchar(Some(..))` for bpchar) for those
+   columns, the collations found once at open. Its sorted arms keep the first of each run in the
+   Sort's order: `ties` counts `nondet` (the `distinct_order` arm sorts every row first), and
+   `distinct_presort` does too, its added keys under the collation's "<" (`lt_under`). (Agent 352's
+   review: without them a Unique-plan DISTINCT kept another row than 18.6 once a Sort is a real one.)
+3. The planner: a key `Collate(Col i, name)` is column i under that collation in `hinted_scan`'s
+   `Want` (`merge`, `merge_coll`), so `index_pathkeys` takes an index keyed under it (`merges`, by its
+   collation ident); a DISTINCT's keys carry `nondet`'s collations (`Collate(Col i)`); a filter pushed
+   under a DISTINCT, and `ordered_distinct`'s rebuilt one, keep `nondet`.
+
+Deterministic DISTINCT takes its paths as before. asmdiff b49 / n98 (dist builds, addresses, jump
+targets and closure names masked): `UniqueNode::{next, next_item, next_run, of}`,
+`HashedDistinct<WholeRow>::{next_row, absorb_spilling, refill, finish}`, both `hashed_input`
+monomorphs and `DistinctNode::{next_item, next_run}` identical; `DistinctNode::next` differs (its
+one-time hashed setup builds the norms: a larger frame, other registers), and its per-row path
+(`dm seq`) measures level.
+
+**Results** (BENCH): agent 352's DISTINCT cells level (dm, gm, gn, idx and seq; dm idx's -52% kept),
+the 22 level, hashes equal; DISTINCT / GROUP BY over the nondeterministic column, hashing off,
+-22.5% / -29.4% (Unique / Group over the Index Only Scan, as 18.6).
+
+**Tests:** golden `a351_nondet_distinct` (PostgreSQL 18.6): DISTINCT and GROUP BY hashed and sorted,
+seqscan on and off, over the index and with index scans off, DISTINCT ON, an explicit COLLATE, an index
+under another collation (not taken), interleaved collation groups (a real Sort: the run's first row,
+not the first read). Mutants: the collation left out of DistinctNode's norms; the sorted arm's ties
+ignoring it; the collated key's index order not taken: each fails it.
+
+**Left:** an index on `c COLLATE "C"` over a nondeterministic column doesn't serve `DISTINCT c COLLATE
+"C"` (18.6: Unique over its Index Only Scan; roll sorts): the explicit deterministic COLLATE isn't
+matched to the index's collation in that path.
+
+**Lines replaced** (for the push guard):
+- `exec/nodes.rs`: the Distinct arm of `open`, `DistinctNode`'s norms and `ties` lines, `distinct_presort`'s
+  guard and added keys (agent 326, 2026-11-26, `16d140f41b`, twelve lines; agent 343, 2026-11-27,
+  `ab2e158d52`; 2026-10-24 `bea805dcd8`, 2026-10-26 `f4406f717e`);
+- `sql/paths.rs`: `hinted_scan`'s merge keys (2026-10-20, `2a71a91a59`, `39a2047929`), the DISTINCT's
+  wanted keys and the filter's rebuilt Distinct (agent 361, 2026-12-04 `f8062c7e01`, 2026-12-09
+  `2f3b5daf8a`);
+- `sql/binder/select.rs`: the DISTINCT-as-GROUP-BY rewrite (2026-10-20, `2a71a91a59`; 2026-10-27,
+  `f05246d52b`); `optimize.rs` and `sublink.rs` one line each (2026-10-24, `217b6d0fe5`).
+
 ## An unbounded bpchar sorts, partitions and dedups without its trailing spaces (agent 351)
 
 `cand/a351-48`: one code commit and this section. BENCH "bpchar without its trailing spaces in sorts"
@@ -11111,6 +11184,76 @@ model) and item 2 (nondeterministic DISTINCT).
   2026-12-06, `8f7bb01e2e`);
 - `exec/window.rs`: the partition test's `None => x.cmp_total(y)` (2026-10-25, `f691ed4cfc`);
 - `types/text.rs`: `bpchar_trim`'s body (2026-10-20, `2a71a91a59`).
+
+## Tables past the model: an update's page enters the pages record as the fill left it (agent 351)
+
+`cand/a351-51`: one code commit and this section. BENCH "An update's page from its line pointers as
+left" has the runs. Agent 362's find: a text-keyed table past the model reported duplicate ctids.
+
+**The bug.** `SELECT count(DISTINCT ctid)` over 420,000 rows of `repeat('k', i % 11) || i` keys, after
+`UPDATE ... WHERE id % 500 = 0` then `... = 7`: 419,662 on origin, 18.6 420,000. 1007's new version at
+(6,137), on row 1064; 18.6 (6,153). Not a restart's: the same with no restart, only a crash (which
+drops the pages record) hid it. An UPDATE's or DELETE's page past the model entered `estpages::Record`
+as `Page::loaded`: full of rows the size of the new version. 1000's row is one of the longest, so the
+record took page 6 for 136 line pointers where it holds 152; 1000's version didn't fit and moved off,
+1007's update pruned it, fitted, stayed (HOT) and took line pointer 137. Any table past the model whose
+rows vary in width; the free space was wrong too (n_tup_hot_upd 1,061 against 18.6's 1,429).
+
+**What changed** (`exec/sizing.rs`, `exec/sizing/estpages.rs`, `exec/sizing/estkeep.rs`,
+`catalog/heapsim.rs`):
+1. `EstHeap::left`: each page's line pointers and free bytes as the page being filled left it
+   (`add_in`, as the fill moves on; the tail's when a new tail replaces it), the first 2^21 pages
+   (4 bytes a page, 8 MiB at most). A table outgrowing the model takes its pages from the model
+   exactly (`from_heap`): their bytes between line pointers and tuples (`Heap::page_bytes`), as
+   `add_in`'s `room` counts them; PageGetHeapFreeSpace (`page_room`) is a line pointer short, and the
+   page being filled was taken over so too (a HOT update that fit by those 4 bytes moved: the first
+   build's `ou` and `a362_ordered_updated` differences).
+2. A page entering the record (`Record::enter`, `update_on` / `deleted_on`) starts from what is known
+   of it: as the record put it out for another of its set (`spill`, kept and carried with the record),
+   or as left (`EstHeap::page_left`; the page being filled and the tail as they are now), whichever has
+   more line pointers (both only grow); with neither, as full, so a new version goes where its line
+   pointer is known. A kept page takes the fill's when they are more (its line pointers from while it
+   was being filled).
+3. Formats: estimate records 0xe4 / 0xe5 carry `left` (delta-coded in the full record, the pages left
+   since in a change record); 0xe1 / 0xe3 are refused, the table estimated afresh at its first use
+   after the upgrade (one read). The pages record is version 2 (the spill); version 1, whose pages
+   entered from the guess, is refused.
+
+**Paths that took `Page::loaded`'s uniform rows:** its two callers (`update_on`, `deleted_on`), and
+through the kept pages' state they seeded: the free space map a VACUUM leaves (`fsm_page`, `vacuumed`)
+and the HOT / new-page / dead counts. `pg_relation_size` and `estimated_pages` (EstHeap.pages, from
+`add_in`'s exact sizes) and the page being filled and the tail (their own exact room) didn't.
+
+**Results** (BENCH): TPC-B 32 whole-run instructions a transaction level (b48 385.9 / 381.3k, n97
+386.1 / 377.0k), bytes written level, peak memory level; the bulk script level (update_half +0.41%,
+delete_quarter +0.44%); the 22 level, hashes equal; point selects 44.2 -> 44.7k (+1.2%): no sizing code
+in either profile, the differences in the connection's idle poll and clock reads (instructions that
+follow CPU load, 2-3 foreign cores and a train running), recorded as such.
+
+**Tests** (18.6): golden `a351_varwidth_ctids` (the repro at 420,000 rows, three UPDATE passes over the
+same pages, `DELETE ... WHERE ctid = '(13,137)'`, count(DISTINCT ctid), n_tup_hot_upd and
+n_tup_newpage_upd); `big_tables::varwidth_rows_keep_ctids_of_their_own_past_the_model` (unique ctids;
+a clean restart's ctids those of none; an estimate's records of the build before refused, the table
+estimated afresh, its ctids unique: `estkeep::age_records`); `estpages` unit test
+`a_page_enters_from_what_was_known_of_it` (left, a kept page, a spill on an eviction in one set, the
+cap). Mutants: the uniform guess back (the test and the golden fail), `left` one line pointer short,
+the spill dropped, the cap's fallback a guess: each fails.
+
+**Left:**
+- Past 2^21 pages (16 GiB of heap) a page entering the record is taken as full: an update's new version
+  goes to another page where 18.6 may keep it on its own (HOT): wrong against 18.6 there, never a
+  shared ctid. The same for an estimate of its pages alone (`known_big`, `stored_estimate`).
+- A page the record puts out keeps its line pointers and room only (`spill`), not its dead versions:
+  taken back, a prune there reclaims nothing until the next update dies on it.
+- A VACUUM's truncated line pointer arrays aren't followed in `left`.
+
+**Lines replaced** (for the push guard):
+- `exec/sizing/estpages.rs`: `Page::loaded` and its two calls, `deleted_on`'s signature (agent 331,
+  2026-11-26, `6d1921a99a`; mine, `92d45d7c49`, `cfc1643047`);
+- `exec/sizing/estkeep.rs`: the FULL / COMPACT tags and the `Log` and full-record coders (2026-11-16,
+  `1b9f54d64c`; agent 337, 2026-11-26, `449252c1c1`; agent 341, 2026-11-27, `c124060ad7`);
+- `exec/sizing.rs`: `from_heap`'s fill-page room line (2026-11-15, `3028e9f42f`), `est_deleted`'s and
+  `add_in`'s lines (mine, `cfc1643047`).
 
 ## The flush thread: fewer compactions by letting L0's merge go further, probed and dropped (agent 351)
 
@@ -29980,6 +30123,104 @@ pair"):
 memcmp only when equal) would cut each comparison's cost rather than their number. It adds 16 bytes an entry to the
 memtable's 32 MB: measure it on its own.
 
+**Dropped: the memtable's keys compared by two words** (agent 352, 2026-12-14, measured on `fdd2cd929d`; approved as stage 2
+after cand/a352-32, reviewed by agent 356; the patch is `~/.cache/a352/patches/a352-memkey-two-words-2f9a79601d.patch`).
+- What it was: `MemKey` a newtype over the same `SmallVec<[u8; 40]>`, with a borrowed `KeyQ` (`repr(transparent)` over `[u8]`).
+  Two keys of 16 bytes or more were compared by their first 16 bytes as two big-endian u64s, in line, and by the rest as
+  slices only when those tied. No byte stored beside a key.
+- What it gave (TPC-B recorded, `skl-count.py`, four runs an arm in both orders, every run of the candidate above every
+  run of the base): the skiplist searches 14,038 -> 15,142 instructions a transaction (+7.9%), TPC-B 307,821 -> 311,125
+  (+1.07%).
+  - The memcmp calls under the searches fell, 3,613 -> 2,846.
+  - The searches' own loops grew more, 10,425 -> 12,296. With the compare inline, `search_position` grew from 165 to 265
+    instructions and `search_bound` from 234 to 399: each step loads both keys' lengths and words and branches twice,
+    where the call did it in a dozen instructions in libc.
+  - Keys sharing a long prefix were level (`l2prof.sh lpfx`: 34.04 / 34.24 G against 34.15 / 34.19 G), so the ties
+    weren't the cost.
+- The same lesson as round 42's write buffer: glibc's EVEX memcmp of 32 bytes or less is cheaper than an inline compare
+  at each of a search's ~34 steps. What's left in the memtable is the number of steps. (The cached-head-word variant would
+  pay the same inline compare plus 16 bytes an entry.)
+
+## bpchar index keys compare as bpcharcmp does: index key format 4 (agent 352)
+
+A UNIQUE index on an unbounded bpchar accepted 'ab  ' beside 'ab', where 18.6 raises 23505 (agent 351's find,
+pre-existing). The trim was already there (`storage::keys::KeyColl::put`, `bpchar`), but `binder::dml::key_colls` gave
+a column a `KeyColl` only under a collation that doesn't sort by bytes or isn't deterministic. So under the default
+collation a bpchar key was `encode_value`'s, spaces kept. Equal keys differed, and they ordered by their bytes, where
+18.6 ties them (bpcharcmp) and orders them by TID. cand/a352-34.
+
+**What changed** (index key format 3 → 4).
+- `key_colls` gives a bpchar key a `KeyColl { coll, bpchar: true }` under a collation that sorts by bytes too. That
+  covers a `bpchar[]` key (per element) and `bpchar_pattern_ops` (opclass 4219, under C: PostgreSQL's pattern
+  comparison trims too). `text_pattern_ops` / `varchar_pattern_ops` stay byte-keyed.
+- `KeyColl::trims_only()` is such a key (bpchar, byte-sorting, deterministic, no record fields). `put` keys it as the
+  trimmed string's bytes alone, so a value without trailing spaces keys byte for byte as before. Uniqueness
+  (`index_value_prefix`), bounds, builds and deletes all take `colls`, so they agree. Ties order by row key (18.6: TID).
+- Index-only scans (`exec::scan::index_only_columns_of`) take a trims-only key:
+  - a char(n)'s value is padded back to n characters (`keys::decode_index_value`);
+  - an unbounded bpchar's trailing spaces aren't in its key, so that column isn't index-only and its rows are read.
+- The planner (`paths.rs`, agent 361's `sort_key_coll`) reads a trims-only key as bytes-ordered in `index_pathkeys`,
+  `key_order_op` and the skip-scan test. So a `bpchar_pattern_ops` index still serves `=`, and a merge join keeps two
+  char(n) indexes' order.
+- The executor's `key_order` and the index build's fused path (`session/ddl/parbuild.rs`) admit it too, so char(n)
+  indexes keep their order and their build.
+- Hash indexes already trimmed (`catalog/hashidx.rs`).
+
+**The upgrade, and a bug it found.** `Engine::upgrade_index_keys` (and `downgrade_index_keys_for_test`) rebuilt the
+affected indexes with `REINDEX INDEX`. But in roll a REINDEX of a *valid* index doesn't rewrite its entries: its
+non-concurrent path only computes expression indexes (`evaluate_index_exprs`) and the statistics and size model
+(`index_built`). Only an INVALID index is cleared and built again. So formats 1-3's upgrades never re-encoded a key,
+and their tests passed without the downgrade having written legacy keys.
+- Now each affected index is marked INVALID first (`Engine::mark_index`, its own catalog commit, all of them before the
+  upgrade's session starts), so the REINDEX really builds it on the current keys, or on the legacy keys under
+  `with_legacy_index_keys`.
+- A user-issued REINDEX of a valid index still doesn't rebuild it, where PostgreSQL always does (after a collation
+  library change, for corruption): the coordinator's unowned gap. The upgrade works around it as above.
+
+**Duplicates under the new keys** (the coordinator's rule, every format): a unique index holding rows its rebuilt keys
+find equal ('ab' and 'ab  '; 'abc' and 'ABC' under a nondeterministic ICU collation written in byte order before
+format 2) doesn't fail the open.
+- Its REINDEX's 23505 logs a WARNING naming the index ("index left INVALID: it holds rows its rebuilt keys find equal;
+  remove the duplicates and REINDEX it", with the error and detail). The index stays INVALID (`pg_index.indisvalid`
+  false), and a REINDEX of it fails with "could not create unique index" and `Key (…)=(…) is duplicated.` until the
+  rows are fixed.
+- A format-4 (bpchar) one is also recorded in `Catalog::bpchar_legacy_keys` (persist set tag 106): kept up on its keys
+  before (`bound_indexes_inner` keeps it, `key_colls` doesn't trim it), as PostgreSQL keeps up an index a build failed
+  for. A REINDEX of it takes it out of the set and saves the catalog before building (the build binds the index from
+  the transaction's catalog), so the build is on the new keys; a failed one rolls back.
+- Any other INVALID index isn't kept up meanwhile, as one a failed concurrent build left.
+- Any error other than 23505 still fails the open.
+
+**Tests.**
+- `tests/index_key_format.rs` `bpchar_index_keys_are_upgraded`:
+  - format 4 refuses 'ab  ' beside 'ab', and a lookup of 'ab' finds every spelling;
+  - a duplicate inserted under the legacy keys, then the downgrade (no session until the reopen: the first one
+    upgrades);
+  - after the reopen: the plain and char(5) indexes rebuilt, char(5)'s index-only scan padded, the unique one INVALID
+    and still refusing an exact duplicate, its REINDEX a 23505 with the key, then valid after the DELETE.
+- `a_unique_index_its_new_keys_find_duplicates_in_is_left_invalid`: a nondeterministic ICU unique index; the database
+  opens, the index is INVALID, the WARN line names it (a `tracing_subscriber` writing into a buffer), and REINDEX after
+  the DELETE makes it valid.
+- Golden `a352_bpchar_keys` (from 18.6):
+  - the unique violations' DETAILs (bpchar, (int, bpchar), char(4), `bpchar_pattern_ops`, `bpchar[]`), ON CONFLICT DO
+    NOTHING / DO UPDATE;
+  - lookups, GROUP BY / DISTINCT over the index;
+  - char(5) index-only values, a char(4)[] key;
+  - `=` and `LIKE` over `bpchar_pattern_ops` under ICU;
+  - a char(6) merge join over two Index Only Scans with no Sort;
+  - agent 351's over-an-index block on a row-id table.
+- Mutants, each failing them: no key trimmed; a char(n) not padded back; an unbounded bpchar let through as
+  index-only; an upgrade's unique violation outside format 4 failing the open.
+
+Reviews: agent 351 (semantics), 356 (keys.rs, scan.rs), 361 (binder, paths.rs), the coordinator (the upgrade's rule).
+
+**Left.**
+- Equal bpchar keys come back in their row keys' order: 18.6's TID order on a table without a primary key, but
+  primary-key order on one with, which shows in which equal value DISTINCT / GROUP BY over the index keep (agent 351).
+- A composite key with a char(n) / bpchar field under a byte-sorting collation still keys the field with its trailing
+  spaces (`collation::for_type`, `bpchar` false there), where record equality ignores them (agent 361).
+- A user-issued REINDEX of a valid index doesn't rebuild it (above).
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the
@@ -32094,6 +32335,59 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   `Memory Usage: 8kB`, where 18.6 shows `(never executed)` and `0kB`: ExecHashJoin makes no first-outer-row read for
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
+
+## An extension AM's index scan takes SIRead locks (B2, 3-SSI) (agent 360)
+
+BENCH "An extension AM's index scan takes SIRead locks" has the tables. Measured on origin `499c690250` (B2's candidate 2
+landed), handed in as `cand/a360-26`, before candidate 3a (the coordinator: the correctness gap first, alone). Two
+commits: the reference image (tools), then the change. Agent 356's file (`exec/scan.rs`); `ext/index_am.rs`'s
+`ScanState` gains the lock state.
+
+**What was wrong.** An index scan through an extension access method (pgvector's HNSW and IVFFlat: `ScanState`, roll's
+own implementations of their searches) took no SIRead locks. PostgreSQL 18.6's index_beginscan takes
+PredicateLockRelation on the index of an AM without predicate locks of its own (ampredlocks false, as pgvector's are),
+and heapam_index_fetch_tuple locks each tuple it fetches (PredicateLockTID). So under SERIALIZABLE a nearest-neighbour
+search and a concurrent insert into the index, or update of a row it returned, made no rw-conflict in roll, and a write
+skew 18.6 aborts with 40001 committed (`roll-vector-ssi`: both permutations).
+
+**The change** (`exec/scan.rs`, `ext/index_am.rs`).
+
+- At open, under SSI (`predicate_locked`), the AM builder sets `ScanState::lock` (the index and the entry ranges its scan
+  reads) and `lock_rows`. The first fetch (`next_stored`'s AM branch) takes the index's relation lock and
+  `ssi.read_entries` over those ranges: a scan never fetched locks nothing, as 18.6's IndexNext begins at its first call.
+- Each row the AM returns is locked as it's fetched, before its recheck (`ssi_fetched_am`, out of line), as
+  heapam_index_fetch_tuple locks before the recheck; a row fetched into the batch but never returned isn't locked.
+- `ScanNode::emit` is unchanged: locking the AM's rows there (its condition with `self.am.is_some()`) made LLVM outline
+  `ssi_fetched` from it, and point selects read +1.3% (median of 8 a side). `ssi_fetched` is `#[inline(always)]` for its
+  second caller. What emit inlines still differs (its callees now have two callers: `emit` 17,008 -> 15,760 bytes); point
+  selects are level over 16 runs (+0.14%, the cell's 4% spread).
+- No size change to `ScanNode` (`am` is boxed).
+
+**The reference image.** The isolation and golden references are the pinned 18.6 image with pgvector v0.8.7
+(`tools/refimage`, `roll-pgref:18.6-vector0.8.7`): see "How to test"'s machine rules. The whole isolation suite against
+it reads as against the old image: every spec's row in the run report the same, the one difference the upstream
+schedule's known `intra-grant-inplace` (its hunk byte-identical).
+
+**Measured.** An HNSW nearest-10 search under SERIALIZABLE (pi-vser, 20,000 vector(32) rows): 1.161 -> 1.185 M user
+instructions a statement (+2.1%: the index lock over its ranges and ten row locks, what 18.6 takes too); point selects
+53.88 -> 53.96 K (+0.14%); the 22 65.124 -> 65.094 G (-0.05%, hashes equal).
+
+**Correctness.**
+
+- *Isolation spec* `roll-vector-ssi`, matching PostgreSQL 18.6 with pgvector 0.8.7: s1 reads its nearest neighbour through
+  an HNSW index and writes `sv_b`; s2 reads `sv_b` then inserts a row at that point (`s2ins`) or HOT-updates the row s1
+  read (`s2hot`). 18.6 aborts s1 in both (40001). Mutants: m39-1, no index lock, fails `s2ins` (both commit); m39-2, no
+  row locks, fails `s2hot`.
+- The whole isolation suite (upstream schedule and every roll-* spec) against a verify-checked roll-engine: 1,904 /
+  1,905, the one `intra-grant-inplace`. `QC_CHECKED=1` on this head: see the hand-in.
+
+**Open, found on the way.**
+
+- `emit`'s inlining moves with any second caller of what it inlines (`ssi_fetched`, then `Ssi::lock_row_version`, then
+  hashbrown's `get_mut` / `insert`: `#[inline(always)]` on each only moves the outlining a level down). Point selects
+  can't show under ~2% on `pi-bsel`; a finer cell would need Intel PT of a select.
+- pgvector's count (`count_index_scan`, amgettuple's first call in 0.8.7) and its ORDER BY evaluation error are still at
+  open: candidate 3b.
 
 ## GiST and SP-GiST index scans begin at their first read (B2, candidate 2) (agent 360)
 

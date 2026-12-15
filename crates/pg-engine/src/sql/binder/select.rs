@@ -2938,16 +2938,32 @@ impl Binder<'_, '_> {
             (None, Some((pre, _, _))) => optimize::project(plan, pre.clone()),
             (None, None) => optimize::project(plan, proj.clone()),
         };
-        // DISTINCT over columns under a nondeterministic collation groups them as GROUP BY
-        // does.
+        // DISTINCT over columns under a nondeterministic collation, implicit or explicit:
+        // rows that collation finds equal are duplicates (`Plan::Distinct::nondet`).
+        let nondet: Vec<Option<String>> = if distinct_all && !self.deparse {
+            proj.iter()
+                .map(|e| match self.collation_of(e) {
+                    Ok(super::Coll::Implicit(n) | super::Coll::Explicit(n, _))
+                        if e.ty().collatable()
+                            && crate::types::collation::by_name(&self.cat, &n).is_some_and(|k| !k.deterministic) =>
+                    {
+                        Some(n)
+                    }
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // Keys a hash table can't hash (no collation), or composites with fields under
+        // nondeterministic collations (grouping normalizes them, `agg::nondeterministic_keys`):
+        // grouped as GROUP BY does, the collated columns carrying theirs.
         let nd_keys: Vec<Expr> = if distinct_all {
             proj.iter()
                 .enumerate()
-                .map(|(i, e)| match self.hashed_key(e) {
-                    Expr::Collate(_, c, l) if !matches!(e, Expr::Collate(..)) => {
-                        Expr::Collate(Box::new(Expr::Col(i, e.ty())), c, l)
-                    }
-                    Expr::Call(d, ..) if d.name == super::INDETERMINATE_HASH => {
+                .map(|(i, e)| match (nondet.get(i).cloned().flatten(), self.hashed_key(e)) {
+                    (Some(n), _) => Expr::Collate(Box::new(Expr::Col(i, e.ty())), n, -1),
+                    (None, Expr::Call(d, ..)) if d.name == super::INDETERMINATE_HASH => {
                         super::expr::unhashable_key(Expr::Col(i, e.ty()))
                     }
                     _ => Expr::Col(i, e.ty()),
@@ -2958,10 +2974,7 @@ impl Binder<'_, '_> {
         };
         if distinct_all
             && nd_keys.iter().any(|k| {
-                matches!(k, Expr::Collate(..))
-                    || matches!(k, Expr::Call(d, ..) if d.name == super::INDETERMINATE_HASH)
-                    // (Composites with fields under nondeterministic collations: grouping
-                    // normalizes them, `agg::nondeterministic_keys`.)
+                matches!(k, Expr::Call(d, ..) if d.name == super::INDETERMINATE_HASH)
                     || (!self.deparse
                         && k.ty().holds_composite()
                         && crate::types::collation::for_type(&self.cat, &k.ty()).is_some_and(|c| !c.deterministic))
@@ -2985,6 +2998,7 @@ impl Binder<'_, '_> {
                 on: None,
                 order: 0,
                 hashed: false,
+                nondet: if nondet.iter().any(Option::is_some) { nondet } else { Vec::new() },
             };
             if !needed.is_empty() {
                 plan = Plan::Sort {
@@ -3041,6 +3055,7 @@ impl Binder<'_, '_> {
                 on: Some(on),
                 order: sort_keys.iter().filter(|k| !constant_key(k)).count(),
                 hashed: false,
+                nondet: Vec::new(),
             };
         } else if let Some((_, post, map)) = postponed {
             let keys = needed

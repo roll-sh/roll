@@ -56,9 +56,11 @@ impl Binder<'_, '_> {
 
     fn bound_indexes_inner(&mut self, t: &Arc<Table>, invalid: bool) -> Result<Vec<BoundIndex>> {
         let mut ixs = self.cat.table_indexes(t);
-        // An index a failed concurrent build left INVALID isn't kept up (indisready).
+        // An index a failed concurrent build left INVALID isn't kept up (indisready). One the
+        // index key format 4 upgrade left INVALID on the keys before is
+        // (`Catalog::bpchar_legacy_keys`).
         if !invalid && t.partkey.is_none() {
-            ixs.retain(|i| i.valid);
+            ixs.retain(|i| i.valid || self.cat.bpchar_legacy_keys.contains(&i.oid));
         }
         if let Some(p) = t.pkey_index
             && !ixs.iter().any(|i| i.oid == p)
@@ -3654,12 +3656,23 @@ pub(crate) fn key_colls(
     if !matches!(ix.method.as_str(), "btree" | "hash") {
         return Vec::new();
     }
+    // (Index key format 4: bpchar keyed without its trailing spaces under a collation that sorts
+    // by bytes too, as bpcharcmp and bpchar_pattern_ops compare it; an index an upgrade couldn't
+    // rebuild so, a unique one holding keys equal that way, is left on the keys before
+    // (`Catalog::bpchar_legacy_keys`).)
+    let trims = !cat.bpchar_legacy_keys.contains(&ix.oid);
     let v: Vec<_> = ix
         .columns
         .iter()
         .zip(keys)
         .map(|(c, k)| {
-            if matches!(c.opclass, 4217..=4219)
+            if c.opclass == 4219 {
+                return trims.then(|| crate::storage::keys::KeyColl {
+                    coll: collation::by_name(cat, "C").expect("the C collation is built in"),
+                    bpchar: true,
+                });
+            }
+            if matches!(c.opclass, 4217 | 4218)
                 || (c.opclass != 0 && cat.opclasses.values().any(|o| o.oid == c.opclass && !o.default))
             {
                 return None;
@@ -3685,11 +3698,9 @@ pub(crate) fn key_colls(
                 _ if ty.holds_composite() => collation::for_type(cat, &ty),
                 _ => None,
             };
-            let coll = coll.filter(|c| !c.bytewise() || !c.deterministic)?;
-            Some(crate::storage::keys::KeyColl {
-                coll,
-                bpchar: matches!(elem, DataType::Bpchar(_)),
-            })
+            let bpchar = matches!(elem, DataType::Bpchar(_));
+            let coll = coll.filter(|c| !c.bytewise() || !c.deterministic || (bpchar && trims))?;
+            Some(crate::storage::keys::KeyColl { coll, bpchar })
         })
         .collect();
     if v.iter().any(Option::is_some) { v } else { Vec::new() }

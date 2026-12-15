@@ -910,7 +910,15 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
                 _ => Value::Null,
             });
         }
-        let state = crate::ext::index_am::ScanState::open(r, &s.table, ix, &bix.keys, &orderbys, ctx)?;
+        let mut state = crate::ext::index_am::ScanState::open(r, &s.table, ix, &bix.keys, &orderbys, ctx)?;
+        // (SSI: the index's relation SIRead-locked at the first fetch, as index_beginscan locks
+        // an access method's without predicate locks of its own (ampredlocks false: pgvector's
+        // HNSW and IVFFlat); each row as it's fetched, before its recheck, as
+        // heapam_index_fetch_tuple does: `next_stored`.)
+        if predicate_locked(&s.table, ctx) {
+            state.lock = Some((ix.oid, ranges.clone()));
+            state.lock_rows = true;
+        }
         // (Its index searches counted here still, with its scan count: B2's last candidate
         // moves both to its first read.)
         ctx.searched(s as *const ScanPlan as usize, searches);
@@ -1517,6 +1525,7 @@ fn bind_scan(
 /// An index or bitmap heap scan fetched row `key` (stored as `bytes`): PredicateLockTID on
 /// its tuple (not one this transaction wrote), and the conflicts out to the concurrent
 /// transactions that changed it.
+#[inline(always)]
 pub fn ssi_fetched(t: &Table, key: &[u8], bytes: &[u8], ctx: &ExecCtx) -> Result<()> {
     let mine = ctx.txn.borrow().written_by(key).is_some();
     let me = ctx.txn.borrow().id;
@@ -1536,6 +1545,14 @@ pub fn ssi_fetched(t: &Table, key: &[u8], bytes: &[u8], ctx: &ExecCtx) -> Result
         }
     }
     ctx.sess.db.ssi.read_row(me, t.oid, key)
+}
+
+/// `ssi_fetched` for a row an extension access method's scan fetched (`next_stored`). Out of
+/// line, and `ssi_fetched` inlined: `emit`, whose one call kept it inlined, stays as it was
+/// (with the AM's rows locked in `emit`, LLVM outlined it there: point selects +1.3%).
+#[inline(never)]
+fn ssi_fetched_am(t: &Table, key: &[u8], bytes: &[u8], ctx: &ExecCtx) -> Result<()> {
+    ssi_fetched(t, key, bytes, ctx)
 }
 
 /// SSI for a bitmap index scan (btgetbitmap, hashgetbitmap, gingetbitmap): SIRead locks on
@@ -3403,8 +3420,9 @@ fn index_only_columns_of(s: &ScanPlan, modelled: bool, ctx: &ExecCtx) -> Option<
     if !matches!(s.access, Access::Index { only: true, .. })
         || ix.method != "btree"
         || !ix.include.is_empty()
-        // (Keys under a collation's sort keys don't give their strings back.)
-        || b.colls.iter().any(Option::is_some)
+        // (Keys under a collation's sort keys don't give their strings back; a bpchar key
+        // without its trailing spaces gives a char(n)'s back, padded: below.)
+        || b.colls.iter().flatten().any(|k| !k.trims_only())
         || s.mark.is_some()
         || s.sys
         || s.sample.is_some()
@@ -3417,9 +3435,15 @@ fn index_only_columns_of(s: &ScanPlan, modelled: bool, ctx: &ExecCtx) -> Option<
     }
     ix.columns
         .iter()
-        .map(|c| {
+        .enumerate()
+        .map(|(j, c)| {
             let IndexKey::Column(i) = c.key else { return None };
             let ty = s.table.columns.get(i)?.ty.clone();
+            // (An unbounded bpchar's trailing spaces aren't in its key (index key format 4): its
+            // rows are read, as stored.)
+            if matches!(ty, T::Bpchar(m) if m < 5) && b.colls.get(j).is_some_and(Option::is_some) {
+                return None;
+            }
             matches!(
                 ty,
                 T::Bool
@@ -4983,9 +5007,17 @@ impl ScanNode {
     /// Next (data key, stored row bytes) in storage order.
     fn next_stored(&mut self, ctx: &ExecCtx) -> Result<Option<(Vec<u8>, bytes::Bytes)>> {
         if let Some(am) = &mut self.am {
+            if let Some((ix, ranges)) = am.lock.take() {
+                let me = ctx.txn.borrow().id;
+                ctx.txn.borrow_mut().predicate_lock(ix, None);
+                ctx.sess.db.ssi.read_entries(me, ix, &ranges)?;
+            }
             loop {
                 while let Some((check, k, row)) = am.pending.pop_front() {
                     let Some(row) = row else { continue };
+                    if am.lock_rows {
+                        ssi_fetched_am(&self.plan.table, &k, &row, ctx)?;
+                    }
                     if check.is_some() {
                         let cols = decode_table_row(&self.plan.table, &row)?;
                         if !am.keep(&k, check.as_ref(), &cols, ctx)? {
@@ -7705,12 +7737,13 @@ impl Node for ScanNode {
         let p = &self.plan;
         let (ix, b) = p.index.as_ref()?;
         // (A btree scan of one key range: its rows in the index's order, or the reverse. Keys under
-        // a collation's sort keys or a made operator class are left out.)
+        // a collation's sort keys or a made operator class are left out; a bpchar key without
+        // its trailing spaces (index key format 4) is in bpchar's order.)
         if !matches!(p.access, Access::Index { .. } | Access::Unplanned)
             || p.current_of.is_some()
             || ix.method != "btree"
             || !b.order.is_empty()
-            || b.colls.iter().any(Option::is_some)
+            || b.colls.iter().flatten().any(|k| !k.trims_only())
             || self.range_count() != 1
             || self.keys.is_some()
             || self.am.is_some()
