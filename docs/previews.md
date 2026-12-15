@@ -1028,10 +1028,11 @@ health = "/healthz"
   that is a link (out of the tree or not), a file, or isn't there fails that service's start
   saying which (`apps/web is a link…`, `apps/web isn't in the tree at this revision`). The
   other services start as they would.
-- **`watch` is relative to `dir`**: `src/**` is `apps/web/src/**`, `/package.json` the folder's
-  own, a bare name (`*.ts`) at any depth under it, and `**` the whole folder. Without `watch`,
-  every push rebuilds every service, as with `[preview]`; a folder's own `watch = ["**"]` keeps
-  a service's build through pushes that only touch another's.
+- **`watch` is relative to `dir`**: `src/**` is `apps/web/src/**`, `./package.json` the folder's
+  own, a bare name (`*.ts`) at any depth under it, and `**` the whole folder; a leading `/` is the
+  repo's root (`/pnpm-lock.yaml`, `/packages/ui/**`: what a folder's build reads outside it).
+  Without `watch`, every push rebuilds every service, as with `[preview]`; a folder's own
+  `watch = ["**"]` keeps a service's build through pushes that only touch another's.
 - **Side by side in one preview.** Each service is one of the preview's services as a repo's
   `[preview]` is: a host of its own (`web-pr482-shop…`, `api-pr482-shop…`), and every service
   gets every other's URL as `ROLL_PREVIEW_URL_<NAME>` (`ROLL_PREVIEW_URL_API`), as roll apps'
@@ -1092,17 +1093,31 @@ has a URL. roll does the same for `roll.toml` services, without writing anything
   detector (`crates/apps-build`'s `plan`: Next.js, Vite, Astro, Remix, Python, Go, Ruby, PHP, a
   static `index.html`…) reads the default branch's head through previews' code port
   (`Source::suggest`, a leased work tree read as a hostile one, `DirTree`). It only reads files:
-  nothing is installed, built or run. A root it can't place falls back to the folders roll apps'
-  monorepo import finds an app in (`candidates`): one is a `[preview]` that `cd`s into it and
-  `watch`es it, and several (a `package.json` with a start script in `apps/web` and in
-  `apps/api`, a Python app beside a Next.js one) are `[[preview.services]]`, one per folder (at
-  most 8), named after it, with its `dir` and `watch = ["**"]`.
+  nothing is installed, built or run. A root it can't place, or a JS workspace's root
+  (pnpm-workspace.yaml, package.json's `workspaces`: the monorepo, not its app, unless none of
+  its folders is one), falls back to the folders roll apps' monorepo import finds an app in
+  (`candidates`): one is a `[preview]` that `cd`s into it, and several (a `package.json` with a
+  start script in `apps/web` and in `apps/api`, a Python app beside a Next.js one) are
+  `[[preview.services]]`, one per folder (at most 8), named after it, with its `dir`.
 - **The section** (`roll_previews::suggest`, or each service): `image` is the image roll apps' build of it starts
-  from (`node:22-slim`; `oven/bun:1` for bun), `run` its install, build and start commands joined
-  (`corepack enable` first for pnpm and yarn), `port` the one roll apps would give it, `health`
-  when its framework declares one (Rails' and Laravel's `/up`), and `watch` for a folder's app. A
-  static build is served by its framework's own preview server (`vite preview`, `astro preview`)
-  or `serve`; plain files by busybox's httpd, as roll apps serves them. A repo that builds from
+  from (`node:22-slim`; `oven/bun:1` for bun); `build` its install and build commands joined
+  (`corepack enable` first for pnpm and yarn), so they run once per revision and every start and
+  wake runs from the kept image ("Build once, start fast"); `run` only its start command; `port`
+  the one roll apps would give it; and `health` its framework's path (Rails' and Laravel's `/up`),
+  else `/`, so the preview is `ready` only once the app answers, never while a first start still
+  installs. A static build is served by its framework's own preview server (`vite preview`,
+  `astro preview`) or `serve`; plain files by busybox's httpd, as roll apps serves them, with no
+  `build`.
+- **What it watches.** An app at the repo's root has no `watch`: every push rebuilds it. A
+  folder's app watches its folder and what its build reads outside it, so a push that only bumps
+  the root's lockfile or a shared package rebuilds it and one to another app doesn't: a workspace
+  package (pnpm, npm, yarn or bun workspaces) the workspace packages it depends on, transitively,
+  and the root's manifests, lockfile and task runner's config (`apps_build::workspace_deps`, as
+  roll apps watches one); any other folder the root's `package.json`, `pnpm-workspace.yaml`,
+  lockfiles, `turbo.json` and `nx.json` that are there. Never the workspace's whole globs
+  (`apps/*` would rebuild every app on every app's push). A service writes them from its `dir`
+  (`watch = ["**", "/pnpm-lock.yaml", "/packages/ui/**"]`). A list longer than a service may
+  have (50) is left out, so every push rebuilds it rather than one keeping a stale build. A repo that builds from
   its own Dockerfile gets none (a `[preview]` runs an image, it doesn't build one: a roll apps
   service does), nor does one whose `roll.toml` doesn't parse. Every suggestion is parsed as
   `roll.toml` would be with it added, so it never suggests a file a preview would refuse.
