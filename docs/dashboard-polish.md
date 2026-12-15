@@ -2530,6 +2530,19 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   it did. A link followed opens its file (a folded or Viewed one too), draws the rows and puts them
   in the middle of the screen; a line outside the diff opens at the file (`lib/diff-link.ts`).
 
+## A pull request's revisions (#REVS)
+
+- Beside All changes and Since your review, a Revisions menu lists each push, newest first: one
+  shows what that push changed (from the head before it), shift-click another for the range
+  between them, as GitHub's commits menu and GitLab's versions. Files and trees are compared tree
+  to tree, and when the base moved between them (a rebase, a merged default branch) the page says
+  the diff holds that too. Threads and the composer are there only on a view that ends at the head.
+- `GET /v1/code/changes/{id}/revisions` (each revision's base, head and time, newest first, 100 a
+  page): the change's revisions were stored but never served.
+- The page everyone reads has the menu too, and lost 174 KiB: asking for a review (its reviewer
+  picker, which brought base-ui's combobox and floating-ui) is `request-review.tsx`, loaded only
+  with the page a writer works on. Its budget goes from 1,120 KiB to 990 (946 now).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2551,8 +2564,7 @@ Ranked by what a person notices first. The top item is in progress.
      one closes it; a branch made empty here would open an empty one.
    - PDF, notebooks and video get "binary".
    - No fork for a reader of a public repo; clone is HTTPS only.
-3. **A pull request's page, against GitHub's** (#2793's review): a revisions list (any two
-   revisions compared); a timeline of pushes,
+3. **A pull request's page, against GitHub's** (#2793's review): a timeline of pushes,
    reviews, labels, draft and queue events; an update/rebase from the page (the files both
    changed are said since #2797); auto-land when checks pass; a persistent file tree; huge files' "Load diff"; a pending review's drafts kept on a
    new revision at stale lines; editing and deleting diff comments, reactions, mentions; Viewed marks across devices; file-level comments; reopening; the linked

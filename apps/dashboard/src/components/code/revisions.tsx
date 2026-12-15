@@ -1,6 +1,6 @@
 import { Check, ChevronDown } from "lucide-react";
-import { useCallback, useRef, useState } from "react";
-import type { ChangeRevision } from "@/lib/code-api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { codeApi, type ChangeRevision, type Compare } from "@/lib/code-api";
 import { shortId } from "@/lib/code-names";
 import { pickLabel, pickRevision, revisionSpan, type RevisionPick } from "@/lib/revisions";
 import { useDismiss, walkArrows } from "../menu-keys";
@@ -64,5 +64,102 @@ export function RevisionMenu({ revisions, pick, onPick }: { revisions: ChangeRev
         </div>
       )}
     </div>
+  );
+}
+
+/** A change's revisions, read when it has more than one (unread: none, and the menu doesn't show). */
+export function useRevisions(changeId: string | undefined, revision: number): ChangeRevision[] {
+  const [revisions, setRevisions] = useState<ChangeRevision[]>([]);
+  useEffect(() => {
+    if (!changeId || revision < 2) return setRevisions([]);
+    let alive = true;
+    codeApi.revisions(changeId).then(
+      (r) => alive && setRevisions(r),
+      () => {},
+    );
+    return () => {
+      alive = false;
+    };
+  }, [changeId, revision]);
+  return revisions;
+}
+
+/**
+ * Part of a pull request's diff: what differs between two trees (since a review, or revisions
+ * picked), read when both are given. By name and ids, never objects: a diff read again redraws.
+ */
+export function usePart(repo: string | undefined, from: string | undefined, to: string | undefined) {
+  const [diff, setDiff] = useState<Compare | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    setDiff(null);
+    setError(null);
+    if (!repo || !from || !to) return;
+    let alive = true;
+    codeApi.compareTrees(repo, from, to).then(
+      (d) => alive && setDiff(d),
+      (e) => alive && setError(e instanceof Error ? e.message : String(e)),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [repo, from, to]);
+  return { diff, error };
+}
+
+/**
+ * Above a pull request's diff: All changes, Since your review (when there's a newer head than the
+ * one it read) and the revisions menu, and when the picked revisions sit on different bases, that
+ * the diff holds what the base changed too.
+ */
+export function DiffParts({
+  revisions,
+  pick,
+  onPick,
+  since,
+  baseMoved,
+  defaultBranch,
+}: {
+  revisions: ChangeRevision[];
+  pick: RevisionPick | null;
+  onPick: (p: RevisionPick | null) => void;
+  since?: { label: string; on: boolean; set: (on: boolean) => void };
+  baseMoved: boolean;
+  defaultBranch?: string;
+}) {
+  const menu = revisions.length > 1;
+  if (!since && !menu) return null;
+  const tab = (on: boolean) => `rounded-md px-2.5 py-1 transition ${on ? "bg-panel-2 text-fg" : "text-subtle hover:text-fg"}`;
+  const choose = (on: boolean) => {
+    onPick(null);
+    since?.set(on);
+  };
+  const all = !pick && !since?.on;
+  return (
+    <>
+      <div className="mb-3 flex w-fit flex-wrap items-center rounded-lg border border-line bg-panel p-0.5 text-[12px]" role="group" aria-label="Which changes">
+        <button type="button" aria-pressed={all} onClick={() => choose(false)} className={tab(all)}>
+          All changes
+        </button>
+        {since && (
+          <button type="button" aria-pressed={!pick && since.on} onClick={() => choose(true)} className={tab(!pick && since.on)}>
+            {since.label}
+          </button>
+        )}
+        {menu && (
+          <RevisionMenu
+            revisions={revisions}
+            pick={pick}
+            onPick={(p) => {
+              since?.set(false);
+              onPick(p);
+            }}
+          />
+        )}
+      </div>
+      {baseMoved && (
+        <p className="mb-3 text-[12px] text-subtle">The base moved between these revisions: this diff holds what {defaultBranch ?? "the default branch"} changed in between too.</p>
+      )}
+    </>
   );
 }

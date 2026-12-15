@@ -5,7 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "@/components/link";
 import { confirmAction } from "@/components/confirm-dialog";
 import { useWorkspace } from "@/lib/workspace-store";
-import { codeApi, type Blocker, type Change, type ChangeRevision, type ChangeState, type Compare, type Lane, type LandResult, type Repo, type Status, type Verdict } from "@/lib/code-api";
+import { codeApi, type Blocker, type Change, type ChangeState, type Compare, type Lane, type LandResult, type Repo, type Status, type Verdict } from "@/lib/code-api";
 import { shortId } from "@/lib/code-names";
 import { checkRows } from "@/lib/ci";
 import { ChangeChecks } from "./ci-runs";
@@ -19,11 +19,12 @@ import { StoreInRoll } from "./store-in-roll";
 import { RotateLeaked } from "./rotate-leaked";
 import { ago, btn, Confirm, Connecting, EmptyPanel, ErrorNote, primary } from "../ui";
 import { DiffViewer, type DiffReview } from "./diff";
-import { RevisionMenu } from "./revisions";
+import { DiffParts, usePart, useRevisions } from "./revisions";
 import { pickLabel, revisionSpan, type RevisionPick } from "@/lib/revisions";
 import { AiProgress, RunAiReview, useAiJobs } from "./ai";
 import { CodeSearch } from "./search";
-import { DraftCard, LineComposer, RequestReview, ReviewComposer, ReviewStatusView, ReviewTimeline, useChangeReview, usePendingReview } from "./review";
+import { RequestReview } from "./request-review";
+import { DraftCard, LineComposer, ReviewComposer, ReviewStatusView, ReviewTimeline, useChangeReview, usePendingReview } from "./review";
 import type { ThreadActions } from "./thread";
 import { repoCrumb, RepoGate, useRepo } from "./frame";
 import {
@@ -236,23 +237,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
   const [since, setSince] = useState(false);
   // A revision picked (what that push changed), or a range of them: the menu beside the switch.
   const [pick, setPick] = useState<RevisionPick | null>(null);
-  const [revisions, setRevisions] = useState<ChangeRevision[]>([]);
-  const changeId = change?.id;
-  const revision = change?.revision ?? 0;
-  useEffect(() => {
-    if (!changeId || revision < 2) return setRevisions([]);
-    let alive = true;
-    // Unread, the menu doesn't show: the whole diff is still there.
-    codeApi.revisions(changeId).then(
-      (r) => alive && setRevisions(r),
-      () => {},
-    );
-    return () => {
-      alive = false;
-    };
-  }, [changeId, revision]);
-  const [partDiff, setPartDiff] = useState<Compare | null>(null);
-  const [partError, setPartError] = useState<string | null>(null);
+  const revisions = useRevisions(change?.id, change?.revision ?? 0);
   // By name and ids, never the objects: the repo is read again every few seconds and the reviews on
   // every event, and a diff fetched again redraws (its scroll, folds and find gone).
   const repoName = repo?.full_name;
@@ -263,20 +248,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
   }, [reviewedHead]);
   // The two trees a part of the diff compares: since this person's review, or the revisions picked.
   const span = pick ? revisionSpan(revisions, pick) : since && reviewedHead && head ? { from: reviewedHead, to: head, baseMoved: false } : null;
-  const [spanFrom, spanTo] = [span?.from, span?.to];
-  useEffect(() => {
-    setPartDiff(null);
-    setPartError(null);
-    if (!repoName || !spanFrom || !spanTo) return;
-    let alive = true;
-    codeApi.compareTrees(repoName, spanFrom, spanTo).then(
-      (d) => alive && setPartDiff(d),
-      (e) => alive && setPartError(e instanceof Error ? e.message : String(e)),
-    );
-    return () => {
-      alive = false;
-    };
-  }, [repoName, spanFrom, spanTo]);
+  const { diff: partDiff, error: partError } = usePart(repoName, span?.from, span?.to);
   // A part's threads, when it ends at the head: its files' new side only (their lines are the
   // head's), kept the same array while nothing changes (the diff re-reads what it's handed).
   const partThreads = useMemo(() => {
@@ -578,30 +550,14 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                     <p className="text-[13px] text-danger">{diffError}</p>
                   ) : diff ? (
                     <>
-                      {(reviewed || revisions.length > 1) && (
-                        <div className="mb-3 flex w-fit flex-wrap items-center rounded-lg border border-line bg-panel p-0.5 text-[12px]" role="group" aria-label="Which changes">
-                          {(reviewed ? ([false, true] as const) : ([false] as const)).map((on) => (
-                            <button
-                              key={String(on)}
-                              type="button"
-                              aria-pressed={!pick && since === on}
-                              onClick={() => {
-                                setPick(null);
-                                setSince(on);
-                              }}
-                              className={`rounded-md px-2.5 py-1 transition ${!pick && since === on ? "bg-panel-2 text-fg" : "text-subtle hover:text-fg"}`}
-                            >
-                              {on && reviewed ? `Since your review (rev ${reviewed.revision})` : "All changes"}
-                            </button>
-                          ))}
-                          {revisions.length > 1 && <RevisionMenu revisions={revisions} pick={pick} onPick={setPick} />}
-                        </div>
-                      )}
-                      {span?.baseMoved && (
-                        <p className="mb-3 text-[12px] text-subtle">
-                          The base moved between these revisions: this diff holds what {repo?.default_branch ?? "the default branch"} changed in between too.
-                        </p>
-                      )}
+                      <DiffParts
+                        revisions={revisions}
+                        pick={pick}
+                        onPick={setPick}
+                        since={reviewed ? { label: `Since your review (rev ${reviewed.revision})`, on: since, set: setSince } : undefined}
+                        baseMoved={!!span?.baseMoved}
+                        defaultBranch={repo?.default_branch}
+                      />
                       {span ? (
                         partError ? (
                           <p className="text-[13px] text-danger">{partError}</p>
@@ -621,7 +577,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                       ) : (
                         <DiffViewer files={diff.files} review={diffReview} viewedScope={c.id} at={repo ? { repo: repo.full_name, rev: diff.head } : undefined} />
                       )}
-                      {diff.files_truncated && (
+                      {!span && diff.files_truncated && (
                     <p className="mt-3 text-[12px] text-subtle">
                       {(diff.files_total - diff.files.length).toLocaleString("en-US")} more changed files aren&apos;t shown: a diff here holds the first {diff.files.length.toLocaleString("en-US")}. Check the change out to read them all.
                     </p>
