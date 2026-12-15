@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -194,7 +194,7 @@ describe("CodeChange: since your review", () => {
     // Revision 2 rebased onto a newer main.
     api.revisions.mockResolvedValue([
       { revision: 3, base: "cs_base000000", head: "cs_head000000", created_at: T0 },
-      { revision: 2, base: "cs_base000000", head: "cs_two", created_at: T0 },
+      { revision: 2, base: "cs_base000000", head: "cs_two", created_at: T0, summary: "Rebase onto main and fix the parser" },
       { revision: 1, base: "cs_main0", head: "cs_old000000", created_at: T0 },
     ]);
     api.compareTrees.mockResolvedValue({ base: "cs_old000000", head: "cs_head000000", merge_base: null, merge_base_missing: null, behind: 0, changesets: [], changesets_truncated: false, files: [fileDiff({ path: "src/since.ts" })], files_total: 1, files_truncated: false });
@@ -210,6 +210,8 @@ describe("CodeChange: since your review", () => {
 
     // One revision: what its push changed, from the head before it, and the base it moved to said.
     await u.click(screen.getByRole("button", { name: "Revisions" }));
+    // Each push's head message (GitHub's commits list).
+    expect(screen.getByRole("menuitemcheckbox", { name: /Rebase onto main and fix the parser/ })).toBeInTheDocument();
     await u.click(screen.getByRole("menuitemcheckbox", { name: /^Revision 2/ }));
     expect(api.compareTrees).toHaveBeenLastCalledWith("acme/web", "cs_old000000", "cs_two");
     expect(await screen.findByText(/The base moved between these revisions/)).toBeInTheDocument();
@@ -220,6 +222,19 @@ describe("CodeChange: since your review", () => {
     await u.keyboard("{/Shift}");
     expect(api.compareTrees).toHaveBeenLastCalledWith("acme/web", "cs_old000000", "cs_head000000");
     expect(screen.getByRole("button", { name: "Revisions 2–3" })).toBeInTheDocument();
+    // In the address, to share and reload: a page opened at it opens on those revisions.
+    expect(new URLSearchParams(window.location.search).get("revisions")).toBe("2-3");
+    cleanup();
+    window.history.replaceState(null, "", "/?revisions=2");
+    api.compareTrees.mockClear();
+    render(
+      <MarkStateProvider>
+        <CodeChange fullName="acme/web" id="7" />
+      </MarkStateProvider>,
+    );
+    await waitFor(() => expect(api.compareTrees).toHaveBeenCalledWith("acme/web", "cs_old000000", "cs_two"));
+    expect(await screen.findByRole("button", { name: "Revision 2" })).toBeInTheDocument();
+    window.history.replaceState(null, "", "/");
   });
 });
 

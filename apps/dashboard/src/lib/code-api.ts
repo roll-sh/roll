@@ -1111,6 +1111,10 @@ export interface ChangeRevision {
   base: string;
   head: string;
   created_at: number;
+  /** The first line of its head's message ("" when unread). */
+  summary?: string;
+  /** A fork's pull request (MCP's lockdown withholds `summary`). */
+  outside?: boolean;
 }
 
 export interface Change {

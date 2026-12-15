@@ -1356,6 +1356,10 @@ pub struct ChangeRevision {
     pub base: String,
     pub head: String,
     pub created_at: i64,
+    /// The first line of its head's message (GitHub's commits list); empty when it can't be read.
+    pub summary: String,
+    /// The change is an outsider's (a fork's pull request): MCP's lockdown withholds the summary.
+    pub outside: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]

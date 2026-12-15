@@ -2573,6 +2573,14 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   the keyboard back to the button, Tab closes it.
 - The revisions route is in the auth matrix test.
 
+## Each revision's message; the pick in the address (#MSGS)
+
+- The revisions menu and the timeline's pushes show each revision's head message, as GitHub's
+  commits list does: the revisions route answers `summary` (its head's first line, read off the
+  async threads) and `outside` (a fork's pull request: MCP's lockdown withholds `summary`).
+- The revisions picked are in the address (`?revisions=2-3`, `usePick`): a view to share, kept on
+  reload; another pull request starts where its own address says.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2581,11 +2589,9 @@ Ranked by what a person notices first. The top item is in progress.
    since #2719 (releases' `previous` comes from the API), kept until then because the land check
    (`scripts/pr-reverts.mjs`) refuses deleting a file another pull request added in the last three
    days, #2708's.
-2. **The twenty-ninth review's rest** (#2804-#2809, against GitHub and GitLab): each revision's
-   commits and messages in the menu (`Compare.changesets` is read and unused), a rebase marked in the
-   menu itself; the pick in the URL (shareable, kept on reload); line links pinned to a revision
-   (GitLab's `diff_id`), a line in a folded gap opened; Viewed marks on a picked revision; a range by
-   touch (Shift only).
+2. **The twenty-ninth review's rest** (#2804-#2809, against GitHub and GitLab): a rebase marked in
+   the menu itself; line links pinned to a revision (GitLab's `diff_id`), a line in a folded gap
+   opened; Viewed marks on a picked revision; a range by touch (Shift only).
 3. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
    - Blame's rows don't link a message's `#123` (history and the changeset's page do).
