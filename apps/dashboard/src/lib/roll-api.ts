@@ -114,6 +114,8 @@ export interface QueryOutput {
   notices?: string[];
   /** The role it ran as where tenants never hold the superuser (roll's hosted fleet: the branch's own); absent for the superuser. */
   ran_as?: string;
+  /** Rows past a bound were left out (a preview's branch's SQL: 500 rows, 1 MiB); absent when none were. */
+  cut?: boolean;
 }
 
 /** Headers for a product's API: the operator token, plus a JSON content type when there's a body. */

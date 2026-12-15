@@ -12,7 +12,7 @@ const PICTURE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp", "im
 /** The font types a served font may be (roll's `assets::font`): what a replay lets in as a `data:` font. */
 const FONT_TYPES = ["font/woff2", "font/woff", "font/ttf", "font/otf", "font/collection"];
 import { followScreen, type ScreenHandlers } from "./sse";
-import { apiHeaders, call, onApiStatus, apiUrl, ROLL_API } from "./roll-api";
+import { apiHeaders, call, onApiStatus, apiUrl, ROLL_API, type QueryOutput } from "./roll-api";
 import { myMail, setMyMail } from "./previews-mail";
 
 export const PREVIEW_STATES = ["queued", "awaiting_approval", "creating", "ready", "sleeping", "updating", "failed", "deleting"] as const;
@@ -1252,6 +1252,8 @@ export type NoteMail = "all" | "threads" | "off";
 export const previewsApi = {
   browse: (id: string, resource: string, table?: string) =>
     call<Browse>("GET", `${one(id)}/data/${encodeURIComponent(resource)}${table ? `?table=${encodeURIComponent(table)}` : ""}`),
+  /** SQL on a data branch as its own role (`POST …/data/{resource}/query`): writes too, 500 rows and 1 MiB at most (`cut`). */
+  query: (id: string, resource: string, sql: string) => call<QueryOutput>("POST", `${one(id)}/data/${encodeURIComponent(resource)}/query`, { sql }),
   /** Newest first. */
   list: (
     filter: {
