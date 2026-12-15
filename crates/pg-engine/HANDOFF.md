@@ -32647,8 +32647,10 @@ returns the count there. And EXPLAIN ANALYZE's Index Searches was counted at ope
 - `open_ranges` evaluates the keys. When it fails, `open_scan` returns a `FailOnRead` node holding the error, which the
   scan's first `next` raises. A scan never read raises nothing. The same goes for `tid_keys` (TidListEval's error) and
   `gist_point_scan`.
-- A dense bitmap scan's deciding read ignores an error: the bitmap's index scans evaluate their bounds again as they
-  begin (candidate 1's `BitmapRun`) and raise it then. `bitmap_at_init` reads the whole index range when its bounds fail.
+- A dense bitmap scan's deciding read that fails (a bound's error, a read's, a cancel) returns `FailOnRead` too: the
+  error is the scan's at its first read, where the bitmap's index scans (candidate 1's `BitmapRun`) would raise it as
+  they begin, and the pass isn't run again (agent 356's review). `bitmap_at_init` reads the whole index range when its
+  bounds fail.
 - Index searches (`skipcount::count`) are worked out at open as before, and counted (`ctx.searched`) where the scan
   begins: `ScanNode::begin`'s Bound branch, `Run::Index { searches }` and `Run::Searched`. An extension AM's are still
   counted at open with its scan count (candidate 3b).
@@ -32668,9 +32670,15 @@ the 22 65.080 -> 65.102 G (+0.03%, hashes equal).
 - *Golden* `a360_scan_errors_begin`, recorded from PostgreSQL 18.6. For an index scan's run-time key, a bitmap index
   scan's and a TID scan's TID list, each a sub-select dividing by zero: never fetched under an empty-inner hash join
   (nested loops and merge joins off) the count is 0; fetched, `division by zero`. Then EXPLAIN ANALYZE of a
-  never-executed index scan (its scan line and Index Searches: 0) and of the same scan executed.
+  never-executed index scan (its scan line and Index Searches: 0) and of the same scan executed. And EXPLAIN ANALYZE
+  of an index scan rescanned in place under a nested loop of 40 outer rows: its searches counted at each rescan, their
+  total shown (agent 356's review).
 - Mutants, each failing it: m38-1 raises the key error at open (the index scan's never-fetched case errors); m38-2
-  returns the TID error at open; m38-3 counts a range scan's searches at open (Index Searches: 1).
+  returns the TID error at open; m38-3 counts a range scan's searches at open (Index Searches: 1 on the never-executed
+  scan). On the nested loop m38-3 still shows 40: under EXPLAIN ANALYZE `rescan_index` doesn't rescan in place
+  (`ctx.instrumented()`, and never an index-only scan), so each loop opens the scan again and is counted there, and
+  `ctx.searched` records nothing unless instrumented. Counted once per open or at each begin can't differ where it
+  shows; the row pins the total.
 - The whole isolation suite against a verify-checked roll-engine: 1,904 / 1,905, the one `intra-grant-inplace`.
   `QC_CHECKED=1` on this head: see the hand-in.
 
@@ -32679,6 +32687,12 @@ loops=1)` where 18.6 shows `(never executed)`. `InstrNode::wrap` counts a loop a
 one when the node is first called in that loop (InstrStartNode / InstrEndLoop). It shows wherever a node isn't read
 (a hash join's outer side over an empty inner side, a Limit 0's input), not only in scans. The golden reads the
 never-executed scan's Index Searches through `a360_se_searches` (its lines without the run's figures) for now.
+
+**Open (agent 356's review, after 3b).** A run-time key's sub-select or volatile call still runs as the scan opens,
+when roll evaluates its keys (`open_ranges`), even for a scan never read; 18.6 evaluates run-time keys in the first
+ExecReScan and never runs them for such a scan. 3a moved only the error. Doing the work late needs B1's decisions that
+read bounds at open (`Bound`: the ranges, kills, an index-only scan's entries, a skip scan) to be made without the key's
+value, or at the first read.
 
 ## An extension AM's index scan takes SIRead locks (B2, 3-SSI) (agent 360)
 
