@@ -1203,16 +1203,71 @@ async fn check_copies(ctx: &Ctx<'_>, idx: &IndexMeta, id: &str, routing: Option<
     document::check_active_shards_for(ctx, idx, shard, Some(desc)).await.map_err(|e| EsError::new(e.status, e.kind.clone(), e.reason().to_string()))
 }
 
+/// A batch's writes, authorized as the items of the bulk request Elasticsearch and OpenSearch
+/// send for it as the caller (`security::authorize_writes`): the shard action and each item's
+/// own action (`indices:data/write/delete`; an update by query's writes are index items,
+/// `indices:data/write/index:op_type/index`, and a script's `ctx.op = 'delete'` a delete), on
+/// the index the document is in, whatever name the request reached it by (a grant on an alias
+/// alone writes nothing). The error of each denied item in `ops`' order: it becomes that
+/// document's entry in `failures`, the batch's other writes are made, and the run ends with
+/// the batch, a 403. Without this a caller with the request's own action, the bulk and the
+/// search deleted or rewrote documents it may not delete or index.
+fn authorize_batch<'a>(ctx: &Ctx, ops: impl Iterator<Item = (&'a ScanDoc, crate::xpack::security::WriteOp)>) -> Vec<Option<EsError>> {
+    use crate::xpack::security::WriteItem;
+    let ops: Vec<(&ScanDoc, crate::xpack::security::WriteOp)> = ops.collect();
+    if !crate::xpack::security::checks_items(ctx) {
+        return vec![None; ops.len()];
+    }
+    let items: Vec<WriteItem> = ops
+        .into_iter()
+        .map(|(d, op)| {
+            let shard = crate::meta::routing::shard_for(&d.index, &d.id, d.routing.as_deref());
+            WriteItem { name: d.index.name.clone(), op, creates: false, shard: (d.index.name.clone(), shard) }
+        })
+        .collect();
+    crate::xpack::security::authorize_writes(ctx, &items)
+}
+
+/// Whether a run that wrote a batch reads another: not once it has processed `max_docs`
+/// (`AbstractAsyncBulkByScrollAction.onBulkResponse`). The read is the caller's scroll
+/// (`security::authorize_scroll`).
+fn scrolls_on(s: &Status, max_docs: Option<u64>) -> bool {
+    s.batches > 0 && max_docs.is_none_or(|max| s.updated + s.created + s.deleted < max)
+}
+
+/// What an update by query does with one document of a batch, decided (its script run) before
+/// any of the batch is written, as Elasticsearch builds the whole bulk request first.
+enum Planned {
+    Noop,
+    Delete,
+    Index(Bytes),
+}
+
+/// The indices a delete or update by query scans: the request's, read as its caller searches
+/// them. The request's own action (`…/delete/byquery`, `…/update/byquery`) lets it write; its
+/// scan is a search, so it also needs `indices:data/read/search` on every index it names, as on
+/// Elasticsearch 9.5.5 and OpenSearch 3.9 (whose runs open their scroll as the caller): a 403
+/// naming that action otherwise, or with `ignore_unavailable` the indices it may search. Without
+/// it a caller who may write and not read would learn what an index holds from `total`, one
+/// query at a time. The scan then applies the caller's document and field level security
+/// ([`scan`]). What it finds is written as the caller's bulk request
+/// (`security::authorize_bulk_request`, before the first batch), each write authorized as its
+/// item ([`authorize_batch`]), and a second batch is read as the caller's scroll
+/// (`security::authorize_scroll`).
+fn searched_indices(ctx: &Ctx, req: &super::by_query_request::ByScroll) -> EsResult<Vec<String>> {
+    Ok(crate::xpack::security::authorize_search(ctx, &req.search.indices, &req.search.opts)?.unwrap_or_else(|| req.search.indices.clone()))
+}
+
 /// `POST /{index}/_delete_by_query`.
 pub async fn delete_by_query(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let req = super::by_query_request::parse_by_query(ctx, false)?;
     let opts = Opts::of(&req);
     let query = req.search.source.query.clone();
-    let indices = req.search.indices.clone();
+    let indices = searched_indices(ctx, &req)?;
     let routing = req.search.routing.clone();
     let slice = req.slice();
     let action = "indices:data/write/delete/byquery";
-    let desc = description(Kind::Delete, &indices, None);
+    let desc = description(Kind::Delete, &req.search.indices, None);
     let d2 = desc.clone();
     run_as_task(ctx, Kind::Delete, opts.rps, None, action, desc, |task, live| async move {
         let one = |slice: Option<(u32, u32)>, max_docs: Option<u64>, live: Arc<Live>| {
@@ -1228,6 +1283,9 @@ pub async fn delete_by_query(ctx: &Ctx<'_>) -> EsResult<Reply> {
                 let mut throttle = Throttle::new(live.clone());
                 let mut stop = false;
                 loop {
+                    if scrolls_on(&s, max_docs) {
+                        crate::xpack::security::authorize_scroll(ctx)?;
+                    }
                     if !throttle.wait().await {
                         s.canceled = Some(live.canceled_reason());
                         // The task shows why it stopped (`BulkByScrollTask.Status.reasonCancelled`).
@@ -1246,13 +1304,21 @@ pub async fn delete_by_query(ctx: &Ctx<'_>) -> EsResult<Reply> {
                     if batch.is_empty() {
                         break;
                     }
+                    // The first batch's writes are the caller's first bulk request.
+                    if s.batches == 0 {
+                        crate::xpack::security::authorize_bulk_request(ctx)?;
+                    }
                     throttle.start(batch.len());
                     s.batches += 1;
-                    for d in &batch {
+                    let denied = authorize_batch(ctx, batch.iter().map(|d| (d, crate::xpack::security::WriteOp::Delete)));
+                    for (d, denied) in batch.iter().zip(denied) {
                         let args = WriteArgs { if_seq_no: Some(d.seq_no), if_primary_term: Some(d.primary_term), internal: true, principal: writer(ctx), ..Default::default() };
-                        let r = match check_copies(ctx, &d.index, &d.id, d.routing.as_deref(), None).await {
-                            Ok(()) => write::apply_delete(ctx.cluster, &d.index, &d.id, d.routing.as_deref(), &args),
-                            Err(e) => Err(e),
+                        let r = match denied {
+                            Some(e) => Err(e),
+                            None => match check_copies(ctx, &d.index, &d.id, d.routing.as_deref(), None).await {
+                                Ok(()) => write::apply_delete(ctx.cluster, &d.index, &d.id, d.routing.as_deref(), &args),
+                                Err(e) => Err(e),
+                            },
                         };
                         match r {
                             Ok(o) if o.result == "deleted" => {
@@ -1292,14 +1358,14 @@ pub async fn update_by_query(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let opts = Opts::of(&req);
     let query = req.search.source.query.clone();
     let script = req.script.clone();
-    let indices = req.search.indices.clone();
+    let indices = searched_indices(ctx, &req)?;
     let routing = req.search.routing.clone();
     let pipeline = req.pipeline.clone();
     let slice = req.slice();
     // The scroll reads versions only when asked (`ctx._version` is -1 otherwise).
     let with_version = ctx.bool_param("version", false)?;
     let action = "indices:data/write/update/byquery";
-    let desc = description(Kind::Update, &indices, None);
+    let desc = description(Kind::Update, &req.search.indices, None);
     let d2 = desc.clone();
     run_as_task(ctx, Kind::Update, opts.rps, None, action, desc, |task, live| async move {
         let st = ctx.state();
@@ -1320,6 +1386,9 @@ pub async fn update_by_query(ctx: &Ctx<'_>) -> EsResult<Reply> {
                 let mut throttle = Throttle::new(live.clone());
                 let mut stop = false;
                 loop {
+                    if scrolls_on(&s, max_docs) {
+                        crate::xpack::security::authorize_scroll(ctx)?;
+                    }
                     if !throttle.wait().await {
                         s.canceled = Some(live.canceled_reason());
                         // The task shows why it stopped (`BulkByScrollTask.Status.reasonCancelled`).
@@ -1338,43 +1407,74 @@ pub async fn update_by_query(ctx: &Ctx<'_>) -> EsResult<Reply> {
                     if batch.is_empty() {
                         break;
                     }
+                    // The first batch's writes are the caller's first bulk request.
+                    if s.batches == 0 {
+                        crate::xpack::security::authorize_bulk_request(ctx)?;
+                    }
                     throttle.start(batch.len());
                     s.batches += 1;
+                    let mut plan: Vec<Planned> = Vec::with_capacity(batch.len());
                     for d in &batch {
-                        let source = match bound {
+                        plan.push(match bound {
                             Some(b) => match run_doc_script(ctx, b, CtxKind::UpdateByQuery, &ScriptDoc { version: if with_version { d.version } else { -1 }, ..ScriptDoc::of(d) })? {
-                                Op::Noop => {
-                                    s.noops += 1;
-                                    continue;
-                                }
-                                Op::Delete(..) => {
-                                    let args = WriteArgs { if_seq_no: Some(d.seq_no), if_primary_term: Some(d.primary_term), internal: true, principal: writer(ctx), ..Default::default() };
-                                    match write::apply_delete(ctx.cluster, &d.index, &d.id, d.routing.as_deref(), &args) {
-                                        Ok(_) => {
-                                            s.deleted += 1;
-                                            touch(&mut touched, &d.index.uuid);
-                                        }
-                                        Err(e) => {
-                                            if let Flow::Stop = count_failure(&mut s, opts.proceed, &d.index.name, &d.id, &e) {
-                                                stop = true;
-                                            }
-                                        }
-                                    }
-                                    continue;
-                                }
+                                Op::Noop => Planned::Noop,
+                                Op::Delete(..) => Planned::Delete,
                                 // `semantic_text` fields whose text the script changed lose their
                                 // embeddings, as `_update` drops them: embedded again as the
                                 // document is written, never left embedding the old text.
                                 Op::Index(src, _, _, _, _) => {
                                     let src = Bytes::from(src);
-                                    match d.source.as_deref().and_then(|old| crate::xpack::inference::semantic::drop_stale(&d.index.mapping, old, &src)) {
+                                    Planned::Index(match d.source.as_deref().and_then(|old| crate::xpack::inference::semantic::drop_stale(&d.index.mapping, old, &src)) {
                                         Some(b) => b,
                                         None => src,
-                                    }
+                                    })
                                 }
                             },
-                            None => d.source.clone().unwrap_or_else(|| Bytes::from_static(b"{}")),
+                            None => Planned::Index(d.source.clone().unwrap_or_else(|| Bytes::from_static(b"{}"))),
+                        });
+                    }
+                    let mut denied = authorize_batch(
+                        ctx,
+                        batch.iter().zip(&plan).filter_map(|(d, p)| match p {
+                            Planned::Noop => None,
+                            Planned::Delete => Some((d, crate::xpack::security::WriteOp::Delete)),
+                            Planned::Index(_) => Some((d, crate::xpack::security::WriteOp::Index)),
+                        }),
+                    )
+                    .into_iter();
+                    for (d, planned) in batch.iter().zip(plan) {
+                        let source = match planned {
+                            Planned::Noop => {
+                                s.noops += 1;
+                                continue;
+                            }
+                            Planned::Delete => {
+                                let args = WriteArgs { if_seq_no: Some(d.seq_no), if_primary_term: Some(d.primary_term), internal: true, principal: writer(ctx), ..Default::default() };
+                                let r = match denied.next().flatten() {
+                                    Some(e) => Err(e),
+                                    None => write::apply_delete(ctx.cluster, &d.index, &d.id, d.routing.as_deref(), &args),
+                                };
+                                match r {
+                                    Ok(_) => {
+                                        s.deleted += 1;
+                                        touch(&mut touched, &d.index.uuid);
+                                    }
+                                    Err(e) => {
+                                        if let Flow::Stop = count_failure(&mut s, opts.proceed, &d.index.name, &d.id, &e) {
+                                            stop = true;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            Planned::Index(source) => source,
                         };
+                        if let Some(e) = denied.next().flatten() {
+                            if let Flow::Stop = count_failure(&mut s, opts.proceed, &d.index.name, &d.id, &e) {
+                                stop = true;
+                            }
+                            continue;
+                        }
                         let args = WriteArgs {
                             id: Some(d.id.clone()),
                             routing: d.routing.clone(),

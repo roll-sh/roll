@@ -28,7 +28,7 @@ pub fn routing_num_shards(shards: u32) -> u32 {
 }
 
 /// The parsed body of a create-index request.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct CreateRequest {
     pub settings: Settings,
     pub mappings: Option<Map>,
@@ -608,15 +608,23 @@ pub async fn create(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let scripts = ctx.cluster.scripts.clone();
     let (auth, aliases) = authorized_aliases(ctx, &mut req.aliases)?;
     let guard = crate::xpack::security::RuntimeGuard::of(ctx);
-    let body_runtime = crate::xpack::security::RuntimeGuard::body_runtime(req.mappings.as_ref());
+    let body_refused = crate::xpack::security::RuntimeGuard::body_refused(req.mappings.as_ref(), &req.settings);
+    // The body's own mappings, for a caller under a restriction: what they map is asked of
+    // the index as made, beside the one the same request makes without them (its templates').
+    let own_mappings = req.mappings.clone().filter(|_| guard.active());
     let warnings = ctx
         .cluster
         .update(move |st| {
             auth.check_new(st, &n2, &aliases)?;
-            let own_mappings = req.mappings.is_some();
+            let templates = own_mappings.as_ref().and_then(|_| {
+                let mut probe = st.clone();
+                let bare = CreateRequest { mappings: None, ..req.clone() };
+                create_index(&mut probe, &provided, &n2, bare, now).ok()?;
+                probe.metadata.indices.get(&n2).map(|i| i.mapping.clone())
+            });
             let w = create_index(st, &provided, &n2, req, now)?;
             if let Some(idx) = st.metadata.indices.get(&n2).cloned() {
-                guard.check_created(ctx.cluster, st, None, &idx, body_runtime, own_mappings)?;
+                guard.check_created(ctx.cluster, st, None, &idx, body_refused.as_deref(), own_mappings.as_ref(), templates.as_ref())?;
                 crate::search::runtime::check_mapping_scripts(&scripts, st, &idx.mapping)?;
             }
             Ok(w)
@@ -975,6 +983,7 @@ pub async fn put_settings(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let exprs = index_expressions(ctx);
     let opts = ctx.indices_options(IndicesOptions::STRICT_EXPAND)?;
     crate::xpack::security::check_index_change(ctx, &exprs, &opts)?;
+    let guard = crate::xpack::security::RuntimeGuard::of(ctx);
     let now = ctx.now_ms;
     // The indices whose settings changed, to apply to their loaded shards once committed.
     let changed_names: Arc<parking_lot::Mutex<Vec<String>>> = Default::default();
@@ -1034,6 +1043,10 @@ pub async fn put_settings(ctx: &Ctx<'_>) -> EsResult<Reply> {
             index_settings::reject_translog_retention_in(d, &update)?;
             let names = resolve::resolve(st, &exprs, &opts, now)?;
             let indices: Vec<Arc<IndexMeta>> = names.iter().map(|n| st.metadata.indices[n].clone()).collect();
+            // A caller under a document restriction sets nothing its restriction's query reads.
+            for idx in &indices {
+                guard.check_settings(&idx.name, &update)?;
+            }
             let only_blocks = update.keys().all(|k| k.starts_with("index.blocks."));
             if !only_blocks {
                 blocks::check(indices.iter().map(|i| i.as_ref()), Level::MetadataWrite)?;

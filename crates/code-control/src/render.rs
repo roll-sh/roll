@@ -23,6 +23,8 @@ pub fn markdown(md: &str, base: &LinkBase) -> String {
     opts.extension.autolink = true;
     opts.extension.tasklist = true;
     opts.extension.footnotes = true;
+    // GitHub's `> [!NOTE]` (and TIP, IMPORTANT, WARNING, CAUTION): a titled block.
+    opts.extension.alerts = true;
     opts.extension.header_id_prefix = Some("user-content-".into());
     // A heading's own link goes to the id the heading has (the prefixed one), and keeps the
     // name comrak gives it (`aria-label`, allowed below): an empty, nameless link otherwise.
@@ -65,16 +67,21 @@ pub fn markdown(md: &str, base: &LinkBase) -> String {
         }
     };
     ammonia::Builder::default()
-        .attribute_filter(move |element, attribute, value| match relative(element, attribute, value) {
-            Some(v) => Some(v.into()),
-            None => Some(value.into()),
+        .attribute_filter(move |element, attribute, value| match (element, attribute) {
+            // Classes only say what roll styles: an alert's and a code block's language. Any other
+            // class could take the page's own styles (a README drawn over the page).
+            ("div" | "p" | "code", "class") => {
+                let kept: Vec<&str> = value.split_whitespace().filter(|c| c.starts_with("markdown-alert") || (element == "code" && c.starts_with("language-"))).collect();
+                (!kept.is_empty()).then(|| kept.join(" ").into())
+            }
+            _ => Some(relative(element, attribute, value).unwrap_or_else(|| value.to_string()).into()),
         })
         .add_tags(["details", "summary", "picture", "source", "input"])
         .add_tag_attributes("input", ["type", "checked", "disabled"])
         .add_tag_attributes("source", ["srcset", "media", "type"])
         .add_tag_attributes("img", ["width", "height", "align"])
-        .add_tag_attributes("p", ["align"])
-        .add_tag_attributes("div", ["align"])
+        .add_tag_attributes("p", ["align", "class"])
+        .add_tag_attributes("div", ["align", "class"])
         .add_tag_attributes("td", ["align"])
         .add_tag_attributes("th", ["align"])
         .add_tag_attributes("code", ["class"])
@@ -168,6 +175,61 @@ fn encode(s: &str) -> String {
         }
     }
     out
+}
+
+/// `.gitmodules`' submodules: each one's path and the address it's fetched from.
+pub fn gitmodules(text: &str) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let (mut path, mut url): (Option<String>, Option<String>) = (None, None);
+    let mut flush = |path: &mut Option<String>, url: &mut Option<String>| {
+        if let (Some(p), Some(u)) = (path.take(), url.take()) {
+            out.insert(p.trim_matches('/').to_string(), u);
+        }
+    };
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            flush(&mut path, &mut url);
+        } else if let Some((k, v)) = line.split_once('=') {
+            // git's keys are any case; a value ends at a `#` or `;` outside its quotes.
+            let v = v.trim();
+            let v = if v.starts_with('"') { v.trim_start_matches('"').split('"').next().unwrap_or("") } else { v.split([';', '#']).next().unwrap_or("").trim() };
+            let v = v.to_string();
+            match k.trim().to_ascii_lowercase().as_str() {
+                "path" => path = Some(v),
+                "url" => url = Some(v),
+                _ => {}
+            }
+        }
+    }
+    flush(&mut path, &mut url);
+    out
+}
+
+/// A submodule's address as a page a person opens: `https://host/org/repo` (from an `https://`,
+/// `ssh://git@host/…` or `git@host:org/repo` address, without `.git`); nothing else (a relative
+/// path, a local file, another scheme) is a link.
+pub fn web_url(url: &str) -> Option<String> {
+    let u = url.trim();
+    let (host, path, web) = if let Some(rest) = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://")) {
+        let (h, p) = rest.split_once('/')?;
+        (h, p, true)
+    } else if let Some(rest) = u.strip_prefix("ssh://") {
+        let rest = rest.split_once('@').map_or(rest, |(_, r)| r);
+        let (h, p) = rest.split_once('/')?;
+        (h, p, false)
+    } else if let Some((user_host, path)) = u.split_once(':').filter(|(h, _)| h.contains('@') && !h.contains('/')) {
+        (user_host.split_once('@')?.1, path, false)
+    } else {
+        return None;
+    };
+    // An https address keeps its port (its web page is there too); ssh's isn't the web's.
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let host = if web { host } else { host.split(':').next()? };
+    let path = path.trim_matches('/').trim_end_matches(".git");
+    let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-._/~".contains(c));
+    let port_ok = host.split_once(':').is_none_or(|(h, p)| ok(h) && !p.is_empty() && p.len() <= 5 && p.chars().all(|c| c.is_ascii_digit()));
+    let bare = host.split(':').next().unwrap_or("");
+    (ok(bare) && port_ok && ok(path) && !path.split('/').any(|p| p == "..")).then(|| format!("https://{host}/{path}"))
 }
 
 /// Pick the README to show from a directory's file names.
@@ -337,6 +399,30 @@ mod tests {
         );
         assert!(html.contains("src=\"https://x.dev/l.png\""), "{html}");
         assert!(html.contains("width=\"80\""), "{html}");
+    }
+
+    #[test]
+    fn alerts_render_and_classes_stay_roll_s() {
+        let html = markdown("> [!WARNING]\n> Back up first.\n\n```rust\nfn x() {}\n```\n\n<div class=\"fixed inset-0 markdown-alert-note\">x</div><p class=\"z-50\">y</p>", &base());
+        assert!(html.contains("<div class=\"markdown-alert markdown-alert-warning\">"), "{html}");
+        assert!(html.contains("<p class=\"markdown-alert-title\">Warning</p>"), "{html}");
+        assert!(html.contains("<code class=\"language-rust\">"), "{html}");
+        assert!(!html.contains("fixed") && !html.contains("z-50"), "{html}");
+        assert!(html.contains("<div class=\"markdown-alert-note\">"), "{html}");
+    }
+
+    #[test]
+    fn submodules_link_to_where_they_live() {
+        let m = gitmodules("[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = git@github.com:acme/lib.git\n[submodule \"x\"]\n path = x\n url = ../x\n");
+        assert_eq!(m.get("vendor/lib").and_then(|u| web_url(u)).as_deref(), Some("https://github.com/acme/lib"));
+        assert_eq!(m.get("x").and_then(|u| web_url(u)), None, "a relative address isn't a link");
+        assert_eq!(web_url("https://gitlab.com/a/b.git").as_deref(), Some("https://gitlab.com/a/b"));
+        assert_eq!(web_url("ssh://git@host.dev:2222/a/b").as_deref(), Some("https://host.dev/a/b"));
+        assert_eq!(web_url("javascript:alert(1)"), None);
+        assert_eq!(web_url("https://evil.dev/a\"onmouseover=x"), None);
+        assert_eq!(web_url("https://git.corp:8443/a/b.git").as_deref(), Some("https://git.corp:8443/a/b"), "an https port stays");
+        let m = gitmodules("[submodule \"a\"]\n\tPath = a\n\tURL = https://h.dev/a/b ; a comment\n");
+        assert_eq!(m.get("a").map(String::as_str), Some("https://h.dev/a/b"), "keys any case, a comment after");
     }
 
     #[test]

@@ -66,11 +66,14 @@ struct Ctx<'a> {
     /// Fields added so far (`DocumentParserContext.dynamicMappersSize`), for
     /// `ignore_dynamic_beyond_limit`.
     added: usize,
+    /// The names the mapping's pass-through leaves are also reached by, collected on the
+    /// first field the mapping doesn't know.
+    bare_names: std::cell::OnceCell<std::collections::HashSet<String>>,
 }
 
 /// Computes the mapping update for `doc`. `None` when the mapping already covers it.
 pub fn dynamic_update(mapping: &Mapping, doc: &Map, ctx: &MappingCtx) -> Result<Option<Mapping>, DynamicError> {
-    let mut c = Ctx { mapping, ctx, date_formats: std::cell::OnceCell::new(), update: Mapping::empty(), copy_to_dest: false, added: 0 };
+    let mut c = Ctx { mapping, ctx, date_formats: std::cell::OnceCell::new(), update: Mapping::empty(), copy_to_dest: false, added: 0, bare_names: std::cell::OnceCell::new() };
     let root_dynamic = mapping.root.dynamic.unwrap_or(super::Dynamic::True);
     walk_object(&mut c, Some(&mapping.root), "", doc, root_dynamic, &mut Vec::new())?;
     if c.update.root.children.is_empty() && c.update.runtime.is_empty() {
@@ -244,21 +247,18 @@ fn walk_object(c: &mut Ctx, existing: Option<&ObjectMapper>, path: &str, doc: &M
             }
             Some(_) => {}
             None => {
+                // `DocumentParser.getLeafMapper`: a path with no mapper that already names a
+                // field maps nothing, and its value is only kept in `_source`. That is a
+                // runtime field's own path, and the bare name of a pass-through leaf
+                // (`hidden` beside `attrs.hidden`): a write never changes which field a name
+                // already reads. A pass-through object's new leaf whose bare name is a
+                // runtime field's is mapped like any other (`attrs.hidden` under a runtime
+                // `hidden`): its full path names nothing yet, and the bare name stays the
+                // runtime field's ([`crate::engine::fields::FieldTable::build`]).
                 if c.mapping.runtime.contains_key(&full) || c.update.runtime.contains_key(&full) {
                     continue;
                 }
-                // A pass-through object's leaf is also reached by its bare name. Under a
-                // runtime field of that name it would be the indexed field a document
-                // restriction reads in the runtime field's place (which no document written
-                // before holds): no write maps it, as none maps a field at a runtime field's
-                // own path. Elasticsearch maps the leaf, and the bare name stays its runtime
-                // field's there.
-                let passes_through = existing.is_some_and(|o| matches!(o.kind, super::ObjectKind::PassThrough { .. }));
-                if passes_through && runtime_name(c, key) {
-                    continue;
-                }
-                let flat_prefix = |(prefix, pp): (&String, &super::PrefixProps)| pp.passthrough.and(full.strip_prefix(prefix.as_str())).and_then(|rest| rest.strip_prefix('.'));
-                if c.mapping.prefix_properties.iter().filter_map(flat_prefix).any(|rest| runtime_name(c, rest)) {
+                if c.bare_names.get_or_init(|| c.mapping.passthrough_leaves().into_iter().map(|(_, bare, _)| bare).collect()).contains(&full) {
                     continue;
                 }
                 // Strict columnar mappings: the field's prefix decides (`prefix_properties`).
@@ -276,17 +276,6 @@ fn walk_object(c: &mut Ctx, existing: Option<&ObjectMapper>, path: &str, doc: &M
         }
     }
     Ok(())
-}
-
-/// Whether `name` is a name a runtime field of the mapping (or of the update so far) answers
-/// to: its own, or a composite's sub-field.
-fn runtime_name(c: &Ctx, name: &str) -> bool {
-    [&c.mapping.runtime, &c.update.runtime].into_iter().any(|runtime| {
-        runtime.contains_key(name)
-            || name.rsplit_once('.').is_some_and(|(parent, sub)| {
-                runtime.get(parent).is_some_and(|rf| rf.ty == "composite" && rf.params.get("fields").and_then(Value::as_object).is_some_and(|f| f.contains_key(sub)))
-            })
-    })
 }
 
 fn flatten_into(out: &mut Map, prefix: &str, obj: &Map) {

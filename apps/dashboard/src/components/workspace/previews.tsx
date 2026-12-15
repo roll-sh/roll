@@ -12,7 +12,7 @@ import { ProjectNotes } from "./preview-notes";
 import { ProjectSessions } from "./preview-sessions";
 import { errorText, money, usePreviewMark, usePreviews } from "./previews-common";
 import { FILTER_FROM, ListFilter, PreviewRow, toReview } from "./preview-rows";
-import { Connecting } from "../ui";
+import { Connecting } from "../loading";
 import { Link } from "../link";
 import { whenOpened } from "../lazy-dialogs";
 import { onDemand, useWarm } from "../on-demand";

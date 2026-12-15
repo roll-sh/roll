@@ -28,7 +28,7 @@ import { UsageCharts } from "./usage";
 import { Addresses, type Address } from "./addresses";
 import { OneClickLine, ProviderList, useOneClick } from "../model-access";
 import { ONE_CLICK_LINE } from "@/lib/model-access";
-import { Connecting } from "../../ui";
+import { Connecting } from "../../loading";
 
 const TERMS = ["gateway", "model gateway", "proxy", "cliproxy", "litellm", "upstream", "api key", "failover", "route", "alias", "usage", "cost", "log", "anthropic", "openai", "bedrock", "vertex", "azure", "openrouter"];
 

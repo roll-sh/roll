@@ -653,8 +653,8 @@ export type AcmeBinding = { id: string; label: string; names: string[] | null; e
 export type AcmeSettings = { directory: string; pre_authorize: boolean; challenges: ("http-01" | "dns-01")[]; bindings: AcmeBinding[] };
 /** A new binding and its HMAC key (base64url), shown this once. */
 export type NewAcmeKey = AcmeBinding & { key_id: string; hmac_key: string; directory: string };
-/** An EST enrolment binding on a CA: the HTTP Basic credentials a device enrols with (`names`: each takes every name under it; none: the CA's whole policy; `max_uses`: enrolments it makes, none: no cap). */
-export type EstBinding = { id: string; label: string; names: string[] | null; expires_at: number | null; max_uses: number | null; uses: number; created_at: number; created_by: string; revoked_at: number | null; revoked_by: string | null; used_at: number | null };
+/** An EST enrolment binding on a CA: the HTTP Basic credentials a device enrols with (`names`: each takes every name under it; none: the CA's whole policy; `max_uses`: enrolments it makes, none: no cap; `renew_same_key`: a reenroll's CSR carries the key of the certificate it renews, which its signature proves the device holds; off, a new key with the password as the only proof). */
+export type EstBinding = { id: string; label: string; names: string[] | null; expires_at: number | null; max_uses: number | null; uses: number; created_at: number; created_by: string; revoked_at: number | null; revoked_by: string | null; used_at: number | null; renew_same_key: boolean };
 /** A CA's EST bases (roll's and RFC 7030's `/.well-known/est/{ca}`) and its bindings (`GET …/cas/{id}/est`). */
 export type EstSettings = { base: string; well_known: string; bindings: EstBinding[] };
 /** A new binding with its username (its id) and password, shown this once. */

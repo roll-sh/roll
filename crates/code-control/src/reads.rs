@@ -426,7 +426,7 @@ impl Code {
             .collect())
     }
 
-    pub async fn tree_view(&self, r: &RepoRow, rev: &str, path: &str) -> Result<Value> {
+    pub async fn tree_view(&self, r: &RepoRow, rev: &str, path: &str, fold: bool) -> Result<Value> {
         let cs = self.resolve_rev(r, rev)?;
         let path = path.trim_matches('/');
         let entries = self.store.list_tree(&r.id, &cs, path)?.ok_or_else(|| Error::NotFound(format!("directory {path}")))?;
@@ -438,17 +438,52 @@ impl Code {
             Some(l) if entries.iter().any(|e| !l.contains_key(&e.name)) => Some("history"),
             _ => None,
         };
+        // A folder holding only a folder folds into it (GitHub's `src/main/java`): the path past it,
+        // for the first 50 folders, 8 deep, when asked (`fold`: the file table), off the async threads.
+        let folds: HashMap<String, String> = if fold {
+            let dirs: Vec<(String, code_store::Oid)> = entries.iter().filter(|e| e.kind == EntryKind::Dir).take(50).map(|e| (e.name.clone(), e.oid)).collect();
+            let (store, repo) = (self.store.clone(), r.id.clone());
+            tokio::task::spawn_blocking(move || -> anyhow::Result<HashMap<String, String>> {
+                let mut out = HashMap::new();
+                for (name, tree) in dirs {
+                    if let Some(f) = store.fold_chain(&repo, &tree, 8)? {
+                        out.insert(name, f);
+                    }
+                }
+                Ok(out)
+            })
+            .await
+            .map_err(|e| Error::Internal(e.into()))??
+        } else {
+            HashMap::new()
+        };
+        // A submodule's address, from the root's `.gitmodules` (read only when the folder has one).
+        let modules = if entries.iter().any(|e| e.kind == EntryKind::Submodule) {
+            match self.store.read_file(&r.id, &cs, ".gitmodules").await? {
+                Some(f) if f.data.len() <= 256 << 10 => render::gitmodules(&String::from_utf8_lossy(&f.data)),
+                _ => HashMap::new(),
+            }
+        } else {
+            HashMap::new()
+        };
         let entries: Vec<Value> = entries
             .iter()
             .map(|e| {
-                json!({
+                let mut v = json!({
                     "name": e.name,
                     "path": e.path,
                     "kind": entry_kind(e.kind),
                     "mode": mode_str(e),
                     "size": e.size,
                     "last_change": last.as_ref().and_then(|l| l.get(&e.name)).cloned(),
-                })
+                });
+                if let Some(f) = folds.get(&e.name) {
+                    v["fold"] = json!(f);
+                }
+                if e.kind == EntryKind::Submodule {
+                    v["submodule"] = json!({ "commit": e.oid.hex(), "url": modules.get(&e.path).and_then(|u| render::web_url(u)) });
+                }
+                v
             })
             .collect();
         Ok(json!({ "rev": rev, "changeset": cs_id(&cs), "path": path, "entries": entries, "last_change_limit": limit }))
@@ -502,10 +537,24 @@ impl Code {
         Ok((cs, f))
     }
 
-    /// The README to show at the root of `cs`.
+    /// The README to show at the root of `cs`, in GitHub's order: `.github/`'s, else the root's, else
+    /// `docs/`'s.
     pub(crate) fn readme_path(&self, r: &RepoRow, cs: &ChangesetId) -> Result<Option<String>> {
-        let entries = self.store.list_tree(&r.id, cs, "")?.unwrap_or_default();
-        Ok(render::pick_readme(entries.iter().filter(|e| e.kind == EntryKind::File).map(|e| e.name.as_str())).map(str::to_string))
+        let root = self.store.list_tree(&r.id, cs, "")?.unwrap_or_default();
+        let pick = |entries: &[code_store::DirEntry]| render::pick_readme(entries.iter().filter(|e| e.kind == EntryKind::File).map(|e| e.name.as_str())).map(str::to_string);
+        let under = |dir: &str| -> Result<Option<String>> {
+            if !root.iter().any(|e| e.kind == EntryKind::Dir && e.name == dir) {
+                return Ok(None);
+            }
+            Ok(pick(&self.store.list_tree(&r.id, cs, dir)?.unwrap_or_default()).map(|name| format!("{dir}/{name}")))
+        };
+        if let Some(p) = under(".github")? {
+            return Ok(Some(p));
+        }
+        if let Some(name) = pick(&root) {
+            return Ok(Some(name));
+        }
+        under("docs")
     }
 
     pub async fn readme(&self, r: &RepoRow, rev: &str, path: Option<&str>) -> Result<Value> {
@@ -603,7 +652,10 @@ impl Code {
         Ok((s.languages, s.contributors.len() as u64))
     }
 
-    pub fn log_view(&self, r: &RepoRow, rev: Option<&str>, path: Option<&str>, limit: usize, cursor: Option<&str>) -> Result<Value> {
+    /// A page of history; `filter` holds the author, text and time filters (its path, limit and
+    /// cursor are these arguments'). `cursor` is where the next page starts whenever history goes
+    /// on: a page shorter than `limit` with a cursor stopped at the read cap (20,000 changesets).
+    pub fn log_view(&self, r: &RepoRow, rev: Option<&str>, path: Option<&str>, limit: usize, cursor: Option<&str>, filter: LogQuery) -> Result<Value> {
         let from = match rev.filter(|s| !s.is_empty()) {
             Some(rev) => self.resolve_rev(r, rev)?,
             None => match self.head(r)? {
@@ -616,13 +668,26 @@ impl Code {
             None => None,
         };
         let limit = if limit == 0 { 50 } else { limit.min(500) };
-        let items = self.store.log(
-            &r.id,
-            &from,
-            &LogQuery { path: path.map(str::to_string).filter(|p| !p.is_empty()), limit, cursor },
-        )?;
-        let next = if items.len() == limit { items.last().map(|i| cs_id(&i.id)) } else { None };
-        Ok(json!({ "items": items.iter().map(summary).collect::<Vec<_>>(), "cursor": next }))
+        let path = path.map(|p| p.trim_matches('/').to_string()).filter(|p| !p.is_empty());
+        let page = self.store.log_page(&r.id, &from, &LogQuery { path: path.clone(), limit, cursor, ..filter })?;
+        // Following a file: each item the file had another name in says it, and so does the cursor.
+        let items = page
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, info)| {
+                let mut v = summary(info);
+                if let Some(p) = page.paths.get(i).filter(|p| Some(*p) != path.as_ref()) {
+                    v["path"] = json!(p);
+                }
+                v
+            })
+            .collect::<Vec<_>>();
+        let mut v = json!({ "items": items, "cursor": page.next.as_ref().map(cs_id) });
+        if let Some(p) = page.next_path.filter(|p| Some(p) != path.as_ref()) {
+            v["cursor_path"] = json!(p);
+        }
+        Ok(v)
     }
 
     async fn file_diffs(&self, r: &RepoRow, diffs: Vec<Renamed>) -> Result<Vec<Value>> {

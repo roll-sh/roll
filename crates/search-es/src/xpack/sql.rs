@@ -1272,7 +1272,7 @@ pub async fn query(ctx: &Ctx<'_>) -> EsResult<Reply> {
         if let Some(c) = &cursor {
             m.insert("cursor".into(), c.clone().into());
         }
-        ctx.cluster.xpack.results.put(id.clone(), Entry { kind: Kind::Sql, response: Value::Obj(m), start_ms: ctx.now_ms, expiration_ms: ctx.now_ms + keep, bytes: 0, extra: Value::Null, owner: crate::xpack::async_results::owner(ctx) }, ctx.now_ms)?;
+        ctx.cluster.xpack.results.put(id.clone(), Entry { kind: Kind::Sql, response: Value::Obj(m), start_ms: ctx.now_ms, expiration_ms: ctx.now_ms.saturating_add(keep), bytes: 0, extra: Value::Null, owner: crate::xpack::async_results::owner(ctx) }, ctx.now_ms)?;
         let mut head = Map::new();
         head.insert("id".into(), id.into());
         head.insert("is_partial".into(), false.into());
@@ -1328,9 +1328,12 @@ fn negotiated_format(ctx: &Ctx) -> EsResult<&'static str> {
 
 pub fn get_async(ctx: &Ctx) -> EsResult<Reply> {
     let format = negotiated_format(ctx)?;
+    // Parsed before the lookup: 400 for one that doesn't parse, whatever the id.
+    let keep_alive = ctx.time_param("keep_alive", crate::units::TimeValue::MINUS_ONE)?.as_millis();
     let id = ctx.path_param("id").unwrap_or_default();
     async_results::check_id(id)?;
-    let Some(e) = crate::xpack::async_results::get_own(ctx, id, Kind::Sql)? else { return Err(EsError::resource_not_found(id.to_string())) };
+    let Some(mut e) = crate::xpack::async_results::get_own(ctx, id, Kind::Sql)? else { return Err(EsError::resource_not_found(id.to_string())) };
+    async_results::move_expiry(ctx, id, &mut e, keep_alive);
     if matches!(format, "txt" | "csv" | "tsv") {
         let names: Vec<String> = e.response.get("columns").and_then(Value::as_array).into_iter().flatten().filter_map(|c| c.get("name").map(Value::to_es_string)).collect();
         let rows: Vec<Vec<String>> = e
@@ -1365,8 +1368,9 @@ pub fn get_async_status(ctx: &Ctx) -> EsResult<Reply> {
     async_results::check_id(id)?;
     // Also somebody else's, to a caller with cluster `monitor` (`async_results::get_for_status`).
     let Some(e) = crate::xpack::async_results::get_for_status(ctx, id, Kind::Sql)? else { return Err(EsError::resource_not_found(id.to_string())) };
+    // Elasticsearch's fields for a finished query: `start_time_in_millis` is a running one's.
     Reply::ok(obj! {
-        "id" => id, "is_running" => false, "is_partial" => false, "start_time_in_millis" => e.start_ms,
+        "id" => id, "is_running" => false, "is_partial" => false,
         "expiration_time_in_millis" => e.expiration_ms, "completion_status" => 200,
     })
 }

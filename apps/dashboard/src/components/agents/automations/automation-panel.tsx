@@ -22,7 +22,7 @@ import { Builder } from "./builder";
 import { ConfigForm } from "./config-form";
 import { SheetHeader } from "./sheet";
 import { NumberField, PrimaryButton, QuietButton, Tile, triggerIcon, useAutomations, SizedSelect } from "./shared";
-import { Connecting } from "@/components/ui";
+import { Connecting } from "@/components/loading";
 import { copyPlain } from "@/lib/clipboard";
 
 /** Drafts by automation id (`new:<template>` for new ones), kept while the page is open. */

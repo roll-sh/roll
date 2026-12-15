@@ -1,0 +1,209 @@
+[
+  {
+    "op": "add",
+    "path": "/spec/containers/0/volumeMounts",
+    "value": [
+      {
+        "mountPath": "/run/roll",
+        "name": "roll-secrets-agent",
+        "readOnly": true
+      }
+    ]
+  },
+  {
+    "op": "add",
+    "path": "/spec/containers/0/env",
+    "value": [
+      {
+        "name": "ROLL_AGENT_TOKEN_FILE",
+        "value": "/run/roll/agent-token"
+      },
+      {
+        "name": "ROLL_AGENT_URL",
+        "value": "http://127.0.0.1:2773"
+      },
+      {
+        "name": "ROLL_SECRETS_FILE",
+        "value": "/run/roll/app.conf"
+      }
+    ]
+  },
+  {
+    "op": "add",
+    "path": "/spec/containers/1/volumeMounts",
+    "value": [
+      {
+        "mountPath": "/run/roll",
+        "name": "roll-secrets-agent",
+        "readOnly": true
+      }
+    ]
+  },
+  {
+    "op": "add",
+    "path": "/spec/containers/1/env/-",
+    "value": {
+      "name": "ROLL_AGENT_TOKEN_FILE",
+      "value": "/run/roll/agent-token"
+    }
+  },
+  {
+    "op": "add",
+    "path": "/spec/containers/1/env/-",
+    "value": {
+      "name": "ROLL_AGENT_URL",
+      "value": "http://127.0.0.1:2773"
+    }
+  },
+  {
+    "op": "add",
+    "path": "/spec/containers/1/env/-",
+    "value": {
+      "name": "ROLL_SECRETS_FILE",
+      "value": "/run/roll/app.conf"
+    }
+  },
+  {
+    "op": "add",
+    "path": "/spec/volumes",
+    "value": [
+      {
+        "name": "roll-secrets-oidc",
+        "projected": {
+          "sources": [
+            {
+              "serviceAccountToken": {
+                "audience": "https://roll.example.test",
+                "expirationSeconds": 3600,
+                "path": "token"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "emptyDir": {
+          "medium": "Memory"
+        },
+        "name": "roll-secrets-agent"
+      },
+      {
+        "configMap": {
+          "items": [
+            {
+              "key": "app.conf.tmpl",
+              "path": "template"
+            }
+          ],
+          "name": "web-templates"
+        },
+        "name": "roll-secrets-template"
+      }
+    ]
+  },
+  {
+    "op": "add",
+    "path": "/spec/initContainers",
+    "value": [
+      {
+        "args": [
+          "secrets",
+          "-e",
+          "production",
+          "agent",
+          "--port",
+          "2773",
+          "--token-file",
+          "/run/roll/agent-token",
+          "--prefetch",
+          "production:/",
+          "--write",
+          "/run/roll/app.conf",
+          "--template",
+          "/run/roll-template/template",
+          "--file-group",
+          "2000",
+          "--file-mode",
+          "0640"
+        ],
+        "env": [
+          {
+            "name": "ROLL_API_URL",
+            "value": "https://roll.example.test"
+          },
+          {
+            "name": "ROLL_IDENTITY",
+            "value": "idn_fakefakefake"
+          },
+          {
+            "name": "ROLL_OIDC_TOKEN_FILE",
+            "value": "/var/run/secrets/roll/token"
+          }
+        ],
+        "image": "ghcr.io/roll-sh/roll:0.0.0-fake",
+        "imagePullPolicy": "IfNotPresent",
+        "name": "roll-secrets-agent",
+        "resources": {
+          "limits": {
+            "memory": "128Mi"
+          },
+          "requests": {
+            "cpu": "10m",
+            "memory": "32Mi"
+          }
+        },
+        "restartPolicy": "Always",
+        "securityContext": {
+          "allowPrivilegeEscalation": false,
+          "capabilities": {
+            "drop": [
+              "ALL"
+            ]
+          },
+          "readOnlyRootFilesystem": true,
+          "runAsNonRoot": true,
+          "runAsUser": 1000,
+          "seccompProfile": {
+            "type": "RuntimeDefault"
+          }
+        },
+        "startupProbe": {
+          "exec": {
+            "command": [
+              "roll",
+              "secrets",
+              "agent",
+              "--health",
+              "--port",
+              "2773"
+            ]
+          },
+          "failureThreshold": 120,
+          "periodSeconds": 1,
+          "timeoutSeconds": 5
+        },
+        "volumeMounts": [
+          {
+            "mountPath": "/var/run/secrets/roll",
+            "name": "roll-secrets-oidc",
+            "readOnly": true
+          },
+          {
+            "mountPath": "/run/roll",
+            "name": "roll-secrets-agent"
+          },
+          {
+            "mountPath": "/run/roll-template",
+            "name": "roll-secrets-template",
+            "readOnly": true
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "op": "add",
+    "path": "/metadata/annotations/secrets.roll.sh~1injected",
+    "value": "true"
+  }
+]

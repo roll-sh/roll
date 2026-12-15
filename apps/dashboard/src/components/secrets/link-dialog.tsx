@@ -9,7 +9,7 @@ import { KIND_ICON } from "../workspace/kind";
 import { useSecrets } from "./secrets-page";
 import { enterSubmits } from "@/components/ui";
 import { ErrorNote, field, sized, ghost, primary, useLoad } from "./ui";
-import { Connecting } from "@/components/ui";
+import { Connecting } from "@/components/loading";
 
 /** Link kinds that aren't canvas resources: roll secrets' own registries. */
 const OWN_KINDS: Record<string, { icon: LucideIcon; label: string }> = {

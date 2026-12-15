@@ -343,6 +343,9 @@ impl ChangeInfo {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServiceSpec {
     pub name: String,
+    /// The folder of its repo its `build` and `run` run in (`[[preview.services]]`' `dir`, its
+    /// `watch` already made relative to the repo's root). None: the root.
+    pub dir: Option<String>,
     pub image: String,
     /// Run once per revision, its result kept as an image a start runs `run` from (`roll.toml`
     /// `build`; [`crate::runtime::Runtime`]). None: `run` does everything at each start.
@@ -1641,6 +1644,16 @@ pub trait Visitors: Send + Sync {
     /// reads. Called off the async workers.
     fn account(&self, _handle: &str) -> anyhow::Result<Option<String>> {
         Ok(None)
+    }
+    /// The account (`usr_…`) that linked the GitHub account with login `login` (a pull request's
+    /// `user.login`), if exactly one did: whom a failed preview's mail reaches. Called off the
+    /// async workers.
+    fn account_of_github(&self, _login: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+    /// Project `project`'s name, for a mail's words (its id when it can't be read).
+    fn project_name(&self, _project: &str) -> Option<String> {
+        None
     }
     /// Mail person `user` (`usr_…`) about `project`'s preview, to their own address, while their
     /// own role in the project opens its previews (the check [`Visitors::mentionable`] makes;

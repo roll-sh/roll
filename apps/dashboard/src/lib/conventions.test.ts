@@ -268,6 +268,13 @@ it("hovers and selections use the foreground colour, which shows in light mode t
 /** Scrollers that stay plain: a sticky first column (the fade would dim it) and code, whose lines run off on purpose. */
 const UNFADED = new Set(["secrets/grid.tsx", "code/diff.tsx", "code/markdown.tsx", "repo/code-lines.tsx"]);
 
+it("a file that takes only the loading lines from components/ui takes them from components/loading", () => {
+  // `ui.tsx` re-exports `Connecting`, but importing it there loads all of `ui` (its icons, the dot
+  // field, the clipboard): the repo page carried 15 KiB for it.
+  const found = files.filter((f) => /^import \{ Connecting \} from "[^"]*\bui";$/m.test(f.src)).map((f) => f.rel);
+  expect(found, 'Import it as `import { Connecting } from "@/components/loading"`.').toEqual([]);
+});
+
 it("a strip or table that scrolls sideways fades where it runs off", () => {
   const found = files.flatMap((f) =>
     UNFADED.has(f.rel) ? [] : f.src.split("\n").flatMap((l, i) => (/<div\b[^>]*\boverflow-x-auto\b/.test(l) && !l.includes("scroll-fade-x") ? [`${f.rel}:${i + 1}`] : [])),
