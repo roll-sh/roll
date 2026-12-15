@@ -1392,7 +1392,7 @@ async fn the_local_agent_writes_its_folder_to_a_file_and_removes_it_when_roll_re
     // A template, rendered into a file in the agent's group.
     ok(&s.api, &[], &[&at[..], &["set", "NOTE=fake \"quoted\"\nsecond line"]].concat(), None).await;
     let template = s._dir.path().join("app.tmpl");
-    std::fs::write(&template, "greeting: {{ .GREETING | yaml }}\nnote: {{ .NOTE | yaml }}\njson: {{ .NOTE | json }}\nraw={{.GREETING}}\n").unwrap();
+    std::fs::write(&template, "greeting: {{ .GREETING | yaml }}\nnote: {{ .NOTE | yaml }}\njson: {{ .NOTE | json }}\nraw: {{.GREETING}}\n").unwrap();
     let out = s._dir.path().join("run").join("app.yaml");
     #[cfg(unix)]
     let gid = {
@@ -1409,7 +1409,7 @@ async fn the_local_agent_writes_its_folder_to_a_file_and_removes_it_when_roll_re
     let rendered = std::fs::read_to_string(&out).unwrap();
     let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&rendered).unwrap();
     assert_eq!((doc["greeting"].as_str(), doc["note"].as_str()), (Some("fake-hello"), Some("fake \"quoted\"\nsecond line")), "{rendered}");
-    assert!(rendered.contains("json: \"fake \\\"quoted\\\"\\nsecond line\"\n") && rendered.ends_with("raw=fake-hello\n"), "{rendered}");
+    assert!(rendered.contains("json: \"fake \\\"quoted\\\"\\nsecond line\"\n") && rendered.ends_with("raw: fake-hello\n"), "{rendered}");
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
