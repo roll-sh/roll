@@ -618,7 +618,8 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                 </Sheet>
               </div>
 
-              <aside className={`${sheet} divide-y divide-line`}>
+              {/* In view all the way down a long diff (under the page's header), scrolling on its own when taller than the window. */}
+              <aside className={`${sheet} divide-y divide-line lg:sticky lg:top-14 lg:max-h-[calc(100svh-4.5rem)] lg:overflow-y-auto lg:overscroll-contain`}>
                 {blockers.length > 0 && c.state !== "landed" && c.state !== "closed" && (
                   <Part title={queuePolicy ? "Before it can queue" : "Before it can land"}>
                     <BlockerList
