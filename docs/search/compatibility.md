@@ -1890,6 +1890,45 @@ Checked against Elasticsearch 9.5.5 (captures in
     searches are authorized as there (`indices:data/read/search` on its indices, by the roles as
     they are then, so a role that lost the index gets 403 and a raw search action is enough).
 
+  A write an ingest pipeline moves (`_index`, `reroute`; the request's `pipeline` or the
+  index's default one) is authorized where it lands as the item it is, as on Elasticsearch
+  9.5.5 and OpenSearch 3.9: `indices:data/write/bulk[s]` there, and
+  `indices:data/write/index:op_type/index` or `…/index:op_type/create` (a create asked for, or
+  an automatic id's), and `indices:admin/auto_create` when nothing is there, before anything is
+  created. That holds for the index API, `_bulk`, `_update_by_query` and `_reindex`, and a
+  refused write is reported under the index it moved to (`_bulk`'s item `_index`, a by-query's
+  `failures[].index`).
+
+  | The caller's privileges on the destination | An index item moved there | A create moved there |
+  |---|---|---|
+  | `index`, `write`, `all` | written | written |
+  | `create_doc` (roll's `append` and `otel` keys) | 403 naming `…/index:op_type/index` | written (409 when the id is there) |
+  | a raw `indices:data/write/index` | 403 naming `indices:data/write/bulk[s]` | 403, the same |
+  | none | 403 naming `indices:data/write/bulk[s]` | 403, the same |
+
+  A difference that's stricter, and safe: Elasticsearch authorizes a moved write only where it
+  lands, so a caller with nothing on the index it named writes through a pipeline that moves
+  the document to one it may write; roll asks for the item at the index it named as well.
+
+  The index, create, delete and update APIs each run as a one-item bulk request: after their
+  own action on the index they need `indices:data/write/bulk` by name (a cluster permission on
+  OpenSearch), so a raw `indices:data/write/delete` with `indices:data/write/bulk[s]` deletes
+  nothing (403 naming the bulk), as on both.
+
+  `slices=auto` on a delete or update by query or a reindex counts the shards of the indices
+  the request reads, as its caller, before it searches them: `indices:admin/shards/search_shards`
+  on one of them at least on Elasticsearch (`read`, `view_index_metadata`, `manage` and `all`
+  hold it; a raw `indices:data/read/search` doesn't), else a plain 403 naming them all; on
+  every one of them on OpenSearch (`indices_all` holds it there; the `read`, `write` and `crud`
+  action groups don't). A number of slices asks for nothing. `read` reads `GET
+  {index}/_search_shards` by the same action.
+
+  A by-query's script runs for every document of a batch before any of the batch is written
+  (the bulk request is built first, as on Elasticsearch), a reindex's too: a script that fails
+  on one document leaves the batch's others as they were, and earlier batches stay written. A
+  reindex's writes are authorized as one bulk request a batch, which on OpenSearch fails the
+  index items beside a delete the caller may not make (3.9, observed).
+
   An update reads the whole document
   and writes it back, so where the caller's document or field level security restricts the
   index, `_update` (an upsert too) answers 400 `security_exception` "Can't execute an update
@@ -1969,7 +2008,18 @@ Checked against Elasticsearch 9.5.5 (captures in
   holder of `…/healt?` has `…/health`, `…/healt?`, `…/healt\?` and `…/healthy` and not
   `…/healt`, `…/heal??` or `…/heal*`; `monitor` has `cluster:monitor/?` and not
   `cluster:monito?`; `manage` has `cluster:admin/xpack/securitx` and not
-  `cluster:admin/xpack/securit?`, which reaches the security actions it leaves out.
+  `cluster:admin/xpack/securit?`, which reaches the security actions it leaves out. A held `?`
+  covers an asked `*` when what follows either way is covered: a holder of `cluster:monitor/?`
+  has `cluster:monitor/*alth` and `cluster:monitor/a*` and not `cluster:monitor/*`. One
+  request compares 16,777,216 pairs of pattern characters at most (ten thousand pairs of names
+  as long as actions are, four of 2,000 characters), and answers 400
+  `illegal_argument_exception` past that rather than answer from what it left out.
+  Elasticsearch has no such number: it refuses a pattern whose automaton takes too long to
+  build (500 `too_complex_to_determinize_exception`, at the role's put and in
+  `_has_privileges`), which roll accepts. A difference left: a named privilege asked of a
+  caller who holds its actions through several raw names (`delete` of a holder of raw
+  `…/write/delete` and `…/write/bulk`) is held on Elasticsearch, which adds them up, and not
+  held on roll.
 
   A privilege's name is lowercased before it's resolved, as on Elasticsearch, a named one's
   and a raw one's: `MONITOR` is `monitor`, `Read` is `read`, `CLUSTER:MONITOR/HEAL` the prefix

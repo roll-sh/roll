@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { codeApi, type Thread } from "@/lib/code-api";
@@ -148,6 +148,55 @@ describe("DiffViewer: a gap's lines, twenty at a time", () => {
     expect(screen.getByText("n1")).toBeInTheDocument();
     expect(blob).toHaveBeenCalledTimes(1);
     blob.mockRestore();
+  });
+});
+
+describe("DiffViewer: a link to a file", () => {
+  it("opens at the file a #diff-<path> link names, once it's drawn", async () => {
+    window.history.replaceState(null, "", `#diff-${encodeURIComponent("src/b c.ts")}`);
+    const seen: string[] = [];
+    const spy = vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (this: Element) {
+      seen.push(this.id);
+    });
+    render(<DiffViewer files={[fileDiff(), fileDiff({ path: "src/b c.ts" })]} />);
+    await waitFor(() => expect(seen).toContain("diff-src/b c.ts"));
+    spy.mockRestore();
+    window.history.replaceState(null, "", "#");
+  });
+
+  it("opens a line link's file at its lines, highlighted; a line number is a link that marks its line", async () => {
+    const big = { path: "big.txt", patch: `@@ -1,500 +1,500 @@\n${Array.from({ length: 500 }, (_, i) => ` line ${i}`).join("\n")}` };
+    window.history.replaceState(null, "", "#diff-big.txt:R481-R483");
+    render(<DiffViewer files={[fileDiff(), fileDiff(big)]} />);
+    // Folded (500 lines) and drawn only near the viewport: it opens, and the lines are drawn.
+    expect(await screen.findByText("line 480")).toBeInTheDocument();
+    const marked = (text: string) => row(text).className.includes("bg-accent/10");
+    expect([marked("line 479"), marked("line 480"), marked("line 482"), marked("line 483")]).toEqual([false, true, true, false]);
+
+    const app = within(document.getElementById(`diff-${fileDiff().path}`)!);
+    expect(app.getByRole("link", { name: "Link to line 2" })).toHaveAttribute("href", `#diff-${encodeURIComponent(fileDiff().path)}:R2`);
+    await userEvent.click(app.getByRole("link", { name: "Link to line 2" }));
+    expect(window.location.hash).toBe(`#diff-${encodeURIComponent(fileDiff().path)}:R2`);
+    const user = userEvent.setup();
+    await user.keyboard("{Shift>}");
+    await user.click(app.getByRole("link", { name: "Link to line 3" }));
+    await user.keyboard("{/Shift}");
+    expect(window.location.hash).toBe(`#diff-${encodeURIComponent(fileDiff().path)}:R2-R3`);
+    expect([marked("const b = 3;"), marked("const c = 4;"), marked("const b = 2;")]).toEqual([true, true, false]);
+    window.history.replaceState(null, "", "#");
+  });
+});
+
+describe("DiffViewer: a link to a comment", () => {
+  it("opens at the thread a notification's #<comment id> names", async () => {
+    window.history.replaceState(null, "", "#cmt_target");
+    const t = thread({ id: "thr_far", body: "here" });
+    t.comments[0] = { ...t.comments[0], id: "cmt_target" };
+    view([thread({ id: "thr_other" }), t]);
+    expect(await screen.findByText("here")).toBeInTheDocument();
+    expect(document.getElementById("thread-thr_far")!.className).toContain("border-accent");
+    expect(document.getElementById("thread-thr_other")!.className).not.toContain("border-accent");
+    window.history.replaceState(null, "", "#");
   });
 });
 

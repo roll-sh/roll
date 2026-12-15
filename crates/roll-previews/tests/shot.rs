@@ -185,6 +185,48 @@ async fn an_assertion_that_doesnt_hold_fails_the_flow_at_its_step() {
     assert_eq!(failed(&pages, "flow:missing.1"), (Some(1), Some("click #gone: nothing matched".to_string())));
 }
 
+/// A flows' run that may keep recordings (`RECORD`) hands back a failed flow's, taken where it
+/// stopped (docs/previews.md, "A failed flow's run as a replay"): the page as session replay's
+/// recorder kept it, its uncaught error and its requests among it, and when each step up to there
+/// started on its clock, which roll keeps with why it failed on that step. A flow that passed
+/// hands back none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_flows_run_comes_back_with_its_recording_and_a_passing_ones_without() {
+    if !browser_or_skip() {
+        return;
+    }
+    const PAY: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Pay</title></head><body><h1>Pay</h1><button id="pay">Pay</button><p id="done"></p>
+<script>document.getElementById("pay").onclick = () => { fetch("/charge", { method: "POST" }); throw new Error("card declined"); };</script></body></html>"#;
+    let app = axum::Router::new().route("/", axum::routing::get(|| async { axum::response::Html(PAY) })).route("/charge", axum::routing::post(|| async { "no" }));
+    let runs = [roll_previews::flows::FlowRun::of("declined", "/", &[Click("#pay".into()), Text("Paid".into()), Shot]), roll_previews::flows::FlowRun::of("shown", "/", &[Present("#pay".into()), Shot])];
+    let pages: Vec<String> = runs.iter().flat_map(|f| f.pages()).collect();
+    let env = [
+        ("PAGES_ONLY", "1".to_string()),
+        ("PAGES", serde_json::to_string(&pages).unwrap()),
+        ("FLOWS", flows_env(&runs)),
+        ("ROLL_RECORDER_JS", include_str!("../src/recorder.js").to_string()),
+        ("RECORD", "1".to_string()),
+    ];
+    let out = shot(app, &env).await;
+    let said: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(out.path().join("s.png.pages.json")).unwrap()).unwrap();
+    let why = "text \"Paid\" isn't on the page";
+    assert_eq!(failed(&said, "flow:declined.1"), (Some(2), Some(why.to_string())));
+    assert_eq!(failed(&said, "flow:shown.1"), (None, None));
+    let takes = roll_previews::recording::flow_takes(&std::fs::read_to_string(out.path().join("s.png.recordings.json")).unwrap());
+    assert_eq!(takes.iter().map(|t| t.flow.as_str()).collect::<Vec<_>>(), ["declined"], "only the failed flow's");
+    let steps: Vec<u32> = takes[0].steps.iter().map(|s| s.n).collect();
+    assert_eq!(steps, [1, 2]);
+    assert!(takes[0].steps[0].t < takes[0].steps[1].t, "{:?}", takes[0].steps);
+    let kept = roll_previews::recording::flow_run(&takes[0], &roll_previews::flows::FlowFailure { step: 2, why: why.into() }, Some(&[])).expect("cleaned as a session's");
+    let v: serde_json::Value = serde_json::from_str(&kept).unwrap();
+    let events = v["events"].as_array().unwrap();
+    let at = |k: &str, of: &dyn Fn(&serde_json::Value) -> bool| events.iter().find(|e| e["k"] == k && of(e)).and_then(|e| e["t"].as_u64()).unwrap_or_else(|| panic!("no {k}: {v}"));
+    let (step1, step2) = (at("step", &|e| e["n"] == 1), at("step", &|e| e["n"] == 2 && e["why"] == why));
+    let error = at("error", &|e| e["m"].as_str().is_some_and(|m| m.contains("card declined")));
+    let charge = at("res", &|e| e["u"] == "/charge");
+    assert!(step1 <= charge && charge <= step2 && step1 <= error && error <= step2, "the click's error and request between its steps: {v}");
+}
+
 /// A flows' run at its page budget (8 flows of 5 checkpoints, its share of a project's) has every
 /// checkpoint taken: 40 pages, past the 10 a screenshot run's other pages are cut at.
 #[tokio::test(flavor = "multi_thread")]

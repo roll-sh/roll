@@ -211,6 +211,11 @@ pub struct LastRun {
     /// (`github.logins`, docs/previews.md, "Signed in on every service").
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub needs_sign_in: bool,
+    /// Its recording is kept (it failed on a preview that keeps them: docs/previews.md, "A failed
+    /// flow's run as a replay"), read at `GET …/flows/{flow}/recording`. Read from what's kept,
+    /// never stored with the run: the project's sessions' bytes may have let it go.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recording: bool,
 }
 
 fn is_zero(v: &i64) -> bool {
