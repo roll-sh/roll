@@ -232,12 +232,14 @@ func TestInjectorInjectsAnOptedInPodOnce(t *testing.T) {
 }
 
 // Containers that run as different users share the agent's files through a group, as Vault Agent
-// Injector's do: with the pod's fsGroup, the token file and the template's file are 0640 in that
-// group (the sidecar runs as the first container's user and is told the group), every app container
-// is told where they are, and the template reaches the sidecar only. A group the pod doesn't give
-// every container is the sidecar's own runAsGroup, and a container without it is refused; with no
-// group at all the pod is denied, saying how to share one. An inline template comes from the pod's
-// own annotation.
+// Injector's do, only when the pod asks: with the pod's fsGroup and the containers it lists, the
+// token file and the template's file are 0640 in that group (the sidecar runs as the first
+// container's user and is told the group), the listed containers alone are told where they are and
+// mount them, and the template reaches the sidecar only. The same pod with the default containers
+// (all) is denied, saying how to opt in, since its fsGroup is a log shipper's too; naming the group
+// in file-group opts in for all of them. A group the pod doesn't give every container is the
+// sidecar's own runAsGroup, and a container without it is refused; with no group at all the pod is
+// denied, saying how to share one. An inline template comes from the pod's own annotation.
 func TestInjectorSharesFilesThroughTheGroupWhenContainersRunAsDifferentUsers(t *testing.T) {
 	in := &injector{cfg: testInjector}
 	res := admit(t, in, fixture(t, "admission-mixed-users.json"))
@@ -289,6 +291,12 @@ func TestInjectorSharesFilesThroughTheGroupWhenContainersRunAsDifferentUsers(t *
 	}
 	for _, c := range spec["containers"].([]any) {
 		c := c.(map[string]any)
+		if c["name"] == "logs" {
+			if c["volumeMounts"] != nil || c["env"] != nil {
+				t.Fatalf("the unlisted container was given the agent: %v", c)
+			}
+			continue
+		}
 		env := map[string]any{}
 		for _, e := range asList(c["env"]) {
 			env[e.(map[string]any)["name"].(string)] = e.(map[string]any)["value"]
@@ -301,6 +309,39 @@ func TestInjectorSharesFilesThroughTheGroupWhenContainersRunAsDifferentUsers(t *
 				t.Fatalf("container %s mounts the template", c["name"])
 			}
 		}
+	}
+
+	// The fsGroup alone, with the default containers (all, the log shipper too): denied, saying how
+	// to opt in.
+	_, res = load(func(meta, _ map[string]any) {
+		delete(meta["annotations"].(map[string]any), "secrets.roll.sh/containers")
+	})
+	if res.Allowed || res.Patch != nil || !strings.Contains(res.Result.Message, "web and worker run as different users (1000, 1001)") || !strings.Contains(res.Result.Message, "fsGroup (2000) only when the pod asks") || !strings.Contains(res.Result.Message, "secrets.roll.sh/file-group") {
+		t.Fatalf("a pod of two users with only an fsGroup wasn't denied, saying how to opt in: %+v", res)
+	}
+	// The group named: every container is served, through it.
+	review, res = load(func(meta, _ map[string]any) {
+		ann := meta["annotations"].(map[string]any)
+		delete(ann, "secrets.roll.sh/containers")
+		ann["secrets.roll.sh/file-group"] = "2000"
+	})
+	spec, agent = injected(review, res)
+	if !strings.Contains(args(agent), "--file-group 2000 --file-mode 0640") {
+		t.Fatalf("the agent's flags: %s", args(agent))
+	}
+	for _, c := range spec["containers"].([]any) {
+		if c := c.(map[string]any); len(asList(c["volumeMounts"])) != 1 {
+			t.Fatalf("container %s wasn't given the agent: %v", c["name"], c)
+		}
+	}
+
+	// An unlisted container can't take the injector's volumes by naming them itself.
+	_, res = load(func(_, spec map[string]any) {
+		logs := spec["containers"].([]any)[2].(map[string]any)
+		logs["volumeMounts"] = []any{map[string]any{"name": agentVolume, "mountPath": "/agent"}}
+	})
+	if res.Allowed || !strings.Contains(res.Result.Message, "container logs already mounts a volume named roll-secrets-agent") {
+		t.Fatalf("a container mounting the agent's volume by name wasn't refused: %+v", res)
 	}
 
 	// No group to share: denied, saying how.

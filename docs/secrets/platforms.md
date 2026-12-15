@@ -285,9 +285,11 @@ The injector adds the [sidecar below](#a-sidecar) to each pod that asks for it. 
    ```
 
 4. Add the label and the annotations to the pod template, and a `runAsUser` (the agent runs as the
-   app's user). If the pod's containers run as different users, give the pod an `fsGroup` too:
-   the agent shares its files with that group (0640), so every container with the group can ask
-   it for values.
+   app's user). If the pod's containers run as different users, give the pod an `fsGroup` and
+   list the containers that read in `secrets.roll.sh/containers` (or name the group they share in
+   `secrets.roll.sh/file-group`): the agent shares its files with that group (0640), so every
+   container with the group can ask it for values. With an `fsGroup` and no list, such a pod is
+   denied: a sidecar someone else added would get the group too.
 
    ```yaml
    template:
