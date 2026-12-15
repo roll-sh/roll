@@ -153,6 +153,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/template/tables/{{table}}/columns"), get(template_columns))
         .route(&format!("{env}/template/query"), post(template_query))
         .route(&format!("{env}/template/queries"), get(saved_queries).post(save_query))
+        .route(&format!("{env}/template/history"), get(query_history).delete(clear_query_history))
         .route(&format!("{env}/template/queries/{{q}}"), axum::routing::patch(change_saved_query).delete(delete_saved_query))
         .route(&format!("{env}/template/queries/{{q}}/versions"), get(query_versions))
         .route(&format!("{env}/template/queries/{{q}}/versions/{{v}}"), get(query_version))
@@ -816,7 +817,7 @@ async fn template_query(State(apps): S, Path((id, env)): Path<(String, String)>,
     let (format, saved) = (ask.format, ask.saved.clone());
     match format {
         Some(f) => Ok(download(apps.template_download(&id, &env, ask, actor(&ext)).await?, f, saved.as_deref().unwrap_or("query"))),
-        None => ok(apps.template_query(&id, &env, ask, actor(&ext)).await?),
+        None => ok(apps.template_query(&id, &env, ask, actor(&ext), opener(&ext)).await?),
     }
 }
 
@@ -865,6 +866,27 @@ fn download_stale(d: crate::template_stream::Download, f: crate::template_data::
         r.headers_mut().insert("x-roll-cut", axum::http::HeaderValue::from_str(&cut).expect("a cut is a word"));
     }
     r
+}
+
+/// Whose history `…/template/history` is: the signed-in person, or the one whose own token it is,
+/// never a name in the request (an admin reads only their own). Anyone else keeps none: 400.
+fn history_person(ext: &Extensions) -> Result<String, Error> {
+    opener(ext).ok_or_else(|| Error::BadRequest("no person: …/template/history is a person's own recent queries (sign in, or use your own token); a token of no one's keeps none".into()))
+}
+
+/// `GET …/template/history`: the caller's own last runs in the environment, newest first, with
+/// their text.
+async fn query_history(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
+    ok(apps.query_history(&id, &env, &history_person(&ext)?).await?)
+}
+
+/// `DELETE …/template/history`: the caller's own runs there gone, audited with how many (never a
+/// text).
+async fn clear_query_history(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
+    let person = history_person(&ext)?;
+    let entry = Audit::service("template.history_cleared", &id, &env, actor(&ext), json!({}));
+    let n = apps.audit_deferred(entry, apps.clear_query_history(&id, &env, &person), |r| r.as_ref().ok().map(|n| vec![("runs", json!(n))])).await?;
+    ok(json!({ "deleted": n }))
 }
 
 async fn saved_queries(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {

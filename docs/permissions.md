@@ -1582,6 +1582,14 @@ type Approval = {
   dashboard page to do it in (`url`, which `roll` prints); the operator's token is unchanged. A call
   through roll's MCP server is refused too, even on the person's own session: an agent would be
   acting through their open session.
+- A person's own act in roll code (a comment on a change or an issue, a reaction, a star, following
+  an owner, watching a repo's releases) is refused by roll code to a token with no person behind
+  it (one the operator made), whatever its rules allow. Those rows are marked
+  `refuses_without_person`, and the gate refuses such a token there first, with roll code's own
+  403 (`not_a_person` and the same text), before roll's policy or the flow guard could ask anyone
+  to approve a call that can't run (decided 2026-12-14, gap review 13). A person's own token is
+  unchanged. `ROLL_ADMIN_TOKEN` isn't a grant, so the gate doesn't decide it; roll code refuses it
+  as before.
 - An approval not decided in its wait expires: 10 minutes, or what the policy says
   (`approval_wait_minutes`, 1 to 1,440, as Stripe's confirmations wait a day for agents nobody is
   watching), or an approval rule covering the request (`wait_minutes`; the shortest of those that
@@ -2148,8 +2156,13 @@ type AuditEvent = {
   (PagerDuty's integration key on an apps notification) and is redacted.
 - A body field a route's catalogue row names as one that can hold a value (`redacts_body`: apps'
   saved `query` on `…/template/query` and `…/template/queries`, Postgres' `sql` on
-  `/v1/endpoints/{id}/query` (`postgres_query`, `postgres_execute`) and NoSQL's `query` on
-  `/v1/nosql/databases/{id}/cql` (`nosql_cql`)) is kept only as its length,
+  `/v1/endpoints/{id}/query` (`postgres_query`, `postgres_execute`), NoSQL's `query` on
+  `/v1/nosql/databases/{id}/cql` (`nosql_cql`), Redis' `command` on
+  `/v1/redis/databases/{id}/command` (`redis_command`: the command and its arguments, such as
+  `SET`'s value, `AUTH` or `CONFIG SET requirepass`), a sandbox's `command` on roll apps'
+  `…/sandboxes/{sbx}/exec` (`apps_exec_sandbox`), and a shell's typed keystrokes, `data`, on roll
+  apps' and roll previews' `…/shell/sessions/{sh}/keys`) is kept only as its length (an array's as
+  the length of its JSON),
   `"[redacted, N bytes]"`, in the log, the operator's inspector and an approval's chat card. The
   approval itself keeps it whole, so the person deciding in the dashboard reads what would run,
   and its request hash binds the exact text. An upstream MCP server's tool call

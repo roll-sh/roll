@@ -6,6 +6,7 @@
 //! it (the longest prefix wins; an exact row beats any prefix). `crates/rolld/tests/auth.rs`
 //! checks that every route rolld serves is classified or listed in [`OPERATOR_ONLY`].
 
+use roll_auth::person_only;
 use roll_auth::scope::Action;
 use serde::Serialize;
 use serde_json::Value;
@@ -168,6 +169,12 @@ pub struct Row {
     /// between reading and writing: a grant that may read there but not what was asked is told to
     /// send that, never offered the write (docs/permissions.md, "Postgres SQL").
     pub reads_with: Option<ReadsWith>,
+    /// A person's own act in the product (roll code's comments, reactions, stars, follows and
+    /// release watches: `roll_auth::person_only`), which the product refuses to a grant with no
+    /// person behind it (a token the operator made) whatever it allows. The gate refuses that grant
+    /// first, with the product's own 403 (`not_a_person` and this text), so roll's policy never asks
+    /// a person to approve a call that can't run.
+    pub refuses_without_person: Option<&'static str>,
 }
 
 /// The read form of a request whose body decides its action ([`Row::reads_with`]).
@@ -450,7 +457,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -548,6 +555,11 @@ impl Row {
 
     const fn never_asks(mut self) -> Row {
         self.never_asks = true;
+        self
+    }
+    /// See [`Row::refuses_without_person`].
+    const fn refuses_without_person(mut self, why: &'static str) -> Row {
+        self.refuses_without_person = Some(why);
         self
     }
     /// See [`Row::reads_with`].
@@ -650,6 +662,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/access/audit/sinks/{id}/skip", "what the audit log's receivers never get is the operator's choice"),
     ("/v1/secrets/issuer/rotate", "roll's OIDC issuer key signs for every project: rotating it is the operator's"),
     ("/v1/secrets/audit/key/rotate", "the audit log's digest key signs every project's digests: rotating or pulling it is the operator's"),
+    ("/v1/secrets/regions/{region}/retire", "writing off a read region's unmerged audit rows as a gap, so a key rotation can finish, is the operator's"),
     ("/v1/secrets/policy", "roll secrets' guardrails are floors for every project: reading and setting them is the operator's (or an admin account's)"),
     ("/v1/secrets/policy/report", "every project's distance from roll secrets' guardrails, and every grant past them: the operator's (or an admin account's)"),
     ("/v1/previews/mail/me", "a person's own previews mail settings are their session's (rolld's gate sees it), never a token's"),
@@ -1684,7 +1697,9 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/redis/databases/{id}/replicas", "redis", W, one(PG, "database")).reveals(REDIS_SECRETS),
     row("GET", "/v1/redis/databases/{id}/usage", "redis", R, one(PG, "database")),
     row("POST", "/v1/redis/databases/{id}/unload", "redis", W, one(PG, "database")),
-    row("POST", "/v1/redis/databases/{id}/command", "redis", Act::Body(redis_action), one(PG, "database")),
+    // A command can carry a value (`["SET", "session:1", "<value>"]`, `AUTH`, `CONFIG SET
+    // requirepass`): whole on an approval, its length elsewhere, as SQL's.
+    row("POST", "/v1/redis/databases/{id}/command", "redis", Act::Body(redis_action), one(PG, "database")).redacts_body(&["command"]),
     row("DELETE", "/v1/redis/replicas/{id}", "redis", D, one(PG, "replica")),
     row("POST", "/v1/redis/replicas/{id}/unload", "redis", W, one(PG, "replica")),
     // ── streams ──
@@ -2456,6 +2471,9 @@ static ROWS: &[Row] = &[
     // path holds its token, `rlk_…`): made, listed and revoked as admin, as a deploy hook is. The
     // link's own URL isn't behind the gate (rolld's `RULES`: the token decides it).
     row("GET", "/v1/apps/services/{id}/environments/{env}/template/queries", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
+    // A person's own recent queries (their text): only theirs, whatever the grant.
+    row("GET", "/v1/apps/services/{id}/environments/{env}/template/history", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
+    row("DELETE", "/v1/apps/services/{id}/environments/{env}/template/history", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
     row("POST", "/v1/apps/services/{id}/environments/{env}/template/queries", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")).redacts_body(&["query"]),
     // Its text is what its links hand out: changing it (or restoring an earlier one) takes what
     // making a link takes, admin; a rename only, reveal.
@@ -2557,7 +2575,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/apps/services/{id}/environments/{env}/files", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     row("PUT", "/v1/apps/services/{id}/environments/{env}/files", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     row("POST", "/v1/apps/services/{id}/environments/{env}/shell/sessions", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
-    row("POST", "/v1/apps/services/{id}/environments/{env}/shell/sessions/{sh}/keys", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
+    // Typed keystrokes (base64 `data`) can be a password: whole on an approval, a length elsewhere.
+    row("POST", "/v1/apps/services/{id}/environments/{env}/shell/sessions/{sh}/keys", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")).redacts_body(&["data"]),
     row("GET", "/v1/apps/services/{id}/environments/{env}/shell/sessions/{sh}/screen", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     row("*", "/v1/apps/services/{id}/environments/{env}/shell/sessions/{sh}/", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     row("DELETE", "/v1/apps/services/{id}/environments/{env}/shell/sessions/{sh}", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
@@ -2640,7 +2659,8 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/apps/services/{id}/environments/{env}/sandboxes", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
     row("DELETE", "/v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
-    row("POST", "/v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}/exec", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
+    // A command line can carry a value, and roll apps' own audit keeps it without its text.
+    row("POST", "/v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}/exec", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")).redacts_body(&["command"]),
     row("GET", "/v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}/files", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     row("PUT", "/v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}/files", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     // ── previews (feature/roll-previews, docs/previews.md) ──
@@ -2745,7 +2765,7 @@ static ROWS: &[Row] = &[
     // roll apps' shells do: admin, every route of it (what closes an admin's shell is admin).
     row("POST", "/v1/previews/{id}/shell/sessions", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
     row("GET", "/v1/previews/{id}/shell/sessions/{sh}/screen", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
-    row("POST", "/v1/previews/{id}/shell/sessions/{sh}/keys", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
+    row("POST", "/v1/previews/{id}/shell/sessions/{sh}/keys", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).redacts_body(&["data"]),
     row("POST", "/v1/previews/{id}/shell/sessions/{sh}/resize", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
     row("DELETE", "/v1/previews/{id}/shell/sessions/{sh}", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
     // Files in a preview's service (`roll preview cp`): read, anything it keeps (its variables
@@ -2871,6 +2891,23 @@ static ROWS: &[Row] = &[
     // it's a writer's too.
     row("GET", "/v1/code/changes/{id}/unstored/{fingerprint}", "code", W, one(PG, "change")),
     row("POST", "/v1/code/changes/{id}/unstored/{fingerprint}/store", "code", W, one(PG, "change")),
+    // A person's own acts, decided as the prefix rows decide them: roll code refuses them to a
+    // token with no person behind it, and so does the gate, before anyone is asked
+    // (`refuses_without_person`).
+    row("POST", "/v1/code/changes/{id}/comments", "code", M, one(PG, "change")).refuses_without_person(person_only::COMMENTS),
+    row("POST", "/v1/code/work/{id}/comments", "code", M, one(PG, "work")).refuses_without_person(person_only::COMMENTS),
+    row("PUT", "/v1/code/changes/{id}/reactions/{emoji}", "code", M, one(PG, "change")).refuses_without_person(person_only::REACTIONS),
+    row("DELETE", "/v1/code/changes/{id}/reactions/{emoji}", "code", M, one(PG, "change")).refuses_without_person(person_only::REACTIONS),
+    row("PUT", "/v1/code/changes/{id}/comments/{cid}/reactions/{emoji}", "code", M, one(PG, "change")).refuses_without_person(person_only::REACTIONS),
+    row("DELETE", "/v1/code/changes/{id}/comments/{cid}/reactions/{emoji}", "code", M, one(PG, "change")).refuses_without_person(person_only::REACTIONS),
+    row("PUT", "/v1/code/work/{id}/reactions/{emoji}", "code", M, one(PG, "work")).refuses_without_person(person_only::REACTIONS),
+    row("DELETE", "/v1/code/work/{id}/reactions/{emoji}", "code", M, one(PG, "work")).refuses_without_person(person_only::REACTIONS),
+    row("PUT", "/v1/code/work/{id}/comments/{cid}/reactions/{emoji}", "code", M, one(PG, "work")).refuses_without_person(person_only::REACTIONS),
+    row("DELETE", "/v1/code/work/{id}/comments/{cid}/reactions/{emoji}", "code", M, one(PG, "work")).refuses_without_person(person_only::REACTIONS),
+    row("PUT", "/v1/code/repos/{owner}/{repo}/star", "code", M, one(REPO, "repo")).refuses_without_person(person_only::FOLLOWING),
+    row("DELETE", "/v1/code/repos/{owner}/{repo}/star", "code", M, one(REPO, "repo")).refuses_without_person(person_only::FOLLOWING),
+    row("PUT", "/v1/code/repos/{owner}/{repo}/releases/watch", "code", M, one(REPO, "repo")).refuses_without_person(person_only::RELEASE_WATCH),
+    row("DELETE", "/v1/code/repos/{owner}/{repo}/releases/watch", "code", M, one(REPO, "repo")).refuses_without_person(person_only::RELEASE_WATCH),
     row("*", "/v1/code/threads/{id}", "code", M, one(PG, "thread")),
     row("*", "/v1/code/threads/{id}/", "code", M, one(PG, "thread")),
     row("*", "/v1/code/work/{id}", "code", M, one(PG, "work")),
@@ -2897,8 +2934,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/owners/{owner}/followers", "code", R, Tgt::Product),
     row("GET", "/v1/code/owners/{owner}/following", "code", R, Tgt::Product),
     row("GET", "/v1/code/owners/{owner}/starred", "code", R, Tgt::Product),
-    row("PUT", "/v1/code/owners/{owner}/follow", "code", W, Tgt::Product),
-    row("DELETE", "/v1/code/owners/{owner}/follow", "code", W, Tgt::Product),
+    row("PUT", "/v1/code/owners/{owner}/follow", "code", W, Tgt::Product).refuses_without_person(person_only::FOLLOWING),
+    row("DELETE", "/v1/code/owners/{owner}/follow", "code", W, Tgt::Product).refuses_without_person(person_only::FOLLOWING),
     // An owner's public bots and what they did (docs/code/bots.md §8.4): roll code shows each
     // caller only the bots and the repos' sessions they may see.
     row("GET", "/v1/code/owners/{owner}/bots", "code", R, Tgt::Product),

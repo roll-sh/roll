@@ -474,6 +474,13 @@ pub fn parse_role(name: &str, v: &Value, api_key: bool) -> EsResult<Value> {
     let mut remote_cluster = None;
     let mut restriction = None;
     let mut global = None;
+    // The first pattern longer than a pattern may be, and the field it is in.
+    let mut long: Option<(&'static str, String)> = None;
+    let mut note_long = |field: &'static str, patterns: &[String]| {
+        if long.is_none() {
+            long = patterns.iter().find(|p| super::patterns::too_long(p)).map(|p| (field, p.clone()));
+        }
+    };
     for (k, val) in m {
         match k.as_str() {
             "cluster" => cluster = strs(Some(val)),
@@ -499,12 +506,16 @@ pub fn parse_role(name: &str, v: &Value, api_key: bool) -> EsResult<Value> {
                     // The names Elasticsearch refuses (after the entry's privileges, one error a
                     // name): a `/…/` that isn't a regular expression, a list, a selector.
                     errors.extend(names.iter().filter_map(|n| super::patterns::index_name_error(n)));
+                    note_long("indices.names", &names);
                     out.insert("names".into(), Value::Arr(names.into_iter().map(Value::from).collect()));
                     out.insert("privileges".into(), Value::Arr(privs.into_iter().map(Value::from).collect()));
                     if let Some(fs) = em.get("field_security") {
                         // `FieldPermissions` is built when the entry is parsed: a pattern it
-                        // can't read refuses the role.
-                        if !strs(fs.get("grant")).iter().chain(&strs(fs.get("except"))).all(|p| super::patterns::field_is_valid(p)) {
+                        // can't read refuses the role. One that is too long is refused below.
+                        let (grant, except) = (strs(fs.get("grant")), strs(fs.get("except")));
+                        note_long("indices.field_security.grant", &grant);
+                        note_long("indices.field_security.except", &except);
+                        if !grant.iter().chain(&except).all(|p| super::patterns::too_long(p) || super::patterns::field_is_valid(p)) {
                             const REASON: &str = "unable to compute field permissions";
                             return Err(EsError::parse(format!("failed to parse indices privileges for role [{name}] - {REASON}")).caused_by(EsError::security(400, REASON)));
                         }
@@ -546,7 +557,9 @@ pub fn parse_role(name: &str, v: &Value, api_key: bool) -> EsResult<Value> {
             "transient_metadata" => {}
             "description" => description = Some(val.clone()),
             "remote_indices" => {
-                errors.extend(val.as_array().into_iter().flatten().flat_map(|e| strs(e.get("names"))).filter_map(|n| super::patterns::index_name_error(&n)));
+                let names: Vec<String> = val.as_array().into_iter().flatten().flat_map(|e| strs(e.get("names"))).collect();
+                errors.extend(names.iter().filter_map(|n| super::patterns::index_name_error(n)));
+                note_long("remote_indices.names", &names);
                 remote_indices = Some(val.clone())
             }
             "remote_cluster" => remote_cluster = Some(val.clone()),
@@ -562,6 +575,10 @@ pub fn parse_role(name: &str, v: &Value, api_key: bool) -> EsResult<Value> {
     }
     if !errors.is_empty() {
         return Err(EsError::action_request_validation(&errors));
+    }
+    // After the request's validation, as Elasticsearch refuses it (when the role is stored).
+    if let Some((field, pattern)) = long {
+        return Err(pattern_too_long(name, field, &pattern, api_key));
     }
     let mut out = Map::new();
     out.insert("cluster".into(), Value::Arr(cluster.into_iter().map(Value::from).collect()));
@@ -587,6 +604,24 @@ pub fn parse_role(name: &str, v: &Value, api_key: bool) -> EsResult<Value> {
         out.insert("description".into(), d);
     }
     Ok(Value::Obj(out))
+}
+
+/// The refusal of a role whose pattern is longer than `patterns::MAX_PATTERN_BYTES`, so it is
+/// never stored (one stored before this names nothing). Elasticsearch 9.5.5 refuses the role
+/// with a 400 `document_parsing_exception` (the role's document holds an immense term): its
+/// words, without the position in its own document and with the first of the value where it
+/// prints all of it. It has no limit for an API key's descriptors, which roll refuses in its
+/// own words.
+fn pattern_too_long(role: &str, field: &str, pattern: &str, api_key: bool) -> EsError {
+    let max = super::patterns::MAX_PATTERN_BYTES;
+    if api_key {
+        return EsError::illegal_argument(format!("a pattern in [{field}] of role descriptor [{role}] is [{}] bytes long, and a pattern may be [{max}] at most", pattern.len()));
+    }
+    let shown: String = pattern.chars().take(120).collect();
+    let prefix = pattern.bytes().take(30).map(|b| b.to_string()).collect::<Vec<_>>().join(", ");
+    EsError::new(400, "document_parsing_exception", format!("failed to parse field [{field}] of type [keyword] in document with id 'role-{role}'. Preview of field's value: '{shown}...'")).caused_by(EsError::illegal_argument(format!(
+        "Document contains at least one immense term in field=\"{field}\" (whose UTF8 encoding is longer than the max length {max}), all of which were skipped. Please correct the analyzer to not produce such terms. The prefix of the first immense term is: '[{prefix}]...'"
+    )))
 }
 
 /// `DLSRoleQueryValidator`: a role's query parses as a query (unless it is a template, which is
@@ -1252,7 +1287,22 @@ fn compare_privileges(file: &super::FileRoles, st: &crate::meta::ClusterState, p
         cluster.insert(c, ok.into());
     }
     let mut index = Map::new();
-    for e in body.get("index").and_then(Value::as_array).into_iter().flatten() {
+    // What the request may ask about indices in all (`privileges::REQUEST_INDEX_CHECKS`):
+    // counted before anything is compared.
+    let entries = || body.get("index").and_then(Value::as_array).into_iter().flatten();
+    let count = |e: &Value, k: &str| match e.get(k) {
+        Some(Value::Arr(a)) => a.len(),
+        Some(Value::Str(_)) => 1,
+        _ => 0,
+    };
+    let asked: usize = entries().map(|e| count(e, "names").saturating_mul(count(e, "privileges"))).fold(0, usize::saturating_add);
+    if asked > privileges::REQUEST_INDEX_CHECKS {
+        return Err(EsError::illegal_argument(format!(
+            "the index privileges to check are too many: [{asked}] names times privileges, and one request may ask about [{}]",
+            privileges::REQUEST_INDEX_CHECKS
+        )));
+    }
+    for e in entries() {
         let privs = strs(e.get("privileges"));
         for p in &privs {
             if !privileges::is_index_privilege(p) {
@@ -1260,6 +1310,13 @@ fn compare_privileges(file: &super::FileRoles, st: &crate::meta::ClusterState, p
             }
         }
         for n in strs(e.get("names")) {
+            // A name that can't be compared is the request's 400, as Elasticsearch answers a
+            // pattern it can't determinize. An OpenSearch role's names aren't patterns here.
+            if p.os().is_none()
+                && let Some((reason, cause)) = super::patterns::asked_error(&n)
+            {
+                return Err(EsError::illegal_argument(reason).caused_by(EsError::new(400, "too_complex_to_determinize_exception", cause)));
+            }
             let entry = index.entry(n.clone()).or_insert_with(Value::object);
             for pr in &privs {
                 let ok = superuser || eff.has_index_privilege(pr, &n);

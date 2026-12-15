@@ -2114,6 +2114,66 @@ pub fn authorize_scroll_page(ctx: &Ctx) -> EsResult<()> {
     }
 }
 
+const SQL: &str = "indices:data/read/sql";
+const SEARCH: &str = "indices:data/read/search";
+
+/// What a SQL cursor keeps of the reader it was opened for (`{"indices", "security"}`): the
+/// indices `table` (its query's `FROM`) names that the caller may search, and a digest of the
+/// caller's document and field level security on them ([`dls::ReadSecurity::fingerprint`]).
+/// Every page is held to both ([`authorize_sql_page`], [`sql_page_reads`]).
+pub fn sql_reads(ctx: &Ctx, table: &str) -> Value {
+    let st = ctx.state();
+    let exprs = crate::meta::resolve::split_expressions(table);
+    let names = crate::meta::resolve::resolve(&st, &exprs, &crate::meta::resolve::IndicesOptions::LENIENT_EXPAND_OPEN, ctx.now_ms).unwrap_or_default();
+    let reads = may_read(ctx);
+    let indices: Vec<String> = names.into_iter().filter(|n| reads(n)).collect();
+    let security = read_digest(ctx, &indices);
+    obj! { "indices" => Value::Arr(indices.into_iter().map(Value::from).collect()), "security" => security }
+}
+
+/// A digest of the caller's document and field level security for a search of `indices`, as it
+/// is now. The same for two callers no restriction applies to.
+fn read_digest(ctx: &Ctx, indices: &[String]) -> String {
+    use roll_crypto::sha2::Digest;
+    let Some(rs) = dls::ReadSecurity::of(ctx) else { return String::new() };
+    let prints: Vec<String> = indices.iter().map(|i| rs.fingerprint(SEARCH, i)).collect();
+    if prints.iter().all(String::is_empty) {
+        // Nothing restricts any of them.
+        return String::new();
+    }
+    // Each index with its restriction, lengths first: no two lists read as one text.
+    let text: String = indices.iter().zip(&prints).map(|(i, f)| format!("{}:{}:{i}{f};", i.len(), f.len())).collect();
+    roll_crypto::sha2::Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A SQL cursor's next page, as Elasticsearch 9.5.5 authorizes it (observed): the caller's
+/// roles as they are now must grant `indices:data/read/sql` by name on some index, for anyone's
+/// cursor, before the cursor is looked at. An OpenSearch-flavor cluster has no such cursors.
+pub fn authorize_sql_page(ctx: &Ctx) -> EsResult<()> {
+    match ctx.principal.get() {
+        Some(p) if p.os().is_none() => authorize_by_name(ctx, SQL),
+        _ => Ok(()),
+    }
+}
+
+/// The rest of a SQL cursor's page, against what the cursor kept ([`sql_reads`]):
+/// - the caller's roles as they are now must grant `indices:data/read/search` on every index
+///   the query read (403 naming the search and no index, as Elasticsearch's next page, which is
+///   a search of them, answers);
+/// - `Ok(false)` when the caller's document or field level security on them isn't what it was
+///   at open. Elasticsearch searches again under the security of now; the rows roll keeps were
+///   read under the security of then and can't be filtered again, so the cursor ends there
+///   with no rows (what Elasticsearch answers when the new role query hides the rest).
+pub fn sql_page_reads(ctx: &Ctx, reads: &Value) -> EsResult<bool> {
+    let Some(p) = ctx.principal.get().filter(|p| !p.is_superuser() && p.os().is_none()) else { return Ok(true) };
+    let indices: Vec<String> = reads.get("indices").and_then(Value::as_array).map(|a| a.iter().map(Value::to_es_string).collect()).unwrap_or_default();
+    let eff = effective(&file_roles(ctx.cluster), &ctx.state(), p);
+    if indices.iter().any(|i| !eff.allows_index(SEARCH, i)) {
+        return Err(denied(p, SEARCH, None));
+    }
+    Ok(reads.get("security").and_then(Value::as_str).unwrap_or_default() == read_digest(ctx, &indices))
+}
+
 /// The answer to a `_search/scroll` whose id doesn't parse. Elasticsearch's authorization reads
 /// the id (does it name local indices?), and its failure there is the request's denial for
 /// anyone, the superuser too: a 403 naming the scroll action, the parse error its cause.

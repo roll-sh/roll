@@ -253,8 +253,10 @@ export const api = {
   updateEndpoint: (endpoint: string, body: { min_cu?: number; max_cu?: number; suspend_timeout_s?: number }) =>
     call<Endpoint>("PATCH", `/v1/endpoints/${endpoint}`, body),
   usage: (project: string, days = 30) => call<Usage>("GET", `/v1/projects/${project}/usage?days=${days}`),
-  query: (endpoint: string, sql: string) =>
-    call<QueryOutput>("POST", `/v1/endpoints/${endpoint}/query`, { sql }),
+  project: (id: string) => call<Project>("GET", `/v1/projects/${encodeURIComponent(id)}`),
+  /** `read_only`: as a role that can only read (Postgres refuses a write), at `read` on the endpoint. */
+  query: (endpoint: string, sql: string, opts?: { read_only?: true }) =>
+    call<QueryOutput>("POST", `/v1/endpoints/${endpoint}/query`, { sql, ...opts }),
 };
 
 // ── streams (Kafka-compatible) ──

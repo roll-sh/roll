@@ -21,7 +21,9 @@
 //!   one transaction (a merge that runs again appends nothing twice). A batch that doesn't check
 //!   out, a number missing, or a batch that doesn't follow the one merged before it is a [`Break`]:
 //!   reported to the sink (health, and a row in the audit chain) and never appended. The next good
-//!   batch is appended after it, so one bad object doesn't hide every read after it.
+//!   batch is appended after it, so one bad object doesn't hide every read after it. A merge says
+//!   what it left waiting, and under which keys ([`Waiting`]): what a key rotation waits on before
+//!   the previous key can go ([`crate::drain`]).
 //!
 //! The rows are the product's: JSON this crate never reads. Values never go in one (the products'
 //! rows are what their audit logs hold: names, never values). Nothing read back from a batch sizes
@@ -32,7 +34,7 @@ use roll_crypto::hmac::{Hmac, Mac};
 use roll_crypto::sha2::{Digest, Sha256};
 use roll_keyring::{DeploymentKeys, Ring};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -56,6 +58,11 @@ pub const KEEP_MERGED: Duration = Duration::from_secs(7 * 86_400);
 const FORMAT: u64 = 1;
 const LABEL: &[u8] = b"roll-region-spool-v1\n";
 const INFO: &[u8] = b"audit:spool:v1";
+/// A spool key's id: a hash of the derived key under its own label, never the key.
+const ID_LABEL: &[u8] = b"roll-region-spool-key-id\n";
+/// Waiting batches a merge that stopped opens at most, to say how old they are and which key MACed
+/// them; the rest count as unread.
+const WAITING_OPENS: u64 = 256;
 
 /// What a store has at a key, read at most `max` bytes.
 #[derive(Debug, PartialEq, Eq)]
@@ -190,6 +197,14 @@ impl SpoolKeys {
     pub fn derive(keys: &DeploymentKeys) -> SpoolKeys {
         SpoolKeys(keys.ring(|k| Ok::<_, std::convert::Infallible>(derive(k))).unwrap_or_else(|e| match e {}))
     }
+
+    /// The current (sealing) key's id: what a drain is told under ([`crate::drain`]).
+    pub fn id(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(ID_LABEL);
+        h.update(self.0.sealing());
+        hex::encode(&h.finalize()[..8])
+    }
 }
 
 fn derive(key: &str) -> [u8; 32] {
@@ -250,6 +265,8 @@ pub struct Batch {
     pub hash: String,
     /// When it was sealed (the writer's clock, ms).
     pub at: i64,
+    /// MACed under the current key (else under the previous or next one).
+    pub current: bool,
     pub rows: Vec<Value>,
 }
 
@@ -269,6 +286,9 @@ pub enum Why {
     TooLarge,
     /// Not a batch's form at all.
     Malformed,
+    /// Not merged when the operator retired its region ([`crate::drain`]): a gap, unless it turns
+    /// up later, when it's merged after all.
+    Retired,
 }
 
 impl Why {
@@ -280,6 +300,7 @@ impl Why {
             Why::Unlinked => "unlinked",
             Why::TooLarge => "too_large",
             Why::Malformed => "malformed",
+            Why::Retired => "retired",
         }
     }
 
@@ -291,7 +312,16 @@ impl Why {
             Why::Unlinked => "the batch doesn't follow the batch merged before it: what came between was changed or removed",
             Why::TooLarge => "the object is larger than any batch roll writes",
             Why::Malformed => "the object isn't a spool batch",
+            Why::Retired => "the operator retired the region before this batch (and any after it from its node) merged: a gap, unless it turns up later and is merged then",
         }
+    }
+
+    /// Every reason, for reading one back by its name.
+    pub const ALL: [Why; 7] = [Why::Missing, Why::Edited, Why::Replayed, Why::Unlinked, Why::TooLarge, Why::Malformed, Why::Retired];
+
+    /// The reason named `s` ([`Why::as_str`]).
+    pub fn of(s: &str) -> Option<Why> {
+        Why::ALL.into_iter().find(|w| w.as_str() == s)
     }
 }
 
@@ -318,7 +348,8 @@ fn open(keys: &SpoolKeys, at: &Place<'_>, object: &[u8]) -> Opened {
     let Some(nl) = object.iter().rposition(|b| *b == b'\n') else { return Opened::Broken(Why::Malformed) };
     let (body, tag) = (&object[..nl], &object[nl + 1..]);
     let Some(tag) = std::str::from_utf8(tag).ok().filter(|t| t.len() == 64).and_then(|t| hex::decode(t).ok()) else { return Opened::Broken(Why::Malformed) };
-    if !keys.0.any(|k| mac(k, body).verify_slice(&tag).is_ok()) {
+    let current = mac(keys.0.sealing(), body).verify_slice(&tag).is_ok();
+    if !current && !keys.0.iter().skip(1).any(|k| mac(k, body).verify_slice(&tag).is_ok()) {
         return Opened::Broken(Why::Edited);
     }
     let Ok(v) = serde_json::from_slice::<Value>(body) else { return Opened::Broken(Why::Malformed) };
@@ -333,7 +364,7 @@ fn open(keys: &SpoolKeys, at: &Place<'_>, object: &[u8]) -> Opened {
     let prev = prev.to_string();
     let Value::Object(mut o) = v else { return Opened::Broken(Why::Malformed) };
     let Some(Value::Array(rows)) = o.remove("rows") else { return Opened::Broken(Why::Malformed) };
-    Opened::Good(Batch { node: at.node.to_string(), batch: at.batch, prev, hash: hash(object), at: when, rows })
+    Opened::Good(Batch { node: at.node.to_string(), batch: at.batch, prev, hash: hash(object), at: when, current, rows })
 }
 
 /// What a writer has done, for health.
@@ -611,7 +642,7 @@ pub struct Reader {
     pub region: String,
 }
 
-/// What one merge did.
+/// What one merge did, and what it left.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Merged {
     /// Batches appended, and their rows.
@@ -621,6 +652,32 @@ pub struct Merged {
     pub breaks: Vec<Break>,
     /// Merged batches deleted.
     pub deleted: u64,
+    /// Each node whose batches it appended, and whether the last one appended was MACed under the
+    /// current key.
+    pub appended: BTreeMap<String, bool>,
+    /// What it found and didn't take (appended or reported); `None` when it couldn't read where
+    /// the nodes are (the store's listing or the sink's cursors failed).
+    pub waiting: Option<Waiting>,
+    /// Why it stopped before taking everything it found (nothing's lost: the next merge starts
+    /// from the cursors).
+    pub error: Option<String>,
+}
+
+/// Batches a merge found after their nodes' cursors and left: everything when it stopped early,
+/// nothing when it took all it found.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Waiting {
+    pub batches: u64,
+    /// When the oldest of those opened was sealed (the writer's clock, ms).
+    pub oldest_at: Option<i64>,
+    /// Of those opened, how many are MACed under a key other than the current one: what dropping
+    /// the previous key would make breaks of.
+    pub not_current: u64,
+    /// How many weren't opened (the store stopped answering, or past [`WAITING_OPENS`]): their key
+    /// and age are unknown.
+    pub unread: u64,
+    /// Each node's first and last batch waiting.
+    pub nodes: BTreeMap<String, (u64, u64)>,
 }
 
 impl Reader {
@@ -644,6 +701,38 @@ impl Reader {
         Ok(out)
     }
 
+    /// What `left` (each node's batches not taken) holds: each opened while the store answers, up
+    /// to [`WAITING_OPENS`].
+    fn waiting(&self, left: &BTreeMap<String, VecDeque<u64>>) -> Waiting {
+        let mut w = Waiting::default();
+        let mut reading = true;
+        for (node, numbers) in left {
+            if let (Some(first), Some(last)) = (numbers.front(), numbers.back()) {
+                w.nodes.insert(node.clone(), (*first, *last));
+            }
+            for &n in numbers {
+                w.batches += 1;
+                if !reading || w.batches > WAITING_OPENS {
+                    w.unread += 1;
+                    continue;
+                }
+                match self.open(node, n) {
+                    Ok(Some(Opened::Good(b))) => {
+                        w.oldest_at = Some(w.oldest_at.map_or(b.at, |o| o.min(b.at)));
+                        w.not_current += u64::from(!b.current);
+                    }
+                    // A break the next merge reports, or gone since the listing.
+                    Ok(_) => {}
+                    Err(_) => {
+                        reading = false;
+                        w.unread += 1;
+                    }
+                }
+            }
+        }
+        w
+    }
+
     fn open(&self, node: &str, batch: u64) -> Result<Option<Opened>, String> {
         let at = Place { product: &self.product, region: &self.region, node, batch };
         Ok(match self.store.get(&key(&self.product, &self.region, node, batch), BATCH_MAX)? {
@@ -654,14 +743,40 @@ impl Reader {
     }
 }
 
-/// Merge every new batch of `reader`'s region into `sink`, node by node in batch order. A store
-/// error stops the merge (nothing's lost: the next one starts from the cursors); a break is
-/// reported and passed over. With `older_than`, merged batches sealed before then (ms) are
-/// deleted.
-pub fn merge(reader: &Reader, sink: &dyn Sink, older_than: Option<i64>) -> Result<Merged, String> {
-    let cursors = sink.cursors(&reader.region)?;
+/// Merge every new batch of `reader`'s region into `sink`, node by node in batch order. A store or
+/// sink error stops the merge (`error`; nothing's lost: the next one starts from the cursors); a
+/// break is reported and passed over. With `older_than`, merged batches sealed before then (ms)
+/// are deleted. Either way it says what it left ([`Merged::waiting`]).
+pub fn merge(reader: &Reader, sink: &dyn Sink, older_than: Option<i64>) -> Merged {
     let mut out = Merged::default();
-    for (node, numbers) in reader.nodes()? {
+    let mut left = None;
+    if let Err(e) = merge_into(reader, sink, older_than, &mut out, &mut left) {
+        out.error = Some(e);
+    }
+    out.waiting = left.map(|l| reader.waiting(&l));
+    out
+}
+
+/// A batch of `node` was taken (appended, or reported): it no longer waits.
+fn taken(left: &mut Option<BTreeMap<String, VecDeque<u64>>>, node: &str) {
+    if let Some(q) = left.as_mut().and_then(|l| l.get_mut(node)) {
+        q.pop_front();
+    }
+}
+
+fn merge_into(reader: &Reader, sink: &dyn Sink, older_than: Option<i64>, out: &mut Merged, left: &mut Option<BTreeMap<String, VecDeque<u64>>>) -> Result<(), String> {
+    let cursors = sink.cursors(&reader.region)?;
+    let nodes = reader.nodes()?;
+    *left = Some(
+        nodes
+            .iter()
+            .map(|(node, numbers)| {
+                let to = cursors.get(node).map_or(0, |c| c.batch);
+                (node.clone(), numbers.iter().copied().filter(|n| *n > to).collect())
+            })
+            .collect(),
+    );
+    for (node, numbers) in nodes {
         let mut cursor = cursors.get(&node).cloned();
         let merged_to = cursor.as_ref().map_or(0, |c| c.batch);
         let report = |out: &mut Merged, batch: u64, through: u64, why: Why| -> Result<(), String> {
@@ -675,7 +790,7 @@ pub fn merge(reader: &Reader, sink: &dyn Sink, older_than: Option<i64>) -> Resul
         let mut after_break = false;
         for &n in numbers.iter().filter(|n| **n > merged_to) {
             if n > expect {
-                report(&mut out, expect, n - 1, Why::Missing)?;
+                report(out, expect, n - 1, Why::Missing)?;
                 after_break = true;
             }
             expect = n + 1;
@@ -683,7 +798,8 @@ pub fn merge(reader: &Reader, sink: &dyn Sink, older_than: Option<i64>) -> Resul
                 // Deleted between the listing and now: the next merge reports it if it stays gone.
                 None => break,
                 Some(Opened::Broken(why)) => {
-                    report(&mut out, n, n, why)?;
+                    report(out, n, n, why)?;
+                    taken(left, &node);
                     after_break = true;
                     continue;
                 }
@@ -691,9 +807,11 @@ pub fn merge(reader: &Reader, sink: &dyn Sink, older_than: Option<i64>) -> Resul
             };
             let follows = batch.prev == cursor.as_ref().map_or("", |c| c.hash.as_str());
             if !follows && !after_break {
-                report(&mut out, n, n, Why::Unlinked)?;
+                report(out, n, n, Why::Unlinked)?;
             }
             sink.append(&reader.region, cursor.as_ref(), &batch)?;
+            taken(left, &node);
+            out.appended.insert(node.clone(), batch.current);
             out.batches += 1;
             out.rows += batch.rows.len() as u64;
             cursor = Some(Cursor { batch: n, hash: batch.hash });
@@ -712,7 +830,7 @@ pub fn merge(reader: &Reader, sink: &dyn Sink, older_than: Option<i64>) -> Resul
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -768,13 +886,13 @@ mod tests {
         assert!(w.flush(Duration::from_secs(10)));
         assert!(w.status().batches >= 2, "{:?}", w.status());
         let sink = Mem::default();
-        let m = merge(&reader(store.clone(), k.clone()), &sink, None).unwrap();
-        assert_eq!((m.rows, m.breaks.len()), (301, 0));
+        let m = merge(&reader(store.clone(), k.clone()), &sink, None);
+        assert_eq!((m.rows, m.breaks.len(), m.waiting.unwrap().batches), (301, 0, 0));
         let got: Vec<i64> = sink.rows.lock().unwrap().iter().map(|r| r["i"].as_i64().unwrap()).collect();
         assert_eq!(got, (0..=300).collect::<Vec<_>>(), "in order");
-        assert_eq!(merge(&reader(store.clone(), k.clone()), &sink, None).unwrap(), Merged::default(), "nothing twice");
+        assert_eq!(merge(&reader(store.clone(), k.clone()), &sink, None), Merged { waiting: Some(Waiting::default()), ..Merged::default() }, "nothing twice");
         // Old merged batches go; the cursor's own stays, so the next one still follows it.
-        let m = merge(&reader(store.clone(), k), &sink, Some(i64::MAX)).unwrap();
+        let m = merge(&reader(store.clone(), k), &sink, Some(i64::MAX));
         assert_eq!(m.deleted, w.status().batches - 1);
         assert_eq!(store.list("secrets/spool/").unwrap().len(), 1);
     }
@@ -796,15 +914,15 @@ mod tests {
         std::fs::copy(path(1), path(4)).unwrap();
         std::fs::remove_file(path(5)).unwrap();
         let sink = Mem::default();
-        let m = merge(&reader(store.clone(), k.clone()), &sink, None).unwrap();
+        let m = merge(&reader(store.clone(), k.clone()), &sink, None);
         let got: Vec<i64> = sink.rows.lock().unwrap().iter().map(|r| r["i"].as_i64().unwrap()).collect();
         assert_eq!(got, [1, 3, 6], "only batches that check out");
         let whys: Vec<(u64, Why)> = m.breaks.iter().map(|b| (b.batch, b.why)).collect();
         assert_eq!(whys, [(2, Why::Edited), (4, Why::Replayed), (5, Why::Missing)]);
-        assert_eq!(merge(&reader(store.clone(), k.clone()), &sink, None).unwrap().batches, 0, "nothing again");
+        assert_eq!(merge(&reader(store.clone(), k.clone()), &sink, None).batches, 0, "nothing again");
         // Another deployment's key opens nothing.
         let other = Mem::default();
-        let m = merge(&reader(store, keys(&"o".repeat(32), None)), &other, None).unwrap();
+        let m = merge(&reader(store, keys(&"o".repeat(32), None)), &other, None);
         assert!(other.rows.lock().unwrap().is_empty() && m.breaks.iter().all(|b| matches!(b.why, Why::Edited | Why::Missing)), "{:?}", m.breaks);
     }
 
@@ -817,9 +935,12 @@ mod tests {
         w.submit_wait(json!({ "i": 1 }), Duration::from_secs(10)).unwrap();
         let sink = Mem::default();
         let r = Reader { store: store.clone(), keys: keys(&new, Some(&old)), product: "access".into(), region: "eu-west-1".into() };
-        assert_eq!(merge(&r, &sink, None).unwrap().rows, 1);
+        assert_ne!(keys(&new, Some(&old)).id(), keys(&old, None).id());
+        assert_eq!(keys(&new, Some(&old)).id(), keys(&new, None).id(), "the id is the sealing key's");
+        let m = merge(&r, &sink, None);
+        assert_eq!((m.rows, m.appended.get(&w.node()).copied()), (1, Some(false)), "merged, and MACed under a key that isn't current");
         let r = Reader { store, keys: keys(&new, None), product: "access".into(), region: "eu-west-1".into() };
-        assert_eq!(merge(&r, &Mem::default(), None).unwrap().breaks[0].why, Why::Edited, "the old key retired");
+        assert_eq!(merge(&r, &Mem::default(), None).breaks[0].why, Why::Edited, "the old key retired");
         assert_eq!(format!("{:?}", keys(&old, None)), "SpoolKeys(Ring(..))", "Debug names no key");
     }
 
@@ -843,6 +964,36 @@ mod tests {
         }
     }
 
+    /// A sink that refuses every append: the merge stops, and says what it left.
+    struct Refusing;
+    impl Sink for Refusing {
+        fn cursors(&self, _: &str) -> Result<BTreeMap<String, Cursor>, String> {
+            Ok(BTreeMap::new())
+        }
+        fn append(&self, _: &str, _: Option<&Cursor>, _: &Batch) -> Result<(), String> {
+            Err("refused".into())
+        }
+        fn broken(&self, _: &Break) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_merge_that_stops_says_what_waits_how_old_and_under_which_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn Store> = Arc::new(Dir::new(dir.path()).unwrap());
+        let (old, new) = ("o".repeat(32), "n".repeat(32));
+        let w = Writer::start(store.clone(), keys(&old, None), "secrets", "us-west-2", "n").unwrap();
+        for i in 0..2 {
+            w.submit_wait(json!({ "i": i }), Duration::from_secs(10)).unwrap();
+        }
+        let m = merge(&reader(store, keys(&new, Some(&old))), &Refusing, None);
+        assert_eq!(m.error.as_deref(), Some("refused"));
+        let waiting = m.waiting.unwrap();
+        assert_eq!((waiting.batches, waiting.not_current, waiting.unread, waiting.nodes.get(&w.node()).copied()), (2, 2, 0, Some((1, 2))));
+        assert!(waiting.oldest_at.is_some());
+    }
+
     #[test]
     fn a_read_waiting_on_a_store_that_refuses_is_refused_and_an_answered_one_is_kept() {
         let dir = tempfile::tempdir().unwrap();
@@ -855,7 +1006,7 @@ mod tests {
         flaky.1.store(false, Ordering::SeqCst);
         assert!(w.flush(Duration::from_secs(20)));
         let sink = Mem::default();
-        merge(&reader(flaky, k), &sink, None).unwrap();
+        assert_eq!(merge(&reader(flaky, k), &sink, None).error, None);
         assert_eq!(*sink.rows.lock().unwrap(), [json!({ "answered": 1 })]);
         assert!(w.submit(json!({ "big": "x".repeat(ROW_MAX) })).is_err(), "a row past ROW_MAX");
         assert_eq!(w.status().error, None);

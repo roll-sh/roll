@@ -196,6 +196,9 @@ fn postgres() -> Router {
         .route("/v1/previews/{id}/connect", get(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/previews/{id}/shell/sessions", post(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/open", get(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
+        // roll code's: a work item, and its comments (a person's or a bot's).
+        .route("/v1/code/work/{id}", axum::routing::patch(|| async { axum::Json(json!({})) }))
+        .route("/v1/code/work/{id}/comments", post(|| async { (StatusCode::CREATED, axum::Json(json!({}))) }))
         .route("/internal/tasks", axum::routing::any(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/git/{owner}/{repo}/git-receive-pack", post(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
         .route("/v1/storage/buckets/{name}", get(|| async { axum::Json(json!({ "name": "logs" })) }))
@@ -768,7 +771,7 @@ async fn escalation_paths_are_shut() {
 /// An `ask` action waits for a person: approved, the request runs as sent (once); denied, it's
 /// refused; undecided, the caller gets the approval and can send the request again with it. A
 /// deploy's approval is never one past a freeze, and the policy's `agents_ask` makes an agent's
-/// calls ask whatever its token allows.
+/// calls ask whatever its token allows. Nothing asks about a call the product refuses the token.
 #[tokio::test]
 async fn ask_waits_for_a_person() {
     {
@@ -871,6 +874,19 @@ async fn ask_waits_for_a_person() {
         assert_eq!(d.call(&other, Method::GET, "/v1/access/approvals/decided?after=0", None).await.1["events"], json!([]));
         assert_ne!(d.via_mcp(&token, Method::GET, "/v1/projects").await, StatusCode::FORBIDDEN, "reads go on");
         assert_ne!(d.call(&token, Method::DELETE, "/v1/projects/pb", None).await.0, StatusCode::FORBIDDEN, "the API itself: not an agent");
+    }
+    {
+        // A call the product refuses to the token anyway asks nobody: roll code's comments are a
+        // person's or a bot's, so an operator-made token's comment, which the flow guard would ask
+        // about once the token read outside text, gets roll code's own 403 from the gate instead.
+        let d = Daemon::new(0);
+        let (token, grant) = d.token(json!([{ "product": "code", "resources": "*", "actions": { "read": "allow", "write": "allow" } }]), json!({})).await;
+        assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "flow_guard_acts": ["delete", "write"] }))).await.0, StatusCode::OK);
+        d.access.mark(&grant, roll_access::flow::Mark::Untrusted, "an issue").await;
+        let (s, asked) = d.via_mcp_body(&token, Method::PATCH, "/v1/code/work/wrk_1").await;
+        assert_eq!((s, asked["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "the guard asks about another write: {asked}");
+        let (s, out) = d.via_mcp_body(&token, Method::POST, "/v1/code/work/wrk_1/comments").await;
+        assert_eq!((s, out["code"].as_str(), out["error"].as_str()), (StatusCode::FORBIDDEN, Some(roll_auth::person_only::CODE), Some(roll_auth::person_only::COMMENTS)), "{out}");
     }
 }
 
@@ -6450,10 +6466,11 @@ fn a_read_regions_spooled_rows_merge_onto_the_chain_and_a_missing_batch_is_repor
     }
     let second = spool.list("access/spool/us-west-2/").unwrap().into_iter().find(|k| k.ends_with("00000000000000000002")).unwrap();
     spool.delete(&second).unwrap();
+    let keys_id = keys.id();
     let reader = roll_region::spool::Reader { store: spool, keys, product: roll_access::spool::SPOOL_PRODUCT.into(), region: "us-west-2".into() };
-    let m = store.merge_spool(&reader).unwrap();
+    let m = store.merge_spool(&reader, &keys_id).unwrap();
     assert_eq!((m.batches, m.rows, m.breaks.len()), (2, 2, 1));
-    assert_eq!(store.merge_spool(&reader).unwrap().rows, 0, "nothing twice");
+    assert_eq!(store.merge_spool(&reader, &keys_id).unwrap().rows, 0, "nothing twice");
     assert_eq!(store.spool_breaks().unwrap().len(), 1);
     let v = store.verify_audit_chain().unwrap();
     assert!(v.ok && v.rows == 3, "two merged rows and the gap's: {v:?}");

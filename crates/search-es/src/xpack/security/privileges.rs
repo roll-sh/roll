@@ -198,7 +198,16 @@ const MAX_PAIRS: usize = 1 << 22;
 /// pairs of the longest names [`MAX_PAIRS`] lets through, or ten thousand pairs of names as
 /// long as actions are. Elasticsearch has no such number: it refuses an automaton that takes
 /// too long to build (`too_complex_to_determinize_exception`).
+///
+/// The one budget of a request: comparing the index names it asks about with the ones held
+/// (`patterns::covers`) draws on it too, a step of that search for a pair ([`allowance`],
+/// [`spent`]).
 pub const REQUEST_PAIRS: u64 = 1 << 24;
+
+/// The index names times privileges one `_has_privileges` request may ask about (each is one
+/// answer in its body, and one walk of the caller's roles). Elasticsearch has no such number:
+/// 9.5.5 took 97 s for 50,000 names. Kibana asks about tens.
+pub const REQUEST_INDEX_CHECKS: usize = 10_000;
 
 thread_local! {
     /// The token pairs left to the comparisons of the request this thread is answering, and
@@ -218,6 +227,7 @@ pub fn within_budget<T>(pairs: u64, f: impl FnOnce() -> T) -> (T, bool) {
     impl Drop for Restore {
         fn drop(&mut self) {
             BUDGET.set(None);
+            super::patterns::forget_asked();
         }
     }
     let refused = || BUDGET.get().is_some_and(|(_, refused)| refused);
@@ -232,6 +242,21 @@ pub fn within_budget<T>(pairs: u64, f: impl FnOnce() -> T) -> (T, bool) {
     let spent = refused();
     drop(restore);
     (out, spent)
+}
+
+/// What one comparison may spend of the request's budget: `most`, or what is left of it when
+/// that is less. Outside [`within_budget`]: `most`.
+pub(super) fn allowance(most: u64) -> u64 {
+    BUDGET.get().map_or(most, |(left, _)| left.min(most))
+}
+
+/// Takes what a comparison `used` of its [`allowance`] from the request's budget. `ran_out`:
+/// it stopped for want of more, so its answer isn't one, and the request is refused as one a
+/// comparison was left out of is.
+pub(super) fn spent(used: u64, ran_out: bool) {
+    if let Some((left, refused)) = BUDGET.get() {
+        BUDGET.set(Some((left.saturating_sub(used), refused || ran_out)));
+    }
 }
 
 /// Whether a comparison over `pairs` token pairs may run: always outside [`within_budget`],

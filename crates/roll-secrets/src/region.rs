@@ -339,6 +339,7 @@ pub const ROUTES: &[(&str, &str, Served)] = &[
     ("POST", "/v1/secrets/projects/{project}/transit/{name}/sign", Home),
     ("POST", "/v1/secrets/projects/{project}/transit/{name}/verify", Home),
     ("POST", "/v1/secrets/projects/{project}/validity", Home),
+    ("POST", "/v1/secrets/regions/{region}/retire", Home),
     ("POST", "/v1/secrets/shares/{id}/open", Home),
     ("POST", "/v1/secrets/value-requests/{token}/answer", Home),
     ("PUT", "/v1/secrets/policy", Home),

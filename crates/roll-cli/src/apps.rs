@@ -4446,6 +4446,16 @@ pub enum DataCmd {
         #[command(flatten)]
         target: Target,
     },
+    /// Your own last 50 queries in a template service's environment (the Data tab's Recent, kept
+    /// when you run one as yourself: signed in with `roll login`): when, rows (or failed), ms and
+    /// text, tab-separated, newest first. No one else's, an admin's either.
+    History {
+        /// Delete your history there instead.
+        #[arg(long)]
+        clear: bool,
+        #[command(flatten)]
+        target: Target,
+    },
     /// A saved query's live links: id, made, by, expires, reads, and how long its last result
     /// answers (seconds), tab-separated.
     Links {
@@ -4613,6 +4623,30 @@ async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
             }
             for q in l.as_array().into_iter().flatten() {
                 println!("{}\t{}\tv{}\t{}", s(&q["id"]), s(&q["name"]), q["version"], s(&q["query"]).replace('\n', " "));
+            }
+            return Ok(());
+        }
+        DataCmd::History { clear, target } => {
+            let svc = service(api, &target).await?;
+            let path = format!("{}/template/history", env_path(&svc, &target.env));
+            if clear {
+                let d = api.call(reqwest::Method::DELETE, &path, None).await?;
+                if json_out {
+                    println!("{}", serde_json::to_string_pretty(&d)?);
+                } else {
+                    eprintln!("cleared: {} of your queries deleted", d["deleted"]);
+                }
+                return Ok(());
+            }
+            let l = api.get(&path).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&l)?);
+                return Ok(());
+            }
+            let when = |v: &Value| v.as_i64().and_then(chrono::DateTime::from_timestamp_millis).map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string()).unwrap_or_default();
+            for r in l.as_array().into_iter().flatten() {
+                let rows = if r["failed"] == true { "failed".to_string() } else { r["rows"].to_string() };
+                println!("{}\t{rows}\t{}\t{}", when(&r["at"]), r["took_ms"], s(&r["query"]).replace('\n', " "));
             }
             return Ok(());
         }
