@@ -5,7 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "@/components/link";
 import { confirmAction } from "@/components/confirm-dialog";
 import { useWorkspace } from "@/lib/workspace-store";
-import { codeApi, type Blocker, type Change, type ChangeState, type Compare, type Lane, type LandResult, type Repo, type Status, type Verdict } from "@/lib/code-api";
+import { codeApi, type Blocker, type Change, type ChangeRevision, type ChangeState, type Compare, type Lane, type LandResult, type Repo, type Status, type Verdict } from "@/lib/code-api";
 import { shortId } from "@/lib/code-names";
 import { checkRows } from "@/lib/ci";
 import { ChangeChecks } from "./ci-runs";
@@ -19,6 +19,8 @@ import { StoreInRoll } from "./store-in-roll";
 import { RotateLeaked } from "./rotate-leaked";
 import { ago, btn, Confirm, Connecting, EmptyPanel, ErrorNote, primary } from "../ui";
 import { DiffViewer, type DiffReview } from "./diff";
+import { RevisionMenu } from "./revisions";
+import { pickLabel, revisionSpan, type RevisionPick } from "@/lib/revisions";
 import { AiProgress, RunAiReview, useAiJobs } from "./ai";
 import { CodeSearch } from "./search";
 import { DraftCard, LineComposer, RequestReview, ReviewComposer, ReviewStatusView, ReviewTimeline, useChangeReview, usePendingReview } from "./review";
@@ -232,8 +234,25 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
     return mine && mine.head !== head ? mine : null;
   }, [review.reviews, me, head]);
   const [since, setSince] = useState(false);
-  const [sinceDiff, setSinceDiff] = useState<Compare | null>(null);
-  const [sinceError, setSinceError] = useState<string | null>(null);
+  // A revision picked (what that push changed), or a range of them: the menu beside the switch.
+  const [pick, setPick] = useState<RevisionPick | null>(null);
+  const [revisions, setRevisions] = useState<ChangeRevision[]>([]);
+  const changeId = change?.id;
+  const revision = change?.revision ?? 0;
+  useEffect(() => {
+    if (!changeId || revision < 2) return setRevisions([]);
+    let alive = true;
+    // Unread, the menu doesn't show: the whole diff is still there.
+    codeApi.revisions(changeId).then(
+      (r) => alive && setRevisions(r),
+      () => {},
+    );
+    return () => {
+      alive = false;
+    };
+  }, [changeId, revision]);
+  const [partDiff, setPartDiff] = useState<Compare | null>(null);
+  const [partError, setPartError] = useState<string | null>(null);
   // By name and ids, never the objects: the repo is read again every few seconds and the reviews on
   // every event, and a diff fetched again redraws (its scroll, folds and find gone).
   const repoName = repo?.full_name;
@@ -242,25 +261,28 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
   useEffect(() => {
     if (!reviewedHead) setSince(false);
   }, [reviewedHead]);
+  // The two trees a part of the diff compares: since this person's review, or the revisions picked.
+  const span = pick ? revisionSpan(revisions, pick) : since && reviewedHead && head ? { from: reviewedHead, to: head, baseMoved: false } : null;
+  const [spanFrom, spanTo] = [span?.from, span?.to];
   useEffect(() => {
-    setSinceDiff(null);
-    setSinceError(null);
-    if (!since || !repoName || !reviewedHead || !head) return;
+    setPartDiff(null);
+    setPartError(null);
+    if (!repoName || !spanFrom || !spanTo) return;
     let alive = true;
-    codeApi.compareTrees(repoName, reviewedHead, head).then(
-      (d) => alive && setSinceDiff(d),
-      (e) => alive && setSinceError(e instanceof Error ? e.message : String(e)),
+    codeApi.compareTrees(repoName, spanFrom, spanTo).then(
+      (d) => alive && setPartDiff(d),
+      (e) => alive && setPartError(e instanceof Error ? e.message : String(e)),
     );
     return () => {
       alive = false;
     };
-  }, [since, repoName, reviewedHead, head]);
-  // The since view's threads: its files' new side only (their lines are the head's), kept the
-  // same array while nothing changes (the diff re-reads what it's handed).
-  const sinceThreads = useMemo(() => {
-    const paths = new Set((sinceDiff?.files ?? []).map((f) => f.path));
+  }, [repoName, spanFrom, spanTo]);
+  // A part's threads, when it ends at the head: its files' new side only (their lines are the
+  // head's), kept the same array while nothing changes (the diff re-reads what it's handed).
+  const partThreads = useMemo(() => {
+    const paths = new Set((partDiff?.files ?? []).map((f) => f.path));
     return (review.threads ?? []).filter((t) => t.side === "new" && paths.has(t.path));
-  }, [review.threads, sinceDiff]);
+  }, [review.threads, partDiff]);
   useEffect(() => {
     if (!repoName || !base || !head) return;
     let alive = true;
@@ -556,36 +578,45 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                     <p className="text-[13px] text-danger">{diffError}</p>
                   ) : diff ? (
                     <>
-                      {reviewed && (
-                        <div className="mb-3 flex w-fit rounded-lg border border-line bg-panel p-0.5 text-[12px]" role="radiogroup" aria-label="Which changes">
-                          {([false, true] as const).map((on) => (
+                      {(reviewed || revisions.length > 1) && (
+                        <div className="mb-3 flex w-fit flex-wrap items-center rounded-lg border border-line bg-panel p-0.5 text-[12px]" role="group" aria-label="Which changes">
+                          {(reviewed ? ([false, true] as const) : ([false] as const)).map((on) => (
                             <button
                               key={String(on)}
                               type="button"
-                              role="radio"
-                              aria-checked={since === on}
-                              onClick={() => setSince(on)}
-                              className={`rounded-md px-2.5 py-1 transition ${since === on ? "bg-panel-2 text-fg" : "text-subtle hover:text-fg"}`}
+                              aria-pressed={!pick && since === on}
+                              onClick={() => {
+                                setPick(null);
+                                setSince(on);
+                              }}
+                              className={`rounded-md px-2.5 py-1 transition ${!pick && since === on ? "bg-panel-2 text-fg" : "text-subtle hover:text-fg"}`}
                             >
-                              {on ? `Since your review (rev ${reviewed.revision})` : "All changes"}
+                              {on && reviewed ? `Since your review (rev ${reviewed.revision})` : "All changes"}
                             </button>
                           ))}
+                          {revisions.length > 1 && <RevisionMenu revisions={revisions} pick={pick} onPick={setPick} />}
                         </div>
                       )}
-                      {since && reviewed ? (
-                        sinceError ? (
-                          <p className="text-[13px] text-danger">{sinceError}</p>
-                        ) : sinceDiff ? (
-                          // Its own Viewed marks (a file's patch here isn't the whole diff's), and only
-                          // the threads on its files' new side (their lines are the head's).
+                      {span?.baseMoved && (
+                        <p className="mb-3 text-[12px] text-subtle">
+                          The base moved between these revisions: this diff holds what {repo?.default_branch ?? "the default branch"} changed in between too.
+                        </p>
+                      )}
+                      {span ? (
+                        partError ? (
+                          <p className="text-[13px] text-danger">{partError}</p>
+                        ) : partDiff ? (
+                          // Its own Viewed marks (a file's patch here isn't the whole diff's; a revision's
+                          // none), and threads and comments only on a part that ends at the head (their
+                          // lines are the head's).
                           <DiffViewer
-                            files={sinceDiff.files}
-                            review={{ ...diffReview, threads: sinceThreads }}
-                            viewedScope={`${c.id}:since`}
-                            at={repo ? { repo: repo.full_name, rev: sinceDiff.head } : undefined}
+                            files={partDiff.files}
+                            review={span.to === head ? { ...diffReview, threads: partThreads } : { threads: [] }}
+                            viewedScope={pick ? undefined : `${c.id}:since`}
+                            at={repo ? { repo: repo.full_name, rev: partDiff.head } : undefined}
                           />
                         ) : (
-                          <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading what changed since your review…" /></div>
+                          <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label={pick ? `Loading ${pickLabel(pick)}…` : "Loading what changed since your review…"} /></div>
                         )
                       ) : (
                         <DiffViewer files={diff.files} review={diffReview} viewedScope={c.id} at={repo ? { repo: repo.full_name, rev: diff.head } : undefined} />

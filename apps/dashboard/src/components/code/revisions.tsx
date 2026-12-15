@@ -1,0 +1,68 @@
+import { Check, ChevronDown } from "lucide-react";
+import { useCallback, useRef, useState } from "react";
+import type { ChangeRevision } from "@/lib/code-api";
+import { shortId } from "@/lib/code-names";
+import { pickLabel, pickRevision, revisionSpan, type RevisionPick } from "@/lib/revisions";
+import { useDismiss, walkArrows } from "../menu-keys";
+import { ago } from "../ui";
+
+/**
+ * A pull request's revisions (GitHub's commits menu, GitLab's versions): one shows what that push
+ * changed, shift-click a second for the range between them. Newest first, as they're read.
+ */
+export function RevisionMenu({ revisions, pick, onPick }: { revisions: ChangeRevision[]; pick: RevisionPick | null; onPick: (p: RevisionPick) => void }) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  useDismiss(open, useCallback(() => setOpen(false), []), box, trigger);
+  // Only revisions whose previous one is read (the oldest of a long list's first page isn't).
+  const rows = revisions.filter((r) => revisionSpan(revisions, { from: r.revision, to: r.revision }));
+  const label = pick ? pickLabel(pick) : "revisions";
+  return (
+    <div ref={box} className="relative" onKeyDown={walkArrows}>
+      <button
+        ref={trigger}
+        type="button"
+        aria-expanded={open}
+        aria-haspopup="menu"
+        onClick={() => setOpen((o) => !o)}
+        className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition ${pick ? "bg-panel-2 text-fg" : "text-subtle hover:text-fg"}`}
+      >
+        {label[0].toUpperCase() + label.slice(1)}
+        <ChevronDown className="size-3.5" strokeWidth={1.5} />
+      </button>
+      {open && (
+        <div role="menu" aria-label="Revisions" className="pop pop-in absolute top-[calc(100%+6px)] left-0 z-30 w-80 max-w-[calc(100vw-2rem)] origin-top-left overflow-hidden rounded-xl py-1">
+          <p className="px-3 py-1.5 text-[11px] text-subtle">What each push changed; shift-click for a range</p>
+          <ul className="max-h-72 overflow-y-auto overscroll-contain">
+            {rows.map((r) => {
+              const on = !!pick && r.revision >= pick.from && r.revision <= pick.to;
+              return (
+                <li key={r.revision}>
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={on}
+                    onClick={(e) => {
+                      onPick(pickRevision(pick, r.revision, e.shiftKey));
+                      if (!e.shiftKey) setOpen(false);
+                    }}
+                    className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12.5px] hover:bg-fg/[0.06] ${on ? "text-fg" : "text-muted"}`}
+                  >
+                    <span className="grid w-3.5 place-items-center">{on && <Check className="size-3.5 text-accent" strokeWidth={1.5} />}</span>
+                    <span className="min-w-0 flex-1 truncate">
+                      Revision {r.revision}
+                      {r.revision === revisions[0]?.revision && <span className="text-subtle"> · latest</span>}
+                    </span>
+                    <span className="font-mono text-[11px] text-subtle">{shortId(r.head)}</span>
+                    <span className="w-14 text-right text-[11px] text-subtle tabular-nums">{ago(r.created_at)}</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}

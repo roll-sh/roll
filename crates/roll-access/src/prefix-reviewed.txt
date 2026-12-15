@@ -367,6 +367,7 @@ DELETE /v1/code/changes/{id}/subscription
 PUT /v1/code/work/{id}/subscription
 DELETE /v1/code/work/{id}/subscription
 GET /v1/code/changes/{id}/reactions
+GET /v1/code/changes/{id}/revisions
 PUT /v1/code/changes/{id}/reactions/{emoji}
 DELETE /v1/code/changes/{id}/reactions/{emoji}
 PUT /v1/code/changes/{id}/comments/{cid}/reactions/{emoji}
