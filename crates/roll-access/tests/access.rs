@@ -2906,15 +2906,16 @@ async fn a_persons_token_acts_as_them() {
         // Approving a token's access request widens it as much as changing its rules: asked too
         // (denying never), and approved once she's confirmed it's her.
         let (agent, _) = d.token(json!([{ "product": "agents", "resources": "*", "actions": { "read": "ask" } }]), json!({})).await;
-        let request = |reason: &'static str| {
+        let request = |for_: &'static str| {
             let (d, agent) = (&d, agent.clone());
             async move {
-                let (s, a) = d.call(&agent, Method::POST, "/v1/access/requests", Some(json!({ "product": "agents", "action": "admin", "resource": "alice", "for": "8h", "reason": reason }))).await;
+                let (s, a) = d.call(&agent, Method::POST, "/v1/access/requests", Some(json!({ "product": "agents", "action": "admin", "resource": "alice", "for": for_, "reason": "to steer my threads" }))).await;
                 assert_eq!(s, StatusCode::ACCEPTED, "{a}");
                 a["id"].as_str().unwrap().to_string()
             }
         };
-        let (wanted, unwanted) = (request("to steer my threads").await, request("again").await);
+        // Two requests (the same one again is the one already waiting).
+        let (wanted, unwanted) = (request("8h").await, request("1h").await);
         let decide = |id: &str, verdict: &str| {
             let (d, path) = (&d, format!("/v1/access/approvals/{id}/{verdict}"));
             async move { d.as_user("usr_alice", Method::POST, &path, None).await }
