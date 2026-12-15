@@ -1465,9 +1465,17 @@ async fn approve(State(a): S, ext: Extensions, Path(id): Path<String>, body: axu
         serde_json::from_slice(&body).map_err(|_| Error::BadRequest("invalid body: expected {\"remember\"?: \"1h\"|…, \"proof\"?: {\"passkey\": {\"id\", \"credential\"}} | {\"totp\": \"123456\"}}".into()))?
     };
     let remembered = remembered(&a, &id, ap.remember.as_deref()).await?;
-    // Remembering it widens the grant for a while: given only as a token's rules are (step-up).
-    if let Some((_, rules, _)) = &remembered {
-        a.step_up_for(&ext, &roll_auth::scope::Scope(rules.clone()))?;
+    // Remembering it, an access request and an elevation widen the grant for a while: given only
+    // as a token's rules are (step-up). Denying never asks.
+    let widened = match &remembered {
+        Some((_, rules, _)) => Some(roll_auth::scope::Scope(rules.clone())),
+        None => {
+            let id2 = id.clone();
+            blocking(a.clone(), move |a| a.widens(&a.store.approval(&id2)?)).await?
+        }
+    };
+    if let Some(rules) = &widened {
+        a.step_up_for(&ext, rules)?;
     }
     let factor = proved_factor(&a, &ext, &id, ap.proof.as_ref()).await?;
     let decided = blocking(a.clone(), move |a| a.decide(&id, true, &by, None, factor)).await?;

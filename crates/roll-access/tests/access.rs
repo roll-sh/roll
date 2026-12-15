@@ -2903,7 +2903,26 @@ async fn a_persons_token_acts_as_them() {
         assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("reauth_required")), "{e}");
         let (s, out) = d.as_user("usr_alice", Method::POST, "/v1/access/oauth/authorize", Some(consent(json!({ "read": "allow" })))).await;
         assert_eq!(s, StatusCode::OK, "{out}");
+        // Approving a token's access request widens it as much as changing its rules: asked too
+        // (denying never), and approved once she's confirmed it's her.
+        let (agent, _) = d.token(json!([{ "product": "agents", "resources": "*", "actions": { "read": "ask" } }]), json!({})).await;
+        let request = |reason: &'static str| {
+            let (d, agent) = (&d, agent.clone());
+            async move {
+                let (s, a) = d.call(&agent, Method::POST, "/v1/access/requests", Some(json!({ "product": "agents", "action": "admin", "resource": "alice", "for": "8h", "reason": reason }))).await;
+                assert_eq!(s, StatusCode::ACCEPTED, "{a}");
+                a["id"].as_str().unwrap().to_string()
+            }
+        };
+        let (wanted, unwanted) = (request("to steer my threads").await, request("again").await);
+        let decide = |id: &str, verdict: &str| d.as_user("usr_alice", Method::POST, &format!("/v1/access/approvals/{id}/{verdict}"), None);
+        let (s, e) = decide(&wanted, "approve").await;
+        assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("reauth_required")), "{e}");
+        let (s, e) = decide(&unwanted, "deny").await;
+        assert_eq!((s, e["state"].as_str()), (StatusCode::OK, Some("denied")), "{e}");
         d.people.3.lock().unwrap().clear();
+        let (s, a) = decide(&wanted, "approve").await;
+        assert_eq!((s, a["state"].as_str()), (StatusCode::OK, Some("approved")), "{a}");
         assert_eq!(d.as_user("usr_alice", Method::POST, "/v1/access/tokens", Some(json!({ "name": "ci", "rules": rules }))).await.0, StatusCode::CREATED);
         let (s, out) = d.as_user("usr_alice", Method::POST, "/v1/access/oauth/authorize", Some(consent(json!({ "reveal": "allow" })))).await;
         assert_eq!(s, StatusCode::OK, "{out}");
@@ -5905,6 +5924,12 @@ async fn risky_approvals_take_a_fresh_factor_bound_to_them() {
         assert!(a.get("fresh_factor_required").is_none(), "{a}");
         d.access.decide_from_chat(id.clone(), true, "slack:U1".into(), "chi_a".into()).await.unwrap();
     }
+    // An access request for `admin` takes a recent sign-in, which a press can't confirm: told where.
+    let (asker, _) = d.token(json!([{ "product": "agents", "resources": "*", "actions": { "read": "ask" } }]), json!({})).await;
+    let (_, r) = d.call(&asker, Method::POST, "/v1/access/requests", Some(json!({ "product": "agents", "action": "admin", "resource": "root", "for": "8h", "reason": "to steer" }))).await;
+    let id = r["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let chat = d.access.decide_from_chat(id.clone(), true, "slack:U1".into(), "chi_a".into()).await.unwrap_err();
+    assert!(chat.contains(&format!("/dashboard/access/approvals?id={id}")), "{chat}");
 }
 
 /// The policy what-if (docs/permissions.md, "What would change"): narrower rules for a token list
