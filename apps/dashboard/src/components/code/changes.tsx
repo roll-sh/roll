@@ -494,6 +494,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
             )}
             {c.state === "open" && c.queue?.state === "ejected" && c.queue.error && <EjectedNote reason={c.queue.error} output={c.queue.output ?? null} />}
             {conflict && c.state !== "landed" && <ConflictNote paths={conflict.paths} head={conflict.head} branch={r.default_branch} />}
+            {!conflict && c.state === "open" && diff && <BehindNote repo={r.full_name} head={c.head} branch={r.default_branch} diff={diff} />}
             <ChangeAgent repo={r.full_name} number={c.number} conflict={!!conflict && c.state !== "landed" && c.state !== "closed"} />
 
             {/* The diff and the talk about it take the room; everything that decides whether it lands is one rail. */}
@@ -797,6 +798,61 @@ function ConflictNote({ paths, head, branch }: { paths: string[]; head: string; 
         <span className="font-mono text-muted">git fetch &amp;&amp; git rebase origin/{branch}</span>, resolve the conflicts and push it again. The new
         revision can land.
       </p>
+    </div>
+  );
+}
+
+/**
+ * Before landing (GitHub's "This branch is out-of-date"): how far the default branch has moved on
+ * since this pull request left it, and the files both changed, where landing may conflict (roll
+ * merges each file three ways: lines apart still merge).
+ */
+function BehindNote({ repo, head, branch, diff }: { repo: string; head: string; branch: string; diff: Compare }) {
+  const [moved, setMoved] = useState<Compare | null>(null);
+  const behind = diff.behind;
+  useEffect(() => {
+    setMoved(null);
+    if (behind === 0) return;
+    let alive = true;
+    // What the default branch changed since the two parted: its side, from the pull request's head.
+    codeApi.compare(repo, head, branch).then(
+      (m) => alive && setMoved(m),
+      () => {},
+    );
+    return () => {
+      alive = false;
+    };
+  }, [repo, head, branch, behind]);
+  if (behind === 0 || !moved) return null;
+  const mine = new Set(diff.files.map((f) => f.path));
+  const both = moved.files.filter((f) => mine.has(f.path)).map((f) => f.path);
+  const count = behind ?? moved.changesets.length;
+  return (
+    <div className="rise mt-4 rounded-xl border border-line bg-panel px-4 py-3 text-[13px]">
+      <p className="flex items-center gap-2 text-muted">
+        <GitMergeConflict className="size-4 text-subtle" />
+        <span>
+          <span className="font-mono text-fg">{branch}</span> has {count.toLocaleString("en-US")}
+          {behind === null ? " or more" : ""} newer changeset{count === 1 ? "" : "s"}
+          {both.length ? (
+            <>
+              ; both changed {both.length} file{both.length === 1 ? "" : "s"}, where landing may conflict (lines apart still merge).
+            </>
+          ) : moved.files_truncated || diff.files_truncated ? (
+            "."
+          ) : (
+            <>, none in this pull request&apos;s files.</>
+          )}
+        </span>
+      </p>
+      {both.length > 0 && (
+        <ul className="mt-2 space-y-0.5 font-mono text-[12px] text-muted">
+          {both.slice(0, 20).map((p) => (
+            <li key={p}>{p}</li>
+          ))}
+          {both.length > 20 && <li className="font-sans text-subtle">and {both.length - 20} more</li>}
+        </ul>
+      )}
     </div>
   );
 }
