@@ -1032,7 +1032,7 @@ impl Row {
         self.runs.as_deref().unwrap_or(&self.head)
     }
 
-    /// The default branch's preview roll keeps to compare changes with (`github.baseline`).
+    /// The default branch's preview roll keeps to compare changes with (`checks.baseline`).
     pub fn is_baseline(&self) -> bool {
         self.change_id.is_none() && self.created_by == BASELINE_BY
     }
@@ -1862,6 +1862,8 @@ impl Store {
         if derive {
             store.rederive_egress_watch()?;
         }
+        // Rules stored with the check rules under `github` (before 2026-12): in today's shape.
+        store.upgrade_rules()?;
         Ok(store)
     }
 
@@ -1881,7 +1883,7 @@ impl Store {
     /// version's, say), which is neither on nor off.
     pub fn stored_settings(&self, project: &str) -> Result<Option<Settings>> {
         let raw: Option<String> = self.db.read(|c| c.query_row("SELECT json FROM settings WHERE project_id = ?", [project], |r| r.get(0)).optional())?;
-        raw.and_then(|s| serde_json::from_str::<Settings>(&s).ok()).map(|s| self.open_rules(project, s)).transpose()
+        raw.and_then(|s| Settings::parse(&s)).map(|s| self.open_rules(project, s)).transpose()
     }
 
     /// The rules' variables (`env`, `env_for`) with each pasted value sealed (`v1:…`, bound to
@@ -1890,7 +1892,7 @@ impl Store {
     /// A replay's sign-in's body (`replay_login.body`) is sealed whole, bound to the project: a
     /// value in it may be a password. With no key, only a body of nothing but `$NAME`s and
     /// references is kept (as it is: it holds no value of its own). The app's sign-in's steps
-    /// (`github.login.steps`) are sealed whole the same way where one types a value of its own;
+    /// (`checks.login.steps`) are sealed whole the same way where one types a value of its own;
     /// steps of nothing but `$NAME`s stay as they are.
     fn rules_values(&self, project: &str, mut s: Settings, open: bool) -> Result<Settings> {
         let aad = |scope: &str, name: &str| rules_aad(project, scope, name);
@@ -1930,9 +1932,9 @@ impl Store {
                 _ => {}
             }
         }
-        // The app's sign-in for the first service (`github.login`), and each service's for its
-        // flows (`github.logins`), each bound to its own name.
-        let logins = s.github.login.iter_mut().map(|l| (crate::settings::GITHUB_LOGIN_SCOPE.to_string(), l)).chain(s.github.logins.iter_mut().map(|(svc, l)| (crate::settings::logins_scope(svc), l)));
+        // The app's sign-in for the first service (`checks.login`), and each service's for its
+        // flows (`checks.logins`), each bound to its own name.
+        let logins = s.checks.login.iter_mut().map(|l| (crate::settings::GITHUB_LOGIN_SCOPE.to_string(), l)).chain(s.checks.logins.iter_mut().map(|(svc, l)| (crate::settings::logins_scope(svc), l)));
         for (scope, login) in logins {
             let aad = aad(&scope, "steps");
             match (open, login.steps.sealed(), self.sealer.get()) {
@@ -1980,7 +1982,7 @@ impl Store {
         let vars: Vec<(String, String)> = self.db.read(|c| c.query("SELECT id, vars FROM previews WHERE vars IS NOT NULL AND vars NOT LIKE 'v1:%'", (), |r| Ok((r.get(0)?, r.get(1)?))))?;
         let mut rules = Vec::new();
         for (project, json) in settings {
-            let Ok(s) = serde_json::from_str::<Settings>(&json) else { continue };
+            let Some(s) = Settings::parse(&json) else { continue };
             let sealed = serde_json::to_string(&self.rules_values(&project, s, false)?).expect("JSON");
             if sealed != json {
                 rules.push((project, sealed, json));
@@ -2028,14 +2030,34 @@ impl Store {
     /// Projects with previews on.
     pub fn enabled_projects(&self) -> Result<Vec<(String, Settings)>> {
         let rows: Vec<(String, String)> = self.db.read(|c| c.query("SELECT project_id, json FROM settings ORDER BY project_id", (), |r| Ok((r.get(0)?, r.get(1)?))))?;
-        rows.into_iter().filter_map(|(p, j)| serde_json::from_str::<Settings>(&j).ok().filter(|s| s.enabled).map(|s| (p, s))).map(|(p, s)| Ok((p.clone(), self.open_rules(&p, s)?))).collect()
+        rows.into_iter().filter_map(|(p, j)| Settings::parse(&j).filter(|s| s.enabled).map(|s| (p, s))).map(|(p, s)| Ok((p.clone(), self.open_rules(&p, s)?))).collect()
     }
 
     /// Projects whose stored rules parse and say previews are off (rules that don't parse,
     /// a newer version's, say, are neither on nor off: nothing is deleted for them).
     pub fn disabled_projects(&self) -> Result<Vec<String>> {
         let rows: Vec<(String, String)> = self.db.read(|c| c.query("SELECT project_id, json FROM settings ORDER BY project_id", (), |r| Ok((r.get(0)?, r.get(1)?))))?;
-        Ok(rows.into_iter().filter(|(_, j)| serde_json::from_str::<Settings>(j).is_ok_and(|s| !s.enabled)).map(|(p, _)| p).collect())
+        Ok(rows.into_iter().filter(|(_, j)| Settings::parse(j).is_some_and(|s| !s.enabled)).map(|(p, _)| p).collect())
+    }
+
+    /// Every project's rules stored in an older shape (the check rules under `github`, before
+    /// 2026-12) rewritten in today's ([`crate::settings::upgrade`]) as JSON, nothing opened: what's
+    /// sealed in them moves as it is, under the associated data it was sealed with. Each only where
+    /// it's still what was read. A node still running an older version may write the old shape
+    /// meanwhile: [`Settings::parse`] reads that as today's, and the next start moves it. How many
+    /// were.
+    pub fn upgrade_rules(&self) -> Result<usize> {
+        let rows: Vec<(String, String)> = self.db.read(|c| c.query("SELECT project_id, json FROM settings ORDER BY project_id", (), |r| Ok((r.get(0)?, r.get(1)?))))?;
+        let mut moved = 0;
+        for (project, json) in rows {
+            let Ok(mut rules) = serde_json::from_str::<serde_json::Value>(&json) else { continue };
+            let was = rules.clone();
+            crate::settings::upgrade(&mut rules);
+            if rules != was {
+                moved += self.db.write(|c| c.execute("UPDATE settings SET json = ? WHERE project_id = ? AND json = ?", params![rules.to_string(), project, json]))?;
+            }
+        }
+        Ok(moved)
     }
 
     /// `egress_watch` derived again from every project's stored rules, written where it differs:
@@ -2044,7 +2066,7 @@ impl Store {
     /// safety net). Rules that don't parse keep what they have.
     pub fn rederive_egress_watch(&self) -> Result<usize> {
         let rows: Vec<(String, String, i64)> = self.db.read(|c| c.query("SELECT project_id, json, egress_watch FROM settings ORDER BY project_id", (), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))?;
-        let stale: Vec<(String, String, i64)> = rows.into_iter().filter_map(|(p, j, had)| serde_json::from_str::<Settings>(&j).ok().map(|s| egress_watch_of(&s) as i64).filter(|w| *w != had).map(|w| (p, j, w))).collect();
+        let stale: Vec<(String, String, i64)> = rows.into_iter().filter_map(|(p, j, had)| Settings::parse(&j).map(|s| egress_watch_of(&s) as i64).filter(|w| *w != had).map(|w| (p, j, w))).collect();
         for (project, json, watch) in &stale {
             // Only the rules that were read: ones saved meanwhile derived their own.
             self.db.write(|c| c.execute("UPDATE settings SET egress_watch = ? WHERE project_id = ? AND json = ?", params![watch, project, json]).map(drop))?;
@@ -2272,7 +2294,7 @@ impl Store {
         let now = self.now_ms()?;
         self.db.write(|c| {
             let before: Option<String> = c.query_row("SELECT json FROM settings WHERE project_id = ?", [project], |r| r.get(0)).optional()?;
-            let before = before.and_then(|j| serde_json::from_str::<Settings>(&j).ok()).unwrap_or_default();
+            let before = before.and_then(|j| Settings::parse(&j)).unwrap_or_default();
             c.execute(
                 "INSERT INTO settings (project_id, json, updated_at, egress_watch) VALUES (?, ?, ?, ?) \
                  ON CONFLICT (project_id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at, egress_watch = excluded.egress_watch",
@@ -3517,7 +3539,7 @@ impl Store {
             .collect();
         // The first page's words against the baseline's (Chromatic's DOM snapshots), when both were read.
         let text = ours.text.as_deref().zip(theirs.text.as_deref()).and_then(|(now, then)| serde_json::to_string(&crate::visual::text_diff(then, now)).ok());
-        // Its API against the baseline's (`github.openapi`), when both were read: the operations
+        // Its API against the baseline's (`checks.openapi`), when both were read: the operations
         // added and removed, and what breaks inside the ones both keep.
         let both = ours.api.as_deref().zip(theirs.api.as_deref());
         let api = both.and_then(|(now, then)| serde_json::to_string(&crate::visual::text_diff(&crate::openapi::operations(then), &crate::openapi::operations(now))).ok());
@@ -3618,7 +3640,7 @@ impl Store {
         Ok(row.unwrap_or_default())
     }
 
-    /// Keep the other pages a screenshot at `head` took (`github.pages`), each with the one it
+    /// Keep the other pages a screenshot at `head` took (`checks.pages`), each with the one it
     /// replaces at another head and how much changed; pages no longer in `wanted` go.
     pub fn set_page_shots(&self, id: &str, head: &str, pages: &[crate::ports::PageShot], wanted: &[String]) -> Result<()> {
         let rows = self.prepare_page_shots(id, head, pages)?;
@@ -3802,7 +3824,7 @@ impl Store {
     /// that changes nothing visible isn't reviewed again, and one that changes a page asks only
     /// about that page. A flow's checkpoint whose replay failed at this head is never carried: its
     /// failure needs someone at this head. `true` when an acceptance moved.
-    /// `threshold`: the project's `github.visual_threshold`; a page that changed less is as it was.
+    /// `threshold`: the project's `checks.visual_threshold`; a page that changed less is as it was.
     pub fn carry_acceptance(&self, id: &str, threshold: f64) -> Result<bool> {
         let as_was = move |bp: Option<i64>| bp.is_some_and(|bp| bp as f64 / 100.0 <= threshold);
         self.db.write(|c| {
@@ -5620,7 +5642,7 @@ impl Store {
         let errors = k.log.errors.len() as i64;
         let kept = self.db.write(|c| {
             let raw: Option<String> = c.query_row("SELECT json FROM settings WHERE project_id = ?", [k.project], |r| r.get(0)).optional()?;
-            let rule = raw.and_then(|s| serde_json::from_str::<Settings>(&s).ok()).map(|s| s.sessions).unwrap_or_default();
+            let rule = raw.and_then(|s| Settings::parse(&s)).map(|s| s.sessions).unwrap_or_default();
             if !rule.on {
                 return Ok::<_, Error>(false);
             }
@@ -6591,7 +6613,7 @@ impl Store {
         let first_unstable = page_health.as_ref().is_some_and(|h| h.unstable);
         // What the run at the screenshot's head left out of what the change touched.
         let untaken = self.runtime_fact::<crate::SkippedAt>(&r.id, "skipped")?.filter(|s| f.head.as_deref() == Some(s.head.as_str())).map_or(0, |s| s.skipped.touched_stories);
-        let visual_review = self.visual_review(&r, settings.visual_review, settings.github.visual_threshold, base_change.as_ref(), &pages, first_unstable, f.head, untaken)?;
+        let visual_review = self.visual_review(&r, settings.visual_review, settings.checks.visual_threshold, base_change.as_ref(), &pages, first_unstable, f.head, untaken)?;
         let page_speed = f.speed.map(|now| crate::PageSpeedView { now: now.without_shapes(), before: f.prev_speed.map(crate::PageSpeed::without_shapes) });
         // What the holder read against main's, for this head only (a push reads it again), and
         // whether it compared at this head at all (errors; routes too with traces).
@@ -6762,7 +6784,7 @@ impl Store {
 /// Whether `project`'s previews let people in by signing in (`access: team`), inside a write.
 fn team_access(c: &code_sql::Conn<'_>, project: &str) -> Result<bool> {
     let json: Option<String> = c.query_row("SELECT json FROM settings WHERE project_id = ?", [project], |r| r.get(0)).optional()?;
-    Ok(json.and_then(|j| serde_json::from_str::<Settings>(&j).ok()).is_some_and(|s| s.access == crate::settings::Access::Team))
+    Ok(json.and_then(|j| Settings::parse(&j)).is_some_and(|s| s.access == crate::settings::Access::Team))
 }
 
 /// A preview's access token: 24 random characters of lowercase base32 (120 bits).

@@ -4,7 +4,7 @@
 //! each script naming every file its source map names, and, where the map's mappings place its
 //! code, which of each file's lines are in functions that ran ([`Lines`]). A change's push then
 //! keeps a flows' run's result when every file it touches since its merge base is one roll can
-//! see (one the project says only the browser runs, `github.browser_paths`, changed in place) and
+//! see (one the project says only the browser runs, `checks.browser_paths`, changed in place) and
 //! either none of the run's flows' scripts names it while some flow's does, or every place the push
 //! changes it is inside a function none of the run's flows ran ([`pick`]).
 //!
@@ -474,7 +474,7 @@ pub enum Why {
     Kind(String, &'static str),
     /// The change adds, deletes or renames a file: the build may find it (a glob, a route).
     Added(String),
-    /// Outside `github.browser_paths`: its server may run it.
+    /// Outside `checks.browser_paths`: its server may run it.
     NotBrowser(String),
     /// One of the run's flows ran a script that names it.
     Reaches(String, String),
@@ -495,7 +495,7 @@ impl Why {
             Why::NoSourceMap(f, u) => format!("its flow {f} ran {u} on main, which has no source map, so roll can't see whose code it is"),
             Why::Kind(p, what) => format!("the change touches {p}, {what}, which the browser's coverage can't see"),
             Why::Added(p) => format!("the change adds, deletes or renames {p}"),
-            Why::NotBrowser(p) => format!("the change touches {p}, which isn't in github.browser_paths, so the service's server may run it"),
+            Why::NotBrowser(p) => format!("the change touches {p}, which isn't in checks.browser_paths, so the service's server may run it"),
             Why::Reaches(p, f) => format!("the change touches {p}, which its flow {f} runs"),
             Why::Unseen(p) => format!("the change touches {p}, which no flow's scripts named on main, so roll can't tell whose code it is"),
             Why::Loose(p, n) => format!("the change touches {p} at line {n}, outside any function of it that roll saw on main and none of its flows ran"),
@@ -521,7 +521,7 @@ pub fn wanted(run: &[(&str, Option<&Covered>)], files: &[(String, bool)], browse
 /// run's flows' (none: main has no coverage of its steps there); `seen`, every flow's of the
 /// service there; `files`, what the change touches since its merge base, each with whether it was
 /// changed in place (not added, deleted or renamed); `browser`, the paths only its browser runs
-/// (`github.browser_paths.<service>`); `shapes`, the [`Shape`] of each file of [`wanted`] roll
+/// (`checks.browser_paths.<service>`); `shapes`, the [`Shape`] of each file of [`wanted`] roll
 /// could read. Every file must be one roll can see: in `browser`, changed in place, of no
 /// [`unseen_kind`]. Then either no flow of the run's scripts name it and some flow's do (it's a
 /// file the service's pages bundle, whose code is in another run's scripts rather than inlined

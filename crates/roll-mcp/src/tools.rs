@@ -2226,7 +2226,7 @@ static TOOLS: &[Tool] = &[
     t(
         "previews_set_rules",
         "Change a project's preview rules",
-        "Change how a project's previews are made and kept (a field left out stays): which changes get one (branches, drafts, manual, paths, ignore_paths, skip_authors), how each resource is branched (resources, data), how long they live and sleep, their budgets, Who can open them (access), production secrets, egress, variables, masking, the visual review and what reaches GitHub (its screenshots, thresholds and hidden parts decide that review), and the seed, release and teardown jobs are a person's, in the dashboard: not here.",
+        "Change how a project's previews are made and kept (a field left out stays): which changes get one (branches, drafts, manual, paths, ignore_paths, skip_authors), how each resource is branched (resources, data), how long they live and sleep, their budgets, Who can open them (access), production secrets, egress, variables, masking, the visual review, what reaches GitHub and the checks (screenshots, thresholds and hidden parts decide that review), and the seed, release and teardown jobs are a person's, in the dashboard: not here.",
         "previews",
         "PUT",
         "/v1/previews/projects/{project}/settings",
@@ -3206,7 +3206,7 @@ mod tests {
         // regressions' gates, real mail and the jobs (which run with the preview's secrets) stay a
         // person's, so the closed schema refuses them (no-field.txt says so per field).
         let rules = all().iter().find(|t| t.name == "previews_set_rules").unwrap();
-        for field in ["access", "secrets", "egress", "egress_hosts", "egress_forks", "env", "env_for", "masking", "visual_review", "regressions", "notes", "mail", "github", "seed", "release", "teardown"] {
+        for field in ["access", "secrets", "egress", "egress_hosts", "egress_forks", "env", "env_for", "masking", "visual_review", "regressions", "notes", "mail", "github", "checks", "seed", "release", "teardown"] {
             assert!(rules.request(&json!({ "project": "prj_a", field: "x" })).is_err(), "previews_set_rules takes {field}");
         }
         assert!(rules.request(&json!({ "project": "prj_a", "ttl_hours": 24 })).is_ok());
