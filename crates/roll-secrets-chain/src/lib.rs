@@ -752,7 +752,7 @@ mod tests {
         assert_ne!(link("", "prj_test", &admin), link("", "prj_test", &AuditEntry { as_operator: false, ..admin.clone() }));
         let mut v1 = canonical("prj_test", &row());
         let v3 = canonical("prj_test", &read);
-        assert!(v3.starts_with(&8u64.to_be_bytes()) && &v3[8..29] == b"roll-secrets:audit:v3");
+        assert!(v3.starts_with(&21u64.to_be_bytes()) && &v3[8..29] == b"roll-secrets:audit:v3");
         v1.splice(8..29, *b"roll-secrets:audit:v3");
         v1.push(0);
         put(&mut v1, "us-west-2");
