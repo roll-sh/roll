@@ -2062,6 +2062,36 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## DISTINCT under a nondeterministic collation (2026-12-15, agent 351)
+
+HANDOFF "DISTINCT under a nondeterministic collation: a Distinct comparing under it, over its index" has
+the change. Plain dist builds, same day, B/N/N/B: **b49** = origin `499c690250`, **n98** = `53ae6c4f96`
+(this candidate's code before its replay onto `839ce10118`: clean; 352's commit since changes
+`index_pathkeys`' `coll` field beside this one's lines, re-gated there).
+
+**Agent 352's DISTINCT cells** (`bench/ios.sh`, a copy of 352's: 300,000 rows, an index on each column, no
+parallel workers; M user instructions an execution, ten counted):
+
+| cell | b49 | n98 | |
+|---|---:|---:|---:|
+| gm seq / idx (`SELECT m, count(*) ... GROUP BY m`) | 304.2 / 412.4 | 304.2 / 412.4 | level |
+| dm seq (`SELECT DISTINCT m`, a hashed Distinct) | 765.8 / 765.7 | 765.5 / 778.8 | below |
+| dm idx (Unique over t_m's IOS) | 375.8 | 375.8 | level |
+| gn seq / idx (`SELECT m ... GROUP BY m`) | 282.0 / 375.4 | 282.0 / 375.4 | level |
+
+dm seq again, six runs b n n b b n: b49 766.75 / 765.90 / 765.64, n98 766.67 / 765.60 / 765.44: level (the
+778.8 was one run's). dm seq is `DistinctNode::next`'s per-row path, the one function whose code differs.
+
+**The nondeterministic column** (`bench/ndcell.sh`: 300,000 rows of 1,000 values in three cases, ICU
+`und-u-ks-level2`, a btree on it, hashing off):
+
+| cell | b49 | n98 | |
+|---|---:|---:|---:|
+| `SELECT DISTINCT c` | 3,351.3 (Group over a Sort of the Seq Scan) | 2,598.0 (Unique over the IOS) | -22.48% |
+| `SELECT c ... GROUP BY c` | 3,360.1 (Group over a Sort) | 2,373.8 (Group over the IOS) | -29.35% |
+
+The 22 (tpch01, G): b49 11.1396 / 11.1394, n98 11.1400 / 11.1407, hashes equal: level.
+
 ## An update's page from its line pointers as left, past the model (2026-12-15, agent 351)
 
 HANDOFF "Tables past the model: an update's page enters the pages record as the fill left it" has the

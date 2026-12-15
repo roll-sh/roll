@@ -11034,6 +11034,72 @@ two B/N/N/B pairs. The bulk script is level except update_half +0.5% and delete_
 
 **Lines replaced:** none (no code lands).
 
+## DISTINCT under a nondeterministic collation: a Distinct comparing under it, over its index (agent 351)
+
+`cand/a351-49`: one code commit and this section. BENCH "DISTINCT under a nondeterministic collation"
+has the runs. From the coordinator's unowned list (found by 352): `EXPLAIN SELECT DISTINCT c` over a
+column under an ICU nondeterministic collation with an index showed `Group / Group Key: c`, 18.6
+`Unique -> Index Only Scan`.
+
+**Two causes, and a wrong result found on the way.**
+- **The plan's name, and an explicit COLLATE grouped by bytes.** The binder made a DISTINCT over a
+  nondeterministic collation's columns a GROUP BY (`Plan::Agg`): `Plan::Distinct { on: None }` compared
+  rows by their bytes. EXPLAIN showed Group where 18.6 shows Unique or HashAggregate, and a key with
+  an explicit COLLATE (`SELECT DISTINCT c, d COLLATE ci`) was keyed by its bytes: 'q' and 'Q' both kept.
+- **The index's order not taken** (a real plan difference: 148.7 against 67.3 estimated, hashing off).
+  `hinted_scan` built the grouping's `Want::merge` from `Expr::Col` keys alone; the binder's key is
+  `Collate(Col c, ci)`, so it was dropped and no index path was asked for in the grouping's order.
+  Only with seq scans off did roll read the index. 18.6 plans Unique / Group over the Index Only Scan.
+
+**What changed** (`sql/plan.rs`, `sql/binder/select.rs`, `sql/paths.rs`, `exec/nodes.rs`; the
+`Plan::Distinct` literals elsewhere):
+1. `Plan::Distinct::nondet`: per output column, the nondeterministic collation it compares under,
+   implicit or explicit (`Binder::collation_of`), as `Plan::SetOp`'s; empty when none does. The
+   GROUP BY form stays only for keys a hash can't take (`INDETERMINATE_HASH`) and composites with such
+   fields (normalized by `agg::nondeterministic_keys`), its collated keys now with explicit COLLATEs
+   too.
+2. The executor: a DISTINCT with `nondet` goes to `DistinctNode`, never `UniqueNode` (which compares
+   neighbours' bytes); its norms take `KeyNorm::Coll` (`Bpchar(Some(..))` for bpchar) for those
+   columns, the collations found once at open. Its sorted arms keep the first of each run in the
+   Sort's order: `ties` counts `nondet` (the `distinct_order` arm sorts every row first), and
+   `distinct_presort` does too, its added keys under the collation's "<" (`lt_under`). (Agent 352's
+   review: without them a Unique-plan DISTINCT kept another row than 18.6 once a Sort is a real one.)
+3. The planner: a key `Collate(Col i, name)` is column i under that collation in `hinted_scan`'s
+   `Want` (`merge`, `merge_coll`), so `index_pathkeys` takes an index keyed under it (`merges`, by its
+   collation ident); a DISTINCT's keys carry `nondet`'s collations (`Collate(Col i)`); a filter pushed
+   under a DISTINCT, and `ordered_distinct`'s rebuilt one, keep `nondet`.
+
+Deterministic DISTINCT takes its paths as before. asmdiff b49 / n98 (dist builds, addresses, jump
+targets and closure names masked): `UniqueNode::{next, next_item, next_run, of}`,
+`HashedDistinct<WholeRow>::{next_row, absorb_spilling, refill, finish}`, both `hashed_input`
+monomorphs and `DistinctNode::{next_item, next_run}` identical; `DistinctNode::next` differs (its
+one-time hashed setup builds the norms: a larger frame, other registers), and its per-row path
+(`dm seq`) measures level.
+
+**Results** (BENCH): agent 352's DISTINCT cells level (dm, gm, gn, idx and seq; dm idx's -52% kept),
+the 22 level, hashes equal; DISTINCT / GROUP BY over the nondeterministic column, hashing off,
+-22.5% / -29.4% (Unique / Group over the Index Only Scan, as 18.6).
+
+**Tests:** golden `a351_nondet_distinct` (PostgreSQL 18.6): DISTINCT and GROUP BY hashed and sorted,
+seqscan on and off, over the index and with index scans off, DISTINCT ON, an explicit COLLATE, an index
+under another collation (not taken), interleaved collation groups (a real Sort: the run's first row,
+not the first read). Mutants: the collation left out of DistinctNode's norms; the sorted arm's ties
+ignoring it; the collated key's index order not taken: each fails it.
+
+**Left:** an index on `c COLLATE "C"` over a nondeterministic column doesn't serve `DISTINCT c COLLATE
+"C"` (18.6: Unique over its Index Only Scan; roll sorts): the explicit deterministic COLLATE isn't
+matched to the index's collation in that path.
+
+**Lines replaced** (for the push guard):
+- `exec/nodes.rs`: the Distinct arm of `open`, `DistinctNode`'s norms and `ties` lines, `distinct_presort`'s
+  guard and added keys (agent 326, 2026-11-26, `16d140f41b`, twelve lines; agent 343, 2026-11-27,
+  `ab2e158d52`; 2026-10-24 `bea805dcd8`, 2026-10-26 `f4406f717e`);
+- `sql/paths.rs`: `hinted_scan`'s merge keys (2026-10-20, `2a71a91a59`, `39a2047929`), the DISTINCT's
+  wanted keys and the filter's rebuilt Distinct (agent 361, 2026-12-04 `f8062c7e01`, 2026-12-09
+  `2f3b5daf8a`);
+- `sql/binder/select.rs`: the DISTINCT-as-GROUP-BY rewrite (2026-10-20, `2a71a91a59`; 2026-10-27,
+  `f05246d52b`); `optimize.rs` and `sublink.rs` one line each (2026-10-24, `217b6d0fe5`).
+
 ## An unbounded bpchar sorts, partitions and dedups without its trailing spaces (agent 351)
 
 `cand/a351-48`: one code commit and this section. BENCH "bpchar without its trailing spaces in sorts"
