@@ -1040,24 +1040,22 @@ pub(crate) fn denied_lookup(eff: &Effective, st: &crate::meta::ClusterState, now
     Ok(names.into_iter().map(|n| format!("{n}{selector}")).filter(|n| !eff.allows_index(action, n)).collect())
 }
 
-/// A write an ingest pipeline moved to `index` (`_index`, `reroute`): authorized there as an
-/// index write, as Elasticsearch authorizes each bulk item at the index it finally goes to, and
-/// (`creates`: nothing is there yet) its creation, as an item that creates its index is
-/// ([`check_writes`]), before the index is created.
-pub fn check_moved_write(ctx: &Ctx, index: &str, creates: bool) -> EsResult<()> {
-    const ACTION: &str = "indices:data/write/index";
-    let Some(p) = ctx.principal.get() else { return Ok(()) };
-    if p.is_superuser() {
-        return Ok(());
+/// A write an ingest pipeline moved to `index` (`_index`, `reroute`): authorized there as the
+/// bulk item it is, as Elasticsearch and OpenSearch authorize each item at the index it finally
+/// goes to ([`check_writes`]): its creation (`creates`: nothing is there yet) before the index is
+/// created, the shard action, and the write's own action, an index or a create (`op`).
+///
+/// It was the bare `indices:data/write/index` alone, which `create_doc` holds: a caller who
+/// may only add documents to the destination overwrote the ones there (an index item needs
+/// `…/index:op_type/index`), and a raw `indices:data/write/index` wrote without
+/// `indices:data/write/bulk[s]`, which it can't do when it names the index itself.
+pub fn check_moved_write(ctx: &Ctx, index: &str, creates: bool, op: WriteOp, id: &str, routing: Option<&str>) -> EsResult<()> {
+    let mut item = WriteItem::new(&ctx.state(), index.to_string(), op, id, routing);
+    item.creates = creates;
+    match authorize_writes(ctx, std::slice::from_ref(&item)).pop().flatten() {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
-    let eff = effective(&file_roles(ctx.cluster), &ctx.state(), p);
-    if creates {
-        let create = if p.os().is_some() { "indices:admin/create" } else { "indices:admin/auto_create" };
-        if !eff.allows_index(create, index) {
-            return Err(denied(p, create, Some(&[index.to_string()])));
-        }
-    }
-    if eff.allows_index(ACTION, index) { Ok(()) } else { Err(denied(p, ACTION, Some(&[index.to_string()]))) }
 }
 
 fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
@@ -1134,6 +1132,10 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
             let action = if ctx.api.name() == "create" { "indices:data/write/index" } else { action.as_str() };
             if !eff.allows_index(action, &name) {
                 return Err(denied(p, action, None));
+            }
+            // It runs as a one-item bulk request, a cluster permission there (3.9, observed).
+            if !eff.allows_cluster(BULK) {
+                return Err(denied(p, BULK, None));
             }
             let creates = ctx.api.name() != "delete" && crate::write::resolve_existing(&st, &name).is_none() && matches!(crate::write::write_index_name(&st, &name), Ok(None));
             return if creates && !eff.allows_index("indices:admin/create", &name) { Err(denied(p, "indices:admin/create", None)) } else { Ok(None) };
@@ -1219,6 +1221,11 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
             if !eff.allows_index_action(&action) {
                 return Err(denied(p, &action, Some(std::slice::from_ref(&name))));
             }
+            // The bulk it runs as, by name, before its item: a raw `…/write/delete` with
+            // `…/write/bulk[s]` deletes nothing (9.5.5, observed for all three).
+            if !eff.allows_index_action(BULK) {
+                return Err(denied(p, BULK, None));
+            }
             let op = match ctx.api.name() {
                 "delete" => WriteOp::Delete,
                 "create" => WriteOp::Create,
@@ -1245,10 +1252,22 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
         Scope::Index => {
             let targets = request_indices(ctx);
             let denied_on: Vec<String> = targets.into_iter().filter(|i| !eff.allows_index(&action, i)).collect();
-            if denied_on.is_empty() { Ok(None) } else { Err(denied(p, &action, Some(&denied_on))) }
+            if !denied_on.is_empty() {
+                return Err(denied(p, &action, Some(&denied_on)));
+            }
+            // An update writes through a one-item bulk request too: the bulk by name, after its
+            // own action (9.5.5, observed).
+            if ctx.api.name() == "update" && !eff.allows_index_action(BULK) {
+                return Err(denied(p, BULK, None));
+            }
+            Ok(None)
         }
     }
 }
+
+/// The bulk request every write runs as: Elasticsearch authorizes it by name (some role grants
+/// it on some index), OpenSearch as a cluster permission.
+const BULK: &str = "indices:data/write/bulk";
 
 /// The `indices:admin/refresh` a `refresh=true` by-query request runs as its caller once its
 /// documents are written (Elasticsearch's `AbstractAsyncBulkByScrollAction` refreshes with the
@@ -1834,7 +1853,35 @@ fn refuse_updates(ctx: &Ctx, p: &Principal, items: &[WriteItem], out: &mut [Opti
 /// permission (`cluster_composite_ops`). A 403 naming the bulk otherwise, as both answer (9.5.5
 /// and 3.9, observed). Its items are authorized one by one after it ([`authorize_writes`]).
 pub fn authorize_bulk_request(ctx: &Ctx) -> EsResult<()> {
-    authorize_by_name(ctx, "indices:data/write/bulk")
+    authorize_by_name(ctx, BULK)
+}
+
+/// `slices=auto` on a by-query request or a reindex: the request counts its source's shards as
+/// its caller (`BulkByScrollParallelizationHelper`: a `_search_shards` of the indices it
+/// names), before it searches them. On Elasticsearch `indices:admin/shards/search_shards` on
+/// one of them is enough (`read`, `view_index_metadata`, `manage` and `all` hold it; a raw
+/// `indices:data/read/search` doesn't), and the 403 names every index when none has it; on
+/// OpenSearch every index needs it (`indices_all` holds it, `read` and `crud` don't). 9.5.5 and
+/// 3.9, observed. A number of slices asks for nothing.
+pub fn authorize_search_shards(ctx: &Ctx, exprs: &[String]) -> EsResult<()> {
+    const ACTION: &str = "indices:admin/shards/search_shards";
+    let Some(p) = ctx.principal.get().filter(|p| !p.is_superuser()) else { return Ok(()) };
+    let st = ctx.state();
+    let eff = effective(&file_roles(ctx.cluster), &st, p);
+    let mut names: Vec<String> = Vec::new();
+    for expr in exprs {
+        let name = try_authz_name(expr, ctx.now_ms)?;
+        if crate::meta::resolve::is_wildcard(&name) || name == "_all" {
+            names.extend(crate::meta::resolve::resolve(&st, std::slice::from_ref(&name), &crate::meta::resolve::IndicesOptions::LENIENT_EXPAND_OPEN, ctx.now_ms)?);
+        } else {
+            names.push(name);
+        }
+    }
+    names.sort();
+    names.dedup();
+    let held = names.iter().filter(|n| eff.allows_index(ACTION, n)).count();
+    let allowed = if p.os().is_some() { held == names.len() } else { held > 0 || names.is_empty() };
+    if allowed { Ok(()) } else { Err(denied(p, ACTION, Some(&names))) }
 }
 
 /// The scroll a delete or update by query reads its next batch with, as its caller: on

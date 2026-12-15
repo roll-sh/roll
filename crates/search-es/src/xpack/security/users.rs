@@ -1218,6 +1218,15 @@ const SUPERUSER_PRIVILEGES: &str = r#"{"cluster":["all"],"global":[],"indices":[
 /// The privilege checks of `_has_privileges` (also used for user profiles): `(all granted,
 /// cluster, index, application)`.
 pub fn check_privileges(file: &super::FileRoles, st: &crate::meta::ClusterState, p: &Principal, body: &Value) -> EsResult<(bool, Value, Value, Value)> {
+    // One request compares so many action patterns and no more (`privileges::REQUEST_PAIRS`):
+    // an answer some comparison was left out of is never given.
+    match privileges::within_budget(privileges::REQUEST_PAIRS, || compare_privileges(file, st, p, body)) {
+        (out, false) => out,
+        (_, true) => Err(EsError::illegal_argument("the privileges to check are too many or too long: comparing their action patterns with the ones held takes more work than one request may do")),
+    }
+}
+
+fn compare_privileges(file: &super::FileRoles, st: &crate::meta::ClusterState, p: &Principal, body: &Value) -> EsResult<(bool, Value, Value, Value)> {
     let superuser = p.is_superuser();
     let eff = super::effective(file, st, p);
     let mut all = true;

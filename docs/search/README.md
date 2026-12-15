@@ -2074,7 +2074,12 @@ on the watchdog's machine, are folded in):
   `indices:data/read/scroll` by name there (a role with a raw `indices:data/read/search` alone
   opens a scroll and can't continue it), and on roll continuing a scroll is its opener's
   whatever roles it has (a by-query's second batch does ask, as there); `?` in a role's index
-  names (`"names": ["a?"]`) is one character there and itself on roll;
+  names (`"names": ["a?"]`) is one character there and itself on roll; a write a pipeline
+  moves is authorized there only where it lands, and on roll at the index it named as well
+  (stricter); a reindex's source also needs `indices:data/read/open_point_in_time` there, and
+  on roll the search alone; a named privilege held through several raw action names is held
+  there in `_has_privileges` and not on roll; a pattern too complex to build is refused there
+  at the role's put (500), and on roll `_has_privileges` answers 400 past its budget;
 - what roll streams into search (#2063, gap 11) leaves: grants narrowed to one topic once roll
   streams names topics as resources; reads metered to the stream's owner (waking a sleeping
   cluster, the `search_link_stream` tool and the fleet and rolld tests are built);
