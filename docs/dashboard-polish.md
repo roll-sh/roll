@@ -2627,6 +2627,14 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   out for its plain text, a picture is a `data:` image only when it's base64 (`lib/notebook.ts`),
   and code is highlighted only while a file's worth is read.
 
+## A branch with a slash in a pasted address (#SLASH)
+
+- An address from GitHub puts a branch's slashes in the path (`/tree/feature/login/src`,
+  `/blob/…`, `/commits/feature/login`), which read its first segment as the branch: when that finds
+  nothing, the page tries the branch a segment longer each time (at most four, `lib/slash-rev.ts`)
+  and goes to the first that's there, at roll's own address (`feature%2Flogin`), its query kept. An
+  address that finds nothing either way is still a 404, and a page that reads costs nothing more.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2641,7 +2649,6 @@ Ranked by what a person notices first. The top item is in progress.
    - The browser's editor is a text box (no highlighting or line numbers), and can't rename a file.
    - A file's history follows exact renames only (a rename with edits stops it, as the diff's
      renames do).
-   - A branch with a `/` in a GitHub-shaped `/tree/feature/login/src` reads as `feature`.
    - Search shows at most 500 matches, and searches code only.
    - No New or Delete branch (decided): in roll a pushed branch opens its pull request, and deleting
      one closes it; a branch made empty here would open an empty one.
@@ -2665,7 +2672,7 @@ Ranked by what a person notices first. The top item is in progress.
    last-change scan it doesn't use.
 7. **The twenty-fourth review's rest** (#2746-#2759): a history filter by `since` reads on to the
    root (author times needn't fall along history); `#N` links whether or not it exists, and a
-   mirrored host's `(#1234)` names roll's 1234; the editor has no rename or line numbers; `/commits/feature/x` reads a slash branch as `feature`.
+   mirrored host's `(#1234)` names roll's 1234; the editor has no rename or line numbers;
 8. **The twenty-third review's rest** (#2734-#2745): a squash-merged pull request's changeset has
    no "Landed from" (no head to find it by: the host's merge commit isn't stored); `/raw/…`,
    `/issues/new` and `/actions` from GitHub are 404s; expanding keeps no scroll anchor; the git id
