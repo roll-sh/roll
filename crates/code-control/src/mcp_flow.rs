@@ -1,0 +1,251 @@
+//! The flow guard of roll code's own MCP server (`/v1/code/mcp`; docs/code/mcp.md, "Flow guard",
+//! and docs/mcp.md, "Flow guard"). roll-access keeps the guard's marks on its grants, and roll
+//! code's owner tokens (`rlc_…`, a person's own, `agent:<name>`, a bot turn's) aren't grants, so
+//! this keeps the same two marks per token in control.db, set by the same rules, for the same
+//! hour. `/v1/code/mcp` has no approvals to wait on, so what `/v1/mcp` would ask a person about it
+//! refuses (`403 flow_guard`), unless the deployment's policy says `flow_guard: off`.
+//!
+//! - `untrusted`: an answer holding an outside record (`"outside": true` anywhere in it), unless
+//!   lockdown kept it from the model, or a bot's transcript ([`TRANSCRIPTS`], lockdown or not).
+//! - `private`: an answer of a repo's content ([`DATA`]: files, diffs, matches, history, bot
+//!   transcripts) that isn't public: a private or internal repo's, or one whose repo can't be
+//!   shown public (failing closed: a search across repos, a chat's transcript). The repo is found
+//!   as the guard's egress check finds it, from each request the call made (a bot session's from
+//!   the session).
+//! - Held while both are live: a request of a tool that reaches outside roll (open world, not
+//!   read-only), and a write (`write`, `deploy`) to a public repo. Held while `untrusted` is: a
+//!   request whose action is one of the policy's `flow_guard_acts` (`delete` by default).
+//!
+//! A call reads the token's marks once; a mark is written the first time and then at most once a
+//! minute. The operator's token, and no token, are never marked.
+
+use crate::{Caller, Code, FlowPolicy};
+use axum::http::Method;
+use code_sql::{OptionalExtension, params};
+use roll_auth::scope::Action;
+use serde_json::Value;
+
+/// How long a mark lasts after the read that set it: roll-access's `flow::WINDOW_MS` (rolld's
+/// tests keep them equal).
+pub const WINDOW_MS: i64 = 3_600_000;
+/// A live mark is written again at most this often (roll-access's, too).
+const REWRITE_MS: i64 = 60_000;
+
+/// roll code's tools whose answer is a repo's content or a bot's transcript: roll-mcp's
+/// `tools::CODE_DATA` by roll code's own names (rolld's tests keep them equal).
+pub const DATA: &[&str] = &["read_file", "search_code", "blame", "compare", "get_changeset", "log", "search", "fetch", "bot_session", "bot_chat", "teammate_replies"];
+/// roll code's tools that answer a bot's transcript, anyone's text: roll-mcp's
+/// `tools::CODE_TRANSCRIPTS` by roll code's own names.
+pub const TRANSCRIPTS: &[&str] = &["bot_session", "bot_chat", "teammate_replies"];
+
+/// The error code of a refused call: roll-access's `flow::REFUSED`.
+pub const REFUSED: &str = "flow_guard";
+
+pub const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS mcp_flow_marks (
+    -- sha256 of the token the marks are on.
+    token_hash TEXT PRIMARY KEY,
+    -- Unix ms each mark was last set, and what set it.
+    untrusted_at INTEGER,
+    untrusted_what TEXT,
+    private_at INTEGER,
+    private_what TEXT
+);
+"#;
+
+/// A token's marks: when each was last set (unix ms) and by what.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Marks {
+    untrusted: Option<(i64, String)>,
+    private: Option<(i64, String)>,
+}
+
+fn live(m: &Option<(i64, String)>, now: i64) -> Option<&str> {
+    m.as_ref().filter(|(at, _)| now - at < WINDOW_MS).map(|(_, what)| what.as_str())
+}
+
+/// Why a call is refused: roll-access's `flow::why`, word for word (rolld's tests keep them equal).
+pub fn why(untrusted: &str, private: &str, call: &str) -> String {
+    format!("this token read outside text ({untrusted}) and private data ({private}) in the last hour; this call sends data out ({call})")
+}
+
+/// Why a call at one of the policy's `flow_guard_acts` is refused: roll-access's `flow::why_acts`.
+pub fn why_acts(untrusted: &str, call: &str) -> String {
+    format!("this token read outside text ({untrusted}) in the last hour, and this call {call}, one of the policy's flow_guard_acts")
+}
+
+/// The refusal's message.
+pub(crate) fn refusal(why: &str) -> String {
+    format!("refused by roll's flow guard: {why}. roll code's MCP server has no approvals to wait on: connect through /v1/mcp with a scoped token, where a person can approve it")
+}
+
+/// The policy's defaults, when rolld hasn't plugged roll-access in.
+struct Defaults;
+
+impl FlowPolicy for Defaults {
+    fn on(&self) -> bool {
+        true
+    }
+    fn holds(&self, action: Action) -> bool {
+        action == Action::Delete
+    }
+    fn action(&self, _: &str, _: &str, _: Option<&Value>) -> Option<Action> {
+        None
+    }
+}
+
+/// One tool call's guard: the caller's token and its marks as the call started.
+pub(crate) struct Guard<'a> {
+    code: &'a Code,
+    /// sha256 of the bearer token.
+    token: String,
+    tool: &'a str,
+    /// The tool reaches outside roll and isn't read-only.
+    egress: bool,
+    marks: Marks,
+    /// The paths of the requests the call made, for what its answer read.
+    seen: std::sync::Mutex<Vec<String>>,
+}
+
+impl<'a> Guard<'a> {
+    /// The guard of a call of `tool` with `bearer` (one read of its marks).
+    pub(crate) fn start(code: &'a Code, bearer: &str, tool: &'a str, definition: Option<&Value>) -> crate::Result<Guard<'a>> {
+        let token = crate::hash_token(bearer);
+        let marks = code
+            .db
+            .sql()
+            .query_row("SELECT untrusted_at, untrusted_what, private_at, private_what FROM mcp_flow_marks WHERE token_hash = ?", [token.as_str()], |r| {
+                let pair = |at: Option<i64>, what: Option<String>| at.map(|at| (at, what.unwrap_or_default()));
+                Ok(Marks { untrusted: pair(r.get(0)?, r.get(1)?), private: pair(r.get(2)?, r.get(3)?) })
+            })
+            .optional()?
+            .unwrap_or_default();
+        let a = definition.map(|d| &d["annotations"]);
+        let egress = a.is_some_and(|a| a["openWorldHint"] == true && a["readOnlyHint"] != true);
+        Ok(Guard { code, token, tool, egress, marks, seen: Default::default() })
+    }
+
+    fn policy(&self) -> &dyn FlowPolicy {
+        match self.code.flow_policy.get() {
+            Some(p) => p.as_ref(),
+            None => &Defaults,
+        }
+    }
+
+    /// The repo a request's path names, found as cluster routing finds it.
+    fn repo_of(&self, path: &str) -> Option<crate::model::RepoRow> {
+        self.code.repo_named_by(path).and_then(|id| self.code.db.repo_by_id(&id).ok().flatten())
+    }
+
+    /// Why a request the call makes is refused, if it is; else it's noted as one the call made.
+    pub(crate) fn held(&self, method: &Method, path: &str, body: Option<&Value>) -> Option<String> {
+        let path = path.split('?').next().unwrap_or(path);
+        let why = self.holds(method, path, body);
+        if why.is_none() {
+            self.seen.lock().unwrap_or_else(|e| e.into_inner()).push(path.to_string());
+        }
+        why
+    }
+
+    fn holds(&self, method: &Method, path: &str, body: Option<&Value>) -> Option<String> {
+        let now = crate::db::now_ms();
+        let untrusted = live(&self.marks.untrusted, now)?;
+        let policy = self.policy();
+        if !policy.on() {
+            return None;
+        }
+        let action = policy.action(method.as_str(), path, body).unwrap_or(match *method {
+            Method::GET | Method::HEAD | Method::OPTIONS => Action::Read,
+            Method::DELETE => Action::Delete,
+            _ => Action::Write,
+        });
+        let repo = || self.repo_of(path);
+        if let Some(private) = live(&self.marks.private, now) {
+            let call = if self.egress {
+                Some(format!("{}, a tool that reaches outside roll", self.tool))
+            } else if matches!(action, Action::Write | Action::Deploy) {
+                repo().filter(Code::is_public).map(|r| format!("{}, a write to public repo {}", self.tool, r.full_name()))
+            } else {
+                None
+            };
+            if let Some(call) = call {
+                return Some(why(untrusted, private, &call));
+            }
+        }
+        if !policy.holds(action) {
+            return None;
+        }
+        let on = repo().map(|r| format!(" on {}", r.full_name())).unwrap_or_default();
+        Some(why_acts(untrusted, &format!("needs {action} ({}{on})", self.tool)))
+    }
+
+    /// Set the marks the call's answer sets (docs/mcp.md, "Flow guard": roll-mcp's `mark_flow`
+    /// for a fronted set's tool). Refusals mark nothing; neither does the operator's token.
+    /// Whether it wrote.
+    pub(crate) fn mark(&self, bearer: &str, args: &Value, result: &Value, lockdown: bool) -> crate::Result<bool> {
+        if result["isError"] == true {
+            return Ok(false);
+        }
+        let now = crate::db::now_ms();
+        // A mark is written the first time, then at most once a minute.
+        let due = |m: &Option<(i64, String)>| m.as_ref().is_none_or(|(at, _)| now - at >= REWRITE_MS);
+        let data = TRANSCRIPTS.contains(&self.tool);
+        let untrusted = (data || (!lockdown && outside_record(&result["structuredContent"]))) && due(&self.marks.untrusted);
+        let private = DATA.contains(&self.tool) && due(&self.marks.private) && self.read_private(args);
+        if !(untrusted || private) || !matches!(self.code.caller(Some(bearer)), Ok(Caller::Owner { .. } | Caller::App { .. })) {
+            return Ok(false);
+        }
+        let sql = self.code.db.sql();
+        if untrusted {
+            let what = if data { format!("{}, data from the user's systems", self.tool) } else { format!("{}, text by someone outside", self.tool) };
+            sql.execute(
+                "INSERT INTO mcp_flow_marks (token_hash, untrusted_at, untrusted_what) VALUES (?, ?, ?) \
+                 ON CONFLICT (token_hash) DO UPDATE SET untrusted_at = excluded.untrusted_at, untrusted_what = excluded.untrusted_what",
+                params![self.token, now, what],
+            )?;
+        }
+        if private {
+            sql.execute(
+                "INSERT INTO mcp_flow_marks (token_hash, private_at, private_what) VALUES (?, ?, ?) \
+                 ON CONFLICT (token_hash) DO UPDATE SET private_at = excluded.private_at, private_what = excluded.private_what",
+                params![self.token, now, self.tool],
+            )?;
+        }
+        Ok(true)
+    }
+}
+
+impl Guard<'_> {
+    /// Whether what the call read isn't public: any request's repo a private or internal one, or
+    /// one that can't be shown public (no repo in its path, or none at all). A bot session's
+    /// transcript is its session's repo's; any other transcript (a chat's, an exchange) is private.
+    fn read_private(&self, args: &Value) -> bool {
+        let public = |r: Option<crate::model::RepoRow>| r.is_some_and(|r| Code::is_public(&r));
+        if self.tool == "bot_session" {
+            let session = args.get("session").and_then(Value::as_str).unwrap_or_default();
+            let repo: Option<String> = self.code.db.sql().query_row("SELECT repo_id FROM bot_sessions WHERE id = ?", [session], |r| r.get(0)).optional().ok().flatten().flatten();
+            return !public(repo.and_then(|id| self.code.db.repo_by_id(&id).ok().flatten()));
+        }
+        if TRANSCRIPTS.contains(&self.tool) {
+            return true;
+        }
+        let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.is_empty() || seen.iter().any(|p| !public(self.repo_of(p)))
+    }
+}
+
+/// Forget marks whose hour ended (with the MCP server's sessions, once a minute).
+pub(crate) fn prune(code: &Code) -> crate::Result<()> {
+    let ended = crate::db::now_ms() - WINDOW_MS;
+    code.db.sql().execute("DELETE FROM mcp_flow_marks WHERE COALESCE(untrusted_at, 0) <= ? AND COALESCE(private_at, 0) <= ?", params![ended, ended])?;
+    Ok(())
+}
+
+/// Whether an answer holds an outside record (`"outside": true` anywhere in it).
+fn outside_record(v: &Value) -> bool {
+    match v {
+        Value::Object(o) => o.get("outside") == Some(&Value::Bool(true)) || o.values().any(outside_record),
+        Value::Array(a) => a.iter().any(outside_record),
+        _ => false,
+    }
+}

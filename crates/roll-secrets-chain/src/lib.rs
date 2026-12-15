@@ -5,8 +5,9 @@
 //! - Each project's rows are numbered `seq` 1, 2, 3… and each stores `hash = H(previous hash,
 //!   canonical(row))`, written in the row's own transaction (roll-secrets' audit.rs, `append`). The per-project
 //!   head (`audit_heads`) is updated in that transaction too, so two writers can't fork the chain.
-//!   A row's canonical form is v1, or v2 for a row v1 can't say (an admin account's, with
-//!   `as_operator`): old rows verify as they always did ([`canonical`]).
+//!   A row's canonical form is v1, v2 for a row v1 can't say (an admin account's, with
+//!   `as_operator`), or v3 for a read a read region spooled (with its `region`): old rows verify
+//!   as they always did ([`canonical`]).
 //! - Every hour the sweeper appends a digest row (`audit.digest`) holding a JWS signed with roll's
 //!   digest key (EdDSA, a key of its own: never the issuer's): `{project, seq, hash, last_at, at,
 //!   start}` of the row before it. Sinks get it like any other row. Rewriting the chain before a
@@ -66,11 +67,16 @@ pub struct AuditEntry {
     /// roll's issuer key, on digests from before the digest key).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
+    /// The read region the row comes from (docs/secrets/multi-region.md, 4.5): a read there,
+    /// spooled, and numbered when the home merged it, so its `at` (the read's time) can be older
+    /// than the row before it. Absent on the home's own rows. Hashed in the v3 form ([`canonical`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
 }
 
 /// Every field an [`AuditEntry`] has, and an [`Approval`]'s: [`AuditEntry::from_export`] refuses a
 /// row with any other.
-const FIELDS: &[&str] = &["id", "seq", "hash", "at", "actor", "as_operator", "action", "environment", "path", "keys", "summary", "ip", "approval", "digest"];
+const FIELDS: &[&str] = &["id", "seq", "hash", "at", "actor", "as_operator", "action", "environment", "path", "keys", "summary", "ip", "approval", "digest", "region"];
 const APPROVAL_FIELDS: &[&str] = &["id", "by", "until"];
 
 /// Why a line of an export isn't a row this version can check.
@@ -373,14 +379,25 @@ pub fn put_opt(out: &mut Vec<u8>, s: Option<&str>) {
 /// the hash itself, each length-prefixed, so they mean the same on SQLite and Postgres and in an
 /// export.
 ///
-/// Two forms, told apart by their label, so neither's bytes can pass as the other's:
-/// - v1: every row without [`AuditEntry::as_operator`], whenever it was written.
-/// - v2: v1's fields, then `as_operator` as one byte; only rows that set it. Rows written before
-///   it, and every row since that doesn't need it, hash as they always did. Dropping the flag
-///   from a row, or adding it, changes its hash.
+/// Three forms, told apart by their label, so no form's bytes can pass as another's:
+/// - v1: every row without [`AuditEntry::as_operator`] or [`AuditEntry::region`], whenever it was
+///   written.
+/// - v2: v1's fields, then `as_operator` as one byte; only rows that set it and name no region.
+///   Rows written before it, and every row since that doesn't need it, hash as they always did.
+///   Dropping the flag from a row, or adding it, changes its hash.
+/// - v3: v1's fields, then `as_operator` as one byte (0 or 1), then the region; only rows that
+///   name a region (a read region's read, merged at the home). Dropping the region, or changing
+///   it, changes the hash.
 pub fn canonical(project: &str, e: &AuditEntry) -> Vec<u8> {
     let mut out = Vec::with_capacity(256 + e.summary.len());
-    put(&mut out, if e.as_operator { "roll-secrets:audit:v2" } else { "roll-secrets:audit:v1" });
+    put(
+        &mut out,
+        match (&e.region, e.as_operator) {
+            (Some(_), _) => "roll-secrets:audit:v3",
+            (None, true) => "roll-secrets:audit:v2",
+            (None, false) => "roll-secrets:audit:v1",
+        },
+    );
     put(&mut out, project);
     out.extend_from_slice(&e.seq.unwrap_or(0).to_be_bytes());
     out.extend_from_slice(&e.at.to_be_bytes());
@@ -413,8 +430,13 @@ pub fn canonical(project: &str, e: &AuditEntry) -> Vec<u8> {
         }
     }
     put_opt(&mut out, e.digest.as_deref());
-    if e.as_operator {
-        out.push(1);
+    match &e.region {
+        Some(region) => {
+            out.push(u8::from(e.as_operator));
+            put(&mut out, region);
+        }
+        None if e.as_operator => out.push(1),
+        None => {}
     }
     out
 }
@@ -716,11 +738,37 @@ mod tests {
         assert!(serde_json::to_value(row()).unwrap().get("as_operator").is_none(), "a v1 row's export is as it was");
     }
 
+    /// The v3 form, pinned: a read region's row names its region, which is hashed (with the operator
+    /// flag, set or not); without it the row is a different (v1 or v2) row. v1 and v2 bytes don't
+    /// change ([`a_v1_row_hashes_as_before`], [`a_v2_row_hashes_its_operator_flag`]).
+    #[test]
+    fn a_v3_row_hashes_its_region() {
+        let read = AuditEntry { region: Some("us-west-2".into()), ..row() };
+        assert_eq!(link("", "prj_test", &read), "45f4ec43d901e4c4927053d81dcde337f4e21a5339e442331bf161410d78fc44");
+        let admin = AuditEntry { actor: "usr_ada".into(), as_operator: true, ..read.clone() };
+        assert_eq!(link("", "prj_test", &admin), "14aa825c1171a43ca3b9ccab216ed3e94c652369f8b297d2e9613bdb4c1b19c8");
+        assert_ne!(link("", "prj_test", &read), link("", "prj_test", &row()), "the region is hashed");
+        assert_ne!(link("", "prj_test", &read), link("", "prj_test", &AuditEntry { region: Some("eu-west-1".into()), ..read.clone() }));
+        assert_ne!(link("", "prj_test", &admin), link("", "prj_test", &AuditEntry { as_operator: false, ..admin.clone() }));
+        let mut v1 = canonical("prj_test", &row());
+        let v3 = canonical("prj_test", &read);
+        assert!(v3.starts_with(&21u64.to_be_bytes()) && &v3[8..29] == b"roll-secrets:audit:v3");
+        v1.splice(8..29, *b"roll-secrets:audit:v3");
+        v1.push(0);
+        put(&mut v1, "us-west-2");
+        assert_eq!(v1, v3, "v3 is v1's fields, the operator byte, then the region");
+        let json = serde_json::to_value(&read).unwrap();
+        assert_eq!(json["region"], "us-west-2");
+        let back = AuditEntry::from_export(&json.to_string()).unwrap();
+        assert_eq!(link("", "prj_test", &back), link("", "prj_test", &read));
+        assert!(serde_json::to_value(row()).unwrap().get("region").is_none(), "a home row's export is as it was");
+    }
+
     /// An export read offline: every field this version writes is known, and a row with one it
     /// doesn't know (a newer roll's) is refused, not hashed without it and called `edited`.
     #[test]
     fn an_export_row_with_a_field_this_version_doesnt_know_is_refused() {
-        let full = AuditEntry { hash: Some("00".into()), as_operator: true, digest: Some("x.y.z".into()), ..row() };
+        let full = AuditEntry { hash: Some("00".into()), as_operator: true, digest: Some("x.y.z".into()), region: Some("us-west-2".into()), ..row() };
         let json = serde_json::to_value(&full).unwrap();
         let mut keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort();

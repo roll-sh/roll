@@ -1,4 +1,4 @@
-import { Check, ChevronDown, ChevronRight, ChevronsUpDown, ChevronUp, Copy, FileText, FoldVertical, MessageSquare, Search, UnfoldVertical } from "lucide-react";
+import { Check, ChevronDown, Link2, ChevronRight, ChevronsUpDown, ChevronUp, Copy, FileText, FoldVertical, MessageSquare, Search, UnfoldVertical } from "lucide-react";
 import { Fragment, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { markViewed, readViewed, viewedState, writeViewed, type Viewed, type ViewedMap } from "@/lib/diff-viewed";
 import { codeApi, type FileDiff, type Thread, type ThreadSide } from "@/lib/code-api";
@@ -689,6 +689,16 @@ function FileActions({ file, at, whole }: { file: FileDiff; at?: DiffAt; whole?:
       <button type="button" onClick={() => copy("path", file.path)} aria-label={`Copy the path ${file.path}`} title="Copy the path" className={btn}>
         {copied === "path" ? <Check className="size-3.5 text-ok" strokeWidth={1.5} /> : <Copy className="size-3.5" strokeWidth={1.5} />}
       </button>
+      {/* A link to this file in this diff (`#diff-<path>`: the page opens at it). */}
+      <button
+        type="button"
+        onClick={() => copy("link", `${window.location.origin}${window.location.pathname}${window.location.search}#diff-${encodeURIComponent(file.path)}`)}
+        aria-label={`Copy a link to ${file.path} in this diff`}
+        title="Copy a link to this file"
+        className={btn}
+      >
+        {copied === "link" ? <Check className="size-3.5 text-ok" strokeWidth={1.5} /> : <Link2 className="size-3.5" strokeWidth={1.5} />}
+      </button>
     </span>
   );
 }
@@ -823,6 +833,40 @@ export function DiffViewer({ files, review, viewedScope, at }: { files: FileDiff
   };
 
   const order = useMemo(() => (review ? threadOrder(files, review.threads) : []), [files, review]);
+  // A link to a file in the diff (`#diff-<path>`, a file header's copied link): the page opens at
+  // it once the files are drawn (the diff comes after the page, so the browser's own jump missed).
+  useEffect(() => {
+    const go = () => {
+      const h = window.location.hash;
+      if (!h.startsWith("#diff-")) return;
+      let path = "";
+      try {
+        path = decodeURIComponent(h.slice(6));
+      } catch {
+        return;
+      }
+      requestAnimationFrame(() => document.getElementById(`diff-${path}`)?.scrollIntoView({ block: "start" }));
+    };
+    go();
+    window.addEventListener("hashchange", go);
+    return () => window.removeEventListener("hashchange", go);
+  }, [files]);
+  // A link to a comment on a line (a notification's `#<comment id>`, or `#thread-<id>`): its
+  // thread, focused (its file opens, the card scrolls to it), once the threads are in.
+  useEffect(() => {
+    if (!review?.threads.length) return;
+    const go = () => {
+      const id = decodeURIComponent(window.location.hash.slice(1));
+      if (!id) return;
+      const t = review.threads.find((t) => t.id === id || `thread-${t.id}` === id || t.comments.some((c) => c.id === id));
+      if (t) setFocus(t.id);
+    };
+    go();
+    window.addEventListener("hashchange", go);
+    return () => window.removeEventListener("hashchange", go);
+    // Once a thread list arrives: not on every focus change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [review?.threads]);
   useEffect(() => {
     if (!order.length) return;
     const onKey = (e: KeyboardEvent) => {
@@ -846,13 +890,17 @@ export function DiffViewer({ files, review, viewedScope, at }: { files: FileDiff
       if (e.metaKey || e.ctrlKey || e.altKey || !["j", "k", "v"].includes(e.key)) return;
       const el = e.target as HTMLElement | null;
       if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.closest("[role=dialog]"))) return;
-      // The file at the top: the last whose header has reached the top of the window.
-      const tops = files.map((f) => document.getElementById(`diff-${f.path}`)?.getBoundingClientRect().top ?? Infinity);
-      const at = Math.max(0, tops.reduce((last, t, i) => (t <= 96 ? i : last), -1));
+      // The file at the top: the last whose header has reached where scrolling to a file leaves it
+      // (its own scroll margin, under the sticky header), a few pixels' leeway.
+      const tops = files.map((f) => {
+        const el = document.getElementById(`diff-${f.path}`);
+        return el ? el.getBoundingClientRect().top - (parseFloat(getComputedStyle(el).scrollMarginTop) || 0) : Infinity;
+      });
+      const at = Math.max(0, tops.reduce((last, t, i) => (t <= 8 ? i : last), -1));
       e.preventDefault();
       if (e.key === "v") return markFile(files[at], viewedState(viewed, files[at]) !== "viewed");
       // Before the first file reaches the top, j goes to it.
-      const to = e.key === "j" ? (tops[0] > 96 ? 0 : Math.min(at + 1, files.length - 1)) : Math.max(at - 1, 0);
+      const to = e.key === "j" ? (tops[0] > 8 ? 0 : Math.min(at + 1, files.length - 1)) : Math.max(at - 1, 0);
       document.getElementById(`diff-${files[to].path}`)?.scrollIntoView({ block: "start" });
     };
     window.addEventListener("keydown", onKey);

@@ -440,12 +440,16 @@ impl Gateway {
                 if changed {
                     tracing::info!(upstream = %up.id, user = %user, "an upstream MCP server asked for more scope than a person's connection has: it waits for them to connect again");
                 }
-                Failure::Person {
-                    code: "step_up",
+                // Its scope words are its own text: counted in roll's words, and kept apart.
+                let said = |s: &str, more: &str| roll_access::upstreams::scopes_said(s, more);
+                Failure::StepUp {
                     message: format!(
-                        "{} needs more of your authorization than your connection grants (it asked for {asked}): connect again signed in to roll (the dashboard's access page) and approve {wanted} there. roll never widens a connection on its own",
-                        up.name
+                        "{} needs more of your authorization than your connection grants (it asked for {}): connect again signed in to roll (the dashboard's access page) and approve {} there. roll never widens a connection on its own",
+                        up.name,
+                        said(asked, " more"),
+                        said(&wanted, "")
                     ),
+                    asked: asked.to_string(),
                 }
             }
             Ok(None) => Failure::Unreachable(Failure::Scope(asked.to_string()).words()),

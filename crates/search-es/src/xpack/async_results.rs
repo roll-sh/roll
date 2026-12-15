@@ -103,6 +103,22 @@ pub fn remove_own(ctx: &crate::rest::Ctx, id: &str, kind: Kind) -> bool {
     may && ctx.cluster.xpack.results.remove(id, kind)
 }
 
+/// `keep_alive` on a stored result's get (an async search's status too): its opener's result
+/// now ends that long from now, sooner as well as later (`AsyncTaskIndexService
+/// .updateExpirationTime`, which Elasticsearch 9.5.5 runs for an async search, SQL, EQL and
+/// ES|QL alike). A millisecond or more moves it (more is a submit's rule: a second for an async
+/// search, a minute for the others); 0, `-1`, less than a millisecond and none leave it.
+///
+/// Elasticsearch moves the expiry before it checks who asks, so there anyone let in ends or
+/// extends somebody else's result with it, a 404 in hand. Here it is the opener's alone: call
+/// this only with a result [`opened_by_caller`] ([`get_own`] returns no other).
+pub fn move_expiry(ctx: &crate::rest::Ctx, id: &str, e: &mut Entry, keep_alive_ms: i64) {
+    if keep_alive_ms > 0 {
+        e.expiration_ms = ctx.now_ms.saturating_add(keep_alive_ms);
+        ctx.cluster.xpack.results.set_expiry(id, e.expiration_ms);
+    }
+}
+
 /// The owner a result the request stores gets.
 pub fn owner(ctx: &crate::rest::Ctx) -> Option<String> {
     Some(crate::xpack::security::resource_owner(ctx))
@@ -418,24 +434,11 @@ impl Results {
         g.entries.get(id).filter(|e| e.kind == kind).cloned()
     }
 
-    /// Moves a result's expiry, sooner as well as later (`keep_alive` on an async search's get
-    /// and status: `AsyncTaskIndexService.updateExpirationTime`).
+    /// Moves a result's expiry, sooner as well as later ([`move_expiry`]).
     pub fn set_expiry(&self, id: &str, expiration_ms: i64) {
         let mut g = self.inner.lock();
         if let Some(e) = g.entries.get_mut(id)
             && expiration_ms != e.expiration_ms
-        {
-            e.expiration_ms = expiration_ms;
-            g.note(id);
-            self.flag(&g);
-        }
-    }
-
-    /// Extends a result's life (`keep_alive` on an EQL get).
-    pub fn touch(&self, id: &str, expiration_ms: i64) {
-        let mut g = self.inner.lock();
-        if let Some(e) = g.entries.get_mut(id)
-            && expiration_ms > e.expiration_ms
         {
             e.expiration_ms = expiration_ms;
             g.note(id);
@@ -617,7 +620,7 @@ mod tests {
     /// were known zeros and no end. An API key reads what its own descriptors and its owner's both
     /// allow, and a request run as another user what that user may. A raw action name in a role
     /// is a prefix. `keep_alive` moves the expiry for the opener, sooner as well as later, and
-    /// for nobody else.
+    /// for nobody else: on an async search's status and get, and on SQL's, EQL's and ES|QL's get.
     // On a runtime that takes a search off the reactor, as the server's does: a failed search's
     // shards are noted for the task that asked from in there.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -865,6 +868,56 @@ mod tests {
                 assert_eq!(field(&call("GET", &statuses[0], "", "owner").await.1, "expiration_time_in_millis"), expiry, "{who} {uri} {keep_alive}");
             }
         }
+        // SQL's, EQL's and ES|QL's get take `keep_alive` the same way, as on Elasticsearch: a
+        // millisecond or more moves the opener's result, sooner as well as later; 0, `-1` and
+        // less than a millisecond leave it; one that doesn't parse is 400. Nobody else's moves
+        // it, and SQL's and EQL's statuses have no such parameter.
+        let stored_expiry = |id: &str, kind: Kind| c.xpack.results.get(id, kind, crate::time::now_millis()).map(|e| e.expiration_ms).unwrap_or_else(|| panic!("{kind:?} {id} is gone"));
+        for (get, id, kind) in [(format!("/_sql/async/{sql}?format=json&"), sql, Kind::Sql), (format!("/_eql/search/{eql}?"), eql, Kind::Eql), (format!("/_query/async/{esql}?"), esql, Kind::Esql)] {
+            for (keep_alive, want) in [("30d", Some(30 * day)), ("2h", Some(2 * hour)), ("3h", Some(3 * hour)), ("90s", Some(90_000)), ("0", None), ("-1", None), ("999micros", None)] {
+                let before = stored_expiry(id, kind);
+                let (s, b) = call("GET", &format!("{get}keep_alive={keep_alive}"), "", "owner").await;
+                assert_eq!(s, 200, "{get} {keep_alive}: {b}");
+                let ends_in = stored_expiry(id, kind) - crate::time::now_millis();
+                match want {
+                    Some(ms) => assert!((ms - slack..=ms).contains(&ends_in), "{get} {keep_alive}: ends in {ends_in} ms"),
+                    None => assert_eq!(stored_expiry(id, kind), before, "{get} {keep_alive}"),
+                }
+            }
+            let before = stored_expiry(id, kind);
+            for who in ["plain", "monu"] {
+                for keep_alive in ["30d", "1ms"] {
+                    let (s, b) = call("GET", &format!("{get}keep_alive={keep_alive}"), "", who).await;
+                    assert_eq!((s, stored_expiry(id, kind)), (404, before), "{who} {get} {keep_alive}: {b}");
+                }
+            }
+            let (s, b) = call("GET", &format!("{get}keep_alive=nope"), "", "owner").await;
+            assert!(s == 400 && b.contains("failed to parse"), "{get}: {s} {b}");
+        }
+        // The expiry a status shows is the one the get left.
+        for (status, id, kind) in [(&statuses[1], sql, Kind::Sql), (&statuses[2], eql, Kind::Eql)] {
+            assert_eq!(expiry_of(&call("GET", status, "", "monu").await.1), stored_expiry(id, kind), "{status}");
+            let (s, b) = call("GET", &format!("{status}?keep_alive=1d"), "", "monu").await;
+            assert!(s == 400 && b.contains("contains unrecognized parameter: [keep_alive]"), "{status}: {s} {b}");
+        }
+        // Sooner too: a millisecond, and the result is gone, its status with it.
+        for (submit, body, get, status) in [
+            ("/_sql?format=json", r#"{"query":"SELECT n FROM i","keep_on_completion":true,"wait_for_completion_timeout":"10s"}"#, "/_sql/async/{id}?format=json", Some("/_sql/async/status/{id}")),
+            ("/i/_eql/search", r#"{"query":"process where true","keep_on_completion":true,"wait_for_completion_timeout":"10s"}"#, "/_eql/search/{id}", Some("/_eql/search/status/{id}")),
+            ("/_query/async", r#"{"query":"FROM i | LIMIT 1","keep_on_completion":true,"wait_for_completion_timeout":"10s"}"#, "/_query/async/{id}", None),
+        ] {
+            let (s, b) = call("POST", submit, body, "owner").await;
+            assert_eq!(s, 200, "{submit}: {b}");
+            let id = field(&b, "id");
+            let get = get.replace("{id}", &id);
+            let (s, b) = call("GET", &format!("{get}{}keep_alive=1ms", if get.contains('?') { '&' } else { '?' }), "", "owner").await;
+            assert_eq!(s, 200, "{get}: {b}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert_eq!(call("GET", &get, "", "owner").await.0, 404, "{get}");
+            if let Some(status) = status {
+                assert_eq!(call("GET", &status.replace("{id}", &id), "", "monu").await.0, 404, "{status}");
+            }
+        }
         // `monitor` reads no result and deletes none.
         let results = [format!("/_async_search/{search}"), format!("/_sql/async/{sql}?format=json"), format!("/_eql/search/{eql}"), format!("/_query/async/{esql}")];
         let deletes = [format!("/_async_search/{search}"), format!("/_sql/async/delete/{sql}"), format!("/_eql/search/{eql}"), format!("/_query/async/{esql}")];
@@ -1094,7 +1147,7 @@ mod tests {
         assert!(r.take_changes(0).is_empty());
         r.track_changes();
         r.put("b".into(), entry(Kind::Eql, 100), 0).unwrap();
-        r.touch("a", 50); // not later than its expiration: no change
+        r.set_expiry("a", 100); // the expiry it has: no change
         assert!(r.has_changes());
         let c = r.take_changes(0);
         assert_eq!(c.len(), 1);
@@ -1103,7 +1156,7 @@ mod tests {
         assert!(r.has_changes(), "taken, not written yet");
         r.written();
         assert!(!r.has_changes());
-        r.touch("a", 200);
+        r.set_expiry("a", 200);
         assert!(r.remove("b", Kind::Eql));
         let c = r.take_changes(0);
         assert_eq!(c.iter().map(|(id, e)| (id.as_str(), e.as_ref().map(|e| e.expiration_ms))).collect::<Vec<_>>(), vec![("a", Some(200)), ("b", None)]);

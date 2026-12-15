@@ -1104,6 +1104,10 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // there (404), and nobody is asked about a tool that can't run. One the operator hid is
     // decided as it was pinned, so only a grant that reaches that tool learns it's hidden (404).
     let mut pin: Option<DecidedPin> = None;
+    // What an approval of an upstream's tool shows the person deciding: the tool, and the
+    // arguments the agent sends, redacted as any route's body is (`Row::redacts_body` keeps them
+    // only as their keys and lengths wherever the approval leaves roll).
+    let mut asked_args: Option<Value> = None;
     let (mut unpinned, mut hidden) = (false, false);
     // Why a call of a tool with a resource argument names no value to decide it by.
     let mut no_value: Option<String> = None;
@@ -1148,6 +1152,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         unpinned = pin.is_none();
         // The audit row names the tool (the route's pattern doesn't); an MCP call's has its own.
         ctx.args = Some(json!({ "tool": tool }));
+        let arguments = json_body.as_ref().map_or(&Value::Null, |b| &b["arguments"]);
+        asked_args = Some(json!({ "tool": tool, "arguments": redact::value(arguments, row.product) }));
     }
     // What the request needs: one action, or every action a push's ref updates take.
     let mut needs = vec![match row.act {
@@ -1674,7 +1680,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 format!("{action} {p} {id}{at}{also} ({} {}{via})", ctx.method, row.route)
             });
             let asked_rule = crate::decided::with_unmet(quota_decided.clone().or_else(|| decided(rule)), &unmet);
-            let asked = Asked { headers: &parts.headers, path: original.path(), query: original.query().filter(|q| !q.is_empty()), path_and_query: original.path_and_query().map_or_else(|| original.path(), |p| p.as_str()), agent, body: &bytes, request_hash, args: ctx.args.clone(), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also: lent_also_rule.clone(), rule: asked_rule.clone(), flow: flow.clone(), unusual: unusual.clone(), quota: over_quota.as_ref().map(|o| (o.words(), o.json(now))), because: crate::decided::AskedBecause::gate(flow.is_some(), unusual.is_some(), agent_asked, over_quota.is_some(), asked_rule) };
+            let asked = Asked { headers: &parts.headers, path: original.path(), query: original.query().filter(|q| !q.is_empty()), path_and_query: original.path_and_query().map_or_else(|| original.path(), |p| p.as_str()), agent, body: &bytes, request_hash, args: asked_args.clone().or_else(|| ctx.args.clone()), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also: lent_also_rule.clone(), rule: asked_rule.clone(), flow: flow.clone(), unusual: unusual.clone(), quota: over_quota.as_ref().map(|o| (o.words(), o.json(now))), because: crate::decided::AskedBecause::gate(flow.is_some(), unusual.is_some(), agent_asked, over_quota.is_some(), asked_rule) };
             match ask(&ctx, row, action, resource.clone(), asked).await {
                 Ok(a) => {
                     // What the person approved reaches the product too, for this request alone: a
@@ -2408,6 +2414,8 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
                 Some((words, _)) => format!("{guard}this token is {words}, so it asks. "),
                 None => guard,
             };
+            // An MCP call sends the approval as the tool's `approval` argument; it can't set a header.
+            let again = if ctx.mcp.is_some() { format!("Call the tool again with \"approval\": \"{}\"", decided.id) } else { format!("Send it again with X-Roll-Approval: {}", decided.id) };
             let mut extra = json!({ "approval": decided.id, "url": url });
             if let Some((why, _)) = &flow {
                 extra["flow"] = json!(why);
@@ -2421,7 +2429,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
             Err(Box::new(deny(
                 StatusCode::FORBIDDEN,
                 "approval_pending",
-                format!("{guard}waiting for a person to approve this request: {url}. Send it again with X-Roll-Approval: {} to wait more, or run it once approved", decided.id),
+                format!("{guard}waiting for a person to approve this request: {url}. {again} to wait more, or run it once approved"),
                 extra,
             )))
         }

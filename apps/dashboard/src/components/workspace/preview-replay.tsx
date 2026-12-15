@@ -1,13 +1,13 @@
 import { useReducedMotion } from "@roll/brand";
-import { ArrowLeftRight, Check, CircleAlert, Link2, MessageSquarePlus, MousePointer2, Navigation, Pause, Play, TriangleAlert } from "lucide-react";
+import { ArrowLeftRight, Check, CircleAlert, Link2, MessageSquarePlus, MousePointer2, Navigation, Pause, Play, StepForward, TriangleAlert } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { copyPlain } from "@/lib/clipboard";
-import { fontsNotShown, type NoteRecording, type Phase, PHASE_NAMES, phaseBars, type Pictures, type ReplayData, Stage, isShell, shell, timeline, type TimelineEntry } from "@/lib/preview-recording";
-import { noteFont, notePicture, noteRecording, sessionFont, sessionLink, sessionPicture, sessionRecording } from "@/lib/previews-api";
+import { failedStep, fontsNotShown, type NoteRecording, type Phase, PHASE_NAMES, phaseBars, type Pictures, type ReplayData, Stage, isShell, shell, timeline, type TimelineEntry } from "@/lib/preview-recording";
+import { flowRecording, noteFont, notePicture, noteRecording, sessionFont, sessionLink, sessionPicture, sessionRecording } from "@/lib/previews-api";
 import { MakeFlow } from "./preview-flows";
 import { errorText } from "./previews-common";
 import { HoverCard } from "../hover";
-import { Connecting } from "../ui";
+import { Connecting } from "../loading";
 
 /** The scrubber's own scale: its end is the note's moment exactly, however long the replay. */
 const SCRUB = 1000;
@@ -91,6 +91,34 @@ export function SessionReplay({ previewId, session, onNote, at, link }: { previe
   return <Player data={data} picture={picture} font={font} ends="Ends a few seconds after what went wrong." onNote={onNote} at={at} link={link} />;
 }
 
+/** A flow's run's recording lists no pictures or fonts for roll to serve (its page was served
+ * inside the run's container): nothing to ask for. */
+const NONE = () => Promise.resolve(null);
+
+/**
+ * A failed flow's last run (Playwright's trace viewer, Meticulous's replays): its page from its
+ * load to where it stopped, each step's start in the timeline with why it failed on the step it
+ * failed at, and its console and network. It opens on that step, marked on the scrubber.
+ */
+export function FlowReplay({ projectId, flow }: { projectId: string; flow: string }) {
+  const [data, setData] = useState<ReplayData | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    flowRecording(projectId, flow).then(
+      (r) => live && (r ? setData(r) : setError("Its run's recording is gone: its next run replaced it, or the project's replays needed the room.")),
+      (e: unknown) => live && setError(errorText(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [projectId, flow]);
+  const stop = useMemo(() => (data ? failedStep(data.recording) : null), [data]);
+  if (error) return <p className="mt-1 text-[11.5px] text-subtle">{error}</p>;
+  if (!data) return <div className="mt-1 text-muted"><Connecting shape="lines" rows={2} label="Reading the run…" /></div>;
+  return <Player data={data} picture={NONE} font={NONE} ends={stop ? `Ends where the flow stopped, at step ${stop.n}.` : "Ends where the flow stopped."} at={stop?.t} mark={stop ? { t: stop.t, label: `Step ${stop.n}, where it failed` } : undefined} />;
+}
+
 /** The fonts and pictures roll serves a replay (`fonts`, `pictures`), as `data:` URLs by their URL
  * in the recording, fonts first, four asked at a time; one roll serves none of is left out. */
 async function readPictures(lists: [(n: number) => Promise<string | null>, string[]][], live: () => boolean): Promise<Map<string, string>> {
@@ -114,7 +142,7 @@ async function readPictures(lists: [(n: number) => Promise<string | null>, strin
  * makes every node), with the pointer and clicks drawn over it. The frame takes no pointer and
  * no focus: it's a picture of the page, not the page.
  */
-function Player({ data, picture, font, ends, onNote, at: opening, link }: { data: ReplayData; picture: (n: number) => Promise<string | null>; font: (n: number) => Promise<string | null>; ends: string; onNote?: (at: number) => void; at?: number; link?: string }) {
+function Player({ data, picture, font, ends, onNote, at: opening, link, mark }: { data: ReplayData; picture: (n: number) => Promise<string | null>; font: (n: number) => Promise<string | null>; ends: string; onNote?: (at: number) => void; at?: number; link?: string; mark?: { t: number; label: string } }) {
   const reduced = useReducedMotion();
   const frame = useRef<HTMLIFrameElement>(null);
   const wrap = useRef<HTMLDivElement>(null);
@@ -283,6 +311,7 @@ function Player({ data, picture, font, ends, onNote, at: opening, link }: { data
                 {playing ? <Pause className="size-3.5" strokeWidth={1.5} /> : <Play className="size-3.5" strokeWidth={1.5} />}
               </button>
             )}
+            <span className="relative flex min-w-0 flex-1 items-center">
             <input
               type="range"
               aria-label="Where in the replay"
@@ -298,6 +327,23 @@ function Player({ data, picture, font, ends, onNote, at: opening, link }: { data
               }}
               className="h-1 min-w-0 flex-1 accent-accent"
             />
+            {/* Where a flow's run failed: a tick on the scrubber that goes there. */}
+            {mark && start !== null && length > 0 && mark.t >= start && (
+              <button
+                type="button"
+                title={mark.label}
+                aria-label={`Go to ${mark.label.charAt(0).toLowerCase()}${mark.label.slice(1)}`}
+                onClick={() => {
+                  setPlaying(false);
+                  go(Math.min(mark.t - start, length));
+                }}
+                className="absolute -top-1.5 h-4 w-2 -translate-x-1/2 rounded-sm"
+                style={{ left: `${Math.min(100, ((mark.t - start) / length) * 100)}%` }}
+              >
+                <span className="mx-auto block h-full w-0.5 rounded-full bg-danger" aria-hidden="true" />
+              </button>
+            )}
+            </span>
             <span className="shrink-0 font-mono text-[10.5px] text-subtle tabular-nums">
               {clock(time)} / {clock(length)}
             </span>
@@ -382,7 +428,7 @@ type RequestLine = Extract<TimelineEntry, { kind: "request" }>;
 function Timeline({ lines, at, from, to, onSeek }: { lines: TimelineEntry[]; at: number; from: number; to: number; onSeek: (t: number) => void }) {
   const requests = lines.filter((l): l is RequestLine => l.kind === "request");
   const said = lines.filter((l) => l.kind !== "request");
-  const errors = lines.filter((l) => l.kind === "error" || (l.kind === "console" && l.level === "error")).length;
+  const errors = lines.filter((l) => l.kind === "error" || (l.kind === "console" && l.level === "error") || (l.kind === "step" && l.why)).length;
   const failed = requests.filter((r) => r.status >= 400).length;
   const [tab, setTab] = useState<"console" | "network">(said.some((l) => l.kind !== "page") || !requests.length ? "console" : "network");
   const shown = tab === "console" ? said : requests;
@@ -414,8 +460,8 @@ function Timeline({ lines, at, from, to, onSeek }: { lines: TimelineEntry[]; at:
       <ol role="tabpanel" aria-label={tab === "console" ? "Console" : "Network"} className="max-h-72 space-y-px overflow-y-auto rounded-md border border-line-2 p-1">
         {shown.length === 0 && <li className="px-1.5 py-1 text-[11.5px] text-subtle">{tab === "console" ? "Nothing said." : "No requests in it."}</li>}
         {shown.map((l, i) => {
-          const words = l.kind === "error" || l.kind === "console" ? l.text : l.kind === "page" ? l.path : requestWords(l);
-          const what = l.kind === "error" ? "Error" : l.kind === "console" ? (l.level === "error" ? "Console error" : "Console warning") : l.kind === "page" ? "Page" : "Request";
+          const words = l.kind === "error" || l.kind === "console" ? l.text : l.kind === "page" ? l.path : l.kind === "step" ? `Step ${l.n}${l.why ? `: ${l.why}` : ""}` : requestWords(l);
+          const what = l.kind === "error" ? "Error" : l.kind === "console" ? (l.level === "error" ? "Console error" : "Console warning") : l.kind === "page" ? "Page" : l.kind === "step" ? "Step" : "Request";
           const row = (
             <button
               type="button"
@@ -446,7 +492,7 @@ function Timeline({ lines, at, from, to, onSeek }: { lines: TimelineEntry[]; at:
                   </span>
                 </span>
               ) : (
-                <span className={`min-w-0 flex-1 break-words ${l.kind === "page" ? "font-mono text-[11px]" : ""}`}>{words}</span>
+                <span className={`min-w-0 flex-1 break-words ${l.kind === "page" ? "font-mono text-[11px]" : ""} ${l.kind === "step" && l.why ? "text-danger" : ""}`}>{words}</span>
               )}
             </button>
           );
@@ -472,6 +518,7 @@ function LineIcon({ line: l }: { line: TimelineEntry }) {
   if (l.kind === "error" || (l.kind === "console" && l.level === "error")) return <CircleAlert className={`${cls} text-danger`} strokeWidth={1.5} aria-hidden="true" />;
   if (l.kind === "console") return <TriangleAlert className={`${cls} text-muted`} strokeWidth={1.5} aria-hidden="true" />;
   if (l.kind === "page") return <Navigation className={`${cls} text-muted`} strokeWidth={1.5} aria-hidden="true" />;
+  if (l.kind === "step") return <StepForward className={`${cls} ${l.why ? "text-danger" : "text-muted"}`} strokeWidth={1.5} aria-hidden="true" />;
   return <ArrowLeftRight className={`${cls} ${l.status >= 400 ? "text-danger" : "text-muted"}`} strokeWidth={1.5} aria-hidden="true" />;
 }
 

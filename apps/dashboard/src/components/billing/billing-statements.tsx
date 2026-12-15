@@ -5,7 +5,7 @@ import { csvName, monthName, nanos, productLabel, quantity, statementCsv } from 
 import { Collapse } from "../agents/animated-height";
 import { btn } from "../ui";
 import { Card, Resource } from "./billing-month";
-import { Connecting } from "../ui";
+import { Connecting } from "../loading";
 import { LoadFailed } from "../loading";
 
 const STATE: Record<Statement["state"], string> = { open: "open", settled: "settled" };

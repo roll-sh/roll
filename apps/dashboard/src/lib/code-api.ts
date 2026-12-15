@@ -456,6 +456,10 @@ export interface TreeEntry {
   mode: string;
   size: number | null;
   last_change: { changeset: string; message: string; time: number } | null;
+  /** A folder holding only a folder (and so on): the path past it (`main/java`), shown folded. */
+  fold?: string;
+  /** A submodule's commit, and where it lives (from `.gitmodules`; null when it isn't a web address). */
+  submodule?: { commit: string; url: string | null };
 }
 
 export interface Tree {
@@ -1665,6 +1669,9 @@ export interface SearchMatch {
   path: string;
   line: number;
   text: string;
+  /** With `context`: the lines just before and after it. */
+  before?: string[];
+  after?: string[];
 }
 
 export interface SearchResult {
@@ -1687,6 +1694,8 @@ export interface SearchQuery {
   limit?: number;
   /** A branch, change head, changeset or commit; the default branch when left out. */
   rev?: string;
+  /** Lines kept around each match (0-3). */
+  context?: number;
 }
 
 // ── blame ──
@@ -2183,7 +2192,8 @@ export function createCodeApi(
 
     /** `at`: only the refs at these changesets (200 at most). */
     refs: (repo: string, at?: string[]) => call<Ref[]>("GET", `${rp(repo)}/refs${at ? qs({ at: at.join(",") }) : ""}`),
-    tree: (repo: string, rev: string, path = "") => call<Tree>("GET", `${rp(repo)}/tree/${enc(rev)}/${filePath(path)}`),
+    /** `fold`: each folder holding only a folder says the run past it (`fold`), as the file table shows it. */
+    tree: (repo: string, rev: string, path = "", fold = false) => call<Tree>("GET", `${rp(repo)}/tree/${enc(rev)}/${filePath(path)}${fold ? "?fold=1" : ""}`),
     /** Raw file bytes; fetch it directly or link to it. */
     blobUrl: (repo: string, rev: string, path: string) => `${base}${rp(repo)}/blob/${enc(rev)}/${filePath(path)}`,
     codeowners: (repo: string, path: string) => call<PathOwners>("GET", `${rp(repo)}/codeowners/${filePath(path)}`),
@@ -2215,6 +2225,8 @@ export function createCodeApi(
     blame: (repo: string, rev: string, path: string) => call<Blame>("GET", `${rp(repo)}/blame/${enc(rev)}/${filePath(path)}`),
     compare: (repo: string, base: string, head: string) =>
       call<Compare>("GET", `${rp(repo)}/compare/${enc(base)}...${enc(head)}`),
+    /** Tree to tree (`base..head`): what differs between two revisions, not since one left the other. */
+    compareTrees: (repo: string, base: string, head: string) => call<Compare>("GET", `${rp(repo)}/compare/${enc(base)}..${enc(head)}`),
     writeChangeset: (repo: string, body: WriteChangeset) => call<Changeset>("POST", `${rp(repo)}/changesets`, body),
     land: (repo: string, body: (WriteChangeset | { changeset: string }) & { ref?: string; bypass?: boolean }) =>
       land(`${rp(repo)}/land`, body),
@@ -2370,7 +2382,7 @@ export function createCodeApi(
     search: (repo: string, q: SearchQuery) =>
       call<SearchResult>(
         "GET",
-        `${rp(repo)}/search${qs({ q: q.q, regex: q.regex ? "true" : undefined, case: q.case ? "true" : undefined, path: q.path, limit: q.limit, rev: q.rev })}`,
+        `${rp(repo)}/search${qs({ q: q.q, regex: q.regex ? "true" : undefined, case: q.case ? "true" : undefined, path: q.path, limit: q.limit, rev: q.rev, context: q.context || undefined })}`,
       ),
     pricing: () => call<Pricing>("GET", "/v1/code/pricing"),
     /** Null when the owner uses roll's hosted reviewer. */

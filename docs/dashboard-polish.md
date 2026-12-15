@@ -2354,6 +2354,143 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - A history page reads only the refs at its changesets (`GET …/refs?at=`, MCP's `list_refs` too):
   every tag came with every page. A followed rename in a changeset deleting over 2,000 files looks
   among the same name only.
+
+## Code search shows each match's surroundings (#2770)
+
+- `GET …/search?context=1-3` (and MCP's `search_code`) keeps the lines before and after each match
+  (`before`, `after`; code-index's matcher, at a revision too). The search page asks for two and
+  shows each file's matches in runs with their surroundings, those that touch joined and a `⋯`
+  between the rest, the matched lines brighter (`lib/search-context.ts`).
+
+## Every branch and tag downloads (#2771)
+
+- Branches and Tags give each row a ZIP link (GitHub's per-ref Download ZIP: its files without
+  git, `…/archive/<ref>.zip`, by its full name so a tag and a branch of one name differ; a token
+  reader's private download through `DownloadLink`). The header's Clone menu keeps the default
+  branch's.
+
+## A CSV or TSV file is a table (#2772)
+
+- A `.csv` or `.tsv` file opens as a table (GitHub's): its first row the header, each row
+  numbered, quoted fields as RFC 4180 has them (commas, line breaks, doubled quotes), a cell's
+  long text on hover; Preview and Code switch as a Markdown file's do. Parsed in the loader and
+  bounded (1,000 rows, 50 columns, 500 characters a cell; said when cut), so only what shows leaves
+  it (`lib/csv.ts`).
+
+## The twenty-sixth review's fixes (#2774)
+
+- SECURITY: MCP's lockdown withheld a fork's search match (`text`) but not the lines around it
+  that `context` added (`before`, `after`): six lines of a fork's own words a match reached a
+  model. They're its author's text now (roll-auth's lockdown fields; a blame range's `before`, a
+  changeset id, is withheld on an outside record with them).
+- A CSV with a quote that never closes was one cell of the rest of the file (cut, unsaid): it's
+  read as text. Columns cut at exactly the 1,000th row say so; blank lines aren't rows.
+- A link to a line of a CSV (a search hit, a permalink, `#L12`) opens its Code view, where lines
+  are; the table's scroller takes the keyboard and has a name.
+- Shift+Tab with a selection ending in its last line's indent kept the selection (it collapsed);
+  a file starting with a newline indents from its first line.
+- A tag's ZIP on Tags is named for the tag (`repo-v1.zip`, as its release's), unless a branch has
+  its name. A search match's context lines aren't links (one stop a match). An upload's folder
+  note clears when files are picked.
+
+## An SVG's source, and where a submodule lives (#2777)
+
+- An SVG shows as a picture with Preview and Code beside it (its source highlighted as XML,
+  `?plain=1`), as a Markdown file's.
+- A submodule's row names the commit it pins (`lib @ abc1234`) and links to where it lives at that
+  commit, as GitHub's does: the tree API reads the root's `.gitmodules` (only when the folder has
+  a submodule) and gives each one `submodule: {commit, url}`, its address turned into a web page's
+  (`https://host/path` from an https, ssh or `git@host:` address; nothing for a relative or other
+  one, `render::web_url`).
+
+## A folder holding only a folder folds (#2779)
+
+- A folder whose only entry is a folder (and so on) reads as one row, `src/main/java`, opening at
+  the end of the run (GitHub's): the tree API gives it `fold` (the path past it), looked up for a
+  folder's first 50 folders, 8 deep.
+
+## A branch names its pull request; tags by version (#2781)
+
+- A branch's row on Branches links its open pull request (`#12`, its title on hover; the newest
+  200 open changes are read beside the refs), as a pushed branch opens one.
+- Tags are newest version first (`v1.10` before `v1.9`, a numeric collation): they were by their
+  latest change's time, read for the first 60 refs only, so the rest came in no order.
+
+## The twenty-seventh review's fixes, and 15 KiB off the repo page (#2782)
+
+- SECURITY: MCP's lockdown didn't withhold a fork's tree entries' new `fold` path or `submodule`
+  address (names and a URL the fork chose), and a fork's root listing (`/tree/{rev}/`, what
+  `list_tree` without a path reads) was never marked outside at all: both are now.
+- Folding read up to 400 listings (each with every file's size) on the async threads, on every
+  tree read: it's asked for (`?fold=1`, the file table only), off them, and follows tree objects
+  alone (`Store::fold_chain`).
+- A link to a CSV's line went to the site's root (a bare `?plain=1` resolves there): it keeps the
+  file's path.
+- Tags: a release before its pre-releases (`v1.0.0` above `v1.0.0-rc10`), names that aren't
+  versions after the versions (`lib/versions.ts`); the latest changesets read are every branch's
+  and the newest tags', the ones shown first.
+- A submodule's https address keeps its port; `.gitmodules` keys are any case and a value ends at
+  a comment.
+- 28 files took only the loading lines (`Connecting`) from `components/ui`, which loads all of it
+  (icons, the dot field, the clipboard): they take them from `components/loading`, and a
+  convention keeps it. Repo page: 575 of 590 KiB.
+
+## Lockdown's sweep (#2786)
+
+- Three reviews in a row found a new field carrying a fork's words past MCP's lockdown (search
+  context, a tree's `fold`, a submodule's address). A test now plants one word in every name,
+  content and message a fork chooses and calls every read tool at its revision under lockdown
+  (files, trees, history, its changeset, a compare, search with context, blame): the word in any
+  answer fails it, whatever the field is called. Checked against a mutant: without `before` and
+  `after` withheld, it fails at search.
+
+## The twenty-seventh review's rest (#2791)
+
+- The sidebar's tree folds as the file table does (`src/main/java`, opening at the run's end, and
+  opening and closing by its own path).
+- A link to a line of a rendered Markdown file or an SVG picture opens its Code view, as a CSV's
+  does (one check in `FileView` for every preview).
+- A relative submodule address (`../lib`, git's: relative to the repo's own) names the roll repo
+  beside it (`render::relative_url`; one that climbs out, or isn't `owner/repo`, none).
+
+## A pull request's page, against GitHub's (#2793)
+
+- A review against GitHub's and GitLab's pull request pages; its bugs:
+  - `j`, `k` and `v` took the file at the top as the last within 96 px, where a jump leaves it at
+    128 (its scroll margin): a second `j` went to the same file and `v` marked the one before.
+    They read each file's own margin now.
+  - A notification about a comment on a line (`#<comment id>`) opened the page and nothing more:
+    its thread is focused now (its file open, the card scrolled to; `#thread-<id>` too).
+  - A comment being written on a line, or a reply, was lost when its row was drawn again
+    (context expanded, whitespace hidden, the layout switched, a range extended): the tab keeps
+    it (`useDraft`) until it's added, posted or cancelled. (`useDraft` kept a value only at the next
+    render, which a form emptied as it closes never has: a value is kept at once now.)
+  - Close was one click with no way back, and it, Land, Add to queue and a preview's Create and
+    Delete showed to readers the API refuses: they're a writer's, and Close asks first.
+  - "Landed as" on the signed-in page links its changeset, as the public one does.
+
+## Since your review (#2794)
+
+- When a person's latest review of a pull request read an older head, its diff offers "Since your
+  review (rev N)" beside "All changes" (GitHub's "changes since your last review"): what differs
+  between the head they reviewed and the head now, tree to tree (`compare/{reviewed}..{head}`), with
+  its threads and Viewed marks as the whole diff has them.
+
+## Behind the default branch, before landing (#2797)
+
+- An open pull request whose base the default branch has moved past says so before anyone tries
+  to land it (GitHub's "out-of-date"): how many newer changesets, and the files both changed,
+  where landing may conflict (roll merges each file three ways: lines apart still merge), or that
+  none are its files. It reads the default branch's side since they parted
+  (`compare/{head}...{default}`), so a conflict isn't found only by landing.
+
+## The rail stays; links to a file (#2800)
+
+- A pull request's rail (what decides whether it lands: blockers, checks, the review) stays in view
+  all the way down a long diff, under the page's header, scrolling on its own when taller than the
+  window; the public page's too.
+- A file's header copies a link to it in the diff (`#diff-<path>`), and the page opens at the file
+  a link names once the diff is drawn (it comes after the page, so the browser's own jump missed).
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2370,34 +2507,48 @@ Ranked by what a person notices first. The top item is in progress.
    - A file's history follows exact renames only (a rename with edits stops it, as the diff's
      renames do).
    - A branch with a `/` in a GitHub-shaped `/tree/feature/login/src` reads as `feature`.
-   - Download ZIP is the default branch only (no archive on a branch's or a tag's page).
-   - Search shows no context lines, no page past its cap, code only.
-   - Branches can't be deleted or made; a branch doesn't link its open change; tags sort by time.
-   - PDF, CSV, notebooks and video get "binary"; an SVG has no source view.
-   - Single-child folders aren't folded (`src/main/java/com/acme`); a submodule row is plain text.
+   - Search has no page past its cap, and searches code only.
+   - No New or Delete branch (decided): in roll a pushed branch opens its pull request, and deleting
+     one closes it; a branch made empty here would open an empty one.
+   - PDF, notebooks and video get "binary".
    - No fork for a reader of a public repo; clone is HTTPS only.
-3. **The twenty-fifth review's rest** (#2760-#2765): a rename with edits ends a file's history
+3. **A pull request's page, against GitHub's** (#2793's review): a revisions list (any two
+   revisions compared); a timeline of pushes,
+   reviews, labels, draft and queue events; an update/rebase from the page (the files both
+   changed are said since #2797); auto-land when checks pass; sticky file headers on long diffs, a
+   persistent file tree; huge files' "Load diff"; a pending review's drafts kept on a
+   new revision at stale lines; editing and deleting diff comments, reactions, mentions; links to
+   a line; Viewed marks across devices; file-level comments; reopening; the linked
+   issue by number (the change has only its `wi_` id).
+4. **The twenty-seventh review's rest** (#2774-#2781): a submodule's link is GitHub's `/tree/<sha>`
+   on every host (Bitbucket's and Gitea's differ); a blame range's `before` is withheld on a
+   fork's blame in lockdown.
+5. **The twenty-sixth review's rest** (#2766-#2772): search context isn't merged server-side
+   (consecutive matches each carry their neighbours to an MCP client); `refs?at=` still reads every
+   ref; a semicolon CSV is one column; the table isn't searchable or virtualized; an empty file
+   edited previews a blank line removed.
+6. **The twenty-fifth review's rest** (#2760-#2765): a rename with edits ends a file's history
    (exact renames only); a new file and Markdown have no preview; the editor's view switch has no
    arrow keys; delete mode doesn't guard a typed message; opening the editor runs the folder's
    last-change scan it doesn't use.
-4. **The twenty-fourth review's rest** (#2746-#2759): a history filter by `since` reads on to the
+7. **The twenty-fourth review's rest** (#2746-#2759): a history filter by `since` reads on to the
    root (author times needn't fall along history); `#N` links whether or not it exists, and a
    mirrored host's `(#1234)` names roll's 1234; the editor has no rename or line numbers; `/commits/feature/x` reads a slash branch as `feature`.
-5. **The twenty-third review's rest** (#2734-#2745): a squash-merged pull request's changeset has
+8. **The twenty-third review's rest** (#2734-#2745): a squash-merged pull request's changeset has
    no "Landed from" (no head to find it by: the host's merge commit isn't stored); `/raw/…`,
    `/issues/new` and `/actions` from GitHub are 404s; expanding keeps no scroll anchor; the git id
    button's "copied" isn't announced.
-6. **The twenty-second review's rest** (#2723-#2724): a failed review-file read has no test (blob
+9. **The twenty-second review's rest** (#2723-#2724): a failed review-file read has no test (blob
    reads have no fault hook to make one fail); "Owned by" links names no roll owner may have;
    `RepoIndex::lookup` repeats `definitions` and `references`' SQL; the touch button hides on a
    sideways pan too.
-7. **The twenty-first review's rest** (#2716-#2721):
+10. **The twenty-first review's rest** (#2716-#2721):
    - Names outside ASCII: the index reads only ASCII names (`[A-Za-z_$][A-Za-z0-9_$]*`), so the
      lookup stays ASCII until the index reads any script's (a rebuild of every index).
-8. **The twentieth review's rest** (#2699-#2711), most harmful first:
+11. **The twentieth review's rest** (#2699-#2711), most harmful first:
    - The symbol panel answers only for the default branch (a change's head or an old tag shows the
      default branch's places, saying so).
-9. **The nineteenth review's rest** (#2680-#2697), most harmful first:
+12. **The nineteenth review's rest** (#2680-#2697), most harmful first:
    - A file windowed past 2,000 lines can't be selected whole (⌘A copies what's drawn): Copy is
      the way, and says so nowhere.
    - "Unrelated" histories on a repo past 200,000 changesets read as too far apart, and a first
@@ -2407,27 +2558,27 @@ Ranked by what a person notices first. The top item is in progress.
      is a guess (22 px) rather than a measured row; a long file's server page holds its first 128
      lines only.
    - Renames with edits (under 100% similar) still read as a delete and an add.
-10. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
+13. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
    harmful first:
    - Blame's way back leads to a "binary" page when the older file was.
    - Compare: the list is first-parent only (a merge of 40 reads as one); the branches page has no ahead and behind (a
      walk per branch: wants a cached count).
-11. **The seventeenth review's rest**, most harmful first:
+14. **The seventeenth review's rest**, most harmful first:
    - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
-12. **The twelfth review's rest**, most harmful first:
+15. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
-13. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
+16. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
    operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),
    or used by the CLI's flows (`valuesDelta`, `unstored`, `ensureEnvironment`). Every contract
    route a person reaches for has a client now (#2447).
-14. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
+17. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
    (pooling is #2317).
-15. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+18. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-16. Left as they are, with the reasons: generated notes saved as a release's body keep no outside
+19. Left as they are, with the reasons: generated notes saved as a release's body keep no outside
    mark (`list_releases` returns them as a writer's text: a writer chose to publish them, as on
    GitHub); a published release's watchers are told inside the
    publishing write (at most 1,000 rows, each a select and an upsert: bounded, and the rows can't
@@ -2437,7 +2588,7 @@ Ranked by what a person notices first. The top item is in progress.
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-17. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+20. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),

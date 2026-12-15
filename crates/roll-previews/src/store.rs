@@ -274,6 +274,28 @@ CREATE TABLE IF NOT EXISTS mask_bases (
     claim_until INTEGER NOT NULL,
     PRIMARY KEY (kind, parent, name)
 );
+-- A seeded base (`seed.base`; Neon's and Supabase's seeded parents): the project's seed run once,
+-- at the default branch's head, into a branch of each of a preview's data resources (`branches`,
+-- JSON [`SeedBranch`]), which previews whose seed inputs match branch from instead of seeding.
+-- `digest` is what it was seeded from (the inputs, the masked bases or parents, trust), `lineage`
+-- the same without the inputs and masked bases (a newer one of a lineage replaces it), `inputs`
+-- the seed's inputs' digest alone. `making` while one converge makes it (until `claim_until`),
+-- then `ready`; `bytes` and `usd_month` what its branches hold, read again by the leader.
+CREATE TABLE IF NOT EXISTS seed_bases (
+    project_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    lineage TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    inputs TEXT NOT NULL,
+    branches TEXT NOT NULL,
+    state TEXT NOT NULL,
+    made_at INTEGER NOT NULL,
+    claim_until INTEGER NOT NULL,
+    bytes INTEGER NOT NULL DEFAULT 0,
+    usd_month REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (project_id, name)
+);
 -- A page someone refused at a head (Chromatic's Deny), with why: the review fails until a new
 -- head or an accept; an accept of the page clears it, as a refusal clears the page's accept.
 CREATE TABLE IF NOT EXISTS visual_page_refusals (
@@ -380,6 +402,20 @@ CREATE TABLE IF NOT EXISTS flow_log (
     version INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS flow_log_project ON flow_log (project_id, at);
+-- A failed flow's run's recording (docs/previews.md, A failed flow's run as a replay): its last
+-- run's (`flows.last_run`, at `run_at` on `preview_id`), sealed as a session's and bound to the
+-- project, the flow and that run; replaced or gone with that run, and counted with the project's
+-- sessions' bytes (`recording::PROJECT_SESSION_BYTES`).
+CREATE TABLE IF NOT EXISTS flow_recordings (
+    project_id TEXT NOT NULL,
+    flow_id TEXT NOT NULL,
+    preview_id TEXT NOT NULL,
+    run_at INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    stored INTEGER NOT NULL,
+    sealed TEXT NOT NULL,
+    PRIMARY KEY (project_id, flow_id)
+);
 -- What a flow's page ran on main's preview, per revision of its service it ran at
 -- (docs/previews.md, Flows picked by what a change's code reaches): the files its scripts'
 -- source maps name (`json`, a `coverage::Covered`), of the flow's steps as replayed (`steps`, a
@@ -845,7 +881,8 @@ pub struct Hook {
 }
 
 /// A hook's columns, as [`hook_row`] reads them.
-const FLOW_COLUMNS: &str = "id, name, page, steps, recorded, source, by, at, changed_by, changed_at, version, last_run";
+const FLOW_COLUMNS: &str = "id, name, page, steps, recorded, source, by, at, changed_by, changed_at, version, last_run, \
+     (SELECT COUNT(*) FROM flow_recordings r WHERE r.project_id = flows.project_id AND r.flow_id = flows.id)";
 
 fn json_of<T: serde::Serialize + ?Sized>(v: &T) -> Result<String> {
     serde_json::to_string(v).map_err(|e| Error::Internal(e.to_string()))
@@ -871,7 +908,8 @@ fn flow_row(r: &code_sql::Row<'_>) -> code_sql::Result<crate::flows::Flow> {
         changed_at: r.get(9)?,
         version: r.get(10)?,
         to_give,
-        last_run: r.get::<_, Option<String>>(11)?.and_then(|s| serde_json::from_str(&s).ok()),
+        // Whether its run's recording is still kept (the project's bytes may have let it go).
+        last_run: r.get::<_, Option<String>>(11)?.and_then(|s| serde_json::from_str::<crate::flows::LastRun>(&s).ok()).map(|run| crate::flows::LastRun { recording: r.get::<_, i64>(12).is_ok_and(|n| n > 0), ..run }),
     })
 }
 
@@ -1136,6 +1174,43 @@ pub enum BaseClaim {
     Make { name: String },
     /// Another converge is making one: mask this branch itself meanwhile.
     Busy,
+}
+
+/// One data resource's branch in a seeded base: what it was made from (`from`, a masked base's
+/// ref; empty: the parent itself) and its ref (empty until it's made).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SeedBranch {
+    pub kind: Kind,
+    pub parent: String,
+    #[serde(default)]
+    pub from: String,
+    #[serde(default)]
+    pub r#ref: String,
+}
+
+/// What [`Store::claim_seed_base`] found.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SeedClaim {
+    /// Branch each resource from its branch here.
+    Ready { name: String, branches: Vec<SeedBranch> },
+    /// Make one named so (and say [`Store::seed_base_ready`]).
+    Make { name: String },
+    /// Another converge is making it.
+    Busy,
+}
+
+/// A seeded base's row, as the leader's sweep reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeedBaseRow {
+    pub project_id: String,
+    pub name: String,
+    pub lineage: String,
+    pub repo: String,
+    pub inputs: String,
+    pub branches: Vec<SeedBranch>,
+    pub ready: bool,
+    pub made_at: i64,
+    pub claim_until: i64,
 }
 
 /// A restore point (`…/restore-points`): the preview's data saved as it was, to put back later.
@@ -1420,13 +1495,47 @@ fn prune_replay_assets(c: &Conn<'_>, of: Pruned<'_>) -> code_sql::Result<()> {
 /// each once: what [`crate::recording::PROJECT_SESSION_BYTES`] bounds.
 fn project_session_bytes(c: &Conn<'_>, project: &str) -> code_sql::Result<i64> {
     let sessions: i64 = c.query_row("SELECT COALESCE(SUM(stored), 0) FROM sessions WHERE project_id = ?", [project], |r| r.get(0))?;
+    // Failed flows' runs' recordings count as kept sessions do.
+    let flows: i64 = c.query_row("SELECT COALESCE(SUM(stored), 0) FROM flow_recordings WHERE project_id = ?", [project], |r| r.get(0))?;
     let assets: i64 = c.query_row(
         "SELECT COALESCE(SUM(a.stored), 0) FROM replay_assets a WHERE EXISTS (SELECT 1 FROM replay_asset_uses u JOIN sessions s ON s.preview_id = u.preview_id AND s.id = u.rec \
          WHERE u.preview_id = a.preview_id AND u.digest = a.digest AND s.project_id = ?1)",
         [project],
         |r| r.get(0),
     )?;
-    Ok(sessions + assets)
+    Ok(sessions + flows + assets)
+}
+
+/// The project's sessions' bytes ([`project_session_bytes`]) held under
+/// [`crate::recording::PROJECT_SESSION_BYTES`]: the oldest go first, sampled sessions before
+/// everything else, then sessions where something went wrong and failed flows' runs' recordings
+/// alike, by when each was kept.
+fn hold_session_bytes(c: &Conn<'_>, project: &str) -> code_sql::Result<()> {
+    let mut total = project_session_bytes(c, project)?;
+    if total <= crate::recording::PROJECT_SESSION_BYTES as i64 {
+        return Ok(());
+    }
+    // (sampled first, when, which table, its preview or flow, its id)
+    let mut rows: Vec<(i64, i64, bool, String, String)> = c.query("SELECT CASE WHEN why = '' THEN 0 ELSE 1 END, at, preview_id, id FROM sessions WHERE project_id = ?", [project], |r| Ok((r.get(0)?, r.get(1)?, false, r.get(2)?, r.get(3)?)))?;
+    rows.extend(c.query("SELECT run_at, flow_id FROM flow_recordings WHERE project_id = ?", [project], |r| Ok((1, r.get(0)?, true, r.get(1)?, String::new())))?);
+    rows.sort();
+    for (_, _, flow, of, id) in rows {
+        if total <= crate::recording::PROJECT_SESSION_BYTES as i64 {
+            break;
+        }
+        if flow {
+            c.execute("DELETE FROM flow_recordings WHERE project_id = ? AND flow_id = ?", [project, &of])?;
+        } else {
+            c.execute("DELETE FROM sessions WHERE preview_id = ? AND id = ?", [&of, &id])?;
+            prune_replay_assets(c, Pruned::Preview(&of))?;
+        }
+        total = project_session_bytes(c, project)?;
+    }
+    Ok(())
+}
+
+fn flow_recording_aad(project: &str, flow: &str, run_at: i64) -> String {
+    format!("preview-flow-recording:{project}:{flow}:{run_at}")
 }
 
 fn session_log_aad(preview: &str, id: &str) -> String {
@@ -2201,6 +2310,7 @@ impl Store {
             c.execute("DELETE FROM flows WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM flow_log WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM flow_coverage WHERE project_id = ?", [project])?;
+            c.execute("DELETE FROM flow_recordings WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM session_filters WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM project_domains WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM git_skips WHERE project_id = ?", [project])?;
@@ -2878,6 +2988,102 @@ impl Store {
             })
             .filter_map(|(_, name, r#ref, _, _)| Some((name, r#ref?)))
             .collect())
+    }
+
+    /// The seeded base of `project` keyed `digest`: the newest ready one to branch from; else, if
+    /// no converge is making one, a claim on making one now (a new name each time, so nothing a
+    /// failed or lapsed one left is found again), held until `now + hold_ms`, for `branches`
+    /// (their refs empty); else nothing (another is making it).
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_seed_base(&self, project: &str, digest: &str, lineage: &str, repo: &str, inputs: &str, branches: &[SeedBranch], hold_ms: i64) -> Result<SeedClaim> {
+        let now = self.now_ms()?;
+        let planned = serde_json::to_string(branches).map_err(|e| Error::Internal(e.to_string()))?;
+        self.db.write(|c| {
+            let ready: Option<(String, String)> = c
+                .query_row("SELECT name, branches FROM seed_bases WHERE project_id = ? AND digest = ? AND state = 'ready' ORDER BY made_at DESC LIMIT 1", params![project, digest], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            if let Some((name, branches)) = ready {
+                return Ok(SeedClaim::Ready { name, branches: serde_json::from_str(&branches).unwrap_or_default() });
+            }
+            let making: Option<String> = c.query_row("SELECT name FROM seed_bases WHERE project_id = ? AND digest = ? AND state = 'making' AND claim_until > ?", params![project, digest, now], |r| r.get(0)).optional()?;
+            if making.is_some() {
+                return Ok(SeedClaim::Busy);
+            }
+            let name = format!("{}{}-{now}", crate::SEED_BASE_PREFIX, &digest[..digest.len().min(8)]);
+            c.execute(
+                "INSERT INTO seed_bases (project_id, name, digest, lineage, repo, inputs, branches, state, made_at, claim_until) VALUES (?, ?, ?, ?, ?, ?, ?, 'making', ?, ?) ON CONFLICT (project_id, name) DO NOTHING",
+                params![project, name, digest, lineage, repo, inputs, planned, now, now + hold_ms],
+            )?;
+            Ok(SeedClaim::Make { name })
+        })
+    }
+
+    /// The seeded base `name` is made: previews whose seed inputs match branch from `branches`.
+    pub fn seed_base_ready(&self, project: &str, name: &str, branches: &[SeedBranch]) -> Result<()> {
+        let now = self.now_ms()?;
+        let made = serde_json::to_string(branches).map_err(|e| Error::Internal(e.to_string()))?;
+        self.db.write(|c| c.execute("UPDATE seed_bases SET branches = ?, state = 'ready', made_at = ? WHERE project_id = ? AND name = ?", params![made, now, project, name]).map(|_| ()))?;
+        Ok(())
+    }
+
+    /// Let go of the claim on making the seeded base `name` (its seed failed): nobody waits on it,
+    /// the next preview makes another, and the leader's sweep deletes what it left.
+    pub fn release_seed_base(&self, project: &str, name: &str) -> Result<()> {
+        self.db.write(|c| c.execute("UPDATE seed_bases SET claim_until = 0 WHERE project_id = ? AND name = ? AND state = 'making'", params![project, name]).map(|_| ()))?;
+        Ok(())
+    }
+
+    /// The seeded base `name` is being deleted: no preview branches from it any more.
+    pub fn retire_seed_base(&self, project: &str, name: &str) -> Result<()> {
+        self.db.write(|c| c.execute("UPDATE seed_bases SET state = 'going', claim_until = 0 WHERE project_id = ? AND name = ?", params![project, name]).map(|_| ()))?;
+        Ok(())
+    }
+
+    /// Forget the seeded base `name` (its branches were deleted).
+    pub fn drop_seed_base(&self, project: &str, name: &str) -> Result<()> {
+        self.db.write(|c| c.execute("DELETE FROM seed_bases WHERE project_id = ? AND name = ?", params![project, name]).map(|_| ()))?;
+        Ok(())
+    }
+
+    /// Every seeded base (of `project`, or all), newest first.
+    pub fn seed_bases(&self, project: Option<&str>) -> Result<Vec<SeedBaseRow>> {
+        // A handful a project: read whole.
+        let rows: Vec<SeedBaseRow> = self.db.read(|c| {
+            c.query("SELECT project_id, name, lineage, repo, inputs, branches, state, made_at, claim_until FROM seed_bases ORDER BY made_at DESC", params![], |r| {
+                Ok(SeedBaseRow {
+                    project_id: r.get(0)?,
+                    name: r.get(1)?,
+                    lineage: r.get(2)?,
+                    repo: r.get(3)?,
+                    inputs: r.get(4)?,
+                    branches: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+                    ready: r.get::<_, String>(6)? == "ready",
+                    made_at: r.get(7)?,
+                    claim_until: r.get(8)?,
+                })
+            })
+        })?;
+        Ok(rows.into_iter().filter(|row| project.is_none_or(|p| p == row.project_id)).collect())
+    }
+
+    /// What the seeded base `name`'s branches hold now (the leader reads it).
+    pub fn set_seed_base_usage(&self, project: &str, name: &str, bytes: i64, usd_month: f64) -> Result<()> {
+        self.db.write(|c| c.execute("UPDATE seed_bases SET bytes = ?, usd_month = ? WHERE project_id = ? AND name = ?", params![bytes, usd_month, project, name]).map(|_| ()))?;
+        Ok(())
+    }
+
+    /// What `project`'s seeded bases hold: (bytes, a month asleep), counted in its usage with its
+    /// previews' branches.
+    pub fn seed_base_usage(&self, project: &str) -> Result<(i64, f64)> {
+        let rows: Vec<(i64, f64)> = self.db.read(|c| c.query("SELECT bytes, usd_month FROM seed_bases WHERE project_id = ?", params![project], |r| Ok((r.get(0)?, r.get(1)?))))?;
+        Ok(rows.into_iter().fold((0, 0.0), |(b, u), (x, y)| (b + x, u + y)))
+    }
+
+    /// Whether `r#ref` is `kind:parent`'s masked base to branch from now (a seeded base made on
+    /// one that isn't any more is replaced by the next preview).
+    pub fn mask_base_current(&self, kind: Kind, parent: &str, r#ref: &str, fresh_since: i64) -> Result<bool> {
+        let known: Option<String> = self.db.read(|c| c.query_row("SELECT name FROM mask_bases WHERE kind = ? AND parent = ? AND ref = ? AND state = 'ready'", params![kind.as_str(), parent, r#ref], |r| r.get(0)).optional())?;
+        Ok(known.is_some() && !self.old_mask_bases(kind, parent, fresh_since)?.iter().any(|(_, x)| x == r#ref))
     }
 
     /// Every data parent that has a masked base.
@@ -4487,6 +4693,7 @@ impl Store {
             };
             c.execute("DELETE FROM flows WHERE project_id = ? AND id = ?", [project, id])?;
             c.execute("DELETE FROM flow_coverage WHERE project_id = ? AND flow = ?", [project, &name])?;
+            c.execute("DELETE FROM flow_recordings WHERE project_id = ? AND flow_id = ?", [project, id])?;
             c.execute("INSERT INTO flow_log (project_id, flow_id, name, what, by, at, version) VALUES (?, ?, ?, 'deleted', ?, ?, ?)", params![project, id, name, by, now, version])?;
             Ok(())
         })
@@ -4507,16 +4714,37 @@ impl Store {
     /// version: how often it's flaky, engine by engine. A run of another version's steps
     /// (`run.version`: one that ended after an edit) records nothing: its outcome says nothing of
     /// the steps the flow has now.
-    pub fn set_flow_run(&self, project: &str, name: &str, run: &crate::flows::LastRun, main: bool) -> Result<()> {
+    ///
+    /// The run before goes with its recording, and `recording` (a failed run's, cleaned:
+    /// [`crate::recording::flow_run`]) is kept beside this one, sealed and bound to the project,
+    /// the flow and this run, within the project's sessions' bytes ([`hold_session_bytes`]); none
+    /// without the deployment key.
+    pub fn set_flow_run(&self, project: &str, name: &str, run: &crate::flows::LastRun, main: bool, recording: Option<&str>) -> Result<()> {
         use crate::flows::{EngineRecent, FlowState, RECENT_RUNS};
+        // Sealed before the write, for the flow it names now (one renamed meanwhile keeps none).
+        let id: Option<String> = self.db.read(|c| c.query_row("SELECT id FROM flows WHERE project_id = ? AND name = ?", [project, name], |r| r.get(0)).optional())?;
+        let sealed = match (recording, self.sealer.get(), &id) {
+            (Some(json), Some(sealer), Some(id)) => Some((id.clone(), json.len(), sealer.seal(&flow_recording_aad(project, id, run.at), &crate::recording::pack(json)))),
+            _ => None,
+        };
         self.db.write(|c| {
-            let Some((before, version)) = c.query_row("SELECT last_run, version FROM flows WHERE project_id = ? AND name = ?", params![project, name], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))).optional()? else {
+            let Some((flow, before, version)) = c.query_row("SELECT id, last_run, version FROM flows WHERE project_id = ? AND name = ?", params![project, name], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?))).optional()? else {
                 return Ok(());
             };
             if run.version != 0 && run.version != version {
                 return Ok(());
             }
+            // The run before goes, and its recording with it.
+            c.execute("DELETE FROM flow_recordings WHERE project_id = ? AND flow_id = ?", [project, &flow])?;
+            if let Some((of, size, sealed)) = sealed.as_ref().filter(|(of, ..)| *of == flow) {
+                c.execute(
+                    "INSERT INTO flow_recordings (project_id, flow_id, preview_id, run_at, size, stored, sealed) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    params![project, of, run.preview, run.at, *size as i64, sealed.len() as i64, sealed],
+                )?;
+                hold_session_bytes(c, project)?;
+            }
             let mut run = run.clone();
+            run.recording = false;
             // Kept before versions were (0), or of this version: the history goes on.
             let before = before.and_then(|b| serde_json::from_str::<crate::flows::LastRun>(&b).ok()).filter(|b| b.version == 0 || b.version == version);
             (run.recent, run.recent_changes, run.engine_recent) = before.map(|b| (b.recent, b.recent_changes, b.engine_recent)).unwrap_or_default();
@@ -5410,18 +5638,9 @@ impl Store {
                 params![k.preview, crate::recording::SESSIONS_KEPT as i64],
             )?;
             prune_replay_assets(c, Pruned::Project(k.project))?;
-            // The project's bytes (its sessions', and the assets they show, each once): the oldest
-            // go, sampled ones first, until it's under its cap.
-            let rows: Vec<(String, String)> = c.query("SELECT preview_id, id FROM sessions WHERE project_id = ? ORDER BY why <> '', at, id", [k.project], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            let mut total = project_session_bytes(c, k.project)?;
-            for (preview, id) in rows {
-                if total <= crate::recording::PROJECT_SESSION_BYTES as i64 {
-                    break;
-                }
-                c.execute("DELETE FROM sessions WHERE preview_id = ? AND id = ?", [&preview, &id])?;
-                prune_replay_assets(c, Pruned::Preview(&preview))?;
-                total = project_session_bytes(c, k.project)?;
-            }
+            // The project's bytes (its sessions', the assets they show, each once, and its failed
+            // flows' runs' recordings): the oldest go, sampled ones first, until it's under its cap.
+            hold_session_bytes(c, k.project)?;
             Ok(true)
         })?;
         Ok(kept.then_some(sid))
@@ -5536,6 +5755,14 @@ impl Store {
         let row: Option<(String, String)> = self.db.read(|c| c.query_row("SELECT sealed, service FROM sessions WHERE preview_id = ? AND id = ? AND at > ?", params![id, session, since], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
         let (Some((sealed, service)), Some(sealer)) = (row, self.sealer.get()) else { return Ok(None) };
         Ok(sealer.open(&session_aad(id, session), &sealed).and_then(|packed| crate::recording::unpack(&packed)).map(|json| KeptSession { json, service }))
+    }
+
+    /// Flow `flow`'s last run's recording, opened, with the preview it ran on: `None` when its last
+    /// run kept none, or it doesn't open with this key.
+    pub fn flow_recording(&self, project: &str, flow: &str) -> Result<Option<(String, String)>> {
+        let row: Option<(String, i64, String)> = self.db.read(|c| c.query_row("SELECT preview_id, run_at, sealed FROM flow_recordings WHERE project_id = ? AND flow_id = ?", [project, flow], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional())?;
+        let (Some((preview, run_at, sealed)), Some(sealer)) = (row, self.sealer.get()) else { return Ok(None) };
+        Ok(sealer.open(&flow_recording_aad(project, flow, run_at), &sealed).and_then(|packed| crate::recording::unpack(&packed)).map(|json| (json, preview)))
     }
 
     /// The handle a signed-in visitor of preview `id` goes by (`visits`), or their id.
@@ -6914,6 +7141,79 @@ mod tests {
         assert!(store.sessions(&a.id, since).unwrap().is_empty(), "off keeps nothing");
         let late = NewSession { preview: &a.id, project: "prj_1", user: "usr_ada", handle: "ada", service: "web", path: "/", why: &["error"], ms: 1, log: &Default::default() };
         assert_eq!(store.keep_session(&late, r#"{"v":1}"#).unwrap(), None, "an upload read while it was on keeps nothing once it's off");
+    }
+
+    /// A failed flow's run's recording (docs/previews.md, "A failed flow's run as a replay"): kept
+    /// beside its run with the preview's values masked and only roll's steps in it; counted with the
+    /// project's sessions, so past the project's bytes the oldest goes first, whichever it is; and
+    /// gone with its run when the next replaces it, and with its flow.
+    #[test]
+    fn a_failed_flows_recording_is_masked_capped_and_goes_with_its_run() {
+        use crate::flows::{FlowFailure, FlowFrom, FlowStep, LastRun};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        /// The deployment key, as big as the test wants sealed sessions and flows' recordings.
+        struct Padded {
+            session: AtomicUsize,
+            flow: AtomicUsize,
+        }
+        impl crate::ports::Sealer for Padded {
+            fn seal(&self, aad: &str, plain: &str) -> String {
+                let pad = if aad.starts_with("preview-session:") { self.session.load(Ordering::SeqCst) } else if aad.starts_with("preview-flow-recording:") { self.flow.load(Ordering::SeqCst) } else { 0 };
+                format!("v1:{}|{}|{}", hex::encode(aad), hex::encode(plain), "x".repeat(pad))
+            }
+            fn open(&self, aad: &str, sealed: &str) -> Option<String> {
+                let rest = sealed.strip_prefix(&format!("v1:{}|", hex::encode(aad)))?;
+                String::from_utf8(hex::decode(rest.split('|').next()?).ok()?).ok()
+            }
+        }
+        let (_dir, store) = store();
+        let key = std::sync::Arc::new(Padded { session: AtomicUsize::new(0), flow: AtomicUsize::new(0) });
+        store.set_sealer(key.clone()).unwrap();
+        store.put_settings("prj_1", &crate::Settings { sessions: crate::settings::SessionsRule { on: true, days: 3 }, ..Default::default() }).unwrap();
+        let (a, _) = store.create(&new("chg_a")).unwrap();
+        let from = FlowFrom { preview: a.id.clone(), repo: None, service: None, session: None, note: None, spec: None };
+        let flow = store.create_flow("prj_1", "checkout", "/", &[FlowStep::Click("#pay".into()), FlowStep::Shot], &from, "ada").unwrap();
+        // The page's recording: an error carrying one of the preview's values, and a step of its own.
+        let secret = "sk_live_51Hx9page";
+        let page = serde_json::json!({ "v": 1, "path": "/", "at": 5000, "events": [
+            { "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [{ "i": 1, "p": 0, "n": "html" }] },
+            { "k": "error", "t": 3000, "m": format!("TypeError: bad key {secret}") },
+            { "k": "step", "t": 100, "n": 9, "why": "the page's own" },
+        ] });
+        let take = crate::recording::FlowTake { flow: "checkout".into(), steps: vec![crate::recording::StepAt { n: 1, t: 2000 }], json: page.to_string() };
+        let failed = FlowFailure { step: 1, why: "click #pay: nothing matched".into() };
+        let json = crate::recording::flow_run(&take, &failed, Some(&[secret.to_string()])).unwrap();
+        let now = store.now_ms().unwrap();
+        let run = |failed: Option<FlowFailure>| LastRun { preview: a.id.clone(), head: "cs_1".into(), at: now - 50_000, failed, checkpoints: Vec::new(), on_copy: true, own_data: None, retried: None, recent: Vec::new(), recent_changes: Vec::new(), engines: Vec::new(), engine_recent: Vec::new(), version: 0, needs_sign_in: false, recording: false };
+        let watchable = || store.flow("prj_1", &flow.id).unwrap().unwrap().last_run.is_some_and(|r| r.recording);
+        store.set_flow_run("prj_1", "checkout", &run(Some(failed.clone())), false, Some(&json)).unwrap();
+        let (kept, on) = store.flow_recording("prj_1", &flow.id).unwrap().expect("kept beside its run");
+        assert_eq!(on, a.id);
+        assert!(!kept.contains(secret) && kept.contains("TypeError: bad key ***"), "masked: {kept}");
+        let kept: serde_json::Value = serde_json::from_str(&kept).unwrap();
+        let steps: Vec<&serde_json::Value> = kept["events"].as_array().unwrap().iter().filter(|e| e["k"] == "step").collect();
+        assert_eq!(steps, [&serde_json::json!({ "k": "step", "t": 2000, "n": 1, "why": "click #pay: nothing matched" })], "roll's steps only");
+        assert!(watchable());
+        // Counted with the project's sessions: past its bytes the oldest goes, this one first.
+        key.flow.store(8 << 20, Ordering::SeqCst);
+        store.set_flow_run("prj_1", "checkout", &run(Some(failed.clone())), false, Some(&json)).unwrap();
+        key.session.store(4 << 20, Ordering::SeqCst);
+        let k = NewSession { preview: &a.id, project: "prj_1", user: "usr_ada", handle: "ada", service: "web", path: "/", why: &["error"], ms: 1, log: &Default::default() };
+        let sessions: Vec<String> = (0..15).map(|_| store.keep_session(&k, r#"{"v":1}"#).unwrap().unwrap()).collect();
+        assert!(store.flow_recording("prj_1", &flow.id).unwrap().is_none() && !watchable(), "the oldest went");
+        assert_eq!(store.sessions(&a.id, 0).unwrap().len(), sessions.len(), "the sessions after it stay");
+        // Gone with its run: the next run (main's, which keeps none) replaces it.
+        key.flow.store(0, Ordering::SeqCst);
+        key.session.store(0, Ordering::SeqCst);
+        store.set_flow_run("prj_1", "checkout", &run(Some(failed.clone())), false, Some(&json)).unwrap();
+        assert!(watchable());
+        store.set_flow_run("prj_1", "checkout", &run(None), true, None).unwrap();
+        assert!(store.flow_recording("prj_1", &flow.id).unwrap().is_none() && !watchable(), "gone with its run");
+        // And with its flow.
+        store.set_flow_run("prj_1", "checkout", &run(Some(failed)), false, Some(&json)).unwrap();
+        store.delete_flow("prj_1", &flow.id, "ada").unwrap();
+        let left: i64 = store.db.read(|c| c.query_row("SELECT COUNT(*) FROM flow_recordings", params![], |r| r.get(0))).unwrap();
+        assert_eq!(left, 0);
     }
 
     /// A project's saved filters of its sessions: listed in the order they were made, each name

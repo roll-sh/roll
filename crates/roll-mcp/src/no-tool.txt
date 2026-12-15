@@ -83,6 +83,7 @@ GET /v1/previews/projects/{project}/flows/{flow}                               a
 POST /v1/previews/projects/{project}/flows                                     a person's call (a flow from a replay they watched, or a Playwright test they read, in the dashboard)
 PUT /v1/previews/projects/{project}/flows/{flow}                               a person's call (a flow's steps, edited in the dashboard)
 DELETE /v1/previews/projects/{project}/flows/{flow}                            a person's call (a flow, deleted in the dashboard)
+GET /v1/previews/projects/{project}/flows/{flow}/recording                     a player's data (a failed flow's run's replay: a page's DOM for its sandboxed player; previews_list_flows says where it failed and why)
 GET /v1/previews/projects/{project}/session-filters                            the dashboard's (its sessions list's saved filters; previews_project_sessions takes their fields)
 POST /v1/previews/projects/{project}/session-filters                           a person's call (a filter of the sessions list, named in the dashboard)
 DELETE /v1/previews/projects/{project}/session-filters/{filter}                a person's call (a saved filter, deleted in the dashboard)

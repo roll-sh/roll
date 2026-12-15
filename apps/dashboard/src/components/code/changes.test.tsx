@@ -2,10 +2,10 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Change } from "@/lib/code-api";
+import type { Change, Compare } from "@/lib/code-api";
 import { pendingKey } from "@/lib/review";
 import { api, resetApi } from "@/test/api";
-import { change, fileDiff, info, repo, review, T0, thread } from "@/test/fixtures";
+import { change, fileDiff, info, repo, review, T0, thread, user } from "@/test/fixtures";
 import { MarkStateProvider } from "../mark-state";
 import { CodeChange } from "./changes";
 
@@ -183,4 +183,33 @@ describe("CodeChange: landing and the merge queue", () => {
     expect(screen.getByRole("button", { name: /^(Land|Add to queue)$/ })).toBeDisabled();
   });
 
+});
+
+describe("CodeChange: since your review", () => {
+  it("shows what changed since the head your last review read, tree to tree", async () => {
+    api.info.mockResolvedValue(info({ caller: { kind: "owner", owner: "grace" } }));
+    api.reviews.mockResolvedValue([review({ reviewer: user("grace"), head: "cs_old000000", revision: 1 }), review({ id: "rev_2", reviewer: user("ada"), head: "cs_head000000", revision: 2 })]);
+    api.compareTrees.mockResolvedValue({ base: "cs_old000000", head: "cs_head000000", merge_base: null, merge_base_missing: null, behind: 0, changesets: [], changesets_truncated: false, files: [fileDiff({ path: "src/since.ts" })], files_total: 1, files_truncated: false });
+    const { u } = await openChange();
+    await u.click(await screen.findByRole("radio", { name: "Since your review (rev 1)" }));
+    expect(api.compareTrees).toHaveBeenCalledWith("acme/web", "cs_old000000", "cs_head000000");
+    expect(await screen.findByText("src/since.ts")).toBeInTheDocument();
+    await u.click(screen.getByRole("radio", { name: "All changes" }));
+    expect(screen.queryByText("src/since.ts")).toBeNull();
+  });
+});
+
+describe("CodeChange: behind the default branch", () => {
+  it("says how far main moved on and the files both changed, before landing", async () => {
+    const side = (over: Partial<Compare>): Compare => ({ base: "", head: "", behind: 0, files: [], merge_base: "cs_base000000", merge_base_missing: null, changesets: [], changesets_truncated: false, files_total: 1, files_truncated: false, ...over });
+    api.compare.mockImplementation(
+      async (_repo: string, base: string) =>
+        (base === "cs_base000000"
+          ? side({ base, head: "cs_head000000", behind: 2, files: [fileDiff()] })
+          : side({ base, head: "cs_main", behind: 0, files: [fileDiff(), fileDiff({ path: "README.md" })], files_total: 2 })),
+    );
+    await openChange();
+    expect(await screen.findByText(/has 2 newer changesets; both changed 1 file/)).toBeInTheDocument();
+    expect(api.compare).toHaveBeenCalledWith("acme/web", "cs_head000000", "main");
+  });
 });

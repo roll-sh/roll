@@ -73,7 +73,7 @@ async fn queries() {
 
     // Literal search (case-insensitive by default), confirmed on content.
     let all = |_: &str| true;
-    let q = Query { text: "PARSE_HEADER(".into(), regex: false, case_sensitive: false, limit: 50 };
+    let q = Query { text: "PARSE_HEADER(".into(), regex: false, case_sensitive: false, limit: 50, context: 0 };
     let res = r.search(&q, &files, &all).await.unwrap();
     let hits: Vec<(String, u64)> = res.matches.iter().map(|m| (m.path.clone(), m.line)).collect();
     assert!(hits.contains(&("src/client.rs".into(), 2)) && hits.contains(&("src/client.rs".into(), 3)));
@@ -84,17 +84,17 @@ async fn queries() {
     let cs = Query { case_sensitive: true, ..q.clone() };
     assert!(r.search(&cs, &files, &all).await.unwrap().matches.is_empty());
     // Regex, with a path filter.
-    let re = Query { text: r"fn\s+\w+_header".into(), regex: true, case_sensitive: true, limit: 50 };
+    let re = Query { text: r"fn\s+\w+_header".into(), regex: true, case_sensitive: true, limit: 50, context: 0 };
     let only_src = |p: &str| p.starts_with("src/");
     let res = r.search(&re, &files, &only_src).await.unwrap();
     let hits: Vec<&str> = res.matches.iter().map(|m| m.path.as_str()).collect();
     assert_eq!(hits, ["src/parse.rs", "src/server.rs"]);
     // A regex without literals scans everything; a limit truncates.
-    let any = Query { text: r"\w+".into(), regex: true, case_sensitive: false, limit: 3 };
+    let any = Query { text: r"\w+".into(), regex: true, case_sensitive: false, limit: 3, context: 0 };
     let res = r.search(&any, &files, &all).await.unwrap();
     assert_eq!(res.matches.len(), 3);
     assert!(res.truncated);
-    assert!(r.search(&Query { text: "(".into(), regex: true, case_sensitive: false, limit: 3 }, &files, &all).await.is_err());
+    assert!(r.search(&Query { text: "(".into(), regex: true, case_sensitive: false, limit: 3, context: 0 }, &files, &all).await.is_err());
     assert_eq!(r.paths().unwrap().len(), 6);
 }
 
@@ -129,13 +129,13 @@ async fn incremental_updates_and_removal() {
     assert_eq!(refs.len(), 2);
     assert!(refs.contains(&"src/main.rs".to_string()));
     assert!(!r.references("parse_header", 10).unwrap().iter().any(|h| h.path == "src/client.rs"));
-    let q = Query { text: "read_header".into(), regex: false, case_sensitive: true, limit: 10 };
+    let q = Query { text: "read_header".into(), regex: false, case_sensitive: true, limit: 10, context: 0 };
     let res = r.search(&q, &files, &|_: &str| true).await.unwrap();
     assert_eq!(res.matches.len(), 2);
     // Deleting a file removes its trigram postings too.
     let after = r.stats().unwrap();
     assert_eq!(after.files, before.files);
-    let (cands, _) = r.candidates(&Query { text: "again".into(), regex: false, case_sensitive: false, limit: 1 }).unwrap();
+    let (cands, _) = r.candidates(&Query { text: "again".into(), regex: false, case_sensitive: false, limit: 1, context: 0 }).unwrap();
     assert!(cands.is_empty(), "client.rs's trigrams are gone: {cands:?}");
     // Persisted, and reopened by another Index.
     drop(r);

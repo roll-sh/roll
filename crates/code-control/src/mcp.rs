@@ -114,15 +114,25 @@ impl Mcp {
             "INSERT INTO mcp_sessions (id, version, token_hash, created_at, last_seen) VALUES (?, ?, ?, ?, ?)",
             params![id, version, token, now, now],
         )?;
-        let last = self.pruned.load(Ordering::Relaxed);
-        if now - last >= SESSION_PRUNE_S && self.pruned.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-            self.prune(now)?;
-        }
+        self.maybe_prune(now);
         Ok(())
     }
 
-    /// Forget idle sessions, and the least recently used past [`MAX_SESSIONS`].
+    /// [`Mcp::prune`] at most once a [`SESSION_PRUNE_S`] on this node.
+    fn maybe_prune(&self, now: i64) {
+        let last = self.pruned.load(Ordering::Relaxed);
+        if now - last >= SESSION_PRUNE_S
+            && self.pruned.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+            && let Err(e) = self.prune(now)
+        {
+            tracing::warn!(error = %e, "pruning MCP sessions and flow marks failed");
+        }
+    }
+
+    /// Forget idle sessions, the least recently used past [`MAX_SESSIONS`], and the flow guard's
+    /// marks whose hour ended.
     fn prune(&self, now: i64) -> crate::Result<()> {
+        crate::mcp_flow::prune(&self.code)?;
         let sql = self.code.db.sql();
         sql.execute("DELETE FROM mcp_sessions WHERE last_seen <= ?", [now - SESSION_IDLE_S])?;
         sql.execute(
@@ -708,7 +718,7 @@ fn every_tool() -> Vec<Value> {
             "search_code",
             "Search code",
             "Search a repository's code (literal or regex). With rev, files that differ from the default branch are searched at that revision.",
-            json!({ "repo": repo, "query": s("Text or regex"), "regex": boolean("Treat query as a regex"), "case_sensitive": boolean("Match case"), "path": s("Glob to narrow files, e.g. src/**/*.rs"), "rev": rev, "limit": int("Most matches (default 100)") }),
+            json!({ "repo": repo, "query": s("Text or regex"), "regex": boolean("Treat query as a regex"), "case_sensitive": boolean("Match case"), "path": s("Glob to narrow files, e.g. src/**/*.rs"), "rev": rev, "limit": int("Most matches (default 100)"), "context": int("Lines kept around each match (0-3), as before and after") }),
             &["repo", "query"],
             true,
         ),
@@ -1696,10 +1706,18 @@ struct Call<'a> {
     headers: &'a HeaderMap,
     /// Put on every request a call makes (roll's MCP server marks its tool calls).
     extensions: Option<&'a axum::http::Extensions>,
+    /// `/v1/code/mcp`'s flow guard (`crate::mcp_flow`): a request it holds isn't sent. roll's own
+    /// `/v1/mcp` fronts these tools through rolld's gate, which guards each request itself.
+    guard: Option<&'a crate::mcp_flow::Guard<'a>>,
 }
 
 impl Call<'_> {
     async fn api(&self, method: Method, path: &str, body: Option<Value>) -> Api {
+        if let Some(why) = self.guard.and_then(|g| g.held(&method, path, body.as_ref())) {
+            let msg = crate::mcp_flow::refusal(&why);
+            let body = json!({ "error": msg, "code": crate::mcp_flow::REFUSED, "flow": why });
+            return Api { status: StatusCode::FORBIDDEN, body, raw: Vec::new(), content_type: "application/json".into(), outside: false };
+        }
         let mut b = Request::builder().method(method).uri(path);
         for name in ["authorization", "x-roll-agent", "x-roll-user"] {
             if let Some(v) = self.headers.get(name) {
@@ -1847,7 +1865,8 @@ fn body_of(args: &Value, drop: &[&str]) -> Value {
 async fn call_tool(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, lockdown: bool) -> Value {
     // A credential headed where people and agents read it isn't sent (roll_auth::credentials, as
     // roll's own `/v1/mcp` does before it fronts these tools): a write's arguments only.
-    let writes = tools().iter().find(|t| t["name"] == name).is_some_and(|t| t["annotations"]["readOnlyHint"] != true);
+    let definition = tools().into_iter().find(|t| t["name"] == name);
+    let writes = definition.as_ref().is_some_and(|t| t["annotations"]["readOnlyHint"] != true);
     let product = if name.contains("agent") { "agents" } else { "code" };
     if let Some(found) = roll_auth::credentials::check(product, writes, args) {
         tracing::warn!(tool = %name, kind = %found.kind, at = %found.at, "an MCP call carrying a credential wasn't sent");
@@ -1857,7 +1876,21 @@ async fn call_tool(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, lockd
         );
         return json!({ "content": [{ "type": "text", "text": text }], "structuredContent": { "refused": "credential", "at": found.at, "kind": found.kind, "error": text }, "isError": true });
     }
-    let mut result = call(&m.api, headers, None, name, args).await;
+    // The flow guard (crate::mcp_flow): the token's marks, read once; a request the call makes
+    // that sends data out after what it read is refused, and the answer sets the marks it sets.
+    let bearer = bearer(headers);
+    let guard = match bearer.as_deref().map(|b| crate::mcp_flow::Guard::start(&m.code, b, name, definition.as_ref())).transpose() {
+        Ok(g) => g,
+        Err(e) => return json!({ "content": [{ "type": "text", "text": e.to_string() }], "structuredContent": { "error": e.to_string() }, "isError": true }),
+    };
+    let mut result = guarded(&m.api, headers, None, guard.as_ref(), name, args).await;
+    if let (Some(g), Some(b)) = (&guard, &bearer) {
+        match g.mark(b, args, &result, lockdown) {
+            Ok(true) => m.maybe_prune(crate::db::now()),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(tool = %name, error = %e, "the flow guard's marks weren't written"),
+        }
+    }
     // In lockdown, an outside record's text never reaches the model (roll_auth::lockdown, as
     // roll's own /v1/mcp does): withheld in the structured answer, the text block rebuilt from it.
     if lockdown && roll_auth::lockdown::withhold(&mut result["structuredContent"]) > 0 {
@@ -1902,7 +1935,11 @@ fn lockdown_asked(uri: &axum::http::Uri, headers: &HeaderMap) -> std::result::Re
 /// `X-Roll-User`), `extensions` on each request it makes: the tool's MCP result. roll's own MCP
 /// server (`/v1/mcp`) fronts roll code's tools with this, through rolld's gate.
 pub async fn call(api: &Router, headers: &HeaderMap, extensions: Option<&axum::http::Extensions>, name: &str, args: &Value) -> Value {
-    let c = Call { api, headers, extensions };
+    guarded(api, headers, extensions, None, name, args).await
+}
+
+async fn guarded(api: &Router, headers: &HeaderMap, extensions: Option<&axum::http::Extensions>, guard: Option<&crate::mcp_flow::Guard<'_>>, name: &str, args: &Value) -> Value {
+    let c = Call { api, headers, extensions, guard };
     // A value of the wrong type says so, rather than "is required" (roll_auth::mcp, as roll's own
     // /v1/mcp does).
     let product = if name.contains("agent") { "agents" } else { "code" };
@@ -1970,6 +2007,7 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                 ("path", opt(args, "path")),
                 ("rev", opt(args, "rev")),
                 ("limit", opt(args, "limit")),
+                ("context", opt(args, "context")),
             ]);
             pass(c.get(&format!("{base}/search{qs}")).await)
         }

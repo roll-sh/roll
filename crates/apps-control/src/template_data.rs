@@ -478,13 +478,15 @@ pub fn csv(a: &Answer) -> String {
 /// after a streamed file's header), else nothing: `# roll: …`. A field name is the data's, so it's
 /// written so it can't end the line or start a cell (review 27, finding 1): its control characters,
 /// `"`, `,` and `;` (a separator in some locales) as `\u{…}`, a `'` before one a spreadsheet would
-/// read as a formula, at most [`CUT_NAME`] characters.
+/// read as a formula, at most [`CUT_NAME`] characters. The line is one cell: its parts and names
+/// are joined with `. ` and ` | `, never a `,` or `;` (review 28), and it isn't quoted, so it still
+/// starts with `#` (a reader's comment; no row does).
 pub(crate) fn cut_line(cut: Option<Cut>, limit: usize, left_out: &[String]) -> String {
     use crate::template_stream::{MAX_ROW, STREAM_BYTES};
     let why = cut.map(|c| match c {
         Cut::Rows => format!("cut at {limit} rows: there are more"),
         Cut::Bytes => format!("cut at {} MiB of output (or a row past {} MiB): there are more", STREAM_BYTES >> 20, MAX_ROW >> 20),
-        Cut::Stopped => format!("the query stopped before its end (it ran past {} s, or failed): the rows read by then", TIMEOUT.as_secs()),
+        Cut::Stopped => format!("the query stopped before its end (it ran past {} s or failed): the rows read by then", TIMEOUT.as_secs()),
     });
     let name = |n: &String| {
         let mut out: String = n.chars().take(CUT_NAME).map(|c| if c.is_control() || matches!(c, '"' | ',' | ';') { c.escape_unicode().to_string() } else { c.to_string() }).collect();
@@ -493,9 +495,9 @@ pub(crate) fn cut_line(cut: Option<Cut>, limit: usize, left_out: &[String]) -> S
         }
         out
     };
-    let fields = (!left_out.is_empty()).then(|| format!("fields that came after the first rows aren't in this file: {}", left_out.iter().map(name).collect::<Vec<_>>().join(", ")));
+    let fields = (!left_out.is_empty()).then(|| format!("fields that came after the first rows aren't in this file: {}", left_out.iter().map(name).collect::<Vec<_>>().join(" | ")));
     let words: Vec<String> = why.into_iter().chain(fields).collect();
-    if words.is_empty() { String::new() } else { format!("# roll: {}\r\n", words.join("; ")) }
+    if words.is_empty() { String::new() } else { format!("# roll: {}\r\n", words.join(". ")) }
 }
 
 /// The most of a field name's characters a CSV's `# roll: ` line writes.

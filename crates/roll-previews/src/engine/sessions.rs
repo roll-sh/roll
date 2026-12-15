@@ -56,8 +56,22 @@ impl Engine {
         if !rule.on {
             return Ok(None);
         }
-        let approved = r.trusted || (r.state != State::AwaitingApproval && self.store.ran_head(&r.id)?.as_deref() == Some(r.build()));
-        Ok(approved.then_some(rule.days))
+        Ok(self.runs_approved(r)?.then_some(rule.days))
+    }
+
+    /// Whether preview `r`'s pages run code its team stands behind: its own repo's, or a fork's at
+    /// a head a writer approved (one nobody approved keeps no recording of its pages).
+    fn runs_approved(&self, r: &Row) -> Result<bool> {
+        Ok(r.trusted || (r.state != State::AwaitingApproval && self.store.ran_head(&r.id)?.as_deref() == Some(r.build())))
+    }
+
+    /// Whether a failed flow's run on preview `r` (not main's: the caller says) may keep its
+    /// recording (docs/previews.md, "A failed flow's run as a replay"): where recordings can be
+    /// kept sealed, as its sessions' rule has it for a fork's preview. The project's `sessions`
+    /// rule is about its people's sessions; a flow's run is roll's own browser, and goes with
+    /// its run.
+    pub fn keeps_flow_recordings(&self, r: &Row) -> Result<bool> {
+        Ok(self.store.keeps_recordings() && self.runs_approved(r)?)
     }
 
     /// `POST /__roll/session`: a team visitor's session replay (`bytes`, through `service`), sent
