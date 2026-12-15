@@ -2393,7 +2393,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   its name. A search match's context lines aren't links (one stop a match). An upload's folder
   note clears when files are picked.
 
-## An SVG's source, and where a submodule lives (#SVGSUB)
+## An SVG's source, and where a submodule lives (#2777)
 
 - An SVG shows as a picture with Preview and Code beside it (its source highlighted as XML,
   `?plain=1`), as a Markdown file's.
