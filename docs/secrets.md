@@ -1289,8 +1289,9 @@ layer, table read or background work.
 - **Settings.** `ROLL_REGION` names the node's region, `ROLL_HOME_REGION` the home, and
   `ROLL_REGIONS` lists every region as `name=https://internal-url` (`http://` only to a loopback
   host: a forward carries the caller's credential). A read region needs `ROLL_SYSTEM_DATABASE`,
-  pointing at its replica, and runs no other product (`ROLL_PRODUCTS` and the product switches are
-  refused). Every region needs the deployment key.
+  pointing at its replica, which must be a physical standby (`pg_is_in_recovery()`, checked at
+  start: a copy, or the home's own primary by mistake, is refused), and runs no other product
+  (`ROLL_PRODUCTS` and the product switches are refused). Every region needs the deployment key.
 - **What a read region serves itself**: names and metadata only (`roll_secrets::region::ROUTES`):
   environments and the project's overview, folders, folder policies, imports and exports, a
   folder's secrets and one secret's metadata, its versions, the grid, insights, the change history
@@ -1311,8 +1312,20 @@ layer, table read or background work.
   the caller's credential again; a region decides nothing for it. The forward is signed (below),
   connects within 2 s and answers within 30 s or answers 503 `home_unreachable`, follows no
   redirect, holds at most 32 MiB of request and 64 MiB of answer, and logs no path, header or body.
+  A request the region may answer itself (metadata, values) holds at most 1 MiB of body (413
+  `too_large`): nothing is known of its caller yet. `/internal/` answers 404 in a read region
+  (the home's are for other regions' signed hops).
+- **The gate in a read region** decides what it can on the replica. What it can't decide without
+  a write the replica can't make goes to the home as it came (the answer `X-Roll-Region-Read-Only`
+  the layer forwards on): a decoy token's use (the home records and tells it; a made-up token
+  goes the same way, so the two still answer alike), a token used from a network its record
+  doesn't have yet (the home writes and tells it; once the replica has it, the region serves), an
+  unusual-behaviour finding not yet told today, and anything that writes as it decides (an `ask`'s
+  approval, a pass used). A read region with no spool keeps no gate row of its own, so its gate
+  sends every request it decides home.
 - **Fresh.** A read-region node asks the home's beacon (`GET /internal/region/beacon`, signed) every
-  second and reads its replica's. It serves locally while its last confirmation was asked under
+  second and reads its replica's. The ask names each of its spool runs' last stored batch (below),
+  and the answer says how far the home merged each. It serves locally while its last confirmation was asked under
   10 s ago (else 503 `region_isolated`) and its replica has every `seq` the home showed over 60 s
   ago (else 503 `region_behind`). Clients move to another region on any 5xx.
 - **Signed hops.** A forward and a beacon ask carry an HMAC-SHA256 over the method, path, query, the
@@ -1321,6 +1334,10 @@ layer, table read or background work.
   secret is its own. It rotates with the deployment key, in the same two steps across every region
   (a node signs with the current key and accepts the previous and next). The home refuses a hop
   that doesn't check out (401 `bad_hop`) and takes a good one's client address as the request's.
+  Before it reads a hop's body it checks what it can without it: every hop header there, the
+  timestamp within 60 s of its clock, and the sending region one `ROLL_REGIONS` lists; then it
+  hashes the body as it reads it, holding at most 256 MiB of hop bodies at once (the rest wait
+  their turn) and refusing one not read within 30 s.
 - **The beacon.** The home's `secrets:beacon` singleton bumps the one row of `region_beacon` every
   second. The row replicates with everything else, so a replica's copy says how far it has
   replayed, on any Postgres.
@@ -1331,7 +1348,9 @@ layer, table read or background work.
   secrets' audit rows and keys' last reads (`secrets/spool/<region>/<node>/<batch>`), and
   roll-access's gate rows and tokens' last uses (`access/spool/…`). A node group-commits up to 256
   rows or 50 ms into one object, put only where nothing is, one batch at a time; a node's name is
-  its own plus when it started, so a restart begins a new run. Each object is the batch's JSON (its
+  its own plus when it started, so a restart begins a new run. A batch number is sealed once: a put
+  that failed is tried again with the same bytes, so one stored after all (its answer lost) isn't
+  stored twice. Each object is the batch's JSON (its
   product, region, node, number, the previous batch's SHA-256 and the rows) and an HMAC-SHA256 under
   a key derived from the deployment key (HKDF, info `audit:spool:v1`), which rotates with it as the
   hops' key does: a node seals with the current key, the home accepts the current, previous and
@@ -1342,7 +1361,23 @@ layer, table read or background work.
   hold the row, so one not yet stored is a read with no record anywhere. A spool that can't be
   written (or doesn't store the batch within 10 s) refuses the read with a 503, and the client asks
   another region. Rows of reads that already answered (audit rows of metadata reads, last uses) are
-  kept and tried again while the store refuses, up to 65,536 rows a node.
+  kept and tried again while the store refuses, up to 65,536 rows a node; one past that (or past
+  64 KiB) is dropped and counted, and the count goes in the node's next batch, under its MAC: the
+  merge reports it (`dropped`, below). Rows a node holds in memory when its process dies are lost
+  uncounted (its next run is a new node); a read of values never is, as it answers only once its
+  row is stored.
+- **The high-water mark.** Each beacon ask carries the node's last stored batch of each run, and
+  the home keeps the highest (`audit_spool_marks`, in each product's schema): a number at or below
+  it that isn't in the spool is `missing`, even with no batch after it. So deleting a node's
+  newest batches is seen too, unless they were stored in the second before the node's next ask.
+- **Values wait for the merge.** The beacon's answer says how far the home merged each of the
+  node's runs. While a batch the node stored has waited unmerged over **60 s**
+  (`roll_region::spool::MERGE_MAX_LAG`), the node answers reads of values 503 `region_unmerged`
+  (metadata goes on). The home merges each region every second, and the merger's singleton moves
+  within roll-cluster's 10 s lease, so a healthy lag is a few seconds; 60 s is well past that and
+  well inside the 5 minutes a drain allows. It isn't the values' 5 s bound (below), which is a
+  revocation reaching the replica: a read's row is stored before it answers either way, and this
+  bounds how long reads sit where only the region's store holds them.
 - **One chain per project.** The home's `secrets:spool-merge:<region>` singleton (and
   `access:spool-merge:<region>` for roll-access's log) takes each node's batches in order every
   second, checks each one's MAC and place, and appends its rows to their projects' chains through
@@ -1356,14 +1391,20 @@ layer, table read or background work.
   rows from the home like any other. Merged batches are deleted after 7 days.
 - **A batch that doesn't check out is never appended.** One whose MAC fails (`edited`), that names
   another place (`replayed`: another number, node, region or product), that's larger than any batch
-  (`too_large`) or isn't one (`malformed`), a number missing between two that are there
-  (`missing`), or one that doesn't follow the batch merged before it (`unlinked`) is kept in
-  `audit_spool_breaks`, shown in `GET /v1/secrets/health` as `region.spool.spool_broken`, and leaves
-  an `audit.spool_gap` row (the region's, v3) in the chain of each project the node's neighbouring
-  batches touched (roll-access: a `spool_gap` row in its log). The node's next good batch is
-  appended after it, so one bad object doesn't hide every later read.
+  (`too_large`) or isn't one (`malformed`), a number missing between two that are there or at or
+  below the node's high-water mark (`missing`), or one that doesn't follow the batch merged before
+  it (`unlinked`) is kept in `audit_spool_breaks`, shown in `GET /v1/secrets/health` as
+  `region.spool.spool_broken`, and leaves an `audit.spool_gap` row (the region's, v3) in the chain
+  of each project the node's neighbouring batches touched: every project of the batch merged
+  before it (a batch holds at most 256 rows, so at most 256 projects), and of the next one merged
+  after it (roll-access: a `spool_gap` row in its log). A good batch that counts dropped rows is
+  appended, and its rows are a gap too (`dropped`). The node's next good batch is appended after
+  a break, so one bad object doesn't hide every later read. A break in a node's first batch, with
+  no batch merged after it, has no project to name: it's in `spool_broken` (and roll-access's
+  log) only.
 - **Health.** `GET /v1/secrets/health` gains `region.spool`: in a read region the node's writer
-  (`node`, `batches` stored, rows `pending`, rows `refused`, the last `error`); wherever regions
+  (`node`, `batches` stored, rows `pending`, rows `refused`, of those `dropped` (their read had
+  answered), the last `error`); wherever regions
   spool, `regions` (each read region named by `ROLL_REGION_SPOOL`, or that ever merged): its
   `nodes` merged in the last 7 days and the batch each was merged up to, `merged_at` (the last merge
   that took everything it found), `error` (why the last one stopped), `waiting` (what the last merge
@@ -1423,10 +1464,10 @@ layer, table read or background work.
 - Read quotas (`ROLL_SECRETS_READS_PER_MINUTE`) count on each read-region node, in memory: a token
   may read that many a minute per node there.
 - A merged roll-access row doesn't name its region (its canonical form is unchanged); its gap rows
-  do, in their arguments. A new network a token is used from in a read region isn't told (its use
-  is merged as a last use only).
-- A batch missing from the end of a node's run (nothing after it) can't be told from one not yet
-  written.
+  do, in their arguments.
+- A batch missing from the end of a node's run is seen only up to the last mark the home heard:
+  batches stored in the second before the node's last beacon ask (or before it died) can't be
+  told from ones never written.
 - Gateways' connections, live links, dynamic credentials and every other product stay at the home.
 
 ## Encryption

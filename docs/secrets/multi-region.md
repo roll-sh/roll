@@ -446,9 +446,17 @@ The home's `secrets:spool-merge:<region>` singleton lists new batches. It checks
 the rows. The append uses the group-committed path each project's chain uses today, and advances
 `audit_spool_cursors` in the same transaction, so a merge that re-runs appends nothing twice.
 
-- **A gap** (a batch missing between two it has, for a node) or a batch that doesn't check out is
-  never appended. It's reported in health as `spool_broken: {region, node, batch, why}`, with an
-  `audit.spool_gap` row in the chain of each project that node's neighbouring batches touched.
+- **A gap** (a batch missing between two it has, for a node, or at or below the node's high-water
+  mark) or a batch that doesn't check out is never appended. It's reported in health as
+  `spool_broken: {region, node, batch, why}`, with an `audit.spool_gap` row in the chain of each
+  project that node's neighbouring batches touched. Rows a node dropped (its spool full) are
+  counted into its next batch and reported the same way.
+- **The high-water mark.** Each beacon ask carries the node's last stored batch, and the home
+  keeps the highest, so batches deleted from the end of a node's run (nothing after them) are a
+  gap too. The answer says how far the home merged the node, and the node refuses reads of values
+  while a batch waits unmerged past a minute (`region_unmerged`).
+- **Retries.** A batch number is sealed once: a put that failed is tried again with the same
+  bytes, so one stored after all isn't stored twice.
 - **Cleanup.** Merged batches are deleted after 7 days.
 - **Counters.** `last_used_at` merges as a maximum. Read quotas count per region: a token reads
   at most `ROLL_SECRETS_READS_PER_MINUTE` in each region, counted on that region's nodes.

@@ -1156,6 +1156,7 @@ function Backups({ service, env, runner }: { service: Service; env: Environment;
           </button>
         </span>
       </div>
+      {env.restore_refused && <p className="text-[12px] text-muted">Nothing is restored here: {env.restore_refused}.</p>}
       {error ? (
         <p className="text-[12px] text-muted">{error}</p>
       ) : list === null ? null : list.length === 0 ? (
@@ -1166,7 +1167,7 @@ function Backups({ service, env, runner }: { service: Service; env: Environment;
             <li key={b.id} className="flex items-center gap-3 px-3 py-2 text-[12.5px]">
               <span className="flex-1">{new Date(b.at).toLocaleString()}</span>
               <span className="font-mono text-[12px] text-subtle">{size(b.size)}</span>
-              <button className={btn} disabled={busy} onClick={() => setRestoring(b)}>
+              <button className={btn} disabled={busy || !!env.restore_refused} title={env.restore_refused} onClick={() => setRestoring(b)}>
                 Restore
               </button>
             </li>

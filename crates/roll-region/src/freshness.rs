@@ -17,6 +17,9 @@ pub enum Refusal {
     /// `region_behind`: the replica hasn't reached a `seq` the home showed over [`MAX_STALE`] ago
     /// (or hasn't been read yet).
     Behind,
+    /// `region_unmerged`: reads of values only: a batch of this node's spool has waited unmerged at
+    /// the home past [`crate::spool::MERGE_MAX_LAG`].
+    Unmerged,
 }
 
 impl Refusal {
@@ -24,6 +27,7 @@ impl Refusal {
         match self {
             Refusal::Isolated => "region_isolated",
             Refusal::Behind => "region_behind",
+            Refusal::Unmerged => "region_unmerged",
         }
     }
 
@@ -31,6 +35,7 @@ impl Refusal {
         match self {
             Refusal::Isolated => "this region can't confirm it's current with the home region: ask another region",
             Refusal::Behind => "this region's copy is too far behind the home region: ask another region",
+            Refusal::Unmerged => "the home region hasn't merged this region's audit rows lately, and reads of values wait for it: ask another region",
         }
     }
 }

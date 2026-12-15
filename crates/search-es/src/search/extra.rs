@@ -528,7 +528,12 @@ fn knn_query(ctx: &QueryCtx, k: &crate::query::specialized::Knn) -> EsResult<Que
     if !filters.is_empty() {
         let mut b = search_index::query::BooleanQuery::new();
         for (x, xctx, owners, restriction) in filters {
-            let mut fq = if owners { xctx.owner_filter(x)? } else { xctx.to_filter(x)? };
+            // A restriction is built by its one rule, here as for a search or a get.
+            let mut fq = match (restriction, owners) {
+                (true, _) => xctx.restriction_filter(x)?,
+                (false, true) => xctx.owner_filter(x)?,
+                (false, false) => xctx.to_filter(x)?,
+            };
             // Nested vectors: a filter that may match parents is a filter over parents, joined
             // to their children (`KnnVectorQueryBuilder.doToQuery`).
             if let Some(np) = &f.nested_path

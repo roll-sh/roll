@@ -936,6 +936,12 @@ impl Cluster {
         let _guard = self.write.lock().await;
         let mut next = (*self.state()).clone();
         let r = f(&mut next)?;
+        // The document level security invariant, on what the caller's change left and before
+        // anything of the cluster's own is added to it: what a restriction on an index can
+        // read moves only for a caller that reads every document of the index
+        // (`xpack::security::invariant`, docs/search/dls-invariant.md). Under the lock, on
+        // the state about to be saved: the one place every change of index metadata passes.
+        crate::xpack::security::invariant::check(self, &self.state(), &next)?;
         // On a rotating node no update saves a value under the previous key: one it carried from
         // a read before the cluster's reseal is sealed again here (what it changed is gone over;
         // nothing, for an update that touches nothing sealed).
