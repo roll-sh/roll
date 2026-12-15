@@ -840,8 +840,8 @@ pub struct Access {
     _reseal_heartbeat: Option<roll_keyring::reseal::Heartbeat>,
     /// Whether a grant with these rules could reveal where a product asks a person's session for
     /// a recent proof (rolld: roll secrets' step-up, docs/secrets.md "Step-up"): such a grant is
-    /// made or changed from a session only while it's fresh ([`Access::step_up_for`]). Read on
-    /// every check, never cached.
+    /// made or changed from a session only while it's fresh ([`Access::needs_step_up`], which also
+    /// asks it of any rule that reveals or administers). Read on every check, never cached.
     pub step_up_reach: std::sync::OnceLock<StepUpReach>,
 }
 
@@ -2608,23 +2608,35 @@ impl Access {
         self.check_lifetime_cap(rules, expires_at)
     }
 
-    /// Step-up (docs/secrets.md, "Step-up"): a person's session (not a token's request, which is
-    /// within that token) makes or changes a grant whose `rules` could reveal where a product asks
-    /// for a recent proof only while it proved who it is lately (`SignedIn::fresh_until`, resolved
-    /// by the gate with the request). 403 `reauth_required` otherwise, as making a token is: the
-    /// dashboard asks and tries again. Asked by a token's change, a consent (a device's too) and
-    /// an OAuth step-up; a token's making asks for a recent proof whatever its rules.
+    /// Step-up (docs/permissions.md, "Step-up"): a person's session (not a token's request, which
+    /// is within that token) makes or changes a grant whose `rules` need it
+    /// ([`Access::needs_step_up`]) only while it proved who it is lately (`SignedIn::fresh_until`,
+    /// resolved by the gate with the request). 403 `reauth_required` otherwise, as making a token
+    /// is: the dashboard asks and tries again. Asked by a token's change, a consent (a device's
+    /// too, and an MCP client's), an OAuth step-up, an admin's approval of a waiting token and an approval remembered; a
+    /// token's making asks for a recent proof whatever its rules.
     pub(crate) fn step_up_for(&self, ext: &axum::http::Extensions, rules: &roll_auth::scope::Scope) -> Result<()> {
         let Some(u) = ext.get::<roll_auth::SignedIn>() else { return Ok(()) };
         if roll_auth::Grant::on(ext).is_some_and(|g| g.kind != roll_auth::GrantKind::Session) || u.fresh_at(code_sql::now_ms()) {
             return Ok(());
         }
-        match self.step_up_reach.get() {
-            Some(reach) if reach(rules) => Err(Error::ReauthRequired(
-                "confirm it's you first (on your account page, or GET /v1/accounts/me/reauth): these rules could reveal values in a protected environment that asks for a recent sign-in (step-up), so giving them needs a sign-in or a confirmation in the last two hours".into(),
-            )),
-            _ => Ok(()),
+        if self.needs_step_up(rules) {
+            return Err(Error::ReauthRequired(
+                "confirm it's you first (on your account page, or GET /v1/accounts/me/reauth): these rules could reveal or administer something (or reach a protected environment that asks for a recent sign-in), so giving them needs a sign-in or a confirmation in the last two hours".into(),
+            ));
         }
+        Ok(())
+    }
+
+    /// Whether giving a grant `rules` takes a fresh session ([`Access::step_up_for`]): any rule
+    /// that may `reveal` or `admin` on any product, an `ask` as much as an `allow` (one approval
+    /// and the token reads, and whoever approves may not be who connects it), or rules a product
+    /// says reach where it asks for a recent sign-in ([`Access::step_up_reach`]: roll secrets'
+    /// step-up environments). One condition for every product; `deploy` acts, it doesn't read
+    /// values, so it isn't one.
+    pub fn needs_step_up(&self, rules: &roll_auth::scope::Scope) -> bool {
+        use roll_auth::scope::Action;
+        rules.0.iter().any(|r| r.actions.contains_key(&Action::Reveal) || r.actions.contains_key(&Action::Admin)) || self.step_up_reach.get().is_some_and(|reach| reach(rules))
     }
 
     /// `rate` brought within the policy's `max_rate_per_minute`: what a person connects (a

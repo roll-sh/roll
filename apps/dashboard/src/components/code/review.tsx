@@ -1,5 +1,6 @@
 import { CircleCheck, CircleDashed, CircleX, Eye, MessageSquare, Pencil, RotateCw, Trash2, UserPlus } from "lucide-react";
 import { forwardRef, Suspense, useCallback, useEffect, useState } from "react";
+import { useDraft } from "@/lib/drafts";
 import { Picker, type PickerOption } from "../agents/ui/picker";
 import { BotChip } from "../bots/bot-chip";
 import {
@@ -563,7 +564,18 @@ export function LineComposer({
   onPostNow: (body: string) => Promise<boolean>;
   onCancel: () => void;
 }) {
-  const [body, setBody] = useState("");
+  // What's written outlives the composer's row (context expanded, whitespace hidden, the layout
+  // switched, a range extended): the tab keeps it for this page's file; adding, posting or
+  // cancelling empties it.
+  const [body, setBody] = useDraft(`line-comment:${typeof window === "undefined" ? "" : window.location.pathname}:${selection.path}`, () => "");
+  const add = (text: string) => {
+    setBody("");
+    onAdd(text);
+  };
+  const cancel = () => {
+    setBody("");
+    onCancel();
+  };
   const suggest = () => {
     if (!original) return;
     const block = `\`\`\`suggestion\n${original.join("\n")}\n\`\`\``;
@@ -583,11 +595,11 @@ export function LineComposer({
         onChange={setBody}
         placeholder="Leave a comment… (⌘↵ adds it to your review)"
         autoFocus
-        onSubmitKey={() => body.trim() && onAdd(body)}
-        onEscape={onCancel}
+        onSubmitKey={() => body.trim() && add(body)}
+        onEscape={cancel}
       />
       <div className="flex flex-wrap items-center gap-2">
-        <button type="button" onClick={() => onAdd(body)} disabled={!body.trim()} className={primary}>
+        <button type="button" onClick={() => add(body)} disabled={!body.trim()} className={primary}>
           {hasPending ? "Add to review" : "Start a review"}
         </button>
         <button
@@ -605,7 +617,7 @@ export function LineComposer({
             Suggest
           </button>
         )}
-        <button type="button" onClick={onCancel} className="ml-auto text-[12px] text-subtle hover:text-fg">
+        <button type="button" onClick={cancel} className="ml-auto text-[12px] text-subtle hover:text-fg">
           Cancel
         </button>
       </div>

@@ -671,6 +671,25 @@ impl code_control::GrantReach for CodeReach {
     }
 }
 
+/// The flow guard of roll code's own MCP server (`/v1/code/mcp`, code_control::mcp_flow): the
+/// policy's `flow_guard` and `flow_guard_acts`, and each request's action as the catalogue gives it.
+pub struct CodeFlow(pub Arc<Access>);
+
+impl code_control::FlowPolicy for CodeFlow {
+    fn on(&self) -> bool {
+        self.0.policy_now().flow_guard != roll_access::flow::FlowGuard::Off
+    }
+
+    fn holds(&self, action: roll_auth::scope::Action) -> bool {
+        self.0.policy_now().flow_guard_acts.0.has(action)
+    }
+
+    fn action(&self, method: &str, path: &str, body: Option<&serde_json::Value>) -> Option<roll_auth::scope::Action> {
+        let found = roll_access::catalog::by_path(method, path)?;
+        Some(found.row.action(method, found.params.as_deref().unwrap_or_default(), body))
+    }
+}
+
 pub struct CodeTools;
 
 /// roll code's tool name → the roll-wide one.
@@ -825,6 +844,25 @@ mod tests {
         for n in roll_mcp::tools::CODE_DATA {
             assert!(names.iter().any(|m| m == n), "roll_mcp::tools::CODE_DATA names {n}, which roll code doesn't front");
         }
+    }
+
+    /// roll code's own MCP server keeps the flow guard's marks itself (code_control::mcp_flow): the
+    /// same tools mark, for the same hour, and its refusal says what roll-access's would.
+    #[test]
+    fn code_mcp_flow_guard_mirrors_roll_access() {
+        use code_control::mcp_flow as ours;
+        let sorted = |names: Vec<String>| {
+            let mut n = names;
+            n.sort();
+            n
+        };
+        let fronted = |names: &[&str]| sorted(names.iter().map(|n| super::rename(n)).collect());
+        let theirs = |names: &[&str]| sorted(names.iter().map(|n| n.to_string()).collect());
+        assert_eq!(fronted(ours::DATA), theirs(roll_mcp::tools::CODE_DATA));
+        assert_eq!(fronted(ours::TRANSCRIPTS), theirs(roll_mcp::tools::CODE_TRANSCRIPTS));
+        assert_eq!((ours::WINDOW_MS, ours::REFUSED), (roll_access::flow::WINDOW_MS, roll_access::flow::REFUSED));
+        assert_eq!(ours::why("u", "p", "c"), roll_access::flow::why("u", "p", "c"));
+        assert_eq!(ours::why_acts("u", "c"), roll_access::flow::why_acts("u", "c"));
     }
 
     /// A workflow may need roll code's tools by their fronted names: each is one roll code has.

@@ -744,6 +744,13 @@ into the list in the same transaction (on the whole family).
 - roll's MCP server sets the marks after each call's answer (`mark_flow` in roll-mcp: only it has
   the answer parsed), through `Access::mark`. A person's session is never marked (a person, not an
   agent), and the operator's own connection holds no grant.
+- roll code's own MCP server (`/v1/code/mcp`) serves owner tokens (`rlc_…`), which aren't grants:
+  it keeps the same two marks per token in control.db, set by the same rules for roll code's tools
+  (except that a read of a public repo's content doesn't set `private`: only data that isn't public
+  can leave), and refuses (`403 flow_guard`) what the guard would ask about here, since it has no approvals to
+  wait on; the refusal says to connect through `/v1/mcp` with a scoped token. The policy's
+  `flow_guard` (`off` turns it off) and `flow_guard_acts` decide there too (docs/code/mcp.md,
+  "Flow guard").
 
 **Egress.** A call that can send data where people or systems outside the grant read it. Bodies
 are never parsed for it.
@@ -829,7 +836,9 @@ halves off). A call that is egress with both marks says so instead.
 Add the server by its URL. The client finds roll's authorization server, registers itself, and
 opens the browser on roll's consent screen. There you see the client, choose what it may do (a
 preset, then any narrowing), and approve. The client gets a one-hour access token and a refresh
-token.
+token. Rules that could `reveal` or `admin` anything (an `ask` too) are given only by a session
+that signed in or confirmed it's you in the last two hours: otherwise "Confirm it's you" first
+(docs/permissions.md, "Step-up").
 
 ```sh
 # Claude Code
@@ -3120,7 +3129,9 @@ roll implements the MCP authorization spec (2025-06-18 and 2025-11-25) with OAut
   rotate on every use, and a used one fails; a connection expires 30 days after its last refresh.
 - `scope` (`read-only`, `agent`, `project`, `development`, `previews`, `full`) picks the preset the
   consent screen starts from. The user decides what's granted, and the consent screen is the only
-  place a connection's rules come from: a client can't widen them.
+  place a connection's rules come from: a client can't widen them. A consent or a step-up whose
+  rules `reveal` or `admin` on any product (or reach roll secrets' step-up environments) needs a
+  fresh session, 403 `reauth_required` otherwise (`Access::needs_step_up`).
 - Each connection is a grant: it's listed with its client, last use and rules, and revoking it ends
   every token it has, at once.
 - Step-up (SEP-835): when an OAuth connection's own rules refuse a tool call and adding one rule

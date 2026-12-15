@@ -481,7 +481,8 @@ impl Code {
                     v["fold"] = json!(f);
                 }
                 if e.kind == EntryKind::Submodule {
-                    v["submodule"] = json!({ "commit": e.oid.hex(), "url": modules.get(&e.path).and_then(|u| render::web_url(u)) });
+                    let url = modules.get(&e.path).and_then(|u| render::web_url(u).or_else(|| render::relative_url(u, &self.config.web_url, &r.full_name())));
+                    v["submodule"] = json!({ "commit": e.oid.hex(), "url": url });
                 }
                 v
             })

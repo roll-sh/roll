@@ -205,7 +205,8 @@ pub(crate) async fn push(api: &Api, env_path: &str, archive: &Path) -> anyhow::R
 }
 
 /// `blob`'s bytes from the archive gzipped into a temporary file, the same way every time (no
-/// name, mtime 0, OS "unknown", [`GZIP_LEVEL`]): the file, its digest and size. Fails if the bytes
+/// name, mtime 0, OS "unknown", [`GZIP_LEVEL`], and flate2's zlib-rs backend, pure Rust on every
+/// platform and the same in the tests as in the release): the file, its digest and size. Fails if the bytes
 /// read aren't the layer's digest.
 fn gzip_layer(archive: &Path, blob: &Blob) -> anyhow::Result<(tempfile::NamedTempFile, String, u64)> {
     use std::io::{Read as _, Seek as _, Write};
