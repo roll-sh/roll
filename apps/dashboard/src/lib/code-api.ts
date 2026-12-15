@@ -1665,6 +1665,9 @@ export interface SearchMatch {
   path: string;
   line: number;
   text: string;
+  /** With `context`: the lines just before and after it. */
+  before?: string[];
+  after?: string[];
 }
 
 export interface SearchResult {
@@ -1687,6 +1690,8 @@ export interface SearchQuery {
   limit?: number;
   /** A branch, change head, changeset or commit; the default branch when left out. */
   rev?: string;
+  /** Lines kept around each match (0-3). */
+  context?: number;
 }
 
 // ── blame ──
@@ -2181,7 +2186,8 @@ export function createCodeApi(
     /** Moves the repo to another owner the caller manages (an org, docs/orgs.md); its old URL redirects. */
     transferRepo: (repo: string, owner: string) => call<Repo>("POST", `${rp(repo)}/transfer`, { owner }),
 
-    refs: (repo: string) => call<Ref[]>("GET", `${rp(repo)}/refs`),
+    /** `at`: only the refs at these changesets (200 at most). */
+    refs: (repo: string, at?: string[]) => call<Ref[]>("GET", `${rp(repo)}/refs${at ? qs({ at: at.join(",") }) : ""}`),
     tree: (repo: string, rev: string, path = "") => call<Tree>("GET", `${rp(repo)}/tree/${enc(rev)}/${filePath(path)}`),
     /** Raw file bytes; fetch it directly or link to it. */
     blobUrl: (repo: string, rev: string, path: string) => `${base}${rp(repo)}/blob/${enc(rev)}/${filePath(path)}`,
@@ -2369,7 +2375,7 @@ export function createCodeApi(
     search: (repo: string, q: SearchQuery) =>
       call<SearchResult>(
         "GET",
-        `${rp(repo)}/search${qs({ q: q.q, regex: q.regex ? "true" : undefined, case: q.case ? "true" : undefined, path: q.path, limit: q.limit, rev: q.rev })}`,
+        `${rp(repo)}/search${qs({ q: q.q, regex: q.regex ? "true" : undefined, case: q.case ? "true" : undefined, path: q.path, limit: q.limit, rev: q.rev, context: q.context || undefined })}`,
       ),
     pricing: () => call<Pricing>("GET", "/v1/code/pricing"),
     /** Null when the owner uses roll's hosted reviewer. */

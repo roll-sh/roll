@@ -158,20 +158,6 @@ fn failed_response(took: i64, shards: crate::search::FailedShards, e: &EsError) 
     }
 }
 
-/// `keep_alive` on a get or a status: its opener's result now ends that long from now, sooner as
-/// well as later (`AsyncTaskIndexService.updateExpirationTime`). Any time over 0 ms moves it (a
-/// second at least is the submit's rule); 0, `-1` and none leave it.
-///
-/// Elasticsearch 9.5.5 moves the expiry before it checks who asks, so there anyone let in ends or
-/// extends somebody else's result with it, a 404 in hand. Here it is the opener's alone: call
-/// this only with a result [`async_results::opened_by_caller`].
-fn move_expiry(ctx: &Ctx, id: &str, e: &mut Entry, keep_alive: i64) {
-    if keep_alive > 0 {
-        e.expiration_ms = ctx.now_ms.saturating_add(keep_alive);
-        ctx.cluster.xpack.results.set_expiry(id, e.expiration_ms);
-    }
-}
-
 /// The stored result the request names, if the caller opened it: anyone else's answers as a
 /// missing one (`AsyncTaskIndexService.ensureAuthenticatedUserIsSame`), whatever their roles.
 fn stored(ctx: &Ctx) -> EsResult<(String, Entry)> {
@@ -218,7 +204,7 @@ pub fn get(ctx: &Ctx) -> EsResult<Reply> {
     ctx.time_param("wait_for_completion_timeout", TimeValue::millis(-1))?;
     let ka = ctx.time_param("keep_alive", TimeValue::millis(-1))?.as_millis();
     let (id, mut e) = stored(ctx)?;
-    move_expiry(ctx, &id, &mut e, ka);
+    async_results::move_expiry(ctx, &id, &mut e, ka);
     let status = stored_status(&e) as u16;
     Ok(Reply::Body(status, Value::Obj(with_id(&id, &e.response, e.expiration_ms))))
 }
@@ -228,7 +214,7 @@ pub fn status(ctx: &Ctx) -> EsResult<Reply> {
     let (id, mut e) = stored_for_status(ctx)?;
     // The opener's alone: `monitor` reads anyone's status and moves nobody's expiry.
     if async_results::opened_by_caller(ctx, &e) {
-        move_expiry(ctx, &id, &mut e, ka);
+        async_results::move_expiry(ctx, &id, &mut e, ka);
     }
     let r = &e.response;
     let mut m = Map::new();

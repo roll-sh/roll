@@ -2068,12 +2068,13 @@ on the watchdog's machine, are folded in):
   after the mapped ones, and a field before its multi-field when a pattern reaches both, where
   Elasticsearch orders them all as one map; and `_query` and `_sql` with `format=txt` answer
   `text/plain; charset=UTF-8`, Elasticsearch `text/plain`;
-- what the async-status parity pass found on Elasticsearch 9.5.5 and left (compatibility.md
-  lists each): a privilege name is lowercased before it's resolved there (`CLUSTER:MONITOR/HEAL`,
-  `MONITOR`), and roll refuses it as unknown; `?` and `\` in a raw action name are a wildcard
-  and an escape there; `keep_alive` on `GET _eql/search/{id}` and `GET _sql/async/{id}` still
-  only extends (not checked against Elasticsearch); an async search whose body doesn't parse is
-  stored as a failure with an id where Elasticsearch answers the 400 alone;
+- what the async-status and privilege parity passes found on Elasticsearch 9.5.5 and left
+  (compatibility.md lists each): an async search whose body doesn't parse is stored as a
+  failure with an id where Elasticsearch answers the 400 alone; `POST _search/scroll` needs
+  `indices:data/read/scroll` by name there (a role with a raw `indices:data/read/search` alone
+  opens a scroll and can't continue it), and on roll continuing a scroll is its opener's
+  whatever roles it has (a by-query's second batch does ask, as there); `?` in a role's index
+  names (`"names": ["a?"]`) is one character there and itself on roll;
 - what roll streams into search (#2063, gap 11) leaves: grants narrowed to one topic once roll
   streams names topics as resources; reads metered to the stream's owner (waking a sleeping
   cluster, the `search_link_stream` tool and the fleet and rolld tests are built);

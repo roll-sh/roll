@@ -11,6 +11,8 @@ import { or404 } from "@/lib/public-pages";
 import { BRANCHES_READ } from "@/lib/repo-read";
 import { ago } from "@/lib/time";
 import { canChange, useViewer } from "@/lib/viewer";
+import { ROLL_API } from "@/lib/roll-api";
+import { DownloadLink } from "@/components/code/download-link";
 
 type Tab = "branches" | "tags";
 // As the ref picker reads them.
@@ -107,6 +109,15 @@ function Branches() {
               <Link href={commitsHref(full, r.name)} className="shrink-0 text-[12px] text-subtle hover:text-fg">
                 Commits
               </Link>
+              {/* Its files without git (GitHub's per-branch and per-tag Download ZIP). */}
+              <DownloadLink
+                href={`${ROLL_API}/v1/code/repos/${full}/archive/${r.name.split("/").map(encodeURIComponent).join("/")}.zip`}
+                open={repo.visibility === "public"}
+                className="shrink-0 text-[12px] text-subtle hover:text-fg"
+                title={`${short(r.name)}'s files as a ZIP`}
+              >
+                ZIP
+              </DownloadLink>
             </li>
           ))}
         </ul>

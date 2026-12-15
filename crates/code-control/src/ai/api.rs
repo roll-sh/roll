@@ -93,12 +93,18 @@ struct SearchQuery {
     path: Option<String>,
     limit: Option<usize>,
     rev: Option<String>,
+    /// Lines kept around each match (0-3).
+    context: Option<usize>,
 }
 
 async fn search(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, crate::api::Q(q): crate::api::Q<SearchQuery>) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
     let text = q.q.unwrap_or_default();
-    let mut v = code.search_code(&r, &text, q.regex.unwrap_or(false), q.case.unwrap_or(false), q.path.as_deref().filter(|p| !p.is_empty()), q.limit.unwrap_or(100), q.rev.as_deref()).await?;
+    let context = q.context.unwrap_or(0);
+    if context > 3 {
+        return Err(Error::Invalid("context is 0-3 lines".into()));
+    }
+    let mut v = code.search_code_with(&r, &text, q.regex.unwrap_or(false), q.case.unwrap_or(false), q.path.as_deref().filter(|p| !p.is_empty()), q.limit.unwrap_or(100), q.rev.as_deref(), context).await?;
     // Matches at a fork's revision are its author's lines (MCP's lockdown).
     if q.rev.is_some() {
         let rev = v["rev"].as_str().map(str::to_string);

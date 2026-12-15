@@ -279,7 +279,8 @@ GET /v1/code/clone-files/{owner}/{repo}/{generation}/{file} → binary pack or i
      Accept-Ranges: bytes, one range (206 with Content-Range, 416 past EOF), or 200
      for the whole file. ETag is the quoted SHA-256. A public file with matching
      If-None-Match returns 304. All downloads are private, no-store to clients.
-GET /refs → [{name /* "main" */, changeset, git: sha | null}]
+GET /refs?at= → [{name /* "main" */, changeset, git: sha | null}]
+     at: only the refs at these changesets (cs_… ids, comma-separated, 200 at most; 400 past that): a history page's marks
 GET /landings?after=&limit=&latest= → {events: [/* a `landed` event's data */ & {seq, at, kind: "landed"}], next}
      what landed on the repo after a place in the land log, oldest first (`limit` 1-500, default 100);
      `next` is past everything read (other repos' landings too); `latest=1` answers no events and the
@@ -1087,8 +1088,8 @@ GET   /v1/code/changes/{id}/ai-jobs → Job[]                                   
 GET   /v1/code/repos/{owner}/{repo}/learnings → Learning[]
 POST  /v1/code/repos/{owner}/{repo}/learnings {text, path?} → 201 Learning          writers
 DELETE /v1/code/repos/{owner}/{repo}/learnings/{id} → 204                           writers; 404 unknown
-GET   /v1/code/repos/{owner}/{repo}/search?q=&regex=&case=&path=&limit=&rev= →
-      {matches: [{path, line, text}], files_scanned, truncated,
+GET   /v1/code/repos/{owner}/{repo}/search?q=&regex=&case=&path=&limit=&rev=&context= →
+      {matches: [{path, line, text, before?: string[], after?: string[] /* with context=1-3: the lines around it */}], files_scanned, truncated,
        head: string | null /* the indexed head (default branch) */,
        rev: string | null /* the changeset searched (cs_…): link results here */,
        overlay: null | {base /* the indexed head */, files /* files of `rev` that differ, searched directly */}}
