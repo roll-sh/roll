@@ -708,7 +708,7 @@ fn every_tool() -> Vec<Value> {
             "search_code",
             "Search code",
             "Search a repository's code (literal or regex). With rev, files that differ from the default branch are searched at that revision.",
-            json!({ "repo": repo, "query": s("Text or regex"), "regex": boolean("Treat query as a regex"), "case_sensitive": boolean("Match case"), "path": s("Glob to narrow files, e.g. src/**/*.rs"), "rev": rev, "limit": int("Most matches (default 100)") }),
+            json!({ "repo": repo, "query": s("Text or regex"), "regex": boolean("Treat query as a regex"), "case_sensitive": boolean("Match case"), "path": s("Glob to narrow files, e.g. src/**/*.rs"), "rev": rev, "limit": int("Most matches (default 100)"), "context": int("Lines kept around each match (0-3), as before and after") }),
             &["repo", "query"],
             true,
         ),
@@ -1263,7 +1263,14 @@ fn every_tool() -> Vec<Value> {
             &["repo", "rev"],
             true,
         ),
-        tool("list_refs", "List branches and tags", "A repository's refs: each branch's and tag's name, the changeset it points at and its git commit.", json!({ "repo": repo }), &["repo"], true),
+        tool(
+            "list_refs",
+            "List branches and tags",
+            "A repository's refs: each branch's and tag's name, the changeset it points at and its git commit.",
+            json!({ "repo": repo, "at": s("Only the refs at these changesets (cs_… ids, comma-separated, 200 at most)") }),
+            &["repo"],
+            true,
+        ),
         tool(
             "list_releases",
             "List releases",
@@ -1963,6 +1970,7 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                 ("path", opt(args, "path")),
                 ("rev", opt(args, "rev")),
                 ("limit", opt(args, "limit")),
+                ("context", opt(args, "context")),
             ]);
             pass(c.get(&format!("{base}/search{qs}")).await)
         }
@@ -2363,7 +2371,7 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
         }
         "list_refs" => {
             let base = c.repo(args)?;
-            pass(c.get(&format!("{base}/refs")).await)
+            pass(c.get(&format!("{base}/refs{}", query(&[("at", opt(args, "at"))]))).await)
         }
         "list_releases" => {
             let base = c.repo(args)?;

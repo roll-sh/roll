@@ -1832,13 +1832,27 @@ fn refuse_updates(ctx: &Ctx, p: &Principal, items: &[WriteItem], out: &mut [Opti
 /// (some role grants `indices:data/write/bulk` on some index, as `index`, `delete`, `write` and
 /// `all` do and a raw `…/write/update` or `…/write/delete` doesn't), on OpenSearch as a cluster
 /// permission (`cluster_composite_ops`). A 403 naming the bulk otherwise, as both answer (9.5.5
-/// and 3.9, observed).
+/// and 3.9, observed). Its items are authorized one by one after it ([`authorize_writes`]).
 pub fn authorize_bulk_request(ctx: &Ctx) -> EsResult<()> {
-    const BULK: &str = "indices:data/write/bulk";
+    authorize_by_name(ctx, "indices:data/write/bulk")
+}
+
+/// The scroll a delete or update by query reads its next batch with, as its caller: on
+/// Elasticsearch by the action's name (some role grants `indices:data/read/scroll` on some
+/// index: `read` and `all` do, a raw `indices:data/read/search` doesn't), on OpenSearch as a
+/// cluster permission (`cluster_composite_ops_ro`). A 403 naming the scroll otherwise, once the
+/// first batch is written, as both answer (9.5.5 and 3.9, observed).
+pub fn authorize_scroll(ctx: &Ctx) -> EsResult<()> {
+    authorize_by_name(ctx, "indices:data/read/scroll")
+}
+
+/// An action a by-query request performs as its caller that names no index: granted on some
+/// index (Elasticsearch), or a cluster permission (OpenSearch).
+fn authorize_by_name(ctx: &Ctx, action: &str) -> EsResult<()> {
     let Some(p) = ctx.principal.get().filter(|p| !p.is_superuser()) else { return Ok(()) };
     let eff = effective(&file_roles(ctx.cluster), &ctx.state(), p);
-    let allowed = if p.os().is_some() { eff.allows_cluster(BULK) } else { eff.allows_index_action(BULK) };
-    if allowed { Ok(()) } else { Err(denied(p, BULK, None)) }
+    let allowed = if p.os().is_some() { eff.allows_cluster(action) } else { eff.allows_index_action(action) };
+    if allowed { Ok(()) } else { Err(denied(p, action, None)) }
 }
 
 /// Elasticsearch's checks of the writes of a request whose own action was authorized by name
@@ -1875,24 +1889,43 @@ impl<'a> BatchWrites<'a> {
 fn check_writes(p: &Principal, eff: &Effective, items: &[WriteItem]) -> Vec<Option<EsError>> {
     const AUTO_CREATE: &str = "indices:admin/auto_create";
     const SHARD: &str = "indices:data/write/bulk[s]";
-    // OpenSearch: an index a write creates needs `indices:admin/create`; then the shard action
-    // and the item's own action, both named in one 403.
+    // OpenSearch: an index a write creates needs `indices:admin/create`. Then a shard's writes
+    // are one request, authorized as one: the shard action and the action of each kind of item
+    // in it. Every item of the request fails on any of them missing, all named in one 403 (the
+    // shard action, then the items' as they come), so an index item beside a delete the caller
+    // may not make isn't written either (3.9, observed for `_bulk` and for a by-query's writes).
     if let Some(id) = p.os() {
-        return items
+        let mut out: Vec<Option<EsError>> = items
             .iter()
             .map(|it| {
-                let names = std::slice::from_ref(&it.name);
-                if it.creates && !eff.allows_index("indices:admin/create", &it.name) {
-                    audit::access_denied(p, "indices:admin/create", Some(names));
-                    return Some(opensearch::denied(p, id, "indices:admin/create"));
-                }
-                let missing: Vec<&str> = [SHARD, it.op.base_action()].into_iter().filter(|a| !eff.allows_index(a, &it.name)).collect();
-                (!missing.is_empty()).then(|| {
-                    audit::access_denied(p, &missing.join(", "), Some(names));
-                    opensearch::denied(p, id, &missing.join(", "))
+                (it.creates && !eff.allows_index("indices:admin/create", &it.name)).then(|| {
+                    audit::access_denied(p, "indices:admin/create", Some(std::slice::from_ref(&it.name)));
+                    opensearch::denied(p, id, "indices:admin/create")
                 })
             })
             .collect();
+        let mut requests: Vec<(&(String, u32), Vec<&'static str>)> = Vec::new();
+        for it in items.iter().zip(&out).filter(|(_, denied)| denied.is_none()).map(|(it, _)| it) {
+            let actions = match requests.iter_mut().find(|(s, _)| *s == &it.shard) {
+                Some((_, a)) => a,
+                None => {
+                    requests.push((&it.shard, vec![SHARD]));
+                    &mut requests.last_mut().expect("pushed").1
+                }
+            };
+            if !actions.contains(&it.op.base_action()) {
+                actions.push(it.op.base_action());
+            }
+        }
+        for (i, it) in items.iter().enumerate() {
+            let Some((_, actions)) = requests.iter().find(|(s, _)| out[i].is_none() && *s == &it.shard) else { continue };
+            let missing: Vec<&str> = actions.iter().copied().filter(|a| !eff.allows_index(a, &it.name)).collect();
+            if !missing.is_empty() {
+                audit::access_denied(p, &missing.join(", "), Some(std::slice::from_ref(&it.name)));
+                out[i] = Some(opensearch::denied(p, id, &missing.join(", ")));
+            }
+        }
+        return out;
     }
     let mut out: Vec<Option<EsError>> = items
         .iter()
@@ -2512,12 +2545,12 @@ fn denied(p: &Principal, action: &str, indices: Option<&[String]>) -> EsError {
         _ => ("", who(p)),
     };
     let on = indices.map(|i| format!(" on indices [{}]", i.join(","))).unwrap_or_default();
-    let by = privileges::granted_by(action, indices.is_none());
-    let grant = if by.is_empty() {
-        String::new()
-    } else {
-        format!(", this action is granted by the {} privileges [{}]", if indices.is_none() { "cluster" } else { "index" }, by.join(","))
-    };
+    // The privileges that grant the action, by what the action is: an index action refused by
+    // its name alone (a composite request's, a by-query's bulk and scroll) lists the index
+    // privileges too, as Elasticsearch does.
+    let by_cluster = if indices.is_none() { privileges::granted_by(action, true) } else { Vec::new() };
+    let (kind, by) = if by_cluster.is_empty() { ("index", privileges::granted_by(action, false)) } else { ("cluster", by_cluster) };
+    let grant = if by.is_empty() { String::new() } else { format!(", this action is granted by the {kind} privileges [{}]", by.join(",")) };
     EsError::security(403, format!("action [{action}]{towards} is unauthorized for {who}{on}{grant}"))
 }
 
@@ -2839,6 +2872,12 @@ mod tests {
             denied(&p, "indices:data/read/search", Some(&["i".to_string()])).reason(),
             "action [indices:data/read/search] is unauthorized for user [u] with effective roles [a,b] on indices [i], this action is granted by the index privileges [read,all]"
         );
+        // An index action refused by its name alone: the index privileges that grant it.
+        assert_eq!(
+            denied(&p, "indices:data/write/bulk", None).reason(),
+            "action [indices:data/write/bulk] is unauthorized for user [u] with effective roles [a,b], this action is granted by the index privileges [create_doc,create,delete,index,write,all]"
+        );
+        assert_eq!(denied(&p, "indices:data/read/scroll", None).reason(), "action [indices:data/read/scroll] is unauthorized for user [u] with effective roles [a,b], this action is granted by the index privileges [read,all]");
     }
 
     #[test]

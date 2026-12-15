@@ -131,6 +131,8 @@ pub struct RepoStats {
 
 /// Changesets scanned per log call when filtering by path.
 const LOG_SCAN: usize = 20_000;
+/** Past this many deletes in one changeset, a followed file's rename is looked for among the same name only. */
+const RENAME_CANDIDATES: usize = 2_000;
 
 impl Store {
     pub fn info(&self, repo: &str, id: &ChangesetId) -> anyhow::Result<Option<ChangesetInfo>> {
@@ -314,9 +316,12 @@ impl Store {
             return Ok(None);
         }
         let name = path.rsplit('/').next().unwrap_or(path);
+        // Each candidate is a tree lookup: in a changeset deleting thousands of files (a vendored
+        // tree dropped), only those of the same name are.
+        let deletes = m.cs.files.values().filter(|c| matches!(c, FileChange::Delete)).count();
         let mut found: Option<String> = None;
         for (f, c) in &m.cs.files {
-            if !matches!(c, FileChange::Delete) {
+            if !matches!(c, FileChange::Delete) || (deletes > RENAME_CANDIDATES && f.as_str().rsplit('/').next() != Some(name)) {
                 continue;
             }
             let Some(old) = self.lookup_str(repo, tree, f.as_str(), &overlay)? else { continue };

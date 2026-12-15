@@ -85,7 +85,7 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
 
   const ready = opened && "base" in opened ? opened : null;
   const target = mode === "new" ? newFilePath(dir, fileName) : { path };
-  const tooMuch = mode === "upload" ? uploadProblem(uploads) : null;
+  const tooMuch = mode === "upload" ? uploadProblem(uploads, ready?.entries) : null;
   const changed =
     !!ready &&
     (mode === "edit" ? ready.kind === "file" && text !== ready.text : mode === "new" ? "path" in target : mode === "upload" ? uploads.length > 0 && !tooMuch : true);
@@ -102,10 +102,13 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
     enableBeforeUnload: false,
   });
 
-  // The edit's diff against the file as it was read (on demand: an LCS of the two).
+  // The edit's diff against the file as it was read (on demand), its last line's newline apart: a
+  // final newline is no line of its own, and adding or taking it away is said under the diff.
   const diff = useMemo(() => {
     if (!preview || mode !== "edit" || ready?.kind !== "file") return null;
-    return toPatch(diffLines(ready.text, text));
+    const [was, now] = [ready.text.endsWith("\n"), text.endsWith("\n")];
+    const rows = diffLines(was ? ready.text.slice(0, -1) : ready.text, now ? text.slice(0, -1) : text);
+    return { ...toPatch(rows), eol: was === now ? null : now ? "adds" : "removes" };
   }, [preview, mode, ready, text]);
 
   // Tab indents and Shift+Tab outdents (each selected line; the file's own tab or spaces), made
@@ -264,27 +267,34 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
               ))}
             </div>
           )}
-          {diff ? (
-            diff.patch ? (
-              <FileDiffView file={{ path, old_path: null, change: "modified", mode: null, old_mode: null, binary: false, additions: diff.additions, deletions: diff.deletions, patch: diff.patch }} />
+          {diff &&
+            (diff.patch ? (
+              <>
+                <FileDiffView file={{ path, old_path: null, change: "modified", mode: null, old_mode: null, binary: false, additions: diff.additions, deletions: diff.deletions, patch: diff.patch }} />
+                {diff.eol && <p className="text-[12px] text-subtle">It {diff.eol} the newline at the end of the file.</p>}
+              </>
             ) : (
-              <p className={`${panel} px-5 py-6 text-[13px] text-subtle`}>No changes yet.</p>
-            )
-          ) : (
+              <p className={`${panel} px-5 py-6 text-[13px] text-subtle`}>{diff.eol ? `It only ${diff.eol} the newline at the end of the file.` : "No changes yet."}</p>
+            ))}
+          {/* Kept while the preview shows: its undo, caret and scroll stay. */}
+          <div hidden={!!diff}>
             <>
               <textarea
                 value={text}
                 onChange={(e) => setText(e.target.value)}
                 onKeyDown={onKeyDown}
                 aria-label={mode === "new" ? "The new file's text" : `The text of ${name}`}
+                aria-describedby="editor-keys"
                 spellCheck={false}
                 wrap="off"
                 autoFocus={mode === "edit"}
                 className="h-[60vh] min-h-48 w-full resize-y rounded-xl border border-line bg-bg p-4 font-mono text-[12.5px] leading-5 outline-none transition focus:border-line-2"
               />
-              <p className="text-[11.5px] text-subtle">Tab indents and Shift+Tab outdents the selected lines; Esc, then Tab, leaves the editor.</p>
+              <p id="editor-keys" className="mt-2 text-[11.5px] text-subtle">
+                Tab indents and Shift+Tab outdents the selected lines; Esc, then Tab, leaves the editor.
+              </p>
             </>
-          )}
+          </div>
         </>
       )}
       <section className={`${panel} space-y-3 p-5`}>
@@ -330,8 +340,10 @@ export function FileEdit({ repo, rev, path, mode }: { repo: Repo; rev: string; p
 function Uploads({ files, onFiles, entries, problem }: { files: File[]; onFiles: (f: File[]) => void; entries: TreeEntry[]; problem: string | null }) {
   const picker = useRef<HTMLInputElement>(null);
   const [over, setOver] = useState(false);
+  const [folders, setFolders] = useState<string[]>([]);
   // A name picked twice keeps the last one.
-  const add = (list: FileList | null) => list && onFiles([...files.filter((f) => ![...list].some((n) => n.name === f.name)), ...list]);
+  const uploadsWithout = (names: string[]) => files.filter((f) => !names.includes(f.name));
+  const add = (list: FileList | null) => list && onFiles([...uploadsWithout([...list].map((f) => f.name)), ...list]);
   return (
     <div className="space-y-3">
       <div
@@ -343,7 +355,11 @@ function Uploads({ files, onFiles, entries, problem }: { files: File[]; onFiles:
         onDrop={(e) => {
           e.preventDefault();
           setOver(false);
-          add(e.dataTransfer.files);
+          // A dropped folder comes as a file of no bytes that can't be read: named, and left out.
+          const dirs = [...e.dataTransfer.items].filter((i) => i.webkitGetAsEntry?.()?.isDirectory).map((i) => i.getAsFile()?.name ?? "");
+          setFolders(dirs);
+          const files = [...e.dataTransfer.files].filter((f) => !dirs.includes(f.name));
+          onFiles([...uploadsWithout(files.map((f) => f.name)), ...files]);
         }}
         className={`flex flex-col items-center gap-2 rounded-xl border border-dashed px-6 py-10 text-center transition-colors ${over ? "border-accent bg-accent/5" : "border-line-2 bg-panel"}`}
       >
@@ -371,6 +387,7 @@ function Uploads({ files, onFiles, entries, problem }: { files: File[]; onFiles:
           })}
         </ul>
       )}
+      {folders.length > 0 && <p className="text-[12px] text-subtle">Folders aren&apos;t uploaded here ({folders.join(", ")}): drop the files in them.</p>}
       {problem && (
         <p role="alert" className="text-[12px] text-danger">
           {problem}
