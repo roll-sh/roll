@@ -1797,7 +1797,7 @@ export type Command =
   | { type: "message.reorder"; thread: ThreadId; message: string; before?: string }
   /** T3's "Send now": steers the running run, or starts it on a held queue. */
   | { type: "message.promote"; thread: ThreadId; message: string }
-  | { type: "run.interrupt"; thread: ThreadId }
+  | { type: "run.interrupt"; thread: ThreadId; run?: RunId }
   | { type: "request.respond"; request: RequestId; response: RequestResponse }
   | { type: "checkpoint.rollback"; thread: ThreadId; checkpoint: CheckpointId }
   | { type: "thread.publish"; thread: ThreadId; message: string; land?: boolean }
@@ -3045,7 +3045,7 @@ export const commandD: Decoder<Command> = tagged("type", {
   "message.edit": cmd<"message.edit">(obj({ thread: str, message: str, text: str, attachments: optional(array(attachmentD)) })),
   "message.reorder": cmd<"message.reorder">(obj({ thread: str, message: str, before: optional(str) })),
   "message.promote": cmd<"message.promote">(obj({ thread: str, message: str })),
-  "run.interrupt": cmd<"run.interrupt">(obj({ thread: str })),
+  "run.interrupt": cmd<"run.interrupt">(obj({ thread: str, run: optional(str) })),
   "request.respond": cmd<"request.respond">(obj({ request: str, response: responseD })),
   "checkpoint.rollback": cmd<"checkpoint.rollback">(obj({ thread: str, checkpoint: str })),
   "thread.publish": cmd<"thread.publish">(obj({ thread: str, message: str, land: optional(bool) })),

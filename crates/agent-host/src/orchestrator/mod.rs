@@ -743,11 +743,12 @@ impl Host {
                 self.message_reorder(&thread, &message, before.as_deref()).await
             }
             Command::MessagePromote { thread, message } => self.message_promote(&thread, &message).await,
-            Command::RunInterrupt { thread } => {
+            Command::RunInterrupt { thread, run } => {
                 // Like T3's Stop: the thread's delegated tasks stop with it.
-                let reply = self.run_interrupt(&thread).await;
-                self.stop_tasks(&thread).await;
-                reply
+                if self.run_interrupt(&thread, run.as_ref()).await? {
+                    self.stop_tasks(&thread).await;
+                }
+                Ok(Reply::Ok)
             }
             Command::RequestRespond { request, response } => self.request_respond(by, &request, response).await,
             Command::CheckpointRollback { thread, checkpoint } => self.checkpoint_rollback(&thread, &checkpoint).await,

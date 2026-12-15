@@ -523,7 +523,7 @@ impl Home {
                                 send(&out, &seq, vec![kept_private(thread_json(&t, "running", Some(&r), ordinal), &private), run_json(&r, &t, ordinal, "running")]);
                                 Reply::Created { id: t }
                             }
-                            Command::RunInterrupt { thread } => {
+                            Command::RunInterrupt { thread, .. } => {
                                 let k = runs.get(&thread.0).copied().unwrap_or(1);
                                 let r = format!("run_{}_{k}", thread.0);
                                 send(&out, &seq, vec![run_json(&r, &thread.0, k, "interrupted"), kept_private(thread_json(&thread.0, "idle", None, k), &private)]);
@@ -781,7 +781,7 @@ async fn stop_interrupts_and_says_what_was_kept() {
     let (s, stop) = w.as_person("ana", "POST", &path, Some(json!({ "body": "@rev stop" }))).await;
     assert_eq!((s, stop["acks"].clone()), (StatusCode::CREATED, json!([])), "a stop starts no turn: {stop}");
     let (id, cmd) = home.nth("run.interrupt", 1).await;
-    assert_eq!((id, matches!(cmd, Command::RunInterrupt { ref thread } if thread.0 == "thr_bot1")), (format!("bot_stop_{turn}"), true));
+    assert_eq!((id, matches!(cmd, Command::RunInterrupt { ref thread, .. } if thread.0 == "thr_bot1")), (format!("bot_stop_{turn}"), true));
     let t = w.tracking_until(&change, "Stopped by @ana.").await;
     assert!(t["body"].as_str().unwrap().ends_with("Nothing was pushed."), "{t}");
     let v = w.session_until(&session, "stopped", |v| v["turns"][0]["state"] == "stopped").await;
@@ -1049,13 +1049,34 @@ async fn answering_a_chat_question_continues_the_conversation() {
         assert_eq!(next["message"], r["answer"]["text"]);
         assert_eq!(r["answer"]["turn"], next["id"]);
         assert_eq!(v["requests"][0]["answer"], r["answer"]);
+        let db = w.a.code.db.sql();
+        let cleanup: String = db.query_row("SELECT automation_run FROM bot_turns WHERE id = ?", [first.as_str()], |row| row.get(0)).unwrap();
         if with_repo {
-            // A fast answer came in as soon as the report landed, while its run was winding down.
+            // Hold the first turn's cleanup until the second run is on the same thread. A slow
+            // worker can miss the moment between runs when the thread was idle.
+            let deadline = tokio::time::Instant::now() + PATIENCE;
+            while db.execute(
+                "UPDATE automation_runs SET claimed_until = ? WHERE id = ? AND claim IS NULL AND status = 'waiting'",
+                code_sql::params![code_sql::now_ms() + 120_000, cleanup],
+            ).unwrap() == 0 {
+                assert!(tokio::time::Instant::now() < deadline, "the first run never began winding down");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
             home.finish("thr_bot1", 1, "completed");
         }
         let Command::BotStart { thread, prompt, mcp, .. } = home.nth("bot.start", 2).await.1 else { unreachable!() };
         assert_eq!(thread.as_ref().map(|t| t.as_str()), Some("thr_bot1"));
         assert!(prompt.contains("What feature?") && prompt.contains("Offline search for docs"), "{prompt}");
+        if with_repo {
+            w.chat_until("ana", "the answer running", |v| v["turns"][1]["run_id"] == "run_thr_bot1_2").await;
+            db.execute("UPDATE automation_runs SET claimed_until = NULL, next_at = 0 WHERE id = ?", [cleanup.as_str()]).unwrap();
+            let deadline = tokio::time::Instant::now() + PATIENCE;
+            while !db.query_row("SELECT next_at IS NULL FROM automation_runs WHERE id = ?", [cleanup.as_str()], |row| row.get::<_, bool>(0)).unwrap() {
+                assert!(tokio::time::Instant::now() < deadline, "the first run never finished winding down");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(home.sent("run.interrupt").is_empty(), "the previous turn interrupted the answer");
+        }
         let token = mcp.headers["Authorization"].strip_prefix("Bearer ").unwrap();
         assert_eq!(w.report(&chat, token, json!({ "status": "done", "summary": "Here is the plan." })).await, StatusCode::NO_CONTENT);
         home.finish("thr_bot1", 2, "completed");

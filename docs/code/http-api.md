@@ -2198,6 +2198,8 @@ POST /v1/code/agents/{owner}/machines/{machine}/commands CommandRequest {id, com
        `fs.write`, `fs.list` without a project, `request.respond`, `project.add`, `project.remove`,
        `project.update`, `project.pull`, `thread.delete`, `checkpoint.rollback`, `provider.refresh`,
        `machine.configure`, `endpoint.*`, `gateway.*`) needs Code::manages.
+       `run.interrupt {thread, run?}` stops the active run and its delegated tasks. If `run` is set
+       and no longer active on this thread, the daemon returns `ok` and leaves the thread and its tasks alone.
        `machine.configure {settings: MachineSettings}` replaces the machine's settings whole
        (docs/code/agents.md, "Machine settings"); the reply comes after the daemon's `hello` with them
        (Machine.info.settings). Settings that would carry a credential or an address (a variable named

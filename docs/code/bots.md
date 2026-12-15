@@ -1767,9 +1767,10 @@ Every turn ends with `bot.report`, which posts the answer or the error. The repo
 terminal call, so the turn ends at it: the report wakes `bot.report`, which ends the turn within a
 moment, whatever the provider does after it (a closing line, a stream that doesn't close, a CLI
 that doesn't exit). Nothing it says after its report is part of the answer. Its run gets 10 s to
-end on its own, then it's interrupted, so the thread is free; what the run used keeps counting
-until it ends (its cost comes with its end), and the session's next turn waits for it (at most a
-minute) rather than being refused by a busy thread. If the provider's run ends without the bot
+end on its own. If it's still active, roll interrupts that run by id. Both the relay and the
+daemon check the id so a delayed stop leaves the next turn alone. Usage keeps counting until
+the run ends. The session's next turn waits up to a minute for the thread to be free.
+If the provider's run ends without the bot
 calling its terminal tool (`report`, an MCP tool mapped onto `POST …/sessions/{id}/report`), the
 turn is `failed` with "@rev stopped without saying what it did. Its last step was: … ." That
 counts as a protocol violation (§7.5). No turn ends silently.
