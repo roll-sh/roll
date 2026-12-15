@@ -2324,7 +2324,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   refs beside its log (`refMarks` in `lib/repo-read.ts`); a ref under `refs/` that isn't a tag
   isn't marked.
 
-## Deleting, uploading, and an edit's preview (#EDITMODES)
+## Deleting, uploading, and an edit's preview (#2765)
 
 - Delete (beside Edit on a file) and Upload (beside Add file on a folder) open the editor's page in
   those modes (`?delete=1`, `?upload=1`): a delete says what goes and commits `delete: true`; an
