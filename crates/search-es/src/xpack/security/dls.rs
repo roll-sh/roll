@@ -90,14 +90,22 @@ impl std::fmt::Debug for ReadSecurity {
 /// The fields one set of role entries lets a principal see (`None`: all of them).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FieldFilter {
-    /// Each set's entries as `(grant, except)` patterns, read as their role's dialect reads
-    /// them ([`shows`]): a field is visible when every set has an entry granting it.
-    sets: Vec<Vec<(Vec<String>, Vec<String>, privileges::Raw)>>,
+    /// Each set's entries: a field is visible when every set has an entry that shows it.
+    sets: Vec<Vec<FieldEntry>>,
     /// OpenSearch Security's masked fields: the granting entries' rules. A field is masked when
     /// any entry masks it (the plugin combines the roles' masks), by the first such rule; masked
     /// values are shown hashed and the field is unmapped for queries and aggregations.
     masks: Vec<Vec<String>>,
     salt: [u8; 16],
+}
+
+/// One role entry's field security: its `grant` and `except` patterns, read as its role's
+/// dialect reads them ([`FieldEntry::shows`]).
+#[derive(Clone, Debug, PartialEq)]
+struct FieldEntry {
+    grant: Vec<String>,
+    except: Vec<String>,
+    raw: privileges::Raw,
 }
 
 /// Metadata fields every role sees (`FieldPermissions` adds them to every grant).
@@ -109,7 +117,7 @@ const METADATA: &[&str] = &[
 impl FieldFilter {
     /// Whether the field at `path` is visible.
     pub fn allows(&self, path: &str) -> bool {
-        METADATA.contains(&path) || self.sets.iter().all(|set| set.iter().any(|(grant, except, raw)| shows(grant, except, *raw, path)))
+        METADATA.contains(&path) || self.sets.iter().all(|set| set.iter().any(|e| e.shows(path)))
     }
 
     /// Whether queries and aggregations see the field: visible and not masked.
@@ -128,7 +136,7 @@ impl FieldFilter {
     /// Whether some field under the object at `path` may be visible.
     fn may_allow_under(&self, path: &str) -> bool {
         let probe = format!("{path}.");
-        self.sets.iter().all(|set| set.iter().any(|(grant, _, raw)| grant.iter().any(|g| prefix_may_match(g, &probe, *raw))))
+        self.sets.iter().all(|set| set.iter().any(|e| e.grant.iter().any(|g| prefix_may_match(g, &probe, e.raw))))
     }
 
     /// `_source` with the hidden fields left out (`FieldSubsetReader.filter`): objects and arrays
@@ -226,17 +234,19 @@ impl FieldFilter {
     }
 }
 
-/// Whether an entry's `grant` and `except` show the field at `path`. An Elasticsearch role's
-/// patterns are `FieldPermissions`' ([`super::patterns::field`]: `?` is one character, `\`
-/// takes the next as written, `/…/` is a Lucene regular expression), so `except: ["secret?"]`
-/// and `except: ["/secret.*/"]` hide what they name. An exception that can't be read (a role
-/// stored before its put was checked) hides every field of its entry: never shown by a guess.
-/// An OpenSearch role's patterns are `*` alone.
-fn shows(grant: &[String], except: &[String], raw: privileges::Raw, path: &str) -> bool {
-    if raw != privileges::Raw::Prefix {
-        return grant.iter().any(|p| privileges::glob(p, path)) && !except.iter().any(|p| privileges::glob(p, path));
+impl FieldEntry {
+    /// Whether the entry shows the field at `path`. An Elasticsearch role's patterns are
+    /// `FieldPermissions`' ([`super::patterns::field`]: `?` is one character, `\` takes the
+    /// next as written, `/…/` is a Lucene regular expression), so `except: ["secret?"]` and
+    /// `except: ["/secret.*/"]` hide what they name. An exception that can't be read (a role
+    /// stored before its put was checked) hides every field of its entry: never shown by a
+    /// guess. An OpenSearch role's patterns are `*` alone.
+    fn shows(&self, path: &str) -> bool {
+        if self.raw != privileges::Raw::Prefix {
+            return self.grant.iter().any(|p| privileges::glob(p, path)) && !self.except.iter().any(|p| privileges::glob(p, path));
+        }
+        self.grant.iter().any(|p| super::patterns::field(p, path)) && !self.except.iter().any(|p| super::patterns::field(p, path) || !super::patterns::field_is_valid(p))
     }
-    grant.iter().any(|p| super::patterns::field(p, path)) && !except.iter().any(|p| super::patterns::field(p, path) || !super::patterns::field_is_valid(p))
 }
 
 /// Whether a field pattern could match some path starting with `prefix` (`*` spans dots).
@@ -604,7 +614,7 @@ impl ReadSecurity {
                 continue;
             }
             let strs = |v: Option<&Value>| -> Vec<String> { v.and_then(Value::as_array).map(|a| a.iter().map(Value::to_es_string).collect()).unwrap_or_default() };
-            sets.push(entries.iter().filter_map(|g| g.field_security.as_ref().map(|fs| (strs(fs.get("grant")), strs(fs.get("except")), g.raw))).collect());
+            sets.push(entries.iter().filter_map(|g| g.field_security.as_ref().map(|fs| FieldEntry { grant: strs(fs.get("grant")), except: strs(fs.get("except")), raw: g.raw })).collect());
         }
         (!sets.is_empty() || !masks.is_empty()).then_some(FieldFilter { sets, masks, salt: self.0.salt })
     }
@@ -685,7 +695,7 @@ mod tests {
 
     fn filter(sets: &[&[(&[&str], &[&str])]]) -> FieldFilter {
         let s = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        FieldFilter { sets: sets.iter().map(|set| set.iter().map(|(g, e)| (s(g), s(e), privileges::Raw::Prefix)).collect()).collect(), masks: Vec::new(), salt: [0; 16] }
+        FieldFilter { sets: sets.iter().map(|set| set.iter().map(|(g, e)| FieldEntry { grant: s(g), except: s(e), raw: privileges::Raw::Prefix }).collect()).collect(), masks: Vec::new(), salt: [0; 16] }
     }
 
     #[test]
