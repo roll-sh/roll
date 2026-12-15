@@ -2361,6 +2361,13 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   (`before`, `after`; code-index's matcher, at a revision too). The search page asks for two and
   shows each file's matches in runs with their surroundings, those that touch joined and a `⋯`
   between the rest, the matched lines brighter (`lib/search-context.ts`).
+
+## Every branch and tag downloads (#ARCHIVE)
+
+- Branches and Tags give each row a ZIP link (GitHub's per-ref Download ZIP: its files without
+  git, `…/archive/<ref>.zip`, by its full name so a tag and a branch of one name differ; a token
+  reader's private download through `DownloadLink`). The header's Clone menu keeps the default
+  branch's.
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2377,7 +2384,6 @@ Ranked by what a person notices first. The top item is in progress.
    - A file's history follows exact renames only (a rename with edits stops it, as the diff's
      renames do).
    - A branch with a `/` in a GitHub-shaped `/tree/feature/login/src` reads as `feature`.
-   - Download ZIP is the default branch only (no archive on a branch's or a tag's page).
    - Search has no page past its cap, and searches code only.
    - Branches can't be deleted or made; a branch doesn't link its open change; tags sort by time.
    - PDF, CSV, notebooks and video get "binary"; an SVG has no source view.
