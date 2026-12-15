@@ -2348,8 +2348,10 @@ async fn a_by_query_scan_is_a_search_its_caller_may_make() {
 /// in. A write the caller may not make is that document's entry in `failures` (403, the action
 /// named), the batch's other writes are made, and the run ends with the batch, a 403. A grant
 /// on an alias alone writes nothing through it. A second batch is read as the caller's scroll.
-/// As observed on Elasticsearch 9.5.5; OpenSearch 3.9 authorizes a shard's writes as one
-/// request, so one of them missing fails all of them.
+/// A write a pipeline moves is an item of the index it lands in, named in its failure.
+/// `slices=auto` counts the shards as the caller. The script runs for the whole batch before
+/// any of it is written. As observed on Elasticsearch 9.5.5; OpenSearch 3.9 authorizes a
+/// shard's writes as one request, so one of them missing fails all of them, a reindex's too.
 #[tokio::test]
 async fn a_by_query_write_is_an_item_its_caller_may_write() {
     let c = Cluster::in_memory("byqi").await;
@@ -2481,6 +2483,88 @@ async fn a_by_query_write_is_an_item_its_caller_may_write() {
     assert!(v.get("failures").is_none(), "{}", v.to_json());
     assert_eq!(count(&c, "a1").await, 2);
 
+    seed(&c).await;
+
+    // A write a pipeline moves is an item of the index it lands in: the shard action and the
+    // index item there, and its failure names that index. `create_doc` there adds documents and
+    // rewrites none; a raw index action alone has no shard action.
+    set_up(&c, &[("PUT", "/_ingest/pipeline/mv", r#"{"processors":[{"set":{"field":"_index","value":"a2"}}]}"#)]).await;
+    for (name, on_a2) in [("mvcd", r#""create_doc""#), ("mvraw", r#""indices:data/write/index""#), ("mvidx", r#""index""#)] {
+        let role = format!(r#"{{"indices":[{{"names":["a1"],"privileges":[{run},"indices:data/write/delete","indices:data/write/index"]}},{{"names":["a2"],"privileges":[{on_a2}]}}]}}"#);
+        set_up(&c, &[("PUT", &format!("/_security/role/{name}"), &role), ("PUT", &format!("/_security/user/{name}"), &format!(r#"{{"password":"{name}-password-1","roles":["{name}"]}}"#))]).await;
+    }
+    let versions = async |c: &Cluster, index: &str| -> Vec<i64> {
+        set_up(c, &[("POST", &format!("/{index}/_refresh"), "")]).await;
+        let (_, docs) = call(c, "POST", &format!("/{index}/_search?version=true&sort=n"), MATCH_ALL, None).await;
+        docs.pointer(&["hits", "hits"]).and_then(Value::as_array).unwrap().iter().filter_map(|h| h.get("_version").and_then(Value::as_i64)).collect()
+    };
+    let before = versions(&c, "a2").await;
+    for (who, action, by) in [("mvcd", INDEX, "create,index,write,all"), ("mvraw", "indices:data/write/bulk[s]", "create_doc,create,delete,index,write,all")] {
+        let (s, v) = call(&c, "POST", "/a1/_update_by_query?pipeline=mv", MATCH_ALL, Some(who)).await;
+        assert_eq!((s, field(&v, "total"), field(&v, "updated")), (403, 3, 0), "{who}: {}", v.to_json());
+        let want: Vec<(String, String)> = (1..=3).map(|n| (format!("a2/{n}"), format!("action [{action}] is unauthorized for user [{who}] with effective roles [{who}] on indices [a2], this action is granted by the index privileges [{by}]"))).collect();
+        assert_eq!(failures(&v), want, "{who}");
+        assert_eq!(versions(&c, "a2").await, before, "{who}: a2 was written");
+    }
+    let (s, v) = call(&c, "POST", "/a1/_update_by_query?pipeline=mv", MATCH_ALL, Some("mvidx")).await;
+    assert_eq!((s, field(&v, "updated")), (200, 3), "{}", v.to_json());
+    assert_eq!(versions(&c, "a2").await, before.iter().map(|v| v + 1).collect::<Vec<_>>());
+    seed(&c).await;
+
+    // `slices=auto` counts the shards of the indices the request names, as its caller, before
+    // it searches them: on one of them at least, or a plain 403 naming them all. `read` holds
+    // it, a raw search action doesn't, and a number of slices asks for nothing.
+    for (name, role) in [
+        ("noshards", format!(r#"{{"indices":[{{"names":["a1","a2"],"privileges":[{run},"indices:data/write/delete","indices:data/write/index"]}}]}}"#)),
+        ("shards", format!(r#"{{"indices":[{{"names":["a1"],"privileges":[{run},"indices:data/write/delete","indices:admin/shards/search_shards"]}},{{"names":["a2"],"privileges":[{run},"indices:data/write/delete"]}}]}}"#)),
+        ("named", r#"{"indices":[{"names":["a1"],"privileges":["read","write"]}]}"#.to_string()),
+        ("copies", r#"{"indices":[{"names":["a1"],"privileges":["indices:data/read/search","indices:data/read/scroll"]},{"names":["a2"],"privileges":["index","indices:data/write/reindex"]}]}"#.to_string()),
+        ("copier", r#"{"indices":[{"names":["a1"],"privileges":["read"]},{"names":["a2"],"privileges":["index","indices:data/write/reindex"]}]}"#.to_string()),
+    ] {
+        set_up(&c, &[("PUT", &format!("/_security/role/{name}"), &role), ("PUT", &format!("/_security/user/{name}"), &format!(r#"{{"password":"{name}-password-1","roles":["{name}"]}}"#))]).await;
+    }
+    let no_shards = |who: &str, on: &str| format!("action [indices:admin/shards/search_shards] is unauthorized for user [{who}] with effective roles [{who}] on indices [{on}], this action is granted by the index privileges [read_cross_cluster,view_index_metadata,manage,read,all]");
+    let reindex = r#"{"source":{"index":"a1"},"dest":{"index":"a2"}}"#;
+    let before = (versions(&c, "a1").await, versions(&c, "a2").await);
+    for (who, uri, body, on) in [
+        ("noshards", "/a1/_delete_by_query?slices=auto", MATCH_ALL, "a1"),
+        ("noshards", "/a1/_update_by_query?slices=auto", MATCH_ALL, "a1"),
+        ("noshards", "/a1,a2/_delete_by_query?slices=auto", MATCH_ALL, "a1,a2"),
+        ("noshards", "/a1/_delete_by_query?slices=auto", r#"{"query":{"term":{"n":99}}}"#, "a1"),
+        ("copies", "/_reindex?slices=auto", reindex, "a1"),
+    ] {
+        let (s, v) = call(&c, "POST", uri, body, Some(who)).await;
+        assert_eq!((s, v.pointer(&["error", "reason"]).and_then(Value::as_str)), (403, Some(no_shards(who, on).as_str())), "{who} {uri}: {}", v.to_json());
+        assert_eq!((versions(&c, "a1").await, versions(&c, "a2").await), before, "{who} {uri}");
+    }
+    for (who, uri, body, deleted) in [
+        ("noshards", "/a1/_delete_by_query?slices=2", MATCH_ALL, 3),
+        ("shards", "/a1,a2/_delete_by_query?slices=auto", MATCH_ALL, 6),
+        ("named", "/a1/_delete_by_query?slices=auto", MATCH_ALL, 3),
+    ] {
+        let (s, v) = call(&c, "POST", uri, body, Some(who)).await;
+        assert_eq!((s, field(&v, "deleted")), (200, deleted), "{who} {uri}: {}", v.to_json());
+        seed(&c).await;
+    }
+    let (s, v) = call(&c, "POST", "/_reindex?slices=auto", reindex, Some("copier")).await;
+    assert_eq!((s, field(&v, "updated")), (200, 3), "{}", v.to_json());
+    seed(&c).await;
+
+    // The script runs for every document of a batch before any of them is written: one that
+    // fails on the second document leaves the first as it was. Earlier batches stay written.
+    let fails_on_2 = r#"{"query":{"match_all":{}},"script":{"source":"ctx._source.n = 10 / (ctx._source.n - 2)"}}"#;
+    let before = (versions(&c, "a1").await, versions(&c, "a2").await);
+    let (s, v) = call(&c, "POST", "/a1/_update_by_query", fails_on_2, None).await;
+    assert_eq!(s, 400, "{}", v.to_json());
+    assert_eq!(versions(&c, "a1").await, before.0);
+    let (s, v) = call(&c, "POST", "/_reindex", r#"{"source":{"index":"a1"},"dest":{"index":"a2"},"script":{"source":"ctx._source.n = 10 / (ctx._source.n - 2)"}}"#, None).await;
+    assert_eq!(s, 400, "{}", v.to_json());
+    assert_eq!(versions(&c, "a2").await, before.1);
+    let (s, v) = call(&c, "POST", "/a1/_update_by_query?scroll_size=1", fails_on_2, None).await;
+    assert_eq!(s, 400, "{}", v.to_json());
+    let written = versions(&c, "a1").await.iter().zip(&before.0).filter(|(now, then)| now != then).count();
+    assert_eq!(written, 1, "the first batch stays written");
+
     // An OpenSearch-flavor cluster: the bulk and the scroll are cluster permissions, and a
     // shard's writes are one request, authorized as one.
     let cfg = search_es::ClusterConfig { dialect: search_es::Dialect::OpenSearch, unsealed_secrets: true, ..search_es::ClusterConfig::new("byqios") };
@@ -2509,6 +2593,18 @@ async fn a_by_query_write_is_an_item_its_caller_may_write() {
             let (s, v) = call_as(&os, "PUT", &uri, &body, None).await;
             assert!(s < 300, "{uri}: {s} {}", v.to_json());
         }
+    }
+    // A reindex's writes: `d1` takes index items and no delete.
+    for (uri, body) in [
+        ("/d1".to_string(), mapping.to_string()),
+        ("/_plugins/_security/api/roles/o_copies".to_string(), r#"{"cluster_permissions":["indices:data/write/bulk","indices:data/read/scroll","indices:data/read/scroll/clear","indices:data/write/reindex"],"index_permissions":[{"index_patterns":["a1"],"allowed_actions":["indices:data/read/search"]},{"index_patterns":["d1"],"allowed_actions":["indices:data/write/bulk[s]","indices:data/write/index"]}]}"#.to_string()),
+        ("/_plugins/_security/api/internalusers/o_copies".to_string(), r#"{"password":"Mt-pass-1234!","opendistro_security_roles":["o_copies"]}"#.to_string()),
+    ] {
+        let (s, v) = call_as(&os, "PUT", &uri, &body, None).await;
+        assert!(s < 300, "{uri}: {s} {}", v.to_json());
+    }
+    for n in 1..=3 {
+        assert!(call_as(&os, "PUT", &format!("/d1/_doc/{n}?refresh=true"), &format!(r#"{{"n":{n}}}"#), None).await.0 < 300);
     }
     let os_count = async |os: &Cluster| {
         call_as(os, "POST", "/a1/_refresh", "", None).await;
@@ -2548,8 +2644,221 @@ async fn a_by_query_write_is_an_item_its_caller_may_write() {
         assert!(item.pointer(&[op, "status"]).and_then(Value::as_i64) == Some(403) && reason.starts_with("no permissions for [indices:data/write/delete] and User [name=o_indexes, "), "{}", item.to_json());
     }
     assert_eq!(os_count(&os).await, 3);
+    // A reindex's writes are shard requests too: the index items beside a delete the caller
+    // may not make aren't written, and without the delete they are.
+    let (s, v) = call_as(&os, "POST", "/_reindex", r#"{"source":{"index":"a1"},"dest":{"index":"d1"},"script":{"source":"if (ctx._source.n == 2) { ctx.op = 'delete' } else { ctx._source.n += 10 }"}}"#, basic("o_copies")).await;
+    assert_eq!((s, field(&v, "updated"), field(&v, "deleted")), (403, 0, 0), "{}", v.to_json());
+    let failed = failures(&v);
+    assert_eq!(failed.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["d1/1", "d1/2", "d1/3"]);
+    assert!(failed.iter().all(|(_, reason)| reason.starts_with("no permissions for [indices:data/write/delete] and User [name=o_copies, ")), "{failed:?}");
+    call_as(&os, "POST", "/d1/_refresh", "", None).await;
+    let (_, docs) = call_as(&os, "POST", "/d1/_search?sort=n", MATCH_ALL, None).await;
+    let ns: Vec<i64> = docs.pointer(&["hits", "hits"]).and_then(Value::as_array).unwrap().iter().filter_map(|h| h.pointer(&["_source", "n"]).and_then(Value::as_i64)).collect();
+    assert_eq!(ns, [1, 2, 3]);
+    let (s, v) = call_as(&os, "POST", "/_reindex", r#"{"source":{"index":"a1"},"dest":{"index":"d1"}}"#, basic("o_copies")).await;
+    assert_eq!((s, field(&v, "updated")), (200, 3), "{}", v.to_json());
+    // `slices=auto` counts the shards there too, on every index (`indices_all` holds it; the
+    // read and write action groups don't).
+    let (s, v) = call_as(&os, "POST", "/a1/_update_by_query?slices=auto", MATCH_ALL, basic("o_indexes")).await;
+    assert!(s == 403 && v.pointer(&["error", "reason"]).and_then(Value::as_str).is_some_and(|r| r.starts_with("no permissions for [indices:admin/shards/search_shards] and User [name=o_indexes, ")), "{s} {}", v.to_json());
+    let (s, v) = call_as(&os, "POST", "/a1/_update_by_query?slices=2", MATCH_ALL, basic("o_indexes")).await;
+    assert_eq!((s, field(&v, "updated")), (200, 3), "{}", v.to_json());
+    assert_eq!(os_count(&os).await, 3);
     // The scroll: a cluster permission there. The first batch is written, then a plain 403.
     let (s, v) = call_as(&os, "POST", "/a1/_delete_by_query?scroll_size=2", MATCH_ALL, basic("o_noscroll")).await;
     assert!(s == 403 && v.pointer(&["error", "reason"]).and_then(Value::as_str).is_some_and(|r| r.starts_with("no permissions for [indices:data/read/scroll] and User [name=o_noscroll, ")), "{s} {}", v.to_json());
     assert_eq!(os_count(&os).await, 1);
+}
+
+/// A document's write is a one-item bulk request, and its item is authorized where the document
+/// lands. A single-document index, create, delete or update asks for the bulk by name beside
+/// its own action. A write an ingest pipeline moves (`_index`) is authorized at the index it
+/// moves to as any item there: the shard action and the write's own action, an index or a
+/// create, and the index's creation when nothing is there. So `create_doc` on the destination
+/// adds documents through a pipeline and overwrites none (it did), a key shaped as roll's
+/// `append` and `otel` keys still writes its creates, and a raw index action without the shard
+/// action writes nothing there. As observed on Elasticsearch 9.5.5 and OpenSearch 3.9.
+#[tokio::test]
+async fn a_document_write_is_a_bulk_item_where_it_lands() {
+    let c = Cluster::in_memory("moved").await;
+    let mapping = r#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#;
+    set_up(&c, &[("PUT", "/a1", mapping), ("PUT", "/a2", mapping), ("PUT", "/d1", mapping)]).await;
+    for i in ["a1", "a2"] {
+        for n in 1..=3 {
+            set_up(&c, &[("PUT", &format!("/{i}/_doc/{n}?refresh=true"), &format!(r#"{{"n":{n}}}"#))]).await;
+        }
+    }
+    set_up(&c, &[
+        ("PUT", "/_ingest/pipeline/mv", r#"{"processors":[{"set":{"field":"_index","value":"a2"}}]}"#),
+        ("PUT", "/_ingest/pipeline/mvnew", r#"{"processors":[{"set":{"field":"_index","value":"a3new"}}]}"#),
+    ])
+    .await;
+    for (name, role) in [
+        // The bulk by name.
+        ("del_nobulk", r#"{"indices":[{"names":["a1"],"privileges":["indices:data/write/delete","indices:data/write/bulk[s]"]}]}"#),
+        ("del_bulk", r#"{"indices":[{"names":["a1"],"privileges":["indices:data/write/delete","indices:data/write/bulk"]}]}"#),
+        ("idx_nobulk", r#"{"indices":[{"names":["a1"],"privileges":["indices:data/write/index","indices:data/write/bulk[s]"]}]}"#),
+        ("idx_bulk", r#"{"indices":[{"names":["a1"],"privileges":["indices:data/write/index","indices:data/write/bulk"]}]}"#),
+        ("upd_nobulk", r#"{"indices":[{"names":["a1"],"privileges":["indices:data/write/update","indices:data/write/index","indices:data/write/bulk[s]","indices:data/read/get"]}]}"#),
+        ("bulk_only", r#"{"indices":[{"names":["a1"],"privileges":["indices:data/write/bulk"]}]}"#),
+        // The bulk by name on another index: the name is all it takes.
+        ("bulk_else", r#"{"indices":[{"names":["a1"],"privileges":["indices:data/write/delete","indices:data/write/bulk[s]","indices:data/write/index","indices:data/write/update","indices:data/read/get"]},{"names":["zz"],"privileges":["indices:data/write/bulk"]}]}"#),
+        // A pipeline moves the write from `a1` to `a2`.
+        ("named", r#"{"indices":[{"names":["a1"],"privileges":["index","read"]},{"names":["a2"],"privileges":["create_doc"]}]}"#),
+        ("mvraw", r#"{"indices":[{"names":["a1"],"privileges":["index"]},{"names":["a2"],"privileges":["indices:data/write/index"]}]}"#),
+        ("mvfull", r#"{"indices":[{"names":["a1"],"privileges":["index"]},{"names":["a2"],"privileges":["index"]}]}"#),
+        // roll's `append` and `otel` keys: creates alone, wherever they land.
+        ("ingest", r#"{"indices":[{"names":["a1","a2"],"privileges":["create_doc","auto_configure"]}]}"#),
+        ("newidx", r#"{"indices":[{"names":["a1"],"privileges":["index"]},{"names":["a3new"],"privileges":["index"]}]}"#),
+        ("copies", r#"{"indices":[{"names":["a1"],"privileges":["read"]},{"names":["d1"],"privileges":["index","indices:data/write/reindex"]},{"names":["a2"],"privileges":["create_doc"]}]}"#),
+    ] {
+        set_up(&c, &[("PUT", &format!("/_security/role/{name}"), role), ("PUT", &format!("/_security/user/{name}"), &format!(r#"{{"password":"{name}-password-1","roles":["{name}"]}}"#))]).await;
+    }
+    let reason = |v: &Value| v.pointer(&["error", "reason"]).and_then(Value::as_str).unwrap_or_default().to_string();
+    let no_bulk = |who: &str| format!("action [indices:data/write/bulk] is unauthorized for user [{who}] with effective roles [{who}], this action is granted by the index privileges [create_doc,create,delete,index,write,all]");
+    let refused = |who: &str, action: &str, on: &str, by: &str| format!("action [{action}] is unauthorized for user [{who}] with effective roles [{who}] on indices [{on}], this action is granted by the index privileges [{by}]");
+    const SHARD: &str = "indices:data/write/bulk[s]";
+    const INDEX_ITEM: &str = "indices:data/write/index:op_type/index";
+    // `a2/1` as the owner sees it: `(n, version)`.
+    let a2_1 = async |c: &Cluster| {
+        let (_, v) = call(c, "GET", "/a2/_doc/1", "", None).await;
+        (v.pointer(&["_source", "n"]).and_then(Value::as_i64), v.get("_version").and_then(Value::as_i64))
+    };
+
+    // A single-document write: its own action on its index, then the bulk by name, then its item.
+    for (who, method, uri, body, want) in [
+        ("del_nobulk", "DELETE", "/a1/_doc/3", "", Err(no_bulk("del_nobulk"))),
+        ("bulk_only", "DELETE", "/a1/_doc/3", "", Err(refused("bulk_only", "indices:data/write/delete", "a1", "delete,write,all"))),
+        ("del_bulk", "DELETE", "/a1/_doc/3", "", Ok(200)),
+        ("bulk_else", "DELETE", "/a1/_doc/2", "", Ok(200)),
+        ("idx_nobulk", "PUT", "/a1/_doc/7", r#"{"n":7}"#, Err(no_bulk("idx_nobulk"))),
+        ("idx_nobulk", "PUT", "/a1/_create/8", r#"{"n":8}"#, Err(no_bulk("idx_nobulk"))),
+        ("idx_nobulk", "POST", "/a1/_doc", r#"{"n":9}"#, Err(no_bulk("idx_nobulk"))),
+        ("bulk_only", "PUT", "/a1/_doc/7", r#"{"n":7}"#, Err(refused("bulk_only", "indices:data/write/index", "a1", "create_doc,create,index,write,all"))),
+        ("idx_bulk", "PUT", "/a1/_doc/7", r#"{"n":7}"#, Ok(201)),
+        ("idx_bulk", "PUT", "/a1/_create/8", r#"{"n":8}"#, Ok(201)),
+        ("idx_bulk", "POST", "/a1/_doc", r#"{"n":9}"#, Ok(201)),
+        ("upd_nobulk", "POST", "/a1/_update/1", r#"{"doc":{"n":11}}"#, Err(no_bulk("upd_nobulk"))),
+        ("bulk_else", "POST", "/a1/_update/1", r#"{"doc":{"n":11}}"#, Ok(200)),
+    ] {
+        let (s, v) = call(&c, method, uri, body, Some(who)).await;
+        match want {
+            Ok(status) => assert_eq!(s, status, "{who} {method} {uri}: {}", v.to_json()),
+            Err(why) => assert_eq!((s, reason(&v)), (403, why), "{who} {method} {uri}"),
+        }
+    }
+
+    // A write a pipeline moves to `a2`: an index item there needs the index item's action,
+    // which `create_doc` doesn't hold, and the shard action, which a raw index action isn't.
+    for (who, method, uri, body, want) in [
+        ("named", "PUT", "/a1/_doc/1?pipeline=mv", r#"{"n":100}"#, Err(refused("named", INDEX_ITEM, "a2", "create,index,write,all"))),
+        ("mvraw", "PUT", "/a1/_doc/1?pipeline=mv", r#"{"n":100}"#, Err(refused("mvraw", SHARD, "a2", "create_doc,create,delete,index,write,all"))),
+        ("mvraw", "PUT", "/a1/_create/20?pipeline=mv", r#"{"n":100}"#, Err(refused("mvraw", SHARD, "a2", "create_doc,create,delete,index,write,all"))),
+        // Nothing is at `a3new`: its creation is asked for first, and nothing is created.
+        ("newidx", "PUT", "/a1/_doc/1?pipeline=mvnew", r#"{"n":100}"#, Err(refused("newidx", "indices:admin/auto_create", "a3new", "auto_configure,create_index,manage,all"))),
+        // A create stays a create where it lands, an automatic id's too.
+        ("named", "PUT", "/a1/_create/21?pipeline=mv", r#"{"n":21}"#, Ok(201)),
+        ("named", "POST", "/a1/_doc?pipeline=mv", r#"{"n":22}"#, Ok(201)),
+        ("ingest", "PUT", "/a1/_create/23?pipeline=mv", r#"{"n":23}"#, Ok(201)),
+        ("ingest", "POST", "/a1/_doc?pipeline=mv", r#"{"n":24}"#, Ok(201)),
+        ("ingest", "PUT", "/a1/_create/1?pipeline=mv", r#"{"n":25}"#, Ok(409)),
+    ] {
+        let (s, v) = call(&c, method, uri, body, Some(who)).await;
+        match want {
+            Ok(status) => {
+                assert_eq!(s, status, "{who} {method} {uri}: {}", v.to_json());
+                assert!(s != 201 || v.get("_index").and_then(Value::as_str) == Some("a2"), "{who} {method} {uri}: {}", v.to_json());
+            }
+            Err(why) => assert_eq!((s, reason(&v)), (403, why), "{who} {method} {uri}"),
+        }
+        assert_eq!(a2_1(&c).await, (Some(1), Some(1)), "{who} {method} {uri}: a2/1 was rewritten");
+    }
+    assert_eq!(call(&c, "GET", "/a3new", "", None).await.0, 404);
+    // The index's default pipeline moves it the same way.
+    set_up(&c, &[("PUT", "/a1/_settings", r#"{"index.default_pipeline":"mv"}"#)]).await;
+    let (s, v) = call(&c, "PUT", "/a1/_doc/1", r#"{"n":100}"#, Some("named")).await;
+    assert_eq!((s, reason(&v)), (403, refused("named", INDEX_ITEM, "a2", "create,index,write,all")));
+    set_up(&c, &[("PUT", "/a1/_settings", r#"{"index.default_pipeline":null}"#)]).await;
+    // `_bulk`: the item is refused under the index it moved to, and the create beside it is made.
+    let bulk = async |c: &Cluster, who: &str, query: &str, lines: &'static str| {
+        let mut req = EsRequest::new("POST", &format!("/_bulk{query}"));
+        req.headers.push(("Authorization".into(), format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{who}:{who}-password-1")))));
+        req.headers.push(("Content-Type".into(), "application/x-ndjson".into()));
+        req.body = bytes::Bytes::from_static(lines.as_bytes());
+        let r = search_es::handle(c, req).await;
+        parse(&r.body).ok().flatten().unwrap_or(Value::Null)
+    };
+    let v = bulk(&c, "named", "?pipeline=mv", "{\"index\":{\"_index\":\"a1\",\"_id\":\"1\"}}\n{\"n\":5}\n{\"create\":{\"_index\":\"a1\",\"_id\":\"30\"}}\n{\"n\":30}\n").await;
+    let items = v.get("items").and_then(Value::as_array).unwrap_or_else(|| panic!("{}", v.to_json()));
+    assert_eq!(
+        (items[0].pointer(&["index", "_index"]).and_then(Value::as_str), items[0].pointer(&["index", "status"]).and_then(Value::as_i64), items[0].pointer(&["index", "error", "reason"]).and_then(Value::as_str).map(str::to_string)),
+        (Some("a2"), Some(403), Some(refused("named", INDEX_ITEM, "a2", "create,index,write,all"))),
+        "{}",
+        v.to_json()
+    );
+    assert_eq!((items[1].pointer(&["create", "_index"]).and_then(Value::as_str), items[1].pointer(&["create", "status"]).and_then(Value::as_i64)), (Some("a2"), Some(201)), "{}", v.to_json());
+    assert_eq!(a2_1(&c).await, (Some(1), Some(1)));
+    // A reindex whose destination's pipeline moves its writes: each failure names where it went.
+    set_up(&c, &[("POST", "/a1/_refresh", "")]).await;
+    let (s, v) = call(&c, "POST", "/_reindex", r#"{"source":{"index":"a1","query":{"ids":{"values":["7"]}}},"dest":{"index":"d1","pipeline":"mv"}}"#, Some("copies")).await;
+    assert_eq!(s, 403, "{}", v.to_json());
+    let failed: Vec<(Option<&str>, Option<&str>)> =
+        v.get("failures").and_then(Value::as_array).unwrap().iter().map(|f| (f.get("index").and_then(Value::as_str), f.pointer(&["cause", "reason"]).and_then(Value::as_str))).collect();
+    assert_eq!(failed, [(Some("a2"), Some(refused("copies", INDEX_ITEM, "a2", "create,index,write,all").as_str()))]);
+    assert_eq!(a2_1(&c).await, (Some(1), Some(1)));
+    // With the index item's action there, it is written.
+    let (s, v) = call(&c, "PUT", "/a1/_doc/1?pipeline=mv", r#"{"n":100}"#, Some("mvfull")).await;
+    assert_eq!((s, v.get("_index").and_then(Value::as_str)), (200, Some("a2")), "{}", v.to_json());
+    assert_eq!(a2_1(&c).await, (Some(100), Some(2)));
+    // Where it lands is named by a role's index names as Elasticsearch reads them (`?` one
+    // character, `/…/` a regular expression): a pattern that names `a2` holds the item there,
+    // and one that doesn't leaves the caller without the shard action.
+    for (name, role) in [
+        ("mvpattern", r#"{"indices":[{"names":["a?"],"privileges":["index"]}]}"#),
+        ("mvregexp", r#"{"indices":[{"names":["a1"],"privileges":["index"]},{"names":["/a[0-9]/"],"privileges":["create_doc"]}]}"#),
+        ("mvother", r#"{"indices":[{"names":["a1"],"privileges":["index"]},{"names":["/a[13]/","a??"],"privileges":["index"]}]}"#),
+    ] {
+        set_up(&c, &[("PUT", &format!("/_security/role/{name}"), role), ("PUT", &format!("/_security/user/{name}"), &format!(r#"{{"password":"{name}-password-1","roles":["{name}"]}}"#))]).await;
+    }
+    for (who, want) in [("mvregexp", refused("mvregexp", INDEX_ITEM, "a2", "create,index,write,all")), ("mvother", refused("mvother", SHARD, "a2", "create_doc,create,delete,index,write,all"))] {
+        let (s, v) = call(&c, "PUT", "/a1/_doc/1?pipeline=mv", r#"{"n":200}"#, Some(who)).await;
+        assert_eq!((s, reason(&v)), (403, want), "{who}");
+        assert_eq!(a2_1(&c).await, (Some(100), Some(2)), "{who}");
+    }
+    let (s, v) = call(&c, "PUT", "/a1/_doc/1?pipeline=mv", r#"{"n":200}"#, Some("mvpattern")).await;
+    assert_eq!((s, v.get("_index").and_then(Value::as_str)), (200, Some("a2")), "{}", v.to_json());
+    assert_eq!(a2_1(&c).await, (Some(200), Some(3)));
+
+    // An OpenSearch-flavor cluster: the bulk is a cluster permission, and the moved write needs
+    // the shard action and the index action where it lands.
+    let cfg = search_es::ClusterConfig { dialect: search_es::Dialect::OpenSearch, unsealed_secrets: true, ..search_es::ClusterConfig::new("movedos") };
+    let os = Cluster::open(cfg, std::sync::Arc::new(search_es::MemoryStore::new())).await.unwrap();
+    let basic = |user: &str| Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:Mt-pass-1234!"))));
+    let writes = r#"["indices:data/write/bulk[s]","indices:data/write/index"]"#;
+    let mut setup: Vec<(String, String)> = vec![
+        ("/a1".into(), mapping.into()),
+        ("/a2".into(), mapping.into()),
+        ("/a2/_doc/1?refresh=true".into(), r#"{"n":1}"#.into()),
+        ("/_ingest/pipeline/mv".into(), r#"{"processors":[{"set":{"field":"_index","value":"a2"}}]}"#.into()),
+    ];
+    for (name, cluster, on_a2) in [("m_idx", r#"["indices:data/write/bulk"]"#, r#"["indices:data/write/index"]"#), ("m_shard", r#"["indices:data/write/bulk"]"#, r#"["indices:data/write/bulk[s]"]"#), ("m_full", r#"["indices:data/write/bulk"]"#, writes), ("m_nobulk", "[]", writes)] {
+        setup.push((format!("/_plugins/_security/api/roles/{name}"), format!(r#"{{"cluster_permissions":{cluster},"index_permissions":[{{"index_patterns":["a1"],"allowed_actions":{writes}}},{{"index_patterns":["a2"],"allowed_actions":{on_a2}}}]}}"#)));
+        setup.push((format!("/_plugins/_security/api/internalusers/{name}"), format!(r#"{{"password":"Mt-pass-1234!","opendistro_security_roles":["{name}"]}}"#)));
+    }
+    for (uri, body) in &setup {
+        let (s, v) = call_as(&os, "PUT", uri, body, None).await;
+        assert!(s < 300, "{uri}: {s} {}", v.to_json());
+    }
+    for (who, uri, want) in [
+        ("m_idx", "/a1/_doc/1?pipeline=mv", Err("indices:data/write/bulk[s]")),
+        ("m_shard", "/a1/_doc/1?pipeline=mv", Err("indices:data/write/index")),
+        ("m_nobulk", "/a1/_doc/1", Err("indices:data/write/bulk")),
+        ("m_full", "/a1/_doc/1?pipeline=mv", Ok(200)),
+    ] {
+        let (s, v) = call_as(&os, "PUT", uri, r#"{"n":100}"#, basic(who)).await;
+        match want {
+            Ok(status) => assert_eq!((s, v.get("_index").and_then(Value::as_str)), (status, Some("a2")), "{who} {uri}: {}", v.to_json()),
+            Err(missing) => assert!(s == 403 && reason(&v).starts_with(&format!("no permissions for [{missing}] and User [name={who}, ")), "{who} {uri}: {s} {}", v.to_json()),
+        }
+    }
 }
