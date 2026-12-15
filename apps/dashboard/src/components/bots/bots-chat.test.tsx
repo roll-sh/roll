@@ -84,11 +84,12 @@ describe("replying to a bot's question", () => {
   const question = request({ session: first.session, turn: first.id, thread_request: "req_1", title: "@rev needs your answer", body: "Which feature?" });
   const pending = { ...chat(), turns: [first], requests: [question], fresh: [] };
 
-  it("keeps a draft when a question arrives mid-send and confirms a lost acknowledgment from the chat", async () => {
+  it.each([{ option: null, text: "Offline search" }, { option: "search", text: null }])("keeps a draft when a question arrives mid-send and confirms a lost acknowledgment from the chat ($option)", async (answer) => {
     const { ApiError } = await import("@/lib/code-call");
-    const answered = { ...question, state: "answered", answer: { option: null, text: "Offline search" } };
+    const incoming = { ...question, options: [{ id: "search", label: "Offline search", primary: false }] };
+    const answered = { ...incoming, state: "answered", answer };
     bots.chat.mockResolvedValueOnce({ ...pending, requests: [], turns: [{ ...first, state: "running" }] })
-      .mockResolvedValueOnce(pending)
+      .mockResolvedValueOnce({ ...pending, requests: [incoming] })
       .mockResolvedValue({ ...pending, requests: [answered], turns: [{ ...first, state: "done", reply: "Here is the plan." }] });
     bots.say.mockRejectedValueOnce(new ApiError("Check the question.", 409, { code: "answer_required" }));
     bots.answer.mockRejectedValueOnce(new Error("network timeout"));

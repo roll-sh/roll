@@ -4,7 +4,7 @@ import { activeTurn, turnGoing } from "@/lib/bot-state";
 import { useBotStream } from "@/lib/bots-live";
 import { dropInboxItem } from "@/lib/bots-inbox";
 import { markChatRead, onChatChanged, putTeamChat } from "@/lib/bots-team";
-import { answerError, submitAnswer } from "./request-answer";
+import { answerError, answerText, submitAnswer } from "./request-answer";
 
 export type ChatState = { status: "loading" } | { status: "error"; error: string } | { status: "ready"; chat: Chat };
 
@@ -158,7 +158,7 @@ export function useChat(b: BotRow, viewer: string | null) {
         // Clear only the exact reply confirmed in the transcript. Anything else stays a draft.
         const latest = await load();
         const saved = (latest ?? chatRef.current)?.requests.find((r) => r.id === question.id);
-        if (saved?.state !== "answered" || saved.answer?.text !== message || saved.answer.option || !(saved.thread_request || saved.answer.turn)) {
+        if (saved?.state !== "answered" || answerText(saved) !== message || !(saved.thread_request || saved.answer?.turn)) {
           throw new Error(answerError(e));
         }
         dropInboxItem(question.id);

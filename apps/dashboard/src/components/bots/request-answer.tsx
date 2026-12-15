@@ -52,6 +52,12 @@ export async function submitAnswer(owner: string, r: BotRequest, body: RequestAn
   return saved;
 }
 
+/** The provider can report an exact match for a choice as its option id even when typed. */
+export function answerText(r: BotRequest) {
+  const label = r.options.find((o) => o.id === r.answer?.option)?.label;
+  return [label, r.answer?.text].filter(Boolean).join(": ");
+}
+
 /** Answering `r` as `owner`'s bot: `onAnswered` gets what was sent, in words ("Approve", "Keep it: “why”"). */
 export function useAnswer(r: BotRequest, owner: string, onAnswered: (said: string, saved: BotRequest) => void, onFailed?: () => void): Answering {
   const [text, setText] = useState("");

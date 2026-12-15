@@ -1213,7 +1213,11 @@ async fn a_bots_turn_runs_on_its_home_and_reports_through_mcp() {
         let turn = &chat["turns"][1];
         if turn["state"] == "done" {
             assert_eq!(chat["turns"].as_array().unwrap().len(), 2);
-            assert_eq!(question["answer"]["text"], "Stop here");
+            // The mirror can confirm the choice before the HTTP handler stores the typed words.
+            assert_eq!(question["state"], "answered", "{question}");
+            let answer = &question["answer"];
+            let label = question["options"].as_array().unwrap().iter().find(|o| o["id"] == answer["option"]).and_then(|o| o["label"].as_str());
+            assert_eq!(answer["text"].as_str().or(label), Some("Stop here"), "{question}");
             assert!(turn["reply"].as_str().is_some_and(|s| s.starts_with("Stopped here, as asked")), "{chat}");
             break;
         }

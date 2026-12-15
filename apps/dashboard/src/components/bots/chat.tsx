@@ -14,7 +14,7 @@ import { manageOutcome, turnStart } from "@/lib/bot-together";
 import { BotAvatar } from "./bot-avatar";
 import { AgentsRan, AgentsStrip, AnswersBack, Exchanges, FromBot, ProgressCard, Receipts } from "./chat-together";
 import { useFollowEnd } from "./follow";
-import { DenialNote, RequestChoices, RequestWords, RequestWordsBox, useAnswer } from "./request-answer";
+import { answerText, DenialNote, RequestChoices, RequestWords, RequestWordsBox, useAnswer } from "./request-answer";
 import { Busy, PlanList, StepRow, TurnWhy } from "./session-parts";
 import { Clock } from "./clock";
 
@@ -220,11 +220,6 @@ function TurnLines({ turn: t, ctx }: { turn: Turn; ctx: ChatContext }) {
       {requests.map(manageOutcome).map((line, i) => line && <Quiet key={i}>{line}</Quiet>)}
     </div>
   );
-}
-
-function answerText(r: BotRequest) {
-  const label = r.options.find((o) => o.id === r.answer?.option)?.label;
-  return [label, r.answer?.text].filter(Boolean).join(": ");
 }
 
 function Unsent({ request, handle }: { request: BotRequest; handle: string }) {
