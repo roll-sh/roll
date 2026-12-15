@@ -1946,6 +1946,30 @@ Checked against Elasticsearch 9.5.5 (captures in
   closes any cursor it's given (`succeeded: true`), roll only its opener's (`succeeded: false`
   for anyone else's).
 
+  A SQL cursor's next page (`POST _sql` with `cursor`) is authorized as Elasticsearch 9.5.5
+  authorizes it (observed with security on), by the caller's roles as they are at that page:
+
+  | The caller | Its page |
+  |---|---|
+  | doesn't hold `indices:data/read/sql` by name on some index (`read`, `all`, the raw action) | 403 naming the SQL action, for anyone's cursor and for one that doesn't exist |
+  | holds it and may no longer search an index the query read (`indices:data/read/search`: a role removed, or `read` on another index) | 403 naming the search and no index |
+  | holds both, the SQL action on any index and the search on the query's | the next page |
+  | its document or field level security on those indices isn't what it was when the cursor opened | 200 with no rows and no cursor: the cursor ends |
+
+  A 403 leaves the cursor where it was. Closing one asks nothing, as on Elasticsearch. An
+  async SQL result is its opener's whatever its roles, and its `cursor` is a cursor as any
+  other. EQL and ES|QL have no cursor. Differences left, each stricter than Elasticsearch:
+  - Elasticsearch runs each page as a new search under the caller's security of then, so a
+    role query added since shows what it still lets through (no rows where it hides the
+    rest), field security added since nulls the hidden columns, and a restriction lifted
+    since shows more. roll keeps the rows it read at open, which can't be filtered again, so
+    any change of the caller's document or field level security ends the cursor.
+  - A cursor is its opener's on roll (400 `Unknown or expired cursor` for anyone else who
+    holds the SQL action); on Elasticsearch anyone who holds both actions pages it.
+  - Opening a SQL query is authorized as the ES|QL query it compiles to
+    (`indices:data/read/esql` on its indices), not by `indices:data/read/sql` and the search:
+    the same for `read` and `all`, different for a role of raw action names.
+
   Its status (`GET _async_search/status/{id}`, `_sql/async/status/{id}`,
   `_eql/search/status/{id}`; ES|QL has no status API, `_query/async/status/{id}` is 400 `no
   handler found`) follows Elasticsearch 9.5.5 as observed with security on:
@@ -2058,8 +2082,7 @@ Checked against Elasticsearch 9.5.5 (captures in
   count together (`["a?", "a??"]` has `/a.{1,2}/`); the empty name is never held. There every
   name is the wildcard, as on Elasticsearch: a holder of `a\1` has `a1`, which it can't read.
   Differences left:
-  - a regular expression whose automaton is over 1 MiB reaches nothing (Elasticsearch's only
-    bound is `xpack.security.automata.max_determinized_states`);
+  - a pattern past roll's bounds reaches nothing (below);
   - a regular expression with `<name>` in it (`/(?P<n>a1)/`) is stored on both and reaches
     nothing on roll, where Elasticsearch then fails every request of the role's users (400 `The
     set of patterns […] is invalid`);
@@ -2078,6 +2101,44 @@ Checked against Elasticsearch 9.5.5 (captures in
   that isn't a subset of its grant (`Exceptions for field permissions must be a subset of the
   granted fields but b is not a subset of a*`), which roll stores (it hides what it names). An
   OpenSearch-flavor role's field patterns are `*` alone, as before.
+
+  A pattern is a tenant's, and reading one is bounded. Elasticsearch 9.5.5 bounds little of
+  it and falls over where it doesn't (observed with a 1 GiB heap): a role whose regular
+  expression holds 10,000 alternatives, or 5,000 nested groups in a field pattern, ends the
+  node with a `StackOverflowError`, and `_has_privileges` against `/.{100000}/` with an
+  `OutOfMemoryError`. roll reads every pattern (a role's, an API key's descriptors', a linked
+  cluster's access header's, the names `_has_privileges` asks about) under these, and a
+  pattern past one **reaches nothing**:
+
+  | Bound | | Whose number |
+  |---|---|---|
+  | length | 32,766 bytes a pattern | Elasticsearch's, for a role: a longer index name or field pattern is refused when the role is stored (the term limit of its document's keyword field). It has none for an API key's descriptors or a name asked about |
+  | determinize work limit | 10,000 | Elasticsearch's (`…would require more than 10000 effort`): `/.*a.{10}/` is read, `/.*a.{15}/` and `*a` with twenty `?` aren't |
+  | nesting | 250 levels: open groups, and the height of the parsed tree (`a????…` is as high as it is long) | roll's. Runs of `\|`, `&` and plain characters are lists and cost no nesting |
+  | automaton | 100,000 NFA states, 400,000 transitions, a 1 MiB table, each checked while it is built | roll's: `/a{60000}/` and `/.{190000}/` reach nothing, where Elasticsearch reads `/a{1000000}/` in 11 s a request |
+  | a wildcard against one name | 4,194,304 steps (a name as long as an index's needs under 100,000) | roll's |
+  | `_has_privileges` | 10,000 index names times privileges a request; 2,000,000 steps to compare two patterns, out of 16,777,216 a request (shared with the action patterns' comparisons) | roll's: Elasticsearch took 97 s for 50,000 names |
+
+  Where a pattern past a bound arrives:
+
+  | | roll | Elasticsearch 9.5.5 |
+  |---|---|---|
+  | a role put with a name or field pattern over 32,766 bytes | 400 `document_parsing_exception` (`failed to parse field [indices.names] of type [keyword] in document with id 'role-r'…`, its cause the immense term in `indices.names`), with the first 120 characters of the value and no position | the same, with the whole value and its position |
+  | an API key whose descriptors hold one | 400 `illegal_argument_exception`, roll's words | stored |
+  | a role or a key put with a regular expression nested past 250 | 400 `invalid regular expression pattern […]`, as any that doesn't parse (a field pattern: `unable to compute field permissions`) | stored, or the node exits |
+  | a role or a key put with a pattern whose automaton is past the work limit or roll's budget | stored, reaches nothing (a field pattern: 400 `unable to compute field permissions`) | stored; every request of its users is then 500 `The set of patterns […] is too complex to evaluate` |
+  | a role stored before these bounds, or a linked cluster's access header, with a pattern past one | reaches nothing: its users' requests are 403 where nothing else grants them, and an exception that can't be read hides its entry's fields | |
+  | `_has_privileges` asked about a name over 32,766 bytes, or a pattern whose automaton is past a bound | 400 `illegal_argument_exception` `the provided index pattern [/.*a.{17}/] is too complex to be evaluated` (the first 80 characters of a longer one), its cause a `too_complex_to_determinize_exception` | the same for a pattern past the work limit; it has no limit on length |
+  | `_has_privileges` asked about more than 10,000 index names times privileges | 400 `the index privileges to check are too many: […]` | answers |
+  | `_has_privileges` whose comparisons take more steps than a request has | 400 `the privileges to check are too many or too long…` | answers, or runs out of heap |
+
+  A wildcard is matched against a name without an automaton, so `*a` with twenty `?` still
+  reads the indices it names on roll, where every request of its role's users fails on
+  Elasticsearch. A compiled regular expression is kept (1,024 of them, 16 MiB, the ones used
+  longest ago dropped first) and compiled once however many requests ask for it at once; a
+  name `_has_privileges` asks about is never kept. Comparing two patterns builds no product
+  automaton: the answer is searched for and the search stops at the first name that tells
+  them apart.
 
   A status holds Elasticsearch's fields and no more, since `monitor` reads anyone's: `id`,
   `is_running`, `is_partial`, the times, `completion_status` and, for an async search, `_shards`

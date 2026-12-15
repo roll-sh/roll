@@ -93,6 +93,8 @@ export interface Bot {
   created_by: string;
   created_at: number;
   updated_at: number;
+  /** ms: when the server read this record. Of two, the later read is the newer (`updated_at` is in seconds and a step or a report doesn't move it). */
+  as_of?: number;
   /** This month's turns' `usage.usd` (keys only). */
   usd_month: number;
   last_activity: number | null;
@@ -113,6 +115,8 @@ export interface ChatSummary {
   id: string;
   display: DisplayState;
   updated_at: number;
+  /** ms: when the server read this record. Of two, the later read is the newer (`updated_at` is in seconds and a step or a report doesn't move it). */
+  as_of?: number;
   /**
    * The newest turn's last word (its first line, plain, at most 200 characters): the bot's answer,
    * roll's words for an end without one, else what was asked (`me`; `roll` for a schedule's or a
@@ -298,6 +302,8 @@ export interface SessionSummary {
   started_by: string;
   created_at: number;
   updated_at: number;
+  /** ms: when the server read this record. Of two, the later read is the newer (`updated_at` is in seconds and a step or a report doesn't move it). */
+  as_of?: number;
 }
 export interface Session extends SessionSummary {
   tracking: string | null;
@@ -731,7 +737,7 @@ export interface Digest {
  * the home's mirror, so it's gone when the mirror forgets the run. Verbs come from `kind`
  * (`bot-state.ts`), never from the server, so present and past tense always agree.
  */
-export type StepKind = "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "other";
+export type StepKind = "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "roll" | "other";
 export interface LiveStep {
   id: string;
   kind: StepKind;

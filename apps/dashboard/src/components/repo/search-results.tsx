@@ -14,6 +14,7 @@ export function SearchResults({
   query,
   defaultBranch,
   what,
+  more,
 }: {
   repo: string;
   result: SearchResult;
@@ -22,6 +23,8 @@ export function SearchResults({
   defaultBranch?: string;
   /** What the revision is, in that note: "this change". */
   what?: string;
+  /** Where the rest of a cut-off list is (more matches), if there's more to ask for. */
+  more?: string;
 }) {
   const files = groupMatches(result.matches);
   const rev = searchLinkRev(result);
@@ -41,7 +44,19 @@ export function SearchResults({
     <div className="space-y-3">
       <p className="text-[12px] text-subtle">
         {result.matches.length.toLocaleString()} match{result.matches.length === 1 ? "" : "es"} in {files.length} file{files.length === 1 ? "" : "s"}
-        {result.truncated && " (showing the first ones; narrow the path to see more)"}
+        {result.truncated &&
+          (more ? (
+            <>
+              {" "}
+              (the first ones ·{" "}
+              <Link href={more} className="text-accent hover:underline">
+                show up to 500
+              </Link>
+              )
+            </>
+          ) : (
+            " (showing the first ones; narrow the path to see more)"
+          ))}
       </p>
       {note && <p className="text-[11px] text-subtle">{note}</p>}
       {files.map((f) => (

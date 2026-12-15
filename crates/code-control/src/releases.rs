@@ -781,7 +781,7 @@ async fn watching(State(code): S, caller: Caller, Path((owner, repo)): Path<(Str
 
 /// The signed-in person (only a person has an inbox to watch into).
 fn watcher(code: &Code, caller: &Caller) -> Result<String> {
-    crate::inbox::person(code, caller)?.ok_or_else(|| Error::Coded(403, "not_a_person", "only a signed-in person watches a repo's releases".into()))
+    crate::inbox::person(code, caller)?.ok_or_else(|| Error::Coded(403, roll_auth::person_only::CODE, roll_auth::person_only::RELEASE_WATCH.into()))
 }
 
 /// `PUT /releases/watch` → 204: the caller watches the repo's releases (anyone who reads it).

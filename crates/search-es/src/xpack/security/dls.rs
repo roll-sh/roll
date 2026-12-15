@@ -626,6 +626,38 @@ impl ReadSecurity {
         })
     }
 
+    /// What restricts `action` on `index` for this reader, as text: the same while the reader's
+    /// document and field level security there is what it was (the role queries, field lists
+    /// and masks of the entries granting it, the alias filters that bound it, and the `_user`
+    /// a role query's template reads). Empty where nothing restricts it. What keeps rows it
+    /// can't filter again (a SQL cursor) compares this with the one it kept.
+    pub fn fingerprint(&self, action: &str, index: &str) -> String {
+        if !self.0.restricted && !self.filtered(index) {
+            return String::new();
+        }
+        let json = |v: Option<&Value>| v.map(Value::to_json).unwrap_or_default();
+        let (mut out, mut restricted) = (String::new(), false);
+        for set in self.sets() {
+            let (entries, bound) = self.granting(set, action, index);
+            out.push('{');
+            for g in entries {
+                restricted |= g.query.is_some() || g.field_security.is_some() || !g.masked.is_empty();
+                out.push_str(&format!("({})({})({:?})", json(g.query.as_ref()), json(g.field_security.as_ref()), g.masked));
+            }
+            out.push('|');
+            for filter in bound {
+                restricted = true;
+                out.push_str(&format!("({})", filter.to_json()));
+            }
+            out.push('}');
+        }
+        if !restricted {
+            return String::new();
+        }
+        out.push_str(&self.0.user.to_json());
+        out
+    }
+
     /// The fields of `index` that `action` may read, `None` when every field.
     pub fn fields(&self, action: &str, index: &str) -> Option<FieldFilter> {
         if !self.0.restricted {

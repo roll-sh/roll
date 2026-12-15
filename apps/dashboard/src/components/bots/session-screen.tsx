@@ -6,7 +6,7 @@ import { Markdown } from "@/components/code/markdown";
 import { Link } from "@/components/link";
 import { useMarkBusy } from "@/components/mark-state";
 import { newKey, subjectHref, subjectTitle, viewerBots, type BotRow, type InboxItem, type LiveStep, type PublicBot, type SessionView, type Turn } from "@/lib/bots-api";
-import { activeTurn, carriesOn, carryOnLine, foldLine, planOf, planProgress, sessionSteps, stateWord, stepsOf } from "@/lib/bot-state";
+import { activeTurn, carriesOn, carryOnLine, foldLine, planOf, planProgress, sessionSteps, stateWord, stepsOf, turnGoing } from "@/lib/bot-state";
 import { changedFiles, foldSteps, keptLine, type LogEntry } from "@/lib/bot-worklog";
 import { ago, formatDateTime } from "@/lib/time";
 import { errorText, Failed, Rows, sheet, Tag, useLoad, useWho } from "./app-ui";
@@ -26,7 +26,6 @@ import { BotsCrumb } from "./expanded";
 /** How many of a turn's work log entries show before "Show N earlier steps". */
 const RECENT = 12;
 
-const GOING: ReadonlySet<Turn["state"]> = new Set(["queued", "dispatching", "running", "waiting", "stopping"]);
 
 /** How a turn came in: "@ada mentioned it", or with no person, "Its schedule started it". */
 const ORIGIN: Record<Turn["origin"], [person: string, none: string]> = {
@@ -90,7 +89,7 @@ export function SessionScreen({ owner, handle, id }: { owner: string; handle: st
   const bot = useLoad(who.status === "in" ? () => viewerBots.appBot(owner, handle) : null, [owner, handle, who.status]);
   const v = s.data;
   const active = v ? activeTurn(v.turns) : null;
-  const going = !!active && GOING.has(active.state);
+  const going = !!active && turnGoing(active);
   // It moves on its owner's stream, whole (each step, each turn, a held turn starting); while the
   // stream is down it's read again, every 3 s while it works and 30 s otherwise. A reload keeps
   // what's shown.
@@ -353,7 +352,7 @@ function Screen({ session: s, bot, going, onChanged }: { session: SessionView; b
 const active = (turns: Turn[]) => activeTurn(turns) ?? turns.at(-1) ?? null;
 
 function TurnBlock({ turn: t, carried, branch, steps, latest, asked, now, handle, owner, avatar }: { turn: Turn; carried: boolean; branch: string | null; steps: LiveStep[]; latest: boolean; asked: boolean; now: number; handle: string; owner: string; avatar?: BotRow["avatar"] }) {
-  const going = GOING.has(t.state);
+  const going = turnGoing(t);
   // A plan's limit isn't the bot failing: it carries on by itself after the reset, so it's said still, not in red.
   const limited = t.state === "failed" && (t.reason === "plan_limit" || t.reason === "pool_limited");
   const failed = t.state === "failed" && !limited;
@@ -420,13 +419,12 @@ function TurnBlock({ turn: t, carried, branch, steps, latest, asked, now, handle
           {t.reply &&
             // A stop's report is the line below; it isn't said twice.
             !(t.state === "stopped" && t.reply.trim() === t.reason_text?.trim()) &&
-            (t.state === "running" ? (
-              <p className="caret text-[13.5px] leading-relaxed whitespace-pre-wrap text-fg/90">{t.reply}</p>
-            ) : (
+            (
               <div className="text-[13.5px] leading-relaxed">
                 <Markdown source={t.reply} />
+                {going && t.state === "running" && <span className="caret inline-block" aria-hidden />}
               </div>
-            ))}
+            )}
           {/* Waiting on someone isn't work: it says so, still (the question's card below says it when it's there). */}
           {t.state === "waiting" ? (
             !asked && <p className="text-[13px] text-muted">Waiting for an answer</p>

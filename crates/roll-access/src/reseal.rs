@@ -83,11 +83,40 @@ pub(crate) fn start_heartbeat(db: &code_sql::Db, sealer: Option<&Sealer>) -> Opt
 }
 
 impl Access {
-    /// The reseal under the current deployment key; none without one.
+    /// The reseal under the current deployment key; none without one. Not "all" while a read
+    /// region's spool may hold rows MACed under another key ([`Access::spool_pending`]).
     pub fn resealed(&self) -> Result<Option<Status>> {
+        use roll_keyring::Resealer as _;
         let Some(sealer) = self.config.sealer.as_ref() else { return Ok(None) };
         let now = self.store.db.now_ms()?;
-        Ok(Some(self.store.db.read(|c| sweep(sealer).status_at(c, now))?))
+        let mut status = self.store.db.read(|c| sweep(sealer).status_at(c, now))?;
+        if status.all && self.store.spool_pending(&sealer.key_id())?.values().any(Option::is_some) {
+            status.all = false;
+        }
+        Ok(Some(status))
+    }
+
+    /// Each read region whose spool holds the reseal back, and why (empty with one region, or none
+    /// waiting).
+    pub fn spool_pending(&self) -> Result<std::collections::BTreeMap<String, String>> {
+        use roll_keyring::Resealer as _;
+        let Some(sealer) = self.config.sealer.as_ref() else { return Ok(Default::default()) };
+        Ok(self.store.spool_pending(&sealer.key_id())?.into_iter().filter_map(|(r, why)| Some((r, why?))).collect())
+    }
+
+    /// The home: merge one read region's spooled rows (rolld's `access:spool-merge:<region>`), and
+    /// note what's left for the reseal.
+    pub fn merge_spool(&self, reader: &roll_region::spool::Reader) -> Result<roll_region::spool::Merged> {
+        use roll_keyring::Resealer as _;
+        let key = self.config.sealer.as_ref().map(|s| s.key_id()).unwrap_or_default();
+        self.store.merge_spool(reader, &key)
+    }
+
+    /// A read region the operator retired through roll secrets (`POST /v1/secrets/regions/{region}/retire`):
+    /// what its nodes hadn't merged here is a gap (a `spool_gap` row per node, a `spool_retired`
+    /// row), and it stops holding the reseal back.
+    pub fn retire_spool_region(&self, region: &str, by: &str) -> Result<serde_json::Value> {
+        self.store.retire_spool_region(region, by)
     }
 
     /// Tests: every node's heartbeat as if it stopped a window ago.

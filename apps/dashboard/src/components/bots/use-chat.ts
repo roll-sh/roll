@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { newKey, viewerBots, type BotRequest, type BotRow, type Chat, type Turn } from "@/lib/bots-api";
-import { activeTurn } from "@/lib/bot-state";
+import { activeTurn, turnGoing } from "@/lib/bot-state";
 import { useBotStream } from "@/lib/bots-live";
 import { markChatRead, onChatChanged, putTeamChat } from "@/lib/bots-team";
-
-const GOING: ReadonlySet<Turn["state"]> = new Set(["queued", "dispatching", "running", "waiting", "stopping"]);
 
 export type ChatState = { status: "loading" } | { status: "error"; error: string } | { status: "ready"; chat: Chat };
 
@@ -22,11 +20,13 @@ const mergeRequests = (a: readonly BotRequest[], b: readonly BotRequest[]) => {
 
 /**
  * A newer read (or event) of the chat over the one shown: its record wins, while the older pages
- * the reader scrolled back through stay, and so do the markers an event doesn't carry.
+ * the reader scrolled back through stay, and so do the markers an event doesn't carry. Newer is
+ * read later by the server (`as_of`): a read answered after an event, or an event made just before
+ * another, is older, and its turns must not undo what's shown (a follow-up and its answer).
  */
 export function mergeChat(shown: Chat | null, next: Partial<Chat> & Pick<Chat, "turns" | "updated_at">): Chat {
   if (!shown) return next as Chat;
-  const fresher = next.updated_at >= shown.updated_at;
+  const fresher = shown.as_of != null && next.as_of != null ? next.as_of >= shown.as_of : (next.updated_at ?? 0) >= (shown.updated_at ?? 0);
   const base = fresher ? { ...shown, ...next } : shown;
   return {
     ...base,
@@ -81,7 +81,7 @@ export function useChat(b: BotRow, viewer: string | null) {
   });
   const chat = state.status === "ready" ? state.chat : null;
   const turn = chat ? activeTurn(chat.turns) : null;
-  const going = !!turn && GOING.has(turn.state);
+  const going = !!turn && turnGoing(turn);
   const held = turn?.state === "held";
   useEffect(() => {
     if (streamed || (!going && !held)) return;
