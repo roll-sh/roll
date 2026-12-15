@@ -2703,6 +2703,8 @@ static ROWS: &[Row] = &[
     // given without it; one flow's read, with its values, is its editors'.
     row("GET", "/v1/previews/projects/{project}/flows", "previews", R, one(&["project"], "project")),
     row("GET", "/v1/previews/projects/{project}/flows/{flow}", "previews", ADMIN, one(&["project"], "project")),
+    // A failed flow's run's recording: read as its results are, with the list.
+    row("GET", "/v1/previews/projects/{project}/flows/{flow}/recording", "previews", R, one(&["project"], "project")),
     row("POST", "/v1/previews/projects/{project}/flows", "previews", ADMIN, one(&["project"], "project")),
     row("PUT", "/v1/previews/projects/{project}/flows/{flow}", "previews", ADMIN, one(&["project"], "project")),
     row("DELETE", "/v1/previews/projects/{project}/flows/{flow}", "previews", ADMIN, one(&["project"], "project")),

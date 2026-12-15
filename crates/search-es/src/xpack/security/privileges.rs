@@ -110,7 +110,7 @@ pub const INDEX: &[Named] = &[
     Named { name: "manage_follow_index", patterns: &["indices:admin/xpack/ccr/*", "indices:admin/close", "indices:admin/create"] },
     Named { name: "manage_ilm", patterns: &["indices:admin/ilm/*"] },
     Named { name: "manage_leader_index", patterns: &["indices:admin/xpack/ccr/forget_follower*"] },
-    Named { name: "read_cross_cluster", patterns: &["internal:transport/proxy/indices:data/read/*", "indices:data/read/sql/*", "indices:data/read/esql/*"] },
+    Named { name: "read_cross_cluster", patterns: &["internal:transport/proxy/indices:data/read/*", "indices:data/read/sql/*", "indices:data/read/esql/*", "indices:admin/shards/search_shards"] },
     Named { name: "read_failure_store", patterns: &["indices:data/read/failure_store/*"] },
     Named {
         name: "view_index_metadata",
@@ -129,6 +129,7 @@ pub const INDEX: &[Named] = &[
             "indices:admin/data_stream/lifecycle/get",
             "indices:admin/data_stream/lifecycle/explain",
             "indices:admin/exists",
+            "indices:admin/shards/search_shards",
         ],
     },
     // ES|QL views (`_query/view/{name}`), authorized on the view's name.
@@ -142,9 +143,13 @@ pub const INDEX: &[Named] = &[
     Named { name: "read_dataset_metadata", patterns: &["indices:admin/esql/dataset/get"] },
     Named { name: "manage_dataset", patterns: &["indices:admin/esql/dataset/*"] },
     Named { name: "monitor", patterns: &["indices:monitor/*", "indices:admin/data_stream/get", "indices:admin/data_stream/lifecycle/explain"] },
-    Named { name: "read", patterns: &["indices:data/read/*", "indices:admin/resolve/index"] },
-    Named { name: "write", patterns: &["indices:data/write/*", "indices:admin/mapping/auto_put"] },
+    // `manage` before `read` and `write`, as Elasticsearch lists them where two of them grant
+    // an action (`[view_index_metadata,manage,read,all]`, `[auto_configure,manage,write,all]`).
     Named { name: "manage", patterns: &["indices:monitor/*", "indices:admin/*"] },
+    // `read` counts an index's shards too (`_search_shards`, a by-query's `slices=auto`): that
+    // one action, not what follows its name.
+    Named { name: "read", patterns: &["indices:data/read/*", "indices:admin/resolve/index", "indices:admin/shards/search_shards"] },
+    Named { name: "write", patterns: &["indices:data/write/*", "indices:admin/mapping/auto_put"] },
     Named { name: "all", patterns: &["indices:*"] },
 ];
 
@@ -188,6 +193,62 @@ struct Pattern(Vec<Tok>);
 /// The most token pairs two patterns are compared over ([`Pattern::covers`],
 /// [`Pattern::overlaps`]): names come from a request's body.
 const MAX_PAIRS: usize = 1 << 22;
+
+/// The token pairs one `_has_privileges` request may compare in all ([`within_budget`]): a few
+/// pairs of the longest names [`MAX_PAIRS`] lets through, or ten thousand pairs of names as
+/// long as actions are. Elasticsearch has no such number: it refuses an automaton that takes
+/// too long to build (`too_complex_to_determinize_exception`).
+pub const REQUEST_PAIRS: u64 = 1 << 24;
+
+thread_local! {
+    /// The token pairs left to the comparisons of the request this thread is answering, and
+    /// whether one was refused for want of them. `None` outside [`within_budget`].
+    static BUDGET: std::cell::Cell<Option<(u64, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f`, which compares patterns ([`Permission::has_cluster_privilege`],
+/// [`Permission::has_index_privilege`]), with `pairs` token pairs to spend in all. A comparison
+/// there aren't enough left for isn't made and answers as one past [`MAX_PAIRS`] does (not
+/// held). The second value: whether that happened, so the caller refuses the request rather
+/// than answer from it. Both sides of a comparison can be the caller's (the names asked about,
+/// and an API key's own descriptors), and before this a 1 MB body kept a thread for half a
+/// minute.
+pub fn within_budget<T>(pairs: u64, f: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BUDGET.set(None);
+        }
+    }
+    let refused = || BUDGET.get().is_some_and(|(_, refused)| refused);
+    // Inside another: the request's one budget (a profile check runs one per user).
+    if BUDGET.get().is_some() {
+        let out = f();
+        return (out, refused());
+    }
+    BUDGET.set(Some((pairs, false)));
+    let restore = Restore;
+    let out = f();
+    let spent = refused();
+    drop(restore);
+    (out, spent)
+}
+
+/// Whether a comparison over `pairs` token pairs may run: always outside [`within_budget`],
+/// and inside it while that many are left (they are taken).
+fn afford(pairs: usize) -> bool {
+    let Some((left, refused)) = BUDGET.get() else { return true };
+    match left.checked_sub(pairs as u64) {
+        Some(rest) => {
+            BUDGET.set(Some((rest, refused)));
+            true
+        }
+        None => {
+            BUDGET.set(Some((left, true)));
+            false
+        }
+    }
+}
 
 impl Pattern {
     /// Elasticsearch's wildcard syntax (`Automatons.wildcard`): `*` is any run of characters,
@@ -278,11 +339,14 @@ impl Pattern {
     /// Whether the pattern matches every string `asked` matches (Elasticsearch's
     /// `Operations.subsetOf` of the two automata). Each of `asked`'s tokens is taken by one that
     /// accepts all it stands for: a character by itself, `?` or `*`; `?` by `?` or `*`; `*` by
-    /// `*` alone. `false` past [`MAX_PAIRS`]: never held by a guess.
+    /// `*`, or by a `?` when what follows either way is covered: the `*` standing for nothing
+    /// (the `?` takes what comes after it), and for a character or more (the `?` takes the
+    /// first and the `*` is still to cover). So `?` covers `*alth`, and `*` alone covers `*`.
+    /// `false` past [`MAX_PAIRS`]: never held by a guess.
     fn covers(&self, asked: &Pattern) -> bool {
         let (held, asked) = (&self.0, &asked.0);
         let (n, m) = (held.len(), asked.len());
-        if n.saturating_mul(m) > MAX_PAIRS {
+        if n.saturating_mul(m) > MAX_PAIRS || !afford(n * m) {
             return false;
         }
         // `below[j]`: whether `held[i + 1..]` covers `asked[j..]`.
@@ -293,7 +357,8 @@ impl Pattern {
             for j in (0..=m).rev() {
                 row[j] = match held[i] {
                     Tok::Many => below[j] || (j < m && row[j + 1]),
-                    Tok::One => j < m && asked[j] != Tok::Many && below[j + 1],
+                    Tok::One if j < m && asked[j] == Tok::Many => below[j] && row[j + 1],
+                    Tok::One => j < m && below[j + 1],
                     lit => j < m && asked[j] == lit && below[j + 1],
                 };
             }
@@ -307,7 +372,7 @@ impl Pattern {
     fn overlaps(&self, other: &Pattern) -> bool {
         let (a, b) = (&self.0, &other.0);
         let (n, m) = (a.len(), b.len());
-        if n.saturating_mul(m) > MAX_PAIRS {
+        if n.saturating_mul(m) > MAX_PAIRS || !afford(n * m) {
             return true;
         }
         // `below[j]`: whether `a[i + 1..]` and `b[j..]` share a string.
@@ -1410,6 +1475,45 @@ mod tests {
         assert_eq!(has("q4", asked, "index").await, "indices:data/read/??? indices:data/read/???? indices:data/read/get indices:data/read/mget");
         let asked = r#"{"index":[{"names":["i"],"privileges":["indices:data/read/\\*","indices:data/read/*","indices:data/read/get"]}]}"#;
         assert_eq!(has("e2", asked, "index").await, r"indices:data/read/\*");
+        // A held `?` covers an asked `*` when what follows either way is covered: the `*`
+        // standing for nothing, and for a character or more.
+        for (m, uri, body) in [
+            ("PUT", "/_security/role/h1", r#"{"cluster":["cluster:?"]}"#),
+            ("PUT", "/_security/role/h2", r#"{"cluster":["cluster:monitor/?"]}"#),
+            ("PUT", "/_security/role/h3", r#"{"cluster":["cluster:monitor/*?"]}"#),
+            ("PUT", "/_security/role/h4", r#"{"cluster":["cluster:monitor/?*lth"]}"#),
+            ("PUT", "/_security/role/h5", r#"{"cluster":["cluster:monitor/??"]}"#),
+            ("PUT", "/_security/role/h6", r#"{"cluster":["cluster:monitor/?a"]}"#),
+        ] {
+            let (s, b) = call(m, uri, body, "").await;
+            assert!(s < 300, "{m} {uri}: {s} {b}");
+            let user = uri.rsplit('/').next().unwrap();
+            let (s, b) = call("PUT", &format!("/_security/user/{user}"), &format!(r#"{{"password":"pw123456","roles":["{user}"]}}"#), "").await;
+            assert_eq!(s, 200, "{user}: {b}");
+        }
+        assert_eq!(has("h1", r#"{"cluster":["cluster:*/health","cluster:*","cluster:**x","cluster:*?"]}"#, "cluster").await, "cluster:**x cluster:*/health cluster:*?");
+        let asked = r#"{"cluster":["cluster:monitor/*alth","cluster:monitor/*","cluster:monitor/*a","cluster:monitor/*ab","cluster:monitor/a*","cluster:monitor/*?","cluster:monitor/*a*b"]}"#;
+        for (who, held) in [
+            ("h2", "cluster:monitor/*? cluster:monitor/*a cluster:monitor/*a*b cluster:monitor/*ab cluster:monitor/*alth cluster:monitor/a*"),
+            ("h3", "cluster:monitor/*? cluster:monitor/*a cluster:monitor/*a*b cluster:monitor/*ab cluster:monitor/*alth cluster:monitor/a*"),
+            ("h4", "cluster:monitor/*alth"),
+            ("h5", "cluster:monitor/*a*b cluster:monitor/*ab cluster:monitor/*alth"),
+            ("h6", ""),
+        ] {
+            assert_eq!(has(who, asked, "cluster").await, held, "{who}");
+        }
+        // One request compares so many patterns and no more: names as long as a request can
+        // make them are refused, not answered from what was left out, and the next request has
+        // its own budget.
+        let long = |fill: &str| format!("cluster:monitor/{}", fill.repeat(1000));
+        let (s, b) = call("PUT", "/_security/role/longr", &format!(r#"{{"cluster":["manage_own_api_key","{}","{}","{}","{}","{}"]}}"#, long("a?"), long("b?"), long("c?"), long("d?"), long("e?")), "").await;
+        assert!(s < 300, "{s} {b}");
+        let (s, b) = call("PUT", "/_security/user/longr", r#"{"password":"pw123456","roles":["longr"]}"#, "").await;
+        assert_eq!(s, 200, "{b}");
+        let (s, b) = call("POST", "/_security/user/_has_privileges", &format!(r#"{{"cluster":["{}","{}","{}","{}","{}"]}}"#, long("?v"), long("?w"), long("?x"), long("?y"), long("?z")), "longr").await;
+        assert!(s == 400 && b.contains("illegal_argument_exception") && b.contains("too many or too long"), "{s} {b}");
+        let (s, b) = call("POST", "/_security/user/_has_privileges", &format!(r#"{{"cluster":["{}","cluster:monitor/health"]}}"#, long("a?")), "longr").await;
+        assert!(s == 200 && b.contains(r#""cluster:monitor/health":false"#) && b.contains(r#""has_all_requested":false"#), "{s} {}", &b[b.len().saturating_sub(200)..]);
         // `read`: what stays under `indices:data/read/`.
         let asked = r#"{"index":[{"names":["i"],"privileges":["indices:data/read/?","indices:data/read/\\*","indices:data/read/ge?","indices:data/rea?","indices:data/rea?/x","indices:data/write/?"]}]}"#;
         assert_eq!(has("keyer", asked, "index").await, r"indices:data/read/? indices:data/read/\* indices:data/read/ge?");

@@ -2225,6 +2225,8 @@ export function createCodeApi(
     blame: (repo: string, rev: string, path: string) => call<Blame>("GET", `${rp(repo)}/blame/${enc(rev)}/${filePath(path)}`),
     compare: (repo: string, base: string, head: string) =>
       call<Compare>("GET", `${rp(repo)}/compare/${enc(base)}...${enc(head)}`),
+    /** Tree to tree (`base..head`): what differs between two revisions, not since one left the other. */
+    compareTrees: (repo: string, base: string, head: string) => call<Compare>("GET", `${rp(repo)}/compare/${enc(base)}..${enc(head)}`),
     writeChangeset: (repo: string, body: WriteChangeset) => call<Changeset>("POST", `${rp(repo)}/changesets`, body),
     land: (repo: string, body: (WriteChangeset | { changeset: string }) & { ref?: string; bypass?: boolean }) =>
       land(`${rp(repo)}/land`, body),

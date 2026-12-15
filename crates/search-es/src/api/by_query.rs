@@ -1117,7 +1117,9 @@ async fn reindex_remote(ctx: &Ctx<'_>, plan: &ReindexPlan, req: &super::by_query
             reject_versioned_deletes(ctx, plan, sds.iter())?;
             let mut stop = false;
             let writes = crate::xpack::security::BatchWrites::of(ctx);
-            for sd in &sds {
+            let steps = sds.iter().map(|sd| reindex_step(ctx, plan, sd)).collect::<EsResult<Vec<Step>>>()?;
+            let denied = authorize_steps(ctx, &writes, &steps);
+            for (step, denied) in steps.into_iter().zip(denied) {
                 // A cancel (also the node unloading the cluster) stops between documents: nothing
                 // is written into a cluster being unloaded.
                 if live.is_cancelled() {
@@ -1125,7 +1127,7 @@ async fn reindex_remote(ctx: &Ctx<'_>, plan: &ReindexPlan, req: &super::by_query
                     publish(live, &s, &throttle);
                     return Ok(());
                 }
-                if let Flow::Stop = reindex_doc(ctx, plan, &writes, sd, &mut s, &mut touched).await? {
+                if let Flow::Stop = reindex_write(ctx, plan, step, denied, &mut s, &mut touched).await? {
                     stop = true;
                 }
             }
@@ -1243,6 +1245,16 @@ enum Planned {
     Index(Bytes),
 }
 
+/// `slices=auto`: the request counts the shards of the indices it reads as its caller, before
+/// it searches them (`security::authorize_search_shards`). A number of slices, or one slice
+/// asked for by hand, counts nothing.
+fn counts_shards(ctx: &Ctx, opts: Opts, req: &super::by_query_request::ByScroll) -> EsResult<()> {
+    if opts.slices == 0 && req.slice().is_none() {
+        crate::xpack::security::authorize_search_shards(ctx, &req.search.indices)?;
+    }
+    Ok(())
+}
+
 /// The indices a delete or update by query scans: the request's, read as its caller searches
 /// them. The request's own action (`…/delete/byquery`, `…/update/byquery`) lets it write; its
 /// scan is a search, so it also needs `indices:data/read/search` on every index it names, as on
@@ -1263,6 +1275,7 @@ pub async fn delete_by_query(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let req = super::by_query_request::parse_by_query(ctx, false)?;
     let opts = Opts::of(&req);
     let query = req.search.source.query.clone();
+    counts_shards(ctx, opts, &req)?;
     let indices = searched_indices(ctx, &req)?;
     let routing = req.search.routing.clone();
     let slice = req.slice();
@@ -1358,6 +1371,7 @@ pub async fn update_by_query(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let opts = Opts::of(&req);
     let query = req.search.source.query.clone();
     let script = req.script.clone();
+    counts_shards(ctx, opts, &req)?;
     let indices = searched_indices(ctx, &req)?;
     let routing = req.search.routing.clone();
     let pipeline = req.pipeline.clone();
@@ -1490,12 +1504,14 @@ pub async fn update_by_query(ctx: &Ctx<'_>) -> EsResult<Reply> {
                             Err(e) => Err(e),
                         };
                         match r {
-                            Ok(_) => {
+                            Ok(o) => {
                                 s.updated += 1;
-                                touch(&mut touched, &d.index.uuid);
+                                // Where it was written: its own index, or the one a pipeline
+                                // sent it to.
+                                touch(&mut touched, if o.uuid.is_empty() { &d.index.uuid } else { &o.uuid });
                             }
                             Err(e) => {
-                                if let Flow::Stop = count_failure(&mut s, opts.proceed, &d.index.name, &d.id, &e) {
+                                if let Flow::Stop = count_failure(&mut s, opts.proceed, failed_at(&e, &d.index.name), &d.id, &e) {
                                     stop = true;
                                 }
                             }
@@ -1576,26 +1592,17 @@ fn reject_versioned_deletes<'a>(ctx: &Ctx<'_>, p: &ReindexPlan, docs: impl Itera
     Ok(())
 }
 
-/// A reindex's write of document `id` to `index`, authorized as the caller's bulk item would be
-/// (`authorize_writes`: creating the index, the shard action, the item's own action), wherever
-/// the document goes: the destination, or the index a script moved it to; at the name its date
-/// math resolves to, as `_bulk` authorizes it. `writes`: the caller's permissions for the batch.
-fn check_dest_write(ctx: &Ctx<'_>, writes: &crate::xpack::security::BatchWrites, index: &str, op: crate::xpack::security::WriteOp, id: &str, routing: Option<&str>) -> EsResult<()> {
-    let name = crate::meta::resolve::resolve_date_math(index, ctx.now_ms)?;
-    if let Some(idx) = write::resolve_existing(&ctx.state(), &name)
-        && crate::opensearch::srw::outside_write(&idx)
-    {
-        return crate::meta::blocks::check([idx.as_ref()], crate::meta::blocks::Level::Write);
-    }
-    let item = crate::xpack::security::WriteItem::new(&ctx.state(), name, op, id, routing);
-    match writes.check(ctx, std::slice::from_ref(&item)).pop().flatten() {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
+/// What a reindex does with one document of a batch, decided (its script run) before any of
+/// the batch is written, as Elasticsearch builds the whole bulk request first.
+enum Step {
+    Noop,
+    /// A delete of the destination document (`ctx.op = 'delete'`).
+    Delete { index: String, id: String, routing: Option<String> },
+    Index { index: String, id: String, generated_id: bool, args: Box<WriteArgs>, source: Bytes },
 }
 
-/// Writes one document read by a reindex.
-async fn reindex_doc(ctx: &Ctx<'_>, p: &ReindexPlan, writes: &crate::xpack::security::BatchWrites<'_>, d: &SourceDoc, s: &mut Status, touched: &mut Vec<String>) -> EsResult<Flow> {
+/// The [`Step`] of one document read by a reindex.
+fn reindex_step(ctx: &Ctx<'_>, p: &ReindexPlan, d: &SourceDoc) -> EsResult<Step> {
     let mut src = reindex_source(p, d)?;
     let mut index = p.dest_index.clone();
     let mut id = d.id.clone();
@@ -1611,40 +1618,13 @@ async fn reindex_doc(ctx: &Ctx<'_>, p: &ReindexPlan, writes: &crate::xpack::secu
         let read_version = p.version_type.is_some_and(|vt| vt != search_index::VersionType::Internal);
         let sd = ScriptDoc { index: &d.index, id: &d.id, routing: d.routing.as_deref(), version: if read_version { d.version } else { -1 }, source: Some(&src) };
         match run_doc_script(ctx, b, CtxKind::Reindex, &sd)? {
-            Op::Noop => {
-                s.noops += 1;
-                return Ok(Flow::Next);
-            }
+            Op::Noop => return Ok(Step::Noop),
             Op::Delete(ni, nid, nr) => {
-                // A delete of the destination document (`ctx.op = 'delete'`).
-                let di = match ni {
+                let index = match ni {
                     Some(i) if i != d.index => i,
                     _ => p.dest_index.clone(),
                 };
-                let did = nid.unwrap_or_else(|| d.id.clone());
-                let r = if nr != d.routing { nr } else { routing.clone() };
-                if let Err(e) = check_dest_write(ctx, writes, &di, crate::xpack::security::WriteOp::Delete, &did, r.as_deref()) {
-                    s.failure_status = s.failure_status.max(e.status);
-                    s.failures.push(failure(&di, &did, &e));
-                    return Ok(Flow::Stop);
-                }
-                let st = ctx.state();
-                match write::resolve_existing(&st, &di) {
-                    Some(meta) => {
-                        let args = WriteArgs { internal: true, principal: writer(ctx), ..Default::default() };
-                        match write::apply_delete(ctx.cluster, &meta, &did, r.as_deref(), &args) {
-                            Ok(_) => s.deleted += 1,
-                            Err(e) => {
-                                s.failure_status = s.failure_status.max(e.status);
-                                s.failures.push(failure(&di, &did, &e));
-                                return Ok(Flow::Stop);
-                            }
-                        }
-                        touch(touched, &meta.uuid);
-                    }
-                    None => s.deleted += 1,
-                }
-                return Ok(Flow::Next);
+                return Ok(Step::Delete { index, id: nid.unwrap_or_else(|| d.id.clone()), routing: if nr != d.routing { nr } else { routing } });
             }
             Op::Index(ns, ni, nid, nv, nr) => {
                 src = Bytes::from(ns);
@@ -1676,11 +1656,93 @@ async fn reindex_doc(ctx: &Ctx<'_>, p: &ReindexPlan, writes: &crate::xpack::secu
         args.version_type = Some(vt);
         args.version = Some(version);
     }
-    let op = if p.op_create { crate::xpack::security::WriteOp::Create } else { crate::xpack::security::WriteOp::Index };
-    let checked = match (check_dest_write(ctx, writes, &index, op, &id, args.routing.as_deref()), write::resolve_existing(&ctx.state(), &index)) {
-        (Err(e), _) => Err(e),
-        (Ok(()), Some(meta)) => check_copies(ctx, &meta, &id, args.routing.as_deref(), Some(&src[..])).await,
-        (Ok(()), None) => Ok(()),
+    Ok(Step::Index { index, id, generated_id, args: Box::new(args), source: src })
+}
+
+/// A batch's writes, authorized as the items of the bulk request a reindex sends for it as its
+/// caller (`authorize_writes`: creating the index, the shard action, each item's own action),
+/// wherever each document goes: the destination, or the index a script moved it to; at the name
+/// its date math resolves to, as `_bulk` authorizes it. Together, because OpenSearch authorizes
+/// a shard's writes as one request: a delete the caller may not make fails the index items
+/// beside it (3.9, observed), where Elasticsearch fails the delete alone. The error of each
+/// refused step, in `steps`' order. `writes`: the caller's permissions for the batch.
+fn authorize_steps(ctx: &Ctx<'_>, writes: &crate::xpack::security::BatchWrites, steps: &[Step]) -> Vec<Option<EsError>> {
+    use crate::xpack::security::{WriteItem, WriteOp};
+    let st = ctx.state();
+    let mut out: Vec<Option<EsError>> = vec![None; steps.len()];
+    let (mut items, mut at) = (Vec::new(), Vec::new());
+    for (i, step) in steps.iter().enumerate() {
+        let (index, op, id, routing) = match step {
+            Step::Noop => continue,
+            Step::Delete { index, id, routing } => (index, WriteOp::Delete, id, routing.as_deref()),
+            Step::Index { index, id, args, .. } => (index, if args.create { WriteOp::Create } else { WriteOp::Index }, id, args.routing.as_deref()),
+        };
+        let name = match crate::meta::resolve::resolve_date_math(index, ctx.now_ms) {
+            Ok(name) => name,
+            Err(e) => {
+                out[i] = Some(e);
+                continue;
+            }
+        };
+        // Nothing but the Workbench's own APIs writes its stores.
+        if let Some(idx) = write::resolve_existing(&st, &name)
+            && crate::opensearch::srw::outside_write(&idx)
+        {
+            out[i] = crate::meta::blocks::check([idx.as_ref()], crate::meta::blocks::Level::Write).err();
+            continue;
+        }
+        items.push(WriteItem::new(&st, name, op, id, routing));
+        at.push(i);
+    }
+    for (i, denied) in at.into_iter().zip(writes.check(ctx, &items)) {
+        out[i] = denied;
+    }
+    out
+}
+
+/// The index a failed write is reported at: where a pipeline sent the document, when it was
+/// refused there (`item_index`, as `_bulk` names the item), else the index it was written to.
+fn failed_at<'a>(e: &'a EsError, index: &'a str) -> &'a str {
+    e.hidden("item_index").and_then(Value::as_str).unwrap_or(index)
+}
+
+/// Makes one step of a reindex's batch, unless it was refused ([`authorize_steps`]).
+async fn reindex_write(ctx: &Ctx<'_>, p: &ReindexPlan, step: Step, denied: Option<EsError>, s: &mut Status, touched: &mut Vec<String>) -> EsResult<Flow> {
+    let (index, id, generated_id, args, src) = match step {
+        Step::Noop => {
+            s.noops += 1;
+            return Ok(Flow::Next);
+        }
+        Step::Delete { index: di, id: did, routing: r } => {
+            if let Some(e) = denied {
+                s.failure_status = s.failure_status.max(e.status);
+                s.failures.push(failure(&di, &did, &e));
+                return Ok(Flow::Stop);
+            }
+            let st = ctx.state();
+            match write::resolve_existing(&st, &di) {
+                Some(meta) => {
+                    let args = WriteArgs { internal: true, principal: writer(ctx), ..Default::default() };
+                    match write::apply_delete(ctx.cluster, &meta, &did, r.as_deref(), &args) {
+                        Ok(_) => s.deleted += 1,
+                        Err(e) => {
+                            s.failure_status = s.failure_status.max(e.status);
+                            s.failures.push(failure(&di, &did, &e));
+                            return Ok(Flow::Stop);
+                        }
+                    }
+                    touch(touched, &meta.uuid);
+                }
+                None => s.deleted += 1,
+            }
+            return Ok(Flow::Next);
+        }
+        Step::Index { index, id, generated_id, args, source } => (index, id, generated_id, *args, source),
+    };
+    let checked = match (denied, write::resolve_existing(&ctx.state(), &index)) {
+        (Some(e), _) => Err(e),
+        (None, Some(meta)) => check_copies(ctx, &meta, &id, args.routing.as_deref(), Some(&src[..])).await,
+        (None, None) => Ok(()),
     };
     let r = match checked {
         Ok(()) => document::index_one(ctx, &index, args, src, false).await,
@@ -1711,7 +1773,7 @@ async fn reindex_doc(ctx: &Ctx<'_>, p: &ReindexPlan, writes: &crate::xpack::secu
         }
         Err(e) => {
             s.failure_status = s.failure_status.max(e.status);
-            let mut f = failure(&index, &id, &e);
+            let mut f = failure(failed_at(&e, &index), &id, &e);
             if generated_id && let Value::Obj(m) = &mut f {
                 m.shift_remove("id");
             }
@@ -1763,11 +1825,14 @@ pub async fn reindex(ctx: &Ctx<'_>) -> EsResult<Reply> {
     // The local source is read as the caller searches it (`indices:data/read/search`, wildcards
     // narrowed to what it may read; OpenSearch: every index it names), its document and field
     // level security applied by the scan. A remote source is read with its own credentials.
+    let opts = Opts::of(&req);
+    if remote.is_none() {
+        counts_shards(ctx, opts, &req)?;
+    }
     let read_indices = match &remote {
         None => crate::xpack::security::authorize_search(ctx, &req.search.indices, &req.search.opts)?.unwrap_or_else(|| req.search.indices.clone()),
         Some(_) => req.search.indices.clone(),
     };
-    let opts = Opts::of(&req);
     let src_indices = req.search.indices.clone();
     let dest_index = req.dest.index.clone().unwrap_or_default();
     let query = req.search.source.query.clone();
@@ -1840,8 +1905,10 @@ pub async fn reindex(ctx: &Ctx<'_>) -> EsResult<Reply> {
                             let sds: Vec<SourceDoc> = docs.into_iter().map(|d| SourceDoc { index: d.index.name.clone(), id: d.id, routing: d.routing, version: d.version, source: d.source }).collect();
                             reject_versioned_deletes(ctx, plan, sds.iter())?;
                             let writes = crate::xpack::security::BatchWrites::of(ctx);
-                            for sd in &sds {
-                                if let Flow::Stop = reindex_doc(ctx, plan, &writes, sd, &mut s, &mut touched).await? {
+                            let steps = sds.iter().map(|sd| reindex_step(ctx, plan, sd)).collect::<EsResult<Vec<Step>>>()?;
+                            let denied = authorize_steps(ctx, &writes, &steps);
+                            for (step, denied) in steps.into_iter().zip(denied) {
+                                if let Flow::Stop = reindex_write(ctx, plan, step, denied, &mut s, &mut touched).await? {
                                     stop = true;
                                 }
                             }
