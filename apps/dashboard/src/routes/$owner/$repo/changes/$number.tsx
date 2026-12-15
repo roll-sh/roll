@@ -144,7 +144,7 @@ function ChangeView() {
                 part.error ? (
                   <p className="text-[13px] text-danger">{part.error}</p>
                 ) : part.diff ? (
-                  <DiffViewer lineLinks files={part.diff.files} review={span.to === c.head && partThreads ? { threads: partThreads } : undefined} at={{ repo, rev: part.diff.head }} />
+                  <DiffViewer lineLinks files={part.diff.files} review={span.to === c.head && partThreads ? { threads: partThreads } : undefined} viewedScope={`${c.id}:since`} at={{ repo, rev: part.diff.head }} />
                 ) : (
                   <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading the revisions…" /></div>
                 )
