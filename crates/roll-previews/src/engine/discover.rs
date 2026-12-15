@@ -514,7 +514,7 @@ impl Engine {
         Ok(())
     }
 
-    /// The project's baseline (`github.baseline`): with screenshots on, a preview of a repo's
+    /// The project's baseline (`checks.baseline`): with screenshots on, a preview of a repo's
     /// default branch, made once the project has a change preview to compare with it, and deleted
     /// when the rule is off. One per project, of the first repo (of `repos`, the ones it stands
     /// for) with a change preview: every preview runs all the project's services, so one default
@@ -523,7 +523,7 @@ impl Engine {
         let rows: Vec<Row> = self.store.rows(Some(&project.id))?.into_iter().filter(|r| r.desired == Desired::Active).collect();
         // roll apps' services can't be screenshotted yet: a baseline there would cost and never compare.
         let on_apps = !self.apps.screenshots_apps() && matches!(self.apps.catalog(&project.id).await, Ok(Some(c)) if !c.is_empty());
-        let why = if !(s.github.screenshot && s.github.baseline) {
+        let why = if !(s.checks.screenshot && s.checks.baseline) {
             Some("the project's baseline rule is off")
         } else if on_apps {
             Some("its services run on roll apps, whose pages roll can't screenshot yet")
@@ -561,7 +561,7 @@ impl Engine {
         })?;
         if made {
             info!(preview = %r.id, repo = %repo, "previews: the project's baseline");
-            self.store.log(&r.id, &format!("the project's baseline: its changes' screenshots are compared with {default}'s (github.baseline)"))?;
+            self.store.log(&r.id, &format!("the project's baseline: its changes' screenshots are compared with {default}'s (checks.baseline)"))?;
         }
         Ok(())
     }

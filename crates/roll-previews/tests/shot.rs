@@ -341,7 +341,7 @@ async fn a_photo_past_1_mib_is_shrunk_in_the_browsers_image_to_its_shown_size() 
     assert_eq!(out[1], Err("it doesn't decode".to_string()));
 }
 
-/// A flow replays in Firefox and WebKit as in Chromium (`github.flow_browsers`): its order placed
+/// A flow replays in Firefox and WebKit as in Chromium (`checks.flow_browsers`): its order placed
 /// once, its checkpoints passing where its assertions hold, and a step that can't run failing at
 /// its step with why, each checkpoint a page of its own in that engine; what its pages served is
 /// read back for roll's look for the preview's secrets, as Chromium's is.

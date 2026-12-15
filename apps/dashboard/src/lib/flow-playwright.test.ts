@@ -67,7 +67,7 @@ describe("flowSpec", () => {
    * of its own as a variable too, never as written. */
   it("signs in first in a beforeEach", () => {
     const signIn = {
-      from: "github.logins.web",
+      from: "checks.logins.web",
       page: "/login",
       steps: [{ type: ["#email", "$ADMIN_EMAIL"] }, { type: ["#password", "hunter2-secret"] }, { choose: ["#team", 2] }, { click: "#go" }, { press: "Enter" }] as const,
     };

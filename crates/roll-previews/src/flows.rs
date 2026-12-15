@@ -38,7 +38,7 @@ pub fn run_index(share: usize, engine: Option<&str>) -> usize {
 /// The checkpoints a project's flows hold in all (a make or an edit past it is a 409): five runs'
 /// worth, taken side by side in about the time one run takes (docs/previews.md, "Bounds").
 pub const MAX_FLOW_PAGES: usize = 200;
-/// The engines a project's flows may replay in besides Chromium (`github.flow_browsers`), each
+/// The engines a project's flows may replay in besides Chromium (`checks.flow_browsers`), each
 /// checkpoint a page of its own there (`flow:<name>.<n>@<engine>`): `webkit-phone` is WebKit at a
 /// phone's size, where a step on what only a desktop's width shows fails.
 pub const FLOW_BROWSERS: [&str; 3] = ["firefox", "webkit", "webkit-phone"];
@@ -194,7 +194,7 @@ pub struct LastRun {
     /// code is its own, so they're never counted with main's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_changes: Vec<FlowState>,
-    /// How it went in the project's other engines (`github.flow_browsers`), where it replayed
+    /// How it went in the project's other engines (`checks.flow_browsers`), where it replayed
     /// there: the fields above are Chromium's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub engines: Vec<EngineRun>,
@@ -208,7 +208,7 @@ pub struct LastRun {
     pub version: i64,
     /// Its replay failed at a page that asked to sign in (a password field shown, or a 401 or
     /// 403), on a run that was signed out: its service has no sign-in for its flows
-    /// (`github.logins`, docs/previews.md, "Signed in on every service").
+    /// (`checks.logins`, docs/previews.md, "Signed in on every service").
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub needs_sign_in: bool,
     /// Its recording is kept (it failed on a preview that keeps them: docs/previews.md, "A failed
@@ -322,7 +322,7 @@ pub enum FlowState {
     /// passed when it was replayed once more, on fresh copies: it holds nothing.
     Flaky,
     /// It failed the same way on main, at a page that asked to sign in, on a run that was signed
-    /// out: its service has no sign-in for its flows (`github.logins`). Holds nothing, as broken on
+    /// out: its service has no sign-in for its flows (`checks.logins`). Holds nothing, as broken on
     /// main doesn't, and says what's missing.
     NeedsSignIn,
 }
@@ -331,7 +331,7 @@ pub enum FlowState {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FlowResult {
     pub name: String,
-    /// The engine it replayed in, when not Chromium (`github.flow_browsers`): each engine's
+    /// The engine it replayed in, when not Chromium (`checks.flow_browsers`): each engine's
     /// replay is a result of its own, compared only with main's in the same engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
@@ -364,7 +364,7 @@ pub struct FlowResult {
     /// of its steps kept no coverage, because of its workers (Chromium's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replayed_why: Option<crate::coverage::Off>,
-    /// Needs a sign-in: the service its flows run on signed out (none in `github.logins`).
+    /// Needs a sign-in: the service its flows run on signed out (none in `checks.logins`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<String>,
     /// In quarantine in its engine: flaky on main often enough lately that it runs and reports
@@ -469,7 +469,7 @@ pub struct Flow {
 
 impl Flow {
     /// The values given to its typed steps: masked wherever a preview's words are kept, as
-    /// `github.login`'s are (the app's code can print what it's sent).
+    /// `checks.login`'s are (the app's code can print what it's sent).
     /// A `$NAME` says nothing by itself: what it names is masked where a run reads it.
     pub fn given(&self) -> impl Iterator<Item = String> + '_ {
         self.steps.iter().filter_map(|s| match s {
@@ -547,7 +547,7 @@ pub fn derive(json: &str) -> Result<Derived, String> {
             // selector), ends the steps for good.
             (Some("input"), sel) if e["pw"].as_u64().unwrap_or(0) != 0 => {
                 let field = sel.map_or_else(|| "a password field".to_string(), |sel| format!("the password field {sel}"));
-                said.push(format!("it stops before {field}: signing in is github.login's"));
+                said.push(format!("it stops before {field}: signing in is checks.login's"));
                 break;
             }
             // A run of keystrokes in one field is one step.
@@ -722,7 +722,7 @@ impl FlowRun {
     }
 
     /// As [`FlowRun::of`], for a preview that isn't given the flows' values (`given`: false, a
-    /// fork's: its code would get what's typed, as `github.login` signs a fork's run in with
+    /// fork's: its code would get what's typed, as `checks.login` signs a fork's run in with
     /// nothing): it stops before a typed step with a value too.
     pub fn replayed(name: &str, page: &str, steps: &[FlowStep], given: bool) -> FlowRun {
         let mut run = FlowRun { name: name.to_string(), page: page.to_string(), steps: Vec::new(), stop: None, checkpoints: checkpoints(steps), service: None, version: 0 };
@@ -803,7 +803,7 @@ pub fn results(pages: &[crate::PageCheck]) -> Vec<FlowResult> {
 #[cfg(test)]
 mod tests {
     /// A password field the recorder couldn't name still ends a flow there (signing in is
-    /// `github.login`'s): the cleaner keeps it unnamed, and nothing after it is a step.
+    /// `checks.login`'s): the cleaner keeps it unnamed, and nothing after it is a step.
     #[test]
     fn an_unnamed_password_field_ends_the_flow() {
         let rec = serde_json::json!({ "v": 1, "path": "/login", "at": 3000, "events": [
