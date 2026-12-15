@@ -1,6 +1,6 @@
 //! A `[preview]` section suggested for a repo whose `roll.toml` has none (Vercel's, Netlify's and
 //! Render's framework detection at import): roll apps' detector (`apps_build::plan`) read on the
-//! repo's default branch, turned into the image, `run`, port, health path and `watch` a
+//! repo's default branch, turned into the image, `build`, `run`, port, health path and `watch` a
 //! `roll.toml` service needs. Files are only read, never run (docs/previews.md, "A repo without
 //! `[preview]`").
 
@@ -67,36 +67,39 @@ pub fn for_tree(repo: &str, base: &str, tree: &dyn Tree) -> RepoSuggestion {
     RepoSuggestion { repo: repo.to_string(), toml: Some(toml), why, base: Some(base.to_string()) }
 }
 
-/// What one detected app runs as: its image, its commands (from its own folder), port and health
-/// path, and how it was found.
+/// What one detected app runs as: its image, its commands (from its own folder: `build` once per
+/// revision, `run` at every start), port, health path and how it was found.
 struct Fields {
     image: String,
-    steps: Vec<String>,
+    build: Option<String>,
+    run: String,
     port: u16,
-    health: Option<String>,
+    health: String,
     why: Vec<String>,
 }
 
 /// The `[preview]` section for `tree`, and how it was detected; `Err` says why there's none. The
 /// root first, else the folders apps-build finds an app in (a monorepo's): one is a `[preview]`
 /// that `cd`s into it and watches it, several are `[[preview.services]]`, each in its own `dir`
-/// (at most [`code_preview::config::MAX_SERVICES`]).
+/// (at most [`code_preview::config::MAX_SERVICES`]). A JS workspace's root (pnpm-workspace.yaml,
+/// package.json's `workspaces`) is the monorepo, not its app: its folders first, the root only
+/// when none is an app.
 pub fn section(tree: &dyn Tree) -> Result<(String, String), String> {
     let overrides = apps_build::Overrides::default();
-    match apps_build::plan(tree, &overrides) {
-        Ok(plan) => return Ok(one(fields(&plan, None)?, None)),
-        Err(apps_build::Error::NothingDetected(_)) => {}
+    let at_root = match apps_build::plan(tree, &overrides) {
+        Ok(plan) if !workspace_root(tree) => return Ok(one(fields(&plan, None)?, None, Vec::new())),
+        Ok(plan) => Some(plan),
+        Err(apps_build::Error::NothingDetected(_)) => None,
         Err(e) => return Err(format!("couldn't tell how to build it: {e}")),
-    }
-    let candidates = apps_build::candidates(tree);
-    if candidates.is_empty() {
-        return Err("nothing roll recognises at its root or in its folders (a package.json, requirements.txt, go.mod, index.html…)".into());
-    }
+    };
     let (mut found, mut first_err) = (Vec::new(), None);
-    for c in candidates.into_iter().filter(|c| code_preview::config::dir_ok(&c.root)) {
+    for c in apps_build::candidates(tree).into_iter().filter(|c| code_preview::config::dir_ok(&c.root)) {
         let sub = apps_build::SubTree { inner: tree, prefix: c.root.clone() };
         match apps_build::plan(&sub, &overrides).map_err(|e| format!("{}/: {e}", c.root)).and_then(|plan| fields(&plan, Some(&c.root))) {
-            Ok(f) => found.push((c.root, f)),
+            Ok(f) => {
+                let outside = outside(tree, &c.root);
+                found.push((c.root, f, outside));
+            }
             Err(e) => {
                 first_err.get_or_insert(e);
             }
@@ -106,30 +109,44 @@ pub fn section(tree: &dyn Tree) -> Result<(String, String), String> {
         }
     }
     match found.len() {
-        0 => Err(first_err.unwrap_or_else(|| "nothing roll recognises in its folders".into())),
+        0 => match (at_root, first_err) {
+            (Some(plan), _) => Ok(one(fields(&plan, None)?, None, Vec::new())),
+            (None, Some(e)) => Err(e),
+            (None, None) => Err("nothing roll recognises at its root or in its folders (a package.json, requirements.txt, go.mod, index.html…)".into()),
+        },
         1 => {
-            let (root, f) = found.remove(0);
-            Ok(one(f, Some(&root)))
+            let (root, f, outside) = found.remove(0);
+            Ok(one(f, Some(&root), outside))
         }
         _ => Ok(services(found)),
     }
 }
 
-/// One `[preview]`, run from `root` when the app is in a folder.
-fn one(f: Fields, root: Option<&str>) -> (String, String) {
+/// Whether the tree's root is a JS workspace's (its packages are in folders).
+fn workspace_root(tree: &dyn Tree) -> bool {
+    tree.exists("pnpm-workspace.yaml") || tree.read("package.json").and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_some_and(|p| p.get("workspaces").is_some())
+}
+
+/// One `[preview]`, its commands run from `root` when the app is in a folder, which it watches
+/// with what its build reads `outside` it. At the repo's root it watches everything (no `watch`).
+fn one(f: Fields, root: Option<&str>, outside: Vec<String>) -> (String, String) {
     let mut toml = String::from("[preview]\n");
-    let steps: Vec<String> = root.map(|r| format!("cd {r}")).into_iter().chain(f.steps).collect();
-    keys(&mut toml, &f.image, &steps, f.port, f.health.as_deref());
+    let cd = |c: &str| match root {
+        Some(r) => format!("cd {r} && {c}"),
+        None => c.to_string(),
+    };
+    keys(&mut toml, &f.image, f.build.as_deref().map(cd).as_deref(), &cd(&f.run), f.port, &f.health);
     if let Some(r) = root {
-        toml.push_str(&format!("watch = [{}]\n", quote(&format!("{r}/**"))));
+        watch(&mut toml, format!("{r}/**"), outside);
     }
     (toml, f.why.join("; "))
 }
 
-/// `[[preview.services]]`, one per folder, named after it (each name once) and watching it.
-fn services(found: Vec<(String, Fields)>) -> (String, String) {
+/// `[[preview.services]]`, one per folder, named after it (each name once) and watching it with
+/// what its build reads outside it.
+fn services(found: Vec<(String, Fields, Vec<String>)>) -> (String, String) {
     let (mut toml, mut names, mut why) = (String::new(), Vec::<String>::new(), Vec::new());
-    for (root, f) in found {
+    for (root, f, outside) in found {
         let base = crate::label_part(root.rsplit('/').next().unwrap_or(&root), 17);
         let base = if base.is_empty() { "app".to_string() } else { base };
         let name = (1..).map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") }).find(|n| !names.contains(n)).unwrap_or(base);
@@ -138,20 +155,46 @@ fn services(found: Vec<(String, Fields)>) -> (String, String) {
         }
         toml.push_str("[[preview.services]]\n");
         toml.push_str(&format!("name = {}\ndir = {}\n", quote(&name), quote(&root)));
-        keys(&mut toml, &f.image, &f.steps, f.port, f.health.as_deref());
-        toml.push_str("watch = [\"**\"]\n");
+        keys(&mut toml, &f.image, f.build.as_deref(), &f.run, f.port, &f.health);
+        watch(&mut toml, "**".into(), outside);
         why.push(format!("{name}: {}", f.why.join(", ")));
         names.push(name);
     }
     (toml, format!("{} apps in one repo, a service each: {}", names.len(), why.join("; ")))
 }
 
-/// A service's image, run, port and health lines.
-fn keys(toml: &mut String, image: &str, steps: &[String], port: u16, health: Option<&str>) {
-    toml.push_str(&format!("image = {}\nrun = {}\nport = {port}\n", quote(image), quote(&steps.join(" && "))));
-    if let Some(h) = health {
-        toml.push_str(&format!("health = {}\n", quote(h)));
+/// A service's image, build, run, port and health lines.
+fn keys(toml: &mut String, image: &str, build: Option<&str>, run: &str, port: u16, health: &str) {
+    toml.push_str(&format!("image = {}\n", quote(image)));
+    if let Some(b) = build {
+        toml.push_str(&format!("build = {}\n", quote(b)));
     }
+    toml.push_str(&format!("run = {}\nport = {port}\nhealth = {}\n", quote(run), quote(health)));
+}
+
+/// A folder app's `watch`: its folder (`own`) and what its build reads `outside` it. None when
+/// that's more than a service may list, or a path is longer than a pattern may be: every push
+/// rebuilds it then, rather than one keeping a build that read a path it doesn't watch.
+fn watch(toml: &mut String, own: String, outside: Vec<String>) {
+    let all: Vec<String> = std::iter::once(own).chain(outside).collect();
+    if all.len() <= code_preview::config::MAX_WATCH && all.iter().all(|w| code_preview::config::watch_pattern_ok(w)) {
+        toml.push_str(&format!("watch = [{}]\n", all.iter().map(|w| quote(w)).collect::<Vec<_>>().join(", ")));
+    }
+}
+
+/// The root's files a JS build reads, watched by a folder app when its folder isn't a workspace
+/// package (one is, it reads what [`apps_build::workspace_deps`] says).
+const ROOT_FILES: [&str; 9] = ["package.json", "pnpm-workspace.yaml", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lock", "bun.lockb", "turbo.json", "nx.json"];
+
+/// What the build of the app in folder `dir` reads outside it, as `watch` patterns anchored at the
+/// repo's root (`/pnpm-lock.yaml`, `/packages/ui/**`): a workspace package's the workspace packages
+/// it depends on and the root's manifests and lockfile (`workspace_deps`, as roll apps watches
+/// one); any other folder's the root's manifests and lockfiles there are. Never the workspace's
+/// whole globs: `apps/*` would rebuild every app on every app's push.
+fn outside(tree: &dyn Tree, dir: &str) -> Vec<String> {
+    let deps = apps_build::workspace_deps(tree, dir);
+    let paths = if deps.is_empty() { ROOT_FILES.iter().filter(|f| tree.exists(f)).map(|f| f.to_string()).collect() } else { deps };
+    paths.into_iter().map(|p| format!("/{p}")).collect()
 }
 
 /// What `plan` (of the app at `root`, or the repo's root) runs as.
@@ -195,6 +238,7 @@ fn fields(plan: &apps_build::Plan, root: Option<&str>) -> Result<Fields, String>
         (node_image(&built_in, install.as_deref()), start)
     };
     why.push(format!("built and started in {image}"));
+    // Installed and built once per revision (kept as an image), started from that at every start.
     let mut steps: Vec<String> = Vec::new();
     if install.as_deref().is_some_and(|i| i.starts_with("pnpm ") || i.starts_with("yarn ")) {
         steps.push("corepack enable".into());
@@ -202,14 +246,17 @@ fn fields(plan: &apps_build::Plan, root: Option<&str>) -> Result<Fields, String>
     if image != "busybox:1.37" {
         steps.extend(install.into_iter().chain(build));
     }
-    steps.push(serve);
+    let build = (!steps.is_empty()).then(|| steps.join(" && "));
     if let Some(cmd) = &plan.suggest.pre_deploy.clone().or(plan.release.clone()) {
         why.push(format!("its migrations (`{cmd}`) go in the project's release rule"));
     }
     if !plan.variables.is_empty() {
         why.push(format!("it expects {} (the project's preview variables)", plan.variables.join(", ")));
     }
-    Ok(Fields { image, steps, port: plan.port, health: plan.suggest.health_path.clone(), why })
+    // Ready once the app answers, never while its first start still installs: its framework's own
+    // path, else its root page.
+    let health = plan.suggest.health_path.clone().unwrap_or_else(|| "/".into());
+    Ok(Fields { image, build, run: serve, port: plan.port, health, why })
 }
 
 /// What apps-build found, said for a person: "a Next.js app (node)".
