@@ -875,6 +875,8 @@ pub struct Store {
     /// A read region's spool: the gate's rows and grants' uses go there, for the home to merge
     /// (crate::spool).
     pub(crate) spool: std::sync::OnceLock<Arc<roll_region::spool::Writer>>,
+    /// The home: each read region's spool state after the last merge here (crate::spool).
+    pub(crate) spool_home: crate::spool::Home,
 }
 
 /// A token used from this many networks roams (CI runners, phones): new ones aren't news.
@@ -1541,7 +1543,7 @@ impl Store {
         let key = audit_key.clone();
         std::thread::Builder::new().name("roll-access-audit".into()).spawn(move || audit_writer(writer, key, rx, pending)).map_err(|e| Error::Internal(e.to_string()))?;
         db.ensure_schema(crate::spool::SCHEMA)?;
-        let store = Store { db, touched: Default::default(), audit_tx, audit_pending, audit_key, spool: Default::default() };
+        let store = Store { db, touched: Default::default(), audit_tx, audit_pending, audit_key, spool: Default::default(), spool_home: Default::default() };
         // A read region's replica (docs/secrets/multi-region.md) writes nothing: the home's nodes
         // fill these in, and the rows replicate.
         if store.db.is_read_only() {

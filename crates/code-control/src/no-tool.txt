@@ -244,6 +244,7 @@ GET /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}                  
 PATCH /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}                a person renaming a release's file, in the dashboard or `roll code release upload --clobber`
 DELETE /v1/code/repos/{owner}/{repo}/releases/{id}/assets/{asset}               a person deleting a release's file, in the dashboard
 GET /v1/code/changes/{id}/reactions                                             what people reacted on a pull request and its comments, read by the dashboard
+GET /v1/code/changes/{id}/revisions                                             each push's head and base, for the dashboard's revisions list; compare reads any two
 PUT /v1/code/changes/{id}/reactions/{emoji}                                     a person's reaction, in the dashboard
 DELETE /v1/code/changes/{id}/reactions/{emoji}                                  a person taking back their reaction, in the dashboard
 PUT /v1/code/changes/{id}/comments/{cid}/reactions/{emoji}                      a person's reaction, in the dashboard

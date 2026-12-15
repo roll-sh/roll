@@ -37,6 +37,13 @@ import { onDemand, useWarm } from "../on-demand";
 import { absent, clock, DeployBadge, deployLabel, message, RunnerError, since, StateBadge, SureButton, until, useRunner, type Runner } from "./shared";
 import { RedeployBanner, VariablesTab } from "./variables";
 
+/** The roll Postgres databases `service` links, each with `env`'s own branch of it when it has data of its own (the Data tab's pointer). */
+export function linkedPostgres(service: Pick<Service, "links">, env: Pick<Environment, "data"> | null): { ref: string; branch?: string }[] {
+  return (service.links ?? [])
+    .filter((l) => l.kind === "postgres")
+    .map((l) => ({ ref: l.ref, branch: env?.data?.branches.find((b) => b.kind === "postgres" && b.ref === l.ref)?.branch }));
+}
+
 export const SERVICE_TABS = ["code", "deployments", "data", "logs", "metrics", "events", "variables", "jobs", "shell", "domains", "usage", "settings"] as const;
 export type ServiceTab = (typeof SERVICE_TABS)[number];
 
@@ -586,6 +593,8 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
   const upload = service.source.kind === "upload";
   // A function from the dashboard: its files on the Code tab, each save a deploy.
   const isFunction = service.source.kind === "upload" && !!service.source.function;
+  // A template's rows, or a linked roll Postgres' way in (its console, a read-only query).
+  const hasData = !!service.template || !!service.links?.some((l) => l.kind === "postgres");
   // What a crash's "Roll back" goes to: the newest deployment that was live before this one.
   const previous = data.deploys?.find((d) => d.status === "inactive" && d.id !== env?.active?.id && d.image && !d.pruned_at) ?? null;
   const busy = runner.busy !== null;
@@ -868,7 +877,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
       {tab !== "deployments" && <DeployStrip latest={data.deploys?.[0] ?? null} live={env?.active?.id ?? null} onOpen={() => go({ tab: "deployments" })} />}
 
       <nav className="mt-6 flex gap-1 overflow-x-auto scroll-fade-x border-b border-line [scrollbar-width:none]" aria-label="Service">
-        {SERVICE_TABS.filter((t) => (t !== "code" || isFunction) && (t !== "data" || service.template)).map((t) => (
+        {SERVICE_TABS.filter((t) => (t !== "code" || isFunction) && (t !== "data" || hasData)).map((t) => (
           <button
             key={t}
             onClick={() => go({ tab: t })}
@@ -903,7 +912,11 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
           ) : tab === "deployments" || tab === "code" ? (
             <Deployments service={service.id} name={service.name} env={env!} deploys={data.deploys} runner={runner} own={service.run.type === "web" && !(service.run.volume && !service.run.volume.shared)} upload={service.source.kind === "upload"} explains={service.source.kind === "repo"} />
           ) : tab === "data" ? (
-            service.template ? <DataTab service={service.id} env={envName} template={service.template} /> : <p className="text-[13px] text-muted">Only a database made from a template has a Data tab: its rows are its own app's to show.</p>
+            hasData ? (
+              <DataTab service={service.id} env={envName} template={service.template} postgres={linkedPostgres(service, env)} />
+            ) : (
+              <p className="text-[13px] text-muted">Only a database made from a template, or a service that links a roll Postgres, has a Data tab: an app&apos;s own rows are its own to show.</p>
+            )
           ) : tab === "logs" ? (
             <RuntimeLogs service={service.id} project={service.project} env={envName} retentionDays={env?.log_retention_days ?? 7} initialFilter={logQuery} initialDays={Number(logBack) || undefined} onSearch={logUrl} onGroup={() => go({ tab: "metrics" })} />
           ) : tab === "metrics" ? (

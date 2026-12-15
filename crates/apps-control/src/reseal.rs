@@ -3,7 +3,7 @@
 //! previous or next key, or a node's former key file) is opened and sealed again with the current
 //! one, so `ROLL_SECRET_KEY_PREVIOUS` can go. That's what is never written again: deployments'
 //! variable snapshots (what a rollback restores), registry and Git logins, notification and drain
-//! targets, link credentials, a template preview's passwords, saved queries' earlier versions and a converge record's source,
+//! targets, link credentials, a template preview's passwords, saved queries' earlier versions, people's query history and a converge record's source,
 //! beside the variables and tokens themselves. A saved query's links' kept results aren't resealed
 //! but dropped (they can be megabytes, and their next read runs the query again).
 //!
@@ -42,6 +42,7 @@ const COLUMNS: &[Column<()>] = &[
     Column::new("provenance_keys", &["project"], "sealed", (), |v| format!("provenance:{}", v[0])),
     Column::new("saved_queries", &["id"], "sealed", (), |v| format!("saved-query:{}/{}/{}", v[1], v[2], v[0])).more(&["service", "env"]),
     Column::new("saved_query_versions", &["id"], "sealed", (), |v| format!("saved-query-version:{}/{}/{}/{}", v[1], v[2], v[3], v[0])).more(&["service", "env", "saved"]),
+    Column::new("query_history", &["id"], "sealed", (), |v| format!("query-history:{}/{}/{}/{}", v[1], v[2], v[3], v[0])).more(&["service", "env", "person"]),
     Column::new("form_submissions", &["id"], "fields_sealed", (), |v| format!("form:{}/{}/{}/{}", v[1], v[2], v[3], v[0])).more(&["service", "env", "form"]),
     Column::new("state", &["key"], "value", (), |_| "ssh:host_key".to_string()).only("key = 'ssh_host_key'"),
     // A converge record (`template_rotate.rs`): its source, sealed for its service, environment and id.

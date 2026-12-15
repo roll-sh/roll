@@ -567,7 +567,14 @@ The spool is roll-region's, so roll-access spools its own grant-use rows the sam
     heartbeats, and the reseal's `"all"` is the home's as now.
   - **What the old key still holds.** Spool batches MACed with it. Health's `resealed` waits for
     every spool to be merged past the rotation (`spool: {drained_since: <key id>}`) before
-    `ROLL_SECRET_KEY_PREVIOUS` may go.
+    `ROLL_SECRET_KEY_PREVIOUS` may go. Built (`roll_region::drain`, docs/secrets.md "In several
+    regions"): a region is drained once its last merge under the current key took everything it
+    found within the last 5 minutes and no node still writes under another key (a run whose last
+    batch was MACed under one, merged in the last 5 minutes, and not followed by a newer run of the
+    same node). roll-access's reseal waits the same way. A region that never merges again is
+    retired by the operator (`POST /v1/secrets/regions/{region}/retire`, only after 5 minutes
+    without a whole merge), its unmerged batches reported as a gap; an idle node still on the old
+    key isn't seen, as a node without heartbeats isn't by the reseal.
 - **Data keys.** A project's rotation, re-encryption and destruction are home writes. A replica
   holds rings and values from the same transactions, so it never has a value under a key its
   ring lacks. A replica, like any database copy ("Database copies"), holds a destroyed older key

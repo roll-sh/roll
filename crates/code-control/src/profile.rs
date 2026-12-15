@@ -205,7 +205,7 @@ impl Code {
         match (caller, self.credit(caller)) {
             (Caller::Anonymous, _) => Err(Error::Unauthorized),
             (_, Some(Credit { owner_id, agent: false })) => Ok(owner_id),
-            _ => Err(Error::Forbidden("following and starring are a person's: sign in, or use your own token".into())),
+            _ => Err(Error::Coded(403, roll_auth::person_only::CODE, roll_auth::person_only::FOLLOWING.into())),
         }
     }
 

@@ -197,7 +197,7 @@ mod tests {
         );
     }
 
-    /// A row's body field that can hold a value (apps' saved `query`): the audit and an approval
+    /// A row's body field that can hold a value (apps' saved `query`, Redis' `command`): the audit and an approval
     /// leaving roll keep its length, the approval itself keeps it whole for the person deciding.
     #[test]
     fn a_rows_body_field_is_kept_only_as_its_length_outside_the_approval() {
@@ -221,6 +221,16 @@ mod tests {
             outward("POST", route, path, &mut kept);
             assert_eq!(kept[field], serde_json::json!(format!("[redacted, {} bytes]", text.len())), "{route}");
         }
+        // An array (Redis' command and its arguments) is kept as the length of its JSON, never
+        // its words.
+        let route = "/v1/redis/databases/{id}/command";
+        let row = crate::catalog::rows().iter().find(|r| r.method == "POST" && r.route == route).unwrap();
+        let sent = serde_json::json!({ "command": ["SET", "session:1", "sk_live_1"] });
+        let mut kept = body(row, sent.to_string().as_bytes());
+        assert_eq!(kept["command"], sent["command"], "whole for the approver");
+        outward("POST", route, "/v1/redis/databases/rds_1/command", &mut kept);
+        assert_eq!(kept["command"], serde_json::json!(format!("[redacted, {} bytes]", sent["command"].to_string().len())));
+        assert!(!value_hiding(&sent, row.product, row.redacts_body).to_string().contains("sk_live_1"));
         // An upstream call's arguments: their keys and each one's length, never their words.
         let mut kept = serde_json::json!({ "tool": "create_issue", "arguments": { "title": "t", "body": "rows" } });
         outward("POST", "/v1/mcp/upstreams/{id}/tools/{tool}/call", "/v1/mcp/upstreams/mcpu_1/tools/create_issue/call", &mut kept);
