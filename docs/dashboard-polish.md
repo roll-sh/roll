@@ -2581,6 +2581,14 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - The revisions picked are in the address (`?revisions=2-3`, `usePick`): a view to share, kept on
   reload; another pull request starts where its own address says.
 
+## A rebase marked; Viewed on a picked revision (#MARKS)
+
+- A revision on another base than the one before it reads "rebased" in the revisions menu and
+  "pushed, rebased" in the timeline: its diff holds what the default branch changed, said before
+  it's picked.
+- A picked revision's files can be marked Viewed, one set for every part of the diff (Since your
+  review's): a file viewed on one revision reads "changed since you viewed" on another.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2589,9 +2597,9 @@ Ranked by what a person notices first. The top item is in progress.
    since #2719 (releases' `previous` comes from the API), kept until then because the land check
    (`scripts/pr-reverts.mjs`) refuses deleting a file another pull request added in the last three
    days, #2708's.
-2. **The twenty-ninth review's rest** (#2804-#2809, against GitHub and GitLab): a rebase marked in
-   the menu itself; line links pinned to a revision (GitLab's `diff_id`), a line in a folded gap
-   opened; Viewed marks on a picked revision; a range by touch (Shift only).
+2. **The twenty-ninth review's rest** (#2804-#2809, against GitHub and GitLab): line links pinned
+   to a revision (GitLab's `diff_id`: `#diff-…:R12` names another line after the next push), a line
+   in a folded gap opened; a range by touch (Shift only).
 3. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
    - Blame's rows don't link a message's `#123` (history and the changeset's page do).
