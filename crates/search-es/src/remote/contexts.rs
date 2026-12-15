@@ -385,6 +385,7 @@ fn scroll_request(ctx: &Ctx) -> EsResult<(Option<String>, Option<String>)> {
 
 /// A link's keep-alive call for this cluster's part of a scroll: extends it, fetches nothing.
 fn keep_alive_only(ctx: &Ctx, id: &str, ka: Option<&str>) -> EsResult<Reply> {
+    crate::search::contexts::authorize_page(ctx, id)?;
     let keep = crate::search::contexts::check_keep_alive(ctx, TimeValue::parse(ka.unwrap_or("1m"), "scroll")?)?;
     match ctx.cluster.contexts.with(id, &owner_of(ctx), Some(keep), |_| ()) {
         Some(()) => Reply::ok(obj! { "_scroll_id" => id.to_string() }),
@@ -413,6 +414,12 @@ pub async fn scroll(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let mut st = e.state.lock().await;
     if e.removed.load(AtomicOrdering::Acquire) {
         return Err(crate::search::contexts::missing(&id));
+    }
+    // A scroll with a part on this cluster is authorized here as any scroll's page is
+    // (Elasticsearch: an id that names local indices); each remote authorizes its own part,
+    // by the `remote_indices` privileges its call carries.
+    if st.parts.iter().any(|p| p.remote.is_none()) {
+        crate::xpack::security::authorize_scroll_page(ctx)?;
     }
     let last = keep.is_none() && ctx.cluster.dialect == crate::cluster::Dialect::Elasticsearch;
     let ka_now = keep.unwrap_or(st.keep_alive);
@@ -539,6 +546,9 @@ pub async fn scroll(ctx: &Ctx<'_>) -> EsResult<Reply> {
 /// `DELETE /_search/scroll`: scrolls over linked clusters close each part; any other as before.
 pub async fn clear_scroll(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let ids = crate::search::contexts::clear_scroll_ids(ctx)?;
+    if ids.iter().any(|i| i == "_all") {
+        crate::xpack::security::authorize_clear_all_scrolls(ctx)?;
+    }
     let owner = owner_of(ctx);
     let (ccs, plain): (Vec<String>, Vec<String>) = ids.iter().cloned().partition(|i| is_ccs(i));
     let mut entries: Vec<Arc<Entry>> = ccs.iter().filter_map(|id| ctx.cluster.ccs_contexts.get(id, &owner).filter(|e| e.scroll.is_some()).and_then(|_| ctx.cluster.ccs_contexts.remove(id, &owner))).collect();

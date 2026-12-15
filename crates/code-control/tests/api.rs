@@ -497,10 +497,13 @@ async fn a_folder_holding_only_a_folder_folds() {
     a.repo("acme", "deep").await;
     let files = json!({ "src/main/java/A.java": { "content": "a\n" }, "src/main/java/B.java": { "content": "b\n" }, "docs/a.md": { "content": "a\n" }, "docs/more/b.md": { "content": "b\n" } });
     a.ok("POST", "/v1/code/repos/acme/deep/land", Some(json!({ "message": "m", "files": files }))).await;
-    let tree = a.ok("GET", "/v1/code/repos/acme/deep/tree/main", None).await;
+    let tree = a.ok("GET", "/v1/code/repos/acme/deep/tree/main?fold=1", None).await;
     let fold = |name: &str| tree["entries"].as_array().unwrap().iter().find(|e| e["name"] == name).unwrap()["fold"].clone();
     // `src` holds only `main`, which holds only `java`; `docs` holds a file too.
     assert_eq!((fold("src"), fold("docs")), (json!("main/java"), serde_json::Value::Null));
+    // Only when asked (the file table): the rest of the tree's readers don't pay for it.
+    let plain = a.ok("GET", "/v1/code/repos/acme/deep/tree/main", None).await;
+    assert!(plain["entries"].as_array().unwrap().iter().all(|e| e.get("fold").is_none()), "{plain}");
 }
 
 #[tokio::test]

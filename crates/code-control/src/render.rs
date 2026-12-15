@@ -190,8 +190,11 @@ pub fn gitmodules(text: &str) -> std::collections::HashMap<String, String> {
         if line.starts_with('[') {
             flush(&mut path, &mut url);
         } else if let Some((k, v)) = line.split_once('=') {
-            let v = v.trim().trim_matches('"').to_string();
-            match k.trim() {
+            // git's keys are any case; a value ends at a `#` or `;` outside its quotes.
+            let v = v.trim();
+            let v = if v.starts_with('"') { v.trim_start_matches('"').split('"').next().unwrap_or("") } else { v.split([';', '#']).next().unwrap_or("").trim() };
+            let v = v.to_string();
+            match k.trim().to_ascii_lowercase().as_str() {
                 "path" => path = Some(v),
                 "url" => url = Some(v),
                 _ => {}
@@ -207,20 +210,26 @@ pub fn gitmodules(text: &str) -> std::collections::HashMap<String, String> {
 /// path, a local file, another scheme) is a link.
 pub fn web_url(url: &str) -> Option<String> {
     let u = url.trim();
-    let (host, path) = if let Some(rest) = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://")) {
-        rest.split_once('/')?
+    let (host, path, web) = if let Some(rest) = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://")) {
+        let (h, p) = rest.split_once('/')?;
+        (h, p, true)
     } else if let Some(rest) = u.strip_prefix("ssh://") {
         let rest = rest.split_once('@').map_or(rest, |(_, r)| r);
-        rest.split_once('/')?
+        let (h, p) = rest.split_once('/')?;
+        (h, p, false)
     } else if let Some((user_host, path)) = u.split_once(':').filter(|(h, _)| h.contains('@') && !h.contains('/')) {
-        (user_host.split_once('@')?.1, path)
+        (user_host.split_once('@')?.1, path, false)
     } else {
         return None;
     };
-    let host = host.rsplit_once('@').map_or(host, |(_, h)| h).split(':').next()?;
+    // An https address keeps its port (its web page is there too); ssh's isn't the web's.
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let host = if web { host } else { host.split(':').next()? };
     let path = path.trim_matches('/').trim_end_matches(".git");
     let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-._/~".contains(c));
-    (ok(host) && ok(path) && !path.split('/').any(|p| p == "..")).then(|| format!("https://{host}/{path}"))
+    let port_ok = host.split_once(':').is_none_or(|(h, p)| ok(h) && !p.is_empty() && p.len() <= 5 && p.chars().all(|c| c.is_ascii_digit()));
+    let bare = host.split(':').next().unwrap_or("");
+    (ok(bare) && port_ok && ok(path) && !path.split('/').any(|p| p == "..")).then(|| format!("https://{host}/{path}"))
 }
 
 /// Pick the README to show from a directory's file names.
@@ -411,6 +420,9 @@ mod tests {
         assert_eq!(web_url("ssh://git@host.dev:2222/a/b").as_deref(), Some("https://host.dev/a/b"));
         assert_eq!(web_url("javascript:alert(1)"), None);
         assert_eq!(web_url("https://evil.dev/a\"onmouseover=x"), None);
+        assert_eq!(web_url("https://git.corp:8443/a/b.git").as_deref(), Some("https://git.corp:8443/a/b"), "an https port stays");
+        let m = gitmodules("[submodule \"a\"]\n\tPath = a\n\tURL = https://h.dev/a/b ; a comment\n");
+        assert_eq!(m.get("a").map(String::as_str), Some("https://h.dev/a/b"), "keys any case, a comment after");
     }
 
     #[test]

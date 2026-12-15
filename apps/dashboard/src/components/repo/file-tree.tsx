@@ -3,7 +3,7 @@ import { ChevronRight, Search, X } from "lucide-react";
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { Link } from "@/components/link";
 import { codeApi, type TreeEntry } from "@/lib/code-api";
-import { Connecting } from "../ui";
+import { Connecting } from "../loading";
 import { byKindThenName, EntryIcon } from "./entry-icon";
 import { Highlighted, loadPaths, matchPaths, type AllPaths } from "./finder";
 import { blobHref, treeHref } from "./paths";

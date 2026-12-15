@@ -5,6 +5,7 @@
  * API's host ever sees that cookie. Each returns `now` so relative times match on both sides.
  */
 
+import { newestVersionFirst } from "./versions";
 import { filterQuery, type CommitFilter } from "./commit-filter";
 import { ApiError, isNotFound, type ChangesetSummary, type CodeApi, type Owner, type OwnerProfile, type Repo, type RunFilter, type Tree } from "./code-api";
 import { topRepos } from "./owner-page";
@@ -93,7 +94,7 @@ export interface DirectoryData {
 
 /** A directory at a revision, its last change and its README; null when there's no such directory. */
 export async function readDirectory(code: CodeApi, repo: string, rev: string, path: string): Promise<DirectoryData | null> {
-  const [tree, log] = await Promise.all([orNull(code.tree(repo, rev, path)), orNull(code.log(repo, { rev, path: path || undefined, limit: 1 }))]);
+  const [tree, log] = await Promise.all([orNull(code.tree(repo, rev, path, true)), orNull(code.log(repo, { rev, path: path || undefined, limit: 1 }))]);
   if (!tree) return null;
   const entry = tree.entries.find((e) => e.kind === "file" && README.test(e.name));
   // At the root the API picks it, in GitHub's order: `.github/`'s, the root's, `docs/`'s.
@@ -216,7 +217,10 @@ export async function readBranches(code: CodeApi, rel: ReleasesApi, repo: string
   if (!refs) return { refs: null, released: [], changes, now: nowSeconds() };
   for (const c of open) if (c.branch && !changes[c.branch]) changes[c.branch] = { number: c.number, title: c.title };
   const latest = new Map<string, ChangesetSummary | null>();
-  const queue = refs.slice(0, BRANCHES_READ);
+  // The refs shown first: every branch, then the newest tags (Tags is newest version first).
+  const tag = (n: string) => n.startsWith("refs/tags/");
+  const order = [...refs.filter((r) => !tag(r.name)), ...refs.filter((r) => tag(r.name)).sort((a, b) => newestVersionFirst(a.name.slice(10), b.name.slice(10)))];
+  const queue = order.slice(0, BRANCHES_READ);
   await Promise.all(
     Array.from({ length: 8 }, async () => {
       for (let r = queue.shift(); r; r = queue.shift()) latest.set(r.name, (await orNull(code.log(repo, { rev: r.name, limit: 1 })))?.items[0] ?? null);

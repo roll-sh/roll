@@ -7,7 +7,7 @@ import { flowRecording, noteFont, notePicture, noteRecording, sessionFont, sessi
 import { MakeFlow } from "./preview-flows";
 import { errorText } from "./previews-common";
 import { HoverCard } from "../hover";
-import { Connecting } from "../ui";
+import { Connecting } from "../loading";
 
 /** The scrubber's own scale: its end is the note's moment exactly, however long the replay. */
 const SCRUB = 1000;
