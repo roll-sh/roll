@@ -27,6 +27,10 @@ pub struct ScanState {
     form: Box<dyn Fn(&Value) -> Value>,
     /// Fetched and not yet returned: (value to check, data key, the row's bytes).
     pub pending: std::collections::VecDeque<(Option<Value>, Vec<u8>, Option<bytes::Bytes>)>,
+    /// Its SIRead lock, taken at its first fetch (`exec::scan`): the index (an access method
+    /// without predicate locks of its own: index_beginscan's PredicateLockRelation) and the
+    /// entry ranges its scan reads.
+    pub lock: Option<(u32, Vec<(Vec<u8>, Vec<u8>)>)>,
 }
 
 impl ScanState {
@@ -43,6 +47,7 @@ impl ScanState {
             key: keys.first().cloned().unwrap_or(crate::sql::expr::Expr::Const(Value::Null, crate::types::DataType::Text)),
             form: Box::new(move |v| r.am.entry_value(&am, v)),
             pending: Default::default(),
+            lock: None,
         })
     }
 
