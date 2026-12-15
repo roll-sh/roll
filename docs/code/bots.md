@@ -700,7 +700,8 @@ message the person also sees.
 
 What a person decides for a bot or a goal is decided in their signed-in session, or by the
 operator's own token: approving a goal's plan, answering a bot's request (whose plan pays, a
-question, a plan), undoing a bot's action and their own plan for bots (`PUT …/bots/me`). No token
+question, a plan), undoing a bot's action, their own plan for bots (`PUT …/bots/me`), and editing
+or confirming a bot's memory (§7.8). No token
 decides them, whoever holds it: not a bot's, an agent's (`agent:<name>`), an automation's, a review
 app's, an owner's `rlc_…` or a person's own scoped or OAuth one (an agent working a goal would
 approve its own lead's plan and set its budget aside). A chat button a person pressed (docs/code/chatops.md)
@@ -1783,7 +1784,7 @@ Owner admins read it at Bot → Audit and Settings → Bots → Audit.
 | Layer | Who writes | Where | Loads when |
 | --- | --- | --- | --- |
 | Instructions | people who manage the bot; every edit a revision | `bot_instructions` | every turn (the latest revision) |
-| Memory | the bot (`remember`, for its turn's repo); admins add (owner-wide too, in their session), edit, confirm and delete | `bot_memory` | every turn: the owner-wide entries, plus the subject's repo's entries; untrusted ones fenced |
+| Memory | the bot (`remember`, for its turn's repo); admins add (owner-wide too, in their session), edit and confirm (in their session only) and delete | `bot_memory` | every turn: the owner-wide entries, plus the subject's repo's entries; untrusted ones fenced |
 | Repo rules | the repo, on its default branch | `AGENTS.md`, `CLAUDE.md`, `.roll/bots/<handle>.md` at the default branch's head | every turn in that repo |
 
 Every memory entry shows its provenance:
@@ -1821,6 +1822,19 @@ own. So:
   `admin` of a grant for a body with `repo: null`, `write` otherwise; the `memory.add` audit row
   names the grant (`by: {grant, name}`) or the owner token (`by: {token}`). An agent's token
   (`agent:<name>`) doesn't manage its owner and adds none.
+- **Only a person in their session confirms or edits a note** (decided 2026-12-15). A token that
+  could confirm would vouch for the note it just added, owner-wide, and the audit would say the
+  person confirmed it; a token that could edit would rewrite a trusted note, which stays trusted.
+  So `POST …/memory/{id}/confirm` and `PATCH …/memory/{id}` are a person's (§4.2): every token,
+  the admin's own too, gets `403 needs_session` naming the bot's Memory page
+  (`/dashboard/bots/{owner}/{handle}?settings=memory`), from rolld's gate (`session_only`) and
+  again from roll code (`Code::person_decides`). Forgetting (`DELETE`) stays any admin's, tokens
+  too: it can't poison.
+- **An agent that read outside text doesn't set a bot's instructions.** `PUT …/instructions` stays
+  a token's (bots managed as code), but the flow guard (docs/mcp.md, "Flow guard") holds it while
+  the token's `untrusted` mark is live, whatever the policy's `flow_guard_acts`: `/v1/mcp` asks a
+  person, `/v1/code/mcp` refuses (`403 flow_guard`). Its catalogue row is `flow_holds`, and roll
+  code's own MCP server holds the same routes (`mcp_flow::HELD`).
 
 Each turn records what it loaded in `bot_turns.loaded`:
 
@@ -1872,11 +1886,11 @@ its own catalogue row: today the prefix row `/v1/code/agents/{owner}/` decides b
 | `DELETE …/bots/{handle}` | admin, person | → 204. Stops its sessions, deletes its tokens, keeps its audit. | 404 | ADMIN |
 | `PUT …/bots/{handle}/avatar` | admin, person | `image/png` or `image/webp`, at most 512 KiB, square → `Bot` | 400 `bad_image`, 413 | ADMIN |
 | `GET …/bots/{handle}/instructions` | member | → `Instructions` | 404 | R |
-| `PUT …/bots/{handle}/instructions` | admin, person | `{text, base_rev}` → `Instructions` | 409 `stale_rev`, 413 | ADMIN |
+| `PUT …/bots/{handle}/instructions` | admin, person | `{text, base_rev}` → `Instructions` | 409 `stale_rev`, 413; `flow_guard` after outside text | ADMIN, `flow_holds` |
 | `GET …/bots/{handle}/memory?repo=` | member | → `MemoryEntry[]` | 404 | R |
 | `POST …/bots/{handle}/memory` | bot, admin, person | `{text, repo}` → `MemoryEntry` | 400, 413, 429 `memory_full` (500 entries) | W |
-| `PATCH …/bots/{handle}/memory/{id}` | admin, person | `{text}` → `MemoryEntry` | 404 | ADMIN |
-| `POST …/bots/{handle}/memory/{id}/confirm` | admin, person | `{owner_wide?}` → `MemoryEntry` | 400, 404 | ADMIN |
+| `PATCH …/bots/{handle}/memory/{id}` | admin, in their session | `{text}` → `MemoryEntry` | 403 `needs_session`, 404 | ADMIN, `session_only` |
+| `POST …/bots/{handle}/memory/{id}/confirm` | admin, in their session | `{owner_wide?}` → `MemoryEntry` | 400, 403 `needs_session`, 404 | ADMIN, `session_only` |
 | `DELETE …/bots/{handle}/memory/{id}` | admin, person | → 204 | 404 | ADMIN |
 | `GET …/bots/{handle}/access` | member | → `BotAccess[]` | 404 | R |
 | `PUT …/bots/{handle}/access` | admin, person | `BotAccess[]` → `BotAccess[]` | 403 `beyond_your_rights` (a person can't grant past their own access) | ADMIN |
@@ -2424,7 +2438,7 @@ each. A land or a refused turn is a result, not an error.
 | `bot_chat`, `chat_bot` | `GET`, `POST …/bots/{handle}/chat` | people's agents |
 | `message_teammate`, `teammate_replies` | `POST`, `GET …/bots/{handle}/exchanges` | bots (§5.10) |
 | `make_bot`, `change_bot`, `delete_bot` | `POST …/bots`, `PATCH`, `DELETE …/bots/{handle}` | bots within their person's rights (§4.4), admins' agents |
-| `set_bot_access`, `set_bot_instructions` | `PUT …/bots/{handle}/access`, `…/instructions` | as above (access is the person's yes) |
+| `set_bot_access`, `set_bot_instructions` | `PUT …/bots/{handle}/access`, `…/instructions` | as above (access is the person's yes; instructions are held by the flow guard after outside text) |
 | `pause_bot`, `resume_bot` | `POST …/bots/{handle}/pause`, `…/resume` | as above |
 | `list_routines`, `make_routine`, `change_routine`, `remove_routine` | `GET`, `POST …/schedules`, `PATCH`, `DELETE …/schedules/{id}` | bots for their person (§5.12), admins' agents |
 | `report` | `POST …/sessions/{id}/report` | bots (the terminal call, §7.6) |
@@ -2433,7 +2447,7 @@ The existing `create_work`, `request_review`, `comment` and `claim_work` stay as
 
 There's no tool for these routes, and each gets a line in `no-tool.txt` saying why:
 - **a person's call**: settings, `bots/me`, the emergency stops, answering a request, approving a
-  plan, undoing what a bot did;
+  plan, undoing what a bot did, editing, confirming and forgetting a memory;
 - **a credential's**: the pool's routes;
 - **an admin view**: seats, audit;
 - **binary**: the avatar upload.
@@ -2443,7 +2457,8 @@ There's no tool for these routes, and each gets a line in `no-tool.txt` saying w
 | Rows | Product | Action | Resource |
 | --- | --- | --- | --- |
 | §8.1 reads | agents | R | `owner` from the path |
-| bot create, edit, delete, avatar, instructions, memory edit/confirm/delete, access, audit, pause/resume, settings, seats | agents | ADMIN | `owner` |
+| bot create, edit, delete, avatar, instructions (`flow_holds`), memory delete, access, audit, pause/resume, settings, seats | agents | ADMIN | `owner` |
+| memory edit and confirm | agents | ADMIN, `session_only` (the bot's Memory page) | `owner` |
 | memory add (one repo's; owner-wide, `repo: null`, is ADMIN), sessions, messages, stop, report, estop on | agents | W | `owner` |
 | request answer, undo, `PUT bots/me` | agents | W, `session_only` (naming the inbox, the bot's page, the "You" tab) | `owner` |
 | the pool's reads; sign-ins, accounts (member fields) | agents | R / W | `owner` |

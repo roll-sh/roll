@@ -863,6 +863,14 @@ mod tests {
         assert_eq!((ours::WINDOW_MS, ours::REFUSED), (roll_access::flow::WINDOW_MS, roll_access::flow::REFUSED));
         assert_eq!(ours::why("u", "p", "c"), roll_access::flow::why("u", "p", "c"));
         assert_eq!(ours::why_acts("u", "c"), roll_access::flow::why_acts("u", "c"));
+        assert_eq!(ours::why_held("u", "c"), roll_access::flow::why_held("u", "c"));
+        // The routes held whatever the policy's acts: roll code's own, as the catalogue marks them.
+        let theirs: Vec<(String, String, String)> = roll_access::catalog::rows()
+            .iter()
+            .filter_map(|r| r.flow_holds.filter(|_| r.route.starts_with("/v1/code/")).map(|w| (r.method.to_string(), r.route.to_string(), w.to_string())))
+            .collect();
+        let ours: Vec<(String, String, String)> = ours::HELD.iter().map(|(m, r, w)| (m.to_string(), r.to_string(), w.to_string())).collect();
+        assert_eq!(ours, theirs);
     }
 
     /// A workflow may need roll code's tools by their fronted names: each is one roll code has.

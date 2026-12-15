@@ -14,7 +14,8 @@
 //!   the session).
 //! - Held while both are live: a request of a tool that reaches outside roll (open world, not
 //!   read-only), and a write (`write`, `deploy`) to a public repo. Held while `untrusted` is: a
-//!   request whose action is one of the policy's `flow_guard_acts` (`delete` by default).
+//!   request whose action is one of the policy's `flow_guard_acts` (`delete` by default), and a
+//!   request of a route in [`HELD`] (a bot's instructions), whatever the policy's acts.
 //!
 //! A call reads the token's marks once; a mark is written the first time and then at most once a
 //! minute. The operator's token, and no token, are never marked.
@@ -37,6 +38,22 @@ pub const DATA: &[&str] = &["read_file", "search_code", "blame", "compare", "get
 /// roll code's tools that answer a bot's transcript, anyone's text: roll-mcp's
 /// `tools::CODE_TRANSCRIPTS` by roll code's own names.
 pub const TRANSCRIPTS: &[&str] = &["bot_session", "bot_chat", "teammate_replies"];
+
+/// Routes held while `untrusted` is live whatever the policy's `flow_guard_acts`, and what each
+/// does: roll-access's catalogue rows with `flow_holds` (rolld's tests keep them equal). What an
+/// agent just read never becomes a bot's standing orders.
+pub const HELD: &[(&str, &str, &str)] = &[("PUT", "/v1/code/agents/{owner}/bots/{handle}/instructions", "changes what a bot is told on every turn")];
+
+/// What a request of a [`HELD`] route does.
+fn held_route(method: &Method, path: &str) -> Option<&'static str> {
+    let segs: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    HELD.iter()
+        .find(|(m, route, _)| {
+            let pattern: Vec<&str> = route.split('/').collect();
+            method.as_str() == *m && pattern.len() == segs.len() && pattern.iter().zip(&segs).all(|(p, s)| p.starts_with('{') && !s.is_empty() || p == s)
+        })
+        .map(|(_, _, what)| *what)
+}
 
 /// The error code of a refused call: roll-access's `flow::REFUSED`.
 pub const REFUSED: &str = "flow_guard";
@@ -72,6 +89,11 @@ pub fn why(untrusted: &str, private: &str, call: &str) -> String {
 /// Why a call at one of the policy's `flow_guard_acts` is refused: roll-access's `flow::why_acts`.
 pub fn why_acts(untrusted: &str, call: &str) -> String {
     format!("this token read outside text ({untrusted}) in the last hour, and this call {call}, one of the policy's flow_guard_acts")
+}
+
+/// Why a request of a [`HELD`] route is refused: roll-access's `flow::why_held`.
+pub fn why_held(untrusted: &str, call: &str) -> String {
+    format!("this token read outside text ({untrusted}) in the last hour, and this call {call}: words an agent just read never become a bot's standing orders")
 }
 
 /// The refusal's message.
@@ -171,6 +193,9 @@ impl<'a> Guard<'a> {
             if let Some(call) = call {
                 return Some(why(untrusted, private, &call));
             }
+        }
+        if let Some(what) = held_route(method, path) {
+            return Some(why_held(untrusted, &format!("{what} ({})", self.tool)));
         }
         if !policy.holds(action) {
             return None;

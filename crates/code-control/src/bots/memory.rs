@@ -263,11 +263,10 @@ async fn remember(
                 // A token: whoever holds it, or an agent that read outsiders' words, may be writing.
                 if repo.is_none() {
                     return Err(Error::Invalid(format!(
-                        "A note from a token is one repo's: name repo (\"owner/name\"). Its admins make it owner-wide by confirming it with owner_wide, in @{}'s Memory: {}/dashboard/bots/{}/{}?settings=memory",
+                        "A note from a token is one repo's: name repo (\"owner/name\"). Its admins make it owner-wide by confirming it with owner_wide, signed in, in @{}'s Memory: {}{}",
                         bot.handle,
                         code.config.web_url.trim_end_matches('/'),
-                        o.name,
-                        bot.handle
+                        memory_page(&o, &bot)
                     )));
                 }
                 by = match (&grant, &caller) {
@@ -302,10 +301,17 @@ async fn remember(
     Ok((StatusCode::CREATED, Json(entry(&code, &bot.id, &id)?)))
 }
 
-/// `PATCH …/bots/{handle}/memory/{id}` (`{text}` → `MemoryEntry`): its admins.
-async fn edit_memory(State(code): S, caller: Caller, Path((owner, handle, id)): Path<(String, String, String)>, Body(b): Body) -> Result<Json<Value>> {
+/// A bot's Memory settings in the dashboard, where its admins edit and confirm notes.
+fn memory_page(o: &crate::model::Owner, bot: &BotRow) -> String {
+    format!("/dashboard/bots/{}/{}?settings=memory", o.name, bot.handle)
+}
+
+/// `PATCH …/bots/{handle}/memory/{id}` (`{text}` → `MemoryEntry`): its admins, in their session
+/// (a note keeps whether it's trusted, so a token's edit would make its words the bot's own).
+async fn edit_memory(State(code): S, caller: Caller, via: Via, Path((owner, handle, id)): Path<(String, String, String)>, Body(b): Body) -> Result<Json<Value>> {
     let o = admin_owner(&code, &caller, &owner)?;
     let bot = bot_or_404(&code, &o, &handle)?;
+    code.person_decides(&caller, via, "Editing what a bot remembered", &memory_page(&o, &bot))?;
     let text = memory_text(&b)?;
     let actor = code.bot_actor(&caller);
     let n = code.db.sql().write(|c| {
@@ -322,11 +328,13 @@ async fn edit_memory(State(code): S, caller: Caller, Path((owner, handle, id)): 
 }
 
 /// `POST …/bots/{handle}/memory/{id}/confirm` (`{owner_wide?}` → `MemoryEntry`): its admins vouch
-/// for a note: it loads as the bot's own, no longer fenced, and with `owner_wide` in every repo
-/// (still never a private one in a public repo).
-async fn confirm(State(code): S, caller: Caller, Path((owner, handle, id)): Path<(String, String, String)>, Body(b): Body) -> Result<Json<Value>> {
+/// for a note in their session: it loads as the bot's own, no longer fenced, and with `owner_wide`
+/// in every repo (still never a private one in a public repo). Never a token's: an agent's would
+/// vouch for what it just read.
+async fn confirm(State(code): S, caller: Caller, via: Via, Path((owner, handle, id)): Path<(String, String, String)>, Body(b): Body) -> Result<Json<Value>> {
     let o = admin_owner(&code, &caller, &owner)?;
     let bot = bot_or_404(&code, &o, &handle)?;
+    code.person_decides(&caller, via, "Confirming what a bot remembered", &memory_page(&o, &bot))?;
     let owner_wide = match b.get("owner_wide") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(w)) => *w,
