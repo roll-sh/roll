@@ -415,6 +415,35 @@ impl Expr {
         }
     }
 
+    /// Whether this is of type bpchar (`ty`'s, without making the type): its values compare
+    /// without their trailing spaces (bpcharcmp), not by their bytes.
+    pub fn is_bpchar(&self) -> bool {
+        match self {
+            Expr::Const(_, t)
+            | Expr::Col(_, t)
+            | Expr::Outer(_, _, t)
+            | Expr::Param(_, t)
+            | Expr::Call(_, _, t)
+            | Expr::Cast(_, _, t, _)
+            | Expr::Case { ty: t, .. }
+            | Expr::CaseTest(t)
+            | Expr::Coalesce(_, t)
+            | Expr::MinMax(_, _, t, _)
+            | Expr::NullIf(_, _, _, t)
+            | Expr::Subscript(_, _, t)
+            | Expr::Field(_, _, t)
+            | Expr::Agg(_, t)
+            | Expr::Window(_, t)
+            | Expr::Srf(_, t)
+            | Expr::Assign { ty: t, .. }
+            | Expr::Default(t)
+            | Expr::Relabel(_, t) => matches!(t, DataType::Bpchar(_)),
+            Expr::Subquery(s) => matches!(s.ty, DataType::Bpchar(_)),
+            Expr::CoerceToDomain(e, _) | Expr::SqlSyntax(e) | Expr::Collate(e, ..) => e.is_bpchar(),
+            _ => false,
+        }
+    }
+
     pub fn null(ty: DataType) -> Expr {
         Expr::Const(Value::Null, ty)
     }

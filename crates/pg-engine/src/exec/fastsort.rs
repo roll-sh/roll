@@ -37,6 +37,20 @@ fn class(v: &Value) -> Option<Class> {
     })
 }
 
+/// `encode` of a bpchar key's value: a text without its trailing spaces (bpcharcmp).
+fn encode_bpchar(v: &Value, desc: bool, nulls_first: bool, out: &mut Vec<u8>) {
+    let Value::Text(s) = v else { return encode(v, desc, nulls_first, out) };
+    out.push(1);
+    let start = out.len();
+    out.extend_from_slice(crate::types::text::bpchar_trim(s).as_bytes());
+    out.push(0);
+    if desc {
+        for b in &mut out[start..] {
+            *b = !*b;
+        }
+    }
+}
+
 /// Append `v`'s order-preserving bytes (ascending; inverted for DESC; NULLs placed as
 /// `compare_values` places them whatever the direction).
 fn encode(v: &Value, desc: bool, nulls_first: bool, out: &mut Vec<u8>) {
@@ -337,6 +351,35 @@ pub fn order_with<'a>(
     same: impl Fn(usize, usize) -> bool,
     bound: Option<usize>,
 ) -> Option<Vec<usize>> {
+    // (A bpchar key's values encoded without trailing spaces: a copy of its own, the usual one
+    // as it was.)
+    if keys.iter().any(|k| k.expr.is_bpchar()) {
+        return order_bpchar(n, keys, key, same, bound);
+    }
+    order_as::<false>(n, keys, key, same, bound)
+}
+
+/// `order_with` where a key is of type bpchar (a char(n)'s sort is no rare one: not cold).
+#[inline(never)]
+fn order_bpchar<'a>(
+    n: usize,
+    keys: &[SortKey],
+    key: impl Fn(usize, usize) -> &'a Value,
+    same: impl Fn(usize, usize) -> bool,
+    bound: Option<usize>,
+) -> Option<Vec<usize>> {
+    order_as::<true>(n, keys, key, same, bound)
+}
+
+/// `order_with`; `BPCHAR`: some key is of type bpchar (`encode_bpchar` for its values).
+#[inline(always)]
+fn order_as<'a, const BPCHAR: bool>(
+    n: usize,
+    keys: &[SortKey],
+    key: impl Fn(usize, usize) -> &'a Value,
+    same: impl Fn(usize, usize) -> bool,
+    bound: Option<usize>,
+) -> Option<Vec<usize>> {
     if n < 2 || n > u32::MAX as usize || keys.is_empty() || keys.iter().any(|k| k.using.is_some()) {
         return None;
     }
@@ -390,7 +433,11 @@ pub fn order_with<'a>(
     let mut ends: Vec<usize> = Vec::with_capacity(n);
     for i in 0..n {
         for (k, sk) in keys.iter().enumerate() {
-            encode(key(i, k), sk.desc, sk.nulls_first, &mut buf);
+            if BPCHAR && sk.expr.is_bpchar() {
+                encode_bpchar(key(i, k), sk.desc, sk.nulls_first, &mut buf);
+            } else {
+                encode(key(i, k), sk.desc, sk.nulls_first, &mut buf);
+            }
         }
         ends.push(buf.len());
     }

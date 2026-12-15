@@ -1,7 +1,10 @@
 -- A table past the model's size (over 400,000 row versions) read by aggregations that see
 -- their rows' order, before and after UPDATEs put rows out of key order: a hashed grouping's
 -- groups in the order its table gives them, float sums in the order the rows are added.
-CREATE TABLE a362_ou (id int, k int, n int, f float8);
+-- (Autovacuum off: a vacuum between two of these statements frees room the next one's rows
+-- take, and PostgreSQL's own sums differ then. A VACUUM put before the INSERT below changes
+-- the sum after it, and one recording of this file had another last sum than every other.)
+CREATE TABLE a362_ou (id int, k int, n int, f float8) WITH (autovacuum_enabled = off);
 INSERT INTO a362_ou SELECT i, CASE WHEN i <= 9000 THEN i * 7 % 9000 ELSE i % 9000 END, i % 1000,
   CASE WHEN i % 3 = 0 THEN 0.1 * i ELSE 1e-3 / i END FROM generate_series(1, 420000) i;
 ANALYZE a362_ou;
