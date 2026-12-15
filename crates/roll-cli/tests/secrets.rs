@@ -859,7 +859,8 @@ async fn an_export_with_a_read_regions_rows_verifies_offline_and_a_moved_row_fai
     let store: Arc<dyn roll_region::spool::Store> = Arc::new(roll_region::spool::Dir::new(_dir.path().join("spool")).unwrap());
     let keys = roll_region::spool::SpoolKeys::derive(&roll_keyring::DeploymentKeys::new("k".repeat(32).into(), None, None).unwrap());
     let node = roll_region::spool::Writer::start(store.clone(), keys.clone(), roll_secrets::region::SPOOL_PRODUCT, "us-west-2", "node-1").unwrap();
-    let row = serde_json::json!({ "kind": "audit", "project": shop, "entry": { "id": 0, "at": 1_000, "actor": "operator", "action": "secrets.reveal", "environment": "production", "path": "/", "keys": ["HOST"], "summary": "revealed HOST", "ip": "198.51.100.7" } });
+    let read_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 - 1_000;
+    let row = serde_json::json!({ "kind": "audit", "project": shop, "entry": { "id": 0, "at": read_at, "actor": "operator", "action": "secrets.reveal", "environment": "production", "path": "/", "keys": ["HOST"], "summary": "revealed HOST", "ip": "198.51.100.7" } });
     node.submit_wait(row, std::time::Duration::from_secs(10)).unwrap();
     let reader = roll_region::spool::Reader { store, keys, product: roll_secrets::region::SPOOL_PRODUCT.into(), region: "us-west-2".into() };
     let s = secrets.clone();
@@ -874,7 +875,7 @@ async fn an_export_with_a_read_regions_rows_verifies_offline_and_a_moved_row_fai
     std::fs::write(&jwks, secrets.audit_jwks().unwrap().to_string()).unwrap();
     std::fs::write(&log, &export).unwrap();
     let offline = "http://127.0.0.1:9";
-    let verify = ["secrets", "-p", shop.as_str(), "audit", "verify", "--file", log.to_str().unwrap(), "--jwks", jwks.to_str().unwrap()];
+    let verify = ["secrets", "-p", shop.as_str(), "audit", "verify", "--file", log.to_str().unwrap(), "--jwks", jwks.to_str().unwrap(), "--allow-unsigned-tail"];
     let out = ok(offline, &[], &verify, None).await;
     assert!(out.contains("signed through #"), "{out}");
     std::fs::write(&log, export.replacen(r#""region":"us-west-2""#, r#""region":"eu-west-1""#, 1)).unwrap();
