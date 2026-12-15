@@ -16,15 +16,14 @@
 use crate::Result;
 use crate::types::Value;
 
-/// An ordered scan of an index of a native method, as a scan node runs it.
+/// An ordered scan of an index of a native method, as a scan node runs it. It begins at its
+/// first fetch (`exec::scan`'s `next_stored`), as PostgreSQL's IndexNext begins one: made
+/// `pending`, it is opened by `begin`.
 pub struct ScanState {
-    scan: Box<dyn AmScan>,
-    updated: std::sync::Arc<parking_lot::RwLock<std::collections::HashSet<Vec<u8>>>>,
-    seen: std::collections::HashSet<Vec<u8>>,
-    /// The index's first key over the table's row.
-    key: crate::sql::expr::Expr,
-    /// The value an entry holds for a key value (`IndexAm::entry_value`).
-    form: Box<dyn Fn(&Value) -> Value>,
+    /// What `begin` opens it from; None once begun.
+    pending_open: Option<Pending>,
+    /// The scan, once begun.
+    open: Option<Opened>,
     /// Fetched and not yet returned: (value to check, data key, the row's bytes).
     pub pending: std::collections::VecDeque<(Option<Value>, Vec<u8>, Option<bytes::Bytes>)>,
     /// Its SIRead lock, taken at its first fetch (`exec::scan`): the index (an access method
@@ -35,30 +34,88 @@ pub struct ScanState {
     pub lock_rows: bool,
 }
 
+/// A scan not yet begun: its method, index and keys, and its ORDER BY arguments, evaluated as
+/// it begins (ExecIndexScan's ExecReScan of its run-time keys, before IndexNext).
+pub struct Pending {
+    r: &'static AmRoutine,
+    ix: crate::catalog::Index,
+    keys: Vec<crate::sql::expr::Expr>,
+    /// Each ORDER BY item's argument (None: no argument to order by, a NULL).
+    orderbys: Vec<Option<crate::sql::expr::Expr>>,
+    /// EXPLAIN ANALYZE's index searches, counted as it begins.
+    pub searches: usize,
+}
+
+impl Pending {
+    /// Its ORDER BY arguments' values: an error evaluating one is the scan's at its first fetch.
+    pub fn orderbys(&self, ctx: &crate::exec::ExecCtx) -> Result<Vec<Value>> {
+        self.orderbys
+            .iter()
+            .map(|e| match e {
+                Some(e) => crate::sql::expr::eval(e, &[], ctx),
+                None => Ok(Value::Null),
+            })
+            .collect()
+    }
+}
+
+/// A begun scan.
+struct Opened {
+    scan: Box<dyn AmScan>,
+    updated: std::sync::Arc<parking_lot::RwLock<std::collections::HashSet<Vec<u8>>>>,
+    seen: std::collections::HashSet<Vec<u8>>,
+    /// The index's first key over the table's row.
+    key: crate::sql::expr::Expr,
+    /// The value an entry holds for a key value (`IndexAm::entry_value`).
+    form: Box<dyn Fn(&Value) -> Value>,
+}
+
 impl ScanState {
-    /// A scan of index `ix` of table `t` (keys bound as `keys`) ordered by the distances to
-    /// `orderbys`.
-    pub fn open(r: &'static AmRoutine, t: &crate::catalog::Table, ix: &crate::catalog::Index, keys: &[crate::sql::expr::Expr], orderbys: &[Value], ctx: &crate::exec::ExecCtx) -> Result<ScanState> {
+    /// A scan of index `ix` (keys bound as `keys`) ordered by the distances to `orderbys`'
+    /// values, begun at its first fetch. The method's library is loaded now: PostgreSQL calls
+    /// the handler as the planner opens the index, so its notices come before the scan's.
+    pub fn pending(r: &'static AmRoutine, ix: &crate::catalog::Index, keys: &[crate::sql::expr::Expr], orderbys: Vec<Option<crate::sql::expr::Expr>>, searches: usize, ctx: &crate::exec::ExecCtx) -> ScanState {
         r.load(ctx);
-        let am = AmIndex::of(&ctx.catalog(), t, ix, keys, ctx);
-        let updated = am.store.updated()?;
-        Ok(ScanState {
-            scan: r.am.scan(&am, orderbys, ctx)?,
-            updated,
-            seen: Default::default(),
-            key: keys.first().cloned().unwrap_or(crate::sql::expr::Expr::Const(Value::Null, crate::types::DataType::Text)),
-            form: Box::new(move |v| r.am.entry_value(&am, v)),
+        ScanState {
+            pending_open: Some(Pending { r, ix: ix.clone(), keys: keys.to_vec(), orderbys, searches }),
+            open: None,
             pending: Default::default(),
             lock: None,
             lock_rows: false,
-        })
+        }
+    }
+
+    /// What it begins from, taken: Some only before its first fetch.
+    pub fn take_pending(&mut self) -> Option<Pending> {
+        self.pending_open.take()
+    }
+
+    /// index_beginscan + amrescan of table `t`'s index, ordered by `orderbys` (`Pending::orderbys`).
+    pub fn begin(&mut self, p: Pending, t: &crate::catalog::Table, orderbys: &[Value], ctx: &crate::exec::ExecCtx) -> Result<()> {
+        let r = p.r;
+        let am = AmIndex::of(&ctx.catalog(), t, &p.ix, &p.keys, ctx);
+        let updated = am.store.updated()?;
+        let scan = r.am.scan(&am, orderbys, ctx)?;
+        self.open = Some(Opened {
+            scan,
+            updated,
+            seen: Default::default(),
+            key: p.keys.first().cloned().unwrap_or(crate::sql::expr::Expr::Const(Value::Null, crate::types::DataType::Text)),
+            form: Box::new(move |v| r.am.entry_value(&am, v)),
+        });
+        Ok(())
+    }
+
+    fn opened(&mut self) -> Result<&mut Opened> {
+        self.open.as_mut().ok_or_else(|| crate::error::internal("an index scan read before it began"))
     }
 
     /// The next entry: its data key, and the value to check the row against when the row
     /// was updated.
     pub fn next(&mut self, ctx: &crate::exec::ExecCtx) -> Result<Option<(Vec<u8>, Option<Value>)>> {
-        let updated = self.updated.clone();
-        self.scan.next(ctx, &|k| updated.read().contains(k))
+        let o = self.opened()?;
+        let updated = o.updated.clone();
+        o.scan.next(ctx, &|k| updated.read().contains(k))
     }
 
     /// Whether a fetched row (its columns) goes out: an updated row's only for the entry with
@@ -67,7 +124,8 @@ impl ScanState {
         let Some(v) = check else {
             return Ok(true);
         };
-        let cur = (self.form)(&crate::sql::expr::eval(&self.key, row, ctx)?);
+        let o = self.opened()?;
+        let cur = (o.form)(&crate::sql::expr::eval(&o.key, row, ctx)?);
         let image = |v: &Value| {
             let mut out = Vec::new();
             crate::storage::row::encode_value(&mut out, v);
@@ -76,7 +134,7 @@ impl ScanState {
         if image(&cur) != image(v) {
             return Ok(false);
         }
-        Ok(self.seen.insert(dkey.to_vec()))
+        Ok(o.seen.insert(dkey.to_vec()))
     }
 }
 
