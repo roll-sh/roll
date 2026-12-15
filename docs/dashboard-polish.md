@@ -2334,7 +2334,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - An edit's "Preview changes" shows its diff against the file as read, in the diff view
   (`toPatch` in `lib/diff.ts` makes `diffLines`' rows a patch with three lines of context).
 
-## The twenty-fifth review's fixes (#R25)
+## The twenty-fifth review's fixes (#2766)
 
 - Shift+Tab with the caret in a line's indent selected the whole file (the selection's end went
   before its start), so the next key replaced it: the caret stays a caret on its line. A tab unit
