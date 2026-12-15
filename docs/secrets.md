@@ -9684,7 +9684,8 @@ rolld's gate resolves the session on every request and carries until when it's f
   databases, clouds' and vendors' registrations, ACME and EST bindings, audit sinks) isn't asked. roll-access asks roll
   secrets before a session changes a token's rules, lifetime or `ask_otherwise`, consents to a
   connection (a device's too) or approves an OAuth step-up whose rules could reveal there
-  (`Access::step_up_for`, answering 403 `reauth_required` as making a token does: making one from a
+  (`Access::step_up_for`, which asks it of any rules that reveal or administer anything too,
+  docs/permissions.md "Step-up"; answering 403 `reauth_required` as making a token does: making one from a
   session asks for a recent sign-in whatever its rules).
 - **Who it asks:** a person's session, theirs or an admin account's (which acts as the operator).
   Never anything without a session: the operator's token, a roll-access token (`rlt_…`, a project's

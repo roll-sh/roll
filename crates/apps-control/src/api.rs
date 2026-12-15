@@ -782,6 +782,7 @@ async fn put_link(State(apps): S, Path((id, kind, r)): Path<(String, String, Str
 /// with it; the old one revoked once nothing that linked it before runs (`template_rotate.rs`).
 /// 202 while a redeploy is still going.
 async fn rotate_template(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
+    need_fresh_on(&ext, &env, "rotating production's database password")?;
     let rot = apps.rotate_template(&id, &env, asker(&ext), actor(&ext)).await?;
     Ok((if rot.live { StatusCode::OK } else { StatusCode::ACCEPTED }, Json(rot)).into_response())
 }
@@ -881,6 +882,9 @@ async fn save_query(State(apps): S, Path((id, env)): Path<(String, String)>, ext
 /// text changes (never the text; the version it is now), else `template.query_renamed`.
 async fn change_saved_query(State(apps): S, Path((id, env, q)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
     let v = body(&b)?;
+    if v.get("query").is_some() {
+        need_fresh_if_linked(&apps, &ext, &id, &env, &q).await?;
+    }
     let what = if v.get("query").is_some() { "template.query_changed" } else { "template.query_renamed" };
     let entry = Audit::service(what, &id, &env, actor(&ext), json!({ "saved": q }));
     ok(apps.audit_deferred(entry, apps.change_saved_query(&id, &env, &q, v, actor(&ext)), |r| r.as_ref().ok().map(|s| vec![("version", json!(s.version))])).await?)
@@ -900,6 +904,7 @@ async fn query_version(State(apps): S, Path((id, env, q, v)): Path<(String, Stri
 /// had kept as a version), audited as `template.query_restored` with the version restored and the
 /// version it is now.
 async fn restore_query_version(State(apps): S, Path((id, env, q, v)): Path<(String, String, String, String)>, ext: Extensions) -> R {
+    need_fresh_if_linked(&apps, &ext, &id, &env, &q).await?;
     let entry = Audit::service("template.query_restored", &id, &env, actor(&ext), json!({ "saved": q, "from": v }));
     ok(apps.audit_deferred(entry, apps.restore_query_version(&id, &env, &q, &v, actor(&ext)), |r| r.as_ref().ok().map(|s| vec![("version", json!(s.version))])).await?)
 }
@@ -907,6 +912,12 @@ async fn restore_query_version(State(apps): S, Path((id, env, q, v)): Path<(Stri
 async fn delete_saved_query(State(apps): S, Path((id, env, q)): Path<(String, String, String)>, ext: Extensions) -> R {
     apps.audit_change(Audit::service("template.query_deleted", &id, &env, actor(&ext), json!({ "saved": q })), apps.delete_saved_query(&id, &env, &q)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// A linked query's text changes what its links hand out: as making a link, a step-up (and, at
+/// rolld's gate, `admin`; review 28, finding 3).
+async fn need_fresh_if_linked(apps: &Arc<Apps>, ext: &Extensions, id: &str, env: &str, q: &str) -> Result<(), Error> {
+    if apps.query_links(id, env, q).await?.is_empty() { Ok(()) } else { need_fresh(ext, "changing the text of a saved query its links hand out") }
 }
 
 async fn query_links(State(apps): S, Path((id, env, q)): Path<(String, String, String)>) -> R {
@@ -932,6 +943,8 @@ async fn delete_query_link(State(apps): S, Path((id, env, q, link)): Path<(Strin
 /// A new credential for the link, its environments redeployed with it, the old one revoked once
 /// nothing runs with it (`rotate.rs`). 202 while a redeploy is still going.
 async fn rotate_link(State(apps): S, Path((id, kind, r)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
+    // A link is the service's, production's too.
+    need_fresh(&ext, "rotating a link's credential")?;
     // Audited by the rotation itself, once the swap commits.
     // Keys roll secrets issued in the service's folder rotate there as the caller.
     let rot = apps.rotate_link(&id, &kind, &r, if b.is_empty() { json!({}) } else { body(&b)? }, asker(&ext), actor(&ext)).await?;
@@ -1266,6 +1279,7 @@ async fn push_states(State(apps): S, Path((id, env)): Path<(String, String)>) ->
 
 /// A new `ROLL_CONFIG_URL` token; the old one reads until a deploy made after it is live.
 async fn rotate_config(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
+    need_fresh_on(&ext, &env, "rotating production's runtime config address")?;
     apps.environment(&id, &env).await?;
     // One at a time: a second would drop the address running instances still read with.
     let (sid, e) = (id.clone(), env.clone());
@@ -1327,6 +1341,9 @@ async fn put_env(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
         Ok(e) => serde_json::to_value(e).unwrap_or_default(),
         Err(_) => Value::Null,
     };
+    if let Some(what) = lowered_gate(&put, &before) {
+        need_fresh_on(&ext, &env, what)?;
+    }
     // Its entry is kept with the change's first write and says what changed once it's done (its
     // writes are many), failed part way or not.
     let changed = put.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
@@ -1346,6 +1363,7 @@ async fn put_env(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
 }
 
 async fn delete_env(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
+    need_fresh_on(&ext, &env, "deleting production")?;
     apps.delete_environment(&id, &env, Some(Audit::service("environment.removed", &id, &env, actor(&ext), json!({})))).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -1425,10 +1443,14 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
 
 /// A push login for the service's image in roll's registry (`roll deploy --local-image`).
 async fn registry_login(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
-    if env == "production" {
-        need_fresh(&ext, "getting production's registry login")?;
-    }
-    Ok(Json(apps.registry_login(&id, &env, actor(&ext)).await?).into_response())
+    need_fresh_on(&ext, &env, "getting production's registry login")?;
+    // Who pushed it, as the registry shows it: a token by its id (its name is anyone's to
+    // choose), and the person it acts for (review 28).
+    let pusher = match token(&ext) {
+        Some(g) => Some(g.user.as_deref().map_or_else(|| format!("token:{}", g.id), |u| format!("token:{} for {u}", g.id))),
+        None => actor(&ext),
+    };
+    Ok(Json(apps.registry_login(&id, &env, pusher).await?).into_response())
 }
 
 /// A deploy's answer, with what moving the environment's variables into roll secrets did on the
@@ -1451,6 +1473,7 @@ async fn move_variables(State(apps): S, Path((id, env)): Path<(String, String)>,
 /// `GET …/deploys/{dep}/image`: its image as a tar for `docker load`. Layers can hold what the
 /// build had (a value baked in): roll secrets' reveal rule, as reading an instance's files.
 async fn deploy_image(State(apps): S, Path((id, env, dep)): Path<(String, String, String)>, ext: Extensions) -> R {
+    need_fresh_on(&ext, &env, "exporting production's image")?;
     apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
     let (image, tar) = apps.export_deployment_image(&id, &env, &dep).await?;
     apps.audit("image.exported", &id, &env, actor(&ext), json!({ "deployment": dep, "image": image })).await;
@@ -1880,19 +1903,56 @@ fn token(ext: &Extensions) -> Option<&roll_auth::Grant> {
 /// Step-up, roll secrets' rule (docs/secrets.md, "Step-up"; docs/apps/README.md, "Who can do
 /// what"): a signed-in person's session must have signed in or confirmed it's them in the last
 /// two hours (sudo mode, `roll_auth::SignedIn::fresh_until`, resolved by rolld's gate on every
-/// request) to reveal production's variables, get production's registry login, make a saved
-/// query's link, or delete or transfer a service. Otherwise 403 `step_up_required`, the body
+/// request) for what reads production's values or opens a way into it, lowers its gates or deletes
+/// it ([`need_fresh_on`]), and to make a saved query's link, change a linked query's text, rotate
+/// a link's credential, or delete or transfer a service. Otherwise 403 `step_up_required`, the body
 /// roll secrets answers, so the dashboard's "Confirm it's you" asks and runs the call again.
 /// Anything that isn't a session passes: the operator, an open daemon, a token (`rlt_…`,
-/// `rlo_…`, whose `SignedIn` the gate adds beside a grant), an agent.
+/// `rlo_…`, whose `SignedIn` the gate adds beside a grant), an agent, a person acted for without a
+/// session (an SSH key's login, a chat button).
 fn need_fresh(ext: &Extensions, what: &str) -> Result<(), Error> {
-    let session = ext.get::<roll_auth::SignedIn>().filter(|_| token(ext).is_none());
+    // A person roll acts for without a browser session (`ActAsPerson`: their SSH key, added only
+    // from a fresh session as a token is, or a chat button) has no sign-in to be stale.
+    let session = ext.get::<roll_auth::SignedIn>().filter(|u| token(ext).is_none() && !u.session.is_empty());
     match session {
         Some(u) if !u.fresh_at(code_sql::now_ms()) => Err(Error::StepUpRequired(format!(
             "confirm it's you first: {what} needs you to have signed in or confirmed it's you in the last two hours (the dashboard asks; GET /v1/accounts/me/reauth says how), then try again"
         ))),
         _ => Ok(()),
     }
+}
+
+/// [`need_fresh`] where `env` is production: whatever reads its values or opens a way into it (a
+/// shell, an exec, its files, a tunnel, a sandbox, a job's output, its image, its registry login,
+/// a restore of its backup), mints a credential for it (a deploy hook, a rotation), deletes it or
+/// lowers one of its gates ([`lowered_gate`]). Streams ask before the upgrade.
+fn need_fresh_on(ext: &Extensions, env: &str, what: &str) -> Result<(), Error> {
+    if env == roll_auth::scope::PRODUCTION { need_fresh(ext, what) } else { Ok(()) }
+}
+
+/// Which of an environment's gates a `PUT` lowers, from what it was (`before`, the environment as
+/// answered): fewer approvals, a freeze lifted or changed, its visitors' access changed at all (a
+/// new token, password, sign-in or bypass secret is a new way in; `null` none), deploys no longer
+/// waiting for CI, or egress opened. A stale session does none of these on production.
+fn lowered_gate(put: &Value, before: &Value) -> Option<&'static str> {
+    let n = |v: Option<&Value>| v.and_then(Value::as_u64).unwrap_or(0);
+    if put.get("approvals").is_some_and(|a| n(Some(a)) < n(before.get("approvals"))) {
+        return Some("lowering production's approvals");
+    }
+    if put.get("freeze").is_some() && before.get("freeze").is_some_and(|f| !f.is_null()) {
+        return Some("changing production's deploy freeze");
+    }
+    if put.get("access").is_some() {
+        return Some("changing who gets into production");
+    }
+    if put.get("wait_for_ci") == Some(&Value::Bool(false)) && before.get("wait_for_ci") == Some(&Value::Bool(true)) {
+        return Some("letting production deploy without waiting for CI");
+    }
+    let closed = |v: Option<&Value>| v.and_then(|e| e.get("mode")).and_then(Value::as_str) == Some("roll");
+    if put.get("egress").is_some() && closed(before.get("egress")) && !closed(put.get("egress")) {
+        return Some("opening production's egress");
+    }
+    None
 }
 
 /// The person who opens a stream (a shell, an exec, a tunnel): a signed-in user, or the person
@@ -1984,12 +2044,15 @@ async fn restore_volume(State(apps): S, Path((id, env, bid)): Path<(String, Stri
         Some(Value::String(f)) => Some(f.clone()),
         Some(_) => return Err(Error::BadRequest("from is another environment's name".into())),
     };
+    // Production's data, wherever it goes (another environment, or back over production's own).
+    need_fresh_on(&ext, from.as_deref().unwrap_or(&env), "restoring production's backup")?;
     let b = apps.restore_volume(&id, &env, &bid, from.as_deref()).await?;
     apps.audit("volume.restored", &id, &env, actor(&ext), json!({ "backup": b.id, "from": from })).await;
     ok(b)
 }
 
 async fn put_hook(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
+    need_fresh_on(&ext, &env, "making production's deploy hook")?;
     let v = apps.audit_change(Audit::service("hook.created", &id, &env, actor(&ext), json!({})), apps.put_hook(&id, &env)).await?;
     Ok((StatusCode::CREATED, Json(v)).into_response())
 }
@@ -2307,9 +2370,7 @@ async fn variables(State(apps): S, Path((id, env)): Path<(String, String)>) -> R
 }
 
 async fn reveal(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions) -> R {
-    if env == "production" {
-        need_fresh(&ext, "revealing production's variables")?;
-    }
+    need_fresh_on(&ext, &env, "revealing production's variables")?;
     let who = asker(&ext);
     let v = apps.variables(&id, &env, Some(who)).await?;
     apps.audit("variables.revealed", &id, &env, actor(&ext), json!({})).await;
@@ -2570,6 +2631,8 @@ struct ShellQuery {
 
 /// `GET …/shell` (a WebSocket): a shell in a running instance; see `crate::shell`.
 async fn shell(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<ShellQuery>, ext: Extensions, ws: axum::extract::ws::WebSocketUpgrade) -> R {
+    // Before the upgrade, as every stream into production is.
+    need_fresh_on(&ext, &env, "a shell into production")?;
     let gone = apps.open_stream(&id).await?;
     // A shell reads every variable: roll secrets' reveal rule, as for their values.
     let asked = crate::cut_off::asked_at();
@@ -2628,6 +2691,7 @@ struct ExecQuery {
 /// `audit.exec.opened` when it starts and `audit.exec.session` once it ends (never its command,
 /// which can hold a credential).
 async fn exec(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<ExecQuery>, ext: Extensions, ws: axum::extract::ws::WebSocketUpgrade) -> R {
+    need_fresh_on(&ext, &env, "running a command in production")?;
     let asked = crate::cut_off::asked_at();
     let gone = apps.open_stream(&id).await?;
     apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
@@ -2661,6 +2725,7 @@ struct FilesQuery {
 /// `GET …/files?path=`: what's at a path in an instance, as a tar. Files can hold anything the
 /// app has (its secrets too): roll secrets' reveal rule, as a shell's.
 async fn read_files(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<FilesQuery>, ext: Extensions) -> R {
+    need_fresh_on(&ext, &env, "reading production's files")?;
     apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
     let (name, tar) = apps.read_files(&id, &env, q.instance.as_deref().filter(|s| !s.is_empty()), &q.path).await?;
     apps.audit("files.read", &id, &env, actor(&ext), json!({ "instance": name, "path": q.path })).await;
@@ -2670,6 +2735,7 @@ async fn read_files(State(apps): S, Path((id, env)): Path<(String, String)>, Que
 
 /// `PUT …/files?path=` (a tar): its files written under the path in an instance.
 async fn write_files(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<FilesQuery>, ext: Extensions, b: Bytes) -> R {
+    need_fresh_on(&ext, &env, "writing production's files")?;
     apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
     let name = apps.write_files(&id, &env, q.instance.as_deref().filter(|s| !s.is_empty()), &q.path, b).await?;
     apps.audit("files.written", &id, &env, actor(&ext), json!({ "instance": name, "path": q.path })).await;
@@ -2684,6 +2750,7 @@ struct TunnelQuery {
 }
 
 async fn tunnel(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q): Query<TunnelQuery>, ext: Extensions, ws: axum::extract::ws::WebSocketUpgrade) -> R {
+    need_fresh_on(&ext, &env, "a tunnel into production")?;
     if q.port == Some(0) {
         return Err(Error::BadRequest("port is 1–65535".into()));
     }
@@ -2718,6 +2785,7 @@ struct OpenSession {
 
 /// `POST …/shell/sessions`: a shell over HTTP (the dashboard's terminal); see `crate::shell`.
 async fn open_session(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
+    need_fresh_on(&ext, &env, "a shell into production")?;
     let asked = crate::cut_off::asked_at();
     // Closed with the service's other streams when it goes to another owner (`end_streams_of`).
     apps.open_stream(&id).await?;
@@ -2802,6 +2870,7 @@ async fn cancel_job(State(apps): S, Path((id, env, job)): Path<(String, String, 
 
 /// A job's output; `follow` streams it until the job ends.
 async fn job_logs(State(apps): S, Path((id, env, job)): Path<(String, String, String)>, Query(q): Query<LogQuery>, ext: Extensions) -> R {
+    need_fresh_on(&ext, &env, "reading a production job's output")?;
     let j = apps.job(&id, &env, &job).await?;
     let who = asker(&ext);
     apps.check_secret_reveal(&id, &env, who).await?;
@@ -2937,6 +3006,7 @@ async fn sandboxes(State(apps): S, Path((id, env)): Path<(String, String)>) -> R
 }
 
 async fn create_sandbox(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
+    need_fresh_on(&ext, &env, "a sandbox of production")?;
     apps.environment(&id, &env).await?;
     let sb = apps.create_sandbox(&id, &env, body(&b)?).await?;
     apps.audit("sandbox.created", &id, &env, actor(&ext), json!({ "sandbox": sb.id, "image": sb.image, "variables": sb.variables, "network": sb.network })).await;
@@ -2955,6 +3025,7 @@ async fn delete_sandbox(State(apps): S, Path((id, env, sbx)): Path<(String, Stri
 
 /// A command's run (its text isn't audited: it can hold a secret).
 async fn sandbox_exec(State(apps): S, Path((id, env, sbx)): Path<(String, String, String)>, ext: Extensions, b: Bytes) -> R {
+    need_fresh_on(&ext, &env, "running a command in a sandbox of production")?;
     let body = body(&b)?;
     let out = apps.sandbox_exec(&id, &env, &sbx, body.clone()).await?;
     let len = body.get("command").and_then(Value::as_str).map_or(0, str::len);
@@ -2968,12 +3039,14 @@ struct SandboxPath {
 }
 
 async fn sandbox_get_file(State(apps): S, Path((id, env, sbx)): Path<(String, String, String)>, Query(q): Query<SandboxPath>, ext: Extensions) -> R {
+    need_fresh_on(&ext, &env, "reading a file of a sandbox of production")?;
     let data = apps.sandbox_get_file(&id, &env, &sbx, &q.path).await?;
     apps.audit("sandbox.file_read", &id, &env, actor(&ext), json!({ "sandbox": sbx, "path": q.path })).await;
     Ok(([(header::CONTENT_TYPE, "application/octet-stream")], data).into_response())
 }
 
 async fn sandbox_put_file(State(apps): S, Path((id, env, sbx)): Path<(String, String, String)>, Query(q): Query<SandboxPath>, ext: Extensions, b: Bytes) -> R {
+    need_fresh_on(&ext, &env, "writing a file of a sandbox of production")?;
     let bytes = b.len();
     apps.sandbox_put_file(&id, &env, &sbx, &q.path, b).await?;
     apps.audit("sandbox.file_written", &id, &env, actor(&ext), json!({ "sandbox": sbx, "path": q.path, "bytes": bytes })).await;

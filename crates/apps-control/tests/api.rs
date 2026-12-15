@@ -2319,8 +2319,8 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
     assert!(!trail.to_string().contains("sk-very-secret"), "a value never reaches the trail");
     // Step-up (roll secrets' rule): an admin's session reveals production only after a recent
     // sign-in, refused as secrets refuses it; the operator above never is.
-    let reveal_as = |fresh_until: i64| {
-        let mut r = Request::builder().uri(format!("{base}/values")).body(Body::empty()).unwrap();
+    let as_ada = |method: &str, uri: String, fresh_until: i64| {
+        let mut r = Request::builder().method(method).uri(uri).body(Body::empty()).unwrap();
         r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, fresh_until, session: "ses_1".into() });
         r.extensions_mut().insert(roll_auth::Operator);
         let api = w.api.clone();
@@ -2329,10 +2329,16 @@ async fn variables_are_sealed_masked_and_revealed_only_on_their_route() {
             (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap())
         }
     };
-    let (st, stale) = reveal_as(code_sql::now_ms() - 1).await;
+    let (st, stale) = as_ada("GET", format!("{base}/values"), code_sql::now_ms() - 1).await;
     assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{stale}");
     assert!(!stale.to_string().contains("sk-very-secret"));
-    let (st, fresh) = reveal_as(code_sql::now_ms() + 60_000).await;
+    // Nor by another way in (a shell), nor by deleting it.
+    let prod = format!("/v1/apps/services/{id}/environments/production");
+    for (method, uri) in [("POST", format!("{prod}/shell/sessions")), ("DELETE", prod.clone())] {
+        let (st, stale) = as_ada(method, uri, code_sql::now_ms() - 1).await;
+        assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{method}: {stale}");
+    }
+    let (st, fresh) = as_ada("GET", format!("{base}/values"), code_sql::now_ms() + 60_000).await;
     assert_eq!((st, fresh["API_KEY"].as_str()), (StatusCode::OK, Some("sk-very-secret")), "{fresh}");
     assert_eq!(call(&w.api, "PATCH", &base, Some(json!({"set": {"1BAD": "x"}}))).await.0, StatusCode::BAD_REQUEST);
     // Never in the database in the clear.
@@ -3373,9 +3379,9 @@ async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() 
     assert_eq!(st, StatusCode::OK);
     let (st, h, _) = read(path.clone()).await;
     assert_eq!((st, h.get("retry-after").map(|v| v.to_str().unwrap().to_string()), runs()), (StatusCode::TOO_MANY_REQUESTS, Some("2".into()), before + 1));
-    tokio::time::sleep(apps_control::template_saved::FLOOR).await;
+    let lid = link["id"].as_str().unwrap().to_string();
+    apps_control::template_saved::end_floor(&lid);
     assert_eq!((read(path.clone()).await.0, runs()), (StatusCode::OK, before + 2), "run again");
-    let ran_at = std::time::Instant::now();
     let ran = w.fake.commands_env.lock().len();
     for other in ["?query=DROP%20TABLE%20users", "?saved=sq_other", "?limit=1&format=csv", "?refresh=1"] {
         assert_eq!(call(&w.api, "GET", &format!("{path}{other}"), None).await.0, StatusCode::BAD_REQUEST, "{other}");
@@ -3413,17 +3419,27 @@ async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() 
     let env = format!("/v1/apps/services/{id}/environments/production");
     assert_eq!(call(&w.api, "PUT", &env, Some(json!({ "paused": true }))).await.0, StatusCode::OK);
     // (Past the link's floor, so the read tries the database.)
-    tokio::time::sleep(apps_control::template_saved::FLOOR.saturating_sub(ran_at.elapsed())).await;
+    apps_control::template_saved::end_floor(&lid);
     let (st, h, rows) = read(path.clone()).await;
     assert_eq!((st, h.get("x-roll-stale").and_then(|v| v.to_str().ok()), &rows["stale"], &rows["rows"]), (StatusCode::OK, Some("unavailable"), &json!("unavailable"), &json!([["z@y.x"]])), "{h:?} {rows}");
     assert!(h["warning"] == "110 - \"stale\"" && h["age"].to_str().unwrap().parse::<i64>().unwrap() >= 600, "{h:?}");
+    // Past 60 reads in its minute, a 429 before anything is read, kept result or not.
+    let mut reads = 0;
+    let h = loop {
+        let (st, h, _) = read(path.clone()).await;
+        if st == StatusCode::TOO_MANY_REQUESTS {
+            break h;
+        }
+        reads += 1;
+        assert!(reads <= apps_control::template_saved::READS_A_MINUTE, "{st}");
+    };
+    assert!(h.contains_key("retry-after") && !h.contains_key("x-roll-stale"), "{h:?}");
     call(&w.api, "PUT", &env, Some(json!({ "paused": false }))).await;
     // Restored: version 1's text back, as version 3, version 2 kept.
     let (st, q) = call(&w.api, "POST", &format!("{base}/queries/{sq}/versions/{v1}/restore"), None).await;
     assert_eq!((st, &q["query"], &q["version"]), (StatusCode::OK, &json!(text), &json!(3)), "{q}");
     let ran = w.fake.commands_env.lock().len();
     // Revoked, or expired, it reads nothing; deleting the query takes its links with it.
-    let lid = link["id"].as_str().unwrap();
     assert_eq!(call(&w.api, "DELETE", &format!("{base}/queries/{sq}/links/{lid}"), None).await.0, StatusCode::NO_CONTENT);
     assert_eq!(call(&w.api, "GET", &path, None).await.0, StatusCode::NOT_FOUND);
     // Leaked (secret scanning found its token), it's revoked.

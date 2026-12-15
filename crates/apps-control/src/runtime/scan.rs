@@ -39,10 +39,11 @@ impl Default for Scanner {
 impl Scanner {
 
     /// An image's known vulnerabilities, most severe first, and its SBOM (CycloneDX JSON) when
-    /// it's small enough to keep. `service` labels what it runs.
-    pub async fn scan(&self, image: &str, service: &str, note: impl Fn(String)) -> anyhow::Result<(Vec<Vulnerability>, Option<Vec<u8>>)> {
+    /// it's small enough to keep. `service` labels what it runs, and `home` (the runtime's
+    /// [`super::docker::HOME_LABEL`], when the builder knows it) both containers.
+    pub async fn scan(&self, image: &str, service: &str, home: Option<&str>, note: impl Fn(String)) -> anyhow::Result<(Vec<Vulnerability>, Option<Vec<u8>>)> {
         let _one = self.one.acquire().await?;
-        self.fresh_db(&note).await?;
+        self.fresh_db(home, &note).await?;
         let dir = tempfile::Builder::new().prefix("roll-apps-scan-").tempdir().context("a directory for the scan")?;
         let tar = dir.path().join("image.tar");
         let out = dir.path().join("out");
@@ -56,12 +57,14 @@ impl Scanner {
         let db = format!("{DB_VOLUME}:/db:ro");
         // The report lists every package, so the same run's CycloneDX SBOM is its conversion.
         let run = "trivy image --cache-dir /db --input /scan/image.tar --skip-db-update --skip-java-db-update --offline-scan --cache-backend memory --scanners vuln --list-all-pkgs --format json --output /out/report.json --timeout 8m --quiet && trivy convert --format cyclonedx --output /out/sbom.json --quiet /out/report.json";
-        let args = [
-            "run", "--rm", "--name", &name, "--label", &label, "--user", &user,
+        let mut args = vec!["run", "--rm", "--name", &name, "--label", &label];
+        args.extend(home.map(|h| ["--label", h]).into_iter().flatten());
+        args.extend([
+            "--user", &user,
             "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--memory", "2g", "--cpus", "2", "--pids-limit", "256", "--tmpfs", "/tmp:size=256m",
             "-v", &db, "-v", &scan_mount, "-v", &out_mount, "--entrypoint", "sh", TRIVY, "-c", run,
-        ];
+        ]);
         if let Err(e) = super::docker::docker_within(&args, Some(Duration::from_secs(600))).await {
             // A CLI that gave up leaves its container running.
             let _ = super::docker::docker(&["rm", "-fv", &name]).await;
@@ -78,18 +81,20 @@ impl Scanner {
     }
 
     /// The database, downloaded when it's older than [`DB_FRESH`] (the scan's only network).
-    async fn fresh_db(&self, note: &impl Fn(String)) -> anyhow::Result<()> {
+    async fn fresh_db(&self, home: Option<&str>, note: &impl Fn(String)) -> anyhow::Result<()> {
         let mut until = self.db_until.lock().await;
         if until.is_some_and(|t| Instant::now() < t) {
             return Ok(());
         }
         let name = format!("roll-apps-trivy-db-{}", crate::model::random(10).to_ascii_lowercase());
         let db = format!("{DB_VOLUME}:/db");
-        let args = [
-            "run", "--rm", "--name", &name, "--label", "sh.roll.apps=scanner", "--read-only", "--cap-drop", "ALL",
+        let mut args = vec!["run", "--rm", "--name", &name, "--label", "sh.roll.apps=scanner"];
+        args.extend(home.map(|h| ["--label", h]).into_iter().flatten());
+        args.extend([
+            "--read-only", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges", "--memory", "2g", "--tmpfs", "/tmp:size=1g", "-v", &db, TRIVY,
             "image", "--cache-dir", "/db", "--download-db-only", "--quiet",
-        ];
+        ]);
         match super::docker::docker_within(&args, Some(Duration::from_secs(300))).await {
             Ok(_) => {
                 *until = Some(Instant::now() + DB_FRESH);
