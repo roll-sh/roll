@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { editable, indentUnit, newFilePath, saved, tabEdit } from "./file-edit";
+import { editable, indentUnit, newFilePath, saved, tabEdit, uploadProblem } from "./file-edit";
 
 const bytes = (s: string) => new TextEncoder().encode(s);
 
@@ -31,6 +31,16 @@ describe("editing a file in the browser", () => {
     expect(text.slice(0, e.from) + e.insert + text.slice(e.to)).toBe("  one\n  two\n  three\nfour");
     const back = tabEdit("  one\n\ttwo\n three", 0, 18, "  ", true);
     expect(back.insert).toBe("one\ntwo\nthree");
+    // Shift+Tab with the caret inside a line's indent: the caret stays a caret on that line.
+    expect(tabEdit("  x", 0, 0, "  ", true).select).toEqual([0, 0]);
+    expect(tabEdit("a\n  x\n  y", 2, 2, "  ", true).select).toEqual([2, 2]);
+    // A tab unit outdents a space-indented line by up to four.
+    expect(tabEdit("      x", 0, 7, "\t", true).insert).toBe("  x");
+  });
+
+  it("refuses an upload a folder or link here has the name of", () => {
+    expect(uploadProblem([{ name: "src", size: 1 }], [{ name: "src", kind: "dir" }])).toMatch(/folder or link called src/);
+    expect(uploadProblem([{ name: "a.txt", size: 1 }], [{ name: "a.txt", kind: "file" }])).toBeNull();
   });
 
   it("puts a new file under its folder and refuses names that leave it", () => {
