@@ -614,9 +614,23 @@ async fn clone_snapshot(State(code): S, Path((owner, repo)): Path<(String, Strin
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(snapshot)).into_response())
 }
 
-async fn refs(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Vec<Value>>> {
+#[derive(Deserialize)]
+struct RefsQuery {
+    /// Only the refs at these changesets (comma-separated, 200 at most): a history page's marks.
+    at: Option<String>,
+}
+
+async fn refs(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Q(q): Q<RefsQuery>) -> Result<Json<Vec<Value>>> {
     let r = code.readable(&caller, &owner, &repo)?;
-    Ok(Json(code.refs_view(&r)?))
+    let at: Option<std::collections::HashSet<&str>> = q.at.as_deref().map(|a| a.split(',').map(str::trim).filter(|s| !s.is_empty()).collect());
+    if at.as_ref().is_some_and(|a| a.len() > 200) {
+        return Err(Error::Invalid("at names 200 changesets at most".into()));
+    }
+    let mut all = code.refs_view(&r)?;
+    if let Some(at) = at {
+        all.retain(|v| v["changeset"].as_str().is_some_and(|c| at.contains(c)));
+    }
+    Ok(Json(all))
 }
 
 async fn tree_root(State(code): S, caller: Caller, Path((owner, repo, rev)): Path<(String, String, String)>) -> Result<Json<Value>> {

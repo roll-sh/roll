@@ -2928,6 +2928,7 @@ async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Opti
     let c = counted.clone();
     // Every frame goes through as it came, trailers too (gRPC's status is one); the lease, the
     // meter's request and the access line go when the body does.
+    let answered_by = lease.inst.deployment.clone();
     let done = Done { live: live.clone(), began, status, counted, access: Some((access, instance, request_id, cold, waited_ms)), lease, mirrored, headers_ms: began.elapsed().as_secs_f64() * 1000.0 };
     let frames = http_body_util::BodyStream::new(body).map(move |frame| {
         let _until_sent = &done;
@@ -2945,7 +2946,10 @@ async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Opti
             Ok(c) => c.to_bytes(),
             Err(_) => return page(StatusCode::BAD_GATEWAY, "The service didn't answer", "Its answer broke off. Try again in a moment."),
         };
-        apps.responses.put(&cache_env, (&cache_host, &k), &req_headers, &app_headers, bytes.clone(), pol);
+        // Only the live deployment's answer: one that left before a switch is the old one's.
+        if live.template().is_some_and(|t| t.deployment == answered_by) {
+            apps.responses.put(&cache_env, (&cache_host, &k), &req_headers, &app_headers, bytes.clone(), pol);
+        }
         let mut r = Response::from_parts(parts, Body::from(bytes));
         r.headers_mut().insert(HeaderName::from_static("x-roll-cache"), HeaderValue::from_static("MISS"));
         return with_feedback(feedback, r);

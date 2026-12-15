@@ -483,6 +483,12 @@ async fn history_follows_a_renamed_file() {
     assert_eq!(first["cursor_path"], "old/name.rs");
     let next = a.ok("GET", &format!("{p}/log?path=old/name.rs&follow=1&cursor={}", first["cursor"].as_str().unwrap()), None).await;
     assert_eq!(messages(&next).iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["edit", "start"]);
+    // A history page's marks: only the refs at its changesets.
+    let head = followed["items"][0]["id"].as_str().unwrap();
+    let at = a.ok("GET", &format!("{p}/refs?at={head},cs_nothere"), None).await;
+    assert_eq!(at.as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect::<Vec<_>>(), ["main"]);
+    let older = followed["items"][1]["id"].as_str().unwrap();
+    assert_eq!(a.ok("GET", &format!("{p}/refs?at={older}"), None).await, serde_json::json!([]));
 }
 
 #[tokio::test]
