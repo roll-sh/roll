@@ -138,6 +138,8 @@ export type FileView =
   | { kind: "binary" }
   | { kind: "large" }
   | { kind: "markdown"; info: TextInfo; doc: Doc | null }
+  /** A Jupyter notebook's cells (`lib/notebook.ts`), each code cell's lines highlighted where it's small enough. */
+  | { kind: "notebook"; info: TextInfo; notebook: import("./notebook").Notebook; tokens: (import("./highlight").Token[][] | null)[] }
   /** A CSV or TSV file as rows (the first its header), bounded (`lib/csv.ts`). */
   | { kind: "table"; info: TextInfo; table: import("./csv").Table }
   | { kind: "code"; info: TextInfo; text: string; tokens: import("./highlight").Token[][] | null; outline: import("./highlight").FileSymbol[] };
@@ -174,6 +176,26 @@ export async function readBlob(code: CodeApi, repo: string, rev: string, path: s
   const lang = languageFor(path);
   const info = { lines: text.replace(/\n$/, "").split("\n").length, lang, label: lang && languageName(lang), highlighted: size <= HIGHLIGHT_MAX_BYTES };
   if (MARKDOWN.test(path) && !plain) return { ...base, view: { kind: "markdown", info, doc: await readDoc(code, repo, rev, path) } };
+  if (/\.ipynb$/i.test(path) && !plain) {
+    const { parseNotebook, notebookExtension } = await import("./notebook");
+    const notebook = parseNotebook(text);
+    if (notebook) {
+      const ext = notebookExtension(notebook.lang);
+      const cellLang = ext ? languageFor(`cell.${ext}`) : null;
+      // Highlighted while the code read stays under one file's limit.
+      let budget = HIGHLIGHT_MAX_BYTES;
+      const tokens: (import("./highlight").Token[][] | null)[] = [];
+      for (const c of notebook.cells) {
+        if (c.kind !== "code" || !cellLang || c.source.length > budget) {
+          tokens.push(null);
+          continue;
+        }
+        budget -= c.source.length;
+        tokens.push((await highlightFile(c.source, cellLang))?.tokens ?? null);
+      }
+      return { ...base, view: { kind: "notebook", info, notebook, tokens } };
+    }
+  }
   if (/\.(csv|tsv)$/i.test(path) && !plain) {
     const table = (await import("./csv")).parseTable(text, path);
     if (table) return { ...base, view: { kind: "table", info, table } };
