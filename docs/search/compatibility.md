@@ -2355,7 +2355,7 @@ Checked against Elasticsearch 9.5.5 (captures in
     `_terms_enum` answers no terms;
   - a change to the index's mapping or settings through the alias is refused (403).
 - Document level security, a role's query or an alias bound alike, differs from Elasticsearch
-  9.5.5 in seven places, each checked against it:
+  9.5.5 in ten places, each checked against it:
   - **Runtime fields in a restriction.** A role query, or the filter of an alias that bounds
     the reader, runs the script of a runtime field of the mapping, as Elasticsearch's role
     queries do (`dls_runtime_fields.json`): a term-level or `match` query on its name, a
@@ -2381,90 +2381,84 @@ Checked against Elasticsearch 9.5.5 (captures in
     - **A restricted reader decides no runtime field.** A restriction reads runtime fields, so
       whoever defines one, or puts an indexed field under one's name, decides what a
       restriction on it matches. A caller whose own reads of an index are under a document
-      restriction is refused (403):
-      - a mapping update of that index that has a `runtime` section (a new field, a
-        redefinition, a removal, an empty section), that sets a dynamic template which maps
-        runtime fields (one write would make its script the field), or that leaves an
-        indexed field under a runtime field's name, a composite's sub-field included. The
-        last is decided on the fields the updated mapping makes, as the restriction decides
-        it: a property or multi-field of that path, a field alias, a sub-field a type makes
-        (`pattern_text`'s `template_id`), a `flattened` field's key. A `passthrough`
-        object's leaf isn't one: its bare name stays the runtime field's (below), so the
-        caller maps it like any field;
-      - a data stream's own mappings (`PUT _data_stream/<name>/_mappings`), by the same
-        rule: they are every later backing index's;
-      - creating an index (a create, a rollover) whose own body defines a runtime field or
-        such a dynamic template, or whose own mappings leave an indexed field under a
-        runtime field's name, a template's included. A rollover's new index is read as the
-        one it rolls over from, so a role that names only the alias or the data stream is
-        asked too;
-      - writing an index, component or legacy template that defines a runtime field or
-        such a dynamic template, for a caller with a role query on any index, whatever its
-        cluster privileges.
-
-      Any other mapping update, create or template goes through, and whoever reads every
-      document does all of this as before. On Elasticsearch each is open: a role that holds
-      `manage`, `create_index` or `manage_index_templates` beside a role query redefines
-      the field, or makes the index or the template with it, and reads every document
-      (checked on 9.5.5). A runtime field that an index or component template gives a new
-      index isn't the creating caller's: a restricted caller creates such an index, by a
-      create with no mappings of its own, a rollover or a write, as on Elasticsearch.
+      restriction changes no mapping at all (the invariant below). On Elasticsearch a role
+      that holds `manage`, `create_index` or `manage_index_templates` beside a role query
+      redefines the field, or makes the index or the template with it, and reads every
+      document (checked on 9.5.5).
     - **An operator's own switch.** Mapping an indexed field under a runtime field a
       restriction names, by a caller that reads every document, switches the restriction to
       the indexed field at once; documents indexed before hold no value for it, so a
       negated clause shows them all (Elasticsearch keeps reading the runtime field).
       Reindex first, or change the role.
-  - **A restricted reader changes nothing its restriction reads: no field a name reads, no
-    field that is mapped, no setting that decides what it matches.** None involves a runtime
-    field, and Elasticsearch leaves each open: a role that holds `manage`, or only `index`,
-    beside its query does one of them and reads every document (checked on 9.5.5). A caller
-    whose own reads of an index are under a document restriction is refused (403):
-    - **a name moved.** A `passthrough` object's leaf is also read by its bare name
-      (`hidden` for `attrs.hidden`), and that name goes to a field or a field alias mapped
-      at that path, or to the leaf of a pass-through object of a higher priority; a field
-      alias goes where its new `path` says. A role whose query says `hidden` would read the
-      new field, which no document holds, and a negated clause would show every document.
-      Refused in a mapping update, a data stream's own mappings, the body of an index the
-      caller creates (a create, a rollover), and **in a write**: a document whose dynamic
-      mapping would map such a leaf is refused and maps nothing, whatever wrote it (an
-      index or create request, a bulk item, an update, an upsert, an update by query, a
-      reindex into the index, a pipeline that sets the field), into an index or a data
-      stream. Asked inside the cluster update that merges the document's mapping, so no
-      mapping change made meanwhile gets past it. A pass-through object of a higher
-      priority than the one a name is read through is refused with no leaf in it too: the
-      next document that carried one would give it the name. Another leaf, or an object of
-      a lower priority, moves no name and goes through;
-    - **a mapped field changed.** Its mapping changes only add fields: every field that was
-      mapped is mapped the same after, by any parameter. That covers the analyzers a
-      restriction's `match` reads (`search_analyzer`: with `whitespace` a role's
-      `must_not match class: Secret` no longer finds `secret`), what a field indexes of a
-      value (`ignore_above`), a multi-field, and a `copy_to` out of it. A new field copies
-      nothing into a mapped one, and no new dynamic template's fields copy anywhere. An
-      index the caller creates beside templates is asked the same of the templates' fields:
-      its body maps none of them another way and copies nothing into one (compared with
-      the index the same request makes without its mappings). A mapping sent again
-      unchanged, and new fields beside the mapped ones, go through;
-    - **a setting that decides what a restriction matches**, set or reset:
-      `index.query.default_field` and `index.query_string.lenient` (a role's `must_not`
-      over a `query_string`, `simple_query_string` or `multi_match` that names no fields
-      reads the default fields, and one no document holds shows every document), every
-      setting under `index.analysis.` (a stop word, a synonym or another tokenizer of the
-      search analyzer; on a closed index or with `reopen=true`), and
-      `index.default_pipeline` and `index.final_pipeline` (a pipeline rewrites the fields
-      of every later document). In a settings update, in the body of an index it creates,
-      and in an index, component or legacy template (there for a caller with a role query
-      on any index). So such a caller creates no index with analyzers of its own, and
-      writes no template with them: an administrator that reads every document does. The
-      settings that say nothing of what a restriction matches (replicas, the refresh
-      interval, blocks and the like) are the caller's to change.
+  - **What a restriction can read is changed only by a caller that reads every document of
+    the index** ([dls-invariant.md](dls-invariant.md)). Elasticsearch has no such rule: a
+    role that holds `manage`, or only `index`, beside its query changes what the query reads
+    and reads every document (checked on 9.5.5: a runtime field over the query's field, a
+    field over a pass-through leaf's name by a mapping update or by a write, a search
+    analyzer, `ignore_above`, `index.query.default_field`, analysis on a closed index, a
+    default pipeline, a data stream's own mappings, a template). On roll a caller whose own
+    reads of an index are under a document restriction is refused (403) whatever it holds:
+    - **a mapping change**, by the mapping API or a data stream's own mappings, of any kind;
+      and by **a write**, anything but new fields. A document may add fields where the
+      mapping is dynamic, as on Elasticsearch (its shared-index pattern with
+      `set_security_user` has readers' first documents map the index). It changes no field
+      that is mapped (a `constant_keyword` takes no value from it) and no field a name reads:
+      a document whose leaf under a pass-through object of a higher priority would take a
+      bare name is refused and maps nothing, by an index or create request, a bulk item, an
+      update, an upsert, an update by query, a reindex into the index or a pipeline's
+      result. So the first document to carry a field decides its type; map the fields a
+      restriction names, or set `dynamic: false`, to leave that to no writer;
+    - **a setting a query or a document's indexing reads**: every index setting but the
+      operational ones (replicas, allocation, refresh, translog, merge, blocks, slow logs),
+      so `index.query.*`, `index.analysis.*`, `index.mapping.*`, the pipelines, the mode and
+      sort, the lifecycle policy, and any setting added later;
+    - **an index made another way than its templates make it**: a create, a rollover, a
+      clone, `_create_from` or a restore with mappings, such settings or aliases of its own.
+      With nothing of its own (or only shards and replicas) the caller creates and rolls
+      over as before;
+    - **an alias** (Elasticsearch refuses an alias request by a user under document level
+      security too), **a template** of any of the three kinds, **an ingest pipeline**, **a
+      stored script**, **a synonym set**, **a query ruleset** and **a cluster setting**:
+      these are every index's at once, so they are refused for a caller with a role query on
+      any index. A job such a caller owns (a watch, a transform, an ILM policy's steps) is
+      refused the same changes when it runs.
 
-    Whoever reads every document does all of this as before, and a writer that reads every
-    document still moves a name with a write, as on Elasticsearch: a role's query that must
-    not move names the leaf by its full path. Not covered: a template that maps a field over
-    a name another template's leaf answers to; a field a restriction names that isn't mapped
-    yet, which a restricted manager maps its own way first; and what shapes later documents'
-    mapping without mapping a field (`dynamic`, `index.mapping.*`, a dynamic template that
-    copies nothing).
+    The same rule refuses, for such a caller: an index's delete unless its templates alone
+    make it again as it was (the next index under the name is mapped by its first
+    documents); a data stream's lifecycle; an ISM policy, and any other x-pack record a
+    query or a pipeline reads (an enrich policy and its execution, a trained model or its
+    alias, an inference endpoint); and a rollover with a body by a caller that reaches the
+    index only through a filtered alias.
+
+    It is one check, where the cluster state is committed, on what the change left, so it
+    doesn't depend on the route a change came by. Whoever reads every document of the index
+    does all of this as before, a writer among them: one that reads every document still
+    moves a pass-through name with a write, as on Elasticsearch, and a role's query that
+    must not move names the leaf by its full path.
+  - **A restriction on a field it can't read as written matches nothing.** On Elasticsearch
+    a restriction is a query like any other, so a negated clause on a field an index doesn't
+    map matches every document, and a numeric range on a string field compares strings. On
+    roll a role's query (or the filter of an alias that bounds the reader) matches nothing,
+    whatever clause the field is under, when it names a field the index doesn't map (a
+    name, or a pattern that reaches no field; a metadata field, an object's path and a
+    runtime field are mapped), or when a `range` has a number or date math for a bound and
+    the field is a string type. And its `exists` also finds a document whose value the
+    mapping dropped (`_ignored`: malformed, longer than `ignore_above`). So a role with
+    `must_not` on an optional field, granted on a pattern of indices, **reads nothing of
+    the indices that don't map the field**, where on Elasticsearch it reads all of them:
+    map the field there (an empty `keyword` is enough). The reason is the first document:
+    whoever sends a field first picks its type, and a document can keep a field from being
+    mapped at all ([dls-invariant.md](dls-invariant.md), four shapes, each of which reads
+    the hidden document on Elasticsearch 9.5.5).
+  - **A rollover keeps its alias's filter and routing.** Elasticsearch's rollover adds the
+    alias to the new index with neither, and drops them from the old one too (checked on
+    9.5.5: after `POST /al-view/_rollover` both indices show `al-view` with no filter). On
+    roll a filtered alias bounds a reader that reaches the index only through it, so the
+    alias moves with its filter and routing: what such a reader sees of the indices written
+    after a rollover is what it saw before.
+  - **`now` in a role's query.** Elasticsearch refuses it (400, "could not read the current
+    timestamp"). roll accepts it and reads the clock at each request, for searches and
+    gets alike: `range publish_at lte now` shows a document from the moment it is due.
   - **Role entries on one index, split across privileges.** Each action is restricted by the
     role entries that grant it. A `write`, `index`, `delete`, `manage` or `monitor` entry with
     no query beside a `read` entry with one leaves reads under the query: searches, counts,

@@ -762,7 +762,9 @@ async fn handle_inner(cluster: &Cluster, req: &EsRequest, admitted: Option<Admit
                         let admission = crate::thread_pool::hold(admission);
                         // Not boxed: the handler's future is (`crate::api::dispatch`). Its internal
                         // calls run in its workflow and as its API for a browser key's allowlist.
-                        let r = crate::xpack::security::in_workflow(&ctx, crate::xpack::security::browser::in_request(&ctx, dispatch_off_reactor(&ctx))).await;
+                        // Its changes of index metadata are made for its principal, and for
+                        // whoever's request it runs inside (`security::invariant`).
+                        let r = crate::xpack::security::invariant::in_request(&ctx, crate::xpack::security::in_workflow(&ctx, crate::xpack::security::browser::in_request(&ctx, dispatch_off_reactor(&ctx)))).await;
                         drop(admission);
                         r
                     }
@@ -925,13 +927,14 @@ impl Drop for CancelOnDrop {
 /// `tokio::spawn` for work a request hands to a task of its own and doesn't wait for (a by-query
 /// run in the background, a snapshot restore, a relevance experiment): the task's CPU, on every
 /// thread it runs on, is charged to the request's cluster as the request's own is
-/// (`search_index::cpu`; metered as request CPU).
+/// (`search_index::cpu`; metered as request CPU). Its changes of index metadata are still made
+/// for the request's callers (`security::invariant::carried`).
 pub(crate) fn spawn_charged<F>(fut: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: std::future::Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    tokio::spawn(search_index::cpu::Charged::new(search_index::cpu::current(), fut))
+    tokio::spawn(search_index::cpu::Charged::new(search_index::cpu::current(), crate::xpack::security::invariant::carried(fut)))
 }
 
 /// Whether `method` `uri` only reads what the cluster holds, running no query, script or other
