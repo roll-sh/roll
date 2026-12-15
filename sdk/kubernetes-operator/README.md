@@ -145,7 +145,13 @@ The app gets `ROLL_AGENT_URL` and `ROLL_AGENT_TOKEN_FILE`; with `secrets.roll.sh
 (or `json`) also `ROLL_SECRETS_FILE`, the folder as a file the agent rewrites when it changes. With
 `secrets.roll.sh/template` (inline, 16 KiB at most) or `secrets.roll.sh/template-configmap:
 NAME/KEY` that file is a template rendered (`{{ .DATABASE_URL | yaml }}`; filters `json`, `yaml`,
-`shell`, `dotenv`, `base64`), at `/run/roll/<secrets.roll.sh/template-output>`. Containers that run
+`shell`, `dotenv`, `base64`; `{{ range . }}{{ .Key }}={{ .Value | shell }}{{ end }}` over every key),
+at `/run/roll/<secrets.roll.sh/template-output>`. More templates, `secrets.roll.sh/template.NAME`
+(inline) or `secrets.roll.sh/template-configmap.NAME`, each render to `/run/roll/NAME` (32 at most).
+The injector runs no command after a render: an annotation can't run one in the app's container,
+and signalling the app would need `shareProcessNamespace`, which shows each container's processes,
+environment and files to the others (docs/secrets.md, "A Kubernetes injector"); have the app watch
+its file or ask the agent. Containers that run
 as different users share the agent's files only when the pod asks: through the group
 `secrets.roll.sh/file-group` names, or the pod's `fsGroup` when `secrets.roll.sh/containers` lists
 the containers that read. The token and the file are 0640 in that group, so anything in the group
