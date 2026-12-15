@@ -2492,10 +2492,29 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - A file's header copies a link to it in the diff (`#diff-<path>`), and the page opens at the file
   a link names once the diff is drawn (it comes after the page, so the browser's own jump missed).
 
+## The twenty-eighth review's fixes (#2802)
+
+- The behind note (#2797) never showed: it asked the pull request's own compare how far behind it
+  was, and its base is where it left the default branch, so never behind (its test mocked an
+  answer the server can't give). It counts the default branch's side now.
+- The page read the repo again every 2.5 s and every effect keyed on that object ran again: the
+  whole diff was fetched anew (1,000 files of patches a poll, a tab), "Since your review" fell back
+  to loading and redrew, and a `#diff-` link snapped the page back to its file. Effects key on the
+  repo's name and the reviewed head; a link to a file or a comment acts once.
+- "Since your review" has its own Viewed marks (a file's patch there isn't the whole diff's) and
+  only its files' new-side threads; its error stays in it; it goes back to all changes when there's
+  nothing newer than the reviewed head.
+- `j` and `k` stay on the file they went to while its header is in the top half (a short file at
+  the page's end never reaches the top). A line comment's draft is the selection's side and first
+  line's; a reply's box closes with its row (Resolve shows again), keeping what it says.
+- The AI review menu is placed against the window (the rail scrolls on its own and clipped it), as
+  a `pop`. The `#L` redirect keeps the address's other query.
+
 ## A search past its first hundred (#MORE)
 
 - A code search cut at its first 100 matches offers the rest up to the API's 500 ("show up to
   500", `?more=1`, the query kept); past that, narrowing the path is still the way.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.

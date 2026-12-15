@@ -110,15 +110,23 @@ export function RunAiReview({
   const [open, setOpen] = useState(false);
   const [full, setFull] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  // Placed against the window from its button: the rail it sits in scrolls on its own and would
+  // clip a menu inside it. A scroll closes it (the button moved away).
+  const [at, setAt] = useState<{ top: number; right: number } | null>(null);
   useEffect(() => {
     if (!open) return;
+    const r = ref.current?.getBoundingClientRect();
+    if (r) setAt({ top: r.bottom + 4, right: window.innerWidth - r.right });
     const close = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && setOpen(false);
     const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    const away = () => setOpen(false);
     document.addEventListener("mousedown", close);
     document.addEventListener("keydown", esc);
+    window.addEventListener("scroll", away, true);
     return () => {
       document.removeEventListener("mousedown", close);
       document.removeEventListener("keydown", esc);
+      window.removeEventListener("scroll", away, true);
     };
   }, [open]);
 
@@ -142,14 +150,14 @@ export function RunAiReview({
         <ChevronDown className="size-3.5" />
       </button>
       {open && (
-        <div role="menu" className="rise absolute right-0 z-20 mt-1 w-72 rounded-xl border border-line bg-panel p-1.5 text-[12px]">
+        <div role="menu" style={at ? { position: "fixed", top: at.top, right: at.right } : undefined} className="pop pop-in z-50 w-72 rounded-xl p-1.5 text-[12px]">
           {MODES.map((m) => (
             <button
               key={m}
               role="menuitem"
               type="button"
               onClick={() => start(m)}
-              className="flex w-full flex-col items-start rounded-lg px-2.5 py-1.5 text-left transition hover:bg-panel-2"
+              className="flex w-full flex-col items-start rounded-lg px-2.5 py-1.5 text-left transition hover:bg-fg/[0.06]"
             >
               <span className="text-fg capitalize">{m}</span>
               <span className="text-[11px] text-subtle">{MODE_HINT[m]}</span>
