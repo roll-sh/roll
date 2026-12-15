@@ -28,7 +28,7 @@ pub fn routing_num_shards(shards: u32) -> u32 {
 }
 
 /// The parsed body of a create-index request.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct CreateRequest {
     pub settings: Settings,
     pub mappings: Option<Map>,
@@ -608,17 +608,23 @@ pub async fn create(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let scripts = ctx.cluster.scripts.clone();
     let (auth, aliases) = authorized_aliases(ctx, &mut req.aliases)?;
     let guard = crate::xpack::security::RuntimeGuard::of(ctx);
-    let body_refused = crate::xpack::security::RuntimeGuard::body_runtime(req.mappings.as_ref()).or_else(|| crate::xpack::security::RuntimeGuard::body_setting(&req.settings));
+    let body_refused = crate::xpack::security::RuntimeGuard::body_refused(req.mappings.as_ref(), &req.settings);
     // The body's own mappings, for a caller under a restriction: what they map is asked of
-    // the index as made.
+    // the index as made, beside the one the same request makes without them (its templates').
     let own_mappings = req.mappings.clone().filter(|_| guard.active());
     let warnings = ctx
         .cluster
         .update(move |st| {
             auth.check_new(st, &n2, &aliases)?;
+            let templates = own_mappings.as_ref().and_then(|_| {
+                let mut probe = st.clone();
+                let bare = CreateRequest { mappings: None, ..req.clone() };
+                create_index(&mut probe, &provided, &n2, bare, now).ok()?;
+                probe.metadata.indices.get(&n2).map(|i| i.mapping.clone())
+            });
             let w = create_index(st, &provided, &n2, req, now)?;
             if let Some(idx) = st.metadata.indices.get(&n2).cloned() {
-                guard.check_created(ctx.cluster, st, None, &idx, body_refused, own_mappings.as_ref())?;
+                guard.check_created(ctx.cluster, st, None, &idx, body_refused.as_deref(), own_mappings.as_ref(), templates.as_ref())?;
                 crate::search::runtime::check_mapping_scripts(&scripts, st, &idx.mapping)?;
             }
             Ok(w)
