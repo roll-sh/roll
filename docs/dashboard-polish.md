@@ -2589,7 +2589,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - A picked revision's files can be marked Viewed, one set for every part of the diff (Since your
   review's): a file viewed on one revision reads "changed since you viewed" on another.
 
-## A link to a folded line; a range by touch (#GAPS)
+## A link to a folded line; a range by touch (#2826)
 
 - A link to an unchanged line the diff folds away shows every line of the file first (once per
   link, as Show all lines does), then opens at the line; a file that can't be read, or a line that
