@@ -835,31 +835,47 @@ export function DiffViewer({ files, review, viewedScope, at }: { files: FileDiff
   const order = useMemo(() => (review ? threadOrder(files, review.threads) : []), [files, review]);
   // A link to a file in the diff (`#diff-<path>`, a file header's copied link): the page opens at
   // it once the files are drawn (the diff comes after the page, so the browser's own jump missed).
+  const jumped = useRef<string | null>(null);
   useEffect(() => {
     const go = () => {
       const h = window.location.hash;
-      if (!h.startsWith("#diff-")) return;
+      // Once a link: the files are read again, and the reader scrolls on from it.
+      if (!h.startsWith("#diff-") || jumped.current === h) return;
       let path = "";
       try {
         path = decodeURIComponent(h.slice(6));
       } catch {
         return;
       }
-      requestAnimationFrame(() => document.getElementById(`diff-${path}`)?.scrollIntoView({ block: "start" }));
+      requestAnimationFrame(() => {
+        const el = document.getElementById(`diff-${path}`);
+        if (!el) return;
+        jumped.current = h;
+        el.scrollIntoView({ block: "start" });
+      });
     };
     go();
     window.addEventListener("hashchange", go);
     return () => window.removeEventListener("hashchange", go);
   }, [files]);
   // A link to a comment on a line (a notification's `#<comment id>`, or `#thread-<id>`): its
-  // thread, focused (its file opens, the card scrolls to it), once the threads are in.
+  // thread, focused (its file opens, the card scrolls to it), once the threads are in, and once a
+  // link: the threads are read again on every event, and the reader moves on from it.
+  const linked = useRef<string | null>(null);
   useEffect(() => {
     if (!review?.threads.length) return;
     const go = () => {
-      const id = decodeURIComponent(window.location.hash.slice(1));
-      if (!id) return;
+      let id = "";
+      try {
+        id = decodeURIComponent(window.location.hash.slice(1));
+      } catch {
+        return;
+      }
+      if (!id || linked.current === id) return;
       const t = review.threads.find((t) => t.id === id || `thread-${t.id}` === id || t.comments.some((c) => c.id === id));
-      if (t) setFocus(t.id);
+      if (!t) return;
+      linked.current = id;
+      setFocus(t.id);
     };
     go();
     window.addEventListener("hashchange", go);
@@ -882,6 +898,7 @@ export function DiffViewer({ files, review, viewedScope, at }: { files: FileDiff
     return () => window.removeEventListener("keydown", onKey);
   }, [order, focused, setFocus]);
 
+  const keyed = useRef<number | null>(null);
   // A pull request's review keys (GitHub's): j / k to the next or previous file, v to mark the one
   // at the top Viewed. Not while typing, and only where files are marked (a pull request's diff).
   useEffect(() => {
@@ -896,11 +913,16 @@ export function DiffViewer({ files, review, viewedScope, at }: { files: FileDiff
         const el = document.getElementById(`diff-${f.path}`);
         return el ? el.getBoundingClientRect().top - (parseFloat(getComputedStyle(el).scrollMarginTop) || 0) : Infinity;
       });
-      const at = Math.max(0, tops.reduce((last, t, i) => (t <= 8 ? i : last), -1));
+      // The file a key last went to stays current while its header is in the top half of the
+      // window: a short file near the page's end never reaches the top, and `j` from it goes on.
+      const top = tops.reduce((last, t, i) => (t <= 8 ? i : last), -1);
+      const went = keyed.current;
+      const at = Math.max(0, went !== null && went > top && tops[went] < window.innerHeight / 2 ? went : top);
       e.preventDefault();
       if (e.key === "v") return markFile(files[at], viewedState(viewed, files[at]) !== "viewed");
       // Before the first file reaches the top, j goes to it.
       const to = e.key === "j" ? (tops[0] > 8 ? 0 : Math.min(at + 1, files.length - 1)) : Math.max(at - 1, 0);
+      keyed.current = to;
       document.getElementById(`diff-${files[to].path}`)?.scrollIntoView({ block: "start" });
     };
     window.addEventListener("keydown", onKey);
