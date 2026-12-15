@@ -237,7 +237,8 @@ fn fields(plan: &apps_build::Plan, root: Option<&str>) -> Result<Fields, String>
     let install = plan.install.clone().filter(|s| !s.trim().is_empty());
     let build = plan.build.clone().filter(|s| !s.trim().is_empty());
     let mut why = vec![format!("{what}{}", root.as_deref().map(|r| format!(" in {r}/")).unwrap_or_default())];
-    let (image, serve) = if start == apps_build::STATIC_START {
+    let is_static = start == apps_build::STATIC_START;
+    let (image, serve) = if is_static {
         let dir = static_dir(&plan.dockerfile).unwrap_or_else(|| ".".into());
         let under = |d: &str| if d == "." { String::new() } else { format!("{d}/") };
         if install.is_none() && build.is_none() {
@@ -267,7 +268,7 @@ fn fields(plan: &apps_build::Plan, root: Option<&str>) -> Result<Fields, String>
     // environment in the folder. Anything else is left as its tools run it, unsaid.
     let starts_with = |c: &Option<String>, with: &[&str]| c.as_deref().is_some_and(|c| with.iter().any(|w| c.starts_with(w)));
     let corepack = starts_with(&install, &["pnpm ", "yarn "]);
-    let venv = starts_with(&install, &["pip install"]) && start != apps_build::STATIC_START;
+    let venv = starts_with(&install, &["pip install"]) && !is_static;
     let node = plan.provider == Provider::Node || starts_with(&install, &["npm ", "pnpm ", "yarn ", "bun "]);
     let mut steps: Vec<String> = Vec::new();
     let (mut env, mut serve) = (Vec::new(), serve);
