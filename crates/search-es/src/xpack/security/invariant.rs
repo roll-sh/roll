@@ -744,14 +744,9 @@ fn only_adds(cluster: &Cluster, st: &ClusterState, was: &IndexMeta, now: &IndexM
     if copies_into_mapped {
         return Ok(Some(CHANGES.into()));
     }
-    // The table the engine holds is the one of the mapping before (the index is open by the
-    // time a document maps a field): one table is built, not two, where that is so.
-    let table = |idx: &IndexMeta| -> EsResult<Arc<crate::engine::fields::FieldTable>> {
-        if let Some(held) = cluster.engine.loaded(&idx.uuid).map(|e| e.table()).filter(|t| Arc::ptr_eq(&t.mapping, &idx.mapping) && t.base.is_none()) {
-            return Ok(held);
-        }
+    let table = |idx: &IndexMeta| -> EsResult<crate::engine::fields::FieldTable> {
         let analysis = Arc::new(cluster.index_analysis(st, idx)?);
-        crate::engine::fields::FieldTable::build(idx.mapping.clone(), analysis, &idx.mapping_ctx(), &crate::engine::fields::Numbers::default(), &crate::engine::similarities(idx)).map(Arc::new)
+        crate::engine::fields::FieldTable::build(idx.mapping.clone(), analysis, &idx.mapping_ctx(), &crate::engine::fields::Numbers::default(), &crate::engine::similarities(idx))
     };
     let (t0, t1) = (table(was)?, table(now)?);
     let reads = |t: &crate::engine::fields::FieldTable, n: &str| t.get(n).map(|f| f.name.clone()).or_else(|| t.keyed(n).map(|f| f.name.clone()));
