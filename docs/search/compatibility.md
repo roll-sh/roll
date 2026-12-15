@@ -2166,7 +2166,7 @@ Checked against Elasticsearch 9.5.5 (captures in
     `_terms_enum` answers no terms;
   - a change to the index's mapping or settings through the alias is refused (403).
 - Document level security, a role's query or an alias bound alike, differs from Elasticsearch
-  9.5.5 in five places, each checked against it:
+  9.5.5 in seven places, each checked against it:
   - **Runtime fields in a restriction.** A role query, or the filter of an alias that bounds
     the reader, runs the script of a runtime field of the mapping, as Elasticsearch's role
     queries do (`dls_runtime_fields.json`): a term-level or `match` query on its name, a
@@ -2198,9 +2198,10 @@ Checked against Elasticsearch 9.5.5 (captures in
         runtime fields (one write would make its script the field), or that leaves an
         indexed field under a runtime field's name, a composite's sub-field included. The
         last is decided on the fields the updated mapping makes, as the restriction decides
-        it: a property or multi-field of that path, a field alias, a `passthrough` object's
-        leaf, a sub-field a type makes (`pattern_text`'s `template_id`), a `flattened`
-        field's key;
+        it: a property or multi-field of that path, a field alias, a sub-field a type makes
+        (`pattern_text`'s `template_id`), a `flattened` field's key. A `passthrough`
+        object's leaf isn't one: its bare name stays the runtime field's (below), so the
+        caller maps it like any field;
       - a data stream's own mappings (`PUT _data_stream/<name>/_mappings`), by the same
         rule: they are every later backing index's;
       - creating an index (a create, a rollover) whose own body defines a runtime field or
@@ -2219,17 +2220,55 @@ Checked against Elasticsearch 9.5.5 (captures in
       (checked on 9.5.5). A runtime field that an index or component template gives a new
       index isn't the creating caller's: a restricted caller creates such an index, by a
       create with no mappings of its own, a rollover or a write, as on Elasticsearch.
-    - **A write maps nothing under a runtime field's name.** Dynamic mapping skips a field
-      at a runtime field's own path, as Elasticsearch does, and also a `passthrough`
-      object's new leaf whose bare name is a runtime field's: the value stays in `_source`
-      and the leaf isn't mapped. Elasticsearch maps the leaf (`attrs.hidden`) and keeps the
-      bare name (`hidden`) its runtime field's (checked on 9.5.5); on roll an indexed field
-      under a runtime name is what a restriction reads, so no writer makes one.
     - **An operator's own switch.** Mapping an indexed field under a runtime field a
       restriction names, by a caller that reads every document, switches the restriction to
       the indexed field at once; documents indexed before hold no value for it, so a
       negated clause shows them all (Elasticsearch keeps reading the runtime field).
       Reindex first, or change the role.
+  - **A restricted reader changes no field a name reads, and no setting its restriction's
+    query reads.** Neither involves a runtime field, and Elasticsearch leaves both open: a
+    role that holds `manage` beside its query does either and reads every document (checked
+    on 9.5.5). A caller whose own reads of an index are under a document restriction is
+    refused (403):
+    - a mapping update, a data stream's own mappings, or the body of an index it creates
+      (a create, a rollover) that maps a field over a name another field answers to. A
+      `passthrough` object's leaf is also read by its bare name (`hidden` for
+      `attrs.hidden`), and that name goes to a field or a field alias mapped at that path,
+      or to the leaf of a pass-through object of a higher priority; a field alias goes
+      where its new `path` says. A role whose query says `hidden` would read the new field,
+      which no document holds, and a negated clause would show every document. Decided on
+      the fields the mapping makes before and after; for an index being made, on whether
+      the request's own body maps one of the fields a name is contested between, a
+      template's included. Another leaf, or the leaf under a pass-through object of a lower
+      priority, changes no name and goes through;
+    - `index.query.default_field` and `index.query_string.lenient`, set or reset: in a
+      settings update, in the body of an index it creates, and in an index, component or
+      legacy template (there for a caller with a role query on any index). A role's
+      `must_not` over a `query_string`, `simple_query_string` or `multi_match` that names
+      no fields reads the default fields, and one no document holds shows every document.
+      Every other setting is the caller's to change.
+
+    Whoever reads every document does all of this as before. Not covered: a write under a
+    pass-through object of a higher priority maps its leaf, as on Elasticsearch, and the
+    bare name is then that leaf's, for every reader (a role's query that must not move
+    names the leaf by its full path); a template that maps a field over a name another
+    template's leaf answers to; and analysis settings changed on a closed index.
+  - **Role entries on one index, split across privileges.** Each action is restricted by the
+    role entries that grant it. A `write`, `index`, `delete`, `manage` or `monitor` entry with
+    no query beside a `read` entry with one leaves reads under the query: searches, counts,
+    gets and a by-query's scan (a delete by query then deletes the documents the caller's
+    searches read). Field level security splits the same way. Elasticsearch first merges the
+    entries of a user's roles that name the same set of indices into one, privileges and
+    queries alike, and an entry without a query (or without `field_security`) lifts the
+    restriction for every action. So there such a role reads every document and field of the
+    index, and two entries with different queries read both queries' documents whatever each
+    grants (checked on 9.5.5, 19 shapes). roll reads the same or less in every one of them:
+    the same where the entries both grant the read (a union, and an entry without a query
+    lifts it, which is what Elasticsearch documents for several roles), where one entry holds
+    both privileges, and where the entries name the index differently (a pattern and a name),
+    which Elasticsearch keeps apart too. A role that relied on a write entry to lift its read
+    entry's query reads less on roll: give the read entry no query, or add `read` to the
+    other.
   - **Term vectors' statistics.** `term_statistics`, `field_statistics` and `filter` are refused
     (400) for a reader some documents are hidden from, and `field_statistics` is off by default
     for it. Elasticsearch answers the shard's numbers, which say how many hidden documents hold
@@ -2244,7 +2283,18 @@ Checked against Elasticsearch 9.5.5 (captures in
     role naming only the alias, whose `field_security` hides the field the alias's filter
     reads, still reads only what the alias shows. On Elasticsearch the alias's filter sees the
     field as unmapped there, and a negated one shows every document.
-  What matches it, and was wrong before: a role's query on a field the same role's
+  What matches it, and was wrong before: a `passthrough` object's leaf whose bare name is a
+  runtime field's (`attrs.hidden` beside a runtime `hidden`) is mapped by a write or a mapping
+  update, and searched by its full path, while the bare name stays the runtime field's for
+  every reader of it (queries, aggregations, `fields`, field caps, ES|QL, SQL and a role's
+  query), whichever was mapped first (`passthrough_runtime_name.json`; roll left the leaf
+  unmapped on a write, and read the leaf by the bare name otherwise). So a restriction on the
+  runtime field reads the runtime field before and after such a write, and an operator who
+  maps a runtime field over a leaf's bare name switches a restriction on that name to the
+  runtime field, as on Elasticsearch. A write maps nothing at a path that already names a
+  field (`DocumentParser.getLeafMapper`): a runtime field's own path, and a pass-through
+  leaf's bare name (a root `hidden` beside `attrs.hidden`; roll mapped it, and the name then
+  read the new field). A role's query on a field the same role's
   `field_security` hides restricts searches as it does gets (searches took the field for
   unmapped, so a negated clause showed every document); a `terms` or `multi_terms` aggregation with
   `min_doc_count: 0` lists only the terms of documents the reader sees; `has_child`,
@@ -2261,6 +2311,14 @@ Checked against Elasticsearch 9.5.5 (captures in
   field level security answers Elasticsearch's 400 (it was a 403). `significant_terms`' background stays inside an
   alias's filter and the reader's restriction. Scores and `explain` use the shard's statistics,
   as on Elasticsearch.
+- A segment's caches of filters (the filter cache, as Lucene's `LRUQueryCache`, and the bit
+  sets of filters that joins, function scores and zero-count buckets ask for) are shared by
+  every reader of the index, a reader's document restriction being a filter like any other.
+  Each entry holds the whole identity of its filter (its type, field numbers and bytes) and a
+  hit compares all of it, as Lucene's cache asks the query's `equals`: two filters under one
+  64-bit hash never answer for each other, the second is evaluated. (The filter cache compared
+  two fixed 64-bit hashes before; the second, foldhash at a public seed, is no obstacle to
+  someone choosing both filters.)
 - The shard request cache charges each entry what it holds (its aggregations and key) until it
   goes, and the cluster's entries together hold at most `indices.requests.cache.size` (1% of the
   node's budget), the least recently used going first. Searches on a point in time don't use
