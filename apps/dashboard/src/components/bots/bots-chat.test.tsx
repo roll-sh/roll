@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BotRow, Chat } from "@/lib/bots-api";
 import { logOf, request, session, step, T0, turn } from "@/test/bots";
 import { forgetDrafts } from "@/lib/drafts";
+import { chatChanged } from "@/lib/bots-team";
 
 const bots = vi.hoisted(() => ({ chat: vi.fn(), readChat: vi.fn(), undoAction: vi.fn(), say: vi.fn(), answer: vi.fn() }));
 vi.mock("@/lib/bots-api", async (orig) => ({ ...(await orig()), viewerBots: bots }));
@@ -140,6 +141,24 @@ describe("replying to a bot's question", () => {
     expect(screen.getByText("Keep it").closest('[aria-label="You said"]')).not.toBeNull();
     expect(bots.answer).toHaveBeenCalledWith("acme", question.id, { option: "keep", text: null });
     expect(bots.say).not.toHaveBeenCalled();
+  });
+
+  it("takes the saved answer as confirmation while the network request is still pending", async () => {
+    const saved = { ...question, state: "answered", answer: { option: null, text: "Offline search" } };
+    const ack = Promise.withResolvers<typeof saved>();
+    bots.chat.mockResolvedValueOnce(pending).mockResolvedValue({ ...pending, requests: [saved], turns: [{ ...first, state: "done", reply: "Here is the plan." }] });
+    bots.answer.mockReturnValueOnce(ack.promise);
+    show(true);
+    await screen.findByText("Which feature?");
+    const box = screen.getByRole("textbox");
+    await userEvent.type(box, "Offline search{Enter}");
+    await act(async () => chatChanged(rev.id));
+    await screen.findByText("Here is the plan.");
+    expect(box).toHaveValue("");
+    await userEvent.type(box, "Another detail");
+    await act(async () => ack.resolve(saved));
+    expect(box).toHaveValue("Another detail");
+    expect(bots.answer).toHaveBeenCalledTimes(1);
   });
 
   it.each(["", "A new draft"])("keeps a reply in flight across reopening the panel and leaves the next draft intact (%s)", async (draft) => {

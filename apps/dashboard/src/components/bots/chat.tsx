@@ -14,7 +14,7 @@ import { manageOutcome, turnStart } from "@/lib/bot-together";
 import { BotAvatar } from "./bot-avatar";
 import { AgentsRan, AgentsStrip, AnswersBack, Exchanges, FromBot, ProgressCard, Receipts } from "./chat-together";
 import { useFollowEnd } from "./follow";
-import { answerText, DenialNote, RequestChoices, RequestWords, RequestWordsBox, useAnswer } from "./request-answer";
+import { answerText, confirmedAnswer, DenialNote, RequestChoices, RequestWords, RequestWordsBox, useAnswer } from "./request-answer";
 import { Busy, PlanList, StepRow, TurnWhy } from "./session-parts";
 import { Clock } from "./clock";
 
@@ -468,7 +468,7 @@ export function useSuccessWhenDone(going: boolean) {
 
 type MessageDraft = {
   text: string;
-  sending?: { text: string; steer: boolean; result: Promise<string | null> };
+  sending?: { text: string; question?: string; steer: boolean; result: Promise<string | null> };
 };
 
 /**
@@ -479,7 +479,8 @@ type MessageDraft = {
  */
 export function Composer({
   running,
-  answering = false,
+  question,
+  requests,
   onSend,
   onStop,
   stopping = false,
@@ -491,7 +492,8 @@ export function Composer({
   draft,
 }: {
   running: boolean;
-  answering?: boolean;
+  question?: string;
+  requests?: readonly BotRequest[];
   onSend: (text: string) => Promise<void> | void;
   onStop?: () => void;
   stopping?: boolean;
@@ -525,10 +527,13 @@ export function Composer({
   }, [text]);
   // Keep the pending reply with the draft. If the panel closes or expands before the bot
   // confirms it, the composer that reopens can still clear just the text that was sent.
+  const confirmed = !!(sending?.question && confirmedAnswer(requests, sending.question, sending.text.trim()));
   useEffect(() => {
     if (!sending) return;
     let open = true;
-    void sending.result.then((error) => {
+    // The live conversation can confirm delivery before the HTTP response arrives.
+    const result = confirmed ? Promise.resolve(null) : sending.result;
+    void result.then((error) => {
       if (!open) return;
       setDraft((d) => ({ text: error === null && d.text === sending.text ? "" : d.text }));
       setError(error);
@@ -537,7 +542,7 @@ export function Composer({
     return () => {
       open = false;
     };
-  }, [sending, setDraft]);
+  }, [sending, confirmed, setDraft]);
   const go = () => {
     const message = text.trim();
     if (!message || sending || disabled) return;
@@ -550,7 +555,7 @@ export function Composer({
         return e instanceof Error ? e.message : String(e);
       }
     };
-    setDraft({ text, sending: { text, steer: running && !answering, result: send() } });
+    setDraft({ text, sending: { text, question, steer: running && !question, result: send() } });
   };
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;

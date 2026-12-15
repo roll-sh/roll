@@ -58,6 +58,12 @@ export function answerText(r: BotRequest) {
   return [label, r.answer?.text].filter(Boolean).join(": ");
 }
 
+/** A receipt for these exact words, including the follow-up for a report question. */
+export function confirmedAnswer(requests: readonly BotRequest[] | undefined, id: string, text: string) {
+  const saved = requests?.find((r) => r.id === id);
+  return saved?.state === "answered" && (saved.thread_request || saved.answer?.turn) && answerText(saved) === text ? saved : null;
+}
+
 /** Answering `r` as `owner`'s bot: `onAnswered` gets what was sent, in words ("Approve", "Keep it: “why”"). */
 export function useAnswer(r: BotRequest, owner: string, onAnswered: (said: string, saved: BotRequest) => void, onFailed?: () => void): Answering {
   const [text, setText] = useState("");

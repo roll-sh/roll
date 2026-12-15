@@ -428,7 +428,8 @@ export function Conversation({ bot: b, ctx, c, form, landing }: { bot: BotRow; c
       <div className={`mx-auto w-full shrink-0 pb-3 ${column} ${form === "page" ? "sm:pb-5" : ""}`}>
         <Composer
           running={going}
-          answering={!!c.question}
+          question={c.question?.id}
+          requests={chat?.requests}
           fill={fill}
           label={label}
           draft={b.id}
