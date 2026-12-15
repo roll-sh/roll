@@ -19,10 +19,10 @@ import { StoreInRoll } from "./store-in-roll";
 import { RotateLeaked } from "./rotate-leaked";
 import { ago, btn, Confirm, Connecting, EmptyPanel, ErrorNote, primary } from "../ui";
 import { DiffViewer, type DiffReview } from "./diff";
-import { DiffParts, showRevision, Truncated, usePart, useRevisions } from "./revisions";
+import { DiffParts, showRevision, Truncated, usePart, usePick, useRevisions } from "./revisions";
 import { timelineItems } from "./timeline";
 import { changeEvents } from "@/lib/change-timeline";
-import { pickLabel, revisionSpan, type RevisionPick } from "@/lib/revisions";
+import { pickLabel, revisionSpan } from "@/lib/revisions";
 import { AiProgress, RunAiReview, useAiJobs } from "./ai";
 import { CodeSearch } from "./search";
 import { RequestReview } from "./request-review";
@@ -238,14 +238,11 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
   }, [review.reviews, me, head]);
   const [since, setSince] = useState(false);
   // A revision picked (what that push changed), or a range of them: the menu beside the switch.
-  const [pick, setPick] = useState<RevisionPick | null>(null);
+  const [pick, setPick] = usePick(change?.id);
   const { revisions, more } = useRevisions(change?.id, change?.revision ?? 0);
   // Another pull request (the same page, a link followed) starts on all its changes.
   const changeKey = change?.id;
-  useEffect(() => {
-    setPick(null);
-    setSince(false);
-  }, [changeKey]);
+  useEffect(() => setSince(false), [changeKey]);
   // By name and ids, never the objects: the repo is read again every few seconds and the reviews on
   // every event, and a diff fetched again redraws (its scroll, folds and find gone).
   const repoName = repo?.full_name;
@@ -585,7 +582,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                           <DiffViewer lineLinks
                             files={partDiff.files}
                             review={span.to === head ? { ...diffReview, compose: diffReview.compose && { ...diffReview.compose, newSideOnly: true }, threads: partThreads } : { threads: [] }}
-                            viewedScope={pick ? undefined : `${c.id}:since`}
+                            viewedScope={`${c.id}:since`}
                             at={repo ? { repo: repo.full_name, rev: partDiff.head } : undefined}
                           />
                         ) : (
