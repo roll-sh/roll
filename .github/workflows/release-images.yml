@@ -13,10 +13,14 @@ name: release-images
 #   `operator inject`).
 # - ghcr.io/roll-sh/roll-secrets-csi-provider: sdk/csi-provider/Dockerfile.
 #
-# Each image carries OCI labels (source, revision, version) and build provenance signed with this
-# workflow's OIDC identity, kept by GitHub and pushed next to the image:
+# Each image carries OCI labels (source, revision, version), and build provenance and an SPDX SBOM
+# of each platform (deploy/cli/sbom.sh: syft on the pushed image, reading the crate list
+# `cargo auditable` put in roll, Go's build info and the base's Debian packages), all signed with
+# this workflow's OIDC identity, kept by GitHub and pushed next to the image:
 # `gh attestation verify oci://ghcr.io/roll-sh/roll:<version> --repo roll-sh/roll
-# --signer-workflow roll-sh/roll/.github/workflows/release-images.yml`.
+# --signer-workflow roll-sh/roll/.github/workflows/release-images.yml`, and the SBOMs with
+# `--predicate-type https://spdx.dev/Document` added. buildx's own SBOM and provenance would be
+# unsigned entries in the index beside them, so both are off.
 #
 # release-cli.yml calls it as its last job, once the release (tarballs, SHA256SUMS, provenance)
 # exists, rather than a workflow of its own on the same `cli-v*` tag: that one would start with
@@ -188,19 +192,43 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           annotations: ${{ steps.meta.outputs.annotations }}
-          # The signed attestation below is the provenance; buildx's own would add unsigned
-          # entries to the index.
+          # The signed attestations below are the provenance and the SBOMs; buildx's own would add
+          # unsigned entries to the index.
           provenance: false
+          sbom: false
           # No cache-from/cache-to: a release builds from nothing but its tag and pinned bases.
       - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-name: ${{ steps.meta.outputs.name }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
+      # One SBOM a platform, each attested for the index (what the version's tag names), so
+      # `gh attestation verify oci://<name>:<version>` finds both.
+      - name: SBOMs
+        env:
+          REF: ${{ steps.meta.outputs.name }}@${{ steps.build.outputs.digest }}
+        run: |
+          for platform in linux/amd64 linux/arm64; do
+            deploy/cli/sbom.sh --image "$REF" "$platform" "$RUNNER_TEMP/sbom-${platform#linux/}.spdx.json"
+          done
+      - uses: actions/attest-sbom@4651f806c01d8637787e274ac3bdf724ef169f34 # v3.0.0
+        with:
+          subject-name: ${{ steps.meta.outputs.name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          sbom-path: ${{ runner.temp }}/sbom-amd64.spdx.json
+          push-to-registry: true
+      - uses: actions/attest-sbom@4651f806c01d8637787e274ac3bdf724ef169f34 # v3.0.0
+        with:
+          subject-name: ${{ steps.meta.outputs.name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          sbom-path: ${{ runner.temp }}/sbom-arm64.spdx.json
+          push-to-registry: true
       - name: Check the attestation as a user would
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh attestation verify "oci://${{ steps.meta.outputs.name }}@${{ steps.build.outputs.digest }}" --repo "${{ github.repository }}" \
-            --signer-workflow "${{ github.repository }}/.github/workflows/release-images.yml" --deny-self-hosted-runners
+          for type in https://slsa.dev/provenance/v1 https://spdx.dev/Document; do
+            gh attestation verify "oci://${{ steps.meta.outputs.name }}@${{ steps.build.outputs.digest }}" --repo "${{ github.repository }}" \
+              --signer-workflow "${{ github.repository }}/.github/workflows/release-images.yml" --deny-self-hosted-runners --predicate-type "$type"
+          done
           echo "${{ steps.meta.outputs.name }}@${{ steps.build.outputs.digest }}" | tee -a "$GITHUB_STEP_SUMMARY"

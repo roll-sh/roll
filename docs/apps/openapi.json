@@ -1793,7 +1793,7 @@
     },
     "/v1/apps/query-links/{id}/{token}": {
       "get": {
-        "description": "Answers the link's saved query's last result while it's younger than the link's `max_age`, or the query run now as `…/template/query {saved}` runs it, as `roll_read`, with the saved query's text as it is now: the answer (at most 500 rows and 1 MiB), or with `format` a file to download as that route's (up to 50,000 rows and 50 MiB, streamed past its first MiB), named after the saved query; `Age` (seconds) and `X-Roll-Result-At` (milliseconds) say when its rows were read; `Cache-Control: private, no-store`, `Referrer-Policy: no-referrer`. A result is kept (sealed for the link, on the service's owner's store) only when its whole run came within 2 MiB of the client's output and didn't fail; a bigger one runs every read. A kept result answers only the saved query's version that ran it. It goes when the saved query's text is changed or it's deleted, the link is revoked or expires, its environment goes, or the deployment key rotates; a run of a saved query changed while it ran keeps nothing. The saved query run in the Data tab is the admin's refresh (`refresh` is no parameter here): an answer that wasn't cut (`cut` null, not streamed) is each of its links' new kept result (those that keep one), one that was cut drops theirs, and one that failed leaves them. A read that would answer 409 (the database waking, unreachable or failing, or the link's last read still running) or 429 answers the link's kept result instead, when it has one read in the last 7 days, however much older than `max_age`: with `Warning: 110 - \"stale\"` and `X-Roll-Stale: running.",
+        "description": "Answers the link's saved query's last result while it's younger than the link's `max_age`, or the query run now as `…/template/query {saved}` runs it, as `roll_read`, with the saved query's text as it is now: the answer (at most 500 rows and 1 MiB), or with `format` a file to download as that route's (up to 50,000 rows and 50 MiB, streamed past its first MiB), named after the saved query; `Age` (seconds) and `X-Roll-Result-At` (milliseconds) say when its rows were read; `Cache-Control: private, no-store`, `Referrer-Policy: no-referrer`. A result is kept (sealed for the link, on the service's owner's store) only when its whole run came within 2 MiB of the client's output and didn't fail; a bigger one runs every read. A kept result answers only the saved query's version that ran it. It goes when the saved query's text is changed or it's deleted, the link is revoked or expires, its environment goes, or the deployment key rotates; a run of a saved query changed while it ran keeps nothing. The saved query run in the Data tab is the admin's refresh (`refresh` is no parameter here): an answer that wasn't cut (`cut` null, not streamed) is each of its links' new kept result (those that keep one), one that was cut drops theirs, and one that failed leaves them. A read that would answer 409 (the database waking, unreachable or failing, or the link's last read still running) or 429 for the 2 s between runs answers the link's kept result instead, when it has one read in the last 7 days, however much older than `max_age`: with `Warning: 110 - \"stale\"` and `X-Roll-Stale: running.",
         "operationId": "getQueryLinksIdToken",
         "parameters": [
           {
@@ -1825,7 +1825,7 @@
         },
         "responses": {
           "200": {
-            "description": "the link's saved query's last result while it's younger than the link's `max_age`, or the query run now as `…/template/query {saved}` runs it, as `roll_read`, with the saved query's text as it is now: the answer (at most 500 rows and 1 MiB), or with `format` a file to download as that route's (up to 50,000 rows and 50 MiB, streamed past its first MiB), named after the saved query; `Age` (seconds) and `X-Roll-Result-At` (milliseconds) say when its rows were read; `Cache-Control: private, no-store`, `Referrer-Policy: no-referrer`. A result is kept (sealed for the link, on the service's owner's store) only when its whole run came within 2 MiB of the client's output and didn't fail; a bigger one runs every read. A kept result answers only the saved query's version that ran it. It goes when the saved query's text is changed or it's deleted, the link is revoked or expires, its environment goes, or the deployment key rotates; a run of a saved query changed while it ran keeps nothing. The saved query run in the Data tab is the admin's refresh (`refresh` is no parameter here): an answer that wasn't cut (`cut` null, not streamed) is each of its links' new kept result (those that keep one), one that was cut drops theirs, and one that failed leaves them. A read that would answer 409 (the database waking, unreachable or failing, or the link's last read still running) or 429 answers the link's kept result instead, when it has one read in the last 7 days, however much older than `max_age`: with `Warning: 110 - \"stale\"` and `X-Roll-Stale: running"
+            "description": "the link's saved query's last result while it's younger than the link's `max_age`, or the query run now as `…/template/query {saved}` runs it, as `roll_read`, with the saved query's text as it is now: the answer (at most 500 rows and 1 MiB), or with `format` a file to download as that route's (up to 50,000 rows and 50 MiB, streamed past its first MiB), named after the saved query; `Age` (seconds) and `X-Roll-Result-At` (milliseconds) say when its rows were read; `Cache-Control: private, no-store`, `Referrer-Policy: no-referrer`. A result is kept (sealed for the link, on the service's owner's store) only when its whole run came within 2 MiB of the client's output and didn't fail; a bigger one runs every read. A kept result answers only the saved query's version that ran it. It goes when the saved query's text is changed or it's deleted, the link is revoked or expires, its environment goes, or the deployment key rotates; a run of a saved query changed while it ran keeps nothing. The saved query run in the Data tab is the admin's refresh (`refresh` is no parameter here): an answer that wasn't cut (`cut` null, not streamed) is each of its links' new kept result (those that keep one), one that was cut drops theirs, and one that failed leaves them. A read that would answer 409 (the database waking, unreachable or failing, or the link's last read still running) or 429 for the 2 s between runs answers the link's kept result instead, when it has one read in the last 7 days, however much older than `max_age`: with `Warning: 110 - \"stale\"` and `X-Roll-Stale: running"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -6559,7 +6559,7 @@
         "x-roll-action": "reveal"
       },
       "patch": {
-        "description": "Answers `SavedQuery` renamed, its text changed, or both: a new `query` is checked as a save checks it (400 for one that doesn't only read) and sealed again for its row; its links follow its id, so they run the new text from then on. A text that differs from the one it had keeps that one as a version (sealed for its own row; the newest 50 a query) and makes the next `version`. Audited as `audit.template.query_changed` with the `version` it is now when the text changes (never the text), else `audit.template.query_renamed`. 404 when there's none.",
+        "description": "Answers `SavedQuery` renamed, its text changed, or both: a new `query` is checked as a save checks it (400 for one that doesn't only read) and sealed again for its row; its links follow its id, so they run the new text from then on. A text that differs from the one it had keeps that one as a version (sealed for its own row; the newest 50 a query) and makes the next `version`. Audited as `audit.template.query_changed` with the `version` it is now when the text changes (never the text), else `audit.template.query_renamed`. A new `query` for one with live links asks a session for a recent sign-in, as making a link does (403 `step_up_required`). 404 when there's none.",
         "operationId": "patchServicesIdEnvironmentsEnvTemplateQueriesQ",
         "parameters": [
           {
@@ -6599,7 +6599,7 @@
         },
         "responses": {
           "200": {
-            "description": "`SavedQuery` renamed, its text changed, or both: a new `query` is checked as a save checks it (400 for one that doesn't only read) and sealed again for its row; its links follow its id, so they run the new text from then on. A text that differs from the one it had keeps that one as a version (sealed for its own row; the newest 50 a query) and makes the next `version`. Audited as `audit.template.query_changed` with the `version` it is now when the text changes (never the text), else `audit.template.query_renamed`. 404 when there's none"
+            "description": "`SavedQuery` renamed, its text changed, or both: a new `query` is checked as a save checks it (400 for one that doesn't only read) and sealed again for its row; its links follow its id, so they run the new text from then on. A text that differs from the one it had keeps that one as a version (sealed for its own row; the newest 50 a query) and makes the next `version`. Audited as `audit.template.query_changed` with the `version` it is now when the text changes (never the text), else `audit.template.query_renamed`. A new `query` for one with live links asks a session for a recent sign-in, as making a link does (403 `step_up_required`). 404 when there's none"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -6609,7 +6609,7 @@
         "tags": [
           "services"
         ],
-        "x-roll-action": "reveal"
+        "x-roll-action": "reveal; admin too with `query` (what its links hand out: what making one takes)"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/template/queries/{q}/links": {
@@ -6863,7 +6863,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/template/queries/{q}/versions/{v}/restore": {
       "post": {
-        "description": "Answers `SavedQuery` with that version's text, changed as a `PATCH {query}` changes it (checked again; the text it had kept as a version; its links' kept results gone); audited as `audit.template.query_restored` with `from` (the version restored) and the `version` it is now. 404 when there's none.",
+        "description": "Answers `SavedQuery` with that version's text, changed as a `PATCH {query}` changes it (checked again; the text it had kept as a version; its links' kept results gone); audited as `audit.template.query_restored` with `from` (the version restored) and the `version` it is now. With live links, a session's recent sign-in, as a `PATCH {query}`. 404 when there's none.",
         "operationId": "postServicesIdEnvironmentsEnvTemplateQueriesQVersionsVRestore",
         "parameters": [
           {
@@ -6901,7 +6901,7 @@
         ],
         "responses": {
           "200": {
-            "description": "`SavedQuery` with that version's text, changed as a `PATCH {query}` changes it (checked again; the text it had kept as a version; its links' kept results gone); audited as `audit.template.query_restored` with `from` (the version restored) and the `version` it is now. 404 when there's none"
+            "description": "`SavedQuery` with that version's text, changed as a `PATCH {query}` changes it (checked again; the text it had kept as a version; its links' kept results gone); audited as `audit.template.query_restored` with `from` (the version restored) and the `version` it is now. With live links, a session's recent sign-in, as a `PATCH {query}`. 404 when there's none"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -6911,7 +6911,7 @@
         "tags": [
           "services"
         ],
-        "x-roll-action": "reveal"
+        "x-roll-action": "admin (as a `PATCH {query}`)"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/template/query": {

@@ -17,6 +17,14 @@ name: release-cli
 # runs on pull requests that touch roll-cli and on a dispatch without a tag, which builds and
 # publishes nothing. A dispatch without a tag also builds and starts rolld on every target
 # (`rolld`), uploading nothing. Neither is part of the merge gate (ci.yml).
+#
+# Every asset has build provenance and an SPDX SBOM (`sbom`, from the crate list `cargo auditable`
+# embeds in each binary), both attested with this workflow's OIDC identity; the SBOMs are assets too.
+# It holds contents, id-token and attestations write, so its supply chain is pinned as
+# release-images.yml's is: every action by commit (the version beside it), the Rust toolchain by
+# version, cargo-auditable by version (`--locked`), syft by checksum (deploy/cli/sbom.sh), and no
+# build cache on a tag's builds (a cache the default branch wrote never feeds a release; only the
+# pull requests' `windows-check` keeps one).
 
 on:
   push:
@@ -45,6 +53,10 @@ concurrency:
 env:
   CARGO_INCREMENTAL: '0'
   TAG: ${{ inputs.tag || github.ref_name }}
+  # The toolchain the dev server's gates use, as search.yml's RUST (there's no rust-toolchain.toml):
+  # a release compiles with the rustc its code was tested on, not whatever stable is that day.
+  RUST: '1.99.1'
+  CARGO_AUDITABLE: '0.7.8'
 
 jobs:
   windows-check:
@@ -63,11 +75,12 @@ jobs:
       contents: read
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
+          toolchain: ${{ env.RUST }}
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: windows-check-${{ matrix.target }}
       - name: cargo check
@@ -99,19 +112,22 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           # Fully qualified: a bare name is a branch first, then a tag.
           ref: refs/tags/${{ env.TAG }}
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
+          toolchain: ${{ env.RUST }}
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
+      # The binary carries the list of crates compiled into it (`cargo audit bin`, and the SBOM
+      # job's syft, read it).
+      - name: cargo-auditable
+        shell: bash
+        run: cargo install --locked cargo-auditable@${{ env.CARGO_AUDITABLE }}
       - name: Build
         shell: bash
-        run: cargo build --release --locked -p roll-cli --bin roll --target ${{ matrix.target }}
+        run: cargo auditable build --release --locked -p roll-cli --bin roll --target ${{ matrix.target }}
       - name: Smoke test
         shell: bash
         run: |
@@ -135,13 +151,13 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: Compress-Archive -Path target/${{ matrix.target }}/release/roll.exe -DestinationPath roll-${{ matrix.target }}.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: roll-${{ matrix.target }}
           path: roll-${{ matrix.target }}.*
           if-no-files-found: error
 
-  # rolld for Linux and Apple silicon macOS: the same runners, caching and release profile as the
+  # rolld for Linux and Apple silicon macOS: the same runners, toolchain and release profile as the
   # CLI, no features. Its smoke test starts it as docs/secrets/getting-started.md's step 0 does.
   # No Intel macOS build: on macos-15-intel the release build didn't finish in 150 minutes (rolld's
   # own crate alone ran past 100 minutes of thin LTO), so Intel Macs build it from a clone.
@@ -162,19 +178,19 @@ jobs:
       contents: read
     timeout-minutes: 150
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           # The tag, fully qualified (a bare name is a branch first); a dispatch without one builds
           # the ref it was run on.
           ref: ${{ (github.event_name == 'push' || inputs.tag != '') && format('refs/tags/{0}', env.TAG) || github.ref }}
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
+          toolchain: ${{ env.RUST }}
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-rolld-${{ matrix.target }}
+      - name: cargo-auditable
+        run: cargo install --locked cargo-auditable@${{ env.CARGO_AUDITABLE }}
       - name: Build
-        run: cargo build --release --locked -p rolld --bin rolld --target ${{ matrix.target }}
+        run: cargo auditable build --release --locked -p rolld --bin rolld --target ${{ matrix.target }}
       - name: Smoke test
         run: |
           bin=target/${{ matrix.target }}/release/rolld
@@ -200,15 +216,70 @@ jobs:
           strip dist/rolld || true
           tar -C dist -czf rolld-${{ matrix.target }}.tar.gz rolld
           ls -l rolld-${{ matrix.target }}.tar.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: github.event_name == 'push' || inputs.tag != ''
         with:
           name: rolld-${{ matrix.target }}
           path: rolld-${{ matrix.target }}.tar.gz
           if-no-files-found: error
 
-  release:
+  # An SPDX SBOM of every tarball and zip (deploy/cli/sbom.sh: syft reading the crate list
+  # cargo-auditable put in its binary), published beside it as <asset>.spdx.json and in SHA256SUMS,
+  # and attested for the asset with this workflow's OIDC identity, as its provenance is:
+  # `gh attestation verify <asset> --repo <repo> --predicate-type https://spdx.dev/Document`.
+  sbom:
     needs: [build, rolld]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { artifact: roll-x86_64-unknown-linux-gnu, asset: roll-x86_64-unknown-linux-gnu.tar.gz }
+          - { artifact: roll-aarch64-unknown-linux-gnu, asset: roll-aarch64-unknown-linux-gnu.tar.gz }
+          - { artifact: roll-x86_64-apple-darwin, asset: roll-x86_64-apple-darwin.tar.gz }
+          - { artifact: roll-aarch64-apple-darwin, asset: roll-aarch64-apple-darwin.tar.gz }
+          - { artifact: roll-x86_64-pc-windows-msvc, asset: roll-x86_64-pc-windows-msvc.zip }
+          - { artifact: roll-aarch64-pc-windows-msvc, asset: roll-aarch64-pc-windows-msvc.zip }
+          - { artifact: rolld-x86_64-unknown-linux-gnu, asset: rolld-x86_64-unknown-linux-gnu.tar.gz }
+          - { artifact: rolld-aarch64-unknown-linux-gnu, asset: rolld-aarch64-unknown-linux-gnu.tar.gz }
+          - { artifact: rolld-aarch64-apple-darwin, asset: rolld-aarch64-apple-darwin.tar.gz }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      ASSET: ${{ matrix.asset }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          sparse-checkout: deploy/cli
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ matrix.artifact }}
+          path: artifacts
+      - name: SBOM
+        run: deploy/cli/sbom.sh "artifacts/$ASSET" "${TAG#cli-v}" "artifacts/$ASSET.spdx.json"
+      - uses: actions/attest-sbom@4651f806c01d8637787e274ac3bdf724ef169f34 # v3.0.0
+        with:
+          subject-path: artifacts/${{ matrix.asset }}
+          sbom-path: artifacts/${{ matrix.asset }}.spdx.json
+      - name: Check the attestation as a user would
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh attestation verify "artifacts/$ASSET" --repo "${{ github.repository }}" --predicate-type https://spdx.dev/Document \
+            --signer-workflow "${{ github.repository }}/.github/workflows/release-cli.yml" --source-ref "refs/tags/$TAG" --deny-self-hosted-runners
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sbom-${{ matrix.artifact }}
+          path: artifacts/${{ matrix.asset }}.spdx.json
+          if-no-files-found: error
+
+  release:
+    needs: [build, rolld, sbom]
     runs-on: ubuntu-latest
     # Build provenance for every asset, signed with this workflow's OIDC identity and kept by
     # GitHub, not in the release: whoever could replace an asset (and SHA256SUMS with it) can't
@@ -218,21 +289,28 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: refs/tags/${{ env.TAG }}
           sparse-checkout: deploy/cli
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
           pattern: roll*-*
           merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: artifacts
+          pattern: sbom-*
+          merge-multiple: true
+      # One line a file, the SBOMs too: install.sh, install.ps1, image-context.sh and render.sh each
+      # pick their asset's line by its exact name.
       - name: Checksums
         run: |
           cd artifacts
-          sha256sum roll-*.tar.gz roll-*.zip rolld-*.tar.gz > SHA256SUMS
+          sha256sum roll-*.tar.gz roll-*.zip rolld-*.tar.gz roll*.spdx.json > SHA256SUMS
           cat SHA256SUMS
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-checksums: artifacts/SHA256SUMS
       - name: Check the attestation as install.sh does
@@ -254,7 +332,7 @@ jobs:
             gh release upload "$TAG" artifacts/* --clobber
           else
             gh release create "$TAG" artifacts/* --title "roll CLI ${TAG#cli-v}" \
-              --notes "Install with \`curl -fsSL https://roll.sh/install.sh | sh\`, or on Windows \`irm https://roll.sh/install.ps1 | iex\` (both check SHA256SUMS, and each download's build provenance with \`gh attestation verify\` when gh is logged in), or download a tarball or zip below. \`rolld-*.tar.gz\` is the roll daemon for Linux and Apple silicon macOS (\`curl -fsSL https://roll.sh/install.sh | sh -s -- --with-rolld\` installs it too). \`roll.json\` is the Scoop manifest (\`scoop install <its URL>\`); \`roll-winget.zip\` holds the winget manifests."
+              --notes "Install with \`curl -fsSL https://roll.sh/install.sh | sh\`, or on Windows \`irm https://roll.sh/install.ps1 | iex\` (both check SHA256SUMS, and each download's build provenance with \`gh attestation verify\` when gh is logged in), or download a tarball or zip below. Each has an SPDX SBOM beside it (\`<asset>.spdx.json\`), also attested: \`gh attestation verify <asset> --repo ${{ github.repository }} --predicate-type https://spdx.dev/Document\`. \`rolld-*.tar.gz\` is the roll daemon for Linux and Apple silicon macOS (\`curl -fsSL https://roll.sh/install.sh | sh -s -- --with-rolld\` installs it too). \`roll.json\` is the Scoop manifest (\`scoop install <its URL>\`); \`roll-winget.zip\` holds the winget manifests."
           fi
 
   # The container images, once the release exists (release-images.yml's header says why here).
