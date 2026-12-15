@@ -13,7 +13,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import type { BotRow, Chat, ChatLast, ChatSummary, DisplayState, InboxItem, ManageRequest, SessionView, Turn } from "./bots-api";
 import type { BotLiveEvent } from "./bots-events";
-import { activeTurn, live, planOf, stepLine } from "./bot-state";
+import { activeTurn, live, planOf, reported, stepLine } from "./bot-state";
 import { activityOf, type Activity } from "./bot-activity";
 import { newer, useBotStream, usePollWhenDown } from "./bots-live";
 import { useInbox } from "./bots-inbox";
@@ -159,8 +159,7 @@ export function putTeamBot(b: BotRow) {
 /** The viewer's chat with a bot as it is now (an event's summary, or read just now). */
 function setChat(bot: string, chat: ChatSummary) {
   const b = state.bots.find((x) => x.id === bot);
-  if (!b || (b.chat && b.chat.updated_at > chat.updated_at)) return;
-  if (b.chat && JSON.stringify(b.chat) === JSON.stringify(chat)) return;
+  if (!b || (b.chat && !newer(b.chat, chat))) return;
   set({ bots: state.bots.map((x) => (x.id === bot ? { ...x, chat } : x)) });
 }
 
@@ -292,8 +291,9 @@ export function teamRow(bot: BotRow, sessions: readonly SessionView[], asks: rea
   }
   const order = [...sessions].sort((a, b) => weight(a) - weight(b) || b.updated_at - a.updated_at);
   const s = order[0];
-  if (s) {
-    const t = activeTurn(s.turns);
+  // A turn whose report is in is over (the event saying so is on its way).
+  const t = s ? activeTurn(s.turns) : null;
+  if (s && !(t && reported(t))) {
     if (s.display === "blocked" || t?.state === "held") {
       const at = t?.resume_at ?? s.held?.resume_at ?? null;
       const soon = at != null && at > now && at - now <= 3600;
