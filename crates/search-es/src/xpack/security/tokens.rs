@@ -656,29 +656,35 @@ pub fn has_privileges_profile(ctx: &Ctx) -> EsResult<Reply> {
     let privs = body.get("privileges").cloned().unwrap_or_else(Value::object);
     let mut has = Vec::new();
     let mut errors = Map::new();
-    for u in uids {
-        let Some(p) = st.metadata.xpack.get(PROFILES, &u) else {
-            errors.insert(u, obj! { "type" => "resource_not_found_exception", "reason" => "profile document not found" });
-            continue;
-        };
-        let user = p.get("user").cloned().unwrap_or(Value::Null);
-        let principal = Principal {
-            username: user.get("username").map(Value::to_es_string).unwrap_or_default(),
-            roles: user.get("roles").and_then(Value::as_array).map(|a| a.iter().map(Value::to_es_string).collect()).unwrap_or_default(),
-            full_name: Value::Null,
-            email: Value::Null,
-            metadata: Value::object(),
-            realm_name: std::borrow::Cow::Borrowed("default_native"),
-            realm_type: "native",
-            authenticating: None,
-            mapped_from: None,
-            kind: AuthKind::Realm,
-        };
-        let (all, ..) = super::users::check_privileges(&file, &st, &principal, &privs)?;
-        if all {
-            has.push(Value::from(u));
+    // Every user's check draws on the request's one budget of pattern comparisons; the check
+    // that finds it spent refuses the request (`users::check_privileges`).
+    let (checked, _) = super::privileges::within_budget(super::privileges::REQUEST_PAIRS, || -> EsResult<()> {
+        for u in uids {
+            let Some(p) = st.metadata.xpack.get(PROFILES, &u) else {
+                errors.insert(u, obj! { "type" => "resource_not_found_exception", "reason" => "profile document not found" });
+                continue;
+            };
+            let user = p.get("user").cloned().unwrap_or(Value::Null);
+            let principal = Principal {
+                username: user.get("username").map(Value::to_es_string).unwrap_or_default(),
+                roles: user.get("roles").and_then(Value::as_array).map(|a| a.iter().map(Value::to_es_string).collect()).unwrap_or_default(),
+                full_name: Value::Null,
+                email: Value::Null,
+                metadata: Value::object(),
+                realm_name: std::borrow::Cow::Borrowed("default_native"),
+                realm_type: "native",
+                authenticating: None,
+                mapped_from: None,
+                kind: AuthKind::Realm,
+            };
+            let (all, ..) = super::users::check_privileges(&file, &st, &principal, &privs)?;
+            if all {
+                has.push(Value::from(u));
+            }
         }
-    }
+        Ok(())
+    });
+    checked?;
     let mut out = Map::new();
     out.insert("has_privilege_uids".into(), Value::Arr(has));
     if !errors.is_empty() {
