@@ -515,6 +515,10 @@ impl RuntimeScope {
     /// table) sits under, and none of a request's. A runtime field mapped over an indexed
     /// field (or over a `flattened` field's key) isn't in it, so neither a restriction nor a
     /// script it runs reads the runtime field in the indexed one's place.
+    /// A pass-through leaf's bare name isn't an indexed field under a runtime field of that
+    /// name: the table gives such a name to the runtime field
+    /// ([`FieldTable::build`]), so the runtime field is in the scope whether or not the
+    /// leaf is mapped.
     pub fn of_restriction(scripts: &Arc<crate::scripting::ScriptService>, st: Arc<crate::meta::ClusterState>, idx: &crate::meta::IndexMeta, table: &Arc<FieldTable>, shard: i32) -> EsResult<Option<Arc<RuntimeScope>>> {
         if idx.mapping.runtime.is_empty() {
             return Ok(None);
