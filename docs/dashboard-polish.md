@@ -2316,6 +2316,13 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - To fit the repo page (590 KiB), a package's kind icon and tag chip are their own module
   (`packages/chips.tsx`): the repo page loaded all of `packages/shared.tsx` for them. Repo page:
   588 of 590 KiB.
+
+## History's rows name their branches and tags (#MARKS)
+
+- A row in a history names the branches and tags at its changeset (GitHub's commit list labels):
+  branches first, three, then how many more, each a link to its own history. The page reads the
+  refs beside its log (`refMarks` in `lib/repo-read.ts`); a ref under `refs/` that isn't a tag
+  isn't marked.
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2330,7 +2337,6 @@ Ranked by what a person notices first. The top item is in progress.
    - A README's `:emoji:` shortcodes print as written (comrak's shortcodes need a new crate).
    - No upload or delete from the browser (editing and new files are there); the editor is a text
      box (no highlighting or line numbers).
-   - History's rows have no branch or tag marks.
    - A file's history follows exact renames only (a rename with edits stops it, as the diff's
      renames do).
    - A branch with a `/` in a GitHub-shaped `/tree/feature/login/src` reads as `feature`.

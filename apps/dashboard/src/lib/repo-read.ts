@@ -170,7 +170,32 @@ export async function readBlob(code: CodeApi, repo: string, rev: string, path: s
 
 export async function readCommits(code: CodeApi, repo: string, rev: string, path?: string, cursor?: string, filter: CommitFilter = {}) {
   // A path's history follows its renames (`path` is where this page starts: the cursor's name).
-  return { page: await orNull(code.log(repo, { rev, path, limit: PAGE, cursor, ...filterQuery(filter), follow: path ? 1 : undefined })), now: nowSeconds(), limit: PAGE };
+  const [page, refs] = await Promise.all([
+    orNull(code.log(repo, { rev, path, limit: PAGE, cursor, ...filterQuery(filter), follow: path ? 1 : undefined })),
+    code.refs(repo).catch(() => null),
+  ]);
+  return { page, now: nowSeconds(), limit: PAGE, marks: page && refs ? refMarks(page.items, refs) : {} };
+}
+
+/** A ref at a changeset of a page: a branch, or a tag (its name without `refs/tags/`). */
+export interface RefMark {
+  name: string;
+  tag: boolean;
+}
+
+/** The branches and tags at each of `items` (GitHub's commit list marks), branches first. */
+export function refMarks(items: { id: string }[], refs: { name: string; changeset: string }[]): Record<string, RefMark[]> {
+  const on = new Set(items.map((i) => i.id));
+  const out: Record<string, RefMark[]> = {};
+  for (const r of refs) {
+    if (!on.has(r.changeset)) continue;
+    const tag = r.name.startsWith("refs/tags/");
+    // Anything else under `refs/` isn't a branch or a tag a person names.
+    if (!tag && r.name.startsWith("refs/")) continue;
+    (out[r.changeset] ??= []).push({ name: tag ? r.name.slice("refs/tags/".length) : r.name, tag });
+  }
+  for (const marks of Object.values(out)) marks.sort((a, b) => Number(a.tag) - Number(b.tag) || a.name.localeCompare(b.name));
+  return out;
 }
 
 /** The most refs the Branches page reads the latest changeset of (one read each, eight at a time). */
