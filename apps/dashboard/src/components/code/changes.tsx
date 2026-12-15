@@ -238,7 +238,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
   }, [review.reviews, me, head]);
   const [since, setSince] = useState(false);
   // A revision picked (what that push changed), or a range of them: the menu beside the switch.
-  const [pick, setPick] = usePick(change?.id);
+  const [pick, setPick, pickWaiting] = usePick(change?.id);
   const { revisions, more } = useRevisions(change?.id, change?.revision ?? 0);
   // Another pull request (the same page, a link followed) starts on all its changes.
   const changeKey = change?.id;
@@ -257,10 +257,10 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
   const span = pick ? revisionSpan(revisions, pick) : since && reviewedHead && head ? { from: reviewedHead, to: head, baseMoved: !!reviewedBase && reviewedBase !== base } : null;
   const { diff: partDiff, error: partError } = usePart(repoName, span?.from, span?.to);
   // The conversation's pushes, reviews and ending, by the fields they read (the change is read again often).
-  const [state, landedAs, updatedAt] = [change?.state, change?.landed_as ?? null, change?.updated_at ?? 0];
+  const [state, landedAs, updatedAt, endedAt] = [change?.state, change?.landed_as ?? null, change?.updated_at ?? 0, change?.ended_at];
   const events = useMemo(
-    () => (state ? timelineItems(changeEvents({ state, landed_as: landedAs, updated_at: updatedAt }, revisions, review.reviews), repoName ?? "", (n) => showRevision(setPick, n)) : undefined),
-    [state, landedAs, updatedAt, revisions, review.reviews, repoName],
+    () => (state ? timelineItems(changeEvents({ state, landed_as: landedAs, updated_at: updatedAt, ended_at: endedAt }, revisions, review.reviews), repoName ?? "", (n) => showRevision(setPick, n)) : undefined),
+    [state, landedAs, updatedAt, endedAt, revisions, review.reviews, repoName],
   );
   // A part's threads, when it ends at the head: its files' new side only (their lines are the
   // head's), kept the same array while nothing changes (the diff re-reads what it's handed).
@@ -582,14 +582,14 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                           <DiffViewer lineLinks
                             files={partDiff.files}
                             review={span.to === head ? { ...diffReview, compose: diffReview.compose && { ...diffReview.compose, newSideOnly: true }, threads: partThreads } : { threads: [] }}
-                            viewedScope={`${c.id}:since`}
+                            viewedScope={pick ? `${c.id}:${span.from}..${span.to}` : `${c.id}:since`}
                             at={repo ? { repo: repo.full_name, rev: partDiff.head } : undefined}
                           />
                         ) : (
                           <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label={pick ? `Loading ${pickLabel(pick)}…` : "Loading what changed since your review…"} /></div>
                         )
                       ) : (
-                        <DiffViewer lineLinks files={diff.files} review={diffReview} viewedScope={c.id} at={repo ? { repo: repo.full_name, rev: diff.head } : undefined} />
+                        <DiffViewer lineLinks followLinks={!pickWaiting} files={diff.files} review={diffReview} viewedScope={c.id} at={repo ? { repo: repo.full_name, rev: diff.head } : undefined} />
                       )}
                       <Truncated diff={span ? partDiff : diff} />
                     </>

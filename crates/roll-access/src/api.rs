@@ -1303,8 +1303,10 @@ async fn rotate(State(a): S, ext: Extensions, Path(id): Path<String>, body: axum
     if let Who::Grant(g) = who {
         may_touch(&a, &g, &target).await?;
     }
-    // A new secret is a new token: it meets the policy (set an expiry first if it must expire).
+    // A new secret is a new token: it meets the policy (set an expiry first if it must expire),
+    // and a session hands out one whose rules reveal only while it's fresh, as making one does.
     a.meets_policy(&target.rules, target.expires_at, target.rate_per_minute)?;
+    a.step_up_for(&ext, &target.rules)?;
     let keep = body.keep_old_for_s.map(|s| s * 1000);
     let (grant, token) = blocking(a, move |a| a.store.rotate(&id, keep)).await?;
     Ok(Json(json!({ "grant": grant, "token": token })))

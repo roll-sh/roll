@@ -298,6 +298,7 @@ GET /tree/{rev}/{*path}?fold= → {rev, changeset, path,
 GET /paths/{rev} → {changeset, paths: string[] /* every file path, for the file finder */, truncated: bool /* capped at 50k */}
 GET /blob/{rev}/{*path} → raw bytes (Content-Type sniffed; X-Roll-Changeset header). `HEAD` answers the same headers
     without reading the file (Content-Length its size, Content-Type by its name): the dashboard asks before it downloads
+     Range: bytes=… → 206 with that part (Content-Range; 416 past the end; If-Range with another ETag: the whole file); Accept-Ranges: bytes on every answer
 GET /archive/{rev}.zip | /archive/{rev}.tar.gz → the files at rev under `<repo>-<rev>/` (a download: Content-Disposition;
      streamed as it's built; submodules have no files, symlinks stay symlinks, a path with an empty, `.` or `..` part
      is left out); past 100,000 files or 2 GiB, 413 `archive_too_large` (clone it); 404 for a rev that isn't one;
@@ -522,6 +523,7 @@ Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, tit
            labels: string[] /* a GitHub pull request's, or set with PATCH; roll previews reads "preview" and "no-preview" */,
            checks: Check[], preview: Preview | null,
            landed_as: string | null, conflict: {paths, head} | null,
+           ended_at?: number /* when it landed or was closed (set once as it ends, absent while open and on changes that ended before it was kept) */,
            queue: QueueInfo | null /* its latest time in the merge queue */,
            blockers: Blocker[] /* why it can't be queued or land right now; [] when it can */,
            notices?: Blocker[] /* what it should know but needn't block on: secret_missing (it reads an environment variable a roll secrets environment doesn't set), secret_unstored (a credential roll secrets doesn't hold, unless roll.toml makes it a blocker); absent when none */,

@@ -1160,6 +1160,8 @@ export interface Change {
   preview: Preview | null;
   /** The changeset it landed as, once landed. */
   landed_as: string | null;
+  /** When it landed or was closed (absent while open, and on changes that ended before it was kept). */
+  ended_at?: number;
   conflict: { paths: string[]; head: string } | null;
   created_at: number;
   updated_at: number;

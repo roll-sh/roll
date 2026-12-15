@@ -325,28 +325,41 @@ impl Switching {
 
     /// The store didn't switch: requests go where they went before, and the new deployment's
     /// instances finish what they took meanwhile and go. When a later switch routed on top of
-    /// this one, it owns what it took, so only this one's old instances go back.
+    /// this one, it owns what it took, so only this one's old instances go back. A volume's one
+    /// writer (or a single runner) keeps the environment locked until the new deployment's
+    /// instances have stopped: the old one never starts beside them.
     pub async fn undo(self) {
         let Switching { live, tpl, before, canary, old, hold } = self;
+        let one_writer = hold.is_some();
         let _g = match hold {
             Some(g) => g,
             None => live.wake.clone().lock_owned().await,
         };
         let gone: Vec<Arc<Inst>> = {
             let mut cur = live.template.lock();
-            if !cur.as_ref().is_some_and(|t| Arc::ptr_eq(t, &tpl)) {
-                drop(cur);
-                live.drain(old, live.drain_of(&tpl.run));
-                return;
+            // By deployment, not by pointer: a registry login or a file rewrites the template in
+            // place (`set_registry`, `set_file`), and a closed environment's new CA writes the
+            // store's active one, `before`'s (`set_template`), kept as written.
+            match cur.as_ref() {
+                Some(t) if t.deployment == tpl.deployment => *cur = before,
+                Some(t) if before.as_ref().is_some_and(|b| b.deployment == t.deployment) => {}
+                _ => {
+                    drop(cur);
+                    live.drain(old, live.drain_of(&tpl.run));
+                    return;
+                }
             }
-            *cur = before;
             *live.canary.lock() = canary;
             let mut insts = live.insts.lock();
             let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *insts).into_iter().partition(|i| i.deployment == tpl.deployment);
             *insts = old.into_iter().chain(keep).collect();
             gone
         };
-        live.drain(gone, live.drain_of(&tpl.run));
+        if one_writer {
+            live.discard(&gone).await;
+        } else {
+            live.drain(gone, live.drain_of(&tpl.run));
+        }
     }
 }
 
@@ -874,6 +887,20 @@ impl EnvLive {
 
     pub fn template(&self) -> Option<Arc<Template>> {
         self.template.lock().clone()
+    }
+
+    /// The deployment every request goes to, whose answers the response cache may keep: a
+    /// canary's once it takes every request (before its promotion makes it the template), the
+    /// template's without one, and none while a canary takes a share (an answer kept then would
+    /// be served to the other side's visitors).
+    pub fn cache_from(&self) -> Option<String> {
+        // The template's lock first, as everything taking both does.
+        let tpl = self.template.lock();
+        match self.canary.lock().as_ref() {
+            Some((t, 100)) => Some(t.deployment.clone()),
+            Some(_) => None,
+            None => tpl.as_ref().map(|t| t.deployment.clone()),
+        }
     }
 
     pub fn instances(&self) -> Vec<Arc<Inst>> {
@@ -3336,10 +3363,32 @@ mod tests {
         drop(l);
         settled(|| running("dep_bbbbbbbbbbbb") == 0).await;
 
+        // A template rewritten in place meanwhile (a registry login changed) is still this
+        // switch's: undone all the same.
+        let s = live.route_to(new.clone(), live.prepare(&new, None).await.unwrap()).await.unwrap();
+        live.set_registry(None);
+        s.undo().await;
+        assert_eq!(live.acquire().await.unwrap().inst.deployment, "dep_aaaaaaaaaaaa");
+        settled(|| running("dep_bbbbbbbbbbbb") == 0).await;
+
         // The store switched: the old one drains and goes.
         live.route_to(new.clone(), live.prepare(&new, None).await.unwrap()).await.unwrap().keep();
         assert_eq!(live.acquire().await.unwrap().inst.deployment, "dep_bbbbbbbbbbbb");
         settled(|| running("dep_aaaaaaaaaaaa") == 0).await;
+
+        // A volume's one writer: the refused deployment's instance has stopped once the undo
+        // lets go, so the old one starts alone on the volume.
+        let fake = Fake::new();
+        let live = EnvLive::new("svc_x", "production", fake.clone(), LiveConfig { probe_every: Duration::from_millis(1), drain: Duration::from_secs(30), ..Default::default() }, LogHub::new(None).sink("env:x", Stream::System));
+        let run = Run { volume: Some(crate::model::Volume { mount: "/data".into(), size_gb: 1, backups: None, shared: false }), min_instances: 1, ..Run::default() };
+        let (old, new) = (template_of("dep_aaaaaaaaaaaa", run.clone(), &[]), template_of("dep_bbbbbbbbbbbb", run, &[]));
+        let p = live.prepare(&old, None).await.unwrap();
+        live.commit(old, p).await;
+        live.route_to(new.clone(), live.prepare(&new, None).await.unwrap()).await.unwrap().undo().await;
+        let on_volume = |dep: &str| fake.instances("svc_x").into_iter().filter(|(_, d, st)| d == dep && *st == FakeState::Running).count();
+        assert_eq!(on_volume("dep_bbbbbbbbbbbb"), 0, "stopped before the undo let go");
+        assert_eq!(live.acquire().await.unwrap().inst.deployment, "dep_aaaaaaaaaaaa");
+        assert_eq!((on_volume("dep_aaaaaaaaaaaa"), on_volume("dep_bbbbbbbbbbbb")), (1, 0));
     }
 
     #[tokio::test]
