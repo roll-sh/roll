@@ -2519,7 +2519,7 @@ fn counts_over_displaced_rows_match_serial() {
 /// snapshot sees none of them: nothing passed over or put for them). A full read through the
 /// chunks gives the serial path's rows, before and after.
 fn counts_over_displaced_rows_inner() {
-    use pg_engine::exec::parscan::{DISPLACED_COUNTS, DISPLACED_ROWS};
+    use pg_engine::exec::parscan::{DISPLACED_COUNTS, DISPLACED_COUNTS_AFTER_FILLS, DISPLACED_ROWS};
     use std::sync::atomic::Ordering::Relaxed;
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
@@ -2555,11 +2555,17 @@ fn counts_over_displaced_rows_inner() {
         assert_eq!(out(s, full), serial_full, "{what}: {full}");
         assert!(DISPLACED_ROWS.load(Relaxed) > put, "{what}: the full read put displaced rows in their places");
     };
+    let after_fills = DISPLACED_COUNTS_AFTER_FILLS.load(Relaxed);
     check(&mut s, "as inserted");
     // (Rows the free space took, listed by the model as displaced, deleted: their line pointers
     // stay in the heap until a VACUUM.)
     s.query("DELETE FROM f WHERE id BETWEEN 6001 AND 6400 OR id % 997 = 0").unwrap();
     check(&mut s, "after deletes");
+    // (With column blocks a reader takes its first batch before it counts: counts begun after
+    // the fills handed rows up, the rows they left counted.)
+    if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
+        assert!(DISPLACED_COUNTS_AFTER_FILLS.load(Relaxed) > after_fills, "counts begun after fills");
+    }
 }
 
 #[test]

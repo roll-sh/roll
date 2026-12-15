@@ -446,6 +446,9 @@ impl FillRows for ListFill {
 
 /// Bare counts a `DisplacedFill` took without making its rows (`DisplacedFill::fill_count`; tests).
 pub static DISPLACED_COUNTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Of those, counts begun after the fills before them handed rows up (a reader of column blocks
+/// takes its first batch lazily before it counts, `Reader::can_count`; tests).
+pub static DISPLACED_COUNTS_AFTER_FILLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Rows `DisplacedFill` put in their places (tests distinguish this source).
 pub static DISPLACED_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -609,8 +612,14 @@ impl<F: FillRows> FillRows for DisplacedFill<F> {
     fn fill_count(&mut self, b: &mut RowBatch, max: usize) -> Result<usize> {
         let (mut held, mut ahead, mut give) = match self.count.take() {
             Some(c) => c,
+            // (A reader of column blocks takes its first batch through `fill_lazy` before it
+            // counts (`Reader::can_count`, `counts_after_lazy`): the rows that fill left in
+            // `batch` are still to count, and the lists stand part way.)
             None => {
                 DISPLACED_COUNTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if self.batch.remaining() > 0 || self.at != (0, 0) {
+                    DISPLACED_COUNTS_AFTER_FILLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 let held = self.batch.remaining();
                 self.batch.clear();
                 self.lz.clear();
