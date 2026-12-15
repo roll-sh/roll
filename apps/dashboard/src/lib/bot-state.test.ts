@@ -56,6 +56,14 @@ describe("steps", () => {
     expect([stepLine(step({ kind: "read", arg: "Read src/lib.rs" })).arg, stepLine(step({ kind: "search", arg: 'Search "parse("' })).arg]).toEqual(["src/lib.rs", '"parse("']);
   });
 
+  it("say roll's own tools by what they did, never by their names", () => {
+    expect(stepLine(step({ kind: "roll", arg: "list_repos", status: "done" })).verb).toBe("Listed repos");
+    expect(stepLine(step({ kind: "roll", arg: "list_changes in acme/web", status: "running" })).verb).toBe("Listing changes in acme/web");
+    expect(stepLine(step({ kind: "roll", arg: "comment_work #12", status: "done" })).verb).toBe("Commented on issue #12");
+    expect(stepLine(step({ kind: "roll", arg: "make_bot @ivy", status: "done" })).verb).toBe("Made a bot @ivy");
+    expect(stepLine(step({ kind: "roll", arg: "mystery_thing", status: "done" })).verb).toBe("Used mystery thing");
+  });
+
   it("fold a finished turn into its count and how long it took", () => {
     expect(foldLine(turn({ created_at: T0, started_at: T0 + 2, ended_at: T0 + 254 }), 12)).toBe("12 steps · 4m 12s");
   });

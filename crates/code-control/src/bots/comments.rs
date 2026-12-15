@@ -368,7 +368,7 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
             // 7). One still dispatching can be held or refused yet, and the steer lost with it.
             let steering: Option<(String, Option<String>)> = c
                 .query_row(
-                    "SELECT id, steers FROM bot_turns WHERE session_id = ? AND asked_by = ? AND state IN ('running', 'waiting') ORDER BY seq DESC LIMIT 1",
+                    "SELECT id, steers FROM bot_turns WHERE session_id = ? AND asked_by = ? AND state IN ('running', 'waiting') AND report IS NULL ORDER BY seq DESC LIMIT 1",
                     params![session, author_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )

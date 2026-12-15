@@ -245,6 +245,8 @@ pub struct FakeData {
     pub locks: Mutex<Vec<(String, String)>>,
     /// The rows each branch holds, written by a test (a copy starts with its branch's).
     pub rows: Mutex<HashMap<String, Vec<String>>>,
+    /// SQL run on its branches: (branch, sql).
+    pub queries: Mutex<Vec<(String, String)>>,
 }
 
 impl FakeData {
@@ -270,6 +272,7 @@ impl FakeData {
             fail_restores: AtomicUsize::new(0),
             locks: Mutex::new(Vec::new()),
             rows: Mutex::new(HashMap::new()),
+            queries: Mutex::new(Vec::new()),
         })
     }
 }
@@ -382,6 +385,14 @@ impl Brancher for FakeData {
             None => roll_previews::Browse::Tables { tables },
             Some(t) => roll_previews::Browse::Rows { table: t.into(), columns: vec!["email".into()], rows: vec![vec![Some(format!("user-1@{branch}.invalid"))]], more: false },
         }))
+    }
+    async fn query(&self, _parent: &str, branch: &str, sql: &str) -> anyhow::Result<Option<roll_previews::BranchQuery>> {
+        if self.kind != Kind::Postgres {
+            return Ok(None);
+        }
+        self.queries.lock().push((branch.to_string(), sql.to_string()));
+        let rows = vec![vec![Some(branch.to_string())]];
+        Ok(Some(roll_previews::BranchQuery { results: vec![roll_previews::QueryResult { columns: vec!["current_user".into()], rows, affected: 1 }], cut: false, took_ms: 1 }))
     }
     async fn branch_schema(&self, _parent: &str, _branch: &str) -> anyhow::Result<Option<Vec<String>>> {
         // As it's made, a branch is its parent.

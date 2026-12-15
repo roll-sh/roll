@@ -5,7 +5,7 @@
  * (`useBotStream` says whether all of them are live). A repo's pages follow its own event stream
  * instead (`RepoLive`, `useRepoBotEvents`), which a reader who isn't the bot owner's member may open.
  *
- * Events are whole records (newest `updated_at` wins): a page sets what it shows only when the
+ * Events are whole records (the latest read wins: `newer`): a page sets what it shows only when the
  * record moved on, so an event that repeats what's shown changes nothing and nothing re-animates.
  */
 
@@ -87,9 +87,15 @@ export function usePollWhenDown(live: boolean, read: () => void, every = 30_000)
   }, [live, every]);
 }
 
-/** Whether `next` moved on from `shown` (newer, or the same time with other contents). */
-export function newer<T extends { updated_at: number }>(shown: T | null | undefined, next: T): boolean {
+/**
+ * Whether `next` moved on from `shown`: read later by the server (`as_of`, when both say), else
+ * newer, or the same time with other contents. Records arrive out of order (a read answered after
+ * an event, two events made at once), and `updated_at` is in seconds and stays put through a
+ * step or a report: by it alone, the older of two records can win and stay on screen.
+ */
+export function newer<T extends { updated_at: number | null; as_of?: number }>(shown: T | null | undefined, next: T): boolean {
   if (!shown) return true;
-  if (next.updated_at !== shown.updated_at) return next.updated_at > shown.updated_at;
+  if (shown.as_of != null && next.as_of != null && next.as_of !== shown.as_of) return next.as_of > shown.as_of;
+  if (next.updated_at !== shown.updated_at) return (next.updated_at ?? 0) > (shown.updated_at ?? 0);
   return JSON.stringify(next) !== JSON.stringify(shown);
 }

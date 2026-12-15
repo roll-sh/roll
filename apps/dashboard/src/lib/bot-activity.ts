@@ -12,7 +12,7 @@ export type Activity = "reading" | "searching" | "editing" | "running" | "writin
 /**
  * The activity a live step shows, or null for the plain busy pose: no step (it's thinking, or
  * between steps), a step that has ended, or one whose kind says nothing a face can act out (a
- * review that isn't reading, `other`). Its report (roll's `report` tool) is writing.
+ * review that isn't reading, `other`). roll's own tools act out what they do (`rollActivity`).
  */
 export function activityOf(step: Pick<LiveStep, "kind" | "arg" | "status"> | null | undefined): Activity | null {
   if (!step || step.status !== "running") return null;
@@ -31,7 +31,18 @@ export function activityOf(step: Pick<LiveStep, "kind" | "arg" | "status"> | nul
       return "running";
     case "comment":
       return "writing";
+    case "roll":
+      return rollActivity(step.arg);
     default:
-      return /^(mcp__roll__)?report$/i.test(step.arg) ? "writing" : null;
+      return null;
   }
+}
+
+/** roll's own tools by what they do: reading what's there, looking for something, or writing to someone. */
+function rollActivity(arg: string): Activity | null {
+  const tool = arg.trim().split(/\s+/)[0] ?? "";
+  if (/^(search|search_code|mentionable)$/.test(tool)) return "searching";
+  if (/^(list|get|read|fetch|log|blame|compare|bot_session|bot_chat|teammate_replies)(_|$)/.test(tool)) return "reading";
+  if (/^(comment|ask_bot|chat_bot|message_|remember|review|request_review)/.test(tool)) return "writing";
+  return null;
 }

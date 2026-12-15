@@ -306,6 +306,34 @@ impl ReadSecurity {
         })))
     }
 
+    /// The read restrictions of `p` in `st`, outside its request: what the invariant's check
+    /// asks of each caller a change is made for ([`super::invariant`]). `action` is the one
+    /// its request was authorized as. No browser key policy: such a key changes nothing.
+    pub fn of_principal(cluster: &Cluster, st: Arc<crate::meta::ClusterState>, p: &Principal, action: &str) -> Option<ReadSecurity> {
+        if p.is_superuser() {
+            return None;
+        }
+        let eff = super::effective(&super::file_roles(cluster), &st, p);
+        let restricted = eff.own.iter().chain(eff.limited_by.iter().flatten()).chain(eff.also.iter().flatten()).flat_map(|r| r.indices.iter()).any(|g| g.query.is_some() || g.field_security.is_some() || !g.masked.is_empty());
+        let unlimited = || std::sync::atomic::AtomicI64::new(i64::MAX);
+        Some(ReadSecurity(Arc::new(Inner {
+            principal: p.clone(),
+            eff,
+            restricted,
+            st,
+            action: action.to_string(),
+            user: user_params(p),
+            salt: super::opensearch::masking_salt(cluster),
+            browser: None,
+            fetch_left: unlimited(),
+            inference_left: unlimited(),
+            sub_searches_left: unlimited(),
+            highlight_left: unlimited(),
+            highlights_skipped: Default::default(),
+            authorized: Default::default(),
+        })))
+    }
+
     /// The browser key policy its reads run under (`None`: not a browser key).
     pub fn browser(&self) -> Option<&super::browser::Policy> {
         self.0.browser.as_ref()
@@ -596,6 +624,38 @@ impl ReadSecurity {
             let (entries, _) = self.granting(set, action, index);
             !entries.is_empty() && (entries.iter().all(|g| g.query.is_some()) || entries.iter().all(|g| g.field_security.is_some()) || entries.iter().any(|g| !g.masked.is_empty()))
         })
+    }
+
+    /// What restricts `action` on `index` for this reader, as text: the same while the reader's
+    /// document and field level security there is what it was (the role queries, field lists
+    /// and masks of the entries granting it, the alias filters that bound it, and the `_user`
+    /// a role query's template reads). Empty where nothing restricts it. What keeps rows it
+    /// can't filter again (a SQL cursor) compares this with the one it kept.
+    pub fn fingerprint(&self, action: &str, index: &str) -> String {
+        if !self.0.restricted && !self.filtered(index) {
+            return String::new();
+        }
+        let json = |v: Option<&Value>| v.map(Value::to_json).unwrap_or_default();
+        let (mut out, mut restricted) = (String::new(), false);
+        for set in self.sets() {
+            let (entries, bound) = self.granting(set, action, index);
+            out.push('{');
+            for g in entries {
+                restricted |= g.query.is_some() || g.field_security.is_some() || !g.masked.is_empty();
+                out.push_str(&format!("({})({})({:?})", json(g.query.as_ref()), json(g.field_security.as_ref()), g.masked));
+            }
+            out.push('|');
+            for filter in bound {
+                restricted = true;
+                out.push_str(&format!("({})", filter.to_json()));
+            }
+            out.push('}');
+        }
+        if !restricted {
+            return String::new();
+        }
+        out.push_str(&self.0.user.to_json());
+        out
     }
 
     /// The fields of `index` that `action` may read, `None` when every field.

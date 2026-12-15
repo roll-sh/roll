@@ -1192,8 +1192,10 @@ fn render(ctx: &Ctx, columns: Option<&[(String, String)]>, rows: &[Vec<Value>], 
     }
 }
 
-/// Splits a result at `fetch_size`, keeping the rest behind a cursor.
-fn page(ctx: &Ctx, result: &Result, fetch: usize) -> EsResult<Option<String>> {
+/// Splits a result at `fetch_size`, keeping the rest behind a cursor, with what the cursor's
+/// pages are held to (`reads`: `security::sql_reads` of the query's table, as its opener read
+/// it).
+fn page(ctx: &Ctx, result: &Result, fetch: usize, reads: &Value) -> EsResult<Option<String>> {
     if result.rows.len() <= fetch {
         return Ok(None);
     }
@@ -1202,6 +1204,7 @@ fn page(ctx: &Ctx, result: &Result, fetch: usize) -> EsResult<Option<String>> {
         "rows" => Value::Arr(result.rows[fetch..].iter().map(|r| Value::Arr(r.clone())).collect()),
         "text" => Value::Arr(result.text_rows[fetch..].iter().map(|r| Value::Arr(r.iter().map(|s| Value::from(s.clone())).collect())).collect()),
         "fetch" => fetch,
+        "reads" => reads.clone(),
     };
     ctx.cluster.xpack.results.put(cursor.clone(), Entry { kind: Kind::SqlCursor, response: Value::Null, start_ms: ctx.now_ms, expiration_ms: ctx.now_ms + CURSOR_KEEP_MS, bytes: 0, extra: rest, owner: crate::xpack::async_results::owner(ctx) }, ctx.now_ms)?;
     Ok(Some(cursor))
@@ -1217,19 +1220,33 @@ fn bad_cursor() -> EsError {
     EsError::illegal_argument("Input stream is not compressed with DEFLATE!")
 }
 
+/// A cursor's next page, authorized as Elasticsearch 9.5.5 authorizes it (observed): the SQL
+/// action by name, by the caller's roles as they are now, before the cursor is looked at (403
+/// for anyone's); then a search of the indices the query read (403 naming the search). The
+/// rows a cursor keeps were read under its opener's document and field level security of then
+/// and can't be filtered again, so once that security isn't what it was the cursor ends with
+/// no rows (Elasticsearch, which searches again, answers what the new security shows: nothing
+/// where a role query added since hides the rest). A 403 leaves the cursor where it was.
 fn next_page(ctx: &Ctx, cursor: &str) -> EsResult<Reply> {
+    crate::xpack::security::authorize_sql_page(ctx)?;
     let Some(e) = crate::xpack::async_results::get_own(ctx, cursor, Kind::SqlCursor)? else {
         if foreign_cursor(cursor) {
             return Err(bad_cursor());
         }
         return Err(EsError::illegal_argument("Unknown or expired cursor"));
     };
+    // One kept before cursors remembered what they read holds nothing to compare: its opener's.
+    let reads = e.extra.get("reads").cloned().unwrap_or(Value::Null);
+    let unchanged = reads.is_null() || crate::xpack::security::sql_page_reads(ctx, &reads)?;
     crate::xpack::async_results::remove_own(ctx, cursor, Kind::SqlCursor);
+    if !unchanged {
+        return render(ctx, None, &[], &[], None, None);
+    }
     let rows: Vec<Vec<Value>> = e.extra.get("rows").and_then(Value::as_array).map(|a| a.iter().map(|r| r.as_array().cloned().unwrap_or_default()).collect()).unwrap_or_default();
     let text: Vec<Vec<String>> = e.extra.get("text").and_then(Value::as_array).map(|a| a.iter().map(|r| r.as_array().map(|x| x.iter().map(Value::to_es_string).collect()).unwrap_or_default()).collect()).unwrap_or_default();
     let fetch = e.extra.get("fetch").and_then(Value::as_i64).unwrap_or(1000).max(1) as usize;
     let res = Result { columns: Vec::new(), rows, text_rows: text };
-    let next = page(ctx, &res, fetch)?;
+    let next = page(ctx, &res, fetch, &reads)?;
     let n = res.rows.len().min(fetch);
     render(ctx, None, &res.rows[..n], &res.text_rows[..n], next.as_deref(), None)
 }
@@ -1258,10 +1275,17 @@ pub async fn query(ctx: &Ctx<'_>) -> EsResult<Reply> {
     }
     let stmt = parse_with(sql, &params_of(body.get("params")))?;
     let lenient = body.get("field_multi_value_leniency").and_then(Value::as_bool).unwrap_or(false);
+    // What the query reads, for its cursor's pages (a `SHOW` reads no index).
+    let table = match &stmt {
+        Stmt::Select { table, .. } => table.clone(),
+        _ => String::new(),
+    };
     let result = run(ctx, stmt, body.get("filter").cloned(), lenient).await?;
     let is_async = body.get("wait_for_completion_timeout").is_some() || body.get("keep_on_completion").and_then(Value::as_bool) == Some(true);
     let fetch = fetch as usize;
-    let cursor = page(ctx, &result, fetch)?;
+    // Read only when there is a second page to hold to it.
+    let reads = if result.rows.len() > fetch { crate::xpack::security::sql_reads(ctx, &table) } else { Value::Null };
+    let cursor = page(ctx, &result, fetch, &reads)?;
     let n = result.rows.len().min(fetch);
     if is_async {
         let keep = body.get("keep_alive").map(|k| crate::units::TimeValue::parse(&k.to_es_string(), "keep_alive")).transpose()?.map_or(5 * 24 * 3600 * 1000, |t| t.as_millis());

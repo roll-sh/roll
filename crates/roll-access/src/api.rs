@@ -649,7 +649,20 @@ async fn checkup(State(a): S, ext: Extensions) -> crate::Result<Json<Value>> {
     // whether what roll-access keeps sealed still needs the previous key. `null` without a key.
     let whole = who.mine().is_none();
     let (found, reseal) = blocking(a.clone(), move |a| {
-        let reseal = if whole { a.resealed()?.map(|r| r.json()) } else { None };
+        let reseal = if whole {
+            a.resealed()?.map(|r| {
+                let mut v = r.json();
+                // Several regions: the read regions whose spools hold "all" back, and why.
+                if let Ok(pending) = a.spool_pending()
+                    && !pending.is_empty()
+                {
+                    v["spool"] = json!(pending);
+                }
+                v
+            })
+        } else {
+            None
+        };
         Ok((checkup_rows(a, &who)?, reseal))
     })
     .await?;

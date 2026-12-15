@@ -882,6 +882,52 @@ async fn one_chat_goes_on_through_a_stop_and_a_failure() {
     assert_eq!(v["turns"].as_array().map(Vec::len), Some(5), "{v}");
 }
 
+/// §7.6: the report ends the turn at once, while the provider's run still goes on after it (a
+/// closing line, a stream that doesn't close): the chat reads done with its answer, and the next
+/// message waits for that run to wind down, then goes on in the same conversation.
+#[tokio::test]
+async fn a_report_ends_the_turn_while_its_run_goes_on() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    let (chat, first) = w.say("ana", "plan a feature", "r1").await;
+    let (_, _, _, _, token) = started(&home.nth("bot.start", 1).await);
+    w.turn_until("ana", &first, "the first running", |t| t["state"] == "running").await;
+    // Loading deferred tools and the report are plumbing; roll's own tool is work, by its name.
+    home.node("thr_bot1", 1, 1, json!({ "type": "tool", "name": "ToolSearch", "kind": "search", "title": "select:mcp__roll__report,mcp__roll__list_repos" }));
+    home.node("thr_bot1", 1, 2, json!({ "type": "tool", "name": "mcp__roll__list_repos", "kind": "mcp", "title": "roll: list_repos", "input": { "owner": "acme", "repo": "web" } }));
+    home.node("thr_bot1", 1, 3, json!({ "type": "tool", "name": "mcp__roll__report", "kind": "mcp", "title": "roll: report" }));
+    let v = w.chat_until("ana", "its steps in the log", |v| v["live"]["step"]["kind"] == "roll").await;
+    let steps: Vec<(&str, &str)> = v["logs"][0]["steps"].as_array().unwrap().iter().map(|s| (s["kind"].as_str().unwrap(), s["arg"].as_str().unwrap())).collect();
+    assert_eq!(steps, [("roll", "list_repos in acme/web")], "{v}");
+    assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "**What's the feature?**" })).await, StatusCode::NO_CONTENT);
+    // The home's run never says it ended.
+    let v = w.chat_until("ana", "done at its report", |v| v["turns"][0]["state"] == "done").await;
+    assert_eq!(v["turns"][0]["reply"].as_str(), Some("**What's the feature?**"), "{v}");
+    let (_, second) = w.say("ana", "a dark mode", "r2").await;
+    w.turn_until("ana", &second, "the second dispatching", |t| t["state"] == "dispatching").await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(home.sent("bot.start").len(), 1, "no second run on a thread still running");
+    home.finish("thr_bot1", 1, "completed");
+    let (_, thread, _, _, _) = started(&home.nth("bot.start", 2).await);
+    assert_eq!(thread.as_deref(), Some("thr_bot1"), "the same conversation");
+    // A message the moment its report is in, before the turn has ended: no one would read a steer
+    // now, so it's a turn of its own.
+    w.turn_until("ana", &second, "the second running", |t| t["state"] == "running").await;
+    w.a.code.db.sql().execute("UPDATE bot_turns SET report = ? WHERE id = ?", code_sql::params![json!({ "status": "done", "summary": "Dark mode it is." }).to_string(), second.as_str()]).unwrap();
+    let (_, third) = w.say("ana", "thanks!", "r3").await;
+    assert_ne!(third, second, "a turn of its own, not a steer on one that's over");
+    // A follow-up and its answer stay in the chat, each its own turn, read newer each time.
+    let before = w.chat_until("ana", "the second done", |v| v["turns"][1]["state"] == "done").await;
+    let v = w.chat_until("ana", "read again", |_| true).await;
+    let said: Vec<(&str, Option<&str>, usize)> = v["turns"].as_array().unwrap().iter().map(|t| (t["message"].as_str().unwrap(), t["reply"].as_str(), t["steers"].as_array().map_or(0, Vec::len))).collect();
+    assert_eq!(said[..2], [("plan a feature", Some("**What's the feature?**"), 0), ("a dark mode", Some("Dark mode it is."), 0)], "{v}");
+    assert_eq!(said[2].0, "thanks!", "{v}");
+    assert!(v["as_of"].as_i64().is_some() && v["summary"]["as_of"].as_i64().is_some(), "{v}");
+    assert!(v["as_of"].as_i64() >= before["as_of"].as_i64(), "a later read is newer: {v}");
+}
+
 /// §2.1, §10.6: two people's chats with one bot are two, each its own person's: neither reads the
 /// other's (not as an org admin, not by its id), and a bot's row carries only the caller's own.
 #[tokio::test]
@@ -1706,7 +1752,8 @@ async fn money_is_reserved_before_dispatch() {
     // The first ends having cost $0.60: its reservation goes, its cost stays.
     assert_eq!(w.a.req("POST", &format!("{bot}/sessions/{first}/report"), Some(json!({ "status": "done", "summary": "It backs off." })), Some(&token)).await.0, StatusCode::NO_CONTENT);
     home.finish_costing("thr_bot1", 1, 0.6);
-    let t = w.turn_until("ana", &turn1, "the first done", |t| t["state"] == "done").await;
+    // It's done at its report; its cost comes with its run's end.
+    let t = w.turn_until("ana", &turn1, "the first done, costing $0.60", |t| t["state"] == "done" && t["usage"]["usd"].as_f64() == Some(0.6)).await;
     assert_eq!(reserved(&turn1), None, "{t}");
     let (_, b) = w.a.req("GET", bot, None, A).await;
     assert_eq!(b["usd_month"].as_f64(), Some(0.6), "{b}");
@@ -2183,7 +2230,8 @@ async fn a_gateway_turn_holds_to_the_bots_budget() {
     assert_eq!(host.sent("gateway.client.issue").len(), 1, "nothing issued for a turn that waits");
     assert_eq!(w.a.req("POST", &format!("{bot}/sessions/{first}/report"), Some(json!({ "status": "done", "summary": "It backs off." })), Some(&token)).await.0, StatusCode::NO_CONTENT);
     home.finish_costing("thr_bot1", 1, 0.3);
-    w.turn_until("ana", &turn1, "the first done", |t| t["state"] == "done").await;
+    // It ended at its report; its run's cost is recorded as the run winds down (§7.6).
+    w.turn_until("ana", &turn1, "the first done, costed", |t| t["state"] == "done" && t["usage"]["usd"].as_f64() == Some(0.3)).await;
     let (_, b) = w.a.req("GET", bot, None, A).await;
     assert_eq!(b["usd_month"].as_f64(), Some(0.3), "a gateway turn's cost counts: {b}");
 }
@@ -2554,7 +2602,7 @@ async fn a_goals_turns_hold_at_its_budget() {
     assert!(s.is_success());
     let thread = w.bot_session_until("acme/lead", &session, "the planning turn runs", |v| v["thread_id"].is_string()).await["thread_id"].as_str().unwrap().to_string();
     home.finish_costing(&thread, 1, 0.4);
-    w.bot_session_until("acme/lead", &session, "the planning turn ends", |v| v["turns"][0]["state"] == "done").await;
+    w.bot_session_until("acme/lead", &session, "the planning turn ends, costed", |v| v["turns"][0]["state"] == "done" && v["turns"][0]["usage"]["usd"].as_f64() == Some(0.4)).await;
     assert_eq!(w.as_person("ana", "POST", &format!("/v1/code/work/{goal}/plan/approve"), Some(json!({ "rev": 1 }))).await.0, StatusCode::OK);
     let set_aside: f64 = w.a.code.db.sql().query_row("SELECT usd FROM bot_reservations WHERE goal_id = ? AND turn_id LIKE 'goal:%'", [goal.as_str()], |r| r.get(0)).unwrap();
     assert_eq!(set_aside, 0.6);

@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Change, Compare } from "@/lib/code-api";
 import { pendingKey } from "@/lib/review";
 import { api, resetApi } from "@/test/api";
+import { viewerBots } from "@/lib/bots-api";
 import { change, fileDiff, info, repo, review, T0, thread, user } from "@/test/fixtures";
 import { MarkStateProvider } from "../mark-state";
 import { CodeChange } from "./changes";
@@ -186,16 +187,61 @@ describe("CodeChange: landing and the merge queue", () => {
 });
 
 describe("CodeChange: since your review", () => {
-  it("shows what changed since the head your last review read, tree to tree", async () => {
+  it("shows what changed since your last review, or in any revisions picked, tree to tree", async () => {
     api.info.mockResolvedValue(info({ caller: { kind: "owner", owner: "grace" } }));
+    api.change.mockResolvedValue(change({ revision: 3 }));
     api.reviews.mockResolvedValue([review({ reviewer: user("grace"), head: "cs_old000000", revision: 1 }), review({ id: "rev_2", reviewer: user("ada"), head: "cs_head000000", revision: 2 })]);
+    // Revision 2 rebased onto a newer main.
+    api.revisions.mockResolvedValue([
+      { revision: 3, base: "cs_base000000", head: "cs_head000000", created_at: T0 },
+      { revision: 2, base: "cs_base000000", head: "cs_two", created_at: T0 },
+      { revision: 1, base: "cs_main0", head: "cs_old000000", created_at: T0 },
+    ]);
     api.compareTrees.mockResolvedValue({ base: "cs_old000000", head: "cs_head000000", merge_base: null, merge_base_missing: null, behind: 0, changesets: [], changesets_truncated: false, files: [fileDiff({ path: "src/since.ts" })], files_total: 1, files_truncated: false });
     const { u } = await openChange();
-    await u.click(await screen.findByRole("radio", { name: "Since your review (rev 1)" }));
+    await u.click(await screen.findByRole("button", { name: "Since your review (rev 1)" }));
     expect(api.compareTrees).toHaveBeenCalledWith("acme/web", "cs_old000000", "cs_head000000");
     expect(await screen.findByText("src/since.ts")).toBeInTheDocument();
-    await u.click(screen.getByRole("radio", { name: "All changes" }));
+    await u.click(screen.getByRole("button", { name: "All changes" }));
     expect(screen.queryByText("src/since.ts")).toBeNull();
+
+    // One revision: what its push changed, from the head before it, and the base it moved to said.
+    await u.click(screen.getByRole("button", { name: "Revisions" }));
+    await u.click(screen.getByRole("menuitemradio", { name: /^Revision 2/ }));
+    expect(api.compareTrees).toHaveBeenLastCalledWith("acme/web", "cs_old000000", "cs_two");
+    expect(await screen.findByText(/The base moved between these revisions/)).toBeInTheDocument();
+    // Shift-click: the range from it to the latest.
+    await u.click(screen.getByRole("button", { name: "Revision 2" }));
+    await u.keyboard("{Shift>}");
+    await u.click(screen.getByRole("menuitemradio", { name: /^Revision 3/ }));
+    await u.keyboard("{/Shift}");
+    expect(api.compareTrees).toHaveBeenLastCalledWith("acme/web", "cs_old000000", "cs_head000000");
+    expect(screen.getByRole("button", { name: "Revisions 2–3" })).toBeInTheDocument();
+  });
+});
+
+describe("CodeChange: the conversation's timeline", () => {
+  it("interleaves pushes and reviews with the comments, and a push shows its changes", async () => {
+    const comments = vi.spyOn(viewerBots, "comments").mockResolvedValue([]);
+    const sessions = vi.spyOn(viewerBots, "sessions").mockResolvedValue([]);
+    api.change.mockResolvedValue(change({ revision: 2 }));
+    api.revisions.mockResolvedValue([
+      { revision: 2, base: "cs_base000000", head: "cs_head000000", created_at: T0 + 200 },
+      { revision: 1, base: "cs_base000000", head: "cs_one", created_at: T0 },
+    ]);
+    api.reviews.mockResolvedValue([review({ reviewer: user("ada"), verdict: "request_changes", revision: 1, created_at: T0 + 100 })]);
+    api.compareTrees.mockResolvedValue({ base: "cs_one", head: "cs_head000000", merge_base: null, merge_base_missing: null, behind: 0, changesets: [], changesets_truncated: false, files: [fileDiff({ path: "src/pushed.ts" })], files_total: 1, files_truncated: false });
+    const { u } = await openChange();
+    const conv = screen.getByRole("region", { name: "Conversation" });
+    const push = await within(conv).findByText(/Revision 2 pushed/);
+    const asked = within(conv).getByText(/requested changes/);
+    // The review came before the push.
+    expect(asked.compareDocumentPosition(push) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await u.click(within(conv).getByRole("button", { name: "Show its changes" }));
+    expect(api.compareTrees).toHaveBeenLastCalledWith("acme/web", "cs_one", "cs_head000000");
+    expect(await screen.findByText("src/pushed.ts")).toBeInTheDocument();
+    comments.mockRestore();
+    sessions.mockRestore();
   });
 });
 

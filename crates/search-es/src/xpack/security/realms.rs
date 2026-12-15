@@ -25,8 +25,13 @@ pub const MAX_REALMS: usize = 10;
 /// What a secret reads as (Elasticsearch's redaction marker); given back on a `PUT`, the stored
 /// secret is kept.
 pub const REDACTED: &str = "::es_redacted::";
-/// Realm names that are Elasticsearch's or roll's own.
-const RESERVED_NAMES: &[&str] = &["reserved", "default_native", "default_file", "native", "file", "_es_api_key", "_service_account", "roll", "internal", "__attach", "__anonymous", "__fallback", "_es_api_key_service"];
+/// Realm names that are Elasticsearch's or roll's own. `api_key`, `link` and `user` are how an
+/// owner of a scroll, a point in time or a stored result starts
+/// (`crate::search::contexts::owner_of`, `super::resource_owner`): no realm is named so.
+const RESERVED_NAMES: &[&str] = &[
+    "reserved", "default_native", "default_file", "native", "file", "_es_api_key", "_service_account", "roll", "internal", "__attach", "__anonymous", "__fallback", "_es_api_key_service", "api_key",
+    "link", "user",
+];
 /// Settings every realm has.
 const COMMON: &[&str] = &["type", "order", "enabled"];
 /// The most bytes a realm's settings take as JSON.
