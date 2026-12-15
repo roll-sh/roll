@@ -478,6 +478,7 @@ async fn run_job<T: AsRef<Path>>(
         cache: None,
         network,
         hardened,
+        keep: false,
     };
     let name = job.name.clone();
     // A run whose caller gives up (a person cancels it, the queue's timeout) still has its
