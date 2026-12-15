@@ -77,6 +77,8 @@ export function RevisionMenu({
                       <span className="block truncate">
                         Revision {r.revision}
                         {r.revision === revisions[0]?.revision && <span className="text-subtle"> · latest</span>}
+                        {/* On another base than the one before it: its diff holds what that base changed. */}
+                        {rebased(revisions, r) && <span className="text-subtle" title="Its base moved: what the default branch changed is in this revision's diff"> · rebased</span>}
                       </span>
                       {/* Its head's message (GitHub's commits list). */}
                       {r.summary && <span className="block truncate text-[11.5px] text-subtle">{r.summary}</span>}
@@ -99,6 +101,12 @@ export function RevisionMenu({
       )}
     </div>
   );
+}
+
+/** Whether a revision sits on another base than the one before it (a rebase, a merged main). */
+export function rebased(revisions: readonly ChangeRevision[], r: ChangeRevision) {
+  const before = revisions.find((x) => x.revision === r.revision - 1);
+  return !!before && before.base !== r.base;
 }
 
 /** The route's page size: a full page means there may be older ones. */
