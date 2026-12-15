@@ -5106,15 +5106,33 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
 `{ca}` label) works where rolld serves its host's root. Where rolld's public address has a path
 (an API behind a CDN at `https://example.com/api`), use the `/v1/secrets/est/{ca}` base.
 - **Enrolment bindings, always.** An admin of the CA's project makes one (`POST
-  …/cas/{id}/est/bindings {label?, names?, days?, max_uses?, renew_same_key?}`, audited; `roll
-  secrets cas est add NAME [--name D…] [--days N] [--max-uses N] [--label L] [--allow-new-key]`): an id (`est_…`, the username) and a
-  password, shown once and kept sealed with the project's data key. A binding is tied to its CA and
-  optionally to narrower `names` (each takes itself and every name under it, within the CA's
-  domains), an end, and a cap on enrolments (`max_uses`, 1–100,000). Every request looks its binding
-  up, never cached: revoking it (`DELETE …/est/bindings/{id}`, `roll secrets cas est rm NAME ID`),
-  its end, its cap, or its maker no longer reaching the project as an admin (`maker_reaches`, as
-  with ACME bindings) stops it at once. A CA has at most 200 live bindings. Give each site or batch
-  of devices its own binding with only its names, a cap and an end: the password is the whole proof.
+  …/cas/{id}/est/bindings {label?, names?, days?, max_uses?, reusable?, count?, renew_same_key?}`,
+  audited; `roll secrets cas est add NAME [--name D…] [--days N] [--uses N | --reusable | --count N]
+  [--out FILE] [--label L] [--allow-new-key]`): an id (`est_…`, the username) and a password, shown
+  once and kept sealed with the project's data key. A binding is tied to its CA and optionally to
+  narrower `names` (each takes itself and every name under it, within the CA's domains), an end, and
+  a cap on enrolments. Every request looks its binding up, never cached: revoking it (`DELETE
+  …/est/bindings/{id}`, `roll secrets cas est rm NAME ID`), its end, its cap, or its maker no longer
+  reaching the project as an admin (`maker_reaches`, as with ACME bindings) stops it at once.
+- **One-time codes by default.** A new binding enrols once (`max_uses: 1`), as EJBCA's and
+  step-ca's enrolment codes do: a password that leaks after its device enrolled enrols nothing more
+  (403, "made all 1 of its enrolments"). Its device keeps renewing with it: a reenroll takes no use.
+  More is the admin's explicit choice: `max_uses` 1–100,000 (`--uses N`), or `reusable: true`
+  (`--reusable`) for no cap, which the audit row names. Bindings made before this default keep the
+  cap they were made with (none, when none was given).
+- **A fleet's codes in one call.** `count` (1–1,000; `--count N`) makes that many one-time bindings
+  with the same label, names, end and renewal rule, each its own id and password, and answers a
+  list of them (`max_uses` and `reusable` aren't taken with it). They share a `batch` id
+  (`estb_…`), and the audit has one `ca.est.add` row naming the count and the batch. The CLI never
+  prints a code when its output isn't a terminal: there, `--out FILE` is required, and writes a new
+  file only its user can read (0600; on Windows an access list of the user and the Administrators),
+  a CSV of `username,password,base`; `--json` then prints the bindings without their passwords. The
+  dashboard's EST panel takes a number of codes too and saves them as such a file in the browser,
+  never shown in the page; its list folds a batch into one row.
+- **The CA's bindings.** A CA has at most 5,000 bindings that can still enrol (unrevoked, before
+  their end, a use left); a spent one-time binding doesn't count, since it only renews its device.
+  `GET …/cas/{id}/est` lists the newest 2,000 and the count of all (`total`). Give each device its
+  own code with only its names and an end: the password is the whole proof.
 - **HTTP Basic** (RFC 7030 §3.2.3): the binding's id and password. roll.sh sits behind a CDN that
   ends TLS, so a TLS client certificate never reaches rolld, and nothing here relies on one (nor on
   §3.5's `tls-unique` binding). A wrong password counts against the binding, durably and on every
@@ -5148,7 +5166,7 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   -r` keeps the key given with `-x` (without `-x` it makes a new one), `openssl req -new -key
   <the same key>` writes such a CSR, and devices' auto-renewal keeps its key unless set to
   regenerate one (Cisco IOS's `auto-enroll … regenerate`). A device that wants a new key enrols
-  it (`simpleenroll`, one use). A binding that allows a new key (`renew_same_key: false`: every
+  it (`simpleenroll`, one use; a spent one-time binding can't, so it gets a new code). A binding that allows a new key (`renew_same_key: false`: every
   binding made before the setting existed, so devices that rekey on renewal keep working, or one
   an admin set so) takes the old key or a new one, with the binding's password as the only proof. An admin
   changes it on a binding at any time (`PATCH …/est/bindings/{id} {renew_same_key}`, audited as
@@ -5163,7 +5181,7 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   password renews it, but never into a pile of valid ones, and the device whose certificate was
   taken over finds it revoked and is noticed. The device switches to the new certificate as it
   gets the answer; one whose answer was lost keeps a revoked certificate and enrols again
-  (`simpleenroll`, one use). A binding takes at most 100 reenrolls an hour (429 with `Retry-After`
+  (`simpleenroll`, one use; with a new code once its one-time code is spent). A binding takes at most 100 reenrolls an hour (429 with `Retry-After`
   after), so a loop can't grow the CA's CRL without bound. Audited as `ca.est.reenroll`, naming the
   certificate it renews and revoked.
 - **The CA's cap.** A CA keeps at most 10,000 unrevoked certificates from CSRs (`…/sign`, ACME,
@@ -10545,8 +10563,8 @@ isn't in the workspace is 404.
 | `POST /v1/secrets/acme/{ca}/cert/{serial}` | JWS, empty | `application/pem-certificate-chain`: the certificate, then the CA's chain (an intermediate's up to its root) |
 | `POST /v1/secrets/acme/{ca}/revoke-cert` | JWS (`kid`, or the certificate's key as `jwk`) of `{certificate, reason?}` | 200; on the CRL at once; `alreadyRevoked` |
 | `POST /v1/secrets/acme/{ca}/key-change` | JWS wrapping the new key's JWS of `{account, oldKey}` | the account; 409 and `Location` if another account has the new key |
-| `GET /cas/{id}/est` | | `{base, well_known, bindings: EstBinding[]}` (`read`; `base` is `<ROLL_CODE_PUBLIC_URL>/v1/secrets/est/{ca}`, `well_known` is `/.well-known/est/{ca}` on that host); a binding is `{id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at, renew_same_key}` ("EST") |
-| `POST /cas/{id}/est/bindings` | `{label?, names?, days?, max_uses?, renew_same_key?}` (`renew_same_key` defaults to `true`) | 201 `EstBinding` with `username` (its id), `password` (this answer only) and `base` (`admin`, audited) |
+| `GET /cas/{id}/est` | | `{base, well_known, bindings: EstBinding[], total}` (`read`; `base` is `<ROLL_CODE_PUBLIC_URL>/v1/secrets/est/{ca}`, `well_known` is `/.well-known/est/{ca}` on that host; the newest 2,000 bindings, `total` counts all); a binding is `{id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at, renew_same_key, batch}` ("EST") |
+| `POST /cas/{id}/est/bindings` | `{label?, names?, days?, max_uses?, reusable?, count?, renew_same_key?}` (`max_uses` defaults to 1, a one-time code; `reusable: true` is no cap; `renew_same_key` defaults to `true`; `count` 1–1,000 one-time bindings) | 201 `EstBinding` with `username` (its id), `password` (this answer only) and `base`; with `count`, a list of them sharing a `batch` (`admin`, audited once) |
 | `PATCH /cas/{id}/est/bindings/{binding}` | `{renew_same_key}` | `EstBinding`: its next reenroll renews onto the same key only, or takes a new key too (`admin`, audited as `ca.est.edit`) |
 | `DELETE /cas/{id}/est/bindings/{binding}` | | 204: its next request is refused (`admin`, audited) |
 | `GET /v1/secrets/est/{ca}/cacerts` | | base64 certs-only CMS SignedData (`application/pkcs7-mime; smime-type=certs-only`): the CA's certificate and every one above it, and a rekeyed root's rollover set; no credential (also at `/.well-known/est/{ca}/cacerts`) |
