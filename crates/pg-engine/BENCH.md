@@ -2062,6 +2062,29 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## The bpchar merge heap's trims found once a key, measured and dropped (2026-12-15, agent 351)
+
+HANDOFF "The bpchar merge heap's trims found once a key, measured and dropped" has what it was. Plain dist
+builds, same day, B/N/N/B; M user instructions a statement (`bench/sortcell.sh`), the median of ten, each
+arm's range beside it. b50 = origin `9e9a171aa9`, n99 = `c435dd20f5` (the first build); b51 = origin
+`5ea65d8960`, n100 = `8174366f11` (the second: no memmove, `cmp_bp` inlined).
+
+| cell | b50 | n99 | | b51 | n100 | |
+|---|---:|---:|---:|---:|---:|---:|
+| bpchar ORDER BY u, id, on tape | 957.54 | 974.08 | **+1.73%** | 957.54 [957.50, 957.58] | 959.05 [959.03, 959.07] | **+0.16%** |
+| text ORDER BY t, id, on tape | 911.96 | 910.53 | -0.16% | 911.96 [911.93, 911.96] | 910.53 [910.52, 910.54] | -0.16% |
+| text ORDER BY t, id, in memory | 628.94 | 628.95 | level | 628.95 | 628.94 | level |
+| text window / DISTINCT | 27.30 / 783.54 | 27.31 / 783.46 | level | 27.31 / 783.54 | 27.32 / 783.47 | level |
+| char(10) ORDER BY in memory / GROUP BY | 664.46 / 911.30 | 664.46 / 911.55 | level | 664.46 / 911.25 | 664.47 / 910.78 | level |
+| bpchar DISTINCT (sorted) | 1,063.50 | 1,063.59 | level | 1,064.09 | 1,063.88 | level |
+| int DISTINCT (sorted) | 509.19 | 509.03 | level | 509.18 | 509.03 | level |
+| int GROUP BY (hashed) | 378.52 | 379.57 | +0.28% | 379.05 [376.55, 389.11] | 381.38 [378.07, 763.56] | +0.61% |
+
+The 22 (tpch01, G): b50 11.1498 / 11.1564, n99 11.1508 / 11.1609; b51 11.1495 / 11.1370, n100 11.1471 /
+11.1479; hashes equal: level. The hashed GROUP BY doesn't reach the merge; its arms' ranges are wider than
+the difference (one run of n100 at 763.56 M), not followed further for a change that is dropped. The text
+tape's -0.16% is the same in both builds, where only `replace_top`'s bpchar branch left the plain loop.
+
 ## DISTINCT under a nondeterministic collation (2026-12-15, agent 351)
 
 HANDOFF "DISTINCT under a nondeterministic collation: a Distinct comparing under it, over its index" has
@@ -2176,7 +2199,8 @@ The 22 (tpch01, G): b45 11.1293 / 11.1223, n93 11.1221 / 11.1277, hashes equal: 
 three statements): fastsort's encoding +11 M (`encode_bpchar`: the padding trimmed once a value, what
 correct order needs); the sort's own code +25 M against libc's memcmp -29 M (the keys shorter): net
 level; about +6 M in `order_bpchar`'s setup against `sort_rows_bounded`'s; the rest small. **bpchar on
-tape +1.81%:** the merge heap trims both values each comparison (`cmp_bpchar`): HANDOFF's Next.
+tape +1.81%:** the merge heap trims both values each comparison (`cmp_bpchar`): trimming once a key was
+tried and dropped, "The bpchar merge heap's trims found once a key, measured and dropped".
 
 **The way there** (each a dist build against b45, text ORDER BY on tape): +1.00% with the bpchar flag
 a parameter of every comparison (`compare_as` and fastsort's `encode`: the merge's comparison lost
