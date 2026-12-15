@@ -16,9 +16,10 @@
 //!
 //! Where equal values are identical none of this can be seen, and `SetOpNode` makes the same
 //! rows by hashing them and sorting what is left (`Order::sorted`). So it is, too, for a UNION
-//! whose values could differ but don't: when no group holds two rows that differ (`unmixed`:
-//! the numerics of a value all have one scale, the usual data), whichever row a sort would
-//! leave first is the same row, and the groups' rows are sorted, not every row.
+//! whose values could differ but don't: when no group holds two rows that differ (`read`: the
+//! numerics of a value all have one scale, the usual data), whichever row a sort would leave
+//! first is the same row, and the groups' rows are sorted, not every row. Until a group does,
+//! a row is kept as its group's number, so such a UNION holds its groups, as the hashed form.
 
 use super::agg::{KeyNorm, group_key};
 use super::nodes::compare_values;
@@ -26,6 +27,7 @@ use super::{ExecCtx, Row};
 use crate::error::Result;
 use crate::sql::expr::Expr;
 use crate::sql::plan::{Plan, SortKey};
+use std::sync::Arc;
 use crate::types::{DataType, Value};
 use std::cmp::Ordering;
 
@@ -95,11 +97,11 @@ impl Order {
     }
 }
 
-/// A non-ALL UNION's rows in its sorted form: `arms`' rows (each arm's as it returned them)
+/// A non-ALL UNION's rows in its sorted form: `arms`' rows (each arm's as it returns them)
 /// sorted whole, or (`merged`) each arm sorted and the arms merged; the first row of each run
 /// of equal rows (`norms`: how the columns' values are equal).
 pub(super) fn union(
-    arms: Vec<Vec<Row>>,
+    arms: &[Arc<Plan>],
     merged: bool,
     order: &Order,
     norms: &[Option<KeyNorm>],
@@ -108,11 +110,10 @@ pub(super) fn union(
 ) -> Result<Vec<Row>> {
     // (No group with rows that differ: the groups' rows in the columns' order are the form's
     // output. Under EXPLAIN ANALYZE the form itself runs: its Sorts' figures are theirs.)
-    if counted.is_none()
-        && let Some(groups) = unmixed(&arms, norms, ctx)?
-    {
-        return order.sorted(groups, None, ctx);
-    }
+    let arms = match read(arms, norms, counted.is_some(), ctx)? {
+        Read::Groups(groups) => return order.sorted(groups, None, ctx),
+        Read::Arms(arms) => arms,
+    };
     if let Some(c) = counted {
         let total: usize = arms.iter().map(Vec::len).sum();
         ctx.count(c.at, |s| {
@@ -145,36 +146,70 @@ pub(super) fn union(
     Ok(out)
 }
 
-/// One row of each group of `arms`' rows, when no group holds two rows that differ. None: one
-/// does (the form's own order decides which is kept), or the rows are mostly distinct (looked
-/// at every 4,096 rows: sorting them all then costs no more than this table).
-fn unmixed(arms: &[Vec<Row>], norms: &[Option<KeyNorm>], ctx: &ExecCtx) -> Result<Option<Vec<Row>>> {
-    use std::borrow::Cow;
+/// A UNION's arms, read.
+enum Read {
+    /// No group holds two rows that differ: one row of each group.
+    Groups(Vec<Row>),
+    /// Each arm's rows, as it returned them.
+    Arms(Vec<Vec<Row>>),
+}
+
+/// The arms' rows, each arm read as it comes. While no group holds two rows that differ, a row
+/// is kept as the number of its group (the group's first row stands for it: the same row in all
+/// that can be seen), and that way to the end the groups' first rows are all there is to sort.
+/// At the first row that differs from its group's, or when the rows turn out mostly distinct
+/// (looked at every 4,096 rows: sorting them all then costs no more than the table), the rows
+/// so far are made again from their groups' and the rest are kept as they come: the form's own
+/// order decides which row of a group is kept. `whole`: kept as they come from the start.
+fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], whole: bool, ctx: &ExecCtx) -> Result<Read> {
     let plain = norms.iter().all(Option::is_none);
-    let mut groups: super::fasthash::HashMap<Cow<[Value]>, &Row> = Default::default();
+    let mut groups: super::fasthash::HashMap<Vec<Value>, u32> = Default::default();
+    let mut firsts: Vec<Row> = Vec::new();
+    let mut numbers: Vec<Vec<u32>> = Vec::with_capacity(arms.len());
+    let mut rows: Vec<Vec<Row>> = Vec::with_capacity(arms.len());
+    let mut numbered = !whole;
     let mut seen = 0usize;
-    for r in arms.iter().flatten() {
-        seen += 1;
-        if seen % 4096 == 0 {
-            ctx.check()?;
-            if groups.len() * 2 > seen {
-                return Ok(None);
-            }
-        }
-        // (A row is its own key where equality needs no norm: nothing is copied.)
-        let key = if plain { Cow::Borrowed(&r[..]) } else { Cow::Owned(group_key(r, norms)) };
-        match groups.entry(key) {
-            std::collections::hash_map::Entry::Occupied(e) => {
-                if !e.get().iter().zip(r).all(|(a, b)| identical(a, b)) {
-                    return Ok(None);
+    for a in arms {
+        numbers.push(Vec::new());
+        rows.push(Vec::new());
+        super::for_rows(a, ctx, |node| {
+            while let Some(r) = node.next(ctx)? {
+                if numbered {
+                    seen += 1;
+                    let look = seen.is_multiple_of(4096);
+                    if look {
+                        ctx.check()?;
+                    }
+                    if !(look && groups.len() * 2 > seen) {
+                        // (A row is its own key where equality needs no norm: nothing is copied
+                        // for a row of a group already there.)
+                        let key = if plain { std::borrow::Cow::Borrowed(&r[..]) } else { std::borrow::Cow::Owned(group_key(&r, norms)) };
+                        match groups.get(&key[..]).copied() {
+                            Some(g) if r.iter().zip(&firsts[g as usize]).all(|(a, b)| identical(a, b)) => {
+                                numbers.last_mut().expect("an arm").push(g);
+                                continue;
+                            }
+                            Some(_) => {}
+                            None => {
+                                let g = firsts.len() as u32;
+                                groups.insert(key.into_owned(), g);
+                                firsts.push(r);
+                                numbers.last_mut().expect("an arm").push(g);
+                                continue;
+                            }
+                        }
+                    }
+                    numbered = false;
+                    for (kept, arm) in numbers.iter_mut().zip(rows.iter_mut()) {
+                        *arm = std::mem::take(kept).into_iter().map(|g| firsts[g as usize].clone()).collect();
+                    }
                 }
+                rows.last_mut().expect("an arm").push(r);
             }
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(r);
-            }
-        }
+            Ok(())
+        })?;
     }
-    Ok(Some(groups.into_values().cloned().collect()))
+    Ok(if numbered { Read::Groups(firsts) } else { Read::Arms(rows) })
 }
 
 /// Whether two equal values are the same value in all that can be seen of them: a numeric's

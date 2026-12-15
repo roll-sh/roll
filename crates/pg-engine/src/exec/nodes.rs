@@ -6535,10 +6535,6 @@ impl SetOpNode {
             // groups are made, each arm on its own under a Merge Append.)
             // (So under EXPLAIN ANALYZE, whatever the values: its Sorts' figures are theirs.)
             if let (Some(o), Some(plan), true) = (self.order(ctx), self.plan.as_ref(), self.ties_differ() || ctx.instrumented()) {
-                let mut arms = Vec::with_capacity(list.len());
-                for a in &list {
-                    arms.push(collect(a, ctx, None)?);
-                }
                 let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(), plan, ctx);
                 // (The Sort over the arms, or their Merge Append, is counted at the set
                 // operation's address + 1: a key of its own, apart from the Unique's, which is
@@ -6546,7 +6542,7 @@ impl SetOpNode {
                 let counted = ctx
                     .instrumented()
                     .then(|| super::setop_sorted::Counted { at: Arc::as_ptr(plan) as usize + 1, arms: list.iter().map(shown_key).collect() });
-                return super::setop_sorted::union(arms, o.merged, &order, &self.key_norms(ctx), counted.as_ref(), ctx);
+                return super::setop_sorted::union(&list, o.merged, &order, &self.key_norms(ctx), counted.as_ref(), ctx);
             }
             // (Equal rows identical: the distinct rows, hashed as the hashed form reads its arms,
             // then sorted on every column. No two of them tie, so that is the Unique's output.)
