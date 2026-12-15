@@ -1354,7 +1354,7 @@ impl Db {
         Ok(self.sql.query(
             "SELECT revision, base, head, created_at FROM change_revisions WHERE change_id = ? AND revision < ? ORDER BY revision DESC LIMIT ?",
             params![id, before.unwrap_or(i64::MAX), limit],
-            |r| Ok(ChangeRevision { revision: r.get(0)?, base: r.get(1)?, head: r.get(2)?, created_at: r.get(3)? }),
+            |r| Ok(ChangeRevision { revision: r.get(0)?, base: r.get(1)?, head: r.get(2)?, created_at: r.get(3)?, summary: String::new(), outside: false }),
         )?)
     }
 

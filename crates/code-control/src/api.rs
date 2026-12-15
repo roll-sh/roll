@@ -1104,10 +1104,24 @@ struct RevisionsQuery {
     before: Option<i64>,
 }
 
-/// A change's revisions, newest first, 100 a page: what each push made its head and base.
+/// A change's revisions, newest first, 100 a page: what each push made its head and base, and
+/// its head's first line.
 async fn change_revisions(State(code): S, caller: Caller, Path(id): Path<String>, Q(q): Q<RevisionsQuery>) -> Result<Json<Vec<ChangeRevision>>> {
-    let (_, c) = code.readable_change(&caller, &id)?;
-    Ok(Json(code.db.change_revisions(&c.id, q.before, 100)?))
+    let (r, c) = code.readable_change(&caller, &id)?;
+    let mut revs = code.db.change_revisions(&c.id, q.before, 100)?;
+    // A hundred changesets' metadata: the store's synchronous reads, off the async threads.
+    let code = code.clone();
+    let revs = tokio::task::spawn_blocking(move || {
+        for v in &mut revs {
+            let read = code.resolve_rev(&r, &v.head).ok().and_then(|id| code.store.info(&r.id, &id).ok().flatten());
+            v.summary = read.map(|i| i.summary).unwrap_or_default();
+            v.outside = c.outside;
+        }
+        revs
+    })
+    .await
+    .map_err(|e| Error::Internal(e.into()))?;
+    Ok(Json(revs))
 }
 
 async fn update_change(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<Change>> {
