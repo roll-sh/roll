@@ -2573,7 +2573,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   the keyboard back to the button, Tab closes it.
 - The revisions route is in the auth matrix test.
 
-## Each revision's message; the pick in the address (#MSGS)
+## Each revision's message; the pick in the address (#2823)
 
 - The revisions menu and the timeline's pushes show each revision's head message, as GitHub's
   commits list does: the revisions route answers `summary` (its head's first line, read off the
