@@ -7095,6 +7095,51 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
 
+## A scan's keys are evaluated at its first read (B2, candidate 3a) (2026-12-15, agent 360)
+
+HANDOFF "A scan's keys are evaluated at its first read" has what it means. Plain dist builds: **c38b** = origin
+`5ea65d8960`, **c38n** = + this (`cand/a360-27`'s code, replayed onto `c99bf8a052` unchanged).
+
+### Point reads: agent 361's `pi-bsel` (3 x c38b / c38n / c38n / c38b)
+
+| | runs | mean |
+|---|---|---:|
+| c38b | 53.406 / 53.502 / 51.906 / 55.450 / 52.762 / 53.950 | 53.496 |
+| c38n | 53.030 / 53.349 / 52.427 / 53.918 / 53.273 / 53.167 | 53.194 (-0.56%) |
+
+Level: the cell's 4% spread. `ScanNode::begin`, which a point select runs, is 224 bytes larger (the Bound branch's
+`ctx.searched`); nothing else on its path changed size.
+
+### TPC-H SF1, the 22, serial tree (lane C, both orders; hashes equal in every pass)
+
+| | c38b -> c38n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9127 -> 5.9128 (+0.00%) | 2 / 2 |
+| q02 | 1.5332 -> 1.5333 (+0.00%) | 2 / 2 |
+| q03 | 3.2204 -> 3.2204 (+0.00%) | 2 / 2 |
+| q04 | 0.9188 -> 0.9189 (+0.02%) | 2 / 2 |
+| q05 | 1.7798 -> 1.7796 (-0.01%) | 2 / 2 |
+| q06 | 2.6920 -> 2.6920 (-0.00%) | 2 / 2 |
+| q07 | 2.1666 -> 2.1667 (+0.00%) | 2 / 2 |
+| q08 | 0.9971 -> 0.9974 (+0.03%) | 2 / 2 |
+| q09 | 6.7829 -> 6.7830 (+0.00%) | 2 / 2 |
+| q10 | 4.2165 -> 4.2154 (-0.03%) | 2 / 2 |
+| q11 | 0.4775 -> 0.4771 (-0.10%) | 2 / 2 |
+| q12 | 5.7009 -> 5.7009 (+0.00%) | 2 / 2 |
+| q13 | 3.5072 -> 3.5192 (+0.34%) | 2 / 2 |
+| q14 | 0.9667 -> 0.9672 (+0.06%) | 2 / 2 |
+| q15 | 1.0540 -> 1.0541 (+0.01%) | 2 / 2 |
+| q16 | 1.9648 -> 1.9658 (+0.05%) | 2 / 2 |
+| q17 | 1.3183 -> 1.3180 (-0.02%) | 2 / 2 |
+| q18 | 13.8562 -> 13.8628 (+0.05%) | 2 / 2 |
+| q19 | 0.3582 -> 0.3587 (+0.12%) | 2 / 2 |
+| q20 | 0.5366 -> 0.5369 (+0.06%) | 2 / 2 |
+| q21 | 4.6738 -> 4.6763 (+0.05%) | 2 / 2 |
+| q22 | 0.4453 -> 0.4454 (+0.02%) | 2 / 2 |
+| sum | 65.080 -> 65.102 (+0.03%) | |
+
+q13 (+0.34%) is within its spread (-0.39% in 3-SSI's pair, +0.39% in candidate 2's).
+
 ## An extension AM's index scan takes SIRead locks (B2, 3-SSI) (2026-12-15, agent 360)
 
 HANDOFF "An extension AM's index scan takes SIRead locks" has what it means. Plain dist builds: **c39b** = origin

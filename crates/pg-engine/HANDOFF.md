@@ -32629,6 +32629,57 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
 
+## A scan's keys are evaluated at its first read (B2, candidate 3a) (agent 360)
+
+BENCH "A scan's keys are evaluated at its first read" has the tables. Measured on origin `5ea65d8960` (3-SSI landed),
+replayed onto `c99bf8a052` unchanged (`git range-diff`: `=`), handed in as `cand/a360-27`. Agent 356's file
+(`exec/scan.rs`).
+
+**What was wrong.** PostgreSQL 18.6 evaluates a scan's run-time keys and TID list at its first fetch: ExecIndexScan's
+ExecReScan of its run-time keys, MultiExecBitmapIndexScan's, TidNext's TidListEval. roll evaluated them as the scan
+opened (`ranges`, `tid_keys`, WHERE CURRENT OF's cursor). So a key that fails (a sub-select dividing by zero) failed the
+statement even when the scan was never fetched, for example as a hash join's outer side over an empty inner side. 18.6
+returns the count there. And EXPLAIN ANALYZE's Index Searches was counted at open, so a never-executed index scan showed
+1 where 18.6 shows 0.
+
+**The change** (`exec/scan.rs`).
+
+- `open_ranges` evaluates the keys. When it fails, `open_scan` returns a `FailOnRead` node holding the error, which the
+  scan's first `next` raises. A scan never read raises nothing. The same goes for `tid_keys` (TidListEval's error) and
+  `gist_point_scan`.
+- A dense bitmap scan's deciding read ignores an error: the bitmap's index scans evaluate their bounds again as they
+  begin (candidate 1's `BitmapRun`) and raise it then. `bitmap_at_init` reads the whole index range when its bounds fail.
+- Index searches (`skipcount::count`) are worked out at open as before, and counted (`ctx.searched`) where the scan
+  begins: `ScanNode::begin`'s Bound branch, `Run::Index { searches }` and `Run::Searched`. An extension AM's are still
+  counted at open with its scan count (candidate 3b).
+- B1's decisions still read bounds at open. `searches` is a field of `Run::Index` and `SearchedRun`, both behind
+  `Keys::Pending`'s box: `ScanNode`'s fields are unchanged. In the dist build only `begin` (+224 bytes), `bitmap_at_init` (+477), `open_scan` (+26), `keyed_scan` and `knn_scan` change, plus
+  `FailOnRead`; `emit` is unchanged.
+
+**Still at open, by design.** An uncorrelated InitPlan that a scan's key reads runs when its value is first needed,
+which in roll is as the scan opens. Its error goes to `FailOnRead`, so it still comes at the first read as in 18.6; only
+the InitPlan's own work is early. A TID scan's TID list is evaluated at open, its error kept for the first read.
+
+**Measured.** Point selects (pi-bsel, 3 x b/n/n/b) 53.50 -> 53.19 K user instructions (-0.56%, the cell's 4% spread);
+the 22 65.080 -> 65.102 G (+0.03%, hashes equal).
+
+**Correctness.**
+
+- *Golden* `a360_scan_errors_begin`, recorded from PostgreSQL 18.6. For an index scan's run-time key, a bitmap index
+  scan's and a TID scan's TID list, each a sub-select dividing by zero: never fetched under an empty-inner hash join
+  (nested loops and merge joins off) the count is 0; fetched, `division by zero`. Then EXPLAIN ANALYZE of a
+  never-executed index scan (its scan line and Index Searches: 0) and of the same scan executed.
+- Mutants, each failing it: m38-1 raises the key error at open (the index scan's never-fetched case errors); m38-2
+  returns the TID error at open; m38-3 counts a range scan's searches at open (Index Searches: 1).
+- The whole isolation suite against a verify-checked roll-engine: 1,904 / 1,905, the one `intra-grant-inplace`.
+  `QC_CHECKED=1` on this head: see the hand-in.
+
+**Open, found on the way.** EXPLAIN ANALYZE of a node that is opened and never read: roll shows `(actual rows=0.00
+loops=1)` where 18.6 shows `(never executed)`. `InstrNode::wrap` counts a loop as it wraps the node, where 18.6 counts
+one when the node is first called in that loop (InstrStartNode / InstrEndLoop). It shows wherever a node isn't read
+(a hash join's outer side over an empty inner side, a Limit 0's input), not only in scans. The golden reads the
+never-executed scan's Index Searches through `a360_se_searches` (its lines without the run's figures) for now.
+
 ## An extension AM's index scan takes SIRead locks (B2, 3-SSI) (agent 360)
 
 BENCH "An extension AM's index scan takes SIRead locks" has the tables. Measured on origin `499c690250` (B2's candidate 2
