@@ -2317,7 +2317,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   (`packages/chips.tsx`): the repo page loaded all of `packages/shared.tsx` for them. Repo page:
   588 of 590 KiB.
 
-## History's rows name their branches and tags (#MARKS)
+## History's rows name their branches and tags (#2762)
 
 - A row in a history names the branches and tags at its changeset (GitHub's commit list labels):
   branches first, three, then how many more, each a link to its own history. The page reads the
