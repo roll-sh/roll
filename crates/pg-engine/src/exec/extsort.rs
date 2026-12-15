@@ -388,6 +388,8 @@ impl ExtSort {
     /// (`put_stored`): a sort of whole rows by columns whose keys pack into one number
     /// (`fastsort::Packer`), its tuple the rows' columns as they are. Not a bounded sort, a
     /// datum sort, one whose tuple is laid out by a target list, or one with a computed key.
+    /// (Nor one whose rows are held narrowed: such a sort has `width < full`, a Sort's
+    /// `Narrow` leaving four columns out at least, and its caller asks `narrow_sort` first.)
     pub(super) fn begin_stored(&mut self) -> bool {
         let fits = self.appended == 0
             && self.width == self.full
@@ -1153,6 +1155,9 @@ impl Stored {
 
     /// The rows' order as `nodes::sort_rows` would sort them: by their packed keys, rows
     /// of one key that differ in PostgreSQL's sort's order (`fastsort::order_keys`).
+    /// (Differ: in their held bytes, tape bytes and all. Two rows of equal values held
+    /// in other bytes, a numeric in its two forms, count as different and take that
+    /// order; never two different rows as the same.)
     fn order(&mut self) -> Vec<usize> {
         let keys = std::mem::take(&mut self.keys);
         super::fastsort::order_keys(keys, |a, b| self.row(a) == self.row(b))

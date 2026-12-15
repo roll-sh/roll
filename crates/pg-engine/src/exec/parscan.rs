@@ -3794,8 +3794,8 @@ fn stores(d: &Decode) -> bool {
 /// One row of `run_rows_stored`: the stored row `bytes` under `key`, its out-of-line values
 /// read by `fetch` and put back in place of their pointers, appended to `b` without its
 /// header when it is of `width` columns (None). Some: it isn't (written before a column
-/// was added; or of 128 columns and more, its count two bytes): the row with its values
-/// put back, for the caller to make.
+/// was added; or of 256 columns and more, its count's first byte not its width): the row
+/// with its values put back, for the caller to make.
 #[inline]
 fn stored_row<'a>(
     width: usize,
@@ -3825,8 +3825,8 @@ fn stored_row<'a>(
 /// unfiltered sequential scan, `ExtSort::put_stored`): each row's encoded values, its
 /// header gone and its out-of-line values put back, one after another in a batch's bytes
 /// (`Msg::Stored`); no value is made. A row that isn't of the table's columns (written
-/// before one was added; or of 128 columns and more, its count two bytes) is made with
-/// the missing columns' values and encoded as the others are.
+/// before one was added; or of 256 columns and more, its count's first byte not its
+/// width) is made with the missing columns' values and encoded as the others are.
 #[inline(never)]
 fn run_rows_stored(scan: &mut Reader<'_>, out: Sender<Msg>, d: &Decode, stopped: &dyn Fn() -> bool, lazy: &mut LazyBuf) -> bool {
     let width = d.missing.len();
