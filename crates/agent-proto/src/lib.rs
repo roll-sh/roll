@@ -2416,7 +2416,12 @@ pub enum Command {
     #[serde(rename = "message.promote")]
     MessagePromote { thread: ThreadId, message: String },
     #[serde(rename = "run.interrupt")]
-    RunInterrupt { thread: ThreadId },
+    RunInterrupt {
+        thread: ThreadId,
+        /// When set, leave the thread and its children alone if this run has already ended.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run: Option<RunId>,
+    },
     #[serde(rename = "request.respond")]
     RequestRespond { request: RequestId, response: Response },
     /// Restore the files to a checkpoint and drop the runs after it.

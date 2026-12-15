@@ -1206,9 +1206,14 @@ impl Host {
         Ok(())
     }
 
-    pub(crate) async fn run_interrupt(&self, thread: &ThreadId) -> Res<Reply> {
+    /// Whether we interrupted a run. Check its id under the same lock as interrupting
+    /// so a follow-up can't take its place in between.
+    pub(crate) async fn run_interrupt(&self, thread: &ThreadId, expected: Option<&RunId>) -> Res<bool> {
         let mut rt = self.lock(thread).await?;
-        let Some(active) = rt.active.as_mut() else { return Ok(Reply::Ok) };
+        let Some(active) = rt.active.as_mut() else { return Ok(false) };
+        if expected.is_some_and(|id| id != &active.run.id) {
+            return Ok(false);
+        }
         active.restart_with = None;
         active.interrupting = true;
         let session = rt.live.as_ref().map(|l| l.session.clone());
@@ -1222,7 +1227,7 @@ impl Host {
             self.close_session(&mut rt).await;
             self.finish_run(&mut rt, RunStatus::Interrupted, None).await?;
         }
-        Ok(Reply::Ok)
+        Ok(true)
     }
 
     pub(crate) async fn request_respond(&self, by: &str, id: &RequestId, response: Response) -> Res<Reply> {
