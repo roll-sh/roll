@@ -1538,6 +1538,10 @@ pub const FLOWS_KEPT: &str = "flows_kept";
 /// What a masked base's branch is named after (`pvbase-<rules>-<when>`): no preview's name starts so.
 pub const MASK_BASE_PREFIX: &str = "pvbase-";
 
+/// What a seeded base's branch is named after (`pvseed-<key>-<when>`, `seed.base`): no preview's
+/// name starts so.
+pub const SEED_BASE_PREFIX: &str = "pvseed-";
+
 /// The visual review's entry for the stories a change touched that its run didn't take.
 pub use code_control::model::UNTAKEN_STORIES;
 
