@@ -2444,7 +2444,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   answer fails it, whatever the field is called. Checked against a mutant: without `before` and
   `after` withheld, it fails at search.
 
-## The twenty-seventh review's rest (#R27B)
+## The twenty-seventh review's rest (#2791)
 
 - The sidebar's tree folds as the file table does (`src/main/java`, opening at the run's end, and
   opening and closing by its own path).
