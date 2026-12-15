@@ -620,14 +620,24 @@ export function FileDiffView({
     if (reveal) setOpen(true);
   }, [reveal]);
   const revealed = useRef(0);
+  // A linked line the diff folds away (an unchanged one): every line is shown first, once per link
+  // (the file couldn't be read, or the line isn't in it: the page opens at the file).
+  const expandedFor = useRef(0);
+  const expandAll = useRef(() => {});
+  expandAll.current = () => withText((text) => onExpansion?.({ text, reveal: "all" }));
   useEffect(() => {
-    if (!reveal || revealed.current === reveal || (file.patch && !lines.length)) return;
+    if (!reveal || revealed.current === reveal || (file.patch && !lines.length) || expanding) return;
+    if (markLine < 0 && expandable && expansion?.reveal !== "all" && expandedFor.current !== reveal) {
+      expandedFor.current = reveal;
+      expandAll.current();
+      return;
+    }
     revealed.current = reveal;
     requestAnimationFrame(() => {
       const row = markLine >= 0 ? box.current?.querySelector(`[data-l="${index}:${markLine}"]`) : null;
       (row ?? box.current)?.scrollIntoView({ block: row ? "center" : "start" });
     });
-  }, [reveal, lines, markLine, index, file.path, file.patch]);
+  }, [reveal, lines, markLine, index, file.path, file.patch, expanding, expandable, expansion]);
   const pin = findLine ?? (markLine >= 0 ? markLine : null);
 
   const onMarkHere = useMemo(() => onMark && ((at: { side: ThreadSide; line: number }, extend: boolean) => onMark(file.path, at, extend)), [onMark, file.path]);
