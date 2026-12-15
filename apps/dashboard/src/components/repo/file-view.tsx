@@ -1,5 +1,6 @@
 import { FileArchive, FileDown, History, ListTree, Search } from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useNavigate } from "@tanstack/react-router";
 import { Link } from "@/components/link";
 import { codeApi, type ChangesetSummary, type PathOwners } from "@/lib/code-api";
 import { firstLine, shortId } from "@/lib/code-names";
@@ -338,12 +339,17 @@ function Picture({ repo, rev, path, raw, onSize }: { repo: string; rev: string; 
 /** Preview / Code for markdown files, as links (`?plain=1`). */
 /** A CSV or TSV file as a table (GitHub's): its first row the header, each row numbered, as wide as it needs. */
 function DataTable({ table }: { table: import("@/lib/csv").Table }) {
+  // A link to a line (`#L12`: a search hit, a permalink) is to the text: the Code view has lines.
+  const navigate = useNavigate();
+  useEffect(() => {
+    if (/^#L\d/.test(window.location.hash)) void navigate({ href: `?plain=1${window.location.hash}`, replace: true });
+  }, [navigate]);
   const [head, ...rows] = table.rows;
   if (!head) return <p className="px-6 py-16 text-center text-[13px] text-subtle">This file is empty.</p>;
   const cols = Math.max(head.length, ...rows.map((r) => r.length));
   return (
     <div className="min-w-0">
-      <div className="scroll-fade-x overflow-x-auto">
+      <div className="scroll-fade-x overflow-x-auto focus-visible:outline-1 focus-visible:outline-accent/60" tabIndex={0} role="region" aria-label="The file as a table">
         <table className="min-w-full border-collapse text-[12.5px]">
           <thead className="bg-panel-2">
             <tr>
