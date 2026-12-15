@@ -5906,6 +5906,29 @@ TPC-B (`split2cg.sh`, scale 32, 32 clients, 480,000 counted, lane A, B N N B): u
 - The 10-row range-sum cell (`crng`, `k BETWEEN …::char(12) AND …::char(12)`) didn't finish in 2,400 s on either arm.
   It isn't timed here; why a char(12) range by key is that slow is to look at (both arms alike).
 
+## bpchar ranges bound an index of trimmed keys; a cast's typmod in `same_as`: the plain dist pair (2026-12-15, agent 352)
+
+HANDOFF "bpchar ranges bound an index of trimmed keys; a cast's typmod in `Expr::same_as`" has what changed. Plain dist
+builds (`tools/dist.sh`): **b131** = origin `839ce10118`, **n131** = cand/a352-35's code on it (`1a09bc5ca1`). Lane A,
+`l2prof.sh` with counts only (user instructions of the server's cgroup), B N N B:
+
+| cell | b131 | n131 |
+|---|---|---|
+| point selects (`pgbench -S`, scale 8, 8 clients, 200,000) | 6.570 / 6.497 G | 6.509 / 6.505 G |
+| char(12) primary key, 200,000 point selects (`cpsel`) | 37.106 / 37.124 G | 37.128 / 37.087 G |
+| char(12) primary key, 200,000 10-row range sums (`crng`) | didn't finish in 2,400 s (cand/a352-34's pair) | 9,285 / 9,229 G (844 / 808 s) |
+
+- A 10-row range now reads 10 index entries (`idx_tup_read`, custom and generic plans; it read 400,000): its scan takes
+  0.1-1 ms, as on a text key.
+- What `crng` still spends is planning: a bound outside the column's histogram has the planner read the column's actual
+  end (get_actual_variable_range, `exec::scan::column_end`), and `column_end_by_index`'s types have no bpchar, so it
+  reads every row of the table (480-880 ms a plan; the generic plan's too). Under pgbench a statement averaged 35 ms on
+  char(12) against 0.65 ms on text, with the same plans and reads. Left in HANDOFF.
+
+TPC-B (`split2cg.sh`, scale 32, 32 clients, 480,000 counted, lane A, B N N B): user instructions a transaction 306,301 /
+308,478 → 310,345 / 311,223, inside TPC-B's spread (b131 is cand/a352-34's n130 code, which measured 312,446 / 311,066).
+TPC-H SF1's 22 (lane C, hashes equal): 65.126 / 65.093 G → 65.095 / 65.101 G; peak anon+shmem 1,594-1,610 MB both.
+
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds

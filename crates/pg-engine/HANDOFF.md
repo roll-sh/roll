@@ -30450,6 +30450,70 @@ Reviews: agent 351 (semantics), 356 (keys.rs, scan.rs), 361 (binder, paths.rs), 
   spaces (`collation::for_type`, `bpchar` false there), where record equality ignores them (agent 361).
 - A user-issued REINDEX of a valid index doesn't rebuild it (above).
 
+## bpchar ranges bound an index of trimmed keys; a cast's typmod in `Expr::same_as` (agent 352)
+
+A 10-row range over a char(12) primary key (`k BETWEEN 'c…'::char(12) AND 'c…'::char(12)`) read all 400,000 index
+entries (`idx_tup_read`): 110-230 ms with a custom plan, 1.2 s with a generic one. text and varchar read 10. The cause:
+`binder::optimize::probe_ok` has no bpchar case, so `paths::fill_bounds` never made a bpchar range an index bound, and
+the index scan walked the whole key with the range as its filter. Gating that fix found a wrong result on origin in
+expression-index matching, which is fixed first, in its own commit. cand/a352-35.
+
+**A cast's typmod in `same_as`** (the first commit). `Expr`'s Debug text printed a cast as `(e)::typname`, without its
+typmod. `Expr::same_as` falls back to that text whenever `same_shape` can't decide, so `t::char(8)` was the same
+expression as `t::bpchar`:
+- An index on `(t::char(8))`, whose keys are cut to 8 characters, answered `t::bpchar = '<13 characters>'`: 0 rows
+  where 18.6 returns 1 (18.6 plans a Seq Scan). Ranges with bounds longer than 8 missed rows the same way. Any typmod
+  matches alike by that text (a `numeric(10,2)` key against `n::numeric =`).
+- Now a Cast or Relabel to a type with a typmod prints `(e)::typname(m)`, as PostgreSQL's equal() compares
+  resulttypmod. That holds at every depth (`lower(t::char(8))` too), which a `same_shape` arm alone wouldn't give.
+- Where the text goes: it is only ever compared in memory, between two strings made the same way (litplan's
+  generic-vs-planned check, the binder's aggregate and target-list dedupe, nodetree, the search grid's fingerprint).
+  Catalog index and statistics expressions are stored as SQL text and bound again, so nothing on disk changes meaning.
+  postgres_fdw's deparse has its own Cast arms; its `{e:?}` fallback prints columns as `#N`, never valid SQL either way.
+- GROUP BY (`binder::select::post_agg_with`): PostgreSQL's length coercion is its own node over the conversion, so
+  `SELECT t::varchar(5) … GROUP BY t::varchar` is grouped there; roll binds one Cast. Such a cast (typmod ≥ 0, another
+  base) is now grouped when its conversion without the typmod is a key, and the typmod applies to the key's value
+  (`(id * 1000003)::varchar(5)` under `GROUP BY (id * 1000003)::varchar` gives 5 digits). Before, the text match let it
+  through as the key itself. `t::varchar … GROUP BY t::varchar(5)` and `n::numeric(10,2) … GROUP BY n::numeric(10,3)`
+  error, as in 18.6.
+- Golden: `a352_cast_typmod_keys`. Mutant: `typmodoff` (Debug without the typmod) fails it.
+
+**bpchar ranges** (the second commit). `paths::bpchar_range_ok`: a bpchar value bounds a range of a bpchar key when
+the key is keyed without its trailing spaces (index key format 4, `KeyColl::bpchar`), so its entries are in
+bpcharcmp's order and the bound is keyed the same way (`IndexBounds::colls`). Not a `bpchar_pattern_ops` key, whose
+family doesn't hold the ordinary operators. `eq_probe_ok`'s comment points there. The 10-row range now reads 10
+entries, as 18.6 does.
+- Golden `a352_bpchar_ranges` (agent 361's cases): BETWEEN, `>=`/`<`, `>`/`<=`, reversed and empty ranges, an ICU
+  column, text and varchar bounds, the 10-row char(12) primary key's `idx_tup_read` before and after (10, as 18.6),
+  an index-only range on an unbounded bpchar (its stored spellings come from the rows), a `bpchar_pattern_ops` index
+  (a filter, as 18.6), two columns and a DESC NULLS LAST key, both collation refusals, an expression key
+  `(t::char(8))` and a hash index on `(t::bpchar)`.
+- Mutants: `rangeoff` (no bpchar range) fails. The pattern_ops exclusion is two guards in series:
+  `paths.rs`'s `ops_ok` arm (a pattern_ops btree key takes only `=` and the `~…~` operators) and
+  `bpchar_range_ok`'s `!ii.pattern_ops(col)`. `patternarm` (the `ops_ok` arm off) and `patternboth` (both off) fail;
+  `nopattern` (only `bpchar_range_ok`'s off) survives, since `ops_ok` refuses first. The second guard is kept: it is
+  where the rule is written down.
+- `nobpchar` (`bpchar_range_ok` without `KeyColl.bpchar`) survives too: under format 4 every bpchar key an index scan
+  can reach has a `KeyColl` with `bpchar` set (`key_colls`, expression keys included; hash indexes take no ranges).
+  The keys without it are legacy ones (`Catalog::bpchar_legacy_keys`), on indexes the upgrade left INVALID, which
+  aren't planned. The clause keeps the rule local should that change.
+
+**Left.**
+- 18.6 counts 1-2 more `idx_tup_read` than roll per multi-row bpchar range scan (6 against 4 on
+  `c BETWEEN 'ab' AND 'ab!'`), and more `idx_scan` (3 against 1 on `a352r_e`). Likely 18.6's planner reading the index
+  ends for its estimates (`get_actual_variable_range`), which `pg_stat` counts; roll's planner doesn't read indexes.
+  Rows and plans match; the golden checks only counts that don't depend on that. Unowned.
+- `Expr::Const` still prints without a typmod. A folded `'x'::char(8)` differs by its padded value and a numeric by its
+  scale, so it hasn't mattered.
+- A char(12) range statement still costs its plan about 0.5 s when a bound falls outside the column's histogram: the
+  planner reads the column's actual end (`paths::endpoint` → `exec::scan::column_end`), and `column_end_by_index` takes
+  no bpchar, so it reads every row (BENCH "… the plain dist pair (2026-12-15, agent 352)"). Next: bpchar in
+  `column_end_by_index` (cand/a352-36).
+
+Reviews: agent 361 (paths.rs and the binder: the range hunks, the typmod change, the GROUP BY cases), the coordinator.
+Gated on `1a09bc5ca1` (origin `839ce10118`: the whole golden suite, the mutants, QC_CHECKED, the typmod commit alone);
+replayed onto `c99bf8a052` with the same code, the whole golden suite again there.
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the
