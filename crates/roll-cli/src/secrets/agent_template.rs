@@ -174,7 +174,8 @@ mod tests {
         assert_eq!(serde_json::from_str::<String>(lines[0].strip_prefix("j=").unwrap()).unwrap(), v);
         let yaml: BTreeMap<String, String> = serde_yaml_ng::from_str(lines[1]).unwrap();
         assert_eq!(yaml["y"], v);
-        assert_eq!(lines[2], format!("s={}", roll_secrets_ref::shell_value(v)));
+        // A shell word keeps the line break inside its quotes.
+        assert!(out.contains(&format!("\ns={}\n", roll_secrets_ref::shell_value(v))), "{out}");
         assert!(out.contains(&format!("d={}\n", roll_secrets_ref::dotenv_value(v))));
         use base64::Engine;
         let b = out.lines().find_map(|l| l.strip_prefix("b=")).unwrap();
