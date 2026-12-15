@@ -1063,7 +1063,8 @@ async fn a_spool_batch_edited_or_missing_is_reported_and_never_appended() {
     let whys: Vec<(u64, &str)> = m.breaks.iter().map(|b| (b.batch, b.why.as_str())).collect();
     assert_eq!(whys, [(2, "edited"), (3, "missing"), (4, "replayed")]);
     assert_eq!(m.batches, 1, "batch 5 follows, and only it");
-    assert_eq!(r.merge(), Default::default(), "reported once, appended never");
+    let again = r.merge();
+    assert_eq!((again.batches, again.breaks.len()), (0, 0), "reported once, appended never");
     let reveals = r.rows("secrets.reveal");
     assert_eq!(reveals.len(), 2, "batches 1 and 5: {reveals:?}");
     assert!(!r.rows("secrets.").iter().any(|e| e.summary.contains("nothing")), "the edited row never landed");
@@ -1193,6 +1194,8 @@ async fn a_key_rotation_waits_for_a_read_regions_spool_to_drain_and_a_retired_re
     let new_keys = roll_region::spool::SpoolKeys::derive(&roll_keyring::DeploymentKeys::new(new.clone().into(), Some(old.clone().into()), None).unwrap());
     let reader = roll_region::spool::Reader { store: store.clone(), keys: new_keys.clone(), product: roll_secrets::region::SPOOL_PRODUCT.into(), region: "us-west-2".into() };
     let region = |h: &serde_json::Value| h["region"]["spool"]["regions"]["us-west-2"].clone();
+    // The project's log as the rotated home reads it (the old one's key no longer opens it).
+    let rows = |action: &str| home.audit(&r.project, roll_secrets::AuditFilter { action: Some(action.into()), limit: Some(100), ..Default::default() }, &Caller::operator()).unwrap();
     let h = home.health().unwrap();
     assert_ne!(h["resealed"], "all", "every data key is resealed, but the region's spool never merged: {h}");
     // A merge that stops: health says what waits, and under which key.
@@ -1204,7 +1207,7 @@ async fn a_key_rotation_waits_for_a_read_regions_spool_to_drain_and_a_retired_re
     assert!(w["waiting"]["oldest_at"].is_i64() && h["region"]["spool"]["drained_since"].is_null(), "{h}");
     // Merged, but the region's node may still write under the old key.
     assert_eq!(home.merge_spool(&reader).unwrap().batches, 1);
-    assert_eq!(r.rows("secrets.reveal").len(), 1);
+    assert_eq!(rows("secrets.reveal").len(), 1);
     let h = home.health().unwrap();
     assert_ne!(h["resealed"], "all", "{h}");
     assert_eq!(region(&h)["old_key_nodes"].as_array().map(Vec::len), Some(1), "{h}");
@@ -1232,7 +1235,7 @@ async fn a_key_rotation_waits_for_a_read_regions_spool_to_drain_and_a_retired_re
     assert_eq!(h["resealed"], "all", "{h}");
     let broken = h["region"]["spool"]["spool_broken"].as_array().cloned().unwrap_or_default();
     assert!(broken.iter().any(|b| b["why"] == "retired" && b["batch"] == 2), "{h}");
-    let retired = r.rows("audit.spool_retire");
+    let retired = rows("audit.spool_retire");
     assert!(retired.len() == 1 && retired[0].summary.contains("batch 2"), "{retired:?}");
     // It comes back after all: the batch merges.
     store.fail_gets.store(0, SeqCst);

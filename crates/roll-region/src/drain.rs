@@ -101,16 +101,18 @@ impl State {
     pub fn old_key_runs(&self, now: i64, window_ms: i64) -> Vec<String> {
         self.runs
             .iter()
-            .filter(|(_, r)| !r.current && r.at + window_ms + WRITE_EVERY_MS > now)
-            .filter(|(run, r)| {
-                let (node, start) = split(run);
-                !self.runs.iter().any(|(other, o)| {
-                    let (n, s) = split(other);
-                    n == node && s > start && o.at >= r.at
-                })
-            })
+            .filter(|(run, r)| !r.current && r.at + window_ms + WRITE_EVERY_MS > now && !self.superseded(run, r))
             .map(|(run, _)| run.clone())
             .collect()
+    }
+
+    /// Whether a newer run of `run`'s node merged since `r` did: its node restarted.
+    fn superseded(&self, run: &str, r: &Run) -> bool {
+        let (node, start) = split(run);
+        self.runs.iter().any(|(other, o)| {
+            let (n, s) = split(other);
+            n == node && s > start && o.at >= r.at
+        })
     }
 }
 
@@ -176,12 +178,12 @@ pub fn may_retire(state: Option<&State>, now: i64, window_ms: i64) -> Result<(),
 }
 
 /// The breaks a retirement reports: each node with batches known to wait, from the first through
-/// the last, and each run merged within the window from the batch after its cursor (anything it
-/// wrote after is unknown).
+/// the last, and each run merged within the window and not followed by a newer run of its node,
+/// from the batch after its cursor (anything it wrote after is unknown).
 pub fn retire_gap(region: &str, cursors: &BTreeMap<String, Cursor>, state: Option<&State>) -> Vec<Break> {
     let mut gap: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     if let Some(s) = state {
-        for run in s.runs.keys() {
+        for run in s.runs.iter().filter(|(run, r)| !s.superseded(run, r)).map(|(run, _)| run) {
             let next = cursors.get(run).map_or(1, |c| c.batch + 1);
             gap.insert(run.clone(), (next, next));
         }
