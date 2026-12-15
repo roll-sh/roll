@@ -2547,13 +2547,15 @@ fn counts_over_displaced_rows_inner() {
         let serial: Vec<Vec<String>> = counts.iter().map(|q| out(s, q)).collect();
         let serial_full = out(s, full);
         s.query("SET max_parallel_workers_per_gather = 2").unwrap();
-        let (taken, put) = (DISPLACED_COUNTS.load(Relaxed), DISPLACED_ROWS.load(Relaxed));
+        // (The full read first: what the lists change for every read is seen before the count.)
+        let put = DISPLACED_ROWS.load(Relaxed);
+        assert_eq!(out(s, full), serial_full, "{what}: {full}");
+        assert!(DISPLACED_ROWS.load(Relaxed) > put, "{what}: the full read put displaced rows in their places");
+        let taken = DISPLACED_COUNTS.load(Relaxed);
         for (q, want) in counts.iter().zip(&serial) {
             assert_eq!(&out(s, q), want, "{what}: {q}");
         }
         assert!(DISPLACED_COUNTS.load(Relaxed) > taken, "{what}: counted through the chunks, no row made");
-        assert_eq!(out(s, full), serial_full, "{what}: {full}");
-        assert!(DISPLACED_ROWS.load(Relaxed) > put, "{what}: the full read put displaced rows in their places");
     };
     let after_fills = DISPLACED_COUNTS_AFTER_FILLS.load(Relaxed);
     check(&mut s, "as inserted");
