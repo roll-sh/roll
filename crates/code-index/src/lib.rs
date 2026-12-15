@@ -93,6 +93,11 @@ pub struct Match {
     pub path: String,
     pub line: u64,
     pub text: String,
+    /// With `Query::context`: the lines just before and after it (each clipped as `text` is).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Default)]
@@ -111,6 +116,8 @@ pub struct Query {
     pub regex: bool,
     pub case_sensitive: bool,
     pub limit: usize,
+    /// Lines of context kept around each match (at most 3).
+    pub context: usize,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Default)]
@@ -438,6 +445,7 @@ pub struct Matcher {
     re: Option<regex::Regex>,
     needle: String,
     case_sensitive: bool,
+    context: usize,
 }
 
 impl Matcher {
@@ -448,7 +456,7 @@ impl Matcher {
             None
         };
         let needle = if q.case_sensitive { q.text.clone() } else { q.text.to_lowercase() };
-        Ok(Matcher { re, needle, case_sensitive: q.case_sensitive })
+        Ok(Matcher { re, needle, case_sensitive: q.case_sensitive, context: q.context.min(3) })
     }
 
     pub fn is_match(&self, line: &str) -> bool {
@@ -467,13 +475,16 @@ impl Matcher {
             let Some(data) = source.read(p).await else { continue };
             out.files_scanned += 1;
             let text = String::from_utf8_lossy(&data);
-            for (i, line) in text.lines().enumerate() {
+            let lines: Vec<&str> = text.lines().collect();
+            let around = |from: usize, to: usize| lines[from..to].iter().map(|l| clip(l, 300)).collect::<Vec<_>>();
+            for (i, line) in lines.iter().enumerate() {
                 if self.is_match(line) {
                     if out.matches.len() >= limit {
                         out.truncated = true;
                         return true;
                     }
-                    out.matches.push(Match { path: p.clone(), line: i as u64 + 1, text: clip(line, 300) });
+                    let (before, after) = if self.context == 0 { (Vec::new(), Vec::new()) } else { (around(i.saturating_sub(self.context), i), around(i + 1, (i + 1 + self.context).min(lines.len()))) };
+                    out.matches.push(Match { path: p.clone(), line: i as u64 + 1, text: clip(line, 300), before, after });
                 }
             }
         }

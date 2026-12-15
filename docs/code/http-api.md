@@ -1087,8 +1087,8 @@ GET   /v1/code/changes/{id}/ai-jobs → Job[]                                   
 GET   /v1/code/repos/{owner}/{repo}/learnings → Learning[]
 POST  /v1/code/repos/{owner}/{repo}/learnings {text, path?} → 201 Learning          writers
 DELETE /v1/code/repos/{owner}/{repo}/learnings/{id} → 204                           writers; 404 unknown
-GET   /v1/code/repos/{owner}/{repo}/search?q=&regex=&case=&path=&limit=&rev= →
-      {matches: [{path, line, text}], files_scanned, truncated,
+GET   /v1/code/repos/{owner}/{repo}/search?q=&regex=&case=&path=&limit=&rev=&context= →
+      {matches: [{path, line, text, before?: string[], after?: string[] /* with context=1-3: the lines around it */}], files_scanned, truncated,
        head: string | null /* the indexed head (default branch) */,
        rev: string | null /* the changeset searched (cs_…): link results here */,
        overlay: null | {base /* the indexed head */, files /* files of `rev` that differ, searched directly */}}
