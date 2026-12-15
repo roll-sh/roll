@@ -45,6 +45,18 @@ export function FileTable({ repo, rev, tree, now, header, flat = false }: { repo
                       <Link title={e.name} href={href} className="block truncate leading-6 hover:underline">
                         {e.name}
                       </Link>
+                    ) : e.submodule ? (
+                      // A submodule: where it lives, at the commit it pins (GitHub's `name @ abc1234`).
+                      <span className="flex min-w-0 items-baseline gap-1.5">
+                        {e.submodule.url ? (
+                          <a href={`${e.submodule.url}/tree/${e.submodule.commit}`} target="_blank" rel="noreferrer nofollow" title={e.submodule.url} className="truncate leading-6 hover:underline">
+                            {e.name}
+                          </a>
+                        ) : (
+                          <span title={e.name} className="truncate text-muted">{e.name}</span>
+                        )}
+                        <span className="shrink-0 font-mono text-[11.5px] text-subtle">@ {e.submodule.commit.slice(0, 7)}</span>
+                      </span>
                     ) : (
                       <span title={e.name} className="truncate text-muted">{e.name}</span>
                     )}

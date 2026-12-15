@@ -231,6 +231,121 @@ func TestInjectorInjectsAnOptedInPodOnce(t *testing.T) {
 	}
 }
 
+// Containers that run as different users share the agent's files through a group, as Vault Agent
+// Injector's do: with the pod's fsGroup, the token file and the template's file are 0640 in that
+// group (the sidecar runs as the first container's user and is told the group), every app container
+// is told where they are, and the template reaches the sidecar only. A group the pod doesn't give
+// every container is the sidecar's own runAsGroup, and a container without it is refused; with no
+// group at all the pod is denied, saying how to share one. An inline template comes from the pod's
+// own annotation.
+func TestInjectorSharesFilesThroughTheGroupWhenContainersRunAsDifferentUsers(t *testing.T) {
+	in := &injector{cfg: testInjector}
+	res := admit(t, in, fixture(t, "admission-mixed-users.json"))
+	if !res.Allowed || res.PatchType == nil {
+		t.Fatalf("not a patch: %+v", res)
+	}
+	var got, want any
+	_ = json.Unmarshal(res.Patch, &got)
+	if os.Getenv("ROLL_FIXTURES") == "write" {
+		g, _ := json.MarshalIndent(got, "", "  ")
+		_ = os.WriteFile("testdata/inject-mixed-patch.json", append(g, '\n'), 0o644)
+	}
+	if err := json.Unmarshal(fixture(t, "inject-mixed-patch.json"), &want); err != nil {
+		t.Fatal(err)
+	}
+	g, _ := json.MarshalIndent(got, "", "  ")
+	w, _ := json.MarshalIndent(want, "", "  ")
+	if !bytes.Equal(g, w) {
+		t.Fatalf("patch:\n%s\nwant (testdata/inject-mixed-patch.json):\n%s", g, w)
+	}
+
+	injected := func(review map[string]any, res admissionResponse) (map[string]any, map[string]any) {
+		t.Helper()
+		var ops []patchOp
+		_ = json.Unmarshal(res.Patch, &ops)
+		pod := applyPatch(t, review["request"].(map[string]any)["object"], ops).(map[string]any)
+		checkPod(t, pod)
+		spec := pod["spec"].(map[string]any)
+		return spec, spec["initContainers"].([]any)[0].(map[string]any)
+	}
+	load := func(edit func(meta, spec map[string]any)) (map[string]any, admissionResponse) {
+		var review map[string]any
+		_ = json.Unmarshal(fixture(t, "admission-mixed-users.json"), &review)
+		obj := review["request"].(map[string]any)["object"].(map[string]any)
+		edit(obj["metadata"].(map[string]any), obj["spec"].(map[string]any))
+		b, _ := json.Marshal(review)
+		return review, admit(t, in, b)
+	}
+	args := func(c map[string]any) string { return fmt.Sprint(c["args"]) }
+
+	review, res := load(func(_, _ map[string]any) {})
+	spec, agent := injected(review, res)
+	if a := args(agent); !strings.Contains(a, "--write /run/roll/app.conf --template /run/roll-template/template --file-group 2000 --file-mode 0640") {
+		t.Fatalf("the agent's flags: %s", a)
+	}
+	sc := agent["securityContext"].(map[string]any)
+	if sc["runAsUser"] != float64(1000) || sc["runAsGroup"] != nil {
+		t.Fatalf("the agent runs as the first container's user, in the pod's fsGroup: %v", sc)
+	}
+	for _, c := range spec["containers"].([]any) {
+		c := c.(map[string]any)
+		env := map[string]any{}
+		for _, e := range asList(c["env"]) {
+			env[e.(map[string]any)["name"].(string)] = e.(map[string]any)["value"]
+		}
+		if env["ROLL_SECRETS_FILE"] != "/run/roll/app.conf" || env["ROLL_AGENT_TOKEN_FILE"] != agentTokenFile || env["ROLL_AGENT_URL"] != "http://127.0.0.1:2773" {
+			t.Fatalf("container %s's env: %v", c["name"], env)
+		}
+		for _, m := range asList(c["volumeMounts"]) {
+			if m.(map[string]any)["name"] == templateVolume {
+				t.Fatalf("container %s mounts the template", c["name"])
+			}
+		}
+	}
+
+	// No group to share: denied, saying how.
+	_, res = load(func(_, spec map[string]any) { delete(spec["securityContext"].(map[string]any), "fsGroup") })
+	if res.Allowed || res.Patch != nil || !strings.Contains(res.Result.Message, "web and worker run as different users (1000, 1001)") || !strings.Contains(res.Result.Message, "fsGroup") {
+		t.Fatalf("a pod of two users with no group wasn't denied, saying so: %+v", res)
+	}
+
+	// A group from the annotation, which only the worker has (its runAsGroup): the agent is given
+	// it itself. A container of another user without it is refused.
+	review, res = load(func(meta, spec map[string]any) {
+		delete(spec["securityContext"].(map[string]any), "fsGroup")
+		meta["annotations"].(map[string]any)["secrets.roll.sh/file-group"] = "4000"
+		worker := spec["containers"].([]any)[1].(map[string]any)
+		worker["securityContext"].(map[string]any)["runAsGroup"] = 4000
+	})
+	if _, agent := injected(review, res); agent["securityContext"].(map[string]any)["runAsGroup"] != float64(4000) || !strings.Contains(args(agent), "--file-group 4000") {
+		t.Fatalf("the agent wasn't given the annotation's group: %v", agent)
+	}
+	_, res = load(func(meta, spec map[string]any) {
+		delete(spec["securityContext"].(map[string]any), "fsGroup")
+		meta["annotations"].(map[string]any)["secrets.roll.sh/file-group"] = "4000"
+	})
+	if res.Allowed || !strings.Contains(res.Result.Message, "container worker runs as user 1001 without group 4000") {
+		t.Fatalf("a container without the group wasn't refused: %+v", res)
+	}
+
+	// An inline template: a downward API file of the pod's own annotation, for the sidecar only.
+	review, res = load(func(meta, _ map[string]any) {
+		ann := meta["annotations"].(map[string]any)
+		delete(ann, "secrets.roll.sh/template-configmap")
+		ann["secrets.roll.sh/template"] = "DATABASE_URL={{ .DATABASE_URL | shell }}\n"
+	})
+	spec, _ = injected(review, res)
+	var found bool
+	for _, v := range spec["volumes"].([]any) {
+		if v := v.(map[string]any); v["name"] == templateVolume {
+			found = fmt.Sprint(v["downwardAPI"]) == "map[items:[map[fieldRef:map[fieldPath:metadata.annotations['secrets.roll.sh/template']] path:template]]]"
+		}
+	}
+	if !found {
+		t.Fatalf("no downward API template volume: %v", spec["volumes"])
+	}
+}
+
 // A pod without the label is left alone, whatever its annotations say; so is anything in
 // kube-system.
 func TestInjectorLeavesAPodThatDidntOptInAlone(t *testing.T) {

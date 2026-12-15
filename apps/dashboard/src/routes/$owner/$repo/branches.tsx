@@ -111,7 +111,8 @@ function Branches() {
               </Link>
               {/* Its files without git (GitHub's per-branch and per-tag Download ZIP). */}
               <DownloadLink
-                href={`${ROLL_API}/v1/code/repos/${full}/archive/${r.name.split("/").map(encodeURIComponent).join("/")}.zip`}
+                // A tag by its own name (the file's too, as a release's), unless a branch has it.
+                href={`${ROLL_API}/v1/code/repos/${full}/archive/${(isTag(r.name) && !branchNames.has(short(r.name)) ? short(r.name) : r.name).split("/").map(encodeURIComponent).join("/")}.zip`}
                 open={repo.visibility === "public"}
                 className="shrink-0 text-[12px] text-subtle hover:text-fg"
                 title={`${short(r.name)}'s files as a ZIP`}

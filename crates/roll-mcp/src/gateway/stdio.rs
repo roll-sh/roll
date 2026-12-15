@@ -123,13 +123,65 @@ impl Deployed {
 /// found no registry signature for, and `changes` (`{added, removed, changed}`) from what the
 /// deployment before it installed, when that differed. `error` instead of `digest` when the build's
 /// record couldn't be read: its tools are marked with nothing, so pins of a digest hold.
+///
+/// A read that may work later (its bridge unreachable, refusing or failing, as while it takes
+/// over) isn't kept as the deployment's answer: what's kept stays the deployment before it's, with
+/// `unread` (`{deployment, tries, since, next, error}`, times in ms since the epoch), and it's read
+/// again on a message from `next` on (backing off from [`RETRY_FIRST`] to [`RETRY_MAX`]). Its
+/// tools stay marked with nothing meanwhile, so they're held as an unread record's are. Once
+/// [`GIVE_UP_TRIES`] reads have failed over [`GIVE_UP_AFTER`] at least, `error` is kept.
 struct Packages;
 
+/// The wait before what a deployment installed is read again, after its first failed read; it
+/// doubles each time, to [`RETRY_MAX`].
+const RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(2);
+const RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+/// After this many failed reads, over [`GIVE_UP_AFTER`] at least, `error` is kept.
+const GIVE_UP_TRIES: u64 = 5;
+const GIVE_UP_AFTER: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Why what a deployment installed wasn't read, and whether a later read may work (`again`): its
+/// bridge didn't answer it, or refused or failed, as while its deployment takes over. A record
+/// that was read and isn't one (or is over the cap) is for good.
+struct Unread {
+    why: String,
+    again: bool,
+}
+
+impl Unread {
+    fn again(why: impl Into<String>) -> Unread {
+        Unread { why: why.into(), again: true }
+    }
+}
+
+/// Milliseconds since the epoch.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
 impl Packages {
-    /// Whether `up`'s live deployment `live` is one whose record is still to be read.
-    fn due(up: &Upstream, live: &str) -> bool {
+    /// Whether `up`'s live deployment `live` is one whose record is still to be read at `now`:
+    /// not read yet, and not waiting for its next try.
+    fn due(up: &Upstream, live: &str, now: u64) -> bool {
         let Some(stdio) = up.stdio.as_ref() else { return false };
-        stdio["package"].is_string() && stdio["packages"]["deployment"].as_str() != Some(live)
+        let p = &stdio["packages"];
+        let waits = p["unread"]["deployment"].as_str() == Some(live) && p["unread"]["next"].as_u64().is_some_and(|next| now < next);
+        stdio["package"].is_string() && p["deployment"].as_str() != Some(live) && !waits
+    }
+
+    /// `before` (what's kept now) with deployment `live`'s failed read `why` at `now` counted in
+    /// `unread`: `None` once it's given up (`error` is kept then).
+    fn unread(before: &Value, live: &str, why: &str, now: u64) -> Option<Value> {
+        let was = Some(&before["unread"]).filter(|u| u["deployment"].as_str() == Some(live));
+        let tries = was.and_then(|u| u["tries"].as_u64()).unwrap_or(0) + 1;
+        let since = was.and_then(|u| u["since"].as_u64()).unwrap_or(now);
+        if tries >= GIVE_UP_TRIES && now.saturating_sub(since) >= GIVE_UP_AFTER.as_millis() as u64 {
+            return None;
+        }
+        let wait = (RETRY_FIRST.as_millis() as u64).saturating_mul(1 << (tries - 1).min(16)).min(RETRY_MAX.as_millis() as u64);
+        let mut kept = if before.is_object() { before.clone() } else { json!({}) };
+        kept["unread"] = json!({ "deployment": live, "tries": tries, "since": since, "next": now + wait, "error": why });
+        Some(kept)
     }
 
     /// `packages` for deployment `live` from its build's `record` (or why there's none), beside
@@ -514,8 +566,9 @@ impl Gateway {
 
     /// `read` (the upstream as kept) once `live`, the deployment the gateway made last (`d`), is
     /// what its service runs: the one it replaced counts no more, and what it installed is read
-    /// from its bridge once and kept (with the lockfile, when it resolved again). Anything else
-    /// live (the one it replaces, still answering) changes nothing.
+    /// from its bridge and kept (with the lockfile, when it resolved again), or read again later
+    /// when the read may work then ([`Packages`]). Anything else live (the one it replaces, still
+    /// answering) changes nothing.
     async fn stdio_took_over(&self, read: &Upstream, d: &Deployed, live: &Live, apps: &dyn Apps, service: &str, env: &str) {
         let Some(from) = read.stdio.clone().filter(|_| d.id.as_deref() == Some(live.id.as_str())) else { return };
         let mut to = from.clone();
@@ -523,21 +576,33 @@ impl Gateway {
         if d.replacing.is_some() || d.redeploying {
             to = Deployed { replacing: None, redeploying: false, ..d.clone() }.kept_in(to);
         }
-        // What it installed, read once from its bridge: the lockfile kept when it resolved again.
+        // What it installed, read from its bridge: the lockfile kept when it resolved again.
         let mut lock = None;
-        if Packages::due(read, &live.id)
+        let now = now_ms();
+        if Packages::due(read, &live.id, now)
             && let Some(run) = from["package"].as_str().and_then(|p| Run::package(p).ok())
         {
             let record = self.stdio_record(read, apps, service, env).await;
-            if let Err(why) = &record {
-                tracing::warn!(upstream = %read.id, service = %service, deployment = %live.id, "what a stdio MCP server's build installed couldn't be read: {why}");
+            let again = match &record {
+                Err(u) if u.again => Packages::unread(&from["packages"], &live.id, &u.why, now),
+                _ => None,
+            };
+            if let Err(u) = &record {
+                let will = if again.is_some() { "it's read again later" } else { "kept as its answer" };
+                tracing::warn!(upstream = %read.id, service = %service, deployment = %live.id, "what a stdio MCP server's build installed couldn't be read ({will}): {}", u.why);
             }
-            let (packages, kept) = Packages::kept(&run, &live.id, record, &from["packages"], d.fresh);
-            to["packages"] = packages;
-            lock = kept;
+            match again {
+                Some(unread) => to["packages"] = unread,
+                None => {
+                    let (packages, kept) = Packages::kept(&run, &live.id, record.map_err(|u| u.why), &from["packages"], d.fresh);
+                    to["packages"] = packages;
+                    lock = kept;
+                }
+            }
         }
         if to != from {
-            let moved = to["packages"]["digest"] != from["packages"]["digest"];
+            // Read for a deployment whose tools were marked with another digest, or none.
+            let moved = to["packages"]["digest"] != from["packages"]["digest"] || to["packages"]["deployment"] != from["packages"]["deployment"];
             let (a, id) = (self.access.clone(), read.id.clone());
             // What this node believes it lists is read again with the new digest.
             if let Ok(Ok(true)) = tokio::task::spawn_blocking(move || a.keep_stdio_packages(&id, &from, &to, lock.as_deref())).await
@@ -550,28 +615,31 @@ impl Gateway {
     }
 
     /// What its live deployment's build installed, as its bridge answers it (at most a lockfile's
-    /// worth), or why it couldn't be read.
-    async fn stdio_record(&self, up: &Upstream, apps: &dyn Apps, service: &str, env: &str) -> Result<Vec<u8>, String> {
-        let bearers = self.bridge_bearers(&up.id).await.map_err(|f| f.words())?;
-        for bearer in &bearers {
-            let mut auth = axum::http::HeaderValue::from_str(&format!("Bearer {}", bearer.0)).map_err(|_| "its bridge's token isn't a header value".to_string())?;
-            auth.set_sensitive(true);
-            let req = Request::builder().method("GET").uri(roll_mcp_bridge::PACKAGES_PATH).header("authorization", auth).body(Body::empty()).map_err(|e| e.to_string())?;
+    /// worth), or why it couldn't be read. Asked with the current bearer alone, the one made for
+    /// the deployment the gateway made last (its variable set before that deploy started), which
+    /// is the one live when this is read: for a moment after a switch, apps' router still serves
+    /// the deployment before it, whose instances hold the previous bearer and would answer what
+    /// that one installed. With the current bearer they answer 401, and it's read again later.
+    async fn stdio_record(&self, up: &Upstream, apps: &dyn Apps, service: &str, env: &str) -> Result<Vec<u8>, Unread> {
+        let bearers = self.bridge_bearers(&up.id).await.map_err(|f| Unread::again(f.words()))?;
+        let mut auth = axum::http::HeaderValue::from_str(&format!("Bearer {}", bearers[0].0)).map_err(|_| Unread::again("its bridge's token isn't a header value"))?;
+        auth.set_sensitive(true);
+        let req = Request::builder().method("GET").uri(roll_mcp_bridge::PACKAGES_PATH).header("authorization", auth).body(Body::empty()).map_err(|e| Unread::again(e.to_string()))?;
+        let max = 2 * apps_build::mcp_stdio::LOCK_MAX + (64 << 10);
+        let read = async {
             let resp = apps.serve(service.to_string(), env.to_string(), req).await;
             match resp.status() {
-                StatusCode::UNAUTHORIZED => continue,
                 StatusCode::OK => {}
-                s => return Err(format!("its bridge answered HTTP {} (an image built before roll recorded its packages answers 404)", s.as_u16())),
+                StatusCode::UNAUTHORIZED => return Err(Unread::again("its bridge refused roll's token (an instance of the deployment before it answered, or it doesn't hold it yet)")),
+                s => return Err(Unread::again(format!("its bridge answered HTTP {} (an image built before roll recorded its packages answers 404)", s.as_u16()))),
             }
-            let max = 2 * apps_build::mcp_stdio::LOCK_MAX + (64 << 10);
-            let read = http_body_util::BodyExt::collect(http_body_util::Limited::new(resp.into_body(), max));
-            return match tokio::time::timeout(WAKE, read).await {
-                Ok(Ok(b)) => Ok(b.to_bytes().to_vec()),
-                Ok(Err(_)) => Err(format!("its record is over {} MiB, or ended early", max >> 20)),
-                Err(_) => Err("it timed out".into()),
-            };
-        }
-        Err("its bridge refused roll's token".into())
+            match http_body_util::BodyExt::collect(http_body_util::Limited::new(resp.into_body(), max)).await {
+                Ok(b) => Ok(b.to_bytes().to_vec()),
+                Err(e) if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() => Err(Unread { why: format!("its record is over {} MiB", max >> 20), again: false }),
+                Err(_) => Err(Unread::again("its record ended early")),
+            }
+        };
+        tokio::time::timeout(WAKE, read).await.unwrap_or_else(|_| Err(Unread::again("it timed out")))
     }
 
     /// The digest of what `up`'s live deployment installed ([`Packages`]), to mark its listed
@@ -713,6 +781,10 @@ impl Gateway {
         let mut after = server.view(&service);
         if let Some(p) = before.get("packages").filter(|_| !matches!(server.run, Run::Image(_))) {
             after["packages"] = p.clone();
+            // A read still to be retried was the replaced deployment's.
+            if let Some(o) = after["packages"].as_object_mut() {
+                o.remove("unread");
+            }
         }
         let lock = if server.refresh || matches!(server.run, Run::Image(_)) { None } else { self.kept_lock(&up.id, &server.run).await? };
         let up = self.stdio_deploy(up, &up.url, before, after, &service, &server, deployed, lock.as_deref()).await?;

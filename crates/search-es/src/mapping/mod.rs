@@ -3003,6 +3003,25 @@ impl Mapping {
     /// `flattened` field with `passthrough`, a strict columnar mapping's pass-through prefix),
     /// in no order. Which leaf a bare name reads is the field table's to say
     /// ([`crate::engine::fields::FieldTable::build`]).
+    /// `(priority, path)` of every pass-through container: a `passthrough` object, a
+    /// `flattened` field with `passthrough`, a strict columnar mapping's pass-through prefix.
+    pub fn passthrough_containers(&self) -> Vec<(i64, String)> {
+        let mut out: Vec<(i64, String)> = Vec::new();
+        for (path, m) in self.field_paths() {
+            let priority = match m {
+                MapperRef::Object(o) => match o.kind {
+                    ObjectKind::PassThrough { priority, .. } => Some(priority),
+                    _ => None,
+                },
+                MapperRef::Field(f) if f.ty == "flattened" => f.raw("passthrough").and_then(|p| p.get("priority")).and_then(Value::as_i64),
+                _ => None,
+            };
+            out.extend(priority.map(|p| (p, path)));
+        }
+        out.extend(self.prefix_properties.iter().filter_map(|(prefix, pp)| pp.passthrough.map(|p| (p, prefix.clone()))));
+        out
+    }
+
     pub fn passthrough_leaves(&self) -> Vec<(i64, String, String)> {
         let mut out = Vec::new();
         passthrough_leaves(&self.root, "", &mut out);
