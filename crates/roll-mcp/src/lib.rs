@@ -2061,7 +2061,7 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, v
     }
     let mut narrowing = None;
     // What the answer marks the grant with for the flow guard (`mark_flow`), from where it came.
-    let mut from = AnswerFrom::Fronted { public: false };
+    let from;
     let (mut result, route) = if let Some(t) = tools::all().iter().find(|t| t.name == name) {
         outside = t.outside;
         narrowing = t.narrowing();
