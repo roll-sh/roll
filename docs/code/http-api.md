@@ -288,6 +288,8 @@ GET /landings?after=&limit=&latest= → {events: [/* a `landed` event's data */ 
 GET /tree/{rev}/{*path} → {rev, changeset, path,
       entries: [{name, path, kind: "file" | "dir" | "symlink" | "submodule", mode /* "100644" */, size: number | null,
                  last_change: null | {changeset, message, time},
+                 fold?: string /* a folder holding only a folder (and so on, 8 deep): the path past it, "main/java"
+                   (the first 50 folders) */,
                  submodule?: {commit /* the git commit it pins */, url: string | null /* https://host/path from the root's
                    .gitmodules (an https, ssh or git@host: address; null for a relative or other one) */}}],
       last_change_limit: null | "entries" /* a folder of more than 200: none looked up */ | "history" /* some

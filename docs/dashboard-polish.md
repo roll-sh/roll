@@ -2402,6 +2402,12 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   a submodule) and gives each one `submodule: {commit, url}`, its address turned into a web page's
   (`https://host/path` from an https, ssh or `git@host:` address; nothing for a relative or other
   one, `render::web_url`).
+
+## A folder holding only a folder folds (#2779)
+
+- A folder whose only entry is a folder (and so on) reads as one row, `src/main/java`, opening at
+  the end of the run (GitHub's): the tree API gives it `fold` (the path past it), looked up for a
+  folder's first 50 folders, 8 deep.
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2423,7 +2429,6 @@ Ranked by what a person notices first. The top item is in progress.
      pushed branch opens its pull request, and deleting one closes it; a branch made empty here
      would open an empty one.)
    - PDF, notebooks and video get "binary".
-   - Single-child folders aren't folded (`src/main/java/com/acme`).
    - No fork for a reader of a public repo; clone is HTTPS only.
 3. **The twenty-sixth review's rest** (#2766-#2772): search context isn't merged server-side
    (consecutive matches each carry their neighbours to an MCP client); `refs?at=` still reads every
