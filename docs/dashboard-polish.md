@@ -2416,7 +2416,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - Tags are newest version first (`v1.10` before `v1.9`, a numeric collation): they were by their
   latest change's time, read for the first 60 refs only, so the rest came in no order.
 
-## The twenty-seventh review's fixes, and 15 KiB off the repo page (#R27)
+## The twenty-seventh review's fixes, and 15 KiB off the repo page (#2782)
 
 - SECURITY: MCP's lockdown didn't withhold a fork's tree entries' new `fold` path or `submodule`
   address (names and a URL the fork chose), and a fork's root listing (`/tree/{rev}/`, what
