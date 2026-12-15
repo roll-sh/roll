@@ -6,9 +6,10 @@
 #
 # syft (pinned below, checked against its release's checksum) reads the dependency list that
 # `cargo auditable build` embeds in roll and rolld: the crates compiled into that binary, for its
-# target, with the features it was built with (Cargo.lock lists the whole workspace's; `cargo
-# metadata`, which cargo-cyclonedx and cargo-sbom read, unifies features across it and keeps crates
-# the binary doesn't link). In an image it also reads Go's build info (the operator, the CSI
+# target, with the features it was built with. Cargo.lock lists the whole workspace's crates, and
+# `cargo metadata`, which cargo-cyclonedx and cargo-sbom read, resolves a package's graph apart from
+# the build: for roll it adds 27 proc macros (syn, serde_derive, …) the binary doesn't link, and it
+# describes the source, not the file that was shipped. In an image it also reads Go's build info (the operator, the CSI
 # provider) and the base image's Debian packages. It fails when it finds no crate or Go module: a
 # binary built without cargo-auditable holds no dependency list, and an empty SBOM says nothing.
 set -euo pipefail
