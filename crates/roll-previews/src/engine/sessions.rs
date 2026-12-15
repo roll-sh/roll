@@ -104,7 +104,7 @@ impl Engine {
         {
             let u = user.to_string();
             if let Ok(Ok(names)) = tokio::task::spawn_blocking(move || v.names_of(&u)).await
-                && let Some(h) = names.into_iter().next().filter(|h| !h.is_empty())
+                && let Some(h) = Some(names.handle).filter(|h| !h.is_empty())
             {
                 handle = h;
             }

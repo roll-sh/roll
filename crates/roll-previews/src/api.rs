@@ -256,17 +256,20 @@ impl IntoResponse for Error {
 /// author may be written with either. Read for sure: an error refuses.
 async fn aliases_of(e: &Arc<Engine>, who: Option<&roll_auth::SignedIn>) -> crate::Result<Vec<String>> {
     let Some(u) = who else { return Ok(Vec::new()) };
-    names_of(e, u.user.clone(), Some(u.handle.clone())).await
+    Ok(names_of(e, u.user.clone(), Some(u.handle.clone())).await?.all())
 }
 
 /// Every name person `user` (`usr_…`) goes by: `handle` when known, and what roll's accounts say
 /// (their handle, their linked GitHub logins). Read for sure: an error refuses.
-async fn names_of(e: &Arc<Engine>, user: String, handle: Option<String>) -> crate::Result<Vec<String>> {
-    let others = match e.visitors.get().cloned() {
+async fn names_of(e: &Arc<Engine>, user: String, handle: Option<String>) -> crate::Result<crate::ports::Names> {
+    let mut names = match e.visitors.get().cloned() {
         Some(v) => tokio::task::spawn_blocking(move || v.names_of(&user)).await.map_err(|err| Error::Internal(err.to_string()))?.map_err(|err| Error::Internal(format!("reading who you are on GitHub: {err}")))?,
-        None => Vec::new(),
+        None => crate::ports::Names::default(),
     };
-    Ok(handle.into_iter().chain(others).collect())
+    if let Some(h) = handle {
+        names.handle = h;
+    }
+    Ok(names)
 }
 
 /// Run `f` off the async runtime: the store blocks on its database.

@@ -1996,10 +1996,13 @@ impl Engine {
     }
 
     /// The account (`usr_…`) a failed preview's mail reaches, from the names `by=me` matches
-    /// ([`Engine::authored_by`]): a pull request's author as its host checked it
-    /// (`verified_author`, a GitHub login one roll account linked); a roll change's own author
-    /// (its roll handle) only when it's trusted, as a fork's names whoever its pusher wrote; a
-    /// preview of no change, the person who made it (`created_by`).
+    /// ([`Engine::authored_by`]): a GitHub pull request's author as GitHub checked it
+    /// ([`ChangeInfo::github_login`], a GitHub login one roll account linked; another host's
+    /// login reaches nobody, as roll's accounts link no other host); a roll change's own author
+    /// (its roll handle, never a name a host showed) only when it's trusted, as a fork's names
+    /// whoever its pusher wrote; a preview of no change, the person who made it (`created_by`).
+    ///
+    /// [`ChangeInfo::github_login`]: crate::ports::ChangeInfo::github_login
     async fn failed_author(&self, r: &Row, visitors: &Arc<dyn crate::ports::Visitors>) -> anyhow::Result<Option<String>> {
         enum Who {
             Handle(String),
@@ -2007,9 +2010,10 @@ impl Engine {
         }
         let who = match r.change_id.as_deref() {
             Some(change) => match self.source.change(change).await? {
-                Some(c) => match c.verified_author {
-                    Some(login) => Some(Who::Github(login)),
-                    None => (c.trusted && c.author != "github").then(|| Who::Handle(c.author.trim_start_matches('@').to_string())),
+                Some(c) => match (c.github_login(), c.own_author()) {
+                    (Some(login), _) => Some(Who::Github(login.to_string())),
+                    (None, Some(author)) => (c.trusted && author != "github").then(|| Who::Handle(author.trim_start_matches('@').to_string())),
+                    (None, None) => None,
                 },
                 None => None,
             },
@@ -2158,20 +2162,24 @@ impl Engine {
         self.store.view(self.store.row(id)?)
     }
 
-    /// The `rows` whose change the person named `names` authored (roll code's `author`, or a pull
-    /// request's opener as its host checked), or that they made by hand without a change
-    /// (`created_by`): `GET /v1/previews?by=me`. Each change's author read for sure (an error
-    /// refuses); a deleted change is nobody's.
-    pub async fn authored_by(&self, rows: Vec<Row>, names: &[String]) -> Result<Vec<Row>> {
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    /// The `rows` whose change the person named `names` authored (roll code's `author` as the
+    /// change's own word, or a GitHub pull request's opener as GitHub checked it, against their
+    /// linked GitHub logins; another host's opener, by its login or the name it shows, is nobody
+    /// in roll), or that they made by hand without a change (`created_by`):
+    /// `GET /v1/previews?by=me`. Each change's author read for sure (an error refuses); a deleted
+    /// change is nobody's.
+    pub async fn authored_by(&self, rows: Vec<Row>, names: &crate::ports::Names) -> Result<Vec<Row>> {
+        let all = names.all();
+        let all: Vec<&str> = all.iter().map(String::as_str).collect();
+        let github: Vec<&str> = names.github.iter().map(String::as_str).collect();
         let mut out = Vec::new();
         for r in rows {
             let theirs = match r.change_id.as_deref() {
                 Some(change) => match self.source.change(change).await.map_err(|e| Error::Internal(format!("reading a change's author: {e}")))? {
-                    Some(c) => (c.author != "github" && named(&names, &c.author)) || c.verified_author.is_some_and(|a| named(&names, &a)),
+                    Some(c) => c.own_author().is_some_and(|a| a != "github" && named(&all, a)) || c.github_login().is_some_and(|a| named(&github, a)),
                     None => false,
                 },
-                None => r.created_by != crate::store::BASELINE_BY && r.created_by != crate::store::OPERATOR && named(&names, &r.created_by),
+                None => r.created_by != crate::store::BASELINE_BY && r.created_by != crate::store::OPERATOR && named(&all, &r.created_by),
             };
             if theirs {
                 out.push(r);

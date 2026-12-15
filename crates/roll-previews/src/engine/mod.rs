@@ -1529,6 +1529,8 @@ mod tests {
             approved: false,
             author: String::new(),
             verified_author: None,
+            host: None,
+            author_from_host: false,
             github_pr: None,
             owner_id: String::new(),
         };
