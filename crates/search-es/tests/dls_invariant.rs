@@ -5,7 +5,8 @@
 //! `xpack::security::invariant`). These tests go down the inventory of what changes index
 //! metadata: each path once by a caller under a document restriction, who holds every
 //! privilege there is and is refused by the invariant alone, and once by the same caller
-//! without the restriction. Then the two things that keep the inventory honest: the state is
+//! without the restriction. A document's new fields are the one thing such a caller adds to a
+//! mapping, and only fields that change nothing already there. Then the two things that keep the inventory honest: the state is
 //! committed in one place, and work a request hands to another task is still its callers'.
 
 use base64::Engine;
@@ -35,7 +36,7 @@ async fn set_up(c: &Cluster, steps: &[(&str, &str, &str)]) {
 const MATCH_ALL: &str = r#"{"query":{"match_all":{}}}"#;
 /// The restriction of every restricted caller here: the documents not flagged.
 const NOT_FLAGGED: &str = r#"{"bool":{"must_not":{"term":{"flag":"yes"}}}}"#;
-const MAPPINGS: &str = r#"{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"},"flag":{"type":"keyword"},"class":{"type":"text"},"attrs":{"type":"passthrough","priority":10,"properties":{"hidden":{"type":"keyword"}}}}}"#;
+const MAPPINGS: &str = r#"{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"},"flag":{"type":"keyword"},"class":{"type":"text"},"kind":{"type":"constant_keyword"},"attrs":{"type":"passthrough","priority":10,"properties":{"hidden":{"type":"keyword"}}},"res":{"type":"passthrough","priority":20,"dynamic":true}}}"#;
 const DOC_A: &str = r#"{"@timestamp":"2026-01-01T00:00:00Z","tenant":"a","note":"a-only","flag":"no","class":"open"}"#;
 const DOC_B: &str = r#"{"@timestamp":"2026-01-01T00:00:01Z","tenant":"b","note":"b-only","flag":"yes","class":"Secret"}"#;
 
@@ -52,10 +53,10 @@ async fn cluster() -> Cluster {
         ("PUT", "/_security/user/invo", r#"{"password":"invo-password-1","roles":["invo"]}"#),
         ("PUT", "/_security/role/invs", &format!(r#"{{"indices":[{{"names":["inv*"],"privileges":["write","auto_configure"]}},{{"names":["inv*"],"privileges":["read"],"query":{NOT_FLAGGED}}}]}}"#)),
         ("PUT", "/_security/user/invs", r#"{"password":"invs-password-1","roles":["invs"]}"#),
-        ("PUT", "/_ingest/pipeline/inv-adds", r#"{"processors":[{"set":{"field":"added_by_pipeline","value":"x"}}]}"#),
+        ("PUT", "/_ingest/pipeline/inv-moves", r#"{"processors":[{"set":{"field":"res.hidden","value":"no"}}]}"#),
         ("PUT", "/_ingest/pipeline/inv-flags", r#"{"processors":[{"set":{"field":"flag","value":"no"}}]}"#),
-        ("PUT", "/inv-src", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"},"flag":{"type":"keyword"},"from_source":{"type":"keyword"}}}}"#),
-        ("PUT", "/inv-src/_doc/r?refresh=true", r#"{"tenant":"a","note":"r-only","flag":"no","from_source":"x"}"#),
+        ("PUT", "/inv-src", r#"{"mappings":{"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"},"flag":{"type":"keyword"},"res":{"properties":{"hidden":{"type":"keyword"}}}}}}"#),
+        ("PUT", "/inv-src/_doc/r?refresh=true", r#"{"tenant":"a","note":"r-only","flag":"no","res":{"hidden":"no"}}"#),
     ])
     .await;
     c
@@ -96,7 +97,11 @@ const fn path(what: &'static str, method: &'static str, uri: &'static str, body:
     Path { what, method, uri, body, first: &[], by: "invr" }
 }
 
+/// A document with a field the index doesn't map, which takes no name: a writer's to add.
 const ADDS_A_FIELD: &str = r#"{"tenant":"a","note":"w-only","flag":"no","brand_new":"x"}"#;
+/// A document whose new field takes a name: `res` outranks `attrs`, so `res.hidden` would be
+/// what `hidden` reads, for every reader of the index.
+const MOVES_A_NAME: &str = r#"{"tenant":"a","note":"w-only","flag":"no","res":{"hidden":"no"}}"#;
 
 /// Every way to change what restrictions on an index can read, by API: each is refused for
 /// the caller under a restriction, leaves the index's fingerprint and the reader's view as
@@ -114,7 +119,7 @@ fn moving_paths() -> Vec<Path> {
         path("a mapping update that adds a dynamic template", "PUT", "/{i}/_mapping", r#"{"dynamic_templates":[{"s":{"match_mapping_type":"string","mapping":{"type":"keyword","ignore_above":1}}}]}"#),
         path("a mapping update that turns dynamic mapping off", "PUT", "/{i}/_mapping", r#"{"dynamic":false}"#),
         path("a mapping update that adds a field over a pass-through leaf's name", "PUT", "/{i}/_mapping", r#"{"properties":{"hidden":{"type":"keyword"}}}"#),
-        path("a mapping update that adds an empty pass-through object", "PUT", "/{i}/_mapping", r#"{"properties":{"zz":{"type":"passthrough","priority":20}}}"#),
+        path("a mapping update that adds an empty pass-through object", "PUT", "/{i}/_mapping", r#"{"properties":{"zz":{"type":"passthrough","priority":30}}}"#),
         path("a mapping update that adds a field alias", "PUT", "/{i}/_mapping", r#"{"properties":{"marked":{"type":"alias","path":"tenant"}}}"#),
         // The settings a query or a document's indexing reads.
         path("the default field", "PUT", "/{i}/_settings", r#"{"index.query.default_field":"nope"}"#),
@@ -126,15 +131,17 @@ fn moving_paths() -> Vec<Path> {
         path("the terms limit", "PUT", "/{i}/_settings", r#"{"index.max_terms_count":10}"#),
         path("analysis, reopening the index", "PUT", "/{i}/_settings?reopen=true", r#"{"analysis":{"analyzer":{"default_search":{"type":"stop","stopwords":["secret"]}}}}"#),
         Path { first: &[("POST", "/{i}/_close", "")], ..path("analysis on a closed index", "PUT", "/{i}/_settings", r#"{"analysis":{"analyzer":{"default_search":{"type":"stop","stopwords":["secret"]}}}}"#) },
-        // A write whose document needs the mapping changed, by every route a document comes in.
-        path("a document with a new field", "PUT", "/{i}/_doc/w", ADDS_A_FIELD),
-        path("a create with a new field", "PUT", "/{i}/_create/w", ADDS_A_FIELD),
-        path("a document with an id of roll's own and a new field", "POST", "/{i}/_doc", ADDS_A_FIELD),
-        path("a document whose pipeline adds a field", "PUT", "/{i}/_doc/w?pipeline=inv-adds", r#"{"tenant":"a","note":"w-only","flag":"no"}"#),
-        path("a document under a pass-through object of a higher priority", "PUT", "/{i}/_doc/w", r#"{"tenant":"a","note":"w-only","flag":"no","res":{"hidden":"no"}}"#),
-        Path { by: "invs", ..path("an update whose document adds a field", "POST", "/{i}/_update/a", r#"{"doc":{"brand_new":"x"}}"#) },
-        Path { by: "invs", ..path("an upsert with a new field", "POST", "/{i}/_update/w", r#"{"doc":{"tenant":"a","note":"w-only","flag":"no","brand_new":"x"},"doc_as_upsert":true}"#) },
-        Path { by: "invs", ..path("a scripted update that adds a field", "POST", "/{i}/_update/a", r#"{"script":{"source":"ctx._source.brand_new = 'x'"}}"#) },
+        // A document that maps more than a new field, by every route a document comes in: one
+        // whose new field takes a name another field answers to, and one that changes a
+        // mapped field.
+        path("a document whose new field takes a name", "PUT", "/{i}/_doc/w", MOVES_A_NAME),
+        path("a create whose new field takes a name", "PUT", "/{i}/_create/w", MOVES_A_NAME),
+        path("the same with an id of roll's own", "POST", "/{i}/_doc", MOVES_A_NAME),
+        path("a document whose pipeline adds such a field", "PUT", "/{i}/_doc/w?pipeline=inv-moves", r#"{"tenant":"a","note":"w-only","flag":"no"}"#),
+        path("a document that gives a constant_keyword its value", "PUT", "/{i}/_doc/w", r#"{"tenant":"a","note":"w-only","flag":"no","kind":"x"}"#),
+        Path { by: "invs", ..path("an update whose document adds such a field", "POST", "/{i}/_update/a", r#"{"doc":{"res":{"hidden":"no"}}}"#) },
+        Path { by: "invs", ..path("an upsert with such a field", "POST", "/{i}/_update/w", r#"{"doc":{"tenant":"a","note":"w-only","flag":"no","res":{"hidden":"no"}},"doc_as_upsert":true}"#) },
+        Path { by: "invs", ..path("a scripted update that adds such a field", "POST", "/{i}/_update/a", r#"{"script":{"source":"ctx._source.res = ['hidden':'no']"}}"#) },
         // Whole indices made another way than the templates make them.
         path("a create with mappings of its own", "PUT", "/{i}-made", r#"{"mappings":{"properties":{"flag":{"type":"keyword","ignore_above":1}}}}"#),
         path("a create with a setting a query reads", "PUT", "/{i}-made", r#"{"settings":{"index.query.default_field":"nope"}}"#),
@@ -158,7 +165,7 @@ fn everywhere_paths() -> Vec<(Path, Option<(&'static str, &'static str)>)> {
         (path("a legacy template", "PUT", "/_template/inv-l-{i}", r#"{"index_patterns":["other-l-{i}-*"],"mappings":{"properties":{"extra":{"type":"keyword"}}}}"#), None),
         (path("deleting an index template", "DELETE", "/_index_template/inv-del", ""), None),
         (path("an ingest pipeline", "PUT", "/_ingest/pipeline/inv-flags", r#"{"processors":[{"set":{"field":"flag","value":"maybe"}}]}"#), None),
-        (path("deleting an ingest pipeline", "DELETE", "/_ingest/pipeline/inv-adds", ""), None),
+        (path("deleting an ingest pipeline", "DELETE", "/_ingest/pipeline/inv-moves", ""), None),
         (path("a stored script", "PUT", "/_scripts/inv-script", r#"{"script":{"lang":"painless","source":"doc['flag'].value == 'no'"}}"#), None),
         (path("a synonym set", "PUT", "/_synonyms/inv-syn", r#"{"synonyms_set":[{"id":"s1","synonyms":"open, secret"}]}"#), None),
         (path("a query ruleset", "PUT", "/_query_rules/inv-rules", r#"{"rules":[{"rule_id":"r1","type":"pinned","criteria":[{"type":"always"}],"actions":{"ids":["b"]}}]}"#), None),
@@ -234,25 +241,32 @@ async fn a_caller_under_a_restriction_moves_nothing_a_restriction_reads() {
 /// The routes that bring many documents in at once, and the ones whose answer isn't the
 /// refusal itself: a bulk item, an update by query, a reindex, a data stream.
 #[tokio::test]
-async fn a_restricted_writers_documents_map_nothing_by_any_route() {
+async fn a_restricted_writers_documents_add_fields_and_nothing_else_by_any_route() {
     let c = cluster().await;
-    for i in ["inv-bulk", "inv-byq", "inv-re", "inv-op"] {
+    for i in ["inv-add", "inv-bulk", "inv-byq", "inv-re", "inv-op"] {
         index(&c, i).await;
     }
+    // A new field that takes no name is the writer's to add, where the mapping is dynamic:
+    // the index's mapping is the operator's, `dynamic` included.
+    let before = fingerprint(&c, "inv-add");
+    let (s, v) = call(&c, "PUT", "/inv-add/_doc/w", ADDS_A_FIELD, Some("invr")).await;
+    assert_eq!(s, 201, "a document with a new field: {}", v.to_json());
+    assert_ne!(fingerprint(&c, "inv-add"), before, "the field is mapped");
+    assert_eq!(seen(&c, "inv-add").await, "200 a-only,w-only", "after a document with a new field");
     // A bulk item is refused on its own; the item beside it, whose fields are mapped, is written.
     let before = fingerprint(&c, "inv-bulk");
-    let lines = format!("{{\"index\":{{\"_index\":\"inv-bulk\",\"_id\":\"w\"}}}}\n{ADDS_A_FIELD}\n{{\"index\":{{\"_index\":\"inv-bulk\",\"_id\":\"w2\"}}}}\n{{\"tenant\":\"a\",\"note\":\"w-only\",\"flag\":\"no\"}}\n");
+    let lines = format!("{{\"index\":{{\"_index\":\"inv-bulk\",\"_id\":\"w\"}}}}\n{MOVES_A_NAME}\n{{\"index\":{{\"_index\":\"inv-bulk\",\"_id\":\"w2\"}}}}\n{{\"tenant\":\"a\",\"note\":\"w-only\",\"flag\":\"no\"}}\n");
     let (s, v) = call(&c, "POST", "/_bulk", &lines, Some("invr")).await;
     let t = v.to_json();
-    assert!(s == 200 && v.get("errors").and_then(Value::as_bool) == Some(true) && t.contains("document restriction") && t.contains(r#""result":"created""#), "a bulk item with a new field: {s} {t}");
-    assert_eq!(fingerprint(&c, "inv-bulk"), before, "a bulk item with a new field");
+    assert!(s == 200 && v.get("errors").and_then(Value::as_bool) == Some(true) && t.contains("document restriction") && t.contains(r#""result":"created""#), "a bulk item whose new field takes a name: {s} {t}");
+    assert_eq!(fingerprint(&c, "inv-bulk"), before, "a bulk item whose new field takes a name");
     // An update by query whose script adds a field: its items are refused.
     let before = fingerprint(&c, "inv-byq");
-    let (s, v) = call(&c, "POST", "/inv-byq/_update_by_query", r#"{"script":{"source":"ctx._source.brand_new = 'x'"}}"#, Some("invr")).await;
-    assert!(v.to_json().contains("document restriction"), "an update by query that adds a field: {s} {}", v.to_json());
-    assert_eq!(fingerprint(&c, "inv-byq"), before, "an update by query that adds a field");
+    let (s, v) = call(&c, "POST", "/inv-byq/_update_by_query", r#"{"script":{"source":"ctx._source.res = ['hidden':'no']"}}"#, Some("invr")).await;
+    assert!(v.to_json().contains("document restriction"), "an update by query that adds such a field: {s} {}", v.to_json());
+    assert_eq!(fingerprint(&c, "inv-byq"), before, "an update by query that adds such a field");
     // The same in the background: the task's changes are still its caller's.
-    let (s, v) = call(&c, "POST", "/inv-byq/_update_by_query?wait_for_completion=false", r#"{"script":{"source":"ctx._source.brand_new = 'x'"}}"#, Some("invr")).await;
+    let (s, v) = call(&c, "POST", "/inv-byq/_update_by_query?wait_for_completion=false", r#"{"script":{"source":"ctx._source.res = ['hidden':'no']"}}"#, Some("invr")).await;
     assert!(s < 300, "an update by query in the background: {s} {}", v.to_json());
     let task = v.get("task").and_then(Value::as_str).unwrap_or_default().to_string();
     for _ in 0..200 {
@@ -266,8 +280,8 @@ async fn a_restricted_writers_documents_map_nothing_by_any_route() {
     // A reindex into the index, from one whose documents hold a field it doesn't map.
     let before = fingerprint(&c, "inv-re");
     let (s, v) = call(&c, "POST", "/_reindex", r#"{"source":{"index":"inv-src"},"dest":{"index":"inv-re"}}"#, Some("invr")).await;
-    assert!(v.to_json().contains("document restriction"), "a reindex that adds a field: {s} {}", v.to_json());
-    assert_eq!(fingerprint(&c, "inv-re"), before, "a reindex that adds a field");
+    assert!(v.to_json().contains("document restriction"), "a reindex that adds such a field: {s} {}", v.to_json());
+    assert_eq!(fingerprint(&c, "inv-re"), before, "a reindex that adds such a field");
     for i in ["inv-bulk", "inv-byq", "inv-re"] {
         let saw = seen(&c, i).await;
         assert!(saw.starts_with("200 a-only") && !saw.contains("b-only"), "{i}: the reader sees [{saw}]");
@@ -296,7 +310,7 @@ async fn a_restricted_writers_documents_map_nothing_by_any_route() {
     let backing = c.state().metadata.data_streams["inv-ds-app"].write_index().unwrap_or_default().to_string();
     let before = (fingerprint(&c, &backing), c.state().metadata.data_streams["inv-ds-app"].clone());
     let refusals = [
-        ("a document with a new field, into the stream", "POST", "/inv-ds-app/_doc".to_string(), r#"{"@timestamp":"2026-01-01T00:00:03Z","tenant":"a","note":"w-only","flag":"no","brand_new":"x"}"#.to_string()),
+        ("a document whose new field takes a name, into the stream", "POST", "/inv-ds-app/_doc".to_string(), r#"{"@timestamp":"2026-01-01T00:00:03Z","tenant":"a","note":"w-only","flag":"no","res":{"hidden":"no"}}"#.to_string()),
         ("the stream's own mappings", "PUT", "/_data_stream/inv-ds-app/_mappings".to_string(), r#"{"properties":{"flag":{"type":"keyword","ignore_above":1}}}"#.to_string()),
         ("an index moved into the stream", "POST", "/_data_stream/_modify".to_string(), r#"{"actions":[{"add_backing_index":{"data_stream":"inv-ds-app","index":"inv-bulk"}}]}"#.to_string()),
     ];

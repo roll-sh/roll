@@ -51,6 +51,21 @@ tokio::task_local! {
     /// the cluster's own work (its jobs' housekeeping, a node's maintenance) and for a
     /// superuser's request made inside no other.
     static CALLERS: Arc<Vec<Link>>;
+    /// Set around the one update that merges a document's dynamic mapping
+    /// ([`document_adds_fields`]).
+    static DOCUMENT: ();
+}
+
+/// Runs the update that merges a document's dynamic mapping into its index
+/// ([`crate::write::apply_dynamic_update`]). It is the one change of a mapping a caller under
+/// a restriction makes, and only as far as [`only_adds`] goes: the document adds fields, as
+/// the operator's mapping lets documents (`dynamic`, its dynamic templates), nothing that was
+/// mapped changes, and every name reads the field it read. Elasticsearch's own pattern for
+/// a shared index (a `set_security_user` pipeline, a role query on the field it sets) has its
+/// readers' first documents map the index. Any other update gets the whole rule: a route
+/// that forgot to say it is a document's is refused, never let through.
+pub async fn document_adds_fields<F: std::future::Future>(update: F) -> F::Output {
+    DOCUMENT.scope((), update).await
 }
 
 /// Runs a request's dispatch with its principal in the chain of callers ([`check`]). A request
@@ -191,7 +206,7 @@ fn alias_read(a: &AliasMeta) -> (&Option<crate::json::Value>, &Option<String>, &
 /// What moved of one index's fingerprint between `a` and `b` (the same index before and
 /// after, or the index its templates alone make and the one a request made), in words for
 /// the refusal; `None` when a restriction reads both alike.
-fn index_moved(a: &IndexMeta, b: &IndexMeta) -> Option<String> {
+fn index_moved(a: &IndexMeta, b: &IndexMeta, adds_only: &dyn Fn(&IndexMeta, &IndexMeta) -> bool) -> Option<String> {
     // Every field, on one side or the other: a new one doesn't compile until it is placed.
     let IndexMeta {
         name: _,
@@ -213,8 +228,8 @@ fn index_moved(a: &IndexMeta, b: &IndexMeta) -> Option<String> {
         rollover_info: _,
         dialect: _,
     } = a;
-    if !Arc::ptr_eq(mapping, &b.mapping) && **mapping != *b.mapping {
-        return Some("changes the mapping".into());
+    if !Arc::ptr_eq(mapping, &b.mapping) && **mapping != *b.mapping && !adds_only(a, b) {
+        return Some("changes the mapping (a document may add fields, where the mapping is dynamic; it changes no field that is mapped and no field a name reads)".into());
     }
     if let Some(k) = setting_moved(settings, &b.settings) {
         return Some(format!("sets [{k}]"));
@@ -280,7 +295,16 @@ impl Moves {
     /// is under a restriction on. A new index (or one made again under its name) is compared
     /// with the one `made_alone` makes for it from the state before: its templates', with
     /// nothing of a request's.
-    pub fn between(prev: &ClusterState, next: &ClusterState, asked: &dyn Fn(&[String]) -> bool, made_alone: &dyn Fn(&IndexMeta) -> Option<Arc<IndexMeta>>) -> Moves {
+    ///
+    /// `adds_only` says whether an index's mapping change is one this update may make
+    /// whoever asks: a document's added fields ([`only_adds`]), and nothing for any other.
+    pub fn between(
+        prev: &ClusterState,
+        next: &ClusterState,
+        asked: &dyn Fn(&[String]) -> bool,
+        made_alone: &dyn Fn(&IndexMeta) -> Option<Arc<IndexMeta>>,
+        adds_only: &dyn Fn(&IndexMeta, &IndexMeta) -> bool,
+    ) -> Moves {
         let mut moves = Moves { everywhere: everywhere_moved(&prev.metadata, &next.metadata), indices: Vec::new() };
         let (p, n) = (&prev.metadata, &next.metadata);
         let parent = |md: &'_ Metadata, index: &str| -> Option<String> { md.data_streams.values().find(|d| d.contains(index)).map(|d| d.name.clone()) };
@@ -312,7 +336,7 @@ impl Moves {
             }
             let what = match was {
                 Some(was) if Arc::ptr_eq(was, made) => None,
-                Some(was) if was.uuid == made.uuid => index_moved(was, made),
+                Some(was) if was.uuid == made.uuid => index_moved(was, made, adds_only),
                 // Made by this update: only as its templates alone make it. An alias the state
                 // before has, read the same there, is no change of the alias: a rollover
                 // carries its alias to the index it makes.
@@ -325,7 +349,7 @@ impl Moves {
                                 alone.aliases.insert(alias.clone(), meta.clone());
                             }
                         }
-                        index_moved(&alone, made).map(|what| format!("creates the index another way than its templates do: it {what}"))
+                        index_moved(&alone, made, &|_, _| false).map(|what| format!("creates the index another way than its templates do: it {what}"))
                     }
                     None => Some("creates an index its templates alone don't make".into()),
                 },
@@ -486,6 +510,80 @@ fn made_alone(prev: &ClusterState, next: &ClusterState, made: &IndexMeta) -> Opt
     probe.metadata.indices.get(name).cloned()
 }
 
+/// Whether `now`'s mapping is `was`'s with fields added and nothing else a restriction could
+/// tell: what a document's dynamic mapping may do for a writer under a restriction.
+///
+/// - Everything that was mapped is mapped the same: each field (its parameters, multi-fields
+///   and `copy_to`), each field alias, each object's own parameters (`dynamic`, a
+///   pass-through priority, `enabled`), each runtime field, and everything of the mapping
+///   that isn't a field (dynamic templates, `dynamic`, `_source`, `_routing`). So a
+///   `constant_keyword` takes no value from such a document.
+/// - No new field copies into one that was mapped.
+/// - Every name that read a field reads the same field: a pass-through leaf's bare name
+///   doesn't go to a new leaf of a higher priority, no new runtime field takes a name an
+///   indexed field answered to, and no indexed field appears under a runtime field's name.
+///   Asked of the field tables the two mappings make, as a query resolves names.
+fn only_adds(cluster: &Cluster, st: &ClusterState, was: &IndexMeta, now: &IndexMeta) -> EsResult<bool> {
+    use crate::mapping::{Mapper, MapperRef, Mapping, ObjectMapper};
+    let (before, after) = (&was.mapping, &now.mapping);
+    let bare = |m: &Mapping| {
+        let mut m = m.clone();
+        m.root.children.clear();
+        m.runtime.clear();
+        m
+    };
+    if bare(before) != bare(after) {
+        return Ok(false);
+    }
+    fn kept(before: &ObjectMapper, after: &ObjectMapper) -> bool {
+        before.children.iter().all(|(k, was)| match (was, after.children.get(k)) {
+            (Mapper::Object(o), Some(Mapper::Object(o2))) => {
+                let own = |o: &ObjectMapper| {
+                    let mut o = o.clone();
+                    o.children.clear();
+                    o
+                };
+                own(o) == own(o2) && crate::stack::maybe_grow(|| kept(o, o2))
+            }
+            (Mapper::Field(f), Some(Mapper::Field(g))) => f == g,
+            (Mapper::Alias(a), Some(Mapper::Alias(b))) => a == b,
+            _ => false,
+        })
+    }
+    if !kept(&before.root, &after.root) || !before.runtime.iter().all(|(k, rf)| after.runtime.get(k) == Some(rf)) {
+        return Ok(false);
+    }
+    let copies_into_mapped = after.field_paths().into_iter().any(|(path, m)| match m {
+        MapperRef::Field(f) if before.lookup(&path).is_none() => f.copy_to.iter().any(|t| matches!(before.lookup(t), Some(MapperRef::Field(_)))),
+        _ => false,
+    });
+    if copies_into_mapped {
+        return Ok(false);
+    }
+    let table = |idx: &IndexMeta| -> EsResult<crate::engine::fields::FieldTable> {
+        let analysis = Arc::new(cluster.index_analysis(st, idx)?);
+        crate::engine::fields::FieldTable::build(idx.mapping.clone(), analysis, &idx.mapping_ctx(), &crate::engine::fields::Numbers::default(), &crate::engine::similarities(idx))
+    };
+    let (t0, t1) = (table(was)?, table(now)?);
+    let reads = |t: &crate::engine::fields::FieldTable, n: &str| t.get(n).map(|f| f.name.clone()).or_else(|| t.keyed(n).map(|f| f.name.clone()));
+    // Every name a field answered to.
+    if t0.fields.keys().chain(t0.aliases.keys()).any(|n| reads(&t0, n) != reads(&t1, n)) {
+        return Ok(false);
+    }
+    // A runtime field's name, old or new (a composite's sub-fields too): the same indexed
+    // field under it as before, or none.
+    let runtime_names = |m: &Mapping| -> Vec<String> {
+        m.runtime
+            .iter()
+            .flat_map(|(key, rf)| {
+                let subs = rf.params.get("fields").and_then(crate::json::Value::as_object).filter(|_| rf.ty == "composite");
+                std::iter::once(key.clone()).chain(subs.into_iter().flat_map(|s| s.keys()).map(move |sub| format!("{key}.{sub}"))).collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    Ok(runtime_names(after).iter().all(|n| reads(&t0, n) == reads(&t1, n) && (before.runtime_answers(n) || reads(&t0, n).is_none())))
+}
+
 /// Whether `caller` reads an index reached by one of `names` under a document restriction:
 /// by any of the reads one is asked for.
 fn restricted_on(caller: &ReadSecurity, names: &[String]) -> bool {
@@ -501,7 +599,15 @@ pub fn check(cluster: &Cluster, prev: &Arc<ClusterState>, next: &ClusterState) -
     // Each caller's read restrictions, worked out when the first thing that changed asks.
     let known = std::cell::OnceCell::new();
     let callers = || -> &Vec<ReadSecurity> { known.get_or_init(|| chain.iter().filter_map(|l| ReadSecurity::of_principal(cluster, prev.clone(), &l.principal, &l.action)).collect()) };
-    let moves = Moves::between(prev, next, &|names| callers().iter().any(|c| restricted_on(c, names)), &|made| made_alone(prev, next, made));
+    let document = DOCUMENT.try_with(|_| ()).is_ok();
+    let moves = Moves::between(
+        prev,
+        next,
+        &|names| callers().iter().any(|c| restricted_on(c, names)),
+        &|made| made_alone(prev, next, made),
+        // A failure to tell is a refusal.
+        &|was, now| document && only_adds(cluster, prev, was, now).unwrap_or(false),
+    );
     if moves.is_empty() {
         return Ok(());
     }

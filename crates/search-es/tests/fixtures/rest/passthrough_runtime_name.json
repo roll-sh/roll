@@ -1,5 +1,5 @@
 {
-  "description" : "a pass-through leaf under a runtime field's name: a write maps the leaf, the leaf is searched by its full path, and the bare name stays the runtime field's (queries, aggregations, fields, field caps, ES|QL, SQL, a role's query), whichever was mapped first; a write maps nothing at a name a pass-through leaf already answers to (the writes that map a field are the owner's: a writer under a document restriction maps nothing on roll)",
+  "description" : "a pass-through leaf under a runtime field's name: a write maps the leaf, the leaf is searched by its full path, and the bare name stays the runtime field's (queries, aggregations, fields, field caps, ES|QL, SQL, a role's query), whichever was mapped first; a write maps nothing at a name a pass-through leaf already answers to",
   "steps" : [
     {
       "req" : "PUT /esm-ptrt",
@@ -176,6 +176,9 @@
     },
     {
       "req" : "PUT /esm-ptrt/_doc/w?refresh=true",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXB0cnQtcjplc20tcHRydC1wYXNzd29yZC0x"
+      },
       "body" : {
         "tenant" : "a",
         "note" : "w-only",
@@ -199,7 +202,10 @@
         "_primary_term" : 1
       },
       "response_headers" : {
-        "content-type" : "application/json"
+        "content-type" : "application/json",
+        "warning" : [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"the index privilege [index] allowed the update mapping action [indices:admin/mapping/auto_put] on index [esm-ptrt], this privilege will not permit mapping updates in the next major release - users who require access to update mappings must be granted explicit privileges\""
+        ]
       }
     },
     {
@@ -1925,6 +1931,9 @@
     },
     {
       "req" : "PUT /esm-ptrt-w/_doc/v?refresh=true",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXB0cnQtcjplc20tcHRydC1wYXNzd29yZC0x"
+      },
       "body" : {
         "tenant" : "a",
         "note" : "v-only",
@@ -1950,7 +1959,10 @@
         "_primary_term" : 1
       },
       "response_headers" : {
-        "content-type" : "application/json"
+        "content-type" : "application/json",
+        "warning" : [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"the index privilege [index] allowed the update mapping action [indices:admin/mapping/auto_put] on index [esm-ptrt-w], this privilege will not permit mapping updates in the next major release - users who require access to update mappings must be granted explicit privileges\""
+        ]
       }
     },
     {
@@ -2125,6 +2137,9 @@
     },
     {
       "req" : "PUT /esm-ptrt-d/_doc/w?refresh=true",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXB0cnQtcjplc20tcHRydC1wYXNzd29yZC0x"
+      },
       "body" : {
         "tenant" : "a",
         "note" : "w-only",
@@ -2147,7 +2162,10 @@
         "_primary_term" : 1
       },
       "response_headers" : {
-        "content-type" : "application/json"
+        "content-type" : "application/json",
+        "warning" : [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"the index privilege [index] allowed the update mapping action [indices:admin/mapping/auto_put] on index [esm-ptrt-d], this privilege will not permit mapping updates in the next major release - users who require access to update mappings must be granted explicit privileges\""
+        ]
       }
     },
     {

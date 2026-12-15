@@ -812,8 +812,9 @@ pub async fn apply_dynamic_update(cluster: &Cluster, idx: &IndexMeta, update: cr
     }
     let name = idx.name.clone();
     let uuid = idx.uuid.clone();
-    cluster
-        .update(move |st| {
+    // The one change a writer under a document restriction makes to a mapping: a document
+    // adds fields, as the mapping's own `dynamic` lets documents (`security::invariant`).
+    crate::xpack::security::invariant::document_adds_fields(cluster.update(move |st| {
             let Some(cur) = st.metadata.indices.get(&name).cloned() else { return Err(EsError::index_not_found(&name)) };
             if cur.uuid != uuid {
                 return Err(EsError::index_not_found(&name));
@@ -837,8 +838,8 @@ pub async fn apply_dynamic_update(cluster: &Cluster, idx: &IndexMeta, update: cr
                 return Ok(ni);
             }
             Ok(cur)
-        })
-        .await
+    }))
+    .await
 }
 
 /// Sets `dims` of `dense_vector` fields (the first document decides them).

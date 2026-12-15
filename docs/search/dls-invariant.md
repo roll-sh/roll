@@ -28,6 +28,32 @@ Documents are not part of it. A writer with `index` writes documents that match 
 restriction or don't; that is what the privilege is for. The invariant is about the predicate,
 not the data it is applied to.
 
+### The one exception: a document adds fields
+
+A document with a field the index doesn't map gets the field mapped, where the operator's
+mapping says documents may (`dynamic`, its dynamic templates). A writer under a restriction
+may do that, and only that:
+
+- everything that was mapped is mapped the same after: each field with its parameters,
+  multi-fields and `copy_to`, each field alias, each object's own parameters, each runtime
+  field, the dynamic templates and the rest of the mapping;
+- no new field copies into one that was mapped;
+- every name that read a field reads the same field. A pass-through leaf of a higher priority
+  doesn't take a bare name, and no runtime field takes a name an indexed field answered to.
+
+So the first writer to send a field decides its type by the value it sends, within the
+operator's dynamic rules. If a restriction names a field nobody has mapped yet, that first
+document is what gives it meaning. That is weaker than the sentence at the top, and it is
+there because Elasticsearch's own pattern for a shared index depends on it: a
+`set_security_user` pipeline stamps each document with its writer, the role's query reads the
+stamped field, and the readers' first documents map the index (its `platinum` suite tests
+exactly this). An operator who wants none of it maps the fields a restriction names, or sets
+`dynamic: false` or `strict`.
+
+It is given to one update only (`invariant::document_adds_fields`, around the merge of a
+document's dynamic mapping in `write.rs`), and the check still runs on the result. A write
+path that forgot to say so is refused, never let through.
+
 ## What a restriction reads
 
 A restriction is a predicate over documents, and what it matches follows from more than its
@@ -136,7 +162,7 @@ the state unchanged). By what they write:
 | What changes | Where (under `crates/search-es/src`) | In the fingerprint | Test row (`tests/dls_invariant.rs`) |
 | --- | --- | --- | --- |
 | A mapping, by its API | `api/indices.rs` (`put_mapping`) | yes | 12 rows: a new field, a runtime field, a mapped field changed, an analyzer, a multi-field, `copy_to`, a dynamic template, `dynamic`, a field over a pass-through name, a pass-through object, a field alias |
-| A mapping, by a write | `write.rs` (the dynamic update, a vector's dimensions, a `semantic_text` model), reached from `api/document.rs`, `api/update.rs`, `api/bulk.rs`, `api/by_query.rs`, reindex, pipelines, `tsds.rs` | yes | a document, `_create`, an id of roll's own, a pipeline's field, a pass-through leaf, an update, an upsert, a scripted update, a bulk item, an update by query (and in the background), a reindex, a data stream |
+| A mapping, by a write | `write.rs` (the dynamic update, a vector's dimensions, a `semantic_text` model), reached from `api/document.rs`, `api/update.rs`, `api/bulk.rs`, `api/by_query.rs`, reindex, pipelines, `tsds.rs` | yes; the dynamic update may add fields | a name-taking leaf by a document, `_create`, an id of roll's own, a pipeline, an update, an upsert, a scripted update, a bulk item, an update by query (and in the background), a reindex, a data stream; a `constant_keyword`'s value; allowed: a new field that takes no name |
 | Settings | `api/indices.rs` (`put_settings`) | all but the inert list | 8 rows refused, 4 allowed |
 | A new index | `api/indices.rs` (create), `api/rollover.rs`, `api/resize.rs`, `xpack/migration.rs` (`_create_from`), `api/snapshots*.rs` (restore), `xpack/ccr.rs` (follow), `xpack/downsample`, `xpack/rollup`, `xpack/transform` (a destination), `xpack/enrich.rs`, `branch.rs`, `failure_store.rs` | compared with what its templates alone make | create with mappings, a setting, analysis, an alias; `_create_from`; a clone; a rollover with a body; allowed: a create and a rollover with nothing of their own |
 | Aliases | `api/aliases.rs`, create and rollover bodies | filter, routing, hidden | 2 rows, and the create with an alias |
@@ -169,13 +195,12 @@ Two tests keep the inventory from going stale without anyone reading it:
 Each of these was possible before and is a 403 now, for a caller that reads the index under a
 document restriction. A caller that reads every document does all of it as before.
 
-- **A document with a field the index doesn't map.** Dynamic mapping is a mapping change. The
-  write is refused and nothing is indexed; in a bulk, that item. A document whose fields are
-  all mapped is written as before. This is the one that changes ordinary use: a tenant that
-  reads a shared index under a role query and writes to it can't introduce fields. Map them
-  first, or set `dynamic: false`.
+- **A document whose new field changes more than it adds**: one whose leaf takes a name
+  another field answers to (under a pass-through object of a higher priority). The write is
+  refused and nothing is indexed; in a bulk, that item. A document that only adds fields is
+  written as before.
 - The first document into an index whose mapping waits on it: a `constant_keyword` with no
-  value, a `dense_vector` with no `dims`.
+  value, a `dense_vector` with no `dims`, a `semantic_text` field's model settings.
 - Any mapping update, any settings update outside the inert list (a lifecycle policy's name
   among them), an index with mappings, settings or aliases of its own, a data stream's
   lifecycle, any template, pipeline, stored script, synonym set, query ruleset, ISM policy or
@@ -193,6 +218,8 @@ query changes what the query reads and reads every document.
   says which changes switch what a restriction reads.
 - **A writer that reads every document.** It still moves a pass-through name with a write, as
   on Elasticsearch. A role's query that must not move names the leaf by its full path.
+- **A field a restriction names that nobody has mapped.** The first document that carries it
+  maps it, a restricted writer's too (the exception above).
 - **Roles, keys and role mappings.** Changing one changes a restriction outright. Who may is
   the security privileges' question (`manage_security`, `manage_own_api_key`).
 - **Which restriction applies.** The invariant doesn't decide how role entries combine, or

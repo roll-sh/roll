@@ -2337,12 +2337,16 @@ Checked against Elasticsearch 9.5.5 (captures in
     analyzer, `ignore_above`, `index.query.default_field`, analysis on a closed index, a
     default pipeline, a data stream's own mappings, a template). On roll a caller whose own
     reads of an index are under a document restriction is refused (403) whatever it holds:
-    - **a mapping change of any kind**, by the mapping API, a data stream's own mappings, or
-      **a write**: a document with a field the index doesn't map is refused and maps
-      nothing, by an index or create request, a bulk item, an update, an upsert, an update
-      by query, a reindex into the index or a pipeline's result. A document whose fields are
-      all mapped is written as before. Map a shared index's fields as its operator, or set
-      `dynamic: false`;
+    - **a mapping change**, by the mapping API or a data stream's own mappings, of any kind;
+      and by **a write**, anything but new fields. A document may add fields where the
+      mapping is dynamic, as on Elasticsearch (its shared-index pattern with
+      `set_security_user` has readers' first documents map the index). It changes no field
+      that is mapped (a `constant_keyword` takes no value from it) and no field a name reads:
+      a document whose leaf under a pass-through object of a higher priority would take a
+      bare name is refused and maps nothing, by an index or create request, a bulk item, an
+      update, an upsert, an update by query, a reindex into the index or a pipeline's
+      result. So the first document to carry a field decides its type; map the fields a
+      restriction names, or set `dynamic: false`, to leave that to no writer;
     - **a setting a query or a document's indexing reads**: every index setting but the
       operational ones (replicas, allocation, refresh, translog, merge, blocks, slow logs),
       so `index.query.*`, `index.analysis.*`, `index.mapping.*`, the pipelines, the mode and

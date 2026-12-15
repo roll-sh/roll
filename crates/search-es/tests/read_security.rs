@@ -755,10 +755,9 @@ async fn a_term_restriction_on_an_indexed_field_holds() {
     }
     let gets = (call(&c, "GET", "/tt/_doc/a", "", Some("tt")).await, call(&c, "GET", "/tt/_doc/b", "", Some("tt")).await);
     assert!(gets.0.0 == 200 && gets.1.0 == 404 && !gets.1.1.to_json().contains("b-only"), "gets: {} / {}", gets.0.1.to_json(), gets.1.1.to_json());
-    // A field named `a:b`, mapped by the owner's write (a writer under a restriction maps
-    // nothing: `dls_invariant.rs`). A `term` on it with `c` prints `a:b:c`, as the
-    // restriction's `term` on `a` with `b:c` does: it is still another clause.
-    let (s, v) = call(&c, "PUT", "/tt/_doc/w", r#"{"a:b":"zzz","note":"w-only"}"#, None).await;
+    // `tw` maps a field named `a:b` with one write. A `term` on it with `c` prints `a:b:c`,
+    // as the restriction's `term` on `a` with `b:c` does: it is still another clause.
+    let (s, v) = call(&c, "PUT", "/tt/_doc/w", r#"{"a:b":"zzz","note":"w-only"}"#, Some("tw")).await;
     assert!(s < 300, "the write that maps [a:b]: {s} {}", v.to_json());
     assert!(call(&c, "POST", "/tt/_refresh", "", None).await.0 < 300);
     let (s, v) = call(&c, "GET", "/tt/_mapping", "", None).await;
@@ -819,8 +818,8 @@ async fn call_with(c: &Cluster, method: &str, uri: &str, body: &str, headers: &[
 /// A write maps a `passthrough` object's new leaf whose bare name is a runtime field's, as
 /// Elasticsearch does (`fixtures/rest/passthrough_runtime_name.json`): the leaf is searched by
 /// its full path, and the bare name stays the runtime field's, so a restriction on the runtime
-/// field reads what it read. The write says `yes` in the leaf of a document the runtime field
-/// says `no` of.
+/// field reads what it read. The reader's own write says `yes` in the leaf of a document the
+/// runtime field says `no` of (a document may add a field that takes no name: `dls_invariant.rs`).
 #[tokio::test]
 async fn a_passthrough_leaf_under_a_runtime_fields_name_leaves_the_name_its() {
     let c = Cluster::in_memory("rs").await;
@@ -833,11 +832,8 @@ async fn a_passthrough_leaf_under_a_runtime_fields_name_leaves_the_name_its() {
     ])
     .await;
     reads_only_a("before", call(&c, "POST", "/pw/_search", MATCH_ALL, Some("pw")).await);
-    // A writer under the restriction maps nothing (`dls_invariant.rs`): the owner's write does.
     let (s, v) = call(&c, "PUT", "/pw/_doc/w?refresh=true", r#"{"tenant":"a","note":"w-only","attrs":{"hidden":"yes"}}"#, Some("pw")).await;
-    assert!(s == 403 && v.to_json().contains("document restriction"), "the reader's own write of a new leaf: {s} {}", v.to_json());
-    let (s, v) = call(&c, "PUT", "/pw/_doc/w?refresh=true", r#"{"tenant":"a","note":"w-only","attrs":{"hidden":"yes"}}"#, None).await;
-    assert!(s < 300, "the owner's write: {s} {}", v.to_json());
+    assert!(s < 300, "the reader's own write: {s} {}", v.to_json());
     // The leaf is mapped, and searched by its full path.
     let (s, v) = call(&c, "GET", "/pw/_mapping", "", None).await;
     assert!(s == 200 && v.pointer(&["pw", "mappings", "properties", "attrs", "properties", "hidden"]).is_some(), "the leaf is mapped: {s} {}", v.to_json());
