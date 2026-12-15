@@ -2,7 +2,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BotRow, Chat } from "@/lib/bots-api";
-import { session, T0, turn } from "@/test/bots";
+import { logOf, session, step, T0, turn } from "@/test/bots";
 
 const bots = vi.hoisted(() => ({ chat: vi.fn(), readChat: vi.fn(), undoAction: vi.fn() }));
 vi.mock("@/lib/bots-api", async (orig) => ({ ...(await orig()), viewerBots: bots }));
@@ -70,6 +70,26 @@ describe("a bot's one chat", () => {
     visibility("visible");
     act(() => void document.dispatchEvent(new Event("visibilitychange")));
     await waitFor(() => expect(bots.readChat).toHaveBeenCalledWith("acme", "rev"));
+  });
+});
+
+describe("a turn's answer", () => {
+  it("reads as done once its report is in: the answer as markdown, no caret, its work folded above it", async () => {
+    const report = { status: "done" as const, summary: "**What's the feature?**\n\n1. Who it's for", changed: null, left: [] };
+    bots.chat.mockImplementation(async () => ({
+      ...chat(),
+      fresh: [],
+      turns: [turn({ id: "btn_1", session: "bss_c", origin: "chat", message: "Plan a feature", state: "running", started_at: T0, report, reply: report.summary })],
+      logs: [logOf([step({ id: "st_1", kind: "roll", arg: "list_repos", status: "done", started_at: T0 + 1, ended_at: T0 + 2 })])],
+    }));
+    const { container } = show();
+    expect(await screen.findByText("What's the feature?")).toHaveProperty("tagName", "STRONG");
+    expect(container.textContent).not.toContain("**");
+    expect(container.querySelector(".caret, .shimmer")).toBeNull();
+    const fold = screen.getByRole("button", { name: /^Worked/ });
+    expect(fold).toHaveAttribute("aria-expanded", "false");
+    await userEvent.click(fold);
+    expect(await screen.findByText("Listed repos")).toBeInTheDocument();
   });
 });
 
