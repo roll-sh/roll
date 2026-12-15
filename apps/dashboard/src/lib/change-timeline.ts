@@ -6,7 +6,7 @@ import type { Change, ChangeRevision, Review } from "@/lib/code-api";
  * keep only their latest state, so they aren't here.
  */
 export type ChangeEvent =
-  | { kind: "push"; id: string; at: number; revision: number; head: string }
+  | { kind: "push"; id: string; at: number; revision: number; head: string; summary: string }
   | { kind: "review"; id: string; at: number; review: Review }
   | { kind: "landed"; id: string; at: number; as: string }
   | { kind: "closed"; id: string; at: number };
@@ -14,7 +14,7 @@ export type ChangeEvent =
 export function changeEvents(c: Pick<Change, "state" | "landed_as" | "updated_at">, revisions: readonly ChangeRevision[], reviews: readonly Review[] | null | undefined): ChangeEvent[] {
   const out: ChangeEvent[] = [];
   // The first revision is the pull request being opened; oldest first (a sort keeps ties in order).
-  for (const r of [...revisions].sort((a, b) => a.revision - b.revision)) if (r.revision > 1) out.push({ kind: "push", id: `push-${r.revision}`, at: r.created_at, revision: r.revision, head: r.head });
+  for (const r of [...revisions].sort((a, b) => a.revision - b.revision)) if (r.revision > 1) out.push({ kind: "push", id: `push-${r.revision}`, at: r.created_at, revision: r.revision, head: r.head, summary: r.summary ?? "" });
   for (const r of reviews ?? []) out.push({ kind: "review", id: `event-${r.id}`, at: r.created_at, review: r });
   // A landed or closed pull request changes no more: its last update is when.
   if (c.state === "landed" && c.landed_as) out.push({ kind: "landed", id: "landed", at: c.updated_at, as: c.landed_as });
