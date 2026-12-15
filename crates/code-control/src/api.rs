@@ -837,12 +837,19 @@ struct LogQuery {
     /// Authored at or after / before (unix seconds).
     since: Option<i64>,
     until: Option<i64>,
+    /// `1`: a file's history goes on past its renames (exact ones).
+    follow: Option<String>,
 }
 
 async fn log(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Q(q): Q<LogQuery>) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
-    let filter = code_store::LogQuery { author: q.author.clone(), text: q.q.clone(), since: q.since, until: q.until, ..Default::default() };
-    let mut v = code.log_view(&r, q.rev.as_deref(), q.path.as_deref(), q.limit.unwrap_or(0), q.cursor.as_deref(), filter)?;
+    let follow = matches!(q.follow.as_deref(), Some("1" | "true"));
+    let filter = code_store::LogQuery { author: q.author.clone(), text: q.q.clone(), since: q.since, until: q.until, follow, ..Default::default() };
+    // A filtered page can read 20,000 changesets (the store's synchronous reads): off the async threads.
+    let (c, row, rev, path, cursor) = (code.clone(), r.clone(), q.rev.clone(), q.path.clone(), q.cursor.clone());
+    let mut v = tokio::task::spawn_blocking(move || c.log_view(&row, rev.as_deref(), path.as_deref(), q.limit.unwrap_or(0), cursor.as_deref(), filter))
+        .await
+        .map_err(|e| Error::Internal(e.into()))??;
     // A fork's own changesets' messages are its author's (MCP's lockdown); landed ones aren't.
     code.mark_at(&r, q.rev.as_deref(), &mut v, &[], Some(("items", "id")));
     Ok(Json(v))

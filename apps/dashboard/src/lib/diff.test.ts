@@ -101,6 +101,9 @@ describe("expandSome", () => {
 
   it("marks each hunk's gap from the patch alone; the one after the last hunk needs the file", () => {
     expect(show(expandSome(lines, null)).slice(0, 2)).toEqual(["gap 0 start 26", "27:27"]);
+    // After the last hunk, before the file's read: a row, how many unknown (none for an added file).
+    expect(show(expandSome(lines, null)).at(-1)).toBe("gap 1 end null");
+    expect(expandSome(parsePatch("@@ -0,0 +1,2 @@\n+a\n+b\n"), null).some((l) => l.gap?.at === "end")).toBe(false);
     expect(show(expandSome(lines, text)).at(-1)).toBe("gap 1 end 27");
   });
 

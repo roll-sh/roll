@@ -1210,7 +1210,8 @@ async fn check_copies(ctx: &Ctx<'_>, idx: &IndexMeta, id: &str, routing: Option<
 /// naming that action otherwise, or with `ignore_unavailable` the indices it may search. Without
 /// it a caller who may write and not read would learn what an index holds from `total`, one
 /// query at a time. The scan then applies the caller's document and field level security
-/// ([`scan`]).
+/// ([`scan`]). What it finds is written as the caller's bulk request
+/// (`security::authorize_bulk_request`, before the first batch).
 fn searched_indices(ctx: &Ctx, req: &super::by_query_request::ByScroll) -> EsResult<Vec<String>> {
     Ok(crate::xpack::security::authorize_search(ctx, &req.search.indices, &req.search.opts)?.unwrap_or_else(|| req.search.indices.clone()))
 }
@@ -1257,6 +1258,10 @@ pub async fn delete_by_query(ctx: &Ctx<'_>) -> EsResult<Reply> {
                     };
                     if batch.is_empty() {
                         break;
+                    }
+                    // The first batch's writes are the caller's first bulk request.
+                    if s.batches == 0 {
+                        crate::xpack::security::authorize_bulk_request(ctx)?;
                     }
                     throttle.start(batch.len());
                     s.batches += 1;
@@ -1349,6 +1354,10 @@ pub async fn update_by_query(ctx: &Ctx<'_>) -> EsResult<Reply> {
                     };
                     if batch.is_empty() {
                         break;
+                    }
+                    // The first batch's writes are the caller's first bulk request.
+                    if s.batches == 0 {
+                        crate::xpack::security::authorize_bulk_request(ctx)?;
                     }
                     throttle.start(batch.len());
                     s.batches += 1;

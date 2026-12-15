@@ -101,20 +101,40 @@ type GapStep = "up" | "down" | "all";
 /** How many lines a step shows (GitHub's). */
 const GAP_STEP = 20;
 
+/** The gap button pressed last: its row moves (or remounts) as lines come in, and it takes the focus back. */
+let refocus: string | null = null;
+
 /**
  * A hunk row's buttons for the unchanged lines above it: twenty more from the change above (down),
  * twenty more up from the change below (up), or all of them when that's twenty or fewer.
  */
 function GapButtons({ gap, onGap, path }: { gap: Gap; onGap: (gap: Gap, step: GapStep) => void; path: string }) {
-  if (gap.hidden <= 0) return null;
+  if (gap.hidden === 0) return null;
   const btn = "grid h-5 w-6 place-items-center rounded text-subtle hover:bg-fg/[0.08] hover:text-accent";
-  const steps: GapStep[] = gap.hidden <= GAP_STEP ? ["all"] : gap.at === "start" ? ["up"] : gap.at === "end" ? ["down"] : ["down", "up"];
+  // Past the last hunk before the file's read, how many are there isn't known: twenty down.
+  const steps: GapStep[] = gap.hidden === null ? ["down"] : gap.hidden <= GAP_STEP ? ["all"] : gap.at === "start" ? ["up"] : gap.at === "end" ? ["down"] : ["down", "up"];
   const label = (s: GapStep) =>
     s === "all" ? `Show ${gap.hidden} hidden line${gap.hidden === 1 ? "" : "s"}` : `Show ${GAP_STEP} more lines ${s === "down" ? "below the change above" : "above the change below"}`;
   return (
     <span className="inline-flex items-center gap-0.5 align-middle">
       {steps.map((s) => (
-        <button key={s} type="button" onClick={() => onGap(gap, s)} aria-label={`${label(s)} in ${path}`} title={label(s)} className={btn}>
+        <button
+          key={s}
+          type="button"
+          ref={(el) => {
+            if (el && refocus === `${path}\0${gap.index}\0${s}`) {
+              refocus = null;
+              el.focus({ preventScroll: true });
+            }
+          }}
+          onClick={() => {
+            refocus = `${path}\0${gap.index}\0${s}`;
+            onGap(gap, s);
+          }}
+          aria-label={`${label(s)} in ${path}`}
+          title={label(s)}
+          className={btn}
+        >
           {s === "all" ? <ChevronsUpDown className="size-3.5" strokeWidth={1.5} /> : s === "down" ? <ChevronDown className="size-3.5" strokeWidth={1.5} /> : <ChevronUp className="size-3.5" strokeWidth={1.5} />}
         </button>
       ))}
@@ -227,7 +247,7 @@ const UnifiedBlock = memo(function UnifiedBlock({ ctx, start, end, live, seen, h
         return (
           <Fragment key={i}>
             <tr className={isSel ? selected : rowCls[l.kind]}>
-              {l.gap && ctx.onGap && l.gap.hidden > 0 ? (
+              {l.gap && ctx.onGap && l.gap.hidden !== 0 ? (
                 <td colSpan={2} className="border-r border-line px-1 text-right select-none">
                   <GapButtons gap={l.gap} onGap={ctx.onGap} path={ctx.file.path} />
                 </td>
@@ -329,7 +349,7 @@ const SplitBlock = memo(function SplitBlock({
     if (l.kind === "hunk" || l.kind === "note") {
       return side === "old" ? (
         <td colSpan={4} className={`px-3 ${rowCls[l.kind]}`}>
-          {l.gap && ctx.onGap && l.gap.hidden > 0 && (
+          {l.gap && ctx.onGap && l.gap.hidden !== 0 && (
             <span className="mr-2 select-none">
               <GapButtons gap={l.gap} onGap={ctx.onGap} path={ctx.file.path} />
             </span>
@@ -516,7 +536,7 @@ export function FileDiffView({
     withText((text) => {
       const reveal = expansion && expansion.reveal !== "all" ? expansion.reveal : {};
       const was = reveal[gap.index] ?? { top: 0, bottom: 0 };
-      const next = s === "up" ? { ...was, bottom: was.bottom + GAP_STEP } : { ...was, top: was.top + (s === "all" ? gap.hidden : GAP_STEP) };
+      const next = s === "up" ? { ...was, bottom: was.bottom + GAP_STEP } : { ...was, top: was.top + (s === "all" ? (gap.hidden ?? 0) : GAP_STEP) };
       onExpansion?.({ text, reveal: { ...reveal, [gap.index]: next } });
     });
   // Stable for the memoized blocks; the latest `step` is read when a button is pressed.

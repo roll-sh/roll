@@ -5,7 +5,7 @@ use crate::ids::{ChangesetId, Oid};
 use crate::model::{FileChange, Mode, Signature};
 use crate::path::RepoPath;
 use crate::tree::Overlay;
-use crate::{Store, not_found, now_ms};
+use crate::{Meta, Store, not_found, now_ms};
 use bytes::Bytes;
 use code_sql::{OptionalExtension, params};
 use serde::Serialize;
@@ -101,13 +101,21 @@ pub struct LogQuery {
     /// Only changesets authored at or after / before this time (unix seconds).
     pub since: Option<i64>,
     pub until: Option<i64>,
+    /// `path` is a file: past the changeset that added it, follow it to the file it was renamed
+    /// from there (the same bytes and kind deleted in that changeset; `git log --follow`'s exact
+    /// renames).
+    pub follow: bool,
 }
 
 /// A page of history: the changesets that match, and where the next page starts (the last one
 /// read, matching or not: a filter that matches nothing in `LOG_SCAN` changesets still moves on).
 pub struct LogPage {
     pub items: Vec<ChangesetInfo>,
+    /// With `follow`: the path each item had (in `items`' order).
+    pub paths: Vec<String>,
     pub next: Option<ChangesetId>,
+    /// With `follow`: the path where the next page goes on (another name once a rename was followed).
+    pub next_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -243,10 +251,11 @@ impl Store {
             Some(c) => self.meta_or_404(repo, c)?.cs.parents.first().copied(),
             None => Some(*from),
         };
-        let path = q.path.as_deref().map(|p| p.trim_matches('/')).filter(|p| !p.is_empty());
+        let mut path = q.path.as_deref().map(|p| p.trim_matches('/').to_string()).filter(|p| !p.is_empty());
         let lower = |s: &Option<String>| s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase);
         let (author, text) = (lower(&q.author), lower(&q.text));
         let mut out = Vec::new();
+        let mut paths = Vec::new();
         let mut scanned = 0;
         let mut last = None;
         while let Some(id) = cur {
@@ -257,10 +266,16 @@ impl Store {
             let m = self.meta_or_404(repo, &id)?;
             last = Some(id);
             cur = m.cs.parents.first().copied();
-            if let Some(p) = path
-                && !m.cs.files.keys().any(|f| f.starts_with_dir(p))
-            {
-                continue;
+            let here = path.clone();
+            if let Some(p) = here.as_deref() {
+                if !m.cs.files.keys().any(|f| f.starts_with_dir(p)) {
+                    continue;
+                }
+                if q.follow
+                    && let Some(from) = self.renamed_from(repo, &m, p)?
+                {
+                    path = Some(from);
+                }
             }
             let Some(info) = self.info(repo, &id)? else { continue };
             let t = info.author.time();
@@ -270,10 +285,50 @@ impl Store {
                 && q.until.is_none_or(|u| t < u);
             if matches {
                 out.push(info);
+                paths.push(here.unwrap_or_default());
             }
         }
         // Where the next page starts: none once the history ran out.
-        Ok(LogPage { items: out, next: cur.and(last) })
+        let next = cur.and(last);
+        Ok(LogPage { items: out, paths: if q.follow { paths } else { Vec::new() }, next_path: next.and(path).filter(|_| q.follow), next })
+    }
+
+    /// The file `path` was renamed from in changeset `m`: when `m` adds `path` (its first parent
+    /// had none) and deletes a file of the same bytes and kind (a regular file, executable or not,
+    /// or a symlink), preferring one of the same name. An empty file is never a rename's source.
+    fn renamed_from(&self, repo: &str, m: &Meta, path: &str) -> anyhow::Result<Option<String>> {
+        let Some((_, FileChange::Modify { blob, mode })) = m.cs.files.iter().find(|(f, _)| f.as_str() == path) else { return Ok(None) };
+        let kind = |m: Mode| match m {
+            Mode::Regular | Mode::Executable => Some(0u8),
+            Mode::Symlink => Some(1),
+            _ => None,
+        };
+        let Some(want) = kind(*mode) else { return Ok(None) };
+        if *blob == Oid::hash_object("blob", b"") || !m.cs.files.values().any(|c| matches!(c, FileChange::Delete)) {
+            return Ok(None);
+        }
+        let Some(parent) = m.cs.parents.first() else { return Ok(None) };
+        let tree = self.root_tree(repo, parent)?;
+        let overlay = Overlay::default();
+        if self.lookup_str(repo, tree, path, &overlay)?.is_some() {
+            return Ok(None);
+        }
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let mut found: Option<String> = None;
+        for (f, c) in &m.cs.files {
+            if !matches!(c, FileChange::Delete) {
+                continue;
+            }
+            let Some(old) = self.lookup_str(repo, tree, f.as_str(), &overlay)? else { continue };
+            if old.is_tree() || old.oid != *blob || old.file_mode().and_then(kind) != Some(want) {
+                continue;
+            }
+            if f.as_str().rsplit('/').next() == Some(name) {
+                return Ok(Some(f.as_str().to_string()));
+            }
+            found.get_or_insert_with(|| f.as_str().to_string());
+        }
+        Ok(found)
     }
 
     /// What a changeset changes, relative to its first parent.
