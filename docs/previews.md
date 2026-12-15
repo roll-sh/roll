@@ -7174,33 +7174,33 @@ replay's recorder, a failed flow's recording kept beside its run on a change's p
 Then SQL on a preview's branch: the data sheet's "SQL" runs a person's statements on a Postgres
 branch signed in as its own role, writes and all, bounded, with `previews_branch_query` for agents
 ("A shell, files and ports in a preview"). Then check settings named for what they are: the check
-rules moved from `github` to `checks`, the old names still read ("Checks").
+rules moved from `github` to `checks`, the old names still read ("Checks"). Then a suggestion
+that's ready when it says so: the detected section's install and build in `build`, its `health`,
+and a folder app watching what its build reads outside it ("A repo without `[preview]`"). Then one
+author per host: a merge request's opener is a GitHub login only on GitHub, for failure mail and
+"Your previews" ("Told when your push broke its preview").
 
 1. **Built once on the fleet too**: a `build`'s output kept as a bundle in object storage, and a
    repo's package cache beside it, so a start on Fargate (roll.sh's runtime) runs only `run`
    instead of installing and building at every wake.
-2. **A suggestion that's ready when it says so**: the detected section splits install and build
-   into `build`, says `health = "/"`, and watches the root lockfile and the workspace's packages.
-3. **One author per host**: a merge request's opener is looked up only on its own host, never as a
-   GitHub login, for failure mail, "Your previews" and `skip_authors`.
-4. **A repo's own Dockerfile**: `[preview] dockerfile` built into the kept image under the build's
+2. **A repo's own Dockerfile**: `[preview] dockerfile` built into the kept image under the build's
    rules, so a repo that builds from a Dockerfile gets a preview without roll apps.
-5. **Workers in a preview**: a `worker = true` service with no port and no host, started and slept
+3. **Workers in a preview**: a `worker = true` service with no port and no host, started and slept
    with the preview's web services.
-6. **Waiting on you**: `GET /v1/previews?for=me` and a view on "Your previews": changes you're asked
+4. **Waiting on you**: `GET /v1/previews?for=me` and a view on "Your previews": changes you're asked
    to review, notes that mention you or are assigned to you, across projects.
-7. **Ask a bot**: on a note or a failed preview, a person asks one of the owner's bots on the change
+5. **Ask a bot**: on a note or a failed preview, a person asks one of the owner's bots on the change
    through roll code's comment, with the note's crop, replay and logs as its context.
-8. **A budget that stops spending**: `budget_action = "sleep"` puts running previews to sleep and
+6. **A budget that stops spending**: `budget_action = "sleep"` puts running previews to sleep and
    stops optional runs (flows, other browsers, `warm`) at 100%.
-9. **Notes assigned, with a priority**: an assignee from the project's members and a priority on
+7. **Notes assigned, with a priority**: an assignee from the project's members and a priority on
    each note, mailed and filterable.
-10. **`seed.base` in the settings**: its switch and inputs in the dashboard, and what would stop it
+8. **`seed.base` in the settings**: its switch and inputs in the dashboard, and what would stop it
     from applying said when it's saved.
-11. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
+9. **Builds shared across previews**: with `build_env = "project"`, an image keyed by repo, service,
     revision and the project's variables, so a new preview doesn't build again what main's baseline
     built.
-12. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+10. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the
