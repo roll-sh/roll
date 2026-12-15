@@ -380,11 +380,7 @@ CREATE TABLE IF NOT EXISTS flow_log (
     version INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS flow_log_project ON flow_log (project_id, at);
--- What a flow's page ran on main's preview, per revision of its service it ran at
--- (docs/previews.md, Flows picked by what a change's code reaches): the files its scripts'
--- source maps name (`json`, a `coverage::Covered`), of the flow's steps as replayed (`steps`, a
--- digest). The newest `coverage::HEADS_KEPT` revisions a flow, `coverage::PROJECT_BYTES` a project.
--- A failed flow's run's recording (docs/previews.md, "A failed flow's run as a replay"): its last
+-- A failed flow's run's recording (docs/previews.md, A failed flow's run as a replay): its last
 -- run's (`flows.last_run`, at `run_at` on `preview_id`), sealed as a session's and bound to the
 -- project, the flow and that run; replaced or gone with that run, and counted with the project's
 -- sessions' bytes (`recording::PROJECT_SESSION_BYTES`).
@@ -398,6 +394,10 @@ CREATE TABLE IF NOT EXISTS flow_recordings (
     sealed TEXT NOT NULL,
     PRIMARY KEY (project_id, flow_id)
 );
+-- What a flow's page ran on main's preview, per revision of its service it ran at
+-- (docs/previews.md, Flows picked by what a change's code reaches): the files its scripts'
+-- source maps name (`json`, a `coverage::Covered`), of the flow's steps as replayed (`steps`, a
+-- digest). The newest `coverage::HEADS_KEPT` revisions a flow, `coverage::PROJECT_BYTES` a project.
 CREATE TABLE IF NOT EXISTS flow_coverage (
     project_id TEXT NOT NULL,
     flow TEXT NOT NULL,
@@ -6986,6 +6986,78 @@ mod tests {
         assert!(store.sessions(&a.id, since).unwrap().is_empty(), "off keeps nothing");
         let late = NewSession { preview: &a.id, project: "prj_1", user: "usr_ada", handle: "ada", service: "web", path: "/", why: &["error"], ms: 1, log: &Default::default() };
         assert_eq!(store.keep_session(&late, r#"{"v":1}"#).unwrap(), None, "an upload read while it was on keeps nothing once it's off");
+    }
+
+    /// A failed flow's run's recording (docs/previews.md, "A failed flow's run as a replay"): kept
+    /// beside its run with the preview's values masked and only roll's steps in it; counted with the
+    /// project's sessions, so past the project's bytes the oldest goes first, whichever it is; and
+    /// gone with its run when the next replaces it, and with its flow.
+    #[test]
+    fn a_failed_flows_recording_is_masked_capped_and_goes_with_its_run() {
+        use crate::flows::{FlowFailure, FlowFrom, FlowStep, LastRun};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        /// The deployment key, as big as the test wants sealed sessions and flows' recordings.
+        struct Padded {
+            session: AtomicUsize,
+            flow: AtomicUsize,
+        }
+        impl crate::ports::Sealer for Padded {
+            fn seal(&self, aad: &str, plain: &str) -> String {
+                let pad = if aad.starts_with("preview-session:") { self.session.load(Ordering::SeqCst) } else if aad.starts_with("preview-flow-recording:") { self.flow.load(Ordering::SeqCst) } else { 0 };
+                format!("v1:{}|{}|{}", hex::encode(aad), hex::encode(plain), "x".repeat(pad))
+            }
+            fn open(&self, aad: &str, sealed: &str) -> Option<String> {
+                let rest = sealed.strip_prefix(&format!("v1:{}|", hex::encode(aad)))?;
+                String::from_utf8(hex::decode(rest.split('|').next()?).ok()?).ok()
+            }
+        }
+        let (_dir, store) = store();
+        let key = std::sync::Arc::new(Padded { session: AtomicUsize::new(0), flow: AtomicUsize::new(0) });
+        store.set_sealer(key.clone()).unwrap();
+        store.put_settings("prj_1", &crate::Settings { sessions: crate::settings::SessionsRule { on: true, days: 3 }, ..Default::default() }).unwrap();
+        let (a, _) = store.create(&new("chg_a")).unwrap();
+        let from = FlowFrom { preview: a.id.clone(), repo: None, service: None, session: None, note: None, spec: None };
+        let flow = store.create_flow("prj_1", "checkout", "/", &[FlowStep::Click("#pay".into()), FlowStep::Shot], &from, "ada").unwrap();
+        // The page's recording: an error carrying one of the preview's values, and a step of its own.
+        let secret = "sk_live_51Hx9page";
+        let page = serde_json::json!({ "v": 1, "path": "/", "at": 5000, "events": [
+            { "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [{ "i": 1, "p": 0, "n": "html" }] },
+            { "k": "error", "t": 3000, "m": format!("TypeError: bad key {secret}") },
+            { "k": "step", "t": 100, "n": 9, "why": "the page's own" },
+        ] });
+        let take = crate::recording::FlowTake { flow: "checkout".into(), steps: vec![crate::recording::StepAt { n: 1, t: 2000 }], json: page.to_string() };
+        let failed = FlowFailure { step: 1, why: "click #pay: nothing matched".into() };
+        let json = crate::recording::flow_run(&take, &failed, Some(&[secret.to_string()])).unwrap();
+        let now = store.now_ms().unwrap();
+        let run = |failed: Option<FlowFailure>| LastRun { preview: a.id.clone(), head: "cs_1".into(), at: now - 50_000, failed, checkpoints: Vec::new(), on_copy: true, own_data: None, retried: None, recent: Vec::new(), recent_changes: Vec::new(), engines: Vec::new(), engine_recent: Vec::new(), version: 0, needs_sign_in: false, recording: false };
+        let watchable = || store.flow("prj_1", &flow.id).unwrap().unwrap().last_run.is_some_and(|r| r.recording);
+        store.set_flow_run("prj_1", "checkout", &run(Some(failed.clone())), false, Some(&json)).unwrap();
+        let (kept, on) = store.flow_recording("prj_1", &flow.id).unwrap().expect("kept beside its run");
+        assert_eq!(on, a.id);
+        assert!(!kept.contains(secret) && kept.contains("TypeError: bad key ***"), "masked: {kept}");
+        let kept: serde_json::Value = serde_json::from_str(&kept).unwrap();
+        let steps: Vec<&serde_json::Value> = kept["events"].as_array().unwrap().iter().filter(|e| e["k"] == "step").collect();
+        assert_eq!(steps, [&serde_json::json!({ "k": "step", "t": 2000, "n": 1, "why": "click #pay: nothing matched" })], "roll's steps only");
+        assert!(watchable());
+        // Counted with the project's sessions: past its bytes the oldest goes, this one first.
+        key.flow.store(8 << 20, Ordering::SeqCst);
+        store.set_flow_run("prj_1", "checkout", &run(Some(failed.clone())), false, Some(&json)).unwrap();
+        key.session.store(4 << 20, Ordering::SeqCst);
+        let k = NewSession { preview: &a.id, project: "prj_1", user: "usr_ada", handle: "ada", service: "web", path: "/", why: &["error"], ms: 1, log: &Default::default() };
+        let sessions: Vec<String> = (0..15).map(|_| store.keep_session(&k, r#"{"v":1}"#).unwrap().unwrap()).collect();
+        assert!(store.flow_recording("prj_1", &flow.id).unwrap().is_none() && !watchable(), "the oldest went");
+        assert_eq!(store.sessions(&a.id, 0).unwrap().len(), sessions.len(), "the sessions after it stay");
+        // Gone with its run: the next run (main's, which keeps none) replaces it.
+        (key.flow.store(0, Ordering::SeqCst), key.session.store(0, Ordering::SeqCst));
+        store.set_flow_run("prj_1", "checkout", &run(Some(failed.clone())), false, Some(&json)).unwrap();
+        assert!(watchable());
+        store.set_flow_run("prj_1", "checkout", &run(None), true, None).unwrap();
+        assert!(store.flow_recording("prj_1", &flow.id).unwrap().is_none() && !watchable(), "gone with its run");
+        // And with its flow.
+        store.set_flow_run("prj_1", "checkout", &run(Some(failed)), false, Some(&json)).unwrap();
+        store.delete_flow("prj_1", &flow.id, "ada").unwrap();
+        let left: i64 = store.db.read(|c| c.query_row("SELECT COUNT(*) FROM flow_recordings", params![], |r| r.get(0))).unwrap();
+        assert_eq!(left, 0);
     }
 
     /// A project's saved filters of its sessions: listed in the order they were made, each name

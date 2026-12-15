@@ -3817,6 +3817,51 @@ async fn a_failed_flow_holds_the_change_unless_main_fails_the_same_way() {
     assert!(!v.pages.iter().any(|p| p.path == "flow:checkout.1") && v.state == VisualState::Unchanged, "nothing holds it: {v:?}");
 }
 
+/// A flow that fails on a change's preview keeps its run's recording (docs/previews.md, "A failed
+/// flow's run as a replay"), with its steps marked and why it failed on the step it failed at,
+/// read as the flow's results are; main's replays ask for none, and main's run of it replaces it
+/// with none.
+#[tokio::test]
+async fn a_failed_flows_run_on_a_change_keeps_its_recording_and_mains_keeps_none() {
+    use roll_previews::flows::FlowFailure;
+    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    *e.apps.shot.lock() = Some(grey(0));
+    e.code.open(change("chg_fr", 1));
+    let chg = || e.engine.store.row_by_change("chg_fr").unwrap().unwrap();
+    passes_until(&e, "the change's preview", || e.engine.store.row_by_change("chg_fr").unwrap().is_some_and(|r| r.state == State::Ready && e.engine.store.screenshot_head(&r.id).unwrap().is_some())).await;
+    let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
+    // Whatever run asks for its failed flows' recordings gets this one.
+    let page = json!({ "v": 1, "path": "/checkout", "at": 5000, "events": [
+        { "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [{ "i": 1, "p": 0, "n": "html" }] },
+        { "k": "error", "t": 3000, "m": "TypeError: boom" },
+    ] });
+    e.apps.flow_recordings.lock().insert("checkout".into(), (page.to_string(), vec![roll_previews::recording::StepAt { n: 1, t: 1000 }]));
+    let session = keep_checkout_session(&e, &chg().id);
+    let (flow, _) = e.engine.make_flow(&e.project, &chg().id, "checkout", roll_previews::engine::flows::FlowSource::Session(session), "ada").await.unwrap();
+    let ran = || e.engine.store.flow(&e.project, &flow.id).unwrap().unwrap().last_run;
+    passes_until(&e, "main's run", || ran().is_some_and(|r| r.preview == base.id)).await;
+    // The change's next push took "#add" away: its run fails at step 1, and keeps its recording.
+    let gone = FlowFailure { step: 1, why: "click #add: nothing matched".into() };
+    e.apps.page_report.lock().insert("flow:checkout.1".into(), roll_previews::PageReport { step: Some(gone.why.clone()), step_at: Some(gone.step), ..Default::default() });
+    e.code.edit("chg_fr", |c| c.head = "cs_fr2".into());
+    passes_until(&e, "the change's failed run", || ran().is_some_and(|r| r.preview == chg().id && r.failed.is_some())).await;
+    assert!(ran().unwrap().recording, "watchable");
+    let r = e.engine.flow_recording(&e.project, &flow.id).await.unwrap();
+    assert_eq!(r.preview, chg().id);
+    let v: serde_json::Value = serde_json::from_str(&r.json).unwrap();
+    let events = v["events"].as_array().unwrap();
+    assert!(events.iter().any(|e| e["k"] == "error" && e["m"] == "TypeError: boom"), "{v}");
+    let steps: Vec<&serde_json::Value> = events.iter().filter(|e| e["k"] == "step").collect();
+    assert_eq!(steps, [&json!({ "k": "step", "t": 1000, "n": 1, "why": gone.why })]);
+    // Main fails the same way once its steps change: its run replaces the change's, keeping none.
+    let mut steps = flow.steps.clone();
+    steps.insert(0, roll_previews::flows::FlowStep::Wait(100));
+    e.engine.update_flow(&e.project, &flow.id, None, Some(&steps), Some(1), "ada").await.unwrap();
+    passes_until(&e, "main's failed run", || ran().is_some_and(|r| r.preview == base.id && r.failed.is_some())).await;
+    assert!(!ran().unwrap().recording);
+    assert!(e.engine.flow_recording(&e.project, &flow.id).await.is_err(), "gone with the change's run");
+}
+
 /// A flow made or edited wakes only main's preview (what the changes are compared with), never a
 /// branch's; and a run that fails is tried once more, then waits for the flows or the head to
 /// change instead of starting a browser at every converge.
