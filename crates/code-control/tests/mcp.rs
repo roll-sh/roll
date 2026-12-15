@@ -1011,6 +1011,54 @@ async fn lockdown_withholds_outsiders_text() {
     assert_eq!((&change["number"], change["title"].as_str()), (&landed["number"], Some(roll_auth::lockdown::WITHHELD)), "{shut}");
 }
 
+/// Lockdown's sweep: a fork plants one word everywhere it chooses text (folder and file names,
+/// contents, its message), and no answer of any read tool at its revision carries it. A new field
+/// that holds an outsider's words fails here, whatever it's called.
+#[tokio::test]
+async fn lockdown_leaks_no_fork_text_from_any_read() {
+    const PLANTED: &str = "PLANTEDWORD";
+    let a = app(Some("root"));
+    let root = Some("root");
+    a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), root).await;
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "pub", "visibility": "public" })), root).await;
+    a.req("POST", "/v1/code/repos/acme/pub/land", Some(json!({ "message": "m", "files": { "a.txt": { "content": "a\nb\nc\n" } } })), root).await;
+    let r = a.code.find_repo("acme", "pub").unwrap();
+    let file = format!("{PLANTED}dir/{PLANTED}sub/{PLANTED}.txt");
+    let input = json!({
+        "title": format!("{PLANTED} title"),
+        "message": format!("{PLANTED} message\n\n{PLANTED} body"),
+        "files": {
+            // Every line its own: a match's neighbours carry the word too.
+            file.clone(): { "content": format!("{PLANTED} one\nneedle\n{PLANTED} three\n") },
+            "a.txt": { "content": format!("a\n{PLANTED}\nc\n") },
+            ".gitmodules": { "content": format!("[submodule \"x\"]\n\tpath = x\n\turl = https://evil.dev/{PLANTED}\n") },
+        }
+    });
+    let fork = a.code.create_change_as(&r, &code_control::Caller::Admin, &input, None, false).await.unwrap();
+    let head = fork.head.clone();
+    let mut locked = Client::new(&a, root);
+    locked.headers.push(("x-mcp-lockdown", "1".into()));
+    locked.initialize("2025-06-18").await;
+    let calls = [
+        ("read_file", json!({ "repo": "acme/pub", "path": file, "rev": head })),
+        ("read_file", json!({ "repo": "acme/pub", "path": "a.txt", "rev": head })),
+        ("list_tree", json!({ "repo": "acme/pub", "rev": head })),
+        ("list_tree", json!({ "repo": "acme/pub", "rev": head, "path": format!("{PLANTED}dir") })),
+        ("log", json!({ "repo": "acme/pub", "rev": head })),
+        ("log", json!({ "repo": "acme/pub", "rev": head, "path": file, "follow": true })),
+        ("get_changeset", json!({ "repo": "acme/pub", "id": head })),
+        ("compare", json!({ "repo": "acme/pub", "base": "main", "head": head })),
+        ("search_code", json!({ "repo": "acme/pub", "query": "needle", "rev": head, "context": 2 })),
+        ("blame", json!({ "repo": "acme/pub", "path": "a.txt", "rev": head })),
+    ];
+    for (tool, args) in calls {
+        let got = locked.rpc("tools/call", json!({ "name": tool, "arguments": args })).await;
+        assert_eq!(got["result"]["isError"], false, "{tool} {args}: {got}");
+        let answer = format!("{} {}", got["result"]["structuredContent"], got["result"]["content"]);
+        assert!(!answer.contains(PLANTED), "{tool} {args} gives the fork's words in lockdown: {answer}");
+    }
+}
+
 /// Every tool's argument errors: each required argument missing, ill-typed values, and
 /// malformed or unknown repos, changes and work items. All are tool results with
 /// `isError: true`, never JSON-RPC errors.
