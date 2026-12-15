@@ -11,6 +11,7 @@ roll-crypto = { workspace = true, features = ["jwt"] }
 roll-secrets-ref.workspace = true
 roll-keyring = { workspace = true, features = ["reseal"] }
 roll-secrets-chain.workspace = true
+roll-region.workspace = true
 axum.workspace = true
 base64.workspace = true
 bytes.workspace = true

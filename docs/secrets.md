@@ -1259,9 +1259,10 @@ roll secrets is always on, like workspace projects: it is not a product in `ROLL
 ### In several regions
 
 The design is [roll secrets in several regions](secrets/multi-region.md): one home writes, and read
-regions serve from a replica of the system database. **Phase 1 is built**: a read region that
-serves metadata and forwards everything else. All of it is off unless `ROLL_REGION` is set: a
-single node and a one-region fleet get no new route, layer or background work.
+regions serve from a replica of the system database. **Phases 1 and 2 are built**: a read region
+that serves metadata, and reveals audited through its own spool, and forwards everything else. All
+of it is off unless `ROLL_REGION` is set: a single node and a one-region fleet get no new route,
+layer, table read or background work.
 
 - **Settings.** `ROLL_REGION` names the node's region, `ROLL_HOME_REGION` the home, and
   `ROLL_REGIONS` lists every region as `name=https://internal-url` (`http://` only to a loopback
@@ -1275,9 +1276,16 @@ single node and a one-region fleet get no new route, layer or background work.
   had reached), `X-Roll-Stale-Ms` (how long ago the home showed the oldest `seq` the replica still
   lacks; `0` when it has them all) and `X-Roll-Region`. A local read that would have to write (a
   project's first touch, a data key resealed during a rotation) goes to the home instead.
-- **Everything else goes to the home** as it came: values, reveals, `…/values`, resolves,
-  exports, digests (a live link's fingerprint comes from its product, which runs at the home),
-  logins, anything that issues, every write, and every route of another product. The home checks
+- **Reads of values** (phase 2; `Served::Values` in the same table): a reveal, a version's value,
+  `…/values` and its exports, `…/values/delta`, `…/resolve` and TOTP codes are answered from the
+  replica, each only once its audit row is stored in the region's spool (below). One that would
+  read a live link or issue a dynamic credential goes home as it came (the design's `LocalOrHome`:
+  whether a read issues is known only as it resolves, so the replica refuses to issue and the
+  layer forwards it); so does every read of values on a node whose region has no spool. A dynamic
+  credential is never issued in a read region: the replica refuses before any provider is called.
+- **Everything else goes to the home** as it came: digests (a live link's fingerprint comes from
+  its product, which runs at the home), logins, anything that issues by its nature, every write,
+  and every route of another product. The home checks
   the caller's credential again; a region decides nothing for it. The forward is signed (below),
   connects within 2 s and answers within 30 s or answers 503 `home_unreachable`, follows no
   redirect, holds at most 32 MiB of request and 64 MiB of answer, and logs no path, header or body.
@@ -1295,16 +1303,78 @@ single node and a one-region fleet get no new route, layer or background work.
   second. The row replicates with everything else, so a replica's copy says how far it has
   replayed, on any Postgres.
 
-**Phase 1's limits.**
+- **The spool** (`ROLL_REGION_SPOOL`, comma-separated `region=s3://bucket[/prefix][?region=…&endpoint=…]`
+  or `region=file:/absolute/path`, the same line on every node; a store in the read region's own
+  account). What a read region's reads would write goes there instead of the replica: roll
+  secrets' audit rows and keys' last reads (`secrets/spool/<region>/<node>/<batch>`), and
+  roll-access's gate rows and tokens' last uses (`access/spool/…`). A node group-commits up to 256
+  rows or 50 ms into one object, put only where nothing is, one batch at a time; a node's name is
+  its own plus when it started, so a restart begins a new run. Each object is the batch's JSON (its
+  product, region, node, number, the previous batch's SHA-256 and the rows) and an HMAC-SHA256 under
+  a key derived from the deployment key (HKDF, info `audit:spool:v1`), which rotates with it as the
+  hops' key does: a node seals with the current key, the home accepts the current, previous and
+  next. Rows hold what the audit log holds (names, never values); an object is read at most 17 MiB
+  and a row is at most 64 KiB, so nothing read back sizes an allocation.
+- **Never a reveal without its audit row.** In a read region a read of values answers only once the
+  batch holding its row is stored, whatever `ROLL_SECRETS_AUDIT_REQUIRED` says: the replica can't
+  hold the row, so one not yet stored is a read with no record anywhere. A spool that can't be
+  written (or doesn't store the batch within 10 s) refuses the read with a 503, and the client asks
+  another region. Rows of reads that already answered (audit rows of metadata reads, last uses) are
+  kept and tried again while the store refuses, up to 65,536 rows a node.
+- **One chain per project.** The home's `secrets:spool-merge:<region>` singleton (and
+  `access:spool-merge:<region>` for roll-access's log) takes each node's batches in order every
+  second, checks each one's MAC and place, and appends its rows to their projects' chains through
+  the same append the home's own rows use, moving `audit_spool_cursors` in the same transaction, so a
+  merge that runs again appends nothing twice. A merged row is numbered at the home, keeps the time
+  of the read (`at` isn't monotone along `seq`; nothing in `verify` assumes it is) and names its
+  region: the chain's v3 form hashes v1's fields, the operator flag and the region, under its own
+  label, and v1 and v2 rows hash as they always did. Only the home signs digests; `roll secrets audit
+  verify`, online and `--file` offline, checks v1, v2 and v3 rows together, and a `roll` from before
+  v3 refuses such an export ("from a newer roll") rather than calling it `edited`. Sinks get merged
+  rows from the home like any other. Merged batches are deleted after 7 days.
+- **A batch that doesn't check out is never appended.** One whose MAC fails (`edited`), that names
+  another place (`replayed`: another number, node, region or product), that's larger than any batch
+  (`too_large`) or isn't one (`malformed`), a number missing between two that are there
+  (`missing`), or one that doesn't follow the batch merged before it (`unlinked`) is kept in
+  `audit_spool_breaks`, shown in `GET /v1/secrets/health` as `region.spool.spool_broken`, and leaves
+  an `audit.spool_gap` row (the region's, v3) in the chain of each project the node's neighbouring
+  batches touched (roll-access: a `spool_gap` row in its log). The node's next good batch is
+  appended after it, so one bad object doesn't hide every later read.
+- **Health.** `GET /v1/secrets/health` gains `region.spool`: in a read region the node's writer
+  (`node`, `batches` stored, rows `pending`, rows `refused`, the last `error`); at the home each
+  region's nodes and the batch each was merged to, its `last_merge`, and `spool_broken`. Absent with
+  one region.
+- **Values and revocation (phase 2's bound, until the ledger).** The design bounds revocation with
+  phase 3's deny ledger; phase 2 has none, and decides every local read on the replica's grants,
+  sessions and memberships. So a read region serves values only while its replica is within
+  **5 s** of the home (`roll_region::VALUES_MAX_STALE`): it has every beacon `seq` the node saw more
+  than 5 s ago, and the home's `seq` moved within the last 5 s; otherwise reads of values answer 503
+  `region_behind` (metadata keeps phase 1's 60 s). A revocation commits before the next beat, and a
+  physical replica replays in commit order, so a replica holding a later `seq` holds the
+  revocation: a revoked token, ended session or removed member stops reading values in a read
+  region within about 7 s of the revocation's commit (5 s, a beat and an ask) while the home
+  answers, and within 10 s of the node's last confirmation when it stops answering. That's the
+  design's 10 s for values, as long as the home's beacon beats; the price is availability: values
+  in a region pause whenever its replica lags more than 5 s, or the beacon singleton moves.
+
+**Phases 1 and 2's limits.**
 
 - Reads stop 10 s into a home outage, or a cut link: there's no ledger yet (phase 3), so a node
-  can't tell a dead home from being cut off while it revokes.
-- A local read is decided on the replica's grants, sessions and memberships. A revocation reaches a
-  read region with the replica (under 60 s while the home is alive), not within the design's 10 s
-  bound, which needs the ledger.
-- No value is served in a read region, so nothing there is audited; reveals there are phase 2's
-  (the spool).
-- Gateways' connections, live links and every other product stay at the home.
+  can't tell a dead home from being cut off while it revokes. While the home is down nothing is
+  merged or signed; batches wait in the spool.
+- A revocation reaches a read region's metadata with the replica (under 60 s while the home is
+  alive), and its values within the 5 s above; the call that revokes answers no `everywhere` or
+  `regions_by` yet (the ledger's).
+- Read quotas (`ROLL_SECRETS_READS_PER_MINUTE`) count on each read-region node, in memory: a token
+  may read that many a minute per node there.
+- A merged roll-access row doesn't name its region (its canonical form is unchanged); its gap rows
+  do, in their arguments. A new network a token is used from in a read region isn't told (its use
+  is merged as a last use only).
+- `ROLL_SECRET_KEY_PREVIOUS` may go only once every spool has been merged past the rotation:
+  health's `resealed` doesn't wait for that yet, so check each region's `last_merge` first.
+- A batch missing from the end of a node's run (nothing after it) can't be told from one not yet
+  written.
+- Gateways' connections, live links, dynamic credentials and every other product stay at the home.
 
 ## Encryption
 
