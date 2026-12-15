@@ -1206,11 +1206,11 @@ impl Host {
         Ok(())
     }
 
-    /// False when a delayed stop names a run that ended. Check under the same lock as
-    /// interrupting so a follow-up can't take its place in between.
+    /// Whether we interrupted a run. Check its id under the same lock as interrupting
+    /// so a follow-up can't take its place in between.
     pub(crate) async fn run_interrupt(&self, thread: &ThreadId, expected: Option<&RunId>) -> Res<bool> {
         let mut rt = self.lock(thread).await?;
-        let Some(active) = rt.active.as_mut() else { return Ok(expected.is_none()) };
+        let Some(active) = rt.active.as_mut() else { return Ok(false) };
         if expected.is_some_and(|id| id != &active.run.id) {
             return Ok(false);
         }

@@ -744,11 +744,13 @@ impl Host {
             }
             Command::MessagePromote { thread, message } => self.message_promote(&thread, &message).await,
             Command::RunInterrupt { thread, run } => {
-                // Like T3's Stop: the thread's delegated tasks stop with it.
-                if self.run_interrupt(&thread, run.as_ref()).await? {
+                // A person's Stop still tries to stop every child even if the parent is gone.
+                // Cleanup for a particular run needs a match before it can touch the children.
+                let result = self.run_interrupt(&thread, run.as_ref()).await;
+                if run.is_none() || matches!(result, Ok(true)) {
                     self.stop_tasks(&thread).await;
                 }
-                Ok(Reply::Ok)
+                result.map(|_| Reply::Ok)
             }
             Command::RequestRespond { request, response } => self.request_respond(by, &request, response).await,
             Command::CheckpointRollback { thread, checkpoint } => self.checkpoint_rollback(&thread, &checkpoint).await,
