@@ -1218,15 +1218,6 @@ impl Heap {
     }
 
 
-    /// Page `blk`'s bytes between its line pointers and its tuples (pd_upper - pd_lower, what a
-    /// new tuple and its line pointer take from: `EstHeap::room`'s measure) and line pointers.
-    pub fn page_bytes(&self, blk: u32) -> (usize, u16) {
-        self.pages.get(blk as usize).map_or((0, 0), |p| {
-            let lower = PAGE_HEADER + ITEM_ID * p.lps.len();
-            (BLCKSZ.saturating_sub(p.used).saturating_sub(lower), p.lps.len() as u16)
-        })
-    }
-
     /// Page `blk`'s free space (PageGetHeapFreeSpace) and line pointers.
     pub fn page_room(&self, blk: u32) -> (usize, u16) {
         self.pages.get(blk as usize).map_or((0, 0), |p| (p.heap_free(), p.lps.len() as u16))

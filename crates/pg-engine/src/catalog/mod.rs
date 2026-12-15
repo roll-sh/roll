@@ -1961,11 +1961,6 @@ pub struct Catalog {
     /// rebuilds the indexes whose keys changed.
     #[serde(default)]
     pub index_key_format: u32,
-    /// Indexes left on the bpchar keys before index key format 4 (trailing spaces kept): a
-    /// unique one the upgrade couldn't rebuild, holding keys equal without them. Left INVALID
-    /// and still kept up on those keys, until a REINDEX of it (on the new keys) succeeds.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
-    pub bpchar_legacy_keys: std::collections::BTreeSet<u32>,
     /// The table storage format the database's rows are in (`storage::keys::
     /// STORAGE_FORMAT`; 0: before it was recorded, primary-keyed tables keyed by the key's
     /// values). Opening a database of an older one re-keys those tables' rows.

@@ -331,12 +331,6 @@ struct EstHeap {
     /// The TIDs of versions put out of key order (an update's new version), by a hash of
     /// their rows' keys (`key_hash`), at most `moved_max`.
     moved: HashedMap<Tid>,
-    /// Each page's line pointers and free bytes as the page being filled left it (`add_in`),
-    /// by page, the first `LEFT_MAX` (`u16::MAX` line pointers: not known): an update's or
-    /// delete's page entering the pages record (`estpages`) starts from them, not from a
-    /// guess of rows like the new version, which a page of narrower rows has more of (one
-    /// took a line pointer another row had: two rows of one ctid).
-    left: Vec<(u16, u16)>,
     /// Changed since the last commit took it (`estkeep`), and what changed.
     dirty: bool,
     log: estkeep::Log,
@@ -405,10 +399,6 @@ fn moved_max() -> usize {
     1 << 21
 }
 
-/// The pages whose line pointers an estimate keeps (`EstHeap::left`): 4 bytes each, 8 MiB
-/// at most (16 GiB of heap). Past them a page entering the pages record is taken as full.
-const LEFT_MAX: usize = 1 << 21;
-
 /// A page an `EstHeap` left with room, its rows those from `key` on.
 #[derive(Clone)]
 struct Tail {
@@ -458,19 +448,8 @@ impl EstHeap {
         };
         // (The page being filled is the last one used: a load going on fills it first.)
         let fill = pages.saturating_sub(fresh + 1);
-        // (Its bytes between line pointers and tuples, as `add_in` counts `room`: PageGetHeapFreeSpace
-        // is a line pointer short of them, and the page left later carried it to `left`.)
-        let (room, items) = h.page_bytes(fill);
-        // (The pages before it as the model has them, exactly: their bytes between line
-        // pointers and tuples, as `add_in`'s `room` counts them, not PageGetHeapFreeSpace's.)
-        let left = (0..fill.min(LEFT_MAX as u32))
-            .map(|p| {
-                let (room, items) = h.page_bytes(p);
-                (items, room.min(u16::MAX as usize) as u16)
-            })
-            .collect();
+        let (room, items) = h.page_room(fill);
         EstHeap {
-            left,
             pages,
             fill,
             room,
@@ -553,15 +532,6 @@ impl EstHeap {
             && state(&mut bulk).is_none();
         if leave || self.pages == 0 || need + reserve > self.room || full(self.items) {
             let is_bulk = state(&mut bulk).is_some();
-            // (The page it leaves, and the tail a new one replaces, as they are now.)
-            if self.pages > 0 {
-                self.note_left(self.fill, self.items, self.room);
-            }
-            if self.fill_key.is_some()
-                && let Some(t) = self.tail.take()
-            {
-                self.note_left(t.page, t.items, t.room);
-            }
             if let Some(key) = self.fill_key.take() {
                 self.tail = Some(Tail { page: self.fill, room: self.room, items: self.items, key });
             }
@@ -645,31 +615,6 @@ impl EstHeap {
         self.moved.insert(h, tid);
         self.log.moved.push((h, tid));
         false
-    }
-
-    /// Page `page` was left with `items` line pointers and `room` free bytes (`left`).
-    fn note_left(&mut self, page: u32, items: u16, room: usize) {
-        let p = page as usize;
-        if p >= LEFT_MAX {
-            return;
-        }
-        if self.left.len() <= p {
-            self.left.resize(p + 1, (u16::MAX, 0));
-        }
-        self.left[p] = (items, room.min(u16::MAX as usize) as u16);
-        self.log.left.push(page);
-    }
-
-    /// Page `page`'s line pointers and free bytes as the page being filled left it, when known
-    /// (`left`; the page being filled's and the tail's as they are now).
-    fn page_left(&self, page: u32) -> Option<(u16, u16)> {
-        if self.pages > 0 && page == self.fill {
-            return Some((self.items, self.room.min(u16::MAX as usize) as u16));
-        }
-        if let Some(t) = self.tail.as_ref().filter(|t| t.page == page) {
-            return Some((t.items, t.room.min(u16::MAX as usize) as u16));
-        }
-        self.left.get(page as usize).copied().filter(|l| l.0 != u16::MAX)
     }
 
     /// A version whose place isn't known: the rows come as stored from now on.
@@ -3898,6 +3843,7 @@ pub fn row_tuple_len(t: &Table, row: &[Value], ctx: &ExecCtx) -> usize {
 /// row's page as an update finds it (`untracked_write`); a row placed nowhere is left out.
 fn est_deleted<'a>(t: &Table, rows: impl Iterator<Item = (&'a [u8], usize, Option<Tid>)>, ctx: &ExecCtx) {
     let xid = ctx.txn.borrow_mut().cur_xid();
+    let fillfactor = heap_fillfactor(t);
     let db = &ctx.sess.db;
     let rf = db.relfiles.of(t.oid).read();
     let Some(e) = rf.estimated.get(&t.oid) else { return };
@@ -3908,7 +3854,7 @@ fn est_deleted<'a>(t: &Table, rows: impl Iterator<Item = (&'a [u8], usize, Optio
         let h = key_hash(key);
         let page = rec.row(h).map(|r| r.0).or_else(|| e.moved.get(&h).map(|t| t.0)).or_else(|| stored.or_else(|| e.run_tid(key, &mut run)).map(|t| t.0));
         if let Some(page) = page {
-            rec.deleted_on(t.oid, page, len, xid, &mut slot, e.page_left(page));
+            rec.deleted_on(t.oid, page, len, fillfactor, xid, &mut slot);
         }
         // (The row is gone: an entry for its key is no row's now.)
         rec.row_moved(h, None, false);

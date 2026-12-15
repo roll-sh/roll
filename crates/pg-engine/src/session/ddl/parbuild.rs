@@ -1108,10 +1108,7 @@ impl Ddl<'_, '_> {
         let fused = !model
             && ix.include.is_empty()
             && bix.keys.iter().all(|k| relsize::equal_image(&k.ty()))
-            // (A bpchar key without its trailing spaces is keyed by its bytes: `KeyColl::trims_only`.)
-            && ix.columns.iter().enumerate().all(|(i, c)| {
-                !c.desc && !c.nulls_first && bix.colls.get(i).is_none_or(|k| k.as_ref().is_none_or(crate::storage::keys::KeyColl::trims_only))
-            });
+            && ix.columns.iter().enumerate().all(|(i, c)| !c.desc && !c.nulls_first && bix.colls.get(i).is_none_or(Option::is_none));
         let ints = fixed
             .filter(|&size| {
                 fused

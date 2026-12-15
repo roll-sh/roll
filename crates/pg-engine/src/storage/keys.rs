@@ -122,10 +122,8 @@ pub fn with_legacy_index_keys<R>(f: impl FnOnce() -> R) -> R {
 /// The index key format this build writes (`Catalog::index_key_format`): 1 places a NULL
 /// as its column's NULLS FIRST / LAST says; 2 keys strings under a collation that doesn't
 /// sort by bytes by its sort keys (`KeyColl`); 3 keys composite values' fields so too, each
-/// under its own collation (`Collation::record`); 4 keys bpchar strings without their
-/// trailing spaces under a collation that sorts by bytes too (`KeyColl::trims_only`), as
-/// bpcharcmp compares them.
-pub const INDEX_KEY_FORMAT: u32 = 4;
+/// under its own collation (`Collation::record`).
+pub const INDEX_KEY_FORMAT: u32 = 3;
 
 thread_local! {
     /// Store tables with a primary key the way builds before storage format 1
@@ -201,20 +199,9 @@ pub struct KeyColl {
 }
 
 impl KeyColl {
-    /// A bpchar key under a collation that sorts by bytes (index key format 4): its string
-    /// without trailing spaces, by its bytes, nothing else. A key without trailing spaces is
-    /// keyed as without a `KeyColl`.
-    pub fn trims_only(&self) -> bool {
-        self.bpchar && self.coll.bytewise() && self.coll.deterministic && self.coll.fields.is_none()
-    }
-
     /// The key of a string: its sort key (without ICU's terminating 0), then its bytes.
     pub fn put(&self, out: &mut Vec<u8>, s: &str) {
         let s = if self.bpchar { s.trim_end_matches(' ') } else { s };
-        if self.trims_only() {
-            put_bytes(out, s.as_bytes());
-            return;
-        }
         let mut k = self.coll.sort_key(s);
         if k.last() == Some(&0) {
             k.pop();
@@ -551,17 +538,7 @@ pub fn decode_index_value(
                 p += 1;
             }
             p += 1;
-            let mut s = String::from_utf8(out).ok()?;
-            // (A char(n)'s key has no trailing spaces (index key format 4): its value is the
-            // string padded to n characters again, as stored.)
-            if let T::Bpchar(m) = ty
-                && *m >= 5
-            {
-                let n = (*m - 4) as usize;
-                let have = s.chars().count();
-                s.extend(std::iter::repeat_n(' ', n.saturating_sub(have)));
-            }
-            Value::Text(std::sync::Arc::from(s))
+            Value::Text(std::sync::Arc::from(String::from_utf8(out).ok()?))
         }
         _ => return None,
     };

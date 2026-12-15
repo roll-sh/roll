@@ -22,9 +22,8 @@ const ROW_SLOTS: usize = 1 << 15;
 /// hash, put out for a new one).
 const WAYS: usize = 4;
 
-/// `Record::encode`'s form (its first byte). (1: no `spill`, its pages entered from a guess
-/// of rows like the new version, refused.)
-const RECORD_VERSION: u8 = 2;
+/// `Record::encode`'s form (its first byte).
+const RECORD_VERSION: u8 = 1;
 
 /// A page slot's bytes in `Record::encode`'s form.
 const PAGE_BYTES: usize = 8 + 8 + 2 * 14;
@@ -113,6 +112,13 @@ impl Dead {
 }
 
 impl Page {
+    /// A page not kept (or put out by another): as loaded, with rows of `need` bytes and their
+    /// line pointers up to the fillfactor's `reserve`.
+    fn loaded(table: u32, page: u32, need: usize, reserve: usize) -> Page {
+        let n = ((heapsim::BLCKSZ - heapsim::PAGE_HEADER - reserve) / need).min(relsize::MAX_HEAP_TUPLES);
+        Page { table, page, free: (heapsim::BLCKSZ - heapsim::PAGE_HEADER - n * need) as u16, lps: n as u16, ..Default::default() }
+    }
+
     fn items(&self) -> u16 {
         self.lps & !FULL
     }
@@ -162,10 +168,6 @@ pub(in crate::exec) struct Record {
     /// to look at (the free space map an update's new version finds a page in when its own
     /// page has no room).
     fsm: FastMap<u32, (Vec<u32>, usize)>,
-    /// Pages the record put out for others (`page_slot`), by (table, page): their line
-    /// pointers and free bytes then, which a page taken back starts from (else the versions
-    /// the record put on it are forgotten, and one takes a line pointer they have).
-    spill: FastMap<(u32, u32), (u16, u16)>,
 }
 
 /// The first slot of the set of `table`'s page `page`.
@@ -204,40 +206,7 @@ impl Record {
         }
         let set = page_set(table, page);
         let i = (set..set + WAYS).min_by_key(|&i| (self.pages[i].table != 0, self.pages[i].last.newest)).unwrap_or(set);
-        let out = &self.pages[i];
-        if out.table != 0 {
-            self.spill.insert((out.table, out.page), (out.items(), out.free));
-        }
         (i, false)
-    }
-
-    /// Slot `i` (`page_slot`'s, `kept`: already `table`'s page `page`) made right for an
-    /// update or delete there. A page entering the record starts from what was last known of
-    /// it: its line pointers and free bytes as the record put it out (`spill`), or as the page
-    /// being filled left it (`left`: `EstHeap::page_left`), whichever has more line pointers
-    /// (both only grow); with neither (past `LEFT_MAX`, or an estimate of its pages alone) as
-    /// full, so that a new version goes to another page, where its line pointer is known,
-    /// never to one a row of this page may have. A kept page takes the fill's when the fill
-    /// left it with more line pointers than the record had: the record's were from while it
-    /// was being filled.
-    fn enter(&mut self, i: usize, kept: bool, table: u32, page: u32, left: Option<(u16, u16)>) {
-        let spilled = if kept { None } else { self.spill.remove(&(table, page)) };
-        let p = &mut self.pages[i];
-        if !kept {
-            let from = match (spilled, left) {
-                (Some(s), Some(l)) => Some(if l.0 > s.0 { l } else { s }),
-                (s, l) => s.or(l),
-            };
-            *p = match from {
-                Some((items, free)) => Page { table, page, free, lps: items, ..Default::default() },
-                None => Page { table, page, free: 0, lps: relsize::MAX_HEAP_TUPLES as u16 | FULL, ..Default::default() },
-            };
-        } else if let Some((items, free)) = left
-            && items > p.items()
-        {
-            p.lps = items | (p.lps & FULL);
-            p.free = free;
-        }
     }
 
     /// The page and heap-only state of updated row `row`'s newest version, when kept.
@@ -291,8 +260,10 @@ impl Record {
         let tail = !fill && e.tail.as_ref().is_some_and(|t| t.page == page);
         let only = self.row(row).is_some_and(|(p, only)| p == page && only);
         let (i, kept) = self.page_slot(table, page);
-        self.enter(i, kept, table, page, e.page_left(page));
         let p = &mut self.pages[i];
+        if !kept {
+            *p = Page::loaded(table, page, need, reserve);
+        }
         let (mut free, mut lps) = if fill {
             (e.room, e.items)
         } else if let Some(t) = e.tail.as_ref().filter(|_| tail) {
@@ -359,18 +330,19 @@ impl Record {
     /// the page, its room the page's again.
     /// `slot`: the previous deleted row's page slot, looked at first (the next row is likely on
     /// the same page); left at this one's.
-    /// `left`: the page's line pointers and free bytes as the page being filled left it
-    /// (`EstHeap::page_left`), for one entering the record (`enter`).
-    pub(super) fn deleted_on(&mut self, table: u32, page: u32, len: usize, xid: u64, slot: &mut usize, left: Option<(u16, u16)>) {
+    pub(super) fn deleted_on(&mut self, table: u32, page: u32, len: usize, fillfactor: usize, xid: u64, slot: &mut usize) {
         self.alloc();
         let size = heapsim::maxalign(len);
+        let reserve = heapsim::BLCKSZ * (100 - fillfactor.min(100)) / 100;
         let (i, kept) = match self.pages.get(*slot) {
             Some(p) if p.table == table && p.page == page => (*slot, true),
             _ => self.page_slot(table, page),
         };
         *slot = i;
-        self.enter(i, kept, table, page, left);
         let p = &mut self.pages[i];
+        if !kept {
+            *p = Page::loaded(table, page, size + heapsim::ITEM_ID, reserve);
+        }
         p.older.add(&Dead { dead: 1, bytes: size.min(u16::MAX as usize) as u16, newest: xid, ..Default::default() });
     }
 
@@ -490,15 +462,6 @@ impl Record {
                 prev = pg;
             }
         }
-        let mut spill: Vec<(&(u32, u32), &(u16, u16))> = self.spill.iter().collect();
-        spill.sort_unstable();
-        put(&mut b, spill.len() as u64);
-        for (&(t, pg), &(items, free)) in spill {
-            b.extend_from_slice(&t.to_le_bytes());
-            put(&mut b, u64::from(pg));
-            put(&mut b, u64::from(items));
-            put(&mut b, u64::from(free));
-        }
         let h = fnv(&b);
         b.extend_from_slice(&h.to_le_bytes());
         let mut out = (b.len() as u64).to_le_bytes().to_vec();
@@ -572,13 +535,6 @@ impl Record {
             }
             rec.fsm.insert(t, (pages, next));
         }
-        for _ in 0..r.varint()? {
-            let t = u32::from_le_bytes(r.take(4)?.try_into().ok()?);
-            let pg = u32::try_from(r.varint()?).ok()?;
-            let items = u16::try_from(r.varint()?).ok()?;
-            let free = u16::try_from(r.varint()?).ok()?;
-            rec.spill.insert((t, pg), (items, free));
-        }
         (r.at == body.len()).then_some(rec)
     }
 
@@ -586,7 +542,6 @@ impl Record {
     /// kept of them, nor of any row (the rows' entries don't say their table).
     pub(super) fn forget(&mut self, table: u32) {
         self.fsm.remove(&table);
-        self.spill.retain(|k, _| k.0 != table);
         let mut had = false;
         for p in self.pages.iter_mut().filter(|p| p.table == table) {
             *p = Page::default();
@@ -615,13 +570,11 @@ mod tests {
         r.pages[i] = Page { table: 16_384, page: 1, free: 8, lps: 65, ..Default::default() };
         r.rows[3] = row_tag(0xdead_beef_0000_0003) | 307;
         r.fsm.insert(16_384, (vec![1, 2, 307], 1));
-        r.spill.insert((16_384, 9), (150, 40));
         let b = r.encode().unwrap();
         let back = Record::decode(&b).unwrap();
         assert_eq!(back.encode().unwrap(), b);
         assert_eq!(back.row(0xdead_beef_0000_0003), Some((307, false)));
         assert_eq!(back.fsm.get(&16_384), Some(&(vec![1, 2, 307], 1)));
-        assert_eq!(back.spill.get(&(16_384, 9)), Some(&(150, 40)));
         let i = back.page_at(16_384, 307).unwrap();
         assert_eq!((back.pages[i].free, back.pages[i].full(), back.pages[i].last.newest), (120, true, 12));
         // (Damaged: the compressed bytes, a byte of the record under the hash, the end.)
@@ -633,52 +586,5 @@ mod tests {
         assert!(Record::decode(&b[..b.len() - 3]).is_none());
         assert!(Record::decode(&[]).is_none());
         assert!(Record::default().encode().is_none());
-    }
-
-    /// A page entering the record starts from its line pointers as the page being filled left
-    /// it, or as the record put it out (whichever has more); a kept one takes the fill's when
-    /// they are more; one of neither (past `LEFT_MAX`) is full, so an update's new version on
-    /// it goes to another page: never a line pointer one of its rows may have.
-    #[test]
-    fn a_page_enters_from_what_was_known_of_it() {
-        let mut r = Record::default();
-        r.alloc();
-        let at = |r: &Record, page| r.pages[r.page_at(16_384, page).unwrap()];
-        // (Left by the fill with 152 line pointers and 30 bytes.)
-        let (i, kept) = r.page_slot(16_384, 6);
-        r.enter(i, kept, 16_384, 6, Some((152, 30)));
-        assert_eq!((at(&r, 6).items(), at(&r, 6).free, at(&r, 6).full()), (152, 30, false));
-        // (Kept with fewer than the fill left it later: the fill's.)
-        r.pages[i].lps = 140;
-        let (i, kept) = r.page_slot(16_384, 6);
-        r.enter(i, kept, 16_384, 6, Some((152, 30)));
-        assert_eq!(at(&r, 6).items(), 152);
-        // (Put out with 155, taken back: the 155.)
-        r.pages[i].lps = 155;
-        r.spill.insert((16_384, 6), (155, 12));
-        r.pages[i] = Page::default();
-        let (i, kept) = r.page_slot(16_384, 6);
-        r.enter(i, kept, 16_384, 6, Some((152, 30)));
-        assert_eq!((at(&r, 6).items(), at(&r, 6).free), (155, 12));
-        assert!(r.spill.is_empty());
-        // (A fifth page of one set puts out the one updated least recently, its line pointers
-        // spilled: taken back, it starts from them.)
-        // (A set page 6 isn't in: it would go first, never updated.)
-        let set = (100..).map(|pg| page_set(16_384, pg)).find(|&s| s != page_set(16_384, 6)).unwrap();
-        let same: Vec<u32> = (100..).filter(|&pg| page_set(16_384, pg) == set).take(5).collect();
-        for (n, &pg) in same.iter().enumerate() {
-            let (i, kept) = r.page_slot(16_384, pg);
-            r.enter(i, kept, 16_384, pg, Some((100 + n as u16, 50)));
-            r.pages[i].last.newest = n as u64 + 1;
-        }
-        assert_eq!(r.spill.get(&(16_384, same[0])), Some(&(100, 50)));
-        let (i, kept) = r.page_slot(16_384, same[0]);
-        r.enter(i, kept, 16_384, same[0], Some((90, 60)));
-        assert_eq!(at(&r, same[0]).items(), 100);
-        // (Nothing known: full.)
-        let (i, kept) = r.page_slot(16_384, 1 << 22);
-        r.enter(i, kept, 16_384, 1 << 22, None);
-        let p = at(&r, 1 << 22);
-        assert!(p.full() && p.free == 0 && p.items() as usize == relsize::MAX_HEAP_TUPLES, "{:?}", (p.items(), p.free));
     }
 }

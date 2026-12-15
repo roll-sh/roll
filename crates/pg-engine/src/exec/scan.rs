@@ -3357,9 +3357,8 @@ fn index_only_columns_of(s: &ScanPlan, modelled: bool, ctx: &ExecCtx) -> Option<
     if !matches!(s.access, Access::Index { only: true, .. })
         || ix.method != "btree"
         || !ix.include.is_empty()
-        // (Keys under a collation's sort keys don't give their strings back; a bpchar key
-        // without its trailing spaces gives a char(n)'s back, padded: below.)
-        || b.colls.iter().flatten().any(|k| !k.trims_only())
+        // (Keys under a collation's sort keys don't give their strings back.)
+        || b.colls.iter().any(Option::is_some)
         || s.mark.is_some()
         || s.sys
         || s.sample.is_some()
@@ -3372,15 +3371,9 @@ fn index_only_columns_of(s: &ScanPlan, modelled: bool, ctx: &ExecCtx) -> Option<
     }
     ix.columns
         .iter()
-        .enumerate()
-        .map(|(j, c)| {
+        .map(|c| {
             let IndexKey::Column(i) = c.key else { return None };
             let ty = s.table.columns.get(i)?.ty.clone();
-            // (An unbounded bpchar's trailing spaces aren't in its key (index key format 4): its
-            // rows are read, as stored.)
-            if matches!(ty, T::Bpchar(m) if m < 5) && b.colls.get(j).is_some_and(Option::is_some) {
-                return None;
-            }
             matches!(
                 ty,
                 T::Bool
@@ -7659,13 +7652,12 @@ impl Node for ScanNode {
         let p = &self.plan;
         let (ix, b) = p.index.as_ref()?;
         // (A btree scan of one key range: its rows in the index's order, or the reverse. Keys under
-        // a collation's sort keys or a made operator class are left out; a bpchar key without
-        // its trailing spaces (index key format 4) is in bpchar's order.)
+        // a collation's sort keys or a made operator class are left out.)
         if !matches!(p.access, Access::Index { .. } | Access::Unplanned)
             || p.current_of.is_some()
             || ix.method != "btree"
             || !b.order.is_empty()
-            || b.colls.iter().flatten().any(|k| !k.trims_only())
+            || b.colls.iter().any(Option::is_some)
             || self.range_count() != 1
             || self.keys.is_some()
             || self.am.is_some()
