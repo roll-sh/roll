@@ -37,8 +37,30 @@ pub fn value_hiding(v: &Value, product: &str, hidden: &[&str]) -> Value {
     walk(v, 0, product, hidden, Named::Hidden)
 }
 
-/// `[redacted, N bytes]`: a field kept only as its length.
+/// Bytes of an object's key kept where only its keys and lengths are.
+const MAX_KEY: usize = 64;
+
+/// `[redacted, N bytes]`: a field kept only as its length. An object (an upstream call's
+/// `arguments`) is kept as its keys, each with its value's length.
 fn length_of(x: &Value) -> Value {
+    if let Value::Object(o) = x {
+        return Value::Object(o.iter().take(MAX_ITEMS).map(|(k, v)| (cut_key(k), length_of_value(v))).collect());
+    }
+    length_of_value(x)
+}
+
+fn cut_key(k: &str) -> String {
+    if k.len() <= MAX_KEY {
+        return k.to_string();
+    }
+    let mut end = MAX_KEY;
+    while !k.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &k[..end])
+}
+
+fn length_of_value(x: &Value) -> Value {
     let n = match x {
         Value::String(s) => s.len(),
         other => other.to_string().len(),
@@ -199,5 +221,9 @@ mod tests {
             outward("POST", route, path, &mut kept);
             assert_eq!(kept[field], serde_json::json!(format!("[redacted, {} bytes]", text.len())), "{route}");
         }
+        // An upstream call's arguments: their keys and each one's length, never their words.
+        let mut kept = serde_json::json!({ "tool": "create_issue", "arguments": { "title": "t", "body": "rows" } });
+        outward("POST", "/v1/mcp/upstreams/{id}/tools/{tool}/call", "/v1/mcp/upstreams/mcpu_1/tools/create_issue/call", &mut kept);
+        assert_eq!(kept, serde_json::json!({ "tool": "create_issue", "arguments": { "title": "[redacted, 1 bytes]", "body": "[redacted, 4 bytes]" } }));
     }
 }

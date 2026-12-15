@@ -14,7 +14,9 @@ export interface Table {
   truncated: boolean;
 }
 
-export function parseTable(text: string, path: string): Table {
+/** The file as a table, or null when it isn't one: a quote opened and never closed (the rest of
+ *  the file would be one cell), so it's read as text. */
+export function parseTable(text: string, path: string): Table | null {
   const sep = /\.tsv$/i.test(path) ? "\t" : ",";
   const rows: string[][] = [];
   let row: string[] = [];
@@ -29,7 +31,8 @@ export function parseTable(text: string, path: string): Table {
   };
   const endRow = () => {
     endCell();
-    rows.push(row);
+    // A blank line isn't a row.
+    if (row.length > 1 || row[0] !== "") rows.push(row);
     row = [];
   };
   for (; i < text.length; i++) {
@@ -43,12 +46,10 @@ export function parseTable(text: string, path: string): Table {
     else if (c === "\n" || c === "\r") {
       if (c === "\r" && text[i + 1] === "\n") i++;
       endRow();
-      if (rows.length >= TABLE_ROWS) {
-        truncated = i + 1 < text.length;
-        return { rows, truncated };
-      }
+      if (rows.length >= TABLE_ROWS) return { rows, truncated: truncated || i + 1 < text.length };
     } else cell += c;
   }
+  if (quoted) return null;
   if (cell !== "" || row.length) endRow();
   return { rows, truncated };
 }

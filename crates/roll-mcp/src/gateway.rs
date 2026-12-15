@@ -434,6 +434,26 @@ impl OfferedItem {
 pub struct Offer {
     pub tools: Vec<Offered>,
     pub items: Vec<OfferedItem>,
+    /// Pinned tools held since their upstream changed or dropped them (docs/mcp.md, "When a pin is
+    /// held"): never listed, but a call or a search of one says it's held, not unknown.
+    pub held: Vec<Held>,
+}
+
+/// A pinned tool that isn't offered because its upstream lists it otherwise now, or not at all: as
+/// it would be offered (its pinned copy), and why it's held, in the call route's words.
+#[derive(Clone)]
+pub struct Held {
+    pub tool: Offered,
+    pub why: String,
+}
+
+/// Why a call of a held pin is refused, the route's `held` answer and `/v1/mcp`'s alike.
+pub fn held_text(upstream: &str, tool: &str, changed: bool) -> String {
+    if changed {
+        format!("{upstream}'s {tool} changed since it was reviewed: it's held until an operator reviews it again")
+    } else {
+        format!("{upstream} no longer lists {tool}: it's held until an operator reviews it again")
+    }
 }
 
 /// A roll URI of an upstream's resource ([`URI_PREFIX`]): the upstream's name, the resource's (or
@@ -1231,8 +1251,7 @@ async fn call_seen(g: &Gateway, id: String, tool: String, ext: &Extensions, body
         }
         Ok(now) => match now.get(&pin.name) {
             Some(h) if *h == pin.hash => {}
-            Some(_) => return Ok(refuse(StatusCode::CONFLICT, "held", format!("{}'s {} changed since it was reviewed: it's held until an operator reviews it again", up.name, pin.name))),
-            None => return Ok(refuse(StatusCode::CONFLICT, "held", format!("{} no longer lists {}: it's held until an operator reviews it again", up.name, pin.name))),
+            changed => return Ok(refuse(StatusCode::CONFLICT, "held", held_text(&up.name, &pin.name, changed.is_some()))),
         },
     }
     // The upstream's hook, when it has one, sees the call before it's sent ([`hook`]).
@@ -2979,9 +2998,9 @@ impl Gateway {
                     deployment_wide: up.deployment_wide(),
                 });
             }
-            for p in pins.iter().filter(|p| !p.curation.hidden && now.get(&p.name) == Some(&p.hash)) {
+            for p in pins.iter().filter(|p| !p.curation.hidden) {
                 let (definition, roll_approval) = definition(up, p);
-                out.tools.push(Offered {
+                let offered = Offered {
                     name: listed_as(up, p),
                     upstream: up.id.clone(),
                     tool: p.name.clone(),
@@ -2993,7 +3012,11 @@ impl Gateway {
                     resource_arg: p.curation.resource_arg.clone(),
                     project: up.project.clone(),
                     deployment_wide: up.deployment_wide(),
-                });
+                };
+                match now.get(&p.name) {
+                    Some(h) if *h == p.hash => out.tools.push(offered),
+                    changed => out.held.push(Held { tool: offered, why: held_text(&up.name, &p.name, changed.is_some()) }),
+                }
             }
         }
         out

@@ -49,6 +49,7 @@ mod clients_api;
 pub mod redact;
 pub mod store;
 pub mod sponsors;
+pub mod spool;
 pub mod tighten;
 pub mod recordings;
 pub mod reseal;

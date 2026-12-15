@@ -23,7 +23,7 @@ import { ago } from "./shared";
 import { cn, Segmented, Select, Switch } from "./ui";
 import { Dialog, useKept } from "./ui/dialog";
 import { useAgents, useAgentsSnapshot } from "./use-agents";
-import { Connecting } from "../ui";
+import { Connecting } from "../loading";
 
 const KINDS: EndpointKind[] = ["cliproxy", "anthropic", "openai", "custom"];
 /** The segmented control's words (the full ones are its tooltips). */

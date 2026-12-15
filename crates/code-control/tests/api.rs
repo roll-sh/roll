@@ -492,6 +492,43 @@ async fn history_follows_a_renamed_file() {
 }
 
 #[tokio::test]
+async fn a_folder_holding_only_a_folder_folds() {
+    let a = app(None);
+    a.repo("acme", "deep").await;
+    let files = json!({ "src/main/java/A.java": { "content": "a\n" }, "src/main/java/B.java": { "content": "b\n" }, "docs/a.md": { "content": "a\n" }, "docs/more/b.md": { "content": "b\n" } });
+    a.ok("POST", "/v1/code/repos/acme/deep/land", Some(json!({ "message": "m", "files": files }))).await;
+    let tree = a.ok("GET", "/v1/code/repos/acme/deep/tree/main?fold=1", None).await;
+    let fold = |name: &str| tree["entries"].as_array().unwrap().iter().find(|e| e["name"] == name).unwrap()["fold"].clone();
+    // `src` holds only `main`, which holds only `java`; `docs` holds a file too.
+    assert_eq!((fold("src"), fold("docs")), (json!("main/java"), serde_json::Value::Null));
+    // Only when asked (the file table): the rest of the tree's readers don't pay for it.
+    let plain = a.ok("GET", "/v1/code/repos/acme/deep/tree/main", None).await;
+    assert!(plain["entries"].as_array().unwrap().iter().all(|e| e.get("fold").is_none()), "{plain}");
+}
+
+#[tokio::test]
+async fn a_submodule_names_its_commit_and_where_it_lives() {
+    use code_store::{Edit, Mode, NewChangeset, Oid, RepoPath, Signature};
+    let a = app(None);
+    a.repo("acme", "mods").await;
+    let repo = a.code.find_repo("acme", "mods").unwrap().id;
+    let pinned = Oid::hash_object("commit", b"pinned");
+    let write = |p: &str, c: &str| (RepoPath::new(p).unwrap(), Edit::Write { content: c.to_string().into(), mode: Mode::Regular });
+    let edits = vec![
+        (RepoPath::new("vendor/lib").unwrap(), Edit::Blob { oid: pinned, mode: Mode::Gitlink }),
+        (RepoPath::new("vendor/near").unwrap(), Edit::Blob { oid: pinned, mode: Mode::Gitlink }),
+        write(".gitmodules", "[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = git@github.com:acme/lib.git\n[submodule \"near\"]\n\tpath = vendor/near\n\turl = ../near\n"),
+    ];
+    let new = NewChangeset { base: None, other_parents: vec![], author: Signature::now("A", "a@example.org"), committer: None, message: "mods".into(), edits };
+    let cs = a.code.store.create_changeset(&repo, new).await.unwrap();
+    a.code.store.land(&repo, "main", cs).await.unwrap();
+    let tree = a.ok("GET", "/v1/code/repos/acme/mods/tree/main/vendor", None).await;
+    let module = |name: &str| tree["entries"].as_array().unwrap().iter().find(|e| e["name"] == name).unwrap()["submodule"].clone();
+    assert_eq!(module("lib"), json!({ "commit": pinned.hex(), "url": "https://github.com/acme/lib" }));
+    assert_eq!(module("near"), json!({ "commit": pinned.hex(), "url": null }), "a relative address isn't a link");
+}
+
+#[tokio::test]
 async fn readme_is_rendered_and_sanitized() {
     let a = app(None);
     a.repo("acme", "docs").await;

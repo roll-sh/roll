@@ -8,6 +8,10 @@
 //! - [`Region`] and [`layer`]: a router served locally where a product's table says
 //!   [`Served::Local`] and the node is fresh, forwarded to the home ([`Home`]) everywhere else.
 //!
+//! Phase 2 serves values too ([`Served::Values`]): audited through the region's [`spool`], which the
+//! home merges into the one audit chain, and only while the replica is within
+//! [`VALUES_MAX_STALE`] of the home.
+//!
 //! Phase 1 (5, "Phase 1") asks the home for its beacon directly
 //! ([`BEACON_PATH`]): a node is fresh while it confirmed the home's `seq` within [`FRESH_FOR`], so
 //! reads stop that long into a home outage. The ledger (phase 3) replaces the ask.
@@ -15,6 +19,7 @@
 mod freshness;
 mod serve;
 mod sign;
+pub mod spool;
 
 pub use freshness::{Freshness, Position, Refusal};
 pub use serve::{Classify, ClientOf, Clock, Home, Region, Replica, Served, layer};
@@ -27,6 +32,11 @@ pub const FRESH_FOR: Duration = Duration::from_secs(10);
 /// How far behind a live home a replica may serve: once it hasn't reached a `seq` the home showed
 /// this long ago, local reads refuse (`ROLL_REGION_MAX_STALE`'s default in the design).
 pub const MAX_STALE: Duration = Duration::from_secs(60);
+/// How far behind the home a replica may serve values (reveals, exports, resolves): once it hasn't
+/// reached a `seq` the home showed this long ago, or the home's `seq` hasn't moved for this long,
+/// value reads refuse while metadata goes on ([`Freshness::check_values`]). Phase 2's bound on a
+/// revocation reaching a region's values, until the ledger (phase 3) replaces it.
+pub const VALUES_MAX_STALE: Duration = Duration::from_secs(5);
 /// How often a read-region node asks the home's beacon and reads its replica's.
 pub const POLL_EVERY: Duration = Duration::from_secs(1);
 /// The longest request body a read region holds to forward (a restore's backup is the largest).

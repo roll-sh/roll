@@ -23,7 +23,7 @@ import { SuggestPreview } from "./preview-suggest";
 import { errorText, host, money, previewOf, since, STATE_LABEL, StateDot, useVisible } from "./previews-common";
 import { Logs } from "./preview-logs";
 import { BranchSql } from "./preview-sql";
-import { Connecting } from "../ui";
+import { Connecting } from "../loading";
 import { copyPlain } from "@/lib/clipboard";
 
 /** Refuse a visual change (Chromatic's Deny): asks why in one line first, then refuses every page. */

@@ -1,7 +1,7 @@
 import { noticeFailed } from "@/lib/notice";
 import { useSigninHref } from "@/lib/signin-href";
 import { Users } from "lucide-react";
-import { Connecting } from "@/components/ui";
+import { Connecting } from "@/components/loading";
 import { useEffect, useState } from "react";
 import { ACTION_GO, ACTION_QUIET } from "@/components/header-actions";
 import { HoverCard } from "@/components/hover";

@@ -14,7 +14,7 @@ import { gatewayOn } from "@/lib/agents-gateway";
 import { ProviderMarks, useOneClick } from "../model-access";
 import { Menu } from "../menu";
 import { cn } from "../ui";
-import { Connecting } from "../../ui";
+import { Connecting } from "../../loading";
 import { DialogSheet, DialogTitle } from "../ui/dialog";
 import { useAgents } from "../use-agents";
 import { gatewayEntries, ManageLine, UpdateGatewayLine, useGatewayManage } from "./manage";
