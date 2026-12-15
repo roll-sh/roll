@@ -247,8 +247,9 @@ mod tests {
     /// The first row of each run of equal numbers of the arms merged.
     fn firsts(arms: &[&[(i32, char)]]) -> Vec<(i32, char)> {
         let merged = merge_by(arms.iter().map(|a| a.to_vec()).collect(), &mut |a: &(i32, char), b: &(i32, char)| Ok(a.0.cmp(&b.0)));
+        let Ok(merged) = merged else { panic!("the comparison never fails") };
         let mut out: Vec<(i32, char)> = Vec::new();
-        for r in merged.ok().expect("merged") {
+        for r in merged {
             if out.last().is_none_or(|p| p.0 != r.0) {
                 out.push(r);
             }

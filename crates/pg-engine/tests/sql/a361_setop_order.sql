@@ -20,7 +20,11 @@ INSERT INTO a361s_c SELECT g, CASE (g * 7) % 5 WHEN 0 THEN 'abc' WHEN 1 THEN 'AB
 CREATE TABLE a361s_p (id int, b bpchar, n numeric) WITH (autovacuum_enabled = off);
 INSERT INTO a361s_p VALUES (1, 'ab  ', 1.0), (2, 'ab', 1.00), (3, 'ab ', 1.000), (4, 'cd', 2.00), (5, 'cd  ', 2.0), (6, 'aa', 3), (7, 'ab', 3.0);
 INSERT INTO a361s_p SELECT 7 + g, CASE g % 3 WHEN 0 THEN 'x' WHEN 1 THEN 'x ' ELSE 'x   ' END, CASE g % 3 WHEN 0 THEN 1.0 WHEN 1 THEN 1.00 ELSE 1.000 END + (g % 4) FROM generate_series(1, 40) g;
-ANALYZE a361s_a; ANALYZE a361s_b; ANALYZE a361s_big; ANALYZE a361s_big2; ANALYZE a361s_c; ANALYZE a361s_p;
+CREATE TABLE a361s_n1 (a int, b int) WITH (autovacuum_enabled = off);
+CREATE TABLE a361s_n2 (a int, b int) WITH (autovacuum_enabled = off);
+INSERT INTO a361s_n1 SELECT CASE WHEN g % 7 = 0 THEN NULL ELSE g % 50 END, g % 11 FROM generate_series(1, 2000) g;
+INSERT INTO a361s_n2 SELECT CASE WHEN g % 5 = 0 THEN NULL ELSE g % 60 END, g % 13 FROM generate_series(1, 3000) g;
+ANALYZE a361s_a; ANALYZE a361s_b; ANALYZE a361s_big; ANALYZE a361s_big2; ANALYZE a361s_c; ANALYZE a361s_p; ANALYZE a361s_n1; ANALYZE a361s_n2;
 SET max_parallel_workers_per_gather = 0;
 -- The row order: an ORDER BY on the first of two columns; the Unique's rows are in both columns' order.
 EXPLAIN (COSTS OFF) SELECT id % 5 AS a, id % 7 AS b FROM a361s_big UNION SELECT id % 5, id % 6 FROM a361s_big2 ORDER BY 1;
@@ -70,6 +74,18 @@ EXPLAIN (COSTS OFF) SELECT c, n FROM a361s_a UNION SELECT c, n FROM a361s_b ORDE
 SELECT c, n FROM a361s_a UNION SELECT c, n FROM a361s_b ORDER BY 2, 1;
 EXPLAIN (COSTS OFF) SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2 ORDER BY 1 DESC;
 SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2 ORDER BY 1 DESC;
+-- The sorted form is ascending, NULLs last, whatever the ORDER BY (agent 360's cases): a column with NULLs in
+-- order as it is; descending or NULLS FIRST, a Sort above the hashed form.
+EXPLAIN (COSTS OFF) (SELECT a, b FROM a361s_n1 UNION SELECT a, b FROM a361s_n2) ORDER BY a;
+(SELECT a, b FROM a361s_n1 UNION SELECT a, b FROM a361s_n2) ORDER BY a OFFSET 600;
+EXPLAIN (COSTS OFF) (SELECT a, b FROM a361s_n1 UNION SELECT a, b FROM a361s_n2) ORDER BY a DESC, b;
+(SELECT a, b FROM a361s_n1 UNION SELECT a, b FROM a361s_n2) ORDER BY a DESC, b LIMIT 20;
+EXPLAIN (COSTS OFF) (SELECT a, b FROM a361s_n1 UNION SELECT a, b FROM a361s_n2) ORDER BY a NULLS FIRST, b;
+(SELECT a, b FROM a361s_n1 UNION SELECT a, b FROM a361s_n2) ORDER BY a NULLS FIRST, b LIMIT 20;
+-- Three arms of a bpchar column: one group whatever the trailing spaces.
+SELECT count(*) FROM (SELECT b FROM a361s_p UNION SELECT b FROM a361s_p WHERE id > 1 UNION SELECT b FROM a361s_p WHERE id > 2) s;
+SELECT b, octet_length(b) FROM (SELECT b FROM a361s_p UNION SELECT b FROM a361s_p WHERE id > 1 UNION SELECT b FROM a361s_p WHERE id > 2) s ORDER BY 1;
+SELECT count(*) FROM (SELECT b FROM a361s_p WHERE id > 1 UNION (SELECT b FROM a361s_p UNION SELECT b FROM a361s_p WHERE id > 2)) s;
 -- Planned sorted alone.
 SET enable_hashagg = off;
 EXPLAIN (COSTS OFF) SELECT n FROM a361s_big UNION SELECT n FROM a361s_big2;
@@ -85,4 +101,8 @@ SELECT n FROM a361s_big INTERSECT SELECT n FROM a361s_big2 ORDER BY 1;
 SELECT n FROM a361s_big2 INTERSECT SELECT n FROM a361s_big ORDER BY 1;
 EXPLAIN (COSTS OFF) SELECT n FROM a361s_big2 EXCEPT SELECT n FROM a361s_big WHERE n < 5 ORDER BY 1;
 SELECT n FROM a361s_big2 EXCEPT SELECT n FROM a361s_big WHERE n < 5 ORDER BY 1;
+EXPLAIN (COSTS OFF) (SELECT a, b FROM a361s_n1 INTERSECT SELECT a, b FROM a361s_n2) ORDER BY b DESC, a;
+(SELECT a, b FROM a361s_n1 INTERSECT SELECT a, b FROM a361s_n2) ORDER BY b DESC, a LIMIT 20;
+EXPLAIN (COSTS OFF) (SELECT a, b FROM a361s_n1 INTERSECT SELECT a, b FROM a361s_n2) ORDER BY a;
+(SELECT a, b FROM a361s_n1 INTERSECT SELECT a, b FROM a361s_n2) ORDER BY a OFFSET 380;
 RESET enable_hashagg;

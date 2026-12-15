@@ -6540,6 +6540,9 @@ impl SetOpNode {
                     arms.push(collect(a, ctx, None)?);
                 }
                 let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(), plan, ctx);
+                // (The Sort over the arms, or their Merge Append, is counted at the set
+                // operation's address + 1: a key of its own, apart from the Unique's, which is
+                // the set operation's, as a sorted SetOp's input Sorts are at theirs + 1.)
                 let counted = ctx
                     .instrumented()
                     .then(|| super::setop_sorted::Counted { at: Arc::as_ptr(plan) as usize + 1, arms: list.iter().map(shown_key).collect() });
@@ -6585,7 +6588,9 @@ impl SetOpNode {
     /// Rows compare by their keys: strings under a nondeterministic collation by what it
     /// finds equal, bpchar without trailing spaces.
     fn key_norms(&self, ctx: &ExecCtx) -> Vec<Option<super::agg::KeyNorm>> {
-        let types = row_types(&self.left);
+        // (The first arm's: a three-arm UNION's left is a set operation, whose own types
+        // aren't known, and its bpchar columns were then grouped with their trailing spaces.)
+        let types = self.col_types();
         let width = types.len().max(self.nondet.len());
         let cat = (!self.nondet.is_empty() || types.iter().any(|t| t.holds_composite())).then(|| ctx.catalog());
         (0..width)
