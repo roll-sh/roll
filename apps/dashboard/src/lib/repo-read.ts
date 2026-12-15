@@ -168,8 +168,8 @@ export async function readBlob(code: CodeApi, repo: string, rev: string, path: s
   const info = { lines: text.replace(/\n$/, "").split("\n").length, lang, label: lang && languageName(lang), highlighted: size <= HIGHLIGHT_MAX_BYTES };
   if (MARKDOWN.test(path) && !plain) return { ...base, view: { kind: "markdown", info, doc: await readDoc(code, repo, rev, path) } };
   if (/\.(csv|tsv)$/i.test(path) && !plain) {
-    const { parseTable } = await import("./csv");
-    return { ...base, view: { kind: "table", info, table: parseTable(text, path) } };
+    const table = (await import("./csv")).parseTable(text, path);
+    if (table) return { ...base, view: { kind: "table", info, table } };
   }
   const lit = await highlightFile(text, lang);
   return { ...base, view: { kind: "code", info, text, tokens: lit?.tokens ?? null, outline: lit?.outline ?? [] } };

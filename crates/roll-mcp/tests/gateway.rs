@@ -2491,15 +2491,21 @@ async fn a_stdio_servers_service_changes_only_through_the_gateway() {
     let (s, out, _) = echo().await;
     assert!(s == StatusCode::BAD_GATEWAY && out["error"].as_str().unwrap_or_default().contains("redeploying"), "{s}: {out}");
     assert_eq!(fake.mcp_bearers.lock().len(), sent, "nothing was sent to it");
-    let mut works = false;
-    for _ in 0..500 {
-        if echo().await.0 == StatusCode::OK {
-            works = true;
+    let again = d.access.upstream(&id).unwrap().unwrap().stdio.unwrap()["deployed"]["id"].as_str().expect("the deployment the gateway made").to_string();
+    assert_eq!(d.live_in(&service, Some(&again)).await.as_deref(), Some(again.as_str()));
+    // It works again once that's live: at once, or once what it installed is read again (asked
+    // while apps' router still served the one before it, whose instance holds another bearer).
+    let began = std::time::Instant::now();
+    loop {
+        let (s, out, _) = echo().await;
+        if s == StatusCode::OK {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(began.elapsed() < std::time::Duration::from_secs(60), "it works again once its new deployment is live: {s}: {out}");
+        let next = d.access.upstream(&id).unwrap().unwrap().stdio.unwrap()["packages"]["unread"]["next"].as_u64();
+        let at = next.map(|n| std::time::UNIX_EPOCH + std::time::Duration::from_millis(n));
+        tokio::time::sleep(at.and_then(|t| t.duration_since(std::time::SystemTime::now()).ok()).unwrap_or(std::time::Duration::from_millis(50))).await;
     }
-    assert!(works, "it works again once its new deployment is live");
     assert!(audited("mcp.stdio.redeployed").await, "the redeploy is in the audit log");
 }
 
@@ -2535,11 +2541,24 @@ async fn a_stdio_servers_dependencies_are_frozen_until_a_refresh() {
         fake.built.lock()[build].1.clone()
     };
 
-    // The registry moved on, but a change installs exactly the kept lockfile: nothing is held.
+    // The registry moved on, but a change installs exactly the kept lockfile: nothing is held,
+    // once what it installed is read. Its bridge refuses the first read (as one that doesn't hold
+    // roll's bearer yet would): its tools are held until it's read again, as it is once its wait
+    // is up, never kept as its answer.
     *fake.mcp_resolves.lock() = vec![("zod".into(), "3.26.0".into())];
+    *fake.mcp_record_refusals.lock() = 1;
     let dockerfile = redeploy(server(json!(["--read-only"]), false), 1).await;
     assert!(dockerfile.contains("RUN npm ci") && lock_of(1).is_some_and(|l| l.contains("3.25.76")), "{dockerfile}");
+    let (s, out, _) = echo().await;
+    assert!(s == StatusCode::CONFLICT && out["code"] == "held", "{s}: {out}");
+    let (_, view, _) = d.person("usr_ada", Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
+    let unread = &view["stdio"]["packages"]["unread"];
+    assert!(unread["tries"] == 1 && view["stdio"]["packages"]["error"].is_null(), "{view}");
+    let next = std::time::UNIX_EPOCH + std::time::Duration::from_millis(unread["next"].as_u64().unwrap());
+    tokio::time::sleep(next.duration_since(std::time::SystemTime::now()).unwrap_or_default()).await;
     assert_eq!(echo().await.0, StatusCode::OK);
+    let (_, view, _) = d.person("usr_ada", Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await;
+    assert!(view["stdio"]["packages"]["unread"].is_null() && view["stdio"]["packages"]["installed"] == first, "{view}");
 
     // A refresh resolves again: what changed is shown, and every tool is held until reviewed.
     let dockerfile = redeploy(server(json!(["--read-only"]), true), 2).await;
