@@ -2468,6 +2468,13 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   - Close was one click with no way back, and it, Land, Add to queue and a preview's Create and
     Delete showed to readers the API refuses: they're a writer's, and Close asks first.
   - "Landed as" on the signed-in page links its changeset, as the public one does.
+
+## Since your review (#2794)
+
+- When a person's latest review of a pull request read an older head, its diff offers "Since your
+  review (rev N)" beside "All changes" (GitHub's "changes since your last review"): what differs
+  between the head they reviewed and the head now, tree to tree (`compare/{reviewed}..{head}`), with
+  its threads and Viewed marks as the whole diff has them.
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2489,8 +2496,8 @@ Ranked by what a person notices first. The top item is in progress.
      one closes it; a branch made empty here would open an empty one.
    - PDF, notebooks and video get "binary".
    - No fork for a reader of a public repo; clone is HTTPS only.
-3. **A pull request's page, against GitHub's** (#CHG1's review): "changes since your review" (each
-   review has its head; the two-dot compare exists) and a revisions list; a timeline of pushes,
+3. **A pull request's page, against GitHub's** (#2793's review): a revisions list (any two
+   revisions compared); a timeline of pushes,
    reviews, labels, draft and queue events; conflicts shown before landing (compare's `behind`)
    with an update/rebase; auto-land when checks pass; a sticky rail and file headers on long
    diffs, a persistent file tree; huge files' "Load diff"; a pending review's drafts kept on a
