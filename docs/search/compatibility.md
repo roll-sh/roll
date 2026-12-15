@@ -2406,8 +2406,22 @@ Checked against Elasticsearch 9.5.5 (captures in
       a document whose leaf under a pass-through object of a higher priority would take a
       bare name is refused and maps nothing, by an index or create request, a bulk item, an
       update, an upsert, an update by query, a reindex into the index or a pipeline's
-      result. So the first document to carry a field decides its type; map the fields a
-      restriction names, or set `dynamic: false`, to leave that to no writer;
+      result. **A field that a restriction reaching the index names is not among them**: a
+      document that would map one (the field, a runtime field of a `dynamic: runtime`
+      mapping, a leaf under an object the restriction names, a pass-through leaf whose bare
+      name it names) is refused, for the writer's own restriction or another reader's (a
+      role's, an API key's, an alias's filter). The first value of a field picks its type,
+      and on Elasticsearch a restricted writer picks `text` for the field of a `range`, a
+      `long` for the field of a `must_not exists` on an index that ignores malformed values,
+      or a runtime `keyword`, and its readers read what the restriction hides (checked on
+      9.5.5). A restriction whose fields can't be listed (`query_string`, `kql`,
+      `multi_match`, a script, a join, a template with a section) names every field: under
+      it a restricted writer's document maps none. **One case is mapped another way than on
+      Elasticsearch**: a field restrictions name only as a string of a `term` or `terms`
+      (the shared-index pattern's stamped field) is mapped as a plain `keyword` when a
+      restricted writer's document maps it, where Elasticsearch maps `text` with a
+      `keyword` sub-field; not on an index with an `ignore_above` of its own, where the
+      document is refused. A writer that reads every document maps every field as before;
     - **a setting a query or a document's indexing reads**: every index setting but the
       operational ones (replicas, allocation, refresh, translog, merge, blocks, slow logs),
       so `index.query.*`, `index.analysis.*`, `index.mapping.*`, the pipelines, the mode and

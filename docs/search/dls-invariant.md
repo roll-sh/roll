@@ -39,56 +39,99 @@ may do that, and only that:
   field, the dynamic templates and the rest of the mapping;
 - no new field copies into one that was mapped;
 - every name that read a field reads the same field. A pass-through leaf of a higher priority
-  doesn't take a bare name, and no runtime field takes a name an indexed field answered to.
+  doesn't take a bare name, and no runtime field takes a name an indexed field answered to;
+- **no field a restriction reaching the index names is among them** (the next section).
 
-So the first writer to send a field decides its type by the value it sends, within the
-operator's dynamic rules. That is weaker than the sentence at the top, and it is there
-because Elasticsearch's own pattern for a shared index depends on it: a `set_security_user`
-pipeline stamps each document with its writer, the role's query reads the stamped field, and
-the readers' first documents map the index (its `platinum` suite tests exactly this). An
-operator who wants none of it maps the fields a restriction names, or sets `dynamic: false`
-or `strict`.
+It is there because Elasticsearch's own pattern for a shared index depends on it: a
+`set_security_user` pipeline stamps each document with its writer, the role's query reads the
+stamped field, and the readers' first documents map the index (its `platinum` suite tests
+exactly this).
 
 It is given to one update only (`invariant::document_adds_fields`, around the merge of a
 document's dynamic mapping in `write.rs`), and the check still runs on the result. A write
 path that forgot to say so is refused, never let through.
 
-### What keeps the exception from widening a restriction: it fails closed
+### A field a restriction names gets no type from a writer under a restriction
 
-Picking a field's type is enough to change what a restriction matches, if the restriction
-is read the way Elasticsearch reads it. Review 1 of #2796 ran four shapes; in each a
-restricted writer sent one document first and a reader under the same restriction then read
-a document it was to be kept from, on roll and on Elasticsearch 9.5.5 alike:
+The first document to carry a field picks its type by the value it sends, and the type decides
+what a restriction on the field compares. Two reviews of #2796 ran the shapes; in each a
+restricted writer sent one document first and a reader under the same restriction then read a
+document it was to be kept from, on roll and on Elasticsearch 9.5.5 alike:
 
-| | The restriction | The writer's first document | What happened |
-| --- | --- | --- | --- |
-| A | `range level lte 5` | `"level": "1"`, so `level` is `text` | the range compared strings, and `"10" <= "5"`. **Open** for a bound written as a string (`lte "5"`), in `query_string` or in `kql` |
-| B | `range publish_at lte now` | `"publish_at": "tbd"`, so `text` | the same, with a date. **Open** for an absolute date (`lte "2025-01-01"`) |
-| C | `must_not exists classified`, `ignore_malformed` on | `"classified": 1`, so `long` | a later `"top-secret"` was dropped as malformed, so the field didn't exist |
-| D | `must_not term flag yes`, a field limit that ignores what is past it | twenty other fields, filling the limit | `flag` was never mapped, and a negated clause on an unmapped field matches everything |
+| The restriction | The writer's first document | What happened |
+| --- | --- | --- |
+| `range level lte 5`, the bound a number, a string, in `query_string` or in `kql` | `"level": "1"`, so `level` is `text` | the range compared strings, and `"10" <= "5"` |
+| `range publish_at lte "2025-01-01"` or `lte now` | `"publish_at": "tbd"`, so `text` | the same over the tokens of a date |
+| `must_not exists classified`, `ignore_malformed` on | `"classified": 1`, so `long` | a later `"top-secret"` was dropped as malformed, so the field didn't exist |
+| `must_not match status secret`, lenient (`query_string` and `kql` always are) | `"status": 1`, so `long` | `secret` isn't a number, and a lenient query forgives that by matching nothing |
+| `range level lte 5`, the mapping `dynamic: runtime` | `"level": "1"`, a runtime `keyword` | the runtime field compared strings, and a runtime field refuses no later value |
+| `must_not term level secret`, two pass-through objects | `{"res": {"level": "x"}}`, the object of the higher priority | `level` read `res.level` for good, and the operator's `attrs.level` never answered it |
+| `must_not exists classified`, an object | `{"classified": {"a": 1}}` and a full field limit | the object had a leaf, and the leaf that mattered was never mapped |
 
-So a restriction is built to fail closed where its field can't be read as written
-(`QueryCtx::restriction_filter`, the one place every restriction is built: searches, gets, a
-k-NN pre-filter). The whole filter matches nothing, whatever clause the field is under:
+They are one hole: the exception let a writer under a restriction choose the type a
+restriction compares against. Patching each comparison (the first fix) left the next spelling
+open, so the rule is at the root:
 
-- **an unmapped field** (D): a name the index doesn't map, or a pattern that reaches no
-  field. Not unmapped: a metadata field, an object's path, a runtime field. On Elasticsearch
-  a negated clause on an unmapped field matches every document. This is the visible
+**A field that a restriction reaching the index names doesn't get its type from a caller
+under a restriction.** A document of such a caller that would map one is refused (403) and
+nothing is indexed; in a bulk, that item. It holds for a field, a runtime field of a
+`dynamic: runtime` mapping, a `copy_to` target, a leaf under an object the restriction names,
+and a pass-through leaf whose bare name the restriction names.
+
+- **What a restriction names** is read off the query's structure
+  (`xpack/security/named.rs`): the field of a `term`, `terms`, `range`, `exists`, `prefix`,
+  `wildcard`, `regexp`, `fuzzy` and `match*` clause, a `nested` path, inside `bool`,
+  `constant_score`, `dis_max` and `boosting`. The list is closed. **Any other query names
+  every field**: `query_string`, `kql`, a script, `multi_match`, a join, and whatever is
+  added to the parser later (the match has no default arm, so a new kind doesn't compile
+  until it is placed). Under such a restriction a restricted writer maps no field at all.
+  A role query's template is rendered for nobody; one with a section, or one that makes a
+  field's name, names every field.
+- **What a name reaches** is compared before and after, on the field tables a query resolves
+  names with: the field the name reads (its own path, a field alias, a pass-through leaf's
+  bare name, a `flattened` key), and every field, alias, object and runtime field under it
+  or that it matches as a pattern. Any difference is the writer mapping what the restriction
+  names.
+- **Which restrictions reach an index**: every role's query (native and file roles), every
+  API key's (its own descriptors and its owner's), OpenSearch Security's `dls`, whose index
+  names match the index, its data stream or an alias of either; the filters of its aliases;
+  and whatever restricts the request's own callers. A writer is refused for another reader's
+  restriction as for its own.
+- **The one type a literal says.** A name every restriction uses only as a string of a
+  `term` or `terms` is mapped as a plain `keyword` (no parameter, no multi-field), whatever
+  the document's value would have made it, and that one mapping passes. The string says the
+  field is compared whole, a `keyword` compares it whole whoever writes first, and it refuses
+  no later value. This is what Elasticsearch's shared index needs (its role queries are
+  `term` on the stamped field), and **it is the visible difference**: the field is `keyword`
+  where Elasticsearch maps `text` with a `keyword` sub-field, when the first writer is under
+  a restriction. Not on an index with an `ignore_above` of its own (a logs index): a long
+  value would be dropped there, so the document is refused as any other.
+
+A writer that reads every document maps any field as its value says, as before. An operator
+maps the fields a restriction names, and nothing here is in their way.
+
+### The second line: a restriction fails closed
+
+A restriction is built by one rule wherever it is built (`QueryCtx::restriction_filter`:
+searches, gets, a k-NN pre-filter), and its whole filter matches nothing, whatever clause the
+field is under, when it can't be read as written. With the rule above this no longer guards
+against a restricted writer's choice of type; it covers what is left, and an operator's own
+mapping that reads a restriction another way:
+
+- **an unmapped field**: a name the index doesn't map, or a pattern that reaches no field. A
+  writer can keep a field from ever being mapped by filling a field limit that ignores what
+  is past it, with fields no restriction names. Not unmapped: a metadata field by its exact
+  name (`_flag` is a field like any other), a runtime field, and, for `exists`, an object
+  with a mapped leaf. An object's path in any other query, an object with no leaf, a name
+  with a `*` in a query that takes no pattern, and a `nested` or `parent_id` query that
+  forgives a missing path (`ignore_unmapped`) all count as unmapped. On Elasticsearch a
+  negated clause on an unmapped field matches every document. This is the visible
   difference: a role with `must_not` on an optional field reads nothing of an index that
   doesn't map the field, where it read everything ([compatibility.md](compatibility.md));
-- **a `range` whose bound is a number or date math, on a string field** (A, B);
-- and **`exists` counts a value the mapping dropped** (C): the field's name in `_ignored`
-  (malformed, longer than `ignore_above`).
-
-**Shapes A and B are open** (review 2 of #2796): the range rule sees a bound that is a JSON
-number or `now`, and nothing else that reads as a number or a date. A bound written as a
-string, a templated bound, and a range inside `query_string` or `kql` still compare as text
-on a field the writer made `text`. Also open, of the same root: a value the writer's type
-can't parse is an error (400, the reader reads nothing) for `term`, `match`, `range` and
-their like, but not for `query_string`, `kql` or a `lenient` query, which read on; and a
-`dynamic: runtime` index lets the first document pick a runtime field's type. The fix for
-the root is its own change: a field a restriction names doesn't get its type from a
-restricted writer. Until it lands, an operator maps the fields a restriction names.
+- **a `range` whose bound is a number or date math, on a string field**;
+- **`exists` counts a value the mapping dropped**: the field's name in `_ignored`
+  (malformed, longer than `ignore_above`), and under an object's path any leaf recorded
+  there (one past the field limit is).
 
 ## What a restriction reads
 
@@ -125,10 +168,11 @@ except what is named as inert, so something added later is read until someone sa
   none. A family is a string, so nothing fails to compile when one is added; it is refused
   for such callers until someone lists it.
 
-Which fields a restriction names isn't asked. A script, a runtime field's script, a field
-pattern and `query_string`'s text reach fields the query's JSON doesn't spell, and roles, API
-keys, their owners' roles and alias filters would all have to be read to know. So no caller
-under a restriction changes any of it, whatever its own query says.
+Which fields a restriction names isn't asked for any of this. A script, a runtime field's
+script, a field pattern and `query_string`'s text reach fields the query's JSON doesn't
+spell. So no caller under a restriction changes any of it, whatever its own query says. The
+names are asked for in one place, the exception, and there a query whose fields can't be
+listed names all of them.
 
 ## One enforcement point
 
@@ -250,8 +294,13 @@ stream alias.
 The rest of `tests/dls_invariant.rs`: an alias-bounded caller's rollover; a data stream's
 lifecycle; a role that restricts gets alone; the chain (a job's owner changing the state
 itself, a spawned task, an operator's request inside a restricted owner's job); an alias's
-routing; a bulk and a by-query on a multi-threaded runtime; and the four shapes above with
-the fail-closed rules one by one.
+routing, and a rollover carrying it; a bulk and a by-query on a multi-threaded runtime;
+`a_field_a_restriction_names_gets_no_type_from_a_restricted_writer` (each shape of the table
+above, what names every field, the `keyword` a string `term` gets, a restriction kept in
+another role, an API key and an alias, and the shared index); and
+`a_restriction_matches_nothing_on_a_field_it_cannot_read_as_written` (the shapes again, with
+the operator sending the first document, then the fail-closed rules one by one, by a search
+and by a k-NN search).
 
 Two tests keep the inventory from going stale without anyone reading it:
 
@@ -270,6 +319,12 @@ document restriction. A caller that reads every document does all of it as befor
   another field answers to (under a pass-through object of a higher priority). The write is
   refused and nothing is indexed; in a bulk, that item. A document that only adds fields is
   written as before.
+- **A document that maps a field a restriction reaching the index names**, the writer's own
+  restriction or another reader's: refused the same way, unless every restriction names the
+  field only as a string of a `term` or `terms`, where it is mapped as a `keyword`. On an
+  index a restriction with a `query_string`, `kql`, `multi_match` or script query reaches, a
+  document that maps any new field. The operator maps those fields, or sends the first
+  document.
 - The first document into an index whose mapping waits on it: a `constant_keyword` with no
   value, a `dense_vector` with no `dims`, a `semantic_text` field's model settings.
 - Any mapping update, any settings update outside the inert list (a lifecycle policy's name
@@ -294,10 +349,14 @@ query changes what the query reads and reads every document.
   says which changes switch what a restriction reads.
 - **A writer that reads every document.** It still moves a pass-through name with a write, as
   on Elasticsearch. A role's query that must not move names the leaf by its full path.
-- **A field a restriction names that nobody has mapped.** The first document that carries it
-  maps it, a restricted writer's too (the exception above). Until then the restriction
-  matches nothing, and after it the writer chose among the types the restriction's literal
-  fits.
+- **A field a restriction names that nobody has mapped.** Until a caller that reads every
+  document maps it, or sends the first document that carries it, the restriction matches
+  nothing. That caller picks the type, and an operator's `text` under a restriction's range
+  is the operator's mistake (the second line above catches the cases it knows).
+- **A restriction that isn't in the cluster's state.** A derived key's narrowing lives in
+  the key, and a linked cluster sends its users' roles with each request. They are counted
+  for the callers of the request that writes, not for a reader that arrives later: a
+  restricted writer can map a field only such a restriction names.
 - **A remote cluster's mappings.** They are the remote's operators' to change, and the
   remote keeps its own invariant for whoever a linked request runs as. The local check
   doesn't see a remote's state.
@@ -308,8 +367,8 @@ query changes what the query reads and reads every document.
   caller's restriction, and a clone is refused. A restore renamed into an index the caller
   reads whole is the snapshot privileges' question.
 - **A restricted writer can make a restriction read nothing**, for every reader: by
-  filling a field limit so the restriction's field is never mapped, or by picking a type
-  its literal can't be read as. That is availability, and it is the price of failing closed.
+  filling a field limit so the restriction's field is never mapped. That is availability,
+  and it is the price of failing closed.
 - **`exists` has stand-ins.** `range gte <the least value>` and `wildcard *` find what
   `exists` finds, and don't count a value the mapping dropped.
 - **When the operator's changes become searchable.** `index.refresh_interval` and write
