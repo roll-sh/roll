@@ -307,6 +307,8 @@ export async function runSearch(code: CodeApi, repo: string, query: Query) {
       case: query.case,
       path: query.path || undefined,
       rev: query.rev || undefined,
+      // Two lines around each match (GitHub's search shows its surroundings).
+      context: 2,
     });
     return { result };
   } catch (e) {
