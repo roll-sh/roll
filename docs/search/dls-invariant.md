@@ -105,7 +105,10 @@ and a pass-through leaf whose bare name the restriction names.
   `term` on the stamped field), and **it is the visible difference**: the field is `keyword`
   where Elasticsearch maps `text` with a `keyword` sub-field, when the first writer is under
   a restriction. Not on an index with an `ignore_above` of its own (a logs index): a long
-  value would be dropped there, so the document is refused as any other.
+  value would be dropped there, so the document is refused as any other. And not for a
+  sub-field: a restriction on `owner.keyword` names a field that only `owner`'s own mapping
+  makes, as `text`, so the document that would map `owner` is refused. A role written for a
+  shared index names the field itself, or its operator maps it.
 
 A writer that reads every document maps any field as its value says, as before. An operator
 maps the fields a restriction names, and nothing here is in their way.

@@ -2420,8 +2420,9 @@ Checked against Elasticsearch 9.5.5 (captures in
       Elasticsearch**: a field restrictions name only as a string of a `term` or `terms`
       (the shared-index pattern's stamped field) is mapped as a plain `keyword` when a
       restricted writer's document maps it, where Elasticsearch maps `text` with a
-      `keyword` sub-field; not on an index with an `ignore_above` of its own, where the
-      document is refused. A writer that reads every document maps every field as before;
+      `keyword` sub-field; not on an index with an `ignore_above` of its own, and not when
+      the restriction names a sub-field (`owner.keyword`), where the document is refused. A
+      writer that reads every document maps every field as before;
     - **a setting a query or a document's indexing reads**: every index setting but the
       operational ones (replicas, allocation, refresh, translog, merge, blocks, slow logs),
       so `index.query.*`, `index.analysis.*`, `index.mapping.*`, the pipelines, the mode and

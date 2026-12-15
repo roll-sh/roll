@@ -966,6 +966,9 @@ async fn a_field_a_restriction_names_gets_no_type_from_a_restricted_writer() {
             r#"{"level":"1"}"#,
             true,
         ),
+        // The sub-field a string is usually compared by: nothing maps a sub-field alone, and
+        // its parent would be the document's `text`.
+        ("a term's sub-field", BARE, r#"{"term":{"owner.keyword":"a"}}"#, r#"{"owner":"a"}"#, true),
         ("a term's field whose literal is a number", BARE, r#"{"term":{"owner":5}}"#, r#"{"owner":"x"}"#, true),
         ("a terms' field with a number among its literals", BARE, r#"{"terms":{"owner":["a",5]}}"#, r#"{"owner":"a"}"#, true),
         ("a term's field another clause names too", BARE, r#"{"bool":{"filter":[{"term":{"owner":"a"}},{"prefix":{"owner":"a"}}]}}"#, r#"{"owner":"a"}"#, true),
