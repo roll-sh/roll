@@ -257,17 +257,20 @@ impl IntoResponse for Error {
 /// author may be written with either. Read for sure: an error refuses.
 async fn aliases_of(e: &Arc<Engine>, who: Option<&roll_auth::SignedIn>) -> crate::Result<Vec<String>> {
     let Some(u) = who else { return Ok(Vec::new()) };
-    names_of(e, u.user.clone(), Some(u.handle.clone())).await
+    Ok(names_of(e, u.user.clone(), Some(u.handle.clone())).await?.all())
 }
 
 /// Every name person `user` (`usr_…`) goes by: `handle` when known, and what roll's accounts say
 /// (their handle, their linked GitHub logins). Read for sure: an error refuses.
-async fn names_of(e: &Arc<Engine>, user: String, handle: Option<String>) -> crate::Result<Vec<String>> {
-    let others = match e.visitors.get().cloned() {
+async fn names_of(e: &Arc<Engine>, user: String, handle: Option<String>) -> crate::Result<crate::ports::Names> {
+    let mut names = match e.visitors.get().cloned() {
         Some(v) => tokio::task::spawn_blocking(move || v.names_of(&user)).await.map_err(|err| Error::Internal(err.to_string()))?.map_err(|err| Error::Internal(format!("reading who you are on GitHub: {err}")))?,
-        None => Vec::new(),
+        None => crate::ports::Names::default(),
     };
-    Ok(handle.into_iter().chain(others).collect())
+    if let Some(h) = handle {
+        names.handle = h;
+    }
+    Ok(names)
 }
 
 /// Run `f` off the async runtime: the store blocks on its database.
@@ -1413,7 +1416,7 @@ async fn screenshot(AxState(e): S, Path(id): Path<String>, Query(q): Query<std::
         Some(v) => return Err(Error::BadRequest(format!("view: desktop or phone, not {v:?}"))),
     };
     let base = q.get("base").is_some_and(|v| v == "1" || v == "true");
-    // `page=/pricing`: another of the project's pages (`github.pages`), at the desktop width.
+    // `page=/pricing`: another of the project's pages (`checks.pages`), at the desktop width.
     let page = q.get("page").cloned();
     if let Some(p) = &page
         && (!crate::settings::page_key_ok(p) || phone)
@@ -2213,8 +2216,11 @@ async fn subset_estimate(AxState(e): S, Path(project): Path<String>, grant: Opti
     e.subset_estimate(&project, &resource, rules).await.map(Json)
 }
 
-async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::http::Extensions, b: Bytes) -> crate::Result<Json<crate::Settings>> {
-    let patch: Value = body(&b)?;
+/// The rules with `patch` on top: answered as `GET` answers them, with `warnings` when the patch
+/// named a check rule by its old name under `github` as well as under `checks` (which is kept).
+async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::http::Extensions, b: Bytes) -> crate::Result<Json<Value>> {
+    let mut patch: Value = body(&b)?;
+    let warnings = crate::settings::upgrade(&mut patch);
     let (p, check) = (project.clone(), patch.clone());
     let (old, new) = blocking(e.clone(), move |e| {
         e.workspace_project(&p)?;
@@ -2272,7 +2278,11 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
     })
     .await?;
     e.kick();
-    Ok(Json(s))
+    let mut answer = serde_json::to_value(&s).expect("settings serialize");
+    if !warnings.is_empty() {
+        answer["warnings"] = json!(warnings);
+    }
+    Ok(Json(answer))
 }
 
 /// Whose a credential made now is: who they are (`usr_…`: the person signed in, or the person

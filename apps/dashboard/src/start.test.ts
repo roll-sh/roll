@@ -36,7 +36,7 @@ it("refuses framing on every answer, and holds a page to its enforced policy wit
   expect(page.headers.get("cache-control")).toBe("private, no-cache");
   expect(page.headers.get("content-security-policy-report-only")).toBeNull();
   expect(page.nonce).toMatch(/^[A-Za-z0-9+/=]{20,}$/);
-  for (const d of ["frame-ancestors 'none'", `script-src 'self' 'nonce-${page.nonce}' 'strict-dynamic'`, "object-src 'none'", "base-uri 'self'"]) expect(policy).toContain(d);
+  for (const d of ["frame-ancestors 'none'", `script-src 'self' 'nonce-${page.nonce}' 'strict-dynamic'`, "object-src 'none'", "base-uri 'self'", "media-src 'self' blob: "]) expect(policy).toContain(d);
   expect((await answer("router")).nonce).not.toBe(page.nonce);
 
   const fn = await answer("serverFn");

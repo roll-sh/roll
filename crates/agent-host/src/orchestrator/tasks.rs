@@ -711,7 +711,7 @@ impl Host {
             return Ok(json!({ "task_id": id, "status": snap.view.status }));
         }
         self.tasks.cancel(&child, true);
-        self.run_interrupt(&child).await?;
+        self.run_interrupt(&child, None).await?;
         self.stop_tasks(&child).await;
         Ok(json!({ "task_id": id, "status": "cancel_requested" }))
     }
@@ -756,7 +756,7 @@ impl Host {
             if child.active_run.is_some() {
                 self.task_link(&child);
                 self.tasks.cancel(&child.id, true);
-                if let Err(e) = self.run_interrupt(&child.id).await {
+                if let Err(e) = self.run_interrupt(&child.id, None).await {
                     tracing::warn!("stopping task thread {}: {e:?}", child.id);
                 }
             }

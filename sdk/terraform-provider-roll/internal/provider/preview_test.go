@@ -34,7 +34,7 @@ func newFakePreviews() *fakePreviews {
 		"enabled": false, "branches": []any{"*"}, "drafts": false, "manual": false, "paths": []any{}, "ignore_paths": []any{}, "skip_authors": []any{},
 		"resources": map[string]any{}, "data": "branch", "reset_every_hours": 0, "sleep_after_s": 600, "ttl_hours": 168, "max_previews": 10, "max_bytes": 10 << 30,
 		"max_usd_month": 0.0, "secrets": map[string]any{"base": "development", "allow_production": false}, "env": map[string]any{}, "env_for": map[string]any{},
-		"github": map[string]any{"comment": true, "status": true, "deployment": true, "screenshot": false, "baseline": true, "pages": []any{}, "hide": []any{}},
+		"github": map[string]any{"comment": true, "status": true, "deployment": true}, "checks": map[string]any{"screenshot": false, "baseline": true, "pages": []any{}, "hide": []any{}},
 		"access": "link", "visual_review": "off", "regressions": "off", "browser_checks": "report", "notes": "off", "mail": "catch", "traces": false, "egress": "open",
 		"egress_forks": "roll", "data_forks": "schema", "feedback": true, "note_mail": true, "warm": true, "crons": false, "seed": nil, "release": nil,
 		"rehearse_when_queued": false, "replay_writes": false, "release_checks": "off", "teardown": nil, "masking": map[string]any{},
@@ -71,11 +71,11 @@ func (f *fakePreviews) answered() map[string]any {
 	if hosts, _ := out["egress_hosts"].([]any); len(hosts) == 0 {
 		delete(out, "egress_hosts")
 	}
-	gh := out["github"].(map[string]any)
-	if gh["login"] == nil {
-		delete(gh, "login")
+	checks := out["checks"].(map[string]any)
+	if checks["login"] == nil {
+		delete(checks, "login")
 	} else {
-		gh["login"] = maskedLogin(gh["login"])
+		checks["login"] = maskedLogin(checks["login"])
 	}
 	return out
 }
@@ -109,7 +109,8 @@ func (f *fakePreviews) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			write(400, map[string]string{"error": "replay_login: *** is how a value is answered, never the value"})
 			return
 		}
-		patchRules(f.settings, body)
+		// The check rules' old names under github are checks's, as roll reads them.
+		patchRules(f.settings, upgradeChecks(body))
 		write(200, f.answered())
 	case route == "GET bypass":
 		write(200, map[string]any{"enabled": f.bypass != "", "created_at": map[bool]any{true: f.at, false: nil}[f.bypass != ""], "made_by": "operator", "header": "x-roll-preview-bypass"})
@@ -198,9 +199,10 @@ resource "roll_preview_settings" "rules" {
   env           = { LOG_LEVEL = "debug", STRIPE_KEY = "roll://staging/STRIPE_KEY" }
   settings = jsonencode({
     github = { comment = false }
+    checks = { screenshot = true }
     seed   = { image = "postgres:18-alpine", run = "psql -f seed.sql" }
   })
-  github_login = jsonencode({ page = "/login", steps = [{ type = ["#user", "$QA_USER"] }, { type = ["#password", %q] }, { click = "button" }] })
+  checks_login = jsonencode({ page = "/login", steps = [{ type = ["#user", "$QA_USER"] }, { type = ["#password", %q] }, { click = "button" }] })
   replay_login = jsonencode({ path = "/api/login", body = { user = "$QA_USER", password = %q } })
 }
 resource "roll_preview_bypass" "ci" {
@@ -234,7 +236,7 @@ resource "roll_preview_deploy_hook" "cms" {
 		}
 		return nil
 	}
-	hidden := sensitiveIn{"roll_preview_settings.rules", []string{"env", "github_login", "replay_login"}}
+	hidden := sensitiveIn{"roll_preview_settings.rules", []string{"env", "checks_login", "replay_login"}}
 	var firstSecret string
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){"roll": providerserver.NewProtocol6WithError(New("test")())},
@@ -251,10 +253,10 @@ resource "roll_preview_deploy_hook" "cms" {
 					resource.TestCheckResourceAttr("roll_preview_bypass.ci", "header", "x-roll-preview-bypass"),
 					fake(func() error {
 						s := f.settings
-						gh := s["github"].(map[string]any)
-						login, _ := json.Marshal(gh["login"])
+						gh, checks := s["github"].(map[string]any), s["checks"].(map[string]any)
+						login, _ := json.Marshal(checks["login"])
 						replay, _ := json.Marshal(s["replay_login"])
-						if s["access"] != "team" || gh["comment"] != false || gh["status"] != true || s["seed"] == nil ||
+						if s["access"] != "team" || gh["comment"] != false || gh["status"] != true || checks["screenshot"] != true || s["seed"] == nil ||
 							!strings.Contains(string(login), typed) || !strings.Contains(string(replay), posted) {
 							return fmt.Errorf("roll's rules: %v", s)
 						}
@@ -275,7 +277,7 @@ resource "roll_preview_deploy_hook" "cms" {
 				PreConfig: func() {
 					f.mu.Lock()
 					defer f.mu.Unlock()
-					f.settings["github"].(map[string]any)["login"] = map[string]any{"page": "/login", "steps": []any{map[string]any{"type": []any{"#pw", "other"}}}}
+					f.settings["checks"].(map[string]any)["login"] = map[string]any{"page": "/login", "steps": []any{map[string]any{"type": []any{"#pw", "other"}}}}
 				},
 				Config: hcl(72, 0, "email"),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{hidden,
@@ -284,7 +286,7 @@ resource "roll_preview_deploy_hook" "cms" {
 					plancheck.ExpectResourceAction("roll_preview_deploy_hook.cms", plancheck.ResourceActionNoop)}},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					fake(func() error {
-						login, _ := json.Marshal(f.settings["github"].(map[string]any)["login"])
+						login, _ := json.Marshal(f.settings["checks"].(map[string]any)["login"])
 						if !strings.Contains(string(login), typed) {
 							return fmt.Errorf("not put back: %s", login)
 						}
@@ -315,7 +317,7 @@ resource "roll_preview_deploy_hook" "cms" {
 			},
 			// What roll never shows again isn't imported: the secret, the hook's URL, the sealed rules.
 			{ResourceName: "roll_preview_settings.rules", ImportState: true, ImportStateVerify: true, ImportStateId: "prj_a",
-				ImportStateVerifyIgnore: []string{"env", "env_for", "settings", "github_login", "replay_login"}},
+				ImportStateVerifyIgnore: []string{"env", "env_for", "settings", "checks_login", "replay_login"}},
 			{ResourceName: "roll_preview_bypass.ci", ImportState: true, ImportStateVerify: true, ImportStateId: "prj_a", ImportStateVerifyIgnore: []string{"secret", "rotation"}},
 			{ResourceName: "roll_preview_deploy_hook.cms", ImportState: true, ImportStateVerify: true, ImportStateIdFunc: func(s *terraform.State) (string, error) {
 				return "prj_a/" + s.RootModule().Resources["roll_preview_deploy_hook.cms"].Primary.ID, nil
@@ -328,6 +330,47 @@ resource "roll_preview_deploy_hook" "cms" {
 				return fmt.Errorf("left behind: enabled %v, bypass %q, hooks %v", f.settings["enabled"], f.bypass, f.hooks)
 			}
 			return nil
+		},
+	})
+}
+
+// A configuration written before the check rules moved to checks (github.screenshot, github_login)
+// still applies them there, and plans nothing more once applied: roll answers them under checks,
+// read as the same rules.
+func TestPreviewOldCheckNamesStillPlan(t *testing.T) {
+	t.Parallel()
+	f := newFakePreviews()
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	config := fmt.Sprintf(`
+provider "roll" {
+  api_url = %q
+  token   = "rlt_terraform"
+  project = "prj_a"
+}
+resource "roll_preview_settings" "rules" {
+  enabled      = true
+  settings     = jsonencode({ github = { comment = false, screenshot = true, pages = ["/pricing"] } })
+  github_login = jsonencode({ page = "/login", steps = [{ type = ["#password", "fake-old-typed"] }] })
+}
+`, srv.URL)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){"roll": providerserver.NewProtocol6WithError(New("test")())},
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check: func(*terraform.State) error {
+					f.mu.Lock()
+					defer f.mu.Unlock()
+					gh, checks := f.settings["github"].(map[string]any), f.settings["checks"].(map[string]any)
+					login, _ := json.Marshal(checks["login"])
+					if gh["comment"] != false || checks["screenshot"] != true || fmt.Sprint(checks["pages"]) != "[/pricing]" || !strings.Contains(string(login), "fake-old-typed") {
+						return fmt.Errorf("roll's rules: %v", f.settings)
+					}
+					return nil
+				},
+			},
+			{Config: config, ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}}},
 		},
 	})
 }

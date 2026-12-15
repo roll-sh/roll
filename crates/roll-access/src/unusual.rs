@@ -287,6 +287,13 @@ impl crate::Access {
         }
     }
 
+    /// Whether every one of `found` was told today already (a read region: its replica says so),
+    /// so nothing is left to tell. A read that fails says no.
+    pub async fn unusual_all_told(self: &Arc<Self>, grant: &str, found: &[Finding], at: i64) -> bool {
+        let (a, g, whats, day) = (self.clone(), grant.to_string(), found.iter().map(|f| f.unusual).collect::<Vec<_>>(), day_of(at));
+        tokio::task::spawn_blocking(move || a.store.all_told(&g, &whats, day)).await.ok().and_then(|r| r.ok()).unwrap_or(false)
+    }
+
     /// Tell what's unusual about a grant's request on the operator's feed (and its person's, for
     /// their own token's): each kind once a day per grant, on any node. `asks`: the policy made it
     /// ask. Names the grant, the product, action or tool, and counts; never a resource or a value.

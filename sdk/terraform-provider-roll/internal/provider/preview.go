@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -56,7 +57,7 @@ type previewRule struct {
 }
 
 // The rules that have attributes of their own: the stable ones, scalars, lists and maps. The
-// rest (github, secrets, seed, release, teardown, flags, data_at…) go in `settings` as JSON.
+// rest (github, checks, secrets, seed, release, teardown, flags, data_at…) go in `settings` as JSON.
 var previewRules = []previewRule{
 	{"enabled", kBool, "Whether the project's changes get previews.", nil},
 	{"branches", kList, "Globs on a change's branch ([\"*\"]: every branch).", nil},
@@ -96,7 +97,79 @@ var previewRules = []previewRule{
 }
 
 // What the API leaves out of a settings answer when it's a default that isn't "nothing", by path.
-var previewDefaults = map[string]any{"github.story_runs": json.Number("1")}
+var previewDefaults = map[string]any{"checks.story_runs": json.Number("1")}
+
+// checkKeys are the API's `checks` rules, which were `github`'s until 2026-12: roll still reads
+// `github.<key>` as `checks.<key>`, and so does this provider's comparison with roll's answer.
+var checkKeys = []string{"screenshot", "baseline", "pages", "hide", "budget", "visual_threshold", "widths", "openapi", "endpoints", "states", "browsers", "flow_browsers", "storybook", "story_runs", "modes", "login", "logins", "browser_paths"}
+
+// upgradeChecks is a settings object as roll reads it: each check rule under github moved to
+// checks, where checks doesn't name it too (checks's is kept). `o` isn't changed.
+func upgradeChecks(o map[string]any) map[string]any {
+	gh, ok := o["github"].(map[string]any)
+	if !ok {
+		return o
+	}
+	checks, ok := o["checks"].(map[string]any)
+	if !ok && o["checks"] != nil {
+		return o
+	}
+	out, ghOut, checksOut := map[string]any{}, map[string]any{}, map[string]any{}
+	for k, v := range o {
+		out[k] = v
+	}
+	for k, v := range checks {
+		checksOut[k] = v
+	}
+	for k, v := range gh {
+		ghOut[k] = v
+	}
+	moved := false
+	for _, k := range checkKeys {
+		if v, ok := ghOut[k]; ok {
+			delete(ghOut, k)
+			if _, set := checksOut[k]; !set {
+				checksOut[k] = v
+			}
+			moved = true
+		}
+	}
+	if !moved {
+		return o
+	}
+	out["github"], out["checks"] = ghOut, checksOut
+	return out
+}
+
+// oldCheckKeys are the check rules `o` names under github, by their old names.
+func oldCheckKeys(o map[string]any) []string {
+	gh, _ := o["github"].(map[string]any)
+	var old []string
+	for _, k := range checkKeys {
+		if _, ok := gh[k]; ok {
+			old = append(old, "github."+k)
+		}
+	}
+	return old
+}
+
+// previewSettingsBack is settings after a read (readBackJSON), with the check rules' old names
+// compared with roll's answer as roll reads them: under checks.
+func previewSettingsBack(had types.String, got json.RawMessage) types.String {
+	want, err := jsonObject(had)
+	if err != nil || want == nil {
+		return had
+	}
+	up, err := json.Marshal(upgradeChecks(want))
+	if err != nil {
+		return had
+	}
+	back := readBackJSON(types.StringValue(string(up)), got, previewDefaults)
+	if back.ValueString() == string(up) {
+		return had
+	}
+	return back
+}
 
 type previewSettingsResource struct{ c *client }
 
@@ -117,9 +190,12 @@ func (r *previewSettingsResource) Schema(_ context.Context, _ resource.SchemaReq
 		"env_for": schema.MapAttribute{Optional: true, Sensitive: true, ElementType: mapOfMaps,
 			Description: "Branch glob → variables, over env and under a preview's own. Replaced whole; left out, roll's are kept."},
 		"settings": schema.StringAttribute{Optional: true, PlanModifiers: []planmodifier.String{sameJSONText{}},
-			Description: "Any other rule the API's Settings has, as jsonencode({...}): github, secrets, seed, release, teardown, flags, data_at, bypass_issuers… Objects merge into roll's (github = { comment = false } leaves its other keys); only the keys named here are Terraform's. github.login and replay_login have attributes of their own."},
+			Description: "Any other rule the API's Settings has, as jsonencode({...}): github, checks, secrets, seed, release, teardown, flags, data_at, bypass_issuers… Objects merge into roll's (github = { comment = false } leaves its other keys); only the keys named here are Terraform's. checks.login and replay_login have attributes of their own. The check rules under github (github.screenshot…) are their old names, still read as checks's (deprecated)."},
+		"checks_login": schema.StringAttribute{Optional: true, Sensitive: true, PlanModifiers: []planmodifier.String{sameJSONText{}},
+			Description: "The app's sign-in before a screenshot run, jsonencode({ page, steps }) (checks.login). A type step's text that isn't a $NAME is sealed by roll and answered as ***: the state keeps what was written, and a change made elsewhere shows where roll can tell. jsonencode(null): no sign-in."},
 		"github_login": schema.StringAttribute{Optional: true, Sensitive: true, PlanModifiers: []planmodifier.String{sameJSONText{}},
-			Description: "The app's sign-in before a screenshot run, jsonencode({ page, steps }) (github.login). A type step's text that isn't a $NAME is sealed by roll and answered as ***: the state keeps what was written, and a change made elsewhere shows where roll can tell. jsonencode(null): no sign-in."},
+			DeprecationMessage: "The sign-in is roll's checks.login now (it was github.login): set checks_login. github_login is still written there.",
+			Description:        "Deprecated: checks_login, its old name."},
 		"replay_login": schema.StringAttribute{Optional: true, Sensitive: true, PlanModifiers: []planmodifier.String{sameJSONText{}},
 			Description: "The request a replay signs in with first, jsonencode({ path, body, service, method, bearer }). A body value that isn't a $NAME or a roll:// reference is sealed by roll and answered as ***: the state keeps what was written. jsonencode(null): replays are signed out."},
 	}
@@ -171,12 +247,24 @@ func (r *previewSettingsResource) ValidateConfig(ctx context.Context, req resour
 	var s types.String
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("settings"), &s)...)
 	o := checkJSONObject(&resp.Diagnostics, "settings", s, previewOwned())
-	if gh, ok := o["github"].(map[string]any); ok {
-		if _, ok := gh["login"]; ok {
-			resp.Diagnostics.AddAttributeError(path.Root("settings"), "settings", "github.login has an attribute of its own: set github_login")
+	for _, under := range []string{"github", "checks"} {
+		if rules, ok := o[under].(map[string]any); ok {
+			if _, ok := rules["login"]; ok {
+				resp.Diagnostics.AddAttributeError(path.Root("settings"), "settings", under+".login has an attribute of its own: set checks_login")
+			}
 		}
 	}
-	for _, name := range []string{"github_login", "replay_login"} {
+	if old := oldCheckKeys(o); len(old) > 0 {
+		resp.Diagnostics.AddAttributeWarning(path.Root("settings"), "the check rules are under checks now",
+			strings.Join(old, ", ")+": roll reads these old names as checks's (github.screenshot is checks.screenshot), and checks's wins where both are set. Move them under checks.")
+	}
+	var checksLogin, githubLogin types.String
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("checks_login"), &checksLogin)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("github_login"), &githubLogin)...)
+	if !checksLogin.IsNull() && !githubLogin.IsNull() {
+		resp.Diagnostics.AddAttributeError(path.Root("github_login"), "github_login", "github_login is checks_login's old name: set only checks_login")
+	}
+	for _, name := range []string{"checks_login", "github_login", "replay_login"} {
 		var v types.String
 		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root(name), &v)...)
 		if v.IsNull() || v.IsUnknown() {
@@ -327,7 +415,7 @@ func typedLiteral(t string) bool {
 
 const masked = "***"
 
-// maskedLogin is github_login as roll answers it: each type step's text of its own as ***.
+// maskedLogin is checks_login as roll answers it: each type step's text of its own as ***.
 func maskedLogin(v any) any {
 	o, ok := v.(map[string]any)
 	if !ok {
@@ -438,10 +526,11 @@ func (r *previewSettingsResource) write(ctx context.Context, config, plan attrGe
 			body[rule.name], values[rule.name] = attrJSON(v), v
 		}
 	}
-	var settings, githubLogin, replayLogin types.String
+	var settings, checksLogin, githubLogin, replayLogin types.String
 	var env, envFor types.Map
 	// The plan's: the state's own text where the configuration's means the same (sameJSONText).
 	d.Append(plan(ctx, path.Root("settings"), &settings)...)
+	d.Append(plan(ctx, path.Root("checks_login"), &checksLogin)...)
 	d.Append(plan(ctx, path.Root("github_login"), &githubLogin)...)
 	d.Append(plan(ctx, path.Root("replay_login"), &replayLogin)...)
 	d.Append(plan(ctx, path.Root("env"), &env)...)
@@ -457,13 +546,17 @@ func (r *previewSettingsResource) write(ctx context.Context, config, plan attrGe
 	for k, v := range more {
 		body[k] = v
 	}
-	if !githubLogin.IsNull() {
-		login, _ := jsonValue(githubLogin.ValueString())
-		gh, ok := body["github"].(map[string]any)
-		if !ok {
-			gh = map[string]any{}
+	// The sign-in, by its name or its old one (github_login), goes to checks.login.
+	for _, l := range []types.String{checksLogin, githubLogin} {
+		if l.IsNull() {
+			continue
 		}
-		gh["login"], body["github"] = login, gh
+		login, _ := jsonValue(l.ValueString())
+		checks, ok := body["checks"].(map[string]any)
+		if !ok {
+			checks = map[string]any{}
+		}
+		checks["login"], body["checks"] = login, checks
 	}
 	if !replayLogin.IsNull() {
 		body["replay_login"], _ = jsonValue(replayLogin.ValueString())
@@ -479,6 +572,11 @@ func (r *previewSettingsResource) write(ctx context.Context, config, plan attrGe
 		d.AddError("setting the project's preview rules", err.Error())
 		return
 	}
+	if w, _ := got.v["warnings"].([]any); len(w) > 0 {
+		for _, x := range w {
+			d.AddAttributeWarning(path.Root("settings"), "roll kept checks's rule", fmt.Sprint(x))
+		}
+	}
 	d.Append(state.SetAttribute(ctx, path.Root("project"), p)...)
 	d.Append(state.SetAttribute(ctx, path.Root("id"), p)...)
 	// What was written is what's in the state; the rest is roll's answer.
@@ -489,7 +587,7 @@ func (r *previewSettingsResource) write(ctx context.Context, config, plan attrGe
 		}
 		d.Append(state.SetAttribute(ctx, path.Root(rule.name), v)...)
 	}
-	for name, v := range map[string]attr.Value{"settings": settings, "github_login": githubLogin, "replay_login": replayLogin, "env": env, "env_for": envFor} {
+	for name, v := range map[string]attr.Value{"settings": settings, "checks_login": checksLogin, "github_login": githubLogin, "replay_login": replayLogin, "env": env, "env_for": envFor} {
 		d.Append(state.SetAttribute(ctx, path.Root(name), v)...)
 	}
 }
@@ -503,11 +601,12 @@ func (r *previewSettingsResource) Update(ctx context.Context, req resource.Updat
 }
 
 func (r *previewSettingsResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
-	var proj, settings, githubLogin, replayLogin types.String
+	var proj, settings, checksLogin, githubLogin, replayLogin types.String
 	var env, envFor types.Map
 	d := &resp.Diagnostics
 	d.Append(req.State.GetAttribute(ctx, path.Root("project"), &proj)...)
 	d.Append(req.State.GetAttribute(ctx, path.Root("settings"), &settings)...)
+	d.Append(req.State.GetAttribute(ctx, path.Root("checks_login"), &checksLogin)...)
 	d.Append(req.State.GetAttribute(ctx, path.Root("github_login"), &githubLogin)...)
 	d.Append(req.State.GetAttribute(ctx, path.Root("replay_login"), &replayLogin)...)
 	d.Append(req.State.GetAttribute(ctx, path.Root("env"), &env)...)
@@ -526,9 +625,10 @@ func (r *previewSettingsResource) Read(ctx context.Context, req resource.ReadReq
 	for _, rule := range previewRules {
 		d.Append(resp.State.SetAttribute(ctx, path.Root(rule.name), jsonAttr(rule.kind, got.v[rule.name]))...)
 	}
-	gh, _ := got.v["github"].(map[string]any)
-	d.Append(resp.State.SetAttribute(ctx, path.Root("settings"), readBackJSON(settings, got.raw, previewDefaults))...)
-	d.Append(resp.State.SetAttribute(ctx, path.Root("github_login"), readBackSealed(githubLogin, gh["login"], maskedLogin, nil))...)
+	checks, _ := got.v["checks"].(map[string]any)
+	d.Append(resp.State.SetAttribute(ctx, path.Root("settings"), previewSettingsBack(settings, got.raw))...)
+	d.Append(resp.State.SetAttribute(ctx, path.Root("checks_login"), readBackSealed(checksLogin, checks["login"], maskedLogin, nil))...)
+	d.Append(resp.State.SetAttribute(ctx, path.Root("github_login"), readBackSealed(githubLogin, checks["login"], maskedLogin, nil))...)
 	d.Append(resp.State.SetAttribute(ctx, path.Root("replay_login"), readBackSealed(replayLogin, got.v["replay_login"], maskedReplay, map[string]any{"method": "POST"}))...)
 	d.Append(resp.State.SetAttribute(ctx, path.Root("env"), readBackVars(env, jsonAttr(kMap, got.v["env"])))...)
 	d.Append(resp.State.SetAttribute(ctx, path.Root("env_for"), readBackVars(envFor, jsonAttr(kMapMap, got.v["env_for"])))...)
