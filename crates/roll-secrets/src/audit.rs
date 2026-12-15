@@ -763,8 +763,9 @@ const SPOOL_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The action of the row a break in a region's spool leaves in the chain.
 pub const SPOOL_GAP: &str = "audit.spool_gap";
 
-/// Projects a cursor remembers of the batch it last merged (where a break's row goes).
-const CURSOR_PROJECTS: usize = 100;
+/// Projects a cursor remembers of the batch it last merged (where a break's row goes): every one
+/// a batch can hold (a row is one project's).
+const CURSOR_PROJECTS: usize = roll_region::spool::BATCH_ROWS;
 
 /// Where each read region's nodes were merged up to, and the breaks found in their batches
 /// (the home's; a replica has them as replicated rows).
@@ -787,6 +788,13 @@ CREATE TABLE IF NOT EXISTS audit_spool_breaks (
     at INTEGER NOT NULL,
     noted INTEGER NOT NULL,
     PRIMARY KEY (region, node, batch, why)
+);
+CREATE TABLE IF NOT EXISTS audit_spool_marks (
+    region TEXT NOT NULL,
+    node TEXT NOT NULL,
+    batch INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (region, node)
 );
 ";
 
@@ -838,54 +846,75 @@ impl Secrets {
         }
     }
 
-    /// The home: merge one read region's spooled rows into the chains (`secrets:spool-merge:<region>`,
-    /// one node at a time), and delete merged batches past their keeping.
-    pub fn merge_spool(&self, reader: &roll_region::spool::Reader) -> Result<roll_region::spool::Merged> {
-        let keep = self.db.now_ms()? - roll_region::spool::KEEP_MERGED.as_millis() as i64;
-        let res = roll_region::spool::merge(reader, &SpoolSink(self), Some(keep));
-        let at = code_sql::now_ms();
-        let round = match &res {
-            Ok(m) => serde_json::json!({ "at": at, "batches": m.batches, "rows": m.rows, "breaks": m.breaks.len(), "deleted": m.deleted }),
-            Err(e) => serde_json::json!({ "at": at, "error": e }),
-        };
-        self.spool_rounds.lock().unwrap_or_else(|e| e.into_inner()).insert(reader.region.clone(), round);
-        for b in res.as_ref().map(|m| m.breaks.as_slice()).unwrap_or_default() {
-            tracing::error!(region = %b.region, node = %b.node, batch = b.batch, through = b.through, why = b.why.as_str(), "a spool batch wasn't appended: {}", b.why.detail());
-        }
-        res.map_err(Error::Internal)
+    /// The home: a read region's node stored `batch` of its run `node` (its beacon ask said so):
+    /// kept as the run's high-water mark, which only rises. Every number at or below it that
+    /// isn't in the spool is a gap ([`roll_region::spool::Sink::high_water`]).
+    pub fn note_spool_mark(&self, region: &str, node: &str, batch: u64) -> Result<()> {
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            c.execute(
+                "INSERT INTO audit_spool_marks (region, node, batch, at) VALUES (?, ?, ?, ?) ON CONFLICT (region, node) DO UPDATE SET batch = excluded.batch, at = excluded.at WHERE audit_spool_marks.batch < excluded.batch",
+                params![region, node, batch as i64, now],
+            )
+            .map(drop)
+        })?;
+        Ok(())
     }
 
-    /// `GET /v1/secrets/health`'s `region.spool`: in a read region this node's writer; at the home
-    /// each region's nodes merged so far, the last merge, and the breaks found. `None` where
-    /// there's no spool.
-    pub(crate) fn spool_health(&self) -> Result<Option<serde_json::Value>> {
-        if let Some(w) = self.spool.get() {
-            return Ok(Some(serde_json::json!({ "writer": w.status().json() })));
+    /// The home: how far `region`'s run `node` is merged (0: none of it yet).
+    pub fn spool_merged(&self, region: &str, node: &str) -> Result<u64> {
+        let b: Option<i64> = self.db.read(|c| c.query_row("SELECT batch FROM audit_spool_cursors WHERE region = ? AND node = ?", params![region, node], |r| r.get(0)).optional())?;
+        Ok(b.unwrap_or(0).max(0) as u64)
+    }
+
+    /// The home: merge one read region's spooled rows into the chains (`secrets:spool-merge:<region>`,
+    /// one node at a time), and delete merged batches past their keeping.
+    /// A merge that stops early is an error, after its state is noted (what waits, for the reseal:
+    /// spool_drain.rs).
+    pub fn merge_spool(&self, reader: &roll_region::spool::Reader) -> Result<roll_region::spool::Merged> {
+        let keep = self.db.now_ms()? - roll_region::spool::KEEP_MERGED.as_millis() as i64;
+        let m = roll_region::spool::merge(reader, &SpoolSink(self), Some(keep));
+        let at = code_sql::now_ms();
+        let round = serde_json::json!({ "at": at, "batches": m.batches, "rows": m.rows, "breaks": m.breaks.len(), "deleted": m.deleted, "error": m.error });
+        self.spool_home.rounds.lock().unwrap_or_else(|e| e.into_inner()).insert(reader.region.clone(), round);
+        for b in &m.breaks {
+            tracing::error!(region = %b.region, node = %b.node, batch = b.batch, through = b.through, why = b.why.as_str(), "a spool batch wasn't appended: {}", b.why.detail());
         }
-        let rounds = self.spool_rounds.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if rounds.is_empty() {
-            return Ok(None);
+        self.note_drain(&reader.region, &m)?;
+        match &m.error {
+            Some(e) => Err(Error::Internal(e.clone())),
+            None => Ok(m),
         }
-        let cursors: Vec<(String, String, i64, i64)> = self.db.read(|c| c.query("SELECT region, node, batch, merged_at FROM audit_spool_cursors ORDER BY region, node", (), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))))?;
+    }
+
+    /// `GET /v1/secrets/health`'s `region.spool`, and whether every read region's spool is drained
+    /// under the current key (spool_drain.rs): in a read region this node's writer; wherever
+    /// regions spool, each one's nodes merged lately, its last merge, what waits, whether it's
+    /// drained, and the breaks found. `None` (and drained) with one region.
+    pub(crate) fn spool_health(&self) -> Result<(Option<serde_json::Value>, bool)> {
+        let drains = self.spool_drains()?;
+        let writer = self.spool.get().map(|w| w.status().json());
+        if drains.is_empty() {
+            return Ok((writer.map(|w| serde_json::json!({ "writer": w })), true));
+        }
+        let (regions, drained) = self.drain_health(&drains)?;
         let breaks: Vec<serde_json::Value> = self.db.read(|c| {
             c.query("SELECT region, node, batch, through, why, at FROM audit_spool_breaks ORDER BY at DESC LIMIT 50", (), |r| {
                 Ok(serde_json::json!({ "region": r.get::<_, String>(0)?, "node": r.get::<_, String>(1)?, "batch": r.get::<_, i64>(2)?, "through": r.get::<_, i64>(3)?, "why": r.get::<_, String>(4)?, "at": r.get::<_, i64>(5)? }))
             })
         })?;
-        let regions: serde_json::Map<String, serde_json::Value> = rounds
-            .into_iter()
-            .map(|(region, last)| {
-                let nodes: Vec<serde_json::Value> = cursors.iter().filter(|c| c.0 == region).map(|(_, node, batch, at)| serde_json::json!({ "node": node, "batch": batch, "merged_at": at })).collect();
-                (region, serde_json::json!({ "nodes": nodes, "last_merge": last }))
-            })
-            .collect();
-        Ok(Some(serde_json::json!({ "regions": regions, "spool_broken": breaks })))
+        let since = drained.then(|| self.keys.as_ref().ok().map(|k| k.current_id().to_string())).flatten();
+        let mut out = serde_json::json!({ "regions": regions, "spool_broken": breaks, "drained_since": since });
+        if let Some(w) = writer {
+            out["writer"] = w;
+        }
+        Ok((Some(out), drained))
     }
 }
 
 /// The home's side of merging a region's spool ([`roll_region::spool::Sink`]): each batch's rows
 /// appended to their projects' chains with the cursor's move, in one transaction.
-struct SpoolSink<'a>(&'a Secrets);
+pub(crate) struct SpoolSink<'a>(pub(crate) &'a Secrets);
 
 /// Keys a read region read: (secret id, its project's path) pairs, by whom, and when.
 type Read = (Vec<(String, String)>, String, i64);
@@ -918,16 +947,15 @@ fn spooled(region: &str, rows: &[serde_json::Value]) -> Spooled {
     out
 }
 
-/// A break's reason, as `audit_spool_breaks.why` holds it.
-fn why_of(s: &str) -> Option<roll_region::spool::Why> {
-    use roll_region::spool::Why;
-    [Why::Missing, Why::Edited, Why::Replayed, Why::Unlinked, Why::TooLarge, Why::Malformed].into_iter().find(|w| w.as_str() == s)
-}
-
 impl roll_region::spool::Sink for SpoolSink<'_> {
     fn cursors(&self, region: &str) -> std::result::Result<std::collections::BTreeMap<String, roll_region::spool::Cursor>, String> {
         let rows: Vec<(String, i64, String)> = self.0.db.read(|c| c.query("SELECT node, batch, hash FROM audit_spool_cursors WHERE region = ?", [region], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))).map_err(|e| e.to_string())?;
         Ok(rows.into_iter().map(|(node, batch, hash)| (node, roll_region::spool::Cursor { batch: batch.max(0) as u64, hash })).collect())
+    }
+
+    fn high_water(&self, region: &str) -> std::result::Result<std::collections::BTreeMap<String, u64>, String> {
+        let rows: Vec<(String, i64)> = self.0.db.read(|c| c.query("SELECT node, batch FROM audit_spool_marks WHERE region = ?", [region], |r| Ok((r.get(0)?, r.get(1)?)))).map_err(|e| e.to_string())?;
+        Ok(rows.into_iter().map(|(node, batch)| (node, batch.max(0) as u64)).collect())
     }
 
     fn append(&self, region: &str, from: Option<&roll_region::spool::Cursor>, batch: &roll_region::spool::Batch) -> std::result::Result<(), String> {
@@ -951,13 +979,14 @@ impl roll_region::spool::Sink for SpoolSink<'_> {
             if moved != 1 {
                 return Err(Error::Conflict("conflict", format!("another merge moved {region}'s node {node} past batch {n}")));
             }
-            // Breaks before this batch were told to the projects of the batch before them when
-            // they were found: told now to this batch's other projects, once.
+            // Breaks before this batch (or of it: rows dropped before it, its link) were told to the
+            // projects of the batch before them when they were found: told now to this batch's
+            // other projects, once.
             type Unnoted = (i64, i64, String);
-            let unnoted: Vec<Unnoted> = c.query("SELECT batch, through, why FROM audit_spool_breaks WHERE region = ? AND node = ? AND noted = 0 AND batch < ? ORDER BY batch", params![region, node, n], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let unnoted: Vec<Unnoted> = c.query("SELECT batch, through, why FROM audit_spool_breaks WHERE region = ? AND node = ? AND noted = 0 AND batch <= ? ORDER BY batch", params![region, node, n], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             let gaps: Vec<AuditEntry> = unnoted
                 .iter()
-                .filter_map(|(b, t, why)| Some(gap_entry(&roll_region::spool::Break { region: region.to_string(), node: node.to_string(), batch: *b as u64, through: *t as u64, why: why_of(why)? }, now)))
+                .filter_map(|(b, t, why)| Some(gap_entry(&roll_region::spool::Break { region: region.to_string(), node: node.to_string(), batch: *b as u64, through: *t as u64, why: roll_region::spool::Why::of(why)? }, now)))
                 .collect();
             for (project, entries) in &got.audit {
                 let told = if before.contains(project) { Vec::new() } else { gaps.clone() };
@@ -969,7 +998,7 @@ impl roll_region::spool::Sink for SpoolSink<'_> {
                 }
             }
             if !unnoted.is_empty() {
-                c.execute("UPDATE audit_spool_breaks SET noted = 1 WHERE region = ? AND node = ? AND noted = 0 AND batch < ?", params![region, node, n])?;
+                c.execute("UPDATE audit_spool_breaks SET noted = 1 WHERE region = ? AND node = ? AND noted = 0 AND batch <= ?", params![region, node, n])?;
             }
             // When keys were last read: the latest of the home's and the regions'.
             for (ids, by, at) in &got.reads {
@@ -982,7 +1011,7 @@ impl roll_region::spool::Sink for SpoolSink<'_> {
         res.map_err(|e| e.to_string())
     }
 
-    fn broken(&self, b: &roll_region::spool::Break) -> std::result::Result<(), String> {
+    fn broken(&self, b: &roll_region::spool::Break) -> std::result::Result<bool, String> {
         let s = self.0;
         let mac = s.keys().map_err(|e| e.to_string())?;
         let res = s.db.write_with(code_sql::Isolation::ReadCommitted, |c| {
@@ -992,7 +1021,7 @@ impl roll_region::spool::Sink for SpoolSink<'_> {
                 params![b.region, b.node, b.batch as i64, b.through as i64, b.why.as_str(), now],
             )? > 0;
             if !new {
-                return Ok(());
+                return Ok(false);
             }
             // In the chain of each project the node's batch before it touched.
             let projects: Vec<String> = c.query("SELECT projects FROM audit_spool_cursors WHERE region = ? AND node = ?", params![b.region, b.node], |r| r.get::<_, String>(0))?.pop().map(|p| from_json(&p)).unwrap_or_default();
@@ -1002,7 +1031,7 @@ impl roll_region::spool::Sink for SpoolSink<'_> {
                     Err(e) => return Err(e),
                 }
             }
-            Ok(())
+            Ok(true)
         });
         res.map_err(|e: Error| e.to_string())
     }

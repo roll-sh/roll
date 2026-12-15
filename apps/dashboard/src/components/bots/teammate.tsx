@@ -366,7 +366,7 @@ export function suggestions(b: Pick<BotRow, "can_lead" | "role">): string[] {
  * messenger's (older turns load as the reader scrolls up), and the composer under it. Empty, the
  * bot says hello there, in roll's words, with a few things to ask.
  */
-function Conversation({ bot: b, ctx, c, form, landing }: { bot: BotRow; ctx: OwnerContext | null; c: ReturnType<typeof useChat>; form: "dock" | "page"; landing?: string }) {
+export function Conversation({ bot: b, ctx, c, form, landing }: { bot: BotRow; ctx: OwnerContext | null; c: ReturnType<typeof useChat>; form: "dock" | "page"; landing?: string }) {
   const [fill, setFill] = useState<{ text: string; at: number } | null>(null);
   const box = useRef<HTMLDivElement>(null);
   const chat = c.chat;
@@ -376,6 +376,8 @@ function Conversation({ bot: b, ctx, c, form, landing }: { bot: BotRow; ctx: Own
   const landed = useLanding(box, landing, c);
   const off = b.estop || b.state !== "active" || !!ctx?.settings.estop;
   const going = c.going;
+  const label = c.question ? `Reply to ${b.display_name}` : `Message ${b.display_name}`;
+  const placeholder = off ? (b.estop || ctx?.settings.estop ? "Stopped" : "Paused") : (c.pause ?? (going && !c.question ? "Tell it something while it works" : label));
   const plan = chat && going ? planOf(chat) : [];
   const column = form === "page" ? "max-w-[760px] px-4 sm:px-6" : "max-w-[760px] px-4";
   const ctxChat: ChatContext | null = chat
@@ -389,6 +391,8 @@ function Conversation({ bot: b, ctx, c, form, landing }: { bot: BotRow; ctx: Own
         goalHref: goals.goal,
         issueHref: goals.issue,
         landed,
+        question: c.question,
+        onAnswered: c.answered,
         onChanged: () => void c.reload(),
       }
     : null;
@@ -424,11 +428,13 @@ function Conversation({ bot: b, ctx, c, form, landing }: { bot: BotRow; ctx: Own
       <div className={`mx-auto w-full shrink-0 pb-3 ${column} ${form === "page" ? "sm:pb-5" : ""}`}>
         <Composer
           running={going}
+          question={c.question?.id}
+          requests={chat?.requests}
           fill={fill}
-          label={`Message ${b.display_name}`}
+          label={label}
           draft={b.id}
-          placeholder={off ? (b.estop || ctx?.settings.estop ? "Stopped" : "Paused") : going ? "Tell it something while it works" : `Message ${b.display_name}`}
-          disabled={off}
+          placeholder={placeholder}
+          disabled={off || !chat || !!c.pause}
           onSend={(m) => c.send(m)}
           stopping={c.stopping}
           onStop={() => void c.stop().catch(() => null)}

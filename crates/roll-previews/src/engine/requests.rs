@@ -1996,10 +1996,13 @@ impl Engine {
     }
 
     /// The account (`usr_…`) a failed preview's mail reaches, from the names `by=me` matches
-    /// ([`Engine::authored_by`]): a pull request's author as its host checked it
-    /// (`verified_author`, a GitHub login one roll account linked); a roll change's own author
-    /// (its roll handle) only when it's trusted, as a fork's names whoever its pusher wrote; a
-    /// preview of no change, the person who made it (`created_by`).
+    /// ([`Engine::authored_by`]): a GitHub pull request's author as GitHub checked it
+    /// ([`ChangeInfo::github_login`], a GitHub login one roll account linked; another host's
+    /// login reaches nobody, as roll's accounts link no other host); a roll change's own author
+    /// (its roll handle, never a name a host showed) only when it's trusted, as a fork's names
+    /// whoever its pusher wrote; a preview of no change, the person who made it (`created_by`).
+    ///
+    /// [`ChangeInfo::github_login`]: crate::ports::ChangeInfo::github_login
     async fn failed_author(&self, r: &Row, visitors: &Arc<dyn crate::ports::Visitors>) -> anyhow::Result<Option<String>> {
         enum Who {
             Handle(String),
@@ -2007,9 +2010,10 @@ impl Engine {
         }
         let who = match r.change_id.as_deref() {
             Some(change) => match self.source.change(change).await? {
-                Some(c) => match c.verified_author {
-                    Some(login) => Some(Who::Github(login)),
-                    None => (c.trusted && c.author != "github").then(|| Who::Handle(c.author.trim_start_matches('@').to_string())),
+                Some(c) => match (c.github_login(), c.own_author()) {
+                    (Some(login), _) => Some(Who::Github(login.to_string())),
+                    (None, Some(author)) => (c.trusted && author != "github").then(|| Who::Handle(author.trim_start_matches('@').to_string())),
+                    (None, None) => None,
                 },
                 None => None,
             },
@@ -2158,20 +2162,24 @@ impl Engine {
         self.store.view(self.store.row(id)?)
     }
 
-    /// The `rows` whose change the person named `names` authored (roll code's `author`, or a pull
-    /// request's opener as its host checked), or that they made by hand without a change
-    /// (`created_by`): `GET /v1/previews?by=me`. Each change's author read for sure (an error
-    /// refuses); a deleted change is nobody's.
-    pub async fn authored_by(&self, rows: Vec<Row>, names: &[String]) -> Result<Vec<Row>> {
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    /// The `rows` whose change the person named `names` authored (roll code's `author` as the
+    /// change's own word, or a GitHub pull request's opener as GitHub checked it, against their
+    /// linked GitHub logins; another host's opener, by its login or the name it shows, is nobody
+    /// in roll), or that they made by hand without a change (`created_by`):
+    /// `GET /v1/previews?by=me`. Each change's author read for sure (an error refuses); a deleted
+    /// change is nobody's.
+    pub async fn authored_by(&self, rows: Vec<Row>, names: &crate::ports::Names) -> Result<Vec<Row>> {
+        let all = names.all();
+        let all: Vec<&str> = all.iter().map(String::as_str).collect();
+        let github: Vec<&str> = names.github.iter().map(String::as_str).collect();
         let mut out = Vec::new();
         for r in rows {
             let theirs = match r.change_id.as_deref() {
                 Some(change) => match self.source.change(change).await.map_err(|e| Error::Internal(format!("reading a change's author: {e}")))? {
-                    Some(c) => (c.author != "github" && named(&names, &c.author)) || c.verified_author.is_some_and(|a| named(&names, &a)),
+                    Some(c) => c.own_author().is_some_and(|a| a != "github" && named(&all, a)) || c.github_login().is_some_and(|a| named(&github, a)),
                     None => false,
                 },
-                None => r.created_by != crate::store::BASELINE_BY && r.created_by != crate::store::OPERATOR && named(&names, &r.created_by),
+                None => r.created_by != crate::store::BASELINE_BY && r.created_by != crate::store::OPERATOR && named(&all, &r.created_by),
             };
             if theirs {
                 out.push(r);
@@ -2265,6 +2273,18 @@ impl Engine {
     /// role and read-only, so its masks hold. Only a branch that's ready and masked with today's
     /// rules, as `connect` gives.
     pub async fn browse(&self, id: &str, resource: &str, table: Option<&str>) -> Result<crate::Browse> {
+        let (res, branch) = self.masked_branch(id, resource)?;
+        let b = self.brancher(res.kind).map_err(|e| Error::Conflict(format!("{e:#}")))?;
+        match b.browse(&res.parent, &branch, table).await {
+            Ok(Some(v)) => Ok(v),
+            Ok(None) => Err(Error::Conflict(format!("a {} branch can't be looked at here yet: connect to it (roll preview connect)", res.kind.as_str()))),
+            Err(e) => Err(Error::Conflict(format!("{e:#}"))),
+        }
+    }
+
+    /// One of the preview's data branches (`resource` is `kind:parent`) and its id in its
+    /// product, only once it's ready and masked with today's rules, as `connect` gives it.
+    fn masked_branch(&self, id: &str, resource: &str) -> Result<(crate::store::ResourceRow, String)> {
         let r = self.store.row(id)?;
         if r.desired == Desired::Deleted {
             return Err(Error::Conflict("the preview is being deleted".into()));
@@ -2275,12 +2295,35 @@ impl Engine {
         if res.state != ResourceState::Ready || self.store.mask_digest(id, res.kind, &res.parent)?.unwrap_or_default() != mask_digest(&s, &res) {
             return Err(Error::Conflict("it's being made or masked: look again in a moment".into()));
         }
-        let b = self.brancher(res.kind).map_err(|e| Error::Conflict(format!("{e:#}")))?;
-        match b.browse(&res.parent, &branch, table).await {
-            Ok(Some(v)) => Ok(v),
-            Ok(None) => Err(Error::Conflict(format!("a {} branch can't be looked at here yet: connect to it (roll preview connect)", res.kind.as_str()))),
-            Err(e) => Err(Error::Conflict(format!("{e:#}"))),
+        Ok((res, branch))
+    }
+
+    /// `POST …/{id}/data/{resource}/query`: SQL on a data branch from the sheet (Neon's SQL
+    /// editor per branch), signed in as the branch's own role, writes and all (it's the
+    /// preview's copy), within [`crate::QUERY_ROWS`], [`crate::QUERY_BYTES`] and
+    /// [`crate::QUERY_MS`]. Only a branch that's ready and masked, as [`Engine::browse`] reads. A
+    /// fork's preview takes none: its branch holds what the fork's code made (functions,
+    /// triggers), which a person's statements would run for it. Said in its activity by `who`,
+    /// never the SQL or what it answered.
+    pub async fn query_branch(&self, id: &str, resource: &str, sql: &str, who: &str) -> Result<crate::BranchQuery> {
+        if sql.trim().is_empty() || sql.len() > crate::QUERY_SQL_BYTES {
+            return Err(Error::BadRequest(format!("sql: 1 to {} bytes", crate::QUERY_SQL_BYTES)));
         }
+        if !self.store.row(id)?.trusted {
+            return Err(Error::Forbidden("a fork's preview takes no SQL".into()));
+        }
+        let (res, branch) = self.masked_branch(id, resource)?;
+        let b = self.brancher(res.kind).map_err(|e| Error::Conflict(format!("{e:#}")))?;
+        let out = match b.query(&res.parent, &branch, sql).await {
+            Ok(Some(v)) => v,
+            Ok(None) => return Err(Error::Conflict(format!("a {} branch takes no SQL here: connect to it (roll preview connect)", res.kind.as_str()))),
+            Err(e) => match e.downcast::<crate::ports::SqlRefused>() {
+                Ok(refused) => return Err(Error::BadRequest(refused.0)),
+                Err(e) => return Err(Error::Conflict(format!("{e:#}"))),
+            },
+        };
+        self.store.log(id, &format!("{who} ran SQL on its {} branch", res.kind.as_str()))?;
+        Ok(out)
     }
 
     /// Each data branch's connection, as the preview's services get it (Neon's connection

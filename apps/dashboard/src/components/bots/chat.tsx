@@ -1,18 +1,22 @@
-import { ArrowUp, CalendarClock, CircleAlert, Square } from "lucide-react";
+import { ArrowUp, CalendarClock, ChevronRight, CircleAlert, LoaderCircle, Square } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useDraft } from "@/lib/drafts";
 import { Markdown } from "@/components/code/markdown";
-import type { MarkState } from "@roll/brand";
+import { CopyButton, useCopy } from "@/components/ui";
+import { useReducedMotion, type MarkState } from "@roll/brand";
 import { useMarkActions, useMarkBusy } from "@/components/mark-state";
 import type { Avatar, BotRequest, Chat, LiveStep, PlanItem, Turn } from "@/lib/bots-api";
-import { activeTurn, carriesOn, carryOnLine, duration, hitLimit, stepsOf } from "@/lib/bot-state";
+import { activeTurn, carriesOn, carryOnLine, hitLimit, stepLine, stepsOf, turnGoing, workedLine } from "@/lib/bot-state";
+import { foldSteps, type LogEntry } from "@/lib/bot-worklog";
+import { Collapse } from "@/components/agents/animated-height";
 import { activityOf } from "@/lib/bot-activity";
 import { manageOutcome, turnStart } from "@/lib/bot-together";
 import { BotAvatar } from "./bot-avatar";
 import { AgentsRan, AgentsStrip, AnswersBack, Exchanges, FromBot, ProgressCard, Receipts } from "./chat-together";
 import { useFollowEnd } from "./follow";
-import { DenialNote, RequestChoices, RequestWords, RequestWordsBox, useAnswer } from "./request-answer";
+import { answerText, confirmedAnswer, DenialNote, RequestChoices, RequestWords, RequestWordsBox, useAnswer } from "./request-answer";
 import { Busy, PlanList, StepRow, TurnWhy } from "./session-parts";
+import { Clock } from "./clock";
 
 /**
  * The viewer's one conversation with a bot (docs/code/bots.md §10.2), as a messenger shows it: what
@@ -23,8 +27,6 @@ import { Busy, PlanList, StepRow, TurnWhy } from "./session-parts";
  * The mark thinks while it works and plays success when the answer is in (AGENTS.md).
  */
 
-const GOING: ReadonlySet<Turn["state"]> = new Set(["queued", "dispatching", "running", "waiting", "stopping"]);
-
 export type ChatLine =
   | { kind: "day"; key: string; at: number }
   | { kind: "fresh"; key: string; at: number }
@@ -33,9 +35,10 @@ export type ChatLine =
 
 /**
  * The transcript's lines from a chat: its turns in order, a day line where the day changes, a
- * "started fresh" line after the turn each marker follows, and its open requests at the end.
+ * "started fresh" line after the turn each marker follows, and open cards at the end. The
+ * question the composer answers is already part of the bot's message.
  */
-export function chatLines(c: Pick<Chat, "turns" | "requests" | "fresh">): ChatLine[] {
+export function chatLines(c: Pick<Chat, "turns" | "requests" | "fresh">, question?: BotRequest | null): ChatLine[] {
   const out: ChatLine[] = [];
   const marks = [...c.fresh].sort((a, b) => a.after - b.after);
   let m = 0;
@@ -56,7 +59,7 @@ export function chatLines(c: Pick<Chat, "turns" | "requests" | "fresh">): ChatLi
     out.push({ kind: "turn", key: t.id, turn: t });
   }
   for (; m < marks.length; m++) out.push({ kind: "fresh", key: `fresh:${marks[m].after}`, at: marks[m].at });
-  for (const r of c.requests) if (r.state === "open") out.push({ kind: "ask", key: r.id, request: r });
+  for (const r of c.requests) if (r.state === "open" && r.id !== question?.id) out.push({ kind: "ask", key: r.id, request: r });
   return out;
 }
 
@@ -74,10 +77,12 @@ export interface ChatContext {
   issueHref?: (n: number, goal: number | null) => string | null;
   /** The turn a link landed on: it shows a faint wash as it scrolls into view. */
   landed?: string | null;
+  question?: BotRequest | null;
+  onAnswered?: (saved: BotRequest) => void;
   onChanged?: () => void;
 }
 
-const LINES: { [K in ChatLine["kind"]]: (p: { line: Extract<ChatLine, { kind: K }>; ctx: ChatContext; last: boolean }) => ReactNode } = {
+const LINES: { [K in ChatLine["kind"]]: (p: { line: Extract<ChatLine, { kind: K }>; ctx: ChatContext }) => ReactNode } = {
   day: ({ line }) => <Quiet>{dayWord(line.at)}</Quiet>,
   fresh: ({ line }) => (
     <div role="separator" aria-label="Started fresh" className="flex items-center gap-3 py-1 text-[11.5px] text-subtle">
@@ -86,14 +91,14 @@ const LINES: { [K in ChatLine["kind"]]: (p: { line: Extract<ChatLine, { kind: K 
       <span className="h-px flex-1 bg-line" />
     </div>
   ),
-  turn: ({ line, ctx, last }) => <TurnLines turn={line.turn} ctx={ctx} asked={last && ctx.chat.requests.some((r) => r.state === "open")} />,
-  ask: ({ line, ctx }) => <ChatAsk request={line.request} owner={ctx.owner} handle={ctx.handle} onChanged={ctx.onChanged} />,
+  turn: ({ line, ctx }) => <TurnLines turn={line.turn} ctx={ctx} />,
+  ask: ({ line, ctx }) => <ChatAsk request={line.request} ctx={ctx} />,
 };
 
 export function ChatTranscript({ ctx, fresh, empty, start }: { ctx: ChatContext; fresh: Chat["fresh"]; empty: ReactNode; start: ReactNode }) {
   const s = ctx.chat;
   const t = activeTurn(s.turns);
-  const going = !!t && GOING.has(t.state);
+  const going = !!t && turnGoing(t);
   useMarkBusy(going);
   useSuccessWhenDone(going);
   const end = useRef<HTMLDivElement>(null);
@@ -108,18 +113,17 @@ export function ChatTranscript({ ctx, fresh, empty, start }: { ctx: ChatContext;
         <div ref={end} />
       </>
     );
-  const lines = chatLines({ turns: s.turns, requests: s.requests, fresh });
-  const lastTurn = lines.findLast((l) => l.kind === "turn");
+  const lines = chatLines({ turns: s.turns, requests: s.requests, fresh }, ctx.question);
   return (
     <>
       {start}
       <ol className="space-y-6">
         {lines.map((l) => {
-          const Line = LINES[l.kind] as (p: { line: ChatLine; ctx: ChatContext; last: boolean }) => ReactNode;
+          const Line = LINES[l.kind] as (p: { line: ChatLine; ctx: ChatContext }) => ReactNode;
           const turn = l.kind === "turn" ? l.turn.id : undefined;
           return (
             <li key={l.key} data-turn={turn} className={turn && turn === ctx.landed ? "bot-landed -mx-2 rounded-xl px-2 py-1" : undefined}>
-              <Line line={l} ctx={ctx} last={l === lastTurn} />
+              <Line line={l} ctx={ctx} />
             </li>
           );
         })}
@@ -161,9 +165,12 @@ function Mine({ children }: { children: ReactNode }) {
  * answers coming back), what was said while it ran, and the bot's side. roll's line about a
  * manager's goal is the whole turn.
  */
-function TurnLines({ turn: t, ctx, asked }: { turn: Turn; ctx: ChatContext; asked: boolean }) {
+function TurnLines({ turn: t, ctx }: { turn: Turn; ctx: ChatContext }) {
   const first = t.message.split("\n").find((l) => l.trim())?.trim() ?? "";
   const start = carriesOn(t) ? ({ kind: "carry_on" } as const) : turnStart(t);
+  const requests = ctx.chat.requests.filter((r) => r.turn === t.id);
+  const replies = requests.filter((r) => r.kind === "question" && r.state === "answered" && r.answer);
+  const asked = requests.some((r) => r.state === "open");
   if (start.kind === "progress") return <ProgressCard message={t.reply?.trim() || t.message} at={t.ended_at ?? t.created_at} goalHref={ctx.goalHref ?? (() => null)} issueHref={ctx.issueHref ?? (() => null)} />;
   return (
     <div className="space-y-3">
@@ -186,84 +193,111 @@ function TurnLines({ turn: t, ctx, asked }: { turn: Turn; ctx: ChatContext; aske
       {t.steers.map((m, i) => (
         <Mine key={i}>{m.text}</Mine>
       ))}
-      <BotTurn turn={t} ctx={ctx} steps={stepsOf(ctx.chat, t.id)} plan={ctx.plan.turn === t.id ? ctx.plan.items : []} asked={asked} />
+      {replies
+        .filter((r) => r.thread_request)
+        .map((r) => (
+          <div key={r.id} className="space-y-3">
+            <div className="flex items-start gap-3 text-[13.5px] leading-relaxed">
+              <span className="mt-0.5 shrink-0">
+                <BotAvatar owner={ctx.owner} handle={ctx.handle} avatar={ctx.avatar} size={24} />
+              </span>
+              <Markdown source={r.body || r.title} className="min-w-0 text-fg/90" />
+            </div>
+            <Mine>{answerText(r)}</Mine>
+          </div>
+        ))}
+      <BotTurn turn={t} ctx={ctx} steps={stepsOf(ctx.chat, t.id)} plan={ctx.plan.turn === t.id ? ctx.plan.items : []} asked={asked} answered={replies.length > 0} />
+      {/* A report's answer normally appears as the next turn. Keep it here until that turn arrives. */}
+      {replies
+        .filter((r) => r.answer?.turn !== undefined && !ctx.chat.turns.some((turn) => turn.id === r.answer?.turn))
+        .map((r) => (
+          <div key={r.id} className="space-y-1">
+            <Mine>{answerText(r)}</Mine>
+            {r.answer?.turn === null ? <Unsent request={r} handle={ctx.handle} /> : <Quiet>Queued</Quiet>}
+          </div>
+        ))}
       {/* A yes or a no to its change to bots: no turn follows, so the line is the record. */}
-      {ctx.chat.requests.map((r) => (r.turn === t.id ? manageOutcome(r) : null)).map((line, i) => line && <Quiet key={i}>{line}</Quiet>)}
+      {requests.map(manageOutcome).map((line, i) => line && <Quiet key={i}>{line}</Quiet>)}
     </div>
   );
 }
 
-/** A request of the chat, answered in the chat with the same card as everywhere else. */
-function ChatAsk({ request: r, owner, handle, onChanged }: { request: BotRequest; owner: string; handle: string; onChanged?: () => void }) {
-  const x = useAnswer(r, owner, () => onChanged?.());
+function Unsent({ request, handle }: { request: BotRequest; handle: string }) {
+  const { copied, copy } = useCopy();
+  return (
+    <div className="flex items-center justify-end gap-1 text-[12px] text-muted">
+      This reply didn’t reach @{handle}.
+      <CopyButton id={request.id} label="Copy reply" text={answerText(request)} copied={copied} onCopy={copy} />
+    </div>
+  );
+}
+
+/** A current question takes words from the message box. Other cards have their own input. */
+function ChatAsk({ request: r, ctx, reply }: { request: BotRequest; ctx: ChatContext; reply?: string | null }) {
+  const { owner, handle, onChanged, onAnswered } = ctx;
+  const x = useAnswer(r, owner, (_, saved) => (onAnswered ? onAnswered(saved) : onChanged?.()), onChanged);
+  if (ctx.question?.id === r.id) {
+    // A report already says the question. Only show words and choices still missing.
+    const body = r.body.trim() || r.title;
+    if (body === reply?.trim() && !r.options.length) return null;
+    return (
+      <div role="group" aria-label={`@${handle} asks`} className="space-y-2 text-[13.5px] leading-relaxed">
+        {body !== reply?.trim() && <Markdown source={body} className="text-fg/90" />}
+        {r.options.length > 0 && <RequestChoices answering={x} size="inline" />}
+        {x.error && <p role="alert" className="text-[12px] text-danger">{x.error}</p>}
+      </div>
+    );
+  }
   return (
     <div role="group" aria-label={`@${handle} asks`} className="bot-arrive ml-9 rounded-xl border border-accent/30 bg-accent/[0.04] px-3.5 py-3">
       <RequestWords request={r} handle={handle} owner={owner} size="inline" />
-      <div className="mt-3">
-        <RequestChoices answering={x} size="inline" />
-        <DenialNote request={r} />
-      </div>
+      {r.options.length > 0 && (
+        <div className="mt-3">
+          <RequestChoices answering={x} size="inline" />
+          <DenialNote request={r} />
+        </div>
+      )}
       <RequestWordsBox answering={x} handle={handle} className="mt-2.5" />
     </div>
   );
 }
 
-function BotTurn({ turn: t, ctx, steps, plan, asked }: { turn: Turn; ctx: ChatContext; steps: LiveStep[]; plan: PlanItem[]; asked: boolean }) {
+function BotTurn({ turn: t, ctx, steps, plan, asked, answered }: { turn: Turn; ctx: ChatContext; steps: LiveStep[]; plan: PlanItem[]; asked: boolean; answered: boolean }) {
   const { owner, handle, avatar } = ctx;
-  const going = GOING.has(t.state);
+  const going = turnGoing(t);
   // The agents it started: live while it runs, what the turn kept after.
   const agents = going && ctx.plan.turn === t.id ? (ctx.chat.live?.agents ?? []) : [];
   const ran = going ? [] : (t.agents ?? []).map((a) => a.thread);
   const watching = agents.some((a) => a.state === "running");
   // A stop's report is its line below; it isn't said twice.
   const reply = t.state === "stopped" && t.reply?.trim() === t.reason_text?.trim() ? null : (t.reply ?? null);
-  const streaming = t.state === "running" && !!reply;
-  const shown = going ? steps.slice(-3) : [];
+  // The caret blinks only while words are arriving, and never once the turn is over.
+  const arriving = useArriving(going ? reply : null);
+  const step = going ? (steps.findLast((s) => s.status === "running") ?? null) : null;
   return (
     <div className="flex gap-3">
       <span className="mt-0.5 shrink-0">
-        <BotAvatar owner={owner} handle={handle} avatar={avatar} size={24} state={t.state === "waiting" ? "needs_you" : going ? (steps.at(-1)?.status === "running" ? "working" : "thinking") : undefined} activity={going ? (activityOf(steps.at(-1)) ?? (watching ? "running" : t.state === "running" && t.reply ? "writing" : null)) : null} />
+        <BotAvatar owner={owner} handle={handle} avatar={avatar} size={24} state={t.state === "waiting" && going ? "needs_you" : going ? (step ? "working" : "thinking") : undefined} activity={going ? (activityOf(step) ?? (watching ? "running" : arriving ? "writing" : null)) : null} />
       </span>
       <div className="min-w-0 flex-1 space-y-2">
-        {going && !reply && t.state !== "waiting" && (
-          <p className="text-[13px]">
-            <Busy on>{t.state === "queued" ? "Queued…" : t.state === "stopping" ? "Stopping…" : steps.length ? "Working…" : "Thinking…"}</Busy>
-          </p>
-        )}
+        {!going && <WorkedFor turn={t} steps={steps} ran={ran} />}
         {going && plan.length > 0 && (
           <div className="rounded-xl border border-line bg-fg/[0.02] px-3 py-2.5">
             <PlanList plan={plan} moving={t.state === "running"} />
           </div>
         )}
         <AgentsStrip agents={agents} />
-        {shown.length > 0 && (
-          <ul className="border-l border-line pl-3">
-            {shown.map((st) => (
-              <StepRow key={st.id} step={st} />
-            ))}
-          </ul>
-        )}
-        {!going && (steps.length > 0 || ran.length > 0) && t.started_at && (
-          <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-subtle">
-            {steps.length > 0 && (
-              <span>
-                {steps.length} {steps.length === 1 ? "step" : "steps"} · {duration((t.ended_at ?? t.started_at) - t.started_at)}
-              </span>
-            )}
-            <AgentsRan threads={ran} />
-          </p>
-        )}
         <Exchanges list={t.exchanges ?? []} />
-        {reply &&
-          (streaming ? (
-            <p className="caret text-[13.5px] leading-relaxed whitespace-pre-wrap text-fg/90">{reply}</p>
-          ) : (
-            <div className="bot-settle text-[13.5px] leading-relaxed">
-              <Markdown source={reply} className="text-fg/90" />
-            </div>
-          ))}
+        {reply && (
+          <div className={`text-[13.5px] leading-relaxed ${going ? "" : "bot-settle"}`}>
+            <Markdown source={reply} className="text-fg/90" />
+            {arriving && <span className="caret inline-block" aria-hidden />}
+          </div>
+        )}
+        {ctx.question?.turn === t.id && <ChatAsk key={ctx.question.id} request={ctx.question} ctx={ctx} reply={reply} />}
+        {going && t.state !== "waiting" && !asked && <LiveLine turn={t} step={step} writing={arriving} />}
         <Receipts owner={owner} handle={handle} actions={t.actions ?? []} onChanged={ctx.onChanged} />
-        {t.state === "waiting" && !asked && <p className="text-[13px] text-muted">Waiting for an answer</p>}
+        {t.state === "waiting" && going && !asked && <p className="text-[13px] text-muted">{answered ? "Resuming…" : "Waiting for an answer"}</p>}
         {t.state === "failed" &&
           (hitLimit(t) ? (
             <p className="text-[13px] leading-relaxed text-muted">{t.reason_text ? <TurnWhy turn={t} owner={owner} handle={handle} /> : "It failed."}</p>
@@ -292,6 +326,89 @@ function BotTurn({ turn: t, ctx, steps, plan, asked }: { turn: Turn; ctx: ChatCo
     </div>
   );
 }
+
+/**
+ * While a turn runs, T3's one live line: what it's doing now, calm and shimmering (its step,
+ * else thinking or writing), and how long it has worked, counting.
+ */
+function LiveLine({ turn: t, step, writing }: { turn: Turn; step: LiveStep | null; writing: boolean }) {
+  const reduced = useReducedMotion();
+  const line = step ? stepLine(step) : null;
+  const words = t.state === "queued" ? "Queued" : t.state === "stopping" ? "Stopping" : line ? null : writing ? "Writing" : "Thinking";
+  const since = t.started_at ?? t.created_at;
+  return (
+    <p className="bot-arrive flex h-6 min-w-0 items-center gap-2 text-[13px] text-muted" aria-live="polite">
+      <span className={`size-1.5 shrink-0 rounded-full bg-accent ${reduced ? "" : "pulse-dot"}`} aria-hidden />
+      <span key={words ?? `${line?.verb} ${line?.arg}`} className={`fade-in min-w-0 truncate ${reduced ? "" : "shimmer"}`}>
+        {words ?? (
+          <>
+            {line!.verb}
+            {line!.arg && <span className={line!.code ? "font-mono text-[12px]" : ""}> {line!.arg}</span>}
+          </>
+        )}
+      </span>
+      <Clock from={since} running now={since} className="shrink-0 !text-[11.5px] text-subtle" />
+    </p>
+  );
+}
+
+/**
+ * A finished turn's work folded into one line above its answer, as T3 folds a run ("Worked for
+ * 12s"): it opens to the steps, its height animating (`Collapse`; still under reduced motion).
+ */
+function WorkedFor({ turn: t, steps, ran }: { turn: Turn; steps: LiveStep[]; ran: string[] }) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  if (!t.started_at || (steps.length === 0 && ran.length === 0)) return null;
+  const entries = foldSteps(steps);
+  return (
+    <div>
+      <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12.5px] text-subtle">
+        {steps.length > 0 ? (
+          <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} aria-controls={id} className="-ml-1 flex items-center gap-1 rounded-md px-1 transition-colors duration-150 hover:text-fg">
+            {workedLine(t)}
+            <ChevronRight aria-hidden className={`size-3.5 transition-transform duration-200 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} strokeWidth={1.5} />
+          </button>
+        ) : (
+          <span>{workedLine(t)}</span>
+        )}
+        <AgentsRan threads={ran} />
+      </p>
+      <Collapse open={open}>
+        <ul id={id} className="mt-1.5 border-l border-line pl-3">
+          {entries.map((e) => (e.kind === "step" ? <StepRow key={e.step.id} step={e.step} /> : <StepGroup key={e.id} entry={e} />))}
+        </ul>
+      </Collapse>
+    </div>
+  );
+}
+
+/** Steps of one kind in a row as one sentence ("Read 4 files"), each file under it. */
+function StepGroup({ entry }: { entry: Extract<LogEntry, { kind: "group" }> }) {
+  return (
+    <li className="py-[5px] text-[13px]">
+      <span className={entry.failed ? "text-danger" : "text-fg/80"}>{entry.text}</span>
+      <span className="ml-1.5 truncate text-muted">{entry.steps.map((s) => s.arg).join(", ")}</span>
+    </li>
+  );
+}
+
+/** Whether `text` grew in the last moment: words are arriving. */
+function useArriving(text: string | null): boolean {
+  const [arriving, setArriving] = useState(false);
+  const last = useRef(text);
+  useEffect(() => {
+    const grew = !!text && text !== last.current && text.length >= (last.current?.length ?? 0);
+    last.current = text;
+    if (!text) return setArriving(false);
+    if (!grew) return;
+    setArriving(true);
+    const t = window.setTimeout(() => setArriving(false), ARRIVING_MS);
+    return () => window.clearTimeout(t);
+  }, [text]);
+  return arriving && !!text;
+}
+const ARRIVING_MS = 1500;
 
 /**
  * Loads the page before the first turn shown when the reader scrolls up near it, keeping what they
@@ -349,6 +466,11 @@ export function useSuccessWhenDone(going: boolean) {
   }, [going, play]);
 }
 
+type MessageDraft = {
+  text: string;
+  sending?: { text: string; question?: string; steer: boolean; result: Promise<string | null> };
+};
+
 /**
  * The composer (docs/code/bots.md §10.2.5): one pill at the foot of the conversation, live while the
  * bot runs. Enter sends; while it works on your turn the message steers it (it reads it at its next
@@ -357,6 +479,8 @@ export function useSuccessWhenDone(going: boolean) {
  */
 export function Composer({
   running,
+  question,
+  requests,
   onSend,
   onStop,
   stopping = false,
@@ -368,6 +492,8 @@ export function Composer({
   draft,
 }: {
   running: boolean;
+  question?: string;
+  requests?: readonly BotRequest[];
   onSend: (text: string) => Promise<void> | void;
   onStop?: () => void;
   stopping?: boolean;
@@ -381,14 +507,13 @@ export function Composer({
   draft?: string;
 }) {
   const own = useId();
-  const [text, setText] = useDraft(`bot-message:${draft ?? own}`, () => "");
-  const [sending, setSending] = useState(false);
+  const [{ text, sending }, setDraft] = useDraft<MessageDraft>(`bot-message:${draft ?? own}`, () => ({ text: "" }));
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const area = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
     if (!fill) return;
-    setText(fill.text);
+    setDraft((d) => ({ ...d, text: fill.text }));
     const a = area.current;
     if (!a) return;
     a.focus({ preventScroll: true });
@@ -400,25 +525,42 @@ export function Composer({
     a.style.height = "auto";
     a.style.height = `${Math.min(a.scrollHeight, 200)}px`;
   }, [text]);
-  const go = async () => {
+  // Keep the pending reply with the draft. If the panel closes or expands before the bot
+  // confirms it, the composer that reopens can still clear just the text that was sent.
+  const confirmed = !!(sending?.question && confirmedAnswer(requests, sending.question, sending.text.trim()));
+  useEffect(() => {
+    if (!sending) return;
+    let open = true;
+    // The live conversation can confirm delivery before the HTTP response arrives.
+    const result = confirmed ? Promise.resolve(null) : sending.result;
+    void result.then((error) => {
+      if (!open) return;
+      setDraft((d) => ({ text: error === null && d.text === sending.text ? "" : d.text }));
+      setError(error);
+      setNote(error === null && sending.steer ? "Sent. It reads it after this step." : null);
+    });
+    return () => {
+      open = false;
+    };
+  }, [sending, confirmed, setDraft]);
+  const go = () => {
     const message = text.trim();
     if (!message || sending || disabled) return;
-    setSending(true);
     setError(null);
-    try {
-      await onSend(message);
-      setText("");
-      setNote(running ? "Sent. It reads it after this step." : null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setSending(false);
-    }
+    const send = async () => {
+      try {
+        await onSend(message);
+        return null;
+      } catch (e) {
+        return e instanceof Error ? e.message : String(e);
+      }
+    };
+    setDraft({ text, sending: { text, question, steer: running && !question, result: send() } });
   };
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
     e.preventDefault();
-    void go();
+    go();
   };
   const said = error ?? note;
   return (
@@ -426,7 +568,7 @@ export function Composer({
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          void go();
+          go();
         }}
         className="flex items-end gap-2 rounded-[22px] border border-line-2 bg-panel py-1.5 pr-1.5 pl-4 inset-shadow-highlight transition-colors duration-150 focus-within:border-line-3"
       >
@@ -437,7 +579,7 @@ export function Composer({
           autoFocus={autoFocus}
           disabled={disabled}
           onChange={(e) => {
-            setText(e.target.value);
+            setDraft({ text: e.target.value, sending });
             setNote(null);
           }}
           onKeyDown={onKeyDown}
@@ -456,8 +598,8 @@ export function Composer({
             {stopping ? <Busy on>Stopping…</Busy> : "Stop"}
           </button>
         )}
-        <button type="submit" disabled={!text.trim() || sending || disabled} aria-label="Send" className="grid size-8 shrink-0 place-items-center rounded-full bg-fg text-bg transition-opacity duration-150 disabled:opacity-25 outline-none focus-visible:ring-2 focus-visible:ring-accent/60 max-sm:size-9">
-          <ArrowUp className="size-4" />
+        <button type="submit" disabled={!text.trim() || !!sending || disabled} aria-label="Send" aria-busy={!!sending} className="grid size-8 shrink-0 place-items-center rounded-full bg-fg text-bg transition-opacity duration-150 disabled:opacity-25 aria-busy:opacity-80 outline-none focus-visible:ring-2 focus-visible:ring-accent/60 max-sm:size-9">
+          {sending ? <LoaderCircle aria-hidden className="size-4 animate-[spin_1.6s_linear_infinite] motion-reduce:animate-none" /> : <ArrowUp aria-hidden className="size-4" />}
         </button>
       </form>
       {said && (

@@ -1349,6 +1349,15 @@ impl Db {
         Ok(c)
     }
 
+    /// A change's revisions, newest first: `limit` of them, below `before` when given.
+    pub fn change_revisions(&self, id: &str, before: Option<i64>, limit: i64) -> Result<Vec<ChangeRevision>> {
+        Ok(self.sql.query(
+            "SELECT revision, base, head, created_at FROM change_revisions WHERE change_id = ? AND revision < ? ORDER BY revision DESC LIMIT ?",
+            params![id, before.unwrap_or(i64::MAX), limit],
+            |r| Ok(ChangeRevision { revision: r.get(0)?, base: r.get(1)?, head: r.get(2)?, created_at: r.get(3)?, summary: String::new(), outside: false }),
+        )?)
+    }
+
     pub fn changes_for_work(&self, work_id: &str) -> Result<Vec<String>> {
         Ok(self.sql.query("SELECT id FROM changes WHERE work_item = ? ORDER BY number", [work_id], |r| r.get(0))?)
     }

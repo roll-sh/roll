@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api, resetApi } from "@/test/api";
 import { change } from "@/test/fixtures";
 import { macClick } from "@/test/mac-click";
-import { RequestReview } from "./review";
+import { RequestReview } from "./request-review";
 
 vi.mock("@/lib/code-api", async (orig) => ({ ...(await orig<typeof import("@/lib/code-api")>()), ...(await import("@/test/api")).apiModule }));
 

@@ -224,12 +224,12 @@ impl Engine {
     async fn sign_in_runs(&self, r: &Row, main: &Row, tag: Option<&str>, names: &[&str]) -> (Option<Sessions>, Option<crate::ReplaySignIn>) {
         let no = |why: String| (None, Some(crate::ReplaySignIn { signed_in: false, why: Some(why) }));
         let (rule, steps) = match self.store.settings(&r.project_id) {
-            Ok(s) => (s.replay_login, s.github.login.is_some()),
+            Ok(s) => (s.replay_login, s.checks.login.is_some()),
             Err(e) => return no(format!("the project's rules couldn't be read: {e}")),
         };
         let Some(rule) = rule else {
             // Browser steps need a browser on each run: a replay takes a request.
-            return if steps { no("the project signs in with browser steps (github.login); a replay signs in with a request: replay_login".into()) } else { (None, None) };
+            return if steps { no("the project signs in with browser steps (checks.login); a replay signs in with a request: replay_login".into()) } else { (None, None) };
         };
         let Some(tag) = tag else {
             return no("it didn't run on copies of both previews' data, and a sign-in is only sent to a run on a copy".into());

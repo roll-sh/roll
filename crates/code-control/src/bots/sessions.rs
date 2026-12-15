@@ -246,10 +246,12 @@ pub(crate) async fn create(State(code): S, caller: Caller, Path((owner, handle))
 /// Inside a write: a steer for `by`'s turn under way in `session`, when there is one (sent on its
 /// next step): the turn's id. Only a turn whose run has started: one still dispatching can yet be
 /// held or refused, and a steer on it would be lost with it, so the message is a turn of its own.
-fn steer_on(c: &code_sql::Conn<'_>, bot: &BotRow, session: &str, by: &str, message: &str, key: &str) -> code_sql::Result<Option<String>> {
+/// Nor one whose report is in: it's over (§7.6), so a steer would be read by no one, and the
+/// person's message is the next turn, which waits for that run to wind down.
+fn steer_on(c: &code_sql::Conn<'_>, bot: &BotRow, session: &str, by: &str, message: &str, key: &str) -> Result<Option<String>> {
     let steering: Option<(String, Option<String>)> = c
         .query_row(
-            "SELECT id, steers FROM bot_turns WHERE session_id = ? AND asked_by = ? AND state IN ('running', 'waiting') ORDER BY seq DESC LIMIT 1",
+            "SELECT id, steers FROM bot_turns WHERE session_id = ? AND asked_by = ? AND state IN ('running', 'waiting') AND report IS NULL ORDER BY seq DESC LIMIT 1",
             params![session, by],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -258,6 +260,16 @@ fn steer_on(c: &code_sql::Conn<'_>, bot: &BotRow, session: &str, by: &str, messa
     let t = now();
     let mut list: Vec<Value> = steers.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
     if !list.iter().any(|s| s["key"] == key) {
+        // A question can arrive while a person is typing. A steer cannot answer it. Keep the
+        // draft on the client so they can see the question before answering it by id.
+        let asking = c.query_row(
+            "SELECT 1 FROM bot_requests WHERE session_id = ? AND turn_id = ? AND kind = 'question' AND state = 'open' LIMIT 1",
+            params![session, turn],
+            |_| Ok(()),
+        ).optional()?.is_some();
+        if asking {
+            return Err(Error::Coded(409, "answer_required", format!("@{} just asked a question. Check it before sending your reply.", bot.handle)));
+        }
         list.push(json!({ "text": message, "by": by, "at": t, "key": key }));
         c.execute("UPDATE bot_turns SET steers = ? WHERE id = ?", params![Value::Array(list).to_string(), turn])?;
     }
@@ -357,7 +369,7 @@ pub(crate) fn chat_of(db: &code_sql::Db, bot_id: &str, person: &str) -> code_sql
 /// [`ChatAsk`], in one write; the owner's engine is woken after it.
 pub(crate) fn chat_send(code: &Code, a: &ChatAsk<'_>) -> Result<Sent> {
     let repo = chat_repo(code, a.bot, a.principal)?;
-    let (made, queued) = (new_id("bss"), new_id("btn"));
+    let made = new_id("bss");
     let (sent, kept, mut promised) = code.db.sql().write(|c| -> Result<(Sent, Vec<Kept>, Promises)> {
         if let Some((turn, session)) = c.query_row("SELECT id, session_id FROM bot_turns WHERE key = ?", [a.key], |r| Ok((r.get(0)?, r.get(1)?))).optional()? {
             return Ok((Sent { session, turn, new: false }, vec![], Promises::default()));
@@ -375,34 +387,45 @@ pub(crate) fn chat_send(code: &Code, a: &ChatAsk<'_>) -> Result<Sent> {
                 (made.clone(), true)
             }
         };
-        // Writing to the bot is reading what it said.
-        if a.asked_by == Some(a.person) {
-            c.execute(MARK_READ, params![t, session])?;
-        }
         if let Some(by) = a.asked_by
             && let Some(turn) = steer_on(c, a.bot, &session, by, a.message, a.key)?
         {
+            if by == a.person {
+                c.execute(MARK_READ, params![t, session])?;
+            }
             return Ok((Sent { session, turn, new: false }, vec![], Promises::default()));
         }
-        let seq: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM bot_turns WHERE session_id = ?", [session.as_str()], |r| r.get(0))?;
-        c.execute(
-            "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
-            params![queued, session, seq, a.key, a.origin, a.asked_by, a.principal, a.attended as i64, a.message, a.model, t],
-        )?;
-        c.wake("roll_automations");
-        c.execute(
-            "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'chat', ?, ?) ON CONFLICT (key) DO NOTHING",
-            params![a.bot.owner_id, a.bot.id, a.key, json!({ "session": session, "turn": queued }).to_string(), t],
-        )?;
-        c.execute("UPDATE bot_sessions SET updated_at = ? WHERE id = ?", params![t, session])?;
         let mut promised = Promises::default();
-        let kept = super::events::turn(c, &mut promised, &session, if new_chat { "session.opened" } else { "turn.queued" }, Some(&queued))?.into_iter().collect();
-        Ok((Sent { session, turn: queued.clone(), new: true }, kept, promised))
+        let (turn, event) = queue_chat_turn(c, &mut promised, &session, new_chat, a)?;
+        Ok((Sent { session, turn, new: true }, event.into_iter().collect(), promised))
     })?;
     emit_comments(code, &mut promised, kept);
     code.wake_automations(&a.bot.owner_id);
     code.push_bot_session(&sent.session);
     Ok(sent)
+}
+
+/// Append a new turn and its wake-up to this chat in the caller's write. A reply to a question
+/// takes this path too, even if another turn is running. The repo is chosen at dispatch.
+pub(crate) fn queue_chat_turn(c: &code_sql::Conn<'_>, promised: &mut Promises, session: &str, new_chat: bool, a: &ChatAsk<'_>) -> code_sql::Result<(String, Option<Kept>)> {
+    let turn = new_id("btn");
+    let t = now();
+    if a.asked_by == Some(a.person) {
+        c.execute(MARK_READ, params![t, session])?;
+    }
+    let seq: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM bot_turns WHERE session_id = ?", [session], |r| r.get(0))?;
+    c.execute(
+        "INSERT INTO bot_turns (id, session_id, seq, key, origin, asked_by, principal, attended, message, model, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
+        params![turn, session, seq, a.key, a.origin, a.asked_by, a.principal, a.attended as i64, a.message, a.model, t],
+    )?;
+    c.wake("roll_automations");
+    c.execute(
+        "INSERT INTO bot_inbox (owner_id, bot_id, key, kind, payload, created_at) VALUES (?, ?, ?, 'chat', ?, ?) ON CONFLICT (key) DO NOTHING",
+        params![a.bot.owner_id, a.bot.id, a.key, json!({ "session": session, "turn": turn }).to_string(), t],
+    )?;
+    c.execute("UPDATE bot_sessions SET updated_at = ? WHERE id = ?", params![t, session])?;
+    let event = super::events::turn(c, promised, session, if new_chat { "session.opened" } else { "turn.queued" }, Some(&turn))?;
+    Ok((turn, event))
 }
 
 /// A chat read up to now (`?1` the time, `?2` the chat): the time, and the newest turn that had
@@ -575,7 +598,7 @@ fn report_of(b: &Value) -> Result<Value> {
 }
 
 /// `POST …/sessions/{id}/report` (`Report` → 204): the bot's terminal call, with its turn's own
-/// token only. The turn ends when its run does (`bot.report`).
+/// token only. It wakes `bot.report`, which ends the turn at it (§7.6).
 pub(crate) async fn report(State(code): S, caller: Caller, Path((owner, handle, id)): Path<(String, String, String)>, Body(b): Body) -> Result<StatusCode> {
     let Some(me) = caller.bot() else { return Err(Error::Forbidden("Only a bot's turn reports, with its own token.".into())) };
     let o = code.owner_or_404(&owner)?;

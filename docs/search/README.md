@@ -2054,14 +2054,14 @@ on the watchdog's machine, are folded in):
   and, since #2657, any stored async result's status (times, shard counts, an HTTP status; it
   needs the id). To decide: a narrowed key without `monitor` (which clients then break), or a
   narrower privilege of roll's own (review 1 of #2657);
-- what a restricted reader can still move under its own restriction (compatibility.md, "A
-  restricted reader changes nothing its restriction reads"; each is open on Elasticsearch
-  too): a template that maps a field over a name another template's leaf answers to; a field
-  a restriction names that isn't mapped yet, which a restricted manager maps its own way
-  first (`ignore_above`, a normalizer); and what shapes later documents' mapping without
-  mapping a field (`dynamic`, `index.mapping.*`, a dynamic template that copies nothing).
-  Also: a by-query that answers 403 for its `refresh` has written by then (review 1 of
-  #2757; not compared with Elasticsearch);
+- the document level security invariant ([dls-invariant.md](dls-invariant.md)) leaves: x-pack
+  records are read by a restriction only where named (inference endpoints, query rulesets,
+  GeoIP databases), and nothing fails when a new family is added; restore, follow,
+  downsample, rollup, a transform's destination, shrink and split are under the check and
+  have no test row; documents a restriction's query looks up (a `terms` lookup, an enrich
+  index) are data, which it doesn't see;
+- a by-query that answers 403 for its `refresh` has written by then (review 1 of #2757; not
+  compared with Elasticsearch);
 - differences from Elasticsearch 9.5.5 the pass-through fixture ran into
   (`passthrough_runtime_name.json` asks around them): a hit's `fields` lists runtime fields
   after the mapped ones, and a field before its multi-field when a pattern reaches both, where
@@ -2077,7 +2077,14 @@ on the watchdog's machine, are folded in):
   (stricter); a reindex's source also needs `indices:data/read/open_point_in_time` there, and
   on roll the search alone; a named privilege held through several raw action names is held
   there in `_has_privileges` and not on roll; a pattern too complex to build is refused there
-  at the role's put (500), and on roll `_has_privileges` answers 400 past its budget;
+  at the role's put (500), and on roll `_has_privileges` answers 400 past its budget; opening
+  a SQL query is authorized as the ES|QL query it compiles to, not by `indices:data/read/sql`
+  and the search of its indices as its cursor's pages are (the same for `read`, different for
+  a role of raw action names); a stored result's owner (`security::resource_owner`) is one for
+  every caller of roll's own scoped routes, as a scroll's was (scopes that submit async
+  searches would read each other's by id); the automata of a query's include and exclude
+  regular expressions are still intersected whole (`Dfa::intersection` and its
+  `universal_states`: bounded by the query's 400,000 states, slow on a long chain);
 - what roll streams into search (#2063, gap 11) leaves: grants narrowed to one topic once roll
   streams names topics as resources; reads metered to the stream's owner (waking a sleeping
   cluster, the `search_link_stream` tool and the fleet and rolld tests are built);

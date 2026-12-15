@@ -520,20 +520,11 @@ pub async fn prepare(cluster: &Cluster, idx: Arc<IndexMeta>, id: &str, routing: 
     prepare_checked(cluster, idx, id, routing, source, value, args, None).await
 }
 
-/// What a client's write is asked when it updates its index's mapping
-/// ([`crate::xpack::security::WriteGate`]).
-pub trait MappingGate: Send + Sync {
-    /// Before any mapping update the document makes: the `indices:admin/mapping/auto_put`
-    /// authorization of its principal.
-    fn authorize(&self, idx: &IndexMeta) -> EsResult<()>;
-    /// Inside the cluster update that merges the document's dynamic mapping update, on the
-    /// state it merges into: `cur` is the index there and `merged` the mapping the update
-    /// would leave. Asked there, not before, so no mapping change made meanwhile gets past it.
-    fn merged(&self, st: &crate::meta::ClusterState, cur: &IndexMeta, merged: &crate::mapping::Mapping) -> EsResult<()>;
-}
+/// A check a client's write makes before it updates its index's mapping (the
+/// `indices:admin/mapping/auto_put` authorization of its principal).
+pub type MappingCheck<'a> = &'a (dyn Fn(&IndexMeta) -> EsResult<()> + Send + Sync);
 
-/// [`prepare`], with `check` asked at every mapping update the document makes. Every write a
-/// client makes goes through here with its gate; [`prepare`] is for the cluster's own.
+/// [`prepare`], with `check` run before every mapping update the document makes.
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare_checked(
     cluster: &Cluster,
@@ -543,7 +534,7 @@ pub async fn prepare_checked(
     source: &Bytes,
     value: &Value,
     args: Option<&WriteArgs>,
-    check: Option<&dyn MappingGate>,
+    check: Option<MappingCheck<'_>>,
 ) -> EsResult<Prepared> {
     let mut idx = idx;
     // `semantic_text` values without inference results are embedded first (a bulk request has
@@ -574,14 +565,14 @@ pub async fn prepare_checked(
         let mut parsed = crate::document::parse_document(&idx.mapping, &ctx, value, Some(source), Some(id))?;
         if let Some(update) = parsed.dynamic_update {
             if let Some(check) = check {
-                check.authorize(&idx)?;
+                check(&idx)?;
             }
-            idx = apply_dynamic_update(cluster, &idx, update, check).await?;
+            idx = apply_dynamic_update(cluster, &idx, update).await?;
             continue;
         }
         if !parsed.model_settings.is_empty() {
             if let Some(check) = check {
-                check.authorize(&idx)?;
+                check(&idx)?;
             }
             idx = set_model_settings(cluster, &idx, std::mem::take(&mut parsed.model_settings)).await?;
             continue;
@@ -617,7 +608,7 @@ pub async fn prepare_checked(
                 }
             }
             if let Some(check) = check {
-                check.authorize(&idx)?;
+                check(&idx)?;
             }
             idx = set_vector_dims(cluster, &idx, dims).await?;
             continue;
@@ -812,9 +803,7 @@ fn kept_source(idx: &IndexMeta, table: &crate::engine::fields::FieldTable, sourc
 }
 
 /// Merges a document's dynamic mapping update into the index's mapping and publishes it.
-/// `gate` is the writer's ([`MappingGate::merged`]), asked on the merged mapping before it
-/// is kept: a refusal leaves the mapping as it was and fails the write.
-pub async fn apply_dynamic_update(cluster: &Cluster, idx: &IndexMeta, update: crate::mapping::Mapping, gate: Option<&dyn MappingGate>) -> EsResult<Arc<IndexMeta>> {
+pub async fn apply_dynamic_update(cluster: &Cluster, idx: &IndexMeta, update: crate::mapping::Mapping) -> EsResult<Arc<IndexMeta>> {
     // Elasticsearch's shards start with the index, so what they configure from the mapping
     // when they open (the `@timestamp` segment order) predates the first document's update;
     // roll opens them lazily, so open them now, before the mapping changes.
@@ -823,8 +812,9 @@ pub async fn apply_dynamic_update(cluster: &Cluster, idx: &IndexMeta, update: cr
     }
     let name = idx.name.clone();
     let uuid = idx.uuid.clone();
-    cluster
-        .update(move |st| {
+    // The one change a writer under a document restriction makes to a mapping: a document
+    // adds fields, as the mapping's own `dynamic` lets documents (`security::invariant`).
+    crate::xpack::security::invariant::document_adds_fields(cluster.update(move |st| {
             let Some(cur) = st.metadata.indices.get(&name).cloned() else { return Err(EsError::index_not_found(&name)) };
             if cur.uuid != uuid {
                 return Err(EsError::index_not_found(&name));
@@ -839,9 +829,6 @@ pub async fn apply_dynamic_update(cluster: &Cluster, idx: &IndexMeta, update: cr
                 crate::meta::index_mode::validate_routing_path(mode, &merged, &cur.settings)?;
             }
             if merged != *cur.mapping {
-                if let Some(gate) = gate {
-                    gate.merged(st, &cur, &merged)?;
-                }
                 let mut ni = (*cur).clone();
                 ni.mapping = Arc::new(merged);
                 ni.mapping_version += 1;
@@ -851,8 +838,8 @@ pub async fn apply_dynamic_update(cluster: &Cluster, idx: &IndexMeta, update: cr
                 return Ok(ni);
             }
             Ok(cur)
-        })
-        .await
+    }))
+    .await
 }
 
 /// Sets `dims` of `dense_vector` fields (the first document decides them).

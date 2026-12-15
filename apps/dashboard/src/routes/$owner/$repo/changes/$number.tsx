@@ -3,6 +3,10 @@ import { Database, ExternalLink, GitMergeConflict, MemoryStick } from "lucide-re
 import { ChangeChecks } from "@/components/code/ci-runs";
 import { Markdown } from "@/components/code/markdown";
 import { DiffViewer } from "@/components/code/diff";
+import { DiffParts, showRevision, Truncated, usePart, usePick, useRevisions } from "@/components/code/revisions";
+import { timelineItems } from "@/components/code/timeline";
+import { changeEvents } from "@/lib/change-timeline";
+import { Connecting } from "@/components/loading";
 import { ReviewStatusView, ReviewTimeline } from "@/components/code/review";
 import { SearchForm } from "@/components/code/search";
 import { BlockerList, ChangeAuthor, ChangeStateBadge, changeOrigin, CheckIcon, ChecksSummary, OriginLink, QueuePill } from "@/components/code/shared";
@@ -14,10 +18,11 @@ import { TableSkeleton } from "@/components/repo/table-skeleton";
 import type { Change, ReviewStatus } from "@/lib/code-api";
 import { shortId } from "@/lib/code-names";
 import { checkRows, type CheckRow } from "@/lib/ci";
+import { revisionSpan } from "@/lib/revisions";
 import { excerpt, repoHead } from "@/lib/code-meta";
 import { ago } from "@/lib/time";
 import { useViewer } from "@/lib/viewer";
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useMemo } from "react";
 
 /**
  * One change: description, the diff with its review threads, reviews, checks and preview, read by
@@ -64,6 +69,18 @@ function ChangeView() {
   const repo = repoRecord.full_name;
   const { c, diff, reviews, threads, status, statuses, now } = Route.useLoaderData();
   const checks = checkRows(c.checks, statuses?.statuses);
+  // A revision picked, or a range of them: what those pushes changed (the threads only on a part
+  // that ends at the head, their lines being the head's).
+  const { revisions, more } = useRevisions(c.id, c.revision);
+  // Kept in the address; another pull request starts where its address says.
+  const [pick, setPick] = usePick(c.id);
+  const span = pick ? revisionSpan(revisions, pick) : null;
+  const part = usePart(repo, span?.from, span?.to);
+  const partThreads = useMemo(() => {
+    const paths = new Set((part.diff?.files ?? []).map((f) => f.path));
+    return threads?.filter((t) => t.side === "new" && paths.has(t.path));
+  }, [threads, part.diff]);
+  const events = useMemo(() => timelineItems(changeEvents(c, revisions, reviews), repo, (n) => showRevision(setPick, n)), [c, revisions, reviews, repo]);
   return (
     <div className="space-y-8">
       <KeysTarget rev={c.head} permalink={changeHref(repo, c.number)} />
@@ -119,16 +136,23 @@ function ChangeView() {
               <Markdown source={c.body} className="text-[14px]" repo={c.repo} />
             </section>
           )}
-          <RepoConversation repo={repoRecord} kind="change" id={c.id} />
+          <RepoConversation repo={repoRecord} kind="change" id={c.id} events={events} />
           {diff ? (
-            <>
-              <DiffViewer files={diff.files} review={threads ? { threads } : undefined} viewedScope={c.id} at={{ repo, rev: diff.head }} />
-              {diff.files_truncated && (
-                    <p className="mt-3 text-[12px] text-subtle">
-                      {(diff.files_total - diff.files.length).toLocaleString("en-US")} more changed files aren&apos;t shown: a diff here holds the first {diff.files.length.toLocaleString("en-US")}. Check the change out to read them all.
-                    </p>
-                  )}
-            </>
+            <div>
+              <DiffParts revisions={revisions} more={more} pick={pick} onPick={setPick} baseMoved={!!span?.baseMoved} defaultBranch={repoRecord.default_branch} />
+              {span ? (
+                part.error ? (
+                  <p className="text-[13px] text-danger">{part.error}</p>
+                ) : part.diff ? (
+                  <DiffViewer lineLinks files={part.diff.files} review={span.to === c.head && partThreads ? { threads: partThreads } : undefined} viewedScope={`${c.id}:since`} at={{ repo, rev: part.diff.head }} />
+                ) : (
+                  <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading the revisions…" /></div>
+                )
+              ) : (
+                <DiffViewer lineLinks files={diff.files} review={threads ? { threads } : undefined} viewedScope={c.id} at={{ repo, rev: diff.head }} />
+              )}
+              <Truncated diff={span ? part.diff : diff} />
+            </div>
           ) : (
             <p className="text-[13px] text-subtle">The diff isn&apos;t available.</p>
           )}

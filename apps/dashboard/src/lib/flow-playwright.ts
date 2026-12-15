@@ -11,9 +11,9 @@
  */
 import type { FlowStep, PageState } from "./previews-api";
 
-/** A sign-in's steps (`github.login`, `github.logins.<service>`), as roll's settings answer them. */
+/** A sign-in's steps (`checks.login`, `checks.logins.<service>`), as roll's settings answer them. */
 export interface FlowSignIn {
-  /** Where roll keeps it: `github.login` or `github.logins.<service>`. */
+  /** Where roll keeps it: `checks.login` or `checks.logins.<service>`. */
   from: string;
   page: string;
   steps: PageState["steps"];
@@ -29,17 +29,17 @@ export interface FlowToExport {
 
 /**
  * The sign-in roll takes first on a flow's service ("Signed in on every service"): its own in
- * `github.logins`, else the screenshots' `github.login` when it's the preview's first service (a
+ * `checks.logins`, else the screenshots' `checks.login` when it's the preview's first service (a
  * flow with no service is on the first; `first` unknown, as when its preview is gone: only then).
  */
 export function flowSignIn(
   service: string | undefined,
   first: string | undefined,
-  github: { login?: { page: string; steps: PageState["steps"] } | null; logins?: Record<string, { page: string; steps: PageState["steps"] }> },
+  checks: { login?: { page: string; steps: PageState["steps"] } | null; logins?: Record<string, { page: string; steps: PageState["steps"] }> },
 ): FlowSignIn | null {
-  const own = service ? github.logins?.[service] : undefined;
-  if (own) return { from: `github.logins.${service}`, ...own };
-  if (github.login && (!service || service === first)) return { from: "github.login", ...github.login };
+  const own = service ? checks.logins?.[service] : undefined;
+  if (own) return { from: `checks.logins.${service}`, ...own };
+  if (checks.login && (!service || service === first)) return { from: "checks.login", ...checks.login };
   return null;
 }
 

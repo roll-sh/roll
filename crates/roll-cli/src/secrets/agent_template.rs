@@ -1,20 +1,27 @@
-//! `roll secrets agent --template FILE` (docs/secrets.md, "A local agent"): `--write`'s file
-//! rendered from a template instead of as dotenv or JSON, as Vault Agent's and Infisical's agent's
+//! `roll secrets agent --template FILE` and `--render TEMPLATE=OUT` (docs/secrets.md, "A local
+//! agent"): the agent's files rendered from a template instead of as dotenv or JSON, as Vault Agent's and Infisical's agent's
 //! templates are, with as little language as that needs. A template is text with tags:
 //!
 //! - `{{ .KEY }}` is the value of `KEY` in the agent's own folder, as it is;
 //! - `{{ .KEY | json }}` passes it through filters, left to right: `json` (a JSON string, quoted),
 //!   `yaml` (a YAML double-quoted scalar), `shell` (a single-quoted shell word), `dotenv` (a dotenv
-//!   line's right-hand side, quoted as every `.env` roll writes) and `base64` (standard, padded).
+//!   line's right-hand side, quoted as every `.env` roll writes) and `base64` (standard, padded);
+//! - `{{ range . }}…{{ end }}` repeats what's between for every key of the folder, in sorted order,
+//!   where `{{ .Key }}` is the key's name and `{{ .Value }}` its value (filters as above): `{{ range
+//!   . }}{{ .Key }}={{ .Value | shell }}\n{{ end }}`. Inside a range those two are the only tags
+//!   (no other key is named there), a range holds no range, and names that steer this machine's
+//!   programs (`LD_PRELOAD`, `NODE_OPTIONS`…, `crate::sys::steers_here`) are left out of it as the
+//!   dotenv format leaves them out: the template didn't name them. Naming one, `{{ .LD_PRELOAD }}`,
+//!   renders it.
 //!
-//! Nothing else: no conditions, loops, functions, includes, files, environment or commands, so a
-//! template can only arrange the folder's values. Every `{{` opens a tag. A tag that doesn't parse
-//! is an error when the template is read, and a key the folder hasn't got is an error at start and
-//! at every render: never rendered empty. Errors name tags and keys, never a value.
+//! Nothing else: no conditions, functions, includes, files, environment or commands, so a template
+//! can only arrange the folder's values. Every `{{` opens a tag. A tag that doesn't parse is an
+//! error when the template is read, and a key the folder hasn't got is an error at start and at
+//! every render: never rendered empty. Errors name tags and keys, never a value.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The largest template read (`--template`'s file).
+/// The largest template read (`--template`'s or `--render`'s file).
 pub(super) const MAX_BYTES: u64 = 64 << 10;
 
 /// A filter a tag can pass a value through.
@@ -79,6 +86,21 @@ fn yaml_quoted(v: &str) -> String {
 enum Part {
     Text(String),
     Key { key: String, filters: Vec<Filter> },
+    /// `{{ range . }}…{{ end }}`: its pieces, once for every key.
+    Range(Vec<Piece>),
+}
+
+/// What a range repeats.
+enum Piece {
+    Text(String),
+    /// `{{ .Key }}`: the key's name.
+    Key(Vec<Filter>),
+    /// `{{ .Value }}`: its value.
+    Value(Vec<Filter>),
+}
+
+fn filtered(v: &str, filters: &[Filter]) -> String {
+    filters.iter().fold(v.to_string(), |v, f| f.apply(&v))
 }
 
 /// A template, parsed. No `Debug`: it never holds a value, but a rendered one does.
@@ -90,12 +112,21 @@ impl Template {
     /// Parses `text`, saying which tag (by line) doesn't parse and why.
     pub(super) fn parse(text: &str) -> Result<Template, String> {
         let mut parts = vec![];
+        // The range being read: the line it opened on, and its pieces so far.
+        let mut range: Option<(usize, Vec<Piece>)> = None;
         let mut rest = text;
         let line = |at: &str| text[..text.len() - at.len()].matches('\n').count() + 1;
-        while let Some(open) = rest.find("{{") {
-            if open > 0 {
-                parts.push(Part::Text(rest[..open].to_string()));
+        let push_text = |t: &str, parts: &mut Vec<Part>, range: &mut Option<(usize, Vec<Piece>)>| {
+            if t.is_empty() {
+                return;
             }
+            match range {
+                Some((_, pieces)) => pieces.push(Piece::Text(t.to_string())),
+                None => parts.push(Part::Text(t.to_string())),
+            }
+        };
+        while let Some(open) = rest.find("{{") {
+            push_text(&rest[..open], &mut parts, &mut range);
             let at = &rest[open..];
             let close = at.find("}}").ok_or_else(|| format!("line {}: a {{{{ that isn't closed with }}}}", line(at)))?;
             let tag = &at[2..close];
@@ -103,36 +134,71 @@ impl Template {
             if tag.contains("{{") || tag.contains('\n') {
                 return Err(bad("a tag is one line, {{ .KEY }} or {{ .KEY | filter }}"));
             }
+            rest = &at[close + 2..];
+            let words: Vec<&str> = tag.split_whitespace().collect();
+            match words.as_slice() {
+                ["range", "."] => {
+                    if range.is_some() {
+                        return Err(bad("a range inside a range: one level only"));
+                    }
+                    range = Some((line(at), vec![]));
+                    continue;
+                }
+                ["range", ..] => return Err(bad("a range is over the folder's keys only, {{ range . }}")),
+                ["end"] => match range.take() {
+                    Some((_, pieces)) => {
+                        parts.push(Part::Range(pieces));
+                        continue;
+                    }
+                    None => return Err(bad("an end with no range open")),
+                },
+                _ => {}
+            }
             let mut pieces = tag.split('|').map(str::trim);
             let name = pieces.next().unwrap_or_default();
-            let key = name.strip_prefix('.').ok_or_else(|| bad("a tag names a key of the agent's folder, as .KEY"))?;
-            if !roll_secrets_ref::is_key(key) {
-                return Err(bad("not a key's name (a letter or _, then letters, digits and _)"));
-            }
+            let key = name.strip_prefix('.').ok_or_else(|| bad("a tag names a key of the agent's folder, as .KEY, or is {{ range . }} or {{ end }}"))?;
             let filters = pieces.map(|f| Filter::parse(f).ok_or_else(|| bad(&format!("{f:?} isn't a filter (they're {})", Filter::ALL)))).collect::<Result<_, _>>()?;
-            parts.push(Part::Key { key: key.to_string(), filters });
-            rest = &at[close + 2..];
+            match &mut range {
+                Some((_, inside)) => inside.push(match key {
+                    "Key" => Piece::Key(filters),
+                    "Value" => Piece::Value(filters),
+                    _ => return Err(bad("inside a range, a tag is .Key (the key's name) or .Value (its value)")),
+                }),
+                None => {
+                    if !roll_secrets_ref::is_key(key) {
+                        return Err(bad("not a key's name (a letter or _, then letters, digits and _)"));
+                    }
+                    parts.push(Part::Key { key: key.to_string(), filters });
+                }
+            }
         }
-        if !rest.is_empty() {
-            parts.push(Part::Text(rest.to_string()));
+        push_text(rest, &mut parts, &mut range);
+        if let Some((at, _)) = range {
+            return Err(format!("line {at}: a {{{{ range . }}}} that isn't closed with {{{{ end }}}}"));
         }
         Ok(Template { parts })
     }
 
-    /// Reads and parses `--template`'s file, once: at most [`MAX_BYTES`], UTF-8.
+    /// Reads and parses a template's file, once: at most [`MAX_BYTES`], UTF-8. Errors start with
+    /// the file's name.
     pub(super) fn read(file: &std::path::Path) -> anyhow::Result<Template> {
         use std::io::Read;
-        let f = std::fs::File::open(file).map_err(|e| anyhow::anyhow!("--template {}: {e}", file.display()))?;
+        let f = std::fs::File::open(file).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
         let mut bytes = vec![];
-        f.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| anyhow::anyhow!("--template {}: {e}", file.display()))?;
-        anyhow::ensure!(bytes.len() as u64 <= MAX_BYTES, "--template {}: over {} KiB", file.display(), MAX_BYTES >> 10);
-        let text = String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("--template {}: not UTF-8", file.display()))?;
-        Template::parse(&text).map_err(|e| anyhow::anyhow!("--template {}: {e}", file.display()))
+        f.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+        anyhow::ensure!(bytes.len() as u64 <= MAX_BYTES, "{}: over {} KiB", file.display(), MAX_BYTES >> 10);
+        let text = String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("{}: not UTF-8", file.display()))?;
+        Template::parse(&text).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))
     }
 
     /// The keys the template names.
     pub(super) fn keys(&self) -> BTreeSet<&str> {
         self.parts.iter().filter_map(|p| if let Part::Key { key, .. } = p { Some(key.as_str()) } else { None }).collect()
+    }
+
+    /// Whether a range renders every key (so names that steer programs are left out of it).
+    pub(super) fn ranges(&self) -> bool {
+        self.parts.iter().any(|p| matches!(p, Part::Range(_)))
     }
 
     /// The template with `values`, or which keys it names that aren't there (`withheld`: set, but
@@ -146,9 +212,17 @@ impl Template {
         for p in &self.parts {
             match p {
                 Part::Text(t) => out.push_str(t),
-                Part::Key { key, filters } => {
-                    let v = filters.iter().fold(values[key].clone(), |v, f| f.apply(&v));
-                    out.push_str(&v);
+                Part::Key { key, filters } => out.push_str(&filtered(&values[key], filters)),
+                Part::Range(pieces) => {
+                    for (k, v) in values.iter().filter(|(k, _)| !crate::sys::steers_here(k)) {
+                        for piece in pieces {
+                            match piece {
+                                Piece::Text(t) => out.push_str(t),
+                                Piece::Key(filters) => out.push_str(&filtered(k, filters)),
+                                Piece::Value(filters) => out.push_str(&filtered(v, filters)),
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -196,6 +270,12 @@ mod tests {
             ("{{ .K\n}}", "one line"),
             ("{{ .K }", "isn't closed"),
             ("{{ env \"HOME\" }}", ".KEY"),
+            ("{{ range . }}{{ .K }}{{ end }}", "inside a range"),
+            ("{{ range . }}{{ range . }}{{ end }}{{ end }}", "one level"),
+            ("{{ range .Values }}{{ end }}", "range ."),
+            ("a\n{{ range . }}{{ .Key }}", "line 2: a {{ range . }} that isn't closed"),
+            ("{{ end }}", "no range open"),
+            ("{{ if .K }}x{{ end }}", ".KEY"),
         ] {
             let e = Template::parse(t).err().unwrap_or_else(|| panic!("{t:?} parsed"));
             assert!(e.contains(says), "{t:?}: {e}");
@@ -203,5 +283,19 @@ mod tests {
         let t = Template::parse("{{ .A }}{{ .B }}{{ .C }}").unwrap();
         let e = t.render(&values(&[("A", "fake-a")]), &["C".into()]).unwrap_err();
         assert!(e.contains("B, C (not given to this login)") && !e.contains("fake-a"), "{e}");
+    }
+
+    /// A range repeats its pieces for every key, sorted, each filter escaping as outside one; a
+    /// name that steers programs is left out of it, though a tag naming it renders it.
+    #[test]
+    fn a_range_renders_every_key_sorted_and_escaped() {
+        let t = Template::parse("# {{ .B }}\n{{ range . }}{{ .Key }}={{ .Value | shell }}\n{{ end }}j={{ range . }}{{ .Key | json }}:{{ .Value | json }},{{ end }}\n").unwrap();
+        assert!(t.ranges());
+        let out = t.render(&values(&[("B", "fake 'two'\nlines"), ("A", "fake-a"), ("LD_PRELOAD", "fake.so")]), &[]).unwrap();
+        let sh = roll_secrets_ref::shell_value;
+        assert_eq!(out, format!("# fake 'two'\nlines\nA={}\nB={}\nj=\"A\":\"fake-a\",\"B\":\"fake 'two'\\nlines\",\n", sh("fake-a"), sh("fake 'two'\nlines")));
+        let named = Template::parse("{{ .LD_PRELOAD }}{{ range . }}[{{ .Key }}]{{ end }}").unwrap();
+        assert_eq!(named.render(&values(&[("LD_PRELOAD", "fake.so"), ("A", "x")]), &[]).unwrap(), "fake.so[A]");
+        assert!(!Template::parse("{{ .A }}").unwrap().ranges());
     }
 }

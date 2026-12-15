@@ -4,7 +4,7 @@
 
 use super::{ACTIVE_TURNS, BOT_COLS, BotRow, MAX_INSTRUCTIONS, audit, bot_by_handle, bot_row, json_list, level, level_name, parse_json, valid_handle};
 use crate::api::{Body, Q};
-use crate::db::now;
+use crate::db::{now, now_ms};
 use crate::model::{Owner, OwnerKind, RepoRow};
 use crate::{Caller, Code, Error, RepoPermission, Result, new_id};
 use axum::extract::{Path, State};
@@ -286,6 +286,8 @@ fn halted(code: &Code, states: &TurnStates, session: &str) -> Result<Value> {
 }
 
 pub(crate) fn bot_json(code: &Code, b: &BotRow) -> Result<Value> {
+    // When it was read (see `summary_json`): `busy` and `display` move while `updated_at` doesn't.
+    let as_of = now_ms();
     let (home, home_online) = home_json(code, &b.owner_id, &b.home);
     let rev: i64 = code.db.sql().query_row("SELECT COALESCE(MAX(rev), 0) FROM bot_instructions WHERE bot_id = ?", [b.id.as_str()], |r| r.get(0))?;
     let (busy, display) = bot_activity(code, &b.id)?;
@@ -297,7 +299,7 @@ pub(crate) fn bot_json(code: &Code, b: &BotRow) -> Result<Value> {
         "provider": b.provider, "model": b.model, "effort": b.effort, "credential": b.credential, "endpoint_id": b.endpoint_id,
         "teammates": b.teammates, "home": home, "home_online": home_online, "allow": json_list(&b.allow), "fix_checks": b.fix_checks,
         "budget": budget_json(&b.budget), "instructions_rev": rev, "busy": busy, "display": display,
-        "created_by": code.owner_name_of(&b.created_by), "created_at": b.created_at, "updated_at": b.updated_at,
+        "created_by": code.owner_name_of(&b.created_by), "created_at": b.created_at, "updated_at": b.updated_at, "as_of": as_of,
         "usd_month": usd_month(code, &b.id)?, "last_activity": last_activity, "waiting": waiting(code, &b.id)?,
         "reports_to": reports_to_handle(code, b)?, "team": team_of(code, &b.id)?,
     }))
@@ -484,6 +486,9 @@ pub(crate) fn reads_chat(caller: &Caller, s: &SessionRow) -> bool {
 /// `SessionSummary`, or `None` when `caller` can't read its subject's repo (a chat: when it isn't
 /// theirs).
 pub(crate) fn summary_json(code: &Code, caller: &Caller, b: &BotRow, s: &SessionRow) -> Result<Option<Value>> {
+    // When this record was read, before any of it is: of two, the later read is the newer record
+    // (`updated_at` is in seconds and doesn't move with a step or a report).
+    let as_of = now_ms();
     let subject = match subject_of(code, &s.subject_kind, &s.subject_id)? {
         Some((r, v)) if Code::can_read(caller, &r) => v,
         Some(_) => return Ok(None),
@@ -500,7 +505,7 @@ pub(crate) fn summary_json(code: &Code, caller: &Caller, b: &BotRow, s: &Session
         "ended": s.ended, "display": display_with(&states, &live, waiting.is_some()), "waiting_for": waiting.flatten(),
         "held": held_where(code, "s.id", &s.id)?, "halted": halted(code, &states, &s.id)?, "branch": s.branch,
         "change_id": s.change_id, "turn_count": turns, "started_by": code.owner_name_of(&s.started_by),
-        "created_at": s.created_at, "updated_at": s.updated_at,
+        "created_at": s.created_at, "updated_at": s.updated_at, "as_of": as_of,
     })))
 }
 
@@ -592,6 +597,7 @@ fn plain_line(text: &str) -> String {
 pub(crate) fn chat_summary(code: &Code, s: &SessionRow) -> Result<Value> {
     // (origin, asked_by, message, state, report, reason_text, created_at, ended_at, key, relayed_by)
     type Newest = (String, Option<String>, String, String, Option<String>, Option<String>, i64, Option<i64>, String, Option<String>);
+    let as_of = now_ms();
     let sql = code.db.sql();
     let newest: Option<Newest> = sql
         .query_row(
@@ -639,7 +645,7 @@ pub(crate) fn chat_summary(code: &Code, s: &SessionRow) -> Result<Value> {
         params![s.id, read, s.read_seq],
         |r| r.get(0),
     )?;
-    Ok(json!({ "id": s.id, "display": session_display(code, &s.id)?, "last": last, "unread": unread, "updated_at": s.updated_at }))
+    Ok(json!({ "id": s.id, "display": session_display(code, &s.id)?, "last": last, "unread": unread, "updated_at": s.updated_at, "as_of": as_of }))
 }
 
 /// The caller's chat with `b` (`Chat`, a page of it), or an empty one before their first message.
@@ -659,7 +665,7 @@ pub(crate) fn chat_view(code: &Code, caller: &Caller, b: &BotRow, person: &str, 
         "subject": { "kind": "chat", "id": null, "repo": null, "number": null, "title": "Chat" },
         "open": true, "ended": null, "display": "done", "waiting_for": null, "held": null, "halted": null, "branch": null, "change_id": null,
         "turn_count": 0, "started_by": code.owner_name_of(person), "created_at": null, "updated_at": null, "tracking": null, "thread_id": null,
-        "live": null, "logs": [], "turns": [], "older": null, "requests": [], "fresh": [], "read_at": null, "summary": null,
+        "live": null, "logs": [], "turns": [], "older": null, "requests": [], "fresh": [], "read_at": null, "summary": null, "as_of": now_ms(),
     }))
 }
 

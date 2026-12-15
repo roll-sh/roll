@@ -974,7 +974,7 @@ impl Engine {
         let Ok(_one) = gate.clone().acquire_owned().await else { return };
         let Ok(r) = self.store.row(id) else { return };
         let Ok(s) = self.store.settings(&r.project_id) else { return };
-        if r.state != State::Ready || !s.github.screenshot || (self.store.screenshot_head(&r.id).ok().flatten().as_deref() == Some(r.build()) && !self.stories_due(&r).await && !self.flows_due(&r).await) {
+        if r.state != State::Ready || !s.checks.screenshot || (self.store.screenshot_head(&r.id).ok().flatten().as_deref() == Some(r.build()) && !self.stories_due(&r).await && !self.flows_due(&r).await) {
             return;
         }
         if self.take_screenshot(&r).await
@@ -1529,6 +1529,8 @@ mod tests {
             approved: false,
             author: String::new(),
             verified_author: None,
+            host: None,
+            author_from_host: false,
             github_pr: None,
             owner_id: String::new(),
         };

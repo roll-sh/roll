@@ -113,6 +113,7 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route("/v1/secrets/issuer/rotate", post(rotate_issuer))
         .route("/v1/secrets/audit/jwks", get(audit_jwks))
         .route("/v1/secrets/audit/key/rotate", post(rotate_audit_key))
+        .route("/v1/secrets/regions/{region}/retire", post(retire_region))
         .route(&format!("{P}/audit"), get(audit))
         .route(&format!("{P}/events"), get(events))
         .route(&format!("{P}/notifications"), get(notifications).post(create_notification))
@@ -1551,6 +1552,11 @@ async fn rotate_audit_key(State(s): S, Who(c): Who, b: Bytes) -> crate::Result<R
     Ok(ok(blocking(s, move |s| s.rotate_audit_key(pull.as_deref(), &c)).await?))
 }
 
+/// A read region gone for good stops holding a key rotation back (the operator's; spool_drain.rs).
+async fn retire_region(State(s): S, Who(c): Who, Path(region): Path<String>) -> crate::Result<Response> {
+    Ok(ok(blocking(s, move |s| s.retire_region(&region, &c)).await?))
+}
+
 async fn cloud_accounts(State(s): S, Who(c): Who, Path(project): Path<String>) -> crate::Result<Response> {
     Ok(ok(blocking(s, move |s| s.cloud_accounts(&project, &c)).await?))
 }
@@ -2157,10 +2163,13 @@ async fn est_settings(State(s): S, Who(c): Who, Path((project, id)): Path<(Strin
     Ok(ok(blocking(s, move |s| s.est_settings(&project, &id, &c)).await?))
 }
 
-/// A new EST enrolment binding: its password is in this answer only.
+/// A new EST enrolment binding, or with `count` a list of one-time ones: their passwords are in
+/// this answer only.
 async fn add_est_binding(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
     let n: crate::est::NewBinding = body(&b)?;
-    Ok(secret_response(created(blocking(s, move |s| s.add_est_binding(&project, &id, n, &c)).await?)))
+    let batch = n.count.is_some();
+    let mut made = blocking(s, move |s| s.add_est_binding(&project, &id, n, &c)).await?;
+    Ok(secret_response(if batch { created(made) } else { created(made.pop().ok_or_else(|| crate::Error::Internal("no EST binding made".into()))?) }))
 }
 
 /// Whether an EST binding's reenrolls renew onto the same key only.

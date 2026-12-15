@@ -400,7 +400,7 @@ refused | stopped
 | held | queued | The thing it waited for changed: a reset passed, a home came online, a budget freed. |
 | running | waiting | The thread opened a request, or the bot opened a `bot_request`. |
 | waiting | running | It was answered. |
-| running | done | The run finished and `bot.report` posted the answer. |
+| running / waiting | done | The bot's report came (§7.6): the turn ends at it, whatever its run does after. |
 | running | failed | The run failed, or ended without the terminal report (§7.6). Ends with a visible error. |
 | running / waiting | stopping | Stop was asked. |
 | stopping | stopped | The mirror shows the run interrupted, or the home has been offline for 10 minutes (the run is abandoned and the session says so). |
@@ -414,7 +414,8 @@ subject's bot opens a new session.
 It needs no repo: a bot with access to none still answers, with no checkout (§8.6). Stop ends
 the turn under way and what's queued behind it, never the chat; a failed or refused turn doesn't
 close it, and `session_closed` can't happen to one. Its turns run one at a time, in
-order; a message from its person while their turn runs steers it. Everything else writing into
+order; a message from its person while their turn runs steers it (not once its report is in:
+that turn is over, §7.6, so the message is the next turn). Everything else writing into
 someone's chat writes into theirs: a scheduled ask into its maker's (origin `schedule`, so it never
 reads as their own words), ⌘K and Slack or Discord into the asker's (a thread's turns remember it
 in `chat_thread`, so each report goes back to the thread it came from), and a request a turn
@@ -820,7 +821,8 @@ Each flow names existing functions with their file, and new ones as **new**.
 5. `agent.start` (existing step) creates the daemon thread. On a later turn of the same
    session on the same home, `message` (existing) sends the message.
 6. The mirror streams the run. `bot.report` (**new** step) edits the tracking comment as steps
-   finish (debounced to once per 5 s), and posts the answer as a new comment when the run ends.
+   finish (debounced to once per 5 s), and posts the answer as a new comment when the bot reports
+   (or the error, when the run ends without a report).
 7. If Ana posts again while it runs:
    - another message from Ana goes to the thread as a steer (`message.send` with `mode: steer`) on the next
      step;
@@ -1762,10 +1764,17 @@ On a person's own computer nothing changes: the person already trusts their own 
 
 ### 7.6 A run must end with a report
 
-Every turn ends with `bot.report`, which posts the answer or the error. If the provider's run
-ends without the bot calling its terminal tool (`report`, an MCP tool mapped onto
-`POST …/sessions/{id}/report`), the turn is `failed` with "@rev stopped without saying what it
-did. Its last step was: … ." That counts as a protocol violation (§7.5). No turn ends silently.
+Every turn ends with `bot.report`, which posts the answer or the error. The report is the turn's
+terminal call, so the turn ends at it: the report wakes `bot.report`, which ends the turn within a
+moment, whatever the provider does after it (a closing line, a stream that doesn't close, a CLI
+that doesn't exit). Nothing it says after its report is part of the answer. Its run gets 10 s to
+end on its own. If it's still active, roll interrupts that run by id. Both the relay and the
+daemon check the id so a delayed stop leaves the next turn alone. Usage keeps counting until
+the run ends. The session's next turn waits up to a minute for the thread to be free.
+If the provider's run ends without the bot
+calling its terminal tool (`report`, an MCP tool mapped onto `POST …/sessions/{id}/report`), the
+turn is `failed` with "@rev stopped without saying what it did. Its last step was: … ." That
+counts as a protocol violation (§7.5). No turn ends silently.
 
 ### 7.7 Audit
 
@@ -2032,7 +2041,12 @@ Where the build differs from this design, both here and in `http-api.md`:
   again on the org's key, or a question's or blocked bot's words as the session's next turn, asked
   by whoever answered); a stop or a closed session withdraws its open ones. `needs_input` opens a
   `question` for whoever asked (else the session's starter). `{owner}` in the answer's path is the
-  bot's owner or the session repo's. Answers in words have `answer.option: null`.
+  bot's owner or the session repo's. A provider can confirm typed words that match a choice
+  with its option id. The chat shows the choice's label in that case. A report
+  question's `answer.turn` identifies the turn that carries it. In a chat, recording the answer,
+  queuing the person's message and waking the bot share one transaction, even without a repo.
+  The new turn gets the original question as bounded context unless the person started fresh.
+  A saved answer from before this fix can have `answer.turn: null` if it never reached the bot.
 - `GET …/bots/me` for a bot, an org's token or the operator answers an empty `MemberSetup`.
 - `GET …/bots/options` lists the owner's machines (no sandbox machines) and a sandbox when this
   server runs them; a person's repos include those of the orgs they reach.
@@ -2113,7 +2127,11 @@ Where the build differs from this design, both here and in `http-api.md`:
 - On an open daemon a bot's token (and a turn's) is still the bot's: "everyone is admin" never
   lifts its limits.
 - The agents stream carries `bot_session`, the whole `Session` as an admin sees it, with no
-  SSE `id:` (the newest `updated_at` wins; a reconnect reads the session again); turns ride in it.
+  SSE `id:` (the latest read wins: `as_of`, the server's milliseconds when it read the record, on
+  `Bot`, `SessionSummary` and `ChatSummary`; `updated_at` is in seconds and a step or a report
+  doesn't move it, so by it a record read just before a turn ended, or a page read answered after
+  an event, could win and stay: a follow-up and its answer gone, the header still "Working"; a
+  reconnect reads the session again); turns ride in it.
   With it come `bot` (the bot's record, `Bot`) and `bot_request` (each of that session's requests,
   as an `InboxItem`), so a bot list and Needs you follow along without polling; `bot_turn` isn't a
   kind (§9.2).
@@ -2651,12 +2669,24 @@ below Projects; the phone's drawer has it too)
     each `#n` a link; the header's state line says the goal's progress,
   - a failed turn's line is quiet, with a danger glyph,
   - older turns load as the reader scrolls up, keeping their place; the chat opens at its end,
-  - working: its plan and live steps; a request: its card (`RequestChoices`, the one card
-    everywhere),
+  - working: its plan, and one calm line of what it's doing now (its step shimmering, else
+    "Thinking" or "Writing") with its clock, as T3 Code's "Working for"; done: its work folded into
+    "Worked for 12s" above the answer, opening to its steps (height animated, `Collapse`). Steps
+    never show plumbing (loading deferred tools, its `report`), and roll's own tools read as what
+    they did ("Listed repos", "Commented on issue #12"; `rollLine`), never as their names; a
+    request: its card (`RequestChoices`, the one card everywhere),
+  - the answer is markdown (the conversation's renderer, `components/code/markdown.tsx`) while it
+    streams too; its caret shows only while words are arriving. A turn whose report is in is over
+    (`turnGoing`): no caret, no Stop, the header back to the bot's role,
   - empty: a greeting at the foot ("Hi, I'm Rev." and its role) with three suggestions that fill
     the composer, not a recorded message,
   - the composer, a pill ("Message Rev"), with at most one hint line ("Sent. It reads it after
-    this step.") and Stop while it works.
+    this step.") and Stop while it works. A single current question takes replies in this same
+    box. Its choices stay beside it. Closing and reopening the panel preserves a pending reply.
+    Confirmation clears only what was sent. The transcript keeps both a provider's question
+    and the person's answer when that run resumes. An answer to a report appears once as the
+    next message. A saved reply that never reached the bot can be copied and sent again.
+    Approvals and choices of whose plan pays still need a decision on their own card.
 - Open and shown (the tab visible), the chat is marked read (`POST …/chat/read`); the roster's
   count goes at once, since reading sends no event.
 - Its work elsewhere is one slim line under the header ("Working on #12 · PR #40", each a link to
@@ -2875,8 +2905,8 @@ These are radio rows, each with one line of explanation:
 | Earlier chats, Settings over the chat | 240 ms slide and fade | the drawer curve | instant |
 | A settings group opening | height (`Collapse`) | ease-out | instant |
 
-A chat follows the "thinking" UI rules: steps shimmer, the answer streams with `.caret`. No bot
-screen drives the mark.
+A chat follows the "thinking" UI rules: the live line shimmers, the answer streams with `.caret`
+while words arrive, and both go the moment the turn ends. No bot screen drives the mark.
 
 ### 10.5 New files
 
@@ -2940,13 +2970,14 @@ export interface Bot {
   home: Home; home_online: boolean; allow: string[]; fix_checks: boolean; budget: BotBudget;
   instructions_rev: number; busy: number; display: DisplayState;
   created_by: string; created_at: number; updated_at: number;
+  as_of: number;              // ms: when the server read it; of two records, the later read is the newer
   waiting: { reason: string; text: string; resume_at: number | null } | null; // its oldest held turn's
   reports_to: string | null;  // its manager's handle (§5.11)
   team: string[];             // the bots that report to it, by handle
   chat?: ChatSummary | null;  // the caller's own chat: null before they wrote; absent in a `bot` event not on their stream
 }
 export interface ChatSummary {
-  id: string; display: DisplayState; updated_at: number;
+  id: string; display: DisplayState; updated_at: number; as_of: number;
   last: { text: string; at: number; from: "bot" | "me" | "roll" | "asked" | "answered"; by: string | null } | null; // the first line, plain, ≤ 200 characters; by: the other bot (asked, answered)
   unread: number;             // the bot's finished replies and its requests since the person last read it
 }
@@ -3060,7 +3091,7 @@ export interface Report {
   changed: { branch: string; commits: number; pushed: boolean } | null; left: string[];
   outside?: true;             // as its turn's: lockdown withholds summary and left
 }
-export type StepKind = "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "other";
+export type StepKind = "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "roll" | "other";
 export interface LiveStep {
   id: string; kind: StepKind; arg: string; count: number | null; result: string | null;
   status: "running" | "done" | "failed"; started_at: number; ended_at: number | null;
@@ -3089,10 +3120,10 @@ export interface BotRequest {
   manage: { action: "delete" | "access" | "can_lead"; bot: string | null; by: string | null; lead: boolean | null } | null; // §4.4, by handles
   title: string; body: string; options: { id: string; label: string; primary: boolean }[];
   state: "open" | "answered" | "expired" | "withdrawn";
-  answer: { option: string | null; text: string | null } | null; answered_by: string | null;  // option null: answered in words
+  answer: { option: string | null; text: string | null; turn?: string | null } | null; answered_by: string | null;
   deadline: number | null; on_deadline: string | null; created_at: number; answered_at: number | null;
 }
-export interface RequestAnswer { option: string; text?: string | null }
+export interface RequestAnswer { option?: string; text?: string | null }
 
 export interface OwnerBotSettings {
   default_credential: "auto" | CredentialMode; default_endpoint: string | null;

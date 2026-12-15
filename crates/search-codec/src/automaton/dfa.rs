@@ -47,6 +47,33 @@ impl std::fmt::Display for TooComplex {
 
 impl std::error::Error for TooComplex {}
 
+/// What building one automaton may allocate. The determinize work limit only counts
+/// nondeterminism (a deterministic chain of a million states costs it nothing), so memory is
+/// bounded here, and each bound is checked while the automaton grows: a pattern past one fails
+/// with [`TooComplex`] before more is allocated for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget {
+    /// Most states of the code point NFA and of an intersection's product.
+    pub states: usize,
+    /// Most transitions of the code point NFA.
+    pub transitions: usize,
+    /// Most bytes of the finished automaton's transition table.
+    pub table_bytes: usize,
+}
+
+impl Budget {
+    /// No bound: an automaton whose size its caller has bounded already.
+    pub const NONE: Budget = Budget { states: usize::MAX, transitions: usize::MAX, table_bytes: usize::MAX };
+    /// A query's regular expression: [`super::regexp::MAX_STATES`] NFA states.
+    pub const QUERY: Budget = Budget { states: super::regexp::MAX_STATES, transitions: usize::MAX, table_bytes: usize::MAX };
+
+    /// Most states an automaton may have for its table to fit: each costs four bytes a byte
+    /// class, and there is at least one class.
+    pub(crate) fn dfa_states(&self) -> usize {
+        self.table_bytes / 4
+    }
+}
+
 /// A deterministic byte automaton.
 #[derive(Clone, Debug)]
 pub struct Dfa {
@@ -211,11 +238,18 @@ impl Dfa {
     /// Determinizes a code point NFA with the given work limit: over code point intervals first
     /// (`CpDfa`, where the work limit applies), then over UTF-8 bytes.
     pub fn from_nfa(nfa: &Nfa, work_limit: u32) -> Result<Dfa, TooComplex> {
+        Dfa::from_nfa_within(nfa, work_limit, &Budget::NONE)
+    }
+
+    /// [`Dfa::from_nfa`] within `budget`: the code point automaton stops at the states the
+    /// table has room for, and the table is sized before it is allocated.
+    pub fn from_nfa_within(nfa: &Nfa, work_limit: u32, budget: &Budget) -> Result<Dfa, TooComplex> {
         if nfa.states.iter().any(|s| !s.bytes.is_empty()) {
             // Embedded byte automata cannot be determinized per code point.
             return Dfa::from_byte_nfa(nfa, work_limit);
         }
-        Ok(Dfa::from_cp(&CpDfa::determinize(nfa, work_limit)?))
+        let cp = CpDfa::determinize(nfa, work_limit, budget.dfa_states())?;
+        Dfa::from_cp(&cp, budget.table_bytes).ok_or_else(|| TooComplex { states: nfa.len(), transitions: nfa.transition_count(), limit: work_limit })
     }
 
     /// The byte DFA of a code point DFA, compiled directly (no subset construction): each code
@@ -223,11 +257,18 @@ impl Dfa {
     /// disjoint code point ranges have equal or disjoint byte ranges at every level, so the trie
     /// is deterministic), and identical continuation nodes are shared across all states, so the
     /// `[80-BF]` tails of multi-byte characters exist once per target.
-    pub(crate) fn from_cp(cp: &CpDfa) -> Dfa {
+    ///
+    /// `None` when the table would take more than `table_bytes`: found before it is allocated,
+    /// and while the byte states are still being made.
+    pub(crate) fn from_cp(cp: &CpDfa, table_bytes: usize) -> Option<Dfa> {
         if cp.is_empty_language() {
-            return Dfa::empty();
+            return Some(Dfa::empty());
         }
         let n = cp.accept.len();
+        let max_states = table_bytes / 4;
+        if n > max_states {
+            return None;
+        }
         // Byte states: the code point states first, then shared intermediate nodes.
         let mut edges: Vec<Vec<(u8, u8, u32)>> = vec![Vec::new(); n];
         let mut accept = cp.accept.clone();
@@ -270,6 +311,9 @@ impl Dfa {
             }
             let root = resolve(0, &trie, &mut edges, &mut accept, &mut shared);
             edges[s] = root;
+            if edges.len() > max_states {
+                return None;
+            }
         }
         // Byte classes from every edge boundary, then the dense table.
         let mut boundary = [false; 257];
@@ -288,6 +332,9 @@ impl Dfa {
             *class = c as u8;
         }
         let nc = (c + 1) as usize;
+        if edges.len().saturating_mul(nc).saturating_mul(std::mem::size_of::<u32>()) > table_bytes {
+            return None;
+        }
         let mut trans = vec![DEAD; edges.len() * nc];
         for (s, row) in edges.iter().enumerate() {
             for &(a, b, t) in row {
@@ -298,7 +345,7 @@ impl Dfa {
         let universal = cp.universal();
         let mut always = vec![false; edges.len()];
         always[..n].copy_from_slice(&universal);
-        Dfa { classes, nclasses: nc as u32, trans, accept, always, start: 0 }
+        Some(Dfa { classes, nclasses: nc as u32, trans, accept, always, start: 0 })
     }
 
     /// Subset construction over UTF-8 bytes of an NFA whose code point ranges are expanded to
@@ -558,6 +605,17 @@ impl Dfa {
         Dfa::from_nfa(&wildcard_nfa(pattern, case_insensitive), work_limit)
     }
 
+    /// [`Dfa::wildcard`] within `budget`. A wildcard is one NFA state a character, so its length
+    /// is checked before a state is made; `*a????…` is a few characters and a table of megabytes,
+    /// so the table is checked as well.
+    pub fn wildcard_within(pattern: &str, case_insensitive: bool, work_limit: u32, budget: &Budget) -> Result<Dfa, TooComplex> {
+        // Never more states than bytes, plus the start.
+        if pattern.len() >= budget.states {
+            return Err(TooComplex { states: pattern.len() + 1, transitions: pattern.len(), limit: work_limit });
+        }
+        Dfa::from_nfa_within(&wildcard_nfa(pattern, case_insensitive), work_limit, budget)
+    }
+
     /// Terms starting with `prefix`, compared case-insensitively like Elasticsearch's `prefix`
     /// query with `case_insensitive` (ASCII letters only); case-sensitive prefixes should use
     /// [`super::Prefix`].
@@ -713,6 +771,85 @@ fn utf8_step(v: usize, b: u8) -> Option<usize> {
         6 => (0x90..=0xBF).contains(&b).then_some(2),
         7 => (0x80..=0x8F).contains(&b).then_some(2),
         _ => None,
+    }
+}
+
+impl Dfa {
+    /// Whether every input this automaton accepts is accepted by one of `others` (Lucene's
+    /// `Operations.subsetOf` against their union), without building a product automaton: a
+    /// search over the tuples of states one input leaves the automata in, which stops at the
+    /// first input this one accepts and none of the others does. Products multiply (two
+    /// automata of 5,000 states each have one of 25 million), so the search has `steps` to
+    /// spend, one a transition taken in one automaton, and holds at most a tuple a step:
+    /// `None` once they are spent (not known: never answered by a guess). What it spent is
+    /// taken from `steps`.
+    ///
+    /// Every automaton here has only live states (one that cannot reach acceptance is
+    /// [`DEAD`]), as [`Dfa::from_nfa`] and the other constructors make them.
+    pub fn within_union(&self, others: &[&Dfa], steps: &mut u64) -> Option<bool> {
+        if self.start == DEAD {
+            return Some(true);
+        }
+        let others: Vec<&Dfa> = others.iter().copied().filter(|o| o.start != DEAD).collect();
+        let width = others.len() as u64 + 1;
+        let mut spend = |n: u64| -> Option<()> {
+            *steps = steps.checked_sub(n)?;
+            Some(())
+        };
+        // One byte for each set of bytes no automaton tells apart.
+        spend(256 * width)?;
+        let mut reps: Vec<u8> = Vec::new();
+        let mut seen: HashMap<Vec<u8>, (), FxBuild> = HashMap::default();
+        for b in 0..=255u8 {
+            let key: Vec<u8> = std::iter::once(self.classes[b as usize]).chain(others.iter().map(|o| o.classes[b as usize])).collect();
+            if seen.insert(key, ()).is_none() {
+                reps.push(b);
+            }
+        }
+        drop(seen);
+        let start: Box<[u32]> = std::iter::once(self.start).chain(others.iter().map(|o| o.start)).collect();
+        // Covered whatever follows.
+        if others.iter().zip(&start[1..]).any(|(o, &q)| o.will_always_match(q)) {
+            return Some(true);
+        }
+        let mut visited: HashMap<Box<[u32]>, (), FxBuild> = HashMap::default();
+        visited.insert(start.clone(), ());
+        let mut stack = vec![start];
+        let mut next: Vec<u32> = Vec::with_capacity(width as usize);
+        while let Some(tuple) = stack.pop() {
+            if self.accept[tuple[0] as usize] && !others.iter().zip(&tuple[1..]).any(|(o, &q)| o.is_match(q)) {
+                return Some(false);
+            }
+            for &b in &reps {
+                spend(width)?;
+                let mine = self.accept(tuple[0], b);
+                if mine == DEAD {
+                    continue;
+                }
+                next.clear();
+                next.push(mine);
+                let (mut covered, mut alive) = (false, false);
+                for (o, &q) in others.iter().zip(&tuple[1..]) {
+                    let t = o.accept(q, b);
+                    covered |= o.will_always_match(t);
+                    alive |= t != DEAD;
+                    next.push(t);
+                }
+                if covered {
+                    continue;
+                }
+                // Nothing else still follows this input, and this automaton accepts some end of it.
+                if !alive {
+                    return Some(false);
+                }
+                if !visited.contains_key(next.as_slice()) {
+                    let t: Box<[u32]> = next.as_slice().into();
+                    visited.insert(t.clone(), ());
+                    stack.push(t);
+                }
+            }
+        }
+        Some(true)
     }
 }
 
@@ -997,6 +1134,75 @@ mod tests {
         );
     }
 
+    /// A wildcard within a budget: its length before a state is made, its table before it is
+    /// allocated (`*a` and fourteen `?` are 16 characters and 9.7 MB), its nondeterminism by the
+    /// work limit.
+    #[test]
+    fn a_wildcard_is_built_within_its_budget() {
+        let small = Budget { states: 100_000, transitions: 400_000, table_bytes: 1 << 20 };
+        let within = |p: &str| Dfa::wildcard_within(p, false, DEFAULT_WORK_LIMIT, &small);
+        let (refused, cpu) = search_test_support::cpu_time(|| {
+            [format!("{}?", "a".repeat(20_000_000)), "a".repeat(100_000), format!("*a{}", "?".repeat(14)), format!("*a{}", "?".repeat(200))].map(|p| within(&p).is_err())
+        });
+        assert_eq!(refused, [true; 4]);
+        assert!(cpu.as_secs() < 5, "{cpu:?} of CPU");
+        let d = within(&format!("logs-{}*-?", "a".repeat(3_000))).unwrap();
+        assert!(d.matches(format!("logs-{}-x-1", "a".repeat(3_000)).as_bytes()));
+        assert!(d.heap_bytes() <= small.table_bytes);
+        // Ten times as long, the same pattern's table is past the megabyte: refused, not made.
+        assert!(within(&format!("logs-{}*-?", "a".repeat(30_000))).is_err());
+        let d = within("*a????").unwrap();
+        assert!(d.matches("xaé日😀b".as_bytes()) && !d.matches(b"xabbb"));
+    }
+
+    /// `within_union` answers what building the difference would, without building it, and
+    /// stops when its steps are spent.
+    #[test]
+    fn a_subset_is_searched_for_not_built() {
+        let re = |p: &str| crate::automaton::regexp::compile(p, 0xff, false, DEFAULT_WORK_LIMIT).unwrap();
+        let wild = |p: &str| Dfa::wildcard(p, false, DEFAULT_WORK_LIMIT).unwrap();
+        let ask = |asked: &Dfa, held: &[&Dfa]| asked.within_union(held, &mut 10_000_000);
+        for (asked, held, want) in [
+            (wild("a?"), vec![wild("a*")], true),
+            (wild("a*"), vec![wild("a?")], false),
+            (wild("a?"), vec![wild("a1"), wild("a2")], false),
+            (re("a[12]"), vec![wild("a1"), wild("a2")], true),
+            (re("a.{1,2}"), vec![wild("a?"), wild("a??")], true),
+            (re("a.{1,3}"), vec![wild("a?"), wild("a??")], false),
+            (wild("é?"), vec![re("é.")], true),
+            (wild("a😀"), vec![wild("a?")], true),
+            (wild("a?"), vec![wild("a😀")], false),
+            (re("@"), vec![wild("*")], true),
+            (wild("*"), vec![re("~(a1)")], false),
+            (wild("a2"), vec![re("~(a1)")], true),
+            (re("#"), vec![], true),
+            (wild("a"), vec![], false),
+            (wild("a"), vec![Dfa::empty(), wild("a")], true),
+            (re("(ab)*"), vec![re("(ab|c)*")], true),
+            (re("(ab|c)*"), vec![re("(ab)*")], false),
+        ] {
+            let held: Vec<&Dfa> = held.iter().collect();
+            assert_eq!(ask(&asked, &held), Some(want));
+        }
+        // Products that were built whole: 25 million states for 5,000, 48 million for fourteen
+        // `?`. The search stops at the first string that tells them apart.
+        let (found, cpu) = search_test_support::cpu_time(|| {
+            let mut steps = 2_000_000u64;
+            let a = re("(a{5000})*").within_union(&[&re("(a{5001})*")], &mut steps);
+            let q = "?".repeat(12);
+            let b = wild(&format!("*b{q}")).within_union(&[&wild(&format!("*a{q}"))], &mut steps);
+            (a, b)
+        });
+        assert_eq!(found, (Some(false), Some(false)));
+        assert!(cpu.as_secs() < 10, "{cpu:?} of CPU");
+        // A subset whose proof visits every pair: found with the steps for it, not known without.
+        let q = wild(&format!("*a{}", "?".repeat(9)));
+        let (mut few, mut many) = (2_000u64, 50_000_000u64);
+        assert_eq!(q.within_union(&[&q.clone()], &mut few), None);
+        assert_eq!(q.within_union(&[&q.clone()], &mut many), Some(true));
+        assert!(many < 50_000_000);
+    }
+
     #[test]
     fn work_limit() {
         let e = Dfa::wildcard("*a*b*c*d*e*f*g*h*i*j*k*l*m*n*o*p*", false, 10).unwrap_err();
@@ -1022,13 +1228,13 @@ mod tests {
             let t = std::time::Instant::now();
             let mut cp = CpDfa::default();
             for _ in 0..rounds {
-                cp = CpDfa::determinize(&nfa, u32::MAX / 16).unwrap();
+                cp = CpDfa::determinize(&nfa, u32::MAX / 16, usize::MAX).unwrap();
             }
             println!("  cp stage: {:?} ({} cp states)", t.elapsed() / rounds, cp.accept.len());
             let t = std::time::Instant::now();
             let mut d = Dfa::empty();
             for _ in 0..rounds {
-                d = Dfa::from_cp(&cp);
+                d = Dfa::from_cp(&cp, usize::MAX).unwrap();
             }
             println!("  byte stage: {:?} ({} byte states, {} classes)", t.elapsed() / rounds, d.num_states(), d.nclasses);
         }

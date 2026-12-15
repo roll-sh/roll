@@ -446,9 +446,17 @@ The home's `secrets:spool-merge:<region>` singleton lists new batches. It checks
 the rows. The append uses the group-committed path each project's chain uses today, and advances
 `audit_spool_cursors` in the same transaction, so a merge that re-runs appends nothing twice.
 
-- **A gap** (a batch missing between two it has, for a node) or a batch that doesn't check out is
-  never appended. It's reported in health as `spool_broken: {region, node, batch, why}`, with an
-  `audit.spool_gap` row in the chain of each project that node's neighbouring batches touched.
+- **A gap** (a batch missing between two it has, for a node, or at or below the node's high-water
+  mark) or a batch that doesn't check out is never appended. It's reported in health as
+  `spool_broken: {region, node, batch, why}`, with an `audit.spool_gap` row in the chain of each
+  project that node's neighbouring batches touched. Rows a node dropped (its spool full) are
+  counted into its next batch and reported the same way.
+- **The high-water mark.** Each beacon ask carries the node's last stored batch, and the home
+  keeps the highest, so batches deleted from the end of a node's run (nothing after them) are a
+  gap too. The answer says how far the home merged the node, and the node refuses reads of values
+  while a batch waits unmerged past a minute (`region_unmerged`).
+- **Retries.** A batch number is sealed once: a put that failed is tried again with the same
+  bytes, so one stored after all isn't stored twice.
 - **Cleanup.** Merged batches are deleted after 7 days.
 - **Counters.** `last_used_at` merges as a maximum. Read quotas count per region: a token reads
   at most `ROLL_SECRETS_READS_PER_MINUTE` in each region, counted on that region's nodes.
@@ -567,7 +575,14 @@ The spool is roll-region's, so roll-access spools its own grant-use rows the sam
     heartbeats, and the reseal's `"all"` is the home's as now.
   - **What the old key still holds.** Spool batches MACed with it. Health's `resealed` waits for
     every spool to be merged past the rotation (`spool: {drained_since: <key id>}`) before
-    `ROLL_SECRET_KEY_PREVIOUS` may go.
+    `ROLL_SECRET_KEY_PREVIOUS` may go. Built (`roll_region::drain`, docs/secrets.md "In several
+    regions"): a region is drained once its last merge under the current key took everything it
+    found within the last 5 minutes and no node still writes under another key (a run whose last
+    batch was MACed under one, merged in the last 5 minutes, and not followed by a newer run of the
+    same node). roll-access's reseal waits the same way. A region that never merges again is
+    retired by the operator (`POST /v1/secrets/regions/{region}/retire`, only after 5 minutes
+    without a whole merge), its unmerged batches reported as a gap; an idle node still on the old
+    key isn't seen, as a node without heartbeats isn't by the reseal.
 - **Data keys.** A project's rotation, re-encryption and destruction are home writes. A replica
   holds rings and values from the same transactions, so it never has a value under a key its
   ring lacks. A replica, like any database copy ("Database copies"), holds a destroyed older key

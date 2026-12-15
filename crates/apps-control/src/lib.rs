@@ -42,6 +42,7 @@ pub mod template;
 pub mod template_previews;
 pub mod template_rotate;
 pub mod template_data;
+pub mod template_history;
 pub mod template_saved;
 pub mod template_stream;
 pub mod udp;
@@ -944,9 +945,12 @@ pub type HostTarget = (String, String, Option<String>, Option<u16>);
 
 /// Link keys roll secrets didn't delete from a folder ([`Apps::delete_link_keys`]): which, and
 /// until when (a change request applied, or why it refused, in words that hold no value).
+/// `step_up`: roll secrets asked the person's session to confirm it's them first.
+#[derive(Default)]
 struct KeysKept {
     names: Vec<String>,
     until: String,
+    step_up: Option<String>,
 }
 
 /// Another service's values a reference may read: which of them are sealed, and which come from
@@ -1750,7 +1754,7 @@ impl Apps {
                     return Err(Error::BadRequest(format!("a Git login's reference names production's secret (roll://production/…), not {e}'s: fetches are the service's, whatever environment deploys")));
                 }
                 let Some(who) = who else { return Err(Error::BadRequest("a Git login's roll:// secret is set through the API, by a person who may reveal it".into())) };
-                Some(self.deps.secrets.bind_ref_runtime(who, &svc.project, service, r, PRODUCTION).await.map_err(|why| Error::Forbidden(format!("{r}: {why:#}")))?)
+                Some(self.deps.secrets.bind_ref_runtime(who, &svc.project, service, r, PRODUCTION).await.map_err(|why| integrations::StepUp::or(why, |why| Error::Forbidden(format!("{r}: {why:#}"))))?)
             }
             Some((_, Some(Err(e)))) => return Err(e),
             _ => None,
@@ -2279,11 +2283,12 @@ impl Apps {
     /// recorded by the write (`left_link_keys`) for its next move or delete to try again, and is
     /// named here by environment, key and why. What an earlier move left is tried again first. A
     /// write that then fails leaves the service where it was, its links resolved by roll apps
-    /// until its next variables move writes their keys again (as after a restore).
-    async fn leave_link_keys(self: &Arc<Self>, svc: &crate::store::ServiceRow, who: integrations::Asker<'_>) -> Vec<String> {
+    /// until its next variables move writes their keys again (as after a restore). The one
+    /// refusal that holds it is step-up: the person confirms it's them and moves it again.
+    async fn leave_link_keys(self: &Arc<Self>, svc: &crate::store::ServiceRow, who: integrations::Asker<'_>) -> Result<Vec<String>> {
         self.retry_left_link_keys(&svc.id, who).await;
         let sid = svc.id.clone();
-        let Ok(envs) = self.db(move |s| s.environments(&sid)).await else { return Vec::new() };
+        let Ok(envs) = self.db(move |s| s.environments(&sid)).await else { return Ok(Vec::new()) };
         let mut left = Vec::new();
         for env in envs {
             let (sid, e) = (svc.id.clone(), env.name.clone());
@@ -2294,10 +2299,11 @@ impl Apps {
             }
             match self.delete_link_keys(integrations::Deleter::Asking(who), &svc.project, &env.name, &svc.id, &names, &format!("{}'s links, left behind as it moved out of the project", svc.name)).await {
                 Ok(_) => self.clear_link_keys(&svc.id, &env.name, names.into_keys()).await,
+                Err(KeysKept { step_up: Some(why), .. }) => return Err(Error::StepUpRequired(why)),
                 Err(kept) => left.push(format!("its {} link keys {} (roll secrets didn't delete them: {})", env.name, kept.names.join(", "), kept.until)),
             }
         }
-        left
+        Ok(left)
     }
 
     /// After a transfer's write: the link keys it recorded as left in `from`'s folders (all of
@@ -2373,7 +2379,7 @@ impl Apps {
         if wrote.values().all(Vec::is_empty) {
             return Ok(0);
         }
-        let listed = self.deps.secrets.service_keys(project, env, service).await.map_err(|e| KeysKept { names: wrote.values().flatten().cloned().collect(), until: format!("roll secrets answers: {e:#}") })?;
+        let listed = self.deps.secrets.service_keys(project, env, service).await.map_err(|e| KeysKept { names: wrote.values().flatten().cloned().collect(), until: format!("roll secrets answers: {e:#}"), ..Default::default() })?;
         let gone: Vec<String> = wrote.iter().flat_map(|((k, r), names)| names.iter().filter(|n| listed.iter().any(|l| l.name == **n && l.link_key_of(*k, r))).cloned().collect::<Vec<_>>()).collect();
         if gone.is_empty() {
             return Ok(0);
@@ -2383,16 +2389,16 @@ impl Apps {
             integrations::Deleter::Maker(m) => {
                 return match self.deps.secrets.delete_keys_as_maker(m, project, env, service, gone.clone()).await {
                     Ok(Ok(_)) => Ok(gone.len()),
-                    Ok(Err(why)) => Err(KeysKept { names: gone, until: format!("whoever made or offered the move may delete them ({why})") }),
-                    Err(e) => Err(KeysKept { names: gone, until: format!("{e:#}") }),
+                    Ok(Err(why)) => Err(KeysKept { names: gone, until: format!("whoever made or offered the move may delete them ({why})"), ..Default::default() }),
+                    Err(e) => Err(KeysKept { names: gone, until: format!("{e:#}"), ..Default::default() }),
                 };
             }
-            integrations::Deleter::Nobody => return Err(KeysKept { names: gone, until: "someone who may write the folder deletes them".into() }),
+            integrations::Deleter::Nobody => return Err(KeysKept { names: gone, until: "someone who may write the folder deletes them".into(), ..Default::default() }),
         };
         match self.deps.secrets.write_folder(who, project, env, service, Vec::new(), gone.clone(), true, message).await {
             Ok(integrations::FolderWrite::Applied { .. }) => Ok(gone.len()),
-            Ok(integrations::FolderWrite::Requested { id }) => Err(KeysKept { names: gone, until: format!("roll secrets' change request {id} is applied") }),
-            Err(e) => Err(KeysKept { names: gone, until: format!("{e:#}") }),
+            Ok(integrations::FolderWrite::Requested { id }) => Err(KeysKept { names: gone, until: format!("roll secrets' change request {id} is applied"), ..Default::default() }),
+            Err(e) => Err(KeysKept { names: gone, until: format!("{e:#}"), step_up: integrations::StepUp::of(&e) }),
         }
     }
 
@@ -2819,7 +2825,17 @@ impl Apps {
         };
         let (sid, e) = (r.service.clone(), r.name.clone());
         let data = match self.db(move |s| Ok((s.env_data(&sid, &e)?, s.env_branches(&sid, &e)?))).await? {
-            (true, branches) => Some(serde_json::json!({ "mode": "branch", "branches": branches.iter().map(|(k, rr, _)| serde_json::json!({ "kind": k.as_str(), "ref": rr })).collect::<Vec<_>>() })),
+            // Each branch's id and name (never what it hands out): where the Data tab opens it.
+            (true, branches) => Some(serde_json::json!({ "mode": "branch", "branches": branches.iter().map(|(k, rr, m)| {
+                let kept: Value = serde_json::from_str(&m.kept).unwrap_or_default();
+                let mut b = serde_json::json!({ "kind": k.as_str(), "ref": rr });
+                for f in ["id", "name"] {
+                    if let Some(v) = kept.get(f).and_then(Value::as_str) {
+                        b[if f == "id" { "branch" } else { "name" }] = Value::from(v);
+                    }
+                }
+                b
+            }).collect::<Vec<_>>() })),
             (false, _) => None,
         };
         let (sid, e) = (r.service.clone(), r.name.clone());
@@ -2908,6 +2924,8 @@ impl Apps {
             },
             checks: r.checks.clone(),
             preview_seed: self.preview_seed_of(&r).await,
+            left_out: self.template_left_out(&svc, &r).await.ok().flatten().map(|why| crate::template_previews::Off::LeftOut(why).why()),
+            restore_refused: self.restore_refused(&svc, &r).await,
             heartbeat_states: self.heartbeat_states_of(&r.service, &r.name, &r.heartbeats).await,
             heartbeats: r.heartbeats.clone(),
             split: r.split.clone(),
@@ -5424,6 +5442,15 @@ impl Apps {
             let stale: Vec<String> = plans.iter().flat_map(|p| p.stale.clone()).collect();
             self.deps.secrets.write_folder(who, &svc.project, env, &svc.id, with_links, stale, true, &message).await
         };
+        // A person's own move whose session roll secrets asks to confirm it's them: asked the same,
+        // nothing recorded as refused, and it runs again once they have. A deploy's goes on as any
+        // refusal does (the deploy isn't held for it).
+        if let Err(e) = &wrote
+            && !auto
+            && let Some(why) = integrations::StepUp::of(e)
+        {
+            return Err(Error::StepUpRequired(why));
+        }
         // Refused with its links (the caller may not link a resource, one isn't on the project's
         // canvas…): the variables again without them, and the links stay roll apps', said why.
         let links_refused = match &wrote {
@@ -5522,7 +5549,7 @@ impl Apps {
                             true => self.deps.secrets.bind_ref_runtime(who, &svc_row.project, service, v, env).await,
                             false => self.deps.secrets.bind_ref(who, &svc_row.project, service, v).await,
                         };
-                        makers.insert(k.clone(), bound.map_err(|why| Error::Forbidden(format!("{k}: {v}: {why:#}")))?);
+                        makers.insert(k.clone(), bound.map_err(|why| integrations::StepUp::or(why, |why| Error::Forbidden(format!("{k}: {v}: {why:#}"))))?);
                     }
                     Some(Err(e)) => return Err(Error::BadRequest(format!("{k}: {e}"))),
                     _ => {}
@@ -5611,7 +5638,7 @@ impl Apps {
                 match self.deps.secrets.write_folder(who, &svc_row.project, env, service, vars, unset_folder.clone(), false, &format!("{}'s variables, set through roll apps", svc_row.name)).await {
                     Ok(integrations::FolderWrite::Applied { .. }) => {}
                     Ok(integrations::FolderWrite::Requested { id }) => request = Some(id),
-                    Err(e) => return Err(Error::Forbidden(format!("{folder} in roll secrets: {e:#}"))),
+                    Err(e) => return Err(integrations::StepUp::or(e, |e| Error::Forbidden(format!("{folder} in roll secrets: {e:#}")))),
                 }
                 for k in &to_folder {
                     set.remove(k);
@@ -6042,6 +6069,13 @@ impl Apps {
         let names: Vec<String> = set.iter().map(|k| k.name.clone()).collect();
         let folder = crate::model::service_folder(&svc.id);
         let wrote = self.deps.secrets.write_folder(who, &svc.project, &env.name, &svc.id, set, unset.clone(), true, &format!("{}'s links, moved in from roll apps", svc.name)).await;
+        // As a move of the variables (above): a person's is asked to confirm it's them.
+        if let Err(e) = &wrote
+            && !auto
+            && let Some(why) = integrations::StepUp::of(e)
+        {
+            return Err(Error::StepUpRequired(why));
+        }
         let answer = match &wrote {
             Ok(w @ FolderWrite::Applied { seq }) => {
                 let entry = Audit::service("variables.moved", &svc.id, &env.name, by, json!({ "folder": folder, "links": names, "unlinked": unset.len(), "seq": seq }));
@@ -6126,6 +6160,10 @@ impl Apps {
                         return Err(Error::Conflict(format!("{} {ref} stays linked: deleting its keys in {}'s {folder} needs approval (roll secrets' change request {id}); once it's applied, unlink again", kind.as_str(), env.name)));
                     }
                     Err(e) => {
+                        // A stale session: asked to confirm it's them, and it stays linked meanwhile.
+                        if let Some(why) = integrations::StepUp::of(&e) {
+                            return Err(Error::StepUpRequired(why));
+                        }
                         self.audit("variables.move_refused", service, &env.name, by.clone(), json!({ "folder": folder, "unlink": { "kind": kind.as_str(), "ref": r#ref, "keys": gone.len() }, "why": format!("{e:#}") })).await;
                         return Err(Error::Forbidden(format!("{} {ref} stays linked: its keys in {}'s {folder} can't be deleted as you ({e:#})", kind.as_str(), env.name)));
                     }
@@ -6877,7 +6915,7 @@ impl Apps {
     /// a sensitive key is opted in for one host, never both).
     #[allow(clippy::too_many_arguments)]
     async fn dns_token(&self, who: integrations::Asker<'_>, project: &str, env: &str, service: &str, reference: &str, use_id: &'static str, purpose: &str, to: &'static str) -> Result<String> {
-        self.deps.secrets.use_once(who, project, env, service, reference, use_id, purpose, Some(to)).await.map_err(|why| Error::Forbidden(format!("{reference}: {why:#} (it must be a key you may reveal)")))
+        self.deps.secrets.use_once(who, project, env, service, reference, use_id, purpose, Some(to)).await.map_err(|why| integrations::StepUp::or(why, |why| Error::Forbidden(format!("{reference}: {why:#} (it must be a key you may reveal)"))))
     }
 
     /// roll's issuer token for `service` in `env` (`sub = roll-apps:<project>:<service>:<env>`)

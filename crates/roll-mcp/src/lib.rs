@@ -2063,7 +2063,7 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, v
     }
     let mut narrowing = None;
     // What the answer marks the grant with for the flow guard (`mark_flow`), from where it came.
-    let mut from = AnswerFrom::Fronted;
+    let from;
     let (mut result, route) = if let Some(t) = tools::all().iter().find(|t| t.name == name) {
         outside = t.outside;
         narrowing = t.narrowing();
@@ -2077,6 +2077,9 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, v
         let headers = forward_headers(&ctx.headers, &args);
         ctx.sent();
         let mut result = set.call(ctx.m.api.clone(), headers, ext, name.to_string(), args.clone()).await;
+        // The set says when every repo its answer read was public (roll_auth::mcp::PUBLIC_READ):
+        // for the flow guard only, so it never leaves roll.
+        from = AnswerFrom::Fronted { public: public_read(&mut result) };
         // The gate's refusal of a fronted tool's request reads as roll's own tools' do: an approval
         // to wait on (`approval_pending`, a `retry` with `approval`), or where to widen the token.
         if result["isError"] == true && result["structuredContent"]["http_status"] == 403 {
@@ -2208,8 +2211,22 @@ async fn operator_audit(ctx: &Arc<Ctx>, row: Option<String>, name: &str, route: 
 enum AnswerFrom<'a> {
     Roll(&'a tools::Tool),
     Upstream(&'a gateway::Offered),
-    /// A fronted set's (roll code's): its definition says what it reads.
-    Fronted,
+    /// A fronted set's (roll code's): its definition says what it reads, and `public` that what
+    /// this call read was public (roll code's repos: [`public_read`]).
+    Fronted { public: bool },
+}
+
+/// Take the fronted set's word that what a call read was public out of its answer
+/// (`roll_auth::mcp::PUBLIC_READ`, roll code's flow guard's rule): whether it said so.
+fn public_read(result: &mut Value) -> bool {
+    let Some(meta) = result.get_mut("_meta").and_then(Value::as_object_mut) else { return false };
+    let public = meta.remove(roll_auth::mcp::PUBLIC_READ) == Some(Value::Bool(true));
+    if meta.is_empty()
+        && let Some(o) = result.as_object_mut()
+    {
+        o.remove("_meta");
+    }
+    public
 }
 
 /// Whether a call of `name` sends data out (the flow guard's `egress`, roll_access::flow): a roll
@@ -2246,7 +2263,8 @@ async fn mark_flow(ctx: &Ctx, name: &str, result: &Value, outside: &[&str], from
     let private = match from {
         AnswerFrom::Roll(t) => t.private(),
         AnswerFrom::Upstream(o) => o.private,
-        AnswerFrom::Fronted => tools::reads_data(name),
+        // A public repo's content was anyone's to read already: it can't leak.
+        AnswerFrom::Fronted { public } => tools::reads_data(name) && !public,
     };
     // An upstream's answer the gateway found sensitive data in is private data, whoever may call
     // the upstream (docs/mcp.md, "Sensitive data in the gateway"): the flow guard decides from there.

@@ -148,7 +148,7 @@ const RECORDER_JS: &str = include_str!("recorder.js");
 pub const BROWSER_GIB: f64 = 1.0;
 /// The screenshot image with `playwright-core` added (Firefox and WebKit are in the base image,
 /// but only Playwright drives them): built once per node from [`BROWSERS_DOCKERFILE`] when a
-/// project asks for other browsers (`github.browsers`).
+/// project asks for other browsers (`checks.browsers`).
 pub const BROWSERS_IMAGE: &str = "roll-previews-shot:1.64.1";
 /// Built `FROM` the configured screenshot image (an operator's mirror of it too). `playwright-core`
 /// pinned to the image's Playwright, with no install scripts run.
@@ -3695,7 +3695,7 @@ impl Runtime {
             let r = if wanted { Some(self.other_browsers(name, port, opts).await) } else { None };
             (r, started.elapsed().as_millis() as u64)
         };
-        // Its Storybook's stories, in a run of their own alongside (`github.storybook`).
+        // Its Storybook's stories, in a run of their own alongside (`checks.storybook`).
         let stories_run = async {
             let mut took = 0;
             let r = match opts.stories.as_deref().filter(|p| crate::settings::page_path_ok(p) && p.ends_with('/')) {
@@ -3806,10 +3806,10 @@ impl Runtime {
         Ok(shot)
     }
 
-    /// A service's Storybook stories (`github.storybook`; Chromatic's stories), served at `at`: a
+    /// A service's Storybook stories (`checks.storybook`; Chromatic's stories), served at `at`: a
     /// run of their own in its network, locked down as the screenshot's is, each story a page
     /// (`story:<id>`).
-    /// The stories in `runs` containers side by side (`github.story_runs`), each its share of the
+    /// The stories in `runs` containers side by side (`checks.story_runs`), each its share of the
     /// touched-first order, merged back into that order: the shots, what was left, and the
     /// containers' time together (what it costs). One that fails leaves the others' stand; all
     /// failing is the first's error.
@@ -3926,7 +3926,7 @@ impl Runtime {
         Ok(browser_story_shots(&out, &ids, &browsers))
     }
 
-    /// A flows' run in another engine (`github.flow_browsers`; docs/previews.md, "In Firefox and
+    /// A flows' run in another engine (`checks.flow_browsers`; docs/previews.md, "In Firefox and
     /// WebKit too"): `opts.flows` replayed by `browsers.js` in `engine`, each checkpoint a page
     /// (`flow:<name>.<n>@<engine>`), in the service's network and locked down as the other
     /// browsers' run is, signed in first as Chromium's is. Under the same page budget and time
@@ -4831,7 +4831,7 @@ async fn read_answer(resp: Response, most: usize) -> crate::ports::Fetched {
     crate::ports::Fetched { status, headers, body, truncated }
 }
 
-/// The app's sign-in a screenshot run's browsers take first (`github.login`, a trusted preview's,
+/// The app's sign-in a screenshot run's browsers take first (`checks.login`, a trusted preview's,
 /// its variables in place; checked again), as the first line of their container's stdin, which
 /// its shell writes to a file of the container's own that the browser's script reads and
 /// removes: never a command line, an environment variable or the record. An empty line for none.

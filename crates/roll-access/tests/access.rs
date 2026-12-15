@@ -6450,6 +6450,85 @@ async fn a_rotated_key_reseals_what_access_keeps_under_the_new_key() {
     assert!(mine.get("reseal").is_none(), "{mine}");
 }
 
+/// The home as a read region reaches it in these tests: its router in process.
+struct HomeLink(Router, std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl roll_region::Home for HomeLink {
+    async fn forward(&self, req: Request<bytes::Bytes>, _client: Option<String>) -> Result<axum::response::Response, String> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (parts, body) = req.into_parts();
+        self.0.clone().oneshot(Request::from_parts(parts, Body::from(body))).await.map_err(|e| e.to_string())
+    }
+
+    async fn beacon(&self, _: &[roll_region::spool::Mark]) -> Result<roll_region::Beacon, String> {
+        Ok(roll_region::Beacon { seq: 1, merged: None })
+    }
+}
+
+/// A read region's gate (docs/secrets/multi-region.md): a request it can't decide without a write
+/// its replica can't make goes to the home as it came. A decoy token's use is told there, and a
+/// made-up token goes the same way, so the two still look alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_region_sends_a_decoys_use_home_where_its_told() {
+    let d = Daemon::new(50);
+    let rules = json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }]);
+    let (s, g) = d.call(OPERATOR, Method::POST, "/v1/access/tokens", Some(json!({ "name": "keys in the old wiki", "rules": rules, "decoy": true }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{g}");
+    let (id, token) = (g["grant"]["id"].as_str().unwrap().to_string(), g["token"].as_str().unwrap().to_string());
+    // The region: a replica of the home's database (SQLite's backup; on Postgres the home's schema
+    // read-only), its own gate, and a spool.
+    let dir = d._dir.path();
+    let replica = match std::env::var(code_sql::TEST_DATABASE_ENV).ok().filter(|u| !u.trim().is_empty()) {
+        Some(url) => code_sql::Db::connect_read_only(url.trim(), std::fs::read_to_string(dir.join("access.db.pg-schema")).unwrap().trim(), code_sql::PgOptions { max_connections: 4, ..Default::default() }).unwrap(),
+        None => {
+            let from = rusqlite::Connection::open(dir.join("access.db")).unwrap();
+            let mut to = rusqlite::Connection::open(dir.join("replica.db")).unwrap();
+            rusqlite::backup::Backup::new(&from, &mut to).unwrap().run_to_completion(1024, std::time::Duration::ZERO, None).unwrap();
+            drop(to);
+            code_sql::Db::open_sqlite_read_only(&dir.join("replica.db"), code_sql::SqliteOptions::default()).unwrap()
+        }
+    };
+    let region_access = Access::with_db(replica, Config { locked: true, ..Config::default() }, Resolvers::default()).unwrap();
+    assert!(region_access.store.db_for_tests().is_read_only());
+    let spool: Arc<dyn roll_region::spool::Store> = Arc::new(roll_region::spool::Dir::new(dir.join("spool")).unwrap());
+    let keys = roll_region::spool::SpoolKeys::derive(&roll_keyring::DeploymentKeys::new(CHAIN_KEY.to_string().into(), None, None).unwrap());
+    region_access.store.set_spool(Arc::new(roll_region::spool::Writer::start(spool, keys, roll_access::spool::SPOOL_PRODUCT, "us-west-2", "n1").unwrap()));
+    let rules = vec![roll_auth::Rule { route: "/v1/workspace", access: roll_auth::Access::User("a user's own projects") }];
+    let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), rules, d.people.clone(), roll_auth::Origins::Local, "http://localhost:3000");
+    gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(region_access.clone())));
+    let local = Router::new().route("/v1/workspace/projects", axum::routing::get(|| async { "answered in the region" })).layer(axum::middleware::from_fn_with_state(gate, roll_auth::check));
+    let link = Arc::new(HomeLink(d.router.clone(), Default::default()));
+    let region = Arc::new(roll_region::Region::new("us-west-2", link.clone(), Arc::new(|| Ok(1))));
+    region.poll().await;
+    let app = roll_region::layer(local, region, |_, _| roll_region::Served::Local);
+    let get = |token: String| {
+        let req = Request::builder().uri("/v1/workspace/projects").header("authorization", format!("Bearer {token}")).body(Body::empty()).unwrap();
+        let app = app.clone();
+        async move {
+            let r = app.oneshot(req).await.unwrap();
+            (r.status(), r.into_body().collect().await.unwrap().to_bytes())
+        }
+    };
+    let used = get(token).await;
+    let unknown = get(roll_access::new_secret("rlt_")).await;
+    assert_eq!(used.0, StatusCode::UNAUTHORIZED, "{:?}", used.1);
+    assert_eq!(used, unknown, "answered as a made-up token is");
+    assert_eq!(link.1.load(std::sync::atomic::Ordering::SeqCst), 2, "both went to the home");
+    // The home told it, and logged it.
+    let mut told = Vec::new();
+    for _ in 0..100 {
+        told = d.people.1.lock().unwrap().clone();
+        if told.iter().any(|t| t.starts_with("usr_root: A decoy token was used")) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(told.iter().any(|t| t.starts_with("usr_root: A decoy token was used")), "{told:?}");
+    let log = d.audit_until("/v1/access/audit?limit=50", |log| log.as_array().is_some_and(|l| l.iter().any(|e| e["source"] == "decoy" && e["grant_id"] == id.as_str()))).await;
+    assert!(log.as_array().unwrap().iter().any(|e| e["source"] == "decoy" && e["grant_id"] == id.as_str()), "{log}");
+}
+
 /// A read region's gate rows (docs/secrets/multi-region.md, 4.4): spooled there, merged at the home
 /// onto the one chain in order; a batch missing between two is reported (a `spool_gap` row, and
 /// `audit_spool_breaks`) and the chain still verifies.
@@ -6466,10 +6545,11 @@ fn a_read_regions_spooled_rows_merge_onto_the_chain_and_a_missing_batch_is_repor
     }
     let second = spool.list("access/spool/us-west-2/").unwrap().into_iter().find(|k| k.ends_with("00000000000000000002")).unwrap();
     spool.delete(&second).unwrap();
+    let keys_id = keys.id();
     let reader = roll_region::spool::Reader { store: spool, keys, product: roll_access::spool::SPOOL_PRODUCT.into(), region: "us-west-2".into() };
-    let m = store.merge_spool(&reader).unwrap();
+    let m = store.merge_spool(&reader, &keys_id).unwrap();
     assert_eq!((m.batches, m.rows, m.breaks.len()), (2, 2, 1));
-    assert_eq!(store.merge_spool(&reader).unwrap().rows, 0, "nothing twice");
+    assert_eq!(store.merge_spool(&reader, &keys_id).unwrap().rows, 0, "nothing twice");
     assert_eq!(store.spool_breaks().unwrap().len(), 1);
     let v = store.verify_audit_chain().unwrap();
     assert!(v.ok && v.rows == 3, "two merged rows and the gap's: {v:?}");

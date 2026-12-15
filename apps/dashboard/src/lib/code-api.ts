@@ -1061,7 +1061,7 @@ export interface PreviewEnvironment {
   page_health?: { errors: number; first_error: string | null; failed: number; first_failed: string | null };
   /** How much its page differs from the project's preview of the default branch. */
   base_change?: { branch: string; percent: number; phone_percent: number | null; head?: string | null; load_ms?: number | null; lcp_ms?: number | null; a11y_added?: number | null; errors_added?: number | null; text?: { added: string[]; removed: string[]; added_n: number; removed_n: number } | null; links_added?: number | null; seo_added?: number | null; api?: { added: string[]; removed: string[]; added_n: number; removed_n: number } | null; api_breaking?: string[]; api_unread?: boolean; endpoints?: { path: string; ms: number; status: number; main_ms: number | null; slower: boolean; shape_changes?: { path: string; main: string; now: string | null }[] }[] };
-  /** The project's other pages (`github.pages`): errors while each loaded, change since the push before, against the default branch. */
+  /** The project's other pages (`checks.pages`): errors while each loaded, change since the push before, against the default branch. */
   /** The project's other pages: each one's checks too, and what of them is new against main's same page. */
   pages?: {
     path: string;
@@ -1102,6 +1102,19 @@ export interface PreviewEnvironment {
   new_errors?: { branch: string; total: number; errors: { service: string; title: string }[] };
   slower_routes?: { branch: string; routes: { name: string; p50_ms: number; main_p50_ms: number; /** The span whose time grew most: [name, ms, main's ms]. */ grew?: [string, number, number]; budget_ms?: number }[] };
   page_a11y?: { issues: { kind: string; count: number; first: string | null; impact?: "minor" | "moderate" | "serious" | "critical" | null; help?: string | null }[]; lang: boolean; title: boolean; seo?: string[] };
+}
+
+/** A change's revision: what a push (or `revise`) made its head, on which base. */
+export interface ChangeRevision {
+  /** From 1. */
+  revision: number;
+  base: string;
+  head: string;
+  created_at: number;
+  /** The first line of its head's message ("" when unread). */
+  summary?: string;
+  /** A fork's pull request (MCP's lockdown withholds `summary`). */
+  outside?: boolean;
 }
 
 export interface Change {
@@ -2302,6 +2315,8 @@ export function createCodeApi(
     storeUnstored: (id: string, fingerprint: string, body: { key?: string; environment?: string; path?: string }) =>
       call<UnstoredStored>("POST", `${ch(id)}/unstored/${enc(fingerprint)}/store`, body),
 
+    /** Each push's head and base, newest first, 100 a page (`before`: the next page). */
+    revisions: (id: string, before?: number) => call<ChangeRevision[]>("GET", `${ch(id)}/revisions${before ? `?before=${before}` : ""}`),
     reviews: (id: string) => call<Review[]>("GET", `${ch(id)}/reviews`),
     submitReview: (id: string, body: { verdict: Verdict; body?: string; comments?: NewReviewComment[] }) =>
       call<Review>("POST", `${ch(id)}/reviews`, body),

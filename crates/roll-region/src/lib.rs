@@ -10,20 +10,22 @@
 //!
 //! Phase 2 serves values too ([`Served::Values`]): audited through the region's [`spool`], which the
 //! home merges into the one audit chain, and only while the replica is within
-//! [`VALUES_MAX_STALE`] of the home.
+//! [`VALUES_MAX_STALE`] of the home. Whether a key rotation still waits on a region's spool is
+//! [`drain`]'s.
 //!
 //! Phase 1 (5, "Phase 1") asks the home for its beacon directly
 //! ([`BEACON_PATH`]): a node is fresh while it confirmed the home's `seq` within [`FRESH_FOR`], so
 //! reads stop that long into a home outage. The ledger (phase 3) replaces the ask.
 
+pub mod drain;
 mod freshness;
 mod serve;
-mod sign;
+pub mod sign;
 pub mod spool;
 
 pub use freshness::{Freshness, Position, Refusal};
-pub use serve::{Classify, ClientOf, Clock, Home, Region, Replica, Served, layer};
-pub use sign::{Keys, Verified, VerifyError, carries};
+pub use serve::{Beacon, Classify, ClientOf, Clock, Home, Region, Replica, Served, layer};
+pub use sign::{Keys, Verified, VerifyError, carries, precheck};
 
 use std::time::Duration;
 
@@ -41,6 +43,9 @@ pub const VALUES_MAX_STALE: Duration = Duration::from_secs(5);
 pub const POLL_EVERY: Duration = Duration::from_secs(1);
 /// The longest request body a read region holds to forward (a restore's backup is the largest).
 pub const BODY_MAX: usize = 32 << 20;
+/// The longest request body a read region holds for a request it may answer itself
+/// ([`Served::Local`], [`Served::Values`]): reads, whose bodies are a few names at most.
+pub const LOCAL_BODY_MAX: usize = 1 << 20;
 /// The longest answer from the home a read region passes back.
 pub const ANSWER_MAX: usize = 64 << 20;
 /// Where the home answers its beacon's `seq`, to signed asks only.

@@ -159,10 +159,10 @@ pub struct PreviewSpec {
     pub memory_mb: u32,
     pub cpus: f64,
     pub env: BTreeMap<String, String>,
-    /// Page states its screenshots reach (`[[preview.states]]`), as roll previews' `github.states`.
+    /// Page states its screenshots reach (`[[preview.states]]`), as roll previews' `checks.states`.
     pub states: Vec<StateRule>,
     /// More of its own pages its screenshots take (`pages = ["/pricing"]`), and selectors blanked
-    /// in them (`hide = [".clock"]`), as roll previews' `github.pages` and `github.hide`.
+    /// in them (`hide = [".clock"]`), as roll previews' `checks.pages` and `checks.hide`.
     pub pages: Vec<String>,
     pub hide: Vec<String>,
     /// The paths whose change rebuilds this service in a preview (`watch = ["web/**"]`,
@@ -246,7 +246,7 @@ pub fn page_path_ok(p: &str) -> bool {
     p.starts_with('/') && !p.starts_with("//") && p.len() <= 200 && p.bytes().all(|b| b.is_ascii_graphic() && !b"\\#\"'<>`".contains(&b))
 }
 
-/// A page state (roll previews' `github.states`, or a repo's `[[preview.states]]`): `page` of the first service's, then its steps.
+/// A page state (roll previews' `checks.states`, or a repo's `[[preview.states]]`): `page` of the first service's, then its steps.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StateRule {

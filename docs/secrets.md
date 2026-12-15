@@ -756,6 +756,8 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   | `template` | the file rendered from this template instead (below; 16 KiB at most) |
   | `template-configmap` | the template from a ConfigMap in the pod's namespace, `NAME/KEY` |
   | `template-output` | the rendered file's name in `/run/roll` (default `secrets`) |
+  | `template.NAME` | one more template, inline, rendered to `/run/roll/NAME` (16 KiB at most; below) |
+  | `template-configmap.NAME` | one more template from a ConfigMap in the pod's namespace (`NAME/KEY`), rendered to `/run/roll/NAME` |
   | `file-group` | the group (a GID) the agent's files are shared through when its containers run as different users (else the pod's `fsGroup`, only with a `containers` list; below) |
   | `containers` | which containers get the agent (default every one, init containers too) |
   | `run-as-user` | the sidecar's user, when the pod's `securityContext` names none |
@@ -825,12 +827,32 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   Agent's templates do: `--template` (["A local agent"](#a-local-agent): `{{ .KEY }}`, `{{ .KEY |
   json }}`…, keys of the agent's own folder only), to `/run/roll/<template-output>` (default
   `/run/roll/secrets`), `ROLL_SECRETS_FILE` in the app's environment. An inline template reaches
-  the sidecar as a downward API file of the pod's own annotation, a ConfigMap's as a `configMap`
-  volume of that one key (any ConfigMap in the pod's namespace, as the pod could mount itself),
-  either read-only at `/run/roll-template` in the sidecar only; the rendered file goes in the memory
-  volume. The injector doesn't parse the template: a tag that doesn't parse, or a key the folder
-  hasn't got, stops the agent at start with a message naming it (its log, `kubectl logs -c
+  the sidecar as a downward API file of the pod's own annotation, a ConfigMap's as that one key
+  (any ConfigMap in the pod's namespace, as the pod could mount itself), all of them in one
+  projected volume read-only at `/run/roll-template` in the sidecar only; the rendered files go in
+  the memory volume. The injector doesn't parse a template: a tag that doesn't parse, or a key the
+  folder hasn't got, stops the agent at start with a message naming it (its log, `kubectl logs -c
   roll-secrets-agent`), so the pod doesn't start.
+- **Several templates.** `template.NAME` (inline) and `template-configmap.NAME` (`NAME/KEY`) each
+  add one, rendered to `/run/roll/NAME` (`--render`, ["A local agent"](#a-local-agent)), beside
+  the pod's `template` or `write` file or without one; the app finds them by name (only the pod's
+  own file is `ROLL_SECRETS_FILE`). A pod has 32 templates at most, each inline one 16 KiB at most
+  (and the pod's annotations 256 KiB together, Kubernetes' limit). A file named twice (two
+  templates of one `NAME`, or a `NAME` that's the `template-output`, `secrets.env` or
+  `secrets.json` too), a `NAME` that isn't a file name, and `agent-token` are denied. Named
+  templates need an agent image with `--render` (this release's or later): an older `image`
+  annotation's agent stops at start saying it doesn't know the flag.
+- **No command after a render.** The injector sets no `--on-render`, and no annotation asks for
+  one. A command runs in the agent's container, whose image (distroless, `roll` alone) has nothing
+  else to run, and it can't reach the app's processes: telling one to reload needs
+  `shareProcessNamespace`, which shows every container's processes to every other one, with
+  their command lines, their environment (`/proc/<pid>/environ`) and their root filesystem to any
+  of the same user, so the app's values and the agent's token to a log shipper beside them, and
+  even then which process is the app's is a guess. An app that loads its file at start reads it
+  again on its own: on a change to the file (it's replaced, so watch the folder), or on a timer;
+  or it asks the agent over HTTP, which always answers the current values. A sidecar you write
+  yourself ([A sidecar](secrets/platforms.md#a-sidecar)) can use `--on-render` with an image of
+  your own.
 - **Idempotent.** The injector marks a pod it changed (`secrets.roll.sh/injected`); a pod with the
   mark and the sidecar (a reinvocation, a copy of an injected pod) is left as it is, and a pod
   re-created by its controller is a new pod from its template, injected once. A pod with the mark
@@ -860,8 +882,9 @@ The webhook's tests (`injector_test.go`, AdmissionReview fixtures in `testdata/`
 and the pod after it, a pod that didn't opt in, a second admission, a bad annotation, containers
 of different users sharing through the pod's `fsGroup` with a `containers` list (the exact patch,
 with a ConfigMap's template; the unlisted container untouched), denied with only the `fsGroup`,
-served through an annotation's group, and denied with no group, an inline template, and the TLS
-bootstrap against a fake API server. The steps: [The
+served through an annotation's group, and denied with no group, an inline template, several
+templates (inline and from a ConfigMap, beside the pod's own and beside `write`, and the files
+named twice, bad names and too many denied), and the TLS bootstrap against a fake API server. The steps: [The
 injector](secrets/platforms.md#the-injector).
 ## AWS Lambda
 `sdk/lambda-extension` is a layer, as AWS's Parameters and Secrets Lambda Extension: it answers a
@@ -955,21 +978,52 @@ to install. An app moves between it and the Lambda extension unchanged:
   are in the file in the clear: put it in memory (a tmpfs, a Kubernetes `emptyDir` with `medium:
   Memory`, as [the injector](#a-kubernetes-injector) does). `/health` answers 503 (`writing`) until
   the file is written.
-- **A template** (`--template FILE` with `--write OUT`), as Vault Agent's and Infisical's agent's
-  templates are used: `OUT` is `FILE` rendered instead of dotenv or JSON, and rendered again each
-  time the folder changes, as above. `FILE` is read once, at start (64 KiB at most, UTF-8). Its tags
-  are `{{ .KEY }}`, the value of `KEY` in the agent's own folder as it is, and `{{ .KEY | filter
-  }}`, the value escaped for where it goes, filters applied left to right: `json` (a JSON string,
-  quoted), `yaml` (a YAML double-quoted scalar, every control character and line separator
-  escaped), `shell` (a single-quoted shell word), `dotenv` (quoted as every `.env` roll writes) and
-  `base64`. That's all of it: no conditions, loops or functions, and nothing that reads a file or
-  the environment or runs anything, so a template can only arrange the folder's values. Every `{{`
-  opens a tag, and a tag that doesn't parse stops the agent at start, naming its line. A key the
-  folder hasn't got (or that isn't given to this login) is an error at start, where the agent
-  exits naming it, and at every render after, where the file keeps what it had and the agent says
-  which key on stderr: never rendered empty. Names that steer programs aren't left out: the
-  template names its keys. (`roll secrets render` is the one-shot `${KEY}` filler for a config
-  file, with `roll://` references to other folders; the agent's template reads only its folder.)
+- **A template** (`--template FILE` with `--write OUT`, or `--render FILE=OUT`), as Vault Agent's and
+  Infisical's agent's templates are used: `OUT` is `FILE` rendered instead of dotenv or JSON, and
+  rendered again each time the folder changes, as above. `FILE` is read once, at start (64 KiB at
+  most, UTF-8). Its tags are `{{ .KEY }}`, the value of `KEY` in the agent's own folder as it is,
+  and `{{ .KEY | filter }}`, the value escaped for where it goes, filters applied left to right:
+  `json` (a JSON string, quoted), `yaml` (a YAML double-quoted scalar, every control character and
+  line separator escaped), `shell` (a single-quoted shell word), `dotenv` (quoted as every `.env`
+  roll writes) and `base64`. `{{ range . }}…{{ end }}` repeats what's between for every key of the
+  folder, sorted, where `{{ .Key }}` is the key's name and `{{ .Value }}` its value, with filters as
+  anywhere: `{{ range . }}export {{ .Key }}={{ .Value | shell }}\n{{ end }}`. Inside a range those
+  two are the only tags, and a range holds no range. That's all of it: no conditions or functions,
+  and nothing that reads a file, another folder or the environment, or runs anything, so a
+  template can only arrange the folder's values. Every `{{` opens a tag, and a tag that doesn't
+  parse stops the agent at start, naming its line. A key the folder hasn't got (or that isn't
+  given to this login) is an error at start, where the agent exits naming it, and at every render
+  after, where that file keeps what it had and the agent says which key on stderr: never rendered
+  empty. A key a tag names is rendered whatever its name: the template names it. A range, which
+  names none, leaves out the names that steer programs (`LD_PRELOAD`, `NODE_OPTIONS`…) as the
+  dotenv format does, and says which on stderr (again when they change); name one in a tag to
+  render it. (`roll secrets render` is the one-shot `${KEY}` filler for a config file, with
+  `roll://` references to other folders; the agent's template reads only its folder.)
+- **Several files.** `--render FILE=OUT` repeats, with `--write` or without, up to 32 files in all
+  (split at the first `=`). Every file is rendered from one read of the agent's own folder, and
+  each is written as `--write`'s is: atomically (a new file renamed over it), 0600 or as
+  `--file-group` and `--file-mode` say, and only when what it holds changed. A file named twice, or
+  named as the token file or the fallback, is refused at start. `/health` answers 503 (`writing`)
+  until every file is written.
+- **A command after a change** (`--on-render COMMAND`), as Vault Agent's `command` and Infisical's
+  agent's `execute`: run after the agent replaced one of its files with something else (one left
+  by an earlier run too), or wrote again one it removed when roll refused the folder; never for a
+  file it makes at start where none was (an app starting after it reads the file anyway), and
+  never when what it would write is what the file holds. A burst of changes runs it once: it waits until the files have been still for 2 s
+  (at most 10 s after the burst's first change), and a command still running delays the next
+  render rather than running twice at once. It runs with **no shell**: its words are split as a
+  shell would (`'…'` literal, `"…"` with `\"`, `\\`, `\$`, `` \` ``, `\` escaping a character), and
+  `$`, `` ` ``, `|`, `&`, `;`, `<`, `>`, `(` or `)` outside quotes are refused at start rather than
+  passed on as words; write the shell yourself for one (`--on-render "sh -c 'kill -HUP \"$(cat
+  /run/app.pid)\"'"`). It's given no value, in its arguments or its environment: it gets the
+  agent's environment without roll's credentials (`ROLL_TOKEN`, `ROLL_AGENT_TOKEN`, every
+  `ROLL_*_TOKEN_FILE` and `_KEY`, as `roll run` drops them), `ROLL_RENDERED` (the files that changed,
+  listed as `PATH` lists folders), no input, and its output goes nowhere. The agent logs its exit
+  status and how long it took, never its output, and kills it (its process group, so what it
+  started too) after 30 s. **On Windows** a backslash is a path's, never an escape; a bare name is
+  found with `PATHEXT` as `roll run` finds it (`reload.cmd`), but `kill` and signals don't exist
+  (run a program that tells the app, or `cmd /c …` for a batch line); `ROLL_RENDERED` is separated
+  by `;`; and a command that outlives its 30 s is ended alone, not what it started.
 - **Sharing with a group** (Unix). The token file the agent makes and `--write`'s file are 0600,
   for the agent's user. `--file-group GID` makes them the group's too, `0640` (`--file-mode`:
   `0600`, `0640`, `0400` or `0440`; never writable by another, never readable by everyone), for
@@ -1289,8 +1343,9 @@ layer, table read or background work.
 - **Settings.** `ROLL_REGION` names the node's region, `ROLL_HOME_REGION` the home, and
   `ROLL_REGIONS` lists every region as `name=https://internal-url` (`http://` only to a loopback
   host: a forward carries the caller's credential). A read region needs `ROLL_SYSTEM_DATABASE`,
-  pointing at its replica, and runs no other product (`ROLL_PRODUCTS` and the product switches are
-  refused). Every region needs the deployment key.
+  pointing at its replica, which must be a physical standby (`pg_is_in_recovery()`, checked at
+  start: a copy, or the home's own primary by mistake, is refused), and runs no other product
+  (`ROLL_PRODUCTS` and the product switches are refused). Every region needs the deployment key.
 - **What a read region serves itself**: names and metadata only (`roll_secrets::region::ROUTES`):
   environments and the project's overview, folders, folder policies, imports and exports, a
   folder's secrets and one secret's metadata, its versions, the grid, insights, the change history
@@ -1311,8 +1366,20 @@ layer, table read or background work.
   the caller's credential again; a region decides nothing for it. The forward is signed (below),
   connects within 2 s and answers within 30 s or answers 503 `home_unreachable`, follows no
   redirect, holds at most 32 MiB of request and 64 MiB of answer, and logs no path, header or body.
+  A request the region may answer itself (metadata, values) holds at most 1 MiB of body (413
+  `too_large`): nothing is known of its caller yet. `/internal/` answers 404 in a read region
+  (the home's are for other regions' signed hops).
+- **The gate in a read region** decides what it can on the replica. What it can't decide without
+  a write the replica can't make goes to the home as it came (the answer `X-Roll-Region-Read-Only`
+  the layer forwards on): a decoy token's use (the home records and tells it; a made-up token
+  goes the same way, so the two still answer alike), a token used from a network its record
+  doesn't have yet (the home writes and tells it; once the replica has it, the region serves), an
+  unusual-behaviour finding not yet told today, and anything that writes as it decides (an `ask`'s
+  approval, a pass used). A read region with no spool keeps no gate row of its own, so its gate
+  sends every request it decides home.
 - **Fresh.** A read-region node asks the home's beacon (`GET /internal/region/beacon`, signed) every
-  second and reads its replica's. It serves locally while its last confirmation was asked under
+  second and reads its replica's. The ask names each of its spool runs' last stored batch (below),
+  and the answer says how far the home merged each. It serves locally while its last confirmation was asked under
   10 s ago (else 503 `region_isolated`) and its replica has every `seq` the home showed over 60 s
   ago (else 503 `region_behind`). Clients move to another region on any 5xx.
 - **Signed hops.** A forward and a beacon ask carry an HMAC-SHA256 over the method, path, query, the
@@ -1321,6 +1388,10 @@ layer, table read or background work.
   secret is its own. It rotates with the deployment key, in the same two steps across every region
   (a node signs with the current key and accepts the previous and next). The home refuses a hop
   that doesn't check out (401 `bad_hop`) and takes a good one's client address as the request's.
+  Before it reads a hop's body it checks what it can without it: every hop header there, the
+  timestamp within 60 s of its clock, and the sending region one `ROLL_REGIONS` lists; then it
+  hashes the body as it reads it, holding at most 256 MiB of hop bodies at once (the rest wait
+  their turn) and refusing one not read within 30 s.
 - **The beacon.** The home's `secrets:beacon` singleton bumps the one row of `region_beacon` every
   second. The row replicates with everything else, so a replica's copy says how far it has
   replayed, on any Postgres.
@@ -1331,7 +1402,9 @@ layer, table read or background work.
   secrets' audit rows and keys' last reads (`secrets/spool/<region>/<node>/<batch>`), and
   roll-access's gate rows and tokens' last uses (`access/spool/…`). A node group-commits up to 256
   rows or 50 ms into one object, put only where nothing is, one batch at a time; a node's name is
-  its own plus when it started, so a restart begins a new run. Each object is the batch's JSON (its
+  its own plus when it started, so a restart begins a new run. A batch number is sealed once: a put
+  that failed is tried again with the same bytes, so one stored after all (its answer lost) isn't
+  stored twice. Each object is the batch's JSON (its
   product, region, node, number, the previous batch's SHA-256 and the rows) and an HMAC-SHA256 under
   a key derived from the deployment key (HKDF, info `audit:spool:v1`), which rotates with it as the
   hops' key does: a node seals with the current key, the home accepts the current, previous and
@@ -1342,7 +1415,23 @@ layer, table read or background work.
   hold the row, so one not yet stored is a read with no record anywhere. A spool that can't be
   written (or doesn't store the batch within 10 s) refuses the read with a 503, and the client asks
   another region. Rows of reads that already answered (audit rows of metadata reads, last uses) are
-  kept and tried again while the store refuses, up to 65,536 rows a node.
+  kept and tried again while the store refuses, up to 65,536 rows a node; one past that (or past
+  64 KiB) is dropped and counted, and the count goes in the node's next batch, under its MAC: the
+  merge reports it (`dropped`, below). Rows a node holds in memory when its process dies are lost
+  uncounted (its next run is a new node); a read of values never is, as it answers only once its
+  row is stored.
+- **The high-water mark.** Each beacon ask carries the node's last stored batch of each run, and
+  the home keeps the highest (`audit_spool_marks`, in each product's schema): a number at or below
+  it that isn't in the spool is `missing`, even with no batch after it. So deleting a node's
+  newest batches is seen too, unless they were stored in the second before the node's next ask.
+- **Values wait for the merge.** The beacon's answer says how far the home merged each of the
+  node's runs. While a batch the node stored has waited unmerged over **60 s**
+  (`roll_region::spool::MERGE_MAX_LAG`), the node answers reads of values 503 `region_unmerged`
+  (metadata goes on). The home merges each region every second, and the merger's singleton moves
+  within roll-cluster's 10 s lease, so a healthy lag is a few seconds; 60 s is well past that and
+  well inside the 5 minutes a drain allows. It isn't the values' 5 s bound (below), which is a
+  revocation reaching the replica: a read's row is stored before it answers either way, and this
+  bounds how long reads sit where only the region's store holds them.
 - **One chain per project.** The home's `secrets:spool-merge:<region>` singleton (and
   `access:spool-merge:<region>` for roll-access's log) takes each node's batches in order every
   second, checks each one's MAC and place, and appends its rows to their projects' chains through
@@ -1356,16 +1445,55 @@ layer, table read or background work.
   rows from the home like any other. Merged batches are deleted after 7 days.
 - **A batch that doesn't check out is never appended.** One whose MAC fails (`edited`), that names
   another place (`replayed`: another number, node, region or product), that's larger than any batch
-  (`too_large`) or isn't one (`malformed`), a number missing between two that are there
-  (`missing`), or one that doesn't follow the batch merged before it (`unlinked`) is kept in
-  `audit_spool_breaks`, shown in `GET /v1/secrets/health` as `region.spool.spool_broken`, and leaves
-  an `audit.spool_gap` row (the region's, v3) in the chain of each project the node's neighbouring
-  batches touched (roll-access: a `spool_gap` row in its log). The node's next good batch is
-  appended after it, so one bad object doesn't hide every later read.
+  (`too_large`) or isn't one (`malformed`), a number missing between two that are there or at or
+  below the node's high-water mark (`missing`), or one that doesn't follow the batch merged before
+  it (`unlinked`) is kept in `audit_spool_breaks`, shown in `GET /v1/secrets/health` as
+  `region.spool.spool_broken`, and leaves an `audit.spool_gap` row (the region's, v3) in the chain
+  of each project the node's neighbouring batches touched: every project of the batch merged
+  before it (a batch holds at most 256 rows, so at most 256 projects), and of the next one merged
+  after it (roll-access: a `spool_gap` row in its log). A good batch that counts dropped rows is
+  appended, and its rows are a gap too (`dropped`). The node's next good batch is appended after
+  a break, so one bad object doesn't hide every later read. A break in a node's first batch, with
+  no batch merged after it, has no project to name: it's in `spool_broken` (and roll-access's
+  log) only.
 - **Health.** `GET /v1/secrets/health` gains `region.spool`: in a read region the node's writer
-  (`node`, `batches` stored, rows `pending`, rows `refused`, the last `error`); at the home each
-  region's nodes and the batch each was merged to, its `last_merge`, and `spool_broken`. Absent with
-  one region.
+  (`node`, `batches` stored, rows `pending`, rows `refused`, of those `dropped` (their read had
+  answered), the last `error`); wherever regions
+  spool, `regions` (each read region named by `ROLL_REGION_SPOOL`, or that ever merged): its
+  `nodes` merged in the last 7 days and the batch each was merged up to, `merged_at` (the last merge
+  that took everything it found), `error` (why the last one stopped), `waiting` (what the last merge
+  that could list the spool left: `batches`, `oldest_at` (when the oldest was sealed),
+  `not_current` (MACed under a key other than the current one), `unread` (not opened, so of
+  unknown key and age)), `old_key_nodes` (runs still writing under an older key), `drained`,
+  `waiting_on` (why it isn't) and `retired`; then `spool_broken`, and `drained_since` (the current
+  key's id once every region is drained, else null; below). `last_merge` is the merging node's own.
+  The merger keeps each region's state in `audit_spool_regions` (written when it changes, or once
+  a minute), so every home node answers the same. Absent with one region.
+- **Key rotation waits for the spools.** A batch is MACed under the key its node sealed with, and
+  the home checks it with the current, previous and next keys: drop `ROLL_SECRET_KEY_PREVIOUS`
+  while a batch MACed under it waits and that batch is a break (`edited`), its reads' audit rows
+  never reaching the chain. So roll secrets' `"resealed": "all"` (and roll-access's reseal `all`
+  in `GET /v1/access/checkup`, whose `reseal.spool` names the regions it waits on) also needs every
+  read region's spool **drained** under the current key (`roll_region::drain`): its last merge ran
+  under the current key, took everything it found and finished within the last 5 minutes, left
+  nothing waiting, and no node of the region still writes under another key (a run whose last
+  merged batch was MACed under one counts as writing for 5 minutes after that merge, unless a newer
+  run of the same node merged since, as a node restarted onto the new key's does). A read-region
+  node still on the old key that has written nothing for 5 minutes isn't seen (it writes no
+  heartbeat): finish the rotation's second step on every region's nodes before waiting for `"all"`.
+- **A region gone for good.** A read region that never merges again (its store unreachable, its
+  nodes gone) is never drained, and health names it (`waiting_on`, `error`, `waiting`). The
+  operator retires it: `POST /v1/secrets/regions/{region}/retire` (the operator's alone, never a
+  grant's). It's refused (409) while the region's spool merged within the last 5 minutes (one that
+  merges drains on its own), so a live region is never written off. It reports what wasn't merged
+  as a gap: a `retired` break in `spool_broken` per node with batches known to wait (first through
+  last) or merged in the last 5 minutes (from the batch after its cursor), an `audit.spool_gap`
+  row where that node's batches went, and an `audit.spool_retire` row in every project's log naming
+  them (roll-access: a `spool_gap` row per node and a `spool_retired` row in its log). The region
+  then stops holding the reseal back. Merging goes on: if the region comes back, its batches merge
+  then, and from its first whole merge after the retirement its own state decides again. A region
+  dropped from `ROLL_REGION_SPOOL` while it held batches still holds the reseal back (its state is
+  kept) until it's retired.
 - **Values and revocation (phase 2's bound, until the ledger).** The design bounds revocation with
   phase 3's deny ledger; phase 2 has none, and decides every local read on the replica's grants,
   sessions and memberships. So a read region serves values only while its replica is within
@@ -1390,12 +1518,10 @@ layer, table read or background work.
 - Read quotas (`ROLL_SECRETS_READS_PER_MINUTE`) count on each read-region node, in memory: a token
   may read that many a minute per node there.
 - A merged roll-access row doesn't name its region (its canonical form is unchanged); its gap rows
-  do, in their arguments. A new network a token is used from in a read region isn't told (its use
-  is merged as a last use only).
-- `ROLL_SECRET_KEY_PREVIOUS` may go only once every spool has been merged past the rotation:
-  health's `resealed` doesn't wait for that yet, so check each region's `last_merge` first.
-- A batch missing from the end of a node's run (nothing after it) can't be told from one not yet
-  written.
+  do, in their arguments.
+- A batch missing from the end of a node's run is seen only up to the last mark the home heard:
+  batches stored in the second before the node's last beacon ask (or before it died) can't be
+  told from ones never written.
 - Gateways' connections, live links, dynamic credentials and every other product stay at the home.
 
 ## Encryption
@@ -1542,7 +1668,11 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
   digest keys' data keys. Each seal records which deployment key made it (its id), and health
   counts those, opening nothing and writing nothing: roll secrets is done with the previous key
   once `GET /v1/secrets/health` reports `"resealed": all`. A data key written before roll recorded
-  the id counts as not resealed until the sweeper has opened it once. roll apps, roll accounts and
+  the id counts as not resealed until the sweeper has opened it once. In several regions `"all"`
+  also waits until every read region's spool has merged what was MACed under the previous key
+  (`region.spool.drained_since`; "In several regions", "Key rotation waits for the spools"), and
+  roll-access's reseal waits the same way for its spooled rows: a region gone for good is
+  retired instead. roll apps, roll accounts and
   roll code reseal their own, on one sweep (`roll_keyring::reseal`): a few pages of 250 a minute,
   each page one write that replaces a value only while it's the one it read, with a cursor per
   current key, on a node that seals with the new key (one with `ROLL_SECRET_KEY_NEXT` still set
@@ -5030,15 +5160,33 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
 `{ca}` label) works where rolld serves its host's root. Where rolld's public address has a path
 (an API behind a CDN at `https://example.com/api`), use the `/v1/secrets/est/{ca}` base.
 - **Enrolment bindings, always.** An admin of the CA's project makes one (`POST
-  …/cas/{id}/est/bindings {label?, names?, days?, max_uses?, renew_same_key?}`, audited; `roll
-  secrets cas est add NAME [--name D…] [--days N] [--max-uses N] [--label L] [--allow-new-key]`): an id (`est_…`, the username) and a
-  password, shown once and kept sealed with the project's data key. A binding is tied to its CA and
-  optionally to narrower `names` (each takes itself and every name under it, within the CA's
-  domains), an end, and a cap on enrolments (`max_uses`, 1–100,000). Every request looks its binding
-  up, never cached: revoking it (`DELETE …/est/bindings/{id}`, `roll secrets cas est rm NAME ID`),
-  its end, its cap, or its maker no longer reaching the project as an admin (`maker_reaches`, as
-  with ACME bindings) stops it at once. A CA has at most 200 live bindings. Give each site or batch
-  of devices its own binding with only its names, a cap and an end: the password is the whole proof.
+  …/cas/{id}/est/bindings {label?, names?, days?, max_uses?, reusable?, count?, renew_same_key?}`,
+  audited; `roll secrets cas est add NAME [--name D…] [--days N] [--uses N | --reusable | --count N]
+  [--out FILE] [--label L] [--allow-new-key]`): an id (`est_…`, the username) and a password, shown
+  once and kept sealed with the project's data key. A binding is tied to its CA and optionally to
+  narrower `names` (each takes itself and every name under it, within the CA's domains), an end, and
+  a cap on enrolments. Every request looks its binding up, never cached: revoking it (`DELETE
+  …/est/bindings/{id}`, `roll secrets cas est rm NAME ID`), its end, its cap, or its maker no longer
+  reaching the project as an admin (`maker_reaches`, as with ACME bindings) stops it at once.
+- **One-time codes by default.** A new binding enrols once (`max_uses: 1`), as EJBCA's and
+  step-ca's enrolment codes do: a password that leaks after its device enrolled enrols nothing more
+  (403, "made all 1 of its enrolments"). Its device keeps renewing with it: a reenroll takes no use.
+  More is the admin's explicit choice: `max_uses` 1–100,000 (`--uses N`), or `reusable: true`
+  (`--reusable`) for no cap, which the audit row names. Bindings made before this default keep the
+  cap they were made with (none, when none was given).
+- **A fleet's codes in one call.** `count` (1–1,000; `--count N`) makes that many one-time bindings
+  with the same label, names, end and renewal rule, each its own id and password, and answers a
+  list of them (`max_uses` and `reusable` aren't taken with it). They share a `batch` id
+  (`estb_…`), and the audit has one `ca.est.add` row naming the count and the batch. The CLI never
+  prints a code when its output isn't a terminal: there, `--out FILE` is required, and writes a new
+  file only its user can read (0600; on Windows an access list of the user and the Administrators),
+  a CSV of `username,password,base`; `--json` then prints the bindings without their passwords. The
+  dashboard's EST panel takes a number of codes too and saves them as such a file in the browser,
+  never shown in the page; its list folds a batch into one row.
+- **The CA's bindings.** A CA has at most 5,000 bindings that can still enrol (unrevoked, before
+  their end, a use left); a spent one-time binding doesn't count, since it only renews its device.
+  `GET …/cas/{id}/est` lists the newest 2,000 and the count of all (`total`). Give each device its
+  own code with only its names and an end: the password is the whole proof.
 - **HTTP Basic** (RFC 7030 §3.2.3): the binding's id and password. roll.sh sits behind a CDN that
   ends TLS, so a TLS client certificate never reaches rolld, and nothing here relies on one (nor on
   §3.5's `tls-unique` binding). A wrong password counts against the binding, durably and on every
@@ -5072,7 +5220,7 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   -r` keeps the key given with `-x` (without `-x` it makes a new one), `openssl req -new -key
   <the same key>` writes such a CSR, and devices' auto-renewal keeps its key unless set to
   regenerate one (Cisco IOS's `auto-enroll … regenerate`). A device that wants a new key enrols
-  it (`simpleenroll`, one use). A binding that allows a new key (`renew_same_key: false`: every
+  it (`simpleenroll`, one use; a spent one-time binding can't, so it gets a new code). A binding that allows a new key (`renew_same_key: false`: every
   binding made before the setting existed, so devices that rekey on renewal keep working, or one
   an admin set so) takes the old key or a new one, with the binding's password as the only proof. An admin
   changes it on a binding at any time (`PATCH …/est/bindings/{id} {renew_same_key}`, audited as
@@ -5087,7 +5235,7 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   password renews it, but never into a pile of valid ones, and the device whose certificate was
   taken over finds it revoked and is noticed. The device switches to the new certificate as it
   gets the answer; one whose answer was lost keeps a revoked certificate and enrols again
-  (`simpleenroll`, one use). A binding takes at most 100 reenrolls an hour (429 with `Retry-After`
+  (`simpleenroll`, one use; with a new code once its one-time code is spent). A binding takes at most 100 reenrolls an hour (429 with `Retry-After`
   after), so a loop can't grow the CA's CRL without bound. Audited as `ca.est.reenroll`, naming the
   certificate it renews and revoked.
 - **The CA's cap.** A CA keeps at most 10,000 unrevoked certificates from CSRs (`…/sign`, ACME,
@@ -10241,7 +10389,7 @@ isn't in the workspace is 404.
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/secrets/health` | | `{ok, error?, fips, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"vault-transit"\|"pkcs11"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, rekeying, rekey_stuck: {project, why, retry_at}[], issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `rekeying`: projects still re-encrypting after a data key rotation; `rekey_stuck`: those whose last turn got nowhere, waiting to be tried again ("Taking turns"); `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days; `error`: why a wrong deployment key serves nothing, when it is one, and every route then answers 503 `wrong_key`) |
+| `GET /v1/secrets/health` | | `{ok, error?, fips, key: "env"\|"kms"\|"gcp-kms"\|"azure-kv"\|"vault-transit"\|"pkcs11"\|"file"\|"shares"\|"missing", resealed: "all"\|number\|null, customer_managed, rekeying, rekey_stuck: {project, why, retry_at}[], issuer_pulled: {kid, pulled_at, detail}[], links: string[], syncs: string[]}` (`links`, `syncs`: the kinds registered; `rekeying`: projects still re-encrypting after a data key rotation; `rekey_stuck`: those whose last turn got nowhere, waiting to be tried again ("Taking turns"); `issuer_pulled`: issuer keys an emergency rotation pulled in the last 30 days; `error`: why a wrong deployment key serves nothing, when it is one, and every route then answers 503 `wrong_key`; `region.spool`, in several regions: each read region's spool and whether it's drained, `resealed` being `"all"` only once every one is ("In several regions")) |
 | `GET`, `POST /v1/secrets/unseal` | `{share}` (`POST`) | `{sealed, have?, need?, error?}`: a sealed node's progress (public; see "Starting sealed"); 429 with `Retry-After` past the limits |
 | `GET` | | `{project, environments: Environment[], previews: number, history_days: number \| null, validity_checks: "on" \| "off", leaks: {rotate: "managed" \| "off"}, breakglass: string[], deletion: {window_days, holds: string \| null}}` (`deletion`: what deleting the workspace project takes with it, as its refusal says it, and how many days it stays recoverable; `leaks.rotate`: "When a value leaks") |
 | `PATCH` | `{history_days?, validity_checks?: "on" \| "off", leaks?: {rotate: "managed" \| "off"}, breakglass?: string[]}` (`breakglass`: who may push past a pre-receive hook, at most 100 of a pusher's login through one hook's token, `alice@token:<id>` (taken once that token's hook has named a pusher), a bare `alice` (bound to the one scan-only token whose hook has named alice; 400 when none has, or several have), `token:<id>` and `*`; `[]` no one; a list that lets anyone past is a standing admin's signed-in session or the operator's (an elevation 403, any other token or a call through roll's MCP server 403 `needs_session`), `[]` any admin's; the answer is the list as stored, and `breakglass_hooks: {"token:<id>": name}`, each bound scan-only token's name as roll-access has it now) | what changed, as given (`admin`; validity checks audited as `validity.checks`, leak rotation as `leaks.rotate`, break glass as `scan.breakglass`) |
@@ -10439,6 +10587,7 @@ isn't in the workspace is 404.
 | `PUT /v1/secrets/policy` | `{production_approvals?, leaks_rotate?, sync_kinds?, no_stored_cloud_keys?, max_token_days?, no_breakglass?, step_up_protected?}` | `Guardrails` (the operator's, or an admin account's): replaces the policy, a field left out having no floor; 400 for an unknown sync kind or a number out of range; audited in every project as `policy.set`. A write below a floor anywhere else answers 403 naming it |
 | `POST /v1/secrets/issuer/rotate` | `{now?, retire?}` | `{kid, signs_from, pulled}` (the operator's): the next issuer key, published now, signing two days later; the one already waiting, if any. `{now: true, retire: kid}` (both or neither): a new key signs now and `kid` leaves the JWKS at once (`pulled`), and the digest keys' `legacy` list. A `kid` the schedule retired already is only pulled (`kid` and `signs_from` null): off the `legacy` list. 404 for a kid that isn't roll's, 409 for one pulled already |
 | `GET /v1/secrets/audit/jwks` | | `{keys, legacy, pulled}` (public): the audit log's digest keys (Ed25519 JWKs, retired ones too, never pulled ones), the issuer keys whose legacy digests count (RSA JWKs), and `[{kid, pulled_at}]` for keys pulled in an emergency, either kind. What `audit verify --file` takes |
+| `POST /v1/secrets/regions/{region}/retire` | | `{region, retired_at, gap: {node, batch, through}[], access}` (the operator's): a read region gone for good stops holding a key rotation's `"resealed": "all"` back; what its nodes hadn't merged is reported as a gap (`retired` breaks, `audit.spool_gap` and `audit.spool_retire` rows; roll-access's in `access`). 409 while its spool merged in the last 5 minutes; 404 for a region that spools nowhere here; `already: true` for one retired that hasn't merged since ("In several regions") |
 | `POST /v1/secrets/audit/key/rotate` | `{now?, retire?}` | `{kid, pulled, signed}` (the operator's): a new digest key signs now and the previous one retires. `{now: true, retire: kid}` (both or neither): `kid` is pulled too, and every project's chain is signed under the new key before the answer (`signed`, how many); 404 for a kid not roll's or pulled already |
 | `GET /cas` | | `Ca[]` (`read` on the project; certificates, never keys) |
 | `POST /cas` | `{name, domains, allow_ip?, max_days?, environments?, intermediate?}` | 201 `Ca` (`admin`): `{id, name, certificate, status, intermediate, csr?, ca_chain?, unconstrained, generation, cross_signed?, previous?, domains, allow_ip, max_days, environments?, created_at, created_by}` (`unconstrained`: installed without name constraints, `PUT …/chain`); an intermediate is `pending` with an empty `certificate` and its `csr` |
@@ -10468,8 +10617,8 @@ isn't in the workspace is 404.
 | `POST /v1/secrets/acme/{ca}/cert/{serial}` | JWS, empty | `application/pem-certificate-chain`: the certificate, then the CA's chain (an intermediate's up to its root) |
 | `POST /v1/secrets/acme/{ca}/revoke-cert` | JWS (`kid`, or the certificate's key as `jwk`) of `{certificate, reason?}` | 200; on the CRL at once; `alreadyRevoked` |
 | `POST /v1/secrets/acme/{ca}/key-change` | JWS wrapping the new key's JWS of `{account, oldKey}` | the account; 409 and `Location` if another account has the new key |
-| `GET /cas/{id}/est` | | `{base, well_known, bindings: EstBinding[]}` (`read`; `base` is `<ROLL_CODE_PUBLIC_URL>/v1/secrets/est/{ca}`, `well_known` is `/.well-known/est/{ca}` on that host); a binding is `{id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at, renew_same_key}` ("EST") |
-| `POST /cas/{id}/est/bindings` | `{label?, names?, days?, max_uses?, renew_same_key?}` (`renew_same_key` defaults to `true`) | 201 `EstBinding` with `username` (its id), `password` (this answer only) and `base` (`admin`, audited) |
+| `GET /cas/{id}/est` | | `{base, well_known, bindings: EstBinding[], total}` (`read`; `base` is `<ROLL_CODE_PUBLIC_URL>/v1/secrets/est/{ca}`, `well_known` is `/.well-known/est/{ca}` on that host; the newest 2,000 bindings, `total` counts all); a binding is `{id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at, renew_same_key, batch}` ("EST") |
+| `POST /cas/{id}/est/bindings` | `{label?, names?, days?, max_uses?, reusable?, count?, renew_same_key?}` (`max_uses` defaults to 1, a one-time code; `reusable: true` is no cap; `renew_same_key` defaults to `true`; `count` 1–1,000 one-time bindings) | 201 `EstBinding` with `username` (its id), `password` (this answer only) and `base`; with `count`, a list of them sharing a `batch` (`admin`, audited once) |
 | `PATCH /cas/{id}/est/bindings/{binding}` | `{renew_same_key}` | `EstBinding`: its next reenroll renews onto the same key only, or takes a new key too (`admin`, audited as `ca.est.edit`) |
 | `DELETE /cas/{id}/est/bindings/{binding}` | | 204: its next request is refused (`admin`, audited) |
 | `GET /v1/secrets/est/{ca}/cacerts` | | base64 certs-only CMS SignedData (`application/pkcs7-mime; smime-type=certs-only`): the CA's certificate and every one above it, and a rekeyed root's rollover set; no credential (also at `/.well-known/est/{ca}/cacerts`) |
