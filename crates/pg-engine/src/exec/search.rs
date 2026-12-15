@@ -1197,11 +1197,37 @@ pub fn candidates(
     snapshot: Option<u64>,
     ctx: &ExecCtx,
 ) -> Result<Option<Found>> {
+    match prepare(t, bix, conds, snapshot, ctx)? {
+        Some(p) => p.candidates(t, bix, snapshot, ctx),
+        None => Ok(None),
+    }
+}
+
+/// What `candidates` searches with, decided before it searches (`prepare`): a structure that
+/// keys the conditions, its query; or what a trigram or GIN index's structure found already.
+pub struct Prepared(Prep);
+
+enum Prep {
+    Found(Found),
+    Structure { st: State, sh: Shape, q: Query },
+}
+
+/// `candidates`' decision, made before it searches: None exactly where `candidates` is None
+/// before searching (no structure for the index, conditions it doesn't narrow by, a structure
+/// newer than the snapshot). A scan decides by it as it opens and searches as it begins
+/// (`Prepared::candidates`), which is None again only where the structure changed between.
+pub fn prepare(
+    t: &Table,
+    bix: &BoundIndex,
+    conds: &[(usize, &str, Value)],
+    snapshot: Option<u64>,
+    ctx: &ExecCtx,
+) -> Result<Option<Prepared>> {
     if matches!(bix.index.method.as_str(), "gin" | "gist") && trigram_index(bix, ctx) {
-        return trigram_candidates(t, bix, conds, snapshot, ctx);
+        return Ok(trigram_candidates(t, bix, conds, snapshot, ctx)?.map(|f| Prepared(Prep::Found(f))));
     }
     if bix.index.method == "gin" {
-        return element_candidates(t, bix, conds, snapshot, ctx);
+        return Ok(element_candidates(t, bix, conds, snapshot, ctx)?.map(|f| Prepared(Prep::Found(f))));
     }
     let Some(sh) = shape(bix) else { return Ok(None) };
     let mut q = query(&sh, conds);
@@ -1214,49 +1240,78 @@ pub fn candidates(
     }
     let st = if zoned { structure::<Zones>(t, bix, &sh, ctx)? } else { structure::<Grid>(t, bix, &sh, ctx)? };
     let Some(st) = st else { return Ok(None) };
-    let prefix = index_prefix(t.oid, 0);
-    let key = |s: &[u8]| {
-        let mut k = prefix.clone();
-        k.extend_from_slice(s);
-        k
-    };
-    let mut found = {
-        let g = st.lock();
-        if let Some(z) = g.downcast_ref::<Zones>() {
-            if snapshot.is_some_and(|s| s < z.ts) {
-                return Ok(None);
-            }
-            // (Ends past the last key: `prefix_end`, as storage ranges are bounded.)
-            let ranges = z.search(&q).into_iter().map(|(a, b)| (key(a), prefix_end(&key(b)))).collect();
-            Found::Ranges(ranges, Vec::new())
-        } else if let Some(grid) = g.downcast_ref::<Grid>() {
-            if snapshot.is_some_and(|s| s < grid.ts) {
-                return Ok(None);
-            }
-            let mut rows = Vec::new();
-            grid.search(&q, &mut rows);
-            Found::Keys(rows.into_iter().map(|r| grid.rows.key(&prefix, r)).collect())
-        } else {
-            return Ok(None);
-        }
-    };
-    // The transaction's own writes (not committed: not in the structure).
-    let end = prefix_end(&prefix);
-    match &mut found {
-        Found::Keys(keys) => {
-            match own_rows(t, bix, &sh, &q, ctx)? {
-                Some(rows) => keys.extend(rows),
-                None => keys.extend(ctx.txn.borrow().writes_in(&prefix, &end)?.into_iter().filter(|(_, v)| v.is_some()).map(|(k, _)| k)),
-            }
-            keys.sort_unstable();
-            keys.dedup();
-        }
-        Found::Ranges(_, keys) => {
-            *keys = ctx.txn.borrow().writes_in(&prefix, &end)?.into_iter().filter(|(_, v)| v.is_some()).map(|(k, _)| k).collect();
-        }
-        Found::Exact(_) => {}
+    if !current(&st, snapshot) {
+        return Ok(None);
     }
-    Ok(Some(found))
+    Ok(Some(Prepared(Prep::Structure { st, sh, q })))
+}
+
+/// Whether structure `st` serves a scan at `snapshot`: one of a kind `candidates` searches,
+/// not newer than the snapshot.
+fn current(st: &State, snapshot: Option<u64>) -> bool {
+    let g = st.lock();
+    let ts = if let Some(z) = g.downcast_ref::<Zones>() {
+        z.ts
+    } else if let Some(grid) = g.downcast_ref::<Grid>() {
+        grid.ts
+    } else {
+        return false;
+    };
+    !snapshot.is_some_and(|s| s < ts)
+}
+
+impl Prepared {
+    /// `candidates` of the scan it was prepared for: its structure searched (None: the
+    /// structure changed since it was prepared and no longer serves the snapshot).
+    pub fn candidates(self, t: &Table, bix: &BoundIndex, snapshot: Option<u64>, ctx: &ExecCtx) -> Result<Option<Found>> {
+        let (st, sh, q) = match self.0 {
+            Prep::Found(f) => return Ok(Some(f)),
+            Prep::Structure { st, sh, q } => (st, sh, q),
+        };
+        let prefix = index_prefix(t.oid, 0);
+        let key = |s: &[u8]| {
+            let mut k = prefix.clone();
+            k.extend_from_slice(s);
+            k
+        };
+        let mut found = {
+            let g = st.lock();
+            if let Some(z) = g.downcast_ref::<Zones>() {
+                if snapshot.is_some_and(|s| s < z.ts) {
+                    return Ok(None);
+                }
+                // (Ends past the last key: `prefix_end`, as storage ranges are bounded.)
+                let ranges = z.search(&q).into_iter().map(|(a, b)| (key(a), prefix_end(&key(b)))).collect();
+                Found::Ranges(ranges, Vec::new())
+            } else if let Some(grid) = g.downcast_ref::<Grid>() {
+                if snapshot.is_some_and(|s| s < grid.ts) {
+                    return Ok(None);
+                }
+                let mut rows = Vec::new();
+                grid.search(&q, &mut rows);
+                Found::Keys(rows.into_iter().map(|r| grid.rows.key(&prefix, r)).collect())
+            } else {
+                return Ok(None);
+            }
+        };
+        // The transaction's own writes (not committed: not in the structure).
+        let end = prefix_end(&prefix);
+        match &mut found {
+            Found::Keys(keys) => {
+                match own_rows(t, bix, &sh, &q, ctx)? {
+                    Some(rows) => keys.extend(rows),
+                    None => keys.extend(ctx.txn.borrow().writes_in(&prefix, &end)?.into_iter().filter(|(_, v)| v.is_some()).map(|(k, _)| k)),
+                }
+                keys.sort_unstable();
+                keys.dedup();
+            }
+            Found::Ranges(_, keys) => {
+                *keys = ctx.txn.borrow().writes_in(&prefix, &end)?.into_iter().filter(|(_, v)| v.is_some()).map(|(k, _)| k).collect();
+            }
+            Found::Exact(_) => {}
+        }
+        Ok(Some(found))
+    }
 }
 
 /// `candidates` of a GiST or SP-GiST index on a point column (index column `.0`, table column
