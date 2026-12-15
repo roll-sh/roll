@@ -57,7 +57,7 @@ var annotations = map[string]string{
 	"template":           "render the agent's file from this template ({{ .KEY | json }}…; 16 KiB at most)",
 	"template-configmap": "render the agent's file from a template in a ConfigMap of the pod's namespace: NAME/KEY",
 	"template-output":    "the rendered file's name in /run/roll (default secrets)",
-	"file-group":         "the group (a GID) the agent's files are shared through (0640), when its containers run as different users; default the pod's fsGroup",
+	"file-group":         "the group (a GID) the agent's files are shared through (0640), when its containers run as different users; else the pod's fsGroup, only with a containers list",
 	"containers":         "the containers given the agent (comma-separated; default all)",
 	"run-as-user":        "the user the sidecar runs as, when the pod's securityContext names none (the app's image's user)",
 	"port":               "the agent's port on 127.0.0.1 (default 2773)",
@@ -116,6 +116,7 @@ type containerView struct {
 		Name string `json:"name"`
 	} `json:"env"`
 	VolumeMounts []struct {
+		Name      string `json:"name"`
 		MountPath string `json:"mountPath"`
 	} `json:"volumeMounts"`
 	// Set only on our own sidecar (restartPolicy: Always): another init container that sets it is
@@ -369,9 +370,19 @@ func mutate(raw []byte, ns string, cfg injectorConfig) ([]patchOp, error) {
 	if hasAgent {
 		return nil, refuse("the pod already has a container named %s: rename it, or drop the %s label and keep your own sidecar", agentName, injectLabel)
 	}
+	injectorVolume := func(name string) bool { return name == oidcVolume || name == agentVolume || name == templateVolume }
 	for _, v := range pod.Spec.Volumes {
-		if v.Name == oidcVolume || v.Name == agentVolume || v.Name == templateVolume {
+		if injectorVolume(v.Name) {
 			return nil, refuse("the pod already has a volume named %s, which the injector adds", v.Name)
+		}
+	}
+	// The injector's volumes reach only the containers it serves (and the sidecar): a container that
+	// already names one would mount it once the volume exists, served or not.
+	for _, c := range slices.Concat(pod.Spec.InitContainers, pod.Spec.Containers) {
+		for _, m := range c.VolumeMounts {
+			if injectorVolume(m.Name) {
+				return nil, refuse("container %s already mounts a volume named %s, which the injector adds for the containers it serves (%scontainers): remove the mount", c.Name, m.Name, annotationPrefix)
+			}
 		}
 	}
 	w, err := asked(pod.Metadata.Annotations, cfg)
@@ -501,10 +512,12 @@ type sharedGroup struct {
 // sharing decides who the agent runs as, and how the containers it serves read its files. Its
 // token file (and its --write file) is 0600, so one user serves containers of one user. Containers
 // of different users read through a group instead, as Vault Agent Injector's do: the files are
-// 0640 with the group secrets.roll.sh/file-group names, else the pod's fsGroup, and every
-// container that doesn't run as the agent's user must have it (the pod's fsGroup or
-// supplementalGroups, or its own runAsGroup). One user never widens to a group unless the
-// annotation asks.
+// 0640 with the group secrets.roll.sh/file-group names, else the pod's fsGroup when
+// secrets.roll.sh/containers lists the containers served, and every one of them that doesn't run as
+// the agent's user must have it (the pod's fsGroup or supplementalGroups, or its own runAsGroup).
+// Sharing is always the pod's explicit ask: an fsGroup alone is every container's, a sidecar's of
+// someone else too (a log shipper), so with the default containers (all) it shares nothing and a
+// pod of two users is denied. One user never widens to a group unless the annotation asks.
 func sharing(podSC *securityContext, w *want, targets []target) (*int64, *sharedGroup, error) {
 	var podUser, podGroup, fsGroup *int64
 	var supplemental []int64
@@ -534,13 +547,17 @@ func sharing(podSC *securityContext, w *want, targets []target) (*int64, *shared
 
 	gid := w.fileGroup
 	from := annotationPrefix + "file-group"
-	if gid == nil && other != nil && fsGroup != nil {
-		gid, from = fsGroup, "the pod's fsGroup"
+	if gid == nil && other != nil {
+		switch {
+		case fsGroup != nil && w.containers != nil:
+			gid, from = fsGroup, "the pod's fsGroup"
+		case fsGroup != nil:
+			return nil, nil, refuse("containers %s and %s run as different users (%d, %d): the agent's token file is 0600 for one user, and the injector shares it through the pod's fsGroup (%d) only when the pod asks, because every container with the group could read the token and ask the agent for values. List the containers that read in %scontainers (they share the fsGroup then), or name the group in %sfile-group; or give the agent only containers of one user (%scontainers)", firstFrom, otherFrom, *first, *other, *fsGroup, annotationPrefix, annotationPrefix, annotationPrefix)
+		default:
+			return nil, nil, refuse("containers %s and %s run as different users (%d, %d), and the pod has no group to share the agent's files through: its token file is 0600 for one user. Set spec.securityContext.fsGroup and list the containers that read in %scontainers, or name a group every container that reads has (its runAsGroup, or one of the pod's supplementalGroups) in %sfile-group; or give the agent only containers of one user (%scontainers)", firstFrom, otherFrom, *first, *other, annotationPrefix, annotationPrefix, annotationPrefix)
+		}
 	}
 	if gid == nil {
-		if other != nil {
-			return nil, nil, refuse("containers %s and %s run as different users (%d, %d), and the pod has no group to share the agent's files through: its token file is 0600 for one user. Set spec.securityContext.fsGroup (every container gets it), or name a group every container that reads has (its runAsGroup, or one of the pod's supplementalGroups) in %sfile-group; or give the agent only containers of one user (%scontainers)", firstFrom, otherFrom, *first, *other, annotationPrefix, annotationPrefix)
-		}
 		user := first
 		if w.runAsUser != nil {
 			if user != nil && *user != *w.runAsUser {
