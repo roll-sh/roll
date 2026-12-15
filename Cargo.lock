@@ -8726,6 +8726,8 @@ dependencies = [
  "anyhow",
  "flate2",
  "reqwest",
+ "roll-crypto",
+ "rustix",
  "tar",
  "tempfile",
  "tokio",

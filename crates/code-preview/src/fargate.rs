@@ -177,7 +177,7 @@ impl FargateConfig {
         if !prefix.is_empty() && !prefix.ends_with('/') {
             prefix.push('/');
         }
-        let mut builds_prefix = get("ROLL_CODE_FARGATE_BUILDS_PREFIX").filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "code/builds/".into());
+        let builds_prefix = get("ROLL_CODE_FARGATE_BUILDS_PREFIX").filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "code/builds/".into());
         let mut builds_prefix = builds_prefix.trim_start_matches('/').to_string();
         if !builds_prefix.ends_with('/') {
             builds_prefix.push('/');

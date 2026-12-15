@@ -970,13 +970,14 @@ A repo's `roll.toml` describes its service in `[preview]` (parsed strictly by co
 [preview]
 name = "web"                 # the service's name (the repo's by default)
 image = "node:22-slim"
-build = "corepack enable && pnpm i --frozen-lockfile && pnpm build"  # once per revision (optional)
-run = "pnpm start --port $PORT"                                      # every start
+build = "npm ci && npm run build"   # once per revision (optional)
+build_keeps = "tree"         # the build writes only inside the repo's folder (optional)
+run = "npm start -- --port $PORT"   # every start
 port = 3000
 health = "/healthz"          # ready once this answers 2xx/3xx (optional)
 memory = 512                 # MiB (default 1024); cpus = 0.5 (default 1)
 env = { NODE_ENV = "production" }
-watch = ["web/**", "package.json", "pnpm-lock.yaml"]  # a push touching none keeps the build it runs
+watch = ["web/**", "package.json", "package-lock.json"]  # a push touching none keeps the build it runs
 skew_protection = true       # a page loaded before a push keeps reaching that push
 pages = ["/pricing"]         # more pages for its screenshots; hide = [".clock"]; [[preview.states]]
 ```
@@ -993,8 +994,10 @@ each in its own folder, instead of `[preview]`:
 name = "web"                 # required, each name once: its host and ROLL_PREVIEW_URL_WEB
 dir = "apps/web"             # build and run here; watch is relative to it (default: the root)
 image = "node:22-slim"
-build = "corepack enable && pnpm i --frozen-lockfile && pnpm --filter web build"
-run = "pnpm --filter web start --port $PORT"
+build = "corepack pnpm i --frozen-lockfile && corepack pnpm --filter web build"
+build_keeps = "tree"         # corepack's pnpm stays in the repo too (COREPACK_HOME), no `corepack enable`
+run = "corepack pnpm --filter web start --port $PORT"
+env = { COREPACK_HOME = "/app/.corepack" }
 port = 3000
 health = "/"
 watch = ["**", "/packages/ui/**"]
@@ -1003,13 +1006,14 @@ watch = ["**", "/packages/ui/**"]
 name = "api"
 dir = "apps/api"
 image = "python:3.13-slim"
-build = "pip install -r requirements.txt"
-run = "uvicorn main:app --host 0.0.0.0 --port $PORT"
+build = "python -m venv .venv && .venv/bin/pip install -r requirements.txt"
+build_keeps = "tree"         # a venv in the folder, not the image's site-packages
+run = ".venv/bin/uvicorn main:app --host 0.0.0.0 --port $PORT"
 port = 8000
 health = "/healthz"
 ```
 
-- **The keys.** Each service takes `[preview]`'s keys (`image`, `build`, `run`, `port`,
+- **The keys.** Each service takes `[preview]`'s keys (`image`, `build`, `build_keeps`, `run`, `port`,
   `health`, `watch`, `memory`, `cpus`, `env`, `skew_protection`, `pages`, `hide`,
   `[[preview.services.states]]`) plus `name` and `dir`. `postgres`, `redis` and `auto` stay
   `[preview]`'s: they're roll code's own single-container previews', which run one `[preview]`
@@ -1073,12 +1077,24 @@ runtime runs it once per preview, service and revision, and keeps the result:
   other revision goes when the next build of the service is kept, or when the earlier push it
   belongs to goes. They all go with their service, their preview (and so with their repo), and
   from a node the preview moved away from. A node keeps at most `ROLL_PREVIEWS_IMAGES_MAX_GB`
-  (20 by default) of builds, by the bytes each adds to its base image, the oldest out. An image a
+  (20 by default) of builds, by the bytes each adds to its base image: past it the project
+  holding the most loses its oldest first. An image a
   container still uses is never removed (Docker refuses; it goes at a later sweep). A daemon
   that starts sweeps what a previous one left by label: images of previews that are gone, and
   ones a newer image of the same name replaced.
+- **`build_keeps = "tree"`** is the repo's word that its `build` writes only inside the repo's
+  folder: a `node_modules`, a `.venv`, a `dist`, nothing installed into the image's own
+  directories (`pip install` into site-packages, `corepack enable`'s shims, `apt-get`, `npm -g`,
+  a browser a test runner downloads to the home directory). It's the only value, and an error
+  without `build`. A runtime that keeps the whole filesystem (Docker) doesn't read it: it keeps
+  whatever a build did. One that keeps only the tree (the fleet, below) keeps a build only
+  with it, because anything a build put elsewhere wouldn't be there at the start.
 - **On the fleet** (Fargate, roll.sh's runtime) there's no image to commit, so what's kept is the
-  build's files, in object storage. Everything above holds; what differs:
+  working directory's files, in object storage, for a service that says `build_keeps = "tree"`.
+  Any other service builds at each start as before, said once in the preview's activity with
+  what to set ("web builds each start: only a build that writes nothing outside the repo's
+  folder is kept on this runtime (roll.toml: build_keeps = "tree" once it does)"). Everything
+  above holds for a kept build; what differs:
   - **The build's task.** `build` runs in a task of its own, as a start's does: `fetch` unpacks
     the tree and the env from the run's bundle, the customer's image runs `build` there, and the
     task's role can do nothing. Two things differ from a start's task, both in a second copy of
@@ -1087,24 +1103,39 @@ runtime runs it once per preview, service and revision, and keeps the result:
     `roll-fetch pack`, waiting on the preview port: the one port a node reaches a task on.
   - **Keeping it.** Once `build` has exited 0, the node signs a PUT (15 minutes) for a key of the
     build's own and sends it to the guard on that port; the guard packs the working directory,
-    uploads it in one PUT and answers with its size, and the task ends. The URL is made only
-    then: it's never in a `RunTask` request, never has to outlive an hour's build, and by then
-    the customer's processes are gone with their container, so only roll's code holds it. A
-    build that didn't exit 0 is never asked for its files (the isolation refuses, whoever
-    asks).
+    uploads it in one PUT (`If-None-Match: *`: a key is written once) and answers with its size,
+    and the task ends. The URL is made only then: it's never in a `RunTask` request and never
+    has to outlive an hour's build. A build that didn't exit 0 is never asked for its files (the
+    isolation refuses, whoever asks).
+  - **Only rolld is obeyed.** The build shares its task's network, so the guard obeys only a
+    line that carries the task's token: 32 random bytes made for that one task, given on the
+    guard's command line (it authorises nothing outside the task, and the build's container
+    doesn't see it), compared in constant time. A connection that sends anything else is
+    dropped and the guard goes on waiting.
   - **What the bundle holds**: the working directory's files, directories and symlinks, each
     file's executable bit and time, read with the pushed tree's rules on the way back in (a
-    build's output is as hostile as a tree). No env: a bundle that carries one isn't unpacked as
-    a build's files. The environment a build or a start runs with still travels in its own
-    per-run bundle, deleted once it's in, so no value of a start's stays in a kept build unless
-    the build wrote it into a file (as a Docker image's layer would hold it).
+    build's output is as hostile as a tree). The guard reads it by handles, never by path: each
+    directory and file is opened from its parent without following a link and checked as
+    opened, so something swapped for a link while it's packed fails the pack instead of being
+    followed. No env: a bundle that carries one isn't unpacked as a build's files. The
+    environment a build or a start runs with still travels in its own per-run bundle, deleted
+    once it's in, so no value of a start's stays in a kept build unless the build wrote it into
+    a file (as a Docker image's layer would hold it).
   - **Its size.** A build may leave `ROLL_PREVIEWS_BUILD_MAX_GB` (4 by default, at most 6:
-    a task's 20 GiB of storage holds the image, the files and their bundle), unpacked. Past it
-    nothing is kept and the start fails saying so ("keeping the build: the files are larger
-    than 4096 MiB"), in the service's error and the preview's activity. Its time is
-    `build_timeout`'s hour, then 20 minutes to keep it; the task ends by itself past both.
-  - **Starts** are the usual preview task with two things for `fetch`: the run's bundle (the env
-    alone) and the build's files through a presigned GET. `run` is only `run`.
+    a task's 20 GiB of storage holds the image, the files and their bundle), unpacked, in at
+    most 1,000,000 entries. Its time is `build_timeout`'s hour, then 20 minutes to keep it; the
+    task ends by itself past both, and a stop (a sleep, a new push) isn't held behind the keep.
+  - **A build that can't be kept doesn't fail the start.** Past its size, with a name that isn't
+    UTF-8, or a file or folder the guard can't read (named in the reason; the guard runs
+    without capabilities), the build succeeded and there's nothing to start from: that start
+    builds in its own task, as a runtime that keeps nothing would, the activity says why once
+    ("web builds each start: its build can't be kept (the files are larger than 4096 MiB)"),
+    and later starts of that revision go straight there, without a build task that keeps
+    nothing each wake. An upload that failed falls back the same way for that start only; the
+    next start tries again. A build that fails still fails the start.
+  - **Starts** are the usual preview task: the run's bundle carries the env and, in place of a
+    tree, where the build's files are (a presigned GET, there with the env's values, never in
+    `RunTask`). `fetch` unpacks them. `run` is only `run`.
   - **Where they live**: `s3://<bucket>/code/builds/<preview>/<service>/<revision>/<when>-<random>.tgz`
     (`ROLL_CODE_FARGATE_BUILDS_PREFIX`; a part that isn't letters, digits, `_` and `-` goes as
     `x.<hex>`). The listing is the record: what a key is a build of, its bytes, when it was
@@ -1112,30 +1143,38 @@ runtime runs it once per preview, service and revision, and keeps the result:
     one starts use, the older swept as a leftover), and never under `code/runs/`, which the
     bucket expires in a day.
   - **Eviction** is the same sweep over the same store: a build stays while its preview's
-    service runs its revision or keeps it as an earlier push, goes with its service, preview
-    and repo, and the oldest go past `ROLL_PREVIEWS_IMAGES_MAX_GB`, which here is the
-    deployment's cap (the bucket's, not a node's), by the bytes each object takes. Only a build
-    the store says nothing runs from is deleted (a store that can't be read keeps it), only
-    keys of a build's shape under the prefix, and a daemon that starts sweeps what a previous
-    one left: builds of previews that are gone. Builds are every node's, so a preview that
-    moves to another node starts from the same build (on Docker its images go from the node it
-    left).
+    service runs its revision or keeps it as an earlier push, and goes with its service, preview
+    and repo. Only a build the store says nothing runs from is deleted (a store that can't be
+    read keeps it), only keys of a build's shape under the prefix, and a daemon that starts
+    sweeps what a previous one left: builds of previews that are gone. Builds are every node's,
+    so a preview that moves to another node starts from the same build (on Docker its images go
+    from the node it left).
+  - **The cap** (`ROLL_PREVIEWS_IMAGES_MAX_GB`) is the deployment's here, every project's builds
+    in one bucket (200 on roll.sh; 20 where it isn't set, a node's on Docker), by the bytes each
+    object takes. Past it the project holding the most loses its oldest build first, again
+    until it fits: one project's big pushes take its own builds, never another's while it
+    holds more. A build that went this way is built again at its next start.
   - **A start that loses the race**: a build swept between a start finding it and its task
     fetching it (its push went, the cap took it) fails that start saying so ("its kept build
     went while it started"); the next start builds again.
-  - **Turned on by the stack** (`ROLL_CODE_FARGATE_BUILDS=1`, in `roll-cloud.yaml`): keeping
-    needs the stack's `fetch` image to know `roll-fetch pack` and `fetch --files`, and that image
-    moves with stack updates, not with deploys. Without it Fargate builds at every start, as
-    before.
+  - **Both ends say so.** Keeping needs this node (`ROLL_CODE_FARGATE_BUILDS=1`) and the preview
+    template's `fetch` image, which moves with stack updates and not with deploys, so the
+    template says it itself (the Docker label `sh.roll.fetch.builds = "1"` on its `fetch`
+    container, read with the template). Builds are kept only when both do; otherwise every
+    start builds, as before. `roll-fetch` refuses a flag it doesn't know and a bundle entry it
+    doesn't know, so a task asked for something its `fetch` can't do fails where it's seen
+    instead of starting in an empty folder.
   - **Not kept yet**: the repo's package cache (`/roll-cache` is Docker's volume; a build on
     Fargate downloads its packages again: `## Next`), owners and modes past the executable bit,
-    and a file its owner can't read fails the keep naming it (the guard runs without
-    capabilities). `a_kept_build_is_what_every_start_of_its_revision_runs_from`,
-    `a_build_that_fails_or_leaves_too_much_keeps_nothing`.
-- **Runtimes that keep no build** (Fargate without `ROLL_CODE_FARGATE_BUILDS`) build at every
-  start, as before (`build`, then `run`), said once in the preview's activity ("web builds each
-  start: this runtime keeps no build"). So do roll code's own single-container previews. A roll
-  apps service builds through roll apps, once per deploy.
+    and hard links (pnpm's store beside its `node_modules` is packed as two copies).
+    `a_kept_build_is_what_every_start_of_its_revision_runs_from`,
+    `a_build_that_fails_or_leaves_too_much_keeps_nothing`,
+    `where_only_the_tree_is_kept_a_build_is_kept_only_when_its_repo_says_it_stays_there`,
+    `a_build_that_cant_be_kept_builds_each_start_instead`.
+- **Runtimes that keep no build** (Fargate without both of the above) build at every start, as
+  before (`build`, then `run`), said once in the preview's activity ("web builds each start:
+  this runtime keeps no build"). So do roll code's own single-container previews. A roll apps
+  service builds through roll apps, once per deploy.
 
 ### A repo without `[preview]`
 
@@ -7204,9 +7243,9 @@ Then SQL on a preview's branch: the data sheet's "SQL" runs a person's statement
 branch signed in as its own role, writes and all, bounded, with `previews_branch_query` for agents
 ("A shell, files and ports in a preview"). Then check settings named for what they are: the check
 rules moved from `github` to `checks`, the old names still read ("Checks"). Then built once on the
-fleet: on Fargate a `build`'s files are kept in object storage per preview, service and revision,
-handed over by the build's task, and a start fetches them and runs only `run` ("`[preview]`",
-"On the fleet").
+fleet: on Fargate the files of a `build` that says it stays in its tree (`build_keeps = "tree"`)
+are kept in object storage per preview, service and revision, handed over by the build's task, and
+a start fetches them and runs only `run` ("`[preview]`", "On the fleet").
 
 1. **A repo's package cache on the fleet**: a build on Fargate downloads its packages again each
    time (`/roll-cache` is a Docker volume). A cache bundle per repo beside its kept builds,

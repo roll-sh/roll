@@ -1180,6 +1180,10 @@ Resources:
           ReadonlyRootFilesystem: true
           LinuxParameters: { Capabilities: { Drop: [ALL] } }
           MountPoints: [{ SourceVolume: app, ContainerPath: /app }, { SourceVolume: roll, ContainerPath: /roll }]
+          # What this template's `fetch` image can do, read by rolld beside its own setting
+          # (`ROLL_CODE_FARGATE_BUILDS`): `roll-fetch pack`, and a bundle that names a kept
+          # build's files. It's here, on the definition that names the image.
+          DockerLabels: { sh.roll.fetch.builds: "1" }
           LogConfiguration:
             LogDriver: awslogs
             Options: { awslogs-group: !Ref RunnerLogs, awslogs-region: !Ref AWS::Region, awslogs-stream-prefix: preview }
@@ -1334,10 +1338,13 @@ Resources:
             - { Name: ROLL_CODE_FARGATE_PUBLIC_IP, Value: "1" }
             - { Name: ROLL_CODE_FARGATE_SPOT, Value: !If [ChecksSpot, "1", "0"] }
             - { Name: ROLL_CODE_FARGATE_PREVIEW_PORT, Value: !Ref PreviewPort }
-            # A preview's `build` kept once per revision (docs/previews.md, "On the fleet"). Said
-            # here, with the templates: it needs their `fetch-<ImageTag>` to know `roll-fetch pack`,
-            # and that image moves with this stack, not with deploys.
+            # A preview's `build` kept once per revision, for a service that says its build stays
+            # in its tree (docs/previews.md, "On the fleet"). The preview template says the same of
+            # its `fetch` image (`sh.roll.fetch.builds`): builds are kept only when both do.
             - { Name: ROLL_CODE_FARGATE_BUILDS, Value: "1" }
+            # The most kept builds hold, the whole fleet's (they're in the bucket, every
+            # project's): past it the project holding the most loses its oldest first.
+            - { Name: ROLL_PREVIEWS_IMAGES_MAX_GB, Value: "200" }
             # Every product but Postgres, whose computes need Docker, until it runs in process.
             - { Name: ROLL_PRODUCTS, Value: "redis,streams,tasks,storage,nosql,queues,code,search" }
             - { Name: ROLL_QUEUES_USER, Value: roll-admin }

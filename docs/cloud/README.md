@@ -326,16 +326,21 @@ the host (`ROLL_CODE_RUNNER=docker`, the default), exactly as before.
 - **Nothing secret is in a `RunTask` request** (it shows in `DescribeTasks` and CloudTrail): the
   env (data URLs with their passwords, a sandbox's machine token) is only in the bundle. The
   presigned URL in the request opens the bundle until it's deleted or expires.
-- **A preview's build is kept** (docs/previews.md, "On the fleet", with `ROLL_CODE_FARGATE_BUILDS=1`).
+- **A preview's build is kept** for a service that says it stays in its tree (docs/previews.md,
+  "On the fleet"), when this node (`ROLL_CODE_FARGATE_BUILDS=1`) and the preview template's
+  `fetch` container (the Docker label `sh.roll.fetch.builds = "1"`) both say they can.
   Its task is a second copy of the preview template per image (family
   `<template>-<hash of template, image and "build-1">`) in which `run` isn't essential and
   `guard` mounts the working directory read only: the guard is `roll-fetch pack`, which waits on
-  the preview port. Once `run` has exited 0, the node sends it a presigned PUT for the build's
-  own key (`roll_fetch::handoff`: one line each way); it packs the working directory
-  (`roll_fetch::pack_files`: the files, no env, at most `ROLL_PREVIEWS_BUILD_MAX_GB`), uploads it
-  in one PUT and answers, and the task ends. A start of that revision gives `fetch` the run's
-  bundle (the env alone) and `--files`, a presigned GET of the build's
-  (`roll_fetch::unpack_files`, the tree's rules). Builds live at
+  the preview port and obeys only a line with the task's token (random, in its command line;
+  the one thing in a `RunTask` request that's told apart, and worth nothing outside the task).
+  Once `run` has exited 0, the node sends it a presigned PUT for the build's own key
+  (`roll_fetch::handoff`: one line each way); it packs the working directory by handles
+  (`roll_fetch::pack_files`: the files, no env, at most `ROLL_PREVIEWS_BUILD_MAX_GB`, nothing
+  followed), uploads it in one PUT with `If-None-Match: *` and answers, and the task ends. A
+  start of that revision is the usual task whose bundle names the build's files in place of a
+  tree (a presigned GET, in the bundle with the env; `roll_fetch::unpack_run`, then
+  `unpack_files` by the tree's rules). Builds live at
   `code/builds/<preview>/<service>/<revision>/<when>-<random>.tgz`, each key written once;
   roll previews deletes them (their push went, their preview did, the cap), and the bucket
   drops their noncurrent versions after a day.
@@ -385,9 +390,11 @@ the host (`ROLL_CODE_RUNNER=docker`, the default), exactly as before.
   - The `fetch` image comes from the stack's `ImageTag`, which changes on stack updates, not on
     every deploy: the bundle format (`roll-bundle-1`) must stay readable by the previous
     `roll-fetch`, and so must `roll-fetch pack`'s flags and `roll_fetch::handoff`'s two lines.
-    A stack that sets `ROLL_CODE_FARGATE_BUILDS=1` must be updated with an `ImageTag` whose
-    `fetch` image has them (any build from the release that added the setting): on an older one
-    a build's guard exits at once and every start of a service with `build` fails.
+    The preview template's `sh.roll.fetch.builds` label says its image has them; the label and
+    the image are set by the same template, so a stack updated with this template and an
+    `ImageTag` from before it would say so wrongly: a build's guard then exits at once and a
+    start of a service with `build_keeps = "tree"` fails saying the task stopped. Update the
+    stack with a tag built from a commit that has the label.
   - A build's package cache isn't kept on Fargate (docs/previews.md, `## Next`).
 
 ## Postgres computes' networks
@@ -615,8 +622,9 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_CODE_FARGATE_SPOT` | `1` (`ChecksOnSpot`) | checks on Fargate Spot |
 | `ROLL_CODE_FARGATE_PREVIEW_PORT` | `9970` | where nodes reach a preview task |
 | `ROLL_CODE_FARGATE_BUCKET`, `_PREFIX` | `ROLL_S3_BUCKET`, `code/runs/` | where bundles go |
-| `ROLL_CODE_FARGATE_BUILDS`, `_BUILDS_PREFIX` | `1`, `code/builds/` | a preview's `build` kept once per revision, and where (docs/previews.md, "On the fleet"); set by the stack, whose `fetch` image has to know how |
+| `ROLL_CODE_FARGATE_BUILDS`, `_BUILDS_PREFIX` | `1`, `code/builds/` | a preview's `build` kept once per revision for a service with `build_keeps = "tree"`, and where (docs/previews.md, "On the fleet"); the preview template's `fetch` container has to say so too (`sh.roll.fetch.builds`) |
 | `ROLL_PREVIEWS_BUILD_MAX_GB` | `4` (at most 6) | the most a kept build's files may hold, unpacked |
+| `ROLL_PREVIEWS_IMAGES_MAX_GB` | `200` | the most kept builds hold, the whole fleet's; past it the project holding the most loses its oldest first |
 | `ROLL_SANDBOX_BACKEND` | `fargate` with a `SandboxImage`, else `none` | agent sandboxes as Fargate tasks |
 
 Public ports (NLB listener → node port): 443 → 8443 (HTTPS: dashboard, API, git, S3, REST data
