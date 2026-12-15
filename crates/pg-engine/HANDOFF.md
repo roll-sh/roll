@@ -32102,6 +32102,59 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
 
+## An extension AM's index scan takes SIRead locks (B2, 3-SSI) (agent 360)
+
+BENCH "An extension AM's index scan takes SIRead locks" has the tables. Measured on origin `499c690250` (B2's candidate 2
+landed), handed in as `cand/a360-26`, before candidate 3a (the coordinator: the correctness gap first, alone). Two
+commits: the reference image (tools), then the change. Agent 356's file (`exec/scan.rs`); `ext/index_am.rs`'s
+`ScanState` gains the lock state.
+
+**What was wrong.** An index scan through an extension access method (pgvector's HNSW and IVFFlat: `ScanState`, roll's
+own implementations of their searches) took no SIRead locks. PostgreSQL 18.6's index_beginscan takes
+PredicateLockRelation on the index of an AM without predicate locks of its own (ampredlocks false, as pgvector's are),
+and heapam_index_fetch_tuple locks each tuple it fetches (PredicateLockTID). So under SERIALIZABLE a nearest-neighbour
+search and a concurrent insert into the index, or update of a row it returned, made no rw-conflict in roll, and a write
+skew 18.6 aborts with 40001 committed (`roll-vector-ssi`: both permutations).
+
+**The change** (`exec/scan.rs`, `ext/index_am.rs`).
+
+- At open, under SSI (`predicate_locked`), the AM builder sets `ScanState::lock` (the index and the entry ranges its scan
+  reads) and `lock_rows`. The first fetch (`next_stored`'s AM branch) takes the index's relation lock and
+  `ssi.read_entries` over those ranges: a scan never fetched locks nothing, as 18.6's IndexNext begins at its first call.
+- Each row the AM returns is locked as it's fetched, before its recheck (`ssi_fetched_am`, out of line), as
+  heapam_index_fetch_tuple locks before the recheck; a row fetched into the batch but never returned isn't locked.
+- `ScanNode::emit` is unchanged: locking the AM's rows there (its condition with `self.am.is_some()`) made LLVM outline
+  `ssi_fetched` from it, and point selects read +1.3% (median of 8 a side). `ssi_fetched` is `#[inline(always)]` for its
+  second caller. What emit inlines still differs (its callees now have two callers: `emit` 17,008 -> 15,760 bytes); point
+  selects are level over 16 runs (+0.14%, the cell's 4% spread).
+- No size change to `ScanNode` (`am` is boxed).
+
+**The reference image.** The isolation and golden references are the pinned 18.6 image with pgvector v0.8.7
+(`tools/refimage`, `roll-pgref:18.6-vector0.8.7`): see "How to test"'s machine rules. The whole isolation suite against
+it reads as against the old image: every spec's row in the run report the same, the one difference the upstream
+schedule's known `intra-grant-inplace` (its hunk byte-identical).
+
+**Measured.** An HNSW nearest-10 search under SERIALIZABLE (pi-vser, 20,000 vector(32) rows): 1.161 -> 1.185 M user
+instructions a statement (+2.1%: the index lock over its ranges and ten row locks, what 18.6 takes too); point selects
+53.88 -> 53.96 K (+0.14%); the 22 65.124 -> 65.094 G (-0.05%, hashes equal).
+
+**Correctness.**
+
+- *Isolation spec* `roll-vector-ssi`, matching PostgreSQL 18.6 with pgvector 0.8.7: s1 reads its nearest neighbour through
+  an HNSW index and writes `sv_b`; s2 reads `sv_b` then inserts a row at that point (`s2ins`) or HOT-updates the row s1
+  read (`s2hot`). 18.6 aborts s1 in both (40001). Mutants: m39-1, no index lock, fails `s2ins` (both commit); m39-2, no
+  row locks, fails `s2hot`.
+- The whole isolation suite (upstream schedule and every roll-* spec) against a verify-checked roll-engine: 1,904 /
+  1,905, the one `intra-grant-inplace`. `QC_CHECKED=1` on this head: see the hand-in.
+
+**Open, found on the way.**
+
+- `emit`'s inlining moves with any second caller of what it inlines (`ssi_fetched`, then `Ssi::lock_row_version`, then
+  hashbrown's `get_mut` / `insert`: `#[inline(always)]` on each only moves the outlining a level down). Point selects
+  can't show under ~2% on `pi-bsel`; a finer cell would need Intel PT of a select.
+- pgvector's count (`count_index_scan`, amgettuple's first call in 0.8.7) and its ORDER BY evaluation error are still at
+  open: candidate 3b.
+
 ## GiST and SP-GiST index scans begin at their first read (B2, candidate 2) (agent 360)
 
 BENCH "GiST and SP-GiST index scans begin at their first read" has the tables. Measured on origin `8856aa7c28` (B2's
