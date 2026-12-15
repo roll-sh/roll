@@ -136,6 +136,8 @@ pub(crate) struct TurnRow {
     pub choice: Option<String>,
     /// The credential it was decided to run on (§3.4's JSON).
     pub credential: Option<String>,
+    /// The request that started this turn, if it was queued as an answer.
+    answer_to: Option<String>,
 }
 
 /// A session's row, as the steps read it.
@@ -151,8 +153,7 @@ pub(crate) struct SessionRow {
     pub thread_id: Option<String>,
 }
 
-const TURN_COLS: &str =
-    "t.id, t.session_id, t.asked_by, t.principal, t.attended, t.message, t.model, t.state, t.report, t.steers, t.stopped_by, t.automation_run, t.thread_id, t.run_id, t.created_at, t.started_at, t.origin, t.choice, t.credential";
+const TURN_COLS: &str = "t.id, t.session_id, t.asked_by, t.principal, t.attended, t.message, t.model, t.state, t.report, t.steers, t.stopped_by, t.automation_run, t.thread_id, t.run_id, t.created_at, t.started_at, t.origin, t.choice, t.credential, t.key";
 
 fn turn_row(r: &code_sql::Row<'_>) -> code_sql::Result<TurnRow> {
     Ok(TurnRow {
@@ -175,11 +176,16 @@ fn turn_row(r: &code_sql::Row<'_>) -> code_sql::Result<TurnRow> {
         origin: r.get(16)?,
         choice: r.get(17)?,
         credential: r.get(18)?,
+        answer_to: r.get::<_, String>(19)?.strip_prefix("answer:").map(str::to_owned),
     })
 }
 
 pub(crate) fn turn_by_id(db: &code_sql::Db, id: &str) -> code_sql::Result<Option<TurnRow>> {
-    db.query_row(&format!("SELECT {TURN_COLS} FROM bot_turns t WHERE t.id = ?"), [id], turn_row).optional()
+    db.read(|c| turn_on(c, id))
+}
+
+pub(crate) fn turn_on(c: &Conn<'_>, id: &str) -> code_sql::Result<Option<TurnRow>> {
+    c.query_row(&format!("SELECT {TURN_COLS} FROM bot_turns t WHERE t.id = ?"), [id], turn_row).optional()
 }
 
 pub(crate) fn session_by_id(db: &code_sql::Db, id: &str) -> code_sql::Result<Option<SessionRow>> {
@@ -1203,6 +1209,12 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         _ => None,
     };
     let chat_with = (s.subject_kind == "chat").then(|| code.owner_name_of(&s.subject_id));
+    // A short reply like "the second one" needs its question even when a provider lost its
+    // conversation. Keep the person's own message intact, and respect Start fresh.
+    let question = match (&chat_with, &t.answer_to) {
+        (Some(_), Some(id)) => answered_question(code, &s.id, id).map_err(retry)?,
+        _ => None,
+    };
     // Agents it may start on its home (docs/code/bots.md, "Agents a bot starts"): the owner's
     // setting, read now; a turn with no checkout (a lead's, a chat's with no repo) starts none.
     let agents = if checkout.is_none() { 0 } else { super::credential::owner_settings(code.db.sql(), &bot.owner_id).map_err(retry)?.agents_per_turn.clamp(0, super::credential::AGENTS_MAX) };
@@ -1210,6 +1222,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         agents,
         bot: &bot,
         chat_with: chat_with.as_deref(),
+        question: question.as_deref(),
         recap: recap.as_deref(),
         owner: &owner_name,
         session: &s.id,
@@ -1366,6 +1379,20 @@ fn winding_down(code: &Code, s: &SessionRow, m: &MachineRow) -> code_sql::Result
 const RECAP_TURNS: i64 = 6;
 const RECAP_ASKED: usize = 500;
 const RECAP_ANSWER: usize = 1500;
+
+fn answered_question(code: &Code, session: &str, request: &str) -> code_sql::Result<Option<String>> {
+    let payload: Option<String> = code
+        .db
+        .sql()
+        .query_row(
+            "SELECT q.payload FROM bot_requests q JOIN bot_turns t ON t.id = q.turn_id AND t.session_id = q.session_id \
+         WHERE q.id = ? AND q.session_id = ? AND q.kind = 'question' AND q.state = 'answered' AND t.seq > ?",
+            params![request, session, fresh_after(code, session)?],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(payload.and_then(|p| parse_json(&p, Value::Null)["body"].as_str().map(|q| q.chars().take(RECAP_ANSWER).collect())))
+}
 
 /// What a chat's new conversation is told of the one it can't go on in (§2.1): the chat's last
 /// exchanges since its latest fresh start, oldest first and bounded. `None` with nothing to tell.
@@ -1532,10 +1559,12 @@ impl StepKind for Report {
         if !matches!(status, RunState::Succeeded) {
             // A turn whose run ends past its time: interrupt what the home still runs.
             if let Ok(Some((t, s, _))) = load(&ctx.code, &turn)
+                && !ENDED.contains(&t.state.as_str())
                 && let (Some(m), Some(th)) = (s.machine_id.as_deref(), t.thread_id.as_deref())
                 && let Ok(Some(m)) = crate::agents::store::machine(ctx.code.db.sql(), m)
             {
-                let _ = ctx.code.machine_command(&m, format!("bot_stop_{}", t.id), "roll".into(), Command::RunInterrupt { thread: ThreadId(th.to_string()) }, None).await;
+                let stop = Command::RunInterrupt { thread: ThreadId(th.to_string()), run: t.run_id.map(agent_proto::RunId) };
+                let _ = ctx.code.machine_command(&m, format!("bot_stop_{}", t.id), "roll".into(), stop, None).await;
             }
         }
         orphaned(&ctx.code, &turn, status);
@@ -1547,7 +1576,7 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     let Some((t, s, bot)) = load(code, &turn).map_err(retry)? else { return Ok(StepOutcome::Done(json!({ "state": "gone" }))) };
     if ENDED.contains(&t.state.as_str()) {
         if let Some(reported) = ctx.state()["reported_at"].as_i64() {
-            return wind_down(code, &t, &s, reported).await;
+            return wind_down(code, &t, &ctx.context()["steps"]["prepare"], reported).await;
         }
         return Ok(StepOutcome::Done(json!({ "state": t.state })));
     }
@@ -1631,7 +1660,8 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         if st["interrupted"].as_bool() != Some(true)
             && let Some(m) = &m
         {
-            match code.machine_command(m, format!("bot_stop_{}", t.id), "roll".into(), Command::RunInterrupt { thread: ThreadId(thread.clone()) }, None).await {
+            let stop = Command::RunInterrupt { thread: ThreadId(thread.clone()), run: run.as_ref().map(|r| r.id.clone()) };
+            match code.machine_command(m, format!("bot_stop_{}", t.id), "roll".into(), stop, None).await {
                 Reply::Error(e) if e.code == ErrorCode::MachineOffline => {
                     if st["told_offline"].as_bool() != Some(true) {
                         code.set_tracking(&s, &format!("Stop sent. @{}'s home is offline, so it stops when the home reconnects. Nothing new starts.", bot.handle)).map_err(retry)?;
@@ -1749,23 +1779,29 @@ async fn report(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
 /// After a turn ended at its report (§7.6) with its run still going: the run gets
 /// [`REPORT_GRACE_MS`] to end on its own, then it's interrupted once, so the thread is free for
 /// the session's next turn.
-async fn wind_down(code: &Arc<Code>, t: &TurnRow, s: &SessionRow, reported: i64) -> Step<StepOutcome> {
+async fn wind_down(code: &Arc<Code>, t: &TurnRow, prep: &Value, reported: i64) -> Step<StepOutcome> {
     let done = || Ok(StepOutcome::Done(json!({ "state": t.state })));
-    let (Some(machine), Some(thread)) = (s.machine_id.as_deref(), t.thread_id.as_deref()) else { return done() };
-    let Some(m) = crate::agents::store::machine(code.db.sql(), machine).map_err(retry)? else { return done() };
+    // The session may already have moved to another machine, or started a new run on this
+    // very thread. Follow only the run that reported, even if the worker missed the idle gap.
+    let (Some(machine), Some(thread), Some(id)) = (prep["machine"].as_str(), t.thread_id.as_deref(), t.run_id.as_deref()) else { return done() };
     // What it used still counts: its cost comes with its run's end.
-    if let Some(r) = t.run_id.as_deref().and_then(|id| runs_of(code, machine, thread).into_iter().find(|r| r.id.as_str() == id)) {
+    if let Some(Entity::Run(r)) = crate::agents::store::mirrored(code.db.sql(), machine, agent_proto::EntityKind::Run, id).map_err(retry)? {
         let credential = t.credential.as_deref().map_or(Value::Null, |c| parse_json(c, Value::Null));
         super::limits::record_usage(code, t, &r, &credential).map_err(retry)?;
+        if r.status.is_terminal() {
+            return done();
+        }
     }
-    let busy = crate::agents::store::thread_of(code.db.sql(), &m.owner_id, thread).map_err(retry)?.is_some_and(|(_, th)| th.status.is_busy() || th.active_run.is_some());
-    if !busy {
+    let Some(Entity::Thread(th)) = crate::agents::store::mirrored(code.db.sql(), machine, agent_proto::EntityKind::Thread, thread).map_err(retry)? else { return done() };
+    if th.active_run.as_ref().is_none_or(|run| run.as_str() != id) {
         return done();
     }
     if code_sql::now_ms() - reported < REPORT_GRACE_MS {
         return Ok(StepOutcome::Wait { after: Duration::from_secs(2) });
     }
-    match code.machine_command(&m, format!("bot_wind_down_{}", t.id), "roll".into(), Command::RunInterrupt { thread: ThreadId(thread.to_string()) }, None).await {
+    let Some(m) = crate::agents::store::machine(code.db.sql(), machine).map_err(retry)? else { return done() };
+    let stop = Command::RunInterrupt { thread: th.id, run: th.active_run };
+    match code.machine_command(&m, format!("bot_wind_down_{}", t.id), "roll".into(), stop, None).await {
         Reply::Error(e) if matches!(e.code, ErrorCode::Timeout | ErrorCode::Internal) => Err(StepOutcome::Retry(e.message)),
         _ => done(),
     }

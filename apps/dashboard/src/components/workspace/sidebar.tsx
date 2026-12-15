@@ -19,7 +19,7 @@ import { Skeleton } from "../loading";
 import { MarkLogo } from "../mark-state";
 import { AccountMenu } from "./account";
 import { ActiveElevations, ElevationOfferNote } from "./elevation-notes";
-import { liveThreads, SidebarAgents, threadsOf, useAgents } from "./agents";
+import { liveThreads, threadsOf, useAgents } from "./agents";
 import { openNewProject } from "./new-project-open";
 import { ProjectIcon } from "./project-icon";
 import { SidebarBots } from "../bots/sidebar-bots";
@@ -32,8 +32,7 @@ const row =
  * The dashboard's sidebar: the nav (Agents is a row in it), the projects (their icons, what their
  * agents are doing, this month's spend; a project's repositories are on its canvas, so code has
  * no row of its own), the bots as teammates (each one's living head and what it's doing; a bot
- * opens in the teammate panel beside the page), the agents live right now, and the month's spend
- * across everything.
+ * opens in the teammate panel beside the page), and the month's spend across everything.
  */
 export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void }) {
   const ws = useWorkspace();
@@ -76,7 +75,6 @@ export function Sidebar({ onSearch }: { onSearch: (from: HTMLElement) => void })
       <Projects pathname={pathname} />
       <SidebarShortcuts pathname={pathname} />
       <SidebarBots />
-      <SidebarAgents />
 
       {billing.status === "ready" ? (
         <BilledMonth summary={billing.summary} href={billing.href} />

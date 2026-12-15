@@ -64,6 +64,8 @@ const contentSecurityPolicy = createMiddleware().server(async ({ request, next, 
     `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'`,
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob: https:",
+    // A video or a sound in a repo (the file page): from the API, or read into memory.
+    `media-src 'self' blob: ${new URL(ROLL_API).origin}`,
     "font-src 'self' data:",
     `connect-src ${connectSources(ROLL_API)}`,
     "frame-src 'self' blob:",
