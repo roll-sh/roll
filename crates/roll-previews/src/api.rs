@@ -1008,7 +1008,6 @@ async fn vars(AxState(e): S, Path(id): Path<String>) -> crate::Result<Json<serde
 /// The notes left on the preview's pages that nobody has resolved (each with its id, to resolve).
 async fn notes(AxState(e): S, Path(id): Path<String>) -> crate::Result<Json<serde_json::Value>> {
     check_id(&id)?;
-    e.store.row(&id)?;
     let row = e.store.row(&id)?;
     let untrusted = !row.trusted;
     let mut notes = e.open_notes(&id).await.map_err(|err| Error::Internal(format!("{err:#}")))?;

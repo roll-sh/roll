@@ -3214,14 +3214,15 @@ async fn for_me_lists_what_waits_on_you_across_your_projects() {
         path: "/cart".into(),
         selector: String::new(),
         note: words.into(),
-        by: "bob".into(),
+        by: if id == "rv_vic" { "vic" } else { "bob" }.into(),
         at: 10,
         replies: replies.into_iter().enumerate().map(|(i, (by, words))| roll_previews::notes::Reply { id: format!("{id}r{i}"), note: words.into(), by: by.into(), at: 11 + i as i64, outside: false, person: true }).collect(),
         crop: false,
         crop_as: None,
         crop_own: false,
         seen: Default::default(),
-        outside: false,
+        // Neither bob nor vic can push; bob's role opens the project's previews, so he's the team.
+        outside: true,
         work: None,
         assignee: None,
         priority: None,
@@ -3230,7 +3231,7 @@ async fn for_me_lists_what_waits_on_you_across_your_projects() {
     // Each asks ada (her roll code owner) for a review; bob is asked of one too, in a project he isn't on.
     e.code.asked.lock().extend([("chg_review".to_string(), "own_ada".to_string()), ("chg_quiet".to_string(), "own_bob".to_string())]);
     e.code.feedback.lock().insert("chg_assigned".into(), vec![note("rv_a", "the total is cut off", vec![])]);
-    e.code.feedback.lock().insert("chg_mention".into(), vec![note("rv_m", "@ada can you look?", vec![]), note("rv_own", "note to self @bob", vec![])]);
+    e.code.feedback.lock().insert("chg_mention".into(), vec![note("rv_m", "@ada can you look?", vec![]), note("rv_vic", "@ada from outside the project's people", vec![])]);
     e.engine.assign_note(&id("chg_assigned"), "rv_a", "bob", Some("usr_bob"), Some(Some("ada")), None).await.unwrap();
 
     let waiting = |who: Option<&'static str>, session: bool| {
@@ -3251,7 +3252,7 @@ async fn for_me_lists_what_waits_on_you_across_your_projects() {
         (id("chg_assigned"), json!({ "review": false, "assigned": 1, "mentions": 0 })),
         (id("chg_mention"), json!({ "review": false, "assigned": 0, "mentions": 1 })),
     ]);
-    assert_eq!(waiting(Some("ada"), true).await, (200, all.clone()), "never the preview nothing of which is hers");
+    assert_eq!(waiting(Some("ada"), true).await, (200, all.clone()), "never the preview nothing of which is hers, nor a mention by someone who isn't the project's");
     assert_eq!(waiting(Some("ada"), false).await, (200, all), "her token's the same");
     assert_eq!(waiting(Some("bob"), true).await, (200, vec![]), "bob is asked for a review in a project he isn't on");
     assert_eq!(waiting(None, false).await.0, 400, "nothing waits on the operator");

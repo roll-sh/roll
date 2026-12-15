@@ -5428,10 +5428,12 @@ service's: "Notes on every preview", below).
     owner (`Names::owner`, from their account), never by a handle alone (an owner of that name
     may be someone else's). A pull request's reviewers on its host aren't roll's requests.
   - `assigned`: how many of its open notes are assigned to them (by account).
-  - `mentions`: how many of its open notes mention them (`@handle`, in the note or a reply, by
-    someone roll recorded as one of its people and not from outside the team, as a reply's thread
-    names people) with nothing of theirs said under it since; answering takes it off the list. A
-    note both assigned and mentioning counts as assigned.
+  - `mentions`: how many of its open notes mention them (`@handle`, in the note or a reply) with
+    nothing of theirs said under it since; answering takes it off the list. Whose words name
+    someone is what "Mentions" decides when they're written: one of roll's people who can push,
+    or a member whose own role opens the project's previews though they can't (asked again now);
+    never a guest's, nor a review mirrored from GitHub. A note both assigned and mentioning
+    counts as assigned.
 
   The person is matched as `by=me` matches them (`Visitors::names_of`), signed in or behind their
   own token; the operator is nobody (400). A note waits only in a project where their own role

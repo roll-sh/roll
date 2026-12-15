@@ -513,23 +513,31 @@ impl Engine {
         if noted.is_empty() {
             return Ok(out);
         }
-        // The projects where a note may wait on them: their own role opens its previews.
+        let handle = names.handle.to_ascii_lowercase();
+        // The projects where a note may wait on them (their own role opens its previews), and
+        // who of those roll code counts outside the team is the project's own all the same: a
+        // member whose role opens its previews mentions as a writer does ("Mentions").
         let projects: std::collections::BTreeSet<String> = noted.iter().map(|r| r.project_id.clone()).collect();
+        let namers: std::collections::BTreeSet<(String, String)> =
+            noted.iter().flat_map(|r| open.get(&r.id).into_iter().flatten().flat_map(|n| n.outside_namers(&handle)).map(|by| (r.project_id.clone(), by.trim_start_matches('@').to_string()))).collect();
         let (visitors, u) = (self.visitors.get().cloned(), user.to_string());
-        let theirs: std::collections::HashSet<String> = tokio::task::spawn_blocking(move || match visitors {
-            Some(v) => projects.into_iter().filter(|p| v.opens(&u, p)).collect(),
+        let (theirs, team): (std::collections::HashSet<String>, std::collections::HashSet<(String, String)>) = tokio::task::spawn_blocking(move || match visitors {
+            Some(v) => {
+                let theirs: std::collections::HashSet<String> = projects.into_iter().filter(|p| v.opens(&u, p)).collect();
+                let team = namers.into_iter().filter(|(project, by)| theirs.contains(project) && v.mentionable(by, project)).collect();
+                (theirs, team)
+            }
             None => Default::default(),
         })
         .await
         .map_err(|e| Error::Internal(format!("reading your projects: {e}")))?;
         let kept = self.store.assigned_notes_of(&noted.iter().map(|r| r.id.clone()).collect::<Vec<_>>())?;
-        let handle = names.handle.to_ascii_lowercase();
         for r in noted.into_iter().filter(|r| theirs.contains(&r.project_id)) {
             let (mut assigned, mut mentions) = (0, 0);
             for n in open.get(&r.id).into_iter().flatten() {
                 if kept.get(&(r.id.clone(), n.id.clone())).is_some_and(|(a, _)| a.as_deref() == Some(user)) {
                     assigned += 1;
-                } else if !handle.is_empty() && n.mentions_waiting(&handle) {
+                } else if !handle.is_empty() && n.mentions_waiting(&handle, |by| team.contains(&(r.project_id.clone(), by.trim_start_matches('@').to_string()))) {
                     mentions += 1;
                 }
             }

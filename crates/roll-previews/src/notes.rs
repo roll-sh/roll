@@ -192,19 +192,32 @@ impl Waiting {
 }
 
 impl Note {
+    /// What was said in it, oldest first: the note, then its replies, each as (roll recorded its
+    /// author as one of its people, roll code counts it outside the team, who, their words).
+    fn said(&self) -> impl Iterator<Item = (bool, bool, &str, &str)> {
+        std::iter::once((self.person, self.outside, self.by.as_str(), self.note.as_str())).chain(self.replies.iter().map(|r| (r.person, r.outside, r.by.as_str(), r.note.as_str())))
+    }
+
+    /// Who wrote words in it that name `handle` (lowercase) with `@` though roll code counts them
+    /// outside the team (they can't push): [`Note::mentions_waiting`] asks whether each is the
+    /// project's own. Never a guest, nor a name roll didn't record as one of its people's.
+    pub fn outside_namers(&self, handle: &str) -> Vec<&str> {
+        self.said().filter(|(person, outside, by, words)| *person && *outside && !by.starts_with("guest:") && mentioned(words).iter().any(|h| h == handle)).map(|(_, _, by, _)| by).collect()
+    }
+
     /// Whether the note still waits on `handle` (lowercase) for a mention: its words or a reply's
-    /// name them with `@`, and they've written nothing under it since the last that does. Only
-    /// words roll recorded as one of its people's and not from outside the team count, as a
-    /// reply's thread names people ([`crate::Engine::tell`]); their own words name nobody to
-    /// themselves.
-    pub fn mentions_waiting(&self, handle: &str) -> bool {
+    /// name them with `@`, and they've written nothing under it since the last that does. Whose
+    /// words name someone is what decides it when they're written ([`crate::Engine::heard_review`]):
+    /// someone roll recorded as one of its people who can push, or whom `team` says the project
+    /// made one of its own though they can't (asked only of [`Note::outside_namers`]); never a
+    /// guest's, a mirrored GitHub review's, or their own.
+    pub fn mentions_waiting(&self, handle: &str, team: impl Fn(&str) -> bool) -> bool {
         let theirs = |by: &str| by.trim_start_matches('@').eq_ignore_ascii_case(handle);
-        let said = std::iter::once((self.person, self.outside, self.by.as_str(), self.note.as_str())).chain(self.replies.iter().map(|r| (r.person, r.outside, r.by.as_str(), r.note.as_str())));
         let mut waits = false;
-        for (person, outside, by, words) in said {
+        for (person, outside, by, words) in self.said() {
             if theirs(by) {
                 waits = false;
-            } else if person && !outside && mentioned(words).iter().any(|h| h == handle) {
+            } else if person && !by.starts_with("guest:") && mentioned(words).iter().any(|h| h == handle) && (!outside || team(by)) {
                 waits = true;
             }
         }
