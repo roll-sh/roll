@@ -2595,7 +2595,6 @@ impl ForApps {
     }
 }
 
-#[async_trait::async_trait]
 /// roll secrets' answer to roll apps acting as a person, in its own words: its step-up as
 /// [`apps_control::integrations::StepUp`], which roll apps answers as its own
 /// `step_up_required` so the person is asked to confirm it's them (never a plain refusal).
@@ -2614,6 +2613,7 @@ fn refused_for_apps(e: roll_secrets::Refusal) -> anyhow::Error {
     }
 }
 
+#[async_trait::async_trait]
 impl apps_control::integrations::SecretSource for ForApps {
     fn name(&self) -> &'static str {
         "roll secrets"
