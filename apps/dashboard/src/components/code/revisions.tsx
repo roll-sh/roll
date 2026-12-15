@@ -10,7 +10,18 @@ import { ago } from "../ui";
  * A pull request's revisions (GitHub's commits menu, GitLab's versions): one shows what that push
  * changed, shift-click a second for the range between them. Newest first, as they're read.
  */
-export function RevisionMenu({ revisions, pick, onPick }: { revisions: ChangeRevision[]; pick: RevisionPick | null; onPick: (p: RevisionPick) => void }) {
+export function RevisionMenu({
+  revisions,
+  pick,
+  onPick,
+  more,
+}: {
+  revisions: ChangeRevision[];
+  pick: RevisionPick | null;
+  onPick: (p: RevisionPick) => void;
+  /** Reads the next hundred older revisions, while there are more. */
+  more?: (() => void) | null;
+}) {
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -19,7 +30,15 @@ export function RevisionMenu({ revisions, pick, onPick }: { revisions: ChangeRev
   const rows = revisions.filter((r) => revisionSpan(revisions, { from: r.revision, to: r.revision }));
   const label = pick ? pickLabel(pick) : "revisions";
   return (
-    <div ref={box} className="relative" onKeyDown={walkArrows}>
+    <div
+      ref={box}
+      className="relative"
+      onKeyDown={(e) => {
+        // Tab leaves the menu: it closes behind it.
+        if (e.key === "Tab" && open) setOpen(false);
+        walkArrows(e);
+      }}
+    >
       <button
         ref={trigger}
         type="button"
@@ -34,18 +53,22 @@ export function RevisionMenu({ revisions, pick, onPick }: { revisions: ChangeRev
       {open && (
         <div role="menu" aria-label="Revisions" className="pop pop-in absolute top-[calc(100%+6px)] left-0 z-30 w-80 max-w-[calc(100vw-2rem)] origin-top-left overflow-hidden rounded-xl py-1">
           <p className="px-3 py-1.5 text-[11px] text-subtle">What each push changed; shift-click for a range</p>
-          <ul className="max-h-72 overflow-y-auto overscroll-contain">
+          <ul role="none" className="max-h-72 overflow-y-auto overscroll-contain">
             {rows.map((r) => {
               const on = !!pick && r.revision >= pick.from && r.revision <= pick.to;
               return (
-                <li key={r.revision}>
+                <li key={r.revision} role="none">
+                  {/* A checkbox item: a range checks several. */}
                   <button
                     type="button"
-                    role="menuitemradio"
+                    role="menuitemcheckbox"
                     aria-checked={on}
                     onClick={(e) => {
                       onPick(pickRevision(pick, r.revision, e.shiftKey));
-                      if (!e.shiftKey) setOpen(false);
+                      if (e.shiftKey) return;
+                      setOpen(false);
+                      // The item goes with the menu: the keyboard goes back to the button.
+                      trigger.current?.focus();
                     }}
                     className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12.5px] hover:bg-fg/[0.06] ${on ? "text-fg" : "text-muted"}`}
                   >
@@ -60,6 +83,13 @@ export function RevisionMenu({ revisions, pick, onPick }: { revisions: ChangeRev
                 </li>
               );
             })}
+            {more && (
+              <li role="none">
+                <button type="button" role="menuitem" onClick={more} className="w-full px-3 py-1.5 text-left text-[12px] text-accent hover:bg-fg/[0.06]">
+                  Load older revisions
+                </button>
+              </li>
+            )}
           </ul>
         </div>
       )}
@@ -67,21 +97,38 @@ export function RevisionMenu({ revisions, pick, onPick }: { revisions: ChangeRev
   );
 }
 
-/** A change's revisions, read when it has more than one (unread: none, and the menu doesn't show). */
-export function useRevisions(changeId: string | undefined, revision: number): ChangeRevision[] {
-  const [revisions, setRevisions] = useState<ChangeRevision[]>([]);
+/** The route's page size: a full page means there may be older ones. */
+const PAGE = 100;
+
+/**
+ * A change's revisions, newest first, read when it has more than one (unread: none, and the menu
+ * doesn't show), and `more` to read the next hundred older while a page came back full. Another
+ * change starts from none: a list is only ever its own change's.
+ */
+export function useRevisions(changeId: string | undefined, revision: number): { revisions: ChangeRevision[]; more: (() => void) | null } {
+  const [read, setRead] = useState<{ id: string; list: ChangeRevision[]; full: boolean } | null>(null);
   useEffect(() => {
-    if (!changeId || revision < 2) return setRevisions([]);
+    if (!changeId || revision < 2) return setRead(null);
     let alive = true;
     codeApi.revisions(changeId).then(
-      (r) => alive && setRevisions(r),
+      (r) => alive && setRead({ id: changeId, list: r, full: r.length >= PAGE }),
       () => {},
     );
     return () => {
       alive = false;
     };
   }, [changeId, revision]);
-  return revisions;
+  const mine = read && read.id === changeId ? read : null;
+  const oldest = mine?.list.at(-1)?.revision;
+  const more =
+    mine?.full && oldest && oldest > 1
+      ? () =>
+          codeApi.revisions(mine.id, oldest).then(
+            (r) => setRead((cur) => (cur && cur.id === mine.id ? { id: cur.id, list: [...cur.list, ...r.filter((x) => x.revision < oldest)], full: r.length >= PAGE } : cur)),
+            () => {},
+          )
+      : null;
+  return { revisions: mine?.list ?? [], more };
 }
 
 /**
@@ -89,22 +136,22 @@ export function useRevisions(changeId: string | undefined, revision: number): Ch
  * picked), read when both are given. By name and ids, never objects: a diff read again redraws.
  */
 export function usePart(repo: string | undefined, from: string | undefined, to: string | undefined) {
-  const [diff, setDiff] = useState<Compare | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  // Kept with the trees it's for: the render after a new pick never shows the last pick's.
+  const key = repo && from && to ? `${repo}\0${from}..${to}` : null;
+  const [read, setRead] = useState<{ key: string; diff: Compare | null; error: string | null } | null>(null);
   useEffect(() => {
-    setDiff(null);
-    setError(null);
-    if (!repo || !from || !to) return;
+    if (!key || !repo || !from || !to) return;
     let alive = true;
     codeApi.compareTrees(repo, from, to).then(
-      (d) => alive && setDiff(d),
-      (e) => alive && setError(e instanceof Error ? e.message : String(e)),
+      (d) => alive && setRead({ key, diff: d, error: null }),
+      (e) => alive && setRead({ key, diff: null, error: e instanceof Error ? e.message : String(e) }),
     );
     return () => {
       alive = false;
     };
-  }, [repo, from, to]);
-  return { diff, error };
+  }, [key, repo, from, to]);
+  const mine = read && read.key === key ? read : null;
+  return { diff: mine?.diff ?? null, error: mine?.error ?? null };
 }
 
 /**
@@ -114,6 +161,7 @@ export function usePart(repo: string | undefined, from: string | undefined, to: 
  */
 export function DiffParts({
   revisions,
+  more,
   pick,
   onPick,
   since,
@@ -121,6 +169,7 @@ export function DiffParts({
   defaultBranch,
 }: {
   revisions: ChangeRevision[];
+  more?: (() => void) | null;
   pick: RevisionPick | null;
   onPick: (p: RevisionPick | null) => void;
   since?: { label: string; on: boolean; set: (on: boolean) => void };
@@ -149,6 +198,7 @@ export function DiffParts({
         {menu && (
           <RevisionMenu
             revisions={revisions}
+            more={more}
             pick={pick}
             onPick={(p) => {
               since?.set(false);
@@ -168,4 +218,15 @@ export function DiffParts({
 export function showRevision(onPick: (p: RevisionPick) => void, revision: number) {
   onPick({ from: revision, to: revision });
   requestAnimationFrame(() => document.querySelector('[aria-label="Which changes"]')?.scrollIntoView({ block: "start", behavior: "smooth" }));
+}
+
+/** A diff cut at the files a compare holds (the whole diff's or a part's), said under it. */
+export function Truncated({ diff }: { diff: Compare | null }) {
+  if (!diff?.files_truncated) return null;
+  return (
+    <p className="mt-3 text-[12px] text-subtle">
+      {(diff.files_total - diff.files.length).toLocaleString("en-US")} more changed files aren&apos;t shown: a diff here holds the first{" "}
+      {diff.files.length.toLocaleString("en-US")}. Check the change out to read them all.
+    </p>
+  );
 }
