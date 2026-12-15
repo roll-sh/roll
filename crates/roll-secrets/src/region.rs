@@ -226,6 +226,7 @@ pub const ROUTES: &[(&str, &str, Served)] = &[
     ("PATCH", "/v1/secrets/projects/{project}/aws-roles/{id}", Home),
     ("PATCH", "/v1/secrets/projects/{project}/aws-users/{id}", Home),
     ("PATCH", "/v1/secrets/projects/{project}/cas/{id}/acme", Home),
+    ("PATCH", "/v1/secrets/projects/{project}/cas/{id}/est/bindings/{binding}", Home),
     ("PATCH", "/v1/secrets/projects/{project}/directories/{id}", Home),
     ("PATCH", "/v1/secrets/projects/{project}/environments/{env}", Home),
     ("PATCH", "/v1/secrets/projects/{project}/github-apps/{id}", Home),

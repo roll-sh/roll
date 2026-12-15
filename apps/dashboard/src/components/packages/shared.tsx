@@ -1,27 +1,10 @@
-import { Box, Check, Container, Copy, Cpu, ShipWheel, type LucideIcon } from "lucide-react";
+import { Check, Copy } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useCopy } from "@/components/ui";
-import { shortDigest, type Digest, type PackageKind, type Paged, type VersionKind } from "@/lib/packages-api";
+import { shortDigest, type Digest, type Paged } from "@/lib/packages-api";
 
-const KIND_ICON: Record<PackageKind, LucideIcon> = { container: Container, helm: ShipWheel, wasm: Cpu, artifact: Box };
-
-/** A package's kind as an icon: a container, a chart's helm, a module, or a plain artifact. */
-export function KindIcon({ kind, className = "size-4" }: { kind: PackageKind | VersionKind; className?: string }) {
-  const Icon = kind === "image" || kind === "index" ? Container : (KIND_ICON[kind as PackageKind] ?? Box);
-  return <Icon className={`shrink-0 ${className}`} />;
-}
-
-/** A tag, as it's typed after the colon. */
-export function TagChip({ tag, latest = false }: { tag: string; latest?: boolean }) {
-  return (
-    <span
-      title={tag}
-      className={`inline-block max-w-[16rem] truncate rounded-md border px-1.5 py-px align-middle font-mono text-[11.5px] ${latest ? "border-accent/40 bg-accent/10 text-accent" : "border-line bg-panel-2 text-fg"}`}
-    >
-      {tag}
-    </span>
-  );
-}
+// A kind's icon and a tag's chip live on their own: a repo's page shows them and nothing else here.
+export { KindIcon, TagChip } from "./chips";
 
 /** A digest's first twelve hex, copied whole. In a column the copy mark shows on hover; `marked` keeps it in a sentence. */
 export function DigestChip({ digest, marked = false }: { digest: Digest; marked?: boolean }) {

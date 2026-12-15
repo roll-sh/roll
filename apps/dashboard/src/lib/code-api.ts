@@ -456,6 +456,8 @@ export interface TreeEntry {
   mode: string;
   size: number | null;
   last_change: { changeset: string; message: string; time: number } | null;
+  /** A submodule's commit, and where it lives (from `.gitmodules`; null when it isn't a web address). */
+  submodule?: { commit: string; url: string | null };
 }
 
 export interface Tree {
@@ -562,6 +564,12 @@ export interface Compare {
 export interface Page<T> {
   items: T[];
   cursor: string | null;
+}
+
+/** A page of history. Following a file's renames (`follow`): `path` on an item it had another name
+ *  in, and `cursor_path`, the name the next page goes on with (sent as `path` with the cursor). */
+export interface HistoryPage extends Page<ChangesetSummary & { path?: string }> {
+  cursor_path?: string;
 }
 
 /** A file to write: content as text, as base64, or a delete. */
@@ -1659,6 +1667,9 @@ export interface SearchMatch {
   path: string;
   line: number;
   text: string;
+  /** With `context`: the lines just before and after it. */
+  before?: string[];
+  after?: string[];
 }
 
 export interface SearchResult {
@@ -1681,6 +1692,8 @@ export interface SearchQuery {
   limit?: number;
   /** A branch, change head, changeset or commit; the default branch when left out. */
   rev?: string;
+  /** Lines kept around each match (0-3). */
+  context?: number;
 }
 
 // ── blame ──
@@ -2175,7 +2188,8 @@ export function createCodeApi(
     /** Moves the repo to another owner the caller manages (an org, docs/orgs.md); its old URL redirects. */
     transferRepo: (repo: string, owner: string) => call<Repo>("POST", `${rp(repo)}/transfer`, { owner }),
 
-    refs: (repo: string) => call<Ref[]>("GET", `${rp(repo)}/refs`),
+    /** `at`: only the refs at these changesets (200 at most). */
+    refs: (repo: string, at?: string[]) => call<Ref[]>("GET", `${rp(repo)}/refs${at ? qs({ at: at.join(",") }) : ""}`),
     tree: (repo: string, rev: string, path = "") => call<Tree>("GET", `${rp(repo)}/tree/${enc(rev)}/${filePath(path)}`),
     /** Raw file bytes; fetch it directly or link to it. */
     blobUrl: (repo: string, rev: string, path: string) => `${base}${rp(repo)}/blob/${enc(rev)}/${filePath(path)}`,
@@ -2202,8 +2216,8 @@ export function createCodeApi(
     paths: (repo: string, rev: string) => call<Paths>("GET", `${rp(repo)}/paths/${enc(rev)}`),
     /** `author`: the author's name or email holds it; `q`: the message holds it; `since`/`until`: unix
      *  seconds. A page short of `limit` with a cursor stopped at the API's read cap (20,000). */
-    log: (repo: string, q: { rev?: string; path?: string; limit?: number; cursor?: string | null; author?: string; q?: string; since?: number; until?: number } = {}) =>
-      call<Page<ChangesetSummary>>("GET", `${rp(repo)}/log${qs(q)}`),
+    log: (repo: string, q: { rev?: string; path?: string; limit?: number; cursor?: string | null; author?: string; q?: string; since?: number; until?: number; follow?: 1 } = {}) =>
+      call<HistoryPage>("GET", `${rp(repo)}/log${qs(q)}`),
     changeset: (repo: string, id: string) => call<Changeset>("GET", `${rp(repo)}/changesets/${enc(id)}`),
     blame: (repo: string, rev: string, path: string) => call<Blame>("GET", `${rp(repo)}/blame/${enc(rev)}/${filePath(path)}`),
     compare: (repo: string, base: string, head: string) =>
@@ -2363,7 +2377,7 @@ export function createCodeApi(
     search: (repo: string, q: SearchQuery) =>
       call<SearchResult>(
         "GET",
-        `${rp(repo)}/search${qs({ q: q.q, regex: q.regex ? "true" : undefined, case: q.case ? "true" : undefined, path: q.path, limit: q.limit, rev: q.rev })}`,
+        `${rp(repo)}/search${qs({ q: q.q, regex: q.regex ? "true" : undefined, case: q.case ? "true" : undefined, path: q.path, limit: q.limit, rev: q.rev, context: q.context || undefined })}`,
       ),
     pricing: () => call<Pricing>("GET", "/v1/code/pricing"),
     /** Null when the owner uses roll's hosted reviewer. */

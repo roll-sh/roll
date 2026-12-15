@@ -458,6 +458,62 @@ async fn changes_and_work() {
 }
 
 #[tokio::test]
+async fn history_follows_a_renamed_file() {
+    let a = app(None);
+    a.repo("acme", "moves").await;
+    let p = "/v1/code/repos/acme/moves";
+    let land = format!("{p}/land");
+    for (message, files) in [
+        ("start", json!({ "old/name.rs": { "content": "fn a() {}\n" } })),
+        ("edit", json!({ "old/name.rs": { "content": "fn a() { 1 }\n" } })),
+        ("move", json!({ "old/name.rs": { "delete": true }, "new/name.rs": { "content": "fn a() { 1 }\n" } })),
+        ("after", json!({ "new/name.rs": { "content": "fn a() { 2 }\n" } })),
+    ] {
+        a.ok("POST", &land, Some(json!({ "message": message, "files": files }))).await;
+    }
+    let messages = |v: &serde_json::Value| v["items"].as_array().unwrap().iter().map(|i| (i["message"].as_str().unwrap().to_string(), i["path"].as_str().map(str::to_string))).collect::<Vec<_>>();
+    // Without follow, the history starts at the move; with it, it goes on under the old name.
+    let plain = a.ok("GET", &format!("{p}/log?path=new/name.rs"), None).await;
+    assert_eq!(messages(&plain), [("after".to_string(), None), ("move".to_string(), None)]);
+    let followed = a.ok("GET", &format!("{p}/log?path=new/name.rs&follow=1"), None).await;
+    let old = Some("old/name.rs".to_string());
+    assert_eq!(messages(&followed), [("after".into(), None), ("move".into(), None), ("edit".into(), old.clone()), ("start".into(), old)]);
+    // Paged, the cursor says which name the next page goes on with.
+    let first = a.ok("GET", &format!("{p}/log?path=new/name.rs&follow=1&limit=2"), None).await;
+    assert_eq!(first["cursor_path"], "old/name.rs");
+    let next = a.ok("GET", &format!("{p}/log?path=old/name.rs&follow=1&cursor={}", first["cursor"].as_str().unwrap()), None).await;
+    assert_eq!(messages(&next).iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["edit", "start"]);
+    // A history page's marks: only the refs at its changesets.
+    let head = followed["items"][0]["id"].as_str().unwrap();
+    let at = a.ok("GET", &format!("{p}/refs?at={head},cs_nothere"), None).await;
+    assert_eq!(at.as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect::<Vec<_>>(), ["main"]);
+    let older = followed["items"][1]["id"].as_str().unwrap();
+    assert_eq!(a.ok("GET", &format!("{p}/refs?at={older}"), None).await, serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn a_submodule_names_its_commit_and_where_it_lives() {
+    use code_store::{Edit, Mode, NewChangeset, Oid, RepoPath, Signature};
+    let a = app(None);
+    a.repo("acme", "mods").await;
+    let repo = a.code.find_repo("acme", "mods").unwrap().id;
+    let pinned = Oid::hash_object("commit", b"pinned");
+    let write = |p: &str, c: &str| (RepoPath::new(p).unwrap(), Edit::Write { content: c.to_string().into(), mode: Mode::Regular });
+    let edits = vec![
+        (RepoPath::new("vendor/lib").unwrap(), Edit::Blob { oid: pinned, mode: Mode::Gitlink }),
+        (RepoPath::new("vendor/near").unwrap(), Edit::Blob { oid: pinned, mode: Mode::Gitlink }),
+        write(".gitmodules", "[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = git@github.com:acme/lib.git\n[submodule \"near\"]\n\tpath = vendor/near\n\turl = ../near\n"),
+    ];
+    let new = NewChangeset { base: None, other_parents: vec![], author: Signature::now("A", "a@example.org"), committer: None, message: "mods".into(), edits };
+    let cs = a.code.store.create_changeset(&repo, new).await.unwrap();
+    a.code.store.land(&repo, "main", cs).await.unwrap();
+    let tree = a.ok("GET", "/v1/code/repos/acme/mods/tree/main/vendor", None).await;
+    let module = |name: &str| tree["entries"].as_array().unwrap().iter().find(|e| e["name"] == name).unwrap()["submodule"].clone();
+    assert_eq!(module("lib"), json!({ "commit": pinned.hex(), "url": "https://github.com/acme/lib" }));
+    assert_eq!(module("near"), json!({ "commit": pinned.hex(), "url": null }), "a relative address isn't a link");
+}
+
+#[tokio::test]
 async fn readme_is_rendered_and_sanitized() {
     let a = app(None);
     a.repo("acme", "docs").await;
@@ -482,6 +538,9 @@ async fn readme_is_rendered_and_sanitized() {
     assert_eq!(v["path"], "docs/README.md");
     assert!(v["html"].as_str().unwrap().contains("/blob/main/docs/setup.md\""), "{v}");
     assert_eq!(a.ok("GET", t, None).await["readme"], "docs/README.md");
+    // `.github/`'s comes before the root's, as on GitHub.
+    a.ok("POST", &format!("{t}/land"), Some(json!({ "message": "m", "files": { "README.md": { "content": "root\n" }, ".github/README.md": { "content": "github\n" } } }))).await;
+    assert_eq!(a.ok("GET", &format!("{t}/readme/main"), None).await["path"], ".github/README.md");
 
     // Raw files are never served as HTML.
     a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "page", "files": { "x.html": { "content": "<script>1</script>" } } }))).await;

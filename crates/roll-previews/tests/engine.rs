@@ -1665,6 +1665,88 @@ async fn the_seed_runs_once_on_fresh_data_before_services_deploy() {
     assert_eq!(e.apps.seeds.lock().len(), seeded + 1, "reset data is seeded again");
 }
 
+/// `seed.base` on a project whose only data is Postgres, the seed reading `seed/data.sql`, which
+/// is `main_sql` at the default branch's head; each seed writes a row naming its DATABASE_URL.
+fn seeded_base_env(main_sql: &str) -> Env {
+    let e = env(json!({ "enabled": true, "resources": { "redis:rdb_cache": "skip" }, "seed": { "image": "postgres:18-alpine", "run": "psql \"$DATABASE_URL\" -f seed/data.sql", "base": true, "inputs": ["seed/data.sql"] } }));
+    e.code.texts.lock().insert("cs_web0:seed/data.sql".into(), main_sql.into());
+    let pg = e.pg.clone();
+    *e.apps.on_seed.lock() = Some(Box::new(move |db: &str| {
+        pg.rows.lock().insert(db.trim_start_matches("fake://").to_string(), vec![format!("seeded by {db}")]);
+    }));
+    e
+}
+
+/// Passes until every one of `changes`' previews is ready (or none moves on), each due at once.
+async fn settle(e: &Env, changes: &[&str]) -> Vec<roll_previews::store::Row> {
+    for _ in 0..6 {
+        e.engine.pass().await.unwrap();
+        let rows: Vec<_> = changes.iter().map(|c| e.engine.store.row_by_change(c).unwrap().unwrap()).collect();
+        if rows.iter().all(|r| r.state == State::Ready) {
+            return rows;
+        }
+        for r in &rows {
+            e.engine.store.update(&r.id, |x| x.next_at = 0).unwrap();
+        }
+    }
+    panic!("not ready: {:?}", changes.iter().map(|c| e.engine.store.row_by_change(c).unwrap().unwrap()).map(|r| (r.state, r.error)).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn with_seed_base_the_seed_runs_once_and_every_preview_branches_its_rows() {
+    let e = seeded_base_env("insert into users values ('ada');");
+    for (id, n) in [("chg_b1", 1), ("chg_b2", 2)] {
+        e.code.texts.lock().insert(format!("cs_{n}a:seed/data.sql"), "insert into users values ('ada');".into());
+        e.code.open(change(id, n));
+        settle(&e, &[id]).await;
+    }
+    let seeds = e.apps.seeds.lock().clone();
+    assert_eq!(seeds.len(), 1, "seeded once, into its base: {seeds:?}");
+    let base = seeds[0].trim_start_matches("fake://").to_string();
+    assert!(base.starts_with("prj_db~pvseed-"), "{base}");
+    for id in ["chg_b1", "chg_b2"] {
+        let p = e.engine.store.row_by_change(id).unwrap().unwrap();
+        let branch = e.engine.store.resources(&p.id).unwrap().into_iter().find(|x| x.kind == Kind::Postgres).and_then(|x| x.r#ref).unwrap();
+        assert_eq!(e.pg.from.lock().get(&branch), Some(&base), "{id}'s branch comes from the seeded base");
+        assert_eq!(e.pg.rows.lock().get(&branch).cloned(), Some(vec![format!("seeded by fake://{base}")]), "{id} sees the seed's rows");
+    }
+}
+
+#[tokio::test]
+async fn a_change_that_edits_the_seeds_inputs_runs_its_own_seed() {
+    let e = seeded_base_env("insert into users values ('ada');");
+    e.code.texts.lock().insert("cs_1a:seed/data.sql".into(), "insert into users values ('ada');".into());
+    e.code.open(change("chg_b1", 1));
+    settle(&e, &["chg_b1"]).await;
+    // Its own seed file: never the base seeded from main's.
+    e.code.texts.lock().insert("cs_2a:seed/data.sql".into(), "insert into users values ('bob');".into());
+    e.code.open(change("chg_b2", 2));
+    let [p] = <[_; 1]>::try_from(settle(&e, &["chg_b2"]).await).unwrap();
+    let branch = e.engine.store.resources(&p.id).unwrap().into_iter().find(|x| x.kind == Kind::Postgres).and_then(|x| x.r#ref).unwrap();
+    let seeds = e.apps.seeds.lock().clone();
+    assert_eq!(seeds.len(), 2, "{seeds:?}");
+    assert_eq!(seeds[1], format!("fake://{branch}"), "its seed ran on its own branch");
+    let from = e.pg.from.lock().clone();
+    assert!(!from.contains_key(&branch), "not branched from the seeded base: {from:?}");
+}
+
+#[tokio::test]
+async fn concurrent_first_previews_make_one_seeded_base() {
+    let e = seeded_base_env("insert into users values ('ada');");
+    // A slow seed: the second preview converges while the first one's runs.
+    e.apps.seed_ms.store(300, Ordering::SeqCst);
+    for (id, n) in [("chg_b1", 1), ("chg_b2", 2), ("chg_b3", 3)] {
+        e.code.texts.lock().insert(format!("cs_{n}a:seed/data.sql"), "insert into users values ('ada');".into());
+        e.code.open(change(id, n));
+    }
+    let rows = settle(&e, &["chg_b1", "chg_b2", "chg_b3"]).await;
+    let seeds = e.apps.seeds.lock().clone();
+    assert_eq!(seeds.len(), 1, "one seed: {seeds:?}");
+    assert_eq!(e.engine.store.seed_bases(None).unwrap().len(), 1, "one base");
+    let waited = rows.iter().filter(|r| e.engine.store.activity(&r.id).unwrap().iter().any(|a| a.message == "waiting for the seeded base another preview is making")).count();
+    assert!(waited >= 1, "the others waited for it");
+}
+
 #[tokio::test]
 async fn the_release_runs_at_each_new_head_before_services_and_its_schema_changes_show() {
     let e = env(json!({ "enabled": true, "release": { "image": "node:22", "run": "npm run migrate" } }));
@@ -2873,6 +2955,127 @@ async fn a_persons_own_mail_setting_and_one_click_unsubscribe() {
     let fresh = mail[1].1.clone().unwrap();
     assert_ne!(fresh, link);
     assert_eq!(call("POST", fresh.strip_prefix("https://roll.example").unwrap(), "List-Unsubscribe=One-Click", None).await.unwrap().status(), 200);
+}
+
+/// The mailbox of the failed-preview mail's tests: a pull request's author `carol-gh` on GitHub
+/// is roll's `usr_carol`; every roll handle names an account too (`usr_<handle>`).
+#[derive(Default)]
+struct FailedMailbox(parking_lot::Mutex<Vec<Sent>>);
+
+/// A mail [`FailedMailbox`] took: to, subject, text and its one-click link.
+type Sent = (String, String, String, Option<String>);
+
+impl roll_previews::ports::Visitors for FailedMailbox {
+    fn may_open(&self, _: &str, _: &str, _: &str) -> bool {
+        false
+    }
+    fn account(&self, handle: &str) -> anyhow::Result<Option<String>> {
+        Ok(Some(format!("usr_{handle}")))
+    }
+    fn account_of_github(&self, login: &str) -> anyhow::Result<Option<String>> {
+        Ok((login == "carol-gh").then(|| "usr_carol".into()))
+    }
+    fn project_name(&self, _: &str) -> Option<String> {
+        Some("Shop".into())
+    }
+    fn mail(&self, user: &str, _project: &str, subject: &str, text: &str, unsubscribe: Option<&str>) -> anyhow::Result<bool> {
+        self.0.lock().push((user.into(), subject.into(), text.into(), unsubscribe.map(str::to_string)));
+        Ok(true)
+    }
+}
+
+/// A preview whose seed fails, its change by `carol-gh` (GitHub's word) though it calls itself
+/// `mallory`'s, with a secret its seed prints, and mail through [`FailedMailbox`].
+fn failing_preview() -> (Env, Arc<FailedMailbox>) {
+    let e = env_with_config(json!({ "enabled": true, "seed": { "image": "node:22", "run": "node seed.js" } }), |c| {
+        c.api_url = Some("https://roll.example".into());
+        c.web_url = Some("https://roll.example".into());
+    });
+    e.secrets.values.lock().push(("STRIPE_KEY".into(), "sk_test_51Hx9".into()));
+    let mailbox = Arc::new(FailedMailbox::default());
+    let _ = e.engine.visitors.set(mailbox.clone());
+    e.apps.seed_exit.store(3, Ordering::SeqCst);
+    e.code.open(ChangeInfo { author: "mallory".into(), verified_author: Some("carol-gh".into()), ..change("chg_f", 4) });
+    (e, mailbox)
+}
+
+/// A failed preview mails its change's author (Vercel's failed-deployment mail): the account the
+/// pull request's author as GitHub checked it linked, never a name the change gives itself, and
+/// nobody else; once a head (a retry that fails again, or a second node that saw the same
+/// failure, sends nothing; the next push's failure does), with the error masked, the preview's
+/// project, a link to its sheet and its own one-click unsubscribe link.
+#[tokio::test]
+async fn a_failed_preview_mails_its_changes_author_once_a_head() {
+    let (e, mailbox) = failing_preview();
+    let sent = || async {
+        e.engine.tend_tells().await;
+        std::mem::take(&mut *mailbox.0.lock())
+    };
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_f").unwrap().unwrap();
+    assert_eq!(p.state, State::Failed);
+    let mail = sent().await;
+    assert_eq!(mail.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["usr_carol"], "{mail:?}");
+    let (_, subject, text, link) = &mail[0];
+    assert!(subject.contains("acme/web #4") && subject.contains("failed"), "{subject}");
+    assert!(text.contains("in project Shop") && text.contains("seed output, STRIPE_KEY=***") && !text.contains("sk_test_51Hx9"), "{text}");
+    assert!(text.contains(&format!("https://roll.example/dashboard/projects/{}/previews?preview={}", e.project, p.id)), "{text}");
+    assert!(link.as_deref().is_some_and(|l| l.starts_with("https://roll.example/v1/previews/unsubscribe?t=") && text.contains(l)), "{link:?}");
+
+    // Tried again at the same head, failing again: nobody is told again.
+    e.engine.store.update(&p.id, |r| r.next_at = 1).unwrap();
+    e.engine.pass().await.unwrap();
+    assert_eq!(e.engine.store.row(&p.id).unwrap().attempts, 2);
+    assert!(!e.engine.store.add_failed_tell(&p.id, &p.head, "usr_carol", "s", "t").unwrap(), "another node's queueing of the same head");
+    assert!(sent().await.is_empty());
+
+    // The next push fails too: told of that one, once.
+    e.code.edit("chg_f", |c| c.head = "cs_4b".into());
+    e.engine.pass().await.unwrap();
+    assert_eq!(e.engine.store.row(&p.id).unwrap().head, "cs_4b");
+    let mail = sent().await;
+    assert_eq!(mail.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["usr_carol"], "{mail:?}");
+    assert!(mail[0].2.contains("failed at cs_4b"), "{}", mail[0].2);
+}
+
+/// A person's own `preview_mail` (on unless they turn it off, `PUT /v1/previews/mail/me`): off,
+/// a failed preview's mail doesn't go and isn't kept; back on, the next push's does, and its
+/// one-click link turns that mail off and nothing else.
+#[tokio::test]
+async fn preview_mail_off_sends_nothing() {
+    use tower::ServiceExt;
+    let (e, mailbox) = failing_preview();
+    let call = |method: &str, uri: &str, body: &str, who: bool| {
+        let mut req = axum::http::Request::builder().method(method).uri(uri).header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap();
+        if who {
+            req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_carol".into(), handle: "carol".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+        }
+        roll_previews::api::router(e.engine.clone()).oneshot(req)
+    };
+    let mine = || async {
+        let resp = call("GET", "/v1/previews/mail/me", "", true).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let v: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        (v["note_mail"].as_str().unwrap().to_string(), v["preview_mail"].as_bool().unwrap())
+    };
+    assert_eq!(mine().await, ("all".to_string(), true), "on until they say otherwise");
+    assert_eq!(call("PUT", "/v1/previews/mail/me", r#"{"preview_mail":false}"#, true).await.unwrap().status(), 200);
+    // The pass fails the preview and sends what's due.
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_f").unwrap().unwrap();
+    assert_eq!(p.state, State::Failed);
+    e.engine.tend_tells().await;
+    assert!(mailbox.0.lock().is_empty(), "off when it went");
+    assert!(e.engine.store.pending_tells(&p.id).unwrap().is_empty(), "and not kept for later");
+
+    assert_eq!(call("PUT", "/v1/previews/mail/me", r#"{"preview_mail":true}"#, true).await.unwrap().status(), 200);
+    e.code.edit("chg_f", |c| c.head = "cs_4b".into());
+    e.engine.pass().await.unwrap();
+    e.engine.tend_tells().await;
+    let link = mailbox.0.lock().pop().and_then(|m| m.3).expect("the next push's mail, with its link");
+    let path = link.strip_prefix("https://roll.example").unwrap();
+    assert_eq!(call("POST", path, "List-Unsubscribe=One-Click", false).await.unwrap().status(), 200);
+    assert_eq!(mine().await, ("all".to_string(), false), "the link turned this mail off, not the mail about notes");
 }
 
 /// A guest's note through a share link that takes notes: on the change as `guest:<name>`, its

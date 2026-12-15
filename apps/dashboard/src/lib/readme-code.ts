@@ -29,8 +29,44 @@ export function unescape(s: string): string {
 
 const tokensHtml = (lines: Token[][]) => lines.map((l) => l.map((t) => (t.c ? `<span class="${t.c}">${escape(t.t)}</span>` : escape(t.t))).join("")).join("\n");
 
+/**
+ * Done ones, by a hash of their HTML and checked against it whole (the server renders a public
+ * README on every visit, for every viewer: a hit is only ever the same HTML's own result), oldest
+ * first out past `DONE_CHARS` in all.
+ */
+const done = new Map<string, { html: string; out: string }>();
+const DONE_CHARS = 8_000_000;
+let held = 0;
+function key(html: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < html.length; i++) h = Math.imul(h ^ html.charCodeAt(i), 0x01000193);
+  return `${html.length}:${(h >>> 0).toString(36)}`;
+}
+
 export async function readmeCode(html: string): Promise<string> {
   if (!html.includes("<pre")) return html;
+  const k = key(html);
+  const hit = done.get(k);
+  if (hit && hit.html === html) return hit.out;
+  const out = await lightUp(html);
+  const size = html.length + out.length;
+  if (size <= DONE_CHARS / 4) {
+    // What's there now (another render may have put it there while this one worked).
+    const was = done.get(k);
+    if (was) held -= was.html.length + was.out.length;
+    done.delete(k);
+    done.set(k, { html, out });
+    held += size;
+    for (const [old, v] of done) {
+      if (held <= DONE_CHARS) break;
+      done.delete(old);
+      held -= v.html.length + v.out.length;
+    }
+  }
+  return out;
+}
+
+async function lightUp(html: string): Promise<string> {
   const blocks = [...html.matchAll(BLOCK)];
   const lit = await Promise.all(
     blocks.map(async (m, i) => {

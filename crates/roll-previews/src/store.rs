@@ -127,11 +127,13 @@ CREATE TABLE IF NOT EXISTS note_tells (
     why TEXT NOT NULL DEFAULT 'thread',
     UNIQUE (review_id, to_handle)
 );
--- Each person's own setting for the mail about notes (`notes::NoteMail`), by account (`usr_…`).
+-- Each person's own settings for previews' mail, by account (`usr_…`): about notes
+-- (`notes::NoteMail`), and about their pushes' failed previews (`preview_mail`, on by default).
 CREATE TABLE IF NOT EXISTS note_mail_prefs (
     person TEXT PRIMARY KEY,
     mail TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    preview_mail INTEGER NOT NULL DEFAULT 1
 );
 -- The notes guests left through a share link (their reviews on the change).
 CREATE TABLE IF NOT EXISTS guest_notes (
@@ -271,6 +273,28 @@ CREATE TABLE IF NOT EXISTS mask_bases (
     made_at INTEGER NOT NULL,
     claim_until INTEGER NOT NULL,
     PRIMARY KEY (kind, parent, name)
+);
+-- A seeded base (`seed.base`; Neon's and Supabase's seeded parents): the project's seed run once,
+-- at the default branch's head, into a branch of each of a preview's data resources (`branches`,
+-- JSON [`SeedBranch`]), which previews whose seed inputs match branch from instead of seeding.
+-- `digest` is what it was seeded from (the inputs, the masked bases or parents, trust), `lineage`
+-- the same without the inputs and masked bases (a newer one of a lineage replaces it), `inputs`
+-- the seed's inputs' digest alone. `making` while one converge makes it (until `claim_until`),
+-- then `ready`; `bytes` and `usd_month` what its branches hold, read again by the leader.
+CREATE TABLE IF NOT EXISTS seed_bases (
+    project_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    lineage TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    inputs TEXT NOT NULL,
+    branches TEXT NOT NULL,
+    state TEXT NOT NULL,
+    made_at INTEGER NOT NULL,
+    claim_until INTEGER NOT NULL,
+    bytes INTEGER NOT NULL DEFAULT 0,
+    usd_month REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (project_id, name)
 );
 -- A page someone refused at a head (Chromatic's Deny), with why: the review fails until a new
 -- head or an accept; an accept of the page clears it, as a refusal clears the page's accept.
@@ -901,7 +925,7 @@ pub const VISITORS: usize = 8;
 pub struct Tell {
     pub id: String,
     pub preview: String,
-    /// Their roll handle.
+    /// Their roll handle; their account (`usr_…`) for a failed preview's ([`crate::notes::Why::Failed`]).
     pub to: String,
     pub subject: String,
     pub text: String,
@@ -1134,6 +1158,43 @@ pub enum BaseClaim {
     Make { name: String },
     /// Another converge is making one: mask this branch itself meanwhile.
     Busy,
+}
+
+/// One data resource's branch in a seeded base: what it was made from (`from`, a masked base's
+/// ref; empty: the parent itself) and its ref (empty until it's made).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SeedBranch {
+    pub kind: Kind,
+    pub parent: String,
+    #[serde(default)]
+    pub from: String,
+    #[serde(default)]
+    pub r#ref: String,
+}
+
+/// What [`Store::claim_seed_base`] found.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SeedClaim {
+    /// Branch each resource from its branch here.
+    Ready { name: String, branches: Vec<SeedBranch> },
+    /// Make one named so (and say [`Store::seed_base_ready`]).
+    Make { name: String },
+    /// Another converge is making it.
+    Busy,
+}
+
+/// A seeded base's row, as the leader's sweep reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeedBaseRow {
+    pub project_id: String,
+    pub name: String,
+    pub lineage: String,
+    pub repo: String,
+    pub inputs: String,
+    pub branches: Vec<SeedBranch>,
+    pub ready: bool,
+    pub made_at: i64,
+    pub claim_until: i64,
 }
 
 /// A restore point (`…/restore-points`): the preview's data saved as it was, to put back later.
@@ -1653,6 +1714,9 @@ impl Store {
         if !db.has_column("resources", "mask_digest")? {
             db.add_column("resources", "mask_digest", "TEXT")?;
         }
+        if !db.has_column("note_mail_prefs", "preview_mail")? {
+            db.add_column("note_mail_prefs", "preview_mail", "INTEGER NOT NULL DEFAULT 1")?;
+        }
         // Why a tell's person is told (`notes::Why`): what their own setting weighs.
         if !db.has_column("note_tells", "why")? {
             db.add_column("note_tells", "why", "TEXT NOT NULL DEFAULT 'thread'")?;
@@ -1712,7 +1776,9 @@ impl Store {
                 db.add_column("previews", col, "INTEGER")?;
             }
         }
-        for col in ["released", "schema_head", "schema_changes", "runs", "ran_head", "teardown_error", "schema_risks", "reported_by"] {
+        // `failed_told`: the head whose failure its change's author was mailed about (once a head,
+        // `Store::add_failed_tell`).
+        for col in ["released", "schema_head", "schema_changes", "runs", "ran_head", "teardown_error", "schema_risks", "reported_by", "failed_told"] {
             if !db.has_column("previews", col)? {
                 db.add_column("previews", col, "TEXT")?;
             }
@@ -2871,6 +2937,102 @@ impl Store {
             })
             .filter_map(|(_, name, r#ref, _, _)| Some((name, r#ref?)))
             .collect())
+    }
+
+    /// The seeded base of `project` keyed `digest`: the newest ready one to branch from; else, if
+    /// no converge is making one, a claim on making one now (a new name each time, so nothing a
+    /// failed or lapsed one left is found again), held until `now + hold_ms`, for `branches`
+    /// (their refs empty); else nothing (another is making it).
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_seed_base(&self, project: &str, digest: &str, lineage: &str, repo: &str, inputs: &str, branches: &[SeedBranch], hold_ms: i64) -> Result<SeedClaim> {
+        let now = self.now_ms()?;
+        let planned = serde_json::to_string(branches).map_err(|e| Error::Internal(e.to_string()))?;
+        self.db.write(|c| {
+            let ready: Option<(String, String)> = c
+                .query_row("SELECT name, branches FROM seed_bases WHERE project_id = ? AND digest = ? AND state = 'ready' ORDER BY made_at DESC LIMIT 1", params![project, digest], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            if let Some((name, branches)) = ready {
+                return Ok(SeedClaim::Ready { name, branches: serde_json::from_str(&branches).unwrap_or_default() });
+            }
+            let making: Option<String> = c.query_row("SELECT name FROM seed_bases WHERE project_id = ? AND digest = ? AND state = 'making' AND claim_until > ?", params![project, digest, now], |r| r.get(0)).optional()?;
+            if making.is_some() {
+                return Ok(SeedClaim::Busy);
+            }
+            let name = format!("{}{}-{now}", crate::SEED_BASE_PREFIX, &digest[..digest.len().min(8)]);
+            c.execute(
+                "INSERT INTO seed_bases (project_id, name, digest, lineage, repo, inputs, branches, state, made_at, claim_until) VALUES (?, ?, ?, ?, ?, ?, ?, 'making', ?, ?) ON CONFLICT (project_id, name) DO NOTHING",
+                params![project, name, digest, lineage, repo, inputs, planned, now, now + hold_ms],
+            )?;
+            Ok(SeedClaim::Make { name })
+        })
+    }
+
+    /// The seeded base `name` is made: previews whose seed inputs match branch from `branches`.
+    pub fn seed_base_ready(&self, project: &str, name: &str, branches: &[SeedBranch]) -> Result<()> {
+        let now = self.now_ms()?;
+        let made = serde_json::to_string(branches).map_err(|e| Error::Internal(e.to_string()))?;
+        self.db.write(|c| c.execute("UPDATE seed_bases SET branches = ?, state = 'ready', made_at = ? WHERE project_id = ? AND name = ?", params![made, now, project, name]).map(|_| ()))?;
+        Ok(())
+    }
+
+    /// Let go of the claim on making the seeded base `name` (its seed failed): nobody waits on it,
+    /// the next preview makes another, and the leader's sweep deletes what it left.
+    pub fn release_seed_base(&self, project: &str, name: &str) -> Result<()> {
+        self.db.write(|c| c.execute("UPDATE seed_bases SET claim_until = 0 WHERE project_id = ? AND name = ? AND state = 'making'", params![project, name]).map(|_| ()))?;
+        Ok(())
+    }
+
+    /// The seeded base `name` is being deleted: no preview branches from it any more.
+    pub fn retire_seed_base(&self, project: &str, name: &str) -> Result<()> {
+        self.db.write(|c| c.execute("UPDATE seed_bases SET state = 'going', claim_until = 0 WHERE project_id = ? AND name = ?", params![project, name]).map(|_| ()))?;
+        Ok(())
+    }
+
+    /// Forget the seeded base `name` (its branches were deleted).
+    pub fn drop_seed_base(&self, project: &str, name: &str) -> Result<()> {
+        self.db.write(|c| c.execute("DELETE FROM seed_bases WHERE project_id = ? AND name = ?", params![project, name]).map(|_| ()))?;
+        Ok(())
+    }
+
+    /// Every seeded base (of `project`, or all), newest first.
+    pub fn seed_bases(&self, project: Option<&str>) -> Result<Vec<SeedBaseRow>> {
+        // A handful a project: read whole.
+        let rows: Vec<SeedBaseRow> = self.db.read(|c| {
+            c.query("SELECT project_id, name, lineage, repo, inputs, branches, state, made_at, claim_until FROM seed_bases ORDER BY made_at DESC", params![], |r| {
+                Ok(SeedBaseRow {
+                    project_id: r.get(0)?,
+                    name: r.get(1)?,
+                    lineage: r.get(2)?,
+                    repo: r.get(3)?,
+                    inputs: r.get(4)?,
+                    branches: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+                    ready: r.get::<_, String>(6)? == "ready",
+                    made_at: r.get(7)?,
+                    claim_until: r.get(8)?,
+                })
+            })
+        })?;
+        Ok(rows.into_iter().filter(|row| project.is_none_or(|p| p == row.project_id)).collect())
+    }
+
+    /// What the seeded base `name`'s branches hold now (the leader reads it).
+    pub fn set_seed_base_usage(&self, project: &str, name: &str, bytes: i64, usd_month: f64) -> Result<()> {
+        self.db.write(|c| c.execute("UPDATE seed_bases SET bytes = ?, usd_month = ? WHERE project_id = ? AND name = ?", params![bytes, usd_month, project, name]).map(|_| ()))?;
+        Ok(())
+    }
+
+    /// What `project`'s seeded bases hold: (bytes, a month asleep), counted in its usage with its
+    /// previews' branches.
+    pub fn seed_base_usage(&self, project: &str) -> Result<(i64, f64)> {
+        let rows: Vec<(i64, f64)> = self.db.read(|c| c.query("SELECT bytes, usd_month FROM seed_bases WHERE project_id = ?", params![project], |r| Ok((r.get(0)?, r.get(1)?))))?;
+        Ok(rows.into_iter().fold((0, 0.0), |(b, u), (x, y)| (b + x, u + y)))
+    }
+
+    /// Whether `r#ref` is `kind:parent`'s masked base to branch from now (a seeded base made on
+    /// one that isn't any more is replaced by the next preview).
+    pub fn mask_base_current(&self, kind: Kind, parent: &str, r#ref: &str, fresh_since: i64) -> Result<bool> {
+        let known: Option<String> = self.db.read(|c| c.query_row("SELECT name FROM mask_bases WHERE kind = ? AND parent = ? AND ref = ? AND state = 'ready'", params![kind.as_str(), parent, r#ref], |r| r.get(0)).optional())?;
+        Ok(known.is_some() && !self.old_mask_bases(kind, parent, fresh_since)?.iter().any(|(_, x)| x == r#ref))
     }
 
     /// Every data parent that has a masked base.
@@ -5944,30 +6106,77 @@ impl Store {
         Ok(at.unwrap_or(0))
     }
 
-    /// Whether an unsubscribe link that signed `signed` as `person`'s last change still works:
-    /// their mail is off, or they haven't changed it since (what [`Self::unsubscribe_note_mail`]
-    /// decides, read only).
-    pub fn unsubscribe_works(&self, person: &str, signed: i64) -> Result<bool> {
-        let kept: Option<(String, i64)> = self.db.read(|c| c.query_row("SELECT mail, updated_at FROM note_mail_prefs WHERE person = ?", [person], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
-        Ok(kept.is_none_or(|(mail, at)| mail == crate::notes::NoteMail::Off.as_str() || at <= signed))
+    /// Whether an unsubscribe link of `what` that signed `signed` as `person`'s last change still
+    /// works: that mail is off, or they haven't changed their settings since (what
+    /// [`Self::unsubscribe_mail`] decides, read only).
+    pub fn unsubscribe_works(&self, person: &str, signed: i64, what: crate::notes::Unsubscribe) -> Result<bool> {
+        let kept: Option<(String, bool, i64)> = self.db.read(|c| c.query_row("SELECT mail, preview_mail, updated_at FROM note_mail_prefs WHERE person = ?", [person], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?))).optional())?;
+        Ok(kept.is_none_or(|(mail, preview, at)| off_already(what, &mail, preview) || at <= signed))
     }
 
-    /// An unsubscribe link's click: `person`'s mail about notes `off`, unless their setting
-    /// changed after `signed` (the link's moment of it): `false` then, and nothing changes. Off
-    /// already: left as it is (a second click answers the same), until they turn mail back on.
-    pub fn unsubscribe_note_mail(&self, person: &str, signed: i64) -> Result<bool> {
+    /// An unsubscribe link's click: `person`'s mail of `what` (about notes, or about failed
+    /// previews) off, unless their settings changed after `signed` (the link's moment of them):
+    /// `false` then, and nothing changes. Off already: left as it is (a second click answers the
+    /// same), until they turn it back on.
+    pub fn unsubscribe_mail(&self, person: &str, signed: i64, what: crate::notes::Unsubscribe) -> Result<bool> {
         let now = self.now_ms()?;
-        let off = crate::notes::NoteMail::Off.as_str();
         self.db.write(|c| {
-            let kept: Option<(String, i64)> = c.query_row("SELECT mail, updated_at FROM note_mail_prefs WHERE person = ?", [person], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-            match kept {
-                Some((mail, _)) if mail == off => return Ok::<_, Error>(true),
-                Some((_, at)) if at > signed => return Ok(false),
+            let kept: Option<(String, bool, i64)> = c.query_row("SELECT mail, preview_mail, updated_at FROM note_mail_prefs WHERE person = ?", [person], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?))).optional()?;
+            match &kept {
+                Some((mail, preview, _)) if off_already(what, mail, *preview) => return Ok::<_, Error>(true),
+                Some((.., at)) if *at > signed => return Ok(false),
                 _ => {}
             }
+            let (mail, preview) = match (what, kept) {
+                (crate::notes::Unsubscribe::Notes, k) => (crate::notes::NoteMail::Off.as_str().to_string(), k.is_none_or(|(_, p, _)| p)),
+                (crate::notes::Unsubscribe::Failed, k) => (k.map_or_else(|| crate::notes::NoteMail::All.as_str().to_string(), |(m, ..)| m), false),
+            };
             c.execute(
-                "INSERT INTO note_mail_prefs (person, mail, updated_at) VALUES (?, ?, ?) ON CONFLICT (person) DO UPDATE SET mail = excluded.mail, updated_at = excluded.updated_at",
-                params![person, off, now],
+                "INSERT INTO note_mail_prefs (person, mail, preview_mail, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (person) DO UPDATE SET mail = excluded.mail, preview_mail = excluded.preview_mail, updated_at = excluded.updated_at",
+                params![person, mail, preview as i64, now],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// Person `person`'s (`usr_…`) own setting for the mail about their pushes' failed previews:
+    /// on until they say otherwise.
+    pub fn preview_mail(&self, person: &str) -> Result<bool> {
+        let kept: Option<i64> = self.db.read(|c| c.query_row("SELECT preview_mail FROM note_mail_prefs WHERE person = ?", [person], |r| r.get(0)).optional())?;
+        Ok(kept.is_none_or(|on| on != 0))
+    }
+
+    pub fn set_preview_mail(&self, person: &str, on: bool) -> Result<()> {
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            c.execute(
+                "INSERT INTO note_mail_prefs (person, mail, preview_mail, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (person) DO UPDATE SET preview_mail = excluded.preview_mail, updated_at = excluded.updated_at",
+                params![person, crate::notes::NoteMail::All.as_str(), on as i64, now],
+            )
+            .map(drop)
+        })?;
+        Ok(())
+    }
+
+    /// The head whose failure preview `id`'s change's author was last mailed about, if any.
+    pub fn failed_told(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.db.read(|c| c.query_row("SELECT failed_told FROM previews WHERE id = ?", [id], |r| r.get::<_, Option<String>>(0)).optional())?.flatten())
+    }
+
+    /// Mail to account `to` (`usr_…`) that preview `id` failed at `head`, queued with the tells
+    /// ([`Self::claim_tells`]) once a head: the preview's `failed_told` moves to `head` in the
+    /// same write (a compare-and-swap), so a retry that fails again, or a second node that saw the
+    /// same failure, queues nothing. `false`: told already.
+    pub fn add_failed_tell(&self, id: &str, head: &str, to: &str, subject: &str, text: &str) -> Result<bool> {
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            let moved = c.execute("UPDATE previews SET failed_told = ? WHERE id = ? AND (failed_told IS NULL OR failed_told <> ?)", params![head, id, head])?;
+            if moved == 0 {
+                return Ok::<_, Error>(false);
+            }
+            c.execute(
+                "INSERT INTO note_tells (id, preview_id, review_id, to_handle, subject, text, next_at, why) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                params![format!("tel_{}", &new_token()[..12]), id, format!("failed:{head}"), to, subject, text, now, crate::notes::Why::Failed.as_str()],
             )?;
             Ok(true)
         })
@@ -6602,6 +6811,15 @@ pub fn month_start(now_ms: i64) -> i64 {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     (days - (d - 1)) * 86_400_000
+}
+
+/// Whether `what`'s mail is off in a person's kept settings (`mail`: about notes; `preview`: about
+/// failed previews).
+fn off_already(what: crate::notes::Unsubscribe, mail: &str, preview: bool) -> bool {
+    match what {
+        crate::notes::Unsubscribe::Notes => mail == crate::notes::NoteMail::Off.as_str(),
+        crate::notes::Unsubscribe::Failed => !preview,
+    }
 }
 
 #[cfg(test)]

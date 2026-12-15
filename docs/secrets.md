@@ -738,6 +738,10 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   | `path` | the folder a read that names none reads (default `/`) |
   | `prefetch` | `ENV:PATH,…` read before the app starts (default the environment's `path`) |
   | `write` | `dotenv` or `json`: the folder also as a file (below) |
+  | `template` | the file rendered from this template instead (below; 16 KiB at most) |
+  | `template-configmap` | the template from a ConfigMap in the pod's namespace, `NAME/KEY` |
+  | `template-output` | the rendered file's name in `/run/roll` (default `secrets`) |
+  | `file-group` | the group (a GID) the agent's files are shared through when its containers run as different users (default the pod's `fsGroup`; below) |
   | `containers` | which containers get the agent (default every one, init containers too) |
   | `run-as-user` | the sidecar's user, when the pod's `securityContext` names none |
   | `port` | the agent's port on 127.0.0.1 (default 2773) |
@@ -747,8 +751,9 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   Each is checked strictly, and so is the pod: an annotation the injector doesn't know, a value
   that doesn't parse, `containers` naming a container the pod hasn't got, a container already
   mounting `/run/roll` or setting the variables below, a container or volume already named as the
-  injector's (`roll-secrets-agent`, `roll-secrets-oidc`), or containers that run as different users.
-  Each is a denied admission whose message names the annotation or field (`secrets.roll.sh/port: a
+  injector's (`roll-secrets-agent`, `roll-secrets-oidc`, `roll-secrets-template`), `write` with a
+  template or both kinds of template, or containers that run as different users with no group to
+  share the agent's files through (below). Each is a denied admission whose message names the annotation or field (`secrets.roll.sh/port: a
   port, 1–65535 (got "99999")`), never a pod half injected.
 - **A native sidecar.** The agent is the first init container, with `restartPolicy: Always`, so it
   starts before the app (and before the app's own init containers, which can read too) and runs
@@ -772,13 +777,39 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   `run-as-user` (the app's image's user), else it's denied saying so. The sidecar drops every
   capability, has a read-only root filesystem and `RuntimeDefault` seccomp, and runs as non-root
   unless the app runs as root.
+- **Containers of different users** share the agent's files through a group, as Vault Agent
+  Injector's do: the group `file-group` names, else the pod's `fsGroup`. The sidecar runs as the
+  `run-as-user` annotation's user, else the pod's `runAsUser`, else the first container's, and
+  writes the token file and its file `0640`, owned by that user and the group (`roll secrets agent
+  --file-group GID --file-mode 0640`). Every container it serves that runs as another user must
+  have the group: the pod's `fsGroup` or one of its `supplementalGroups` (every container gets
+  those), or the container's own `runAsGroup`; one without it is denied, naming it. The sidecar
+  gets the group as its own `runAsGroup` when the pod doesn't give it to every container. A pod
+  whose containers run as different users with no group at all is denied, saying how to share one.
+  Containers of one user keep `0600` even with an `fsGroup`, unless `file-group` asks.
+  **Anything running with the group can read the token, and so ask the agent for every value it
+  can read**, and read the file's values: every container of the pod with its `fsGroup` or
+  `supplementalGroups`, not only those the agent serves (`containers`). Share a group only among
+  containers you'd give the values to; to keep one out, give the pod no `fsGroup` and give the
+  group only to the containers that read (`runAsGroup`). The volume stays an in-memory `emptyDir`
+  mounted by the sidecar and the containers it serves only.
 - **A file, for apps that read only one** (`write`), as Vault's templates are mostly used: the agent
   also writes its folder to `/run/roll/secrets.env` (dotenv, quoted as every `.env` roll writes) or
   `/run/roll/secrets.json`, `ROLL_SECRETS_FILE` in the app's environment, and writes it again (a new
-  file renamed over it, 0600) when the folder's digest moves (`roll secrets agent --write`, ["A
-  local agent"](#a-local-agent)). The app reads it as it is when it reads it: a process that
-  loaded it at start keeps those values until it reads it again. It's in the memory volume, so
-  nothing reaches the node's disk.
+  file renamed over it, 0600, or 0640 in the shared group) when the folder's digest moves (`roll
+  secrets agent --write`, ["A local agent"](#a-local-agent)). The app reads it as it is when it
+  reads it: a process that loaded it at start keeps those values until it reads it again. It's in
+  the memory volume, so nothing reaches the node's disk.
+- **A template** (`template`, or `template-configmap: NAME/KEY`) renders the file instead, as Vault
+  Agent's templates do: `--template` (["A local agent"](#a-local-agent): `{{ .KEY }}`, `{{ .KEY |
+  json }}`…, keys of the agent's own folder only), to `/run/roll/<template-output>` (default
+  `/run/roll/secrets`), `ROLL_SECRETS_FILE` in the app's environment. An inline template reaches
+  the sidecar as a downward API file of the pod's own annotation, a ConfigMap's as a `configMap`
+  volume of that one key (any ConfigMap in the pod's namespace, as the pod could mount itself),
+  either read-only at `/run/roll-template` in the sidecar only; the rendered file goes in the memory
+  volume. The injector doesn't parse the template: a tag that doesn't parse, or a key the folder
+  hasn't got, stops the agent at start with a message naming it (its log, `kubectl logs -c
+  roll-secrets-agent`), so the pod doesn't start.
 - **Idempotent.** The injector marks a pod it changed (`secrets.roll.sh/injected`); a pod with the
   mark and the sidecar (a reinvocation, a copy of an injected pod) is left as it is, and a pod
   re-created by its controller is a new pod from its template, injected once. A pod with the mark
@@ -805,7 +836,9 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   sees one).
 
 The webhook's tests (`injector_test.go`, AdmissionReview fixtures in `testdata/`): the exact patch
-and the pod after it, a pod that didn't opt in, a second admission, a bad annotation, and the TLS
+and the pod after it, a pod that didn't opt in, a second admission, a bad annotation, containers
+of different users sharing through the pod's `fsGroup` (the exact patch, with a ConfigMap's
+template), an annotation's group and an inline template, and denied with no group, and the TLS
 bootstrap against a fake API server. The steps: [The
 injector](secrets/platforms.md#the-injector).
 ## AWS Lambda
@@ -900,6 +933,31 @@ to install. An app moves between it and the Lambda extension unchanged:
   are in the file in the clear: put it in memory (a tmpfs, a Kubernetes `emptyDir` with `medium:
   Memory`, as [the injector](#a-kubernetes-injector) does). `/health` answers 503 (`writing`) until
   the file is written.
+- **A template** (`--template FILE` with `--write OUT`), as Vault Agent's and Infisical's agent's
+  templates are used: `OUT` is `FILE` rendered instead of dotenv or JSON, and rendered again each
+  time the folder changes, as above. `FILE` is read once, at start (64 KiB at most, UTF-8). Its tags
+  are `{{ .KEY }}`, the value of `KEY` in the agent's own folder as it is, and `{{ .KEY | filter
+  }}`, the value escaped for where it goes, filters applied left to right: `json` (a JSON string,
+  quoted), `yaml` (a YAML double-quoted scalar, every control character and line separator
+  escaped), `shell` (a single-quoted shell word), `dotenv` (quoted as every `.env` roll writes) and
+  `base64`. That's all of it: no conditions, loops or functions, and nothing that reads a file or
+  the environment or runs anything, so a template can only arrange the folder's values. Every `{{`
+  opens a tag, and a tag that doesn't parse stops the agent at start, naming its line. A key the
+  folder hasn't got (or that isn't given to this login) is an error at start, where the agent
+  exits naming it, and at every render after, where the file keeps what it had and the agent says
+  which key on stderr: never rendered empty. Names that steer programs aren't left out: the
+  template names its keys. (`roll secrets render` is the one-shot `${KEY}` filler for a config
+  file, with `roll://` references to other folders; the agent's template reads only its folder.)
+- **Sharing with a group** (Unix). The token file the agent makes and `--write`'s file are 0600,
+  for the agent's user. `--file-group GID` makes them the group's too, `0640` (`--file-mode`:
+  `0600`, `0640`, `0400` or `0440`; never writable by another, never readable by everyone), for
+  apps that run as other users with that group, as the containers of a Kubernetes pod with an
+  `fsGroup` ([the injector](#a-kubernetes-injector) does this for a pod whose containers run as
+  different users). The agent's user must be in the group. Whatever runs with the group can read
+  the token, and so ask the agent for every value its login can read, as with Vault Agent
+  Injector's shared files: name a group only its apps have. Group 0 is refused, and so is a group
+  mode without `--file-group`. On Windows both flags are refused: the files are that user's and the
+  Administrators' (as a service, `--token-reader` names who else may read the token).
 - **A probe.** `roll secrets agent --health` asks the agent on `--port` for its `/health` and exits 0
   on a 200 (`ok`, or `degraded`, whose reason it prints on stderr), else 1, for an `exec` probe (a
   sidecar's startup probe): it needs no token or login.
@@ -923,9 +981,10 @@ to install. An app moves between it and the Lambda extension unchanged:
 - **Logs** go to stderr: a line per request without its query string (`GET /secrets/DATABASE_URL 200
   1ms`), folders that changed, lease ids and roll's error messages, never a value.
 
-The token file is 0600, so the agent runs as the app's own user (or both get one `ROLL_AGENT_TOKEN`).
-As a Kubernetes sidecar, the token file sits in a volume only the pod's two containers share, and
-both run as one user so the app can read it; the kubelet's `httpGet` probes come from the node and
+The token file is 0600, so the agent runs as the app's own user (or both get one `ROLL_AGENT_TOKEN`,
+or share a group with `--file-group`). As a Kubernetes sidecar, the token file sits in a volume only
+the pod's containers share, and they run as one user, or share the pod's `fsGroup`, so the app can
+read it; the kubelet's `httpGet` probes come from the node and
 can't reach the pod's 127.0.0.1, so probe with `exec` (`roll secrets agent --health`). [The
 injector](#a-kubernetes-injector) writes all of this for a pod that asks. A systemd unit, a
 sidecar's manifest and an app's read: [A VM or a server](secrets/platforms.md#a-vm-or-a-server) and
@@ -4949,8 +5008,8 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
 `{ca}` label) works where rolld serves its host's root. Where rolld's public address has a path
 (an API behind a CDN at `https://example.com/api`), use the `/v1/secrets/est/{ca}` base.
 - **Enrolment bindings, always.** An admin of the CA's project makes one (`POST
-  …/cas/{id}/est/bindings {label?, names?, days?, max_uses?}`, audited; `roll secrets cas est add
-  NAME [--name D…] [--days N] [--max-uses N] [--label L]`): an id (`est_…`, the username) and a
+  …/cas/{id}/est/bindings {label?, names?, days?, max_uses?, renew_same_key?}`, audited; `roll
+  secrets cas est add NAME [--name D…] [--days N] [--max-uses N] [--label L] [--allow-new-key]`): an id (`est_…`, the username) and a
   password, shown once and kept sealed with the project's data key. A binding is tied to its CA and
   optionally to narrower `names` (each takes itself and every name under it, within the CA's
   domains), an end, and a cap on enrolments (`max_uses`, 1–100,000). Every request looks its binding
@@ -4978,9 +5037,28 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   and renews a certificate that binding enrolled, still valid, unrevoked and not renewed before,
   with exactly the CSR's names (DNS names and IP addresses, sorted; roll writes the subject from
   them, so the subject is the same too). The names are checked against the CA's policy and the
-  binding's names again. The CSR may carry the old key or a new one. Without TLS client
-  authentication it can't prove the device holds the old certificate's key: the binding's password
-  is the proof, as for enrolling. So a renewal ends what it renews, in the write that issues the
+  binding's names again.
+- **Proof of the old key.** RFC 7030 proves it with TLS client authentication by the old
+  certificate (§3.3.2), as EJBCA and step-ca require; roll.sh's CDN ends TLS, so that never reaches
+  rolld. No standard EST client proves the old key any other way: `fullcmc` (§4.3), a CMC request
+  the old key signs, isn't in libest, step-ca's clients or most devices, and roll invents no header.
+  So a binding renews onto the **same key only** (`renew_same_key: true`, the default for a new
+  binding): the reenroll's CSR must carry the public key of the certificate it renews (roll keeps a
+  hash of each EST certificate's key), and the CSR's self-signature, checked as on enrolling,
+  proves the device holds that key. A different key is refused, 403 naming the rule ("renews onto
+  the same key only"). Any client can do it with no TLS client authentication: libest's `estclient
+  -r` keeps the key given with `-x` (without `-x` it makes a new one), `openssl req -new -key
+  <the same key>` writes such a CSR, and devices' auto-renewal keeps its key unless set to
+  regenerate one (Cisco IOS's `auto-enroll … regenerate`). A device that wants a new key enrols
+  it (`simpleenroll`, one use). A binding that allows a new key (`renew_same_key: false`: every
+  binding made before the setting existed, so devices that rekey on renewal keep working, or one
+  an admin set so) takes the old key or a new one, with the binding's password as the only proof. An admin
+  changes it on a binding at any time (`PATCH …/est/bindings/{id} {renew_same_key}`, audited as
+  `ca.est.edit`; `roll secrets cas est set NAME ID --same-key|--allow-new-key`; the switch on the
+  binding's row): its next reenroll follows it. A certificate issued before roll kept keys has none
+  to compare, so a same-key binding doesn't renew it (403: enrol it again); certificates live 30
+  days unless the CA's `max_days` says otherwise, so that passes with them.
+- **A renewal ends what it renews**, in the write that issues the
   new certificate: the old one is marked renewed (a second reenroll of it is refused, 403) and
   revoked, `superseded`, as EJBCA does (its CRL and OCSP say so at once on that node, within a
   minute on others). A device's certificates are one lineage with one live certificate: a leaked
@@ -10348,12 +10426,13 @@ isn't in the workspace is 404.
 | `POST /v1/secrets/acme/{ca}/cert/{serial}` | JWS, empty | `application/pem-certificate-chain`: the certificate, then the CA's chain (an intermediate's up to its root) |
 | `POST /v1/secrets/acme/{ca}/revoke-cert` | JWS (`kid`, or the certificate's key as `jwk`) of `{certificate, reason?}` | 200; on the CRL at once; `alreadyRevoked` |
 | `POST /v1/secrets/acme/{ca}/key-change` | JWS wrapping the new key's JWS of `{account, oldKey}` | the account; 409 and `Location` if another account has the new key |
-| `GET /cas/{id}/est` | | `{base, well_known, bindings: EstBinding[]}` (`read`; `base` is `<ROLL_CODE_PUBLIC_URL>/v1/secrets/est/{ca}`, `well_known` is `/.well-known/est/{ca}` on that host); a binding is `{id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at}` ("EST") |
-| `POST /cas/{id}/est/bindings` | `{label?, names?, days?, max_uses?}` | 201 `EstBinding` with `username` (its id), `password` (this answer only) and `base` (`admin`, audited) |
+| `GET /cas/{id}/est` | | `{base, well_known, bindings: EstBinding[]}` (`read`; `base` is `<ROLL_CODE_PUBLIC_URL>/v1/secrets/est/{ca}`, `well_known` is `/.well-known/est/{ca}` on that host); a binding is `{id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at, renew_same_key}` ("EST") |
+| `POST /cas/{id}/est/bindings` | `{label?, names?, days?, max_uses?, renew_same_key?}` (`renew_same_key` defaults to `true`) | 201 `EstBinding` with `username` (its id), `password` (this answer only) and `base` (`admin`, audited) |
+| `PATCH /cas/{id}/est/bindings/{binding}` | `{renew_same_key}` | `EstBinding`: its next reenroll renews onto the same key only, or takes a new key too (`admin`, audited as `ca.est.edit`) |
 | `DELETE /cas/{id}/est/bindings/{binding}` | | 204: its next request is refused (`admin`, audited) |
 | `GET /v1/secrets/est/{ca}/cacerts` | | base64 certs-only CMS SignedData (`application/pkcs7-mime; smime-type=certs-only`): the CA's certificate and every one above it, and a rekeyed root's rollover set; no credential (also at `/.well-known/est/{ca}/cacerts`) |
 | `POST /v1/secrets/est/{ca}/simpleenroll` | a PKCS#10 CSR, base64 (`application/pkcs10`); HTTP Basic: a binding's id and password | the issued certificate, base64 certs-only; 401 (no or wrong credentials), 403 (outside the CA's policy or the binding's names; revoked, expired, its maker gone, its uses spent), 429 and `Retry-After` (a wrong password after 10 within 15 minutes) |
-| `POST /v1/secrets/est/{ca}/simplereenroll` | the same | the renewed certificate, the one it renews revoked (`superseded`); 403 unless a certificate this binding enrolled, still valid, unrevoked and not renewed before, has exactly the CSR's names; 429 past 100 reenrolls an hour; takes no use |
+| `POST /v1/secrets/est/{ca}/simplereenroll` | the same | the renewed certificate, the one it renews revoked (`superseded`); 403 unless a certificate this binding enrolled, still valid, unrevoked and not renewed before, has exactly the CSR's names, and (a `renew_same_key` binding) the CSR carries that certificate's key; 429 past 100 reenrolls an hour; takes no use |
 | `GET /ssh-cas` | | `SshCa[]` (`read` on the project; public keys, never private ones) |
 | `POST /ssh-cas` | `{name, principals, max_hours?, host_domains?, max_host_days?, environments?, source_address?, force_command?}` | 201 `SshCa` (`admin`); `environments`: where it links, each by that environment's writers (else anywhere, by the whole project's: what `sign-user` asks); `source_address`, `force_command`: on every user certificate it signs (a link's or `sign-user`'s may only narrow the addresses and repeat the command) |
 | `DELETE /ssh-cas/{id}` | | 204; 409 while a key links to it (`admin`) |

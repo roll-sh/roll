@@ -52,7 +52,7 @@ function RepoHome() {
             <GitBranch className="size-4" />
             <span className="font-mono tabular-nums">{formatCount(r.stats.changesets)}</span> changesets
           </Link>
-          <EditLink repo={r.full_name} rev={r.default_branch} path="" created className="ml-auto flex min-h-6 items-center gap-1.5 text-[13px] text-muted hover:text-fg" />
+          <EditLink repo={r.full_name} rev={r.default_branch} path="" mode="new" className="ml-auto flex min-h-6 items-center gap-1.5 text-[13px] text-muted hover:text-fg" />
         </div>
         <Directory repo={r} rev={r.default_branch} path="" data={home.dir} />
       </div>

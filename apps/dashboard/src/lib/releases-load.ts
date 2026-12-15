@@ -18,7 +18,8 @@ export async function loadReleases(repo: Repo, rest: string, before?: string): P
   }
   if (rest === "new") return { kind: "new" };
   if (rest === "latest") {
-    const latest = or404((await data.releases(repo)).releases).find((r) => r.latest);
+    // The API's own answer: a first page of prereleases can't hide it.
+    const latest = await data.latestRelease(repo);
     if (!latest) throw notFound();
     const { releaseHref } = await import("@/components/repo/paths");
     throw redirect({ href: releaseHref(repo.full_name, latest.tag), statusCode: 302 });

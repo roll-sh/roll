@@ -1,0 +1,2439 @@
+{
+  "description" : "a pass-through leaf under a runtime field's name: a write maps the leaf, the leaf is searched by its full path, and the bare name stays the runtime field's (queries, aggregations, fields, field caps, ES|QL, SQL, a role's query), whichever was mapped first; a write maps nothing at a name a pass-through leaf already answers to",
+  "steps" : [
+    {
+      "req" : "PUT /esm-ptrt",
+      "body" : {
+        "settings" : {
+          "index" : {
+            "number_of_shards" : 1
+          }
+        },
+        "mappings" : {
+          "runtime" : {
+            "hidden" : {
+              "type" : "keyword",
+              "script" : {
+                "source" : "emit(doc['tenant'].value == 'b' ? 'yes' : 'no')"
+              }
+            }
+          },
+          "properties" : {
+            "tenant" : {
+              "type" : "keyword"
+            },
+            "note" : {
+              "type" : "keyword"
+            },
+            "attrs" : {
+              "type" : "passthrough",
+              "priority" : 10,
+              "dynamic" : true
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true,
+        "shards_acknowledged" : true,
+        "index" : "esm-ptrt"
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-ptrt/_doc/a?refresh=true",
+      "body" : {
+        "tenant" : "a",
+        "note" : "a-only"
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-ptrt",
+        "_id" : "a",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 0,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-ptrt/_doc/b?refresh=true",
+      "body" : {
+        "tenant" : "b",
+        "note" : "b-only"
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-ptrt",
+        "_id" : "b",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 1,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /_security/role/esm-ptrt-r",
+      "body" : {
+        "indices" : [
+          {
+            "names" : [
+              "esm-ptrt*"
+            ],
+            "privileges" : [
+              "read",
+              "index"
+            ],
+            "query" : {
+              "bool" : {
+                "must_not" : {
+                  "term" : {
+                    "hidden" : "yes"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "role" : {
+          "created" : true
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /_security/user/esm-ptrt-r",
+      "body" : {
+        "password" : "esm-ptrt-password-1",
+        "roles" : [
+          "esm-ptrt-r"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "created" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXB0cnQtcjplc20tcHRydC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-ptrt/_doc/w?refresh=true",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXB0cnQtcjplc20tcHRydC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "tenant" : "a",
+        "note" : "w-only",
+        "attrs" : {
+          "hidden" : "yes"
+        }
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-ptrt",
+        "_id" : "w",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 2,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json",
+        "warning" : [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"the index privilege [index] allowed the update mapping action [indices:admin/mapping/auto_put] on index [esm-ptrt], this privilege will not permit mapping updates in the next major release - users who require access to update mappings must be granted explicit privileges\""
+        ]
+      }
+    },
+    {
+      "req" : "GET /esm-ptrt/_mapping",
+      "status" : 200,
+      "response" : {
+        "esm-ptrt" : {
+          "mappings" : {
+            "runtime" : {
+              "hidden" : {
+                "type" : "keyword",
+                "script" : {
+                  "source" : "emit(doc['tenant'].value == 'b' ? 'yes' : 'no')",
+                  "lang" : "painless"
+                }
+              }
+            },
+            "properties" : {
+              "attrs" : {
+                "type" : "passthrough",
+                "priority" : 10,
+                "dynamic" : "true",
+                "properties" : {
+                  "hidden" : {
+                    "type" : "text",
+                    "fields" : {
+                      "keyword" : {
+                        "type" : "keyword",
+                        "ignore_above" : 256
+                      }
+                    }
+                  }
+                }
+              },
+              "note" : {
+                "type" : "keyword"
+              },
+              "tenant" : {
+                "type" : "keyword"
+              }
+            }
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXB0cnQtcjplc20tcHRydC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 2,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            },
+            {
+              "_id" : "w"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_count",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXB0cnQtcjplc20tcHRydC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "count" : 2,
+        "_shards" : {
+          "total" : 1,
+          "successful" : 1,
+          "skipped" : 0,
+          "failed" : 0
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-ptrt/_doc/b?filter_path=found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXB0cnQtcjplc20tcHRydC1wYXNzd29yZC0x"
+      },
+      "status" : 404,
+      "response" : {
+        "found" : false
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-ptrt/_doc/w?filter_path=found",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXB0cnQtcjplc20tcHRydC1wYXNzd29yZC0x"
+      },
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id",
+      "body" : {
+        "query" : {
+          "term" : {
+            "attrs.hidden" : "yes"
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "w"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id",
+      "body" : {
+        "query" : {
+          "term" : {
+            "attrs.hidden.keyword" : "yes"
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "w"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id",
+      "body" : {
+        "query" : {
+          "term" : {
+            "hidden" : "yes"
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "b"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id",
+      "body" : {
+        "query" : {
+          "term" : {
+            "hidden" : "no"
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 2,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            },
+            {
+              "_id" : "w"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id",
+      "body" : {
+        "query" : {
+          "terms" : {
+            "hidden" : [
+              "yes"
+            ]
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "b"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id",
+      "body" : {
+        "query" : {
+          "exists" : {
+            "field" : "hidden"
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 3,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            },
+            {
+              "_id" : "b"
+            },
+            {
+              "_id" : "w"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id",
+      "body" : {
+        "query" : {
+          "exists" : {
+            "field" : "attrs.hidden"
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "w"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id",
+      "body" : {
+        "query" : {
+          "match" : {
+            "hidden" : "yes"
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "b"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id",
+      "body" : {
+        "query" : {
+          "prefix" : {
+            "hidden" : "ye"
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "b"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id",
+      "body" : {
+        "query" : {
+          "wildcard" : {
+            "hidden" : "ye*"
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "b"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id",
+      "body" : {
+        "query" : {
+          "range" : {
+            "hidden" : {
+              "gte" : "y"
+            }
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "b"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id",
+      "body" : {
+        "query" : {
+          "query_string" : {
+            "query" : "hidden:yes"
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "b"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id",
+      "body" : {
+        "query" : {
+          "query_string" : {
+            "query" : "yes",
+            "fields" : [
+              "hid*"
+            ]
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "b"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id",
+      "body" : {
+        "query" : {
+          "multi_match" : {
+            "query" : "yes",
+            "fields" : [
+              "hidden"
+            ]
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "b"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id",
+      "body" : {
+        "query" : {
+          "simple_query_string" : {
+            "query" : "yes",
+            "fields" : [
+              "hidden"
+            ]
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "b"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id",
+      "body" : {
+        "query" : {
+          "script" : {
+            "script" : "doc['hidden'].value == 'yes'"
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "b"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=aggregations",
+      "body" : {
+        "size" : 0,
+        "aggs" : {
+          "h" : {
+            "terms" : {
+              "field" : "hidden"
+            }
+          },
+          "l" : {
+            "terms" : {
+              "field" : "attrs.hidden.keyword"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "aggregations" : {
+          "h" : {
+            "doc_count_error_upper_bound" : 0,
+            "sum_other_doc_count" : 0,
+            "buckets" : [
+              {
+                "key" : "no",
+                "doc_count" : 2
+              },
+              {
+                "key" : "yes",
+                "doc_count" : 1
+              }
+            ]
+          },
+          "l" : {
+            "doc_count_error_upper_bound" : 0,
+            "sum_other_doc_count" : 0,
+            "buckets" : [
+              {
+                "key" : "yes",
+                "doc_count" : 1
+              }
+            ]
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id,hits.hits.fields,hits.hits.sort",
+      "body" : {
+        "_source" : false,
+        "fields" : [
+          "hidden"
+        ],
+        "sort" : [
+          {
+            "hidden" : "asc"
+          },
+          {
+            "note" : "asc"
+          }
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 3,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a",
+              "fields" : {
+                "hidden" : [
+                  "no"
+                ]
+              },
+              "sort" : [
+                "no",
+                "a-only"
+              ]
+            },
+            {
+              "_id" : "w",
+              "fields" : {
+                "hidden" : [
+                  "no"
+                ]
+              },
+              "sort" : [
+                "no",
+                "w-only"
+              ]
+            },
+            {
+              "_id" : "b",
+              "fields" : {
+                "hidden" : [
+                  "yes"
+                ]
+              },
+              "sort" : [
+                "yes",
+                "b-only"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id,hits.hits.fields,hits.hits.sort",
+      "body" : {
+        "_source" : false,
+        "fields" : [
+          "attrs.hidden"
+        ],
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 3,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a",
+              "sort" : [
+                "a-only"
+              ]
+            },
+            {
+              "_id" : "b",
+              "sort" : [
+                "b-only"
+              ]
+            },
+            {
+              "_id" : "w",
+              "fields" : {
+                "attrs.hidden" : [
+                  "yes"
+                ]
+              },
+              "sort" : [
+                "w-only"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id,hits.hits.fields,hits.hits.sort",
+      "body" : {
+        "_source" : false,
+        "fields" : [
+          "hid*"
+        ],
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 3,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a",
+              "fields" : {
+                "hidden" : [
+                  "no"
+                ]
+              },
+              "sort" : [
+                "a-only"
+              ]
+            },
+            {
+              "_id" : "b",
+              "fields" : {
+                "hidden" : [
+                  "yes"
+                ]
+              },
+              "sort" : [
+                "b-only"
+              ]
+            },
+            {
+              "_id" : "w",
+              "fields" : {
+                "hidden" : [
+                  "no"
+                ]
+              },
+              "sort" : [
+                "w-only"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id,hits.hits.fields,hits.hits.sort",
+      "body" : {
+        "_source" : false,
+        "fields" : [
+          "attrs.hidden.keyword"
+        ],
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 3,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a",
+              "sort" : [
+                "a-only"
+              ]
+            },
+            {
+              "_id" : "b",
+              "sort" : [
+                "b-only"
+              ]
+            },
+            {
+              "_id" : "w",
+              "fields" : {
+                "attrs.hidden.keyword" : [
+                  "yes"
+                ]
+              },
+              "sort" : [
+                "w-only"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id,hits.hits.fields,hits.hits.sort",
+      "body" : {
+        "_source" : false,
+        "docvalue_fields" : [
+          "hidden",
+          "attrs.hidden.keyword"
+        ],
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 3,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a",
+              "fields" : {
+                "hidden" : [
+                  "no"
+                ]
+              },
+              "sort" : [
+                "a-only"
+              ]
+            },
+            {
+              "_id" : "b",
+              "fields" : {
+                "hidden" : [
+                  "yes"
+                ]
+              },
+              "sort" : [
+                "b-only"
+              ]
+            },
+            {
+              "_id" : "w",
+              "fields" : {
+                "hidden" : [
+                  "no"
+                ],
+                "attrs.hidden.keyword" : [
+                  "yes"
+                ]
+              },
+              "sort" : [
+                "w-only"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt/_search?filter_path=hits.total,hits.hits._id,hits.hits.fields,hits.hits.sort",
+      "body" : {
+        "_source" : false,
+        "script_fields" : {
+          "h" : {
+            "script" : "doc['hidden'].value"
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 3,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a",
+              "fields" : {
+                "h" : [
+                  "no"
+                ]
+              },
+              "sort" : [
+                "a-only"
+              ]
+            },
+            {
+              "_id" : "b",
+              "fields" : {
+                "h" : [
+                  "yes"
+                ]
+              },
+              "sort" : [
+                "b-only"
+              ]
+            },
+            {
+              "_id" : "w",
+              "fields" : {
+                "h" : [
+                  "no"
+                ]
+              },
+              "sort" : [
+                "w-only"
+              ]
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-ptrt/_field_caps?fields=hidden,attrs.hidden,attrs.hidden.keyword",
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-ptrt"
+        ],
+        "fields" : {
+          "attrs.hidden.keyword" : {
+            "keyword" : {
+              "type" : "keyword",
+              "metadata_field" : false,
+              "searchable" : true,
+              "aggregatable" : true,
+              "inference" : false
+            }
+          },
+          "attrs.hidden" : {
+            "text" : {
+              "type" : "text",
+              "metadata_field" : false,
+              "searchable" : true,
+              "aggregatable" : false,
+              "inference" : false
+            }
+          },
+          "hidden" : {
+            "keyword" : {
+              "type" : "keyword",
+              "metadata_field" : false,
+              "searchable" : true,
+              "aggregatable" : true,
+              "inference" : false
+            }
+          },
+          "attrs" : {
+            "object" : {
+              "type" : "object",
+              "metadata_field" : false,
+              "searchable" : false,
+              "aggregatable" : false,
+              "inference" : false
+            }
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-ptrt/_field_caps?fields=hid*",
+      "status" : 200,
+      "response" : {
+        "indices" : [
+          "esm-ptrt"
+        ],
+        "fields" : {
+          "hidden" : {
+            "keyword" : {
+              "type" : "keyword",
+              "metadata_field" : false,
+              "searchable" : true,
+              "aggregatable" : true,
+              "inference" : false
+            }
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /_query?filter_path=columns,values",
+      "body" : {
+        "query" : "FROM esm-ptrt METADATA _id | KEEP _id, hidden, attrs.hidden | SORT _id"
+      },
+      "status" : 200,
+      "response" : {
+        "columns" : [
+          {
+            "name" : "_id",
+            "type" : "keyword"
+          },
+          {
+            "name" : "hidden",
+            "type" : "keyword"
+          },
+          {
+            "name" : "attrs.hidden",
+            "type" : "text"
+          }
+        ],
+        "values" : [
+          [
+            "a",
+            "no",
+            null
+          ],
+          [
+            "b",
+            "yes",
+            null
+          ],
+          [
+            "w",
+            "no",
+            "yes"
+          ]
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json",
+        "warning" : [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\""
+        ]
+      }
+    },
+    {
+      "req" : "POST /_sql?filter_path=columns,rows",
+      "body" : {
+        "query" : "SELECT note, hidden FROM \"esm-ptrt\" ORDER BY note"
+      },
+      "status" : 200,
+      "response" : {
+        "columns" : [
+          {
+            "name" : "note",
+            "type" : "keyword"
+          },
+          {
+            "name" : "hidden",
+            "type" : "keyword"
+          }
+        ],
+        "rows" : [
+          [
+            "a-only",
+            "no"
+          ],
+          [
+            "b-only",
+            "yes"
+          ],
+          [
+            "w-only",
+            "no"
+          ]
+        ]
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-ptrt-o",
+      "body" : {
+        "settings" : {
+          "index" : {
+            "number_of_shards" : 1
+          }
+        },
+        "mappings" : {
+          "properties" : {
+            "tenant" : {
+              "type" : "keyword"
+            },
+            "note" : {
+              "type" : "keyword"
+            },
+            "attrs" : {
+              "type" : "passthrough",
+              "priority" : 10,
+              "properties" : {
+                "hidden" : {
+                  "type" : "keyword"
+                }
+              }
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true,
+        "shards_acknowledged" : true,
+        "index" : "esm-ptrt-o"
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-ptrt-o/_doc/a?refresh=true",
+      "body" : {
+        "tenant" : "a",
+        "note" : "a-only",
+        "attrs" : {
+          "hidden" : "no"
+        }
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-ptrt-o",
+        "_id" : "a",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 0,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-ptrt-o/_doc/b?refresh=true",
+      "body" : {
+        "tenant" : "b",
+        "note" : "b-only",
+        "attrs" : {
+          "hidden" : "yes"
+        }
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-ptrt-o",
+        "_id" : "b",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 1,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt-o/_search?filter_path=hits.total,hits.hits._id",
+      "body" : {
+        "query" : {
+          "term" : {
+            "hidden" : "yes"
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "b"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt-o/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXB0cnQtcjplc20tcHRydC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-ptrt-o/_mapping",
+      "body" : {
+        "runtime" : {
+          "hidden" : {
+            "type" : "keyword",
+            "script" : {
+              "source" : "emit('no')"
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt-o/_search?filter_path=hits.total,hits.hits._id",
+      "body" : {
+        "query" : {
+          "term" : {
+            "hidden" : "yes"
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0,
+            "relation" : "eq"
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt-o/_search?filter_path=hits.total,hits.hits._id",
+      "body" : {
+        "query" : {
+          "term" : {
+            "attrs.hidden" : "yes"
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "b"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt-o/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXB0cnQtcjplc20tcHRydC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 2,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            },
+            {
+              "_id" : "b"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-ptrt-w",
+      "body" : {
+        "settings" : {
+          "index" : {
+            "number_of_shards" : 1
+          }
+        },
+        "mappings" : {
+          "properties" : {
+            "tenant" : {
+              "type" : "keyword"
+            },
+            "note" : {
+              "type" : "keyword"
+            },
+            "attrs" : {
+              "type" : "passthrough",
+              "priority" : 10,
+              "properties" : {
+                "hidden" : {
+                  "type" : "keyword"
+                }
+              }
+            },
+            "more" : {
+              "type" : "passthrough",
+              "priority" : 20,
+              "dynamic" : true
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true,
+        "shards_acknowledged" : true,
+        "index" : "esm-ptrt-w"
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-ptrt-w/_doc/a?refresh=true",
+      "body" : {
+        "tenant" : "a",
+        "note" : "a-only",
+        "attrs" : {
+          "hidden" : "no"
+        }
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-ptrt-w",
+        "_id" : "a",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 0,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-ptrt-w/_doc/b?refresh=true",
+      "body" : {
+        "tenant" : "b",
+        "note" : "b-only",
+        "attrs" : {
+          "hidden" : "yes"
+        }
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-ptrt-w",
+        "_id" : "b",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 1,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-ptrt-w/_doc/w?refresh=true",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXB0cnQtcjplc20tcHRydC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "tenant" : "a",
+        "note" : "w-only",
+        "hidden" : "x"
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-ptrt-w",
+        "_id" : "w",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 2,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-ptrt-w/_mapping",
+      "status" : 200,
+      "response" : {
+        "esm-ptrt-w" : {
+          "mappings" : {
+            "properties" : {
+              "attrs" : {
+                "type" : "passthrough",
+                "priority" : 10,
+                "properties" : {
+                  "hidden" : {
+                    "type" : "keyword"
+                  }
+                }
+              },
+              "more" : {
+                "type" : "passthrough",
+                "priority" : 20,
+                "dynamic" : "true"
+              },
+              "note" : {
+                "type" : "keyword"
+              },
+              "tenant" : {
+                "type" : "keyword"
+              }
+            }
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt-w/_search?filter_path=hits.total,hits.hits._id",
+      "body" : {
+        "query" : {
+          "term" : {
+            "hidden" : "x"
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 0,
+            "relation" : "eq"
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt-w/_search?filter_path=hits.total,hits.hits._id",
+      "body" : {
+        "query" : {
+          "term" : {
+            "hidden" : "yes"
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "b"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt-w/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXB0cnQtcjplc20tcHRydC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 2,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            },
+            {
+              "_id" : "w"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-ptrt-w/_doc/w",
+      "status" : 200,
+      "response" : {
+        "_index" : "esm-ptrt-w",
+        "_id" : "w",
+        "_version" : 1,
+        "_seq_no" : 2,
+        "_primary_term" : 1,
+        "found" : true,
+        "_source" : {
+          "tenant" : "a",
+          "note" : "w-only",
+          "hidden" : "x"
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-ptrt-w/_doc/v?refresh=true",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXB0cnQtcjplc20tcHRydC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "tenant" : "a",
+        "note" : "v-only",
+        "hidden" : [
+          "x",
+          "y"
+        ],
+        "other" : 1
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-ptrt-w",
+        "_id" : "v",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 3,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json",
+        "warning" : [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"the index privilege [index] allowed the update mapping action [indices:admin/mapping/auto_put] on index [esm-ptrt-w], this privilege will not permit mapping updates in the next major release - users who require access to update mappings must be granted explicit privileges\""
+        ]
+      }
+    },
+    {
+      "req" : "GET /esm-ptrt-w/_mapping",
+      "status" : 200,
+      "response" : {
+        "esm-ptrt-w" : {
+          "mappings" : {
+            "properties" : {
+              "attrs" : {
+                "type" : "passthrough",
+                "priority" : 10,
+                "properties" : {
+                  "hidden" : {
+                    "type" : "keyword"
+                  }
+                }
+              },
+              "more" : {
+                "type" : "passthrough",
+                "priority" : 20,
+                "dynamic" : "true"
+              },
+              "note" : {
+                "type" : "keyword"
+              },
+              "other" : {
+                "type" : "long"
+              },
+              "tenant" : {
+                "type" : "keyword"
+              }
+            }
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt-w/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXB0cnQtcjplc20tcHRydC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 3,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            },
+            {
+              "_id" : "v"
+            },
+            {
+              "_id" : "w"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-ptrt-d",
+      "body" : {
+        "settings" : {
+          "index" : {
+            "number_of_shards" : 1
+          }
+        },
+        "mappings" : {
+          "dynamic" : "runtime",
+          "properties" : {
+            "tenant" : {
+              "type" : "keyword"
+            },
+            "note" : {
+              "type" : "keyword"
+            },
+            "attrs" : {
+              "type" : "passthrough",
+              "priority" : 10,
+              "properties" : {
+                "hidden" : {
+                  "type" : "keyword"
+                }
+              }
+            }
+          }
+        }
+      },
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true,
+        "shards_acknowledged" : true,
+        "index" : "esm-ptrt-d"
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-ptrt-d/_doc/a?refresh=true",
+      "body" : {
+        "tenant" : "a",
+        "note" : "a-only",
+        "attrs" : {
+          "hidden" : "no"
+        }
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-ptrt-d",
+        "_id" : "a",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 0,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-ptrt-d/_doc/b?refresh=true",
+      "body" : {
+        "tenant" : "b",
+        "note" : "b-only",
+        "attrs" : {
+          "hidden" : "yes"
+        }
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-ptrt-d",
+        "_id" : "b",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 1,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-ptrt-d/_doc/w?refresh=true",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXB0cnQtcjplc20tcHRydC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "tenant" : "a",
+        "note" : "w-only",
+        "hidden" : "x",
+        "fresh" : "y"
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-ptrt-d",
+        "_id" : "w",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 2,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json",
+        "warning" : [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"the index privilege [index] allowed the update mapping action [indices:admin/mapping/auto_put] on index [esm-ptrt-d], this privilege will not permit mapping updates in the next major release - users who require access to update mappings must be granted explicit privileges\""
+        ]
+      }
+    },
+    {
+      "req" : "GET /esm-ptrt-d/_mapping",
+      "status" : 200,
+      "response" : {
+        "esm-ptrt-d" : {
+          "mappings" : {
+            "dynamic" : "runtime",
+            "runtime" : {
+              "fresh" : {
+                "type" : "keyword"
+              }
+            },
+            "properties" : {
+              "attrs" : {
+                "type" : "passthrough",
+                "priority" : 10,
+                "properties" : {
+                  "hidden" : {
+                    "type" : "keyword"
+                  }
+                }
+              },
+              "note" : {
+                "type" : "keyword"
+              },
+              "tenant" : {
+                "type" : "keyword"
+              }
+            }
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt-d/_search?filter_path=hits.total,hits.hits._id",
+      "headers" : {
+        "Authorization" : "Basic ZXNtLXB0cnQtcjplc20tcHRydC1wYXNzd29yZC0x"
+      },
+      "body" : {
+        "query" : {
+          "match_all" : { }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 2,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "a"
+            },
+            {
+              "_id" : "w"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "PUT /esm-ptrt-w/_doc/m?refresh=true",
+      "body" : {
+        "tenant" : "a",
+        "note" : "m-only",
+        "more" : {
+          "hidden" : "x"
+        }
+      },
+      "status" : 201,
+      "response" : {
+        "_index" : "esm-ptrt-w",
+        "_id" : "m",
+        "_version" : 1,
+        "result" : "created",
+        "forced_refresh" : true,
+        "_shards" : {
+          "total" : 2,
+          "successful" : 1,
+          "failed" : 0
+        },
+        "_seq_no" : 4,
+        "_primary_term" : 1
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "GET /esm-ptrt-w/_mapping",
+      "status" : 200,
+      "response" : {
+        "esm-ptrt-w" : {
+          "mappings" : {
+            "properties" : {
+              "attrs" : {
+                "type" : "passthrough",
+                "priority" : 10,
+                "properties" : {
+                  "hidden" : {
+                    "type" : "keyword"
+                  }
+                }
+              },
+              "more" : {
+                "type" : "passthrough",
+                "priority" : 20,
+                "dynamic" : "true",
+                "properties" : {
+                  "hidden" : {
+                    "type" : "text",
+                    "fields" : {
+                      "keyword" : {
+                        "type" : "keyword",
+                        "ignore_above" : 256
+                      }
+                    }
+                  }
+                }
+              },
+              "note" : {
+                "type" : "keyword"
+              },
+              "other" : {
+                "type" : "long"
+              },
+              "tenant" : {
+                "type" : "keyword"
+              }
+            }
+          }
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt-w/_search?filter_path=hits.total,hits.hits._id",
+      "body" : {
+        "query" : {
+          "term" : {
+            "hidden" : "x"
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "m"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "POST /esm-ptrt-w/_search?filter_path=hits.total,hits.hits._id",
+      "body" : {
+        "query" : {
+          "term" : {
+            "attrs.hidden" : "yes"
+          }
+        },
+        "sort" : [
+          "note"
+        ]
+      },
+      "status" : 200,
+      "response" : {
+        "hits" : {
+          "total" : {
+            "value" : 1,
+            "relation" : "eq"
+          },
+          "hits" : [
+            {
+              "_id" : "b"
+            }
+          ]
+        }
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /esm-ptrt",
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /esm-ptrt-o",
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /esm-ptrt-w",
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /esm-ptrt-d",
+      "status" : 200,
+      "response" : {
+        "acknowledged" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_security/user/esm-ptrt-r",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    },
+    {
+      "req" : "DELETE /_security/role/esm-ptrt-r",
+      "status" : 200,
+      "response" : {
+        "found" : true
+      },
+      "response_headers" : {
+        "content-type" : "application/json"
+      }
+    }
+  ]
+}
