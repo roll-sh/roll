@@ -331,9 +331,10 @@ fn write_new(path: &Path, r: &mut impl Read, mode: u32, room: u64, at: Option<st
 /// The most one PUT to S3 takes (5 GiB): what a build's bundle is at most, packed.
 pub const MAX_PUT: u64 = 5 << 30;
 
-/// What a build's files may hold: `max` bytes in all, in files of any size up to that.
+/// What a build's files may hold: `max` bytes in all, in files of any size (the whole is what's
+/// bounded, and what a refusal names).
 pub fn files_limits(max: u64) -> Limits {
-    Limits { max_bytes: max, max_file_bytes: max, ..Limits::default() }
+    Limits { max_bytes: max, max_file_bytes: u64::MAX, ..Limits::default() }
 }
 
 /// How rolld asks a build's task for the build's files (docs/cloud/README.md, "Isolated work"):

@@ -2295,6 +2295,7 @@ dependencies = [
  "code-review",
  "code-sql",
  "code-store",
+ "flate2",
  "futures",
  "getrandom 0.4.3",
  "hex",

@@ -172,7 +172,7 @@ pub struct PreviewSpec {
 }
 
 impl PreviewSpec {
-    /// `build` then `run` in one command, for a start that keeps no image (Fargate, roll code's
+    /// `build` then `run` in one command, for a start that keeps no build (Fargate without them, roll code's
     /// own previews): `run` alone without `build`.
     pub fn build_then_run(&self) -> String {
         build_then_run(self.build.as_deref(), &self.run)
