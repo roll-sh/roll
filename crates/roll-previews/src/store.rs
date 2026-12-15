@@ -7048,7 +7048,8 @@ mod tests {
         assert!(store.flow_recording("prj_1", &flow.id).unwrap().is_none() && !watchable(), "the oldest went");
         assert_eq!(store.sessions(&a.id, 0).unwrap().len(), sessions.len(), "the sessions after it stay");
         // Gone with its run: the next run (main's, which keeps none) replaces it.
-        (key.flow.store(0, Ordering::SeqCst), key.session.store(0, Ordering::SeqCst));
+        key.flow.store(0, Ordering::SeqCst);
+        key.session.store(0, Ordering::SeqCst);
         store.set_flow_run("prj_1", "checkout", &run(Some(failed.clone())), false, Some(&json)).unwrap();
         assert!(watchable());
         store.set_flow_run("prj_1", "checkout", &run(None), true, None).unwrap();
