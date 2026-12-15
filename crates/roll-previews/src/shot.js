@@ -526,6 +526,24 @@ const FLOWS = (() => {
 // Written to $OUT.coverage.json as {<flow>: {sources, unmapped, lines, whole}}; `whole` is false
 // where any of it couldn't be read.
 const COVERAGE = process.env.COVERAGE === "1" && PAGES_ONLY;
+// A flows' run's session recorder ($ROLL_RECORDER_JS, `recorder.js`; docs/previews.md, "A failed
+// flow's run as a replay"): session replay's own, put into every document of a Chromium flows'
+// run, main's too (so both sides' pages run the same), with nowhere to send what it keeps. Where
+// roll keeps them ($RECORD: a change's or a branch's run that may keep a session), a flow that
+// failed (a step that couldn't run, an assertion that didn't hold, its time up, its page broken)
+// is handed back with its recording, taken where it stopped while the page was still the
+// preview's: the recorder's JSON as it was (roll cleans and masks it as a session's) and when each
+// of the steps up to there started on its clock (roll's word, never the page's). At most
+// REC_FLOWS of them a run, REC_BYTES in all, to $OUT.recordings.json as
+// {<flow>: {steps: [{n, t}], recording}}.
+const RECORDER = PAGES_ONLY && typeof process.env.ROLL_RECORDER_JS === "string" && process.env.ROLL_RECORDER_JS.trim() ? process.env.ROLL_RECORDER_JS : null;
+const RECORD = !!RECORDER && process.env.RECORD === "1";
+const REC_FLOWS = 5;
+const REC_BYTES = 8 << 20;
+// Where the recorder is, on the page's window: a name the page can't know.
+const REC_NAME = "__roll_rec_" + require("node:crypto").randomBytes(12).toString("hex");
+const recordings = new Map();
+let recordingBytes = 0;
 const COV_URLS = 500;
 const COV_SOURCES = 4000;
 const MAP_BYTES = 16 << 20;
@@ -1138,7 +1156,28 @@ const onOrigin = async (sessionId) => {
   const here = await checkIn({ expression: "location.origin", returnByValue: true }, sessionId).catch(() => null);
   return here?.result?.value === new URL(process.env.URL).origin;
 };
-// A flow's replay ($FLOWS' `live`: {name, i, shots, until, failed}) on from where it is to its
+// A failed flow's recording ($RECORD), taken once, where it stopped, while its page is still the
+// preview's (another origin's page is another site's): the recorder's JSON, bounded, and when each
+// of its steps started on that page's clock (a step before its document began isn't on it). The
+// page answers in its own world, so the JSON is only ever read as its word; 5 s at most.
+const keepRecording = async (sessionId, live) => {
+  if (!RECORD || !live || recordings.has(live.name) || recordings.size >= REC_FLOWS || !(await onOrigin(sessionId))) return;
+  const expression = `(async () => { const r = window[${JSON.stringify(REC_NAME)}]; const b = r && r.take(location.pathname); return b ? await b.text() : null; })()`;
+  const took = await Promise.race([send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, sessionId).catch(() => null), sleep(5000).then(() => null)]);
+  const json = took?.result?.value;
+  if (typeof json !== "string" || Buffer.byteLength(json) > 2 << 20 || recordingBytes + Buffer.byteLength(json) > REC_BYTES) return;
+  try {
+    JSON.parse(json);
+  } catch {
+    return;
+  }
+  const origin = (await checkIn({ expression: "performance.timeOrigin", returnByValue: true }, sessionId).catch(() => null))?.result?.value;
+  if (typeof origin !== "number" || !Number.isFinite(origin)) return;
+  const steps = live.marks.map((m) => ({ n: m.n, t: Math.round(m.at - origin) })).filter((s) => s.t >= 0);
+  recordingBytes += Buffer.byteLength(json);
+  recordings.set(live.name, { steps, json });
+};
+// A flow's replay ($FLOWS' `live`: {name, i, shots, until, failed, marks}) on from where it is to its
 // `k`th checkpoint: null, or what stopped it ({why, at, timing}: `at` the step that failed, 1 on,
 // of its steps as listed, none where roll stopped it before a value to give; `timing`: its 20 s
 // ran out, or a wait did while the page was still loading). Its 20 s are the whole flow's.
@@ -1151,6 +1190,8 @@ const replayFlow = async (sessionId, flow, live, k) => {
       if (++live.shots >= k) return null;
       continue;
     }
+    // When it started, for its recording's timeline (the browser's clock, the page's later).
+    live.marks.push({ n: at, at: Date.now() });
     if (Date.now() > live.until) return { why: "its 20 s were up", at, timing: true };
     // Never a step on a page another origin serves (a link away, a redirect).
     if (!(await onOrigin(sessionId))) return { why: "the page left the preview's origin", at };
@@ -1529,6 +1570,12 @@ const tryIt = async (sessionId) => {
   mainFrame = (await send("Page.getFrameTree", {}, sessionId)).frameTree.frame.id;
   // In the checks' world, made with each document before its first script.
   await send("Page.addScriptToEvaluateOnNewDocument", { source: VITALS, worldName: WORLD }, sessionId).catch(() => null);
+  // The recorder in the page's own world, as a person's page has it (it hears the page's console
+  // and the shadow roots it attaches), once its document is parsed, under a name only roll knows.
+  if (RECORDER) {
+    const source = `(() => { const make = (${RECORDER}\n); const go = () => { try { Object.defineProperty(window, ${JSON.stringify(REC_NAME)}, { value: make(null, false, true) }); } catch {} }; if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", go, { once: true }); else go(); })()`;
+    await send("Page.addScriptToEvaluateOnNewDocument", { source }, sessionId).catch(() => null);
+  }
   if (process.env.STORIES) {
     await stories(sessionId);
     chrome.kill();
@@ -1632,7 +1679,7 @@ const tryIt = async (sessionId) => {
     const k = flowAt ? Number(flowAt[2]) : 0;
     const goesOn = !!flow && live?.name === flowAt[1] && (!!live.failed || live.shots === k - 1);
     if (flow && !goesOn) {
-      live = { name: flowAt[1], i: 0, shots: 0, until: Date.now() + 20000, failed: null };
+      live = { name: flowAt[1], i: 0, shots: 0, until: Date.now() + 20000, failed: null, marks: [] };
       authAsked = false;
       // What ran before it isn't its alone: its lines count it as every flow's.
       await takeCoverage(sessionId, null);
@@ -1674,6 +1721,7 @@ const tryIt = async (sessionId) => {
       if (!live.failed) {
         live.failed = await replayFlow(sessionId, flow, live, k);
         await sleep(300);
+        if (live.failed?.at) await keepRecording(sessionId, live);
       }
       stepFailed = live.failed?.why ?? null;
       stepAt = live.failed?.at ?? null;
@@ -1748,6 +1796,7 @@ const tryIt = async (sessionId) => {
       if (flowAt) {
         if (live?.name === flowAt[1]) {
           if (!live.failed?.at) live.failed = { why, at: Math.max(live.i, 1) };
+          await bounded(keepRecording(sessionId, live));
           page.step = live.failed.why;
           page.step_at = live.failed.at;
         } else {
@@ -1764,6 +1813,7 @@ const tryIt = async (sessionId) => {
   }
   fs.writeFileSync(process.env.OUT + ".pages.json", JSON.stringify(pages));
   await writeCoverage().catch(() => null);
+  if (RECORD) fs.writeFileSync(process.env.OUT + ".recordings.json", `{${[...recordings].map(([name, r]) => `${JSON.stringify(name)}:{"steps":${JSON.stringify(r.steps)},"recording":${r.json}}`).join(",")}}`);
   // The open notes' elements ($CROPS: [{note, path, selector, width?, height?, steps?}], checked
   // by roll), each found by its selector in roll's world on its page, scrolled into view and
   // cropped with a margin, to $OUT.crop.<n>.png; which note each is to $OUT.crops.json. As its
