@@ -631,6 +631,9 @@ pub struct Preview {
     /// them at once), and only one with any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notes: Option<notes::NoteCount>,
+    /// What of it waits on the caller: only `GET /v1/previews?for=me`'s rows carry it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<notes::Waiting>,
     /// How its head came up, step by step (Vercel's and Render's deploy steps): when converging
     /// that head started, and when each step first finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -235,6 +235,10 @@ export interface Preview {
    * their author has said anything under. Only on a list's rows (`GET /v1/previews`), and only on
    * one with any. */
   notes?: { open: number; unanswered: number };
+  /** What of it waits on the caller: only on `GET /v1/previews?for=me`'s rows. `review`: its
+   * change asks them for a review of its head; `assigned` and `mentions`: how many of its open
+   * notes are assigned to them, or mention them with no word of theirs after. */
+  waiting?: PreviewWaiting;
   intercepted?: {
     keys: { key: string; hosts: string[] }[];
     swapped: number;
@@ -455,6 +459,24 @@ export interface PreviewJob {
   inputs?: string[];
 }
 
+/** What of a preview waits on one person (`Preview.waiting`). */
+export interface PreviewWaiting {
+  review: boolean;
+  assigned: number;
+  mentions: number;
+}
+
+/** A note's priority, as its team said it (docs/previews.md, "Notes assigned, with a priority"). */
+export type NotePriority = "urgent" | "high" | "medium" | "low";
+export const NOTE_PRIORITIES: NotePriority[] = ["urgent", "high", "medium", "low"];
+
+/** A note's assignee (a roll handle of one of the project's members who can open its previews;
+ * `null`: nobody) and priority (`null`: none), as `PUT …/notes/{note}/assignment` answers them. */
+export interface NoteAssignment {
+  assignee: string | null;
+  priority: NotePriority | null;
+}
+
 /** An open note among a project's (`GET /v1/previews/projects/{project}/notes`): the note, and
  * the preview and change it's on. `outside`: its words are someone's outside the team (a share
  * link's guest, a reader who can't push, or any note on a fork's preview, whose page's code chose
@@ -471,6 +493,9 @@ export interface ProjectNote {
   crop: boolean;
   outside?: boolean;
   work?: { number: number; url: string };
+  /** Whom it's assigned to (their handle), while their role still opens the project's previews. */
+  assignee?: string;
+  priority?: NotePriority;
   /** Nobody but its author has said anything under it. */
   unanswered: boolean;
   preview: string;
@@ -1284,12 +1309,13 @@ export const previewsApi = {
       state?: PreviewState;
       /** Only those with open notes, or with notes nobody answered. */ notes?: "open" | "unanswered";
       /** Only the previews of the caller's own changes, in the projects they're on (a person's). */ by?: "me";
+      /** Only the previews with something waiting on the caller, each saying what (`waiting`). */ for?: "me";
     } = {},
   ) =>
     call<Preview[]>("GET", `/v1/previews${query(filter)}`),
   /** A project's open notes across its previews (those the caller reads), newest first, a page
    * at a time: `next` is the `after` of the page that follows (`null`: the last). */
-  projectNotes: (id: string, page: { state?: "open" | "unanswered"; after?: string; limit?: number } = {}) =>
+  projectNotes: (id: string, page: { state?: "open" | "unanswered"; after?: string; limit?: number; /** A handle, `me` or `none`. */ assignee?: string; priority?: NotePriority } = {}) =>
     call<{ notes: ProjectNote[]; next: string | null }>("GET", `${project(id)}/notes${query(page)}`),
   /** A project's kept sessions across its previews (those the caller reads), newest first, a page
    * at a time, as `filter` asks; `people`: who they're of, for the filter. */
@@ -1336,6 +1362,9 @@ export const previewsApi = {
   vars: (id: string) => call<{ vars: Record<string, string> }>("GET", `${one(id)}/env`),
   /** Resolve a note left on its page (the note's review id): the page's button stops listing it. */
   resolveNote: (id: string, note: string) => call<{ resolved: string }>("POST", `${one(id)}/notes/${encodeURIComponent(note)}/resolve`, {}),
+  /** A note's assignee and priority (`PUT …/notes/{note}/assignment`): what's given is set (`null`
+   * clears it), the rest stays; a new assignee is mailed once. Both as they read now. */
+  assignNote: (id: string, note: string, change: Partial<NoteAssignment>) => call<NoteAssignment>("PUT", `${one(id)}/notes/${encodeURIComponent(note)}/assignment`, change),
   /** Its recent GETs (and kept writes, on copies) replayed against main's preview, in the background (`replay` has it at its head). */
   replay: (id: string) => call<NonNullable<Preview["replay"]>>("POST", `${one(id)}/replay`, {}),
   /** The open notes on its pages (the page's own list), each with the work item made of it and
@@ -1343,7 +1372,7 @@ export const previewsApi = {
    * the last two minutes before its form opened; a guest's and a fork's preview's marked `outside`),
    * and whether it keeps a session replay (`recording`: `noteRecording` reads it). */
   notes: (id: string) =>
-    call<{ notes: { id: string; path: string; note: string; by: string; replies: { id: string; note: string; by: string; at: number; outside?: boolean }[]; work?: { number: number; url: string }; requests?: RequestLine[]; recording?: boolean }[] }>("GET", `${one(id)}/notes`),
+    call<{ notes: { id: string; path: string; note: string; by: string; replies: { id: string; note: string; by: string; at: number; outside?: boolean }[]; work?: { number: number; url: string }; assignee?: string; priority?: NotePriority; requests?: RequestLine[]; recording?: boolean }[] }>("GET", `${one(id)}/notes`),
   /** A note (`feedbackBody`) or a reply to one (`replyBody`) on a preview of no change, which
    * keeps it itself, posted as the caller (a change's preview's are reviews on the change: 409). */
   postNote: (id: string, body: string) => call<{ id: string }>("POST", `${one(id)}/notes`, { body }),

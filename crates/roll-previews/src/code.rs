@@ -623,6 +623,13 @@ impl Source for CodeSource {
         Ok(self.repo(repo).ok().map(|r| r.default_branch))
     }
 
+    async fn review_asked(&self, changes: &[String], owner: &str) -> anyhow::Result<HashSet<String>> {
+        // A request names its reviewer by their owner's name, as roll code's own
+        // `review-requests` list reads it.
+        let Some(o) = self.code.db.owner_by_id(owner)? else { return Ok(HashSet::new()) };
+        Ok(self.code.db.review_requests_of(changes, &o.name)?.into_iter().collect())
+    }
+
     async fn feedback(&self, change: &str) -> anyhow::Result<Vec<crate::notes::Note>> {
         let comments = self
             .code

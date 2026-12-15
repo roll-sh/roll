@@ -152,6 +152,16 @@ pub struct NoteRecording {
     pub guest: bool,
 }
 
+/// Which of a project's open notes `GET /v1/previews/projects/{project}/notes` keeps.
+#[derive(Clone, Debug, Default)]
+pub struct NotesFilter {
+    /// Only those nobody but their author has said anything under.
+    pub unanswered: bool,
+    /// Only those assigned to this roll handle (`Some(None)`: to nobody).
+    pub assignee: Option<Option<String>>,
+    pub priority: Option<crate::notes::Priority>,
+}
+
 /// Whom a note or a reply mails, besides its words ([`Engine::tell`]).
 struct Told<'a> {
     /// A new note's person: the change's author, or [`Engine::branch_person`].
@@ -242,15 +252,28 @@ impl Engine {
     /// path and the element's selector, and its title is its author's), as a guest's are
     /// anywhere: marked `outside`, replies too, so roll MCP's lockdown withholds them and the
     /// dashboard says so.
-    pub async fn project_notes(&self, rows: &[crate::store::Row], unanswered: bool, after: Option<(i64, String)>, limit: usize) -> anyhow::Result<(Vec<crate::notes::ProjectNote>, Option<String>)> {
+    pub async fn project_notes(&self, rows: &[crate::store::Row], only: &NotesFilter, after: Option<(i64, String)>, limit: usize) -> anyhow::Result<(Vec<crate::notes::ProjectNote>, Option<String>)> {
         // One being deleted has none: its pages are going.
         let live = || rows.iter().filter(|r| r.desired != crate::Desired::Deleted);
         let mut open = self.open_notes_in(live()).await?;
+        // Whom each is assigned to and its priority, read for them all before the page is cut:
+        // both are filters.
+        let assigned = self.assignments(live()).await?;
         let mut all: Vec<crate::notes::ProjectNote> = Vec::new();
         for r in live() {
             for mut note in open.remove(&r.id).unwrap_or_default() {
                 let waits = note.unanswered();
-                if unanswered && !waits {
+                if only.unanswered && !waits {
+                    continue;
+                }
+                if let Some((assignee, priority)) = assigned.get(&(r.id.clone(), note.id.clone())) {
+                    (note.assignee, note.priority) = (assignee.clone(), *priority);
+                }
+                let theirs = |who: &Option<String>| match who {
+                    None => note.assignee.is_none(),
+                    Some(handle) => note.assignee.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(handle)),
+                };
+                if only.assignee.as_ref().is_some_and(|who| !theirs(who)) || only.priority.is_some_and(|p| note.priority != Some(p)) {
                     continue;
                 }
                 if !r.trusted {
@@ -365,6 +388,157 @@ impl Engine {
         }
         self.notes_moved(r).await;
         Ok(())
+    }
+
+    /// Whom each of `rows`' notes is assigned to and its priority, as they read now, by
+    /// `(preview, note)` (docs/previews.md, "Notes assigned, with a priority"): the assignee's roll
+    /// handle only while their own role in the preview's project opens its previews
+    /// ([`crate::ports::Visitors::opens`], asked on every read), so someone who left the project,
+    /// or whose role stopped opening its previews, is nobody's assignee from then on, whatever
+    /// was kept. The priority is the note's own and stays. One read of what's kept for all of
+    /// them, and one lookup per person and project.
+    pub async fn assignments<'a>(&self, rows: impl IntoIterator<Item = &'a Row>) -> Result<HashMap<(String, String), (Option<String>, Option<crate::notes::Priority>)>> {
+        let projects: HashMap<String, String> = rows.into_iter().map(|r| (r.id.clone(), r.project_id.clone())).collect();
+        let kept = self.store.assigned_notes_of(&projects.keys().cloned().collect::<Vec<_>>())?;
+        if kept.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let people: std::collections::BTreeSet<(String, String)> = kept.iter().filter_map(|((preview, _), (user, _))| Some((user.clone()?, projects.get(preview)?.clone()))).collect();
+        let visitors = self.visitors.get().cloned();
+        let handles: HashMap<(String, String), String> = tokio::task::spawn_blocking(move || {
+            let Some(v) = visitors else { return HashMap::new() };
+            people.into_iter().filter(|(user, project)| v.opens(user, project)).filter_map(|(user, project)| Some(v.names_of(&user).ok()?.handle).filter(|h| !h.is_empty()).map(|h| ((user, project), h))).collect()
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("reading who notes are assigned to: {e}")))?;
+        Ok(kept
+            .into_iter()
+            .map(|((preview, note), (user, priority))| {
+                let handle = user.and_then(|u| handles.get(&(u, projects.get(&preview).cloned().unwrap_or_default())).cloned());
+                ((preview, note), (handle, priority))
+            })
+            .collect())
+    }
+
+    /// `PUT …/{id}/notes/{note}/assignment`: note `note` of preview `id` assigned to `assignee`
+    /// (a roll handle; `Some(None)`: to nobody) with `priority` (`Some(None)`: none), each `None`
+    /// left as it is, by `by` (`by_user`: their account, when they're a person). What it reads as
+    /// now ([`Engine::assignments`]).
+    ///
+    /// An assignee is one of the project's own people: an account whose own role in the preview's
+    /// project opens its previews now, as a note's `@mention` reaches; anyone else is a 400 that
+    /// says the same whether the handle names nobody or someone who isn't the project's. A new
+    /// assignee is mailed once ([`crate::notes::Why::Assigned`], queued in the write that assigns
+    /// it): never the person who assigned it, nothing when the project's `note_mail` is off, and
+    /// their own `preview_mail` and role read again when it goes ([`Engine::tend_tells`]).
+    pub async fn assign_note(&self, id: &str, note: &str, by: &str, by_user: Option<&str>, assignee: Option<Option<&str>>, priority: Option<Option<crate::notes::Priority>>) -> Result<(Option<String>, Option<crate::notes::Priority>)> {
+        let r = self.store.row(id)?;
+        let notes = self.notes_on(&r).await?;
+        let n = notes.iter().find(|n| n.id == note).ok_or_else(|| Error::NotFound(format!("no note {note} on this preview")))?;
+        if self.store.resolved_notes(id)?.contains(note) {
+            return Err(Error::Conflict("the note is resolved: nothing of it waits on anyone".into()));
+        }
+        let to = match assignee {
+            Some(Some(handle)) => {
+                let handle = handle.trim().trim_start_matches('@').to_ascii_lowercase();
+                let refused = || Error::BadRequest(format!("{handle} isn't one of this project's members who can open its previews: a note is assigned to one of them"));
+                let visitors = self.visitors.get().cloned().ok_or_else(refused)?;
+                let (h, project) = (handle.clone(), r.project_id.clone());
+                let user = tokio::task::spawn_blocking(move || Ok::<_, anyhow::Error>(visitors.account(&h)?.filter(|user| visitors.opens(user, &project))))
+                    .await
+                    .map_err(|e| Error::Internal(e.to_string()))?
+                    .map_err(|e| Error::Internal(format!("reading the project's members: {e:#}")))?;
+                Some(Some((user.ok_or_else(refused)?, handle)))
+            }
+            Some(None) => Some(None),
+            None => None,
+        };
+        let was = self.store.assigned_notes_of(std::slice::from_ref(&r.id))?.remove(&(r.id.clone(), note.to_string())).unwrap_or_default();
+        // The mail to a new assignee, said before the write that decides whether it goes.
+        let tell = match &to {
+            Some(Some((user, _))) if by_user != Some(user.as_str()) && self.store.settings(&r.project_id)?.note_mail => {
+                let at = format!("{}{}", self.store.services(&r.id).ok().and_then(|s| s.into_iter().next()).map(|s| s.url).unwrap_or_default().trim_end_matches('/'), n.path);
+                let of = match (r.number, &r.branch) {
+                    (Some(number), _) if r.change_id.is_some() => format!("{} #{number}", r.repo),
+                    (_, Some(b)) => format!("{} {b}", r.repo),
+                    _ => r.repo.clone(),
+                };
+                let urgency = priority.unwrap_or(was.1).map(|p| format!(", priority {}", p.as_str())).unwrap_or_default();
+                let web = self.cfg.web_url.as_deref().unwrap_or("").trim_end_matches('/');
+                let thread = format!("{web}/dashboard/projects/{}/previews?preview={}&fb_reply={note}", crate::visit::encode(&r.project_id), r.id);
+                Some((
+                    format!("{by} assigned you a note on {}'s preview", r.repo),
+                    format!("{by} assigned you a note by {} on {at} of the preview of {of}{urgency}:\n\n{}\n\nIts thread in roll: {thread}\nYou're told because it was assigned to you.", n.by, n.note),
+                ))
+            }
+            _ => None,
+        };
+        let user = to.as_ref().map(|t| t.as_ref().map(|(user, _)| user.as_str()));
+        let (was, now) = self.store.assign_note(id, note, by, user, priority, tell.as_ref().map(|(s, t)| (s.as_str(), t.as_str())))?;
+        if now.0 != was.0 {
+            self.store.log(id, &match &to {
+                Some(Some((_, handle))) => format!("{by} assigned a note to {handle}"),
+                _ => format!("{by} unassigned a note"),
+            })?;
+        }
+        if now.1 != was.1 {
+            self.store.log(id, &match now.1 {
+                Some(p) => format!("{by} set a note's priority to {}", p.as_str()),
+                None => format!("{by} cleared a note's priority"),
+            })?;
+        }
+        Ok(self.assignments([&r]).await?.remove(&(r.id.clone(), note.to_string())).unwrap_or_default())
+    }
+
+    /// What of each of `rows` waits on one person (`GET /v1/previews?for=me`; docs/previews.md,
+    /// "Waiting on you"), by preview, only those with anything: its change asks them for a review
+    /// of its head (roll code's review requests, by their own roll code owner:
+    /// [`crate::ports::Source::review_asked`], read for sure: an error refuses), and its open
+    /// notes (`open`: [`Engine::open_notes_in`] of the same rows) assigned to their account
+    /// (`user`) or that mention their handle with no word of theirs after
+    /// ([`crate::notes::Note::mentions_waiting`]). A note counts only in a project where their own
+    /// role opens its previews now, as its mail would only reach them there. A preview being
+    /// deleted waits on nobody.
+    pub async fn waiting_on(&self, rows: &[Row], user: &str, names: &crate::ports::Names, open: &HashMap<String, Vec<crate::notes::Note>>) -> Result<HashMap<String, crate::notes::Waiting>> {
+        let live: Vec<&Row> = rows.iter().filter(|r| r.desired != Desired::Deleted).collect();
+        let mut out: HashMap<String, crate::notes::Waiting> = HashMap::new();
+        let changes: Vec<String> = live.iter().filter_map(|r| r.change_id.clone()).collect();
+        if let (Some(owner), false) = (names.owner.as_deref(), changes.is_empty()) {
+            let asked = self.source.review_asked(&changes, owner).await.map_err(|e| Error::Internal(format!("reading who is asked to review: {e:#}")))?;
+            for r in live.iter().filter(|r| r.change_id.as_ref().is_some_and(|c| asked.contains(c))) {
+                out.entry(r.id.clone()).or_default().review = true;
+            }
+        }
+        let noted: Vec<&Row> = live.into_iter().filter(|r| open.contains_key(&r.id)).collect();
+        if noted.is_empty() {
+            return Ok(out);
+        }
+        // The projects where a note may wait on them: their own role opens its previews.
+        let projects: std::collections::BTreeSet<String> = noted.iter().map(|r| r.project_id.clone()).collect();
+        let (visitors, u) = (self.visitors.get().cloned(), user.to_string());
+        let theirs: std::collections::HashSet<String> = tokio::task::spawn_blocking(move || match visitors {
+            Some(v) => projects.into_iter().filter(|p| v.opens(&u, p)).collect(),
+            None => Default::default(),
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("reading your projects: {e}")))?;
+        let kept = self.store.assigned_notes_of(&noted.iter().map(|r| r.id.clone()).collect::<Vec<_>>())?;
+        let handle = names.handle.to_ascii_lowercase();
+        for r in noted.into_iter().filter(|r| theirs.contains(&r.project_id)) {
+            let (mut assigned, mut mentions) = (0, 0);
+            for n in open.get(&r.id).into_iter().flatten() {
+                if kept.get(&(r.id.clone(), n.id.clone())).is_some_and(|(a, _)| a.as_deref() == Some(user)) {
+                    assigned += 1;
+                } else if !handle.is_empty() && n.mentions_waiting(&handle) {
+                    mentions += 1;
+                }
+            }
+            if assigned + mentions > 0 {
+                let w = out.entry(r.id.clone()).or_default();
+                (w.assigned, w.mentions) = (assigned, mentions);
+            }
+        }
+        Ok(out)
     }
 
     /// A note on a change's preview was said, answered or resolved: with the project's `notes`
@@ -2051,11 +2225,12 @@ impl Engine {
             // own one-click link in the headers and the text.
             let sent = tokio::task::spawn_blocking(move || {
                 use crate::notes::{Unsubscribe, Why};
-                // A failed preview's is to an account already (its author was matched when it was queued).
-                let user = if t.why == Why::Failed { Some(t.to.clone()) } else { v.account(&t.to)? };
+                // A failed preview's and an assigned note's are to an account already (matched when
+                // they were queued).
+                let user = if t.why.by_account() { Some(t.to.clone()) } else { v.account(&t.to)? };
                 let Some(user) = user else { return Ok(false) };
                 let (wants, what, stop) = match t.why {
-                    Why::Failed => (store.preview_mail(&user)?, Unsubscribe::Failed, "Stop mail about your pushes' failed previews"),
+                    Why::Failed | Why::Assigned => (store.preview_mail(&user)?, Unsubscribe::Failed, "Stop mail about your pushes' failed previews and notes assigned to you"),
                     why => (store.note_mail(&user)?.wants(why), Unsubscribe::Notes, "Stop all of it"),
                 };
                 if !wants {

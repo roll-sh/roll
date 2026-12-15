@@ -135,12 +135,82 @@ pub struct Note {
     /// The work item it was made on its change's repo (`POST …/notes/{note}/work`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work: Option<NoteWork>,
+    /// Whom it's assigned to (`PUT …/notes/{note}/assignment`): their roll handle, only while
+    /// their own role in the project opens its previews ([`crate::Engine::assigned`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    /// How much it matters, as whoever set it said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
     /// roll recorded its author as one of its people ([`Comment::person`]): mail may reach them.
     #[serde(skip)]
     pub person: bool,
 }
 
+/// A note's priority (Linear's four): what its team said of it, nothing roll reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Priority {
+    Urgent,
+    High,
+    Medium,
+    Low,
+}
+
+impl Priority {
+    pub const ALL: [Priority; 4] = [Priority::Urgent, Priority::High, Priority::Medium, Priority::Low];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Priority::Urgent => "urgent",
+            Priority::High => "high",
+            Priority::Medium => "medium",
+            Priority::Low => "low",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Priority> {
+        Priority::ALL.into_iter().find(|p| p.as_str() == s)
+    }
+}
+
+/// What of a preview waits on one person (`GET /v1/previews?for=me`, `Preview.waiting`): its
+/// change asks them for a review of its head, and how many of its open notes are assigned to
+/// them or mention them with no word of theirs after ([`Note::mentions_waiting`]). A note that is
+/// both counts as assigned.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Waiting {
+    pub review: bool,
+    pub assigned: u32,
+    pub mentions: u32,
+}
+
+impl Waiting {
+    pub fn any(&self) -> bool {
+        self.review || self.assigned > 0 || self.mentions > 0
+    }
+}
+
 impl Note {
+    /// Whether the note still waits on `handle` (lowercase) for a mention: its words or a reply's
+    /// name them with `@`, and they've written nothing under it since the last that does. Only
+    /// words roll recorded as one of its people's and not from outside the team count, as a
+    /// reply's thread names people ([`crate::Engine::tell`]); their own words name nobody to
+    /// themselves.
+    pub fn mentions_waiting(&self, handle: &str) -> bool {
+        let theirs = |by: &str| by.trim_start_matches('@').eq_ignore_ascii_case(handle);
+        let said = std::iter::once((self.person, self.outside, self.by.as_str(), self.note.as_str())).chain(self.replies.iter().map(|r| (r.person, r.outside, r.by.as_str(), r.note.as_str())));
+        let mut waits = false;
+        for (person, outside, by, words) in said {
+            if theirs(by) {
+                waits = false;
+            } else if person && !outside && mentioned(words).iter().any(|h| h == handle) {
+                waits = true;
+            }
+        }
+        waits
+    }
+
     /// Nobody but its author has said anything under it yet: it waits for an answer.
     pub fn unanswered(&self) -> bool {
         self.replies.iter().all(|r| r.by == self.by)
@@ -324,15 +394,25 @@ pub enum Why {
     /// Their push's preview failed (docs/previews.md, "Told when your push broke its preview"):
     /// their `preview_mail` decides it, never [`NoteMail`].
     Failed,
+    /// A note was assigned to them (docs/previews.md, "Notes assigned, with a priority"): their
+    /// `preview_mail` decides it too.
+    Assigned,
 }
 
 impl Why {
+    /// Told to an account (`usr_…`) roll already matched, under their `preview_mail`; the others
+    /// go to a handle, under their [`NoteMail`].
+    pub fn by_account(self) -> bool {
+        matches!(self, Why::Failed | Why::Assigned)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Why::Author => "author",
             Why::Thread => "thread",
             Why::Mention => "mention",
             Why::Failed => "failed",
+            Why::Assigned => "assigned",
         }
     }
 
@@ -342,6 +422,7 @@ impl Why {
             "author" => Why::Author,
             "mention" => Why::Mention,
             "failed" => Why::Failed,
+            "assigned" => Why::Assigned,
             _ => Why::Thread,
         }
     }
@@ -383,8 +464,8 @@ impl NoteMail {
     /// Whether mail told for `why` reaches them.
     pub fn wants(self, why: Why) -> bool {
         match self {
-            // Not mail about notes: `preview_mail` decides it.
-            _ if why == Why::Failed => false,
+            // `preview_mail` decides these, not this.
+            _ if why.by_account() => false,
             NoteMail::All => true,
             NoteMail::Threads => why != Why::Author,
             NoteMail::Off => false,
@@ -393,7 +474,8 @@ impl NoteMail {
 }
 
 /// What a one-click unsubscribe link stops (each signs its own scope): one person's mail about
-/// notes, or about their pushes' failed previews, in every project.
+/// notes, or their `preview_mail` (their pushes' failed previews and notes assigned to them), in
+/// every project.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unsubscribe {
     Notes,
@@ -655,7 +737,7 @@ pub fn thread(comments: impl IntoIterator<Item = Comment>) -> Vec<Note> {
             let outside = c.outside || c.by.starts_with("guest:");
             // Its steps aren't taken from outside the team (a reader's could click anything).
             let seen = if outside { Seen { steps: Vec::new(), ..Seen::of(&c.body) } } else { Seen::of(&c.body) };
-            notes.push(Note { id: c.id, path, selector, note, by: c.by, at: c.at, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen, outside, work: None, person: c.person });
+            notes.push(Note { id: c.id, path, selector, note, by: c.by, at: c.at, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen, outside, work: None, assignee: None, priority: None, person: c.person });
         } else if let Some((to, note)) = parse_reply(&c.body) {
             let outside = c.outside || c.by.starts_with("guest:");
             replies.push((to, Reply { id: c.id, note, by: c.by, at: c.at, outside, person: c.person }));
