@@ -681,27 +681,44 @@ impl ReadSecurity {
 
     /// A role's query as JSON: a template (`{"template": {"source": …}}`) rendered with `_user`.
     fn role_query(&self, cluster: &Cluster, q: &Value) -> EsResult<Value> {
-        let text = match q {
-            Value::Str(s) => s.clone(),
-            other => other.to_json(),
-        };
-        let v = crate::json::parse(text.as_bytes())?.unwrap_or_else(Value::object);
-        let Some(t) = v.get("template") else { return Ok(v) };
-        let source = match t.get("source") {
-            Some(Value::Str(s)) => s.clone(),
-            Some(other) => other.to_json(),
-            None => return Err(EsError::illegal_argument("role query templates must have an inline [source]")),
-        };
-        let mut params = t.get("params").and_then(Value::as_object).cloned().unwrap_or_default();
-        params.insert("_user".into(), self.0.user.clone());
-        let compiled = cluster.scripts.engine.compile_template(&source, search_painless::Context::Template, &[]).map_err(crate::scripting::script_error)?;
-        let rendered = compiled.render_json(&crate::scripting::to_serde(&Value::Obj(params))).map_err(crate::scripting::script_error)?;
-        let rendered = crate::json::parse(rendered.as_bytes())?.unwrap_or_else(Value::object);
-        // `DocumentPermissions.evaluateAndVerifyRoleQuery`: rendered, it must be a query a role
-        // may hold (no lookups of other documents), as a plain one is checked when stored.
-        super::users::verify_role_query(&rendered)?;
-        Ok(rendered)
+        render_role_query(cluster, q, &self.0.user)
     }
+
+    /// The queries of this reader's role entries whose names reach one of `names` (an index's
+    /// own, its aliases', its data stream's), rendered for it, whatever action an entry
+    /// grants: what [`super::named::reaching`] lists the fields of.
+    pub fn queries_reaching(&self, cluster: &Cluster, names: &[String]) -> Vec<EsResult<Value>> {
+        self.sets()
+            .flat_map(|set| set.iter().flat_map(|r| r.indices.iter()))
+            .filter(|g| g.names.iter().any(|n| names.iter().any(|name| privileges::index_pattern_matches(n, name, g.raw))))
+            .filter_map(|g| g.query.as_ref())
+            .map(|q| self.role_query(cluster, q))
+            .collect()
+    }
+}
+
+/// A role's query as JSON, its template rendered with `user` as `_user`.
+pub(super) fn render_role_query(cluster: &Cluster, q: &Value, user: &Value) -> EsResult<Value> {
+    let text = match q {
+        Value::Str(s) => s.clone(),
+        other => other.to_json(),
+    };
+    let v = crate::json::parse(text.as_bytes())?.unwrap_or_else(Value::object);
+    let Some(t) = v.get("template") else { return Ok(v) };
+    let source = match t.get("source") {
+        Some(Value::Str(s)) => s.clone(),
+        Some(other) => other.to_json(),
+        None => return Err(EsError::illegal_argument("role query templates must have an inline [source]")),
+    };
+    let mut params = t.get("params").and_then(Value::as_object).cloned().unwrap_or_default();
+    params.insert("_user".into(), user.clone());
+    let compiled = cluster.scripts.engine.compile_template(&source, search_painless::Context::Template, &[]).map_err(crate::scripting::script_error)?;
+    let rendered = compiled.render_json(&crate::scripting::to_serde(&Value::Obj(params))).map_err(crate::scripting::script_error)?;
+    let rendered = crate::json::parse(rendered.as_bytes())?.unwrap_or_else(Value::object);
+    // `DocumentPermissions.evaluateAndVerifyRoleQuery`: rendered, it must be a query a role
+    // may hold (no lookups of other documents), as a plain one is checked when stored.
+    super::users::verify_role_query(&rendered)?;
+    Ok(rendered)
 }
 
 /// Whether a query rewrites to `match_all` on `idx` (`Rewriteable.rewrite` of its builder):
