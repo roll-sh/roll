@@ -88,16 +88,22 @@
         "name": "roll-secrets-agent"
       },
       {
-        "configMap": {
-          "items": [
+        "name": "roll-secrets-template",
+        "projected": {
+          "sources": [
             {
-              "key": "app.conf.tmpl",
-              "path": "template"
+              "configMap": {
+                "items": [
+                  {
+                    "key": "app.conf.tmpl",
+                    "path": "template"
+                  }
+                ],
+                "name": "web-templates"
+              }
             }
-          ],
-          "name": "web-templates"
-        },
-        "name": "roll-secrets-template"
+          ]
+        }
       }
     ]
   },

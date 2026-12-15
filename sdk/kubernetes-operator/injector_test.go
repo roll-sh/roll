@@ -379,11 +379,93 @@ func TestInjectorSharesFilesThroughTheGroupWhenContainersRunAsDifferentUsers(t *
 	var found bool
 	for _, v := range spec["volumes"].([]any) {
 		if v := v.(map[string]any); v["name"] == templateVolume {
-			found = fmt.Sprint(v["downwardAPI"]) == "map[items:[map[fieldRef:map[fieldPath:metadata.annotations['secrets.roll.sh/template']] path:template]]]"
+			found = fmt.Sprint(v["projected"]) == "map[sources:[map[downwardAPI:map[items:[map[fieldRef:map[fieldPath:metadata.annotations['secrets.roll.sh/template']] path:template]]]]]]"
 		}
 	}
 	if !found {
 		t.Fatalf("no downward API template volume: %v", spec["volumes"])
+	}
+}
+
+// Several templates: template.NAME and template-configmap.NAME each render to /run/roll/NAME
+// beside the pod's own template, through one projected volume the sidecar alone mounts (the
+// annotations' as downward API files, a ConfigMap's keys together), each named once on the agent's
+// command line. A file named twice, a bad name, an empty template and more than 32 are refused.
+func TestInjectorRendersSeveralTemplates(t *testing.T) {
+	in := &injector{cfg: testInjector}
+	load := func(edit func(ann map[string]any)) (map[string]any, admissionResponse) {
+		var review map[string]any
+		_ = json.Unmarshal(fixture(t, "admission-mixed-users.json"), &review)
+		obj := review["request"].(map[string]any)["object"].(map[string]any)
+		edit(obj["metadata"].(map[string]any)["annotations"].(map[string]any))
+		b, _ := json.Marshal(review)
+		return review, admit(t, in, b)
+	}
+	review, res := load(func(ann map[string]any) {
+		ann["secrets.roll.sh/template.extra.yaml"] = "a: {{ .A | yaml }}\n{{ range . }}{{ .Key }}: {{ .Value | yaml }}\n{{ end }}"
+		ann["secrets.roll.sh/template-configmap.nginx.conf"] = "web-templates/nginx.conf.tmpl"
+	})
+	if !res.Allowed || res.PatchType == nil {
+		t.Fatalf("not a patch: %+v", res)
+	}
+	var ops []patchOp
+	_ = json.Unmarshal(res.Patch, &ops)
+	pod := applyPatch(t, review["request"].(map[string]any)["object"], ops).(map[string]any)
+	checkPod(t, pod)
+	spec := pod["spec"].(map[string]any)
+	agent := spec["initContainers"].([]any)[0].(map[string]any)
+	if a := fmt.Sprint(agent["args"]); !strings.Contains(a, "--write /run/roll/app.conf --template /run/roll-template/template --render /run/roll-template/named/nginx.conf=/run/roll/nginx.conf --render /run/roll-template/named/extra.yaml=/run/roll/extra.yaml --file-group 2000") {
+		t.Fatalf("the agent's flags: %s", a)
+	}
+	var volume any
+	for _, v := range spec["volumes"].([]any) {
+		if v := v.(map[string]any); v["name"] == templateVolume {
+			volume = v["projected"]
+		}
+	}
+	if got := fmt.Sprint(volume); got != "map[sources:[map[downwardAPI:map[items:[map[fieldRef:map[fieldPath:metadata.annotations['secrets.roll.sh/template.extra.yaml']] path:named/extra.yaml]]]] map[configMap:map[items:[map[key:app.conf.tmpl path:template] map[key:nginx.conf.tmpl path:named/nginx.conf]] name:web-templates]]]]" {
+		t.Fatalf("the template volume: %s", got)
+	}
+	for _, c := range spec["containers"].([]any) {
+		for _, m := range asList(c.(map[string]any)["volumeMounts"]) {
+			if m.(map[string]any)["name"] == templateVolume {
+				t.Fatalf("container %s mounts the templates", c.(map[string]any)["name"])
+			}
+		}
+	}
+
+	many := func(ann map[string]any) {
+		for i := 0; i < maxTemplates; i++ {
+			ann[fmt.Sprintf("secrets.roll.sh/template.f%d", i)] = "{{ .A }}"
+		}
+	}
+	for _, c := range []struct {
+		edit func(ann map[string]any)
+		says string
+	}{
+		{func(ann map[string]any) { ann["secrets.roll.sh/template.app.conf"] = "{{ .A }}" }, "/run/roll/app.conf is named twice"},
+		{func(ann map[string]any) {
+			ann["secrets.roll.sh/template.x"] = "{{ .A }}"
+			ann["secrets.roll.sh/template-configmap.x"] = "web-templates/x"
+		}, "/run/roll/x is named twice"},
+		{func(ann map[string]any) { ann["secrets.roll.sh/template.agent-token"] = "{{ .A }}" }, "not agent-token"},
+		{func(ann map[string]any) { ann["secrets.roll.sh/template.x"] = "" }, "1 byte to 16 KiB"},
+		{func(ann map[string]any) { ann["secrets.roll.sh/template-configmap.x"] = "no-key" }, "NAME/KEY"},
+		{many, "33 templates: 32 at most"},
+	} {
+		if _, res := load(c.edit); res.Allowed || res.Patch != nil || !strings.Contains(res.Result.Message, c.says) {
+			t.Fatalf("wanted a refusal saying %q: %+v", c.says, res)
+		}
+	}
+	// write's file and named templates side by side.
+	_, res = load(func(ann map[string]any) {
+		delete(ann, "secrets.roll.sh/template-configmap")
+		delete(ann, "secrets.roll.sh/template-output")
+		ann["secrets.roll.sh/write"] = "dotenv"
+		ann["secrets.roll.sh/template.app.conf"] = "{{ .A }}"
+	})
+	if !res.Allowed || !bytes.Contains(res.Patch, []byte("--write-format\",\"dotenv\",\"--render\",\"/run/roll-template/named/app.conf=/run/roll/app.conf")) {
+		t.Fatalf("write and a named template: %+v %s", res, res.Patch)
 	}
 }
 
