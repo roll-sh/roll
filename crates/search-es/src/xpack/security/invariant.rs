@@ -1,0 +1,790 @@
+//! The document level security invariant (docs/search/dls-invariant.md): **what a restriction
+//! can read is changed only by a caller that reads every document of the index.**
+//!
+//! A restriction (a role's query, an API key's, the filter of an alias that bounds a reader) is a
+//! predicate over documents, and what it matches follows from more than its text: how each name
+//! in it resolves to a field, how each field is mapped and analyzed, the settings a query reads
+//! when it is built, the pipelines that rewrite documents on their way in, the templates the
+//! next index is made from. All of that is index metadata, and all index metadata changes in one
+//! place: [`crate::Cluster::update`] replaces the cluster state. So the rule is kept there, once,
+//! on the state itself, whatever API, write or job asked for the change:
+//!
+//! - [`Moves::between`] compares the state before with the state the update would commit and
+//!   lists what moved of the **fingerprint**: everything a restriction on an index can read.
+//!   The fingerprint is everything in the state but what is listed as inert, field by field:
+//!   the state's types are destructured with no `..`, so a field added to one doesn't compile
+//!   until it is put on one side, and a setting nobody listed is read by default.
+//! - [`check`] refuses the update when something moved for an index and a caller in the
+//!   request's chain reads that index under a document restriction. The chain is everyone the
+//!   change is made for: the request's own principal, and those of the requests it was made
+//!   inside ([`in_request`]; a request's internal calls, a job run as its owner).
+//!
+//! It runs under the update's lock, on the state about to be saved: no change made between a
+//! check and its commit can pass it, because there is no such gap.
+//!
+//! Not asked which fields a restriction names: a script, a runtime field's script, a pattern
+//! and `query_string` reach fields their text doesn't spell, and every earlier rule that
+//! listed what a restriction reads missed a path. A caller under a restriction changes none
+//! of it.
+
+use super::Principal;
+use super::dls::ReadSecurity;
+use crate::cluster::Cluster;
+use crate::error::{EsError, EsResult};
+use crate::meta::data_streams::{DataStream, DataStreamAlias};
+use crate::meta::settings::Settings;
+use crate::meta::{AliasMeta, ClusterState, IndexMeta, Metadata};
+use crate::rest::Ctx;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// One caller of a request's chain: who it is, and the action its request was authorized as
+/// (what its restrictions are asked for when it reads nothing itself).
+#[derive(Clone)]
+pub struct Link {
+    principal: Principal,
+    action: String,
+}
+
+tokio::task_local! {
+    /// The callers the running request's changes are made for, outermost first. Not set for
+    /// the cluster's own work (its jobs' housekeeping, a node's maintenance) and for a
+    /// superuser's request made inside no other.
+    static CALLERS: Arc<Vec<Link>>;
+    /// Set around the one update that merges a document's dynamic mapping
+    /// ([`document_adds_fields`]).
+    static DOCUMENT: ();
+}
+
+/// Runs the update that merges a document's dynamic mapping into its index
+/// ([`crate::write::apply_dynamic_update`]). It is the one change of a mapping a caller under
+/// a restriction makes, and only as far as [`only_adds`] goes: the document adds fields, as
+/// the operator's mapping lets documents (`dynamic`, its dynamic templates), nothing that was
+/// mapped changes, and every name reads the field it read. Elasticsearch's own pattern for
+/// a shared index (a `set_security_user` pipeline, a role query on the field it sets) has its
+/// readers' first documents map the index. Any other update gets the whole rule: a route
+/// that forgot to say it is a document's is refused, never let through.
+pub async fn document_adds_fields<F: std::future::Future>(update: F) -> F::Output {
+    DOCUMENT.scope((), update).await
+}
+
+/// Runs a request's dispatch with its principal in the chain of callers ([`check`]). A request
+/// made inside another (an internal call, a job's step) keeps the outer callers: a change is
+/// refused when any of them is under a restriction, whoever the innermost is. A superuser adds
+/// nothing, so a request by one inside no other runs unscoped.
+pub async fn in_request<F: std::future::Future>(ctx: &Ctx<'_>, f: F) -> F::Output {
+    let link = ctx.principal.get().filter(|p| !p.is_superuser()).map(|p| Link { principal: p.clone(), action: super::privileges::action_of(ctx.api.name()).1 });
+    let outer = CALLERS.try_with(Arc::clone).ok();
+    match (outer, link) {
+        (None, None) => f.await,
+        (Some(chain), None) => CALLERS.scope(chain, f).await,
+        (outer, Some(link)) => {
+            let mut chain = outer.map(|c| (*c).clone()).unwrap_or_default();
+            chain.push(link);
+            CALLERS.scope(Arc::new(chain), f).await
+        }
+    }
+}
+
+/// Runs a job's work (a watch, a transform, a lifecycle policy's step, a connector's sync)
+/// with its owner in the chain of callers, after whoever set it off
+/// ([`crate::xpack::internal::as_principal`]): what the job changes, by a request of its own
+/// or straight on the cluster state, is changed for the user it runs as.
+pub async fn as_owner<F: std::future::Future>(owner: &Principal, f: F) -> F::Output {
+    if owner.is_superuser() {
+        return f.await;
+    }
+    let mut chain = CALLERS.try_with(|c| (**c).clone()).unwrap_or_default();
+    chain.push(Link { principal: owner.clone(), action: super::dls::READ.to_string() });
+    CALLERS.scope(Arc::new(chain), f).await
+}
+
+/// `f` with the chain of the request that is running now: for work a request hands to a task
+/// of its own (a by-query run in the background, a restore), whose changes are still its
+/// callers'. A task spawned without it is the cluster's own.
+pub fn carried<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> {
+    let chain = CALLERS.try_with(Arc::clone).ok();
+    async move {
+        match chain {
+            Some(chain) => CALLERS.scope(chain, f).await,
+            None => f.await,
+        }
+    }
+}
+
+/// The index settings a restriction can't read: where an index's shards are and how many
+/// copies it has, when it refreshes, flushes and merges, what it blocks, logs and caches, and
+/// what the system writes when it makes the index. Every other setting is part of the
+/// fingerprint: its analysis, its mode and sort, `index.mapping.*`, `index.query.*`, its
+/// pipelines, its lifecycle policy (whose steps roll it over, shrink it or downsample it),
+/// and whatever is added later and not listed here.
+const INERT_SETTINGS: &[&str] = &[
+    "index.number_of_shards",
+    "index.number_of_replicas",
+    "index.number_of_routing_shards",
+    "index.routing_partition_size",
+    "index.auto_expand_replicas",
+    "index.refresh_interval",
+    "index.priority",
+    "index.hidden",
+    "index.codec",
+    "index.max_result_window",
+    "index.max_inner_result_window",
+    "index.max_rescore_window",
+    "index.max_docvalue_fields_search",
+    "index.max_script_fields",
+    "index.gc_deletes",
+    "index.flush_after_merge",
+    "index.verified_before_close",
+    "index.load_fixed_bitset_filters_eagerly",
+    "index.creation_date",
+    "index.uuid",
+    "index.provided_name",
+    // The bounds of a time series backing index: the system's, from the stream's last one.
+    "index.time_series.start_time",
+    "index.time_series.end_time",
+];
+
+/// [`INERT_SETTINGS`] by prefix.
+const INERT_SETTING_PREFIXES: &[&str] = &[
+    "index.blocks.",
+    "index.routing.allocation.",
+    "index.routing.rebalance.",
+    "index.unassigned.",
+    "index.search.slowlog.",
+    "index.indexing.slowlog.",
+    "index.search.idle.",
+    "index.translog.",
+    "index.merge.",
+    "index.store.",
+    "index.recovery.",
+    "index.shard.",
+    "index.soft_deletes.",
+    "index.requests.cache.",
+    "index.queries.cache.",
+    "index.write.",
+    "index.version.",
+    "index.resize.",
+];
+
+/// The x-pack families ([`crate::xpack::store`]) that no query and no document's indexing
+/// reads: records of their own APIs, which the security privileges decide, and the state the
+/// cluster keeps of its jobs. A job that changes an index runs as its owner ([`as_owner`]).
+/// **Every other family is in the fingerprint of every index**, one added later included:
+/// what a pipeline's processor or a query looks up (enrich policies and what they were built
+/// from, trained models and their aliases, inference endpoints and their secrets, query
+/// rulesets, GeoIP databases, OpenSearch's ML models and connectors), and what the cluster
+/// runs on indices with nobody's rights but its own (ISM policies, logs streams).
+const INERT_FAMILIES: &[&str] = &[
+    // Who may read what: the security privileges' own question.
+    "security.",
+    "opendistro_security.",
+    // Jobs and what they keep. They run as their owner, or change no index.
+    "watcher.",
+    "transform",
+    "rollup.",
+    "connector",
+    "connector.",
+    "connector_secret",
+    "fleet_secret",
+    "ml.job",
+    "ml.datafeed",
+    "ml.dfa",
+    "ml.calendar",
+    "ml.event",
+    "ml.filter",
+    "ml.snapshot_upgrade",
+    "ilm.",
+    "slm.",
+    "sm.",
+    "dsl.",
+    "alerting.",
+    "notifications.",
+    "notification.",
+    "autoscaling.",
+    "logstash.",
+    "migrate.",
+    "ccr.",
+    // Whether a model is deployed, and ML Commons' task ids: state, not what a model is.
+    "trained_model_assignment",
+    "os_ml.task",
+    "os_ml.seq",
+    // Read by a request's own query, never by a restriction's.
+    "esql.",
+    "search_application",
+    "roll_chat_profile",
+    "roll.",
+    // An index's own ([`ISM_MANAGED`]), and the ISM loop's bookkeeping.
+    "ism.managed",
+    "ism.meta",
+];
+
+/// Whether x-pack family `family` is one of [`INERT_FAMILIES`]: named whole, or by a prefix
+/// that ends in a dot.
+pub fn inert_family(family: &str) -> bool {
+    INERT_FAMILIES.iter().any(|i| if i.ends_with('.') { family.starts_with(i) } else { family == *i })
+}
+
+/// Which ISM policy runs on which index, by index name: an index's own.
+const ISM_MANAGED: &str = "ism.managed";
+
+/// Whether a restriction can read index setting `key` (it isn't in [`INERT_SETTINGS`]).
+pub fn reads_setting(key: &str) -> bool {
+    !INERT_SETTINGS.contains(&key) && !INERT_SETTING_PREFIXES.iter().any(|p| key.starts_with(p))
+}
+
+/// The settings of `s` a restriction can read.
+fn read_settings(s: &Settings) -> BTreeMap<&str, &crate::meta::settings::SettingValue> {
+    s.iter().filter(|(k, _)| reads_setting(k)).map(|(k, v)| (k.as_str(), v)).collect()
+}
+
+/// The first setting a restriction can read that differs between `a` and `b`.
+fn setting_moved(a: &Settings, b: &Settings) -> Option<String> {
+    let (a, b) = (read_settings(a), read_settings(b));
+    a.iter().find(|(k, v)| b.get(*k) != Some(v)).or_else(|| b.iter().find(|(k, _)| !a.contains_key(*k))).map(|(k, _)| k.to_string())
+}
+
+/// What of an alias a restriction can read: its filter bounds a reader that reaches the index
+/// only through it, and its routing decides the shards such a reader's searches see. Which
+/// index an alias writes to isn't read.
+fn alias_read(a: &AliasMeta) -> (&Option<crate::json::Value>, &Option<String>, &Option<String>, &Option<bool>) {
+    let AliasMeta { filter, index_routing, search_routing, is_write_index: _, is_hidden } = a;
+    (filter, index_routing, search_routing, is_hidden)
+}
+
+/// What moved of one index's fingerprint between `a` and `b` (the same index before and
+/// after, or the index its templates alone make and the one a request made), in words for
+/// the refusal; `None` when a restriction reads both alike.
+fn index_moved(a: &IndexMeta, b: &IndexMeta, adds_only: &dyn Fn(&IndexMeta, &IndexMeta) -> bool) -> Option<String> {
+    // Every field, on one side or the other: a new one doesn't compile until it is placed.
+    let IndexMeta {
+        name: _,
+        uuid: _,
+        // Open or closed: a closed index is read by nobody.
+        state: _,
+        settings,
+        mapping,
+        aliases,
+        version: _,
+        mapping_version: _,
+        settings_version: _,
+        aliases_version: _,
+        routing_num_shards: _,
+        primary_terms: _,
+        // A system index is one a role's patterns don't reach without saying so.
+        system,
+        recovery_source: _,
+        rollover_info: _,
+        dialect: _,
+    } = a;
+    if !Arc::ptr_eq(mapping, &b.mapping) && **mapping != *b.mapping && !adds_only(a, b) {
+        return Some("changes the mapping (a document may add fields, where the mapping is dynamic; it changes no field that is mapped and no field a name reads)".into());
+    }
+    if let Some(k) = setting_moved(settings, &b.settings) {
+        return Some(format!("sets [{k}]"));
+    }
+    let names: std::collections::BTreeSet<&String> = aliases.keys().chain(b.aliases.keys()).collect();
+    if let Some(n) = names.into_iter().find(|n| aliases.get(*n).map(alias_read) != b.aliases.get(*n).map(alias_read)) {
+        return Some(format!("changes alias [{n}]"));
+    }
+    (*system != b.system).then(|| "changes whether the index is a system index".into())
+}
+
+/// What moved of a data stream's own fingerprint: what its next backing index is made with
+/// beside its template.
+fn stream_moved(a: &DataStream, b: &DataStream) -> Option<String> {
+    let DataStream {
+        name: _,
+        // Which indices are the stream's is each index's ([`Moves::between`]).
+        indices: _,
+        generation: _,
+        meta: _,
+        hidden: _,
+        // These three are the template's, taken at each rollover: the template is fingerprinted.
+        system: _,
+        allow_custom_routing: _,
+        index_mode: _,
+        replicated: _,
+        // The cluster runs it on the stream's indices: retention, and downsampling.
+        lifecycle,
+        rollover_on_write: _,
+        failure_indices: _,
+        failure_rollover_on_write: _,
+        options: _,
+        settings,
+        mappings,
+    } = a;
+    if *mappings != b.mappings {
+        return Some("changes the data stream's mappings".into());
+    }
+    if *lifecycle != b.lifecycle {
+        return Some("changes the data stream's lifecycle".into());
+    }
+    setting_moved(settings, &b.settings).map(|k| format!("sets [{k}] on the data stream"))
+}
+
+/// What an update moved of what restrictions can read.
+#[derive(Default)]
+pub struct Moves {
+    /// What moved for every index, present or to come (`None`: nothing): a template, a
+    /// pipeline, a stored script, a synonym set, a cluster setting, a family a query reads.
+    pub everywhere: Option<String>,
+    /// What moved for one index: the names its readers' roles reach it by (its own, its data
+    /// stream's, its aliases', before and after), and what moved.
+    pub indices: Vec<(Vec<String>, String)>,
+}
+
+impl Moves {
+    pub fn is_empty(&self) -> bool {
+        self.everywhere.is_none() && self.indices.is_empty()
+    }
+
+    /// What moved between the state before and the state an update would commit, for the
+    /// indices `asked` says to look at (by the names each is reached by): the ones a caller
+    /// is under a restriction on. A new index (or one made again under its name) is compared
+    /// with the one `made_alone` makes for it from the state before: its templates', with
+    /// nothing of a request's.
+    ///
+    /// `adds_only` says whether an index's mapping change is one this update may make
+    /// whoever asks: a document's added fields ([`only_adds`]), and nothing for any other.
+    pub fn between(
+        prev: &ClusterState,
+        next: &ClusterState,
+        asked: &dyn Fn(&[String]) -> bool,
+        made_alone: &dyn Fn(&IndexMeta) -> Option<Arc<IndexMeta>>,
+        adds_only: &dyn Fn(&IndexMeta, &IndexMeta) -> bool,
+    ) -> Moves {
+        let mut moves = Moves { everywhere: everywhere_moved(&prev.metadata, &next.metadata), indices: Vec::new() };
+        let (p, n) = (&prev.metadata, &next.metadata);
+        let parent = |md: &'_ Metadata, index: &str| -> Option<String> { md.data_streams.values().find(|d| d.contains(index)).map(|d| d.name.clone()) };
+        // The names an index is reached by, in either state.
+        let names = |index: &str| -> Vec<String> {
+            let mut out = vec![index.to_string()];
+            for md in [p, n] {
+                out.extend(md.indices.get(index).into_iter().flat_map(|i| i.aliases.keys().cloned()));
+                // An index this update makes with an alias the state before has (a rollover's)
+                // is reached as the indices that held the alias are: a caller bounded by the
+                // alias's filter has no bound on a name that isn't in the state before.
+                if !p.indices.contains_key(index) {
+                    let carried: Vec<&String> = md.indices.get(index).into_iter().flat_map(|i| i.aliases.keys()).collect();
+                    out.extend(p.indices.values().filter(|i| carried.iter().any(|a| i.aliases.contains_key(*a))).map(|i| i.name.clone()));
+                }
+                if let Some(ds) = parent(md, index) {
+                    out.extend(md.data_stream_aliases.iter().filter(|(_, a)| a.data_streams.contains(&ds)).map(|(a, _)| a.clone()));
+                    out.push(ds);
+                }
+            }
+            out.sort();
+            out.dedup();
+            out
+        };
+        let streams_same = p.data_streams.len() == n.data_streams.len() && p.data_streams.iter().zip(n.data_streams.iter()).all(|((a, x), (b, y))| a == b && Arc::ptr_eq(x, y));
+        for (name, made) in &n.indices {
+            let was = p.indices.get(name);
+            // Nothing of the index changed, and no data stream did: the common case, at the
+            // cost of a pointer comparison an index.
+            if streams_same && was.is_some_and(|w| Arc::ptr_eq(w, made)) {
+                continue;
+            }
+            let reached = names(name);
+            if !asked(&reached) {
+                continue;
+            }
+            let what = match was {
+                Some(was) if Arc::ptr_eq(was, made) => None,
+                Some(was) if was.uuid == made.uuid => index_moved(was, made, adds_only),
+                // Made by this update: only as its templates alone make it. An alias the state
+                // before has, read the same there, is no change of the alias: a rollover
+                // carries its alias to the index it makes.
+                _ => match made_alone(made) {
+                    Some(alone) => {
+                        let mut alone = (*alone).clone();
+                        for (alias, meta) in &made.aliases {
+                            let carried = p.indices.values().any(|i| i.aliases.get(alias).is_some_and(|was| alias_read(was) == alias_read(meta)));
+                            if carried && !alone.aliases.contains_key(alias) {
+                                alone.aliases.insert(alias.clone(), meta.clone());
+                            }
+                        }
+                        index_moved(&alone, made, &|_, _| false).map(|what| format!("creates the index another way than its templates do: it {what}"))
+                    }
+                    None => Some("creates an index its templates alone don't make".into()),
+                },
+            };
+            // Which data stream an index is in decides which role entries reach it.
+            let what = what.or_else(|| (!streams_same && parent(p, name) != parent(n, name) && p.indices.contains_key(name)).then(|| "moves the index into or out of a data stream".to_string()));
+            if let Some(what) = what {
+                moves.indices.push((reached, what));
+            }
+        }
+        // An index this update deletes. The next index under its name is made from the
+        // templates, and its first documents map it again: a caller under a restriction on
+        // the index deletes it only when the templates alone make it the way it was. (A data
+        // stream's indices are made from its template whoever asks.)
+        for (name, was) in &p.indices {
+            if n.indices.contains_key(name) || parent(p, name).is_some() {
+                continue;
+            }
+            let reached = names(name);
+            if asked(&reached) && made_alone(was).is_none_or(|alone| index_moved(&alone, was, &|_, _| false).is_some()) {
+                moves.indices.push((reached, "deletes an index its templates alone don't make again as it was".into()));
+            }
+        }
+        if !streams_same {
+            for (name, ds) in &n.data_streams {
+                // A stream this update makes is compared with the one its template alone makes
+                // (its lifecycle is the template's): its first index is the template's too.
+                let empty = DataStream::default();
+                let alone = match p.data_streams.contains_key(name) {
+                    true => None,
+                    false => {
+                        let mut probe = prev.clone();
+                        crate::api::data_streams::create_data_stream(&mut probe, name, crate::time::now_millis()).ok().and_then(|_| probe.metadata.data_streams.get(name).cloned())
+                    }
+                };
+                let was = p.data_streams.get(name).map(|w| &**w).or(alone.as_deref()).unwrap_or(&empty);
+                if let Some(what) = stream_moved(was, ds) {
+                    let mut reached: Vec<String> = ds.indices.iter().chain(&ds.failure_indices).cloned().collect();
+                    reached.push(name.clone());
+                    reached.extend(n.data_stream_aliases.iter().filter(|(_, a)| a.data_streams.contains(name)).map(|(a, _)| a.clone()));
+                    moves.indices.push((reached, what));
+                }
+            }
+        }
+        // The ISM policy the cluster runs on an index, when a caller's request changed it.
+        if let (was, now) = (p.xpack.family_shared(ISM_MANAGED), n.xpack.family_shared(ISM_MANAGED))
+            && !matches!((&was, &now), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+            && (was.is_some() || now.is_some())
+        {
+            let policy = |f: &Option<Arc<crate::xpack::store::Family>>, index: &str| f.as_ref().and_then(|f| f.get(index)).and_then(|r| r.get("policy_id")).cloned();
+            for name in n.indices.keys().filter(|i| p.indices.contains_key(*i)) {
+                if policy(&was, name) != policy(&now, name) {
+                    let reached = names(name);
+                    if asked(&reached) {
+                        moves.indices.push((reached, "changes the lifecycle policy that runs on the index".into()));
+                    }
+                }
+            }
+        }
+        if p.data_stream_aliases != n.data_stream_aliases {
+            let all: std::collections::BTreeSet<&String> = p.data_stream_aliases.keys().chain(n.data_stream_aliases.keys()).collect();
+            for alias in all {
+                let (was, now) = (p.data_stream_aliases.get(alias), n.data_stream_aliases.get(alias));
+                if was.map(stream_alias_read) != now.map(stream_alias_read) {
+                    let mut reached = vec![alias.clone()];
+                    for a in [was, now].into_iter().flatten() {
+                        reached.extend(a.data_streams.iter().cloned());
+                    }
+                    reached.sort();
+                    reached.dedup();
+                    moves.indices.push((reached, format!("changes data stream alias [{alias}]")));
+                }
+            }
+        }
+        moves
+    }
+}
+
+/// What of a data stream alias a restriction can read: which streams it reaches and the
+/// filter on each.
+fn stream_alias_read(a: &DataStreamAlias) -> (&Vec<String>, &BTreeMap<String, crate::json::Value>) {
+    (&a.data_streams, &a.filters)
+}
+
+/// What moved of the part of the fingerprint every index shares.
+fn everywhere_moved(a: &Metadata, b: &Metadata) -> Option<String> {
+    // Every field, on one side or the other: a new one doesn't compile until it is placed.
+    let Metadata {
+        cluster_uuid: _,
+        version: _,
+        // Each index's own ([`index_moved`]).
+        indices: _,
+        index_templates,
+        component_templates,
+        templates,
+        persistent,
+        transient,
+        scripts,
+        pipelines,
+        // A search pipeline rewrites a request and its answer, never what its reader may see.
+        search_pipelines: _,
+        voting_exclusions: _,
+        // Each stream's own ([`stream_moved`]).
+        data_streams: _,
+        data_stream_aliases: _,
+        synonyms,
+        synonyms_version: _,
+        desired_nodes: _,
+        // A snapshot's content reaches an index only by a restore, which makes the index.
+        repositories: _,
+        repository_data: _,
+        dialect: _,
+        xpack,
+    } = a;
+    // The next index is made from the templates: all three kinds, whatever their patterns (a
+    // component template has none, and a pattern is matched against names not made yet).
+    if !same_arcs(index_templates, &b.index_templates) {
+        return Some("changes an index template".into());
+    }
+    if !same_arcs(component_templates, &b.component_templates) {
+        return Some("changes a component template".into());
+    }
+    if !same_arcs(templates, &b.templates) {
+        return Some("changes a legacy index template".into());
+    }
+    // A pipeline rewrites the documents of every index that names it, now or by a template.
+    if *pipelines != b.pipelines {
+        return Some("changes an ingest pipeline".into());
+    }
+    // A stored script is a restriction's `script` query, or a pipeline's processor.
+    if *scripts != b.scripts {
+        return Some("changes a stored script".into());
+    }
+    // A synonym set is part of the search analyzers that name it.
+    if !Arc::ptr_eq(synonyms, &b.synonyms) && **synonyms != *b.synonyms {
+        return Some("changes a synonym set".into());
+    }
+    // Cluster settings decide what a query may do (`search.allow_expensive_queries`), how new
+    // indices are made and what scripts run.
+    if *persistent != b.persistent || *transient != b.transient {
+        return Some("changes a cluster setting".into());
+    }
+    // Every x-pack family but the ones named as read by no query and no document's indexing.
+    let families: std::collections::BTreeSet<&String> = xpack.family_names().chain(b.xpack.family_names()).collect();
+    families
+        .into_iter()
+        .filter(|f| !inert_family(f))
+        .find(|f| match (xpack.family_shared(f), b.xpack.family_shared(f)) {
+            (Some(x), Some(y)) => !Arc::ptr_eq(&x, &y) && *x != *y,
+            (None, None) => false,
+            (x, y) => x.is_some_and(|f| !f.is_empty()) || y.is_some_and(|f| !f.is_empty()),
+        })
+        .map(|f| format!("changes [{f}]"))
+}
+
+fn same_arcs<T: PartialEq>(a: &BTreeMap<String, Arc<T>>, b: &BTreeMap<String, Arc<T>>) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|((ka, va), (kb, vb))| ka == kb && (Arc::ptr_eq(va, vb) || **va == **vb))
+}
+
+/// The index `made` as the state before the update alone makes it: from its templates (or,
+/// for a data stream's index, from the stream's template and the stream), with nothing a
+/// request said. `None` when the state before doesn't make it at all.
+fn made_alone(prev: &ClusterState, next: &ClusterState, made: &IndexMeta) -> Option<Arc<IndexMeta>> {
+    use crate::api::indices::{BackingOf, CreateRequest, create_backing_index, create_failure_index, create_index};
+    let now = crate::time::now_millis();
+    let name = &made.name;
+    let mut probe = prev.clone();
+    // Made again under a name the state before had: as a new index is.
+    probe.metadata.indices.remove(name);
+    match next.metadata.data_streams.values().find(|d| d.contains(name)) {
+        Some(ds) => {
+            let empty = Settings::default();
+            // The stream's own mappings and settings are fingerprinted by themselves.
+            let was = prev.metadata.data_streams.get(&ds.name);
+            let (settings, mappings) = was.map_or((&empty, None), |w| (&w.settings, w.mappings.as_ref()));
+            let template = crate::meta::templates::find_composable(&prev.metadata, &ds.name, ds.hidden).filter(|(_, t)| t.data_stream.is_some())?.1.clone();
+            match ds.failure_indices.contains(name) {
+                true => create_failure_index(&mut probe, name, &template, settings, now).ok()?,
+                false => drop(create_backing_index(&mut probe, name, BackingOf { data_stream: &ds.name, template: &template, settings, mappings, past: None }, now).ok()?),
+            }
+        }
+        None => drop(create_index(&mut probe, name, name, CreateRequest::default(), now).ok()?),
+    }
+    probe.metadata.indices.get(name).cloned()
+}
+
+/// Whether `now`'s mapping is `was`'s with fields added and nothing else a restriction could
+/// tell: what a document's dynamic mapping may do for a writer under a restriction.
+///
+/// - Everything that was mapped is mapped the same: each field (its parameters, multi-fields
+///   and `copy_to`), each field alias, each object's own parameters (`dynamic`, a
+///   pass-through priority, `enabled`), each runtime field, and everything of the mapping
+///   that isn't a field (dynamic templates, `dynamic`, `_source`, `_routing`). So a
+///   `constant_keyword` takes no value from such a document.
+/// - No new field copies into one that was mapped.
+/// - Every name that read a field reads the same field: a pass-through leaf's bare name
+///   doesn't go to a new leaf of a higher priority, no new runtime field takes a name an
+///   indexed field answered to, and no indexed field appears under a runtime field's name.
+///   Asked of the field tables the two mappings make, as a query resolves names.
+fn only_adds(cluster: &Cluster, st: &ClusterState, was: &IndexMeta, now: &IndexMeta) -> EsResult<bool> {
+    use crate::mapping::{Mapper, MapperRef, Mapping, ObjectMapper};
+    let (before, after) = (&was.mapping, &now.mapping);
+    let bare = |m: &Mapping| {
+        let mut m = m.clone();
+        m.root.children.clear();
+        m.runtime.clear();
+        m
+    };
+    if bare(before) != bare(after) {
+        return Ok(false);
+    }
+    fn kept(before: &ObjectMapper, after: &ObjectMapper) -> bool {
+        before.children.iter().all(|(k, was)| match (was, after.children.get(k)) {
+            (Mapper::Object(o), Some(Mapper::Object(o2))) => {
+                let own = |o: &ObjectMapper| {
+                    let mut o = o.clone();
+                    o.children.clear();
+                    o
+                };
+                own(o) == own(o2) && crate::stack::maybe_grow(|| kept(o, o2))
+            }
+            (Mapper::Field(f), Some(Mapper::Field(g))) => f == g,
+            (Mapper::Alias(a), Some(Mapper::Alias(b))) => a == b,
+            _ => false,
+        })
+    }
+    if !kept(&before.root, &after.root) || !before.runtime.iter().all(|(k, rf)| after.runtime.get(k) == Some(rf)) {
+        return Ok(false);
+    }
+    let copies_into_mapped = after.field_paths().into_iter().any(|(path, m)| match m {
+        MapperRef::Field(f) if before.lookup(&path).is_none() => f.copy_to.iter().any(|t| matches!(before.lookup(t), Some(MapperRef::Field(_)))),
+        _ => false,
+    });
+    if copies_into_mapped {
+        return Ok(false);
+    }
+    let table = |idx: &IndexMeta| -> EsResult<crate::engine::fields::FieldTable> {
+        let analysis = Arc::new(cluster.index_analysis(st, idx)?);
+        crate::engine::fields::FieldTable::build(idx.mapping.clone(), analysis, &idx.mapping_ctx(), &crate::engine::fields::Numbers::default(), &crate::engine::similarities(idx))
+    };
+    let (t0, t1) = (table(was)?, table(now)?);
+    let reads = |t: &crate::engine::fields::FieldTable, n: &str| t.get(n).map(|f| f.name.clone()).or_else(|| t.keyed(n).map(|f| f.name.clone()));
+    // Every name a field answered to.
+    if t0.fields.keys().chain(t0.aliases.keys()).any(|n| reads(&t0, n) != reads(&t1, n)) {
+        return Ok(false);
+    }
+    // A runtime field's name, old or new (a composite's sub-fields too): the same indexed
+    // field under it as before, or none.
+    let runtime_names = |m: &Mapping| -> Vec<String> {
+        m.runtime
+            .iter()
+            .flat_map(|(key, rf)| {
+                let subs = rf.params.get("fields").and_then(crate::json::Value::as_object).filter(|_| rf.ty == "composite");
+                std::iter::once(key.clone()).chain(subs.into_iter().flat_map(|s| s.keys()).map(move |sub| format!("{key}.{sub}"))).collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    Ok(runtime_names(after).iter().all(|n| reads(&t0, n) == reads(&t1, n) && (before.runtime_answers(n) || reads(&t0, n).is_none())))
+}
+
+/// Whether `caller` reads an index reached by one of `names` under a document restriction:
+/// by any of the reads one is asked for.
+fn restricted_on(caller: &ReadSecurity, names: &[String]) -> bool {
+    names.iter().any(|n| super::RESTRICTED_READS.iter().any(|a| caller.hides_documents(a, n)))
+}
+
+/// The check of [`crate::Cluster::update`], on the state it is about to commit: refused when
+/// it moves what restrictions on an index can read and a caller in the request's chain reads
+/// that index under one. What moved for every index at once (a template, a pipeline) is
+/// refused for a caller with a role query on any index.
+pub fn check(cluster: &Cluster, prev: &Arc<ClusterState>, next: &ClusterState) -> EsResult<()> {
+    let Some(chain) = CALLERS.try_with(Arc::clone).ok().filter(|c| !c.is_empty()) else { return Ok(()) };
+    // Each caller's read restrictions, worked out when the first thing that changed asks.
+    let known = std::cell::OnceCell::new();
+    let callers = || -> &Vec<ReadSecurity> { known.get_or_init(|| chain.iter().filter_map(|l| ReadSecurity::of_principal(cluster, prev.clone(), &l.principal, &l.action)).collect()) };
+    let document = DOCUMENT.try_with(|_| ()).is_ok();
+    let moves = Moves::between(
+        prev,
+        next,
+        &|names| callers().iter().any(|c| restricted_on(c, names)),
+        &|made| made_alone(prev, next, made),
+        // A failure to tell is a refusal.
+        &|was, now| document && only_adds(cluster, prev, was, now).unwrap_or(false),
+    );
+    if moves.is_empty() {
+        return Ok(());
+    }
+    let callers = callers();
+    // Under a restriction somewhere: by a role query, or bounded by the filtered aliases of
+    // an index there is.
+    let somewhere = |c: &ReadSecurity| {
+        c.restricts_documents_somewhere()
+            || prev.metadata.indices.values().any(|i| {
+                let names: Vec<String> = std::iter::once(i.name.clone()).chain(i.aliases.keys().cloned()).collect();
+                restricted_on(c, &names)
+            })
+    };
+    if let Some(what) = &moves.everywhere
+        && callers.iter().any(somewhere)
+    {
+        return Err(EsError::security(
+            403,
+            format!("this request {what}, and a caller it is made for reads documents under a document restriction (a role's query): {RULE}"),
+        ));
+    }
+    match moves.indices.iter().find(|(names, _)| callers.iter().any(|c| restricted_on(c, names))) {
+        Some((names, what)) => Err(EsError::security(
+            403,
+            format!("this request {what} on [{}], whose documents a caller it is made for reads under a document restriction (a role's query, a filtered alias): {RULE}", names.first().map(String::as_str).unwrap_or_default()),
+        )),
+        None => Ok(()),
+    }
+}
+
+const RULE: &str = "what a restriction can read (a mapping, a setting its queries or its documents' indexing read, an alias, a template, a pipeline) is changed only by a caller that reads every document of the index";
+
+/// A fingerprint of everything restrictions on `index` can read in `st` (a digest, hex): the
+/// same parts [`Moves::between`] compares. For tests, and for whoever wants to see whether
+/// what an index's restrictions rest on changed.
+pub fn fingerprint(st: &ClusterState, index: &str) -> String {
+    use roll_crypto::sha2::Digest as _;
+    let md = &st.metadata;
+    let mut text = String::new();
+    if let Some(i) = md.indices.get(index) {
+        text.push_str(&format!("{:?}|{:?}|{:?}|{}", i.mapping, read_settings(&i.settings), i.aliases.iter().map(|(n, a)| (n, alias_read(a))).collect::<Vec<_>>(), i.system));
+    }
+    if let Some(ds) = md.data_streams.values().find(|d| d.contains(index)) {
+        text.push_str(&format!("|{}|{:?}|{:?}|{:?}", ds.name, ds.mappings, read_settings(&ds.settings), ds.lifecycle));
+        text.push_str(&format!("|{:?}", md.data_stream_aliases.iter().filter(|(_, a)| a.data_streams.contains(&ds.name)).map(|(n, a)| (n, stream_alias_read(a))).collect::<Vec<_>>()));
+    }
+    text.push_str(&format!("|{:?}", md.xpack.get(ISM_MANAGED, index).and_then(|r| r.get("policy_id"))));
+    text.push_str(&format!("|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}", md.index_templates, md.component_templates, md.templates, md.pipelines, md.scripts, md.synonyms, md.persistent, md.transient));
+    for f in md.xpack.family_names().filter(|f| !inert_family(f)) {
+        text.push_str(&format!("|{f}={:?}", md.xpack.family(f).filter(|f| !f.is_empty())));
+    }
+    roll_crypto::sha2::Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An x-pack family is in the fingerprint unless it is named inert, one nobody listed too.
+    #[test]
+    fn a_family_is_read_unless_listed() {
+        for read in ["enrich.policy", "enrich.built_from", "ml.trained_model", "ml.model_alias", "os_ml.model", "os_ml.connector", "os_ml.model_group", "inference", "inference_secret", "query_rules", "ingest.geoip_database", "ism.policy", "streams", "a.family_added_next_year"] {
+            assert!(!inert_family(read), "{read}");
+        }
+        for inert in ["security.api_key", "security.role", "watcher.watch", "transform", "connector", "connector.sync_job", "ml.job", "ilm.policy", "ilm.step", "ism.managed", "os_ml.task", "esql.view"] {
+            assert!(inert_family(inert), "{inert}");
+        }
+    }
+
+    /// The inert settings are operational ones: nothing a query or a document's indexing reads
+    /// is among them, and a setting nobody listed is read.
+    #[test]
+    fn a_setting_is_read_unless_listed() {
+        for read in [
+            "index.query.default_field",
+            "index.query_string.lenient",
+            "index.analysis.analyzer.default_search.type",
+            "index.default_pipeline",
+            "index.final_pipeline",
+            "index.mode",
+            "index.sort.field",
+            "index.mapping.total_fields.limit",
+            "index.mapping.ignore_malformed",
+            "index.max_terms_count",
+            "index.max_regex_length",
+            "index.routing_path",
+            "index.similarity.default.type",
+            "index.search.default_pipeline",
+            "index.lifecycle.name",
+            "index.a_setting_added_next_year",
+        ] {
+            assert!(reads_setting(read), "{read}");
+        }
+        for inert in ["index.number_of_replicas", "index.refresh_interval", "index.blocks.write", "index.routing.allocation.include._tier_preference", "index.creation_date", "index.uuid", "index.version.created"] {
+            assert!(!reads_setting(inert), "{inert}");
+        }
+    }
+}

@@ -48,7 +48,9 @@ pub async fn as_principal<F: Future>(principal: Option<crate::xpack::security::P
     // `_start`): there is no caller inside.
     let f = JOB.scope((), f);
     match principal {
-        Some(p) => ACTING.scope(p, f).await,
+        // What the job changes of an index's metadata is changed for its owner
+        // (`security::invariant`), by its own requests or straight on the cluster state.
+        Some(p) => ACTING.scope(p.clone(), crate::xpack::security::invariant::as_owner(&p, f)).await,
         None => f.await,
     }
 }
