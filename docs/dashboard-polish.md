@@ -2377,7 +2377,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   bounded (1,000 rows, 50 columns, 500 characters a cell; said when cut), so only what shows leaves
   it (`lib/csv.ts`).
 
-## The twenty-sixth review's fixes (#R26)
+## The twenty-sixth review's fixes (#2774)
 
 - SECURITY: MCP's lockdown withheld a fork's search match (`text`) but not the lines around it
   that `context` added (`before`, `after`): six lines of a fork's own words a match reached a
