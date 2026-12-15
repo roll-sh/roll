@@ -2434,6 +2434,15 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - 28 files took only the loading lines (`Connecting`) from `components/ui`, which loads all of it
   (icons, the dot field, the clipboard): they take them from `components/loading`, and a
   convention keeps it. Repo page: 575 of 590 KiB.
+
+## Lockdown's sweep (#SWEEP)
+
+- Three reviews in a row found a new field carrying a fork's words past MCP's lockdown (search
+  context, a tree's `fold`, a submodule's address). A test now plants one word in every name,
+  content and message a fork chooses and calls every read tool at its revision under lockdown
+  (files, trees, history, its changeset, a compare, search with context, blame): the word in any
+  answer fails it, whatever the field is called. Checked against a mutant: without `before` and
+  `after` withheld, it fails at search.
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
