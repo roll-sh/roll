@@ -71,7 +71,8 @@ the same rules and for the same hour:
   names its repo as cluster routing finds it; a private or internal repo's, or one that can't be
   shown public (a search across repos, a chat's or an exchange's transcript), marks, and a public
   repo's doesn't. A bot session's transcript is its session's repo's. So a bot that reads a
-  stranger's issue and the public repo's files still answers on it.
+  stranger's issue and the public repo's files still answers on it. roll's own `/v1/mcp` marks
+  roll code's reads by this same rule (`mcp_flow::Reads`; docs/mcp.md, "Flow guard").
 
 There are no approvals to wait on here, so what `/v1/mcp` would ask a person about is refused
 (`403 flow_guard`, the same `flow` text, saying to connect through `/v1/mcp` with a scoped token,
