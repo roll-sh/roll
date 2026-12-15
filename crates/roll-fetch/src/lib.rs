@@ -16,6 +16,12 @@
 //!
 //! The format is versioned by its first entry (`roll-bundle-1`): a fetcher of another version
 //! refuses the bundle instead of guessing.
+//!
+//! A kept build (docs/previews.md, "Build once, start fast") travels the same way: the files a
+//! preview's `build` left in its working directory, packed by [`pack_files`] in the build's own
+//! task and unpacked by [`unpack_files`] in every start of that revision. It's as hostile as a
+//! pushed tree (customer code wrote it), so the same rules read it. It carries no env (a start's
+//! comes in its own bundle), and each file's time, which a tree's has none of.
 
 use anyhow::{Context, bail, ensure};
 use std::collections::BTreeMap;
@@ -76,20 +82,36 @@ fn append(b: &mut tar::Builder<impl Write>, path: &str, kind: tar::EntryType, mo
 /// Pack `env` and the tree at `tree` (if any) into `out`. The tree is walked with
 /// `symlink_metadata` and never followed: a symlink goes in as a symlink, whatever it points at.
 pub fn pack(out: impl Write, env: &BTreeMap<String, String>, tree: Option<&Path>, limits: Limits) -> anyhow::Result<()> {
+    pack_as(out, &env_file(env)?, tree, limits, false).map(drop)
+}
+
+/// Pack the files a build left at `tree`, and nothing else: no env (the entry is empty), each
+/// file's time kept (a tool that compares them at the next start finds them as the build left
+/// them). The bytes of the files packed.
+pub fn pack_files(out: impl Write, tree: &Path, limits: Limits) -> anyhow::Result<u64> {
+    pack_as(out, "", Some(tree), limits, true)
+}
+
+fn pack_as(out: impl Write, env: &str, tree: Option<&Path>, limits: Limits, times: bool) -> anyhow::Result<u64> {
     let gz = flate2::write::GzEncoder::new(out, flate2::Compression::fast());
     let mut b = tar::Builder::new(gz);
     b.follow_symlinks(false);
     append(&mut b, VERSION, tar::EntryType::Regular, 0o644, b"")?;
-    append(&mut b, ENV, tar::EntryType::Regular, 0o600, env_file(env)?.as_bytes())?;
+    append(&mut b, ENV, tar::EntryType::Regular, 0o600, env.as_bytes())?;
+    let mut budget = Budget::new(limits);
     if let Some(root) = tree {
-        let mut budget = Budget::new(limits);
-        pack_dir(&mut b, root, Path::new(""), &mut budget)?;
+        pack_dir(&mut b, root, Path::new(""), &mut budget, times)?;
     }
     b.into_inner()?.finish()?.flush()?;
-    Ok(())
+    Ok(budget.bytes)
 }
 
-fn pack_dir(b: &mut tar::Builder<impl Write>, root: &Path, rel: &Path, budget: &mut Budget) -> anyhow::Result<()> {
+/// A file's time as a bundle carries it: seconds since 1970, 0 for none (or one before then).
+fn mtime(meta: &fs::Metadata) -> u64 {
+    meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
+}
+
+fn pack_dir(b: &mut tar::Builder<impl Write>, root: &Path, rel: &Path, budget: &mut Budget, times: bool) -> anyhow::Result<()> {
     let mut names: Vec<_> = fs::read_dir(root.join(rel))?.map(|e| e.map(|e| e.file_name())).collect::<Result<_, _>>()?;
     names.sort();
     for name in names {
@@ -109,7 +131,7 @@ fn pack_dir(b: &mut tar::Builder<impl Write>, root: &Path, rel: &Path, budget: &
             b.append_link(&mut h, &tar_path, &target)?;
         } else if meta.is_dir() {
             append(b, &tar_path, tar::EntryType::Directory, 0o755, b"")?;
-            pack_dir(b, root, &rel, budget)?;
+            pack_dir(b, root, &rel, budget, times)?;
         } else if meta.is_file() {
             budget.bytes(meta.len())?;
             let mode = if executable(&meta) { 0o755 } else { 0o644 };
@@ -117,9 +139,9 @@ fn pack_dir(b: &mut tar::Builder<impl Write>, root: &Path, rel: &Path, budget: &
             h.set_entry_type(tar::EntryType::Regular);
             h.set_mode(mode);
             h.set_size(meta.len());
-            h.set_mtime(0);
+            h.set_mtime(if times { mtime(&meta) } else { 0 });
             // Read through what was opened: a file that grows meanwhile can't overrun its header.
-            let f = fs::File::open(&path)?;
+            let f = fs::File::open(&path).with_context(|| format!("reading {}", rel.display()))?;
             b.append_data(&mut h, &tar_path, f.take(meta.len()))?;
         }
         // Anything else (a socket, a device) isn't part of a tree.
@@ -147,7 +169,7 @@ impl Budget {
     fn bytes(&mut self, n: u64) -> anyhow::Result<()> {
         ensure!(n <= self.limits.max_file_bytes, "a file is larger than {} MiB", self.limits.max_file_bytes >> 20);
         self.bytes += n;
-        ensure!(self.bytes <= self.limits.max_bytes, "the tree is larger than {} MiB", self.limits.max_bytes >> 20);
+        ensure!(self.bytes <= self.limits.max_bytes, "the files are larger than {} MiB", self.limits.max_bytes >> 20);
         Ok(())
     }
 }
@@ -163,6 +185,17 @@ pub struct Unpacked {
 /// `env_out`. Fails on the first entry that breaks a rule, leaving what it wrote so far (the
 /// task fails, and its storage goes with it).
 pub fn unpack(input: impl Read, tree: &Path, env_out: &Path, limits: Limits) -> anyhow::Result<Unpacked> {
+    unpack_as(input, tree, Some(env_out), limits)
+}
+
+/// Unpack a kept build's files ([`pack_files`]) into `tree` (which must exist and be empty), by
+/// the same rules. A bundle that carries an env isn't one: refused, so nothing a build's bundle
+/// holds ever becomes a start's environment.
+pub fn unpack_files(input: impl Read, tree: &Path, limits: Limits) -> anyhow::Result<Unpacked> {
+    unpack_as(input, tree, None, limits)
+}
+
+fn unpack_as(input: impl Read, tree: &Path, env_out: Option<&Path>, limits: Limits) -> anyhow::Result<Unpacked> {
     ensure!(fs::read_dir(tree).with_context(|| format!("opening {}", tree.display()))?.next().is_none(), "{} isn't empty", tree.display());
     let mut a = tar::Archive::new(flate2::read::GzDecoder::new(input));
     let mut budget = Budget::new(limits);
@@ -205,7 +238,10 @@ pub fn unpack(input: impl Read, tree: &Path, env_out: &Path, limits: Limits) -> 
             let mut text = Vec::new();
             (&mut entry).take(MAX_ENV_BYTES + 1).read_to_end(&mut text)?;
             ensure!(text.len() as u64 <= MAX_ENV_BYTES, "the env is larger than 1 MiB");
-            write_new(env_out, &mut text.as_slice(), 0o644, u64::MAX)?;
+            match env_out {
+                Some(to) => drop(write_new(to, &mut text.as_slice(), 0o644, u64::MAX, None)?),
+                None => ensure!(text.is_empty(), "a build's files came with an env"),
+            }
             continue;
         }
         let rel = name.strip_prefix(TREE).with_context(|| format!("{name:?} is outside the tree"))?;
@@ -218,7 +254,9 @@ pub fn unpack(input: impl Read, tree: &Path, env_out: &Path, limits: Limits) -> 
             tar::EntryType::Regular | tar::EntryType::Continuous => {
                 let mode = if entry.header().mode()? & 0o111 != 0 { 0o755 } else { 0o644 };
                 let room = limits.max_file_bytes.min(limits.max_bytes - budget.bytes);
-                let n = write_new(&dest, &mut entry, mode, room).with_context(|| rel.display().to_string())?;
+                // A time the bundle carries (a kept build's) is the file's again.
+                let at = Some(entry.header().mtime()?).filter(|s| *s > 0).and_then(|s| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(s)));
+                let n = write_new(&dest, &mut entry, mode, room, at).with_context(|| rel.display().to_string())?;
                 budget.bytes(n)?;
                 out.files += 1;
                 out.bytes += n;
@@ -271,8 +309,8 @@ fn parents(root: &Path, rel: &Path) -> anyhow::Result<()> {
 }
 
 /// Write a new file (`O_EXCL`, so neither an existing file nor a symlink is ever opened), at most
-/// `room` bytes.
-fn write_new(path: &Path, r: &mut impl Read, mode: u32, room: u64) -> anyhow::Result<u64> {
+/// `room` bytes, last changed `at` when the bundle says.
+fn write_new(path: &Path, r: &mut impl Read, mode: u32, room: u64, at: Option<std::time::SystemTime>) -> anyhow::Result<u64> {
     let mut o = OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
@@ -284,7 +322,113 @@ fn write_new(path: &Path, r: &mut impl Read, mode: u32, room: u64) -> anyhow::Re
     f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))?;
     #[cfg(not(unix))]
     let _ = mode;
+    if let Some(at) = at {
+        f.set_modified(at)?;
+    }
     Ok(n)
+}
+
+/// The most one PUT to S3 takes (5 GiB): what a build's bundle is at most, packed.
+pub const MAX_PUT: u64 = 5 << 30;
+
+/// What a build's files may hold: `max` bytes in all, in files of any size up to that.
+pub fn files_limits(max: u64) -> Limits {
+    Limits { max_bytes: max, max_file_bytes: max, ..Limits::default() }
+}
+
+/// How rolld asks a build's task for the build's files (docs/cloud/README.md, "Isolated work"):
+/// one line each way on the port nodes reach a task on, once the build's process has ended.
+/// rolld sends where to put them (a presigned URL made then, so it never has to outlive a
+/// build, and is never in a `RunTask` request); the task's `guard` packs the working directory,
+/// uploads it in one PUT, and answers.
+pub mod handoff {
+    use super::{Limits, MAX_PUT, pack_files};
+    use anyhow::{Context, bail};
+    use std::path::Path;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+    /// The longest line either side reads (a presigned URL is under 2 KiB).
+    pub const MAX_LINE: u64 = 16 << 10;
+
+    /// rolld's line: upload the files to `url`.
+    pub fn ask(url: &str) -> String {
+        format!("put {url}\n")
+    }
+
+    /// The URL rolld's line names.
+    pub fn asked(line: &str) -> Option<&str> {
+        line.strip_suffix('\n')?.trim_end_matches('\r').strip_prefix("put ").filter(|u| !u.is_empty() && !u.contains(char::is_whitespace))
+    }
+
+    /// The task's answer: the bytes of the files it kept, or why it kept none (one line).
+    pub fn answer(r: &Result<u64, String>) -> String {
+        match r {
+            Ok(bytes) => format!("ok {bytes}\n"),
+            Err(why) => format!("no {}\n", why.replace(['\r', '\n'], " ")),
+        }
+    }
+
+    /// What the task answered.
+    pub fn answered(line: &str) -> Result<u64, String> {
+        let odd = || format!("the build's task answered {:?}", line.chars().take(200).collect::<String>());
+        match line.strip_suffix('\n').map(|l| l.trim_end_matches('\r')).and_then(|l| l.split_once(' ')) {
+            Some(("ok", n)) => n.parse().map_err(|_| odd()),
+            Some(("no", why)) => Err(why.to_string()),
+            _ => Err(odd()),
+        }
+    }
+
+    /// The task's side: wait on `l` until `by` for rolld's line, pack `tree` into `stage` (at most
+    /// `limits`), PUT it where the line says, and answer. The first connection that asks is the
+    /// one answered; one that sends anything else is dropped. The bytes of the files kept.
+    pub async fn serve(l: &tokio::net::TcpListener, tree: &Path, stage: &Path, limits: Limits, by: tokio::time::Instant) -> anyhow::Result<u64> {
+        let (mut conn, url) = loop {
+            let (conn, _) = match tokio::time::timeout_at(by, l.accept()).await {
+                Ok(c) => c?,
+                Err(_) => bail!("the build's deadline passed before its files were asked for"),
+            };
+            let mut conn = tokio::io::BufReader::new(conn);
+            let mut line = String::new();
+            let read = tokio::time::timeout(Duration::from_secs(30), (&mut conn).take(MAX_LINE).read_line(&mut line)).await;
+            if let (Ok(Ok(_)), Some(url)) = (read, asked(&line)) {
+                break (conn.into_inner(), url.to_string());
+            }
+        };
+        let kept = keep(tree, stage, &url, limits).await.map_err(|e| format!("{e:#}"));
+        let _ = std::fs::remove_file(stage);
+        conn.write_all(answer(&kept).as_bytes()).await?;
+        conn.shutdown().await?;
+        kept.map_err(|why| anyhow::anyhow!("keeping the build's files: {why}"))
+    }
+
+    /// Pack `tree` into `stage` and PUT it to `url`: the bytes of the files packed.
+    async fn keep(tree: &Path, stage: &Path, url: &str, limits: Limits) -> anyhow::Result<u64> {
+        let (t, s) = (tree.to_path_buf(), stage.to_path_buf());
+        let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
+            let out = std::io::BufWriter::new(std::fs::File::create(&s).with_context(|| format!("making {}", s.display()))?);
+            pack_files(out, &t, limits)
+        })
+        .await??;
+        let size = tokio::fs::metadata(stage).await?.len();
+        if size > MAX_PUT {
+            bail!("packed, the files are larger than {} GiB", MAX_PUT >> 30);
+        }
+        let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(900)).redirect(reqwest::redirect::Policy::none()).build()?;
+        let mut last = None;
+        for attempt in 0..5u32 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
+            }
+            let body = reqwest::Body::from(tokio::fs::File::open(stage).await?);
+            match client.put(url).header(reqwest::header::CONTENT_LENGTH, size).body(body).send().await.and_then(reqwest::Response::error_for_status) {
+                Ok(_) => return Ok(bytes),
+                // The URL holds a signature: never in what's printed or answered.
+                Err(e) => last = Some(e.without_url()),
+            }
+        }
+        Err(anyhow::Error::from(last.expect("tried")).context("uploading them"))
+    }
 }
 
 /// Whether anyone may run the file.
@@ -340,5 +484,30 @@ mod tests {
         let out = std::process::Command::new("sh").arg("-c").arg(format!(". {}; printf %s \"$A\"", dst.path().join("env").display())).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "it's \"quoted\" $HOME");
         assert!(env_file(&[("1X".to_string(), String::new())].into()).is_err());
+    }
+
+    #[test]
+    fn a_builds_files_keep_their_times_and_carry_no_env() {
+        let src = tempfile::tempdir().unwrap();
+        fs::create_dir(src.path().join("dist")).unwrap();
+        fs::write(src.path().join("dist/app.js"), "built").unwrap();
+        let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::File::options().write(true).open(src.path().join("dist/app.js")).unwrap().set_modified(then).unwrap();
+        let mut buf = Vec::new();
+        assert_eq!(pack_files(&mut buf, src.path(), Limits::default()).unwrap(), 5);
+        let dst = tempfile::tempdir().unwrap();
+        assert_eq!(unpack_files(buf.as_slice(), dst.path(), Limits::default()).unwrap(), Unpacked { files: 1, bytes: 5 });
+        assert_eq!(fs::metadata(dst.path().join("dist/app.js")).unwrap().modified().unwrap(), then);
+        // A bundle with an env is a run's, never a build's files; a build's over its size is refused.
+        let mut run = Vec::new();
+        pack(&mut run, &env(), Some(src.path()), Limits::default()).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        assert!(unpack_files(run.as_slice(), other.path(), Limits::default()).unwrap_err().to_string().contains("came with an env"));
+        let small = Limits { max_bytes: 4, ..Limits::default() };
+        assert!(pack_files(Vec::new(), src.path(), small).unwrap_err().to_string().contains("larger than"));
+        assert_eq!(handoff::asked(&handoff::ask("https://s3/x?sig=1")), Some("https://s3/x?sig=1"));
+        assert_eq!(handoff::asked("put https://s3/x"), None, "a line cut short asks for nothing");
+        assert_eq!(handoff::answered(&handoff::answer(&Err("too\nbig".into()))), Err("too big".into()));
+        assert_eq!(handoff::answered(&handoff::answer(&Ok(5))), Ok(5));
     }
 }

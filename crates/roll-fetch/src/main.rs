@@ -1,10 +1,18 @@
 //! `roll-fetch`: runs beside customer code in an isolated task (docs/cloud/README.md, "Isolated
 //! work"), from roll's own small image, with no AWS credentials of its own.
 //!
-//! - `fetch --url <get> --tree <dir> --env <file> [--chown <uid>]`: download the run's bundle
-//!   through its presigned URL and unpack it (`roll_fetch::unpack`) into `tree` (made if missing,
-//!   and empty), the env to `env` (given to `uid` with its directory, when asked). The customer's
-//!   container starts only once this exits 0; rolld deletes the object.
+//! - `fetch --url <get> --tree <dir> --env <file> [--chown <uid>] [--files <get> --files-max-bytes
+//!   <n>]`: download the run's bundle through its presigned URL and unpack it
+//!   (`roll_fetch::unpack`) into `tree` (made if missing, and empty), the env to `env` (given to
+//!   `uid` with its directory, when asked). With `--files`, the tree is a kept build's instead
+//!   (`roll_fetch::unpack_files`, at most `n` bytes unpacked): the run's bundle then carries the
+//!   env alone. The customer's container starts only once this exits 0; rolld deletes the run's
+//!   object.
+//! - `pack --listen <port> --tree <dir> --stage <file> --max-bytes <n> --deadline <seconds>`: a
+//!   build's guard. It waits on the port nodes reach a task on for rolld to say where the build's
+//!   files go (`roll_fetch::handoff`: a presigned URL, sent once the build's process has ended),
+//!   packs `tree` (`roll_fetch::pack_files`, at most `n` bytes) into `stage`, uploads it there in
+//!   one PUT and answers. It exits then, or at the deadline, ending the task either way.
 //! - `deadline <seconds>`: exit after that long. It's an essential container of a check's task,
 //!   so a check whose node went away still ends.
 //! - `proxy --listen <port> --to <port> --idle <seconds>`: the fixed port fleet nodes reach a
@@ -39,7 +47,8 @@ async fn main() {
         Some("fetch") => fetch(&args[1..]).await,
         Some("deadline") => deadline(&args[1..]).await,
         Some("proxy") => proxy(&args[1..]).await,
-        _ => Err(anyhow::anyhow!("usage: roll-fetch fetch|deadline|proxy …")),
+        Some("pack") => pack(&args[1..]).await,
+        _ => Err(anyhow::anyhow!("usage: roll-fetch fetch|deadline|proxy|pack …")),
     };
     if let Err(e) = r {
         eprintln!("roll-fetch: {e:#}");
@@ -57,25 +66,18 @@ async fn fetch(args: &[String]) -> anyhow::Result<()> {
         .build()?;
     std::fs::create_dir_all(&tree).with_context(|| format!("making {}", tree.display()))?;
     let staging = env.with_extension("bundle");
-    let mut last = None;
-    for attempt in 0..5u32 {
-        if attempt > 0 {
-            tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
-        }
-        match download(&client, url, &staging).await {
-            Ok(()) => {
-                last = None;
-                break;
-            }
-            Err(e) => last = Some(e),
-        }
-    }
-    if let Some(e) = last {
-        return Err(e.context("downloading the bundle"));
-    }
+    download(&client, url, &staging, roll_fetch::Limits::default().max_bytes).await.context("downloading the bundle")?;
     let file = std::fs::File::open(&staging)?;
-    let n = roll_fetch::unpack(std::io::BufReader::new(file), &tree, &env, roll_fetch::Limits::default())?;
+    let mut n = roll_fetch::unpack(std::io::BufReader::new(file), &tree, &env, roll_fetch::Limits::default())?;
     std::fs::remove_file(&staging)?;
+    // A kept build's files: the tree, in place of one the run's bundle would carry.
+    if let Some(files) = f.get("files") {
+        let limits = roll_fetch::files_limits(need(&f, "files-max-bytes")?.parse().context("--files-max-bytes is a number of bytes")?);
+        download(&client, files, &staging, roll_fetch::MAX_PUT).await.context("downloading the build's files")?;
+        let file = std::fs::File::open(&staging)?;
+        n = roll_fetch::unpack_files(std::io::BufReader::new(file), &tree, limits).context("the build's files")?;
+        std::fs::remove_file(&staging)?;
+    }
     if let Some(uid) = f.get("chown") {
         let uid: u32 = uid.parse().context("--chown is a uid")?;
         if let Some(dir) = env.parent() {
@@ -87,11 +89,25 @@ async fn fetch(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn download(client: &reqwest::Client, url: &str, to: &std::path::Path) -> anyhow::Result<()> {
+/// Download `url` into `to`, at most `max` bytes, trying five times.
+async fn download(client: &reqwest::Client, url: &str, to: &std::path::Path, max: u64) -> anyhow::Result<()> {
+    let mut last = None;
+    for attempt in 0..5u32 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
+        }
+        match download_once(client, url, to, max).await {
+            Ok(()) => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.expect("tried"))
+}
+
+async fn download_once(client: &reqwest::Client, url: &str, to: &std::path::Path, max: u64) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt;
     let mut r = client.get(url).send().await?.error_for_status()?;
     let mut f = tokio::fs::File::create(to).await?;
-    let max = roll_fetch::Limits::default().max_bytes;
     let mut n = 0u64;
     while let Some(chunk) = r.chunk().await? {
         n += chunk.len() as u64;
@@ -101,6 +117,19 @@ async fn download(client: &reqwest::Client, url: &str, to: &std::path::Path) -> 
         f.write_all(&chunk).await?;
     }
     f.flush().await?;
+    Ok(())
+}
+
+/// A build's guard: wait for rolld to say where the build's files go, pack them and upload them.
+async fn pack(args: &[String]) -> anyhow::Result<()> {
+    let f = flags(args)?;
+    let listen: u16 = need(&f, "listen")?.parse()?;
+    let (tree, stage) = (PathBuf::from(need(&f, "tree")?), PathBuf::from(need(&f, "stage")?));
+    let limits = roll_fetch::files_limits(need(&f, "max-bytes")?.parse().context("--max-bytes is a number of bytes")?);
+    let by = tokio::time::Instant::now() + Duration::from_secs(need(&f, "deadline")?.parse()?);
+    let l = tokio::net::TcpListener::bind(("0.0.0.0", listen)).await?;
+    let bytes = roll_fetch::handoff::serve(&l, &tree, &stage, limits, by).await?;
+    eprintln!("roll-fetch: kept the build's files, {bytes} bytes");
     Ok(())
 }
 
