@@ -53,7 +53,8 @@ function Commits() {
     if (days.at(-1)?.[0] === day) days.at(-1)![1].push(c);
     else days.push([day, [c]]);
   }
-  const more = (c: string) => commitsUrl(repo, rev, { path, ...filter, cursor: c, at: page.cursor_path });
+  // The name the next page goes on with: a rename's older one, or (none new) this page's own.
+  const more = (c: string) => commitsUrl(repo, rev, { path, ...filter, cursor: c, at: page.cursor_path ?? (from !== path ? from : undefined) });
 
   return (
     <div className="space-y-6">
@@ -67,7 +68,7 @@ function Commits() {
               {path}
             </Link>
             <Link href={commitsUrl(repo, rev, filter)} className="text-subtle hover:text-fg" aria-label="Show all history">
-              <X className="size-3.5" />
+              <X className="size-3.5" strokeWidth={1.5} />
             </Link>
           </p>
         ) : (
@@ -84,7 +85,7 @@ function Commits() {
         days.map(([day, items]) => (
           <section key={day}>
             <h2 className="mb-2 flex items-center gap-2 text-[12px] text-subtle">
-              <GitCommitHorizontal className="size-3.5" /> {day}
+              <GitCommitHorizontal className="size-3.5" strokeWidth={1.5} /> {day}
             </h2>
             <ul className="overflow-hidden rounded-xl border border-line bg-panel">
               {items.map((c) => (

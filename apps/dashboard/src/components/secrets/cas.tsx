@@ -5,6 +5,7 @@ import type { AcmeBinding, Ca, CaRevokeReason, EstBinding, NewAcmeKey, NewEstKey
 import { useSecrets } from "./secrets-page";
 import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, Section, sized, textareaField, useLoad } from "./ui";
 import { copySecret, copyText } from "@/lib/clipboard";
+import { Switch } from "../ui";
 
 const DOMAIN = /^(?!-)[a-z0-9-]{1,63}(\.(?!-)[a-z0-9-]{1,63})*$/;
 
@@ -615,6 +616,7 @@ function Est({ ca }: { ca: Ca }) {
       () => (setConfirm(null), settings.reload()),
       (e) => (setConfirm(null), setError(errorText(e))),
     );
+  const sameKey = (b: EstBinding, on: boolean) => api.editEstBinding(ca.id, b.id, { renew_same_key: on }).then(settings.reload, (e) => setError(errorText(e)));
   const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
   return (
     <div className="rise basis-full space-y-2 pt-1">
@@ -673,6 +675,10 @@ function Est({ ca }: { ca: Ca }) {
                     <span className="ml-auto text-danger">revoked {day(b.revoked_at)}</span>
                   ) : (
                     <>
+                      <span className="flex items-center gap-1.5 text-subtle" title={b.renew_same_key ? "A reenroll's CSR must carry the key of the certificate it renews: its signature proves the device holds it" : "A reenroll may move onto a new key: the password is the only proof it comes from the device"}>
+                        <Switch checked={b.renew_same_key} onChange={(on) => void sameKey(b, on)} aria-label={`${b.id} renews onto the same key only`} />
+                        same key on renewal
+                      </span>
                       <span className="ml-auto text-subtle">{b.expires_at ? `until ${day(b.expires_at)}` : `made ${ago(b.created_at)}`}</span>
                       {confirm === b.id ? (
                         <span className="flex gap-1">
@@ -707,6 +713,7 @@ function NewBinding({ ca, est, onMade, onCancel }: { ca: Ca; est?: boolean; onMa
   const [names, setNames] = useState("");
   const [days, setDays] = useState("");
   const [uses, setUses] = useState("");
+  const [sameKey, setSameKey] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const list = names.split(",").map((n) => n.trim().toLowerCase()).filter(Boolean);
@@ -716,7 +723,7 @@ function NewBinding({ ca, est, onMade, onCancel }: { ca: Ca; est?: boolean; onMa
     setError(null);
     try {
       const b = { label: label.trim() || undefined, names: list.length ? list : undefined, days: days ? Number(days) : undefined };
-      onMade(await (est ? api.addEstBinding(ca.id, { ...b, max_uses: uses ? Number(uses) : undefined }) : api.addAcmeBinding(ca.id, b)));
+      onMade(await (est ? api.addEstBinding(ca.id, { ...b, max_uses: uses ? Number(uses) : undefined, renew_same_key: sameKey }) : api.addAcmeBinding(ca.id, b)));
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -749,6 +756,12 @@ function NewBinding({ ca, est, onMade, onCancel }: { ca: Ca; est?: boolean; onMa
           <span className="mb-1 block text-[11px] font-medium text-subtle">Enrolments</span>
           <input value={uses} onChange={(e) => setUses(e.target.value.replace(/\D/g, ""))} placeholder="no cap" inputMode="numeric" className={`${field} font-mono text-[12px]`} />
         </label>
+      )}
+      {est && (
+        <span className="flex h-8 items-center gap-1.5 text-[11.5px] text-subtle" title="A reenroll's CSR must carry the key of the certificate it renews: its signature proves the device holds it">
+          <Switch checked={sameKey} onChange={setSameKey} aria-label="Renew onto the same key only" />
+          same key on renewal
+        </span>
       )}
       <button type="submit" className={primary} disabled={!ok || busy}>
         {busy ? "Making it…" : "Make binding"}

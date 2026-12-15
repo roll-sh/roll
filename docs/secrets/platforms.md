@@ -582,9 +582,21 @@ its private key. The examples use a CA named `devices` for `dev.internal`, whose
    ```
 
 3. Before the certificate ends (30 days, or the CA's `max_days` if shorter), the device renews it
-   with `simplereenroll`, the same names and the same binding. A renewal takes no use, and revokes
-   the certificate it renews: install the new one as soon as it arrives
+   with `simplereenroll`, the same names, the same binding and the same key: the CSR's signature
+   proves the device holds the key, which the password alone doesn't. A renewal takes no use, and
+   revokes the certificate it renews: install the new one as soon as it arrives
    ([EST](../secrets.md#est)).
+
+   ```sh
+   openssl req -new -key p1.key -subj /CN=p1.printers.dev.internal \
+     -addext subjectAltName=DNS:p1.printers.dev.internal -outform DER | openssl base64 > p1.csr.b64
+   curl -s --user "est_example:$EST_PASSWORD" -H 'Content-Type: application/pkcs10' \
+     --data-binary @p1.csr.b64 "$base/simplereenroll" | openssl base64 -d \
+     | openssl pkcs7 -inform DER -print_certs -out p1.pem
+   ```
+
+   For devices that make a new key on every renewal, make the binding with `--allow-new-key`; the
+   password is then the only proof that a renewal comes from the device.
 
 4. When the batch is enrolled, or a password leaks, revoke the binding:
    `roll secrets cas est rm devices est_example`. Certificates it issued stay valid until they end;

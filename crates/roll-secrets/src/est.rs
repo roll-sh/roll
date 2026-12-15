@@ -21,14 +21,18 @@
 //!   binding's names; the CA's usages and lifetime. Each takes one of the binding's uses.
 //! - Reenrolling takes the binding too, and renews a certificate that binding issued over EST,
 //!   still valid, unrevoked and not renewed before, with exactly the same names (so the same
-//!   subject, which roll writes from the names): no use is taken. Without TLS client
-//!   authentication it can't prove the device holds the old certificate's key; the binding's
-//!   password is the proof. So a renewal ends what it renews, in the write that issues the new
-//!   one: the old certificate is marked renewed (a second reenroll of it is refused) and revoked,
-//!   `superseded`, as EJBCA does. A lineage has one live certificate, a leaked password renews it
-//!   at most once, and the device whose certificate was taken over notices. A binding takes at
-//!   most [`RENEWS_PER_HOUR`] reenrolls an hour (429 after), so a loop can't grow the CA's CRL
-//!   without bound.
+//!   subject, which roll writes from the names): no use is taken. TLS client authentication, RFC
+//!   7030's proof of the old key, never reaches rolld, and no standard EST client proves the old
+//!   key any other way. So a binding renews onto the same key only (`renew_same_key`, the default
+//!   for new bindings): the CSR must carry the key of the certificate it renews (kept as a hash in
+//!   `est_certs.key_hash`), and its self-signature, checked by `pki::read_csr`, proves the device
+//!   holds it. A binding that allows a new key (made before, or set so by an admin) has only its
+//!   password as the proof. Either way a renewal ends what it renews, in the write that issues the
+//!   new one: the old certificate is marked renewed (a second reenroll of it is refused) and
+//!   revoked, `superseded`, as EJBCA does. A lineage has one live certificate, a leaked password
+//!   renews it at most once, and the device whose certificate was taken over notices. A binding
+//!   takes at most [`RENEWS_PER_HOUR`] reenrolls an hour (429 after), so a loop can't grow the
+//!   CA's CRL without bound.
 
 use crate::access::{Action, Caller, Scope};
 use crate::pki::{self, Policy};
@@ -105,6 +109,9 @@ pub struct Binding {
     /// How many enrolments it makes (`simpleenroll`); none: no cap. Reenrolls take none.
     pub max_uses: Option<i64>,
     pub uses: i64,
+    /// A reenroll's CSR must carry the key of the certificate it renews (its signature then proves
+    /// the device holds it). Off: a new key, with the password as the only proof.
+    pub renew_same_key: bool,
     pub created_at: i64,
     pub created_by: String,
     pub revoked_at: Option<i64>,
@@ -125,6 +132,16 @@ pub struct NewBinding {
     /// Enrolments it makes (none: no cap).
     #[serde(default)]
     pub max_uses: Option<u32>,
+    /// Reenrolls renew onto the same key only (none: yes).
+    #[serde(default)]
+    pub renew_same_key: Option<bool>,
+}
+
+/// What an admin changes on a binding (`PATCH …/est/bindings/{id}`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditBinding {
+    pub renew_same_key: bool,
 }
 
 /// A new binding and its password, shown this once: what a device's EST settings take.
@@ -153,7 +170,7 @@ pub(crate) fn secret_aad(project: &str, id: &str) -> String {
     format!("roll-secrets:est-binding:{project}:{id}")
 }
 
-const BINDING_COLUMNS: &str = "id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at";
+const BINDING_COLUMNS: &str = "id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at, renew_same_key";
 
 fn binding_row(r: &code_sql::Row<'_>) -> code_sql::Result<Binding> {
     Ok(Binding {
@@ -168,7 +185,15 @@ fn binding_row(r: &code_sql::Row<'_>) -> code_sql::Result<Binding> {
         revoked_at: r.get(8)?,
         revoked_by: r.get(9)?,
         used_at: r.get(10)?,
+        renew_same_key: r.get::<_, i64>(11)? != 0,
     })
+}
+
+/// What a certificate's key is kept as, to tell whether a reenroll's CSR carries it: a hash of
+/// its public key's bits.
+fn key_hash(key: &impl rcgen::PublicKeyData) -> String {
+    use roll_crypto::sha2::Digest;
+    roll_crypto::sha2::Sha256::digest(key.der_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Whether a binding's `names` take `name`: an IP address exactly, a DNS name if it is one of
@@ -241,6 +266,7 @@ struct Live {
     created_by: String,
     policy: Policy,
     ca_name: String,
+    renew_same_key: bool,
 }
 
 impl Live {
@@ -399,6 +425,7 @@ impl Secrets {
             Some(u) if !(1..=USES_MAX).contains(&u) => return Err(Error::BadRequest(format!("max_uses is 1–{USES_MAX} (leave it out for no cap)"))),
             u => u.map(i64::from),
         };
+        let renew_same_key = n.renew_same_key.unwrap_or(true);
         let id = names::new_id("est", 20);
         let mut raw = [0u8; 32];
         roll_crypto::random(&mut raw);
@@ -414,15 +441,16 @@ impl Secrets {
                 return Err(Error::Conflict("limit", format!("{ca_name} has {BINDINGS_MAX} EST bindings: revoke one first")));
             }
             c.execute(
-                "INSERT INTO est_bindings (id, ca_id, project_id, secret, label, names, expires_at, max_uses, uses, created_at, created_by, failures, failures_from) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, 0)",
-                params![id, ca, project, sealed, label, names_json, expires_at, max_uses, now, caller.did()],
+                "INSERT INTO est_bindings (id, ca_id, project_id, secret, label, names, expires_at, max_uses, uses, created_at, created_by, failures, failures_from, renew_same_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, 0, ?)",
+                params![id, ca, project, sealed, label, names_json, expires_at, max_uses, now, caller.did(), i64::from(renew_same_key)],
             )?;
             let scope = names.as_ref().map_or_else(|| "the CA's whole policy".to_string(), |n| n.join(", "));
             let label = if label.is_empty() { String::new() } else { format!(" ({label})") };
             let cap = max_uses.map_or_else(String::new, |u| format!(", {u} enrolment{}", if u == 1 { "" } else { "s" }));
-            audit::record(c, self.keys()?, project, caller, "ca.est.add", None, None, &[], &format!("{ca_name}: made EST binding {id}{label} for {scope}{cap}"), now)
+            let rekey = if renew_same_key { ", renewing onto the same key only" } else { ", renewing onto a new key too" };
+            audit::record(c, self.keys()?, project, caller, "ca.est.add", None, None, &[], &format!("{ca_name}: made EST binding {id}{label} for {scope}{cap}{rekey}"), now)
         })?;
-        let binding = Binding { id: id.clone(), label, names, expires_at, max_uses, uses: 0, created_at: now, created_by: caller.did().to_string(), revoked_at: None, revoked_by: None, used_at: None };
+        let binding = Binding { id: id.clone(), label, names, expires_at, max_uses, uses: 0, created_at: now, created_by: caller.did().to_string(), revoked_at: None, revoked_by: None, used_at: None, renew_same_key };
         Ok(NewKey { binding, username: id, password, base: self.est_base(ca)? })
     }
 
@@ -443,6 +471,26 @@ impl Secrets {
                 }
             }
         })
+    }
+
+    /// Change a binding (admin, audited): whether its reenrolls renew onto the same key only. Its
+    /// next reenroll follows it.
+    pub fn edit_est_binding(&self, project: &str, ca: &str, id: &str, e: EditBinding, caller: &Caller) -> Result<Binding> {
+        caller.need(Action::Admin, &Scope::project(project))?;
+        self.project(project)?;
+        let (_, ca_name, _) = self.est_ca(Some(project), ca)?;
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            let was: Option<i64> = c.query_row("SELECT renew_same_key FROM est_bindings WHERE id = ? AND ca_id = ?", [id, ca], |r| r.get(0)).optional()?;
+            let was = was.ok_or_else(|| Error::NotFound(format!("{ca_name} has no EST binding {id}")))?;
+            if (was != 0) != e.renew_same_key {
+                c.execute("UPDATE est_bindings SET renew_same_key = ? WHERE id = ?", params![i64::from(e.renew_same_key), id])?;
+                let what = if e.renew_same_key { "renews onto the same key only" } else { "renews onto a new key too, with its password as the only proof" };
+                audit::record(c, self.keys()?, project, caller, "ca.est.edit", None, None, &[], &format!("{ca_name}: EST binding {id} {what}"), now)?;
+            }
+            Ok::<_, Error>(())
+        })?;
+        Ok(self.db.read(|c| c.query_row(&format!("SELECT {BINDING_COLUMNS} FROM est_bindings WHERE id = ?"), [id], binding_row))?)
     }
 
     /// `GET …/cacerts`: the CA's certificate and every one above it, and across a rekeyed root's
@@ -473,20 +521,20 @@ impl Secrets {
     /// (for an enrolment) a use left.
     fn est_live(&self, ca: &str, authorization: Option<&str>, op: Op) -> Est<Live> {
         let (user, password) = basic(authorization).ok_or_else(|| Refusal::unauthorized("EST here takes HTTP Basic: an enrolment binding's id and password"))?;
-        type Row = (String, String, Option<String>, Option<i64>, Option<i64>, String, Vec<u8>, Option<i64>, i64, i64, i64, String, String, i64);
+        type Row = (String, String, Option<String>, Option<i64>, Option<i64>, String, Vec<u8>, Option<i64>, i64, i64, i64, String, String, i64, i64);
         let row: Option<Row> = self.db.read(|c| {
             c.query_row(
                 "SELECT b.project_id, b.label, b.names, b.expires_at, b.revoked_at, b.created_by, b.secret, b.max_uses, b.uses, b.failures, b.failures_from, a.policy, a.name,
-                        (SELECT COUNT(*) FROM projects p WHERE p.project_id = b.project_id AND p.forgotten_at IS NULL)
+                        (SELECT COUNT(*) FROM projects p WHERE p.project_id = b.project_id AND p.forgotten_at IS NULL), b.renew_same_key
                  FROM est_bindings b JOIN cas a ON a.id = b.ca_id WHERE b.id = ? AND b.ca_id = ?",
                 [user.as_str(), ca],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?)),
             )
             .optional()
         })?;
         let wrong = || Refusal::unauthorized("those EST credentials aren't a binding's of this CA");
         // A binding that doesn't exist counts nothing: there's nothing to lock.
-        let (project, label, names, expires_at, revoked_at, created_by, sealed, max_uses, uses, failures, failures_from, policy, ca_name, live) = row.ok_or_else(wrong)?;
+        let (project, label, names, expires_at, revoked_at, created_by, sealed, max_uses, uses, failures, failures_from, policy, ca_name, live, renew_same_key) = row.ok_or_else(wrong)?;
         let now = self.db.now_ms()?;
         let locked = (failures >= FAILURES_MAX && failures_from > now - LOCK_MS).then(|| (failures_from + LOCK_MS - now + 999) / 1000);
         if live == 0 {
@@ -523,7 +571,7 @@ impl Secrets {
             return Err(Refusal::new(403, format!("this EST binding has made all {} of its enrolments", max_uses.unwrap_or_default())));
         }
         let policy = serde_json::from_str(&policy).map_err(|_| Error::Internal("a CA's policy isn't JSON".into()))?;
-        Ok(Live { id: user, project, label, names: names.and_then(|n| serde_json::from_str(&n).ok()), created_by, policy, ca_name })
+        Ok(Live { id: user, project, label, names: names.and_then(|n| serde_json::from_str(&n).ok()), created_by, policy, ca_name, renew_same_key: renew_same_key != 0 })
     }
 
     /// `POST …/simpleenroll` or `…/simplereenroll`: the binding, the CSR, then the CA's own signing
@@ -538,22 +586,29 @@ impl Secrets {
             live.takes(n).map_err(|m| Refusal::new(403, m))?;
         }
         let names_json = crate::json(&names);
+        let key = key_hash(&csr.public_key);
         let now = self.db.now_ms()?;
         let renews: Option<String> = match op {
             Op::Enroll => None,
             Op::Reenroll => {
-                let found: Option<String> = self.db.read(|c| {
+                let found: Option<(String, Option<String>)> = self.db.read(|c| {
                     c.query_row(
-                        "SELECT e.serial FROM est_certs e JOIN ca_certs k ON k.ca_id = e.ca_id AND k.serial = e.serial
+                        "SELECT e.serial, e.key_hash FROM est_certs e JOIN ca_certs k ON k.ca_id = e.ca_id AND k.serial = e.serial
                          WHERE e.ca_id = ? AND e.binding_id = ? AND e.names = ? AND e.not_after > ? AND e.renewed_at IS NULL AND k.revoked_at IS NULL ORDER BY e.not_after DESC LIMIT 1",
                         params![ca, live.id, names_json, now],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()
                 })?;
-                let found = found.ok_or_else(|| {
+                let (found, old_key) = found.ok_or_else(|| {
                     Refusal::new(403, format!("simplereenroll renews a certificate this binding enrolled that is still valid, unrevoked and not renewed before, with exactly the same names; none has {}: enrol it with simpleenroll", names.join(", ")))
                 })?;
+                // The CSR's signature proves the device holds the key it carries: on a same-key
+                // binding, that's the proof it holds the old certificate's.
+                if live.renew_same_key && old_key.as_deref() != Some(key.as_str()) {
+                    let why = if old_key.is_some() { format!("the CSR's key isn't the one in {found}") } else { format!("{found} was issued before roll kept its key") };
+                    return Err(Refusal::new(403, format!("this EST binding renews onto the same key only, and {why}: reenroll with that key, or enrol a new key with simpleenroll")));
+                }
                 // Counted before signing: racing reenrolls may pass it by a few, never by a loop.
                 let recent: Option<i64> = self.db.read(|c| c.query_row("SELECT MIN(renewed_at) FROM (SELECT renewed_at FROM est_certs WHERE binding_id = ? AND renewed_at > ? ORDER BY renewed_at DESC LIMIT ?) r HAVING COUNT(*) >= ?", params![live.id, now - HOUR_MS, RENEWS_PER_HOUR, RENEWS_PER_HOUR], |r| r.get(0)).optional())?.flatten();
                 if let Some(oldest) = recent {
@@ -583,7 +638,7 @@ impl Secrets {
                 }
                 c.execute("UPDATE ca_certs SET revoked_at = ?, revoked_by = ?, reason = ? WHERE ca_id = ? AND serial = ? AND revoked_at IS NULL", params![at, principal, pki::CaRevokeReason::Superseded.code(), ca, old])?;
             }
-            c.execute("INSERT INTO est_certs (ca_id, serial, binding_id, names, not_after) VALUES (?, ?, ?, ?, ?)", params![ca, s.serial, live.id, names_json, s.not_after])?;
+            c.execute("INSERT INTO est_certs (ca_id, serial, binding_id, names, not_after, key_hash) VALUES (?, ?, ?, ?, ?, ?)", params![ca, s.serial, live.id, names_json, s.not_after, key])?;
             let (action, what) = match &renews {
                 None => ("ca.est.enroll", "enrolled".to_string()),
                 Some(old) => ("ca.est.reenroll", format!("reenrolled (renewing {old}, revoked as superseded)")),

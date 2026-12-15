@@ -170,10 +170,9 @@ export async function readBlob(code: CodeApi, repo: string, rev: string, path: s
 
 export async function readCommits(code: CodeApi, repo: string, rev: string, path?: string, cursor?: string, filter: CommitFilter = {}) {
   // A path's history follows its renames (`path` is where this page starts: the cursor's name).
-  const [page, refs] = await Promise.all([
-    orNull(code.log(repo, { rev, path, limit: PAGE, cursor, ...filterQuery(filter), follow: path ? 1 : undefined })),
-    code.refs(repo).catch(() => null),
-  ]);
+  const page = await orNull(code.log(repo, { rev, path, limit: PAGE, cursor, ...filterQuery(filter), follow: path ? 1 : undefined }));
+  // Only the refs at this page's changesets (a repo can have tens of thousands of tags).
+  const refs = page?.items.length ? await code.refs(repo, page.items.map((i) => i.id)).catch(() => null) : null;
   return { page, now: nowSeconds(), limit: PAGE, marks: page && refs ? refMarks(page.items, refs) : {} };
 }
 
@@ -308,6 +307,8 @@ export async function runSearch(code: CodeApi, repo: string, query: Query) {
       case: query.case,
       path: query.path || undefined,
       rev: query.rev || undefined,
+      // Two lines around each match (GitHub's search shows its surroundings).
+      context: 2,
     });
     return { result };
   } catch (e) {

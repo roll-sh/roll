@@ -993,6 +993,21 @@ impl Accounts {
         })?)
     }
 
+    /// The enabled account that linked a GitHub account whose login (as GitHub last said at a
+    /// sign-in) is `login`, compared ignoring ASCII case; none when two accounts claim it. A
+    /// login is what a pull request names, and a rename GitHub hasn't told roll of since still
+    /// names its old holder: only for addressing mail whose sending checks the person again
+    /// (roll previews' failed-preview mail), never for access.
+    pub fn user_by_github_login(&self, login: &str) -> Result<Option<String>> {
+        let ids: Vec<String> = self.db.read(|c| {
+            c.query("SELECT u.id FROM identities i JOIN users u ON u.id = i.user_id WHERE i.provider = 'github' AND LOWER(i.login) = LOWER(?) AND u.disabled = 0", [login], |r| r.get(0))
+        })?;
+        Ok(match ids.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        })
+    }
+
     pub fn user(&self, id: &str) -> Result<User> {
         self.db.read(|c| load_user(c, id))?.ok_or_else(|| Error::NotFound(format!("no user {id}")))
     }

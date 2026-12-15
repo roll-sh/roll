@@ -210,6 +210,7 @@ export function FileView({
           </div>
           {menu}
           <EditLink repo={repo} rev={rev} path={path} className={TOOL} />
+          <EditLink repo={repo} rev={rev} path={path} mode="delete" className={TOOL} />
           {rawLink}
         </div>
         {view.doc ? (
@@ -245,6 +246,7 @@ export function FileView({
         <>
           {menu}
           <EditLink repo={repo} rev={rev} path={path} className={TOOL} />
+          <EditLink repo={repo} rev={rev} path={path} mode="delete" className={TOOL} />
           {rawLink}
         </>
       }

@@ -101,6 +101,10 @@ type GapStep = "up" | "down" | "all";
 /** How many lines a step shows (GitHub's). */
 const GAP_STEP = 20;
 
+/** Whether a file's unchanged lines can be shown (its new text read): not an added or deleted
+ *  file's (it shows every line already), a binary's, nor a submodule's. */
+const canExpand = (f: FileDiff) => !!f.patch && f.change !== "deleted" && f.change !== "added" && !f.binary && f.mode !== "160000";
+
 /** The gap button pressed last: its row moves (or remounts) as lines come in, and it takes the focus back. */
 let refocus: string | null = null;
 
@@ -510,7 +514,7 @@ export function FileDiffView({
   // asked for. Not an added or deleted file's (it shows every line already), nor a submodule's.
   const [expanding, setExpanding] = useState(false);
   const [unread, setUnread] = useState(false);
-  const expandable = !!(at && onExpansion && file.patch && file.change !== "deleted" && file.change !== "added" && !file.binary && file.mode !== "160000");
+  const expandable = !!(at && onExpansion && canExpand(file));
   const withText = (then: (text: string) => void) => {
     if (!at || expanding) return;
     if (expansion) return then(expansion.text);
@@ -543,7 +547,7 @@ export function FileDiffView({
   const stepRef = useRef(step);
   stepRef.current = step;
   const onGap = useCallback((gap: Gap, s: GapStep) => stepRef.current(gap, s), []);
-  const lines = useMemo(() => (open && file.patch ? fileLines(file.patch, expansion, quiet) : []), [open, file.patch, expansion, quiet]);
+  const lines = useMemo(() => (open && file.patch ? fileLines(file.patch, expansion, quiet, expandable) : []), [open, file.patch, expansion, quiet, expandable]);
   const placement = useMemo(() => (review ? placeUnified(lines, threads) : null), [lines, threads, review]);
   const [showOutdated, setShowOutdated] = useState(false);
   const focusedHere = focused != null && threads.some((t) => t.id === focused);
@@ -871,7 +875,8 @@ export function DiffViewer({ files, review, viewedScope, at }: { files: FileDiff
   const [current, setCurrent] = useState(0);
   const finding = query != null;
   // The same lines the files show (expanded, whitespace hidden), so a match's index is its row's.
-  const parsed = useMemo(() => (finding ? files.map((f) => (f.patch && !f.binary ? fileLines(f.patch, expansionOf(f), quiet) : [])) : null), [finding, files, expansionOf, quiet]);
+  const reads = !!at;
+  const parsed = useMemo(() => (finding ? files.map((f) => (f.patch && !f.binary ? fileLines(f.patch, expansionOf(f), quiet, reads && canExpand(f)) : [])) : null), [finding, files, expansionOf, quiet, reads]);
   const deferred = useDeferredValue(query);
   const matches = useMemo(() => (parsed && deferred ? findInDiff(parsed, deferred) : []), [parsed, deferred]);
   const found = matches.length ? matches[Math.min(current, matches.length - 1)] : null;

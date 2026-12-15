@@ -51,7 +51,9 @@ export async function readmeCode(html: string): Promise<string> {
   const out = await lightUp(html);
   const size = html.length + out.length;
   if (size <= DONE_CHARS / 4) {
-    if (hit) held -= hit.html.length + hit.out.length;
+    // What's there now (another render may have put it there while this one worked).
+    const was = done.get(k);
+    if (was) held -= was.html.length + was.out.length;
     done.delete(k);
     done.set(k, { html, out });
     held += size;
