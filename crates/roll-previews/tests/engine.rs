@@ -78,9 +78,11 @@ async fn a_preview_with_no_services_says_so() {
 }
 
 /// A repo with only a `package.json` (Next.js) gets a suggested `[preview]` from roll apps'
-/// detector, read on its default branch through real roll code; a monorepo with an app in each of
-/// two folders gets `[[preview.services]]`, one in each; one whose `roll.toml` has a `[preview]`
-/// gets none.
+/// detector, read on its default branch through real roll code: installed and built once
+/// (`build`), started from that (`run`), and ready only once its root page answers. A pnpm
+/// monorepo with an app in each of two folders gets `[[preview.services]]`, one in each, each
+/// rebuilt by a push to the root's lockfile or a workspace package it uses, never by another
+/// app's. One whose `roll.toml` has a `[preview]` gets none.
 #[tokio::test]
 async fn a_repo_without_a_preview_section_gets_one_suggested() {
     let dir = tempfile::tempdir().unwrap();
@@ -90,12 +92,21 @@ async fn a_repo_without_a_preview_section_gets_one_suggested() {
     code.create_owner(&admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
     let package = r#"{"scripts": {"build": "next build", "start": "next start"}, "dependencies": {"next": "15.0.0", "react": "19.0.0"}}"#;
     let configured = "[preview]\nimage = \"node:22\"\nrun = \"node app.js\"\nport = 3000\n";
-    let server = r#"{"scripts": {"start": "node server.js"}}"#;
+    let server = r#"{"name": "server", "scripts": {"start": "node server.js"}}"#;
+    let site = r#"{"name": "site", "scripts": {"build": "next build", "start": "next start"}, "dependencies": {"next": "15.0.0", "react": "19.0.0", "@acme/ui": "workspace:*"}}"#;
     // The same app in both; only `api` says how its previews run it.
     for (name, files) in [
         ("web", json!({ "package.json": { "content": package } })),
         ("api", json!({ "package.json": { "content": package }, "roll.toml": { "content": configured } })),
-        ("mono", json!({ "apps/site/package.json": { "content": package }, "apps/server/package.json": { "content": server }, "apps/server/server.js": { "content": "" } })),
+        ("mono", json!({
+            "package.json": { "content": r#"{"name": "mono", "private": true}"# },
+            "pnpm-workspace.yaml": { "content": "packages:\n  - apps/*\n  - packages/*\n" },
+            "pnpm-lock.yaml": { "content": "lockfileVersion: '9.0'\n" },
+            "apps/site/package.json": { "content": site },
+            "apps/server/package.json": { "content": server },
+            "apps/server/server.js": { "content": "" },
+            "packages/ui/package.json": { "content": r#"{"name": "@acme/ui"}"# },
+        })),
     ] {
         let repo = code.create_repo(&admin, &json!({ "owner": "acme", "name": name })).await.unwrap();
         code.land_api(&repo, &admin, &serde_json::from_value(json!({ "message": "one", "files": files })).unwrap(), None, false).await.unwrap();
@@ -114,17 +125,34 @@ async fn a_repo_without_a_preview_section_gets_one_suggested() {
     let web = of("acme/web");
     let toml = web["toml"].as_str().unwrap_or_else(|| panic!("a suggestion for the Next.js repo: {web}"));
     let spec = code_preview::RollToml::parse(toml).unwrap().preview.expect("a [preview] section");
-    // Its own scripts, built then started, in the image roll apps builds it from.
-    assert_eq!((spec.image.as_str(), spec.run.as_str(), spec.port), ("node:22-slim", "npm install && npm run build && npm run start", 8080), "{toml}");
+    // Its own scripts in the image roll apps builds it from: installed and built once per
+    // revision, started from that, and ready once it answers.
+    assert_eq!(
+        (spec.image.as_str(), spec.build.as_deref(), spec.run.as_str(), spec.port, spec.health.as_deref()),
+        ("node:22-slim", Some("npm install && npm run build"), "npm run start", 8080, Some("/")),
+        "{toml}"
+    );
     assert_eq!(web["base"], code.store.get_ref(&code.find_repo_following("acme", "web").unwrap().id, "main").unwrap().unwrap().to_string());
     assert_eq!(of("acme/api")["toml"], json!(null), "a repo with a [preview] gets none");
     let mono = of("acme/mono");
     let toml = mono["toml"].as_str().unwrap_or_else(|| panic!("a suggestion for the monorepo: {mono}"));
     let parsed = code_preview::RollToml::parse(toml).unwrap();
-    let services: Vec<(Option<&str>, Option<&str>, &str)> = parsed.services.iter().map(|s| (s.name.as_deref(), s.dir.as_deref(), s.run.as_str())).collect();
+    let services: Vec<(Option<&str>, Option<&str>, Option<&str>, &str)> = parsed.services.iter().map(|s| (s.name.as_deref(), s.dir.as_deref(), s.build.as_deref(), s.run.as_str())).collect();
     assert_eq!(services.len(), 2, "{toml}");
-    assert!(services.contains(&(Some("site"), Some("apps/site"), "npm install && npm run build && npm run start")), "{toml}");
-    assert!(services.contains(&(Some("server"), Some("apps/server"), "npm install && node server.js")), "{toml}");
+    assert!(services.contains(&(Some("site"), Some("apps/site"), Some("npm install && npm run build"), "npm run start")), "{toml}");
+    assert!(services.contains(&(Some("server"), Some("apps/server"), Some("npm install"), "node server.js")), "{toml}");
+    // What a push rebuilds, read as a preview reads each service's `watch` (relative to its `dir`).
+    let rebuilds = |name: &str, path: &str| {
+        let spec = parsed.services.iter().find(|s| s.name.as_deref() == Some(name)).unwrap();
+        let watch = roll_previews::code::service_of("acme/mono", spec).watch;
+        let patterns: Vec<_> = watch.iter().map(|w| code_control::review::pattern::Pattern::new(w).unwrap()).collect();
+        code_control::review::pattern::any_match(&patterns, path)
+    };
+    for path in ["apps/site/app/page.tsx", "pnpm-lock.yaml", "package.json", "packages/ui/button.tsx"] {
+        assert!(rebuilds("site", path), "a push to {path} rebuilds the site: {toml}");
+    }
+    assert!(rebuilds("server", "pnpm-lock.yaml") && !rebuilds("server", "packages/ui/button.tsx"), "the server uses no workspace package: {toml}");
+    assert!(!rebuilds("site", "apps/server/server.js") && !rebuilds("site", "apps/site-old/x.ts"), "another app's push keeps the site's build: {toml}");
 }
 
 /// A roll code event wakes only the previews of the projects whose repo it names: another
