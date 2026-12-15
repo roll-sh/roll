@@ -5,10 +5,11 @@ import type { BotRow, Chat } from "@/lib/bots-api";
 import { logOf, request, session, step, T0, turn } from "@/test/bots";
 import { forgetDrafts } from "@/lib/drafts";
 import { chatChanged } from "@/lib/bots-team";
+import { useBotStream } from "@/lib/bots-live";
 
 const bots = vi.hoisted(() => ({ chat: vi.fn(), readChat: vi.fn(), undoAction: vi.fn(), say: vi.fn(), answer: vi.fn() }));
 vi.mock("@/lib/bots-api", async (orig) => ({ ...(await orig()), viewerBots: bots }));
-vi.mock("@/lib/bots-live", async (orig) => ({ ...(await orig()), useBotStream: () => true }));
+vi.mock("@/lib/bots-live", async (orig) => ({ ...(await orig()), useBotStream: vi.fn(() => true) }));
 
 const { useChat } = await import("./use-chat");
 const { ChatTranscript } = await import("./chat");
@@ -84,6 +85,25 @@ describe("replying to a bot's question", () => {
   const first = turn({ session: "bss_c", origin: "chat", message: "Plan a feature", state: "waiting" });
   const question = request({ session: first.session, turn: first.id, thread_request: "req_1", title: "@rev needs your answer", body: "Which feature?" });
   const pending = { ...chat(), turns: [first], requests: [question], fresh: [] };
+
+  it("keeps the answer that arrived over the stream while the chat was opening", async () => {
+    const opening = Promise.withResolvers<Chat>();
+    bots.chat.mockReturnValue(opening.promise);
+    show(true);
+    const onEvent = vi.mocked(useBotStream).mock.lastCall![1];
+    act(() => onEvent({
+      type: "bot_session",
+      session: {
+        ...pending, id: first.session, as_of: 2000,
+        requests: [{ ...question, state: "answered", answer: { option: null, text: "Offline search" } }],
+        turns: [{ ...first, state: "done", ended_at: T0 + 60, reply: "Here is the plan." }],
+      },
+    }, "ada"));
+    await act(async () => opening.resolve({ ...pending, as_of: 1000 }));
+    expect(screen.getByText("Here is the plan.")).toBeInTheDocument();
+    expect(screen.getAllByText("Offline search")).toHaveLength(1);
+    expect(screen.getByRole("textbox", { name: "Message Rev" })).toBeEnabled();
+  });
 
   it.each([{ option: null, text: "Offline search" }, { option: "search", text: null }])("keeps a draft when a question arrives mid-send and confirms a lost acknowledgment from the chat ($option)", async (answer) => {
     const { ApiError } = await import("@/lib/code-call");

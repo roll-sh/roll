@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { newKey, viewerBots, type BotRequest, type BotRow, type Chat, type Turn } from "@/lib/bots-api";
+import { newKey, viewerBots, type BotRequest, type BotRow, type Chat, type SessionView, type Turn } from "@/lib/bots-api";
 import { activeTurn, turnGoing } from "@/lib/bot-state";
 import { useBotStream } from "@/lib/bots-live";
 import { dropInboxItem } from "@/lib/bots-inbox";
@@ -45,8 +45,8 @@ export function composerQuestion(chat: Pick<Chat, "turns" | "requests" | "fresh"
  * read later by the server (`as_of`): a read answered after an event, or an event made just before
  * another, is older, and its turns must not undo what's shown (a follow-up and its answer).
  */
-export function mergeChat(shown: Chat | null, next: Partial<Chat> & Pick<Chat, "turns" | "updated_at">): Chat {
-  if (!shown) return next as Chat;
+export function mergeChat(shown: Chat | null, next: Chat): Chat {
+  if (!shown) return next;
   const fresher = shown.as_of != null && next.as_of != null ? next.as_of >= shown.as_of : (next.updated_at ?? 0) >= (shown.updated_at ?? 0);
   const base = fresher ? { ...shown, ...next } : shown;
   return {
@@ -54,12 +54,21 @@ export function mergeChat(shown: Chat | null, next: Partial<Chat> & Pick<Chat, "
     id: base.id ?? shown.id,
     // An older record adds the turns it has that aren't shown, and changes none that are.
     turns: fresher ? mergeTurns(shown.turns, next.turns) : mergeTurns(next.turns, shown.turns),
-    requests: fresher ? mergeRequests(shown.requests, next.requests ?? []) : mergeRequests(next.requests ?? [], shown.requests),
+    requests: fresher ? mergeRequests(shown.requests, next.requests) : mergeRequests(next.requests, shown.requests),
     older: shown.older,
     fresh: base.fresh ?? shown.fresh,
-    read_at: next.read_at ?? shown.read_at,
-    summary: next.summary ?? shown.summary,
+    read_at: base.read_at ?? shown.read_at,
+    summary: base.summary ?? shown.summary,
   };
+}
+
+// A chat event carries the same page as GET /chat. Either can arrive first when the panel opens.
+function isChat(s: SessionView): s is SessionView & Chat {
+  return s.subject.kind === "chat";
+}
+
+function receive(state: ChatState, next: Chat): ChatState {
+  return { status: "ready", chat: mergeChat(state.status === "ready" ? state.chat : null, next) };
 }
 
 /**
@@ -76,7 +85,7 @@ export function useChat(b: BotRow, viewer: string | null) {
   const key = `${b.owner}/${b.handle}`;
   const put = useCallback(
     (next: Chat) => {
-      setState((s) => ({ status: "ready", chat: s.status === "ready" ? mergeChat(s.chat, next) : next }));
+      setState((s) => receive(s, next));
       putTeamChat(b.id, next);
     },
     [b.id],
@@ -100,8 +109,9 @@ export function useChat(b: BotRow, viewer: string | null) {
 
   // The chat's events, on the viewer's own stream.
   const streamed = useBotStream(viewer ? [viewer] : [], (ev) => {
-    if (ev.type !== "bot_session" || ev.session.bot !== b.id || ev.session.subject.kind !== "chat") return;
-    setState((s) => (s.status === "ready" ? { status: "ready", chat: mergeChat(s.chat, ev.session as unknown as Chat) } : s));
+    if (ev.type !== "bot_session" || ev.session.bot !== b.id) return;
+    const next = ev.session;
+    if (isChat(next)) setState((s) => receive(s, next));
   });
   const chat = state.status === "ready" ? state.chat : null;
   const turn = chat ? activeTurn(chat.turns) : null;
