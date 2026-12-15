@@ -96,11 +96,11 @@ export async function readDirectory(code: CodeApi, repo: string, rev: string, pa
   const [tree, log] = await Promise.all([orNull(code.tree(repo, rev, path)), orNull(code.log(repo, { rev, path: path || undefined, limit: 1 }))]);
   if (!tree) return null;
   const entry = tree.entries.find((e) => e.kind === "file" && README.test(e.name));
-  // At the root with none of its own, the API finds one in `.github/` or `docs/` (GitHub's places).
-  const tucked = !entry && !path && tree.entries.some((e) => e.kind === "dir" && (e.name === ".github" || e.name === "docs"));
+  // At the root the API picks it, in GitHub's order: `.github/`'s, the root's, `docs/`'s.
+  const tucked = !path && tree.entries.some((e) => e.kind === "dir" && (e.name === ".github" || e.name === "docs"));
   // Its links stay on the branch you're on (`rev`), never pinned to this changeset.
-  const doc = entry ? await readDoc(code, repo, rev, entry.path) : tucked ? await readDoc(code, repo, rev) : null;
-  return { tree, last: log?.items[0] ?? null, readme: doc && { ...doc, name: entry?.name ?? doc.path }, now: nowSeconds() };
+  const doc = tucked ? await readDoc(code, repo, rev) : entry ? await readDoc(code, repo, rev, entry.path) : null;
+  return { tree, last: log?.items[0] ?? null, readme: doc && { ...doc, name: doc.path === entry?.path ? entry.name : doc.path }, now: nowSeconds() };
 }
 
 export async function readHome(code: CodeApi, rel: ReleasesApi, repo: string, rev: string) {
@@ -118,6 +118,11 @@ export const RELEASES_PAGE = 10;
 
 export async function readRelease(rel: ReleasesApi, repo: string, tag: string) {
   return { release: await orNull(rel.byTag(repo, tag)), now: nowSeconds() };
+}
+
+/** The newest published release that isn't a prerelease (GitHub's `/releases/latest`), or null. */
+export async function readLatestRelease(rel: ReleasesApi, repo: string) {
+  return orNull(rel.latest(repo));
 }
 
 /** `lang` is the highlighter's id; `label` is the language as people write it. */
@@ -164,7 +169,33 @@ export async function readBlob(code: CodeApi, repo: string, rev: string, path: s
 }
 
 export async function readCommits(code: CodeApi, repo: string, rev: string, path?: string, cursor?: string, filter: CommitFilter = {}) {
-  return { page: await orNull(code.log(repo, { rev, path, limit: PAGE, cursor, ...filterQuery(filter) })), now: nowSeconds(), limit: PAGE };
+  // A path's history follows its renames (`path` is where this page starts: the cursor's name).
+  const [page, refs] = await Promise.all([
+    orNull(code.log(repo, { rev, path, limit: PAGE, cursor, ...filterQuery(filter), follow: path ? 1 : undefined })),
+    code.refs(repo).catch(() => null),
+  ]);
+  return { page, now: nowSeconds(), limit: PAGE, marks: page && refs ? refMarks(page.items, refs) : {} };
+}
+
+/** A ref at a changeset of a page: a branch, or a tag (its name without `refs/tags/`). */
+export interface RefMark {
+  name: string;
+  tag: boolean;
+}
+
+/** The branches and tags at each of `items` (GitHub's commit list marks), branches first. */
+export function refMarks(items: { id: string }[], refs: { name: string; changeset: string }[]): Record<string, RefMark[]> {
+  const on = new Set(items.map((i) => i.id));
+  const out: Record<string, RefMark[]> = {};
+  for (const r of refs) {
+    if (!on.has(r.changeset)) continue;
+    const tag = r.name.startsWith("refs/tags/");
+    // Anything else under `refs/` isn't a branch or a tag a person names.
+    if (!tag && r.name.startsWith("refs/")) continue;
+    (out[r.changeset] ??= []).push({ name: tag ? r.name.slice("refs/tags/".length) : r.name, tag });
+  }
+  for (const marks of Object.values(out)) marks.sort((a, b) => Number(a.tag) - Number(b.tag) || a.name.localeCompare(b.name));
+  return out;
 }
 
 /** The most refs the Branches page reads the latest changeset of (one read each, eight at a time). */

@@ -6737,13 +6737,17 @@ async fn a_device_enrols_and_reenrolls_over_est_only_with_a_live_binding() {
     leaf.verify_signature(Some(ca_cert.public_key())).expect("signed by the project's CA");
     assert_eq!(leaf.public_key().subject_public_key.data.as_ref(), rcgen::PublicKeyData::der_bytes(&device), "the device's own key");
 
-    // Reenrolled with a new key: the same names as a live certificate the binding enrolled, no use
-    // taken. A name it never enrolled isn't a renewal.
+    // A new binding renews onto the same key only: the CSR's signature proves the device holds the
+    // old certificate's key, which a password alone doesn't. A new key is refused, naming the rule.
     let rekeyed = rcgen::KeyPair::generate().unwrap();
-    let (s, _, body) = est_call(&api.router, Method::POST, &format!("{well_known}/simplereenroll"), me, Some(csr(&rekeyed, "p1.printers.dev.internal"))).await;
+    let (s, _, e) = est_call(&api.router, Method::POST, &format!("{well_known}/simplereenroll"), me, Some(csr(&rekeyed, "p1.printers.dev.internal"))).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("same key only"), "{s} {e}");
+    // Reenrolled with its key: the same names as a live certificate the binding enrolled, no use
+    // taken. A name it never enrolled isn't a renewal.
+    let (s, _, body) = est_call(&api.router, Method::POST, &format!("{well_known}/simplereenroll"), me, Some(csr(&device, "p1.printers.dev.internal"))).await;
     assert_eq!(s, StatusCode::OK, "{body}");
     let renewed = parse_x509_certificate(&est_certs(&body)[0]).unwrap().1.public_key().subject_public_key.data.to_vec();
-    assert_eq!(renewed, rcgen::PublicKeyData::der_bytes(&rekeyed));
+    assert_eq!(renewed, rcgen::PublicKeyData::der_bytes(&device));
     // What it renewed ends there, revoked as superseded: a lineage has one live certificate. With
     // the renewal revoked too, the first certificate isn't renewed a second time.
     let p1 = |listed: &Value| listed.as_array().unwrap().iter().filter(|c| c["names"] == json!(["p1.printers.dev.internal"])).cloned().collect::<Vec<_>>();
@@ -6751,7 +6755,7 @@ async fn a_device_enrols_and_reenrolls_over_est_only_with_a_live_binding() {
     let (old, new): (Vec<_>, Vec<_>) = both.iter().partition(|c| c["revoked_at"].is_i64());
     assert_eq!((old.len(), old[0]["reason"].as_str(), new.len()), (1, Some("superseded"), 1), "{both:?}");
     api.ok(Method::POST, &format!("/cas/{id}/revoke"), Some(json!({ "serial": new[0]["serial"] }))).await;
-    let (s, _, e) = est_call(&api.router, Method::POST, &format!("{base}/simplereenroll"), me, Some(csr(&rekeyed, "p1.printers.dev.internal"))).await;
+    let (s, _, e) = est_call(&api.router, Method::POST, &format!("{base}/simplereenroll"), me, Some(csr(&device, "p1.printers.dev.internal"))).await;
     assert!(s == StatusCode::FORBIDDEN && e.contains("not renewed before"), "{s} {e}");
     let (s, _, e) = est_call(&api.router, Method::POST, &format!("{base}/simplereenroll"), me, Some(csr(&rekeyed, "p9.printers.dev.internal"))).await;
     assert!(s == StatusCode::FORBIDDEN && e.contains("simpleenroll"), "{s} {e}");
@@ -6761,8 +6765,15 @@ async fn a_device_enrols_and_reenrolls_over_est_only_with_a_live_binding() {
     assert_eq!(s, StatusCode::OK);
     let (s, _, e) = est_call(&api.router, Method::POST, &format!("{base}/simpleenroll"), me, Some(csr(&device, "p3.printers.dev.internal"))).await;
     assert!(s == StatusCode::FORBIDDEN && e.contains("all 2"), "{s} {e}");
+    // An admin lets the binding renew onto a new key (as bindings made before same-key were): the
+    // password is then the only proof.
+    let edited = api.ok(Method::PATCH, &format!("/cas/{id}/est/bindings/{user}"), Some(json!({ "renew_same_key": false }))).await;
+    assert_eq!(edited["renew_same_key"], false);
+    let (s, _, body) = est_call(&api.router, Method::POST, &format!("{base}/simplereenroll"), me, Some(csr(&rekeyed, "p2.printers.dev.internal"))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(parse_x509_certificate(&est_certs(&body)[0]).unwrap().1.public_key().subject_public_key.data.as_ref(), rcgen::PublicKeyData::der_bytes(&rekeyed));
     let listed = api.ok(Method::GET, &format!("/cas/{id}/certificates"), None).await;
-    assert_eq!(listed.as_array().unwrap().iter().filter(|c| c["source"] == "est").count(), 3, "{listed}");
+    assert_eq!(listed.as_array().unwrap().iter().filter(|c| c["source"] == "est").count(), 4, "{listed}");
     assert_eq!(api.ok(Method::GET, &format!("/cas/{id}/est"), None).await["bindings"][0]["uses"], 2, "a reenroll takes no use");
 
     // Revoked: its next request is refused, a renewal too.

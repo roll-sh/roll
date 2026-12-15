@@ -502,22 +502,24 @@ impl Code {
         Ok((cs, f))
     }
 
-    /// The README to show at the root of `cs`: the root's, else `.github/`'s, else `docs/`'s (where
-    /// GitHub looks too).
+    /// The README to show at the root of `cs`, in GitHub's order: `.github/`'s, else the root's, else
+    /// `docs/`'s.
     pub(crate) fn readme_path(&self, r: &RepoRow, cs: &ChangesetId) -> Result<Option<String>> {
         let root = self.store.list_tree(&r.id, cs, "")?.unwrap_or_default();
         let pick = |entries: &[code_store::DirEntry]| render::pick_readme(entries.iter().filter(|e| e.kind == EntryKind::File).map(|e| e.name.as_str())).map(str::to_string);
+        let under = |dir: &str| -> Result<Option<String>> {
+            if !root.iter().any(|e| e.kind == EntryKind::Dir && e.name == dir) {
+                return Ok(None);
+            }
+            Ok(pick(&self.store.list_tree(&r.id, cs, dir)?.unwrap_or_default()).map(|name| format!("{dir}/{name}")))
+        };
+        if let Some(p) = under(".github")? {
+            return Ok(Some(p));
+        }
         if let Some(name) = pick(&root) {
             return Ok(Some(name));
         }
-        for dir in [".github", "docs"] {
-            if root.iter().any(|e| e.kind == EntryKind::Dir && e.name == dir)
-                && let Some(name) = pick(&self.store.list_tree(&r.id, cs, dir)?.unwrap_or_default())
-            {
-                return Ok(Some(format!("{dir}/{name}")));
-            }
-        }
-        Ok(None)
+        under("docs")
     }
 
     pub async fn readme(&self, r: &RepoRow, rev: &str, path: Option<&str>) -> Result<Value> {
@@ -631,8 +633,26 @@ impl Code {
             None => None,
         };
         let limit = if limit == 0 { 50 } else { limit.min(500) };
-        let page = self.store.log_page(&r.id, &from, &LogQuery { path: path.map(str::to_string).filter(|p| !p.is_empty()), limit, cursor, ..filter })?;
-        Ok(json!({ "items": page.items.iter().map(summary).collect::<Vec<_>>(), "cursor": page.next.as_ref().map(cs_id) }))
+        let path = path.map(|p| p.trim_matches('/').to_string()).filter(|p| !p.is_empty());
+        let page = self.store.log_page(&r.id, &from, &LogQuery { path: path.clone(), limit, cursor, ..filter })?;
+        // Following a file: each item the file had another name in says it, and so does the cursor.
+        let items = page
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, info)| {
+                let mut v = summary(info);
+                if let Some(p) = page.paths.get(i).filter(|p| Some(*p) != path.as_ref()) {
+                    v["path"] = json!(p);
+                }
+                v
+            })
+            .collect::<Vec<_>>();
+        let mut v = json!({ "items": items, "cursor": page.next.as_ref().map(cs_id) });
+        if let Some(p) = page.next_path.filter(|p| Some(p) != path.as_ref()) {
+            v["cursor_path"] = json!(p);
+        }
+        Ok(v)
     }
 
     async fn file_diffs(&self, r: &RepoRow, diffs: Vec<Renamed>) -> Result<Vec<Value>> {
