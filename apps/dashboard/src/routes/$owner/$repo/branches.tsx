@@ -12,11 +12,10 @@ import { BRANCHES_READ } from "@/lib/repo-read";
 import { ago } from "@/lib/time";
 import { canChange, useViewer } from "@/lib/viewer";
 import { ROLL_API } from "@/lib/roll-api";
+import { newestVersionFirst } from "@/lib/versions";
 import { DownloadLink } from "@/components/code/download-link";
 
 type Tab = "branches" | "tags";
-/** Names in version order: runs of digits by their value (`v1.10` after `v1.9`). */
-const VERSION_ORDER = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
 // As the ref picker reads them.
 const isTag = (name: string) => name.startsWith("refs/tags/");
 const short = (name: string) => name.replace(/^refs\/(tags|heads)\//, "");
@@ -45,8 +44,9 @@ function Branches() {
   const tags = refs.filter((r) => isTag(r.name));
   const branches = refs.filter((r) => !isTag(r.name)).sort((a, b) => Number(b.name === repo.default_branch) - Number(a.name === repo.default_branch) || (b.latest?.author.time ?? 0) - (a.latest?.author.time ?? 0));
   const branchNames = new Set(branches.map((r) => r.name));
-  // Tags newest version first (v1.10 before v1.9; every tag has a name, not every one a time read).
-  const list = (tab === "tags" ? [...tags].sort((a, b) => VERSION_ORDER.compare(short(b.name), short(a.name))) : branches).filter((r) => !q.trim() || short(r.name).toLowerCase().includes(q.trim().toLowerCase()));
+  // Tags newest version first (v1.10 before v1.9, a release before its pre-releases; every tag has
+  // a name, not every one a time read).
+  const list = (tab === "tags" ? [...tags].sort((a, b) => newestVersionFirst(short(a.name), short(b.name))) : branches).filter((r) => !q.trim() || short(r.name).toLowerCase().includes(q.trim().toLowerCase()));
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-3">

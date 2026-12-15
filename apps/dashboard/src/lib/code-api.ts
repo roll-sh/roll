@@ -2192,7 +2192,8 @@ export function createCodeApi(
 
     /** `at`: only the refs at these changesets (200 at most). */
     refs: (repo: string, at?: string[]) => call<Ref[]>("GET", `${rp(repo)}/refs${at ? qs({ at: at.join(",") }) : ""}`),
-    tree: (repo: string, rev: string, path = "") => call<Tree>("GET", `${rp(repo)}/tree/${enc(rev)}/${filePath(path)}`),
+    /** `fold`: each folder holding only a folder says the run past it (`fold`), as the file table shows it. */
+    tree: (repo: string, rev: string, path = "", fold = false) => call<Tree>("GET", `${rp(repo)}/tree/${enc(rev)}/${filePath(path)}${fold ? "?fold=1" : ""}`),
     /** Raw file bytes; fetch it directly or link to it. */
     blobUrl: (repo: string, rev: string, path: string) => `${base}${rp(repo)}/blob/${enc(rev)}/${filePath(path)}`,
     codeowners: (repo: string, path: string) => call<PathOwners>("GET", `${rp(repo)}/codeowners/${filePath(path)}`),
