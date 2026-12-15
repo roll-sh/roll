@@ -82,18 +82,36 @@ pub struct Network {
     pub gateway: String,
 }
 
-/// Where an isolation keeps what a preview's `build` left ([`Isolation::keeps_builds`]).
+/// What an isolation keeps of what a preview's `build` left ([`Isolation::keeps_builds`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keeps {
-    /// Nowhere: a start builds again.
+    /// Nothing: a start builds again.
     Nothing,
-    /// On this node (Docker's images): another node has none of them, and they go from a node a
-    /// preview moved away from.
-    OnThisNode,
-    /// For every node (Fargate's bundles in object storage): a preview that moves starts from
-    /// the same build.
-    ForEveryNode,
+    /// The container's whole filesystem, as an image on this node (Docker): whatever `build`
+    /// installed, wherever. Another node has none of them, and they go from a node a preview
+    /// moved away from.
+    Image,
+    /// The working directory's files only, in object storage, for every node (Fargate): a
+    /// preview that moves starts from the same build. Whatever `build` put anywhere else (a
+    /// system package, a global install) isn't there at the start, so only a build that says it
+    /// stays in its tree (`roll.toml` `build_keeps = "tree"`) can be kept this way.
+    Tree,
 }
+
+/// Why [`Isolation::keep_build`] couldn't keep a build that succeeded, when it's what the build
+/// left that can't be kept (more than a build may hold, a file that can't be read): the same
+/// build would be refused again. Returned inside its `anyhow::Error`; any other error (the
+/// upload, the node) may not come back.
+#[derive(Debug)]
+pub struct Unkeepable(pub String);
+
+impl std::fmt::Display for Unkeepable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unkeepable {}
 
 /// Which build: one per preview, service and revision.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -216,14 +234,15 @@ pub trait Isolation: Send + Sync {
     fn reach(&self, url: &str) -> String;
     /// Drop a job cache ([`Job::cache`]); nothing where caches aren't kept.
     async fn drop_cache(&self, _name: &str) {}
-    /// Whether it keeps what a preview's `build` left, and where: a `build` run once per
-    /// [`BuildRef`] and started from (Docker: an image; Fargate: the files, in object storage).
+    /// What it keeps of what a preview's `build` left: a `build` run once per [`BuildRef`] and
+    /// started from (Docker: an image; Fargate: the working directory's files, in object storage).
     fn keeps_builds(&self) -> Keeps {
         Keeps::Nothing
     }
     /// Keep what the finished job `name` (one with [`Job::keep`], which exited 0) left as the
     /// build `of`. The environment's values it ran with aren't kept: an image's are reset to its
-    /// base's or blank, a bundle holds the files only. A build that isn't kept whole isn't kept.
+    /// base's or blank, a bundle holds the files only. A build that isn't kept whole isn't kept;
+    /// one that can't be, for what it left, is an [`Unkeepable`].
     async fn keep_build(&self, _name: &str, _of: &BuildRef) -> anyhow::Result<()> {
         anyhow::bail!("{} keeps no build", self.name())
     }

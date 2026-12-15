@@ -5156,6 +5156,10 @@ struct Builder {
     /// Containers made from a kept build: (the build, command).
     created: parking_lot::Mutex<Vec<(code_preview::BuildRef, String)>>,
     images: parking_lot::Mutex<Vec<code_preview::KeptBuild>>,
+    /// Keeps only the working directory's files, as Fargate does (else an image, as Docker).
+    tree_only: std::sync::atomic::AtomicBool,
+    /// A build that succeeds can't be kept, for what it left.
+    unkeepable: std::sync::atomic::AtomicBool,
     build_exit: std::sync::atomic::AtomicI32,
     at: std::net::SocketAddr,
 }
@@ -5193,9 +5197,12 @@ impl code_preview::Isolation for Builder {
         url.to_string()
     }
     fn keeps_builds(&self) -> code_preview::Keeps {
-        code_preview::Keeps::OnThisNode
+        if self.tree_only.load(Ordering::SeqCst) { code_preview::Keeps::Tree } else { code_preview::Keeps::Image }
     }
     async fn keep_build(&self, _: &str, of: &code_preview::BuildRef) -> anyhow::Result<()> {
+        if self.unkeepable.load(Ordering::SeqCst) {
+            return Err(code_preview::isolation::Unkeepable("the files are larger than 4096 MiB".into()).into());
+        }
         let mut images = self.images.lock();
         let id = format!("{}/{}/{}", of.change, of.service, of.revision);
         let made_ms = images.len() as u128;
@@ -5241,7 +5248,7 @@ async fn building(e: &Env) -> (Arc<roll_previews::runtime::Runtime>, Arc<Builder
             let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n").await;
         }
     });
-    let iso = Arc::new(Builder { prepared: Default::default(), created: Default::default(), images: Default::default(), build_exit: Default::default(), at });
+    let iso = Arc::new(Builder { prepared: Default::default(), created: Default::default(), images: Default::default(), tree_only: Default::default(), unkeepable: Default::default(), build_exit: Default::default(), at });
     let rt = roll_previews::runtime::Runtime::new(roll_previews::runtime::RuntimeConfig { domain: "preview.test".into(), ..Default::default() }, iso.clone(), Arc::new(Trees), e.engine.store.clone());
     rt.attach(&e.engine);
     (rt, iso)
@@ -5288,6 +5295,68 @@ async fn a_failed_build_fails_the_start_with_its_output_kept() {
     assert!(!kept.ok, "{kept:?}");
     assert_eq!(lines, ["installing", "boom: STRIPE_KEY=*** rejected"]);
     assert!(iso.images.lock().is_empty() && iso.created.lock().is_empty(), "nothing kept, nothing started");
+}
+
+/// Where only the working directory is kept (Fargate), a build is kept only for a service whose
+/// repo says its build stays in its tree: without `build_keeps = "tree"` every start builds in
+/// its own task, said once with what to set, and nothing is kept; with it, built once and kept.
+#[tokio::test]
+async fn where_only_the_tree_is_kept_a_build_is_kept_only_when_its_repo_says_it_stays_there() {
+    use roll_previews::ports::Apps;
+    let e = env(json!({ "enabled": true }));
+    *e.code.build.lock() = Some("pip install -r requirements.txt".into());
+    e.code.open(change("chg_bt", 7));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_bt").unwrap().unwrap();
+    let (rt, iso) = building(&e).await;
+    iso.tree_only.store(true, Ordering::SeqCst);
+    rt.wake(&p.id, "web").await.unwrap();
+    rt.sleep(&p.id, "web").await;
+    rt.wake(&p.id, "web").await.unwrap();
+    let ran: Vec<String> = iso.prepared.lock().iter().map(|(_, run)| run.clone()).collect();
+    let each = "{ pip install -r requirements.txt\n} && { node app.js\n}";
+    assert_eq!(ran, [each, each], "each start installs where it runs: what pip put outside the tree is there");
+    assert!(iso.images.lock().is_empty() && iso.created.lock().is_empty(), "nothing kept, nothing started from a build");
+    let said: Vec<String> = e.engine.store.activity(&p.id).unwrap().into_iter().map(|a| a.message).filter(|m| m.contains("builds each start")).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("web builds each start: ") && said[0].contains("build_keeps = \"tree\""), "{said:?}");
+
+    // A repo that says its build stays in its tree: built once, started from it.
+    *e.code.build_in_tree.lock() = true;
+    e.code.open(change("chg_bt2", 8));
+    e.engine.pass().await.unwrap();
+    let q = e.engine.store.row_by_change("chg_bt2").unwrap().unwrap();
+    rt.wake(&q.id, "web").await.unwrap();
+    rt.sleep(&q.id, "web").await;
+    rt.wake(&q.id, "web").await.unwrap();
+    assert_eq!(iso.prepared.lock().len(), 3, "one build more");
+    assert_eq!(iso.created.lock().iter().map(|(_, run)| run.as_str()).collect::<Vec<_>>(), ["node app.js", "node app.js"]);
+}
+
+/// A build that succeeds and can't be kept (its files are more than a build may leave) doesn't
+/// fail the start: the start builds in its own task, as a runtime that keeps nothing would, the
+/// activity says why once, and the next wake doesn't run a build of its own again.
+#[tokio::test]
+async fn a_build_that_cant_be_kept_builds_each_start_instead() {
+    use roll_previews::ports::Apps;
+    let e = env(json!({ "enabled": true }));
+    *e.code.build.lock() = Some("npm ci && npm run build".into());
+    e.code.open(change("chg_bu", 7));
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_bu").unwrap().unwrap();
+    let (rt, iso) = building(&e).await;
+    iso.unkeepable.store(true, Ordering::SeqCst);
+    rt.wake(&p.id, "web").await.unwrap();
+    rt.sleep(&p.id, "web").await;
+    rt.wake(&p.id, "web").await.unwrap();
+    let ran: Vec<String> = iso.prepared.lock().iter().map(|(_, run)| run.clone()).collect();
+    let each = "{ npm ci && npm run build\n} && { node app.js\n}";
+    assert_eq!(ran, ["npm ci && npm run build", each, each], "one build that couldn't be kept, then each start builds where it runs");
+    assert!(iso.created.lock().is_empty());
+    let said: Vec<String> = e.engine.store.activity(&p.id).unwrap().into_iter().map(|a| a.message).filter(|m| m.contains("builds each start")).collect();
+    assert_eq!(said, ["web builds each start: its build can't be kept (the files are larger than 4096 MiB)"]);
+    let (kept, _) = e.engine.kept_lines(&p.id, p.build(), None, "build:web").unwrap();
+    assert!(kept.ok, "the build itself succeeded: {kept:?}");
 }
 
 /// A service's kept builds go with the pushes they belong to: its current head's and its kept

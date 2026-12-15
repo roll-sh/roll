@@ -14,7 +14,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::StreamExt;
-use code_preview::isolation::{BuildRef, Isolation, Job, Keeps, Kind as JobKind};
+use code_preview::isolation::{BuildRef, Isolation, Job, Keeps, Kind as JobKind, Unkeepable};
 use code_preview::preview::{answers, is_upgrade, strip_hop_by_hop};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -263,8 +263,13 @@ pub struct Runtime {
     /// One build of each [`BuildRef`] at a time: a second start of the revision waits for it,
     /// then runs from what it kept.
     builds: Mutex<HashMap<BuildRef, Arc<tokio::sync::Mutex<()>>>>,
-    /// Previews whose activity said their builds run at each start (a runtime that keeps no build).
-    told_rebuilds: Mutex<std::collections::HashSet<String>>,
+    /// What each preview's activity was told about a service's builds running at each start
+    /// (preview, service, why): each once, gone with the service.
+    told_rebuilds: Mutex<std::collections::HashSet<(String, String, String)>>,
+    /// Builds that succeeded and couldn't be kept for what they left ([`Unkeepable`]), and why:
+    /// their revision builds at each start instead of in a task of its own that keeps nothing.
+    /// In memory: a daemon that starts finds out again, once.
+    unkeepable: Mutex<HashMap<BuildRef, String>>,
     /// The latest requests to each preview's services through this node (newest last), at most
     /// [`REQUESTS_KEPT`] a preview, gone with its last service. Each with whose it was, where
     /// its visitor has the feedback button ([`OwnVisit`]): never kept anywhere else.
@@ -456,6 +461,7 @@ impl Runtime {
             requests: Mutex::new(HashMap::new()),
             builds: Mutex::new(HashMap::new()),
             told_rebuilds: Mutex::default(),
+            unkeepable: Mutex::default(),
             swaps: Mutex::new(HashMap::new()),
             client: Client::builder(TokioExecutor::new()).build_http(),
         })
@@ -511,7 +517,7 @@ impl Runtime {
                 // Its request log is the new holder's now, and the builds this node kept of it go
                 // (ones kept for every node are the new holder's to start from).
                 rt.requests.lock().remove(preview);
-                if rt.iso.keeps_builds() == Keeps::OnThisNode {
+                if rt.iso.keeps_builds() == Keeps::Image {
                     rt.drop_builds(preview, None).await;
                 }
             }
@@ -933,36 +939,65 @@ impl Runtime {
 
     /// The build a start of a service with `build` runs from, built first when it isn't kept
     /// yet, one build at a time per [`BuildRef`] (a second start of the revision waits for it,
-    /// then runs from it). None where the isolation keeps no build: the start's own command
-    /// builds first (`job.run`), said once in the preview's activity.
+    /// then runs from it). None when the start's own command builds first instead (`job.run`),
+    /// said once in the preview's activity with why: the isolation keeps no build, it keeps only
+    /// the tree and the service doesn't say its build stays there, or this build can't be kept.
     #[allow(clippy::too_many_arguments)]
     async fn built(&self, preview: &str, service: &str, live: &Live, t: &Target, job: &mut Job, build: &str, stops: u64) -> anyhow::Result<Option<Built>> {
         let of = build_ref(preview, service, &t.revision);
-        if self.iso.keeps_builds() == Keeps::Nothing {
-            job.run = code_preview::config::in_dir(t.spec.dir.as_deref(), &code_preview::config::build_then_run(Some(build), &t.spec.run));
-            if self.told_rebuilds.lock().insert(preview.to_string()) {
-                let _ = self.store.log(preview, &format!("{} builds each start: this runtime keeps no build", of.service));
-            }
+        let never = match self.iso.keeps_builds() {
+            Keeps::Nothing => Some("this runtime keeps no build"),
+            // Only the tree is kept here: what a build installed anywhere else would be missing
+            // at the start, so the repo has to say there's nothing of the kind.
+            Keeps::Tree if !t.spec.build_in_tree => Some("only a build that writes nothing outside the repo's folder is kept on this runtime (roll.toml: build_keeps = \"tree\" once it does)"),
+            Keeps::Tree | Keeps::Image => None,
+        };
+        if let Some(why) = never {
+            self.builds_each_start(preview, &of, t, job, build, why);
             return Ok(None);
         }
         let one = self.builds.lock().entry(of.clone()).or_default().clone();
         let made = {
             let _turn = one.lock().await;
-            match self.iso.has_build(&of).await {
-                true => Ok(false),
-                false => self.build(preview, live, t, job, build, &of, stops).await.map(|_| true),
+            let refused = self.unkeepable.lock().get(&of).cloned();
+            match refused {
+                Some(why) => Ok(Err(why)),
+                None => match self.iso.has_build(&of).await {
+                    true => Ok(Ok(false)),
+                    false => self.build(preview, live, t, job, build, &of, stops).await.map(|kept| kept.map(|()| true)),
+                },
             }
         };
         drop(one);
         self.builds.lock().retain(|_, l| Arc::strong_count(l) > 1);
-        Ok(Some(Built { of, new: made? }))
+        match made? {
+            Ok(new) => Ok(Some(Built { of, new })),
+            Err(why) => {
+                self.builds_each_start(preview, &of, t, job, build, &why);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Make the start's own command build first, and say why in the preview's activity (once a
+    /// service and reason).
+    fn builds_each_start(&self, preview: &str, of: &BuildRef, t: &Target, job: &mut Job, build: &str, why: &str) {
+        job.run = code_preview::config::in_dir(t.spec.dir.as_deref(), &code_preview::config::build_then_run(Some(build), &t.spec.run));
+        if self.told_rebuilds.lock().insert((preview.to_string(), of.service.clone(), why.to_string())) {
+            let _ = self.store.log(preview, &format!("{} builds each start: {why}", of.service));
+        }
     }
 
     /// Run `build` in a container of its own (the start's job: its image, tree, cache, network
     /// and environment) and keep what it left as `of`. Its output is kept as the preview's
     /// `build:<service>` job at the head the start was at, its time counted as a job's.
+    ///
+    /// A build that fails fails the start. One that succeeds and isn't kept doesn't: `Ok(Err(why))`,
+    /// and the start builds in its own task as a runtime that keeps nothing would. When it's what
+    /// the build left that can't be kept ([`Unkeepable`]), its revision is remembered, so the next
+    /// wake doesn't pay for a build task that keeps nothing again.
     #[allow(clippy::too_many_arguments)]
-    async fn build(&self, preview: &str, live: &Live, t: &Target, job: &Job, build: &str, of: &BuildRef, stops: u64) -> anyhow::Result<()> {
+    async fn build(&self, preview: &str, live: &Live, t: &Target, job: &Job, build: &str, of: &BuildRef, stops: u64) -> anyhow::Result<Result<(), String>> {
         let engine = self.engine()?;
         let base = of.service.as_str();
         let b = Job {
@@ -985,19 +1020,44 @@ impl Runtime {
         if let Err(e) = self.store.add_run_usage(preview, b.memory_mb as f64 / 1024.0, started.elapsed().as_millis() as i64) {
             warn!(%preview, error = %e, "previews: a build's cost");
         }
+        // None: stopped (a sleep, a new deploy) while it was being kept, which isn't waited out.
         let kept_as = match &ran {
-            Ok(0) => self.iso.keep_build(&b.name, of).await,
-            _ => Ok(()),
+            Ok(0) => {
+                let keep = self.iso.keep_build(&b.name, of);
+                tokio::pin!(keep);
+                loop {
+                    tokio::select! {
+                        r = &mut keep => break Some(r),
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                            if live.stops.load(std::sync::atomic::Ordering::SeqCst) != stops {
+                                break None;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => Some(Ok(())),
         };
         self.iso.remove(&b.name).await;
-        let ok = matches!(ran, Ok(0)) && kept_as.is_ok();
-        engine.build_ended(preview, base, &head, &kept, ok, &out).await;
+        engine.build_ended(preview, base, &head, &kept, matches!(ran, Ok(0)), &out).await;
         let tail = last_lines(&out, 30);
-        match ran {
-            Ok(0) => kept_as.map_err(|e| e.context("keeping the build")),
-            Ok(code) => anyhow::bail!("the build failed with exit code {code}\n\n{tail}"),
-            Err(e) if tail.is_empty() => Err(e.context("the build")),
-            Err(e) => Err(anyhow::anyhow!("the build: {e:#}\n\n{tail}")),
+        match (ran, kept_as) {
+            (Ok(0), Some(Ok(()))) => Ok(Ok(())),
+            (Ok(0), None) => anyhow::bail!("stopped while keeping the build"),
+            (Ok(0), Some(Err(e))) => {
+                let why = format!("{e:#}");
+                let lasting = e.downcast_ref::<Unkeepable>().is_some();
+                warn!(%preview, service = %base, lasting, error = %why, "a preview's build wasn't kept");
+                if lasting {
+                    self.unkeepable.lock().insert(of.clone(), format!("its build can't be kept ({why})"));
+                    Ok(Err(format!("its build can't be kept ({why})")))
+                } else {
+                    Ok(Err(format!("its build wasn't kept this time ({why})")))
+                }
+            }
+            (Ok(code), _) => anyhow::bail!("the build failed with exit code {code}\n\n{tail}"),
+            (Err(e), _) if tail.is_empty() => Err(e.context("the build")),
+            (Err(e), _) => Err(anyhow::anyhow!("the build: {e:#}\n\n{tail}")),
         }
     }
 
@@ -1045,11 +1105,12 @@ impl Runtime {
     /// Kept builds past their pushes, then past the cap: a build no push of its service runs any
     /// more (the service's revision, its kept earlier pushes: they go with the earlier pushes
     /// they belong to), every one of a preview that's gone or that a newer build of its ref
-    /// replaced (a crash's leftovers), then the oldest past [`RuntimeConfig::images_max_bytes`].
+    /// replaced (a crash's leftovers), then, past [`RuntimeConfig::images_max_bytes`], the oldest
+    /// of whichever project holds the most.
     /// Only what the store says nothing runs from goes (a store that can't be read keeps it), and
     /// an image a container still uses stays (it's never forced).
     async fn prune_builds(&self) {
-        let mut left: Vec<(u128, u64, String)> = Vec::new();
+        let mut left: Vec<(String, u128, u64, String)> = Vec::new();
         for b in self.iso.builds(None).await {
             let (preview, service, revision) = (&b.of.change, &b.of.service, &b.of.revision);
             let kept = b.current
@@ -1067,17 +1128,23 @@ impl Runtime {
             if !kept && self.iso.remove_build(&b.id).await {
                 continue;
             }
-            left.push((b.made_ms, b.bytes, b.id));
+            let project = self.store.row(preview).map(|r| r.project_id).unwrap_or_default();
+            left.push((project, b.made_ms, b.bytes, b.id));
         }
-        left.sort();
-        let mut total: u64 = left.iter().map(|(_, b, _)| b).sum();
-        for (_, bytes, id) in left {
-            if total <= self.cfg.images_max_bytes {
-                break;
+        // Past the cap, the project holding the most goes first, its oldest build first: one
+        // project's big pushes never push another's builds out while it holds more itself.
+        let mut total: u64 = left.iter().map(|(_, _, b, _)| b).sum();
+        while total > self.cfg.images_max_bytes {
+            let mut held: HashMap<&str, u64> = HashMap::new();
+            for (project, _, bytes, _) in &left {
+                *held.entry(project.as_str()).or_default() += bytes;
             }
-            if self.iso.remove_build(&id).await {
-                total -= bytes;
-            }
+            let Some(most) = held.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0))).map(|(p, _)| p.to_string()) else { break };
+            let Some(at) = left.iter().enumerate().filter(|(_, (p, ..))| *p == most).min_by_key(|(_, (_, made, _, id))| (*made, id.clone())).map(|(i, _)| i) else { break };
+            let (_, _, bytes, id) = left.swap_remove(at);
+            // One that can't go now (an image a container uses) isn't counted against the rest.
+            self.iso.remove_build(&id).await;
+            total -= bytes;
         }
     }
 
@@ -3337,6 +3404,11 @@ impl Apps for Runtime {
                 false => self.drop_builds(preview, Some(service)).await,
                 true => self.prune_builds().await,
             }
+        }
+        // What was said and found out about its builds goes with it.
+        if !service.contains('@') {
+            self.told_rebuilds.lock().retain(|(p, s, _)| !(p == preview && s == service));
+            self.unkeepable.lock().retain(|of, _| !(of.change == preview && of.service == service));
         }
         // The preview's own network goes with its last container (refused while one's attached),
         // its egress proxy first when no service of the preview is left.

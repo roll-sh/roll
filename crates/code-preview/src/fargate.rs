@@ -18,27 +18,33 @@
 //! `RunTask` request (it shows in `DescribeTasks` and CloudTrail): the env travels in the bundle,
 //! whose object is deleted when the run ends.
 //!
-//! A preview's `build` is kept (docs/previews.md, "Build once, start fast"; [`Isolation::keep_build`]):
+//! A preview's `build` is kept when its service says the build stays in its tree
+//! (docs/previews.md, "Build once, start fast"; [`Isolation::keep_build`]):
 //!
 //! - **The build's task** comes from a second copy of the preview template per image, in which
 //!   `run` isn't essential (the task outlives the build's process) and `guard` reads the working
 //!   directory. Its `guard` is `roll-fetch pack`: it waits on the preview port, the one port a
-//!   node reaches a task on.
+//!   node reaches a task on, and obeys only a line that carries the task's own token (random,
+//!   made for this one task, on the guard's command line: it authorises nothing outside the
+//!   task, and the build's own code, which shares the task's network, doesn't have it).
 //! - **Keeping it.** Once `run` has exited 0, this node signs a PUT for a key of the build's own
-//!   and sends it to the guard on that port ([`roll_fetch::handoff`]). The guard packs the working
-//!   directory (the files only: no env), uploads it and answers; the task ends. The customer's
-//!   processes are gone by then (their container stopped), so only roll's code holds the URL.
-//! - **A start of that revision** is the usual task with two bundles for `fetch`: the run's own
-//!   (the env alone, deleted once it's in) and the build's files, through a presigned GET. `run`
-//!   is only `run`.
+//!   and sends it to the guard on that port with the token ([`roll_fetch::handoff`]). The guard
+//!   packs the working directory (the files only: no env), uploads it and answers; the task ends.
+//! - **A start of that revision** is the usual task whose bundle carries the env and, in place of
+//!   a tree, where the build's files are (a presigned GET: in the bundle with the env, never in
+//!   `RunTask`). `run` is only `run`.
 //!
 //! Builds are objects under [`FargateConfig::builds_prefix`],
 //! `<preview>/<service>/<revision>/<when>-<random>.tgz`: the listing is the record (what it's a
 //! build of, its bytes, when it was kept), a key is written once and never again, and every node
 //! of the deployment starts from them.
+//!
+//! Both ends have to know how: this node (`ROLL_CODE_FARGATE_BUILDS=1`) and the template's
+//! `fetch` image, which moves with the stack and not with deploys, so the template says so
+//! itself ([`FETCH_BUILDS_LABEL`] on its `fetch` container). Builds are kept only when both do.
 
 use crate::docker::Tail;
-use crate::isolation::{BuildRef, Couldnt, Isolation, Job, Keeps, KeptBuild, Kind};
+use crate::isolation::{BuildRef, Couldnt, Isolation, Job, Keeps, KeptBuild, Kind, Unkeepable};
 use code_control::About;
 use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
@@ -73,6 +79,9 @@ pub const RUN_SCRIPT: &str = ". /roll/env && exec sh -c \"$0\"";
 pub const STAGE_PATH: &str = "/roll/build.tgz";
 /// The `roll` volume's place in a task.
 const ROLL_DIR: &str = "/roll";
+/// The Docker label on a preview template's `fetch` container that says its image knows
+/// `roll-fetch pack` and a bundle's `build` entry (`"1"`): set in the stack beside the image.
+pub const FETCH_BUILDS_LABEL: &str = "sh.roll.fetch.builds";
 
 /// Keys for an endpoint of its own (tests, MinIO). `Debug` doesn't show them.
 #[derive(Clone)]
@@ -125,9 +134,9 @@ pub struct FargateConfig {
     /// How long a bundle's presigned URL works.
     pub url_expiry: Duration,
     pub limits: roll_fetch::Limits,
-    /// Whether a preview's `build` is kept ([`Isolation::keeps_builds`]). It needs the stack's
-    /// `fetch` image to know `roll-fetch pack` and `fetch --files`, which a node can't see: the
-    /// stack says so (`ROLL_CODE_FARGATE_BUILDS=1`), from the release that carries both.
+    /// Whether this node keeps a preview's `build` ([`Isolation::keeps_builds`];
+    /// `ROLL_CODE_FARGATE_BUILDS=1`). The preview template has to say its `fetch` image can too
+    /// ([`FETCH_BUILDS_LABEL`]): builds are kept only when both do.
     pub keeps_builds: bool,
     /// Where kept builds go: `s3://<bucket>/<builds_prefix><preview>/<service>/<revision>/…`.
     /// Never under [`FargateConfig::prefix`] (the bucket expires that in a day).
@@ -169,6 +178,7 @@ impl FargateConfig {
             prefix.push('/');
         }
         let mut builds_prefix = get("ROLL_CODE_FARGATE_BUILDS_PREFIX").filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "code/builds/".into());
+        let mut builds_prefix = builds_prefix.trim_start_matches('/').to_string();
         if !builds_prefix.ends_with('/') {
             builds_prefix.push('/');
         }
@@ -274,8 +284,9 @@ struct Started {
     template: Arc<Template>,
     /// The last look, for `running`.
     seen: Option<(Instant, bool)>,
-    /// The exit code of a build's process ([`Prepared::keep`]), once it has one.
-    built: Option<i32>,
+    /// A build's task ([`Prepared::keep`]): the token its guard obeys, and its process's exit
+    /// code once it has one.
+    build: Option<(String, Option<i32>)>,
 }
 
 /// Which copy of a template a job runs from.
@@ -335,6 +346,8 @@ pub struct Fargate {
     derived: tokio::sync::Mutex<HashMap<(String, String, Variant), String>>,
     prepared: Mutex<HashMap<String, Prepared>>,
     started: Mutex<HashMap<String, Started>>,
+    /// Whether the preview template, as last read, says its `fetch` image keeps builds.
+    template_builds: std::sync::atomic::AtomicBool,
 }
 
 /// How long a template is used before it's read again (a stack update changes it).
@@ -385,7 +398,9 @@ fn stopped_reason(t: &Task) -> String {
 }
 
 impl Fargate {
-    pub async fn new(cfg: FargateConfig) -> anyhow::Result<Arc<Fargate>> {
+    pub async fn new(mut cfg: FargateConfig) -> anyhow::Result<Arc<Fargate>> {
+        // An object's key starts with no slash: a prefix written with one would match nothing.
+        cfg.builds_prefix = cfg.builds_prefix.trim_start_matches('/').to_string();
         std::fs::create_dir_all(&cfg.scratch).with_context(|| format!("creating {}", cfg.scratch.display()))?;
         let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
             .retry_config(aws_config::retry::RetryConfig::standard().with_max_attempts(3))
@@ -412,7 +427,7 @@ impl Fargate {
             b = b.with_access_key_id(&c.access_key).with_secret_access_key(&c.secret_key);
         }
         let s3 = b.build().context("the bundle bucket")?;
-        Ok(Arc::new(Fargate {
+        let f = Arc::new(Fargate {
             ecs: aws_sdk_ecs::Client::new(&sdk),
             logs: aws_sdk_cloudwatchlogs::Client::new(&sdk),
             s3,
@@ -421,7 +436,16 @@ impl Fargate {
             derived: tokio::sync::Mutex::default(),
             prepared: Mutex::default(),
             started: Mutex::default(),
-        }))
+            template_builds: Default::default(),
+        });
+        // What the preview template says of its `fetch` image, before the first start asks. One
+        // that can't be read yet keeps no build until it can (every later read says again).
+        if f.cfg.keeps_builds
+            && let Err(e) = f.template(&f.cfg.preview_task).await
+        {
+            warn!(error = %format!("{e:#}"), "reading the preview template; builds aren't kept until it's read");
+        }
+        Ok(f)
     }
 
     async fn template(&self, family: &str) -> anyhow::Result<Arc<Template>> {
@@ -432,6 +456,10 @@ impl Fargate {
         let out = self.ecs.describe_task_definition().task_definition(family).send().await.with_context(|| format!("reading task definition {family}"))?;
         let def = out.task_definition.with_context(|| format!("task definition {family} not found"))?;
         let arn = def.task_definition_arn().unwrap_or(family).to_string();
+        if family == self.cfg.preview_task {
+            let can = def.container_definitions().iter().find(|c| c.name() == Some(FETCH)).and_then(|c| c.docker_labels()).and_then(|l| l.get(FETCH_BUILDS_LABEL)).is_some_and(|v| v == "1");
+            self.template_builds.store(can, std::sync::atomic::Ordering::Relaxed);
+        }
         let t = Arc::new(Template { def, arn, fetched: Instant::now() });
         cache.insert(family.to_string(), t.clone());
         Ok(t)
@@ -523,6 +551,15 @@ impl Fargate {
         };
         let _ = tokio::fs::remove_file(&file).await;
         up
+    }
+
+    /// Upload bundle `bundle` for a start whose tree is a kept build's: `env`, and where the
+    /// build's files are.
+    async fn upload_from_build(&self, bundle: &str, env: BTreeMap<String, String>, from: roll_fetch::BuildFiles) -> anyhow::Result<()> {
+        let mut packed = Vec::new();
+        roll_fetch::pack_from_build(&mut packed, &env, &from)?;
+        self.s3.put(&self.key(bundle), PutPayload::from(packed)).await.context("uploading the bundle")?;
+        Ok(())
     }
 
     async fn put_file(&self, bundle: &str, file: &Path) -> anyhow::Result<()> {
@@ -742,13 +779,22 @@ impl Fargate {
     async fn launch_job(&self, name: &str, p: &Prepared, spot: bool, port: Option<u16>) -> anyhow::Result<String> {
         let url = self.bundle_url(&p.bundle).await?;
         let deadline = p.deadline.as_secs().max(60).to_string();
+        // Made for this one task, and worth nothing outside it.
+        let token = p.keep.then(|| {
+            let mut t = [0u8; 32];
+            roll_crypto::random(&mut t);
+            hex::encode(t)
+        });
         let guard = match (p.kind, port) {
-            // A build: the guard hands its files over, on the port a node reaches a task on.
+            // A build: the guard hands its files over, on the port a node reaches a task on, to
+            // whoever says this task's token.
             _ if p.keep => vec![
                 "roll-fetch".into(),
                 "pack".into(),
                 "--listen".into(),
                 self.cfg.preview_port.to_string(),
+                "--token".into(),
+                token.clone().unwrap_or_default(),
                 "--tree".into(),
                 p.kind.workdir().into(),
                 "--stage".into(),
@@ -770,19 +816,14 @@ impl Fargate {
             ],
             _ => vec!["roll-fetch".into(), "deadline".into(), deadline],
         };
-        let mut fetch = Self::fetch_command(&url, p.kind.workdir(), None);
-        if let Some(key) = &p.files {
-            let files = self.s3.signed_url(Method::GET, key, self.cfg.url_expiry).await.context("signing the build's URL")?.to_string();
-            fetch.extend(["--files".into(), files, "--files-max-bytes".into(), self.cfg.build_max_bytes.to_string()]);
-        }
         let containers = vec![
-            container_override(FETCH, fetch),
+            container_override(FETCH, Self::fetch_command(&url, p.kind.workdir(), None)),
             container_override(GUARD, guard),
             container_override(RUN, vec![RUN_SCRIPT.to_string(), p.run.clone()]),
         ];
         let group = format!("roll-{}", p.kind.as_str());
         let arn = self.launch(Launch { name, group: &group, task_def: &p.task_def, spot, cpu: p.cpu, memory: p.memory, disk_gib: None, containers }).await?;
-        self.started.lock().insert(name.to_string(), Started { arn: arn.clone(), bundle: p.bundle.clone(), template: p.template.clone(), seen: None, built: None });
+        self.started.lock().insert(name.to_string(), Started { arn: arn.clone(), bundle: p.bundle.clone(), template: p.template.clone(), seen: None, build: token.map(|t| (t, None)) });
         Ok(arn)
     }
 
@@ -856,8 +897,9 @@ impl Fargate {
         self.kept(&self.build_dir(of)).await.into_iter().rfind(|b| b.of == *of).map(|b| ObjPath::from(b.id))
     }
 
-    /// Ask the build's task at `addr` for its files, to be put at `key`: the bytes it kept.
-    async fn hand_over(&self, addr: SocketAddr, key: &ObjPath) -> anyhow::Result<u64> {
+    /// Ask the build's task at `addr` for its files, to be put at `key`: the bytes it kept. A
+    /// refusal for what the build left is an [`Unkeepable`].
+    async fn hand_over(&self, addr: SocketAddr, token: &str, key: &ObjPath) -> anyhow::Result<u64> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         let url = self.s3.signed_url(Method::PUT, key, self.cfg.url_expiry).await.context("signing the build's URL")?.to_string();
         let asked = async {
@@ -873,11 +915,16 @@ impl Fargate {
                 tokio::time::sleep(self.cfg.poll).await;
             };
             let mut conn = tokio::io::BufReader::new(conn);
-            conn.get_mut().write_all(roll_fetch::handoff::ask(&url).as_bytes()).await?;
+            conn.get_mut().write_all(roll_fetch::handoff::ask(token, &url).as_bytes()).await?;
             let mut line = String::new();
             (&mut conn).take(roll_fetch::handoff::MAX_LINE).read_line(&mut line).await?;
-            // Its words are its own (a file's name, a size): never the URL, which it doesn't echo.
-            roll_fetch::handoff::answered(&line).map_err(|why| anyhow!("{}", why.replace(&url, "…")))
+            // Its words are its own (a file's name, a size): never the URL or the token, which it
+            // doesn't echo.
+            let clean = |why: String| why.replace(&url, "…").replace(token, "…");
+            roll_fetch::handoff::answered(&line).map_err(|r| match r {
+                roll_fetch::handoff::Refusal::Files(why) => anyhow::Error::new(Unkeepable(clean(why))),
+                roll_fetch::handoff::Refusal::Other(why) => anyhow!("{}", clean(why)),
+            })
         };
         // Packing and uploading have as long as the URL works.
         tokio::time::timeout(self.cfg.url_expiry, asked).await.map_err(|_| anyhow!("its files weren't uploaded within {}s", self.cfg.url_expiry.as_secs()))?
@@ -892,7 +939,7 @@ impl Isolation for Fargate {
 
     async fn prepare(&self, job: &Job, tree: &Path) -> anyhow::Result<()> {
         // A build is kept only from a preview's own task, and only where builds are kept.
-        let keep = job.keep && job.kind == Kind::Preview && self.cfg.keeps_builds;
+        let keep = job.keep && job.kind == Kind::Preview && self.keeps_builds() == Keeps::Tree;
         let (template, task_def, cpu, memory) = self.sized(job, if keep { Variant::Build } else { Variant::Run }).await?;
         let env: BTreeMap<String, String> = job.env.iter().cloned().collect();
         let bundle = format!("{}-{}", job.name, crate::docker::random_suffix());
@@ -902,21 +949,24 @@ impl Isolation for Fargate {
         Ok(())
     }
 
+    /// The working directory's files, when this node and the template's `fetch` image both can.
     fn keeps_builds(&self) -> Keeps {
-        if self.cfg.keeps_builds { Keeps::ForEveryNode } else { Keeps::Nothing }
+        if self.cfg.keeps_builds && self.template_builds.load(std::sync::atomic::Ordering::Relaxed) { Keeps::Tree } else { Keeps::Nothing }
     }
 
     async fn has_build(&self, of: &BuildRef) -> bool {
         self.build_key(of).await.is_some()
     }
 
-    /// The job's task takes its tree from the build's files; its own bundle carries the env alone.
+    /// The job's task takes its tree from the build's files: its own bundle carries the env and
+    /// where they are (a presigned GET, there with the env's values and never in `RunTask`).
     async fn create(&self, job: &Job, from: &BuildRef) -> anyhow::Result<()> {
         let files = self.build_key(from).await.context("the build isn't kept any more")?;
         let (template, task_def, cpu, memory) = self.sized(job, Variant::Run).await?;
         let env: BTreeMap<String, String> = job.env.iter().cloned().collect();
         let bundle = format!("{}-{}", job.name, crate::docker::random_suffix());
-        self.upload(&bundle, env, None).await?;
+        let url = self.s3.signed_url(Method::GET, &files, self.cfg.url_expiry).await.context("signing the build's URL")?.to_string();
+        self.upload_from_build(&bundle, env, roll_fetch::BuildFiles { url, max_bytes: self.cfg.build_max_bytes }).await?;
         let p = Prepared { kind: job.kind, bundle, template, task_def, run: job.run.clone(), cpu, memory, deadline: job.deadline, keep: false, files: Some(files) };
         self.set_prepared(&job.name, p).await;
         Ok(())
@@ -925,9 +975,11 @@ impl Isolation for Fargate {
     async fn keep_build(&self, name: &str, of: &BuildRef) -> anyhow::Result<()> {
         let s = self.started.lock().get(name).cloned().with_context(|| format!("{name} isn't running"))?;
         // Only what a build that succeeded left is kept, whoever asks.
-        if s.built != Some(0) {
-            bail!("the build didn't exit 0");
-        }
+        let token = match &s.build {
+            Some((token, Some(0))) => token.clone(),
+            Some(_) => bail!("the build didn't exit 0"),
+            None => bail!("{name}'s task wasn't made to hand its files over"),
+        };
         let t = self.describe(&s.arn).await?.context("the build's task is gone")?;
         if t.last_status() == Some("STOPPED") {
             bail!("the build's task stopped before its files were kept: {}", stopped_reason(&t));
@@ -937,7 +989,7 @@ impl Isolation for Fargate {
         // A key of its own: one written before is never written again.
         let made = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
         let key = ObjPath::from(format!("{}{made:013}-{}.tgz", self.build_dir(of), crate::docker::random_suffix()));
-        let kept = match self.hand_over(addr, &key).await {
+        let kept = match self.hand_over(addr, &token, &key).await {
             // It's there, whole (a PUT is), before the build counts as kept.
             Ok(bytes) => self.s3.head(&key).await.map(|m| (bytes, m.size)).context("the build's files aren't in the bucket"),
             Err(e) => Err(e),
@@ -997,8 +1049,8 @@ impl Isolation for Fargate {
             }
             if let Some(code) = container(&t, RUN).and_then(Container::exit_code) {
                 self.log_into(&p.template, RUN, &arn, &tail).await;
-                if let Some(s) = self.started.lock().get_mut(name).filter(|s| s.arn == arn) {
-                    s.built = Some(code);
+                if let Some((_, built)) = self.started.lock().get_mut(name).filter(|s| s.arn == arn).and_then(|s| s.build.as_mut()) {
+                    *built = Some(code);
                 }
                 return Ok(code);
             }

@@ -69,11 +69,17 @@ impl Fake {
         let mut run = c("run", image);
         run["entryPoint"] = json!(["sh", "-c"]);
         run["workingDirectory"] = json!(workdir);
+        // As the stack's templates: `fetch` writes the working directory and the `roll` volume,
+        // and says what its image can do.
+        let mut fetch = c("fetch", "fetch:1");
+        fetch["mountPoints"] = json!([{ "sourceVolume": "work", "containerPath": workdir }, { "sourceVolume": "roll", "containerPath": "/roll" }]);
+        fetch["dockerLabels"] = json!({ code_preview::fargate::FETCH_BUILDS_LABEL: "1" });
         let def = json!({
             "family": family, "taskDefinitionArn": format!("arn:aws:ecs:us-east-1:1:task-definition/{family}:1"), "revision": 1,
             "status": "ACTIVE", "networkMode": "awsvpc", "requiresCompatibilities": ["FARGATE"], "cpu": "256", "memory": "512",
             "taskRoleArn": "arn:aws:iam::1:role/runner-task", "executionRoleArn": "arn:aws:iam::1:role/runner-exec",
-            "containerDefinitions": [c("fetch", "fetch:1"), c("guard", "fetch:1"), run],
+            "volumes": [{ "name": "work" }, { "name": "roll" }],
+            "containerDefinitions": [fetch, c("guard", "fetch:1"), run],
         });
         self.0.lock().defs.insert(family.into(), def);
     }
@@ -217,12 +223,11 @@ async fn execute(f: Fake, arn: String, req: Value) {
     std::fs::create_dir(&tree).unwrap();
     let fetched = async {
         let bytes = reqwest::get(flag(&fetch, "--url")).await?.error_for_status()?.bytes().await?;
-        roll_fetch::unpack(&bytes[..], &tree, &env, roll_fetch::Limits::default())?;
-        // A kept build's files are the tree, in place of one the run's bundle would carry.
-        let files = flag(&fetch, "--files");
-        if !files.is_empty() {
-            let bytes = reqwest::get(files).await?.error_for_status()?.bytes().await?;
-            roll_fetch::unpack_files(&bytes[..], &tree, roll_fetch::files_limits(flag(&fetch, "--files-max-bytes").parse()?))?;
+        // A kept build's files are the tree, when the run's bundle names them instead of one.
+        let (_, build) = roll_fetch::unpack_run(&bytes[..], &tree, &env, roll_fetch::Limits::default())?;
+        if let Some(build) = build {
+            let bytes = reqwest::get(&build.url).await?.error_for_status()?.bytes().await?;
+            roll_fetch::unpack_files(&bytes[..], &tree, roll_fetch::files_limits(build.max_bytes))?;
         }
         anyhow::Ok(())
     }
@@ -275,7 +280,7 @@ async fn execute(f: Fake, arn: String, req: Value) {
             let limits = roll_fetch::files_limits(flag(&guard, "--max-bytes").parse().unwrap());
             let by = tokio::time::Instant::now() + Duration::from_secs(flag(&guard, "--deadline").parse().unwrap());
             assert_eq!((flag(&guard, "--tree"), flag(&guard, "--stage")), ("/app".to_string(), code_preview::fargate::STAGE_PATH.to_string()));
-            let kept = roll_fetch::handoff::serve(&l, &tree, &dir.path().join("build.tgz"), limits, by).await;
+            let kept = roll_fetch::handoff::serve(&l, &flag(&guard, "--token"), &tree, &dir.path().join("build.tgz"), limits, by).await;
             set(&f, &arn, |t| {
                 container(t, "guard")["exitCode"] = json!(if kept.is_ok() { 0 } else { 1 });
                 stop(t, "EssentialContainerExited", "Essential container in task exited");
@@ -325,6 +330,8 @@ struct Bucket {
     /// Once this key is read, it holds these bytes instead: a write between a read and the
     /// reader's own write.
     after_get: Option<(String, Vec<u8>)>,
+    /// PUTs of keys holding this are refused (403), as an expired signature's would be.
+    refuse_puts: Option<String>,
 }
 
 type Objects = Arc<Mutex<Bucket>>;
@@ -358,6 +365,7 @@ async fn s3(State(o): State<Objects>, req: Request<Body>) -> Response {
     let query = req.uri().query().unwrap_or_default().to_string();
     let bulk_delete = query.split('&').any(|p| p == "delete" || p == "delete=");
     let if_match = req.headers().get("if-match").map(|v| v.to_str().unwrap().to_string());
+    let only_new = req.headers().get("if-none-match").is_some_and(|v| v == "*");
     let method = req.method().clone();
     let body = axum::body::to_bytes(req.into_body(), 1 << 30).await.unwrap();
     let meta = |data: &[u8]| {
@@ -366,10 +374,16 @@ async fn s3(State(o): State<Objects>, req: Request<Body>) -> Response {
     match method {
         Method::PUT => {
             let mut b = o.lock();
+            if b.refuse_puts.as_ref().is_some_and(|r| key.contains(r)) {
+                return (StatusCode::FORBIDDEN, "<Error><Code>AccessDenied</Code><Message>Request has expired</Message></Error>").into_response();
+            }
             if let Some(want) = if_match
                 && b.objects.get(&key).is_none_or(|d| etag(d) != want)
             {
                 return (StatusCode::PRECONDITION_FAILED, "<Error><Code>PreconditionFailed</Code><Message>no</Message></Error>").into_response();
+            }
+            if only_new && b.objects.contains_key(&key) {
+                return (StatusCode::PRECONDITION_FAILED, "<Error><Code>PreconditionFailed</Code><Message>it exists</Message></Error>").into_response();
             }
             let tag = etag(&body);
             b.objects.insert(key, body.to_vec());
@@ -534,6 +548,8 @@ struct Env {
     fake: Fake,
     fargate: Arc<Fargate>,
     store: Store,
+    /// Where a node reaches a task (the fake's one listener).
+    preview_port: u16,
     _scratch: tempfile::TempDir,
 }
 
@@ -572,11 +588,12 @@ async fn env() -> Env {
         url_expiry: Duration::from_secs(300),
         limits: roll_fetch::Limits::default(),
         keeps_builds: true,
-        builds_prefix: "code/builds/".into(),
+        // Written with a slash, as a person might: keys have none.
+        builds_prefix: "/code/builds/".into(),
         build_max_bytes: 1 << 20,
     };
     let fargate = Fargate::new(cfg).await.unwrap();
-    Env { fake, fargate, store, _scratch: scratch }
+    Env { fake, fargate, store, preview_port, _scratch: scratch }
 }
 
 async fn until<T>(what: &str, secs: u64, mut f: impl AsyncFnMut() -> Option<T>) -> T {
@@ -919,7 +936,7 @@ async fn a_kept_build_is_what_every_start_of_its_revision_runs_from() {
     std::fs::write(tree.path().join("index.html"), "source\n").unwrap();
     // A revision that isn't a plain key part, as a git host's ref can be.
     let of = code_preview::BuildRef { change: "pv_1".into(), service: "web".into(), revision: "feat/x@1".into() };
-    assert_eq!(e.fargate.keeps_builds(), code_preview::Keeps::ForEveryNode);
+    assert_eq!(e.fargate.keeps_builds(), code_preview::Keeps::Tree, "this node and the template's fetch image both say so");
     assert!(!e.fargate.has_build(&of).await);
 
     let build = service_job("roll-previews-web-build", "cp index.html built.html && echo \"built with ${SESSION_KEY%%-*}\"", None);
@@ -927,6 +944,13 @@ async fn a_kept_build_is_what_every_start_of_its_revision_runs_from() {
     let tail = Arc::new(Mutex::new(code_preview::docker::Tail::new(1 << 20)));
     assert_eq!(e.fargate.attach(&build.name, tail.clone()).await.unwrap(), 0);
     assert_eq!(tail.lock().text().trim(), "built with sk", "the build ran with the start's env");
+    // The build shares its task's network: a line without the task's token is dropped, and
+    // nothing is uploaded where it says.
+    let mut other = tokio::net::TcpStream::connect(("127.0.0.1", e.preview_port)).await.unwrap();
+    other.write_all(format!("put guessed {}/{BUCKET}/code/builds/theirs.tgz\n", e.store.endpoint).as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    other.read_to_string(&mut answer).await.unwrap();
+    assert_eq!((answer.as_str(), e.store.keys("code/builds/").await.len()), ("", 0));
     e.fargate.keep_build(&build.name, &of).await.unwrap();
     e.fargate.remove(&build.name).await;
 
@@ -962,11 +986,14 @@ async fn a_kept_build_is_what_every_start_of_its_revision_runs_from() {
     assert_eq!(command(&runs[0], "run"), [RUN_SCRIPT, build.run.as_str()]);
     assert_eq!(command(&runs[0], "guard")[..2], ["roll-fetch", "pack"]);
     assert_eq!(flag(&command(&runs[0], "guard"), "--max-bytes"), (1u64 << 20).to_string());
-    assert!(flag(&command(&runs[0], "fetch"), "--files").is_empty(), "the build's own tree comes from its bundle");
+    assert_eq!(flag(&command(&runs[0], "guard"), "--token").len(), 64, "a token of the task's own");
     for run in &runs[1..] {
         assert_eq!(command(run, "run"), [RUN_SCRIPT, "httpd -f -p $PORT -h /app"], "only run");
         assert_eq!(command(run, "guard")[..2], ["roll-fetch", "proxy"]);
-        assert!(flag(&command(run, "fetch"), "--files").contains("code/builds/pv_1/web/"), "{run}");
+        // Where the build's files are travels in the bundle, with the env: the request is a
+        // start's as any, with nothing that opens the build in it.
+        assert_eq!(command(run, "fetch").len(), command(&runs[0], "fetch").len(), "{run}");
+        assert!(!run.to_string().contains("code/builds"), "{run}");
     }
     // Each start got its env in its own bundle, gone once it was in; the build stays.
     assert_eq!(e.fake.0.lock().envs.values().filter(|env| env.contains("export SESSION_KEY='sk-s3cr3t'")).count(), 3);
@@ -977,6 +1004,11 @@ async fn a_kept_build_is_what_every_start_of_its_revision_runs_from() {
     let defs = e.fake.calls("RegisterTaskDefinition");
     let essential: Vec<bool> = defs.iter().map(|d| d["containerDefinitions"][2]["essential"] != false).collect();
     assert_eq!(essential, [false, true], "{defs:?}");
+    // Its guard reads the working directory and stages the bundle on the `roll` volume; a
+    // start's guard mounts nothing.
+    let guard_mounts = |d: &Value| d["containerDefinitions"][1]["mountPoints"].as_array().cloned().unwrap_or_default();
+    assert_eq!(guard_mounts(&defs[0]), [json!({ "sourceVolume": "work", "containerPath": "/app", "readOnly": true }), json!({ "sourceVolume": "roll", "containerPath": "/roll", "readOnly": false })]);
+    assert!(guard_mounts(&defs[1]).is_empty());
     assert_ne!(runs[0]["taskDefinition"], runs[1]["taskDefinition"]);
 
     // It goes when it's removed, and only a build's key ever does.
@@ -987,7 +1019,8 @@ async fn a_kept_build_is_what_every_start_of_its_revision_runs_from() {
 }
 
 /// Nothing is kept of a build that failed, whoever asks, nor of one whose files are past the
-/// size a build may leave: the start's error says which.
+/// size a build may leave (said as the build's own doing, which a caller falls back on), nor of
+/// one whose upload was refused (said with no URL or token in it).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_build_that_fails_or_leaves_too_much_keeps_nothing() {
     use code_preview::Isolation;
@@ -1008,11 +1041,24 @@ async fn a_build_that_fails_or_leaves_too_much_keeps_nothing() {
     let (code, text, kept) = attach("echo half > built.html; echo boom >&2; exit 3").await;
     assert_eq!((code, text.trim()), (3, "boom"));
     assert!(format!("{:#}", kept.unwrap_err()).contains("didn't exit 0"));
-    // 2 MiB where a build may leave 1.
+    // 2 MiB where a build may leave 1: what the build left can't be kept, now or again.
     let (code, _, kept) = attach("dd if=/dev/zero of=big.bin bs=1024 count=2048 2>/dev/null").await;
     assert_eq!(code, 0);
-    let why = format!("{:#}", kept.unwrap_err());
-    assert!(why.contains("the files are larger than 1 MiB") && !why.contains("X-Amz-"), "{why}");
+    let refused = kept.unwrap_err();
+    assert!(refused.downcast_ref::<code_preview::isolation::Unkeepable>().is_some(), "{refused:#}");
+    assert!(format!("{refused:#}").contains("the files are larger than 1 MiB"), "{refused:#}");
+    // An upload the bucket refuses (the in-process one can be told to): not the build's doing,
+    // and said without the URL it was sent or the task's token.
+    if let Some(bucket) = &e.store.objects {
+        bucket.lock().refuse_puts = Some("code/builds/".into());
+        let (code, _, kept) = attach("echo fine > built.html").await;
+        let refused = kept.unwrap_err();
+        let why = format!("{refused:#}");
+        let token = flag(&command(e.fake.calls("RunTask").last().unwrap(), "guard"), "--token");
+        assert!(code == 0 && refused.downcast_ref::<code_preview::isolation::Unkeepable>().is_none() && why.contains("403"), "{why}");
+        assert!(!why.contains("X-Amz-") && !why.contains("code/builds") && !why.contains(&token), "{why}");
+        bucket.lock().refuse_puts = None;
+    }
 
     assert!(!e.fargate.has_build(&of).await);
     assert_eq!(e.store.keys("code/builds/").await, Vec::<String>::new());

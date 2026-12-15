@@ -548,7 +548,7 @@ impl Isolation for Docker {
     }
 
     fn keeps_builds(&self) -> Keeps {
-        Keeps::OnThisNode
+        Keeps::Image
     }
 
     async fn keep_build(&self, name: &str, of: &BuildRef) -> anyhow::Result<()> {

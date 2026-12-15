@@ -448,6 +448,7 @@ pub fn service_of(repo: &str, p: &PreviewSpec) -> ServiceSpec {
         dir: p.dir.clone(),
         image: p.image.clone(),
         build: p.build.clone(),
+        build_in_tree: p.build_in_tree,
         run: p.run.clone(),
         port: p.port,
         memory_mb: p.memory_mb,
