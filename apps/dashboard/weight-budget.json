@@ -13,6 +13,6 @@
   },
   "change": {
     "kib": 990,
-    "why": "a change's page: 946 KiB on 2026-12-15, after asking for a review (its reviewer picker, base-ui's combobox and floating-ui) moved to the writer's lazy page (#REVS); 1,120 before"
+    "why": "a change's page: 946 KiB on 2026-12-15, after asking for a review (its reviewer picker, base-ui's combobox and floating-ui) moved to the writer's lazy page (#2809); 1,120 before"
   }
 }

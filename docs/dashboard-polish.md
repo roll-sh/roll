@@ -2530,7 +2530,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   it did. A link followed opens its file (a folded or Viewed one too), draws the rows and puts them
   in the middle of the screen; a line outside the diff opens at the file (`lib/diff-link.ts`).
 
-## A pull request's revisions (#REVS)
+## A pull request's revisions (#2809)
 
 - Beside All changes and Since your review, a Revisions menu lists each push, newest first: one
   shows what that push changed (from the head before it), shift-click another for the range
