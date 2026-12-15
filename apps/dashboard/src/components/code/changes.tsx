@@ -582,7 +582,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                           <DiffViewer lineLinks
                             files={partDiff.files}
                             review={span.to === head ? { ...diffReview, compose: diffReview.compose && { ...diffReview.compose, newSideOnly: true }, threads: partThreads } : { threads: [] }}
-                            viewedScope={pick ? undefined : `${c.id}:since`}
+                            viewedScope={`${c.id}:since`}
                             at={repo ? { repo: repo.full_name, rev: partDiff.head } : undefined}
                           />
                         ) : (

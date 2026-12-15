@@ -211,10 +211,13 @@ describe("CodeChange: since your review", () => {
     // One revision: what its push changed, from the head before it, and the base it moved to said.
     await u.click(screen.getByRole("button", { name: "Revisions" }));
     // Each push's head message (GitHub's commits list).
-    expect(screen.getByRole("menuitemcheckbox", { name: /Rebase onto main and fix the parser/ })).toBeInTheDocument();
+    // ...and that it moved to another base than the push before it.
+    expect(screen.getByRole("menuitemcheckbox", { name: /^Revision 2\s*· rebased.*Rebase onto main and fix the parser/ })).toBeInTheDocument();
     await u.click(screen.getByRole("menuitemcheckbox", { name: /^Revision 2/ }));
     expect(api.compareTrees).toHaveBeenLastCalledWith("acme/web", "cs_old000000", "cs_two");
     expect(await screen.findByText(/The base moved between these revisions/)).toBeInTheDocument();
+    // Its files can be marked Viewed too (one set for every part of the diff).
+    expect(await screen.findByRole("checkbox", { name: "Viewed src/since.ts" })).toBeInTheDocument();
     // Shift-click: the range from it to the latest.
     await u.click(screen.getByRole("button", { name: "Revision 2" }));
     await u.keyboard("{Shift>}");
