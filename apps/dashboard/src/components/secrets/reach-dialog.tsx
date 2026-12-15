@@ -4,7 +4,7 @@ import { canRotate, type CutOff, type Environment, type Holder, type Link, type 
 import { Dialog } from "../agents/ui/dialog";
 import { useSecrets } from "./secrets-page";
 import { ActorMark, ago, button, dangerButton, ErrorNote, errorText, field, ghost, label, until, useLoad } from "./ui";
-import { Connecting } from "@/components/ui";
+import { Connecting } from "@/components/loading";
 
 type Step = { kind: "reach" } | { kind: "confirm" } | { kind: "done"; result: CutOff };
 

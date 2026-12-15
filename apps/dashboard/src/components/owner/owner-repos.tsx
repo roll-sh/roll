@@ -1,4 +1,4 @@
-import { Connecting } from "@/components/ui";
+import { Connecting } from "@/components/loading";
 import { GitMerge, Star } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { VisibilityBadge } from "@/components/code/shared";
