@@ -3934,6 +3934,51 @@ async fn a_failed_flow_holds_the_change_unless_main_fails_the_same_way() {
     assert!(!v.pages.iter().any(|p| p.path == "flow:checkout.1") && v.state == VisualState::Unchanged, "nothing holds it: {v:?}");
 }
 
+/// A flow that fails on a change's preview keeps its run's recording (docs/previews.md, "A failed
+/// flow's run as a replay"), with its steps marked and why it failed on the step it failed at,
+/// read as the flow's results are; main's replays ask for none, and main's run of it replaces it
+/// with none.
+#[tokio::test]
+async fn a_failed_flows_run_on_a_change_keeps_its_recording_and_mains_keeps_none() {
+    use roll_previews::flows::FlowFailure;
+    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    *e.apps.shot.lock() = Some(grey(0));
+    e.code.open(change("chg_fr", 1));
+    let chg = || e.engine.store.row_by_change("chg_fr").unwrap().unwrap();
+    passes_until(&e, "the change's preview", || e.engine.store.row_by_change("chg_fr").unwrap().is_some_and(|r| r.state == State::Ready && e.engine.store.screenshot_head(&r.id).unwrap().is_some())).await;
+    let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
+    // Whatever run asks for its failed flows' recordings gets this one.
+    let page = json!({ "v": 1, "path": "/checkout", "at": 5000, "events": [
+        { "k": "snap", "t": 0, "w": 1280, "h": 800, "x": 0, "y": 0, "nodes": [{ "i": 1, "p": 0, "n": "html" }] },
+        { "k": "error", "t": 3000, "m": "TypeError: boom" },
+    ] });
+    e.apps.flow_recordings.lock().insert("checkout".into(), (page.to_string(), vec![roll_previews::recording::StepAt { n: 1, t: 1000 }]));
+    let session = keep_checkout_session(&e, &chg().id);
+    let (flow, _) = e.engine.make_flow(&e.project, &chg().id, "checkout", roll_previews::engine::flows::FlowSource::Session(session), "ada").await.unwrap();
+    let ran = || e.engine.store.flow(&e.project, &flow.id).unwrap().unwrap().last_run;
+    passes_until(&e, "main's run", || ran().is_some_and(|r| r.preview == base.id)).await;
+    // The change's next push took "#add" away: its run fails at step 1, and keeps its recording.
+    let gone = FlowFailure { step: 1, why: "click #add: nothing matched".into() };
+    e.apps.page_report.lock().insert("flow:checkout.1".into(), roll_previews::PageReport { step: Some(gone.why.clone()), step_at: Some(gone.step), ..Default::default() });
+    e.code.edit("chg_fr", |c| c.head = "cs_fr2".into());
+    passes_until(&e, "the change's failed run", || ran().is_some_and(|r| r.preview == chg().id && r.failed.is_some())).await;
+    assert!(ran().unwrap().recording, "watchable");
+    let r = e.engine.flow_recording(&e.project, &flow.id).await.unwrap();
+    assert_eq!(r.preview, chg().id);
+    let v: serde_json::Value = serde_json::from_str(&r.json).unwrap();
+    let events = v["events"].as_array().unwrap();
+    assert!(events.iter().any(|e| e["k"] == "error" && e["m"] == "TypeError: boom"), "{v}");
+    let steps: Vec<&serde_json::Value> = events.iter().filter(|e| e["k"] == "step").collect();
+    assert_eq!(steps, [&json!({ "k": "step", "t": 1000, "n": 1, "why": gone.why })]);
+    // Main fails the same way once its steps change: its run replaces the change's, keeping none.
+    let mut steps = flow.steps.clone();
+    steps.insert(0, roll_previews::flows::FlowStep::Wait(100));
+    e.engine.update_flow(&e.project, &flow.id, None, Some(&steps), Some(1), "ada").await.unwrap();
+    passes_until(&e, "main's failed run", || ran().is_some_and(|r| r.preview == base.id && r.failed.is_some())).await;
+    assert!(!ran().unwrap().recording);
+    assert!(e.engine.flow_recording(&e.project, &flow.id).await.is_err(), "gone with the change's run");
+}
+
 /// A flow made or edited wakes only main's preview (what the changes are compared with), never a
 /// branch's; and a run that fails is tried once more, then waits for the flows or the head to
 /// change instead of starting a browser at every converge.
@@ -4435,7 +4480,7 @@ async fn a_flows_history_keeps_main_apart_from_changes_and_restarts_after_an_edi
     let run = || e.engine.store.flows(&e.project).unwrap()[0].last_run.clone().unwrap();
     // Main ran it a few times more, never flaky.
     for _ in 0..roll_previews::flows::STEADY_RUNS {
-        e.engine.store.set_flow_run(&e.project, "checkout", &run(), true).unwrap();
+        e.engine.store.set_flow_run(&e.project, "checkout", &run(), true, None).unwrap();
     }
     let queue = [Some(failed_at_1("its 20 s were up", true)), None].into_iter().map(|r| r.into_iter().map(|r| ("flow:checkout.1".to_string(), r)).collect()).collect();
     e.apps.flow_reports.lock().insert(id.clone(), queue);
@@ -4458,7 +4503,7 @@ async fn a_flows_history_keeps_main_apart_from_changes_and_restarts_after_an_edi
     assert!(run().recent.len() <= 1 && run().recent_changes.is_empty(), "{:?}", run());
     // A run of the old steps that ends after the edit records nothing toward the new.
     let before = run();
-    e.engine.store.set_flow_run(&e.project, "checkout", &roll_previews::flows::LastRun { retried: Some(roll_previews::flows::FlowFailure { step: 1, why: "its 20 s were up".into() }), ..old }, true).unwrap();
+    e.engine.store.set_flow_run(&e.project, "checkout", &roll_previews::flows::LastRun { retried: Some(roll_previews::flows::FlowFailure { step: 1, why: "its 20 s were up".into() }), ..old }, true, None).unwrap();
     assert_eq!(run().recent, before.recent, "{:?}", run());
 }
 
@@ -4939,7 +4984,7 @@ async fn a_flow_flaky_on_main_is_quarantined_in_that_engine_until_a_clean_streak
     let slow = FlowFailure { step: 1, why: "its 20 s were up".into() };
     let in_firefox = |retried: Option<FlowFailure>| roll_previews::flows::LastRun { engines: vec![EngineRun { engine: "firefox".into(), failed: None, retried }], ..run() };
     for _ in 0..QUARANTINE_FLAKES {
-        e.engine.store.set_flow_run(&e.project, "checkout", &in_firefox(Some(slow.clone())), true).unwrap();
+        e.engine.store.set_flow_run(&e.project, "checkout", &in_firefox(Some(slow.clone())), true, None).unwrap();
     }
     // The change fails in Firefox where main passes.
     e.apps.page_report.lock().insert("flow:checkout.1@firefox".into(), failed_at_1("click #add: nothing matched", false));
@@ -4954,7 +4999,7 @@ async fn a_flow_flaky_on_main_is_quarantined_in_that_engine_until_a_clean_streak
     assert!(!review().pages.iter().any(|p| p.path == "flow:checkout.1@firefox") && review().state == VisualState::Unchanged, "it holds nothing: {:?}", review());
     // A clean streak on main takes it out.
     for _ in 0..QUARANTINE_CLEAN {
-        e.engine.store.set_flow_run(&e.project, "checkout", &in_firefox(None), true).unwrap();
+        e.engine.store.set_flow_run(&e.project, "checkout", &in_firefox(None), true, None).unwrap();
     }
     e.code.edit("chg_qt", |c| c.head = "cs_qt3".into());
     passes_until(&e, "the change's next Firefox result", || shot_at(&e, &id, "cs_qt3") && result("cs_qt3", Some("firefox")).is_some()).await;

@@ -120,6 +120,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/previews/projects/{project}/hooks/{hook}", axum::routing::delete(delete_hook))
         .route("/v1/previews/projects/{project}/flows", get(flows).post(make_flow))
         .route("/v1/previews/projects/{project}/flows/{flow}", get(flow).put(update_flow).delete(delete_flow))
+        .route("/v1/previews/projects/{project}/flows/{flow}/recording", get(flow_recording))
         .route_layer(axum::middleware::from_fn_with_state(engine.clone(), scoped))
         // A deploy hook: the secret in its path is the credential (rolld's gate lets it through).
         .route("/v1/previews/hooks/{secret}", axum::routing::post(run_hook))
@@ -2385,6 +2386,28 @@ async fn flow(AxState(e): S, Path((project, flow)): Path<(String, String)>) -> c
     })
     .await?;
     Ok(Json(json!({ "flow": flow })))
+}
+
+/// `GET …/flows/{flow}/recording` → `{flow, preview, origin, outside?, recording}`: a failed flow's
+/// last run's recording for the dashboard's player, in a kept session's shape, read as the flow's
+/// results are (docs/previews.md, "A failed flow's run as a replay").
+async fn flow_recording(AxState(e): S, Path((project, flow)): Path<(String, String)>) -> crate::Result<Response> {
+    let (ok, p) = (e.clone(), project.clone());
+    blocking(ok, move |e| e.workspace_project(&p)).await?;
+    let rec = e.flow_recording(&project, &flow).await?;
+    let body = format!(
+        "{{\"flow\":{},\"preview\":{},\"origin\":{},{}\"recording\":{}}}",
+        json!(flow),
+        json!(rec.preview),
+        json!(rec.origin),
+        if rec.outside { "\"outside\":true," } else { "" },
+        rec.json
+    );
+    let mut resp = ([(axum::http::header::CONTENT_TYPE, "application/json"), (axum::http::header::CACHE_CONTROL, "private, no-store"), (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")], body).into_response();
+    if rec.outside {
+        resp.headers_mut().insert(roll_auth::lockdown::OUTSIDE_HEADER, axum::http::HeaderValue::from_static("true"));
+    }
+    Ok(resp)
 }
 
 #[derive(Deserialize)]

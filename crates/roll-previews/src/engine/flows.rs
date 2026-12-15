@@ -67,6 +67,7 @@ impl FlowsTaken {
                 all.pages.extend(shot.pages);
                 all.skipped.pages.extend(shot.skipped.pages);
                 all.bodies.extend(shot.bodies);
+                all.recordings.extend(shot.recordings);
                 all.container_ms += shot.container_ms;
             }
         }
@@ -356,6 +357,8 @@ impl Engine {
         let replay = self.flows_with_vars(r, ran).await;
         // Main's Chromium runs say what their flows ran ([`crate::coverage`]), for changes to pick by.
         let main = self.is_main(r).await;
+        // The others' Chromium runs hand back their failed flows' recordings, where they may be kept.
+        let record = !main && self.keeps_flow_recordings(r)?;
         for svc in services.iter() {
             let of_svc = |f: &FlowRun| f.service.as_deref().unwrap_or(&services[0].name) == svc.name;
             for share in 0..=shares.iter().zip(ran).filter(|(_, f)| of_svc(f)).map(|(s, _)| *s).max().unwrap_or(0) {
@@ -367,7 +370,8 @@ impl Engine {
                 for engine in std::iter::once(None).chain(engines.iter().map(|e| Some(e.clone()))) {
                     let login = logins.get(&svc.name).and_then(|(l, _)| l.clone());
                     let coverage = main && engine.is_none();
-                    units.push(FlowsUnit { svc: svc.clone(), share, engine, flows: flows.clone(), replay: replay.clone(), login, coverage });
+                    let record = record && engine.is_none();
+                    units.push(FlowsUnit { svc: svc.clone(), share, engine, flows: flows.clone(), replay: replay.clone(), login, coverage, record });
                 }
             }
         }
@@ -522,7 +526,7 @@ impl Engine {
     async fn flows_unit(&self, r: &Row, u: &FlowsUnit, base: &crate::ports::ShotOptions, own: &tokio::sync::Mutex<()>, until: std::time::Instant) -> anyhow::Result<UnitTaken> {
         let (svc, flows, engine) = (&u.svc, &u.flows, u.engine.as_deref());
         // Its service's own sign-in (`github.logins`, the first's `github.login`), or none.
-        let opts = crate::ports::ShotOptions { pages: flows.iter().flat_map(|f| f.pages_in(engine)).collect(), flows: u.replay.clone(), hide: base.hide.clone(), login: u.login.clone(), pages_only: true, engine: u.engine.clone(), coverage: u.coverage, ..Default::default() };
+        let opts = crate::ports::ShotOptions { pages: flows.iter().flat_map(|f| f.pages_in(engine)).collect(), flows: u.replay.clone(), hide: base.hide.clone(), login: u.login.clone(), pages_only: true, engine: u.engine.clone(), coverage: u.coverage, record: u.record, ..Default::default() };
         let n = crate::flows::run_index(u.share, engine);
         let mut out = UnitTaken { shot: None, on_copy: false, own_data: None, own: false, late: false, whole: false, failed: false, failed_ms: 0, missed: None };
         let started = std::time::Instant::now();
@@ -555,7 +559,7 @@ impl Engine {
             }
             let why = format!("its run got no time: the preview's flows have {} min a screenshot run", crate::flows::FLOWS_STAGE.as_secs() / 60);
             let pages = untaken_checkpoints(flows, &[], engine, &why);
-            out.shot = Some(crate::ports::Shot { png: Vec::new(), speed: None, health: None, a11y: None, text: None, links: None, api: None, phone: None, pages, crops: Vec::new(), bodies: Vec::new(), login: None, skipped: Default::default(), coverage: Vec::new(), container_ms: 0 });
+            out.shot = Some(crate::ports::Shot { png: Vec::new(), speed: None, health: None, a11y: None, text: None, links: None, api: None, phone: None, pages, crops: Vec::new(), bodies: Vec::new(), login: None, skipped: Default::default(), coverage: Vec::new(), recordings: Vec::new(), container_ms: 0 });
             return Ok(out);
         }
         let Some(mut shot) = run.shot.take() else {
@@ -747,6 +751,9 @@ impl Engine {
         // What each flow tried again ran is its second try's.
         shot.coverage.retain(|c| !timed_out.iter().any(|(f, _)| f.name == c.flow));
         shot.coverage.extend(second.coverage.into_iter().filter(|c| timed_out.iter().any(|(f, _)| f.name == c.flow)));
+        // And its recording, where it failed again.
+        shot.recordings.retain(|c| !timed_out.iter().any(|(f, _)| f.name == c.flow));
+        shot.recordings.extend(second.recordings.into_iter().filter(|c| timed_out.iter().any(|(f, _)| f.name == c.flow)));
         // What the second run served is looked through for the preview's secrets too.
         shot.bodies.extend(second.bodies);
         shot.container_ms += second.container_ms;
@@ -1107,6 +1114,9 @@ struct FlowsUnit {
     login: Option<crate::ports::Login>,
     /// Main's Chromium run: it says what each flow ran ([`crate::coverage`]).
     coverage: bool,
+    /// Another preview's Chromium run that may keep its failed flows' recordings
+    /// ([`Engine::keeps_flow_recordings`]).
+    record: bool,
 }
 
 impl FlowsUnit {
@@ -1171,4 +1181,33 @@ pub(super) struct FlowsPassed {
     pub rest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
+}
+
+/// A failed flow's run's recording as it's read ([`Engine::flow_recording`]).
+pub struct FlowRecording {
+    /// The cleaned recording, with its steps (`recording::flow_run`'s JSON).
+    pub json: String,
+    /// The preview the run was on.
+    pub preview: String,
+    /// Its flow's service's origin there: the only one its player loads anything from.
+    pub origin: String,
+    /// A fork's preview's: its page's words are from outside the team.
+    pub outside: bool,
+}
+
+impl Engine {
+    /// `GET …/flows/{flow}/recording`: flow `flow`'s last run's recording, kept where it failed on
+    /// a preview that keeps them (docs/previews.md, "A failed flow's run as a replay"); 404 when its
+    /// last run kept none (it passed, it was main's, or the project's sessions' bytes let it go).
+    pub async fn flow_recording(&self, project: &str, flow: &str) -> Result<FlowRecording> {
+        let (store, p, f) = (self.store.clone(), project.to_string(), flow.to_string());
+        let (kept, of) = tokio::task::spawn_blocking(move || Ok::<_, Error>((store.flow_recording(&p, &f)?, store.flow(&p, &f)?)))
+            .await
+            .map_err(|e| Error::Internal(format!("opening a flow's recording: {e}")))??;
+        let (Some((json, preview)), Some(of)) = (kept, of) else { return Err(Error::NotFound("its last run kept no recording: only a failed run on a preview that keeps them has one".into())) };
+        let service = of.from.service.unwrap_or_default();
+        let origin = self.service_origin(&preview, &service).unwrap_or_default();
+        let outside = self.store.row(&preview).map_or(true, |r| !r.trusted);
+        Ok(FlowRecording { json, preview, origin, outside })
+    }
 }
