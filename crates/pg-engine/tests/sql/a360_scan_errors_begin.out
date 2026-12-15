@@ -1,0 +1,174 @@
+> CREATE TABLE a360_se_a (id int PRIMARY KEY, k int, v int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_se_a SELECT i, i % 500, i % 97 FROM generate_series(1, 20000) i
+-- INSERT 0 20000
+
+> CREATE INDEX a360_se_a_v ON a360_se_a (v)
+-- CREATE INDEX
+
+> CREATE TABLE a360_se_e (id int PRIMARY KEY, k int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> CREATE TABLE a360_se_z (x int) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a360_se_z VALUES (0)
+-- INSERT 0 1
+
+> VACUUM ANALYZE a360_se_a
+-- VACUUM
+
+> VACUUM ANALYZE a360_se_e
+-- VACUUM
+
+> VACUUM ANALYZE a360_se_z
+-- VACUUM
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_se_a a JOIN a360_se_e e ON e.k = a.k WHERE a.id = (SELECT 1 / min(x) FROM a360_se_z)
+QUERY PLAN:text
+Aggregate
+  InitPlan 1
+    ->  Aggregate
+          ->  Seq Scan on a360_se_z
+                Disabled: true
+  ->  Hash Join
+        Hash Cond: (a.k = e.k)
+        ->  Index Scan using a360_se_a_pkey on a360_se_a a
+              Index Cond: (id = (InitPlan 1).col1)
+        ->  Hash
+              ->  Seq Scan on a360_se_e e
+                    Disabled: true
+-- EXPLAIN
+
+> SELECT count(*) FROM a360_se_a a JOIN a360_se_e e ON e.k = a.k WHERE a.id = (SELECT 1 / min(x) FROM a360_se_z)
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM a360_se_a a WHERE a.id = (SELECT 1 / min(x) FROM a360_se_z)
+ERROR 22012: division by zero
+
+> SET enable_indexscan = off
+-- SET
+
+> SET enable_bitmapscan = on
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_se_a a JOIN a360_se_e e ON e.k = a.k WHERE a.v = (SELECT 1 / min(x) FROM a360_se_z)
+QUERY PLAN:text
+Aggregate
+  InitPlan 1
+    ->  Aggregate
+          ->  Seq Scan on a360_se_z
+                Disabled: true
+  ->  Hash Join
+        Hash Cond: (a.k = e.k)
+        ->  Bitmap Heap Scan on a360_se_a a
+              Recheck Cond: (v = (InitPlan 1).col1)
+              ->  Bitmap Index Scan on a360_se_a_v
+                    Index Cond: (v = (InitPlan 1).col1)
+        ->  Hash
+              ->  Seq Scan on a360_se_e e
+                    Disabled: true
+-- EXPLAIN
+
+> SELECT count(*) FROM a360_se_a a JOIN a360_se_e e ON e.k = a.k WHERE a.v = (SELECT 1 / min(x) FROM a360_se_z)
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM a360_se_a a WHERE a.v = (SELECT 1 / min(x) FROM a360_se_z)
+ERROR 22012: division by zero
+
+> RESET enable_indexscan
+-- RESET
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a360_se_a a JOIN a360_se_e e ON e.k = a.k WHERE a.ctid = (SELECT ('(0,' || 1 / min(x) || ')')::tid FROM a360_se_z)
+QUERY PLAN:text
+Aggregate
+  InitPlan 1
+    ->  Aggregate
+          ->  Seq Scan on a360_se_z
+                Disabled: true
+  ->  Hash Join
+        Hash Cond: (a.k = e.k)
+        ->  Tid Scan on a360_se_a a
+              TID Cond: (ctid = (InitPlan 1).col1)
+        ->  Hash
+              ->  Seq Scan on a360_se_e e
+                    Disabled: true
+-- EXPLAIN
+
+> SELECT count(*) FROM a360_se_a a JOIN a360_se_e e ON e.k = a.k WHERE a.ctid = (SELECT ('(0,' || 1 / min(x) || ')')::tid FROM a360_se_z)
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM a360_se_a a WHERE a.ctid = (SELECT ('(0,' || 1 / min(x) || ')')::tid FROM a360_se_z)
+ERROR 22012: division by zero
+
+> SET enable_bitmapscan = off
+-- SET
+
+> CREATE FUNCTION a360_se_searches(q text) RETURNS SETOF text LANGUAGE plpgsql AS $$
+> DECLARE ln text;
+> BEGIN
+>   FOR ln IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) ' || q LOOP
+>     CONTINUE WHEN ln !~ 'Index Scan|Index Searches';
+>     RETURN NEXT regexp_replace(btrim(ln), ' \((actual [^)]*|never executed)\)$', '');
+>   END LOOP;
+> END $$
+-- CREATE FUNCTION
+
+> SELECT a360_se_searches('SELECT count(*) FROM a360_se_a a JOIN a360_se_e e ON e.k = a.k WHERE a.v = 3')
+a360_se_searches:text
+->  Index Scan using a360_se_a_v on a360_se_a a
+Index Searches: 0
+-- SELECT 2
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM a360_se_a a WHERE a.v = 3
+QUERY PLAN:text
+Aggregate (actual rows=1.00 loops=1)
+  ->  Index Only Scan using a360_se_a_v on a360_se_a a (actual rows=207.00 loops=1)
+        Index Cond: (v = 3)
+        Heap Fetches: 0
+        Index Searches: 1
+-- EXPLAIN
+
+> RESET enable_seqscan
+-- RESET
+
+> RESET enable_bitmapscan
+-- RESET
+
+> RESET enable_nestloop
+-- RESET
+
+> RESET enable_mergejoin
+-- RESET
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
+> DROP FUNCTION a360_se_searches(text)
+-- DROP FUNCTION
+
+> DROP TABLE a360_se_a, a360_se_e, a360_se_z
+-- DROP TABLE
+
