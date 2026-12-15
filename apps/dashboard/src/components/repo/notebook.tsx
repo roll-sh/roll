@@ -7,7 +7,7 @@ import type { Notebook } from "@/lib/notebook";
  * their count (`[3]`) and what they printed under them, pictures as pictures. Nothing in it runs:
  * `lib/notebook.ts` keeps only text and checked images.
  */
-export function NotebookView({ notebook, tokens, repo }: { notebook: Notebook; tokens: (Token[][] | null)[]; repo: string }) {
+export function NotebookView({ notebook, tokens }: { notebook: Notebook; tokens: (Token[][] | null)[] }) {
   if (!notebook.cells.length) return <p className="px-6 py-16 text-center text-[13px] text-subtle">This notebook has no cells.</p>;
   return (
     <div className="mx-auto w-full max-w-[960px] space-y-4 px-3 py-5 sm:px-6">
@@ -17,7 +17,8 @@ export function NotebookView({ notebook, tokens, repo }: { notebook: Notebook; t
             {c.kind === "code" ? `[${c.count ?? " "}]` : ""}
           </span>
           {c.kind === "markdown" ? (
-            <Markdown source={c.source} repo={repo} className="min-w-0 py-1 text-[14px]" />
+            // No `repo`: a notebook's "approach #2" isn't pull request 2.
+            <Markdown source={c.source} className="min-w-0 py-1 text-[14px]" />
           ) : (
             <div className="min-w-0 space-y-2">
               <pre className="scroll-fade-x overflow-x-auto rounded-lg border border-line bg-panel px-3 py-2 font-mono text-[12.5px] leading-[1.6]">
@@ -36,7 +37,7 @@ export function NotebookView({ notebook, tokens, repo }: { notebook: Notebook; t
                 c.outputs.map((o, k) =>
                   o.kind === "image" ? (
                     // A picture the notebook holds: a checked base64 image.
-                    <img key={k} src={o.src} alt={`Output ${k + 1} of cell ${c.count ?? i + 1}`} className="max-w-full rounded-md bg-white" />
+                    <img key={k} src={o.src} alt={`Output ${k + 1} of cell ${c.count ?? i + 1}`} className="checker max-w-full rounded-md" />
                   ) : (
                     <pre key={k} className={`scroll-fade-x max-h-96 overflow-auto px-3 font-mono text-[12px] leading-[1.55] whitespace-pre ${o.error ? "text-danger" : "text-muted"}`}>
                       {o.text}
@@ -47,6 +48,7 @@ export function NotebookView({ notebook, tokens, repo }: { notebook: Notebook; t
           )}
         </section>
       ))}
+      {notebook.truncated && <p className="text-center text-[12px] text-subtle">Only its first {notebook.cells.length.toLocaleString("en-US")} cells are shown: Raw has the rest.</p>}
     </div>
   );
 }

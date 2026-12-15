@@ -31,9 +31,11 @@ import { Link } from "@/components/link";
 import { blobHref } from "@/components/repo/paths";
 import { useCopy } from "@/components/ui";
 
-/** The link (`#diff-…`) this page last followed or made: a viewer mounted again (a part of the
- *  diff picked) doesn't follow it again. Per page: another pull request's address differs. */
+/** The link (`#diff-…`) this page last followed or made, with its address's query: a viewer
+ *  mounted again for the same view doesn't follow it again; a shared link to a revision's view
+ *  (`?revisions=2#diff-…`) is followed there. Picking another view drops the line from the address. */
 const followed = { at: "" };
+const here = (hash: string) => window.location.pathname + window.location.search + hash;
 
 /** Where a diff's files are: their repo and the revision they're read at (the file links). */
 export type DiffAt = { repo: string; rev: string };
@@ -112,6 +114,9 @@ interface FileCtx {
 const rowIn = (sel: LineSelection | null, path: string, l: Line) => sel != null && rowSpots(l).some((s) => inSelection(sel, path, s.side, s.line));
 
 type GapStep = "up" | "down" | "all";
+/** A link to a folded line shows the whole file only up to this size (else the page opens at the file). */
+const LINK_EXPAND_MAX = 1024 * 1024;
+
 /** How many lines a step shows (GitHub's). */
 const GAP_STEP = 20;
 
@@ -624,7 +629,12 @@ export function FileDiffView({
   // (the file couldn't be read, or the line isn't in it: the page opens at the file).
   const expandedFor = useRef(0);
   const expandAll = useRef(() => {});
-  expandAll.current = () => withText((text) => onExpansion?.({ text, reveal: "all" }));
+  expandAll.current = async () => {
+    // Only a file small enough to read for one line (a generated one can be huge): else its header.
+    const head = at ? await codeApi.blobHead(at.repo, at.rev, file.path).catch(() => null) : null;
+    if (head && head.size <= LINK_EXPAND_MAX) withText((text) => onExpansion?.({ text, reveal: "all" }));
+    else box.current?.scrollIntoView({ block: "start" });
+  };
   useEffect(() => {
     if (!reveal || revealed.current === reveal || (file.patch && !lines.length) || expanding) return;
     if (markLine < 0 && expandable && expansion?.reveal !== "all" && expandedFor.current !== reveal) {
@@ -865,6 +875,7 @@ export function DiffViewer({
   viewedScope,
   at,
   lineLinks = false,
+  followLinks = true,
 }: {
   files: FileDiff[];
   review?: DiffReview;
@@ -872,6 +883,9 @@ export function DiffViewer({
   at?: DiffAt;
   /** Line numbers link their lines and the address follows (a page of its own; not a panel). */
   lineLinks?: boolean;
+  /** False while the page is about to show another view (an address's revisions not yet applied):
+   *  the link is that view's. Changes no markup (it can differ from the server's render). */
+  followLinks?: boolean;
 }) {
   const [viewed, setViewed] = useState<ViewedMap>({});
   useEffect(() => {
@@ -957,7 +971,7 @@ export function DiffViewer({
     const next = selectLine(markRef.current, { path, ...at }, extend);
     const h = diffHash(path, next);
     setMark(next);
-    followed.at = window.location.pathname + h;
+    followed.at = here(h);
     // The same address again would be a navigation to the router (it reloads the route).
     if (window.location.hash !== h) window.history.replaceState(window.history.state, "", `${window.location.pathname}${window.location.search}${h}`);
   }, []);
@@ -966,10 +980,10 @@ export function DiffViewer({
       const h = window.location.hash;
       // Once a link on this page: the files are read again, a part of the diff picked mounts
       // another viewer, and the reader scrolls on from it.
-      if (followed.at === window.location.pathname + h) return;
+      if (!followLinks || followed.at === here(h)) return;
       const link = parseDiffHash(h);
       if (!link || !files.some((f) => f.path === link.path)) return;
-      followed.at = window.location.pathname + h;
+      followed.at = here(h);
       if (link.line && lineLinks) {
         setMark(link.line);
         setReveal((r) => ({ n: r.n + 1, path: link.path }));
@@ -980,7 +994,7 @@ export function DiffViewer({
     go();
     window.addEventListener("hashchange", go);
     return () => window.removeEventListener("hashchange", go);
-  }, [files, lineLinks]);
+  }, [files, lineLinks, followLinks]);
   // A link to a comment on a line (a notification's `#<comment id>`, or `#thread-<id>`): its
   // thread, focused (its file opens, the card scrolls to it), once the threads are in, and once a
   // link: the threads are read again on every event, and the reader moves on from it.
