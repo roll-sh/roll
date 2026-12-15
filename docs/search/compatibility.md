@@ -2423,12 +2423,17 @@ Checked against Elasticsearch 9.5.5 (captures in
       any index. A job such a caller owns (a watch, a transform, an ILM policy's steps) is
       refused the same changes when it runs.
 
-    The same rule refuses, for such a caller: an index's delete unless its templates alone
-    make it again as it was (the next index under the name is mapped by its first
-    documents); a data stream's lifecycle; an ISM policy, and any other x-pack record a
-    query or a pipeline reads (an enrich policy and its execution, a trained model or its
-    alias, an inference endpoint); and a rollover with a body by a caller that reaches the
-    index only through a filtered alias.
+    The same rule refuses, for such a caller: an index's delete, and a data stream's, unless
+    the templates alone make it again as it was (the next index under the name is mapped by
+    its first documents); a rollover (its own request, a `lazy` one, or its lifecycle
+    policy's) of an index that has anything beyond its templates, a field put by hand or
+    mapped by a document, since the next index wouldn't have it, and a rollover to a name
+    the templates make another way than the index it takes over from; a lifecycle policy
+    (ILM or ISM), a move of the step an index is at (`_ilm/move`, `_ilm/retry`, ISM's
+    `change_policy`) and a data stream's lifecycle; any other x-pack record a query or a
+    pipeline reads (an enrich policy and its execution, a trained model or its alias, an
+    inference endpoint); and a rollover with a body by a caller that reaches the index
+    only through a filtered alias.
 
     It is one check, where the cluster state is committed, on what the change left, so it
     doesn't depend on the route a change came by. Whoever reads every document of the index
