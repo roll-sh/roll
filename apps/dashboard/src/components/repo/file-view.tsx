@@ -343,7 +343,8 @@ function DataTable({ table }: { table: import("@/lib/csv").Table }) {
   // A link to a line (`#L12`: a search hit, a permalink) is to the text: the Code view has lines.
   const navigate = useNavigate();
   useEffect(() => {
-    if (/^#L\d/.test(window.location.hash)) void navigate({ href: `?plain=1${window.location.hash}`, replace: true });
+    // A whole address: a bare `?…` href resolves against the site's root.
+    if (/^#L\d/.test(window.location.hash)) void navigate({ href: `${window.location.pathname}?plain=1${window.location.hash}`, replace: true });
   }, [navigate]);
   const [head, ...rows] = table.rows;
   if (!head) return <p className="px-6 py-16 text-center text-[13px] text-subtle">This file is empty.</p>;

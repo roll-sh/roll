@@ -655,7 +655,9 @@ pub fn listed_action(api: &str) -> Option<(Scope, String)> {
         "rank_eval" => Some((Index, "indices:data/read/rank_eval")),
         "open_point_in_time" => Some((Index, "indices:data/read/open_point_in_time")),
         // Not `async_search.status`: it stays a cluster action (`super::actions`), closed to a
-        // caller without it wherever `authorize_action`'s own check for it goes.
+        // caller without it wherever `authorize_action`'s own check for it goes. A scroll's
+        // page and `_all` are authorized where the request is read (`authorize_scroll_page`,
+        // `authorize_clear_all_scrolls`): after its 400s, as on Elasticsearch.
         "scroll" | "clear_scroll" | "close_point_in_time" | "async_search.get" | "async_search.delete" => Some((Any, "indices:data/read/scroll")),
         "eql.search" => Some((Index, "indices:data/read/eql")),
         "graph.explore" => Some((Index, "indices:data/read/xpack/graph/explore")),
@@ -1021,14 +1023,15 @@ impl Permission {
         })
     }
 
-    /// Whether the role holds an index privilege on `index`: a named one (directly, through
-    /// `all`, or through a privilege granting every action of it) or a raw action name
-    /// ([`asked_raw`]). The name in any case, on Elasticsearch ([`lowered`]).
+    /// Whether the role holds an index privilege on `index` (a name or a pattern of names,
+    /// [`grant_covers`]): a named one (directly, through `all`, or through a privilege granting
+    /// every action of it) or a raw action name ([`asked_raw`]). The name in any case, on
+    /// Elasticsearch ([`lowered`]).
     pub fn has_index_privilege(&self, privilege: &str, index: &str) -> bool {
         let privilege = &*self.raw.name(privilege);
         let asked = asked_raw(privilege, self.raw);
         self.indices.iter().any(|g| {
-            grant_names(g, index) && g.privileges.iter().any(|p| p == privilege || p == "all" || asked.as_ref().is_some_and(|a| index_grants_subject(p, Subject::All(a), g.raw)) || implies_index(p, privilege, g.raw))
+            grant_covers(g, index) && g.privileges.iter().any(|p| p == privilege || p == "all" || asked.as_ref().is_some_and(|a| index_grants_subject(p, Subject::All(a), g.raw)) || implies_index(p, privilege, g.raw))
         })
     }
 
@@ -1058,9 +1061,15 @@ fn implies_cluster(a: &str, b: &str, raw: Raw) -> bool {
     implies(CLUSTER, |p, action| cluster_grants_as(p, action, raw), a, b)
 }
 
-/// Index name patterns of roles: wildcards, or `/regex/` (Lucene regexp syntax, which for the
-/// patterns roles use agrees with Rust's for the common subset; `~(..)` is the complement).
-pub fn index_pattern_matches(pattern: &str, index: &str) -> bool {
+/// Whether a role's index name `pattern` names `index`, as its dialect reads it. An
+/// Elasticsearch role's: [`super::patterns::index_name`] (a wildcard with `?` and `\`, or a
+/// Lucene regular expression between slashes). An OpenSearch role's: `*` alone, or a `/regex/`
+/// in the plugin's syntax (Java's, which Rust's agrees with for the patterns roles use; `~(..)`
+/// is the complement).
+pub fn index_pattern_matches(pattern: &str, index: &str, raw: Raw) -> bool {
+    if raw == Raw::Prefix {
+        return super::patterns::index_name(pattern, index);
+    }
     if pattern.len() > 1 && pattern.starts_with('/') && pattern.ends_with('/') {
         let inner = &pattern[1..pattern.len() - 1];
         if let Some(rest) = inner.strip_prefix("~(").and_then(|r| r.strip_suffix(')')) {
@@ -1071,15 +1080,35 @@ pub fn index_pattern_matches(pattern: &str, index: &str) -> bool {
     glob(pattern, index)
 }
 
+/// Whether a pattern of grant `g` may name watch records: it names a dot index (`.watch*`,
+/// `.watcher-history-*`, as Elasticsearch's watcher roles do) or the grant allows restricted
+/// indices.
+fn names_history(g: &IndexGrant, pattern: &str) -> bool {
+    g.allow_restricted || pattern.starts_with('.') || pattern.starts_with("/\\.")
+}
+
 /// Whether grant `g` names `index`: one of its patterns matches it, and for watch records
-/// (`.watcher-history-*`) the pattern names a dot index (`.watch*`, `.watcher-history-*`, as
-/// Elasticsearch's watcher roles do) or the grant allows restricted indices. Watch records print
+/// (`.watcher-history-*`) the pattern may name them ([`names_history`]). Watch records print
 /// the requests watches sent and a branch's copy holds its parent's, so a grant of `*` (an app's
 /// link, a preview's data key on a branch) doesn't read them. Not a restricted index: roles that
 /// name them keep working as on Elasticsearch.
 pub fn grant_names(g: &IndexGrant, index: &str) -> bool {
     let history = is_watch_history(index);
-    g.names.iter().any(|n| index_pattern_matches(n, index) && (!history || g.allow_restricted || n.starts_with('.') || n.starts_with("/\\.")))
+    g.names.iter().any(|n| index_pattern_matches(n, index, g.raw) && (!history || names_history(g, n)))
+}
+
+/// Whether grant `g` holds every name `asked` stands for: what `_has_privileges` asks about an
+/// index name, which may itself be a pattern. On Elasticsearch the asked pattern's automaton
+/// must be a subset of the entry's names' ([`super::patterns::covers`]): a holder of `a*` has
+/// `a?` and `/a[0-9]/`, a holder of `a?` doesn't have `a*`. An OpenSearch role's names match
+/// the asked name as written, as before.
+fn grant_covers(g: &IndexGrant, asked: &str) -> bool {
+    if g.raw != Raw::Prefix {
+        return grant_names(g, asked);
+    }
+    let history = is_watch_history(asked);
+    let held: Vec<&str> = g.names.iter().map(String::as_str).filter(|n| !history || names_history(g, n)).collect();
+    super::patterns::covers(&held, asked)
 }
 
 /// Whether `index` holds watch records ([`grant_names`]).
@@ -1535,9 +1564,44 @@ mod tests {
 
     #[test]
     fn regex_patterns() {
-        assert!(index_pattern_matches("/~(([.]|ilm-history-).*)/", "logs"));
-        assert!(!index_pattern_matches("/~(([.]|ilm-history-).*)/", ".kibana"));
-        assert!(index_pattern_matches("/lo.*/", "logs"));
+        for raw in [Raw::Prefix, Raw::Whole] {
+            assert!(index_pattern_matches("/~(([.]|ilm-history-).*)/", "logs", raw));
+            assert!(!index_pattern_matches("/~(([.]|ilm-history-).*)/", ".kibana", raw));
+            assert!(index_pattern_matches("/lo.*/", "logs", raw));
+        }
+    }
+
+    /// A role's index names are read as its dialect reads them: Elasticsearch's `?` is one
+    /// character and its `/…/` a Lucene regular expression (`^` and `$` are characters, there
+    /// is no `(?i)`); an OpenSearch role's are as they were. `_has_privileges` asked about a
+    /// pattern holds it when every name it stands for is held. The table Elasticsearch 9.5.5
+    /// answered is `patterns::tests`.
+    #[test]
+    fn index_names_are_read_as_the_dialect_reads_them() {
+        let role = |names: &str, raw: Raw| Permission::read(&crate::json::parse(format!(r#"{{"indices":[{{"names":{names},"privileges":["read"]}}]}}"#).as_bytes()).unwrap().unwrap(), raw);
+        let read = "indices:data/read/search";
+        for (names, index, es, os) in [
+            (r#"["a?"]"#, "a1", true, false),
+            (r#"["a?"]"#, "a12", false, false),
+            (r#"["a\\1*"]"#, "a1", true, false),
+            (r#"["a\\1"]"#, "a1", false, false),
+            (r#"["/^a1$/"]"#, "a1", false, true),
+            (r#"["/(?i)a1/"]"#, "A1", false, true),
+            (r#"["/[[:alpha:]]1/"]"#, "a1", false, true),
+            (r#"["/a&b/"]"#, "a&b", false, true),
+            (r#"["/a<1-20>/"]"#, "a11", true, false),
+            (r#"["A1"]"#, "a1", false, false),
+            // A reserved role's name (`kibana_system`): an intersection with a complement.
+            (r#"["/metrics-.*&~(metrics-endpoint\\.metadata_current_default.*)/"]"#, "metrics-x", true, false),
+            (r#"["/metrics-.*&~(metrics-endpoint\\.metadata_current_default.*)/"]"#, "metrics-endpoint.metadata_current_default-1", false, false),
+            (r#"["a*"]"#, "a1", true, true),
+        ] {
+            assert_eq!(role(names, Raw::Prefix).allows_index(read, index, false), es, "{names} names {index} on Elasticsearch");
+            assert_eq!(role(names, Raw::Whole).allows_index(read, index, false), os, "{names} names {index} on OpenSearch");
+        }
+        for (names, asked, has) in [(r#"["a*"]"#, "a?", true), (r#"["a?"]"#, "a*", false), (r#"["a?"]"#, "/a[0-9]/", true), (r#"["/a[0-9]/"]"#, "a?", false), (r#"["a?","a??"]"#, "/a.{1,2}/", true), (r#"["*"]"#, "", false)] {
+            assert_eq!(role(names, Raw::Prefix).has_index_privilege("read", asked), has, "{names} asked {asked}");
+        }
     }
 
     #[test]

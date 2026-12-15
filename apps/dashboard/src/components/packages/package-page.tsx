@@ -6,7 +6,7 @@ import { tabLink } from "@/components/tab-link";
 import { Portrait } from "@/components/repo/avatar";
 import { Sparkline } from "@/components/repo/meta";
 import { PAGE } from "@/components/repo/public-header";
-import { Connecting } from "@/components/ui";
+import { Connecting } from "@/components/loading";
 import { KIND_LABEL, packageHref, packagesApi, platformName, realPlatforms, type Package, type Version } from "@/lib/packages-api";
 import { formatCount } from "@/lib/format-count";
 import { formatBytes } from "@/lib/roll-api";

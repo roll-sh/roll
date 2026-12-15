@@ -55,7 +55,9 @@ export function Launcher({
       onClose={onClose}
       onExited={onExited}
       label="New agent"
-      container={container}
+      // Centred, it's the window's (above the teammate panel); the agents surface is a layer of
+      // its own (`isolate`), so a sheet in it stays under the panel whatever its z-index.
+      container={drop ? container : undefined}
       backdropClassName={`${drop ? "absolute z-40" : "fixed z-[125]"} inset-0 bg-(--scrim)/75 backdrop-blur-[2px]`}
       viewportClassName={drop ? "absolute inset-0 z-50 [container-type:size]" : "fixed inset-0 z-[125] grid grid-cols-1 place-items-center overflow-y-auto overscroll-contain p-3"}
       className={`agent-launch-sheet w-fit min-w-0 text-fg ${drop ? "absolute top-0 left-0 max-h-[calc(100%-24px)] max-w-[calc(100%-24px)] overflow-y-auto overscroll-contain" : "max-w-full"}`}

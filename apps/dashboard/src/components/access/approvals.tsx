@@ -412,6 +412,18 @@ function Args({ args }: { args: unknown }) {
       </ul>
     );
   }
+  // An upstream MCP server's tool: what the agent sends it, in the agent's words (it may have read
+  // them anywhere), redacted as roll keeps any request.
+  if (typeof o.tool === "string" && o.arguments !== undefined) {
+    return (
+      <div className={box}>
+        <p className="font-sans text-[12px] text-subtle">
+          The agent sends <span className="font-mono text-fg">{o.tool}</span> these arguments, in its own words:
+        </p>
+        <pre className="mt-2 whitespace-pre-wrap text-fg">{JSON.stringify(o.arguments, null, 2)}</pre>
+      </div>
+    );
+  }
   const code = typeof o.sql === "string" ? o.sql : typeof o.query === "string" ? o.query : Array.isArray(o.command) ? (o.command as unknown[]).join(" ") : null;
   if (code !== null) return <pre className={`${box} whitespace-pre-wrap text-fg`}>{code}</pre>;
   return <pre className={box}>{JSON.stringify(args, null, 2)}</pre>;

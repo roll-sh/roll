@@ -209,11 +209,12 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
         }
         _ => None,
     };
-    let (upstream, items) = offered(&m, &Wants::All, grant.user.as_deref(), None).await;
+    let (upstream, items, held) = offered(&m, &Wants::All, grant.user.as_deref(), None).await;
     let ctx = Ctx {
         m,
         upstream,
         items,
+        held,
         fronts: false,
         headers: HeaderMap::new(),
         principal: Principal::Grant(grant),
@@ -267,8 +268,8 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
         return unauthorized(&m.config);
     }
     let person = ext.get::<roll_auth::SignedIn>();
-    let (upstream, items) = offered(&m, &Wants::All, person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
-    let ctx = Ctx { m, upstream, items, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: false, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, names: Default::default(), envelope: None };
+    let (upstream, items, held) = offered(&m, &Wants::All, person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
+    let ctx = Ctx { m, upstream, items, held, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: false, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, names: Default::default(), envelope: None };
     let mut by: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
     for t in ctx.tools() {
         let e = by.entry(t["_meta"]["roll/product"].as_str().unwrap_or("code").to_string()).or_default();
@@ -580,7 +581,7 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     // An upstream that takes each person's own sign-in lists to the person this request acts
     // for (the gate signed them in: their token's person), once they've connected.
     let person = ext.get::<roll_auth::SignedIn>();
-    let (upstream, items) = offered(&m, &wants, person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
+    let (upstream, items, held) = offered(&m, &wants, person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
     // Whether to tell the model about them: asked of the registry alone as a connection opens.
     let opens = messages.iter().any(|m| matches!(m["method"].as_str(), Some("initialize" | "server/discover")));
     let fronts = match &m.config.gateway {
@@ -592,7 +593,7 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     if let Some(e) = &envelope {
         e.take();
     }
-    let ctx = Arc::new(Ctx { m, upstream, items, fronts, headers, principal, ip, as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, etags, resolve, ui, client, connection: Some(connection.clone()), names: Default::default(), envelope });
+    let ctx = Arc::new(Ctx { m, upstream, items, held, fronts, headers, principal, ip, as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, etags, resolve, ui, client, connection: Some(connection.clone()), names: Default::default(), envelope });
     // A call that asked for progress, from a client that takes a stream: answered as one, with
     // progress until the answer (MCP's `notifications/progress`).
     // 2026-07-28's long-lived channel for list changes (SEP-2575): an open stream of its own.
@@ -809,7 +810,10 @@ impl Wants {
     }
 }
 
-async fn offered(m: &Mcp, wants: &Wants, person: Option<&str>, session: Option<&str>) -> (Arc<Vec<gateway::Offered>>, Arc<Vec<gateway::OfferedItem>>) {
+/// An upstream's tools offered now, its prompts and resources, and the pinned tools held.
+type Offers = (Arc<Vec<gateway::Offered>>, Arc<Vec<gateway::OfferedItem>>, Arc<Vec<gateway::Held>>);
+
+async fn offered(m: &Mcp, wants: &Wants, person: Option<&str>, session: Option<&str>) -> Offers {
     let only = match wants {
         Wants::Nothing => return Default::default(),
         Wants::Named(n) => Some(n),
@@ -818,7 +822,7 @@ async fn offered(m: &Mcp, wants: &Wants, person: Option<&str>, session: Option<&
     match &m.config.gateway {
         Some(g) => {
             let offer = g.offered(person, session, only).await;
-            (Arc::new(offer.tools), Arc::new(offer.items))
+            (Arc::new(offer.tools), Arc::new(offer.items), Arc::new(offer.held))
         }
         None => Default::default(),
     }
@@ -831,6 +835,8 @@ struct Ctx {
     upstream: Arc<Vec<gateway::Offered>>,
     /// Their prompts and resources offered now: each a read of its upstream, decided per item.
     items: Arc<Vec<gateway::OfferedItem>>,
+    /// Their pinned tools held since a change (never listed): a call or a search says so.
+    held: Arc<Vec<gateway::Held>>,
     /// The gateway fronts at least one reviewed upstream: the instructions say what its tools are.
     fronts: bool,
     headers: HeaderMap,
@@ -897,6 +903,7 @@ impl Ctx {
             m: self.m.clone(),
             upstream: self.upstream.clone(),
             items: self.items.clone(),
+            held: self.held.clone(),
             fronts: self.fronts,
             headers: self.headers.clone(),
             principal: Principal::Grant(g),
@@ -951,6 +958,15 @@ impl Ctx {
         let otherwise = g.ask_otherwise && (scope.others || !actions.iter().all(everywhere));
         let held = policy.is_some_and(|p| if scope.others { !p.agents_ask.is_empty() } else { actions.iter().any(|a| p.agent_asks(product, *a, None, None)) });
         asks || otherwise || held
+    }
+
+    /// Whether roll's flow guard could hold an agent's call of a tool (docs/mcp.md, "Flow guard"):
+    /// one that can send data out (`egress`), or one needing an action of the policy's
+    /// `flow_guard_acts`, whatever the token's rules allow. Only `flow_guard: ask` waits for a
+    /// person (`refuse` refuses); a person's session is never guarded.
+    fn guard_asks(&self, egress: bool, actions: &[Action], policy: Option<&roll_access::Policy>) -> bool {
+        let Principal::Grant(g) = &self.principal else { return false };
+        g.kind != roll_auth::GrantKind::Session && policy.is_some_and(|p| p.flow_guard.is_ask() && (egress || actions.iter().any(|a| p.flow_guard_acts.0.has(*a))))
     }
 
     /// A person's own token reaches only what their session can (`USER_REACH`).
@@ -1039,6 +1055,25 @@ impl Ctx {
         out
     }
 
+    /// A held pin this caller would use by `name`, were it offered (docs/mcp.md, "When a pin is held").
+    fn held_tool(&self, name: &str) -> Option<&gateway::Held> {
+        self.held.iter().find(|h| h.tool.name == name && self.reaches_upstream(&h.tool))
+    }
+
+    /// The held pins this caller would use, as `roll_find_tools` searches them: each as it would be
+    /// listed, why it's held in `_meta["roll/held"]`.
+    fn held_definitions(&self) -> Vec<Value> {
+        self.held
+            .iter()
+            .filter(|h| self.reaches_upstream(&h.tool))
+            .map(|h| {
+                let mut d = h.tool.definition.clone();
+                d["_meta"]["roll/held"] = json!(h.why);
+                d
+            })
+            .collect()
+    }
+
     /// Whether the caller might use this upstream tool at all, and asked for the gateway's toolset.
     fn reaches_upstream(&self, o: &gateway::Offered) -> bool {
         // A person who isn't an admin has no use of the operator's shared credential: of the
@@ -1106,7 +1141,8 @@ impl Ctx {
 
     /// Only a tool whose calls can wait for a person takes the approval argument: a model reads
     /// every schema, and on all 500-odd tools it was ~13k tokens a listing. A fronted set's tool
-    /// (roll code's) takes it wherever any of the connection's could.
+    /// (roll code's) takes it wherever any of the connection's could. The flow guard counts too: a
+    /// tool that can send data out, or that needs one of the policy's `flow_guard_acts`, keeps it.
     fn drop_approvals(&self, out: &mut [Value]) {
         let policy = self.m.config.access.as_ref().map(|a| a.policy_now());
         let any = std::cell::OnceCell::new();
@@ -1115,18 +1151,33 @@ impl Ctx {
                 continue;
             }
             let name = t["name"].as_str().unwrap_or_default();
+            let policy = policy.as_ref();
             let asks = match (tools::by_name(name), self.upstream.iter().find(|o| o.name == name)) {
-                (Some(tool), _) => self.might_ask(tool.product, tool.ask_scope(), policy.as_ref()),
+                (Some(tool), _) => {
+                    let actions = &tool.ask_scope().actions;
+                    self.might_ask(tool.product, tool.ask_scope(), policy) || self.guard_asks(tool.egress() || writes_repo(tool.product, actions), actions, policy)
+                }
                 // An upstream's tool: an `approval` of its own is its own argument and stays;
                 // roll's is there only where a call of its pinned action can wait.
-                (None, Some(o)) => !o.roll_approval || self.might_ask("mcp", &tools::AskScope { actions: vec![o.action], others: false }, policy.as_ref()),
-                (None, None) => *any.get_or_init(|| tools::all().iter().any(|t| self.might_ask(t.product, t.ask_scope(), policy.as_ref()))),
+                (None, Some(o)) => !o.roll_approval || self.might_ask("mcp", &tools::AskScope { actions: vec![o.action], others: false }, policy) || self.guard_asks(o.action != Action::Read, &[o.action], policy),
+                (None, None) => {
+                    let actions: Vec<Action> = t["_meta"]["roll/actions"].as_array().into_iter().flatten().filter_map(|a| a.as_str().and_then(Action::parse)).collect();
+                    let a = &t["annotations"];
+                    let egress = (a["openWorldHint"] == true && a["readOnlyHint"] != true) || writes_repo(t["_meta"]["roll/product"].as_str().unwrap_or("code"), &actions);
+                    *any.get_or_init(|| tools::all().iter().any(|t| self.might_ask(t.product, t.ask_scope(), policy))) || self.guard_asks(egress, &actions, policy)
+                }
             };
             if !asks && let Some(p) = t["inputSchema"]["properties"].as_object_mut() {
                 p.remove("approval");
             }
         }
     }
+}
+
+/// A write or a deploy to a roll code repo: the flow guard's egress when the repo is public, which
+/// only the gate knows (docs/mcp.md, "Flow guard").
+fn writes_repo(product: &str, actions: &[Action]) -> bool {
+    product == "code" && actions.iter().any(|a| matches!(a, Action::Write | Action::Deploy))
 }
 
 async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
@@ -1229,7 +1280,7 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                     // A tool of roll's own the rules hide goes on to the gate, as a call by name does.
                     match search::unwrap(&ctx.usable_tools(), |n| tools::by_name(n).map(tools::Tool::definition_ref), &name, &args) {
                         Ok((n, a)) => (name, args, via) = (n, a, Some(through)),
-                        Err(r) => unwrapped = Some(r),
+                        Err(r) => unwrapped = Some(args["tool"].as_str().and_then(|n| ctx.held_tool(n)).map_or(r, held_error)),
                     }
                 }
                 // A retry echoing a denial's context id (SEP-2643) is a call with that approval.
@@ -1241,7 +1292,7 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                     // answer object (SEP-2322).
                     rpc_error(id, -32602, "inputResponses is an object of the answers (each an object), keyed by each input request's name")
                 } else if name == search::FIND && (ctx.search || ctx.pick.keeps(search::FIND)) {
-                    rpc_result(id, search::find(&ctx.tools(), ctx.search, &args))
+                    rpc_result(id, search::find(&ctx.tools(), &ctx.held_definitions(), ctx.search, &args))
                 } else if !args.is_object() {
                     rpc_error(id, -32602, "arguments must be an object")
                 } else if name == find::NAME && ctx.pick.keeps(find::NAME) {
@@ -2024,6 +2075,15 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>, v
         let headers = forward_headers(&ctx.headers, &args);
         ctx.sent();
         let mut result = set.call(ctx.m.api.clone(), headers, ext, name.to_string(), args.clone()).await;
+        // The gate's refusal of a fronted tool's request reads as roll's own tools' do: an approval
+        // to wait on (`approval_pending`, a `retry` with `approval`), or where to widen the token.
+        if result["isError"] == true && result["structuredContent"]["http_status"] == 403 {
+            let mut body = result["structuredContent"].clone();
+            if let Some(said) = body["error"].as_str().and_then(|e| e.strip_prefix("not allowed: ")).map(str::to_string) {
+                body["error"] = json!(said);
+            }
+            result = refused(&Called { tool: name, args: Some(&args), via, lists: &|n| ctx.lists(n) }, StatusCode::FORBIDDEN, body);
+        }
         // A bot's transcript is data (`tools::CODE_TRANSCRIPTS`): fenced as roll's own data tools' are.
         if tools::answers_data(name) && result["isError"] != true {
             for c in result["content"].as_array_mut().into_iter().flatten().filter(|c| c["type"] == "text") {
@@ -2456,10 +2516,25 @@ fn steps_up(client: Option<&str>) -> bool {
 
 /// A call to a tool this connection doesn't have: a tool error the model reads (and can correct
 /// from the nearest name), not a protocol error, as the official SDKs answer it (SEP-2145).
+/// A held pin (a rug pull's) is no unknown tool: it says it's held, as the call's route does. A
+/// slip's nearest name is never a delete or a deploy: a model follows "did you mean" unread.
 fn unknown_tool(ctx: &Ctx, name: &str) -> Value {
+    if let Some(h) = ctx.held_tool(name) {
+        return held_error(h);
+    }
     let listed = ctx.usable_tools();
-    let near = tools::nearest(name, listed.iter().filter_map(|t| t["name"].as_str())).map(|n| format!(": did you mean {n:?}?")).unwrap_or_default();
+    let near = tools::nearest(name, listed.iter().filter(|t| !destroys(t)).filter_map(|t| t["name"].as_str())).map(|n| format!(": did you mean {n:?}?")).unwrap_or_default();
     tool_error(format!("unknown tool {name:?}{near}"), json!({ "code": "unknown_tool" }))
+}
+
+/// A call of a held pin's answer.
+fn held_error(h: &gateway::Held) -> Value {
+    tool_error(h.why.clone(), json!({ "code": "held", "upstream": h.tool.upstream, "tool": h.tool.tool }))
+}
+
+/// A tool that deletes or deploys, by its hints or its catalogue actions.
+fn destroys(t: &Value) -> bool {
+    t["annotations"]["destructiveHint"] == true || t["_meta"]["roll/actions"].as_array().is_some_and(|a| a.iter().any(|x| matches!(x.as_str(), Some("delete" | "deploy"))))
 }
 
 /// The line a 404 gets when its tool took an id (a path parameter, or an argument named `*_id`):
@@ -2727,64 +2802,7 @@ async fn outcome(called: &Called<'_>, narrowing: Option<&[&str]>, resp: Response
     let json: Option<Value> = if ct.starts_with("application/json") || ct.is_empty() { serde_json::from_slice(&bytes).ok() } else { None };
     if !status.is_success() {
         let body = json.unwrap_or_else(|| json!({ "error": String::from_utf8_lossy(&bytes).trim() }));
-        let code = body.get("code").and_then(Value::as_str).unwrap_or("");
-        let msg = refusal(&body).unwrap_or_else(|| status.to_string());
-        let mut data = if body.is_object() { body.clone() } else { json!({}) };
-        data["http_status"] = json!(status.as_u16());
-        // `error` becomes the text below; an object there (search's type, reason, causes and where
-        // in the query) stays whole beside it.
-        if body["error"].is_object() {
-            data["error_object"] = body["error"].clone();
-        }
-        // Waiting on a person is an outcome the agent acts on, not a failure.
-        if code == "approval_pending" {
-            data["status"] = json!("approval_pending");
-            // The flow guard asked (docs/mcp.md, "Flow guard"): the agent says why to its person.
-            let why = body["flow"].as_str().map(|w| format!(" roll's flow guard asks because {w}.")).unwrap_or_default();
-            let approval = body["approval"].as_str().unwrap_or("");
-            // Through a run tool, the retry is that run tool's call: the tool itself isn't listed.
-            let again = match called.via {
-                Some(run) => format!("call {run} again with \"tool\": \"{tool}\" and the same \"arguments\" plus \"approval\": \"{approval}\""),
-                None => format!("call {tool} again with the same arguments and \"approval\": \"{approval}\""),
-            };
-            let text = format!(
-                "This needs the user's approval ({}).{why} Tell them, then {again} to wait for the decision (structuredContent.retry is that call; without the approval, the same call still finds it and runs once approved).",
-                body["url"].as_str().unwrap_or("the roll dashboard"),
-            );
-            if let Some(retry) = called.retry(approval) {
-                data["retry"] = retry;
-            }
-            return json!({ "content": [{ "type": "text", "text": text }], "structuredContent": data, "isError": false });
-        }
-        let text = match status {
-            // Each refusal's own advice: reconnecting helps only a token that's gone.
-            StatusCode::UNAUTHORIZED => match code {
-                "suspended" => format!("{msg}. Reconnecting won't help: tell the user, who can resume it"),
-                "not_yet_valid" => format!("{msg}. Reconnecting won't help: wait until then"),
-                "client_changed" => format!("{msg}. Reconnecting won't help: the user decides at that page"),
-                "invalid_dpop_proof" => format!("{msg}. Send a fresh DPoP proof made with the token's key with every request"),
-                _ => format!("{msg}: the token isn't valid any more (reconnect)"),
-            },
-            // Where the person can allow it, when roll says (the token's page, the rule proposed).
-            // And what the agent can ask for itself, for a while (an access request).
-            StatusCode::FORBIDDEN => match body.get("widen").and_then(Value::as_str) {
-                Some(w) => match body.get("request").filter(|r| r.is_object()) {
-                    // Only a tool the connection lists: a client sends no call of any other.
-                    Some(ask) if (called.lists)("access_request_access") && (called.lists)("access_wait_approval") => {
-                        format!("not allowed: {msg}. If the user wants this token to be able to, they can allow it here: {w}. Or ask for it for a while yourself: call access_request_access with {ask}, then access_wait_approval.")
-                    }
-                    Some(ask) if (called.lists)(search::FIND) => format!(
-                        "not allowed: {msg}. If the user wants this token to be able to, they can allow it here: {w}. Or ask for it for a while yourself: find access_request_access and access_wait_approval with {}, then run access_request_access with {ask}, then access_wait_approval.",
-                        search::FIND
-                    ),
-                    _ => format!("not allowed: {msg}. If the user wants this token to be able to, they can allow it here: {w}"),
-                },
-                None => format!("not allowed: {msg}"),
-            },
-            StatusCode::NOT_FOUND => format!("not found: {msg}"),
-            _ => msg,
-        };
-        return tool_error(text, data);
+        return refused(called, status, body);
     }
     // Customer data is data: what the tool read comes inside a boundary random per call, roll's own
     // notes (a next page, an approval) after it (docs/mcp.md, "Customer data is data").
@@ -2841,6 +2859,70 @@ async fn outcome(called: &Called<'_>, narrowing: Option<&[&str]>, resp: Response
         text
     };
     json!({ "content": [{ "type": "text", "text": text }], "structuredContent": structured, "isError": false })
+}
+
+/// A tool's MCP result from its route's refusal (`body`, the answer's JSON): waiting on a person is
+/// an outcome the agent acts on; any other refusal says what's next where roll knows.
+fn refused(called: &Called<'_>, status: StatusCode, body: Value) -> Value {
+    let tool = called.tool;
+    let code = body.get("code").and_then(Value::as_str).unwrap_or("");
+    let msg = refusal(&body).unwrap_or_else(|| status.to_string());
+    let mut data = if body.is_object() { body.clone() } else { json!({}) };
+    data["http_status"] = json!(status.as_u16());
+    // `error` becomes the text below; an object there (search's type, reason, causes and where
+    // in the query) stays whole beside it.
+    if body["error"].is_object() {
+        data["error_object"] = body["error"].clone();
+    }
+    // Waiting on a person is an outcome the agent acts on, not a failure.
+    if code == "approval_pending" {
+        data["status"] = json!("approval_pending");
+        // The flow guard asked (docs/mcp.md, "Flow guard"): the agent says why to its person.
+        let why = body["flow"].as_str().map(|w| format!(" roll's flow guard asks because {w}.")).unwrap_or_default();
+        let approval = body["approval"].as_str().unwrap_or("");
+        // Through a run tool, the retry is that run tool's call: the tool itself isn't listed.
+        let again = match called.via {
+            Some(run) => format!("call {run} again with \"tool\": \"{tool}\" and the same \"arguments\" plus \"approval\": \"{approval}\""),
+            None => format!("call {tool} again with the same arguments and \"approval\": \"{approval}\""),
+        };
+        let text = format!(
+            "This needs the user's approval ({}).{why} Tell them, then {again} to wait for the decision (structuredContent.retry is that call; without the approval, the same call still finds it and runs once approved).",
+            body["url"].as_str().unwrap_or("the roll dashboard"),
+        );
+        if let Some(retry) = called.retry(approval) {
+            data["retry"] = retry;
+        }
+        return json!({ "content": [{ "type": "text", "text": text }], "structuredContent": data, "isError": false });
+    }
+    let text = match status {
+        // Each refusal's own advice: reconnecting helps only a token that's gone.
+        StatusCode::UNAUTHORIZED => match code {
+            "suspended" => format!("{msg}. Reconnecting won't help: tell the user, who can resume it"),
+            "not_yet_valid" => format!("{msg}. Reconnecting won't help: wait until then"),
+            "client_changed" => format!("{msg}. Reconnecting won't help: the user decides at that page"),
+            "invalid_dpop_proof" => format!("{msg}. Send a fresh DPoP proof made with the token's key with every request"),
+            _ => format!("{msg}: the token isn't valid any more (reconnect)"),
+        },
+        // Where the person can allow it, when roll says (the token's page, the rule proposed).
+        // And what the agent can ask for itself, for a while (an access request).
+        StatusCode::FORBIDDEN => match body.get("widen").and_then(Value::as_str) {
+            Some(w) => match body.get("request").filter(|r| r.is_object()) {
+                // Only a tool the connection lists: a client sends no call of any other.
+                Some(ask) if (called.lists)("access_request_access") && (called.lists)("access_wait_approval") => {
+                    format!("not allowed: {msg}. If the user wants this token to be able to, they can allow it here: {w}. Or ask for it for a while yourself: call access_request_access with {ask}, then access_wait_approval.")
+                }
+                Some(ask) if (called.lists)(search::FIND) => format!(
+                    "not allowed: {msg}. If the user wants this token to be able to, they can allow it here: {w}. Or ask for it for a while yourself: find access_request_access and access_wait_approval with {}, then run access_request_access with {ask}, then access_wait_approval.",
+                    search::FIND
+                ),
+                _ => format!("not allowed: {msg}. If the user wants this token to be able to, they can allow it here: {w}"),
+            },
+            None => format!("not allowed: {msg}"),
+        },
+        StatusCode::NOT_FOUND => format!("not found: {msg}"),
+        _ => msg,
+    };
+    tool_error(text, data)
 }
 
 /// What a product's refusal says, in the shapes roll's APIs answer: `error` as text (most), an

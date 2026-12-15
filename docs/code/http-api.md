@@ -285,9 +285,11 @@ GET /landings?after=&limit=&latest= → {events: [/* a `landed` event's data */ 
      what landed on the repo after a place in the land log, oldest first (`limit` 1-500, default 100);
      `next` is past everything read (other repos' landings too); `latest=1` answers no events and the
      newest place (400 with `after`). MCP Events' `code.landed` reads it.
-GET /tree/{rev}/{*path} → {rev, changeset, path,
+GET /tree/{rev}/{*path}?fold= → {rev, changeset, path,
       entries: [{name, path, kind: "file" | "dir" | "symlink" | "submodule", mode /* "100644" */, size: number | null,
                  last_change: null | {changeset, message, time},
+                 fold?: string /* with ?fold=1: a folder holding only a folder (and so on, 8 deep): the path past it,
+                   "main/java" (the first 50 folders) */,
                  submodule?: {commit /* the git commit it pins */, url: string | null /* https://host/path from the root's
                    .gitmodules (an https, ssh or git@host: address; null for a relative or other one) */}}],
       last_change_limit: null | "entries" /* a folder of more than 200: none looked up */ | "history" /* some

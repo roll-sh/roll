@@ -426,7 +426,7 @@ impl Code {
             .collect())
     }
 
-    pub async fn tree_view(&self, r: &RepoRow, rev: &str, path: &str) -> Result<Value> {
+    pub async fn tree_view(&self, r: &RepoRow, rev: &str, path: &str, fold: bool) -> Result<Value> {
         let cs = self.resolve_rev(r, rev)?;
         let path = path.trim_matches('/');
         let entries = self.store.list_tree(&r.id, &cs, path)?.ok_or_else(|| Error::NotFound(format!("directory {path}")))?;
@@ -437,6 +437,25 @@ impl Code {
             None if !entries.is_empty() => Some("entries"),
             Some(l) if entries.iter().any(|e| !l.contains_key(&e.name)) => Some("history"),
             _ => None,
+        };
+        // A folder holding only a folder folds into it (GitHub's `src/main/java`): the path past it,
+        // for the first 50 folders, 8 deep, when asked (`fold`: the file table), off the async threads.
+        let folds: HashMap<String, String> = if fold {
+            let dirs: Vec<(String, code_store::Oid)> = entries.iter().filter(|e| e.kind == EntryKind::Dir).take(50).map(|e| (e.name.clone(), e.oid)).collect();
+            let (store, repo) = (self.store.clone(), r.id.clone());
+            tokio::task::spawn_blocking(move || -> anyhow::Result<HashMap<String, String>> {
+                let mut out = HashMap::new();
+                for (name, tree) in dirs {
+                    if let Some(f) = store.fold_chain(&repo, &tree, 8)? {
+                        out.insert(name, f);
+                    }
+                }
+                Ok(out)
+            })
+            .await
+            .map_err(|e| Error::Internal(e.into()))??
+        } else {
+            HashMap::new()
         };
         // A submodule's address, from the root's `.gitmodules` (read only when the folder has one).
         let modules = if entries.iter().any(|e| e.kind == EntryKind::Submodule) {
@@ -458,6 +477,9 @@ impl Code {
                     "size": e.size,
                     "last_change": last.as_ref().and_then(|l| l.get(&e.name)).cloned(),
                 });
+                if let Some(f) = folds.get(&e.name) {
+                    v["fold"] = json!(f);
+                }
                 if e.kind == EntryKind::Submodule {
                     v["submodule"] = json!({ "commit": e.oid.hex(), "url": modules.get(&e.path).and_then(|u| render::web_url(u)) });
                 }

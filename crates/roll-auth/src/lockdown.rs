@@ -29,12 +29,13 @@ pub const OUTSIDE_HEADER: &str = "x-roll-outside";
 /// response `headers` (each value); a fork's caught mail its `subject`, `from` and `to`; and its
 /// data branch's `table`, `columns` and `rows` (each value, so a table keeps its shape); and a
 /// file or a diff at a fork's revision in roll code, its `content` and each file's `patch`, and a
-/// code search match's lines around it (`before`, `after`); and
+/// code search match's lines around it (`before`, `after`), and a tree entry's folded `fold` path
+/// and `submodule` (each value: its address is the fork's to choose); and
 /// what running its code said: a check's `summary`, a queue entry's `output` and `error`; and a
 /// bot's turn on an outside subject (roll bots), what it said back: its `reply`, and its report's
 /// `summary` and what it `left`.
-const TEXT: [&str; 30] = [
-    "title", "body", "description", "message", "text", "line", "lines", "sample", "name", "note", "selector", "path", "errors", "headers", "subject", "from", "to", "table", "columns", "rows", "content", "patch", "summary", "output", "error", "email", "reply", "left", "before", "after",
+const TEXT: [&str; 32] = [
+    "title", "body", "description", "message", "text", "line", "lines", "sample", "name", "note", "selector", "path", "errors", "headers", "subject", "from", "to", "table", "columns", "rows", "content", "patch", "summary", "output", "error", "email", "reply", "left", "before", "after", "fold", "submodule",
 ];
 /// What an outside record holds that's its own too: a change's `checks` ran its code, so what they
 /// say (a summary, a test's output) is its author's as much as its title; a fork's changeset's
