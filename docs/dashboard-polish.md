@@ -2463,7 +2463,8 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
     its thread is focused now (its file open, the card scrolled to; `#thread-<id>` too).
   - A comment being written on a line, or a reply, was lost when its row was drawn again
     (context expanded, whitespace hidden, the layout switched, a range extended): the tab keeps
-    it (`useDraft`) until it's added, posted or cancelled.
+    it (`useDraft`) until it's added, posted or cancelled. (`useDraft` kept a value only at the next
+    render, which a form emptied as it closes never has: a value is kept at once now.)
   - Close was one click with no way back, and it, Land, Add to queue and a preview's Create and
     Delete showed to readers the API refuses: they're a writer's, and Close asks first.
   - "Landed as" on the signed-in page links its changeset, as the public one does.
