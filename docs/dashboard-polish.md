@@ -2475,6 +2475,14 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   review (rev N)" beside "All changes" (GitHub's "changes since your last review"): what differs
   between the head they reviewed and the head now, tree to tree (`compare/{reviewed}..{head}`), with
   its threads and Viewed marks as the whole diff has them.
+
+## Behind the default branch, before landing (#BEHIND)
+
+- An open pull request whose base the default branch has moved past says so before anyone tries
+  to land it (GitHub's "out-of-date"): how many newer changesets, and the files both changed,
+  where landing may conflict (roll merges each file three ways: lines apart still merge), or that
+  none are its files. It reads the default branch's side since they parted
+  (`compare/{head}...{default}`), so a conflict isn't found only by landing.
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2498,8 +2506,8 @@ Ranked by what a person notices first. The top item is in progress.
    - No fork for a reader of a public repo; clone is HTTPS only.
 3. **A pull request's page, against GitHub's** (#2793's review): a revisions list (any two
    revisions compared); a timeline of pushes,
-   reviews, labels, draft and queue events; conflicts shown before landing (compare's `behind`)
-   with an update/rebase; auto-land when checks pass; a sticky rail and file headers on long
+   reviews, labels, draft and queue events; an update/rebase from the page (the files both
+   changed are said since #BEHIND); auto-land when checks pass; a sticky rail and file headers on long
    diffs, a persistent file tree; huge files' "Load diff"; a pending review's drafts kept on a
    new revision at stale lines; editing and deleting diff comments, reactions, mentions; links to
    a file and a line; Viewed marks across devices; file-level comments; reopening; the linked

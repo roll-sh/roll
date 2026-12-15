@@ -198,3 +198,17 @@ describe("CodeChange: since your review", () => {
     expect(screen.queryByText("src/since.ts")).toBeNull();
   });
 });
+
+describe("CodeChange: behind the default branch", () => {
+  it("says how far main moved on and the files both changed, before landing", async () => {
+    const side = (over: object) => ({ merge_base: "cs_base000000", merge_base_missing: null, changesets: [], changesets_truncated: false, files_total: 1, files_truncated: false, ...over });
+    api.compare.mockImplementation(async (_repo: string, base: string) =>
+      base === "cs_base000000"
+        ? side({ base, head: "cs_head000000", behind: 2, files: [fileDiff()] })
+        : side({ base, head: "cs_main", behind: 0, files: [fileDiff(), fileDiff({ path: "README.md" })], files_total: 2 }),
+    );
+    await openChange();
+    expect(await screen.findByText(/has 2 newer changesets; both changed 1 file/)).toBeInTheDocument();
+    expect(api.compare).toHaveBeenCalledWith("acme/web", "cs_head000000", "main");
+  });
+});
