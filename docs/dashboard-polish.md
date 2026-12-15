@@ -2355,7 +2355,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   every tag came with every page. A followed rename in a changeset deleting over 2,000 files looks
   among the same name only.
 
-## Code search shows each match's surroundings (#SEARCHCTX)
+## Code search shows each match's surroundings (#2770)
 
 - `GET …/search?context=1-3` (and MCP's `search_code`) keeps the lines before and after each match
   (`before`, `after`; code-index's matcher, at a revision too). The search page asks for two and
