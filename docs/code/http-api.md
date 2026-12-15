@@ -291,7 +291,8 @@ GET /tree/{rev}/{*path}?fold= → {rev, changeset, path,
                  fold?: string /* with ?fold=1: a folder holding only a folder (and so on, 8 deep): the path past it,
                    "main/java" (the first 50 folders) */,
                  submodule?: {commit /* the git commit it pins */, url: string | null /* https://host/path from the root's
-                   .gitmodules (an https, ssh or git@host: address; null for a relative or other one) */}}],
+                   .gitmodules (an https, ssh or git@host: address; a relative one, ../lib, as the roll repo beside this
+                   one; null for any other) */}}],
       last_change_limit: null | "entries" /* a folder of more than 200: none looked up */ | "history" /* some
       changed before the newest 5,000 changesets the scan reads: theirs are null */}
 GET /paths/{rev} → {changeset, paths: string[] /* every file path, for the file finder */, truncated: bool /* capped at 50k */}

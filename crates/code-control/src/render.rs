@@ -232,6 +232,29 @@ pub fn web_url(url: &str) -> Option<String> {
     (ok(bare) && port_ok && ok(path) && !path.split('/').any(|p| p == "..")).then(|| format!("https://{host}/{path}"))
 }
 
+/// A relative submodule address (`../lib`, git's: relative to the repo's own address) as the roll
+/// repo it names, `{web}/{owner}/{repo}`; anything that climbs out or isn't `owner/repo`, none.
+pub fn relative_url(url: &str, web: &str, full_name: &str) -> Option<String> {
+    let u = url.trim();
+    if !u.starts_with("./") && !u.starts_with("../") {
+        return None;
+    }
+    let mut parts: Vec<&str> = full_name.split('/').collect();
+    for p in u.trim_end_matches('/').split('/') {
+        match p {
+            "." | "" => {}
+            ".." => {
+                parts.pop()?;
+            }
+            p => parts.push(p),
+        }
+    }
+    let last = parts.last_mut()?;
+    *last = last.trim_end_matches(".git");
+    let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c));
+    (parts.len() == 2 && parts.iter().all(|p| ok(p))).then(|| format!("{}/{}", web.trim_end_matches('/'), parts.join("/")))
+}
+
 /// Pick the README to show from a directory's file names.
 pub fn pick_readme<'a>(names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     const ORDER: &[&str] = &["readme.md", "readme.markdown", "readme.mdown", "readme", "readme.txt", "readme.rst"];
@@ -415,7 +438,12 @@ mod tests {
     fn submodules_link_to_where_they_live() {
         let m = gitmodules("[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = git@github.com:acme/lib.git\n[submodule \"x\"]\n path = x\n url = ../x\n");
         assert_eq!(m.get("vendor/lib").and_then(|u| web_url(u)).as_deref(), Some("https://github.com/acme/lib"));
-        assert_eq!(m.get("x").and_then(|u| web_url(u)), None, "a relative address isn't a link");
+        assert_eq!(m.get("x").and_then(|u| web_url(u)), None, "a relative address isn't a web one");
+        // A relative one names a roll repo beside this one.
+        assert_eq!(relative_url("../lib.git", "https://roll.sh", "acme/web").as_deref(), Some("https://roll.sh/acme/lib"));
+        assert_eq!(relative_url("../../other/lib", "https://roll.sh/", "acme/web").as_deref(), Some("https://roll.sh/other/lib"));
+        assert_eq!(relative_url("../../../x", "https://roll.sh", "acme/web"), None, "it climbs out");
+        assert_eq!(relative_url("./sub", "https://roll.sh", "acme/web"), None, "not owner/repo");
         assert_eq!(web_url("https://gitlab.com/a/b.git").as_deref(), Some("https://gitlab.com/a/b"));
         assert_eq!(web_url("ssh://git@host.dev:2222/a/b").as_deref(), Some("https://host.dev/a/b"));
         assert_eq!(web_url("javascript:alert(1)"), None);
