@@ -66,6 +66,19 @@ impl std::fmt::Display for Asleep {
 
 impl std::error::Error for Asleep {}
 
+/// What [`Brancher::query`] fails with when the product refused the SQL itself (Postgres's
+/// error, as it said it): the asker's to fix, not the branch's state.
+#[derive(Debug)]
+pub struct SqlRefused(pub String);
+
+impl std::fmt::Display for SqlRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SqlRefused {}
+
 /// What [`Brancher::subset_stats`] fails with when the settings name what the parent can't
 /// follow (a relation naming a column it doesn't have): the settings' to fix, said as a subset
 /// would fail.
@@ -296,6 +309,14 @@ pub trait Brancher: Send + Sync {
     /// table's first [`crate::BROWSE_ROWS`] rows. `None` where the product has no way to show it
     /// here yet.
     async fn browse(&self, _parent: &str, _branch: &str, _table: Option<&str>) -> anyhow::Result<Option<crate::Browse>> {
+        Ok(None)
+    }
+
+    /// `sql` on the branch, signed in as its own role (what its code runs as; never a superuser,
+    /// never another branch's), writes and all, within [`crate::QUERY_ROWS`],
+    /// [`crate::QUERY_BYTES`] and [`crate::QUERY_MS`]. SQL the product refuses is a
+    /// [`SqlRefused`]. `None` where the product has no way to run it here.
+    async fn query(&self, _parent: &str, _branch: &str, _sql: &str) -> anyhow::Result<Option<crate::BranchQuery>> {
         Ok(None)
     }
 }

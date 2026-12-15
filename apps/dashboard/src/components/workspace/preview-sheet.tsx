@@ -22,6 +22,7 @@ import { Sessions } from "./preview-sessions";
 import { SuggestPreview } from "./preview-suggest";
 import { errorText, host, money, previewOf, since, STATE_LABEL, StateDot, useVisible } from "./previews-common";
 import { Logs } from "./preview-logs";
+import { BranchSql } from "./preview-sql";
 import { Connecting } from "../loading";
 import { copyPlain } from "@/lib/clipboard";
 
@@ -120,6 +121,8 @@ export function PreviewSheet({
   const [busy, setBusy] = useState<string | null>(null);
   // The data branch whose tables are open (`kind:parent`).
   const [browsing, setBrowsing] = useState<string | null>(null);
+  // The data branch whose SQL console is open (`kind:parent`).
+  const [querying, setQuerying] = useState<string | null>(null);
   // The service whose link is shown as a QR code, to open on a phone.
   const [phoneFor, setPhoneFor] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -443,6 +446,12 @@ export function PreviewSheet({
                           Tables
                         </button>
                       )}
+                      {/* A fork's preview takes no SQL: its branch holds what the fork's code made. */}
+                      {!gone && p.trusted && r.ref && r.kind === "postgres" && r.state === "ready" && (
+                        <button onClick={() => setQuerying(querying === id ? null : id)} aria-expanded={querying === id} className="min-h-6 shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-fg/[0.06] hover:text-fg">
+                          SQL
+                        </button>
+                      )}
                       {!gone && r.ref && <CopyConnection previewId={p.id} kind={r.kind} parent={r.parent} name={names.get(id) ?? r.parent} />}
                       {!gone && (
                         <button
@@ -466,6 +475,7 @@ export function PreviewSheet({
               <p className="text-[11.5px] text-subtle">No data branches.</p>
             )}
             {browsing && <DataBrowser key={browsing} previewId={p.id} resource={browsing} />}
+            {querying && <BranchSql key={querying} previewId={p.id} resource={querying} name={names.get(querying) ?? querying} />}
             {!gone && p.resources.some((r) => r.kind === "postgres" && r.ref) && <RestorePoints previewId={p.id} busy={busy} run={run} />}
             {!!p.copies?.count && (
               <p className="mt-1.5 font-mono text-[11px] text-subtle tabular-nums" title="Each earlier push's own copy of the data, as its head left it: counted in the cost above">
