@@ -2543,7 +2543,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   picker, which brought base-ui's combobox and floating-ui) is `request-review.tsx`, loaded only
   with the page a writer works on. Its budget goes from 1,120 KiB to 990 (946 now).
 
-## A pull request's timeline (#TIMELINE)
+## A pull request's timeline (#2816)
 
 - The conversation interleaves, by time, each push after the first ("Revision 3 pushed", its
   changes a click away: the revision picked and the diff brought up), each review (who, what verdict,
