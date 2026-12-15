@@ -18,6 +18,7 @@ import { blobHref, changesetHref, commitsHref } from "./paths";
 import { LastChangeBar, Readme } from "./sections";
 import { DownloadLink } from "@/components/code/download-link";
 import { EditLink } from "./edit-links";
+import { NotebookView } from "./notebook";
 
 const INFO = "mr-auto flex min-w-0 items-center gap-x-2 overflow-hidden pl-1 font-mono text-[11.5px] whitespace-nowrap text-subtle";
 /** Languages that are words: their lines wrap unless the viewer says otherwise. */
@@ -129,7 +130,7 @@ export function FileView({
   // rendered Markdown file, an SVG picture) is to its text: the Code view has lines. A whole
   // address: a bare `?…` href resolves against the site's root.
   const navigate = useNavigate();
-  const preview = view.kind === "table" || view.kind === "markdown" || (view.kind === "image" && /\.svg$/i.test(path));
+  const preview = view.kind === "table" || view.kind === "markdown" || view.kind === "notebook" || (view.kind === "image" && /\.svg$/i.test(path));
   useEffect(() => {
     if (!preview || !/^#L\d/.test(window.location.hash)) return;
     const q = new URLSearchParams(window.location.search);
@@ -246,6 +247,28 @@ export function FileView({
     );
   }
 
+  if (view.kind === "notebook") {
+    return frame(
+      <>
+        <div className={TOOLBAR}>
+          <ViewToggle preview />
+          <div className={INFO}>
+            {view.notebook.lang && <span className="text-muted">{view.notebook.lang}</span>}
+            {view.notebook.lang && <Dot />}
+            <span>
+              {view.notebook.cells.length.toLocaleString("en-US")} {view.notebook.cells.length === 1 ? "cell" : "cells"}
+            </span>
+            <Dot />
+            <span>{formatBytes(size)}</span>
+            <Owners repo={repo} path={path} off={defaultBranch && rev !== defaultBranch ? defaultBranch : null} />
+          </div>
+          {rawLink}
+        </div>
+        <NotebookView notebook={view.notebook} tokens={view.tokens} repo={repo} />
+      </>,
+    );
+  }
+
   if (view.kind === "markdown") {
     return frame(
       <>
@@ -279,7 +302,7 @@ export function FileView({
       tokens={view.tokens}
       text={view.text}
       permalink={permalink}
-      lead={(MARKDOWN.test(path) || /\.(csv|tsv|svg)$/i.test(path)) && <ViewToggle preview={false} />}
+      lead={(MARKDOWN.test(path) || /\.(csv|tsv|svg|ipynb)$/i.test(path)) && <ViewToggle preview={false} />}
       info={
         <span className="flex items-center gap-x-2 overflow-hidden whitespace-nowrap">
           {facts}

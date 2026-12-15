@@ -167,6 +167,7 @@ describe("DiffViewer: a link to a file", () => {
   it("opens a line link's file at its lines, highlighted; a line number is a link that marks its line", async () => {
     const big = { path: "big.txt", patch: `@@ -1,500 +1,500 @@\n${Array.from({ length: 500 }, (_, i) => ` line ${i}`).join("\n")}` };
     window.history.replaceState(null, "", "#diff-big.txt:R481-R483");
+    const scrolled = vi.spyOn(Element.prototype, "scrollIntoView");
     render(<DiffViewer lineLinks files={[fileDiff(), fileDiff(big)]} />);
     // Folded (500 lines) and drawn only near the viewport: it opens, and the lines are drawn.
     expect(await screen.findByText("line 480")).toBeInTheDocument();
@@ -176,7 +177,9 @@ describe("DiffViewer: a link to a file", () => {
     const app = within(document.getElementById(`diff-${fileDiff().path}`)!);
     expect(app.getByRole("link", { name: "Link to line 2" })).toHaveAttribute("href", `#diff-${encodeURIComponent(fileDiff().path)}:R2`);
     // A click marks the line where the reader is: no jump, though a link was followed before.
-    const scrolled = vi.spyOn(Element.prototype, "scrollIntoView");
+    // Let the initial link finish scrolling to its line before observing the click.
+    await waitFor(() => expect(scrolled).toHaveBeenCalledWith({ block: "center" }));
+    scrolled.mockClear();
     await userEvent.click(app.getByRole("link", { name: "Link to line 2" }));
     await new Promise((r) => requestAnimationFrame(r));
     expect(scrolled).not.toHaveBeenCalled();

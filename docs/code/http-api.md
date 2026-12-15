@@ -1367,6 +1367,8 @@ POST   /v1/code/agents/{owner}/bots/{handle}/chat {message, key, model?} → 201
        answers the same turn (200). Writing to the chat reads it (`unread` 0). Turns run one at a time, in order,
        in the repo the bot may write first (then by name) of those it may act in within the caller's rights, or
        in none (no checkout: it still answers). 403 `cannot_summon` (a bot the allow list doesn't name), 413 `too_large`.
+       409 `answer_required` if a question opened before the steer. Keep the draft, refresh the chat and let
+       the person answer the question by request id.
 POST   /v1/code/agents/{owner}/bots/{handle}/chat/stop → Chat
        the caller's turn under way is interrupted (as `…/sessions/{id}/stop` does) and what's queued behind it stops;
        the chat stays, reads `stopped`, and the next message is a new turn.
@@ -1385,7 +1387,8 @@ POST   /v1/code/agents/{owner}/bots/{handle}/sessions {subject: {kind: "change" 
        409 `session_open` (it has an open session on that subject: message it; the message names it), 413 `too_large`.
 POST   /v1/code/agents/{owner}/bots/{handle}/sessions/{id}/messages {message, key, model?} → Turn
        a steer when the same person's turn's run is under way (running or waiting; sent on its next step: the
-       turn's `steers`), else a new queued turn after the ones before it; its repo's writers'. 409 `session_closed`.
+       turn's `steers`), else a new queued turn after the ones before it; its repo's writers'. 409 `session_closed`
+       or `answer_required` (answer the open question by request id).
 POST   /v1/code/agents/{owner}/bots/{handle}/sessions/{id}/stop → Session
        a writer of its subject's repo, one of the owner's members, or someone who asked it (403 others):
        queued turns stop at once and the session closes; a running turn is interrupted on its home, `stopping`
@@ -1548,7 +1551,7 @@ BotRequest  = {id /* brq_… */, session, turn: string | null, kind: "question" 
                           one starts no turn: a yes makes the change as the person who answered, a no changes nothing */,
                title, body, options: {id, label, primary}[] /* none: the answer is words */,
                state: "open" | "answered" | "expired" /* an open one past its deadline too */ | "withdrawn" /* its session ended */,
-               answer: {option: string | null, text: string | null} | null, answered_by: string | null,
+               answer: {option: string | null, text: string | null, turn?: string | null /* the follow-up to a report question */} | null, answered_by: string | null,
                deadline: number | null, on_deadline: string | null, created_at, answered_at: number | null}
 InboxItem   = {owner, bot: PublicBot, request: BotRequest, subject: Subject}
 BotUsage    = {month /* "2026-12" */, turns, minutes, usd /* keys only */, tokens: {input, output, cache_read},
@@ -1588,8 +1591,14 @@ POST /v1/code/agents/{owner}/bots/estop {on} → OwnerBotSettings
      400 without `on`. Both stops and pausing are in the audit log (`estop.on`, `estop.off`, `paused`, `resumed`).
 ```
 
-A report with `needs_input` opens a `question` for whoever asked (else the session's starter). A
-teammate's ask of a member's own bot opens a `credential` request for the member with a 4-hour
+A report with `needs_input` opens a `question` for whoever asked (else the session's starter).
+The answer and its follow-up turn are saved together, even in a chat without a repo.
+`answer.turn` is the follow-up's id, or null for a past answer saved without a follow-up.
+A provider question resumes the same run and omits this field. If the typed answer matches
+a choice, the provider can confirm it as `answer.option` with that choice's id. A single
+reply to several questions appears once in `answer.text`.
+
+A teammate's ask of a member's own bot opens a `credential` request for the member with a 4-hour
 deadline; past it the turn is refused as declined.
 
 A request the provider itself opens on the bot's thread while its turn runs (an approval, a
@@ -2191,6 +2200,8 @@ POST /v1/code/agents/{owner}/machines/{machine}/commands CommandRequest {id, com
        `fs.write`, `fs.list` without a project, `request.respond`, `project.add`, `project.remove`,
        `project.update`, `project.pull`, `thread.delete`, `checkpoint.rollback`, `provider.refresh`,
        `machine.configure`, `endpoint.*`, `gateway.*`) needs Code::manages.
+       `run.interrupt {thread, run?}` stops the active run and its delegated tasks. If `run` is set
+       and no longer active on this thread, the daemon returns `ok` and leaves the thread and its tasks alone.
        `machine.configure {settings: MachineSettings}` replaces the machine's settings whole
        (docs/code/agents.md, "Machine settings"); the reply comes after the daemon's `hello` with them
        (Machine.info.settings). Settings that would carry a credential or an address (a variable named

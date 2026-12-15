@@ -436,8 +436,9 @@ export interface BotRequest {
   /** None: the answer is words. */
   options: { id: string; label: string; primary: boolean }[];
   state: "open" | "answered" | "expired" | "withdrawn";
-  /** `option` is null for an answer in words. */
-  answer: { option: string | null; text: string | null } | null;
+  /** A report question's answer starts `turn`. Null means an older answer never reached the bot.
+   * A provider's own question resumes its run and has no such field. */
+  answer: { option: string | null; text: string | null; turn?: string | null } | null;
   answered_by: string | null;
   deadline: number | null;
   /** What happens at the deadline: one of its options' ids (`decline`), `default:<id>`, or null. */
@@ -984,6 +985,7 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     /** Every bot session on a subject, whole (turns, requests, the tracking comment's id). */
     sessions: (s: { kind: "change" | "work"; id: string }) => list<Session>(`${subjectBase(s)}/bot-sessions`),
     session: (owner: string, handle: string, id: string) => get<SessionView>(`${botBase(owner, handle)}/sessions/${e(id)}`),
+    /** A 409 answer_required means the run is waiting for an answer by request id. */
     message: (owner: string, handle: string, id: string, body: { message: string; model?: string | null; key: string }) =>
       send<Turn>("POST", `${botBase(owner, handle)}/sessions/${e(id)}/messages`, body),
     stop: (owner: string, handle: string, id: string) => send<Session>("POST", `${botBase(owner, handle)}/sessions/${e(id)}/stop`, {}),
@@ -1052,7 +1054,7 @@ export function createBotsApi(base: string, token?: string | (() => string | und
       const q = [before != null ? `before=${before}` : "", limit ? `limit=${limit}` : ""].filter(Boolean).join("&");
       return get<Chat>(`${botBase(owner, handle)}/chat${q ? `?${q}` : ""}`);
     },
-    /** A message in the caller's chat: a steer while their turn runs, else a turn queued after the rest. */
+    /** A steer while their turn runs, else a new turn. On 409 answer_required keep the draft and show the question. */
     say: (owner: string, handle: string, body: { message: string; key: string; model?: string | null }) => send<Turn>("POST", `${botBase(owner, handle)}/chat`, body),
     /** Stop the caller's turn under way and what's queued behind it; the chat stays. */
     stopChat: (owner: string, handle: string) => send<Chat>("POST", `${botBase(owner, handle)}/chat/stop`, {}),
