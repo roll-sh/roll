@@ -1908,9 +1908,12 @@ fn token(ext: &Extensions) -> Option<&roll_auth::Grant> {
 /// a link's credential, or delete or transfer a service. Otherwise 403 `step_up_required`, the body
 /// roll secrets answers, so the dashboard's "Confirm it's you" asks and runs the call again.
 /// Anything that isn't a session passes: the operator, an open daemon, a token (`rlt_…`,
-/// `rlo_…`, whose `SignedIn` the gate adds beside a grant), an agent.
+/// `rlo_…`, whose `SignedIn` the gate adds beside a grant), an agent, a person acted for without a
+/// session (an SSH key's login, a chat button).
 fn need_fresh(ext: &Extensions, what: &str) -> Result<(), Error> {
-    let session = ext.get::<roll_auth::SignedIn>().filter(|_| token(ext).is_none());
+    // A person roll acts for without a browser session (`ActAsPerson`: their SSH key, added only
+    // from a fresh session as a token is, or a chat button) has no sign-in to be stale.
+    let session = ext.get::<roll_auth::SignedIn>().filter(|u| token(ext).is_none() && !u.session.is_empty());
     match session {
         Some(u) if !u.fresh_at(code_sql::now_ms()) => Err(Error::StepUpRequired(format!(
             "confirm it's you first: {what} needs you to have signed in or confirmed it's you in the last two hours (the dashboard asks; GET /v1/accounts/me/reauth says how), then try again"

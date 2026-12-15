@@ -2260,7 +2260,8 @@ Otherwise it's refused as secrets refuses it, 403 `step_up_required` saying what
 (`api::need_fresh`, the one check), and the dashboard's "Confirm it's you" dialog asks and runs the
 call again (every apps call goes through `withReauth`). Nothing without a session is asked: the
 operator's token, an open daemon, a roll-access token (`rlt_…`, `rlo_…`: `roll login`'s
-connection, an MCP client) or an agent. Such a token can't skip it: roll-access gives rules that
+connection, an MCP client), an agent, or a person roll acts for without a session (their SSH key,
+added only from a fresh session as a token is; a chat button). Such a token can't skip it: roll-access gives rules that
 `reveal` or `admin` on any product (an `ask` too) only from a fresh session, whether a token is made,
 widened, approved or an OAuth client connected (review 28, finding 4; docs/permissions.md,
 "Step-up"). The CLI signs in with a token, so it never meets it.
