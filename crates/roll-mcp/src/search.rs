@@ -242,7 +242,29 @@ fn words(s: &str) -> Vec<String> {
 }
 
 /// Words that say nothing about which tool (`a`, `the`, `roll`…).
-const STOP: &[&str] = &["a", "an", "the", "to", "of", "in", "on", "for", "and", "or", "my", "me", "i", "it", "roll", "with", "from", "by", "is", "all", "what", "how", "do", "why", "are", "was", "does", "did"];
+const STOP: &[&str] = &["a", "an", "the", "to", "of", "in", "on", "for", "and", "or", "my", "me", "i", "it", "this", "roll", "with", "from", "by", "is", "all", "what", "how", "do", "why", "are", "was", "does", "did"];
+
+/// How people ask for a tool in words its own don't say, read as part of its title: "open a pull
+/// request" is a change, "merge" is landing, "who changed this line" is blame.
+const SAYS: &[(&str, &str)] = &[
+    ("code_create_change", "open a pull request"),
+    ("code_land", "merge a pull request when its checks pass"),
+    ("code_blame", "who changed a line last"),
+    ("code_list_comments", "review the comments on a pull request or issue"),
+    ("previews_list", "previews of branches"),
+    ("previews_get", "a branch's preview"),
+    ("secrets_list", "which secrets a service uses"),
+];
+
+/// Words an ask starts with when it only wants to see something ("show me…", "which…", "review
+/// the…"): its read-only tools rank above those that change things.
+const READS: &[&str] = &["show", "which", "who", "whose", "why", "what", "where", "when", "how", "is", "are", "read", "list", "view", "see", "tail", "review the"];
+
+/// Whether `query` asks only to see something (by how it starts: [`READS`]).
+fn reads(query: &str) -> bool {
+    let lead = query.trim_start().to_ascii_lowercase();
+    READS.iter().any(|r| lead.strip_prefix(r).is_some_and(|rest| rest.is_empty() || rest.starts_with(|c: char| !c.is_ascii_alphanumeric())))
+}
 
 /// A tool's words by field: name, title, description.
 struct Doc<'a> {
@@ -253,7 +275,11 @@ struct Doc<'a> {
 impl<'a> Doc<'a> {
     fn of(tool: &'a Value) -> Self {
         let f = |k: &str| words(tool[k].as_str().unwrap_or(""));
-        Doc { tool, fields: [f("name"), f("title"), f("description")] }
+        let mut title = f("title");
+        if let Some((_, says)) = SAYS.iter().find(|(name, _)| tool["name"].as_str() == Some(name)) {
+            title.extend(words(says));
+        }
+        Doc { tool, fields: [f("name"), title, f("description")] }
     }
 
     /// How well `field` holds `q`: the word itself, or one starting with it (or it with that
@@ -479,7 +505,11 @@ fn tools(all: &[Value], held: &[Value], search: bool, args: &Value) -> Value {
         // answers the same list.
         let small: Vec<String> = words(&query).into_iter().filter(|w| STOP.contains(&w.as_str())).collect();
         let says = |t: &Value| words(t["name"].as_str().unwrap_or("")).iter().filter(|w| small.contains(w)).count();
-        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| says(b.1).cmp(&says(a.1))).then_with(|| a.1["name"].as_str().cmp(&b.1["name"].as_str())));
+        // An ask only to see something: what reads before what writes ("show me the preview for my
+        // branch" is no new preview).
+        let reads = reads(&query);
+        let writes = |t: &Value| reads && !is_read_only(t);
+        scored.sort_by(|a, b| writes(a.1).cmp(&writes(b.1)).then_with(|| b.0.total_cmp(&a.0)).then_with(|| says(b.1).cmp(&says(a.1))).then_with(|| a.1["name"].as_str().cmp(&b.1["name"].as_str())));
         let mut picked: Vec<&Value> = Vec::new();
         for (_, t) in &scored {
             if picked.len() >= limit {
@@ -771,6 +801,19 @@ mod finds {
             ("my pull requests", "code_my_work"),
             ("ask the reviewer bot", "code_ask_bot"),
             ("delete an old image tag", "packages_untag"),
+            // A developer's everyday asks (gap review 14): a pull request is a change, merging is
+            // landing, and an ask only to see something finds what reads before what writes.
+            ("who changed this line last", "code_blame"),
+            ("open a pull request with my changes", "code_create_change"),
+            ("merge the pull request when checks pass", "code_land"),
+            ("show me the preview for my branch", "previews_get"),
+            ("which secrets does the api service use", "secrets_list"),
+            ("review the comments on pull request 12", "code_list_comments"),
+            ("search the code for TODO", "code_search"),
+            ("tail the logs of my app", "apps_logs"),
+            ("ask the reviewer bot to look at my PR", "code_ask_bot"),
+            ("why did my deploy fail", "apps_explain_deploy"),
+            ("roll back to the previous deploy", "apps_rollback_previous"),
         ]
         .iter()
         .filter_map(|(q, want)| {
@@ -780,6 +823,9 @@ mod finds {
         })
         .collect();
         assert!(wrong.is_empty(), "roll_find_tools ranks these wrong:\n{}", wrong.join("\n"));
+        // Every tool the search words name is one.
+        let unknown: Vec<&str> = super::SAYS.iter().map(|(n, _)| *n).filter(|n| !all.iter().any(|t| t["name"] == *n)).collect();
+        assert!(unknown.is_empty(), "search words for no tool: {unknown:?}");
     }
 
     /// roll's workflows are found by what a person asks for, before the tools, and read exactly as
