@@ -72,7 +72,7 @@ fn author(code: &Code, caller: &Caller, r: &RepoRow) -> Result<Author> {
     match caller {
         Caller::Anonymous => Err(Error::Unauthorized),
         Caller::Owner { id, .. } if code.db.owner_by_id(id)?.is_some_and(|o| o.kind == OwnerKind::User) => Ok(Author::Person(id.clone())),
-        _ => Err(Error::Forbidden("comments are a person's or a bot's: sign in, or use your own token".into())),
+        _ => Err(Error::Coded(403, roll_auth::person_only::CODE, roll_auth::person_only::COMMENTS.into())),
     }
 }
 
