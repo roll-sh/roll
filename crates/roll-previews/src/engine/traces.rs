@@ -450,8 +450,8 @@ impl Engine {
             None => Vec::new(),
         };
         let mut compared = compare_routes(&mine, &main);
-        // Each one's budget (`github.budget.routes`), read by its own name before names are masked.
-        let budget = self.store.settings(&r.project_id).map(|s| s.github.budget.routes).unwrap_or_default();
+        // Each one's budget (`checks.budget.routes`), read by its own name before names are masked.
+        let budget = self.store.settings(&r.project_id).map(|s| s.checks.budget.routes).unwrap_or_default();
         let budgets: Vec<Option<u64>> = compared.iter().map(|c| budget.get(&c.name).map(|b| u64::from(*b))).collect();
         // A slower one says where its time went (its spans against main's, kept on this node).
         let mut grown: Vec<Option<crate::GrewSpan>> = compared.iter().map(|c| if c.slower { base.as_ref().and_then(|b| self.grew_in(id, &b.id, &c.name)) } else { None }).collect();
@@ -594,9 +594,9 @@ impl Engine {
     /// Only the slower few are masked, and only names not masked before (an audited read of its
     /// values); it's reported again only when which routes are slower moves, not their times.
     async fn read_routes_of(&self, r: crate::store::Row, main: Option<(crate::store::Row, Vec<RouteStat>)>) {
-        // The routes the project holds to a time of their own (`github.budget.routes`): over it is a
+        // The routes the project holds to a time of their own (`checks.budget.routes`): over it is a
         // regression whatever main's does, and needs no main to tell.
-        let budget = self.store.settings(&r.project_id).map(|s| s.github.budget.routes).unwrap_or_default();
+        let budget = self.store.settings(&r.project_id).map(|s| s.checks.budget.routes).unwrap_or_default();
         let kept = if main.is_none() && budget.is_empty() {
             None
         } else {

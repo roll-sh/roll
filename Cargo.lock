@@ -8405,6 +8405,7 @@ dependencies = [
 name = "roll-access"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "bytes",
@@ -8430,6 +8431,7 @@ dependencies = [
  "roll-secrets-chain",
  "roll-secrets-ref",
  "roll-workspace",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

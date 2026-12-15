@@ -1,4 +1,4 @@
-// roll previews' other browsers (docs/previews.md, "Surfaces"; `github.browsers`): the first page
+// roll previews' other browsers (docs/previews.md, "Surfaces"; `checks.browsers`): the first page
 // taken in Firefox and WebKit too, and in WebKit at a phone's size (mobile Safari's engine), as
 // Percy and Chromatic do, with Playwright's builds in the screenshot image and `playwright-core`
 // in the derived one (`runtime::BROWSERS_IMAGE`).
@@ -215,7 +215,7 @@ const stories = async (names) => {
   }
 };
 // A project's flows in another engine (docs/previews.md, "In Firefox and WebKit too";
-// `github.flow_browsers`): $FLOWS (name → {page, steps, stop?}, as shot.js gets them) replayed as
+// `checks.flow_browsers`): $FLOWS (name → {page, steps, stop?}, as shot.js gets them) replayed as
 // shot.js replays them in Chromium, each checkpoint ($PAGES: `flow:<name>.<n>@<engine>`) taken on
 // the way, in the one engine $BROWSERS names, on a copy of the data of its own. Written as shot.js
 // writes its pages: what each said to $OUT.pages.json ({path, errors, step?, step_at?, timing?,

@@ -31,6 +31,10 @@ import { Link } from "@/components/link";
 import { blobHref } from "@/components/repo/paths";
 import { useCopy } from "@/components/ui";
 
+/** The link (`#diff-…`) this page last followed or made: a viewer mounted again (a part of the
+ *  diff picked) doesn't follow it again. Per page: another pull request's address differs. */
+const followed = { at: "" };
+
 /** Where a diff's files are: their repo and the revision they're read at (the file links). */
 export type DiffAt = { repo: string; rev: string };
 
@@ -51,6 +55,9 @@ export interface DiffReview {
     pending: PendingReview;
     renderComposer: (sel: LineSelection, original: string[] | null) => ReactNode;
     renderDraft: (draft: DraftComment, original: string[] | null) => ReactNode;
+    /** Comments only on the new side: a part of the diff whose old side isn't the merge base the
+     *  server anchors old-side comments at (a revision picked, Since your review). */
+    newSideOnly?: boolean;
   };
   /** The thread `n`/`p` landed on; controlled by the page when it handles more keys. */
   focused?: string | null;
@@ -158,7 +165,7 @@ function GapButtons({ gap, onGap, path }: { gap: Gap; onGap: (gap: Gap, step: Ga
  * also selects the line to comment on.
  */
 function NumCell({ n, side, ctx, className = "" }: { n: number | null; side: ThreadSide; ctx: FileCtx; className?: string }) {
-  const compose = ctx.review?.compose;
+  const compose = ctx.review?.compose && !(ctx.review.compose.newSideOnly && side === "old") ? ctx.review.compose : undefined;
   if (n == null || (!compose && !ctx.onMark)) return <td className={`${num} ${className}`}>{n ?? ""}</td>;
   if (!compose)
     return (
@@ -171,6 +178,8 @@ function NumCell({ n, side, ctx, className = "" }: { n: number | null; side: Thr
             e.preventDefault();
             ctx.onMark?.({ side, line: n }, e.shiftKey);
           }}
+          // Not a tab stop per line (two a row): the file's header has its link.
+          tabIndex={-1}
           className="block px-2 text-right hover:text-accent"
           title="Link to this line (shift-click for a range)"
           aria-label={`Link to ${side === "old" ? "old " : ""}line ${n}`}
@@ -604,19 +613,31 @@ export function FileDiffView({
 
   // A link to a line: the file opens, the line's row stays drawn and the page scrolls to it (to
   // the file when the line isn't in the diff), once per link followed.
-  const markLine = useMemo(() => (mark ? lines.findIndex((l) => rowSpots(l).some((s) => s.side === mark.side && s.line === mark.start)) : -1), [mark, lines]);
+  // The first row the range shows (its first line can be outside the diff).
+  const markLine = useMemo(() => (mark ? lines.findIndex((l) => rowSpots(l).some((s) => s.side === mark.side && s.line >= mark.start && s.line <= mark.end)) : -1), [mark, lines]);
+  const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (reveal) setOpen(true);
   }, [reveal]);
   const revealed = useRef(0);
+  // A linked line the diff folds away (an unchanged one): every line is shown first, once per link
+  // (the file couldn't be read, or the line isn't in it: the page opens at the file).
+  const expandedFor = useRef(0);
+  const expandAll = useRef(() => {});
+  expandAll.current = () => withText((text) => onExpansion?.({ text, reveal: "all" }));
   useEffect(() => {
-    if (!reveal || revealed.current === reveal || (file.patch && !lines.length)) return;
+    if (!reveal || revealed.current === reveal || (file.patch && !lines.length) || expanding) return;
+    if (markLine < 0 && expandable && expansion?.reveal !== "all" && expandedFor.current !== reveal) {
+      expandedFor.current = reveal;
+      expandAll.current();
+      return;
+    }
     revealed.current = reveal;
     requestAnimationFrame(() => {
-      const row = markLine >= 0 ? document.querySelector(`[data-l="${index}:${markLine}"]`) : null;
-      (row ?? document.getElementById(`diff-${file.path}`))?.scrollIntoView({ block: row ? "center" : "start" });
+      const row = markLine >= 0 ? box.current?.querySelector(`[data-l="${index}:${markLine}"]`) : null;
+      (row ?? box.current)?.scrollIntoView({ block: row ? "center" : "start" });
     });
-  }, [reveal, lines, markLine, index, file.path, file.patch]);
+  }, [reveal, lines, markLine, index, file.path, file.patch, expanding, expandable, expansion]);
   const pin = findLine ?? (markLine >= 0 ? markLine : null);
 
   const onMarkHere = useMemo(() => onMark && ((at: { side: ThreadSide; line: number }, extend: boolean) => onMark(file.path, at, extend)), [onMark, file.path]);
@@ -632,9 +653,11 @@ export function FileDiffView({
   return (
     // `overflow-clip`, not hidden: the corners stay rounded and the header can stick (hidden would
     // make the file its own scroller).
-    <div id={`diff-${file.path}`} className="min-w-0 scroll-mt-32 overflow-clip rounded-lg border border-line">
-      {/* The file's name stays in view while its lines scroll (GitHub's), under the page's header. */}
-      <div className="sticky top-[var(--public-top,2.75rem)] z-10 flex items-center rounded-t-lg border-b border-line bg-panel-2">
+    <div ref={box} id={`diff-${file.path}`} className="min-w-0 scroll-mt-32 overflow-clip rounded-lg border border-line">
+      {/* The file's name stays in view while its lines scroll (GitHub's), under the page's header
+          (`--diff-top` where the diff has a scroller of its own). Square: stuck mid-file, rounded
+          corners would show the lines through them; the file's box rounds it at rest. */}
+      <div className="sticky top-[var(--diff-top,var(--public-top,2.75rem))] z-10 flex items-center border-b border-line bg-panel-2">
         <button
           type="button"
           onClick={() => setOpen((o) => !o)}
@@ -781,7 +804,7 @@ export function DiffList({
   onExpansion,
   mark = null,
   onMark,
-  reveal = 0,
+  reveal,
 }: {
   files: FileDiff[];
   at?: DiffAt;
@@ -789,7 +812,7 @@ export function DiffList({
   /** The lines a link names, picking them, and each link followed (see `FileDiffView`). */
   mark?: LineSelection | null;
   onMark?: (path: string, at: { side: ThreadSide; line: number }, extend: boolean) => void;
-  reveal?: number;
+  reveal?: { n: number; path: string };
   /** Each expanded file's text and how far it's expanded. */
   expansions?: (f: FileDiff) => Expansion | null;
   onExpansion?: (f: FileDiff, e: Expansion | null) => void;
@@ -821,7 +844,7 @@ export function DiffList({
           onExpansion={onExpansion && ((e) => onExpansion(f, e))}
           mark={mark?.path === f.path ? mark : null}
           onMark={onMark}
-          reveal={mark?.path === f.path ? reveal : 0}
+          reveal={reveal?.path === f.path ? reveal.n : 0}
         />
       ))}
     </div>
@@ -836,7 +859,20 @@ const QUIET_KEY = "roll.diff-hide-whitespace";
  * threads sit at their lines and `n`/`p` walk them. With `viewedScope` (a pull request's id), files
  * are marked Viewed in this browser, as on GitHub (`lib/diff-viewed.ts`).
  */
-export function DiffViewer({ files, review, viewedScope, at }: { files: FileDiff[]; review?: DiffReview; viewedScope?: string; at?: DiffAt }) {
+export function DiffViewer({
+  files,
+  review,
+  viewedScope,
+  at,
+  lineLinks = false,
+}: {
+  files: FileDiff[];
+  review?: DiffReview;
+  viewedScope?: string;
+  at?: DiffAt;
+  /** Line numbers link their lines and the address follows (a page of its own; not a panel). */
+  lineLinks?: boolean;
+}) {
   const [viewed, setViewed] = useState<ViewedMap>({});
   useEffect(() => {
     if (viewedScope) setViewed(readViewed(viewedScope));
@@ -910,9 +946,9 @@ export function DiffViewer({ files, review, viewedScope, at }: { files: FileDiff
   // A link to a file in the diff (`#diff-<path>`, a file header's copied link) or to its lines
   // (`:R12-R18`, a line number's): the page opens at it once the files are drawn (the diff comes
   // after the page, so the browser's own jump missed), the lines highlighted.
-  const jumped = useRef<string | null>(null);
   const [mark, setMark] = useState<LineSelection | null>(null);
-  const [reveal, setReveal] = useState(0);
+  // Which file a followed link opens, counted per link (a click elsewhere marks without a jump).
+  const [reveal, setReveal] = useState<{ n: number; path: string }>({ n: 0, path: "" });
   const markRef = useRef(mark);
   markRef.current = mark;
   // A line number clicked: its line marked (shift: the range to it) and the address names it,
@@ -920,21 +956,23 @@ export function DiffViewer({ files, review, viewedScope, at }: { files: FileDiff
   const onMark = useCallback((path: string, at: { side: ThreadSide; line: number }, extend: boolean) => {
     const next = selectLine(markRef.current, { path, ...at }, extend);
     const h = diffHash(path, next);
-    jumped.current = h;
     setMark(next);
-    window.history.replaceState(window.history.state, "", `${window.location.pathname}${window.location.search}${h}`);
+    followed.at = window.location.pathname + h;
+    // The same address again would be a navigation to the router (it reloads the route).
+    if (window.location.hash !== h) window.history.replaceState(window.history.state, "", `${window.location.pathname}${window.location.search}${h}`);
   }, []);
   useEffect(() => {
     const go = () => {
       const h = window.location.hash;
-      // Once a link: the files are read again, and the reader scrolls on from it.
-      if (jumped.current === h) return;
+      // Once a link on this page: the files are read again, a part of the diff picked mounts
+      // another viewer, and the reader scrolls on from it.
+      if (followed.at === window.location.pathname + h) return;
       const link = parseDiffHash(h);
       if (!link || !files.some((f) => f.path === link.path)) return;
-      jumped.current = h;
-      setMark(link.line);
-      if (link.line) {
-        setReveal((r) => r + 1);
+      followed.at = window.location.pathname + h;
+      if (link.line && lineLinks) {
+        setMark(link.line);
+        setReveal((r) => ({ n: r.n + 1, path: link.path }));
         return;
       }
       requestAnimationFrame(() => document.getElementById(`diff-${link.path}`)?.scrollIntoView({ block: "start" }));
@@ -942,7 +980,7 @@ export function DiffViewer({ files, review, viewedScope, at }: { files: FileDiff
     go();
     window.addEventListener("hashchange", go);
     return () => window.removeEventListener("hashchange", go);
-  }, [files]);
+  }, [files, lineLinks]);
   // A link to a comment on a line (a notification's `#<comment id>`, or `#thread-<id>`): its
   // thread, focused (its file opens, the card scrolls to it), once the threads are in, and once a
   // link: the threads are read again on every event, and the reader moves on from it.
@@ -1174,7 +1212,7 @@ export function DiffViewer({ files, review, viewedScope, at }: { files: FileDiff
       )}
       <div>
         {query && <FindBar query={query} onQuery={setQuery} count={matches.length} current={Math.min(current, matches.length - 1)} onStep={step} onClose={closeFind} input={input} />}
-        <DiffList files={files} mode={mode} review={review} focused={focused} found={found} viewed={viewedScope ? viewed : undefined} onViewed={viewedScope ? markFile : undefined} at={at} quiet={quiet} expansions={expansionOf} onExpansion={setExpansion} mark={mark} onMark={onMark} reveal={reveal} />
+        <DiffList files={files} mode={mode} review={review} focused={focused} found={found} viewed={viewedScope ? viewed : undefined} onViewed={viewedScope ? markFile : undefined} at={at} quiet={quiet} expansions={expansionOf} onExpansion={setExpansion} mark={mark} onMark={lineLinks ? onMark : undefined} reveal={reveal} />
       </div>
       {elsewhere.length > 0 && (
         <div className="space-y-2">
