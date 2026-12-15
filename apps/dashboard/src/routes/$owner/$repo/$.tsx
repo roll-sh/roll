@@ -18,8 +18,13 @@ export function githubAlias(repo: string, rest: string): string | null {
   if (p[0] === "-") {
     p.shift();
     const kind = p[0] as string | undefined;
-    if (kind === "merge_requests") p[0] = "pull";
-    else if ((kind === "blob" || kind === "tree") && p.length >= 2) return `${base}/${p.map(e).join("/")}`;
+    if (kind === "merge_requests") {
+      if (p.length === 1) return `${base}/changes`;
+      p[0] = "pull";
+    } else if ((kind === "blob" || kind === "tree") && p.length >= 2) return `${base}/${p.map(e).join("/")}`;
+    // Its lists and a branch's history (roll's own pages under the same names).
+    else if ((kind === "branches" || kind === "releases") && p.length === 1) return `${base}/${kind}`;
+    else if (kind === "commits" && p.length === 2) return `${base}/commits/${e(p[1])}`;
   }
   switch (p[0]) {
     case "commit":

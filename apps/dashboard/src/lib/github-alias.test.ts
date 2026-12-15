@@ -18,6 +18,9 @@ describe("an address pasted from GitHub", () => {
     expect(at("-/merge_requests/3")).toBe("/acme/web/changes/3");
     expect(at("-/blob/main/src/a.ts")).toBe("/acme/web/blob/main/src/a.ts");
     expect(at("-/commit/9fceb02")).toBe("/acme/web/changeset/9fceb02");
+    expect(at("-/commits/main")).toBe("/acme/web/commits/main");
+    expect(at("-/merge_requests")).toBe("/acme/web/changes");
+    expect(at("-/branches")).toBe("/acme/web/branches");
     expect(at("wiki")).toBeNull();
     expect(at("pull/x")).toBeNull();
   });

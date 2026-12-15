@@ -1,5 +1,5 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { FileCode, GitCommitHorizontal, X } from "lucide-react";
+import { FileCode, GitBranch, GitCommitHorizontal, Tag, X } from "lucide-react";
 import { Link } from "@/components/link";
 import { KeysTarget } from "@/components/repo/finder";
 import { blobHref, changesetHref, commitsHref } from "@/components/repo/paths";
@@ -25,8 +25,8 @@ export const Route = createFileRoute("/$owner/$repo/commits/$rev")({
     const [data, filters] = await Promise.all([import("@/lib/repo-data"), import("@/lib/commit-filter")]);
     // Past a followed rename, the page goes on under the file's older name (`at`), with the cursor.
     const from = cursor && typeof at === "string" && at ? at : path;
-    const { page, now, limit } = await data.commits(repo, rev, from, cursor, filters.readFilter(asked));
-    return { page: or404(page), now, limit };
+    const { page, now, limit, marks } = await data.commits(repo, rev, from, cursor, filters.readFilter(asked));
+    return { page: or404(page), now, limit, marks };
   },
   head: ({ match, params: { rev } }) => {
     const path = match.search.path;
@@ -43,7 +43,7 @@ function Commits() {
   // The name this page started under (past a followed rename, the older one), and each row's own.
   const from = cursor && typeof at === "string" && at ? at : path;
   const filter = readFilter(asked);
-  const { page, now, limit } = Route.useLoaderData();
+  const { page, now, limit, marks } = Route.useLoaderData();
   const navigate = useNavigate();
   const filtered = filtering(filter);
 
@@ -90,7 +90,10 @@ function Commits() {
               {items.map((c) => (
                 <li key={c.id} className="flex items-center gap-4 border-b border-line px-4 py-3 last:border-0 hover:bg-panel-2/40">
                   <div className="min-w-0 flex-1">
-                    <MessageTitle text={firstLine(c.message) || "(no message)"} repo={repo} href={changesetHref(repo, c.id)} className="text-[13px] font-medium hover:text-accent" />
+                    <div className="flex min-w-0 items-center gap-2">
+                      <MessageTitle text={firstLine(c.message) || "(no message)"} repo={repo} href={changesetHref(repo, c.id)} className="min-w-0 text-[13px] font-medium hover:text-accent" />
+                      <Marks repo={repo} marks={marks[c.id]} />
+                    </div>
                     <p className="mt-0.5 truncate text-[12px] text-subtle">
                       <span className="text-muted">{c.author.name}</span> committed {ago(c.author.time, now)}
                       {c.parents.length > 1 && " · merge"} · {c.files_changed} file{c.files_changed === 1 ? "" : "s"}
@@ -173,5 +176,27 @@ function Filters({ filter, onFilter, clear }: { filter: CommitFilter; onFilter: 
         </Link>
       )}
     </form>
+  );
+}
+
+/** The branches and tags at a changeset (GitHub's labels on its commit list): three, then how many more. */
+function Marks({ repo, marks }: { repo: string; marks?: { name: string; tag: boolean }[] }) {
+  if (!marks?.length) return null;
+  const shown = marks.slice(0, 3);
+  return (
+    <span className="flex shrink-0 items-center gap-1">
+      {shown.map((m) => (
+        <Link
+          key={`${m.tag}:${m.name}`}
+          href={commitsUrl(repo, m.tag ? `refs/tags/${m.name}` : m.name, {})}
+          title={`${m.tag ? "Tag" : "Branch"} ${m.name}`}
+          className="inline-flex max-w-40 items-center gap-1 rounded-md border border-line px-1.5 py-px font-mono text-[11px] text-muted transition-colors hover:border-line-2 hover:text-fg"
+        >
+          {m.tag ? <Tag className="size-3.5 shrink-0" strokeWidth={1.5} /> : <GitBranch className="size-3.5 shrink-0" strokeWidth={1.5} />}
+          <span className="truncate">{m.name}</span>
+        </Link>
+      ))}
+      {marks.length > 3 && <span className="text-[11px] text-subtle">+{marks.length - 3}</span>}
+    </span>
   );
 }

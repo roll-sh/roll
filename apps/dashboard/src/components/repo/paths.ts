@@ -6,9 +6,9 @@ export const repoHref = (repo: string) => `/${repo}`;
 export const treeHref = (repo: string, rev: string, path = "") =>
   `/${repo}/tree/${encodeURIComponent(rev)}${path ? `/${seg(path)}` : ""}`;
 export const blobHref = (repo: string, rev: string, path: string) => `/${repo}/blob/${encodeURIComponent(rev)}/${seg(path)}`;
-/** A file edited in the browser (GitHub's address), or, with `created`, a new one in folder `path`. */
-export const editHref = (repo: string, rev: string, path: string, created = false) =>
-  `/${repo}/edit/${encodeURIComponent(rev)}/${seg(path)}${created ? `${path ? "/" : ""}?new=1` : ""}`;
+/** A file edited in the browser (GitHub's address), or deleted; a new one made, or files uploaded, in folder `path`. */
+export const editHref = (repo: string, rev: string, path: string, mode: "edit" | "new" | "delete" | "upload" = "edit") =>
+  `/${repo}/edit/${encodeURIComponent(rev)}/${seg(path)}${mode === "edit" ? "" : `${mode === "delete" || !path ? "" : "/"}?${mode}=1`}`;
 export const commitsHref = (repo: string, rev: string, path?: string) =>
   `/${repo}/commits/${encodeURIComponent(rev)}${path ? `?path=${encodeURIComponent(path)}` : ""}`;
 /** Each part of a tag encoded (a tag may hold `/`). */

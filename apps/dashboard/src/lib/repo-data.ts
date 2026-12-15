@@ -95,6 +95,12 @@ export async function releases(repo: Repo, before?: string) {
   return loadReleases({ data: { repo: repo.full_name, before } });
 }
 
+export async function latestRelease(repo: Repo) {
+  if (inBrowser(repo) || asSomeone()) return read.readLatestRelease(viewerReleases(), repo.full_name);
+  const { loadLatestRelease } = await import("./repo-server");
+  return loadLatestRelease({ data: { repo: repo.full_name } });
+}
+
 export async function release(repo: Repo, tag: string) {
   if (inBrowser(repo) || asSomeone()) return read.readRelease(viewerReleases(), repo.full_name, tag);
   const { loadRelease } = await import("./repo-server");

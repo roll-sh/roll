@@ -510,6 +510,9 @@ async fn readme_is_rendered_and_sanitized() {
     assert_eq!(v["path"], "docs/README.md");
     assert!(v["html"].as_str().unwrap().contains("/blob/main/docs/setup.md\""), "{v}");
     assert_eq!(a.ok("GET", t, None).await["readme"], "docs/README.md");
+    // `.github/`'s comes before the root's, as on GitHub.
+    a.ok("POST", &format!("{t}/land"), Some(json!({ "message": "m", "files": { "README.md": { "content": "root\n" }, ".github/README.md": { "content": "github\n" } } }))).await;
+    assert_eq!(a.ok("GET", &format!("{t}/readme/main"), None).await["path"], ".github/README.md");
 
     // Raw files are never served as HTML.
     a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "page", "files": { "x.html": { "content": "<script>1</script>" } } }))).await;

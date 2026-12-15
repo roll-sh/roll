@@ -12,12 +12,13 @@ export interface Line {
 /**
  * The unchanged lines hidden above a hunk row: `index` counts the gaps from the file's start (the
  * one after the last hunk is last; it has a row of its own once the file is read); `at` says which
- * ends it has; `hidden` is how many are still left out.
+ * ends it has; `hidden` is how many are still left out (null: the gap after the last hunk before
+ * the file's read, which may hold none).
  */
 export interface Gap {
   index: number;
   at: "start" | "between" | "end";
-  hidden: number;
+  hidden: number | null;
 }
 
 /** Each gap's lines shown, by its index: `top` from the change above it, `bottom` up from the one below. */
@@ -182,7 +183,18 @@ export function expandSome(lines: Line[], newText: string | null, reveal: Reveal
     if (l.new !== null) nextNew = l.new + 1;
   }
   if (file) fill(file.length + 1, null);
+  else if (mayGoOn(lines)) out.push({ kind: "hunk", text: "", old: null, new: null, gap: { index: gap, at: "end", hidden: null } });
   return out;
+}
+
+/** Whether a changed file's diff may stop short of its end (so there may be lines after the last
+ *  hunk): not an added or deleted file's, nor one whose patch reached a side's end (`\ No newline`). */
+function mayGoOn(lines: Line[]): boolean {
+  const last = lines.findLastIndex((l) => l.kind === "hunk");
+  if (last < 0) return false;
+  const m = /@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(lines[last].text);
+  if (!m || m[1] === "0" || m[3] === "0") return false;
+  return !lines.slice(last).some((l) => l.kind === "note");
 }
 
 /** A file's rows as the diff shows them: expanded from its new text when read, whitespace hidden when asked. */
@@ -190,6 +202,34 @@ export function fileLines(patch: string, exp: Expansion | null, quiet: boolean):
   const parsed = parsePatch(patch);
   const lines = !exp ? expandSome(parsed, null) : exp.reveal === "all" ? expandAll(parsed, exp.text) : expandSome(parsed, exp.text, exp.reveal);
   return quiet ? hideWhitespace(lines) : lines;
+}
+
+/**
+ * Line rows (`diffLines`'s) as a unified patch with `context` unchanged lines around each change,
+ * and its counts: what a diff view takes, for a change that isn't stored yet (an edit's preview).
+ */
+export function toPatch(rows: Line[], context = 3): { patch: string; additions: number; deletions: number } {
+  const changed = rows.map((r, i) => (r.kind === "ctx" ? -1 : i)).filter((i) => i >= 0);
+  let patch = "";
+  let i = 0;
+  while (i < changed.length) {
+    // A hunk: changes no more than twice the context apart, with the context around them.
+    let j = i;
+    while (j + 1 < changed.length && changed[j + 1] - changed[j] <= 2 * context) j++;
+    const from = Math.max(0, changed[i] - context);
+    const to = Math.min(rows.length, changed[j] + context + 1);
+    const part = rows.slice(from, to);
+    const olds = part.filter((r) => r.kind !== "add").length;
+    const news = part.filter((r) => r.kind !== "del").length;
+    // Where each side starts: the first row's number, or (none on a side) the line before it.
+    const before = rows.slice(0, from);
+    const oldStart = olds ? (part.find((r) => r.old !== null)?.old ?? 0) : before.filter((r) => r.kind !== "add").length;
+    const newStart = news ? (part.find((r) => r.new !== null)?.new ?? 0) : before.filter((r) => r.kind !== "del").length;
+    patch += `@@ -${oldStart},${olds} +${newStart},${news} @@\n`;
+    for (const r of part) patch += `${r.kind === "add" ? "+" : r.kind === "del" ? "-" : " "}${r.text}\n`;
+    i = j + 1;
+  }
+  return { patch, additions: rows.filter((r) => r.kind === "add").length, deletions: rows.filter((r) => r.kind === "del").length };
 }
 
 export type Side = Line | null;
