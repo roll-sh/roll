@@ -620,6 +620,23 @@ impl Via {
         }
     }
 
+    /// What a session is asked a recent proof for when this changes values in an environment that
+    /// asks for one ([`Caller::need_fresh_write`], docs/secrets.md "Step-up"). `None`: roll's own
+    /// change, whose values no caller chose: a rotation stores the credential the vendor issued,
+    /// a rename points references at the same values under the environment's new name.
+    fn step_up(self) -> Option<&'static str> {
+        match self {
+            Via::Write => Some("changing or deleting values"),
+            Via::Import => Some("importing values"),
+            Via::Restore => Some("restoring values from a backup"),
+            Via::Answer => Some("answering a secret request"),
+            Via::Request => Some("applying a change request"),
+            Via::Promote => Some("promoting values"),
+            Via::Rollback => Some("rolling back or restoring to a point in time"),
+            Via::Rotation | Via::Rename => None,
+        }
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Via::Write => "write",
@@ -684,6 +701,12 @@ pub(crate) fn apply(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env: &EnvRow,
 /// admin of it now, whose authority opts the folder's keys in or out (`tag_change`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_approved(c: &Conn<'_>, dek: &Dek, mac: &crate::Keyring, env: &EnvRow, items: &[Item], via: Via, message: &str, caller: &Caller, now: i64, admins: &BTreeMap<String, String>) -> Result<(Change, Vec<ItemDiff>)> {
+    // Every change of values comes through here, so a new write path can't skip step-up. After
+    // the caller's own checks, a protected environment's `approval_required` and a request's
+    // approvals: only a change that's about to land asks.
+    if let Some(what) = via.step_up().filter(|_| !items.is_empty()) {
+        caller.need_fresh_write(c, env, what)?;
+    }
     let kind = via.kind();
     let project = &env.project_id;
     c.execute("UPDATE projects SET seq = seq + 1 WHERE project_id = ?", [project])?;
