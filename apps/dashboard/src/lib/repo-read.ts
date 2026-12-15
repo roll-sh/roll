@@ -63,6 +63,9 @@ export async function readOwner(code: CodeApi, name: string): Promise<OwnerPage>
 
 const README = /^readme(\.(md|markdown|mdx|txt|rst))?$/i;
 const IMAGE = /\.(png|jpe?g|gif|webp|avif|svg|ico|bmp)$/i;
+/** What the browser plays (the API serves these as video and audio, inert). */
+const VIDEO = /\.(mp4|m4v|webm|mov)$/i;
+const AUDIO = /\.(mp3|m4a|ogg|oga|wav|flac)$/i;
 export const MARKDOWN = /\.(md|markdown|mdx)$/i;
 /** Text files larger than this get a download link instead of a view. */
 const VIEW_MAX_BYTES = 2_000_000;
@@ -130,6 +133,8 @@ export async function readLatestRelease(rel: ReleasesApi, repo: string) {
 export type TextInfo = { lines: number; lang: string | null; label: string | null; highlighted: boolean };
 export type FileView =
   | { kind: "image" }
+  /** Played from its raw address, streamed (never read whole to be shown). */
+  | { kind: "media"; media: "video" | "audio" }
   | { kind: "binary" }
   | { kind: "large" }
   | { kind: "markdown"; info: TextInfo; doc: Doc | null }
@@ -154,6 +159,7 @@ export async function readBlob(code: CodeApi, repo: string, rev: string, path: s
   const at = { changeset: head.changeset ?? log?.items[0]?.id ?? null, last: log?.items[0] ?? null, now: nowSeconds(), size: head.size };
   // A picture shows as one; an SVG's source is text too (Code: `?plain=1`).
   if (IMAGE.test(path) && !(plain && /\.svg$/i.test(path))) return { ...at, view: { kind: "image" } };
+  if (VIDEO.test(path) || AUDIO.test(path)) return { ...at, view: { kind: "media", media: VIDEO.test(path) ? "video" : "audio" } };
   if (head.size > VIEW_MAX_BYTES) return { ...at, view: { kind: "large" } };
   const blob = await orNull(code.blob(repo, head.changeset ?? rev, path));
   if (!blob) return null;
