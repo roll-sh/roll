@@ -12,7 +12,7 @@ import { storageApi } from "@/lib/storage-api";
 import { freeSpot, service as serviceView } from "@/lib/workspace-resources";
 import { PlaceError, refreshInventory, workspace } from "@/lib/workspace-store";
 import { Label } from "../workspace/inspector";
-import { Connecting } from "../ui";
+import { Connecting } from "../loading";
 
 type Db = ProjectImport["databases"][string]["kind"];
 

@@ -633,19 +633,29 @@ async fn refs(State(code): S, caller: Caller, Path((owner, repo)): Path<(String,
     Ok(Json(all))
 }
 
-async fn tree_root(State(code): S, caller: Caller, Path((owner, repo, rev)): Path<(String, String, String)>) -> Result<Json<Value>> {
-    let r = code.readable(&caller, &owner, &repo)?;
-    Ok(Json(code.tree_view(&r, &rev, "").await?))
+#[derive(Deserialize)]
+struct TreeQuery {
+    /// `1`: each folder holding only a folder says the run past it (`fold`), as the file table shows it.
+    fold: Option<String>,
+}
+
+async fn tree_root(State(code): S, caller: Caller, Path((owner, repo, rev)): Path<(String, String, String)>, Q(q): Q<TreeQuery>) -> Result<Json<Value>> {
+    tree_at(code, caller, owner, repo, rev, String::new(), q).await
 }
 
 async fn tree(
     State(code): S,
     caller: Caller,
     Path((owner, repo, rev, path)): Path<(String, String, String, String)>,
+    Q(q): Q<TreeQuery>,
 ) -> Result<Json<Value>> {
+    tree_at(code, caller, owner, repo, rev, path, q).await
+}
+
+async fn tree_at(code: Arc<Code>, caller: Caller, owner: String, repo: String, rev: String, path: String, q: TreeQuery) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
-    let mut v = code.tree_view(&r, &rev, &path).await?;
-    // A fork's tree names its own files (MCP's lockdown).
+    let mut v = code.tree_view(&r, &rev, &path, matches!(q.fold.as_deref(), Some("1" | "true"))).await?;
+    // A fork's tree names its own files (MCP's lockdown), the root's too.
     let cs = v["changeset"].as_str().map(str::to_string);
     code.mark_at(&r, cs.as_deref(), &mut v, &["entries"], None);
     Ok(Json(v))

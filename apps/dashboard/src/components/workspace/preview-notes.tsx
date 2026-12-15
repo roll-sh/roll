@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { previewsApi, type ProjectNote } from "@/lib/previews-api";
-import { Connecting } from "../ui";
+import { Connecting } from "../loading";
 import { MentionText } from "./preview-mentions";
 import { errorText, previewOf, since } from "./previews-common";
 

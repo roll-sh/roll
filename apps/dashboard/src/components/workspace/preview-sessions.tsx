@@ -15,7 +15,7 @@ import {
   type SessionFunnel,
   stepParam,
 } from "@/lib/previews-api";
-import { Connecting } from "../ui";
+import { Connecting } from "../loading";
 import { Label } from "./inspector";
 import { FeedbackForm } from "./preview-feedback";
 import { MakeFlow } from "./preview-flows";
