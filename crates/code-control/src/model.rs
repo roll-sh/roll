@@ -1349,6 +1349,15 @@ pub struct ConflictInfo {
     pub head: String,
 }
 
+/// A revision of a change: each push (or `revise`) moved its head, and its base with it.
+#[derive(Clone, Debug, Serialize)]
+pub struct ChangeRevision {
+    pub revision: i64,
+    pub base: String,
+    pub head: String,
+    pub created_at: i64,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Change {
     pub id: String,

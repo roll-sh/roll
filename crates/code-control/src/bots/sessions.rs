@@ -246,10 +246,12 @@ pub(crate) async fn create(State(code): S, caller: Caller, Path((owner, handle))
 /// Inside a write: a steer for `by`'s turn under way in `session`, when there is one (sent on its
 /// next step): the turn's id. Only a turn whose run has started: one still dispatching can yet be
 /// held or refused, and a steer on it would be lost with it, so the message is a turn of its own.
+/// Nor one whose report is in: it's over (§7.6), so a steer would be read by no one, and the
+/// person's message is the next turn, which waits for that run to wind down.
 fn steer_on(c: &code_sql::Conn<'_>, bot: &BotRow, session: &str, by: &str, message: &str, key: &str) -> code_sql::Result<Option<String>> {
     let steering: Option<(String, Option<String>)> = c
         .query_row(
-            "SELECT id, steers FROM bot_turns WHERE session_id = ? AND asked_by = ? AND state IN ('running', 'waiting') ORDER BY seq DESC LIMIT 1",
+            "SELECT id, steers FROM bot_turns WHERE session_id = ? AND asked_by = ? AND state IN ('running', 'waiting') AND report IS NULL ORDER BY seq DESC LIMIT 1",
             params![session, by],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -575,7 +577,7 @@ fn report_of(b: &Value) -> Result<Value> {
 }
 
 /// `POST …/sessions/{id}/report` (`Report` → 204): the bot's terminal call, with its turn's own
-/// token only. The turn ends when its run does (`bot.report`).
+/// token only. It wakes `bot.report`, which ends the turn at it (§7.6).
 pub(crate) async fn report(State(code): S, caller: Caller, Path((owner, handle, id)): Path<(String, String, String)>, Body(b): Body) -> Result<StatusCode> {
     let Some(me) = caller.bot() else { return Err(Error::Forbidden("Only a bot's turn reports, with its own token.".into())) };
     let o = code.owner_or_404(&owner)?;

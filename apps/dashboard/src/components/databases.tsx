@@ -51,13 +51,14 @@ export function Databases() {
   // The project in the address (`?project=`), so a link to it (roll MCP's `roll_find` gives one)
   // opens it, and picking one keeps the address in step without a history entry each time.
   const navigate = useNavigate();
-  const linked = (useSearch({ strict: false }) as { project?: string }).project;
+  const { project: linked, branch: linkedBranch } = useSearch({ strict: false }) as { project?: string; branch?: string };
   const [projectId, setProjectIdState] = useState<string | null>(linked ?? null);
   const setProjectId = (id: string | null) => {
     setProjectIdState(id);
     void navigate({ href: id ? `/dashboard/databases?project=${encodeURIComponent(id)}` : "/dashboard/databases", replace: true, resetScroll: false });
   };
-  const [branchId, setBranchId] = useState<string | null>(null);
+  // A link may name a branch too (`&branch=`: a roll apps service's Data tab opens its environment's).
+  const [branchId, setBranchId] = useState<string | null>(linkedBranch ?? null);
   const [usage, setUsage] = useState<Usage | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
