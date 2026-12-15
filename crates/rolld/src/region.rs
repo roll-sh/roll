@@ -22,6 +22,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use clap::Args;
+use roll_region::spool::Mark;
 use roll_region::{ANSWER_MAX, BEACON_PATH, BODY_MAX, Keys, Served};
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,8 +33,16 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 /// The beacon's ask is small and asked every second: it gives up sooner.
 const BEACON_TIMEOUT: Duration = Duration::from_secs(2);
-/// The beacon's answer is a few bytes.
-const BEACON_MAX: usize = 4096;
+/// The beacon's answer is a few bytes (its `merged` names this node's spool runs).
+const BEACON_MAX: usize = 16 << 10;
+/// Spool runs a beacon ask names at most (a node has one per product that spools).
+const MARKS_MAX: usize = 8;
+/// Bytes of hop bodies the home holds at once before their signatures are checked: eight of the
+/// largest. A hop's headers are checked first ([`roll_region::precheck`]), but they're no secret,
+/// so this is what bounds the memory a forged hop can take; past it, bodies wait their turn.
+const HOP_BODIES_MAX: usize = 8 * BODY_MAX;
+/// A hop's body is read within this, or the hop is refused (and lets go of what it held).
+const HOP_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Args, Clone, Default)]
 pub struct RegionArgs {
@@ -64,6 +73,8 @@ pub struct Settings {
     pub home: String,
     /// Where the home's API is reached (no trailing `/`).
     pub home_url: String,
+    /// Every region's name (`ROLL_REGIONS`): the home takes hops only from these.
+    pub regions: Vec<String>,
     /// Each read region's spool store (`ROLL_REGION_SPOOL`).
     pub spools: Vec<(String, pg_storage::StorageConfig)>,
 }
@@ -101,7 +112,8 @@ impl Settings {
             anyhow::ensure!(!spools.iter().any(|(n, _)| n == name), "ROLL_REGION_SPOOL names {name} twice");
             spools.push((name.to_string(), spool_store(store.trim()).map_err(|why| anyhow::anyhow!("ROLL_REGION_SPOOL: {name}'s store {why}"))?));
         }
-        Ok(Some(Settings { me, home, home_url, spools }))
+        let regions = regions.into_iter().map(|(n, _)| n).collect();
+        Ok(Some(Settings { me, home, home_url, regions, spools }))
     }
 
     pub fn is_home(&self) -> bool {
@@ -192,20 +204,22 @@ fn node_name(id: &str) -> String {
 }
 
 /// A read region: this node's spools, for roll secrets' reads and roll-access's gate rows, when
-/// its region has a store. Without one, reads of values go to the home.
-pub fn start_spools(settings: &Settings, keys: &roll_keyring::DeploymentKeys, node: &str, secrets: &roll_secrets::Secrets, access: &roll_access::Access) -> anyhow::Result<()> {
+/// its region has a store (their writers, which tell the home their marks with each beacon ask).
+/// Without one, reads of values go to the home, and so does every request the gate decides.
+pub fn start_spools(settings: &Settings, keys: &roll_keyring::DeploymentKeys, node: &str, secrets: &roll_secrets::Secrets, access: &roll_access::Access) -> anyhow::Result<Vec<Arc<roll_region::spool::Writer>>> {
     let Some(config) = settings.spool_of(&settings.me) else {
-        tracing::warn!(region = %settings.me, "no spool for this read region (ROLL_REGION_SPOOL): reads of values are answered at the home");
-        return Ok(());
+        tracing::warn!(region = %settings.me, "no spool for this read region (ROLL_REGION_SPOOL): reads of values, and every request the gate decides, are answered at the home");
+        return Ok(Vec::new());
     };
     let store: Arc<dyn roll_region::spool::Store> = Arc::new(SpoolObjects::open(config)?);
     let keys = roll_region::spool::SpoolKeys::derive(keys);
     let node = node_name(node);
-    let w = roll_region::spool::Writer::start(store.clone(), keys.clone(), roll_secrets::region::SPOOL_PRODUCT, &settings.me, &node).map_err(anyhow::Error::msg)?;
+    let w = Arc::new(roll_region::spool::Writer::start(store.clone(), keys.clone(), roll_secrets::region::SPOOL_PRODUCT, &settings.me, &node).map_err(anyhow::Error::msg)?);
     tracing::info!(region = %settings.me, node = %w.node(), "reads of values audited through the region's spool");
-    secrets.set_spool(Arc::new(w));
-    access.store.set_spool(Arc::new(roll_region::spool::Writer::start(store, keys, roll_access::spool::SPOOL_PRODUCT, &settings.me, &node).map_err(anyhow::Error::msg)?));
-    Ok(())
+    secrets.set_spool(w.clone());
+    let a = Arc::new(roll_region::spool::Writer::start(store, keys, roll_access::spool::SPOOL_PRODUCT, &settings.me, &node).map_err(anyhow::Error::msg)?);
+    access.store.set_spool(a.clone());
+    Ok(vec![w, a])
 }
 
 /// The home: merge every read region's spool into roll secrets' chains and roll-access's, once a
@@ -289,10 +303,14 @@ pub fn read_region_products(named: bool) -> anyhow::Result<crate::products::Prod
 }
 
 /// Where a read region answers a request: `/v1/info` always here; roll secrets by its table;
-/// everything else at the home.
+/// `/internal/` nowhere (the home's are for other regions' signed hops, which a client's request
+/// through this node would be); everything else at the home.
 pub fn served(method: &Method, path: &str) -> Served {
     if path == "/v1/info" {
         return Served::Always;
+    }
+    if path == "/internal" || path.starts_with("/internal/") {
+        return Served::NotFound;
     }
     if path.strip_prefix("/v1/secrets").is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) {
         return roll_secrets::region::served(method, path);
@@ -362,44 +380,104 @@ impl roll_region::Home for Forward {
         Ok(answer)
     }
 
-    async fn beacon(&self) -> Result<u64, String> {
-        let headers = self.keys.sign(&self.me, &Method::GET, BEACON_PATH, None, b"");
-        let r = self.http.get(format!("{}{BEACON_PATH}", self.home_url)).headers(headers).timeout(BEACON_TIMEOUT).send().await.map_err(|e| e.without_url().to_string())?;
+    async fn beacon(&self, marks: &[Mark]) -> Result<roll_region::Beacon, String> {
+        let pq = beacon_path(marks);
+        let headers = self.keys.sign(&self.me, &Method::GET, &pq, None, b"");
+        let r = self.http.get(format!("{}{pq}", self.home_url)).headers(headers).timeout(BEACON_TIMEOUT).send().await.map_err(|e| e.without_url().to_string())?;
         if r.status() != StatusCode::OK {
             return Err(format!("the home's beacon answered {}", r.status()));
         }
         let body: serde_json::Value = serde_json::from_slice(&bounded(r, BEACON_MAX).await?).map_err(|e| format!("the home's beacon: {e}"))?;
-        body["seq"].as_u64().ok_or_else(|| "the home's beacon named no seq".to_string())
+        let seq = body["seq"].as_u64().ok_or_else(|| "the home's beacon named no seq".to_string())?;
+        let merged = body["merged"].as_array().map(|all| {
+            all.iter().take(MARKS_MAX).filter_map(|m| Some(Mark { product: m["product"].as_str()?.to_string(), node: m["node"].as_str()?.to_string(), batch: m["batch"].as_u64()? })).collect()
+        });
+        Ok(roll_region::Beacon { seq, merged })
     }
 }
 
-/// On a request whose hop from a read region checked out (the beacon asks for it).
-#[derive(Clone, Copy, Debug)]
-struct FromRegion;
+/// A beacon ask's path and query: each spool run's last stored batch.
+fn beacon_path(marks: &[Mark]) -> String {
+    if marks.is_empty() {
+        return BEACON_PATH.to_string();
+    }
+    let marks: Vec<String> = marks.iter().take(MARKS_MAX).map(Mark::encode).collect();
+    format!("{BEACON_PATH}?spool={}", marks.join(","))
+}
+
+/// On a request whose hop from a read region checked out: the region it came from (the beacon
+/// asks for it).
+#[derive(Clone, Debug)]
+struct FromRegion(String);
+
+/// What the home checks hops with: the keys, the regions it takes them from, and the bytes of
+/// bodies it may hold while their signatures wait.
+struct Hops {
+    keys: Keys,
+    regions: Vec<String>,
+    bodies: Arc<tokio::sync::Semaphore>,
+}
 
 /// The home: hops other regions signed are checked before anything else sees them; one that
 /// doesn't check out is refused. A good one's client address becomes the request's (the gate
 /// and the audit log see the caller's, not the read region's node's); nothing else about the
 /// caller is taken from it.
-pub fn accept_hops(router: Router, keys: Keys) -> Router {
-    router.layer(axum::middleware::from_fn_with_state(Arc::new(keys), accept_hop))
+pub fn accept_hops(router: Router, keys: Keys, regions: Vec<String>) -> Router {
+    let hops = Hops { keys, regions, bodies: Arc::new(tokio::sync::Semaphore::new(HOP_BODIES_MAX)) };
+    router.layer(axum::middleware::from_fn_with_state(Arc::new(hops), accept_hop))
 }
 
-async fn accept_hop(State(keys): State<Arc<Keys>>, req: Request, next: Next) -> Response {
+fn bad_hop(e: &roll_region::VerifyError) -> Response {
+    tracing::warn!(error = %e, "a hop from another region didn't check out");
+    (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({ "error": "this hop from another region isn't signed by this deployment", "code": "bad_hop" }))).into_response()
+}
+
+fn too_large() -> Response {
+    (StatusCode::PAYLOAD_TOO_LARGE, axum::Json(serde_json::json!({ "error": "the request body is larger than a region forwards", "code": "too_large" }))).into_response()
+}
+
+/// A hop's body, hashed as it's read, each chunk's bytes taken from `bodies` first (held until
+/// the request is answered). `None`: larger than [`BODY_MAX`], or the body failed.
+async fn read_hashed(body: Body, bodies: &Arc<tokio::sync::Semaphore>) -> Option<(Bytes, [u8; 32], Option<tokio::sync::OwnedSemaphorePermit>)> {
+    use futures::StreamExt;
+    use roll_crypto::sha2::{Digest, Sha256};
+    let mut stream = body.into_data_stream();
+    let (mut out, mut hash, mut held) = (bytes::BytesMut::new(), Sha256::new(), None::<tokio::sync::OwnedSemaphorePermit>);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.ok()?;
+        if out.len() + chunk.len() > BODY_MAX {
+            return None;
+        }
+        let permit = bodies.clone().acquire_many_owned(u32::try_from(chunk.len()).ok()?).await.ok()?;
+        match held.as_mut() {
+            Some(h) => h.merge(permit),
+            None => held = Some(permit),
+        }
+        hash.update(&chunk);
+        out.extend_from_slice(&chunk);
+    }
+    Some((out.freeze(), hash.finalize().into(), held))
+}
+
+async fn accept_hop(State(hops): State<Arc<Hops>>, req: Request, next: Next) -> Response {
     if !roll_region::carries(req.headers()) {
         return next.run(req).await;
     }
+    // Everything that can be checked before the body: a hop that fails it is refused unread.
+    if let Err(e) = roll_region::precheck(req.headers(), |r| hops.regions.iter().any(|n| n == r)) {
+        return bad_hop(&e);
+    }
     let (mut parts, body) = req.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, BODY_MAX).await else {
-        return (StatusCode::PAYLOAD_TOO_LARGE, axum::Json(serde_json::json!({ "error": "the request body is larger than a region forwards", "code": "too_large" }))).into_response();
+    if parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).is_some_and(|n| n > BODY_MAX as u64) {
+        return too_large();
+    }
+    let Ok(Some((body, digest, _held))) = tokio::time::timeout(HOP_BODY_TIMEOUT, read_hashed(body, &hops.bodies)).await else {
+        return too_large();
     };
     let pq = parts.uri.path_and_query().map_or("/", |p| p.as_str()).to_string();
-    let verified = match keys.verify(&parts.headers, &parts.method, &pq, &body) {
+    let verified = match hops.keys.verify_digest(&parts.headers, &parts.method, &pq, &digest) {
         Ok(v) => v,
-        Err(e) => {
-            tracing::warn!(error = %e, "a hop from another region didn't check out");
-            return (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({ "error": "this hop from another region isn't signed by this deployment", "code": "bad_hop" }))).into_response();
-        }
+        Err(e) => return bad_hop(&e),
     };
     if let Some(ip) = verified.client.as_deref().and_then(|c| c.parse::<std::net::IpAddr>().ok()) {
         parts.extensions.insert(roll_auth::ClientIp(ip));
@@ -409,22 +487,81 @@ async fn accept_hop(State(keys): State<Arc<Keys>>, req: Request, next: Next) -> 
     for k in ours {
         parts.headers.remove(k);
     }
-    parts.extensions.insert(FromRegion);
+    parts.extensions.insert(FromRegion(verified.from));
     next.run(Request::from_parts(parts, Body::from(body))).await
 }
 
-/// The home's beacon route: its `seq`, to a read region's signed ask only (a hop `accept_hops`
-/// verified). `/internal`: the gate leaves it to the handler, as every signed hop between nodes.
-pub fn beacon_routes(secrets: Arc<roll_secrets::Secrets>, me: String) -> Router {
-    Router::new().route(BEACON_PATH, axum::routing::get(beacon)).with_state((secrets, Arc::new(me)))
+/// The home's beacon: what it answers with, and each spool run's mark as this node last wrote it
+/// (a mark is written only when it rises).
+struct BeaconState {
+    secrets: Arc<roll_secrets::Secrets>,
+    access: Arc<roll_access::Access>,
+    me: String,
+    noted: std::sync::Mutex<std::collections::HashMap<(String, String, String), u64>>,
 }
 
-async fn beacon(State((secrets, me)): State<(Arc<roll_secrets::Secrets>, Arc<String>)>, from: Option<axum::Extension<FromRegion>>) -> Response {
-    if from.is_none() {
-        return (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({ "error": "only another region's signed ask", "code": "bad_hop" }))).into_response();
+impl BeaconState {
+    /// The ask's marks kept as high-water marks, and how far each run is merged: the answer's
+    /// `merged`, or `None` when a read failed (the node then counts its batches as waiting).
+    fn spool(&self, region: &str, marks: &[Mark]) -> Option<Vec<Mark>> {
+        let mut merged = Vec::new();
+        for m in marks {
+            let key = (region.to_string(), m.product.clone(), m.node.clone());
+            let due = self.noted.lock().unwrap_or_else(|e| e.into_inner()).get(&key).is_none_or(|b| *b < m.batch);
+            let (noted, to) = match m.product.as_str() {
+                roll_secrets::region::SPOOL_PRODUCT => (due.then(|| self.secrets.note_spool_mark(region, &m.node, m.batch).map_err(|e| e.to_string())), self.secrets.spool_merged(region, &m.node).map_err(|e| e.to_string())),
+                roll_access::spool::SPOOL_PRODUCT => (due.then(|| self.access.store.note_spool_mark(region, &m.node, m.batch).map_err(|e| e.to_string())), self.access.store.spool_merged(region, &m.node).map_err(|e| e.to_string())),
+                _ => continue,
+            };
+            match noted {
+                Some(Err(e)) => tracing::warn!(region, product = %m.product, error = %e, "keeping a spool's high-water mark"),
+                Some(Ok(())) => {
+                    let mut n = self.noted.lock().unwrap_or_else(|e| e.into_inner());
+                    if n.len() > 4096 {
+                        n.clear();
+                    }
+                    n.insert(key, m.batch);
+                }
+                None => {}
+            }
+            match to {
+                Ok(batch) => merged.push(Mark { batch, ..m.clone() }),
+                Err(e) => {
+                    tracing::warn!(region, product = %m.product, error = %e, "reading how far a spool is merged");
+                    return None;
+                }
+            }
+        }
+        Some(merged)
     }
-    match tokio::task::spawn_blocking(move || secrets.beacon()).await {
-        Ok(Ok(seq)) => ([(header::CACHE_CONTROL, "no-store")], axum::Json(serde_json::json!({ "region": *me, "seq": seq }))).into_response(),
+}
+
+/// The home's beacon route: its `seq`, to a read region's signed ask only (a hop `accept_hops`
+/// verified), with what it merged of the asking node's spool runs. `/internal`: the gate leaves
+/// it to the handler, as every signed hop between nodes.
+pub fn beacon_routes(secrets: Arc<roll_secrets::Secrets>, access: Arc<roll_access::Access>, me: String) -> Router {
+    Router::new().route(BEACON_PATH, axum::routing::get(beacon)).with_state(Arc::new(BeaconState { secrets, access, me, noted: Default::default() }))
+}
+
+async fn beacon(State(st): State<Arc<BeaconState>>, from: Option<axum::Extension<FromRegion>>, uri: axum::http::Uri) -> Response {
+    let Some(axum::Extension(FromRegion(region))) = from else {
+        return (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({ "error": "only another region's signed ask", "code": "bad_hop" }))).into_response();
+    };
+    let marks: Vec<Mark> = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+        .filter(|(k, _)| k == "spool")
+        .flat_map(|(_, v)| v.split(',').filter_map(Mark::decode).collect::<Vec<_>>())
+        .take(MARKS_MAX)
+        .collect();
+    let me = st.me.clone();
+    match tokio::task::spawn_blocking(move || st.secrets.beacon().map(|seq| (seq, st.spool(&region, &marks)))).await {
+        Ok(Ok((seq, merged))) => {
+            let merged = merged.map(|all| all.iter().map(|m| serde_json::json!({ "product": m.product, "node": m.node, "batch": m.batch })).collect::<Vec<_>>());
+            let mut body = serde_json::json!({ "region": me, "seq": seq });
+            if let Some(m) = merged {
+                body["merged"] = serde_json::json!(m);
+            }
+            ([(header::CACHE_CONTROL, "no-store")], axum::Json(body)).into_response()
+        }
         Ok(Err(e)) => {
             tracing::warn!(error = %e, "reading the beacon");
             (StatusCode::SERVICE_UNAVAILABLE, axum::Json(serde_json::json!({ "error": "the beacon can't be read", "code": "unavailable" }))).into_response()
@@ -498,5 +635,41 @@ mod tests {
         assert_eq!(served(&Method::GET, "/v1/secretsx"), Served::Home);
         assert_eq!(served(&Method::GET, "/v1/access/tokens"), Served::Home);
         assert_eq!(served(&Method::GET, "/v1/accounts/me"), Served::Home);
+        assert_eq!(served(&Method::GET, BEACON_PATH), Served::NotFound, "the home's beacon isn't reached through a read region");
+    }
+
+    /// A hop's headers are checked before its body is read (it's buffered only for a hop from a
+    /// listed region, in time): a forged one with a large body is refused unread.
+    #[tokio::test]
+    async fn a_hop_that_fails_its_headers_is_refused_before_its_body_is_read() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tower::ServiceExt;
+        let keys = || Keys::derive(&roll_keyring::DeploymentKeys::new("k".repeat(32).into(), None, None).unwrap());
+        let app = accept_hops(Router::new().route("/v1/x", axum::routing::post(|| async { "ok" })), keys(), vec!["us-east-1".into(), "us-west-2".into()]);
+        let send = |headers: HeaderMap, read: Arc<AtomicBool>| {
+            let body = futures::stream::once(async move {
+                read.store(true, Ordering::SeqCst);
+                Ok::<_, std::io::Error>(Bytes::from(vec![0u8; 1 << 20]))
+            });
+            let mut req = Request::post("/v1/x").body(Body::from_stream(body)).unwrap();
+            *req.headers_mut() = headers;
+            app.clone().oneshot(req)
+        };
+        let signed = keys().sign("us-west-2", &Method::POST, "/v1/x", None, &[0u8; 1 << 20]);
+        let mut forged = signed.clone();
+        forged.insert(roll_region::sign::FROM_HEADER, "eu-west-1".parse().unwrap());
+        let mut stale = signed.clone();
+        stale.insert(roll_region::sign::TS_HEADER, "1".parse().unwrap());
+        let mut unsigned = signed.clone();
+        unsigned.remove(roll_region::sign::SIG_HEADER);
+        for (what, h) in [("another region", forged), ("an old timestamp", stale), ("no signature", unsigned)] {
+            let read = Arc::new(AtomicBool::new(false));
+            let r = send(h, read.clone()).await.unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{what}");
+            assert!(!read.load(Ordering::SeqCst), "{what}: its body wasn't read");
+        }
+        let read = Arc::new(AtomicBool::new(false));
+        assert_eq!(send(signed, read.clone()).await.unwrap().status(), StatusCode::OK, "a good hop is read and taken");
+        assert!(read.load(Ordering::SeqCst));
     }
 }
