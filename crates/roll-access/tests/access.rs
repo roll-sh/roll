@@ -2915,7 +2915,10 @@ async fn a_persons_token_acts_as_them() {
             }
         };
         let (wanted, unwanted) = (request("to steer my threads").await, request("again").await);
-        let decide = |id: &str, verdict: &str| d.as_user("usr_alice", Method::POST, &format!("/v1/access/approvals/{id}/{verdict}"), None);
+        let decide = |id: &str, verdict: &str| {
+            let (d, path) = (&d, format!("/v1/access/approvals/{id}/{verdict}"));
+            async move { d.as_user("usr_alice", Method::POST, &path, None).await }
+        };
         let (s, e) = decide(&wanted, "approve").await;
         assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("reauth_required")), "{e}");
         let (s, e) = decide(&unwanted, "deny").await;
