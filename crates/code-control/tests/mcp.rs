@@ -1454,6 +1454,9 @@ async fn bot_tools_map_onto_their_routes() {
     assert!(refused.contains("Only a bot's turn reports"), "{refused}");
     let kept = person.tool("remember", json!({ "owner": "ada", "bot": "rev", "text": "ada likes small commits", "repo": "ada/app" })).await;
     assert_eq!((kept["repo"].as_str(), kept["private"].as_bool(), kept["source"]["kind"].as_str()), (Some("ada/app"), Some(true), Some("person")), "{kept}");
+    // bot_session marked the token untrusted and private, so making a bot (public unless it says
+    // members) and a delete are then the flow guard's to refuse (its own test): forgotten here.
+    a.code.db.sql().execute("DELETE FROM mcp_flow_marks", ()).unwrap();
     // Making and changing bots and routines are their routes.
     let made = person.tool("make_bot", json!({ "owner": "ada", "handle": "scribe", "role": "Writes the docs" })).await;
     assert_eq!((made["handle"].as_str(), made["role"].as_str()), (Some("scribe"), Some("Writes the docs")), "{made}");
@@ -1471,9 +1474,6 @@ async fn bot_tools_map_onto_their_routes() {
     assert_eq!(person.tool("list_routines", json!({ "owner": "ada", "bot": "rev" })).await["items"][0]["id"].as_str(), Some(id));
     let off = person.tool("change_routine", json!({ "owner": "ada", "bot": "rev", "id": id, "enabled": false })).await;
     assert_eq!(off["enabled"].as_bool(), Some(false), "{off}");
-    // bot_session marked the token untrusted, and a delete is then the flow guard's to refuse (its
-    // own test): forgotten here.
-    a.code.db.sql().execute("DELETE FROM mcp_flow_marks", ()).unwrap();
     person.tool("remove_routine", json!({ "owner": "ada", "bot": "rev", "id": id })).await;
     assert_eq!(person.tool("list_routines", json!({ "owner": "ada", "bot": "rev" })).await["items"], json!([]));
     person.tool("delete_bot", json!({ "owner": "ada", "bot": "scribe" })).await;
