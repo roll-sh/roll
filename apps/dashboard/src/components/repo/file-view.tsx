@@ -343,7 +343,7 @@ function DataTable({ table }: { table: import("@/lib/csv").Table }) {
   const cols = Math.max(head.length, ...rows.map((r) => r.length));
   return (
     <div className="min-w-0">
-      <div className="overflow-x-auto">
+      <div className="scroll-fade-x overflow-x-auto">
         <table className="min-w-full border-collapse text-[12.5px]">
           <thead className="bg-panel-2">
             <tr>
