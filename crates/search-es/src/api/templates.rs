@@ -48,7 +48,6 @@ pub async fn put_index_template(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let _cause = ctx.query("cause");
     let body = ctx.body()?.unwrap_or_else(|| obj! {});
     let t = ComposableTemplate::parse(&body, ctx.raw_json(), ctx.now_ms)?;
-    crate::xpack::security::RuntimeGuard::check_template(ctx, &name, t.template.as_ref().and_then(|t| t.mappings.as_ref()), t.template.as_ref().and_then(|t| t.settings.as_ref()))?;
     for (field, shown) in [("created_date_millis", "created_date"), ("modified_date_millis", "modified_date")] {
         if body.get(field).is_some() {
             return Err(EsError::invalid_index_template(&name, &format!("provided a template property which is managed by the system: {shown}")));
@@ -216,7 +215,6 @@ pub async fn put_component_template(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let create = ctx.bool_param("create", false)?;
     let body = ctx.body()?.unwrap_or_else(|| obj! {});
     let t = ComponentTemplate::parse(&body, ctx.raw_json(), ctx.now_ms)?;
-    crate::xpack::security::RuntimeGuard::check_template(ctx, &name, t.template.mappings.as_ref(), t.template.settings.as_ref())?;
     for field in ["created_date_millis", "modified_date_millis"] {
         if body.get(field).is_some() {
             return Err(EsError::action_request_validation(&[format!("Provided a template property which is managed by the system: {field}")]));
@@ -316,7 +314,6 @@ pub async fn put_template(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let order = ctx.query("order").map(|o| o.parse::<i64>()).transpose().map_err(|_| EsError::illegal_argument("Failed to parse int parameter [order]"))?;
     let body = ctx.body_map()?.unwrap_or_default();
     let mut t = LegacyTemplate::parse(&Value::Obj(body))?;
-    crate::xpack::security::RuntimeGuard::check_template(ctx, &name, Some(&t.mappings), Some(&t.settings))?;
     if let Some(o) = order {
         t.order = o;
     }

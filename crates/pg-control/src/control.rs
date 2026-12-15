@@ -852,7 +852,13 @@ impl Control {
     /// superuser's ([`crate::roles::TAKE_BACK`]). They're
     /// logged here too, and follow the error of SQL that fails.
     pub async fn query_tagged(self: &Arc<Self>, endpoint_id: &str, sql: &str, as_: SqlAs, app: &str) -> Result<QueryOutput> {
-        self.query_session(endpoint_id, None, sql, as_, app, "main").await
+        self.query_session(endpoint_id, None, sql, as_, app, "main", None).await
+    }
+
+    /// [`Control::query_tagged`] within `bound`: at most its rows and bytes kept of the answer
+    /// (the rest read and let go: [`QueryOutput::cut`]), and cancelled past its time.
+    pub async fn query_bounded(self: &Arc<Self>, endpoint_id: &str, sql: &str, as_: SqlAs, app: &str, bound: Bound) -> Result<QueryOutput> {
+        self.query_session(endpoint_id, None, sql, as_, app, "main", Some(bound)).await
     }
 
     /// `sql` as roll's own ([`SqlAs::Internal`]), after `first` as a batch of its own on the same
@@ -862,16 +868,17 @@ impl Control {
     /// subscription's connection) goes after `SET track_activities = off` and the logging
     /// settings, never in their batch. `sql`'s results.
     pub async fn query_internal_after(self: &Arc<Self>, endpoint_id: &str, first: &str, sql: &str) -> Result<Vec<QueryResult>> {
-        Ok(self.query_session(endpoint_id, Some(first), sql, SqlAs::Internal, "roll-console", "main").await?.results)
+        Ok(self.query_session(endpoint_id, Some(first), sql, SqlAs::Internal, "roll-console", "main", None).await?.results)
     }
 
     /// `sql` as roll's own ([`SqlAs::Internal`]) in database `db` of the endpoint's cluster
     /// rather than `main` (the pooler's lookup is in `postgres`, whose owner is the superuser).
     pub async fn query_internal_in(self: &Arc<Self>, endpoint_id: &str, db: &str, sql: &str) -> Result<Vec<QueryResult>> {
-        Ok(self.query_session(endpoint_id, None, sql, SqlAs::Internal, "roll-console", db).await?.results)
+        Ok(self.query_session(endpoint_id, None, sql, SqlAs::Internal, "roll-console", db, None).await?.results)
     }
 
-    async fn query_session(self: &Arc<Self>, endpoint_id: &str, first: Option<&str>, sql: &str, as_: SqlAs, app: &str, db: &str) -> Result<QueryOutput> {
+    #[allow(clippy::too_many_arguments)]
+    async fn query_session(self: &Arc<Self>, endpoint_id: &str, first: Option<&str>, sql: &str, as_: SqlAs, app: &str, db: &str, bound: Option<Bound>) -> Result<QueryOutput> {
         let ep = self.endpoint_or_404(endpoint_id)?;
         let project = self.project_or_404(&ep.project_id)?;
         let addr = self.ensure_running(endpoint_id).await?;
@@ -896,8 +903,8 @@ impl Control {
         let out = tokio::spawn(async move {
             let mut notices = Vec::new();
             let out = match login {
-                Some((role, password)) => run_as_app(addr, &role, &password, &sql, &app, as_ == SqlAs::App).await,
-                None => run_sql(addr, &password, pg_version, Run { first: first.as_deref(), sql: &sql, as_, app: &app, db: &db }, &mut notices).await,
+                Some((role, password)) => run_as_app(addr, &role, &password, &sql, &app, as_ == SqlAs::App, bound).await,
+                None => run_sql(addr, &password, pg_version, Run { first: first.as_deref(), sql: &sql, as_, app: &app, db: &db, bound }, &mut notices).await,
             };
             (notices, out)
         })
@@ -907,7 +914,7 @@ impl Control {
         for notice in &notices {
             warn!(endpoint = endpoint_id, project = %project.id, "{notice}");
         }
-        let messages = match out {
+        let (messages, cut) = match out {
             Err(ControlError::Invalid(e)) if !notices.is_empty() => return Err(ControlError::Invalid(format!("{e}\nBefore it ran: {}", notices.join("\n")))),
             // What only a superuser may do: say why it isn't one, and what roll does instead.
             Err(ControlError::Invalid(e)) if as_ == SqlAs::AppOwner && e.starts_with("42501:") => {
@@ -942,7 +949,7 @@ impl Control {
                 _ => {}
             }
         }
-        Ok(QueryOutput { results, notices, ran_as: if as_ == SqlAs::AppOwner { ran_as } else { None } })
+        Ok(QueryOutput { results, notices, ran_as: if as_ == SqlAs::AppOwner { ran_as } else { None }, cut })
     }
 
     /// Make one of [`crate::roles::ROLL_MADE_EXTENSIONS`] on an endpoint's database, as roll's own
@@ -1355,7 +1362,7 @@ async fn close(client: tokio_postgres::Client, connection: JoinHandle<Vec<String
 /// `sql` as the branch's own role ([`SqlAs::App`], [`SqlAs::AppOwner`]): its login, on the
 /// compute; `pinned`, starting with only the catalog's names in its path (a role that isn't a
 /// superuser can't turn event triggers off; those it fires run as itself).
-async fn run_as_app(addr: SocketAddr, role: &str, password: &str, sql: &str, app: &str, pinned: bool) -> Result<Vec<tokio_postgres::SimpleQueryMessage>> {
+async fn run_as_app(addr: SocketAddr, role: &str, password: &str, sql: &str, app: &str, pinned: bool, bound: Option<Bound>) -> Result<(Vec<tokio_postgres::SimpleQueryMessage>, bool)> {
     let mut config = tokio_postgres::Config::new();
     config
         .host(addr.ip().to_string())
@@ -1370,10 +1377,63 @@ async fn run_as_app(addr: SocketAddr, role: &str, password: &str, sql: &str, app
     }
     let (client, connection) = config.connect(tokio_postgres::NoTls).await.map_err(|e| ControlError::Internal(anyhow::anyhow!("signing in as the branch's role: {}", pg_error_text(&e))))?;
     let connection = tokio::spawn(connection);
-    let messages = client.simple_query(sql).await;
+    let messages = simple(&client, sql, bound).await;
     drop(client);
     let _ = connection.await;
-    messages.map_err(|e| ControlError::Invalid(pg_error_text(&e)))
+    messages
+}
+
+/// How much of an answer [`Control::query_bounded`] keeps, and for how long its SQL may run.
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bound {
+    /// Rows kept, across its statements.
+    pub rows: usize,
+    /// Bytes of their cells kept.
+    pub bytes: usize,
+    /// Past this, the SQL is cancelled (Postgres's cancel request: a `SET statement_timeout` in
+    /// it doesn't outlast it) and it fails.
+    pub ms: u64,
+}
+
+/// `sql` as a simple query on `client`: every message, or within `bound` the rows that fit it.
+/// Rows past it are read and let go, so its statements finish as sent (a write isn't undone
+/// because its answer was long) and nothing past it is held. Whether any were let go.
+async fn simple(client: &tokio_postgres::Client, sql: &str, bound: Option<Bound>) -> Result<(Vec<tokio_postgres::SimpleQueryMessage>, bool)> {
+    use futures::StreamExt;
+    use tokio_postgres::SimpleQueryMessage;
+    let Some(b) = bound else {
+        return client.simple_query(sql).await.map(|m| (m, false)).map_err(|e| ControlError::Invalid(pg_error_text(&e)));
+    };
+    let stream = client.simple_query_raw(sql).await.map_err(|e| ControlError::Invalid(pg_error_text(&e)))?;
+    let deadline = tokio::time::sleep(std::time::Duration::from_millis(b.ms));
+    tokio::pin!(stream, deadline);
+    let (mut out, mut rows, mut bytes, mut cut, mut late) = (Vec::new(), 0usize, 0usize, false, false);
+    loop {
+        tokio::select! {
+            m = stream.next() => match m {
+                None => break,
+                Some(Err(_)) if late => return Err(ControlError::Invalid(format!("57014: it ran past {} ms, so it was cancelled", b.ms))),
+                Some(Err(e)) => return Err(ControlError::Invalid(pg_error_text(&e))),
+                Some(Ok(SimpleQueryMessage::Row(r))) => {
+                    let size: usize = (0..r.len()).map(|i| r.get(i).map_or(0, str::len)).sum();
+                    if rows < b.rows && bytes + size <= b.bytes {
+                        rows += 1;
+                        bytes += size;
+                        out.push(SimpleQueryMessage::Row(r));
+                    } else {
+                        cut = true;
+                    }
+                }
+                Some(Ok(m)) => out.push(m),
+            },
+            () = &mut deadline, if !late => {
+                late = true;
+                let _ = client.cancel_token().cancel_query(tokio_postgres::NoTls).await;
+            }
+        }
+    }
+    Ok((out, cut))
 }
 
 /// What [`run_sql`] runs: `sql`, as `as_`, shown as `app`. `first`: a batch run on the same
@@ -1385,10 +1445,11 @@ struct Run<'a> {
     as_: SqlAs,
     app: &'a str,
     db: &'a str,
+    bound: Option<Bound>,
 }
 
-async fn run_sql(addr: SocketAddr, password: &str, pg_version: u32, run: Run<'_>, notices: &mut Vec<String>) -> Result<Vec<tokio_postgres::SimpleQueryMessage>> {
-    let Run { first, sql, as_, app, db } = run;
+async fn run_sql(addr: SocketAddr, password: &str, pg_version: u32, run: Run<'_>, notices: &mut Vec<String>) -> Result<(Vec<tokio_postgres::SimpleQueryMessage>, bool)> {
+    let Run { first, sql, as_, app, db, bound } = run;
     let db = if as_ == SqlAs::Internal { db } else { "main" };
     let conn = |user: &str, password: &str| {
         format!("host={} port={} user={user} password={password} dbname={db} connect_timeout=10 application_name='{app}'", addr.ip(), addr.port())
@@ -1438,10 +1499,10 @@ async fn run_sql(addr: SocketAddr, password: &str, pg_version: u32, run: Run<'_>
         return Err(ControlError::Invalid(pg_error_text(&e)));
     }
     if matches!(as_, SqlAs::Owner | SqlAs::Internal) {
-        let messages = admin.simple_query(sql).await;
+        let messages = simple(&admin, sql, bound).await;
         // The operator's session is theirs: nothing it says is roll's.
         close(admin, admin_conn, (as_ == SqlAs::Internal).then_some(&mut *notices)).await;
-        return messages.map_err(|e| ControlError::Invalid(pg_error_text(&e)));
+        return messages;
     }
     if admin.query_one("SELECT pg_is_in_recovery()", &[]).await.map(|r| r.get::<_, bool>(0)).unwrap_or(true) {
         close(admin, admin_conn, Some(notices)).await;
@@ -1505,10 +1566,10 @@ async fn run_sql(addr: SocketAddr, password: &str, pg_version: u32, run: Run<'_>
     };
     let messages = match connect(conn(&role, &pw)).await {
         Ok((reader, reader_conn)) => {
-            let m = reader.simple_query(sql).await;
+            let m = simple(&reader, sql, bound).await;
             drop(reader);
             let _ = reader_conn.await;
-            m.map_err(|e| ControlError::Invalid(pg_error_text(&e)))
+            m
         }
         Err(e) => Err(e),
     };
@@ -1561,6 +1622,8 @@ pub struct QueryOutput {
     pub notices: Vec<String>,
     /// The role [`SqlAs::AppOwner`] ran it as (the branch's own); `None` for any other.
     pub ran_as: Option<String>,
+    /// Rows past [`Control::query_bounded`]'s bound were left out.
+    pub cut: bool,
 }
 
 /// The proxy's view of the control plane. Wrapping the `Arc` lets `wake` start computes that
