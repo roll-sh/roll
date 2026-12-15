@@ -815,6 +815,7 @@ fn test_clock() -> (roll_region::Clock, Arc<std::sync::atomic::AtomicU64>) {
 /// rolld serves it there.
 struct Regions {
     dir: tempfile::TempDir,
+    ws: Arc<roll_workspace::Workspace>,
     project: String,
     home: Arc<Secrets>,
     /// The region's spool, when it has one (phase 2).
@@ -851,7 +852,7 @@ impl Regions {
         assert_eq!(home.beacon_beat().unwrap(), 1);
         let (replica, frozen) = replica_of(dir.path());
         let opts = Options { keyring: Ok(common::keyring()), key_source: roll_secrets::KeySource::Env, links: Default::default(), syncs: Default::default(), open: true, trust_forwarded_for: false, web_url: None, deliver: None, grants: None, people: None, kms: None, sts: None, outside: None, directory: None, github: None, clouds: None, workloads: None, gateways: None };
-        let reader = Arc::new(Secrets::new(replica, ws, opts).unwrap());
+        let reader = Arc::new(Secrets::new(replica, ws.clone(), opts).unwrap());
         assert!(reader.read_only() && !home.read_only());
         if let Some(store) = &spool {
             reader.set_spool(Arc::new(roll_region::spool::Writer::start(store.clone(), spool_keys(), roll_secrets::region::SPOOL_PRODUCT, "us-west-2", "node-1").unwrap()));
@@ -863,7 +864,7 @@ impl Regions {
         let region = Arc::new(roll_region::Region::new("us-west-2", link.clone(), replica).clock(clock));
         region.poll().await;
         let app = roll_region::layer(roll_secrets::router(reader), region.clone(), roll_secrets::region::served);
-        Regions { dir, project, home, spool, link, region, app, frozen, clock: offset }
+        Regions { dir, ws, project, home, spool, link, region, app, frozen, clock: offset }
     }
 
     /// The home merges the region's spool, as its `secrets:spool-merge:us-west-2` singleton does.
@@ -1062,7 +1063,8 @@ async fn a_spool_batch_edited_or_missing_is_reported_and_never_appended() {
     let whys: Vec<(u64, &str)> = m.breaks.iter().map(|b| (b.batch, b.why.as_str())).collect();
     assert_eq!(whys, [(2, "edited"), (3, "missing"), (4, "replayed")]);
     assert_eq!(m.batches, 1, "batch 5 follows, and only it");
-    assert_eq!(r.merge(), Default::default(), "reported once, appended never");
+    let again = r.merge();
+    assert_eq!((again.batches, again.breaks.len()), (0, 0), "reported once, appended never");
     let reveals = r.rows("secrets.reveal");
     assert_eq!(reveals.len(), 2, "batches 1 and 5: {reveals:?}");
     assert!(!r.rows("secrets.").iter().any(|e| e.summary.contains("nothing")), "the edited row never landed");
@@ -1138,4 +1140,104 @@ async fn audit_required_answers_only_once_the_batch_is_stored() {
     assert_eq!(r.rows("secrets.reveal").len(), 0);
     r.merge();
     assert_eq!(r.rows("secrets.reveal").len(), 1, "only the answered read's row");
+}
+
+/// A region's store the test cuts off: its next `n` reads of a batch fail (`u32::MAX`: every one);
+/// listing still answers.
+struct Dark {
+    dir: roll_region::spool::Dir,
+    fail_gets: std::sync::atomic::AtomicU32,
+}
+
+impl roll_region::spool::Store for Dark {
+    fn put_new(&self, key: &str, bytes: &[u8]) -> Result<bool, String> {
+        self.dir.put_new(key, bytes)
+    }
+    fn get(&self, key: &str, max: usize) -> Result<roll_region::spool::Fetched, String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let n = self.fail_gets.load(SeqCst);
+        if n > 0 {
+            if n != u32::MAX {
+                self.fail_gets.store(n - 1, SeqCst);
+            }
+            return Err("the region's store is unreachable (the test's fault switch)".into());
+        }
+        self.dir.get(key, max)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
+        self.dir.list(prefix)
+    }
+    fn delete(&self, key: &str) -> Result<(), String> {
+        self.dir.delete(key)
+    }
+}
+
+/// After a deployment key rotation, `"resealed": "all"` waits until the read region's spool has
+/// merged what was MACed under the old key and its node writes under the new one (dropping the
+/// previous key earlier would make that batch a break, and its read's audit row would never land);
+/// health says what waits. A region gone for good is retired by the operator, only once its merges
+/// have failed for the window: its waiting batch is reported as a gap, and it no longer holds the
+/// reseal back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_rotation_waits_for_a_read_regions_spool_to_drain_and_a_retired_region_is_a_gap() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let spool = scratch();
+    let store = Arc::new(Dark { dir: roll_region::spool::Dir::new(spool.path()).unwrap(), fail_gets: 0.into() });
+    let r = Regions::spooled(store.clone()).await;
+    // A reveal in the region, its batch MACed under the old key; then the home rotates.
+    assert_eq!(r.send("GET", "/environments/production/secrets/DB_URL/value", None, &[]).await.0, 200);
+    let (old, new) = ("k".repeat(32), "n".repeat(32));
+    let home = node_keyed(r.dir.path(), r.ws.clone(), Default::default(), None, Keyring::new(&new, Some(&old)).unwrap());
+    home.set_spool_regions(vec!["us-west-2".into()]);
+    home.set_spool_window_ms(2_000);
+    home.sweep().unwrap();
+    let new_keys = roll_region::spool::SpoolKeys::derive(&roll_keyring::DeploymentKeys::new(new.clone().into(), Some(old.clone().into()), None).unwrap());
+    let reader = roll_region::spool::Reader { store: store.clone(), keys: new_keys.clone(), product: roll_secrets::region::SPOOL_PRODUCT.into(), region: "us-west-2".into() };
+    let region = |h: &serde_json::Value| h["region"]["spool"]["regions"]["us-west-2"].clone();
+    // The project's log as the rotated home reads it (the old one's key no longer opens it).
+    let rows = |action: &str| home.audit(&r.project, roll_secrets::AuditFilter { action: Some(action.into()), limit: Some(100), ..Default::default() }, &Caller::operator()).unwrap();
+    let h = home.health().unwrap();
+    assert_ne!(h["resealed"], "all", "every data key is resealed, but the region's spool never merged: {h}");
+    // A merge that stops: health says what waits, and under which key.
+    store.fail_gets.store(1, SeqCst);
+    assert!(home.merge_spool(&reader).is_err());
+    let h = home.health().unwrap();
+    let w = region(&h);
+    assert_eq!((h["resealed"] != "all", &w["waiting"]["batches"], &w["waiting"]["not_current"], &w["drained"]), (true, &1.into(), &1.into(), &false.into()), "{h}");
+    assert!(w["waiting"]["oldest_at"].is_i64() && h["region"]["spool"]["drained_since"].is_null(), "{h}");
+    // Merged, but the region's node may still write under the old key.
+    assert_eq!(home.merge_spool(&reader).unwrap().batches, 1);
+    assert_eq!(rows("secrets.reveal").len(), 1);
+    let h = home.health().unwrap();
+    assert_ne!(h["resealed"], "all", "{h}");
+    assert_eq!(region(&h)["old_key_nodes"].as_array().map(Vec::len), Some(1), "{h}");
+    // It restarts onto the new key: drained.
+    let moved = roll_region::spool::Writer::start(store.clone(), new_keys, roll_secrets::region::SPOOL_PRODUCT, "us-west-2", "node-1").unwrap();
+    let read = || serde_json::json!({ "kind": "read", "project": r.project, "rows": [], "by": "operator", "at": 0 });
+    moved.submit_wait(read(), std::time::Duration::from_secs(10)).unwrap();
+    assert_eq!(home.merge_spool(&reader).unwrap().batches, 1);
+    let h = home.health().unwrap();
+    assert_eq!(h["resealed"], "all", "{h}");
+    assert!(h["region"]["spool"]["drained_since"].is_string(), "{h}");
+    // The region goes dark with a batch waiting: not "all" again, and retired only once its
+    // merges have failed for the window.
+    moved.submit_wait(read(), std::time::Duration::from_secs(10)).unwrap();
+    store.fail_gets.store(u32::MAX, SeqCst);
+    assert!(home.merge_spool(&reader).is_err());
+    assert_ne!(home.health().unwrap()["resealed"], "all");
+    let op = Caller::operator();
+    assert!(matches!(home.retire_region("us-west-2", &op), Err(roll_secrets::Error::Conflict(..))), "its merges failed only just now");
+    tokio::time::sleep(std::time::Duration::from_millis(2_200)).await;
+    assert!(home.merge_spool(&reader).is_err());
+    let out = home.retire_region("us-west-2", &op).unwrap();
+    assert_eq!(out["gap"], serde_json::json!([{ "node": moved.node(), "batch": 2, "through": 2 }]), "{out}");
+    let h = home.health().unwrap();
+    assert_eq!(h["resealed"], "all", "{h}");
+    let broken = h["region"]["spool"]["spool_broken"].as_array().cloned().unwrap_or_default();
+    assert!(broken.iter().any(|b| b["why"] == "retired" && b["batch"] == 2), "{h}");
+    let retired = rows("audit.spool_retire");
+    assert!(retired.len() == 1 && retired[0].summary.contains("batch 2"), "{retired:?}");
+    // It comes back after all: the batch merges.
+    store.fail_gets.store(0, SeqCst);
+    assert_eq!(home.merge_spool(&reader).unwrap().batches, 1);
 }

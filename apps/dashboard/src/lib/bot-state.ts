@@ -33,6 +33,21 @@ export const live = (d: DisplayState) => d !== "done" && d !== "failed" && d !==
 
 const ACTIVE: ReadonlySet<Turn["state"]> = new Set(["queued", "dispatching", "running", "waiting", "held", "stopping"]);
 
+const GOING: ReadonlySet<Turn["state"]> = new Set(["queued", "dispatching", "running", "waiting", "stopping"]);
+
+/**
+ * Whether a turn is still going for the person watching it. Its report is its last word (§7.6):
+ * one that has reported is over, even before the event saying it ended arrives.
+ */
+export function turnGoing(t: Pick<Turn, "state" | "report">): boolean {
+  return GOING.has(t.state) && !reported(t);
+}
+
+/** A turn that has said its last word (its report) and is only waiting for its end to be recorded. */
+export function reported(t: Pick<Turn, "state" | "report">): boolean {
+  return !!t.report && (t.state === "running" || t.state === "waiting");
+}
+
 /** The turn that's going on now, if any: the newest one that hasn't ended. */
 export function activeTurn(turns: readonly Turn[]): Turn | null {
   let best: Turn | null = null;
@@ -223,8 +238,107 @@ export const VERBS: Record<StepKind, Tense> = {
   comment: { present: "Writing", past: "Wrote" },
   review: { present: "Reviewing", past: "Reviewed" },
   web: { present: "Reading", past: "Read" },
+  roll: { present: "Using", past: "Used" },
   other: { present: "Working on", past: "Worked on" },
 };
+
+/** roll's own tools whose line isn't their verb and noun as they're named (`ask_bot` is "Asked"). */
+const ROLL_TOOLS: Record<string, [present: string, past: string]> = {
+  search: ["Searching", "Searched"],
+  fetch: ["Reading", "Read"],
+  search_code: ["Searching code for", "Searched code for"],
+  read_file: ["Reading", "Read"],
+  list_tree: ["Listing files", "Listed files"],
+  log: ["Reading the history", "Read the history"],
+  blame: ["Reading the blame of", "Read the blame of"],
+  create_change: ["Opening a change", "Opened a change"],
+  get_change: ["Reading change", "Read change"],
+  land: ["Landing", "Landed"],
+  claim_work: ["Claiming an issue", "Claimed an issue"],
+  list_work: ["Listing issues", "Listed issues"],
+  create_work: ["Opening an issue", "Opened an issue"],
+  update_work: ["Updating issue", "Updated issue"],
+  delegate_work: ["Handing off issue", "Handed off issue"],
+  set_work_blockers: ["Setting what blocks issue", "Set what blocks issue"],
+  update_work_plan: ["Updating the plan of issue", "Updated the plan of issue"],
+  comment: ["Commenting", "Commented"],
+  comment_change: ["Commenting on change", "Commented on change"],
+  comment_work: ["Commenting on issue", "Commented on issue"],
+  mentionable: ["Looking up who to mention", "Looked up who to mention"],
+  bot_session: ["Reading the work of", "Read the work of"],
+  ask_bot: ["Asking", "Asked"],
+  bot_chat: ["Reading its chat with", "Read its chat with"],
+  chat_bot: ["Messaging", "Messaged"],
+  message_bot: ["Messaging", "Messaged"],
+  stop_bot_session: ["Stopping the work of", "Stopped the work of"],
+  remember: ["Noting something to remember", "Noted something to remember"],
+  message_teammate: ["Messaging", "Messaged"],
+  teammate_replies: ["Reading its teammates' replies", "Read its teammates' replies"],
+  make_bot: ["Making a bot", "Made a bot"],
+  change_bot: ["Changing", "Changed"],
+  delete_bot: ["Deleting", "Deleted"],
+  set_bot_access: ["Setting the access of", "Set the access of"],
+  set_bot_instructions: ["Writing the instructions of", "Wrote the instructions of"],
+  pause_bot: ["Pausing", "Paused"],
+  resume_bot: ["Resuming", "Resumed"],
+  make_routine: ["Making a routine", "Made a routine"],
+  review: ["Reviewing change", "Reviewed change"],
+  request_review: ["Asking for a review of change", "Asked for a review of change"],
+  enqueue_change: ["Queueing change", "Queued change"],
+  report_check: ["Reporting a check on change", "Reported a check on change"],
+  create_repo: ["Making a repo", "Made a repo"],
+  read_ci_log: ["Reading the CI log of run", "Read the CI log of run"],
+  get_ci_run: ["Reading CI run", "Read CI run"],
+  list_ci_runs: ["Listing CI runs", "Listed CI runs"],
+};
+
+/** A roll tool's verb, when its name starts with one: `list_repos` is "Listed repos". */
+const ROLL_VERBS: Record<string, [present: string, past: string]> = {
+  list: ["Listing", "Listed"],
+  get: ["Reading", "Read"],
+  read: ["Reading", "Read"],
+  create: ["Creating", "Created"],
+  make: ["Making", "Made"],
+  update: ["Updating", "Updated"],
+  change: ["Changing", "Changed"],
+  set: ["Setting", "Set"],
+  delete: ["Deleting", "Deleted"],
+  remove: ["Removing", "Removed"],
+  start: ["Starting", "Started"],
+  stop: ["Stopping", "Stopped"],
+  cancel: ["Cancelling", "Cancelled"],
+  rerun: ["Rerunning", "Reran"],
+  close: ["Closing", "Closed"],
+  revise: ["Revising", "Revised"],
+  apply: ["Applying", "Applied"],
+  resolve: ["Resolving", "Resolved"],
+  reopen: ["Reopening", "Reopened"],
+  request: ["Requesting", "Requested"],
+  send: ["Sending", "Sent"],
+  publish: ["Publishing", "Published"],
+  save: ["Saving", "Saved"],
+  run: ["Running", "Ran"],
+  test: ["Testing", "Tested"],
+  interrupt: ["Interrupting", "Interrupted"],
+  respond: ["Answering", "Answered"],
+  release: ["Releasing", "Released"],
+  claim: ["Claiming", "Claimed"],
+  compare: ["Comparing", "Compared"],
+};
+
+/**
+ * A step of roll's own tools as a line (its `arg` is the tool, then what it was about: `get_change
+ * #12`, `ask_bot @rev`, `list_changes in acme/web`): "Read change #12", "Asked @rev", "Listed
+ * changes in acme/web". A tool it doesn't know reads "Used" and its name in words.
+ */
+export function rollLine(arg: string, running: boolean): string {
+  const [tool = "", ...rest] = arg.trim().split(/\s+/);
+  const about = rest.join(" ");
+  const words = tool.split("_").filter(Boolean);
+  const pair = ROLL_TOOLS[tool] ?? (ROLL_VERBS[words[0]] && words.length > 1 ? ([`${ROLL_VERBS[words[0]][0]} ${words.slice(1).join(" ")}`, `${ROLL_VERBS[words[0]][1]} ${words.slice(1).join(" ")}`] as const) : null);
+  const said = pair ? pair[running ? 0 : 1] : `${running ? "Using" : "Used"} ${words.join(" ") || "a roll tool"}`;
+  return about ? `${said} ${about}` : said;
+}
 
 const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;
 
@@ -234,8 +348,7 @@ const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;
  * with "2 failed".
  */
 export function stepLine(s: Pick<LiveStep, "kind" | "arg" | "count" | "result" | "status">): { verb: string; arg: string; code: boolean; result: string | null } {
-  // Its report (roll's `report` tool, which every run ends with) says what it is.
-  if (s.kind === "other" && /^(mcp__roll__)?report$/i.test(s.arg)) return { verb: s.status === "running" ? "Writing its report" : "Wrote its report", arg: "", code: false, result: s.status === "running" ? null : s.result };
+  if (s.kind === "roll") return { verb: rollLine(s.arg, s.status === "running"), arg: "", code: false, result: s.status === "running" ? null : s.result };
   const v = VERBS[s.kind] ?? VERBS.other;
   const verb = s.status === "running" ? v.present : v.past;
   const counted = v.unit && s.count && s.count > 1;
@@ -296,6 +409,13 @@ export function duration(seconds: number): string {
   if (m < 60) return s % 60 ? `${m}m ${s % 60}s` : `${m}m`;
   const h = Math.floor(m / 60);
   return m % 60 ? `${h}h ${m % 60}m` : `${h}h`;
+}
+
+/** T3's fold over a finished turn's work, above its answer: "Worked for 4m 12s"; a stopped one "Stopped after 12s". */
+export function workedLine(turn: Pick<Turn, "state" | "started_at" | "ended_at" | "created_at">): string {
+  const took = turn.ended_at != null ? duration(turn.ended_at - (turn.started_at ?? turn.created_at)) : null;
+  if (turn.state === "stopped") return took ? `Stopped after ${took}` : "Stopped";
+  return took ? `Worked for ${took}` : "Worked";
 }
 
 /** A finished turn folded to one line: "12 steps · 4m 12s". */

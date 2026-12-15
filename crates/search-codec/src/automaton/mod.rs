@@ -24,10 +24,11 @@ pub mod dfa;
 pub mod nfa;
 pub mod regexp;
 
-pub use dfa::{Dfa, TooComplex};
+pub use dfa::{Budget, Dfa, TooComplex};
 
 /// A fast non-cryptographic hasher (FxHash) for the sets of states automaton construction keys
-/// its maps by; inputs are our own state numbers, never untrusted.
+/// its maps by: our own state numbers. Which numbers meet in a key is a pattern's doing, though,
+/// so the hash must spread whatever they are ([`FxHasher::finish`]).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FxHasher(u64);
 
@@ -69,9 +70,14 @@ impl std::hash::Hasher for FxHasher {
     fn write_usize(&mut self, i: usize) {
         self.add(i as u64);
     }
+    /// The product's high bits depend on every bit hashed, its low bits only on the low bits:
+    /// a table takes its bucket from the low ones, so they are rotated down (as `rustc-hash` 2
+    /// does). Without this, keys that differ only in the high half of a word (the sets `{end,
+    /// state}` of an embedded complement: `~(a{50000})`) all fell in one bucket, and building
+    /// the table was quadratic: 22 s.
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        self.0.rotate_left(26)
     }
 }
 

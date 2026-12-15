@@ -389,6 +389,29 @@ impl Brancher for Postgres {
         Ok(Some(roll_previews::Browse::Rows { table: table.to_string(), columns, rows, more }))
     }
 
+    /// `sql` on the branch's own endpoint, signed in as its own role (pg-control's `app_role`),
+    /// never the superuser: what its code runs as. Its path is the one its code starts with
+    /// (`"$user", public`), and pg-control keeps the answer within [`query_body`]'s bound.
+    async fn query(&self, parent: &str, branch: &str, sql: &str) -> anyhow::Result<Option<roll_previews::BranchQuery>> {
+        let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
+        let b = p["branches"].as_array().and_then(|bs| bs.iter().find(|b| b["id"] == branch).cloned()).ok_or_else(|| anyhow::anyhow!("no Postgres branch {branch}"))?;
+        anyhow::ensure!(!b["parent_id"].is_null(), "{branch} isn't a branch of {parent}");
+        let ep = s(&b["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {branch} has no endpoint"))?;
+        anyhow::ensure!(b["app_connection_uri"].is_string(), "Postgres branch {branch} has no role of its own yet");
+        let v = match self.0.post(&format!("/v1/endpoints/{}/query", seg(&ep)), query_body(sql)).await {
+            Ok(v) => v,
+            // Postgres's own word on the SQL (pg-control's 400): the asker's to fix.
+            Err(e) if super::status_of(&e) == Some(StatusCode::BAD_REQUEST) => {
+                let said = e.downcast_ref::<super::Refused>().map_or_else(|| e.to_string(), |r| r.error.clone());
+                return Err(roll_previews::ports::SqlRefused(said).into());
+            }
+            Err(e) => return Err(e),
+        };
+        // The first result is the path's `SET`.
+        let results = v["results"].as_array().into_iter().flatten().skip(1).filter_map(|r| serde_json::from_value(r.clone()).ok()).collect();
+        Ok(Some(roll_previews::BranchQuery { results, cut: v["cut"] == true, took_ms: v["took_ms"].as_u64().unwrap_or(0) }))
+    }
+
     /// The branch's lines alone, as `schema` reads them (as its own role), the parent untouched.
     async fn branch_schema(&self, parent: &str, branch: &str) -> anyhow::Result<Option<Vec<String>>> {
         let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
@@ -1330,6 +1353,16 @@ fn browse_rows_sql(table: &str) -> Option<String> {
     (!schema.is_empty() && !name.is_empty()).then(|| format!("SELECT * FROM {}.{} LIMIT {}", q(schema), q(name), roll_previews::BROWSE_ROWS + 1))
 }
 
+/// pg-control's `/query` body for a person's SQL on a preview's branch: as the branch's own role
+/// (`app_role`), from the path its code starts with, within previews' bound.
+fn query_body(sql: &str) -> Value {
+    json!({
+        "sql": format!("SET search_path = \"$user\", public; {sql}"),
+        "app_role": true,
+        "bound": { "rows": roll_previews::QUERY_ROWS, "bytes": roll_previews::QUERY_BYTES, "ms": roll_previews::QUERY_MS },
+    })
+}
+
 /// `sql` on endpoint `ep` logged in as its branch's own role (pg-control's `app_role`; never a
 /// superuser's session switched to it, which `RESET ROLE` in a view's function undoes), in a
 /// read-only transaction of at most 5 s, with only the catalog in its path: its result (the one
@@ -2051,6 +2084,52 @@ mod tests {
         assert_eq!(super::browse_rows_sql("public.users").as_deref(), Some("SELECT * FROM \"public\".\"users\" LIMIT 51"));
         assert_eq!(super::browse_rows_sql("a\"b.c; DROP TABLE x").as_deref(), Some("SELECT * FROM \"a\"\"b\".\"c; DROP TABLE x\" LIMIT 51"));
         assert!(super::browse_rows_sql("users").is_none());
+    }
+
+    /// SQL on a preview's branch goes to that branch's own endpoint, signed in as its own role
+    /// (`app_role`, never `read_only`'s or the superuser's), within previews' bound; never to
+    /// another branch's endpoint, never to the project's root branch; Postgres's word on the SQL
+    /// is the asker's (`SqlRefused`).
+    #[tokio::test]
+    async fn a_branch_query_runs_as_the_branchs_own_role() {
+        use roll_previews::ports::Brancher;
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>> = Default::default();
+        let s2 = seen.clone();
+        let branch = |id: &str, parent: serde_json::Value, ep: &str| serde_json::json!({ "id": id, "parent_id": parent, "endpoint": { "id": ep }, "app_connection_uri": format!("postgres://{id}:pw@h/main") });
+        let branches = serde_json::json!([branch("br_main", serde_json::Value::Null, "ep_main"), branch("br_pv", "br_main".into(), "ep_pv"), branch("br_other", "br_main".into(), "ep_other")]);
+        let app = axum::Router::new()
+            .route("/v1/projects/{p}", axum::routing::get(move || std::future::ready(axum::Json(serde_json::json!({ "branches": branches.clone() })))))
+            .route(
+                "/v1/endpoints/{ep}/query",
+                axum::routing::post(move |axum::extract::Path(ep): axum::extract::Path<String>, axum::Json(body): axum::Json<serde_json::Value>| {
+                    let s = s2.clone();
+                    async move {
+                        let bad = body["sql"].as_str().unwrap_or_default().ends_with("SELEC 1");
+                        s.lock().unwrap().push((ep, body));
+                        if bad {
+                            return (axum::http::StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({ "error": "42601: syntax error at or near \"SELEC\"" })));
+                        }
+                        let results = serde_json::json!([{ "columns": [], "rows": [], "affected": 0 }, { "columns": ["who"], "rows": [["br_pv"]], "affected": 1 }]);
+                        (axum::http::StatusCode::OK, axum::Json(serde_json::json!({ "results": results, "took_ms": 4, "cut": true })))
+                    }
+                }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let pg = super::Postgres(super::super::Api::new(addr), super::Su::Route);
+
+        let out = pg.query("prj", "br_pv", "SELECT current_user").await.unwrap().unwrap();
+        assert_eq!((out.results.len(), out.results[0].rows.clone(), out.cut), (1, vec![vec![Some("br_pv".to_string())]], true), "the path's SET isn't the asker's");
+        let (ep, body) = seen.lock().unwrap()[0].clone();
+        assert_eq!(ep, "ep_pv", "the branch's own endpoint");
+        assert!(body["app_role"] == true && body.get("read_only").is_none(), "as the branch's own role: {body}");
+        assert_eq!(body["bound"], serde_json::json!({ "rows": 500, "bytes": 1 << 20, "ms": 15_000 }));
+        assert!(body["sql"].as_str().unwrap().ends_with("; SELECT current_user"), "{body}");
+        assert!(pg.query("prj", "br_main", "SELECT 1").await.is_err(), "the project's root branch isn't a preview's");
+        let refused = pg.query("prj", "br_pv", "SELEC 1").await.unwrap_err();
+        assert!(refused.downcast_ref::<roll_previews::ports::SqlRefused>().is_some_and(|r| r.0.contains("syntax error")), "{refused:#}");
+        assert_eq!(seen.lock().unwrap().iter().map(|(ep, _)| ep.as_str()).collect::<Vec<_>>(), ["ep_pv", "ep_pv"]);
     }
 
     /// A real roll search in process: its control and its `/v1/search` API's address.

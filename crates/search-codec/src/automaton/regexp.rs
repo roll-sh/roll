@@ -19,10 +19,21 @@
 //! effort at all (Lucene). So construction itself is budgeted: an NFA (or an intersection
 //! product) past [`MAX_STATES`] fails at once with [`TooComplex`], before allocating more.
 //! Elasticsearch has no equivalent limit; it accepts `a{100000}` and trips a memory circuit
-//! breaker on `a{1000000}`, and the budget sits between the two.
+//! breaker on `a{1000000}`, and the budget sits between the two. A caller with less to spend
+//! (a role's name patterns) passes its own [`Budget`] to [`compile_within`].
+//!
+//! Patterns come from tenants, so nothing here recurses once a character. Lucene's parser and
+//! its `toAutomaton` do (Elasticsearch 9.5.5 exits on the `StackOverflowError` of a role whose
+//! regular expression holds 10,000 alternatives or 5,000 nested groups); here:
+//! - runs of `|`, `&` and concatenation are lists ([`Node::Union`], [`Node::Intersection`],
+//!   [`Node::Concat`]), parsed and built in loops;
+//! - a tree is at most [`MAX_NESTING`] nodes high and a pattern holds at most that many open
+//!   groups: past either, the pattern is refused as a syntax error, so the parser, the builder
+//!   and everything derived for [`Node`] recurse that deep and no deeper;
+//! - [`Node`] is dropped in a loop.
 
 use super::cp::CpDfa;
-use super::dfa::{Dfa, TooComplex};
+use super::dfa::{Budget, Dfa, TooComplex};
 use super::nfa::{MAX_CP, Nfa, regexp_case_variants};
 
 /// Syntax flag: `&` intersection.
@@ -46,6 +57,11 @@ pub const NONE: u32 = 0;
 /// [`RegexpError::TooComplex`]. `a{100000}` (Elasticsearch accepts it) needs about 200k; at the
 /// budget, building and determinizing a deterministic chain takes ~1 s and ~100 MB.
 pub const MAX_STATES: usize = 400_000;
+
+/// How high a pattern's tree may be, and how many groups it may hold open at once. Lucene has no
+/// such number (its parser overflows the stack instead); 250 is the default of Rust's `regex`.
+/// What recursion is left runs this deep at most: about 300 KiB of stack in a debug build.
+pub const MAX_NESTING: usize = 250;
 
 /// Why a regexp could not be compiled.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,12 +89,15 @@ impl From<TooComplex> for RegexpError {
     }
 }
 
-/// Parsed regular expression.
+/// Parsed regular expression. At most [`MAX_NESTING`] nodes high when [`parse`] made it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Node {
-    Union(Box<Node>, Box<Node>),
-    Concat(Box<Node>, Box<Node>),
-    Intersection(Box<Node>, Box<Node>),
+    /// Two or more alternatives (`a|b|c`).
+    Union(Vec<Node>),
+    /// Two or more parts in a row (`abc`).
+    Concat(Vec<Node>),
+    /// Two or more operands of `&`.
+    Intersection(Vec<Node>),
     Optional(Box<Node>),
     /// `min` or more (`max: None`) or `min..=max` repetitions.
     Repeat(Box<Node>, u32, Option<u32>),
@@ -98,15 +117,41 @@ pub enum Node {
     Complement(Box<Node>),
 }
 
+/// Takes a node's children out of it, leaving it a leaf.
+fn take_children(n: &mut Node, out: &mut Vec<Node>) {
+    match n {
+        Node::Union(v) | Node::Concat(v) | Node::Intersection(v) => out.append(v),
+        Node::Optional(b) | Node::Repeat(b, ..) | Node::Complement(b) => out.push(std::mem::replace(&mut **b, Node::Empty)),
+        Node::Char(_) | Node::Class(_) | Node::AnyChar | Node::Empty | Node::AnyString | Node::Str(_) | Node::Interval { .. } | Node::Named(_) => {}
+    }
+}
+
+/// A tree is dropped in a loop, never by recursion: one built by hand (not by [`parse`]) may be
+/// as high as it is long.
+impl Drop for Node {
+    fn drop(&mut self) {
+        let mut rest = Vec::new();
+        take_children(self, &mut rest);
+        while let Some(mut n) = rest.pop() {
+            take_children(&mut n, &mut rest);
+        }
+    }
+}
+
 struct Parser<'a> {
     chars: Vec<char>,
     pos: usize,
     flags: u32,
     case_insensitive: bool,
+    /// Groups open where the parser stands: how deep it has recursed.
+    open: usize,
     _src: &'a str,
 }
 
 type PResult<T> = Result<T, RegexpError>;
+
+/// A node and its height (a leaf's is 1).
+type Tall = (Node, usize);
 
 fn err<T>(msg: impl Into<String>) -> PResult<T> {
     Err(RegexpError::Syntax(msg.into()))
@@ -145,31 +190,46 @@ impl Parser<'_> {
         self.flags & flag != 0
     }
 
-    fn union(&mut self) -> PResult<Node> {
-        let mut r = self.inter()?;
-        while self.matches('|') {
-            let e = self.inter()?;
-            r = Node::Union(Box::new(r), Box::new(e));
-        }
-        Ok(r)
+    fn too_deep<T>(&self) -> PResult<T> {
+        err(format!("regular expression nests more than {MAX_NESTING} levels at position {}", self.jpos()))
     }
 
-    fn inter(&mut self) -> PResult<Node> {
-        let mut r = self.concat()?;
-        while self.check(INTERSECTION) && self.matches('&') {
-            let e = self.concat()?;
-            r = Node::Intersection(Box::new(r), Box::new(e));
+    /// The height of a node over children `below` high.
+    fn over(&self, below: usize) -> PResult<usize> {
+        if below >= MAX_NESTING {
+            return self.too_deep();
         }
-        Ok(r)
+        Ok(below + 1)
     }
 
-    fn concat(&mut self) -> PResult<Node> {
-        let mut r = self.repeat()?;
-        while self.more() && !self.peek(")|") && (!self.check(INTERSECTION) || !self.peek("&")) {
-            let e = self.repeat()?;
-            r = Node::Concat(Box::new(r), Box::new(e));
+    /// One operand, or the list `more` operands make with it (`list` wraps them).
+    fn run(&mut self, operand: fn(&mut Self) -> PResult<Tall>, more: fn(&mut Self) -> bool, list: fn(Vec<Node>) -> Node) -> PResult<Tall> {
+        let (first, mut height) = operand(self)?;
+        if !more(self) {
+            return Ok((first, height));
         }
-        Ok(r)
+        let mut all = vec![first];
+        loop {
+            let (e, h) = operand(self)?;
+            all.push(e);
+            height = height.max(h);
+            if !more(self) {
+                break;
+            }
+        }
+        Ok((list(all), self.over(height)?))
+    }
+
+    fn union(&mut self) -> PResult<Tall> {
+        self.run(Self::inter, |p| p.matches('|'), Node::Union)
+    }
+
+    fn inter(&mut self) -> PResult<Tall> {
+        self.run(Self::concat, |p| p.check(INTERSECTION) && p.matches('&'), Node::Intersection)
+    }
+
+    fn concat(&mut self) -> PResult<Tall> {
+        self.run(Self::repeat, |p| p.more() && !p.peek(")|") && (!p.check(INTERSECTION) || !p.peek("&")), Node::Concat)
     }
 
     fn integer(&mut self) -> PResult<Option<u32>> {
@@ -189,16 +249,27 @@ impl Parser<'_> {
             .ok_or_else(|| RegexpError::Syntax(format!("For input string: \"{s}\"")))
     }
 
-    fn compl(&mut self) -> PResult<Node> {
-        if self.check(COMPLEMENT) && self.matches('~') {
-            return Ok(Node::Complement(Box::new(self.compl()?)));
+    fn compl(&mut self) -> PResult<Tall> {
+        let mut tildes = 0usize;
+        while self.check(COMPLEMENT) && self.matches('~') {
+            tildes += 1;
+            if tildes > MAX_NESTING {
+                return self.too_deep();
+            }
         }
-        self.char_class_exp()
+        let (mut e, mut height) = self.char_class_exp()?;
+        for _ in 0..tildes {
+            height = self.over(height)?;
+            e = Node::Complement(Box::new(e));
+        }
+        Ok((e, height))
     }
 
-    fn repeat(&mut self) -> PResult<Node> {
-        let mut e = self.compl()?;
+    fn repeat(&mut self) -> PResult<Tall> {
+        let (mut e, mut height) = self.compl()?;
         while self.peek("?*+{") {
+            // Every operator wraps what is to its left: `a??…` is as high as it is long.
+            height = self.over(height)?;
             if self.matches('?') {
                 e = Node::Optional(Box::new(e));
             } else if self.matches('*') {
@@ -225,10 +296,10 @@ impl Parser<'_> {
                 e = Node::Repeat(Box::new(e), n, m);
             }
         }
-        Ok(e)
+        Ok((e, height))
     }
 
-    fn char_class_exp(&mut self) -> PResult<Node> {
+    fn char_class_exp(&mut self) -> PResult<Tall> {
         if self.matches('[') {
             let negate = self.matches('^');
             let ranges = self.char_classes()?;
@@ -244,13 +315,10 @@ impl Parser<'_> {
                     }
                     _ => ranges,
                 };
-                return Ok(Node::Class(complement(&ranges)));
+                return Ok((Node::Class(complement(&ranges)), 1));
             }
-            Ok(if ranges.len() == 1 && ranges[0].0 == ranges[0].1 {
-                Node::Char(ranges[0].0)
-            } else {
-                Node::Class(ranges)
-            })
+            let node = if ranges.len() == 1 && ranges[0].0 == ranges[0].1 { Node::Char(ranges[0].0) } else { Node::Class(ranges) };
+            Ok((node, 1))
         } else {
             self.simple()
         }
@@ -343,15 +411,41 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn simple(&mut self) -> PResult<Node> {
+    /// A leaf, or a group: the one place the parser recurses.
+    fn simple(&mut self) -> PResult<Tall> {
+        Ok(match self.leaf()? {
+            Some(leaf) => (leaf, 1),
+            None => self.group()?,
+        })
+    }
+
+    /// What follows an open parenthesis, to its closing one.
+    fn group(&mut self) -> PResult<Tall> {
+        if self.matches(')') {
+            return Ok((Node::Str(String::new()), 1));
+        }
+        if self.open >= MAX_NESTING {
+            return self.too_deep();
+        }
+        self.open += 1;
+        let e = self.union()?;
+        self.open -= 1;
+        if !self.matches(')') {
+            return err(format!("expected ')' at position {}", self.jpos()));
+        }
+        Ok(e)
+    }
+
+    /// A leaf; `None` after an open parenthesis (a group follows).
+    fn leaf(&mut self) -> PResult<Option<Node>> {
         if self.matches('.') {
-            return Ok(Node::AnyChar);
+            return Ok(Some(Node::AnyChar));
         }
         if self.check(EMPTY) && self.matches('#') {
-            return Ok(Node::Empty);
+            return Ok(Some(Node::Empty));
         }
         if self.check(ANYSTRING) && self.matches('@') {
-            return Ok(Node::AnyString);
+            return Ok(Some(Node::AnyString));
         }
         if self.matches('"') {
             let start = self.pos;
@@ -361,17 +455,10 @@ impl Parser<'_> {
             if !self.matches('"') {
                 return err(format!("expected '\"' at position {}", self.jpos()));
             }
-            return Ok(Node::Str(self.chars[start..self.pos - 1].iter().collect()));
+            return Ok(Some(Node::Str(self.chars[start..self.pos - 1].iter().collect())));
         }
         if self.matches('(') {
-            if self.matches(')') {
-                return Ok(Node::Str(String::new()));
-            }
-            let e = self.union()?;
-            if !self.matches(')') {
-                return err(format!("expected ')' at position {}", self.jpos()));
-            }
-            return Ok(e);
+            return Ok(None);
         }
         if (self.check(AUTOMATON) || self.check(INTERVAL)) && self.matches('<') {
             let start = self.pos;
@@ -388,7 +475,7 @@ impl Parser<'_> {
                     if !self.check(AUTOMATON) {
                         return err(format!("interval syntax error at position {at}"));
                     }
-                    Ok(Node::Named(s))
+                    Ok(Some(Node::Named(s)))
                 }
                 Some(i) => {
                     if !self.check(INTERVAL) {
@@ -416,11 +503,7 @@ impl Parser<'_> {
                     if a > b {
                         std::mem::swap(&mut a, &mut b);
                     }
-                    Ok(Node::Interval {
-                        min: a,
-                        max: b,
-                        digits,
-                    })
+                    Ok(Some(Node::Interval { min: a, max: b, digits }))
                 }
             };
         }
@@ -429,10 +512,10 @@ impl Parser<'_> {
         {
             let mut r = Vec::new();
             self.predefined(&mut r)?;
-            return Ok(Node::Class(r));
+            return Ok(Some(Node::Class(r)));
         }
         let c = self.char_exp()?;
-        Ok(Node::Char(c as u32))
+        Ok(Some(Node::Char(c as u32)))
     }
 
     fn char_exp(&mut self) -> PResult<char> {
@@ -512,9 +595,10 @@ pub fn parse(pattern: &str, flags: u32, case_insensitive: bool) -> Result<Node, 
         pos: 0,
         flags,
         case_insensitive,
+        open: 0,
         _src: pattern,
     };
-    let e = p.union()?;
+    let (e, _) = p.union()?;
     if p.more() {
         return err(format!("end-of-string expected at position {}", p.jpos()));
     }
@@ -522,27 +606,50 @@ pub fn parse(pattern: &str, flags: u32, case_insensitive: bool) -> Result<Node, 
 }
 
 /// Parses and determinizes `pattern` under `work_limit` (Elasticsearch's
-/// `max_determinized_states`, default [`super::dfa::DEFAULT_WORK_LIMIT`]).
+/// `max_determinized_states`, default [`super::dfa::DEFAULT_WORK_LIMIT`]), with a query's
+/// construction budget ([`Budget::QUERY`]).
 pub fn compile(
     pattern: &str,
     flags: u32,
     case_insensitive: bool,
     work_limit: u32,
 ) -> Result<Dfa, RegexpError> {
-    let node = parse(pattern, flags, case_insensitive)?;
-    let mut nfa = Nfa::new();
-    let (s, e) = build(&node, &mut nfa, case_insensitive, work_limit)?;
-    check_size(&nfa, work_limit)?;
-    nfa.set_start(s);
-    nfa.set_accept(e, true);
-    Ok(Dfa::from_nfa(&nfa, work_limit)?)
+    compile_within(pattern, flags, case_insensitive, work_limit, &Budget::QUERY)
 }
 
-/// Fails once `nfa` has grown past [`MAX_STATES`]. Every [`build`] call checks first, so
-/// unrolling stops within one fragment of the budget.
-fn check_size(nfa: &Nfa, limit: u32) -> Result<(), RegexpError> {
-    if nfa.len() > MAX_STATES {
-        return Err(too_large(nfa.len(), nfa.transition_count(), limit));
+/// [`compile`] within `budget`: what the NFA, an intersection's product, the code point
+/// automata and the finished table may hold. Each is checked as it grows, so a pattern past the
+/// budget fails with [`RegexpError::TooComplex`] before more is allocated for it.
+pub fn compile_within(
+    pattern: &str,
+    flags: u32,
+    case_insensitive: bool,
+    work_limit: u32,
+    budget: &Budget,
+) -> Result<Dfa, RegexpError> {
+    let node = parse(pattern, flags, case_insensitive)?;
+    let cx = Cx { ci: case_insensitive, limit: work_limit, budget: *budget };
+    let mut nfa = Nfa::new();
+    let (s, e) = build(&node, &mut nfa, &cx)?;
+    check_size(&nfa, &cx)?;
+    nfa.set_start(s);
+    nfa.set_accept(e, true);
+    Ok(Dfa::from_nfa_within(&nfa, work_limit, budget)?)
+}
+
+/// What a build carries down the tree.
+#[derive(Clone, Copy)]
+struct Cx {
+    ci: bool,
+    limit: u32,
+    budget: Budget,
+}
+
+/// Fails once `nfa` has grown past the budget ([`MAX_STATES`] for a query). Every [`build`]
+/// call checks first, so unrolling stops within one fragment of the budget.
+fn check_size(nfa: &Nfa, cx: &Cx) -> Result<(), RegexpError> {
+    if nfa.len() > cx.budget.states || nfa.edges() > cx.budget.transitions {
+        return Err(too_large(nfa.len(), nfa.transition_count(), cx.limit));
     }
     Ok(())
 }
@@ -551,14 +658,22 @@ fn too_large(states: usize, transitions: usize, limit: u32) -> RegexpError {
     RegexpError::TooComplex(TooComplex { states, transitions, limit })
 }
 
-fn build(n: &Node, nfa: &mut Nfa, ci: bool, limit: u32) -> Result<(u32, u32), RegexpError> {
-    check_size(nfa, limit)?;
-    if let Node::Concat(a, b) = n {
+/// Builds `n` into `nfa`: its entry and exit states. Recurses once a level of the tree (at most
+/// [`MAX_NESTING`] for a parsed one), never once an element of a list.
+fn build(n: &Node, nfa: &mut Nfa, cx: &Cx) -> Result<(u32, u32), RegexpError> {
+    check_size(nfa, cx)?;
+    let ci = cx.ci;
+    if let Node::Concat(parts) = n
+        && let Some((first, rest)) = parts.split_first()
+    {
         // No wrapper states: chains of concatenations (unrolled repeats) stay lean.
-        let (a1, a2) = build(a, nfa, ci, limit)?;
-        let (b1, b2) = build(b, nfa, ci, limit)?;
-        nfa.add_epsilon(a2, b1);
-        return Ok((a1, b2));
+        let (start, mut end) = build(first, nfa, cx)?;
+        for part in rest {
+            let (p1, p2) = build(part, nfa, cx)?;
+            nfa.add_epsilon(end, p1);
+            end = p2;
+        }
+        return Ok((start, end));
     }
     let s = nfa.add_state();
     let e = nfa.add_state();
@@ -598,16 +713,17 @@ fn build(n: &Node, nfa: &mut Nfa, ci: bool, limit: u32) -> Result<(u32, u32), Re
             }
             nfa.add_epsilon(cur, e);
         }
-        Node::Concat(..) => unreachable!("handled above"),
-        Node::Union(a, b) => {
-            for x in [a, b] {
-                let (x1, x2) = build(x, nfa, ci, limit)?;
+        // An empty list (the parser makes none): the empty string.
+        Node::Concat(_) => nfa.add_epsilon(s, e),
+        Node::Union(alternatives) => {
+            for x in alternatives {
+                let (x1, x2) = build(x, nfa, cx)?;
                 nfa.add_epsilon(s, x1);
                 nfa.add_epsilon(x2, e);
             }
         }
         Node::Optional(a) => {
-            let (a1, a2) = build(a, nfa, ci, limit)?;
+            let (a1, a2) = build(a, nfa, cx)?;
             nfa.add_epsilon(s, a1);
             nfa.add_epsilon(a2, e);
             nfa.add_epsilon(s, e);
@@ -615,16 +731,17 @@ fn build(n: &Node, nfa: &mut Nfa, ci: bool, limit: u32) -> Result<(u32, u32), Re
         Node::Repeat(a, min, max) => {
             let mut cur = s;
             for _ in 0..*min {
-                let (a1, a2) = build(a, nfa, ci, limit)?;
+                let (a1, a2) = build(a, nfa, cx)?;
                 nfa.add_epsilon(cur, a1);
                 cur = a2;
             }
             match max {
                 None => {
-                    let (a1, a2) = build(a, nfa, ci, limit)?;
+                    let base = nfa.len();
+                    let (a1, a2) = build(a, nfa, cx)?;
                     // Lucene's `Operations.repeat` returns an empty-language operand unchanged:
                     // `#*` matches nothing, not the empty string.
-                    if *min == 0 && !reachable(nfa, a1, a2) {
+                    if *min == 0 && !reachable(nfa, base, a1, a2) {
                         return Ok((s, e));
                     }
                     let hub = nfa.add_state();
@@ -636,7 +753,7 @@ fn build(n: &Node, nfa: &mut Nfa, ci: bool, limit: u32) -> Result<(u32, u32), Re
                 Some(m) => {
                     nfa.add_epsilon(cur, e);
                     for _ in *min..*m {
-                        let (a1, a2) = build(a, nfa, ci, limit)?;
+                        let (a1, a2) = build(a, nfa, cx)?;
                         nfa.add_epsilon(cur, a1);
                         nfa.add_epsilon(a2, e);
                         cur = a2;
@@ -644,18 +761,26 @@ fn build(n: &Node, nfa: &mut Nfa, ci: bool, limit: u32) -> Result<(u32, u32), Re
                 }
             }
         }
-        Node::Intersection(a, b) => {
-            let (x, y) = (sub_dfa(a, ci, limit)?, sub_dfa(b, ci, limit)?);
-            let budget = MAX_STATES.saturating_sub(nfa.len());
-            let Some(p) = x.intersection(&y, budget) else {
-                let transitions = |d: &CpDfa| d.trans.iter().map(Vec::len).sum::<usize>();
-                return Err(too_large(
-                    x.accept.len() * y.accept.len(),
-                    transitions(&x) + transitions(&y),
-                    limit,
-                ));
-            };
-            if let Some(start) = p.embed(nfa, e) {
+        Node::Intersection(operands) => {
+            // The product of them all, one operand at a time.
+            let mut product: Option<CpDfa> = None;
+            for operand in operands {
+                let y = sub_dfa(operand, cx, cx.limit)?;
+                product = Some(match product {
+                    None => y,
+                    Some(x) => {
+                        let room = cx.budget.states.saturating_sub(nfa.len());
+                        match x.intersection(&y, room) {
+                            Some(p) => p,
+                            None => {
+                                let transitions = |d: &CpDfa| d.trans.iter().map(Vec::len).sum::<usize>();
+                                return Err(too_large(x.accept.len() * y.accept.len(), transitions(&x) + transitions(&y), cx.limit));
+                            }
+                        }
+                    }
+                });
+            }
+            if let Some(start) = product.and_then(|p| p.embed(nfa, e)) {
                 nfa.add_epsilon(s, start);
             }
         }
@@ -664,7 +789,7 @@ fn build(n: &Node, nfa: &mut Nfa, ci: bool, limit: u32) -> Result<(u32, u32), Re
         Node::Complement(a) => {
             // Lucene bounds `~` (DEPRECATED_COMPLEMENT) by the default limit, whatever the
             // query's max_determinized_states.
-            let d = sub_dfa(a, ci, super::dfa::DEFAULT_WORK_LIMIT)?.complement();
+            let d = sub_dfa(a, cx, super::dfa::DEFAULT_WORK_LIMIT)?.complement();
             if let Some(start) = d.embed(nfa, e) {
                 nfa.add_epsilon(s, start);
             }
@@ -675,14 +800,18 @@ fn build(n: &Node, nfa: &mut Nfa, ci: bool, limit: u32) -> Result<(u32, u32), Re
 
 /// Whether `to` can be reached from `from` (a fragment's language is empty when its end
 /// cannot be reached from its start).
-fn reachable(nfa: &Nfa, from: u32, to: u32) -> bool {
-    let mut seen = vec![false; nfa.states.len()];
+/// The fragment's states are those from `base` on (it was built last), so the search holds
+/// only as much as the fragment: an unrolled `(a*){50000}` asks this once a copy.
+fn reachable(nfa: &Nfa, base: usize, from: u32, to: u32) -> bool {
+    let mut seen = vec![false; nfa.states.len() - base];
     let mut stack = vec![from];
     while let Some(x) = stack.pop() {
         if x == to {
             return true;
         }
-        if std::mem::replace(&mut seen[x as usize], true) {
+        // A fragment's transitions stay inside it.
+        let Some(slot) = (x as usize).checked_sub(base).and_then(|i| seen.get_mut(i)) else { continue };
+        if std::mem::replace(slot, true) {
             continue;
         }
         let st = &nfa.states[x as usize];
@@ -693,13 +822,14 @@ fn reachable(nfa: &Nfa, from: u32, to: u32) -> bool {
     false
 }
 
-/// A sub-expression determinized per code point (operands of `&` and `~`).
-fn sub_dfa(n: &Node, ci: bool, limit: u32) -> Result<CpDfa, RegexpError> {
+/// A sub-expression determinized per code point (operands of `&` and `~`) under `limit`.
+fn sub_dfa(n: &Node, cx: &Cx, limit: u32) -> Result<CpDfa, RegexpError> {
     let mut nfa = Nfa::new();
-    let (s, e) = build(n, &mut nfa, ci, limit)?;
+    let (s, e) = build(n, &mut nfa, cx)?;
+    check_size(&nfa, cx)?;
     nfa.set_start(s);
     nfa.set_accept(e, true);
-    Ok(CpDfa::determinize(&nfa, limit)?)
+    Ok(CpDfa::determinize(&nfa, limit, cx.budget.dfa_states())?)
 }
 
 /// Decimal strings whose value is in `[min, max]`: exactly `digits` long (zero padded) when
@@ -974,6 +1104,107 @@ mod tests {
         assert!(matches!(e, RegexpError::TooComplex(_)), "{e:?}");
         // The work limit still applies to the deterministic part's neighbours below the budget.
         assert!(compile("a{40000}|ab", ALL, false, DEFAULT_WORK_LIMIT).is_ok());
+    }
+
+    /// Runs `f` on a thread with the stack rolld's workers have (tokio's 2 MiB): a pattern that
+    /// recursed once a character would overflow it and abort the process, which no test
+    /// harness catches, so this passing is the proof.
+    fn on_a_worker_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new().stack_size(2 << 20).spawn(f).unwrap().join().unwrap()
+    }
+
+    /// A pattern nested past [`MAX_NESTING`] is refused as a syntax error, whatever makes the
+    /// nesting (groups, `~`, stacked operators) and however long it is: the parser and the
+    /// builder never recurse deeper than the limit. Elasticsearch 9.5.5 exits on these.
+    #[test]
+    fn nesting_past_the_limit_is_refused_without_recursing() {
+        on_a_worker_stack(|| {
+            let n = 200_000;
+            for (what, p) in [
+                ("groups", format!("{}a{}", "(".repeat(n), ")".repeat(n))),
+                ("groups never closed", "(".repeat(n)),
+                ("complements", format!("{}a", "~".repeat(n))),
+                ("optional operators", format!("a{}", "?".repeat(n))),
+                ("counted operators", format!("a{}", "{1}".repeat(n))),
+                ("mixed operators", format!("a{}", "+?*{2}".repeat(n))),
+                ("groups and operators", format!("{}a{}", "(".repeat(MAX_NESTING), ")?".repeat(MAX_NESTING))),
+                ("an operator over a tree at the limit", format!("{}a{}?", "(~".repeat(MAX_NESTING - 1), ")".repeat(MAX_NESTING - 1))),
+            ] {
+                let e = syntax_err(&p, ALL);
+                assert!(e.starts_with(&format!("regular expression nests more than {MAX_NESTING} levels at position ")), "{what}: {e}");
+            }
+            // At the limit: parsed, built, matched, cloned, compared and dropped.
+            let groups = format!("{}a{}", "(".repeat(MAX_NESTING), ")".repeat(MAX_NESTING));
+            assert!(re(&groups).matches(b"a") && !re(&groups).matches(b"aa"));
+            let high = format!("a{}", "?".repeat(MAX_NESTING - 1));
+            assert!(re(&high).matches(b"a") && re(&high).matches(b""));
+            let tree = parse(&high, ALL, false).unwrap();
+            assert_eq!(tree.clone(), tree);
+            let complements = format!("{}a", "~".repeat(MAX_NESTING - 1));
+            assert_eq!(re(&complements).matches(b"a"), MAX_NESTING % 2 == 1);
+            let alternating = format!("{}a{}", "(~".repeat(MAX_NESTING - 1), ")".repeat(MAX_NESTING - 1));
+            assert!(parse(&alternating, ALL, false).is_ok());
+        });
+    }
+
+    /// A run of `|`, `&` or plain characters is a list: as long as the budget lets it be, at no
+    /// cost in stack. (Each was a tree as deep as it was long: 10,000 characters overflowed.)
+    #[test]
+    fn long_runs_are_parsed_built_and_dropped_in_loops() {
+        on_a_worker_stack(|| {
+            let literal = "a".repeat(150_000);
+            let d = re(&literal);
+            assert!(d.matches(literal.as_bytes()) && !d.matches(&literal.as_bytes()[1..]));
+            let alternatives = vec!["ab"; 20_000].join("|");
+            assert!(matches!(parse(&alternatives, ALL, false).unwrap(), Node::Union(ref v) if v.len() == 20_000));
+            let d = re(&alternatives);
+            assert!(d.matches(b"ab") && !d.matches(b"a"));
+            let operands = vec!["a.*"; 2_000].join("&");
+            assert!(matches!(parse(&operands, ALL, false).unwrap(), Node::Intersection(ref v) if v.len() == 2_000));
+            assert!(re(&operands).matches(b"abc"));
+            // Past the budget: refused, not overflowed.
+            for p in ["a".repeat(2_000_000), vec!["a"; 500_000].join("|")] {
+                assert!(matches!(compile(&p, ALL, false, DEFAULT_WORK_LIMIT), Err(RegexpError::TooComplex(_))), "{} characters", p.len());
+            }
+            // Half a million operands of `&` are one small product at a time: built, in a loop.
+            let d = re(&vec!["a"; 500_000].join("&"));
+            assert!(d.matches(b"a") && !d.matches(b"aa"));
+            // A tree made by hand, a million nodes high, drops in a loop too.
+            let mut tall = Node::Char('a' as u32);
+            for _ in 0..1_000_000 {
+                tall = Node::Optional(Box::new(tall));
+            }
+            drop(tall);
+        });
+    }
+
+    /// A caller's own budget is enforced while the automaton is built, not once it is: each of
+    /// these took seconds and hundreds of megabytes before it was measured and thrown away.
+    #[test]
+    fn a_callers_budget_stops_a_build_as_it_grows() {
+        let small = Budget { states: 100_000, transitions: 400_000, table_bytes: 1 << 20 };
+        // A class of forty ranges, 11,000 times: few states, 440,000 transitions.
+        let ranges: String = (0..40).map(|i| char::from_u32(0x4E00 + 2 * i).unwrap()).collect();
+        let wide = format!("[{ranges}]{{11000}}");
+        for p in [".{190000}", "a{60000}", "(a{600})*&(a{601})*", "~(a{50000})", wide.as_str(), ".*a.{15}", "(a*){60000}"] {
+            let (e, cpu) = search_test_support::cpu_time(|| compile_within(p, ALL, false, DEFAULT_WORK_LIMIT, &small).unwrap_err());
+            assert!(matches!(e, RegexpError::TooComplex(_)), "{p}: {e:?}");
+            assert!(cpu.as_secs() < 5, "{p} took {cpu:?} of CPU");
+        }
+        // The table is sized before it is allocated: 3,000 characters of three bytes each are
+        // 9,000 states of dozens of byte classes.
+        let cjk: String = (0..3_000).map(|i| char::from_u32(0x4E00 + i).unwrap()).collect();
+        assert!(matches!(compile_within(&cjk, ALL, false, DEFAULT_WORK_LIMIT, &small), Err(RegexpError::TooComplex(_))));
+        assert!(compile(&cjk, ALL, false, DEFAULT_WORK_LIMIT).is_ok());
+        // What fits is built as before.
+        for (p, yes, no) in [("a{1000}", "a".repeat(1000), "a".repeat(999)), ("(logs|metrics)-.*&~(.*-secret)", "logs-x".to_string(), "logs-secret".to_string())] {
+            let d = compile_within(p, ALL, false, DEFAULT_WORK_LIMIT, &small).unwrap();
+            assert!(d.matches(yes.as_bytes()) && !d.matches(no.as_bytes()), "{p}");
+        }
+        // The complement of a long chain is linear now (it was 22 s for 50,000 states).
+        let (d, cpu) = search_test_support::cpu_time(|| compile("~(a{50000})", ALL, false, DEFAULT_WORK_LIMIT).unwrap());
+        assert!(d.matches(b"a") && !d.matches("a".repeat(50_000).as_bytes()));
+        assert!(cpu.as_secs() < 10, "{cpu:?} of CPU");
     }
 
     #[test]

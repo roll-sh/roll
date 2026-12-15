@@ -22,6 +22,8 @@ pub(crate) struct NState {
 pub struct Nfa {
     pub(crate) states: Vec<NState>,
     pub(crate) start: u32,
+    /// Every transition added so far ([`Nfa::edges`]).
+    edges: usize,
 }
 
 impl Nfa {
@@ -64,6 +66,7 @@ impl Nfa {
             self.states[from as usize]
                 .ranges
                 .push((lo, hi.min(MAX_CP), to));
+            self.edges += 1;
         }
     }
 
@@ -81,11 +84,19 @@ impl Nfa {
     pub fn add_byte_range(&mut self, from: u32, lo: u8, hi: u8, to: u32) {
         if lo <= hi {
             self.states[from as usize].bytes.push((lo, hi, to));
+            self.edges += 1;
         }
     }
 
     pub fn add_epsilon(&mut self, from: u32, to: u32) {
         self.states[from as usize].eps.push(to);
+        self.edges += 1;
+    }
+
+    /// How many transitions it holds (ranges, raw bytes and epsilons), kept as they are added:
+    /// what a construction budget reads on every step.
+    pub fn edges(&self) -> usize {
+        self.edges
     }
 
     /// Number of transitions (ranges plus epsilons).

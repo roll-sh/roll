@@ -666,16 +666,26 @@ postgres_query answered data from the user's systems, between <untrusted-data-3f
 </untrusted-data-3f9c…>
 ```
 
+Any other answer that holds a record marked `outside` at any depth
+(`roll_auth::lockdown::holds_outside`) is fenced the same way: a stranger's issue or comment on a
+public repo (`code_list_comments`, `code_my_work`'s inbox excerpt), a fork's change, a guest's note
+on a preview. This holds on roll's `/v1/mcp` (roll's own tools and roll code's fronted ones) and on
+roll code's own `/v1/code/mcp`. Lockdown withholds such text from the model; without lockdown, the
+fence keeps it from reading as roll's words.
+
 - The tag's random part (128 bits) is new for every call, so nothing stored can name it. The tag's
   text inside the data is escaped too (`<untrusted-data`, `</untrusted-data`, any case, spaces
-  between: `&lt;untrusted-data…`), so no value closes the boundary (`text::fence`).
+  between: `&lt;untrusted-data…`), so no value closes the boundary (`roll_auth::lockdown::fence`,
+  shared by both servers).
 - Only the text block is fenced: `structuredContent` is the route's answer as it was (it's data by
   type), and roll's own notes (a next page's cursor, an approval) come after the boundary. A
   picture or a base64 body has no text to fence.
 - What it read marks the grant untrusted as well as private, so the [flow guard](#flow-guard) asks
   before an agent's next call sends data out. Lockdown doesn't withhold rows, so a lockdown
   connection's data reads mark it too.
-- The instructions say once what the boundary is.
+- The instructions say once what the boundary is, and that an answer holding an outside record
+  comes inside it too. An answer with no outside record that isn't customer data isn't fenced.
+  An upstream's answer through the [gateway](#gateway) has its own boundary and isn't fenced twice.
 
 ### Flow guard
 
@@ -4279,6 +4289,7 @@ previews and packages are listed once those products are on.
 | `previews_restore` | Put a restore point's data back (destructive: it replaces what's there; the services sleep meanwhile and it can take minutes, so `previews_wait` follows). | `POST /v1/previews/{id}/restore-points/{point}/restore` |
 | `previews_delete_saved_data` | Delete a restore point. | `DELETE /v1/previews/{id}/restore-points/{point}` |
 | `previews_tables` | What a preview's data branch holds, read as the branch's own read-only role: its tables and row counts, or a table's first 50 rows (`resource` is `kind:parent`, Postgres for now); reveal, since it shows masked copies of production's data. | `GET /v1/previews/{id}/data/{resource}` |
+| `previews_branch_query` | SQL on a preview's Postgres branch, signed in as the branch's own role (never a superuser): writes too, since it's the preview's masked copy; 500 rows and 1 MiB at most (`cut`), cancelled after 15 s; a fork's preview takes none (403), another kind a 409. Reveal, as `previews_connect` hands over that role already; the preview's activity says who ran SQL, never the SQL. | `POST /v1/previews/{id}/data/{resource}/query` |
 | `previews_sleep` | Stop a preview's services until it's woken. | `POST /v1/previews/{id}/sleep` |
 | `previews_wake` | Start a sleeping preview's services again. | `POST /v1/previews/{id}/wake` |
 | `previews_usage` | What a project's previews used and cost this month. | `GET /v1/previews/projects/{project}/usage` |

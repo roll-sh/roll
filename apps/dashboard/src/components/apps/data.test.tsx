@@ -3,8 +3,11 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { askFor, DataTab } from "./data";
 
-const api = vi.hoisted(() => ({ templateTables: vi.fn(), templateQuery: vi.fn(), savedQueries: vi.fn(), templateColumns: vi.fn() }));
+const api = vi.hoisted(() => ({ templateTables: vi.fn(), templateQuery: vi.fn(), savedQueries: vi.fn(), templateColumns: vi.fn(), queryHistory: vi.fn(() => Promise.resolve([])) }));
 vi.mock("@/lib/apps-api", async (orig) => ({ ...(await orig<typeof import("@/lib/apps-api")>()), appsApi: api }));
+const pg = vi.hoisted(() => ({ project: vi.fn(), query: vi.fn() }));
+vi.mock("@/lib/roll-api", async (orig) => ({ ...(await orig<typeof import("@/lib/roll-api")>()), api: pg }));
+vi.mock("../link", () => ({ Link: ({ href, children, className }: { href: string; children: React.ReactNode; className?: string }) => <a href={href} className={className}>{children}</a> }));
 
 describe("DataTab", () => {
   it("opens a table on its first rows, keeping NULL apart and saying what was cut", async () => {
@@ -36,6 +39,20 @@ describe("DataTab", () => {
     await userEvent.keyboard("{Tab}");
     expect(box).toHaveValue("SELECT * FROM users WHERE email");
     expect(api.templateColumns).toHaveBeenCalledTimes(1);
+  });
+
+  it("points a linked roll Postgres at its console on the environment's branch, and reads it through roll postgres' read-only query", async () => {
+    const branch = (id: string, parent: string | null, ep: string) => ({ id, project_id: "prj_1", name: id === "br_main" ? "main" : "env-staging", parent_id: parent, created_at: 0, endpoint: { id: ep, state: "running" }, connection_uri: null, app_connection_uri: null, storage_bytes: null });
+    pg.project.mockResolvedValue({ id: "prj_1", name: "orders", pg_version: 18, region: "local", created_at: 0, tenant_superuser: true, branches: [branch("br_main", null, "ep_main"), branch("br_env", "br_main", "ep_env")] });
+    pg.query.mockResolvedValue({ results: [{ columns: ["n"], rows: [["3"]], affected: 0 }], took_ms: 2 });
+    render(<DataTab service="svc_1" env="staging" postgres={[{ ref: "prj_1", branch: "br_env" }]} />);
+    expect(await screen.findByRole("link", { name: "Open in Postgres" })).toHaveAttribute("href", "/dashboard/databases?project=prj_1&branch=br_env");
+    await userEvent.click(screen.getByRole("button", { name: "Query (read-only)" }));
+    await userEvent.type(screen.getByLabelText("Query orders"), "SELECT count(*) AS n FROM users");
+    await userEvent.click(screen.getByRole("button", { name: "Run" }));
+    await waitFor(() => expect(pg.query).toHaveBeenCalledWith("ep_env", "SELECT count(*) AS n FROM users", { read_only: true }));
+    expect((await screen.findAllByRole("cell")).map((c) => c.textContent)).toEqual(["3"]);
+    expect(api.templateTables).not.toHaveBeenCalledWith("svc_1", "staging");
   });
 
   it("runs a saved query by its id only while the box still holds its text", () => {
