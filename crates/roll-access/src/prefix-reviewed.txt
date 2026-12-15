@@ -361,4 +361,5 @@ DELETE /v1/code/changes/{id}/subscription
 PUT /v1/code/work/{id}/subscription
 DELETE /v1/code/work/{id}/subscription
 GET /v1/code/changes/{id}/reactions
+GET /v1/code/changes/{id}/revisions
 GET /v1/code/work/{id}/reactions
