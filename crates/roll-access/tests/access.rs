@@ -6531,7 +6531,8 @@ async fn a_read_region_sends_a_decoys_use_home_where_its_told() {
 
 /// A read region's gate rows (docs/secrets/multi-region.md, 4.4): spooled there, merged at the home
 /// onto the one chain in order; a batch missing between two is reported (a `spool_gap` row, and
-/// `audit_spool_breaks`) and the chain still verifies.
+/// `audit_spool_breaks`) and the chain still verifies. A region whose spool merged lately isn't
+/// retired here when roll secrets retires it.
 #[test]
 fn a_read_regions_spooled_rows_merge_onto_the_chain_and_a_missing_batch_is_reported() {
     let dir = tempfile::tempdir().unwrap();
@@ -6553,4 +6554,7 @@ fn a_read_regions_spooled_rows_merge_onto_the_chain_and_a_missing_batch_is_repor
     assert_eq!(store.spool_breaks().unwrap().len(), 1);
     let v = store.verify_audit_chain().unwrap();
     assert!(v.ok && v.rows == 3, "two merged rows and the gap's: {v:?}");
+    let left = store.retire_spool_region("us-west-2", "operator").unwrap();
+    assert!(left["retired"] == false && left["why"].as_str().unwrap().contains("merged"), "{left}");
+    assert_eq!(store.verify_audit_chain().unwrap().rows, 3, "no spool_retired row");
 }

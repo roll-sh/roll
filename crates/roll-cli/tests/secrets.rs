@@ -1459,7 +1459,9 @@ async fn the_local_agent_writes_its_folder_to_a_file_and_removes_it_when_roll_re
     // Two templates rendered from one read (`--render`, no `--write`): one a range over every key,
     // sorted and escaped for the shell, the other naming a key. `--on-render` runs once after a
     // change replaces both files (told both, never a value), not for the first write, and not
-    // again for a change that leaves both files as they were.
+    // again for a change that leaves both files as they were. It gets neither roll's credential
+    // nor what a workload identity's login reads (a CI's token request, AWS keys), and on Linux it
+    // can't read the agent's environment (the agent is non-dumpable; root could anyway).
     #[cfg(unix)]
     let _ = std::fs::remove_file(s._dir.path().join("run").join("agent-token"));
     let (env_tmpl, json_tmpl) = (s._dir.path().join("env.tmpl"), s._dir.path().join("json.tmpl"));
@@ -1468,11 +1470,14 @@ async fn the_local_agent_writes_its_folder_to_a_file_and_removes_it_when_roll_re
     let (env_out, json_out) = (s._dir.path().join("run").join("app.env"), s._dir.path().join("run").join("app.json"));
     let marks = s._dir.path().join("rendered.log");
     let pairs = [format!("{}={}", env_tmpl.display(), env_out.display()), format!("{}={}", json_tmpl.display(), json_out.display())];
-    let on_render = format!("sh -c 'echo \"$ROLL_RENDERED\" >> {}'", marks.display());
+    let on_render = format!(
+        "sh -c 'echo \"$ROLL_RENDERED$ROLL_TOKEN$ACTIONS_ID_TOKEN_REQUEST_TOKEN$AWS_SECRET_ACCESS_KEY\" >> {0}; [ \"$(id -u)\" = 0 ] || ! cat /proc/$PPID/environ >/dev/null 2>&1 || echo the agent is dumpable >> {0}'",
+        marks.display()
+    );
     let mut flags = vec!["--render", pairs[0].as_str(), "--render", pairs[1].as_str()];
     #[cfg(unix)]
     flags.extend(["--on-render", on_render.as_str()]);
-    let r = local_agent(&s, &[("ROLL_TOKEN", &token)], &flags).await;
+    let r = local_agent(&s, &[("ROLL_TOKEN", &token), ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "fake-request-token"), ("AWS_SECRET_ACCESS_KEY", "fake-aws-secret")], &flags).await;
     let rendered = std::fs::read_to_string(&env_out).unwrap();
     let keys: Vec<&str> = rendered.lines().filter_map(|l| l.strip_prefix("export ")?.split('=').next()).collect();
     assert_eq!(keys, ["GREETING", "NOTE", "QUOTE"], "{rendered}");
