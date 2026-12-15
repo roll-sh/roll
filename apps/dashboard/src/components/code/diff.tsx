@@ -1,4 +1,4 @@
-import { Check, ChevronDown, ChevronRight, ChevronsUpDown, ChevronUp, Copy, FileText, FoldVertical, MessageSquare, Search, UnfoldVertical } from "lucide-react";
+import { Check, ChevronDown, Link2, ChevronRight, ChevronsUpDown, ChevronUp, Copy, FileText, FoldVertical, MessageSquare, Search, UnfoldVertical } from "lucide-react";
 import { Fragment, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { markViewed, readViewed, viewedState, writeViewed, type Viewed, type ViewedMap } from "@/lib/diff-viewed";
 import { codeApi, type FileDiff, type Thread, type ThreadSide } from "@/lib/code-api";
@@ -689,6 +689,16 @@ function FileActions({ file, at, whole }: { file: FileDiff; at?: DiffAt; whole?:
       <button type="button" onClick={() => copy("path", file.path)} aria-label={`Copy the path ${file.path}`} title="Copy the path" className={btn}>
         {copied === "path" ? <Check className="size-3.5 text-ok" strokeWidth={1.5} /> : <Copy className="size-3.5" strokeWidth={1.5} />}
       </button>
+      {/* A link to this file in this diff (`#diff-<path>`: the page opens at it). */}
+      <button
+        type="button"
+        onClick={() => copy("link", `${window.location.origin}${window.location.pathname}${window.location.search}#diff-${encodeURIComponent(file.path)}`)}
+        aria-label={`Copy a link to ${file.path} in this diff`}
+        title="Copy a link to this file"
+        className={btn}
+      >
+        {copied === "link" ? <Check className="size-3.5 text-ok" strokeWidth={1.5} /> : <Link2 className="size-3.5" strokeWidth={1.5} />}
+      </button>
     </span>
   );
 }
@@ -823,6 +833,24 @@ export function DiffViewer({ files, review, viewedScope, at }: { files: FileDiff
   };
 
   const order = useMemo(() => (review ? threadOrder(files, review.threads) : []), [files, review]);
+  // A link to a file in the diff (`#diff-<path>`, a file header's copied link): the page opens at
+  // it once the files are drawn (the diff comes after the page, so the browser's own jump missed).
+  useEffect(() => {
+    const go = () => {
+      const h = window.location.hash;
+      if (!h.startsWith("#diff-")) return;
+      let path = "";
+      try {
+        path = decodeURIComponent(h.slice(6));
+      } catch {
+        return;
+      }
+      requestAnimationFrame(() => document.getElementById(`diff-${path}`)?.scrollIntoView({ block: "start" }));
+    };
+    go();
+    window.addEventListener("hashchange", go);
+    return () => window.removeEventListener("hashchange", go);
+  }, [files]);
   // A link to a comment on a line (a notification's `#<comment id>`, or `#thread-<id>`): its
   // thread, focused (its file opens, the card scrolls to it), once the threads are in.
   useEffect(() => {

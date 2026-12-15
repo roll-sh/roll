@@ -2483,6 +2483,14 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   where landing may conflict (roll merges each file three ways: lines apart still merge), or that
   none are its files. It reads the default branch's side since they parted
   (`compare/{head}...{default}`), so a conflict isn't found only by landing.
+
+## The rail stays; links to a file (#RAIL)
+
+- A pull request's rail (what decides whether it lands: blockers, checks, the review) stays in view
+  all the way down a long diff, under the page's header, scrolling on its own when taller than the
+  window; the public page's too.
+- A file's header copies a link to it in the diff (`#diff-<path>`), and the page opens at the file
+  a link names once the diff is drawn (it comes after the page, so the browser's own jump missed).
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2507,10 +2515,10 @@ Ranked by what a person notices first. The top item is in progress.
 3. **A pull request's page, against GitHub's** (#2793's review): a revisions list (any two
    revisions compared); a timeline of pushes,
    reviews, labels, draft and queue events; an update/rebase from the page (the files both
-   changed are said since #2797); auto-land when checks pass; a sticky rail and file headers on long
-   diffs, a persistent file tree; huge files' "Load diff"; a pending review's drafts kept on a
+   changed are said since #2797); auto-land when checks pass; sticky file headers on long diffs, a
+   persistent file tree; huge files' "Load diff"; a pending review's drafts kept on a
    new revision at stale lines; editing and deleting diff comments, reactions, mentions; links to
-   a file and a line; Viewed marks across devices; file-level comments; reopening; the linked
+   a line; Viewed marks across devices; file-level comments; reopening; the linked
    issue by number (the change has only its `wi_` id).
 4. **The twenty-seventh review's rest** (#2774-#2781): a submodule's link is GitHub's `/tree/<sha>`
    on every host (Bitbucket's and Gitea's differ); a blame range's `before` is withheld on a
