@@ -569,8 +569,11 @@ export function FileDiffView({
   const outdated = placement?.outdated ?? [];
 
   return (
-    <div id={`diff-${file.path}`} className="min-w-0 scroll-mt-32 overflow-hidden rounded-lg border border-line">
-      <div className="flex items-center border-b border-line bg-panel-2">
+    // `overflow-clip`, not hidden: the corners stay rounded and the header can stick (hidden would
+    // make the file its own scroller).
+    <div id={`diff-${file.path}`} className="min-w-0 scroll-mt-32 overflow-clip rounded-lg border border-line">
+      {/* The file's name stays in view while its lines scroll (GitHub's), under the page's header. */}
+      <div className="sticky top-[var(--public-top,2.75rem)] z-10 flex items-center rounded-t-lg border-b border-line bg-panel-2">
         <button
           type="button"
           onClick={() => setOpen((o) => !o)}
