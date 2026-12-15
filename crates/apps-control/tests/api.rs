@@ -10957,8 +10957,8 @@ async fn secret_values_are_revealed_only_as_roll_secrets_allows() {
     assert_eq!(call(&w.api, "GET", &format!("{base}/pending"), None).await.1["secrets"], false);
     assert!(w.apps.watch_secrets().await.is_empty(), "nothing moved since: the minute's pass adds nothing");
     assert_eq!(call(&w.api, "POST", &format!("{base}/shell/sessions"), None).await.0, StatusCode::FORBIDDEN);
-    let (_, job) = call(&w.api, "POST", &format!("{base}/jobs"), Some(json!({"command": "exit 0"}))).await;
-    assert_eq!(call(&w.api, "GET", &format!("{base}/jobs/{}/logs", job["id"].as_str().unwrap()), None).await.0, StatusCode::FORBIDDEN);
+    // A job runs a command of their choosing with them: refused before it starts, as a shell is.
+    assert_eq!(call(&w.api, "POST", &format!("{base}/jobs"), Some(json!({"command": "env"}))).await.0, StatusCode::FORBIDDEN);
 }
 
 
