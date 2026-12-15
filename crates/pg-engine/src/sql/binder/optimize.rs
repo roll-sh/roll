@@ -1334,13 +1334,14 @@ fn push_into_level(cat: &Catalog, plan: Plan, parts: Vec<Expr>) -> Plan {
                 keys,
             }
         }
-        Plan::Distinct { input, on, order, hashed } => {
+        Plan::Distinct { input, on, order, hashed, nondet } => {
             let i = Arc::try_unwrap(input).unwrap_or_else(|a| (*a).clone());
             Plan::Distinct {
                 input: Arc::new(push_into_level(cat, i, parts)),
                 on,
                 order,
                 hashed,
+                nondet,
             }
         }
         Plan::Agg { input, groups, sets: None, aggs } if !groups.is_empty() => {

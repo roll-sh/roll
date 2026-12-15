@@ -212,30 +212,31 @@ fn read(arms: &[Arc<Plan>], norms: &[Option<KeyNorm>], whole: bool, ctx: &ExecCt
     Ok(if numbered { Read::Groups(firsts) } else { Read::Arms(rows) })
 }
 
-/// Whether two equal values are the same value in all that can be seen of them: a numeric's
-/// scale (`1.0`, `1.00`), a float's sign of zero, a string's bytes (a bpchar's trailing spaces,
+/// Whether two values the set operation finds equal (two rows of one group) are the same value
+/// in all that can be seen of them: a numeric's scale (`1.0`, `1.00`; equal numerics of one
+/// scale are one number), a float's sign of zero, a string's bytes (a bpchar's trailing spaces,
 /// a nondeterministic collation's equal strings). Of the kinds not listed, no: their equality
 /// may hide more (an interval's `1 day` and `24:00:00`, an array's elements).
 fn identical(a: &Value, b: &Value) -> bool {
     use Value::*;
     match (a, b) {
-        (Null, Null) => true,
-        (Numeric(x), Numeric(y)) => x.scale() == y.scale() && x == y,
+        (Numeric(x), Numeric(y)) => x.scale() == y.scale(),
         (Float4(x), Float4(y)) => x.to_bits() == y.to_bits(),
         (Float8(x), Float8(y)) => x.to_bits() == y.to_bits(),
         (Text(x), Text(y)) => x.as_bytes() == y.as_bytes(),
-        (Bytea(x), Bytea(y)) => x == y,
-        (Bool(_), Bool(_))
+        (Null, Null)
+        | (Bool(_), Bool(_))
         | (Int2(_), Int2(_))
         | (Int4(_), Int4(_))
         | (Int8(_), Int8(_))
         | (Oid(_), Oid(_))
         | (Char(_), Char(_))
+        | (Bytea(_), Bytea(_))
         | (Date(_), Date(_))
         | (Time(_), Time(_))
         | (Timestamp(_), Timestamp(_))
         | (Timestamptz(_), Timestamptz(_))
-        | (Uuid(_), Uuid(_)) => a == b,
+        | (Uuid(_), Uuid(_)) => true,
         _ => false,
     }
 }

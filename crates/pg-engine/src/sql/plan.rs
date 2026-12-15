@@ -1669,6 +1669,9 @@ pub enum Plan {
         /// unique path's AGG_HASHED plan: create_unique_plan keeps the subpath's target
         /// list, its Agg grouping on the semi join's operands only).
         hashed: bool,
+        /// Without `on`: per output column, the nondeterministic collation it compares under
+        /// (empty when none does), as `SetOp`'s: rows it finds equal are duplicates.
+        nondet: Vec<Option<String>>,
     },
     SetOp {
         kind: SetOpKind,

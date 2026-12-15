@@ -829,19 +829,24 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             last: None,
             drain: input.writes(),
         }),
-        Plan::Distinct { input, on, hashed, .. } => match UniqueNode::of(plan, input, on.is_none(), ctx)? {
-            Some(u) => u,
-            None => Box::new(DistinctNode {
-                input: open(input, ctx)?,
-                on: on.clone(),
-                seen: HashMap::default(),
-                prev: None,
-                hashed: (on.is_none() || *hashed).then(|| plan.clone()),
-                out: None,
-                rows: None,
-                presort: None,
-            }),
-        },
+        // (Rows a nondeterministic collation finds equal: never a Unique comparing bytes.)
+        Plan::Distinct { input, on, hashed, nondet, .. } => {
+            let unique = if nondet.is_empty() { UniqueNode::of(plan, input, on.is_none(), ctx)? } else { None };
+            match unique {
+                Some(u) => u,
+                None => Box::new(DistinctNode {
+                    input: open(input, ctx)?,
+                    on: on.clone(),
+                    seen: HashMap::default(),
+                    prev: None,
+                    hashed: (on.is_none() || *hashed).then(|| plan.clone()),
+                    out: None,
+                    rows: None,
+                    presort: None,
+                    nondet: nondet.clone(),
+                }),
+            }
+        }
         Plan::SetOp {
             kind,
             all,
@@ -5422,15 +5427,17 @@ impl Node for ConstFalseFullNode {
 /// input so first. (The Sort above then finds its rows already in order.)
 fn distinct_presort(plan: &Arc<Plan>, ctx: &ExecCtx) -> Option<BoxNode> {
     let Plan::Sort { input, keys } = &**plan else { return None };
-    let Plan::Distinct { input: below, on: None, .. } = &**input else { return None };
+    let Plan::Distinct { input: below, on: None, nondet, .. } = &**input else { return None };
     let types = row_types(below);
-    if types.iter().all(equal_is_identical) || !crate::sql::explain::sort_is_unique(plan, ctx) {
+    // (Values a nondeterministic collation finds equal differ as much as `1.0` and `1.00`.)
+    if (nondet.is_empty() && types.iter().all(equal_is_identical)) || !crate::sql::explain::sort_is_unique(plan, ctx) {
         return None;
     }
     let mut all = keys.clone();
     for (i, t) in types.iter().enumerate() {
         if !keys.iter().any(|k| matches!(k.expr, Expr::Col(c, _) if c == i)) {
-            all.push(SortKey { expr: Expr::Col(i, t.clone()), desc: false, nulls_first: false, using: None });
+            let using = nondet.get(i).and_then(Option::as_deref).and_then(|n| lt_under(t, n, ctx));
+            all.push(SortKey { expr: Expr::Col(i, t.clone()), desc: false, nulls_first: false, using });
         }
     }
     let mut d = match &**input {
@@ -5443,11 +5450,19 @@ fn distinct_presort(plan: &Arc<Plan>, ctx: &ExecCtx) -> Option<BoxNode> {
             out: None,
             rows: None,
             presort: None,
+            nondet: nondet.clone(),
         },
         _ => return None,
     };
     d.presort = Some(all);
     Some(Box::new(d))
+}
+
+/// "<" of type `ty` under collation `name` (a nondeterministic DISTINCT's column's order).
+fn lt_under(ty: &crate::types::DataType, name: &str, ctx: &ExecCtx) -> Option<Arc<crate::sql::func::FuncDef>> {
+    let c = crate::types::collation::by_name(&ctx.catalog(), name)?;
+    let lt = crate::sql::func::resolve_binop("<", ty, ty).ok()?.def;
+    Some(Arc::new(crate::sql::func::FuncDef { coll: Some(c), ..(*lt).clone() }))
 }
 
 /// Whether two values of a type that compare equal are always the same value (so which of
@@ -5475,6 +5490,8 @@ struct DistinctNode {
     /// Under a Sort EXPLAIN shows it as a Unique over (`distinct_presort`): all rows sorted
     /// on these keys first, the first of each group kept in that order.
     presort: Option<Vec<SortKey>>,
+    /// `Plan::Distinct::nondet`: per column, the nondeterministic collation it compares under.
+    nondet: Vec<Option<String>>,
 }
 
 /// A plan's column types as far as its nodes say (`col_types`, through a UNION ALL's first
@@ -5871,10 +5888,25 @@ impl Node for DistinctNode {
                 Plan::Distinct { input, .. } => input.clone(),
                 _ => plan.clone(),
             };
-            // (Whole rows compare as their columns do: bpchar without trailing spaces.)
+            // (Whole rows compare as their columns do: bpchar without trailing spaces, a
+            // column under a nondeterministic collation by what it finds equal.)
+            let colls: Vec<Option<Arc<crate::types::collation::Collation>>> = match self.nondet.is_empty() {
+                true => Vec::new(),
+                false => {
+                    let cat = ctx.catalog();
+                    self.nondet.iter().map(|n| n.as_deref().and_then(|n| crate::types::collation::by_name(&cat, n))).collect()
+                }
+            };
             let norms: Vec<Option<super::agg::KeyNorm>> = row_types(&input)
                 .iter()
-                .map(|t| matches!(t, crate::types::DataType::Bpchar(_)).then_some(super::agg::KeyNorm::Bpchar(None)))
+                .enumerate()
+                .map(|(i, t)| {
+                    let c = colls.get(i).cloned().flatten();
+                    match t {
+                        crate::types::DataType::Bpchar(_) => Some(super::agg::KeyNorm::Bpchar(c)),
+                        _ => c.map(super::agg::KeyNorm::Coll),
+                    }
+                })
                 .collect();
             let whole = |r: &Row| super::agg::group_key(r, &norms);
             // (Grouped on keys, the rest passed through: each group's first row whole.)
@@ -5896,7 +5928,7 @@ impl Node for DistinctNode {
             // that compare equal but differ (`'1 mon'` / `'30 days'`, `1.0` / `1.00`), the
             // one kept is the first of its run in that order, so all rows are sorted first.)
             } else if let Some(cols) = crate::sql::explain::distinct_order(&plan, ctx) {
-                let ties = row_types(&input).iter().any(|t| !equal_is_identical(t));
+                let ties = !self.nondet.is_empty() || row_types(&input).iter().any(|t| !equal_is_identical(t));
                 let mut seen: HashMap<Row, ()> = HashMap::default();
                 let mut out: Vec<Row> = Vec::new();
                 if ties {

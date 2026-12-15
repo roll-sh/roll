@@ -7564,6 +7564,7 @@ impl Search<'_, '_, '_> {
                         on: Some(keyx.iter().map(|e| e.clone().remap_cols(&at)).collect()),
                         order: 0,
                         hashed: true,
+                        nondet: Vec::new(),
                     };
                     return (plan, cols.clone());
                 }
@@ -7599,6 +7600,7 @@ impl Search<'_, '_, '_> {
                     on: Some(on),
                     order: 0,
                     hashed: false,
+                    nondet: Vec::new(),
                 };
                 let plan = Plan::Project {
                     input: Arc::new(uniq),
@@ -7629,6 +7631,7 @@ impl Search<'_, '_, '_> {
                         on: None,
                         order: 0,
                         hashed: false,
+                        nondet: Vec::new(),
                     }
                 } else if *hashed {
                     // (Grouped on the keys, the other columns passed through.)
@@ -7637,6 +7640,7 @@ impl Search<'_, '_, '_> {
                         on: Some((0..*nkeys).map(|i| Expr::Col(i, self.col_type(cols[i]))).collect()),
                         order: 0,
                         hashed: true,
+                        nondet: Vec::new(),
                     }
                 } else {
                     let keys: Vec<SortKey> = cols[..*nkeys]
@@ -7658,6 +7662,7 @@ impl Search<'_, '_, '_> {
                         on: Some(on),
                         order: 0,
                         hashed: false,
+                        nondet: Vec::new(),
                     }
                 };
                 (plan, cols.clone())

@@ -429,7 +429,7 @@ fn barrier_corr(p: &Plan) -> Option<(Vec<Expr>, Plan)> {
     match p {
         Plan::Distinct { input, on: None, order, .. } => {
             let (c, i) = barrier_corr(input)?;
-            Some((c, Plan::Distinct { input: Arc::new(i), on: None, order: *order, hashed: false }))
+            Some((c, Plan::Distinct { input: Arc::new(i), on: None, order: *order, hashed: false, nondet: Vec::new() }))
         }
         Plan::Sort { input, keys } if keys.iter().all(|k| !reads_outer(&k.expr)) => {
             let (c, i) = barrier_corr(input)?;

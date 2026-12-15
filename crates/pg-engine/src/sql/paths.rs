@@ -5778,9 +5778,17 @@ impl Planner<'_, '_> {
                 .first()
                 .map(|(_, cols)| cols.iter().filter_map(|&c| groups.get(c).cloned()).collect::<Vec<_>>())
                 .filter(|k| !k.is_empty()),
-            Plan::Distinct { input, on: None, .. } => {
+            // (Its columns, each under the nondeterministic collation it compares under.)
+            Plan::Distinct { input, on: None, nondet, .. } => {
                 let w = crate::sql::binder::plan_width(input);
-                Some((0..w).map(|i| Expr::Col(i, DataType::Unknown)).collect())
+                Some(
+                    (0..w)
+                        .map(|i| match nondet.get(i).cloned().flatten() {
+                            Some(n) => Expr::Collate(Box::new(Expr::Col(i, DataType::Unknown)), n, -1),
+                            None => Expr::Col(i, DataType::Unknown),
+                        })
+                        .collect(),
+                )
             }
             _ => None,
         };
@@ -6413,7 +6421,7 @@ impl Planner<'_, '_> {
                 let filtered = |x: Plan| -> Plan {
                     match x {
                         // (DISTINCT commutes with a filter on its columns.)
-                        Plan::Distinct { input, on: None, .. } => Plan::Distinct {
+                        Plan::Distinct { input, on: None, nondet, .. } => Plan::Distinct {
                             input: Arc::new(crate::sql::binder::optimize::add_filter(
                                 &self.cat,
                                 Arc::try_unwrap(input).unwrap_or_else(|a| (*a).clone()),
@@ -6422,6 +6430,7 @@ impl Planner<'_, '_> {
                             on: None,
                             order: 0,
                             hashed: false,
+                            nondet,
                         },
                         x => crate::sql::binder::optimize::add_filter(&self.cat, x, q.clone()),
                     }
@@ -6623,36 +6632,41 @@ impl Planner<'_, '_> {
         };
         // (Every key a column of the scan: a path in the order of some of them can have
         // the rest sorted within, below.)
-        let all_cols = mapped.iter().all(|e| matches!(e, Expr::Col(i, _) if *i < s.table.columns.len()));
-        let merge: Vec<Expr> = mapped
-            .into_iter()
-            .filter_map(|e| match e {
-                Expr::Col(i, _) if i < s.table.columns.len() => {
-                    Some(Expr::Col(i, s.table.columns[i].ty.clone()))
-                }
+        // (A key under a collation of its own, a nondeterministic one's the binder made
+        // explicit or a COLLATE written: the column, grouped under that collation, which an
+        // index keyed under it serves, build_index_pathkeys.)
+        let col_of = |e: &Expr| match e {
+            Expr::Col(i, _) if *i < s.table.columns.len() => Some((*i, None)),
+            Expr::Collate(x, n, _) => match uncollated(x) {
+                Expr::Col(i, _) if *i < s.table.columns.len() => Some((*i, Some(n.clone()))),
                 _ => None,
-            })
-            .collect();
-        let merge: Vec<Expr> = merge.into_iter().fold(Vec::new(), |mut v, e| {
-            if !v.iter().any(|x| same_key(x, &e)) {
-                v.push(e);
+            },
+            _ => None,
+        };
+        let all_cols = mapped.iter().all(|e| col_of(e).is_some());
+        let mut merge: Vec<Expr> = Vec::new();
+        let mut merge_coll: Vec<Option<String>> = Vec::new();
+        for (i, coll) in mapped.into_iter().filter_map(|e| col_of(&e)) {
+            let e = Expr::Col(i, s.table.columns[i].ty.clone());
+            if !merge.iter().any(|x| same_key(x, &e)) {
+                merge_coll.push(coll.or_else(|| derived_collation(&s.table, &e)));
+                merge.push(e);
             }
-            v
-        });
+        }
         if merge.is_empty() {
             return false;
         }
         // (remove_useless_groupby_columns: the keys a unique key of the table among them
         // determines group nothing more, and are no pathkeys of the grouping; not with
         // grouping sets. One that is an aggregate's sort key is that still, below.)
-        let merge: Vec<Expr> = if plain_group {
+        let (merge, merge_coll): (Vec<Expr>, Vec<Option<String>>) = if plain_group {
             let redundant = crate::sql::explain::unique_key_redundant(&self.cat, merge.len(), &|k| match &merge[k] {
                 Expr::Col(i, _) => Some((s.table.clone(), *i)),
                 _ => None,
             });
-            merge.into_iter().zip(redundant).filter(|(_, r)| !*r).map(|(e, _)| e).collect()
+            merge.into_iter().zip(merge_coll).zip(redundant).filter(|(_, r)| !*r).map(|(e, _)| e).unzip()
         } else {
-            merge
+            (merge, merge_coll)
         };
         // (The aggregates' sort keys that aren't group keys left: sorted for within a group.)
         let agg_sorts = agg_mapped.iter().any(|e| !merge.iter().any(|m| same_key(m, e)));
@@ -6672,9 +6686,8 @@ impl Planner<'_, '_> {
         } else {
             Vec::new()
         };
-        // (Each key's own collation: an index keyed under it groups the key, one under
-        // another is no pathkey of the grouping's, build_index_pathkeys.)
-        let merge_coll = merge.iter().map(|e| derived_collation(&s.table, e)).collect();
+        // (Each key's own collation, `merge_coll`: an index keyed under it groups the key, one
+        // under another is no pathkey of the grouping's, build_index_pathkeys.)
         let want = Want { keys, limit: None, merge, merge_coll, group: true };
         let Some(rel) = self.rel(s, &scan_needed) else {
             return false;
@@ -7034,7 +7047,7 @@ impl Planner<'_, '_> {
         let Plan::Sort { input, keys } = &*p else {
             return false;
         };
-        let Plan::Distinct { input: x, on: None, .. } = &**input else {
+        let Plan::Distinct { input: x, on: None, nondet, .. } = &**input else {
             return false;
         };
         let w = crate::sql::binder::plan_width(x);
@@ -7088,6 +7101,7 @@ impl Planner<'_, '_> {
                     on: None,
                     order: 0,
                     hashed: false,
+                    nondet: nondet.clone(),
                 }),
                 keys: keys.clone(),
             });
@@ -7098,6 +7112,7 @@ impl Planner<'_, '_> {
             on: None,
             order: 0,
             hashed: false,
+            nondet: nondet.clone(),
         });
         // (Only when the distinct step reads its input in that order, keeping it: a Unique
         // over it rather than hashing.)
@@ -7125,6 +7140,7 @@ impl Planner<'_, '_> {
             on: Some(on),
             order,
             hashed: false,
+            ..
         } = &*p
         else {
             return false;
@@ -7192,6 +7208,7 @@ impl Planner<'_, '_> {
                     on: Some(on),
                     order: 0,
                     hashed: false,
+                    nondet: Vec::new(),
                 };
                 *p = if satisfied || wanted.is_empty() {
                     distinct
@@ -7228,6 +7245,7 @@ impl Planner<'_, '_> {
                 on: Some(on),
                 order: 0,
                 hashed: false,
+                nondet: Vec::new(),
             };
             *p = if satisfied || wanted.is_empty() {
                 distinct

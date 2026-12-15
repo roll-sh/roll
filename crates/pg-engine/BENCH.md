@@ -2062,6 +2062,36 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## DISTINCT under a nondeterministic collation (2026-12-15, agent 351)
+
+HANDOFF "DISTINCT under a nondeterministic collation: a Distinct comparing under it, over its index" has
+the change. Plain dist builds, same day, B/N/N/B: **b49** = origin `499c690250`, **n98** = `53ae6c4f96`
+(this candidate's code before its replay onto `839ce10118`: clean; 352's commit since changes
+`index_pathkeys`' `coll` field beside this one's lines, re-gated there).
+
+**Agent 352's DISTINCT cells** (`bench/ios.sh`, a copy of 352's: 300,000 rows, an index on each column, no
+parallel workers; M user instructions an execution, ten counted):
+
+| cell | b49 | n98 | |
+|---|---:|---:|---:|
+| gm seq / idx (`SELECT m, count(*) ... GROUP BY m`) | 304.2 / 412.4 | 304.2 / 412.4 | level |
+| dm seq (`SELECT DISTINCT m`, a hashed Distinct) | 765.8 / 765.7 | 765.5 / 778.8 | below |
+| dm idx (Unique over t_m's IOS) | 375.8 | 375.8 | level |
+| gn seq / idx (`SELECT m ... GROUP BY m`) | 282.0 / 375.4 | 282.0 / 375.4 | level |
+
+dm seq again, six runs b n n b b n: b49 766.75 / 765.90 / 765.64, n98 766.67 / 765.60 / 765.44: level (the
+778.8 was one run's). dm seq is `DistinctNode::next`'s per-row path, the one function whose code differs.
+
+**The nondeterministic column** (`bench/ndcell.sh`: 300,000 rows of 1,000 values in three cases, ICU
+`und-u-ks-level2`, a btree on it, hashing off):
+
+| cell | b49 | n98 | |
+|---|---:|---:|---:|
+| `SELECT DISTINCT c` | 3,351.3 (Group over a Sort of the Seq Scan) | 2,598.0 (Unique over the IOS) | -22.48% |
+| `SELECT c ... GROUP BY c` | 3,360.1 (Group over a Sort) | 2,373.8 (Group over the IOS) | -29.35% |
+
+The 22 (tpch01, G): b49 11.1396 / 11.1394, n98 11.1400 / 11.1407, hashes equal: level.
+
 ## An update's page from its line pointers as left, past the model (2026-12-15, agent 351)
 
 HANDOFF "Tables past the model: an update's page enters the pages record as the fill left it" has the
@@ -4055,6 +4085,100 @@ within 0.2%.
 | `Scan::fill_batch_rows` (both range reads) | 10.3% |
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
+
+## A UNION under an ORDER BY in its plan's form (2026-12-15, agent 361)
+
+cand/a361-34 (HANDOFF "A set operation runs in the form the statement's plan has of it"). A non-ALL UNION
+under an ORDER BY its columns lead now runs as PostgreSQL 18.6 plans it there, a Unique over its rows sorted
+on every column: its rows come out in every column's order, and of values that are equal and differ the one
+kept is the first that plan's Sorts and Merge Append give. What that costs depends on whether equal rows can
+differ.
+
+Builds: verify, soff4 = origin 839ce10118's sources, son5 = the candidate (e88680f55d's sources), both `cargo
+build --profile verify --bin roll-engine`. One server a build on one data directory, perf stat of the server
+around the statement run twice in a session; M user instructions a statement, two passes of each build (off,
+on, off, on). `a361g_t` is 1,000,000 rows `(id int, k int, t text, f float8)`, `k = id % 40`, `t = 'v' || id`;
+`a361n_t` 1,000,000 rows `(id int, n numeric, m numeric)`, `n = id` and `m = id % 40`, each written with one,
+two or three zero decimals by `id % 3`; `a361u_t` 1,000,000 rows `(id int, u numeric)`, `u = (id % 40)::numeric`
+(one scale). Every statement ends in an OFFSET past its rows.
+
+| statement (each `... ORDER BY 1` unless said) | origin | the candidate | |
+|---|---|---|---|
+| ints, 2,000,000 rows of 60 values | 5,204.1 5,201.4 | 5,201.9 5,201.9 | level |
+| two int columns, 2,000,000 rows, under 4,000 groups | 6,061.6 6,060.1 | 6,088.1 6,087.6 | level |
+| the same, `ORDER BY 1, 2` | 6,068.2 6,066.8 | 6,065.3 6,064.9 | level |
+| ints, 1,200,000 rows, 1,000,000 values, the arms in order | 6,141.9 6,144.1 | 5,822.4 5,822.9 | -5.2% |
+| text, 1,200,000 rows, 1,000,000 values | 7,572.6 7,573.9 | 7,624.2 7,624.7 | level |
+| numerics, 2,000,000 rows of 60 values, each value at one scale | 6,389.0 6,405.5 | 6,350.6 6,366.8 | level |
+| numerics, 2,000,000 rows of 60 values, each at three scales | 6,727.2 6,745.9 | 12,964.6 12,965.5 | +92.5% |
+| numerics, 1,200,000 rows, 1,000,000 values | 9,187.8 9,187.5 | 7,426.1 7,425.9 | -19.2% |
+| the int UNION with no ORDER BY | 4,743.9 4,744.7 | 4,744.8 4,745.3 | level |
+| the numeric UNION with no ORDER BY | 5,947.5 5,948.7 | 5,948.7 5,949.7 | level |
+| UNION ALL of the ints | 5,565.2 5,529.6 | 5,529.7 5,529.8 | level |
+| INTERSECT of the ints | 5,263.2 5,294.8 | 5,304.5 5,317.7 | level |
+| INTERSECT of the numerics | 6,281.3 6,281.5 | 6,283.4 6,282.9 | level |
+
+The statements: `SELECT k FROM a361g_t UNION SELECT k + 20 FROM a361g_t`; `SELECT k, id % 1000 FROM a361g_t
+UNION SELECT k + 20, id % 1500 FROM a361g_t`; `SELECT id FROM a361g_t WHERE id <= 600000 UNION SELECT id FROM
+a361g_t WHERE id > 400000` and the same of `t`, and of `n` over `a361n_t`; `SELECT u FROM a361u_t UNION
+SELECT u + 20 FROM a361u_t`; `SELECT m FROM a361n_t UNION SELECT m + 20 FROM
+a361n_t`. EXPLAIN shows each under its ORDER BY as `Unique -> Merge Append -> a Sort an
+arm`.
+
+**Rows identical when equal** (ints, text): level. Both builds hash the arms' rows as the hashed form reads
+them; origin then sorted what was left on the ORDER BY's columns, the candidate sorts it on every column
+(that is the Unique's output: no two of those rows tie) and opens no Sort above. The in-order int UNION is
+7% cheaper for that Sort node; the text UNION's passes spread 4% on both builds.
+
+**Rows that can be equal and differ** (numerics). The form itself runs only when some group really holds
+two rows that differ: the arms are read as they come, a row joining a group is compared with the group's
+first for what can be seen of it (a numeric's scale), and while none differs a row is kept as its group's
+number.
+
+- Each value at one scale (the usual data): level. No group's rows differ, so the groups' rows are sorted,
+  as on origin, and whichever row 18.6's Sorts leave first is the same row.
+- Each value at three scales: +92%. A group's rows differ, so all 2,000,000 go through the form's Sorts, as
+  18.6's plan sorts them, where origin hashed them down to 60 and sorted those. Which of `1.0`, `1.00` and
+  `1.000` comes out is decided by that sort (origin kept the first in input order: 8 of 9 values of the
+  golden's statement differed from 18.6's), so this cost is the price of 18.6's kept value and stays.
+- Mostly distinct rows: 19% less. The table is given up once its groups pass half the rows read (looked at
+  every 4,096) and the rows go through the two arms' Sorts and the merge with no hash table to the end.
+
+A UNION with no ORDER BY above, which 18.6 hashes, doesn't come this way: level.
+
+**Peak memory** (the server's RssAnon sampled every 50 ms while the statement runs once in a fresh server,
+MB over its RssAnon before; the same builds, two passes each):
+
+| statement | origin | the candidate |
+|---|---|---|
+| numerics of 60 values, one scale each, `ORDER BY 1` | 55.7 55.6 | 31.5 29.7 |
+| numerics of 60 values, three scales each, `ORDER BY 1` | 63.3 63.4 | 377.2 377.2 |
+| numerics, 1,000,000 values, `ORDER BY 1` | 289.7 312.8 | 276.7 281.8 |
+| ints of 60 values, `ORDER BY 1` | 74.4 74.3 | 74.3 74.7 |
+| the int UNION with no ORDER BY | 135.6 136.0 | 136.0 143.1 |
+| the numeric UNION with no ORDER BY | 230.7 230.3 | 230.3 237.8 |
+
+The one-scale UNION holds its groups and a number a row, 25 MB less than origin's run (where that goes
+wasn't looked into); the three-scale one holds every row to sort it, which is the form's cost again; the
+UNIONs with no ORDER BY are as they were.
+
+**The 22 at SF1** (lane c, `bench/run22.sh`, v15 = soff4, v16 = son5, both orders): 73.623 and 73.648 G
+before, 73.624 and 73.625 G after (-0.02%), every query's result hash equal in all four passes; the largest
+moves are q02 (+0.46%: 1,708.2, 1,707.6 to 1,724.2, 1,707.4 M, one pass) and q13 (-0.35%). No query of the 22
+has a set operation.
+
+On the way, three forms that cost more than this one (pairs on earlier bases, each made alike):
+
+- The plain types through the node's older sorted path (every arm collected, a row's key copied for the
+  hash, the quicksort over values): +5% on the 60-value int UNION and +29% on the text one (5,265.2, 5,216.3
+  to 5,520.1, 5,513.5; 7,579.8, 7,580.1 to 9,792.5, 9,795.0). The hashed form's own table and the Sort's
+  byte keys took both back to level.
+- Every UNION of numerics through the form, without the look at its groups (cand/a361-33): the one-scale
+  cell would have paid the three-scale cell's +92%.
+- The look made over the arms' rows collected whole: the one-scale cell +9.0% (6,396.6, 6,399.8 to 6,974.0,
+  6,974.1) and 261 MB at peak for origin's 56. Read as they come and kept as group numbers: +8.0% and 31 MB;
+  without the second comparison of a row with its group's first (the table's lookup has compared them: a
+  numeric's scale is all that is left to look at): level.
 
 ## A Sort above a WindowAgg: its hidden key counted, not carried (2026-12-14, agent 361)
 
@@ -6890,6 +7014,64 @@ Results `992000|49598768000` and EXPLAIN ANALYZE's Hash lines (6944kB, 1760kB) t
 
 Alternated, 5 runs a window, both orders (n32 -> t2): q10 4249.8 -> 4250.4 M (+0.01%), q11 484.2 -> 482.7 M
 (-0.30%), q13 3518.1 -> 3515.9 M (-0.06%), q17 1319.6 -> 1319.6 M (0.00%).
+
+## An extension AM's index scan takes SIRead locks (B2, 3-SSI) (2026-12-15, agent 360)
+
+HANDOFF "An extension AM's index scan takes SIRead locks" has what it means. Plain dist builds: **c39b** = origin
+`499c690250`, **c39n** = + this (`cand/a360-26`'s code).
+
+### Under SERIALIZABLE: an HNSW nearest-10 search (`bench/mkdatavec.sh`: a360_vt, 20,000 rows of vector(32), HNSW)
+
+pi-vser: 20 x (BEGIN ISOLATION LEVEL SERIALIZABLE; `ORDER BY v <-> q LIMIT 10`; COMMIT), K user instructions a
+statement, c39b / c39n / c39n / c39b:
+
+| | c39b | c39n | c39n | c39b | means |
+|---|---:|---:|---:|---:|---:|
+| vser | 1,173.3 | 1,194.9 | 1,175.8 | 1,148.5 | 1,160.9 -> 1,185.4 (+2.1%) |
+
+The index's relation lock (`read_entries` over the scan's ranges) and the ten rows' locks: what 18.6 takes too.
+
+### Point reads: agent 361's `pi-bsel` (4 x c39b / c39n / c39n / c39b)
+
+| | runs | mean |
+|---|---|---:|
+| c39b | 53.981 / 53.254 / 56.162 / 53.448 / 53.385 / 52.934 / 54.133 / 53.765 | 53.883 |
+| c39n | 55.068 / 55.346 / 54.140 / 54.093 / 53.787 / 52.724 / 52.918 / 53.593 | 53.959 (+0.14%) |
+
+The first version locked the AM's rows in `ScanNode::emit` (its condition with `self.am.is_some()`): LLVM outlined
+`ssi_fetched` from it (emit 17,008 -> 15,170 bytes) and the same cell read 53.48 / 53.28 / 54.3 / 53.0 / 57.3 / 54.5 /
+54.6 / 55.4 against 55.3 / 60.2 / 55.6 / 58.5 / 54.9 / 55.0 / 53.7 / 54.9 (median +1.3%). As handed in, emit's source is
+the base's (15,760 bytes: its callees have a second caller now).
+
+### TPC-H SF1, the 22, serial tree (lane C, both orders; hashes equal in every pass)
+
+| | c39b -> c39n, G user instructions | passes |
+|---|---|---|
+| q01 | 5.9126 -> 5.9127 (+0.00%) | 2 / 2 |
+| q02 | 1.5341 -> 1.5331 (-0.07%) | 2 / 2 |
+| q03 | 3.2206 -> 3.2203 (-0.01%) | 2 / 2 |
+| q04 | 0.9191 -> 0.9191 (+0.00%) | 2 / 2 |
+| q05 | 1.7799 -> 1.7799 (-0.00%) | 2 / 2 |
+| q06 | 2.6921 -> 2.6922 (+0.00%) | 2 / 2 |
+| q07 | 2.1667 -> 2.1657 (-0.05%) | 2 / 2 |
+| q08 | 0.9966 -> 0.9972 (+0.06%) | 2 / 2 |
+| q09 | 6.7821 -> 6.7825 (+0.01%) | 2 / 2 |
+| q10 | 4.2295 -> 4.2275 (-0.05%) | 2 / 2 |
+| q11 | 0.4762 -> 0.4770 (+0.18%) | 2 / 2 |
+| q12 | 5.7004 -> 5.7008 (+0.01%) | 2 / 2 |
+| q13 | 3.5182 -> 3.5046 (-0.39%) | 2 / 2 |
+| q14 | 0.9675 -> 0.9675 (-0.01%) | 2 / 2 |
+| q15 | 1.0543 -> 1.0543 (-0.00%) | 2 / 2 |
+| q16 | 1.9662 -> 1.9669 (+0.04%) | 2 / 2 |
+| q17 | 1.3181 -> 1.3187 (+0.04%) | 2 / 2 |
+| q18 | 13.8730 -> 13.8584 (-0.11%) | 2 / 2 |
+| q19 | 0.3582 -> 0.3582 (-0.00%) | 2 / 2 |
+| q20 | 0.5367 -> 0.5368 (+0.02%) | 2 / 2 |
+| q21 | 4.6768 -> 4.6749 (-0.04%) | 2 / 2 |
+| q22 | 0.4453 -> 0.4453 (-0.01%) | 2 / 2 |
+| sum | 65.124 -> 65.094 (-0.05%) | |
+
+No extension AM in the 22.
 
 ## GiST and SP-GiST index scans begin at their first read (B2, candidate 2) (2026-12-14, agent 360)
 
