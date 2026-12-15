@@ -2453,7 +2453,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - A relative submodule address (`../lib`, git's: relative to the repo's own) names the roll repo
   beside it (`render::relative_url`; one that climbs out, or isn't `owner/repo`, none).
 
-## A pull request's page, against GitHub's (#CHG1)
+## A pull request's page, against GitHub's (#2793)
 
 - A review against GitHub's and GitLab's pull request pages; its bugs:
   - `j`, `k` and `v` took the file at the top as the last within 96 px, where a jump leaves it at
