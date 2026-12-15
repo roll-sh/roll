@@ -1263,7 +1263,14 @@ fn every_tool() -> Vec<Value> {
             &["repo", "rev"],
             true,
         ),
-        tool("list_refs", "List branches and tags", "A repository's refs: each branch's and tag's name, the changeset it points at and its git commit.", json!({ "repo": repo }), &["repo"], true),
+        tool(
+            "list_refs",
+            "List branches and tags",
+            "A repository's refs: each branch's and tag's name, the changeset it points at and its git commit.",
+            json!({ "repo": repo, "at": s("Only the refs at these changesets (cs_… ids, comma-separated, 200 at most)") }),
+            &["repo"],
+            true,
+        ),
         tool(
             "list_releases",
             "List releases",
@@ -2363,7 +2370,7 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
         }
         "list_refs" => {
             let base = c.repo(args)?;
-            pass(c.get(&format!("{base}/refs")).await)
+            pass(c.get(&format!("{base}/refs{}", query(&[("at", opt(args, "at"))]))).await)
         }
         "list_releases" => {
             let base = c.repo(args)?;

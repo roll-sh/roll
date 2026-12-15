@@ -19,7 +19,7 @@ export function EditLink({ repo, rev, path, mode = "edit", className }: { repo: 
   const Icon = mode === "new" ? FilePlus : mode === "upload" ? Upload : mode === "delete" ? Trash2 : Pencil;
   return (
     <Link href={editHref(repo, rev, path, mode)} aria-label={label} title={label} className={className}>
-      <Icon className="size-3.5" />
+      <Icon className="size-3.5" strokeWidth={1.5} />
       <span className="max-sm:hidden">{word}</span>
     </Link>
   );
