@@ -1,27 +1,29 @@
-import { useNavigate } from "@tanstack/react-router";
+import { useBlocker, useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Link } from "@/components/link";
 import { codeApi, type Repo } from "@/lib/code-api";
 import { useLeaveGuard } from "@/lib/drafts";
-import { commitTitle, editable, newFilePath, saved } from "@/lib/file-edit";
+import { commitTitle, editable, indentUnit, newFilePath, saved, tabEdit, type Ending } from "@/lib/file-edit";
 import { blockerCopy } from "@/lib/queue-blockers";
 import { canChange, useViewer } from "@/lib/viewer";
 import { btn, Connecting, ErrorNote, input, panel, primary } from "@/components/ui";
-import { blobHref, changeHref, treeHref } from "./paths";
+import { confirmAction } from "@/components/confirm-dialog";
+import { blobHref, changeHref, editHref, treeHref } from "./paths";
 
 /** What the editor opened: the changeset it read (the write's base), the text, and the file's mode. */
-interface Opened {
+interface Opened extends Ending {
   base: string;
   text: string;
-  crlf: boolean;
   mode: string;
 }
 
 /**
  * A file edited in the browser (GitHub's pencil), or a new one made in a folder (`created`: `path`
- * is the folder): committed straight to the branch it's on, or proposed as a pull request. The
- * write's base is the changeset the file was read at, so someone else's landing since merges in
- * (or comes back as a conflict) rather than being overwritten.
+ * is the folder): committed straight to the branch it's on, or, on the default branch, proposed as
+ * a pull request (a change always goes to the default branch: from another branch it would carry
+ * that branch's whole work). Only a branch is edited. The write's base is the changeset the file
+ * was read at, so someone else's landing since merges in (or comes back as a conflict) rather than
+ * being overwritten.
  */
 export function FileEdit({ repo, rev, path, created }: { repo: Repo; rev: string; path: string; created: boolean }) {
   const viewer = useViewer();
@@ -45,7 +47,7 @@ export function FileEdit({ repo, rev, path, created }: { repo: Repo; rev: string
     (async () => {
       // The folder's listing gives the changeset both reads are at, and the file's mode (kept).
       const tree = await codeApi.tree(repo.full_name, rev, dir);
-      if (created) return { base: tree.changeset, text: "", crlf: false, mode: "100644" };
+      if (created) return { base: tree.changeset, text: "", crlf: false, bom: false, mixed: false, mode: "100644" };
       const entry = tree.entries.find((e) => e.name === name);
       if (!entry) return { why: "There's no such file here." };
       if (entry.kind !== "file") return { why: entry.kind === "symlink" ? "It's a symbolic link." : "It isn't a file." };
@@ -61,14 +63,9 @@ export function FileEdit({ repo, rev, path, created }: { repo: Repo; rev: string
       },
       (e) => alive && setOpened({ why: `Couldn't read it: ${(e as Error).message}` }),
     );
-    // Only a branch takes a commit; a tag or a changeset takes a pull request.
+    // Only a branch is edited (a tag or a changeset sends you to the default branch).
     codeApi.refs(repo.full_name).then(
-      (refs) => {
-        if (!alive) return;
-        const on = refs.some((r) => r.name === rev && !r.name.startsWith("refs/"));
-        setBranch(on);
-        if (!on) setHow("change");
-      },
+      (refs) => alive && setBranch(refs.some((r) => r.name === rev && !r.name.startsWith("refs/"))),
       () => alive && setBranch(false),
     );
     return () => {
@@ -79,34 +76,49 @@ export function FileEdit({ repo, rev, path, created }: { repo: Repo; rev: string
   const ready = opened && "base" in opened ? opened : null;
   const target = created ? newFilePath(dir, fileName) : { path };
   const changed = !!ready && (created ? "path" in target : text !== ready.text);
+  const proposes = rev === repo.default_branch;
   useLeaveGuard(changed && !busy);
+  // Leaving through a link asks too (the guard above is the tab's own close and reload).
+  const unsaved = useRef(false);
+  unsaved.current = changed;
+  // While a write goes out, its own navigation (to the file, the change) doesn't ask.
+  const saving = useRef(false);
+  useBlocker({
+    shouldBlockFn: async () => unsaved.current && !saving.current && !(await confirmAction("Leave this page? Your edits aren't saved.", { action: "Leave", keep: "Stay" })),
+    enableBeforeUnload: false,
+  });
 
-  // Tab indents (a tab, or the file's own two or four spaces); Esc then Tab leaves the editor.
+  // Tab indents and Shift+Tab outdents (each selected line; the file's own tab or spaces), made
+  // through the browser so Undo takes it back. Esc, then Tab, leaves the editor.
   const escaped = useRef(false);
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Escape") escaped.current = true;
-    if (e.key !== "Tab" || e.shiftKey || e.metaKey || e.ctrlKey || e.altKey || escaped.current) {
+    if (e.key !== "Tab" || e.metaKey || e.ctrlKey || e.altKey || escaped.current) {
       if (e.key !== "Escape") escaped.current = false;
       return;
     }
     e.preventDefault();
-    const indent = /^\t/m.test(text) || !/^ {2}/m.test(text) ? "\t" : /^ {4}/m.test(text) ? "    " : "  ";
     const el = e.currentTarget;
-    const [a, b] = [el.selectionStart, el.selectionEnd];
-    const next = text.slice(0, a) + indent + text.slice(b);
-    setText(next);
-    requestAnimationFrame(() => el.setSelectionRange(a + indent.length, a + indent.length));
+    const edit = tabEdit(text, el.selectionStart, el.selectionEnd, indentUnit(text, created && "path" in target ? target.path : path), e.shiftKey);
+    el.setSelectionRange(edit.from, edit.to);
+    if (!document.execCommand?.("insertText", false, edit.insert)) setText(text.slice(0, edit.from) + edit.insert + text.slice(edit.to));
+    requestAnimationFrame(() => el.setSelectionRange(...edit.select));
   };
 
   const submit = async () => {
     if (!ready || !("path" in target) || busy) return;
     const subject = title.trim() || commitTitle(target.path, created);
     const message = body.trim() ? `${subject}\n\n${body.trim()}` : subject;
-    const files = { [target.path]: { content: saved(text, ready.crlf), mode: ready.mode as "100644" | "100755" } };
+    const files = { [target.path]: { content: saved(text, ready), mode: ready.mode as "100644" | "100755" } };
     setBusy(true);
     setError(null);
     try {
-      if (how === "change") {
+      // A new file never takes the place of one that's there (a write would replace it).
+      if (created && (await codeApi.blobHead(repo.full_name, ready.base, target.path))) {
+        return setError(`There's already a file at ${target.path}: edit that one instead.`);
+      }
+      saving.current = true;
+      if (how === "change" && proposes) {
         const c = await codeApi.createChange(repo.full_name, { title: subject, body: body.trim() || undefined, base: ready.base, message, files });
         return void navigate({ href: changeHref(repo.full_name, c.number ?? "") });
       }
@@ -116,9 +128,11 @@ export function FileEdit({ repo, rev, path, created }: { repo: Repo; rev: string
       setError(
         r.status === "conflict"
           ? `${rev} changed ${r.paths.join(", ")} since you opened it: copy your text, reload, and edit it again.`
-          : `It can't land on ${rev}: ${r.blockers.map((b) => blockerCopy(b).title).join(", ") || r.error}. Propose it as a pull request instead.`,
+          : `It can't land on ${rev}: ${r.blockers.map((b) => blockerCopy(b).title).join(", ") || r.error}.${proposes ? " Open a pull request with it instead." : ""}`,
       );
+      saving.current = false;
     } catch (e) {
+      saving.current = false;
       setError((e as Error).message);
     } finally {
       setBusy(false);
@@ -147,6 +161,19 @@ export function FileEdit({ repo, rev, path, created }: { repo: Repo; rev: string
   }
 
   const back = created ? treeHref(repo.full_name, rev, path) : blobHref(repo.full_name, rev, path);
+  // A tag or a changeset isn't edited: its file on the default branch is.
+  if (branch === false) {
+    return (
+      <p className={`${panel} px-5 py-6 text-[13px] text-muted`}>
+        {rev} isn&apos;t a branch, so nothing can be committed to it.{" "}
+        <Link href={editHref(repo.full_name, repo.default_branch, path, created)} className="text-accent hover:underline">
+          Edit it on {repo.default_branch}
+        </Link>{" "}
+        instead.
+      </p>
+    );
+  }
+  const nameError = created && fileName && "why" in target ? target.why : null;
   return (
     <div className="space-y-4">
       <div className="flex min-w-0 flex-wrap items-center gap-x-1 gap-y-2 font-mono text-[13px]">
@@ -158,6 +185,8 @@ export function FileEdit({ repo, rev, path, created }: { repo: Repo; rev: string
             onChange={(e) => setFileName(e.target.value)}
             placeholder="Name your file…"
             aria-label="File name"
+            aria-invalid={!!nameError}
+            aria-describedby={nameError ? "file-name-error" : undefined}
             autoFocus
             className={`${input} w-64 font-mono`}
           />
@@ -166,7 +195,12 @@ export function FileEdit({ repo, rev, path, created }: { repo: Repo; rev: string
         )}
         <span className="ml-2 font-sans text-[12px] text-subtle">in {rev}</span>
       </div>
-      {created && fileName && "why" in target && <p className="text-[12px] text-danger">{target.why}</p>}
+      {nameError && (
+        <p id="file-name-error" className="text-[12px] text-danger">
+          {nameError}
+        </p>
+      )}
+      {opened.mixed && <p className="text-[12px] text-subtle">This file mixes Windows and Unix line endings: saving writes every line with Unix&apos;s.</p>}
       <textarea
         value={text}
         onChange={(e) => setText(e.target.value)}
@@ -177,28 +211,35 @@ export function FileEdit({ repo, rev, path, created }: { repo: Repo; rev: string
         autoFocus={!created}
         className="h-[60vh] min-h-48 w-full resize-y rounded-xl border border-line bg-bg p-4 font-mono text-[12.5px] leading-5 outline-none transition focus:border-line-2"
       />
-      <p className="text-[11.5px] text-subtle">Tab indents; Esc, then Tab, leaves the editor.</p>
+      <p className="text-[11.5px] text-subtle">Tab indents and Shift+Tab outdents the selected lines; Esc, then Tab, leaves the editor.</p>
       <section className={`${panel} space-y-3 p-5`}>
-        <h2 className="text-[14px] font-semibold tracking-[-0.015em]">{how === "direct" ? "Commit changes" : "Propose changes"}</h2>
+        <h2 className="text-[14px] font-semibold tracking-[-0.015em]">{how === "change" && proposes ? "Propose changes" : "Commit changes"}</h2>
         <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder={"path" in target ? commitTitle(target.path, created) : "Commit message"} aria-label="Commit message" className={`${input} w-full`} />
         <textarea value={body} onChange={(e) => setBody(e.target.value)} placeholder="An extended description (optional)" aria-label="Extended description" rows={3} className={`${input} w-full resize-y`} />
-        <fieldset className="space-y-1.5 text-[13px]">
-          <legend className="sr-only">Where it goes</legend>
-          <label className={`flex items-start gap-2 ${branch ? "cursor-pointer" : "text-subtle"}`}>
-            <input type="radio" name="how" checked={how === "direct"} disabled={!branch} onChange={() => setHow("direct")} className="mt-1 accent-[var(--accent)]" />
-            <span>
-              Commit directly to <span className="font-mono text-[12px]">{rev}</span>
-              {branch === false && <span className="block text-[12px]">Not a branch: propose it instead.</span>}
-            </span>
-          </label>
-          <label className="flex cursor-pointer items-start gap-2">
-            <input type="radio" name="how" checked={how === "change"} onChange={() => setHow("change")} className="mt-1 accent-[var(--accent)]" />
-            <span>Open a pull request with it</span>
-          </label>
-        </fieldset>
+        {/* A pull request goes to the default branch: offered there only (from another branch it
+            would carry that branch's whole work). */}
+        {proposes ? (
+          <fieldset className="space-y-1.5 text-[13px]">
+            <legend className="sr-only">Where it goes</legend>
+            <label className="flex cursor-pointer items-start gap-2">
+              <input type="radio" name="how" checked={how === "direct"} onChange={() => setHow("direct")} className="mt-1 accent-[var(--accent)]" />
+              <span>
+                Commit directly to <span className="font-mono text-[12px]">{rev}</span>
+              </span>
+            </label>
+            <label className="flex cursor-pointer items-start gap-2">
+              <input type="radio" name="how" checked={how === "change"} onChange={() => setHow("change")} className="mt-1 accent-[var(--accent)]" />
+              <span>Open a pull request with it</span>
+            </label>
+          </fieldset>
+        ) : (
+          <p className="text-[12.5px] text-muted">
+            It&apos;s committed to <span className="font-mono text-[12px]">{rev}</span>, which its pull request (if it has one) brings along.
+          </p>
+        )}
         <div className="flex items-center gap-2 pt-1">
           <button type="button" onClick={submit} disabled={!changed || busy || branch === null} className={primary}>
-            {busy ? "Saving…" : how === "direct" ? "Commit changes" : "Propose changes"}
+            {busy ? "Saving…" : how === "change" && proposes ? "Propose changes" : "Commit changes"}
           </button>
           <Link href={back} className={btn}>
             Cancel

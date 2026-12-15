@@ -12,12 +12,13 @@ export interface Line {
 /**
  * The unchanged lines hidden above a hunk row: `index` counts the gaps from the file's start (the
  * one after the last hunk is last; it has a row of its own once the file is read); `at` says which
- * ends it has; `hidden` is how many are still left out.
+ * ends it has; `hidden` is how many are still left out (null: the gap after the last hunk before
+ * the file's read, which may hold none).
  */
 export interface Gap {
   index: number;
   at: "start" | "between" | "end";
-  hidden: number;
+  hidden: number | null;
 }
 
 /** Each gap's lines shown, by its index: `top` from the change above it, `bottom` up from the one below. */
@@ -182,7 +183,18 @@ export function expandSome(lines: Line[], newText: string | null, reveal: Reveal
     if (l.new !== null) nextNew = l.new + 1;
   }
   if (file) fill(file.length + 1, null);
+  else if (mayGoOn(lines)) out.push({ kind: "hunk", text: "", old: null, new: null, gap: { index: gap, at: "end", hidden: null } });
   return out;
+}
+
+/** Whether a changed file's diff may stop short of its end (so there may be lines after the last
+ *  hunk): not an added or deleted file's, nor one whose patch reached a side's end (`\ No newline`). */
+function mayGoOn(lines: Line[]): boolean {
+  const last = lines.findLastIndex((l) => l.kind === "hunk");
+  if (last < 0) return false;
+  const m = /@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(lines[last].text);
+  if (!m || m[1] === "0" || m[3] === "0") return false;
+  return !lines.slice(last).some((l) => l.kind === "note");
 }
 
 /** A file's rows as the diff shows them: expanded from its new text when read, whitespace hidden when asked. */
