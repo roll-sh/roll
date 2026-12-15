@@ -2403,7 +2403,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   (`https://host/path` from an https, ssh or `git@host:` address; nothing for a relative or other
   one, `render::web_url`).
 
-## A folder holding only a folder folds (#FOLD)
+## A folder holding only a folder folds (#2779)
 
 - A folder whose only entry is a folder (and so on) reads as one row, `src/main/java`, opening at
   the end of the run (GitHub's): the tree API gives it `fold` (the path past it), looked up for a
