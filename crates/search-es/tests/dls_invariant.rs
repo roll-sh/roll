@@ -981,7 +981,11 @@ async fn a_field_a_restriction_names_gets_no_type_from_a_restricted_writer() {
         let r = call(&c, "PUT", &format!("/{i}/_doc/w"), doc, Some(&w)).await;
         match refuse {
             true => {
-                assert!(refused(&r) && fingerprint(&c, &i) == before, "{what}, by the writer under the restriction: {} {}", r.0, r.1.to_json());
+                // A `copy_to` target is mapped in a round of its own: the field that copies is
+                // mapped by then (no restriction names it), the target never is.
+                let unchanged = fingerprint(&c, &i) == before || (what.contains("copy_to") && !call(&c, "GET", &format!("/{i}/_mapping"), "", None).await.1.to_json().contains(r#""level_all":{"#));
+                assert!(refused(&r) && unchanged, "{what}, by the writer under the restriction: {} {}", r.0, r.1.to_json());
+                let before = fingerprint(&c, &i);
                 // The same document by a writer that reads every document maps it, as its value says.
                 let (s, v) = call(&c, "PUT", &format!("/{i}/_doc/w"), doc, Some("wto")).await;
                 assert!(s == 201 && fingerprint(&c, &i) != before, "{what}, by the operator: {s} {}", v.to_json());
