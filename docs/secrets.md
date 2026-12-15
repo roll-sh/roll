@@ -696,8 +696,23 @@ so re-publishing an older one leaves it, and never a prerelease):
 `ghcr.io/roll-sh/roll-secrets-csi-provider`. `.github/workflows/release-images.yml` builds them once
 the release exists, from the tag's own commit (`refs/tags/<tag>`, checked against GitHub's tag) with
 its actions pinned by commit, its base images by digest and no build cache, with build provenance
-(`gh attestation verify oci://ghcr.io/roll-sh/roll:<version> --repo roll-sh/roll --signer-workflow
-roll-sh/roll/.github/workflows/release-images.yml`). The
+and an SPDX SBOM for each platform (what syft finds in it: the crates compiled into `roll`, from
+the list `cargo auditable` puts in the binary; the Go modules; the base's Debian packages), each
+signed by the workflow and pushed next to the image:
+
+```sh
+gh attestation verify oci://ghcr.io/roll-sh/roll:<version> --repo roll-sh/roll \
+  --signer-workflow roll-sh/roll/.github/workflows/release-images.yml
+# The SBOMs: one statement a platform, its SPDX document in .verificationResult.statement.predicate.
+gh attestation verify oci://ghcr.io/roll-sh/roll:<version> --repo roll-sh/roll \
+  --signer-workflow roll-sh/roll/.github/workflows/release-images.yml \
+  --predicate-type https://spdx.dev/Document --format json \
+  --jq '.[].verificationResult.statement.predicate'
+```
+
+The CLI's and rolld's tarballs and zips have theirs as release assets (`<asset>.spdx.json`, in
+`SHA256SUMS`), attested for the asset in the same way
+([getting started, step 0](secrets/getting-started.md#0-no-server-yet)). The
 charts and `deploy/` manifests name their own version's images; the `roll` image runs as non-root
 (65532) on a read-only root filesystem, as any user a pod names.
 

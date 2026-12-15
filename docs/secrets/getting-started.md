@@ -60,6 +60,18 @@ gh attestation verify rolld-x86_64-unknown-linux-gnu.tar.gz --repo roll-sh/roll 
 sha256sum -c --ignore-missing SHA256SUMS
 ```
 
+Each tarball and zip also has an SPDX SBOM: the crates compiled into its binary, read from the list
+`cargo auditable` embeds in it (`cargo audit bin rolld` reads the same list). It's in the release as
+`<asset>.spdx.json` and in `SHA256SUMS`, and signed for the tarball by the same workflow:
+
+```sh
+gh attestation verify rolld-x86_64-unknown-linux-gnu.tar.gz --repo roll-sh/roll \
+  --signer-workflow roll-sh/roll/.github/workflows/release-cli.yml \
+  --source-ref refs/tags/cli-vX.Y.Z --deny-self-hosted-runners \
+  --predicate-type https://spdx.dev/Document --format json \
+  --jq '.[].verificationResult.statement.predicate' > rolld.spdx.json
+```
+
 Or build it from a clone. You need a current stable Rust, a C toolchain and libclang
 (`apt install build-essential clang libclang-dev` on Debian and Ubuntu; the Xcode command line
 tools on macOS). The first build takes a while, and `target/` grows large:
