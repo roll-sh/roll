@@ -497,10 +497,13 @@ async fn a_folder_holding_only_a_folder_folds() {
     a.repo("acme", "deep").await;
     let files = json!({ "src/main/java/A.java": { "content": "a\n" }, "src/main/java/B.java": { "content": "b\n" }, "docs/a.md": { "content": "a\n" }, "docs/more/b.md": { "content": "b\n" } });
     a.ok("POST", "/v1/code/repos/acme/deep/land", Some(json!({ "message": "m", "files": files }))).await;
-    let tree = a.ok("GET", "/v1/code/repos/acme/deep/tree/main", None).await;
+    let tree = a.ok("GET", "/v1/code/repos/acme/deep/tree/main?fold=1", None).await;
     let fold = |name: &str| tree["entries"].as_array().unwrap().iter().find(|e| e["name"] == name).unwrap()["fold"].clone();
     // `src` holds only `main`, which holds only `java`; `docs` holds a file too.
     assert_eq!((fold("src"), fold("docs")), (json!("main/java"), serde_json::Value::Null));
+    // Only when asked (the file table): the rest of the tree's readers don't pay for it.
+    let plain = a.ok("GET", "/v1/code/repos/acme/deep/tree/main", None).await;
+    assert!(plain["entries"].as_array().unwrap().iter().all(|e| e.get("fold").is_none()), "{plain}");
 }
 
 #[tokio::test]
@@ -522,7 +525,8 @@ async fn a_submodule_names_its_commit_and_where_it_lives() {
     let tree = a.ok("GET", "/v1/code/repos/acme/mods/tree/main/vendor", None).await;
     let module = |name: &str| tree["entries"].as_array().unwrap().iter().find(|e| e["name"] == name).unwrap()["submodule"].clone();
     assert_eq!(module("lib"), json!({ "commit": pinned.hex(), "url": "https://github.com/acme/lib" }));
-    assert_eq!(module("near"), json!({ "commit": pinned.hex(), "url": null }), "a relative address isn't a link");
+    // A relative address names a roll repo beside this one.
+    assert_eq!(module("near"), json!({ "commit": pinned.hex(), "url": "https://roll.sh/acme/near" }));
 }
 
 #[tokio::test]

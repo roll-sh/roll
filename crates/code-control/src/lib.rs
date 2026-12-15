@@ -32,6 +32,7 @@ pub mod releases;
 mod secret_leaks;
 mod unstored;
 pub mod mcp;
+pub mod mcp_flow;
 pub mod model;
 pub mod names;
 pub mod orgs;
@@ -48,7 +49,7 @@ pub mod streams;
 pub mod trackers;
 pub mod webhooks;
 
-pub use ext::{About, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FoundLeak, GrantReach, PreviewBackend, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
+pub use ext::{About, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FlowPolicy, FoundLeak, GrantReach, PreviewBackend, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
 pub use orgs::{OrgAccess, OrgPeople, OrgPerson, OrgReach, Orgs, PublicOrg, RepoPermission};
 pub use service::{FileWrite, LandOutcome, WriteFiles};
 
@@ -600,6 +601,8 @@ pub struct Code {
     pub(crate) secret_env: std::sync::OnceLock<Arc<dyn SecretEnv>>,
     /// roll-access's answer to "may this grant read that repo" ([`Code::set_grant_reach`]).
     pub(crate) grant_reach: std::sync::OnceLock<Arc<dyn GrantReach>>,
+    /// roll-access's flow guard policy for `/v1/code/mcp` ([`Code::set_flow_policy`]).
+    pub(crate) flow_policy: std::sync::OnceLock<Arc<dyn FlowPolicy>>,
     /// The workspace's orgs: what a signed-in person reaches of each ([`Code::set_org_reach`]).
     pub(crate) org_reach: std::sync::OnceLock<Arc<dyn OrgReach>>,
     pub(crate) queues: queue::Queues,
@@ -773,6 +776,7 @@ impl Code {
             hosts: hosts::Hosts::default(),
             secret_env: std::sync::OnceLock::new(),
             grant_reach: std::sync::OnceLock::new(),
+            flow_policy: std::sync::OnceLock::new(),
             org_reach: std::sync::OnceLock::new(),
             queues: queue::Queues::default(),
             settings_cache: Mutex::new(HashMap::new()),
@@ -834,6 +838,11 @@ impl Code {
     /// Plug in roll-access's per-repo answer for scoped grants (searches across repos).
     pub fn set_grant_reach(&self, r: Arc<dyn GrantReach>) {
         let _ = self.grant_reach.set(r);
+    }
+
+    /// Plug in roll-access's flow guard policy and catalogue (roll code's own MCP server's guard).
+    pub fn set_flow_policy(&self, p: Arc<dyn FlowPolicy>) {
+        let _ = self.flow_policy.set(p);
     }
 
     /// The cluster, if this node is part of one.

@@ -496,9 +496,18 @@ pub fn parse_role(name: &str, v: &Value, api_key: bool) -> EsResult<Value> {
                             errors.push(privileges::unknown_index_privilege(p));
                         }
                     }
+                    // The names Elasticsearch refuses (after the entry's privileges, one error a
+                    // name): a `/…/` that isn't a regular expression, a list, a selector.
+                    errors.extend(names.iter().filter_map(|n| super::patterns::index_name_error(n)));
                     out.insert("names".into(), Value::Arr(names.into_iter().map(Value::from).collect()));
                     out.insert("privileges".into(), Value::Arr(privs.into_iter().map(Value::from).collect()));
                     if let Some(fs) = em.get("field_security") {
+                        // `FieldPermissions` is built when the entry is parsed: a pattern it
+                        // can't read refuses the role.
+                        if !strs(fs.get("grant")).iter().chain(&strs(fs.get("except"))).all(|p| super::patterns::field_is_valid(p)) {
+                            const REASON: &str = "unable to compute field permissions";
+                            return Err(EsError::parse(format!("failed to parse indices privileges for role [{name}] - {REASON}")).caused_by(EsError::security(400, REASON)));
+                        }
                         out.insert("field_security".into(), fs.clone());
                     }
                     if let Some(q) = em.get("query") {
@@ -536,7 +545,10 @@ pub fn parse_role(name: &str, v: &Value, api_key: bool) -> EsResult<Value> {
             }
             "transient_metadata" => {}
             "description" => description = Some(val.clone()),
-            "remote_indices" => remote_indices = Some(val.clone()),
+            "remote_indices" => {
+                errors.extend(val.as_array().into_iter().flatten().flat_map(|e| strs(e.get("names"))).filter_map(|n| super::patterns::index_name_error(&n)));
+                remote_indices = Some(val.clone())
+            }
             "remote_cluster" => remote_cluster = Some(val.clone()),
             "restriction" if api_key => restriction = Some(val.clone()),
             "global" => global = parse_global(val)?,
@@ -1218,6 +1230,15 @@ const SUPERUSER_PRIVILEGES: &str = r#"{"cluster":["all"],"global":[],"indices":[
 /// The privilege checks of `_has_privileges` (also used for user profiles): `(all granted,
 /// cluster, index, application)`.
 pub fn check_privileges(file: &super::FileRoles, st: &crate::meta::ClusterState, p: &Principal, body: &Value) -> EsResult<(bool, Value, Value, Value)> {
+    // One request compares so many action patterns and no more (`privileges::REQUEST_PAIRS`):
+    // an answer some comparison was left out of is never given.
+    match privileges::within_budget(privileges::REQUEST_PAIRS, || compare_privileges(file, st, p, body)) {
+        (out, false) => out,
+        (_, true) => Err(EsError::illegal_argument("the privileges to check are too many or too long: comparing their action patterns with the ones held takes more work than one request may do")),
+    }
+}
+
+fn compare_privileges(file: &super::FileRoles, st: &crate::meta::ClusterState, p: &Principal, body: &Value) -> EsResult<(bool, Value, Value, Value)> {
     let superuser = p.is_superuser();
     let eff = super::effective(file, st, p);
     let mut all = true;

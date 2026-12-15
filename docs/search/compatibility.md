@@ -1855,9 +1855,79 @@ Checked against Elasticsearch 9.5.5 (captures in
   `indices:data/read/scroll` by name on Elasticsearch (`read` and `all` hold it; a raw
   `indices:data/read/search` doesn't), a cluster permission on OpenSearch, else a plain 403
   naming the scroll with the first batch written, as on both. A run that stops at `max_docs`
-  or finds nothing reads no second batch. A difference left: `POST _search/scroll` itself needs
-  that action by name on Elasticsearch, and on roll continuing a scroll is its opener's whatever
-  roles it has.
+  or finds nothing reads no second batch.
+
+  A scroll's next page (`GET` or `POST _search/scroll`) is authorized as Elasticsearch 9.5.5
+  authorizes it (observed with security on), by the caller's roles as they are at that page:
+
+  | The caller | Its page |
+  |---|---|
+  | holds `indices:data/read/scroll` by name on some index (`read`, `all`, the raw action), whatever index the scroll reads | the next page of its own scroll |
+  | lost it since the scroll opened (a role removed or changed), or never had it (a raw `indices:data/read/search` opens a scroll) | 403 naming the scroll (`…, this action is granted by the index privileges [read,all]`). The scroll stays where it was, and its next page comes once a role grants the action again |
+  | an API key | needs it in its own descriptors and in its owner's roles (`… is unauthorized for API key id […] of user […]`) |
+  | holds cluster privileges alone | 403: no cluster privilege grants it |
+  | sends an id that doesn't parse | the same 403, the parse error (`Cannot parse scroll id`) its `caused_by`, for anyone who signs in. The cluster's own user, which no role is asked about, gets the 400 |
+  | somebody else (another user, another key of the same owner, the key's owner) | 404 `search_context_missing_exception`; 403 first for a caller without the action |
+
+  The request's own 400s come first (no `scroll_id`, a keep-alive that isn't a time, an unknown
+  body field); a keep-alive past `search.max_keep_alive` comes after the 403. The scroll's
+  indices aren't asked about again: `read` on another index continues it, and it keeps the
+  document and field level security it opened with, as Elasticsearch's context does. Clearing a
+  scroll by id needs no privilege. `_all` (the path's, the body's, or among a list's ids) needs
+  the cluster action `cluster:admin/indices/scroll/clear_all` (`manage`, `all`): 403 naming it
+  otherwise. A scroll over linked clusters with a part on this cluster is authorized here the
+  same way, and each remote authorizes its own part by the `remote_indices` privileges its call
+  carries. An OpenSearch-flavor cluster's rule is the plugin's (the cluster permission, above).
+  Differences left, each stricter than Elasticsearch:
+  - Elasticsearch drops a scroll when somebody else who holds the scroll action sends its id
+    (the opener's next page is then the 404), and frees a scroll for anyone who sends its id to
+    `DELETE _search/scroll`. On roll a scroll is its opener's to continue and to clear, and
+    nobody else's request changes it (their clear is the 404 with `num_freed: 0`).
+  - `_all` with the cluster action clears every scroll of the cluster on Elasticsearch, and
+    the caller's own on roll.
+  - A point in time isn't bound to who opened it on Elasticsearch: anyone who may search its
+    indices searches it, and anyone closes it. On roll it's its opener's, as a scroll is. Its
+    searches are authorized as there (`indices:data/read/search` on its indices, by the roles as
+    they are then, so a role that lost the index gets 403 and a raw search action is enough).
+
+  A write an ingest pipeline moves (`_index`, `reroute`; the request's `pipeline` or the
+  index's default one) is authorized where it lands as the item it is, as on Elasticsearch
+  9.5.5 and OpenSearch 3.9: `indices:data/write/bulk[s]` there, and
+  `indices:data/write/index:op_type/index` or `…/index:op_type/create` (a create asked for, or
+  an automatic id's), and `indices:admin/auto_create` when nothing is there, before anything is
+  created. That holds for the index API, `_bulk`, `_update_by_query` and `_reindex`, and a
+  refused write is reported under the index it moved to (`_bulk`'s item `_index`, a by-query's
+  `failures[].index`).
+
+  | The caller's privileges on the destination | An index item moved there | A create moved there |
+  |---|---|---|
+  | `index`, `write`, `all` | written | written |
+  | `create_doc` (roll's `append` and `otel` keys) | 403 naming `…/index:op_type/index` | written (409 when the id is there) |
+  | a raw `indices:data/write/index` | 403 naming `indices:data/write/bulk[s]` | 403, the same |
+  | none | 403 naming `indices:data/write/bulk[s]` | 403, the same |
+
+  A difference that's stricter, and safe: Elasticsearch authorizes a moved write only where it
+  lands, so a caller with nothing on the index it named writes through a pipeline that moves
+  the document to one it may write; roll asks for the item at the index it named as well.
+
+  The index, create, delete and update APIs each run as a one-item bulk request: after their
+  own action on the index they need `indices:data/write/bulk` by name (a cluster permission on
+  OpenSearch), so a raw `indices:data/write/delete` with `indices:data/write/bulk[s]` deletes
+  nothing (403 naming the bulk), as on both.
+
+  `slices=auto` on a delete or update by query or a reindex counts the shards of the indices
+  the request reads, as its caller, before it searches them: `indices:admin/shards/search_shards`
+  on one of them at least on Elasticsearch (`read`, `view_index_metadata`, `manage` and `all`
+  hold it; a raw `indices:data/read/search` doesn't), else a plain 403 naming them all; on
+  every one of them on OpenSearch (`indices_all` holds it there; the `read`, `write` and `crud`
+  action groups don't). A number of slices asks for nothing. `read` reads `GET
+  {index}/_search_shards` by the same action.
+
+  A by-query's script runs for every document of a batch before any of the batch is written
+  (the bulk request is built first, as on Elasticsearch), a reindex's too: a script that fails
+  on one document leaves the batch's others as they were, and earlier batches stay written. A
+  reindex's writes are authorized as one bulk request a batch, which on OpenSearch fails the
+  index items beside a delete the caller may not make (3.9, observed).
 
   An update reads the whole document
   and writes it back, so where the caller's document or field level security restricts the
@@ -1938,7 +2008,18 @@ Checked against Elasticsearch 9.5.5 (captures in
   holder of `…/healt?` has `…/health`, `…/healt?`, `…/healt\?` and `…/healthy` and not
   `…/healt`, `…/heal??` or `…/heal*`; `monitor` has `cluster:monitor/?` and not
   `cluster:monito?`; `manage` has `cluster:admin/xpack/securitx` and not
-  `cluster:admin/xpack/securit?`, which reaches the security actions it leaves out.
+  `cluster:admin/xpack/securit?`, which reaches the security actions it leaves out. A held `?`
+  covers an asked `*` when what follows either way is covered: a holder of `cluster:monitor/?`
+  has `cluster:monitor/*alth` and `cluster:monitor/a*` and not `cluster:monitor/*`. One
+  request compares 16,777,216 pairs of pattern characters at most (ten thousand pairs of names
+  as long as actions are, four of 2,000 characters), and answers 400
+  `illegal_argument_exception` past that rather than answer from what it left out.
+  Elasticsearch has no such number: it refuses a pattern whose automaton takes too long to
+  build (500 `too_complex_to_determinize_exception`, at the role's put and in
+  `_has_privileges`), which roll accepts. A difference left: a named privilege asked of a
+  caller who holds its actions through several raw names (`delete` of a holder of raw
+  `…/write/delete` and `…/write/bulk`) is held on Elasticsearch, which adds them up, and not
+  held on roll.
 
   A privilege's name is lowercased before it's resolved, as on Elasticsearch, a named one's
   and a raw one's: `MONITOR` is `monitor`, `Read` is `read`, `CLUSTER:MONITOR/HEAL` the prefix
@@ -1947,9 +2028,56 @@ Checked against Elasticsearch 9.5.5 (captures in
   as written (`GET _security/role`), `GET _security/user/_privileges` lists them lowercased,
   and a name nothing resolves is refused by the name it lowercases to (`unknown cluster
   privilege [bogus]`). Index names stay as written (`A1` isn't `a1`). An OpenSearch-flavor
-  role's names are as written, as OpenSearch Security's are. A difference left: `?` in a
-  role's index names (`"names": ["a?"]`) is one character on Elasticsearch, and on roll matches
-  only itself.
+  role's names are as written, as OpenSearch Security's are.
+
+  A role's index names are Elasticsearch's patterns (`Automatons`, `StringMatcher`), for a
+  role's and an API key's descriptors alike. The 198 patterns observed on 9.5.5, with the
+  indices and aliases each reaches, are `tests/fixtures/security/name_patterns.json`:
+
+  | The name | Reaches |
+  |---|---|
+  | `a?`, `a??` | `a` and one more character, or two (a character is a code point: `a?b` reaches `a😀b`) |
+  | `a*1`, `a**`, `*` | `*` is any run of characters |
+  | `a\1*`, `\a1*`, `a\1?` | `a1…`: in a name with `*` or `?`, `\` takes the next character as written (`a1\*` and `a\?` reach nothing an index can be called) |
+  | `a\1`, `\a1` | nothing: a name with no `*` and no `?` is compared whole, its `\` a character |
+  | `A1` | the alias written so; index names are lowercase, so it never reaches `a1` |
+  | `<logs-{now/d}>`, `-a1`, `+a1`, `_all`, the empty name | nothing: a role's names aren't date math, exclusions or `_all`. A request's date math is resolved before it's authorized, so `logs-*` reaches `<logs-{now/d}>` |
+  | `/a[0-9]/`, `/a1\|a2/`, `/a.*/` | a Lucene regular expression between the slashes, matched against the whole name |
+  | `/~(a1)/`, `/a.*&.*1/`, `/a<1-20>/`, `/a@/`, `/"a.b"/` | Lucene's optional operators are all on: complement, intersection, a numeric interval, any string, a quoted string |
+  | `/^a1$/`, `/(?i)a1/`, `/(?:a1)/`, `/[[:alpha:]]1/`, `/a[1&&[^2]]/` | not `a1`: `^`, `$` and `(?` are characters, and classes are Lucene's (`/a1$/` reaches an index called `a1$`) |
+
+  A role is refused (400 `action_request_validation_exception`, one line a name, after its
+  entry's unknown privileges) for a name that starts with `/` and isn't a regular expression
+  (`invalid regular expression pattern [/a1]`: no closing slash, `/a(/`, `/a\x31/`,
+  `/\p{L}1/`, `/a1\b/`), a list (`commas [,] are not allowed in the index name expression
+  [a1,a2]`) or a selector (`selectors [::] are not allowed in the index name expression
+  [a::failures]`), in `indices` and `remote_indices`, and in an API key's descriptors.
+  `_has_privileges` asked about a name that is a pattern compares the two as automata, as
+  Elasticsearch does: a holder of `a*` has `a?`, `a\?` and `/a[0-9]/`; a holder of `a?` has
+  `/a1/` and not `a*`; a holder of `/a[0-9]/` has `/a\d/` and not `a?`; the names of one entry
+  count together (`["a?", "a??"]` has `/a.{1,2}/`); the empty name is never held. There every
+  name is the wildcard, as on Elasticsearch: a holder of `a\1` has `a1`, which it can't read.
+  Differences left:
+  - a regular expression whose automaton is over 1 MiB reaches nothing (Elasticsearch's only
+    bound is `xpack.security.automata.max_determinized_states`);
+  - a regular expression with `<name>` in it (`/(?P<n>a1)/`) is stored on both and reaches
+    nothing on roll, where Elasticsearch then fails every request of the role's users (400 `The
+    set of patterns […] is invalid`);
+  - `_has_privileges` counts the names of one entry together and not those of several entries
+    or roles (Elasticsearch unites the entries whose privileges cover the asked one): `false`
+    where Elasticsearch may answer `true`;
+  - an OpenSearch-flavor role's names are read as before (`*`, and a `/regex/` in Rust's
+    syntax), where the plugin also reads `?` as one character.
+
+  A field security's `grant` and `except` are the same patterns (`FieldPermissions`), every
+  one the wildcard: `except: ["secret?"]`, `["/secret.*/"]` and `["s\1"]` hide what they
+  name, `grant: ["a?"]` shows `a1` and `ab`, and `*` and `?` span dots (`o.?1` names `o.s1`).
+  A pattern that can't be read refuses the role (400 `failed to parse indices privileges for
+  role [r] - unable to compute field permissions`), and an exception stored before that check
+  hides every field of its entry. A difference left: Elasticsearch also refuses an exception
+  that isn't a subset of its grant (`Exceptions for field permissions must be a subset of the
+  granted fields but b is not a subset of a*`), which roll stores (it hides what it names). An
+  OpenSearch-flavor role's field patterns are `*` alone, as before.
 
   A status holds Elasticsearch's fields and no more, since `monitor` reads anyone's: `id`,
   `is_running`, `is_partial`, the times, `completion_status` and, for an async search, `_shards`

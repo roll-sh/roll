@@ -110,7 +110,7 @@ pub const INDEX: &[Named] = &[
     Named { name: "manage_follow_index", patterns: &["indices:admin/xpack/ccr/*", "indices:admin/close", "indices:admin/create"] },
     Named { name: "manage_ilm", patterns: &["indices:admin/ilm/*"] },
     Named { name: "manage_leader_index", patterns: &["indices:admin/xpack/ccr/forget_follower*"] },
-    Named { name: "read_cross_cluster", patterns: &["internal:transport/proxy/indices:data/read/*", "indices:data/read/sql/*", "indices:data/read/esql/*"] },
+    Named { name: "read_cross_cluster", patterns: &["internal:transport/proxy/indices:data/read/*", "indices:data/read/sql/*", "indices:data/read/esql/*", "indices:admin/shards/search_shards"] },
     Named { name: "read_failure_store", patterns: &["indices:data/read/failure_store/*"] },
     Named {
         name: "view_index_metadata",
@@ -129,6 +129,7 @@ pub const INDEX: &[Named] = &[
             "indices:admin/data_stream/lifecycle/get",
             "indices:admin/data_stream/lifecycle/explain",
             "indices:admin/exists",
+            "indices:admin/shards/search_shards",
         ],
     },
     // ES|QL views (`_query/view/{name}`), authorized on the view's name.
@@ -142,9 +143,13 @@ pub const INDEX: &[Named] = &[
     Named { name: "read_dataset_metadata", patterns: &["indices:admin/esql/dataset/get"] },
     Named { name: "manage_dataset", patterns: &["indices:admin/esql/dataset/*"] },
     Named { name: "monitor", patterns: &["indices:monitor/*", "indices:admin/data_stream/get", "indices:admin/data_stream/lifecycle/explain"] },
-    Named { name: "read", patterns: &["indices:data/read/*", "indices:admin/resolve/index"] },
-    Named { name: "write", patterns: &["indices:data/write/*", "indices:admin/mapping/auto_put"] },
+    // `manage` before `read` and `write`, as Elasticsearch lists them where two of them grant
+    // an action (`[view_index_metadata,manage,read,all]`, `[auto_configure,manage,write,all]`).
     Named { name: "manage", patterns: &["indices:monitor/*", "indices:admin/*"] },
+    // `read` counts an index's shards too (`_search_shards`, a by-query's `slices=auto`): that
+    // one action, not what follows its name.
+    Named { name: "read", patterns: &["indices:data/read/*", "indices:admin/resolve/index", "indices:admin/shards/search_shards"] },
+    Named { name: "write", patterns: &["indices:data/write/*", "indices:admin/mapping/auto_put"] },
     Named { name: "all", patterns: &["indices:*"] },
 ];
 
@@ -188,6 +193,62 @@ struct Pattern(Vec<Tok>);
 /// The most token pairs two patterns are compared over ([`Pattern::covers`],
 /// [`Pattern::overlaps`]): names come from a request's body.
 const MAX_PAIRS: usize = 1 << 22;
+
+/// The token pairs one `_has_privileges` request may compare in all ([`within_budget`]): a few
+/// pairs of the longest names [`MAX_PAIRS`] lets through, or ten thousand pairs of names as
+/// long as actions are. Elasticsearch has no such number: it refuses an automaton that takes
+/// too long to build (`too_complex_to_determinize_exception`).
+pub const REQUEST_PAIRS: u64 = 1 << 24;
+
+thread_local! {
+    /// The token pairs left to the comparisons of the request this thread is answering, and
+    /// whether one was refused for want of them. `None` outside [`within_budget`].
+    static BUDGET: std::cell::Cell<Option<(u64, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f`, which compares patterns ([`Permission::has_cluster_privilege`],
+/// [`Permission::has_index_privilege`]), with `pairs` token pairs to spend in all. A comparison
+/// there aren't enough left for isn't made and answers as one past [`MAX_PAIRS`] does (not
+/// held). The second value: whether that happened, so the caller refuses the request rather
+/// than answer from it. Both sides of a comparison can be the caller's (the names asked about,
+/// and an API key's own descriptors), and before this a 1 MB body kept a thread for half a
+/// minute.
+pub fn within_budget<T>(pairs: u64, f: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BUDGET.set(None);
+        }
+    }
+    let refused = || BUDGET.get().is_some_and(|(_, refused)| refused);
+    // Inside another: the request's one budget (a profile check runs one per user).
+    if BUDGET.get().is_some() {
+        let out = f();
+        return (out, refused());
+    }
+    BUDGET.set(Some((pairs, false)));
+    let restore = Restore;
+    let out = f();
+    let spent = refused();
+    drop(restore);
+    (out, spent)
+}
+
+/// Whether a comparison over `pairs` token pairs may run: always outside [`within_budget`],
+/// and inside it while that many are left (they are taken).
+fn afford(pairs: usize) -> bool {
+    let Some((left, refused)) = BUDGET.get() else { return true };
+    match left.checked_sub(pairs as u64) {
+        Some(rest) => {
+            BUDGET.set(Some((rest, refused)));
+            true
+        }
+        None => {
+            BUDGET.set(Some((left, true)));
+            false
+        }
+    }
+}
 
 impl Pattern {
     /// Elasticsearch's wildcard syntax (`Automatons.wildcard`): `*` is any run of characters,
@@ -278,11 +339,14 @@ impl Pattern {
     /// Whether the pattern matches every string `asked` matches (Elasticsearch's
     /// `Operations.subsetOf` of the two automata). Each of `asked`'s tokens is taken by one that
     /// accepts all it stands for: a character by itself, `?` or `*`; `?` by `?` or `*`; `*` by
-    /// `*` alone. `false` past [`MAX_PAIRS`]: never held by a guess.
+    /// `*`, or by a `?` when what follows either way is covered: the `*` standing for nothing
+    /// (the `?` takes what comes after it), and for a character or more (the `?` takes the
+    /// first and the `*` is still to cover). So `?` covers `*alth`, and `*` alone covers `*`.
+    /// `false` past [`MAX_PAIRS`]: never held by a guess.
     fn covers(&self, asked: &Pattern) -> bool {
         let (held, asked) = (&self.0, &asked.0);
         let (n, m) = (held.len(), asked.len());
-        if n.saturating_mul(m) > MAX_PAIRS {
+        if n.saturating_mul(m) > MAX_PAIRS || !afford(n * m) {
             return false;
         }
         // `below[j]`: whether `held[i + 1..]` covers `asked[j..]`.
@@ -293,7 +357,8 @@ impl Pattern {
             for j in (0..=m).rev() {
                 row[j] = match held[i] {
                     Tok::Many => below[j] || (j < m && row[j + 1]),
-                    Tok::One => j < m && asked[j] != Tok::Many && below[j + 1],
+                    Tok::One if j < m && asked[j] == Tok::Many => below[j] && row[j + 1],
+                    Tok::One => j < m && below[j + 1],
                     lit => j < m && asked[j] == lit && below[j + 1],
                 };
             }
@@ -307,7 +372,7 @@ impl Pattern {
     fn overlaps(&self, other: &Pattern) -> bool {
         let (a, b) = (&self.0, &other.0);
         let (n, m) = (a.len(), b.len());
-        if n.saturating_mul(m) > MAX_PAIRS {
+        if n.saturating_mul(m) > MAX_PAIRS || !afford(n * m) {
             return true;
         }
         // `below[j]`: whether `a[i + 1..]` and `b[j..]` share a string.
@@ -590,7 +655,9 @@ pub fn listed_action(api: &str) -> Option<(Scope, String)> {
         "rank_eval" => Some((Index, "indices:data/read/rank_eval")),
         "open_point_in_time" => Some((Index, "indices:data/read/open_point_in_time")),
         // Not `async_search.status`: it stays a cluster action (`super::actions`), closed to a
-        // caller without it wherever `authorize_action`'s own check for it goes.
+        // caller without it wherever `authorize_action`'s own check for it goes. A scroll's
+        // page and `_all` are authorized where the request is read (`authorize_scroll_page`,
+        // `authorize_clear_all_scrolls`): after its 400s, as on Elasticsearch.
         "scroll" | "clear_scroll" | "close_point_in_time" | "async_search.get" | "async_search.delete" => Some((Any, "indices:data/read/scroll")),
         "eql.search" => Some((Index, "indices:data/read/eql")),
         "graph.explore" => Some((Index, "indices:data/read/xpack/graph/explore")),
@@ -956,14 +1023,15 @@ impl Permission {
         })
     }
 
-    /// Whether the role holds an index privilege on `index`: a named one (directly, through
-    /// `all`, or through a privilege granting every action of it) or a raw action name
-    /// ([`asked_raw`]). The name in any case, on Elasticsearch ([`lowered`]).
+    /// Whether the role holds an index privilege on `index` (a name or a pattern of names,
+    /// [`grant_covers`]): a named one (directly, through `all`, or through a privilege granting
+    /// every action of it) or a raw action name ([`asked_raw`]). The name in any case, on
+    /// Elasticsearch ([`lowered`]).
     pub fn has_index_privilege(&self, privilege: &str, index: &str) -> bool {
         let privilege = &*self.raw.name(privilege);
         let asked = asked_raw(privilege, self.raw);
         self.indices.iter().any(|g| {
-            grant_names(g, index) && g.privileges.iter().any(|p| p == privilege || p == "all" || asked.as_ref().is_some_and(|a| index_grants_subject(p, Subject::All(a), g.raw)) || implies_index(p, privilege, g.raw))
+            grant_covers(g, index) && g.privileges.iter().any(|p| p == privilege || p == "all" || asked.as_ref().is_some_and(|a| index_grants_subject(p, Subject::All(a), g.raw)) || implies_index(p, privilege, g.raw))
         })
     }
 
@@ -993,9 +1061,15 @@ fn implies_cluster(a: &str, b: &str, raw: Raw) -> bool {
     implies(CLUSTER, |p, action| cluster_grants_as(p, action, raw), a, b)
 }
 
-/// Index name patterns of roles: wildcards, or `/regex/` (Lucene regexp syntax, which for the
-/// patterns roles use agrees with Rust's for the common subset; `~(..)` is the complement).
-pub fn index_pattern_matches(pattern: &str, index: &str) -> bool {
+/// Whether a role's index name `pattern` names `index`, as its dialect reads it. An
+/// Elasticsearch role's: [`super::patterns::index_name`] (a wildcard with `?` and `\`, or a
+/// Lucene regular expression between slashes). An OpenSearch role's: `*` alone, or a `/regex/`
+/// in the plugin's syntax (Java's, which Rust's agrees with for the patterns roles use; `~(..)`
+/// is the complement).
+pub fn index_pattern_matches(pattern: &str, index: &str, raw: Raw) -> bool {
+    if raw == Raw::Prefix {
+        return super::patterns::index_name(pattern, index);
+    }
     if pattern.len() > 1 && pattern.starts_with('/') && pattern.ends_with('/') {
         let inner = &pattern[1..pattern.len() - 1];
         if let Some(rest) = inner.strip_prefix("~(").and_then(|r| r.strip_suffix(')')) {
@@ -1006,15 +1080,35 @@ pub fn index_pattern_matches(pattern: &str, index: &str) -> bool {
     glob(pattern, index)
 }
 
+/// Whether a pattern of grant `g` may name watch records: it names a dot index (`.watch*`,
+/// `.watcher-history-*`, as Elasticsearch's watcher roles do) or the grant allows restricted
+/// indices.
+fn names_history(g: &IndexGrant, pattern: &str) -> bool {
+    g.allow_restricted || pattern.starts_with('.') || pattern.starts_with("/\\.")
+}
+
 /// Whether grant `g` names `index`: one of its patterns matches it, and for watch records
-/// (`.watcher-history-*`) the pattern names a dot index (`.watch*`, `.watcher-history-*`, as
-/// Elasticsearch's watcher roles do) or the grant allows restricted indices. Watch records print
+/// (`.watcher-history-*`) the pattern may name them ([`names_history`]). Watch records print
 /// the requests watches sent and a branch's copy holds its parent's, so a grant of `*` (an app's
 /// link, a preview's data key on a branch) doesn't read them. Not a restricted index: roles that
 /// name them keep working as on Elasticsearch.
 pub fn grant_names(g: &IndexGrant, index: &str) -> bool {
     let history = is_watch_history(index);
-    g.names.iter().any(|n| index_pattern_matches(n, index) && (!history || g.allow_restricted || n.starts_with('.') || n.starts_with("/\\.")))
+    g.names.iter().any(|n| index_pattern_matches(n, index, g.raw) && (!history || names_history(g, n)))
+}
+
+/// Whether grant `g` holds every name `asked` stands for: what `_has_privileges` asks about an
+/// index name, which may itself be a pattern. On Elasticsearch the asked pattern's automaton
+/// must be a subset of the entry's names' ([`super::patterns::covers`]): a holder of `a*` has
+/// `a?` and `/a[0-9]/`, a holder of `a?` doesn't have `a*`. An OpenSearch role's names match
+/// the asked name as written, as before.
+fn grant_covers(g: &IndexGrant, asked: &str) -> bool {
+    if g.raw != Raw::Prefix {
+        return grant_names(g, asked);
+    }
+    let history = is_watch_history(asked);
+    let held: Vec<&str> = g.names.iter().map(String::as_str).filter(|n| !history || names_history(g, n)).collect();
+    super::patterns::covers(&held, asked)
 }
 
 /// Whether `index` holds watch records ([`grant_names`]).
@@ -1381,6 +1475,45 @@ mod tests {
         assert_eq!(has("q4", asked, "index").await, "indices:data/read/??? indices:data/read/???? indices:data/read/get indices:data/read/mget");
         let asked = r#"{"index":[{"names":["i"],"privileges":["indices:data/read/\\*","indices:data/read/*","indices:data/read/get"]}]}"#;
         assert_eq!(has("e2", asked, "index").await, r"indices:data/read/\*");
+        // A held `?` covers an asked `*` when what follows either way is covered: the `*`
+        // standing for nothing, and for a character or more.
+        for (m, uri, body) in [
+            ("PUT", "/_security/role/h1", r#"{"cluster":["cluster:?"]}"#),
+            ("PUT", "/_security/role/h2", r#"{"cluster":["cluster:monitor/?"]}"#),
+            ("PUT", "/_security/role/h3", r#"{"cluster":["cluster:monitor/*?"]}"#),
+            ("PUT", "/_security/role/h4", r#"{"cluster":["cluster:monitor/?*lth"]}"#),
+            ("PUT", "/_security/role/h5", r#"{"cluster":["cluster:monitor/??"]}"#),
+            ("PUT", "/_security/role/h6", r#"{"cluster":["cluster:monitor/?a"]}"#),
+        ] {
+            let (s, b) = call(m, uri, body, "").await;
+            assert!(s < 300, "{m} {uri}: {s} {b}");
+            let user = uri.rsplit('/').next().unwrap();
+            let (s, b) = call("PUT", &format!("/_security/user/{user}"), &format!(r#"{{"password":"pw123456","roles":["{user}"]}}"#), "").await;
+            assert_eq!(s, 200, "{user}: {b}");
+        }
+        assert_eq!(has("h1", r#"{"cluster":["cluster:*/health","cluster:*","cluster:**x","cluster:*?"]}"#, "cluster").await, "cluster:**x cluster:*/health cluster:*?");
+        let asked = r#"{"cluster":["cluster:monitor/*alth","cluster:monitor/*","cluster:monitor/*a","cluster:monitor/*ab","cluster:monitor/a*","cluster:monitor/*?","cluster:monitor/*a*b"]}"#;
+        for (who, held) in [
+            ("h2", "cluster:monitor/*? cluster:monitor/*a cluster:monitor/*a*b cluster:monitor/*ab cluster:monitor/*alth cluster:monitor/a*"),
+            ("h3", "cluster:monitor/*? cluster:monitor/*a cluster:monitor/*a*b cluster:monitor/*ab cluster:monitor/*alth cluster:monitor/a*"),
+            ("h4", "cluster:monitor/*alth"),
+            ("h5", "cluster:monitor/*a*b cluster:monitor/*ab cluster:monitor/*alth"),
+            ("h6", ""),
+        ] {
+            assert_eq!(has(who, asked, "cluster").await, held, "{who}");
+        }
+        // One request compares so many patterns and no more: names as long as a request can
+        // make them are refused, not answered from what was left out, and the next request has
+        // its own budget.
+        let long = |fill: &str| format!("cluster:monitor/{}", fill.repeat(1000));
+        let (s, b) = call("PUT", "/_security/role/longr", &format!(r#"{{"cluster":["manage_own_api_key","{}","{}","{}","{}","{}"]}}"#, long("a?"), long("b?"), long("c?"), long("d?"), long("e?")), "").await;
+        assert!(s < 300, "{s} {b}");
+        let (s, b) = call("PUT", "/_security/user/longr", r#"{"password":"pw123456","roles":["longr"]}"#, "").await;
+        assert_eq!(s, 200, "{b}");
+        let (s, b) = call("POST", "/_security/user/_has_privileges", &format!(r#"{{"cluster":["{}","{}","{}","{}","{}"]}}"#, long("?v"), long("?w"), long("?x"), long("?y"), long("?z")), "longr").await;
+        assert!(s == 400 && b.contains("illegal_argument_exception") && b.contains("too many or too long"), "{s} {b}");
+        let (s, b) = call("POST", "/_security/user/_has_privileges", &format!(r#"{{"cluster":["{}","cluster:monitor/health"]}}"#, long("a?")), "longr").await;
+        assert!(s == 200 && b.contains(r#""cluster:monitor/health":false"#) && b.contains(r#""has_all_requested":false"#), "{s} {}", &b[b.len().saturating_sub(200)..]);
         // `read`: what stays under `indices:data/read/`.
         let asked = r#"{"index":[{"names":["i"],"privileges":["indices:data/read/?","indices:data/read/\\*","indices:data/read/ge?","indices:data/rea?","indices:data/rea?/x","indices:data/write/?"]}]}"#;
         assert_eq!(has("keyer", asked, "index").await, r"indices:data/read/? indices:data/read/\* indices:data/read/ge?");
@@ -1431,9 +1564,44 @@ mod tests {
 
     #[test]
     fn regex_patterns() {
-        assert!(index_pattern_matches("/~(([.]|ilm-history-).*)/", "logs"));
-        assert!(!index_pattern_matches("/~(([.]|ilm-history-).*)/", ".kibana"));
-        assert!(index_pattern_matches("/lo.*/", "logs"));
+        for raw in [Raw::Prefix, Raw::Whole] {
+            assert!(index_pattern_matches("/~(([.]|ilm-history-).*)/", "logs", raw));
+            assert!(!index_pattern_matches("/~(([.]|ilm-history-).*)/", ".kibana", raw));
+            assert!(index_pattern_matches("/lo.*/", "logs", raw));
+        }
+    }
+
+    /// A role's index names are read as its dialect reads them: Elasticsearch's `?` is one
+    /// character and its `/…/` a Lucene regular expression (`^` and `$` are characters, there
+    /// is no `(?i)`); an OpenSearch role's are as they were. `_has_privileges` asked about a
+    /// pattern holds it when every name it stands for is held. The table Elasticsearch 9.5.5
+    /// answered is `patterns::tests`.
+    #[test]
+    fn index_names_are_read_as_the_dialect_reads_them() {
+        let role = |names: &str, raw: Raw| Permission::read(&crate::json::parse(format!(r#"{{"indices":[{{"names":{names},"privileges":["read"]}}]}}"#).as_bytes()).unwrap().unwrap(), raw);
+        let read = "indices:data/read/search";
+        for (names, index, es, os) in [
+            (r#"["a?"]"#, "a1", true, false),
+            (r#"["a?"]"#, "a12", false, false),
+            (r#"["a\\1*"]"#, "a1", true, false),
+            (r#"["a\\1"]"#, "a1", false, false),
+            (r#"["/^a1$/"]"#, "a1", false, true),
+            (r#"["/(?i)a1/"]"#, "A1", false, true),
+            (r#"["/[[:alpha:]]1/"]"#, "a1", false, true),
+            (r#"["/a&b/"]"#, "a&b", false, true),
+            (r#"["/a<1-20>/"]"#, "a11", true, false),
+            (r#"["A1"]"#, "a1", false, false),
+            // A reserved role's name (`kibana_system`): an intersection with a complement.
+            (r#"["/metrics-.*&~(metrics-endpoint\\.metadata_current_default.*)/"]"#, "metrics-x", true, false),
+            (r#"["/metrics-.*&~(metrics-endpoint\\.metadata_current_default.*)/"]"#, "metrics-endpoint.metadata_current_default-1", false, false),
+            (r#"["a*"]"#, "a1", true, true),
+        ] {
+            assert_eq!(role(names, Raw::Prefix).allows_index(read, index, false), es, "{names} names {index} on Elasticsearch");
+            assert_eq!(role(names, Raw::Whole).allows_index(read, index, false), os, "{names} names {index} on OpenSearch");
+        }
+        for (names, asked, has) in [(r#"["a*"]"#, "a?", true), (r#"["a?"]"#, "a*", false), (r#"["a?"]"#, "/a[0-9]/", true), (r#"["/a[0-9]/"]"#, "a?", false), (r#"["a?","a??"]"#, "/a.{1,2}/", true), (r#"["*"]"#, "", false)] {
+            assert_eq!(role(names, Raw::Prefix).has_index_privilege("read", asked), has, "{names} asked {asked}");
+        }
     }
 
     #[test]

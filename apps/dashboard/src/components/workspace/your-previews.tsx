@@ -1,7 +1,7 @@
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import { AppShell } from "../app-shell";
-import { Connecting } from "../ui";
+import { Connecting } from "../loading";
 import { matches, type PreviewShow } from "@/lib/preview-filter";
 import { previewsApi, type Preview } from "@/lib/previews-api";
 import { useWorkspace } from "@/lib/workspace-store";

@@ -16,8 +16,14 @@ use std::time::Instant;
 /// Where a route is answered in a read region (docs/secrets/multi-region.md, 4.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Served {
-    /// From the replica, while the node is fresh.
+    /// From the replica, while the node is fresh: names and metadata.
     Local,
+    /// A read of values from the replica (a reveal, `…/values`, a resolve, an export), while the
+    /// replica is within [`crate::VALUES_MAX_STALE`] of the home. The product audits it through the
+    /// region's spool before it answers, and sends it home (`READ_ONLY_HEADER`) when it can't: no
+    /// spool, or the read would issue a dynamic credential or read a live link (the design's
+    /// `LocalOrHome`: whether a read issues is known only as it resolves).
+    Values,
     /// Forwarded to the home, as it came.
     Home,
     /// Here whatever the node's freshness: health and `/v1/info`, which say what this node is.
@@ -125,6 +131,12 @@ impl Region {
         self.fresh().check(now)
     }
 
+    /// Whether this node serves values from its replica now ([`Freshness::check_values`]).
+    pub fn check_values(&self) -> Result<Position, Refusal> {
+        let now = (self.clock)();
+        self.fresh().check_values(now)
+    }
+
     async fn forward(&self, req: Request<Bytes>, client: Option<String>) -> Response {
         // The request as it came: its method, URI, headers and body. Nothing this node attached
         // (its router's path parameters, its peer) goes along.
@@ -179,7 +191,7 @@ async fn serve(State((region, served)): State<(Arc<Region>, Classify)>, req: Req
     if class == Served::Home {
         return region.forward(Request::from_parts(parts, body), client).await;
     }
-    let at = match region.check() {
+    let at = match if class == Served::Values { region.check_values() } else { region.check() } {
         Ok(at) => at,
         Err(refusal) => return refusal.into_response(),
     };

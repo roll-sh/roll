@@ -389,7 +389,11 @@ async fn index_resolved(ctx: &Ctx<'_>, target: write::Target, mut args: WriteArg
     // Ingest runs before auto ids exist.
     let ingest_args = if auto_id { std::borrow::Cow::Owned(WriteArgs { id: None, ..args.clone() }) } else { std::borrow::Cow::Borrowed(&args) };
     let requested = target.index.name.clone();
-    let moved = |index: &str, creates: bool| crate::xpack::security::check_moved_write(ctx, index, creates);
+    // Where a pipeline sends the document, the write is authorized as the item it is: a create
+    // (asked for, or an automatic id's) or an index, with the id and routing it was sent with.
+    let op = if args.create || auto_id { crate::xpack::security::WriteOp::Create } else { crate::xpack::security::WriteOp::Index };
+    let (sent_id, sent_routing) = (id.clone(), args.routing.clone());
+    let moved = |index: &str, creates: bool| crate::xpack::security::check_moved_write(ctx, index, creates, op, &sent_id, sent_routing.as_deref());
     let ran = crate::ingest::run_for_write(cluster, target, &ingest_args, &id, value, source, ctx.now_ms, Some(&ctx.ingest_nanos), Some(&moved)).await;
     let ran = match ran {
         // An index the write created and the pipeline moved the document out of (or refused it
@@ -422,7 +426,7 @@ async fn index_resolved(ctx: &Ctx<'_>, target: write::Target, mut args: WriteArg
                 if let Some(only) = &args.index_only {
                     return Err(EsError::illegal_argument(format!("a connector's sync can't write document [{id}] outside [{only}] (to [{}])", t.index.name)));
                 }
-                crate::xpack::security::check_moved_write(ctx, &t.index.name, false)?;
+                moved(&t.index.name, false).map_err(|e| e.with_hidden("item_index", Value::Str(t.index.name.clone())))?;
             }
             if let Some(ingested) = ingested {
                 let crate::ingest::Ingested { args: changed, executed: ran, created } = *ingested;

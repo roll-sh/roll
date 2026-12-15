@@ -125,6 +125,14 @@ export function FileView({
   defaultBranch?: string | null;
   data: FileData;
 }) {
+  // A link to a line (`#L12`: a search hit, a permalink) of a file shown as a preview (a table, a
+  // rendered Markdown file, an SVG picture) is to its text: the Code view has lines. A whole
+  // address: a bare `?…` href resolves against the site's root.
+  const navigate = useNavigate();
+  const preview = view.kind === "table" || view.kind === "markdown" || (view.kind === "image" && /\.svg$/i.test(path));
+  useEffect(() => {
+    if (preview && /^#L\d/.test(window.location.hash)) void navigate({ href: `${window.location.pathname}?plain=1${window.location.hash}`, replace: true });
+  }, [preview, navigate]);
   const permalink = changeset ? blobHref(repo, changeset, path) : null;
   const raw = codeApi.blobUrl(repo, changeset ?? rev, path);
   const [picture, setPicture] = useState<{ w: number; h: number } | null>(null);
@@ -340,11 +348,6 @@ function Picture({ repo, rev, path, raw, onSize }: { repo: string; rev: string; 
 /** Preview / Code for markdown files, as links (`?plain=1`). */
 /** A CSV or TSV file as a table (GitHub's): its first row the header, each row numbered, as wide as it needs. */
 function DataTable({ table }: { table: import("@/lib/csv").Table }) {
-  // A link to a line (`#L12`: a search hit, a permalink) is to the text: the Code view has lines.
-  const navigate = useNavigate();
-  useEffect(() => {
-    if (/^#L\d/.test(window.location.hash)) void navigate({ href: `?plain=1${window.location.hash}`, replace: true });
-  }, [navigate]);
   const [head, ...rows] = table.rows;
   if (!head) return <p className="px-6 py-16 text-center text-[13px] text-subtle">This file is empty.</p>;
   const cols = Math.max(head.length, ...rows.map((r) => r.length));

@@ -3,7 +3,7 @@ import { ChevronRight, Search, X } from "lucide-react";
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { Link } from "@/components/link";
 import { codeApi, type TreeEntry } from "@/lib/code-api";
-import { Connecting } from "../ui";
+import { Connecting } from "../loading";
 import { byKindThenName, EntryIcon } from "./entry-icon";
 import { Highlighted, loadPaths, matchPaths, type AllPaths } from "./finder";
 import { blobHref, treeHref } from "./paths";
@@ -16,7 +16,8 @@ function list(repo: string, rev: string, path: string) {
   const key = `${repo}@${rev}:${path}`;
   let p = reading.get(key);
   if (!p) {
-    p = codeApi.tree(repo, rev, path).then(
+    // Folded as the file table folds them (`src/main/java`).
+    p = codeApi.tree(repo, rev, path, true).then(
       (t) => {
         const entries = [...t.entries].sort(byKindThenName);
         listed.set(key, entries);
@@ -338,18 +339,24 @@ function Level({ dir }: { dir: string }) {
 function Row({ entry: e }: { entry: TreeEntry }) {
   const t = useContext(Tree)!;
   const isDir = e.kind === "dir";
+  // A folder holding only a folder (and on): one row, `src/main/java`, opening at the run's end;
+  // it opens and closes by its own path.
+  const deep = e.fold ? `${e.path}/${e.fold}` : e.path;
   const expanded = isDir && t.open.has(e.path);
-  const here = e.path === t.current;
-  const loading = here && t.going === e.path;
+  const here = deep === t.current || e.path === t.current;
+  const loading = here && t.going === deep;
   const ref = useRef<HTMLAnchorElement>(null);
   useEffect(() => {
     if (here) ref.current?.scrollIntoView({ block: "nearest" });
   }, [here]);
-  const href = isDir ? treeHref(t.repo, t.rev, e.path) : e.kind === "submodule" ? null : blobHref(t.repo, t.rev, e.path);
+  const href = isDir ? treeHref(t.repo, t.rev, deep) : e.kind === "submodule" ? null : blobHref(t.repo, t.rev, e.path);
   const body = (
     <>
       <EntryIcon kind={e.kind} name={e.name} open={expanded} />
-      <span className={`truncate ${loading ? "shimmer" : ""}`}>{e.name}</span>
+      <span className={`truncate ${loading ? "shimmer" : ""}`}>
+        {e.name}
+        {e.fold && <span className="text-subtle">/{e.fold}</span>}
+      </span>
     </>
   );
   return (
@@ -377,15 +384,15 @@ function Row({ entry: e }: { entry: TreeEntry }) {
           <Link
             ref={ref}
             data-stop
-            data-path={e.path}
+            data-path={deep}
             data-dir={isDir ? e.path : undefined}
             href={href}
             onClick={() => {
-              t.go(e.path);
+              t.go(deep);
               if (isDir) t.toggle(e.path, true);
             }}
             aria-current={here ? "page" : undefined}
-            title={e.path}
+            title={deep}
             className="flex h-full min-w-0 flex-1 items-center gap-1.5 pr-2 text-[12.5px] outline-none"
           >
             {body}
@@ -398,7 +405,7 @@ function Row({ entry: e }: { entry: TreeEntry }) {
       </div>
       {expanded && (
         <div className="ml-[12px] border-l border-line pl-[3px]">
-          <Level dir={e.path} />
+          <Level dir={deep} />
         </div>
       )}
     </li>

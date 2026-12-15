@@ -48,25 +48,33 @@ pub struct RegionArgs {
     /// reach that region's API over the link between regions (the home's is the one forwarded to).
     #[arg(id = "roll_regions", long = "regions", env = "ROLL_REGIONS")]
     pub regions: Option<String>,
+    /// Each read region's spool (docs/secrets/multi-region.md, 4.4), comma-separated
+    /// `region=s3://bucket[/prefix][?region=…&endpoint=…]` or `region=file:/absolute/path`: a store
+    /// in that region's own account. Its nodes write their reads' audit rows there; the home merges
+    /// every one listed. A read region without one answers reads of values at the home.
+    #[arg(id = "roll_region_spool", long = "region-spool", env = "ROLL_REGION_SPOOL")]
+    pub spool: Option<String>,
 }
 
 /// The region settings, checked.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Settings {
     /// This node's region.
     pub me: String,
     pub home: String,
     /// Where the home's API is reached (no trailing `/`).
     pub home_url: String,
+    /// Each read region's spool store (`ROLL_REGION_SPOOL`).
+    pub spools: Vec<(String, pg_storage::StorageConfig)>,
 }
 
 impl Settings {
     /// `None` without `ROLL_REGION`; an error for settings that don't make one deployment.
     pub fn resolve(a: &RegionArgs) -> anyhow::Result<Option<Settings>> {
         let given = |s: &Option<String>| s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-        let (me, home, list) = (given(&a.region), given(&a.home), given(&a.regions));
+        let (me, home, list, spool) = (given(&a.region), given(&a.home), given(&a.regions), given(&a.spool));
         let Some(me) = me else {
-            anyhow::ensure!(home.is_none() && list.is_none(), "ROLL_HOME_REGION and ROLL_REGIONS need ROLL_REGION, this node's region");
+            anyhow::ensure!(home.is_none() && list.is_none() && spool.is_none(), "ROLL_HOME_REGION, ROLL_REGIONS and ROLL_REGION_SPOOL need ROLL_REGION, this node's region");
             return Ok(None);
         };
         let home = home.ok_or_else(|| anyhow::anyhow!("ROLL_REGION needs ROLL_HOME_REGION: the region that writes"))?;
@@ -84,12 +92,155 @@ impl Settings {
             anyhow::ensure!(regions.iter().any(|(n, _)| n == name), "{what} is {name}, which ROLL_REGIONS doesn't list");
         }
         let home_url = regions.iter().find(|(n, _)| *n == home).map(|(_, u)| u.clone()).expect("checked above");
-        Ok(Some(Settings { me, home, home_url }))
+        let mut spools: Vec<(String, pg_storage::StorageConfig)> = Vec::new();
+        for entry in spool.as_deref().unwrap_or_default().split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            let (name, store) = entry.split_once('=').ok_or_else(|| anyhow::anyhow!("ROLL_REGION_SPOOL: {entry:?} isn't region=store"))?;
+            let name = name.trim();
+            anyhow::ensure!(regions.iter().any(|(n, _)| n == name), "ROLL_REGION_SPOOL names {name}, which ROLL_REGIONS doesn't list");
+            anyhow::ensure!(name != home, "ROLL_REGION_SPOOL names the home ({name}): only read regions spool");
+            anyhow::ensure!(!spools.iter().any(|(n, _)| n == name), "ROLL_REGION_SPOOL names {name} twice");
+            spools.push((name.to_string(), spool_store(store.trim()).map_err(|why| anyhow::anyhow!("ROLL_REGION_SPOOL: {name}'s store {why}"))?));
+        }
+        Ok(Some(Settings { me, home, home_url, spools }))
     }
 
     pub fn is_home(&self) -> bool {
         self.me == self.home
     }
+
+    /// `region`'s spool store, if it has one.
+    pub fn spool_of(&self, region: &str) -> Option<&pg_storage::StorageConfig> {
+        self.spools.iter().find(|(n, _)| n == region).map(|(_, s)| s)
+    }
+}
+
+/// A spool's store: `s3://bucket[/prefix][?region=…&endpoint=…]`, or `file:/absolute/path` (one
+/// machine's directory: tests, and a read region of one node).
+fn spool_store(s: &str) -> Result<pg_storage::StorageConfig, String> {
+    if let Some(path) = s.strip_prefix("file:") {
+        let path = std::path::PathBuf::from(path);
+        return if path.is_absolute() { Ok(pg_storage::StorageConfig::Local(path)) } else { Err("must be file: and an absolute path".into()) };
+    }
+    let rest = s.strip_prefix("s3://").ok_or("must be s3://bucket[/prefix] or file:/path")?;
+    let (loc, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let (bucket, prefix) = loc.split_once('/').map_or((loc, None), |(b, p)| (b, Some(p.trim_matches('/').to_string()).filter(|p| !p.is_empty())));
+    if bucket.is_empty() {
+        return Err("names no bucket".into());
+    }
+    let (mut region, mut endpoint) = (None, None);
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        match pair.split_once('=') {
+            Some(("region", v)) if !v.is_empty() => region = Some(v.to_string()),
+            Some(("endpoint", v)) if !v.is_empty() => endpoint = Some(v.to_string()),
+            _ => return Err(format!("has {pair:?}: only region= and endpoint=")),
+        }
+    }
+    Ok(pg_storage::StorageConfig::S3 { bucket: bucket.to_string(), region, endpoint, prefix })
+}
+
+/// A spool on `pg_storage::Objects` (the region's own bucket, or a directory), for roll-region's
+/// blocking writer and merger: each call waits on the runtime it was opened on.
+pub struct SpoolObjects {
+    objects: pg_storage::Objects,
+    rt: tokio::runtime::Handle,
+}
+
+impl SpoolObjects {
+    pub fn open(config: &pg_storage::StorageConfig) -> anyhow::Result<SpoolObjects> {
+        Ok(SpoolObjects { objects: pg_storage::Objects::new_durable(config)?, rt: tokio::runtime::Handle::current() })
+    }
+}
+
+impl roll_region::spool::Store for SpoolObjects {
+    fn put_new(&self, key: &str, bytes: &[u8]) -> Result<bool, String> {
+        self.rt.block_on(self.objects.put_new(key, Bytes::copy_from_slice(bytes))).map(|v| v.is_some()).map_err(|e| e.to_string())
+    }
+
+    fn get(&self, key: &str, max: usize) -> Result<roll_region::spool::Fetched, String> {
+        use roll_region::spool::Fetched;
+        self.rt.block_on(async {
+            let Some(size) = self.objects.size(key).await.map_err(|e| e.to_string())? else { return Ok(Fetched::Missing) };
+            if size > max as u64 {
+                return Ok(Fetched::TooLarge);
+            }
+            if size == 0 {
+                return Ok(Fetched::Bytes(Vec::new()));
+            }
+            // Never more than `max`, whatever the object grew to since its size was read.
+            match self.objects.get_range_sized(key, 0..size).await.map_err(|e| e.to_string())? {
+                None => Ok(Fetched::Missing),
+                Some((_, total)) if total > max as u64 => Ok(Fetched::TooLarge),
+                Some((b, _)) => Ok(Fetched::Bytes(b.to_vec())),
+            }
+        })
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
+        let all = self.rt.block_on(self.objects.list(prefix)).map_err(|e| e.to_string())?;
+        Ok(all.into_iter().map(|(k, _)| k).filter(|k| k.starts_with(prefix)).collect())
+    }
+
+    fn delete(&self, key: &str) -> Result<(), String> {
+        self.rt.block_on(self.objects.delete(key)).map_err(|e| e.to_string())
+    }
+}
+
+/// A node's name as a spool key may hold it.
+fn node_name(id: &str) -> String {
+    let n: String = id.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '-' }).take(64).collect();
+    if n.is_empty() { "node".into() } else { n }
+}
+
+/// A read region: this node's spools, for roll secrets' reads and roll-access's gate rows, when
+/// its region has a store. Without one, reads of values go to the home.
+pub fn start_spools(settings: &Settings, keys: &roll_keyring::DeploymentKeys, node: &str, secrets: &roll_secrets::Secrets, access: &roll_access::Access) -> anyhow::Result<()> {
+    let Some(config) = settings.spool_of(&settings.me) else {
+        tracing::warn!(region = %settings.me, "no spool for this read region (ROLL_REGION_SPOOL): reads of values are answered at the home");
+        return Ok(());
+    };
+    let store: Arc<dyn roll_region::spool::Store> = Arc::new(SpoolObjects::open(config)?);
+    let keys = roll_region::spool::SpoolKeys::derive(keys);
+    let node = node_name(node);
+    let w = roll_region::spool::Writer::start(store.clone(), keys.clone(), roll_secrets::region::SPOOL_PRODUCT, &settings.me, &node).map_err(anyhow::Error::msg)?;
+    tracing::info!(region = %settings.me, node = %w.node(), "reads of values audited through the region's spool");
+    secrets.set_spool(Arc::new(w));
+    access.store.set_spool(Arc::new(roll_region::spool::Writer::start(store, keys, roll_access::spool::SPOOL_PRODUCT, &settings.me, &node).map_err(anyhow::Error::msg)?));
+    Ok(())
+}
+
+/// The home: merge every read region's spool into roll secrets' chains and roll-access's, once a
+/// second, one node at a time per region and product (`secrets:spool-merge:<region>`,
+/// `access:spool-merge:<region>`).
+pub fn merge_spools(settings: &Settings, keys: &roll_keyring::DeploymentKeys, secrets: Arc<roll_secrets::Secrets>, access: Arc<roll_access::Access>, cluster: Arc<roll_cluster::Cluster>) -> anyhow::Result<()> {
+    let keys = roll_region::spool::SpoolKeys::derive(keys);
+    for (region, config) in &settings.spools {
+        let store: Arc<dyn roll_region::spool::Store> = Arc::new(SpoolObjects::open(config)?);
+        let reader = |product: &str| roll_region::spool::Reader { store: store.clone(), keys: keys.clone(), product: product.into(), region: region.clone() };
+        let readers = Arc::new((reader(roll_secrets::region::SPOOL_PRODUCT), reader(roll_access::spool::SPOOL_PRODUCT)));
+        let (secrets, access, cluster, region) = (secrets.clone(), access.clone(), cluster.clone(), region.clone());
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(roll_region::POLL_EVERY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let (s, a, c, r, region) = (secrets.clone(), access.clone(), cluster.clone(), readers.clone(), region.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    if c.singleton(&format!("secrets:spool-merge:{region}"))
+                        && let Err(e) = s.merge_spool(&r.0)
+                    {
+                        tracing::warn!(region = %region, error = %e, "merging roll secrets' spool");
+                    }
+                    if c.singleton(&format!("access:spool-merge:{region}"))
+                        && let Err(e) = a.store.merge_spool(&r.1)
+                    {
+                        tracing::warn!(region = %region, error = %e, "merging roll-access's spool");
+                    }
+                })
+                .await;
+            }
+        });
+    }
+    Ok(())
 }
 
 fn name_ok(name: &str) -> bool {
@@ -293,12 +444,12 @@ mod tests {
 
     fn args(region: &str, home: &str, regions: &str) -> RegionArgs {
         let s = |v: &str| (!v.is_empty()).then(|| v.to_string());
-        RegionArgs { region: s(region), home: s(home), regions: s(regions) }
+        RegionArgs { region: s(region), home: s(home), regions: s(regions), spool: None }
     }
 
     #[test]
     fn region_settings_are_off_by_default_and_checked_when_on() {
-        assert_eq!(Settings::resolve(&RegionArgs::default()).unwrap(), None);
+        assert!(Settings::resolve(&RegionArgs::default()).unwrap().is_none());
         let list = "us-east-1=https://home.internal:8080/, us-west-2=https://west.internal";
         let home = Settings::resolve(&args("us-east-1", "us-east-1", list)).unwrap().unwrap();
         assert!(home.is_home());
@@ -318,6 +469,14 @@ mod tests {
             assert!(Settings::resolve(&args(region, home, regions)).is_err(), "{region} {home} {regions}");
         }
         assert!(Settings::resolve(&args("b", "a", "a=http://127.0.0.1:5000,b=http://[::1]:5001")).is_ok(), "http to loopback");
+        let spooled = |spool: &str| Settings::resolve(&RegionArgs { spool: Some(spool.into()), ..args("us-west-2", "us-east-1", list) });
+        let s = spooled("us-west-2=s3://roll-data/secrets?region=us-west-2").unwrap().unwrap();
+        assert!(matches!(s.spool_of("us-west-2"), Some(pg_storage::StorageConfig::S3 { bucket, region: Some(r), prefix: Some(p), .. }) if bucket == "roll-data" && r == "us-west-2" && p == "secrets"));
+        assert!(matches!(spooled("us-west-2=file:/var/spool/roll").unwrap().unwrap().spool_of("us-west-2"), Some(pg_storage::StorageConfig::Local(_))));
+        for bad in ["us-east-1=file:/x", "eu-west-1=file:/x", "us-west-2=file:relative", "us-west-2=s3://", "us-west-2=s3://b?acl=public", "us-west-2=file:/a,us-west-2=file:/b", "us-west-2"] {
+            assert!(spooled(bad).is_err(), "{bad}");
+        }
+        assert!(Settings::resolve(&RegionArgs { spool: Some("us-west-2=file:/x".into()), ..RegionArgs::default() }).is_err(), "a spool needs ROLL_REGION");
     }
 
     #[test]

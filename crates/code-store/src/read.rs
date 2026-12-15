@@ -225,6 +225,25 @@ impl Store {
         Ok(Some(out))
     }
 
+    /// Past the folder whose tree is `tree`: the run of folders each holding only a folder (GitHub's
+    /// folded `main/java`), at most `depth` deep; none when it holds anything else. Reads trees only.
+    pub fn fold_chain(&self, repo: &str, tree: &Oid, depth: usize) -> anyhow::Result<Option<String>> {
+        let overlay = Overlay::default();
+        let mut at = *tree;
+        let mut names: Vec<String> = Vec::new();
+        for _ in 0..depth {
+            let entries = self.load_tree(repo, &at, &overlay)?;
+            match entries.as_slice() {
+                [only] if only.is_tree() => {
+                    names.push(only.name().to_string());
+                    at = only.oid;
+                }
+                _ => break,
+            }
+        }
+        Ok((!names.is_empty()).then(|| names.join("/")))
+    }
+
     /// The entry at `path` (a file, symlink, submodule or directory).
     pub fn entry(&self, repo: &str, cs: &ChangesetId, path: &str) -> anyhow::Result<Option<TreeEntry>> {
         let root = self.root_tree(repo, cs)?;

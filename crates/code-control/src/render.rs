@@ -190,8 +190,11 @@ pub fn gitmodules(text: &str) -> std::collections::HashMap<String, String> {
         if line.starts_with('[') {
             flush(&mut path, &mut url);
         } else if let Some((k, v)) = line.split_once('=') {
-            let v = v.trim().trim_matches('"').to_string();
-            match k.trim() {
+            // git's keys are any case; a value ends at a `#` or `;` outside its quotes.
+            let v = v.trim();
+            let v = if v.starts_with('"') { v.trim_start_matches('"').split('"').next().unwrap_or("") } else { v.split([';', '#']).next().unwrap_or("").trim() };
+            let v = v.to_string();
+            match k.trim().to_ascii_lowercase().as_str() {
                 "path" => path = Some(v),
                 "url" => url = Some(v),
                 _ => {}
@@ -207,20 +210,49 @@ pub fn gitmodules(text: &str) -> std::collections::HashMap<String, String> {
 /// path, a local file, another scheme) is a link.
 pub fn web_url(url: &str) -> Option<String> {
     let u = url.trim();
-    let (host, path) = if let Some(rest) = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://")) {
-        rest.split_once('/')?
+    let (host, path, web) = if let Some(rest) = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://")) {
+        let (h, p) = rest.split_once('/')?;
+        (h, p, true)
     } else if let Some(rest) = u.strip_prefix("ssh://") {
         let rest = rest.split_once('@').map_or(rest, |(_, r)| r);
-        rest.split_once('/')?
+        let (h, p) = rest.split_once('/')?;
+        (h, p, false)
     } else if let Some((user_host, path)) = u.split_once(':').filter(|(h, _)| h.contains('@') && !h.contains('/')) {
-        (user_host.split_once('@')?.1, path)
+        (user_host.split_once('@')?.1, path, false)
     } else {
         return None;
     };
-    let host = host.rsplit_once('@').map_or(host, |(_, h)| h).split(':').next()?;
+    // An https address keeps its port (its web page is there too); ssh's isn't the web's.
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let host = if web { host } else { host.split(':').next()? };
     let path = path.trim_matches('/').trim_end_matches(".git");
     let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-._/~".contains(c));
-    (ok(host) && ok(path) && !path.split('/').any(|p| p == "..")).then(|| format!("https://{host}/{path}"))
+    let port_ok = host.split_once(':').is_none_or(|(h, p)| ok(h) && !p.is_empty() && p.len() <= 5 && p.chars().all(|c| c.is_ascii_digit()));
+    let bare = host.split(':').next().unwrap_or("");
+    (ok(bare) && port_ok && ok(path) && !path.split('/').any(|p| p == "..")).then(|| format!("https://{host}/{path}"))
+}
+
+/// A relative submodule address (`../lib`, git's: relative to the repo's own address) as the roll
+/// repo it names, `{web}/{owner}/{repo}`; anything that climbs out or isn't `owner/repo`, none.
+pub fn relative_url(url: &str, web: &str, full_name: &str) -> Option<String> {
+    let u = url.trim();
+    if !u.starts_with("./") && !u.starts_with("../") {
+        return None;
+    }
+    let mut parts: Vec<&str> = full_name.split('/').collect();
+    for p in u.trim_end_matches('/').split('/') {
+        match p {
+            "." | "" => {}
+            ".." => {
+                parts.pop()?;
+            }
+            p => parts.push(p),
+        }
+    }
+    let last = parts.last_mut()?;
+    *last = last.trim_end_matches(".git");
+    let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c));
+    (parts.len() == 2 && parts.iter().all(|p| ok(p))).then(|| format!("{}/{}", web.trim_end_matches('/'), parts.join("/")))
 }
 
 /// Pick the README to show from a directory's file names.
@@ -406,11 +438,19 @@ mod tests {
     fn submodules_link_to_where_they_live() {
         let m = gitmodules("[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = git@github.com:acme/lib.git\n[submodule \"x\"]\n path = x\n url = ../x\n");
         assert_eq!(m.get("vendor/lib").and_then(|u| web_url(u)).as_deref(), Some("https://github.com/acme/lib"));
-        assert_eq!(m.get("x").and_then(|u| web_url(u)), None, "a relative address isn't a link");
+        assert_eq!(m.get("x").and_then(|u| web_url(u)), None, "a relative address isn't a web one");
+        // A relative one names a roll repo beside this one.
+        assert_eq!(relative_url("../lib.git", "https://roll.sh", "acme/web").as_deref(), Some("https://roll.sh/acme/lib"));
+        assert_eq!(relative_url("../../other/lib", "https://roll.sh/", "acme/web").as_deref(), Some("https://roll.sh/other/lib"));
+        assert_eq!(relative_url("../../../x", "https://roll.sh", "acme/web"), None, "it climbs out");
+        assert_eq!(relative_url("./sub", "https://roll.sh", "acme/web"), None, "not owner/repo");
         assert_eq!(web_url("https://gitlab.com/a/b.git").as_deref(), Some("https://gitlab.com/a/b"));
         assert_eq!(web_url("ssh://git@host.dev:2222/a/b").as_deref(), Some("https://host.dev/a/b"));
         assert_eq!(web_url("javascript:alert(1)"), None);
         assert_eq!(web_url("https://evil.dev/a\"onmouseover=x"), None);
+        assert_eq!(web_url("https://git.corp:8443/a/b.git").as_deref(), Some("https://git.corp:8443/a/b"), "an https port stays");
+        let m = gitmodules("[submodule \"a\"]\n\tPath = a\n\tURL = https://h.dev/a/b ; a comment\n");
+        assert_eq!(m.get("a").map(String::as_str), Some("https://h.dev/a/b"), "keys any case, a comment after");
     }
 
     #[test]

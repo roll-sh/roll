@@ -1,5 +1,5 @@
 import { Bot, ChevronDown, Eye, GitMerge, GitPullRequest, Users, type LucideIcon } from "lucide-react";
-import { Connecting } from "@/components/ui";
+import { Connecting } from "@/components/loading";
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { HoverCard, tip } from "@/components/hover";
 import { Link } from "@/components/link";
