@@ -750,6 +750,7 @@ fn work_a_request_hands_to_another_task_carries_its_callers() {
         ("remote/contexts.rs", "freeing a remote search context"),
         ("rest/mod.rs", "spawn_charged itself, and a request moved off the reactor whole"),
         ("xpack/security/mapping.rs", "compiling role mappings on a deeper stack, joined"),
+        ("xpack/security/patterns.rs", "its tests: a small stack and racing askers"),
         ("notify/testing.rs", "a test server"),
         ("xpack/async_results.rs", "a test"),
         ("api/snapshots/elastic.rs", "reading files, off the reactor"),
