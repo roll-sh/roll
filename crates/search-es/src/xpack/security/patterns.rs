@@ -341,11 +341,14 @@ fn automaton(pattern: &str) -> Result<Dfa, Unreadable> {
     Dfa::wildcard_within(pattern, false, WORK_LIMIT, &BUDGET).map_err(|t| Unreadable::TooComplex(t.to_string()))
 }
 
+/// A name asked about and its automaton, or why it has none.
+type Asked = (String, Result<Arc<Dfa>, Unreadable>);
+
 thread_local! {
     /// The name `_has_privileges` asked about last on this thread and its automaton: a request
     /// asks about one name once a privilege and once an entry of every role, in a row.
     /// [`forget_asked`] drops it when the request is answered.
-    static ASKED: RefCell<Option<(String, Result<Arc<Dfa>, Unreadable>)>> = const { RefCell::new(None) };
+    static ASKED: RefCell<Option<Asked>> = const { RefCell::new(None) };
 }
 
 fn asked_automaton(asked: &str) -> Result<Arc<Dfa>, Unreadable> {
