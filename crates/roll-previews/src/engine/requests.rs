@@ -2273,6 +2273,18 @@ impl Engine {
     /// role and read-only, so its masks hold. Only a branch that's ready and masked with today's
     /// rules, as `connect` gives.
     pub async fn browse(&self, id: &str, resource: &str, table: Option<&str>) -> Result<crate::Browse> {
+        let (res, branch) = self.masked_branch(id, resource)?;
+        let b = self.brancher(res.kind).map_err(|e| Error::Conflict(format!("{e:#}")))?;
+        match b.browse(&res.parent, &branch, table).await {
+            Ok(Some(v)) => Ok(v),
+            Ok(None) => Err(Error::Conflict(format!("a {} branch can't be looked at here yet: connect to it (roll preview connect)", res.kind.as_str()))),
+            Err(e) => Err(Error::Conflict(format!("{e:#}"))),
+        }
+    }
+
+    /// One of the preview's data branches (`resource` is `kind:parent`) and its id in its
+    /// product, only once it's ready and masked with today's rules, as `connect` gives it.
+    fn masked_branch(&self, id: &str, resource: &str) -> Result<(crate::store::ResourceRow, String)> {
         let r = self.store.row(id)?;
         if r.desired == Desired::Deleted {
             return Err(Error::Conflict("the preview is being deleted".into()));
@@ -2283,12 +2295,35 @@ impl Engine {
         if res.state != ResourceState::Ready || self.store.mask_digest(id, res.kind, &res.parent)?.unwrap_or_default() != mask_digest(&s, &res) {
             return Err(Error::Conflict("it's being made or masked: look again in a moment".into()));
         }
-        let b = self.brancher(res.kind).map_err(|e| Error::Conflict(format!("{e:#}")))?;
-        match b.browse(&res.parent, &branch, table).await {
-            Ok(Some(v)) => Ok(v),
-            Ok(None) => Err(Error::Conflict(format!("a {} branch can't be looked at here yet: connect to it (roll preview connect)", res.kind.as_str()))),
-            Err(e) => Err(Error::Conflict(format!("{e:#}"))),
+        Ok((res, branch))
+    }
+
+    /// `POST …/{id}/data/{resource}/query`: SQL on a data branch from the sheet (Neon's SQL
+    /// editor per branch), signed in as the branch's own role, writes and all (it's the
+    /// preview's copy), within [`crate::QUERY_ROWS`], [`crate::QUERY_BYTES`] and
+    /// [`crate::QUERY_MS`]. Only a branch that's ready and masked, as [`Engine::browse`] reads. A
+    /// fork's preview takes none: its branch holds what the fork's code made (functions,
+    /// triggers), which a person's statements would run for it. Said in its activity by `who`,
+    /// never the SQL or what it answered.
+    pub async fn query_branch(&self, id: &str, resource: &str, sql: &str, who: &str) -> Result<crate::BranchQuery> {
+        if sql.trim().is_empty() || sql.len() > crate::QUERY_SQL_BYTES {
+            return Err(Error::BadRequest(format!("sql: 1 to {} bytes", crate::QUERY_SQL_BYTES)));
         }
+        if !self.store.row(id)?.trusted {
+            return Err(Error::Forbidden("a fork's preview takes no SQL".into()));
+        }
+        let (res, branch) = self.masked_branch(id, resource)?;
+        let b = self.brancher(res.kind).map_err(|e| Error::Conflict(format!("{e:#}")))?;
+        let out = match b.query(&res.parent, &branch, sql).await {
+            Ok(Some(v)) => v,
+            Ok(None) => return Err(Error::Conflict(format!("a {} branch takes no SQL here: connect to it (roll preview connect)", res.kind.as_str()))),
+            Err(e) => match e.downcast::<crate::ports::SqlRefused>() {
+                Ok(refused) => return Err(Error::BadRequest(refused.0)),
+                Err(e) => return Err(Error::Conflict(format!("{e:#}"))),
+            },
+        };
+        self.store.log(id, &format!("{who} ran SQL on its {} branch", res.kind.as_str()))?;
+        Ok(out)
     }
 
     /// Each data branch's connection, as the preview's services get it (Neon's connection

@@ -66,6 +66,19 @@ impl std::fmt::Display for Asleep {
 
 impl std::error::Error for Asleep {}
 
+/// What [`Brancher::query`] fails with when the product refused the SQL itself (Postgres's
+/// error, as it said it): the asker's to fix, not the branch's state.
+#[derive(Debug)]
+pub struct SqlRefused(pub String);
+
+impl std::fmt::Display for SqlRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SqlRefused {}
+
 /// What [`Brancher::subset_stats`] fails with when the settings name what the parent can't
 /// follow (a relation naming a column it doesn't have): the settings' to fix, said as a subset
 /// would fail.
@@ -298,6 +311,14 @@ pub trait Brancher: Send + Sync {
     async fn browse(&self, _parent: &str, _branch: &str, _table: Option<&str>) -> anyhow::Result<Option<crate::Browse>> {
         Ok(None)
     }
+
+    /// `sql` on the branch, signed in as its own role (what its code runs as; never a superuser,
+    /// never another branch's), writes and all, within [`crate::QUERY_ROWS`],
+    /// [`crate::QUERY_BYTES`] and [`crate::QUERY_MS`]. SQL the product refuses is a
+    /// [`SqlRefused`]. `None` where the product has no way to run it here.
+    async fn query(&self, _parent: &str, _branch: &str, _sql: &str) -> anyhow::Result<Option<crate::BranchQuery>> {
+        Ok(None)
+    }
 }
 
 /// The names a person goes by where a change's author is written.
@@ -418,7 +439,7 @@ pub struct Shot {
     /// The same page at a phone's width, when the backend took one.
     #[serde(with = "png_b64::opt")]
     pub phone: Option<Vec<u8>>,
-    /// The project's other pages (`github.pages`) the backend took, in the same session.
+    /// The project's other pages (`checks.pages`) the backend took, in the same session.
     pub pages: Vec<PageShot>,
     /// The first page's visible text, as the browser read it (`page_text`).
     pub text: Option<String>,
@@ -434,7 +455,7 @@ pub struct Shot {
     /// values in ([`crate::served_secrets`]); never kept.
     #[serde(default, with = "png_b64::pairs")]
     pub bodies: Vec<(String, Vec<u8>)>,
-    /// What its sign-in said (`github.login`): "signed in", or the step it stopped at.
+    /// What its sign-in said (`checks.login`): "signed in", or the step it stopped at.
     #[serde(default)]
     pub login: Option<String>,
     /// What it left out (pages past a run's ten, stories it didn't take).
@@ -584,24 +605,24 @@ pub struct CropAsk {
 pub struct ShotOptions {
     pub pages: Vec<String>,
     pub hide: Vec<String>,
-    /// The first service's OpenAPI document's path (`github.openapi`), read in the same session.
+    /// The first service's OpenAPI document's path (`checks.openapi`), read in the same session.
     pub openapi: Option<String>,
-    /// The first service's GET paths to time (`github.endpoints`).
+    /// The first service's GET paths to time (`checks.endpoints`).
     pub endpoints: Vec<String>,
-    /// The first service's page states (`github.states`), by name: `state:<name>` in `pages`.
+    /// The first service's page states (`checks.states`), by name: `state:<name>` in `pages`.
     pub states: Vec<crate::settings::StateRule>,
     /// The project's flows on this service, replayed in a flows' run: each checkpoint a page,
     /// `flow:<name>.<n>` in `pages` (`@<engine>` after it in another engine).
     pub flows: Vec<crate::flows::FlowRun>,
-    /// More browsers the first page is taken in (`github.browsers`): `browser:<name>` pages.
+    /// More browsers the first page is taken in (`checks.browsers`): `browser:<name>` pages.
     pub browsers: Vec<String>,
     /// The open notes' elements to crop in the first service's run (Vercel's comments show what
     /// they're about), at most [`crate::store::CROPS_PER_RUN`].
     pub crops: Vec<CropAsk>,
-    /// Where the service serves Storybook (`/`, `/storybook/`; `github.storybook`): its stories
+    /// Where the service serves Storybook (`/`, `/storybook/`; `checks.storybook`): its stories
     /// are taken too, each a page (`story:<id>`).
     pub stories: Option<String>,
-    /// The first page's modes (`github.modes`): `mode:<name>` in `pages`.
+    /// The first page's modes (`checks.modes`): `mode:<name>` in `pages`.
     pub modes: Vec<crate::settings::ModeRule>,
     /// The paths the change touched since the default branch, for its stories (`stories`): the
     /// ones it touched are taken first.
@@ -609,11 +630,11 @@ pub struct ShotOptions {
     /// Story ids to take before the rest (a default branch's preview: those the project's open
     /// changes took and it hasn't, so each has a main to be compared with).
     pub stories_first: Vec<String>,
-    /// How many containers take the stories side by side (`github.story_runs`; 0 is 1).
+    /// How many containers take the stories side by side (`checks.story_runs`; 0 is 1).
     #[serde(default)]
     pub story_runs: usize,
     pub changed: Vec<String>,
-    /// The app's sign-in before the pages (`github.login`, a trusted preview's), its typed
+    /// The app's sign-in before the pages (`checks.login`, a trusted preview's), its typed
     /// variables resolved.
     #[serde(default)]
     pub login: Option<Login>,
@@ -621,7 +642,7 @@ pub struct ShotOptions {
     /// copy of the data, beside the run that takes them).
     #[serde(default)]
     pub pages_only: bool,
-    /// The engine a flows' run replays its flows in, when not Chromium (`github.flow_browsers`:
+    /// The engine a flows' run replays its flows in, when not Chromium (`checks.flow_browsers`:
     /// `firefox`, `webkit`): its pages are `flow:<name>.<n>@<engine>`, and nothing else is taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
@@ -643,7 +664,7 @@ pub struct ShotOptions {
     pub view: Option<String>,
 }
 
-/// A screenshot run's sign-in (`github.login`) with its `$NAME`s in place: it may hold a
+/// A screenshot run's sign-in (`checks.login`) with its `$NAME`s in place: it may hold a
 /// password, so it goes to the browser only through its own container's stdin, and `Debug`
 /// says only its page.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -1339,7 +1360,7 @@ pub struct Tried {
     pub step_failed: Option<String>,
     pub text: String,
     pub errors: Vec<String>,
-    /// What its sign-in said (`github.login`), when it signed in first.
+    /// What its sign-in said (`checks.login`), when it signed in first.
     #[serde(default)]
     pub login: Option<String>,
 }
@@ -1625,7 +1646,7 @@ pub trait Apps: Send + Sync {
     }
     /// `path` of the service in a browser, `steps` taken on it (a page state's steps), in the
     /// service's network (`…/try`), signed in first with `login` when it's given (a trusted
-    /// preview's `github.login`). `None` where this backend can't.
+    /// preview's `checks.login`). `None` where this backend can't.
     async fn try_page(&self, _preview: &str, _service: &str, _path: &str, _steps: &[crate::settings::Step], _login: Option<&crate::ports::Login>) -> anyhow::Result<Option<Tried>> {
         Ok(None)
     }

@@ -22,7 +22,7 @@ describe("importSpec", () => {
       { path: "/orders" },
       "shot",
     ];
-    const signIn = { from: "github.logins.web", page: "/login", steps: [{ type: ["#email", "$ADMIN_EMAIL"] }, { click: "#go" }] as never };
+    const signIn = { from: "checks.logins.web", page: "/login", steps: [{ type: ["#email", "$ADMIN_EMAIL"] }, { click: "#go" }] as never };
     const spec = flowSpec({ name: "checkout", page: "/checkout", steps, service: "web" }, { baseUrl: "https://web-pv-1.previews.roll.sh", signIn });
     const [flow, ...more] = importSpec(spec);
     expect(more).toEqual([]);

@@ -12,7 +12,7 @@ const PICTURE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp", "im
 /** The font types a served font may be (roll's `assets::font`): what a replay lets in as a `data:` font. */
 const FONT_TYPES = ["font/woff2", "font/woff", "font/ttf", "font/otf", "font/collection"];
 import { followScreen, type ScreenHandlers } from "./sse";
-import { apiHeaders, call, onApiStatus, apiUrl, ROLL_API } from "./roll-api";
+import { apiHeaders, call, onApiStatus, apiUrl, ROLL_API, type QueryOutput } from "./roll-api";
 import { myMail, setMyMail } from "./previews-mail";
 
 export const PREVIEW_STATES = ["queued", "awaiting_approval", "creating", "ready", "sleeping", "updating", "failed", "deleting"] as const;
@@ -179,7 +179,7 @@ export interface Preview {
   visual_change?: { since: string; percent: number; phone_percent?: number | null } | null;
   /** How much its page differs from the project's preview of the default branch. */
   base_change?: { branch: string; percent: number; phone_percent: number | null; head?: string | null; load_ms?: number | null; lcp_ms?: number | null; a11y_added?: number | null; errors_added?: number | null; text?: TextDiff | null; links_added?: number | null; seo_added?: number | null; api?: TextDiff | null; api_breaking?: string[]; api_unread?: boolean; endpoints?: EndpointTime[] } | null;
-  /** The project's other pages (`github.pages`) at the latest screenshot. */
+  /** The project's other pages (`checks.pages`) at the latest screenshot. */
   pages?: PageCheck[];
   /** Its visual review (`github.visual_review`): whether how its pages look against the baseline was accepted at this head. */
   visual_review?: {
@@ -266,7 +266,7 @@ export interface Preview {
   last_active_at: number;
   expires_at: number | null;
   created_by: string;
-  /** roll keeps it to compare the project's changes with (`github.baseline`). */
+  /** roll keeps it to compare the project's changes with (`checks.baseline`). */
   baseline?: boolean;
   created_at: number;
   updated_at: number;
@@ -545,7 +545,7 @@ export interface PageCheck {
 /** The visual review's entry for the stories a change touched that its run didn't take. */
 export const UNTAKEN_STORIES = "stories:untaken";
 
-/** A page state (`github.states`): a page of the first service's, reached by its steps. */
+/** A page state (`checks.states`): a page of the first service's, reached by its steps. */
 export interface PageState {
   name: string;
   page: string;
@@ -674,7 +674,7 @@ export function checkSummary(p: Pick<Preview, "page_health" | "page_links" | "pa
 }
 
 /** A page as people read it: the first page at another width (`@768`) is "768 px". */
-/** An endpoint's time (`github.endpoints`: the median of 10 GETs) against main's. */
+/** An endpoint's time (`checks.endpoints`: the median of 10 GETs) against main's. */
 export interface EndpointTime {
   path: string;
   ms: number;
@@ -743,7 +743,10 @@ export interface PreviewSettings {
   secrets: { base: string; allow_production: boolean };
   /** A patch replaces the whole map. */
   env: Record<string, string>;
-  github: { comment: boolean; status: boolean; deployment: boolean; screenshot?: boolean; baseline?: boolean; pages?: string[]; hide?: string[]; budget?: SpeedBudget; visual_threshold?: number; widths?: number[]; openapi?: string | null; endpoints?: string[]; states?: PageState[]; browsers?: ("firefox" | "webkit" | "webkit-phone")[]; /** More engines the flows replay in besides Chromium, each on copies of its own. */ flow_browsers?: FlowEngine[]; /** The app's sign-in for the first service's screenshots and flows (a typed value that isn't a `$NAME` is answered as "***"). */ login?: { page: string; steps: PageState["steps"] } | null; /** A sign-in for each service's flows, by the service (as `login`: a typed value that isn't a `$NAME` is answered as "***", which a write may send back to keep it). */ logins?: Record<string, { page: string; steps: PageState["steps"] }>; /** The repo's paths only each service's browser runs, by the service (gitignore-style): a push touching only these, none of them a flows' run's code on main, keeps that run's results. */ browser_paths?: Record<string, string[]>; storybook?: string | null; /** How many containers take the stories side by side, each up to 40 (1 to 4). */ story_runs?: number; modes?: { name: string; color_scheme?: "dark" | "light"; locale?: string; timezone?: string }[] };
+  /** What's posted to the change's pull request. */
+  github: { comment: boolean; status: boolean; deployment: boolean };
+  /** The screenshot runs and what they check, whichever host a change is on (`github.<key>` before 2026-12, still read as these). */
+  checks: { screenshot?: boolean; baseline?: boolean; pages?: string[]; hide?: string[]; budget?: SpeedBudget; visual_threshold?: number; widths?: number[]; openapi?: string | null; endpoints?: string[]; states?: PageState[]; browsers?: ("firefox" | "webkit" | "webkit-phone")[]; /** More engines the flows replay in besides Chromium, each on copies of its own. */ flow_browsers?: FlowEngine[]; /** The app's sign-in for the first service's screenshots and flows (a typed value that isn't a `$NAME` is answered as "***"). */ login?: { page: string; steps: PageState["steps"] } | null; /** A sign-in for each service's flows, by the service (as `login`: a typed value that isn't a `$NAME` is answered as "***", which a write may send back to keep it). */ logins?: Record<string, { page: string; steps: PageState["steps"] }>; /** The repo's paths only each service's browser runs, by the service (gitignore-style): a push touching only these, none of them a flows' run's code on main, keeps that run's results. */ browser_paths?: Record<string, string[]>; storybook?: string | null; /** How many containers take the stories side by side, each up to 40 (1 to 4). */ story_runs?: number; modes?: { name: string; color_scheme?: "dark" | "light"; locale?: string; timezone?: string }[] };
   /** "link": a preview's URLs need its link (its access token once, then a cookie). "team": only people signed in to roll who may open the project (they sign in on the way; the link's token lets nobody in). */
   access: "link" | "team" | "public";
   /** Chromatic's UI Review: `check` posts `roll/visual`; `required` also keeps a change waiting for one from landing in roll. */
@@ -816,9 +819,10 @@ export interface PreviewSettings {
 }
 
 /** A partial update: objects merge (except `resources` and `env`, which are replaced whole). */
-export type SettingsPatch = Partial<Omit<PreviewSettings, "secrets" | "github">> & {
+export type SettingsPatch = Partial<Omit<PreviewSettings, "secrets" | "github" | "checks">> & {
   secrets?: Partial<PreviewSettings["secrets"]>;
   github?: Partial<PreviewSettings["github"]>;
+  checks?: Partial<PreviewSettings["checks"]>;
 };
 
 export interface PreviewUsage {
@@ -1100,10 +1104,10 @@ export interface FlowFailure {
  * many of main's runs of its steps there are (none flaky; said, never held). */
 export interface FlowResult {
   name: string;
-  /** The engine it replayed in, when not Chromium (`github.flow_browsers`): a result of its own. */
+  /** The engine it replayed in, when not Chromium (`checks.flow_browsers`): a result of its own. */
   engine?: FlowEngine | null;
   /** `needs_sign_in`: it stops at a sign-in the way main's does, on a service whose flows run
-   * signed out (`sign_in` names it: give it one in `github.logins`); it holds nothing. */
+   * signed out (`sign_in` names it: give it one in `checks.logins`); it holds nothing. */
   state: "passed" | "failed" | "broken_on_main" | "stopped" | "flaky" | "needs_sign_in";
   sign_in?: string | null;
   /** In quarantine in its engine: flaky in `flaky` of main's last `runs` runs there since its last
@@ -1163,7 +1167,7 @@ export interface PreviewFlow {
     retried?: FlowFailure | null;
     recent?: ("passed" | "failed" | "stopped" | "flaky")[];
     recent_changes?: ("passed" | "failed" | "stopped" | "flaky")[];
-    /** How it went in the project's other engines (`github.flow_browsers`); the fields above are Chromium's. */
+    /** How it went in the project's other engines (`checks.flow_browsers`); the fields above are Chromium's. */
     engines?: { engine: FlowEngine; failed?: FlowFailure | null; retried?: FlowFailure | null }[];
     /** `recent` and `recent_changes` of each other engine: each engine's history is its own. */
     engine_recent?: { engine: FlowEngine; recent?: ("passed" | "failed" | "stopped" | "flaky")[]; recent_changes?: ("passed" | "failed" | "stopped" | "flaky")[] }[];
@@ -1194,7 +1198,7 @@ export const MISSED_WHY: Record<EngineMissed["why"], string> = {
   own_data: "the flows ran on the preview's own data, which another engine would write into again",
 };
 
-/** The engines flows may replay in besides Chromium (`github.flow_browsers`). */
+/** The engines flows may replay in besides Chromium (`checks.flow_browsers`). */
 export type FlowEngine = "firefox" | "webkit" | "webkit-phone";
 
 /** How an engine is named in a sentence: "" for Chromium. */
@@ -1271,6 +1275,8 @@ export type NoteMail = "all" | "threads" | "off";
 export const previewsApi = {
   browse: (id: string, resource: string, table?: string) =>
     call<Browse>("GET", `${one(id)}/data/${encodeURIComponent(resource)}${table ? `?table=${encodeURIComponent(table)}` : ""}`),
+  /** SQL on a data branch as its own role (`POST …/data/{resource}/query`): writes too, 500 rows and 1 MiB at most (`cut`). */
+  query: (id: string, resource: string, sql: string) => call<QueryOutput>("POST", `${one(id)}/data/${encodeURIComponent(resource)}/query`, { sql }),
   /** Newest first. */
   list: (
     filter: {
@@ -1422,7 +1428,8 @@ export const previewsApi = {
   myMail,
   setMyMail,
   settings: (projectId: string) => call<PreviewSettings>("GET", `${project(projectId)}/settings`),
-  putSettings: (projectId: string, patch: SettingsPatch) => call<PreviewSettings>("PUT", `${project(projectId)}/settings`, patch),
+  /** The rules as saved; `warnings` when the patch named a check rule both under `checks` and by its old name under `github` (`checks`'s kept). */
+  putSettings: (projectId: string, patch: SettingsPatch) => call<PreviewSettings & { warnings?: string[] }>("PUT", `${project(projectId)}/settings`, patch),
   usage: (projectId: string) => call<PreviewUsage>("GET", `${project(projectId)}/usage`),
   /** Columns of the project's branched data that look like people's data and aren't masked. */
   maskSuggestions: (projectId: string) => call<MaskSuggestions>("GET", `${project(projectId)}/mask-suggestions`),
@@ -1497,7 +1504,7 @@ export type GrewSpan = { span: string; ms: number; main_ms: number };
 export type Repeated = { statement: string; count: number };
 export type TraceSummary = { trace: string; name: string; service: string; start_ms: number; ms: number; spans: number; error: boolean; repeated?: Repeated | null };
 /** A route's time from a preview's traces (a root span's name): how many, p50 and p95 (ms), main's preview's p50 for it, and whether it's clearly slower. */
-export type RouteTime = { name: string; count: number; p50_ms: number; p95_ms: number; main_p50_ms: number | null; main_count: number; slower: boolean; repeated?: Repeated | null; grew?: GrewSpan | null; /** Its budget (`github.budget.routes`), and whether its p50 is over it. */ budget_ms?: number | null; over_budget?: boolean };
+export type RouteTime = { name: string; count: number; p50_ms: number; p95_ms: number; main_p50_ms: number | null; main_count: number; slower: boolean; repeated?: Repeated | null; grew?: GrewSpan | null; /** Its budget (`checks.budget.routes`), and whether its p50 is over it. */ budget_ms?: number | null; over_budget?: boolean };
 /** A span of a trace (times in Unix nanoseconds), its attributes as name/value pairs. */
 export type TraceSpan = { trace: string; span: string; parent?: string; name: string; service?: string; start: number; end: number; error?: boolean; attrs?: [string, string][] };
 

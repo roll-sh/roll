@@ -2,7 +2,8 @@
 //! [`Served::Local`] and the node is fresh, sent to the home everywhere else.
 
 use crate::freshness::{Freshness, Position, Refusal};
-use crate::{BODY_MAX, POLL_EVERY, READ_ONLY_HEADER, REGION_HEADER, SEQ_HEADER, STALE_HEADER, sign};
+use crate::spool::{MERGE_MAX_LAG, Mark, Writer};
+use crate::{BODY_MAX, LOCAL_BODY_MAX, POLL_EVERY, READ_ONLY_HEADER, REGION_HEADER, SEQ_HEADER, STALE_HEADER, sign};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
@@ -28,6 +29,18 @@ pub enum Served {
     Home,
     /// Here whatever the node's freshness: health and `/v1/info`, which say what this node is.
     Always,
+    /// Nowhere from a read region: 404 (the home's `/internal/` routes, which only another
+    /// region's signed hop may call).
+    NotFound,
+}
+
+/// The home's answer to a beacon ask.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Beacon {
+    pub seq: u64,
+    /// Each spool run the ask named, as far as the home merged it (`batch` 0: none of it yet);
+    /// `None` from a home that doesn't say.
+    pub merged: Option<Vec<Mark>>,
 }
 
 /// The home region, as a read region reaches it: rolld's signed HTTPS client, or a test's
@@ -38,8 +51,9 @@ pub trait Home: Send + Sync {
     /// the home's answer, or why there's none. `client`: the caller's address as this node saw it.
     async fn forward(&self, req: Request<Bytes>, client: Option<String>) -> Result<Response, String>;
 
-    /// The home's beacon `seq`, asked now.
-    async fn beacon(&self) -> Result<u64, String>;
+    /// The home's beacon `seq`, asked now, telling it each spool run's last stored batch
+    /// (`marks`, for its high-water marks) and asking how far it merged them.
+    async fn beacon(&self, marks: &[Mark]) -> Result<Beacon, String>;
 }
 
 /// A product's table: where a request (its method and path) is answered.
@@ -61,11 +75,20 @@ pub struct Region {
     clock: Clock,
     client: Option<ClientOf>,
     fresh: Mutex<Freshness>,
+    /// This node's spool writers: their marks go to the home with each beacon ask, and values
+    /// wait while the home leaves their batches unmerged.
+    spools: Vec<Arc<Writer>>,
 }
 
 impl Region {
     pub fn new(name: impl Into<String>, home: Arc<dyn Home>, replica: Replica) -> Region {
-        Region { name: name.into(), home, replica, clock: Arc::new(Instant::now), client: None, fresh: Mutex::new(Freshness::default()) }
+        Region { name: name.into(), home, replica, clock: Arc::new(Instant::now), client: None, fresh: Mutex::new(Freshness::default()), spools: Vec::new() }
+    }
+
+    /// This node's spool writers (its region has a spool).
+    pub fn spools(mut self, writers: Vec<Arc<Writer>>) -> Region {
+        self.spools = writers;
+        self
     }
 
     /// Another clock than [`Instant::now`] (a test's).
@@ -91,8 +114,18 @@ impl Region {
     /// One round: ask the home's beacon, then read the replica's.
     pub async fn poll(&self) {
         let asked = (self.clock)();
-        match self.home.beacon().await {
-            Ok(seq) => self.fresh().confirm(seq, asked),
+        let marks: Vec<Mark> = self.spools.iter().filter_map(|w| w.mark()).collect();
+        match self.home.beacon(&marks).await {
+            Ok(b) => {
+                self.fresh().confirm(b.seq, asked);
+                if let Some(merged) = b.merged {
+                    for w in &self.spools {
+                        let node = w.node();
+                        let to = merged.iter().find(|m| m.product == w.product() && m.node == node).map_or(0, |m| m.batch);
+                        w.merged(to);
+                    }
+                }
+            }
             Err(e) => tracing::debug!(region = %self.name, error = %e, "the home's beacon didn't answer"),
         }
         let replica = self.replica.clone();
@@ -131,10 +164,15 @@ impl Region {
         self.fresh().check(now)
     }
 
-    /// Whether this node serves values from its replica now ([`Freshness::check_values`]).
+    /// Whether this node serves values from its replica now ([`Freshness::check_values`]), and
+    /// the home merges its spool ([`MERGE_MAX_LAG`]).
     pub fn check_values(&self) -> Result<Position, Refusal> {
         let now = (self.clock)();
-        self.fresh().check_values(now)
+        let at = self.fresh().check_values(now)?;
+        if self.spools.iter().any(|w| w.unmerged_for().is_some_and(|d| d > MERGE_MAX_LAG)) {
+            return Err(Refusal::Unmerged);
+        }
+        Ok(at)
     }
 
     async fn forward(&self, req: Request<Bytes>, client: Option<String>) -> Response {
@@ -172,8 +210,10 @@ pub fn layer(router: Router, region: Arc<Region>, served: Classify) -> Router {
 
 async fn serve(State((region, served)): State<(Arc<Region>, Classify)>, req: Request, next: Next) -> Response {
     let class = served(req.method(), req.uri().path());
-    if class == Served::Always {
-        return next.run(req).await;
+    match class {
+        Served::Always => return next.run(req).await,
+        Served::NotFound => return refuse(StatusCode::NOT_FOUND, "not_found", "no such route here"),
+        _ => {}
     }
     let client = match &region.client {
         Some(f) => f(&req),
@@ -185,8 +225,10 @@ async fn serve(State((region, served)): State<(Arc<Region>, Classify)>, req: Req
     for k in theirs {
         parts.headers.remove(k);
     }
-    let Ok(body) = axum::body::to_bytes(body, BODY_MAX).await else {
-        return refuse(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "the request body is larger than a region forwards");
+    // Nothing about the caller is known yet: a read this node may answer holds a small body only.
+    let max = if class == Served::Home { BODY_MAX } else { LOCAL_BODY_MAX };
+    let Ok(body) = axum::body::to_bytes(body, max).await else {
+        return refuse(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "the request body is larger than a region takes for this route");
     };
     if class == Served::Home {
         return region.forward(Request::from_parts(parts, body), client).await;

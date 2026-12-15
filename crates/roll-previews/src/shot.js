@@ -1463,7 +1463,7 @@ const signIn = async (sessionId) => {
   return { page, stopped };
 };
 const tryIt = async (sessionId) => {
-  // Signed in first, as the screenshots are (`github.login`).
+  // Signed in first, as the screenshots are (`checks.login`).
   const signed = await signIn(sessionId);
   let t = {};
   try {

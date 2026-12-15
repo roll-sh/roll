@@ -46,7 +46,7 @@ export function TextAgainst({ diff, branch, what = "words" }: { diff: TextDiff; 
   );
 }
 
-/** The project's endpoints timed on the preview's data (`github.endpoints`: the median of 10
+/** The project's endpoints timed on the preview's data (`checks.endpoints`: the median of 10
  * GETs) against main's, the clearly slower ones in red, and what each JSON answer lost (a field
  * gone, a type widened) under it. */
 export function Endpoints({ items, branch }: { items: EndpointTime[]; branch: string }) {

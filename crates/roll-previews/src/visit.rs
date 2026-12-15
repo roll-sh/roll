@@ -2391,7 +2391,7 @@ mod tests {
             previews.push(row.id);
         }
         let (id, other, main) = (previews[0].clone(), previews[1].clone(), previews[2].clone());
-        let rules: Settings = serde_json::from_value(serde_json::json!({ "enabled": true, "visual_review": "check", "github": { "screenshot": true, "pages": ["/pricing"] } })).unwrap();
+        let rules: Settings = serde_json::from_value(serde_json::json!({ "enabled": true, "visual_review": "check", "checks": { "screenshot": true, "pages": ["/pricing"] } })).unwrap();
         store.put_settings(&project, &rules).unwrap();
         // Main's pages, and the change's: its /pricing all changed, with two images main's lacks
         // (the first one's place kept) and a field whose kept selector isn't one roll accepts.

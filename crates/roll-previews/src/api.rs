@@ -58,6 +58,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/previews/{id}/restore-points/{point}/restore", post(restore_point))
         .route("/v1/previews/{id}/rehearse", post(rehearse))
         .route("/v1/previews/{id}/data/{resource}", get(browse_data))
+        .route("/v1/previews/{id}/data/{resource}/query", post(query_data))
         // roll's word for a preview's own service: the address is its credential (rolld's gate
         // lets it through, as the trace intake).
         .route("/v1/previews/{id}/oidc/{token}", get(oidc_token))
@@ -1415,7 +1416,7 @@ async fn screenshot(AxState(e): S, Path(id): Path<String>, Query(q): Query<std::
         Some(v) => return Err(Error::BadRequest(format!("view: desktop or phone, not {v:?}"))),
     };
     let base = q.get("base").is_some_and(|v| v == "1" || v == "true");
-    // `page=/pricing`: another of the project's pages (`github.pages`), at the desktop width.
+    // `page=/pricing`: another of the project's pages (`checks.pages`), at the desktop width.
     let page = q.get("page").cloned();
     if let Some(p) = &page
         && (!crate::settings::page_key_ok(p) || phone)
@@ -1872,6 +1873,26 @@ async fn browse_data(AxState(e): S, Path((id, resource)): Path<(String, String)>
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+struct QueryBody {
+    sql: String,
+}
+
+/// SQL on one of the preview's data branches, as its own role. Neither the SQL nor what it
+/// answered is logged or kept: its activity says who ran SQL on which branch.
+async fn query_data(AxState(e): S, Path((id, resource)): Path<(String, String)>, ext: axum::http::Extensions, b: Bytes) -> crate::Result<Json<crate::BranchQuery>> {
+    check_id(&id)?;
+    let q: QueryBody = body(&b)?;
+    let who = crate::ports::Asker::of(&ext);
+    let by = match (who.user, who.grant) {
+        (Some(u), _) => u.handle.clone(),
+        (None, Some(g)) => format!("token {}", g.id),
+        (None, None) => "the operator".into(),
+    };
+    Ok(Json(e.query_branch(&id, &resource, &q.sql, &by).await?))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FetchQuery {
     path: String,
     service: Option<String>,
@@ -2195,8 +2216,11 @@ async fn subset_estimate(AxState(e): S, Path(project): Path<String>, grant: Opti
     e.subset_estimate(&project, &resource, rules).await.map(Json)
 }
 
-async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::http::Extensions, b: Bytes) -> crate::Result<Json<crate::Settings>> {
-    let patch: Value = body(&b)?;
+/// The rules with `patch` on top: answered as `GET` answers them, with `warnings` when the patch
+/// named a check rule by its old name under `github` as well as under `checks` (which is kept).
+async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::http::Extensions, b: Bytes) -> crate::Result<Json<Value>> {
+    let mut patch: Value = body(&b)?;
+    let warnings = crate::settings::upgrade(&mut patch);
     let (p, check) = (project.clone(), patch.clone());
     let (old, new) = blocking(e.clone(), move |e| {
         e.workspace_project(&p)?;
@@ -2254,7 +2278,11 @@ async fn put_settings(AxState(e): S, Path(project): Path<String>, ext: axum::htt
     })
     .await?;
     e.kick();
-    Ok(Json(s))
+    let mut answer = serde_json::to_value(&s).expect("settings serialize");
+    if !warnings.is_empty() {
+        answer["warnings"] = json!(warnings);
+    }
+    Ok(Json(answer))
 }
 
 /// Whose a credential made now is: who they are (`usr_…`: the person signed in, or the person

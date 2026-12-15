@@ -415,9 +415,22 @@ fn apply(st: &mut ClusterState, target: &str, new_index: Option<&str>, create: C
             create.aliases.retain(|(a, _)| a != target);
             let warnings = create_index(st, &unresolved, &name, create, now_ms)?;
             let _ = warnings;
-            // Move the alias: the new index becomes the write index.
+            // Move the alias: the new index becomes the write index. The alias keeps its
+            // filter and routing on the index it moves to. Elasticsearch drops them (its
+            // rollover adds the alias with neither, on both indices), which on roll would
+            // lift the bound of every reader that reaches the indices only through the
+            // filtered alias, for everything written after any rollover.
             let mut new_idx = (*st.metadata.indices[&name]).clone();
-            new_idx.aliases.insert(target.to_string(), AliasMeta { is_write_index: if explicit { Some(true) } else { None }, is_hidden: old_alias.is_hidden, ..AliasMeta::default() });
+            new_idx.aliases.insert(
+                target.to_string(),
+                AliasMeta {
+                    is_write_index: if explicit { Some(true) } else { None },
+                    is_hidden: old_alias.is_hidden,
+                    filter: old_alias.filter.clone(),
+                    index_routing: old_alias.index_routing.clone(),
+                    search_routing: old_alias.search_routing.clone(),
+                },
+            );
             st.metadata.indices.insert(name.clone(), Arc::new(new_idx));
             let mut old_idx = (*write).clone();
             if explicit {
@@ -659,26 +672,15 @@ pub async fn rollover(ctx: &Ctx<'_>) -> EsResult<Reply> {
     aliases.retain(|a| *a != target);
     let t = target.clone();
     let ni = new_index.clone();
-    let guard = crate::xpack::security::RuntimeGuard::of(ctx);
-    let body_refused = crate::xpack::security::RuntimeGuard::body_refused(create.mappings.as_ref(), &create.settings);
-    let own_mappings = create.mappings.clone().filter(|_| guard.active());
     let (old, new) = ctx
         .cluster
         .update(move |st| {
-            // What the same rollover makes without the body's mappings (its templates'), for
-            // a caller under a restriction that sent some.
-            let templates = own_mappings.as_ref().and_then(|_| {
-                let mut probe = st.clone();
-                let bare = crate::api::indices::CreateRequest { mappings: None, ..create.clone() };
-                let (_, made) = apply(&mut probe, &t, ni.as_deref(), bare, met.clone(), now).ok()?;
-                probe.metadata.indices.get(&made).map(|i| i.mapping.clone())
-            });
             let (old, new) = apply(st, &t, ni.as_deref(), create, met, now)?;
             // On the index the rollover made (its name is the state's), before the state is kept.
+            // What the body gave it beyond its templates is asked where the state is committed
+            // (`security::invariant`): a caller under a document restriction rolls over to
+            // the index the templates alone make.
             auth.check_new(st, &new, &aliases)?;
-            if let Some(idx) = st.metadata.indices.get(&new).cloned() {
-                guard.check_created(ctx.cluster, st, Some(&old), &idx, body_refused.as_deref(), own_mappings.as_ref(), templates.as_ref())?;
-            }
             Ok((old, new))
         })
         .await?;

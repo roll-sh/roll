@@ -731,8 +731,17 @@ into the list in the same transaction (on the whole family).
   never reaches the model.
 - `private`, set by an answer that reads data that isn't public:
   - a tool that reads a product's data (`tools::answers_data`: Postgres query results, storage
-    objects, search hits and documents, secrets' values, queue and stream messages, logs, roll
-    code's files, diffs and bot transcripts (`CODE_DATA`), …);
+    objects, search hits and documents, secrets' values, queue and stream messages, logs, …);
+  - roll code's files, diffs, matches, history and bot transcripts (`CODE_DATA`) that aren't
+    public. Both MCP servers decide this by one rule (`code_control::mcp_flow::Reads`): each
+    request the tool made names its repo as cluster routing finds it. A private or internal repo's
+    content marks. So does a request whose repo can't be shown public (a search across repos), and
+    a call that made no request. A public repo's content doesn't mark: anyone could read it
+    already. A bot session's transcript is its session's repo's; a chat's (`code_bot_chat`) and an
+    exchange's (`code_teammate_replies`) always mark. On `/v1/mcp`, roll code says so in the
+    answer's `_meta` (`roll_auth::mcp::PUBLIC_READ`, set in process), and roll-mcp takes it out
+    before the answer leaves roll; an answer that doesn't say so marks. So a bot that reads a
+    stranger's issue and a public repo's files can answer on that repo without asking;
   - a tool whose route can `reveal`;
   - any answer of an upstream roll signs in to (the operator's credential, or each person's own
     sign-in): a tool's, whatever it was pinned as (a server that leaves out `readOnlyHint` has its
@@ -744,8 +753,6 @@ into the list in the same transaction (on the whole family).
     whoever may call the upstream. Its source is that upstream.
 
   Every other private read's source is `roll`.
-
-  It errs toward marking: a repo's file may be public, and still marks.
 - A mark lasts an hour from the last read that set it (`flow::WINDOW_MS`). An agent works on one
   task for minutes, and what it read stays in its context while it does; a mark that outlived the
   task would ask about the next one (a long-lived CI token), and a shorter one would let a slow
@@ -756,9 +763,8 @@ into the list in the same transaction (on the whole family).
   agent), and the operator's own connection holds no grant.
 - roll code's own MCP server (`/v1/code/mcp`) serves owner tokens (`rlc_…`), which aren't grants:
   it keeps the same two marks per token in control.db, set by the same rules for roll code's tools
-  (except that a read of a public repo's content doesn't set `private`: only data that isn't public
-  can leave), and refuses (`403 flow_guard`) what the guard would ask about here, since it has no approvals to
-  wait on; the refusal says to connect through `/v1/mcp` with a scoped token. The policy's
+  (a public repo's content doesn't set `private` there either), and refuses (`403 flow_guard`) what
+  the guard would ask about here, since it has no approvals to wait on; the refusal says to connect through `/v1/mcp` with a scoped token. The policy's
   `flow_guard` (`off` turns it off) and `flow_guard_acts` decide there too (docs/code/mcp.md,
   "Flow guard").
 
@@ -4250,7 +4256,7 @@ previews and packages are listed once those products are on.
 | `previews_share` | A link for someone outside the team, for some hours (reveal: its token is in the answer). | `POST /v1/previews/{id}/shares` |
 | `previews_revoke_share` | Stop a preview's share link at once. | `DELETE /v1/previews/{id}/shares/{share}` |
 | `previews_settings` | A project's preview rules (changing them is admin, in the dashboard). | `GET /v1/previews/projects/{project}/settings` |
-| `previews_set_rules` | Change which changes get a preview, how long they live, budgets (access, secrets, egress, variables, masking, the visual review, GitHub and jobs stay a person's). | `PUT /v1/previews/projects/{project}/settings` |
+| `previews_set_rules` | Change which changes get a preview, how long they live, budgets (access, secrets, egress, variables, masking, the visual review, GitHub, the checks and jobs stay a person's). | `PUT /v1/previews/projects/{project}/settings` |
 | `previews_visitors` | The last people signed in to roll who opened a preview. | `GET /v1/previews/{id}/visitors` |
 | `previews_list_hooks` | A project's preview deploy hooks (never their secrets). | `GET /v1/previews/projects/{project}/hooks` |
 | `previews_delete_hook` | Delete a preview deploy hook. | `DELETE /v1/previews/projects/{project}/hooks/{hook}` |
@@ -4279,6 +4285,7 @@ previews and packages are listed once those products are on.
 | `previews_restore` | Put a restore point's data back (destructive: it replaces what's there; the services sleep meanwhile and it can take minutes, so `previews_wait` follows). | `POST /v1/previews/{id}/restore-points/{point}/restore` |
 | `previews_delete_saved_data` | Delete a restore point. | `DELETE /v1/previews/{id}/restore-points/{point}` |
 | `previews_tables` | What a preview's data branch holds, read as the branch's own read-only role: its tables and row counts, or a table's first 50 rows (`resource` is `kind:parent`, Postgres for now); reveal, since it shows masked copies of production's data. | `GET /v1/previews/{id}/data/{resource}` |
+| `previews_branch_query` | SQL on a preview's Postgres branch, signed in as the branch's own role (never a superuser): writes too, since it's the preview's masked copy; 500 rows and 1 MiB at most (`cut`), cancelled after 15 s; a fork's preview takes none (403), another kind a 409. Reveal, as `previews_connect` hands over that role already; the preview's activity says who ran SQL, never the SQL. | `POST /v1/previews/{id}/data/{resource}/query` |
 | `previews_sleep` | Stop a preview's services until it's woken. | `POST /v1/previews/{id}/sleep` |
 | `previews_wake` | Start a sleeping preview's services again. | `POST /v1/previews/{id}/wake` |
 | `previews_usage` | What a project's previews used and cost this month. | `GET /v1/previews/projects/{project}/usage` |

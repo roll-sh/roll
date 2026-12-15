@@ -863,6 +863,16 @@ What it doesn't cover:
   change with it, and verified sites are unverified at their next recheck until the new token is
   published.
 
+### Document level security
+
+A role's query, an API key's, or the filter of an alias that bounds a reader hides documents
+from it (`search-es/src/xpack/security/dls.rs`). What such a restriction can read of an
+index (its mapping, most of its settings, its aliases, the templates, pipelines, scripts and
+synonyms) is changed only by a caller that reads every document of the index. One check
+keeps that, in `Cluster::update`, where every change of the cluster state is committed:
+[dls-invariant.md](dls-invariant.md) is the rule, what it covers, and the inventory of what
+changes index metadata.
+
 ## Who sees a cluster
 
 roll's control plane (`/v1/search`, `search-control` `api.rs`) answers the operator, roll's admin
