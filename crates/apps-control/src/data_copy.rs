@@ -958,7 +958,7 @@ impl Apps {
                     (_, None) => return Err(Error::BadRequest(format!("{} has no variable {name}: set it to the source's URL first", row.name))),
                 }
             }
-            Source::Ref(reference) => self.deps.secrets.use_once(who, &svc.project, &row.name, &svc.id, reference, DATA_COPY_USE, "copying a database's data in", None).await.map_err(|why| Error::Forbidden(format!("{reference}: {why:#}")))?,
+            Source::Ref(reference) => self.deps.secrets.use_once(who, &svc.project, &row.name, &svc.id, reference, DATA_COPY_USE, "copying a database's data in", None).await.map_err(|why| crate::integrations::StepUp::or(why, |why| Error::Forbidden(format!("{reference}: {why:#}"))))?,
         };
         let at = match from {
             Source::Var(n) => n.as_str(),

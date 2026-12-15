@@ -361,7 +361,7 @@ impl Apps {
         let folder = crate::model::service_folder(service);
         let listed = self.deps.secrets.service_keys(&svc.project, env, service).await.map_err(|e| Error::Internal(format!("roll secrets' keys for {env} couldn't be listed: {e:#}")))?;
         let key = rec.names.iter().find(|n| listed.iter().any(|k| k.name == **n && k.managed && k.link_key_of(kind, r#ref))).cloned().ok_or_else(|| Error::Conflict(format!("{}'s {} {ref} keys aren't in its {folder} any more: move its variables again (POST …/variables/move) or unlink and link it", env, kind.as_str())))?;
-        self.deps.secrets.may_rotate_key(who, &svc.project, env, service, &key).await.map_err(|e| Error::Forbidden(format!("{} {ref}'s credential in {env}'s {folder} can't be rotated as you ({e:#}): nothing was rotated", kind.as_str())))?;
+        self.deps.secrets.may_rotate_key(who, &svc.project, env, service, &key).await.map_err(|e| crate::integrations::StepUp::or(e, |e| Error::Forbidden(format!("{} {ref}'s credential in {env}'s {folder} can't be rotated as you ({e:#}): nothing was rotated", kind.as_str()))))?;
         Ok(key)
     }
 
@@ -372,7 +372,7 @@ impl Apps {
         let sid = service.to_string();
         let svc = self.db(move |s| s.service(&sid)).await?;
         let folder = crate::model::service_folder(service);
-        let rotated = self.deps.secrets.rotate_key(who, &svc.project, env, service, key).await.map_err(|e| Error::Forbidden(format!("{} {ref}'s credential in {env}'s {folder} wasn't rotated: roll secrets refused it as you ({e:#})", kind.as_str())))?;
+        let rotated = self.deps.secrets.rotate_key(who, &svc.project, env, service, key).await.map_err(|e| crate::integrations::StepUp::or(e, |e| Error::Forbidden(format!("{} {ref}'s credential in {env}'s {folder} wasn't rotated: roll secrets refused it as you ({e:#})", kind.as_str()))))?;
         let retire = Retire { env: env.to_string(), key: key.to_string(), version: rotated.version, by: rotated.by };
         let (sid, r) = (service.to_string(), r#ref.to_string());
         let at = self

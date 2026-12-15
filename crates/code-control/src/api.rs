@@ -186,6 +186,7 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/changes/{id}", get(get_change).patch(update_change))
         .route("/v1/code/changes/{id}/enqueue", post(enqueue).delete(dequeue).patch(set_lane))
         .route("/v1/code/changes/{id}/approve-run", post(approve_run))
+        .route("/v1/code/changes/{id}/revisions", get(change_revisions))
         .route("/v1/code/changes/{id}/revise", post(revise))
         .route("/v1/code/changes/{id}/land", post(land_change))
         .route("/v1/code/changes/{id}/close", post(close_change))
@@ -1095,6 +1096,18 @@ async fn get_change(State(code): S, caller: Caller, Path(id): Path<String>) -> R
     code.prepare_review(&r, &c).await;
     code.prepare_leaks(&r, &c).await;
     Ok(Json(code.change_or_404(&id)?))
+}
+
+#[derive(Deserialize)]
+struct RevisionsQuery {
+    /// Only revisions numbered below this: the next page after one ending at it.
+    before: Option<i64>,
+}
+
+/// A change's revisions, newest first, 100 a page: what each push made its head and base.
+async fn change_revisions(State(code): S, caller: Caller, Path(id): Path<String>, Q(q): Q<RevisionsQuery>) -> Result<Json<Vec<ChangeRevision>>> {
+    let (_, c) = code.readable_change(&caller, &id)?;
+    Ok(Json(code.db.change_revisions(&c.id, q.before, 100)?))
 }
 
 async fn update_change(State(code): S, caller: Caller, Path(id): Path<String>, Body(b): Body) -> Result<Json<Change>> {

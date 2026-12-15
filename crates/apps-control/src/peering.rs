@@ -226,7 +226,7 @@ impl crate::Apps {
         if let Some(r) = p.routes.iter().find(|r| taken.contains(&r.name)) {
             return Err(Error::Conflict(format!("{} is another service's route in {env}", r.name)));
         }
-        let maker = self.deps.secrets.bind_ref_runtime(who, &svc.project, service, &p.secret, env).await.map_err(|why| Error::Forbidden(format!("{}: {why:#}", p.secret)))?;
+        let maker = self.deps.secrets.bind_ref_runtime(who, &svc.project, service, &p.secret, env).await.map_err(|why| crate::integrations::StepUp::or(why, |why| Error::Forbidden(format!("{}: {why:#}", p.secret))))?;
         // What it reads must be one roll runs, before it's kept (said without its text).
         let text = self.deps.secrets.resolve_as(&svc.project, env, service, &p.secret, &maker).await.map_err(|e| Error::BadRequest(format!("{}: {e:#}", p.secret)))?;
         match p.kind {

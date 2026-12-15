@@ -904,7 +904,8 @@ export function DiffPane({
           </span>
         )}
       </div>
-      <div className="min-h-0 flex-1 overflow-auto overscroll-contain p-3 select-text" data-scroll>
+      {/* Its own scroller: a diff's file headers stick to its top, not under the page's header. */}
+      <div className="min-h-0 flex-1 overflow-auto overscroll-contain p-3 select-text [--diff-top:0px]" data-scroll>
         {!diff && !online && !readOnly ? (
           <p className="py-10 text-center text-[12.5px] text-subtle">
             {machine ? `${machine.name} is offline` : "Its machine is gone"}: the diff is read from the machine{machine ? <> once it&apos;s back (<code className="font-mono">roll agent up</code> there)</> : ""}.

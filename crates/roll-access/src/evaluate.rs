@@ -190,6 +190,16 @@ fn deny(status: StatusCode, code: &str, message: String, extra: Value) -> Respon
     (status, axum::Json(body)).into_response()
 }
 
+/// In a read region (docs/secrets/multi-region.md): a request this node can't decide without a
+/// write its replica can't make (a decoy's use, a token on a new network, something unusual to
+/// tell, an `ask`), or whose audit row it can't keep (no spool). The region's layer sends it to the
+/// home as it came (`READ_ONLY_HEADER`), which decides it, writes and tells, as it always does.
+pub(crate) fn to_home() -> Response {
+    let mut r = (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({ "error": "this region can't decide this request: the home region does", "code": "read_only" }))).into_response();
+    r.headers_mut().insert(roll_region::READ_ONLY_HEADER, HeaderValue::from_static("1"));
+    r
+}
+
 fn invalid_token(access: &Access) -> Response {
     invalid_token_because(access, "the token isn't valid: it was revoked, expired, or never existed")
 }
@@ -599,6 +609,11 @@ impl Ctx {
 
 async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
     let started = Instant::now();
+    // A read region with no spool keeps no audit row of its own: the home decides (and logs).
+    if access.store.unspooled() {
+        return to_home();
+    }
+    let read_only = access.store.db.is_read_only();
     // roll's own work for a grant (roll_auth::ActAs, in process only): the grant by id, as usable
     // as its token would be now; then every check below as for that token.
     let acting = req.extensions().get::<roll_auth::ActAs>().map(|a| a.0.to_string()).filter(|_| !req.headers().contains_key(header::AUTHORIZATION));
@@ -635,6 +650,9 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
             // nothing), and its owner and the admins are told. Before the idle rule: a decoy is
             // never used. Recorded off the request (its writes block): the 401 goes out as soon as
             // an unknown token's would, so its timing doesn't tell a decoy apart.
+            // In a read region the home records and tells it: sent there, as an unknown token's
+            // request is (below), so the two still take the same time.
+            crate::Standing::Decoy if read_only => return to_home(),
             crate::Standing::Decoy => {
                 let ip = client_ip(&req, &access.config);
                 let route = req.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_string(), |m| m.as_str().to_string());
@@ -666,6 +684,8 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
                     let when = chrono::DateTime::from_timestamp_millis(at).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_default();
                     deny(StatusCode::UNAUTHORIZED, "not_yet_valid", format!("this token works from {when}"), json!({ "not_before": at }))
                 }
+                // A read region sends it home, as it does a decoy: answered alike, in the same time.
+                _ if read_only => to_home(),
                 _ => invalid_token(&access),
             };
         }
@@ -763,7 +783,17 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
     // Used: from an address it may be used from (a refused address neither keeps it from idling
     // nor becomes its last address). roll's own work for it (ActAs) isn't its use: a webhook
     // subscription alone never keeps a token from idling.
-    if !decided_before && acting.is_none() && access.store.touch_due(&crate::store::use_key(&ctx.grant.id, ip.map(|i| i.to_string()).as_deref())) {
+    let use_key = crate::store::use_key(&ctx.grant.id, ip.map(|i| i.to_string()).as_deref());
+    if !decided_before && acting.is_none() && access.store.touch_due(&use_key) {
+        // A network the token hasn't been used from is news the home writes and tells: a read
+        // region sends the request there until its replica has the network.
+        if read_only {
+            let (a, id, ip) = (access.clone(), ctx.grant.id.clone(), ip.map(|i| i.to_string()));
+            if !blocking(move || a.store.knows_network(&id, ip.as_deref())).await.unwrap_or(false) {
+                access.store.untouch(&use_key);
+                return to_home();
+            }
+        }
         let (a, id, name, user, ip) = (access.clone(), ctx.grant.id.clone(), ctx.grant.name.clone(), ctx.grant.user.clone(), ip.map(|i| i.to_string()));
         let workload = ctx.grant.kind == "workload";
         tokio::spawn(async move {
@@ -1498,7 +1528,14 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             found = access.unusual(&ctx.grant.id, row.product, own.0, tool.as_deref(), now, true).await.unwrap_or(found);
         }
         if !found.is_empty() {
-            access.tell_unusual(&ctx.grant, &found, asks, now);
+            // A read region can't claim telling it: the home does, until its replica says it was.
+            if ctx.access.store.db.is_read_only() {
+                if !access.unusual_all_told(&ctx.grant.id, &found, now).await {
+                    return to_home();
+                }
+            } else {
+                access.tell_unusual(&ctx.grant, &found, asks, now);
+            }
         }
         let mut goes_on = outcome == Outcome::Allow;
         if asks && !found.is_empty() {

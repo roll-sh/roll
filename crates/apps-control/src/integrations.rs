@@ -220,7 +220,32 @@ pub trait CutOffs: Send + Sync {
     async fn since(&self, since: i64) -> anyhow::Result<Vec<(String, i64)>>;
 }
 
+/// roll secrets' 403 `step_up_required` (docs/secrets.md, "Step-up"), carried in a
+/// [`SecretSource`] method's error when it acted as a person's stale session: roll apps answers
+/// its own [`crate::Error::StepUpRequired`] for it, so the person is asked to confirm it's them
+/// and the call runs again, never a plain refusal. What it says holds no value.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct StepUp(pub String);
+
+impl StepUp {
+    /// `e` as [`crate::Error::StepUpRequired`] when it carries a [`StepUp`], else `other(e)`.
+    pub fn or(e: anyhow::Error, other: impl FnOnce(anyhow::Error) -> crate::Error) -> crate::Error {
+        match Self::of(&e) {
+            Some(why) => crate::Error::StepUpRequired(why),
+            None => other(e),
+        }
+    }
+
+    /// What a [`StepUp`] in `e` says, if one is.
+    pub fn of(e: &anyhow::Error) -> Option<String> {
+        e.chain().find_map(|c| c.downcast_ref::<StepUp>()).map(|s| s.0.clone())
+    }
+}
+
 /// Project secrets per environment: roll secrets (feature/roll-secrets, docs/secrets.md).
+/// Methods that act as a person (`who`: a write into a folder, a rotation, binding or using a
+/// reference) fail with a [`StepUp`] where roll secrets asks their session to confirm it's them.
 #[async_trait]
 pub trait SecretSource: Send + Sync {
     fn name(&self) -> &'static str;

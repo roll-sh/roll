@@ -369,6 +369,13 @@ async fn changes_and_work() {
     let v = a.ok("POST", &format!("/v1/code/changes/{id}/revise"), Some(json!({ "message": "fix login v2", "files": { "login.rs": { "content": "fn login() { /* v2 */ }\n" } } }))).await;
     assert_eq!(v["revision"], 2);
     assert_eq!(v["checks"], json!([]));
+    // Each revision's head and base, newest first (the dashboard's revisions list).
+    let revs = a.ok("GET", &format!("/v1/code/changes/{id}/revisions"), None).await;
+    assert_eq!((revs[0]["revision"].clone(), revs[0]["head"].clone(), revs[1]["revision"].clone(), revs[1]["head"].clone()), (json!(2), v["head"].clone(), json!(1), first_head.clone()), "{revs}");
+    assert!(revs[1]["base"].is_string() && revs[1]["created_at"].is_i64(), "{revs}");
+    assert_eq!(a.ok("GET", &format!("/v1/code/changes/{id}/revisions?before=2"), None).await.as_array().unwrap().len(), 1);
+    let (s, _) = a.req("GET", "/v1/code/changes/chg_missing/revisions", None, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
     // CI finishing on the first revision can't pass the second.
     let (s, body) = a.req("POST", &format!("/v1/code/changes/{id}/checks"), Some(json!({ "name": "test", "status": "success", "head": first_head })), None).await;
     assert_eq!(s, StatusCode::CONFLICT, "{body}");

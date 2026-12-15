@@ -1282,6 +1282,10 @@ pub enum AppsCmd {
     Seed {
         #[command(flatten)]
         target: Target,
+        /// Print the seed job's output to its end (Heroku's `postdeploy` output), running it again
+        /// first only when it failed, was cancelled or skipped; exits as the job did.
+        #[arg(long)]
+        follow: bool,
     },
     /// Drop roll's cached answers (on-demand revalidation): these paths (`/blog/*` for a prefix)
     /// and those tagged `--tag` (the app's `Cache-Tag` or `Surrogate-Key`), or everything.
@@ -3013,6 +3017,44 @@ fn push_rules(given: &[String]) -> anyhow::Result<Option<Value>> {
     Ok(Some(Value::Array(out)))
 }
 
+/// `roll apps seed --follow`: a preview's seed run again when it failed, was cancelled or skipped,
+/// then its job's log to its end once it has one (it waits while the seed is due); exits as the job
+/// did.
+async fn follow_seed(api: &Api, env: &str) -> anyhow::Result<()> {
+    let seed = |e: &Value| e["preview_seed"].clone();
+    let mut now = seed(&api.get(env).await?);
+    if now.is_null() {
+        bail!("{} has no preview seed: only a preview (pv-…) whose service has a preview_seed has one", env.rsplit('/').next().unwrap_or(env));
+    }
+    if matches!(now["status"].as_str(), Some("failed" | "cancelled" | "skipped")) {
+        let r = api.post(&format!("{env}/preview-seed"), json!({})).await?;
+        eprintln!("{}", if r["now"] == true { "preview seed due again: it runs now" } else { "preview seed due again: it runs after the next deploy goes live" });
+        now = json!({ "status": "due" });
+    }
+    let mut said = false;
+    let job = loop {
+        match (now["status"].as_str(), now["job"].as_str()) {
+            // The job of a run before, until the one asked for starts.
+            (Some("running" | "succeeded" | "failed" | "cancelled"), Some(job)) => break job.to_string(),
+            (Some("skipped"), _) => bail!("the preview seed was skipped: {}", s(&now["error"])),
+            _ => {}
+        }
+        if !said {
+            eprintln!("waiting for the preview seed to start…");
+            said = true;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        now = seed(&api.get(env).await?);
+    };
+    follow(api, &format!("{env}/jobs/{}/logs?follow=1&tail=2000", enc(&job))).await?;
+    let done = api.get(&format!("{env}/jobs/{}", enc(&job))).await?;
+    match done["exit_code"].as_i64() {
+        Some(0) => Ok(()),
+        Some(code) => std::process::exit(code.clamp(1, 255) as i32),
+        None => bail!("the preview seed {}", s(&done["status"])),
+    }
+}
+
 /// Print a log's lines (SSE `data:` JSON) until the stream ends.
 async fn follow(api: &Api, path: &str) -> anyhow::Result<()> {
     follow_matching(api, path, None).await
@@ -4446,6 +4488,16 @@ pub enum DataCmd {
         #[command(flatten)]
         target: Target,
     },
+    /// Your own last 50 queries in a template service's environment (the Data tab's Recent, kept
+    /// when you run one as yourself: signed in with `roll login`): when, rows (or failed), ms and
+    /// text, tab-separated, newest first. No one else's, an admin's either.
+    History {
+        /// Delete your history there instead.
+        #[arg(long)]
+        clear: bool,
+        #[command(flatten)]
+        target: Target,
+    },
     /// A saved query's live links: id, made, by, expires, reads, and how long its last result
     /// answers (seconds), tab-separated.
     Links {
@@ -4613,6 +4665,30 @@ async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
             }
             for q in l.as_array().into_iter().flatten() {
                 println!("{}\t{}\tv{}\t{}", s(&q["id"]), s(&q["name"]), q["version"], s(&q["query"]).replace('\n', " "));
+            }
+            return Ok(());
+        }
+        DataCmd::History { clear, target } => {
+            let svc = service(api, &target).await?;
+            let path = format!("{}/template/history", env_path(&svc, &target.env));
+            if clear {
+                let d = api.call(reqwest::Method::DELETE, &path, None).await?;
+                if json_out {
+                    println!("{}", serde_json::to_string_pretty(&d)?);
+                } else {
+                    eprintln!("cleared: {} of your queries deleted", d["deleted"]);
+                }
+                return Ok(());
+            }
+            let l = api.get(&path).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&l)?);
+                return Ok(());
+            }
+            let when = |v: &Value| v.as_i64().and_then(chrono::DateTime::from_timestamp_millis).map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string()).unwrap_or_default();
+            for r in l.as_array().into_iter().flatten() {
+                let rows = if r["failed"] == true { "failed".to_string() } else { r["rows"].to_string() };
+                println!("{}\t{rows}\t{}\t{}", when(&r["at"]), r["took_ms"], s(&r["query"]).replace('\n', " "));
             }
             return Ok(());
         }
@@ -6598,9 +6674,13 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             let svc = service(api, &target).await?;
             api.post(&format!("{}/wake", env_path(&svc, &target.env)), json!({})).await?
         }
-        AppsCmd::Seed { target } => {
+        AppsCmd::Seed { target, follow } => {
             let svc = service(api, &target).await?;
-            api.post(&format!("{}/preview-seed", env_path(&svc, &target.env)), json!({})).await?
+            let env = env_path(&svc, &target.env);
+            if follow {
+                return follow_seed(api, &env).await;
+            }
+            api.post(&format!("{env}/preview-seed"), json!({})).await?
         }
         AppsCmd::Restart { target, instance } => {
             let svc = service(api, &target).await?;

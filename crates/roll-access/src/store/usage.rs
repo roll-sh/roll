@@ -150,6 +150,17 @@ impl Store {
         Ok((found, first))
     }
 
+    /// Whether each of `whats` about `grant` was told on `day`.
+    pub fn all_told(&self, grant: &str, whats: &[What], day: i64) -> Result<bool> {
+        for what in whats {
+            let told = self.db.read(|c| c.query_row("SELECT 1 FROM unusual_told WHERE grant_id = ? AND what = ? AND day = ?", params![grant, what.as_str(), day], |_| Ok(())).optional())?;
+            if told.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Claim telling `what` about `grant` on `day`: true for one caller on any node.
     pub fn tell_unusual(&self, grant: &str, what: What, day: i64) -> Result<bool> {
         self.db.write(|c| Ok::<_, Error>(c.execute("INSERT INTO unusual_told (grant_id, what, day) VALUES (?, ?, ?) ON CONFLICT (grant_id, what, day) DO NOTHING", params![grant, what.as_str(), day])? == 1))

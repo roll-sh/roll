@@ -1,11 +1,13 @@
-import { ArrowUp, CalendarClock, CircleAlert, Square } from "lucide-react";
+import { ArrowUp, CalendarClock, ChevronRight, CircleAlert, Square } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useDraft } from "@/lib/drafts";
 import { Markdown } from "@/components/code/markdown";
-import type { MarkState } from "@roll/brand";
+import { useReducedMotion, type MarkState } from "@roll/brand";
 import { useMarkActions, useMarkBusy } from "@/components/mark-state";
 import type { Avatar, BotRequest, Chat, LiveStep, PlanItem, Turn } from "@/lib/bots-api";
-import { activeTurn, carriesOn, carryOnLine, duration, hitLimit, stepsOf } from "@/lib/bot-state";
+import { activeTurn, carriesOn, carryOnLine, hitLimit, stepLine, stepsOf, turnGoing, workedLine } from "@/lib/bot-state";
+import { foldSteps, type LogEntry } from "@/lib/bot-worklog";
+import { Collapse } from "@/components/agents/animated-height";
 import { activityOf } from "@/lib/bot-activity";
 import { manageOutcome, turnStart } from "@/lib/bot-together";
 import { BotAvatar } from "./bot-avatar";
@@ -13,6 +15,7 @@ import { AgentsRan, AgentsStrip, AnswersBack, Exchanges, FromBot, ProgressCard, 
 import { useFollowEnd } from "./follow";
 import { DenialNote, RequestChoices, RequestWords, RequestWordsBox, useAnswer } from "./request-answer";
 import { Busy, PlanList, StepRow, TurnWhy } from "./session-parts";
+import { Clock } from "./clock";
 
 /**
  * The viewer's one conversation with a bot (docs/code/bots.md §10.2), as a messenger shows it: what
@@ -22,8 +25,6 @@ import { Busy, PlanList, StepRow, TurnWhy } from "./session-parts";
  * card where it asks it. Each kind of line is one component (`LINES`): a new one is one more entry.
  * The mark thinks while it works and plays success when the answer is in (AGENTS.md).
  */
-
-const GOING: ReadonlySet<Turn["state"]> = new Set(["queued", "dispatching", "running", "waiting", "stopping"]);
 
 export type ChatLine =
   | { kind: "day"; key: string; at: number }
@@ -93,7 +94,7 @@ const LINES: { [K in ChatLine["kind"]]: (p: { line: Extract<ChatLine, { kind: K 
 export function ChatTranscript({ ctx, fresh, empty, start }: { ctx: ChatContext; fresh: Chat["fresh"]; empty: ReactNode; start: ReactNode }) {
   const s = ctx.chat;
   const t = activeTurn(s.turns);
-  const going = !!t && GOING.has(t.state);
+  const going = !!t && turnGoing(t);
   useMarkBusy(going);
   useSuccessWhenDone(going);
   const end = useRef<HTMLDivElement>(null);
@@ -210,60 +211,39 @@ function ChatAsk({ request: r, owner, handle, onChanged }: { request: BotRequest
 
 function BotTurn({ turn: t, ctx, steps, plan, asked }: { turn: Turn; ctx: ChatContext; steps: LiveStep[]; plan: PlanItem[]; asked: boolean }) {
   const { owner, handle, avatar } = ctx;
-  const going = GOING.has(t.state);
+  const going = turnGoing(t);
   // The agents it started: live while it runs, what the turn kept after.
   const agents = going && ctx.plan.turn === t.id ? (ctx.chat.live?.agents ?? []) : [];
   const ran = going ? [] : (t.agents ?? []).map((a) => a.thread);
   const watching = agents.some((a) => a.state === "running");
   // A stop's report is its line below; it isn't said twice.
   const reply = t.state === "stopped" && t.reply?.trim() === t.reason_text?.trim() ? null : (t.reply ?? null);
-  const streaming = t.state === "running" && !!reply;
-  const shown = going ? steps.slice(-3) : [];
+  // The caret blinks only while words are arriving, and never once the turn is over.
+  const arriving = useArriving(going ? reply : null);
+  const step = going ? (steps.findLast((s) => s.status === "running") ?? null) : null;
   return (
     <div className="flex gap-3">
       <span className="mt-0.5 shrink-0">
-        <BotAvatar owner={owner} handle={handle} avatar={avatar} size={24} state={t.state === "waiting" ? "needs_you" : going ? (steps.at(-1)?.status === "running" ? "working" : "thinking") : undefined} activity={going ? (activityOf(steps.at(-1)) ?? (watching ? "running" : t.state === "running" && t.reply ? "writing" : null)) : null} />
+        <BotAvatar owner={owner} handle={handle} avatar={avatar} size={24} state={t.state === "waiting" && going ? "needs_you" : going ? (step ? "working" : "thinking") : undefined} activity={going ? (activityOf(step) ?? (watching ? "running" : arriving ? "writing" : null)) : null} />
       </span>
       <div className="min-w-0 flex-1 space-y-2">
-        {going && !reply && t.state !== "waiting" && (
-          <p className="text-[13px]">
-            <Busy on>{t.state === "queued" ? "Queued…" : t.state === "stopping" ? "Stopping…" : steps.length ? "Working…" : "Thinking…"}</Busy>
-          </p>
-        )}
+        {!going && <WorkedFor turn={t} steps={steps} ran={ran} />}
         {going && plan.length > 0 && (
           <div className="rounded-xl border border-line bg-fg/[0.02] px-3 py-2.5">
             <PlanList plan={plan} moving={t.state === "running"} />
           </div>
         )}
         <AgentsStrip agents={agents} />
-        {shown.length > 0 && (
-          <ul className="border-l border-line pl-3">
-            {shown.map((st) => (
-              <StepRow key={st.id} step={st} />
-            ))}
-          </ul>
-        )}
-        {!going && (steps.length > 0 || ran.length > 0) && t.started_at && (
-          <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-subtle">
-            {steps.length > 0 && (
-              <span>
-                {steps.length} {steps.length === 1 ? "step" : "steps"} · {duration((t.ended_at ?? t.started_at) - t.started_at)}
-              </span>
-            )}
-            <AgentsRan threads={ran} />
-          </p>
-        )}
         <Exchanges list={t.exchanges ?? []} />
-        {reply &&
-          (streaming ? (
-            <p className="caret text-[13.5px] leading-relaxed whitespace-pre-wrap text-fg/90">{reply}</p>
-          ) : (
-            <div className="bot-settle text-[13.5px] leading-relaxed">
-              <Markdown source={reply} className="text-fg/90" />
-            </div>
-          ))}
+        {reply && (
+          <div className={`text-[13.5px] leading-relaxed ${going ? "" : "bot-settle"}`}>
+            <Markdown source={reply} className="text-fg/90" />
+            {arriving && <span className="caret inline-block" aria-hidden />}
+          </div>
+        )}
+        {going && t.state !== "waiting" && <LiveLine turn={t} step={step} writing={arriving} />}
         <Receipts owner={owner} handle={handle} actions={t.actions ?? []} onChanged={ctx.onChanged} />
-        {t.state === "waiting" && !asked && <p className="text-[13px] text-muted">Waiting for an answer</p>}
+        {t.state === "waiting" && going && !asked && <p className="text-[13px] text-muted">Waiting for an answer</p>}
         {t.state === "failed" &&
           (hitLimit(t) ? (
             <p className="text-[13px] leading-relaxed text-muted">{t.reason_text ? <TurnWhy turn={t} owner={owner} handle={handle} /> : "It failed."}</p>
@@ -292,6 +272,89 @@ function BotTurn({ turn: t, ctx, steps, plan, asked }: { turn: Turn; ctx: ChatCo
     </div>
   );
 }
+
+/**
+ * While a turn runs, T3's one live line: what it's doing now, calm and shimmering (its step,
+ * else thinking or writing), and how long it has worked, counting.
+ */
+function LiveLine({ turn: t, step, writing }: { turn: Turn; step: LiveStep | null; writing: boolean }) {
+  const reduced = useReducedMotion();
+  const line = step ? stepLine(step) : null;
+  const words = t.state === "queued" ? "Queued" : t.state === "stopping" ? "Stopping" : line ? null : writing ? "Writing" : "Thinking";
+  const since = t.started_at ?? t.created_at;
+  return (
+    <p className="bot-arrive flex h-6 min-w-0 items-center gap-2 text-[13px] text-muted" aria-live="polite">
+      <span className={`size-1.5 shrink-0 rounded-full bg-accent ${reduced ? "" : "pulse-dot"}`} aria-hidden />
+      <span key={words ?? `${line?.verb} ${line?.arg}`} className={`fade-in min-w-0 truncate ${reduced ? "" : "shimmer"}`}>
+        {words ?? (
+          <>
+            {line!.verb}
+            {line!.arg && <span className={line!.code ? "font-mono text-[12px]" : ""}> {line!.arg}</span>}
+          </>
+        )}
+      </span>
+      <Clock from={since} running now={since} className="shrink-0 !text-[11.5px] text-subtle" />
+    </p>
+  );
+}
+
+/**
+ * A finished turn's work folded into one line above its answer, as T3 folds a run ("Worked for
+ * 12s"): it opens to the steps, its height animating (`Collapse`; still under reduced motion).
+ */
+function WorkedFor({ turn: t, steps, ran }: { turn: Turn; steps: LiveStep[]; ran: string[] }) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  if (!t.started_at || (steps.length === 0 && ran.length === 0)) return null;
+  const entries = foldSteps(steps);
+  return (
+    <div>
+      <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12.5px] text-subtle">
+        {steps.length > 0 ? (
+          <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} aria-controls={id} className="-ml-1 flex items-center gap-1 rounded-md px-1 transition-colors duration-150 hover:text-fg">
+            {workedLine(t)}
+            <ChevronRight aria-hidden className={`size-3.5 transition-transform duration-200 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} strokeWidth={1.5} />
+          </button>
+        ) : (
+          <span>{workedLine(t)}</span>
+        )}
+        <AgentsRan threads={ran} />
+      </p>
+      <Collapse open={open}>
+        <ul id={id} className="mt-1.5 border-l border-line pl-3">
+          {entries.map((e) => (e.kind === "step" ? <StepRow key={e.step.id} step={e.step} /> : <StepGroup key={e.id} entry={e} />))}
+        </ul>
+      </Collapse>
+    </div>
+  );
+}
+
+/** Steps of one kind in a row as one sentence ("Read 4 files"), each file under it. */
+function StepGroup({ entry }: { entry: Extract<LogEntry, { kind: "group" }> }) {
+  return (
+    <li className="py-[5px] text-[13px]">
+      <span className={entry.failed ? "text-danger" : "text-fg/80"}>{entry.text}</span>
+      <span className="ml-1.5 truncate text-muted">{entry.steps.map((s) => s.arg).join(", ")}</span>
+    </li>
+  );
+}
+
+/** Whether `text` grew in the last moment: words are arriving. */
+function useArriving(text: string | null): boolean {
+  const [arriving, setArriving] = useState(false);
+  const last = useRef(text);
+  useEffect(() => {
+    const grew = !!text && text !== last.current && text.length >= (last.current?.length ?? 0);
+    last.current = text;
+    if (!text) return setArriving(false);
+    if (!grew) return;
+    setArriving(true);
+    const t = window.setTimeout(() => setArriving(false), ARRIVING_MS);
+    return () => window.clearTimeout(t);
+  }, [text]);
+  return arriving && !!text;
+}
+const ARRIVING_MS = 1500;
 
 /**
  * Loads the page before the first turn shown when the reader scrolls up near it, keeping what they
