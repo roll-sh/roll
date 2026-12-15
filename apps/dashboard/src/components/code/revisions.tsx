@@ -137,7 +137,7 @@ export function DiffParts({
   const all = !pick && !since?.on;
   return (
     <>
-      <div className="mb-3 flex w-fit flex-wrap items-center rounded-lg border border-line bg-panel p-0.5 text-[12px]" role="group" aria-label="Which changes">
+      <div className="mb-3 flex w-fit scroll-mt-24 flex-wrap items-center rounded-lg border border-line bg-panel p-0.5 text-[12px]" role="group" aria-label="Which changes">
         <button type="button" aria-pressed={all} onClick={() => choose(false)} className={tab(all)}>
           All changes
         </button>
@@ -162,4 +162,10 @@ export function DiffParts({
       )}
     </>
   );
+}
+
+/** A push's "Show its changes" (the conversation's): that revision picked, and the diff brought up to it. */
+export function showRevision(onPick: (p: RevisionPick) => void, revision: number) {
+  onPick({ from: revision, to: revision });
+  requestAnimationFrame(() => document.querySelector('[aria-label="Which changes"]')?.scrollIntoView({ block: "start", behavior: "smooth" }));
 }

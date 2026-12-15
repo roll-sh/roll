@@ -618,6 +618,10 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   a grant that may `admin` the endpoint (it's less than the superuser, but the role owns its objects
   and can drop them), never with `read_only`, and a 409 for a branch with no role. roll previews
   reads a preview's branch this way, so what the preview's code planted runs with its role's rights.
+  `{"bound": {rows, bytes, ms}}` keeps at most `rows` rows and `bytes` bytes of cells of the
+  answer (the rest read and let go, so the statements still finish as sent; `cut: true` says
+  some were left out) and cancels the SQL past `ms` with Postgres's cancel request, whatever
+  `statement_timeout` it sets: roll previews' SQL on a preview's branch sends one.
 
   **SQL as the superuser runs in a database it doesn't own.** The database's owner is a role
   handed to code: a branch's app role, or `roll_owner`, which every write-only grant's SQL is a

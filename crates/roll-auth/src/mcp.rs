@@ -22,6 +22,12 @@ const INVALID_PARAMS: i64 = -32602;
 pub const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 pub const CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 pub const CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
+
+/// The `_meta` key roll code's fronted tools set on an answer of a repo's content when every repo
+/// it read was public (code-control's flow guard's rule), so `/v1/mcp`'s flow guard doesn't mark
+/// the grant `private` for it. Set by code-control in process, taken out by roll-mcp before the
+/// answer leaves roll; anything that doesn't say so is private.
+pub const PUBLIC_READ: &str = "roll/public_read";
 const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 /// How long a client may keep a list (`ttlMs`): tools follow the caller's rights, which can
 /// change, so a minute.

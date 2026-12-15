@@ -283,6 +283,35 @@ pub struct BrowseTable {
 /// The most rows a look at a table shows.
 pub const BROWSE_ROWS: usize = 50;
 
+/// What SQL on a preview's data branch answered (`POST …/data/{resource}/query`), run as the
+/// branch's own role: each statement's columns, rows (cells as text) and rows affected, as
+/// pg-control's `/query` answers, and whether rows past [`QUERY_ROWS`] or [`QUERY_BYTES`] were
+/// left out.
+#[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
+pub struct BranchQuery {
+    pub results: Vec<QueryResult>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+    pub took_ms: u64,
+}
+
+/// One statement's answer in a [`BranchQuery`].
+#[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
+pub struct QueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub affected: u64,
+}
+
+/// The most rows SQL on a branch answers, across its statements.
+pub const QUERY_ROWS: usize = 500;
+/// The most bytes of cells SQL on a branch answers.
+pub const QUERY_BYTES: usize = 1 << 20;
+/// How long SQL on a branch may run before it's cancelled.
+pub const QUERY_MS: u64 = 15_000;
+/// The most SQL taken at once.
+pub const QUERY_SQL_BYTES: usize = 64 * 1024;
+
 /// One of a preview's secret values in what its pages served (Netlify's secrets scan): which, by
 /// the name the preview gets it as (never the value), and where.
 #[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]

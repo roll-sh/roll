@@ -2262,7 +2262,12 @@ review 28, finding 3), to delete a service, or to offer it to another project (`
 Reading rows in the Data tab isn't asked: it's the person's own read, as a database console is.
 Otherwise it's refused as secrets refuses it, 403 `step_up_required` saying what was asked
 (`api::need_fresh`, the one check), and the dashboard's "Confirm it's you" dialog asks and runs the
-call again (every apps call goes through `withReauth`). Nothing without a session is asked: the
+call again (every apps call goes through `withReauth`). Where roll apps writes into roll secrets
+as the person (a variable in the service's folder or a `roll://` one bound to them, a link's keys
+moved in or deleted, a link's key rotated, a `secrets: "switch"` move's keys left behind, a
+reference used once) and secrets asks their session for step-up, it answers the same 403
+`step_up_required` (`integrations::StepUp`), never a plain refusal: a new link is kept, and setting
+it again moves its keys. Nothing without a session is asked: the
 operator's token, an open daemon, a roll-access token (`rlt_…`, `rlo_…`: `roll login`'s
 connection, an MCP client), an agent, or a person roll acts for without a session (their SSH key,
 added only from a fresh session as a token is; a chat button). Such a token can't skip it: roll-access gives rules that

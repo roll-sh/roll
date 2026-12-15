@@ -10434,6 +10434,8 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
             assert!(service.starts_with("svc_"));
             match reference {
                 "roll://staging/API" => Ok("usr_ada".into()),
+                // A step-up environment, for a session that hasn't confirmed it's them lately.
+                "roll://staging/STEP" => Err(apps_control::integrations::StepUp("confirm it's you first: binding a reference into staging".into()).into()),
                 r => anyhow::bail!("you may not reveal {r}"),
             }
         }
@@ -10468,6 +10470,9 @@ async fn a_roll_reference_variable_reads_its_environments_secret() {
     let vars_path = format!("{base}/variables");
     let set = |vars: Value| call(&w.api, "PATCH", &vars_path, Some(json!({ "set": vars })));
     assert_eq!(set(json!({"X": "roll://staging/KEY"})).await.0, StatusCode::FORBIDDEN, "another environment's its setter may not reveal");
+    // roll secrets' step-up reaches the person as roll apps' own, so they're asked to confirm.
+    let (st, stale) = set(json!({"X": "roll://staging/STEP"})).await;
+    assert_eq!((st, stale["code"].as_str()), (StatusCode::FORBIDDEN, Some("step_up_required")), "{stale}");
     assert_eq!(set(json!({"X": "roll://acme@production/KEY"})).await.0, StatusCode::BAD_REQUEST, "a project's");
     assert_eq!(set(json!({"X": " roll://staging/KEY"})).await.0, StatusCode::BAD_REQUEST, "read as a reference once trimmed: written exactly or refused");
     assert_eq!(set(json!({"X": "ROLL://production/db/URL"})).await.0, StatusCode::BAD_REQUEST, "or lowercased");
