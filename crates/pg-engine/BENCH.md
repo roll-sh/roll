@@ -4033,6 +4033,64 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## A UNION under an ORDER BY in its plan's form (2026-12-14, agent 361)
+
+cand/a361-33 (HANDOFF "A set operation runs in the form the statement's plan has of it"). A non-ALL UNION
+under an ORDER BY its columns lead now runs as PostgreSQL 18.6 plans it there, a Unique over its rows sorted
+on every column: its rows come out in every column's order, and of values that are equal and differ the one
+kept is the first that plan's Sorts and Merge Append give. What that costs depends on whether equal rows can
+differ.
+
+Builds: verify, soff2 = origin a129241897's sources, son2 = the candidate's one line before its last
+(`SetOpNode::key_norms` typing a nested UNION by its first arm; no statement here has one), both `cargo build
+--profile verify --bin roll-engine`. One server a build on one data directory, perf stat of the server around
+the statement run twice in a session; M user instructions a statement, two passes of each build (off, on, off,
+on). `a361g_t` is 1,000,000 rows `(id int, k int, t text, f float8)`, `k = id % 40`, `t = 'v' || id`;
+`a361n_t` 1,000,000 rows `(id int, n numeric, m numeric)`, `n = id` and `m = id % 40`, each written with one,
+two or three zero decimals by `id % 3`. Every statement ends in an OFFSET past its rows.
+
+| statement (each `... ORDER BY 1` unless said) | origin | the candidate | |
+|---|---|---|---|
+| ints, 2,000,000 rows of 60 values | 5,201.6 5,198.5 | 5,202.2 5,202.7 | level |
+| two int columns, 2,000,000 rows, under 4,000 groups | 6,001.8 6,066.3 | 6,095.0 5,989.1 | level |
+| the same, `ORDER BY 1, 2` | 5,995.2 6,066.6 | 6,065.9 5,989.4 | level |
+| ints, 1,200,000 rows, 1,000,000 values, the arms in order | 6,444.7 6,445.1 | 6,124.2 5,837.3 | -7.2% |
+| text, 1,200,000 rows, 1,000,000 values | 7,574.0 7,874.9 | 7,925.4 7,625.1 | level (the passes spread 4%) |
+| numerics, 1,200,000 rows, 1,000,000 values | 9,191.2 9,186.0 | 7,401.4 7,422.2 | -19.3% |
+| numerics, 2,000,000 rows of 60 values | 6,746.7 6,791.3 | 12,935.9 12,937.3 | +91.1% |
+| the int UNION with no ORDER BY | 4,746.9 4,746.1 | 4,745.9 4,747.3 | level |
+| the numeric UNION with no ORDER BY | 5,945.9 5,946.9 | 5,947.0 5,946.4 | level |
+| UNION ALL of the ints | 5,520.1 5,529.0 | 5,528.8 5,519.7 | level |
+| INTERSECT of the ints | 5,268.3 5,287.1 | 5,265.7 5,265.5 | level |
+| INTERSECT of the numerics | 6,282.1 6,281.6 | 6,282.3 6,283.4 | level |
+
+The statements: `SELECT k FROM a361g_t UNION SELECT k + 20 FROM a361g_t`; `SELECT k, id % 1000 FROM a361g_t
+UNION SELECT k + 20, id % 1500 FROM a361g_t`; `SELECT id FROM a361g_t WHERE id <= 600000 UNION SELECT id FROM
+a361g_t WHERE id > 400000` and the same of `t`, and of `n` over `a361n_t`; `SELECT m FROM a361n_t UNION
+SELECT m + 20 FROM a361n_t`. EXPLAIN shows each under its ORDER BY as `Unique -> Merge Append -> a Sort an
+arm`.
+
+**Rows identical when equal** (ints, text): level. Both builds hash the arms' rows as the hashed form reads
+them; origin then sorted what was left on the ORDER BY's columns, the candidate sorts it on every column
+(that is the Unique's output: no two of those rows tie) and opens no Sort above. The in-order int UNION is
+7% cheaper for that Sort node; the text UNION's passes spread 4% on both builds.
+
+**Rows that can be equal and differ** (numerics): the form itself runs, since the row it keeps of a group is
+the first its Sorts leave. Mostly distinct rows cost 19% less (no hash table: two arms' Sorts and the
+merge). Many equal rows cost 91% more: 18.6's plan sorts all 2,000,000 where origin hashed them down to 60
+and sorted those. Which of `1.0`, `1.00` and `1.000` comes out is decided by that sort (origin kept the
+first in input order: 8 of 9 values of the golden's statement differed from 18.6's), so the cost is the
+compatibility's own; a UNION with no ORDER BY above, which 18.6 hashes, is level.
+
+**The 22 at SF1** (lane c, `bench/run22.sh`, v15 = soff2, v16 = son2, both orders): 73.662 and 73.656 G
+before, 73.654 and 73.625 G after (-0.03%), every query's result hash equal in all four passes; the largest
+move is q13 (-0.38%: 4,105.9, 4,102.0 to 4,101.1, 4,075.9 M). No query of the 22 has a set operation.
+
+On the way: the first form of the change sorted the plain types through the node's older path (every arm
+collected, a row's key copied for the hash, the quicksort over values) and read +5% on the 60-value int
+UNION and +29% on the text one (builds on origin 7d8e523eef: 5,265.2, 5,216.3 to 5,520.1, 5,513.5; 7,579.8,
+7,580.1 to 9,792.5, 9,795.0); the hashed form's own table and the Sort's byte keys took both back to level.
+
 ## A Sort above a WindowAgg: its hidden key counted, not carried (2026-12-14, agent 361)
 
 cand/a361-32 (HANDOFF "A window's hidden keys: shown and counted where PostgreSQL carries them"). The Sort
