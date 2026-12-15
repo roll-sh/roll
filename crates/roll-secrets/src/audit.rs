@@ -1011,7 +1011,7 @@ impl roll_region::spool::Sink for SpoolSink<'_> {
         res.map_err(|e| e.to_string())
     }
 
-    fn broken(&self, b: &roll_region::spool::Break) -> std::result::Result<(), String> {
+    fn broken(&self, b: &roll_region::spool::Break) -> std::result::Result<bool, String> {
         let s = self.0;
         let mac = s.keys().map_err(|e| e.to_string())?;
         let res = s.db.write_with(code_sql::Isolation::ReadCommitted, |c| {
@@ -1021,7 +1021,7 @@ impl roll_region::spool::Sink for SpoolSink<'_> {
                 params![b.region, b.node, b.batch as i64, b.through as i64, b.why.as_str(), now],
             )? > 0;
             if !new {
-                return Ok(());
+                return Ok(false);
             }
             // In the chain of each project the node's batch before it touched.
             let projects: Vec<String> = c.query("SELECT projects FROM audit_spool_cursors WHERE region = ? AND node = ?", params![b.region, b.node], |r| r.get::<_, String>(0))?.pop().map(|p| from_json(&p)).unwrap_or_default();
@@ -1031,7 +1031,7 @@ impl roll_region::spool::Sink for SpoolSink<'_> {
                     Err(e) => return Err(e),
                 }
             }
-            Ok(())
+            Ok(true)
         });
         res.map_err(|e: Error| e.to_string())
     }

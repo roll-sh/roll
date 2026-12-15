@@ -308,7 +308,7 @@ impl roll_region::spool::Sink for Sink<'_> {
         res.map_err(|e| e.to_string())
     }
 
-    fn broken(&self, b: &roll_region::spool::Break) -> Result<(), String> {
+    fn broken(&self, b: &roll_region::spool::Break) -> Result<bool, String> {
         let store = self.0;
         let res = store.db.write_with(code_sql::Isolation::ReadCommitted, |c| {
             let now = code_sql::now_ms();
@@ -319,7 +319,7 @@ impl roll_region::spool::Sink for Sink<'_> {
             if new {
                 insert(c, store, &[gap_event(b, now)])?;
             }
-            Ok(())
+            Ok(new)
         });
         res.map_err(|e: crate::Error| e.to_string())
     }

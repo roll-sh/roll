@@ -680,7 +680,20 @@ impl Run {
                 }
                 continue;
             }
-            if self.sealed.is_none() {
+            if self.sealed.is_some() {
+                // Trying a sealed batch again: rows that came meanwhile wait for the next one, and a
+                // writer told to stop hears it.
+                loop {
+                    match rx.try_recv() {
+                        Ok(m) => hold(&mut held, m),
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+            } else {
                 // Gather for a batch: up to its size, or its wait after the first row.
                 let until = Instant::now() + BATCH_WAIT;
                 while held.len() < BATCH_ROWS && !closed {
@@ -813,8 +826,8 @@ pub trait Sink {
     /// Append `batch`'s rows and move the node's cursor from `from` (`None`: the node is new) to
     /// the batch, in one transaction; refuse (an error) when the cursor isn't at `from` any more.
     fn append(&self, region: &str, from: Option<&Cursor>, batch: &Batch) -> Result<(), String>;
-    /// Report a break once (a second report of the same is nothing).
-    fn broken(&self, b: &Break) -> Result<(), String>;
+    /// Report a break once (a second report of the same is nothing): whether it was new.
+    fn broken(&self, b: &Break) -> Result<bool, String>;
 }
 
 /// One region's batches of one product, as the home reads them.
@@ -831,7 +844,8 @@ pub struct Merged {
     /// Batches appended, and their rows.
     pub batches: u64,
     pub rows: u64,
-    /// Breaks found this time (reported to the sink).
+    /// Breaks found this time (new to the sink: one a merge finds again, as a gap at the end of a
+    /// node's run is until a batch follows it, isn't listed again).
     pub breaks: Vec<Break>,
     /// Merged batches deleted.
     pub deleted: u64,
@@ -970,8 +984,9 @@ fn merge_into(reader: &Reader, sink: &dyn Sink, older_than: Option<i64>, out: &m
         let merged_to = cursor.as_ref().map_or(0, |c| c.batch);
         let report = |out: &mut Merged, batch: u64, through: u64, why: Why| -> Result<(), String> {
             let b = Break { region: reader.region.clone(), node: node.clone(), batch, through, why };
-            sink.broken(&b)?;
-            out.breaks.push(b);
+            if sink.broken(&b)? {
+                out.breaks.push(b);
+            }
             Ok(())
         };
         // What was looked at last: the number, and whether it broke the line.
@@ -1068,12 +1083,13 @@ mod tests {
             self.rows.lock().unwrap().extend(b.rows.iter().cloned());
             Ok(())
         }
-        fn broken(&self, b: &Break) -> Result<(), String> {
+        fn broken(&self, b: &Break) -> Result<bool, String> {
             let mut all = self.breaks.lock().unwrap();
-            if !all.contains(b) {
-                all.push(b.clone());
+            if all.contains(b) {
+                return Ok(false);
             }
-            Ok(())
+            all.push(b.clone());
+            Ok(true)
         }
     }
 
@@ -1184,8 +1200,8 @@ mod tests {
         fn append(&self, _: &str, _: Option<&Cursor>, _: &Batch) -> Result<(), String> {
             Err("refused".into())
         }
-        fn broken(&self, _: &Break) -> Result<(), String> {
-            Ok(())
+        fn broken(&self, _: &Break) -> Result<bool, String> {
+            Ok(true)
         }
     }
 
