@@ -2290,7 +2290,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - A path's history that read 20,000 changesets without one said "No changesets." above Older: it
   says it read that many, and Older goes on.
 
-## The twenty-fourth review's fixes (#R24)
+## The twenty-fourth review's fixes (#2761)
 
 - Editing in the browser:
   - "Add file" with a name that's there says so: it used to replace that file (with mode 644).
