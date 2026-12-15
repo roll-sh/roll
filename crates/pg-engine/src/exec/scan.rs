@@ -868,7 +868,13 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
                 _ => Value::Null,
             });
         }
-        let state = crate::ext::index_am::ScanState::open(r, &s.table, ix, &bix.keys, &orderbys, ctx)?;
+        let mut state = crate::ext::index_am::ScanState::open(r, &s.table, ix, &bix.keys, &orderbys, ctx)?;
+        // (SSI: the index's relation SIRead-locked at the first fetch, as index_beginscan locks
+        // an access method's without predicate locks of its own (ampredlocks false: pgvector's
+        // HNSW and IVFFlat); the rows fetched are locked as they're returned, `emit`.)
+        if predicate_locked(&s.table, ctx) {
+            state.lock = Some((ix.oid, ranges.clone()));
+        }
         let mut plan = s.clone();
         plan.access = Access::Seq;
         plan.index = None;
@@ -4891,6 +4897,11 @@ impl ScanNode {
     /// Next (data key, stored row bytes) in storage order.
     fn next_stored(&mut self, ctx: &ExecCtx) -> Result<Option<(Vec<u8>, bytes::Bytes)>> {
         if let Some(am) = &mut self.am {
+            if let Some((ix, ranges)) = am.lock.take() {
+                let me = ctx.txn.borrow().id;
+                ctx.txn.borrow_mut().predicate_lock(ix, None);
+                ctx.sess.db.ssi.read_entries(me, ix, &ranges)?;
+            }
             loop {
                 while let Some((check, k, row)) = am.pending.pop_front() {
                     let Some(row) = row else { continue };
@@ -8699,7 +8710,7 @@ impl ScanNode {
                 None => self.full_row(key, bytes, ctx)?,
             },
         };
-        if (self.plan.index.is_some() || self.keys.is_some())
+        if (self.plan.index.is_some() || self.keys.is_some() || self.am.is_some())
             && self.only.is_none()
             && self.ios_cols.is_none()
             && predicate_locked(&self.plan.table, ctx)
