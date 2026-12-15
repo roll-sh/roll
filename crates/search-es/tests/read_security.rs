@@ -1624,3 +1624,215 @@ async fn a_by_query_scan_is_a_search_its_caller_may_make() {
         }
     }
 }
+
+/// What a delete or update by query finds, it writes as its caller's bulk request, item by
+/// item: the shard action and each write's own action (a delete; an update by query's writes
+/// are index items, and its script's `ctx.op = 'delete'` a delete) on the index the document is
+/// in. A write the caller may not make is that document's entry in `failures` (403, the action
+/// named), the batch's other writes are made, and the run ends with the batch, a 403. A grant
+/// on an alias alone writes nothing through it. A second batch is read as the caller's scroll.
+/// As observed on Elasticsearch 9.5.5; OpenSearch 3.9 authorizes a shard's writes as one
+/// request, so one of them missing fails all of them.
+#[tokio::test]
+async fn a_by_query_write_is_an_item_its_caller_may_write() {
+    let c = Cluster::in_memory("byqi").await;
+    let mapping = r#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#;
+    let seed = async |c: &Cluster| {
+        for i in ["a1", "a2"] {
+            for n in 1..=3 {
+                set_up(c, &[("PUT", &format!("/{i}/_doc/{n}?refresh=true"), &format!(r#"{{"n":{n}}}"#))]).await;
+            }
+        }
+    };
+    set_up(&c, &[("PUT", "/a1", mapping), ("PUT", "/a2", mapping), ("POST", "/_aliases", r#"{"actions":[{"add":{"index":"a1","alias":"al"}}]}"#)]).await;
+    seed(&c).await;
+    // The request's own action, the bulk, the search and the scroll, by their raw names: what a
+    // run needs beside its writes.
+    let run = r#""indices:data/write/delete/byquery","indices:data/write/update/byquery","indices:data/write/bulk","indices:data/read/search","indices:data/read/scroll""#;
+    for (name, role) in [
+        ("noitem", format!(r#"{{"indices":[{{"names":["a1"],"privileges":[{run}]}}]}}"#)),
+        ("deletes", format!(r#"{{"indices":[{{"names":["a1"],"privileges":[{run},"indices:data/write/delete"]}}]}}"#)),
+        ("indexes", format!(r#"{{"indices":[{{"names":["a1"],"privileges":[{run},"indices:data/write/index"]}}]}}"#)),
+        ("updates", format!(r#"{{"indices":[{{"names":["a1"],"privileges":[{run},"indices:data/write/update"]}}]}}"#)),
+        // The bulk by name on another index: none of its shard action on `a1`.
+        ("noshard", r#"{"indices":[{"names":["a1"],"privileges":["indices:data/write/delete/byquery","indices:data/read/search","indices:data/write/delete"]},{"names":["zz"],"privileges":["indices:data/write/bulk"]}]}"#.to_string()),
+        ("two", format!(r#"{{"indices":[{{"names":["a1","a2"],"privileges":[{run}]}},{{"names":["a2"],"privileges":["indices:data/write/delete"]}}]}}"#)),
+        ("aliased", r#"{"indices":[{"names":["al"],"privileges":["write","read"]}]}"#.to_string()),
+        ("noscroll", r#"{"indices":[{"names":["a1"],"privileges":["indices:data/write/delete/byquery","indices:data/write/bulk","indices:data/read/search","indices:data/write/delete"]}]}"#.to_string()),
+    ] {
+        set_up(&c, &[("PUT", &format!("/_security/role/{name}"), &role), ("PUT", &format!("/_security/user/{name}"), &format!(r#"{{"password":"{name}-password-1","roles":["{name}"]}}"#))]).await;
+    }
+    let count = async |c: &Cluster, index: &str| {
+        set_up(c, &[("POST", &format!("/{index}/_refresh"), "")]).await;
+        call(c, "POST", &format!("/{index}/_count"), "", None).await.1.get("count").and_then(Value::as_i64).unwrap()
+    };
+    let field = |v: &Value, k: &str| v.get(k).and_then(Value::as_i64).unwrap_or(-1);
+    // `(id, reason)` of each failure, the shape checked: `{index, id, cause: {type, reason}, status}`.
+    let failures = |v: &Value| -> Vec<(String, String)> {
+        let list = v.get("failures").and_then(Value::as_array).unwrap_or_else(|| panic!("no failures in {}", v.to_json()));
+        list.iter()
+            .map(|f| {
+                let keys: Vec<&str> = f.as_object().unwrap().keys().map(String::as_str).collect();
+                assert_eq!(keys, ["index", "id", "cause", "status"], "{}", f.to_json());
+                assert_eq!((f.get("status").and_then(Value::as_i64), f.pointer(&["cause", "type"]).and_then(Value::as_str)), (Some(403), Some("security_exception")), "{}", f.to_json());
+                (format!("{}/{}", f.get("index").and_then(Value::as_str).unwrap(), f.get("id").and_then(Value::as_str).unwrap()), f.pointer(&["cause", "reason"]).and_then(Value::as_str).unwrap().to_string())
+            })
+            .collect()
+    };
+    let refused = |who: &str, action: &str, by: &str| format!("action [{action}] is unauthorized for user [{who}] with effective roles [{who}] on indices [a1], this action is granted by the index privileges [{by}]");
+    let all = |action: &str, who: &str, by: &str| -> Vec<(String, String)> { (1..=3).map(|n| (format!("a1/{n}"), refused(who, action, by))).collect() };
+    const DELETE: &str = "indices:data/write/delete";
+    const INDEX: &str = "indices:data/write/index:op_type/index";
+
+    // Every write of the batch is refused: nothing is written, and the answer is a by-query's.
+    for (who, uri, action, by) in [
+        ("noitem", "/a1/_delete_by_query", DELETE, "delete,write,all"),
+        ("noitem", "/a1/_delete_by_query?conflicts=proceed", DELETE, "delete,write,all"),
+        ("indexes", "/a1/_delete_by_query", DELETE, "delete,write,all"),
+        ("noitem", "/a1/_update_by_query", INDEX, "create,index,write,all"),
+        // An update by query's writes are index items: the update action isn't theirs.
+        ("updates", "/a1/_update_by_query", INDEX, "create,index,write,all"),
+        ("deletes", "/a1/_update_by_query", INDEX, "create,index,write,all"),
+        ("noshard", "/a1/_delete_by_query", "indices:data/write/bulk[s]", "create_doc,create,delete,index,write,all"),
+        // Through an alias the items are the index's: the grant on the alias isn't one on it.
+        ("aliased", "/al/_delete_by_query", "indices:data/write/bulk[s]", "create_doc,create,delete,index,write,all"),
+        ("aliased", "/al/_update_by_query", "indices:data/write/bulk[s]", "create_doc,create,delete,index,write,all"),
+    ] {
+        let (s, v) = call(&c, "POST", uri, MATCH_ALL, Some(who)).await;
+        assert_eq!((s, field(&v, "total"), field(&v, "deleted"), field(&v, "batches")), (403, 3, 0, 1), "{who} {uri}: {}", v.to_json());
+        assert_eq!(failures(&v), all(action, who, by), "{who} {uri}");
+        assert!(v.get("updated").is_none_or(|u| u.as_i64() == Some(0)), "{who} {uri}: {}", v.to_json());
+        let (_, docs) = call(&c, "POST", "/a1/_search?version=true&sort=n", MATCH_ALL, None).await;
+        let versions: Vec<i64> = docs.pointer(&["hits", "hits"]).and_then(Value::as_array).unwrap().iter().filter_map(|h| h.get("_version").and_then(Value::as_i64)).collect();
+        assert_eq!(versions, [1, 1, 1], "{who} {uri}: something was written");
+    }
+    // The run ends with the batch that failed: one document, one failure.
+    let (s, v) = call(&c, "POST", "/a1/_delete_by_query?scroll_size=1", MATCH_ALL, Some("noitem")).await;
+    assert_eq!((s, field(&v, "batches"), failures(&v).len()), (403, 1, 1), "{}", v.to_json());
+    // Nothing found, nothing to refuse.
+    let (s, v) = call(&c, "POST", "/a1/_delete_by_query", r#"{"query":{"term":{"n":99}}}"#, Some("noitem")).await;
+    assert_eq!((s, field(&v, "total"), failures(&v).len()), (200, 0, 0), "{}", v.to_json());
+    // As a task: the same failures in its response.
+    let (s, v) = call(&c, "POST", "/a1/_delete_by_query?wait_for_completion=false", MATCH_ALL, Some("noitem")).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let task = v.get("task").and_then(Value::as_str).unwrap().to_string();
+    let mut done = Value::Null;
+    for _ in 0..200 {
+        done = call(&c, "GET", &format!("/_tasks/{task}"), "", None).await.1;
+        if done.get("completed").and_then(Value::as_bool) == Some(true) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(failures(done.get("response").unwrap_or(&Value::Null)), all(DELETE, "noitem", "delete,write,all"), "{}", done.to_json());
+
+    // The other writes of the batch are made. Two indices, the delete on one: its documents go.
+    let (s, v) = call(&c, "POST", "/a1,a2/_delete_by_query", MATCH_ALL, Some("two")).await;
+    assert_eq!((s, field(&v, "total"), field(&v, "deleted")), (403, 6, 3), "{}", v.to_json());
+    let mut failed = failures(&v);
+    failed.sort();
+    assert_eq!(failed, all(DELETE, "two", "delete,write,all"));
+    assert_eq!((count(&c, "a1").await, count(&c, "a2").await), (3, 0));
+    seed(&c).await;
+    // A script's delete among index items: each is its own item.
+    let script = r#"{"query":{"match_all":{}},"script":{"source":"if (ctx._source.n == 2) { ctx.op = 'delete' } else { ctx._source.n += 10 }"}}"#;
+    let (s, v) = call(&c, "POST", "/a1/_update_by_query", script, Some("indexes")).await;
+    assert_eq!((s, field(&v, "updated"), field(&v, "deleted")), (403, 2, 0), "{}", v.to_json());
+    assert_eq!(failures(&v), [("a1/2".to_string(), refused("indexes", DELETE, "delete,write,all"))]);
+    set_up(&c, &[("POST", "/a1/_refresh", "")]).await;
+    let (_, docs) = call(&c, "POST", "/a1/_search?sort=n", MATCH_ALL, None).await;
+    let ns: Vec<i64> = docs.pointer(&["hits", "hits"]).and_then(Value::as_array).unwrap().iter().filter_map(|h| h.pointer(&["_source", "n"]).and_then(Value::as_i64)).collect();
+    assert_eq!(ns, [2, 11, 13]);
+    seed(&c).await;
+    let (s, v) = call(&c, "POST", "/a1/_update_by_query", script, Some("deletes")).await;
+    assert_eq!((s, field(&v, "updated"), field(&v, "deleted")), (403, 0, 1), "{}", v.to_json());
+    assert_eq!(failures(&v), [("a1/1".to_string(), refused("deletes", INDEX, "create,index,write,all")), ("a1/3".to_string(), refused("deletes", INDEX, "create,index,write,all"))]);
+    assert_eq!(count(&c, "a1").await, 2);
+    seed(&c).await;
+
+    // A second batch is read as the caller's scroll: without it by name the run stops there, a
+    // plain 403, the first batch written. A run that needs no second batch doesn't ask.
+    let (s, v) = call(&c, "POST", "/a1/_delete_by_query?max_docs=2&scroll_size=2", MATCH_ALL, Some("noscroll")).await;
+    assert_eq!((s, field(&v, "deleted")), (200, 2), "{}", v.to_json());
+    assert_eq!(count(&c, "a1").await, 1);
+    seed(&c).await;
+    let (s, v) = call(&c, "POST", "/a1/_delete_by_query", r#"{"query":{"term":{"n":99}}}"#, Some("noscroll")).await;
+    assert_eq!((s, field(&v, "total")), (200, 0), "{}", v.to_json());
+    let (s, v) = call(&c, "POST", "/a1/_delete_by_query?scroll_size=1", MATCH_ALL, Some("noscroll")).await;
+    assert_eq!(s, 403, "{}", v.to_json());
+    assert_eq!(v.pointer(&["error", "reason"]).and_then(Value::as_str), Some("action [indices:data/read/scroll] is unauthorized for user [noscroll] with effective roles [noscroll], this action is granted by the index privileges [read,all]"));
+    assert!(v.get("failures").is_none(), "{}", v.to_json());
+    assert_eq!(count(&c, "a1").await, 2);
+
+    // An OpenSearch-flavor cluster: the bulk and the scroll are cluster permissions, and a
+    // shard's writes are one request, authorized as one.
+    let cfg = search_es::ClusterConfig { dialect: search_es::Dialect::OpenSearch, unsealed_secrets: true, ..search_es::ClusterConfig::new("byqios") };
+    let os = Cluster::open(cfg, std::sync::Arc::new(search_es::MemoryStore::new())).await.unwrap();
+    let basic = |user: &str| Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:Mt-pass-1234!"))));
+    let os_seed = async |os: &Cluster| {
+        for n in 1..=3 {
+            let (s, v) = call_as(os, "PUT", &format!("/a1/_doc/{n}?refresh=true"), &format!(r#"{{"n":{n}}}"#), None).await;
+            assert!(s < 300, "{}", v.to_json());
+        }
+    };
+    assert!(call_as(&os, "PUT", "/a1", mapping, None).await.0 < 300);
+    os_seed(&os).await;
+    let composite = r#"["indices:data/write/bulk","indices:data/read/scroll","indices:data/read/scroll/clear"]"#;
+    let by_query = r#""indices:data/write/delete/byquery","indices:data/write/update/byquery","indices:data/read/search""#;
+    for (name, cluster, actions) in [
+        ("o_noitem", composite, format!(r#"[{by_query},"indices:data/write/bulk[s]"]"#)),
+        ("o_neither", composite, format!("[{by_query}]")),
+        ("o_indexes", composite, format!(r#"[{by_query},"indices:data/write/bulk[s]","indices:data/write/index"]"#)),
+        ("o_noscroll", r#"["indices:data/write/bulk"]"#, format!(r#"[{by_query},"indices:data/write/bulk[s]","indices:data/write/delete"]"#)),
+    ] {
+        for (uri, body) in [
+            (format!("/_plugins/_security/api/roles/{name}"), format!(r#"{{"cluster_permissions":{cluster},"index_permissions":[{{"index_patterns":["a1"],"allowed_actions":{actions}}}]}}"#)),
+            (format!("/_plugins/_security/api/internalusers/{name}"), format!(r#"{{"password":"Mt-pass-1234!","opendistro_security_roles":["{name}"]}}"#)),
+        ] {
+            let (s, v) = call_as(&os, "PUT", &uri, &body, None).await;
+            assert!(s < 300, "{uri}: {s} {}", v.to_json());
+        }
+    }
+    let os_count = async |os: &Cluster| {
+        call_as(os, "POST", "/a1/_refresh", "", None).await;
+        call_as(os, "POST", "/a1/_count", "", None).await.1.get("count").and_then(Value::as_i64).unwrap()
+    };
+    // Each failure names every action the shard's request lacks: its own, then the items' as
+    // they come.
+    let delete_first = r#"{"query":{"match_all":{}},"script":{"source":"if (ctx._source.n == 1) { ctx.op = 'delete' } else { ctx._source.n += 10 }"}}"#;
+    for (who, uri, body, missing) in [
+        ("o_noitem", "/a1/_delete_by_query", MATCH_ALL, "indices:data/write/delete"),
+        ("o_neither", "/a1/_delete_by_query", MATCH_ALL, "indices:data/write/bulk[s], indices:data/write/delete"),
+        ("o_noitem", "/a1/_update_by_query", MATCH_ALL, "indices:data/write/index"),
+        ("o_noitem", "/a1/_update_by_query", delete_first, "indices:data/write/delete, indices:data/write/index"),
+        // The index items beside a delete the caller may not make aren't written either.
+        ("o_indexes", "/a1/_update_by_query", delete_first, "indices:data/write/delete"),
+    ] {
+        let (s, v) = call_as(&os, "POST", uri, body, basic(who)).await;
+        assert_eq!((s, field(&v, "total"), field(&v, "deleted"), field(&v, "updated").max(0)), (403, 3, 0, 0), "{who} {uri}: {}", v.to_json());
+        let failed = failures(&v);
+        assert_eq!(failed.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["a1/1", "a1/2", "a1/3"], "{who} {uri}");
+        for (_, reason) in &failed {
+            assert!(reason.starts_with(&format!("no permissions for [{missing}] and User [name={who}, ")), "{who} {uri}: {reason}");
+        }
+    }
+    let (s, v) = call_as(&os, "POST", "/a1/_update_by_query", MATCH_ALL, basic("o_indexes")).await;
+    assert_eq!((s, field(&v, "updated")), (200, 3), "{}", v.to_json());
+    // `_bulk` itself, the same way: the index item fails with the delete beside it.
+    let mut req = EsRequest::new("POST", "/_bulk");
+    req.headers.push(("Authorization".into(), basic("o_indexes").unwrap()));
+    req.headers.push(("Content-Type".into(), "application/x-ndjson".into()));
+    req.body = bytes::Bytes::from_static(b"{\"index\":{\"_index\":\"a1\",\"_id\":\"1\"}}\n{\"n\":5}\n{\"delete\":{\"_index\":\"a1\",\"_id\":\"2\"}}\n");
+    let r = search_es::handle(&os, req).await;
+    let v = parse(&r.body).ok().flatten().unwrap_or(Value::Null);
+    let items = v.get("items").and_then(Value::as_array).unwrap_or_else(|| panic!("{}", v.to_json()));
+    for (item, op) in items.iter().zip(["index", "delete"]) {
+        let reason = item.pointer(&[op, "error", "reason"]).and_then(Value::as_str).unwrap_or_default();
+        assert!(item.pointer(&[op, "status"]).and_then(Value::as_i64) == Some(403) && reason.starts_with("no permissions for [indices:data/write/delete] and User [name=o_indexes, "), "{}", item.to_json());
+    }
+    assert_eq!(os_count(&os).await, 3);
+    // The scroll: a cluster permission there. The first batch is written, then a plain 403.
+    let (s, v) = call_as(&os, "POST", "/a1/_delete_by_query?scroll_size=2", MATCH_ALL, basic("o_noscroll")).await;
+    assert!(s == 403 && v.pointer(&["error", "reason"]).and_then(Value::as_str).is_some_and(|r| r.starts_with("no permissions for [indices:data/read/scroll] and User [name=o_noscroll, ")), "{s} {}", v.to_json());
+    assert_eq!(os_count(&os).await, 1);
+}

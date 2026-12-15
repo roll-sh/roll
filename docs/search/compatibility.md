@@ -1828,7 +1828,38 @@ Checked against Elasticsearch 9.5.5 (captures in
   something to write, the run also needs `indices:data/write/bulk`, as the `_bulk` its writes
   are does (by name on Elasticsearch, a cluster permission on OpenSearch): `index`, `delete`,
   `write` and `all` hold it, and a raw `indices:data/write/update` or `…/delete` with `read` is
-  403 naming the bulk, as on both. An update reads the whole document
+  403 naming the bulk, as on both. Each write is then authorized as an item of that bulk, on
+  the index the document is in (as observed on Elasticsearch 9.5.5 and OpenSearch 3.9):
+
+  | The write | Needs, on the document's index |
+  |---|---|
+  | any | `indices:data/write/bulk[s]` |
+  | a delete by query's | `indices:data/write/delete` |
+  | an update by query's | `indices:data/write/index:op_type/index` (`index`, `create`, `write`, `all`; not `indices:data/write/update`) |
+  | an update by query's, its script setting `ctx.op = 'delete'` | `indices:data/write/delete` |
+
+  A write the caller may not make is that document's entry in `failures`
+  (`{"index", "id", "cause": {"type": "security_exception", "reason": "action
+  [indices:data/write/delete] is unauthorized for user […] with effective roles […] on indices
+  […], this action is granted by the index privileges [delete,write,all]"}, "status": 403}`),
+  the batch's other writes are made, and the run ends with that batch: a 403 whose body is the
+  by-query's, `conflicts=proceed` or not, and the same `failures` in the task's response with
+  `wait_for_completion=false`. The items name the index, not what the request reached it by,
+  so a grant on an alias alone writes nothing through it (every item fails on the shard
+  action). On OpenSearch a shard's writes are one request, authorized as one: the shard action
+  and the action of each kind of item in it, so one of them missing fails every item of that
+  shard, each naming all that is missing (`no permissions for [indices:data/write/delete,
+  indices:data/write/index] and User […]`, the shard action first, then the items' as they
+  come); `_bulk` is authorized the same way there, so an index item beside a delete the caller
+  may not make isn't written. A run that reads a second batch reads it as its caller's scroll:
+  `indices:data/read/scroll` by name on Elasticsearch (`read` and `all` hold it; a raw
+  `indices:data/read/search` doesn't), a cluster permission on OpenSearch, else a plain 403
+  naming the scroll with the first batch written, as on both. A run that stops at `max_docs`
+  or finds nothing reads no second batch. A difference left: `POST _search/scroll` itself needs
+  that action by name on Elasticsearch, and on roll continuing a scroll is its opener's whatever
+  roles it has.
+
+  An update reads the whole document
   and writes it back, so where the caller's document or field level security restricts the
   index, `_update` (an upsert too) answers 400 `security_exception` "Can't execute an update
   request if field or document level security is enabled" and a bulk update item fails the
@@ -1884,9 +1915,41 @@ Checked against Elasticsearch 9.5.5 (captures in
   `cluster:admin/xpack/securitx` and not `cluster:`, `cluster:a` or
   `cluster:admin/xpack/securit` (`manage_security` and `manage_connector` likewise around what
   they exclude). An OpenSearch-flavor role's action patterns match whole names, as OpenSearch
-  Security's do. Differences left: Elasticsearch lowercases a privilege name before it resolves
-  it (`CLUSTER:MONITOR/HEAL`, `MONITOR`), which roll refuses as unknown, and reads `?` (one
-  character) and `\` (an escape) in a raw name, which roll matches as written.
+  Security's do.
+
+  The prefix is a wildcard, as Elasticsearch reads it (`Automatons`): `*` is any run of
+  characters, `?` any one, and `\` takes the next character as written. The `*` that makes
+  the name a prefix is added to its text, so a name that ends in `\` escapes it and grants no
+  action. As observed on 9.5.5:
+
+  | The raw name | Grants |
+  |---|---|
+  | `cluster:monitor/healt?`, `…/heal??`, `…/he?lth` | `cluster:monitor/health` (and what follows it) |
+  | `cluster:monitor/health?` | not `…/health`: one more character at least |
+  | `cluster:monitor/?????` | every `cluster:monitor/` action of five characters or more (`…/stats`, `…/state`, `…/health`; not `…/main`) |
+  | `cluster:monitor/heal\th`, `cluster:monitor/\health` | `cluster:monitor/health` |
+  | `cluster:monitor/health\`, `…/\*`, `…/healt\?`, `…/heal\*`, `…/health\\` | nothing roll or Elasticsearch performs (a literal `*`, `?` or `\` no action name has) |
+  | `indices:data/read/searc?` | a search and a search template, not a get |
+  | `indices:data/read/???` | `…/get`, `…/mget`, `…/search`, `…/explain`; not `…/tv` |
+
+  A raw cluster name still starts with `cluster:` (or a template family's name) as written:
+  `cluster?monitor/health` and `cluster\:monitor/health` are unknown privileges.
+  `_has_privileges` compares the two wildcards, as Elasticsearch compares the automata: a
+  holder of `…/healt?` has `…/health`, `…/healt?`, `…/healt\?` and `…/healthy` and not
+  `…/healt`, `…/heal??` or `…/heal*`; `monitor` has `cluster:monitor/?` and not
+  `cluster:monito?`; `manage` has `cluster:admin/xpack/securitx` and not
+  `cluster:admin/xpack/securit?`, which reaches the security actions it leaves out.
+
+  A privilege's name is lowercased before it's resolved, as on Elasticsearch, a named one's
+  and a raw one's: `MONITOR` is `monitor`, `Read` is `read`, `CLUSTER:MONITOR/HEAL` the prefix
+  `cluster:monitor/heal`. That holds for a role, an API key's descriptors and the names
+  `_has_privileges` is asked about (answered under the name as asked). A role keeps its names
+  as written (`GET _security/role`), `GET _security/user/_privileges` lists them lowercased,
+  and a name nothing resolves is refused by the name it lowercases to (`unknown cluster
+  privilege [bogus]`). Index names stay as written (`A1` isn't `a1`). An OpenSearch-flavor
+  role's names are as written, as OpenSearch Security's are. A difference left: `?` in a
+  role's index names (`"names": ["a?"]`) is one character on Elasticsearch, and on roll matches
+  only itself.
 
   A status holds Elasticsearch's fields and no more, since `monitor` reads anyone's: `id`,
   `is_running`, `is_partial`, the times, `completion_status` and, for an async search, `_shards`
@@ -1920,6 +1983,17 @@ Checked against Elasticsearch 9.5.5 (captures in
   enough, and `monitor`) moves the expiry of somebody else's async search, to a millisecond
   from now too, while a reader is answered 404. On roll nobody's `keep_alive` but the opener's
   changes anything: `monitor` reads the status it asked for with the expiry as it was.
+
+  `keep_alive` on `GET _sql/async/{id}`, `GET _eql/search/{id}` and `GET _query/async/{id}`
+  moves the opener's result the same way, as observed on Elasticsearch 9.5.5: a millisecond or
+  more ends it that long from now, sooner as well as later (a minute at least is the submit's
+  rule); `0`, `-1` and a time under a millisecond leave it; one that doesn't parse is 400. A
+  result a millisecond from its end is gone: its get and its status answer 404. The answer
+  shows no new expiry (SQL's and EQL's have none, and ES|QL's keeps the one the query was
+  stored with, as Elasticsearch's does); `GET _sql/async/status/{id}` and `GET
+  _eql/search/status/{id}` show it, and take no `keep_alive` of their own (400 `contains
+  unrecognized parameter: [keep_alive]`). The same stricter rule holds: somebody else's
+  `keep_alive` is answered 404 and moves nothing, where Elasticsearch moves the expiry first.
 
   A durable result a wake found no room for (roll's own state: it stays stored until its opener
   asks) answers its opener the breaker's 429 while there is still no room, and `monitor` for its
