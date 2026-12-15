@@ -2456,6 +2456,9 @@ static ROWS: &[Row] = &[
     // path holds its token, `rlk_…`): made, listed and revoked as admin, as a deploy hook is. The
     // link's own URL isn't behind the gate (rolld's `RULES`: the token decides it).
     row("GET", "/v1/apps/services/{id}/environments/{env}/template/queries", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
+    // A person's own recent queries (their text): only theirs, whatever the grant.
+    row("GET", "/v1/apps/services/{id}/environments/{env}/template/history", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
+    row("DELETE", "/v1/apps/services/{id}/environments/{env}/template/history", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),
     row("POST", "/v1/apps/services/{id}/environments/{env}/template/queries", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")).redacts_body(&["query"]),
     // Its text is what its links hand out: changing it (or restoring an earlier one) takes what
     // making a link takes, admin; a rename only, reveal.
