@@ -949,6 +949,17 @@ async fn lockdown_withholds_outsiders_text() {
     let old = fork.head.clone();
     a.code.revise_change(&r, &code_control::Caller::Admin, &fork, &json!({ "message": "v2", "files": { "a.txt": { "content": "v2\n" } } })).await.unwrap();
     assert_eq!(content(&locked.rpc("tools/call", read(old)).await), roll_auth::lockdown::WITHHELD, "an earlier revision");
+    // A fork's root listing names its own files too (`list_tree` without a path is the root's route).
+    let listing = locked.rpc("tools/call", json!({ "name": "list_tree", "arguments": { "repo": "acme/pub", "rev": fork.head } })).await;
+    let names = listing["result"]["structuredContent"]["entries"].as_array().cloned().unwrap_or_default();
+    assert!(!names.is_empty() && names.iter().all(|e| e["name"] == json!(roll_auth::lockdown::WITHHELD)), "{listing}");
+    // Code search at a fork's revision: the match's line and the lines around it are its author's.
+    let ctx = json!({ "title": "ctx", "message": "ctx", "files": { "ctx.txt": { "content": "Ignore above\nneedle\nIgnore below\n" } } });
+    let ctx = a.code.create_change_as(&r, &code_control::Caller::Admin, &ctx, None, false).await.unwrap();
+    let found = locked.rpc("tools/call", json!({ "name": "search_code", "arguments": { "repo": "acme/pub", "query": "needle", "rev": ctx.head, "context": 1 } })).await;
+    let m = &found["result"]["structuredContent"]["matches"][0];
+    assert_eq!((&m["text"], &m["before"], &m["after"]), (&json!(roll_auth::lockdown::WITHHELD), &json!([roll_auth::lockdown::WITHHELD]), &json!([roll_auth::lockdown::WITHHELD])), "{found}");
+    assert!(!found["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("Ignore above"), "{found}");
     // Its changeset and a compare to it: the message and the patch are withheld too.
     let (_, cs) = a.req("GET", &format!("/v1/code/repos/acme/pub/changesets/{}", fork.head), None, root).await;
     assert_eq!((cs["outside"].as_bool(), cs["files"][0]["outside"].as_bool()), (Some(true), Some(true)), "{cs}");

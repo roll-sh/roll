@@ -54,7 +54,8 @@ export function indentUnit(text: string, path: string): string {
  */
 export function tabEdit(text: string, start: number, end: number, unit: string, out: boolean): { from: number; to: number; insert: string; select: [number, number] } {
   if (!out && start === end) return { from: start, to: end, insert: unit, select: [start + unit.length, start + unit.length] };
-  const from = text.lastIndexOf("\n", start - 1) + 1;
+  // The selection's first line (`lastIndexOf` at -1 would look at index 0).
+  const from = start === 0 ? 0 : text.lastIndexOf("\n", start - 1) + 1;
   // A selection ending at a line's start leaves that line out.
   const last = end > start && text[end - 1] === "\n" ? end - 1 : end;
   const stop = text.indexOf("\n", last);
@@ -73,7 +74,12 @@ export function tabEdit(text: string, start: number, end: number, unit: string, 
   // everything, never before the start: a caret stays a caret.
   const firstShift = changed[0].length - lines[0].length;
   const a = Math.max(from, start + firstShift);
-  const b = start === end ? a : Math.max(a, end + (insert.length - (to - from)));
+  // The end moves with its own line: by what the lines before it changed, and by its line's own
+  // shift, never back past that line's start.
+  const lastStart = from + changed.slice(0, -1).reduce((n, l) => n + l.length + 1, 0);
+  const lastOld = from + lines.slice(0, -1).reduce((n, l) => n + l.length + 1, 0);
+  const lastShift = changed[changed.length - 1].length - lines[lines.length - 1].length;
+  const b = start === end ? a : Math.max(a, lastStart + Math.max(0, end - lastOld + lastShift));
   return { from, to, insert, select: [a, b] };
 }
 

@@ -168,6 +168,12 @@ impl Code {
     /// answers for the rest.
     #[allow(clippy::too_many_arguments)]
     pub async fn search_code(&self, r: &RepoRow, q: &str, regex: bool, case_sensitive: bool, path: Option<&str>, limit: usize, rev: Option<&str>) -> Result<Value> {
+        self.search_code_with(r, q, regex, case_sensitive, path, limit, rev, 0).await
+    }
+
+    /// `search_code` keeping `context` lines (at most 3) around each match (`before`, `after`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_code_with(&self, r: &RepoRow, q: &str, regex: bool, case_sensitive: bool, path: Option<&str>, limit: usize, rev: Option<&str>, context: usize) -> Result<Value> {
         let index = self.ai.index.as_ref().ok_or_else(|| Error::Unprocessable("code search is off on this server".into()))?;
         let q = q.trim();
         if q.is_empty() || q.len() > 500 {
@@ -180,7 +186,7 @@ impl Code {
         let Some(head) = self.head(r)? else {
             if let Some(at) = at {
                 // Nothing landed yet: search the revision's files directly.
-                return self.search_overlay(r, q, regex, case_sensitive, path, limit, None, at).await;
+                return self.search_overlay(r, q, regex, case_sensitive, path, limit, context, None, at).await;
             }
             return Ok(json!({ "matches": [], "files_scanned": 0, "truncated": false, "head": null, "rev": null, "overlay": null }));
         };
@@ -193,13 +199,13 @@ impl Code {
             let source = StoreSource { store: self.store.clone(), repo: r.id.clone(), at: head };
             let glob = path.map(str::to_string);
             let filter = move |p: &str| glob.as_deref().is_none_or(|g| code_review::glob::matches(g, p));
-            let res = idx.search(&query(q, regex, case_sensitive, limit), &source, &filter).await.map_err(search_error)?;
+            let res = idx.search(&query(q, regex, case_sensitive, limit, context), &source, &filter).await.map_err(search_error)?;
             let mut v = serde_json::to_value(res).unwrap_or_default();
             v["rev"] = json!(cs_id(&head));
             v["overlay"] = Value::Null;
             return Ok(v);
         };
-        self.search_overlay(r, q, regex, case_sensitive, path, limit, Some(head), at).await
+        self.search_overlay(r, q, regex, case_sensitive, path, limit, context, Some(head), at).await
     }
 
     /// `GET /symbols/{name}`: where `name` is defined and the files that use it, from the index of
@@ -244,12 +250,13 @@ impl Code {
         case_sensitive: bool,
         path: Option<&str>,
         limit: usize,
+        context: usize,
         base: Option<ChangesetId>,
         at: ChangesetId,
     ) -> Result<Value> {
         let glob = path.map(str::to_string);
         let glob_ok = move |p: &str| glob.as_deref().is_none_or(|g| code_review::glob::matches(g, p));
-        let query = query(q, regex, case_sensitive, limit);
+        let query = query(q, regex, case_sensitive, limit, context);
         let matcher = code_index::Matcher::new(&query).map_err(search_error)?;
         // Files that differ from the indexed head (all of them when nothing is indexed).
         let (differ, scan): (std::collections::HashSet<String>, Vec<String>) = match base {
@@ -305,8 +312,8 @@ const MAX_SYMBOL_DEFS: usize = 50;
 /// The files using a symbol at most (`references_truncated` past it), most uses first.
 const MAX_SYMBOL_REFS: usize = 100;
 
-fn query(q: &str, regex: bool, case_sensitive: bool, limit: usize) -> Query {
-    Query { text: q.to_string(), regex, case_sensitive, limit: limit.clamp(1, 500) }
+fn query(q: &str, regex: bool, case_sensitive: bool, limit: usize, context: usize) -> Query {
+    Query { text: q.to_string(), regex, case_sensitive, limit: limit.clamp(1, 500), context: context.min(3) }
 }
 
 fn query_with_limit(q: &Query, limit: usize) -> Query {

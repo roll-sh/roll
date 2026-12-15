@@ -2055,25 +2055,24 @@ on the watchdog's machine, are folded in):
   needs the id). To decide: a narrowed key without `monitor` (which clients then break), or a
   narrower privilege of roll's own (review 1 of #2657);
 - what a restricted reader can still move under its own restriction (compatibility.md, "A
-  restricted reader changes no field a name reads"; each is open on Elasticsearch too): a write
-  under a pass-through object of a higher priority maps its leaf, and the bare name is then
-  that leaf's for every reader (closing it for restricted writers needs the caller in the
-  write path's dynamic update; closing it for everyone would break pass-through priorities);
-  a template that maps a field over a name another template's leaf answers to; analysis
-  settings changed on a closed index (not checked); and a field a restriction names that
-  isn't mapped yet, which a restricted manager maps its own way first (`ignore_above`, a
-  normalizer);
+  restricted reader changes nothing its restriction reads"; each is open on Elasticsearch
+  too): a template that maps a field over a name another template's leaf answers to; a field
+  a restriction names that isn't mapped yet, which a restricted manager maps its own way
+  first (`ignore_above`, a normalizer); and what shapes later documents' mapping without
+  mapping a field (`dynamic`, `index.mapping.*`, a dynamic template that copies nothing).
+  Also: a by-query that answers 403 for its `refresh` has written by then (review 1 of
+  #2757; not compared with Elasticsearch);
 - differences from Elasticsearch 9.5.5 the pass-through fixture ran into
   (`passthrough_runtime_name.json` asks around them): a hit's `fields` lists runtime fields
   after the mapped ones, and a field before its multi-field when a pattern reaches both, where
   Elasticsearch orders them all as one map; and `_query` and `_sql` with `format=txt` answer
   `text/plain; charset=UTF-8`, Elasticsearch `text/plain`;
-- what the async-status parity pass found on Elasticsearch 9.5.5 and left (compatibility.md
-  lists each): a privilege name is lowercased before it's resolved there (`CLUSTER:MONITOR/HEAL`,
-  `MONITOR`), and roll refuses it as unknown; `?` and `\` in a raw action name are a wildcard
-  and an escape there; `keep_alive` on `GET _eql/search/{id}` and `GET _sql/async/{id}` still
-  only extends (not checked against Elasticsearch); an async search whose body doesn't parse is
-  stored as a failure with an id where Elasticsearch answers the 400 alone;
+- what the async-status and privilege parity passes found on Elasticsearch 9.5.5 and left
+  (compatibility.md lists each): an async search whose body doesn't parse is stored as a
+  failure with an id where Elasticsearch answers the 400 alone; an OpenSearch-flavor role's
+  index names and field patterns still read `?` as a character, where the plugin reads one
+  character (to check on OpenSearch 3.9); a role's `run_as` names and application resources are
+  `*` alone on roll (never more than Elasticsearch grants: neither has an exception);
 - what roll streams into search (#2063, gap 11) leaves: grants narrowed to one topic once roll
   streams names topics as resources; reads metered to the stream's owner (waking a sleeping
   cluster, the `search_link_stream` tool and the fleet and rolld tests are built);

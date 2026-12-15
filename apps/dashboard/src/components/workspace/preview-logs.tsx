@@ -2,7 +2,7 @@ import { RefreshCw } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { BUSY, followLogs, previewsApi, type KeptOutput, type Preview } from "@/lib/previews-api";
 import { isProblem, keptGroups, keptLabel, logFilter, logLevel } from "@/lib/preview-logs";
-import { Connecting } from "../ui";
+import { Connecting } from "../loading";
 import { errorText, since, useVisible } from "./previews-common";
 
 /** Lines a followed log keeps. */

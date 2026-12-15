@@ -5,7 +5,7 @@ import { Dialog } from "../agents/ui/dialog";
 import { Segmented } from "../agents/ui/toggle-group";
 import { useSecrets } from "./secrets-page";
 import { ErrorNote, errorText, field, ghost, label, primary, useLoad } from "./ui";
-import { Connecting } from "@/components/ui";
+import { Connecting } from "@/components/loading";
 
 type Kind = NewDecoy["kind"];
 
