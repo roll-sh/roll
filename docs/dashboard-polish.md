@@ -2362,7 +2362,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   shows each file's matches in runs with their surroundings, those that touch joined and a `⋯`
   between the rest, the matched lines brighter (`lib/search-context.ts`).
 
-## Every branch and tag downloads (#ARCHIVE)
+## Every branch and tag downloads (#2771)
 
 - Branches and Tags give each row a ZIP link (GitHub's per-ref Download ZIP: its files without
   git, `…/archive/<ref>.zip`, by its full name so a tag and a branch of one name differ; a token
