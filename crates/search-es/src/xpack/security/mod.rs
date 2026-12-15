@@ -35,6 +35,7 @@ pub mod dls;
 pub mod jwt;
 pub mod mapping;
 pub mod opensearch;
+pub mod patterns;
 pub mod privileges;
 pub mod query;
 pub mod realms;
@@ -1843,7 +1844,45 @@ pub fn authorize_bulk_request(ctx: &Ctx) -> EsResult<()> {
 /// cluster permission (`cluster_composite_ops_ro`). A 403 naming the scroll otherwise, once the
 /// first batch is written, as both answer (9.5.5 and 3.9, observed).
 pub fn authorize_scroll(ctx: &Ctx) -> EsResult<()> {
-    authorize_by_name(ctx, "indices:data/read/scroll")
+    authorize_by_name(ctx, SCROLL)
+}
+
+const SCROLL: &str = "indices:data/read/scroll";
+
+/// A scroll's next page (`GET`/`POST _search/scroll`), as Elasticsearch 9.5.5 authorizes it
+/// (`RBACEngine.authorizeIndexAction` for a scroll, observed): the caller's roles as they are
+/// now must grant `indices:data/read/scroll` by name on some index, whatever indices the scroll
+/// reads. So a role taken away since the scroll was opened ends it at the next page (403, the
+/// scroll left where it was: the page comes once the role is back), `read` on another index
+/// continues it, and a raw `indices:data/read/search` alone opens a scroll it can't continue.
+/// An API key needs it in its own descriptors and its owner's roles. Whose scroll it is comes
+/// after ([`crate::search::contexts::owner_of`]: anyone else's is the 404 of no such context).
+/// An OpenSearch-flavor cluster's check is the plugin's cluster permission (`authorize_action`).
+pub fn authorize_scroll_page(ctx: &Ctx) -> EsResult<()> {
+    match ctx.principal.get() {
+        Some(p) if p.os().is_none() => authorize_scroll(ctx),
+        _ => Ok(()),
+    }
+}
+
+/// The answer to a `_search/scroll` whose id doesn't parse. Elasticsearch's authorization reads
+/// the id (does it name local indices?), and its failure there is the request's denial for
+/// anyone, the superuser too: a 403 naming the scroll action, the parse error its cause.
+/// Without a principal, and on OpenSearch, the parse error itself (400).
+pub fn unparsed_scroll_id(ctx: &Ctx, cause: EsError) -> EsError {
+    match ctx.principal.get() {
+        Some(p) if p.os().is_none() => denied(p, SCROLL, None).caused_by(cause),
+        _ => cause,
+    }
+}
+
+/// `DELETE _search/scroll/_all` (the path's, the body's, or among a list's ids): the cluster
+/// action `cluster:admin/indices/scroll/clear_all` on Elasticsearch (`manage`, `all`), where a
+/// clear by id needs no privilege. An OpenSearch-flavor cluster's is `authorize_action`'s.
+pub fn authorize_clear_all_scrolls(ctx: &Ctx) -> EsResult<()> {
+    const CLEAR_ALL: &str = "cluster:admin/indices/scroll/clear_all";
+    let Some(p) = ctx.principal.get().filter(|p| !p.is_superuser() && p.os().is_none()) else { return Ok(()) };
+    if effective(&file_roles(ctx.cluster), &ctx.state(), p).allows_cluster(CLEAR_ALL) { Ok(()) } else { Err(denied(p, CLEAR_ALL, None)) }
 }
 
 /// An action a by-query request performs as its caller that names no index: granted on some

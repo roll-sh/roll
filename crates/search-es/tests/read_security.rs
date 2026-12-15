@@ -1435,6 +1435,160 @@ async fn a_point_in_time_reads_under_its_readers_current_role() {
     assert_eq!((s, v.pointer(&["error", "type"]).and_then(Value::as_str)), (403, Some("security_exception")), "{}", v.to_json());
 }
 
+/// A scroll's next page is authorized by its caller's roles as they are now, as on Elasticsearch
+/// 9.5.5 (observed): `indices:data/read/scroll` by name on some index, whatever the scroll reads.
+/// A role taken away since the scroll opened ends it (403, the scroll left where it was), `read`
+/// on another index continues it, a raw `indices:data/read/search` opens a scroll it can't
+/// continue, and an API key needs the action in its own descriptors too. An id that doesn't
+/// parse is the same 403 with the parse error as its cause; what the REST layer refuses comes
+/// first. Anyone else's scroll is still no context at all (and stays its opener's, where
+/// Elasticsearch drops it). Clearing by id needs no privilege; `_all` needs the cluster's.
+#[tokio::test]
+async fn a_scroll_page_asks_its_callers_roles_as_they_are_now() {
+    let c = Cluster::in_memory("scroll-roles").await;
+    let mut setup = vec![("PUT".to_string(), "/a1".to_string(), r#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#.to_string())];
+    setup.extend((1..=6).map(|n| ("PUT".into(), format!("/a1/_doc/{n}?refresh=true"), format!(r#"{{"n":{n}}}"#))));
+    for (role, body) in [
+        ("read", r#"{"indices":[{"names":["a1"],"privileges":["read"]}]}"#),
+        ("other", r#"{"indices":[{"names":["a2"],"privileges":["read"]}]}"#),
+        ("search", r#"{"indices":[{"names":["a1"],"privileges":["indices:data/read/search"]}]}"#),
+        ("mixed", r#"{"indices":[{"names":["a1"],"privileges":["indices:data/read/search"]},{"names":["nowhere"],"privileges":["indices:data/read/scroll"]}]}"#),
+        ("keys", r#"{"cluster":["manage_own_api_key"],"indices":[{"names":["a1"],"privileges":["read"]}]}"#),
+        ("manager", r#"{"cluster":["manage"]}"#),
+    ] {
+        setup.push(("PUT".into(), format!("/_security/role/{role}"), body.to_string()));
+    }
+    for (user, roles) in [("u", r#""read""#), ("peer", r#""read""#), ("searcher", r#""search""#), ("mixer", r#""mixed""#), ("keyed", r#""keys""#), ("manager", r#""manager""#)] {
+        setup.push(("PUT".into(), format!("/_security/user/{user}"), format!(r#"{{"password":"{user}-password-1","roles":[{roles}]}}"#)));
+    }
+    for (m, u, b) in &setup {
+        let (s, v) = call(&c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    const OPEN: &str = r#"{"size":1,"sort":["n"]}"#;
+    async fn open(c: &Cluster, auth: Option<String>) -> String {
+        let (s, v) = call_as(c, "POST", "/a1/_search?scroll=5m", OPEN, auth).await;
+        assert_eq!((s, hits(&v)), (200, 1), "{}", v.to_json());
+        format!(r#"{{"scroll":"5m","scroll_id":"{}"}}"#, v.get("_scroll_id").and_then(Value::as_str).unwrap())
+    }
+    let basic = |u: &str| Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{u}:{u}-password-1"))));
+    let id_of = |v: &Value| v.pointer(&["hits", "hits"]).and_then(Value::as_array).and_then(|h| h.first()).and_then(|h| h.get("_id")).and_then(Value::as_str).map(str::to_string);
+    let reason = |v: &Value| v.pointer(&["error", "reason"]).and_then(Value::as_str).unwrap_or_default().to_string();
+    let cluster = &c;
+    let roles = |r: &'static str| async move { assert_eq!(call(cluster, "PUT", "/_security/user/u", &format!(r#"{{"password":"u-password-1","roles":[{r}]}}"#), None).await.0, 200) };
+    let denied = |who: &str| format!("action [indices:data/read/scroll] is unauthorized for {who}, this action is granted by the index privileges [read,all]");
+
+    // The opener's roles, page by page.
+    let page = open(&c, basic("u")).await;
+    let (s, v) = call(&c, "POST", "/_search/scroll", &page, Some("u")).await;
+    assert_eq!((s, id_of(&v).as_deref()), (200, Some("2")), "{}", v.to_json());
+    roles(r#""search""#).await;
+    let (s, v) = call(&c, "POST", "/_search/scroll", &page, Some("u")).await;
+    assert_eq!((s, reason(&v)), (403, denied("user [u] with effective roles [search]")), "a search that isn't a scroll: {}", v.to_json());
+    roles(r#""other""#).await;
+    let (s, v) = call(&c, "GET", "/_search/scroll", &page, Some("u")).await;
+    assert_eq!((s, id_of(&v).as_deref()), (200, Some("3")), "read on another index, and the page the 403 left: {}", v.to_json());
+    roles("").await;
+    for _ in 0..2 {
+        let (s, v) = call(&c, "POST", "/_search/scroll", &page, Some("u")).await;
+        assert_eq!((s, reason(&v)), (403, denied("user [u] with effective roles []")), "no role left: {}", v.to_json());
+    }
+    // What the REST layer refuses comes before the 403; an id that doesn't parse is the 403.
+    for (body, wants) in [(r#"{"scroll":"5m"}"#, "scrollId is missing"), (r#"{"scroll":"zz","scroll_id":"bogus"}"#, "failed to parse setting [scroll] with value [zz]"), (r#"{"scroll_id":"bogus","more":1}"#, "Unknown parameter [more]")] {
+        let (s, v) = call(&c, "POST", "/_search/scroll", body, Some("u")).await;
+        assert!(s == 400 && reason(&v).contains(wants), "{body}: {s} {}", v.to_json());
+    }
+    roles(r#""read""#).await;
+    let (s, v) = call(&c, "POST", "/_search/scroll", r#"{"scroll":"5m","scroll_id":"bogus"}"#, Some("u")).await;
+    let cause = v.pointer(&["error", "caused_by", "reason"]).and_then(Value::as_str);
+    assert_eq!((s, reason(&v), cause), (403, denied("user [u] with effective roles [read]"), Some("Cannot parse scroll id")), "{}", v.to_json());
+    assert_eq!(call(&c, "POST", "/_search/scroll", r#"{"scroll":"5m","scroll_id":"bogus"}"#, None).await.0, 400, "the cluster's own user, as without security");
+    let (s, v) = call(&c, "POST", "/_search/scroll", &page, Some("u")).await;
+    assert_eq!((s, id_of(&v).as_deref()), (200, Some("4")), "the role back: {}", v.to_json());
+
+    // Somebody else's, with the action and without: nothing of it, and it stays its opener's.
+    let (s, v) = call(&c, "POST", "/_search/scroll", &page, Some("peer")).await;
+    assert!(s == 404 && v.to_json().contains("search_context_missing_exception"), "{s} {}", v.to_json());
+    let (s, v) = call(&c, "POST", "/_search/scroll", &page, Some("searcher")).await;
+    assert_eq!((s, reason(&v)), (403, denied("user [searcher] with effective roles [search]")), "{}", v.to_json());
+    let (s, v) = call(&c, "DELETE", "/_search/scroll", &page.replace(r#""scroll":"5m","#, ""), Some("peer")).await;
+    assert_eq!((s, v.get("num_freed").and_then(Value::as_i64)), (404, Some(0)), "{}", v.to_json());
+    let (s, v) = call(&c, "POST", "/_search/scroll", &page, Some("u")).await;
+    assert_eq!((s, id_of(&v).as_deref()), (200, Some("5")), "{}", v.to_json());
+
+    // A raw search opens a scroll it can't continue; the scroll action on any name continues it.
+    let own = open(&c, basic("searcher")).await;
+    assert_eq!(call(&c, "POST", "/_search/scroll", &own, Some("searcher")).await.0, 403);
+    let (s, v) = call(&c, "DELETE", "/_search/scroll", &own.replace(r#""scroll":"5m","#, ""), Some("searcher")).await;
+    assert_eq!((s, v.get("num_freed").and_then(Value::as_i64)), (200, Some(1)), "clearing by id asks nothing: {}", v.to_json());
+    let own = open(&c, basic("mixer")).await;
+    let (s, v) = call(&c, "POST", "/_search/scroll", &own, Some("mixer")).await;
+    assert_eq!((s, id_of(&v).as_deref()), (200, Some("2")), "the scroll action on a name no index has: {}", v.to_json());
+
+    // An API key: its own descriptors and its owner's roles both.
+    let (s, v) = call(&c, "POST", "/_security/api_key", r#"{"name":"k","role_descriptors":{"d":{"indices":[{"names":["a1"],"privileges":["indices:data/read/search"]}]}}}"#, Some("keyed")).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let (key, key_id) = (format!("ApiKey {}", v.get("encoded").and_then(Value::as_str).unwrap()), v.get("id").and_then(Value::as_str).unwrap().to_string());
+    let own = open(&c, Some(key.clone())).await;
+    let (s, v) = call_as(&c, "POST", "/_search/scroll", &own, Some(key)).await;
+    assert_eq!((s, reason(&v)), (403, denied(&format!("API key id [{key_id}] of user [keyed]"))), "{}", v.to_json());
+
+    // `_all`, wherever it's named, is the cluster's to clear.
+    for (uri, body) in [("/_search/scroll/_all", ""), ("/_search/scroll", r#"{"scroll_id":"_all"}"#), ("/_search/scroll", r#"{"scroll_id":["x","_all"]}"#)] {
+        let (s, v) = call(&c, "DELETE", uri, body, Some("u")).await;
+        let wants = "action [cluster:admin/indices/scroll/clear_all] is unauthorized for user [u] with effective roles [read], this action is granted by the cluster privileges [manage,all]";
+        assert_eq!((s, reason(&v).as_str()), (403, wants), "{uri} {body}: {}", v.to_json());
+    }
+    assert_eq!(call(&c, "DELETE", "/_search/scroll/_all", "", Some("manager")).await.0, 200);
+    let (s, v) = call(&c, "POST", "/_search/scroll", &page, Some("u")).await;
+    assert_eq!((s, id_of(&v).as_deref()), (200, Some("6")), "the 403s cleared nothing, and the manager only its own: {}", v.to_json());
+}
+
+/// A role's index names and its field security's fields are Elasticsearch's patterns (9.5.5,
+/// observed; the whole table is `patterns::tests`): `?` is one character, `/…/` a Lucene
+/// regular expression, so an exception written with either hides what it names. A name
+/// Elasticsearch refuses is refused, in a role and in an API key's descriptors.
+#[tokio::test]
+async fn a_roles_names_and_fields_are_elasticsearchs_patterns() {
+    let c = Cluster::in_memory("patterns").await;
+    for (m, u, b) in [
+        ("PUT", "/a1/_doc/1?refresh=true", r#"{"keep":"k","s1":"hidden-one","t1":"hidden-two","o":{"s1":"hidden-three","u":"shown"}}"#),
+        ("PUT", "/a12/_doc/1?refresh=true", r#"{"keep":"k"}"#),
+        ("PUT", "/_security/role/one", r#"{"indices":[{"names":["a?"],"privileges":["read"],"field_security":{"grant":["*"],"except":["s?","/t.*/","o.?1"]}}]}"#),
+        ("PUT", "/_security/role/anchored", r#"{"indices":[{"names":["/^a1$/","/(?i)A1/"],"privileges":["read"]}]}"#),
+        ("PUT", "/_security/user/one", r#"{"password":"one-password-1","roles":["one"]}"#),
+        ("PUT", "/_security/user/anchored", r#"{"password":"anchored-password-1","roles":["anchored"]}"#),
+    ] {
+        let (s, v) = call(&c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    for (m, u, b) in [("POST", "/a1/_search", r#"{"query":{"match_all":{}},"fields":["*"]}"#), ("GET", "/a1/_doc/1", ""), ("POST", "/a*/_search", r#"{"query":{"exists":{"field":"s1"}}}"#)] {
+        let (s, v) = call(&c, m, u, b, Some("one")).await;
+        let text = v.to_json();
+        assert!(s == 200 && !text.contains("hidden-") && !text.contains("a12"), "{m} {u}: {s} {text}");
+        assert!(u.contains('*') || text.contains(r#""keep":"k""#) && text.contains("shown"), "{m} {u}: {text}");
+    }
+    let (s, v) = call(&c, "GET", "/a12/_doc/1", "", Some("one")).await;
+    assert_eq!(s, 403, "`a?` is one character: {}", v.to_json());
+    let (s, v) = call(&c, "GET", "/a1/_doc/1", "", Some("anchored")).await;
+    assert_eq!(s, 403, "`^`, `$` and `(?i)` are characters: {}", v.to_json());
+    let (s, v) = call(&c, "POST", "/_security/user/_has_privileges", r#"{"index":[{"names":["a?","a*","/a[0-9]/"],"privileges":["read"]}]}"#, Some("one")).await;
+    let has = |n: &str| v.pointer(&["index", n, "read"]).and_then(Value::as_bool);
+    assert_eq!((s, has("a?"), has("a*"), has("/a[0-9]/")), (200, Some(true), Some(false), Some(true)), "{}", v.to_json());
+
+    // What Elasticsearch refuses.
+    for (body, wants) in [
+        (r#"{"indices":[{"names":["/a1","a1,a2","ok"],"privileges":["read"]}]}"#, "Validation Failed: 1: invalid regular expression pattern [/a1];2: commas [,] are not allowed in the index name expression [a1,a2];"),
+        (r#"{"indices":[{"names":["a::failures"],"privileges":["read"]}]}"#, "Validation Failed: 1: selectors [::] are not allowed in the index name expression [a::failures];"),
+        (r#"{"indices":[{"names":["a"],"privileges":["read"],"field_security":{"grant":["*"],"except":["/s(/"]}}]}"#, "failed to parse indices privileges for role [bad] - unable to compute field permissions"),
+    ] {
+        let (s, v) = call(&c, "PUT", "/_security/role/bad", body, None).await;
+        assert_eq!((s, v.pointer(&["error", "reason"]).and_then(Value::as_str)), (400, Some(wants)), "{body}: {}", v.to_json());
+    }
+    let (s, v) = call(&c, "POST", "/_security/api_key", r#"{"name":"k","role_descriptors":{"d":{"indices":[{"names":["/a("],"privileges":["read"]}]}}}"#, None).await;
+    assert!(s == 400 && v.to_json().contains("Validation Failed: 1: invalid regular expression pattern [/a(];"), "{s} {}", v.to_json());
+}
+
 /// A request a linked cluster sends for `user` over its cross-cluster key `auth`, with that
 /// user's `remote_indices` on `p`.
 async fn link_call(c: &Cluster, method: &str, uri: &str, body: &str, auth: &str, user: &str) -> (u16, Value) {
