@@ -608,11 +608,11 @@ pub struct FakeApps {
     pub skipped: Mutex<roll_previews::Skipped>,
     /// How long each screenshot run's containers ran.
     pub container_ms: Mutex<u64>,
-    /// The sign-in each screenshot run was asked for (`github.login`), by preview.
+    /// The sign-in each screenshot run was asked for (`checks.login`), by preview.
     pub logins: Mutex<Vec<(String, Option<roll_previews::ports::Login>)>>,
     /// What the screenshot's page logs as its first error.
     pub page_says: Mutex<Option<String>>,
-    /// The API operations a screenshot reads when it's asked to (`github.openapi`), by a
+    /// The API operations a screenshot reads when it's asked to (`checks.openapi`), by a
     /// revision the preview runs.
     pub api: Mutex<HashMap<String, Vec<String>>>,
     /// Each service's last deploy asked for the feedback button.

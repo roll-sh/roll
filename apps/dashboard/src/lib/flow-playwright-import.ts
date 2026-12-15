@@ -483,7 +483,7 @@ export function importSpec(src: string): ImportedFlow[] {
     const close = closing(t, j);
     if (kind === ".describe" || kind === ".describe.serial" || kind === ".describe.parallel" || kind === ".describe.only") continue; // its tests are read as the loop reaches them
     if (/^\.(?:beforeEach|beforeAll|afterEach|afterAll)$/.test(kind)) {
-      hooks.push({ line: t[i].line, source: `test${kind}(…)`, why: kind === ".beforeEach" ? "run before each test: roll signs a flow's service in with its own sign-in (github.logins), set in the previews settings" : `${kind.slice(1)}: a flow is its own steps` });
+      hooks.push({ line: t[i].line, source: `test${kind}(…)`, why: kind === ".beforeEach" ? "run before each test: roll signs a flow's service in with its own sign-in (checks.logins), set in the previews settings" : `${kind.slice(1)}: a flow is its own steps` });
       i = close;
       continue;
     }

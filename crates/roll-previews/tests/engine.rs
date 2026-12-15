@@ -489,7 +489,7 @@ async fn a_required_rule_holds_a_change_whose_preview_goes() {
     let shop = ws.create("", "shop", "", None).unwrap();
     ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
     let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
-    let rules = json!({ "enabled": true, "notes": "required", "visual_review": "required", "github": { "screenshot": true } });
+    let rules = json!({ "enabled": true, "notes": "required", "visual_review": "required", "checks": { "screenshot": true } });
     store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&rules).unwrap()).unwrap();
     let source = roll_previews::code::CodeSource::new(code.clone());
     let config = roll_previews::engine::Config { domain: "preview.test".into(), discover_every: std::time::Duration::from_secs(3600), ..Default::default() };
@@ -569,7 +569,7 @@ async fn a_renamed_repo_stays_held_by_its_projects_rules() {
     let shop = ws.create("", "shop", "", None).unwrap();
     ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
     let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
-    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true } })).unwrap()).unwrap();
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true, "visual_review": "required", "checks": { "screenshot": true } })).unwrap()).unwrap();
     let source = roll_previews::code::CodeSource::new(code.clone());
     let config = roll_previews::engine::Config { domain: "preview.test".into(), discover_every: std::time::Duration::from_secs(3600), ..Default::default() };
     let engine = roll_previews::Engine::new(config.clone(), store.clone(), ws.clone(), source.clone(), Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
@@ -688,7 +688,7 @@ async fn two_projects_on_one_repo_hold_its_changes_by_both_rules() {
     let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
     ws.set_owners(Arc::new(Ada));
     let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
-    for (owner, name, rules) in [("", "shop", json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true } })), ("usr_ada", "blog", json!({ "enabled": true, "notes": "required" }))] {
+    for (owner, name, rules) in [("", "shop", json!({ "enabled": true, "visual_review": "required", "checks": { "screenshot": true } })), ("usr_ada", "blog", json!({ "enabled": true, "notes": "required" }))] {
         let p = ws.create(owner, name, "", None).unwrap();
         ws.place(roll_workspace::Scope::All, &p.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
         store.put_settings(&p.id, &roll_previews::Settings::default().patched(&rules).unwrap()).unwrap();
@@ -886,7 +886,7 @@ async fn a_webhook_url_reaches_roll_apps_gate() {
 }
 
 /// A trusted preview's screenshots and agents' runs (`try`) sign in to the app first
-/// (`github.login`), a `$NAME` typed as the preview's own secret's value (which `Debug` never
+/// (`checks.login`), a `$NAME` typed as the preview's own secret's value (which `Debug` never
 /// shows), and the activity or the run's answer says how it went; a fork's are taken signed out,
 /// which they say, its code never given what's typed. A value typed as written (it may be a
 /// password someone pasted) is typed too, and is never said again: the settings answer `***`
@@ -895,16 +895,16 @@ async fn a_webhook_url_reaches_roll_apps_gate() {
 #[tokio::test]
 async fn screenshots_sign_in_first_on_a_trusted_preview() {
     let login = json!({ "page": "/login", "steps": [{ "type": ["#email", "qa@acme.dev"] }, { "type": ["#password", "$E2E_PASSWORD"] }, { "type": ["#pin", "pasted-pin-4821"] }, { "press": "Enter" }] });
-    let e = env(json!({ "enabled": true, "github": { "screenshot": true, "baseline": false, "login": login } }));
+    let e = env(json!({ "enabled": true, "checks": { "screenshot": true, "baseline": false, "login": login } }));
     // What `GET …/settings` answers (the store's settings, as JSON), to every reader.
-    let answered = || serde_json::to_value(e.engine.store.settings(&e.project).unwrap()).unwrap()["github"]["login"]["steps"].clone();
+    let answered = || serde_json::to_value(e.engine.store.settings(&e.project).unwrap()).unwrap()["checks"]["login"]["steps"].clone();
     assert_eq!(answered(), json!([{ "type": ["#email", "***"] }, { "type": ["#password", "$E2E_PASSWORD"] }, { "type": ["#pin", "***"] }, { "press": "Enter" }]));
     let kept = e.at_rest();
     assert!(kept.contains(&e.project) && !kept.contains("pasted-pin-4821"), "sealed at rest");
     // Read and written back with a step more: each `***` is the value its selector had.
     let mut back = answered();
     back.as_array_mut().unwrap().insert(0, json!({ "wait": 50 }));
-    let s = e.engine.store.settings(&e.project).unwrap().patched(&json!({ "github": { "login": { "page": "/login", "steps": back } } })).unwrap();
+    let s = e.engine.store.settings(&e.project).unwrap().patched(&json!({ "checks": { "login": { "page": "/login", "steps": back } } })).unwrap();
     e.engine.store.put_settings(&e.project, &s).unwrap();
     e.secrets.values.lock().push(("E2E_PASSWORD".into(), "hunter2-from-staging".into()));
     let mut png = Vec::new();
@@ -976,7 +976,7 @@ async fn a_rehearsal_runs_the_release_on_a_fresh_masked_branch_then_drops_it() {
 /// other; a screenshot run at that head keeps it, one at a new head drops it.
 #[tokio::test]
 async fn the_teams_snapshots_join_the_visual_review() {
-    let e = env(json!({ "enabled": true, "visual_review": "check", "github": { "screenshot": true } }));
+    let e = env(json!({ "enabled": true, "visual_review": "check", "checks": { "screenshot": true } }));
     let png = |v: u8| {
         let mut out = Vec::new();
         image::RgbaImage::from_pixel(8, 8, image::Rgba([v, v, v, 255])).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
@@ -1022,7 +1022,7 @@ async fn the_teams_snapshots_join_the_visual_review() {
 /// whose JSON lost a field main's has, differs. A fork's preview isn't replayed.
 #[tokio::test]
 async fn recent_requests_are_replayed_against_mains_preview() {
-    let e = env(json!({ "enabled": true, "github": { "screenshot": true } }));
+    let e = env(json!({ "enabled": true, "checks": { "screenshot": true } }));
     e.code.open(change("chg_rp", 1));
     e.engine.pass().await.unwrap();
     e.engine.pass().await.unwrap();
@@ -1069,7 +1069,7 @@ async fn writes_are_replayed_on_copies_of_both_previews_data() {
     use base64::Engine as _;
     // The project signs its replays in: one request, its password a variable of the preview's.
     let login = json!({ "service": "web", "path": "/api/login", "body": { "email": "qa@example.com", "password": "$QA_PASSWORD" } });
-    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "replay_writes": true, "replay_login": login, "env": { "QA_PASSWORD": "hunter2" } }));
+    let e = env(json!({ "enabled": true, "checks": { "screenshot": true }, "replay_writes": true, "replay_login": login, "env": { "QA_PASSWORD": "hunter2" } }));
     e.code.open(change("chg_rw", 1));
     e.engine.pass().await.unwrap();
     e.engine.pass().await.unwrap();
@@ -1149,7 +1149,7 @@ async fn writes_are_replayed_on_copies_of_both_previews_data() {
 
 #[tokio::test]
 async fn a_visual_change_waits_for_someone_to_accept_it_at_each_head() {
-    let e = env(json!({ "enabled": true, "visual_review": "check", "github": { "screenshot": true } }));
+    let e = env(json!({ "enabled": true, "visual_review": "check", "checks": { "screenshot": true } }));
     let png = |v: u8| {
         let mut out = Vec::new();
         image::RgbaImage::from_pixel(4, 4, image::Rgba([v, v, v, 255])).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
@@ -1239,10 +1239,10 @@ async fn a_visual_change_waits_for_someone_to_accept_it_at_each_head() {
     e.engine.store.set_page_report(&chg.id, Some(&moving), None, None, None, None).unwrap();
     let r = review().unwrap();
     assert!(r.state == VisualState::Changed && r.pages.iter().any(|p| p.path.is_empty() && p.unstable), "{r:?}");
-    let s = e.engine.store.settings(&e.project).unwrap().patched(&json!({ "github": { "visual_threshold": 10.0 } })).unwrap();
+    let s = e.engine.store.settings(&e.project).unwrap().patched(&json!({ "checks": { "visual_threshold": 10.0 } })).unwrap();
     e.engine.store.put_settings(&e.project, &s).unwrap();
     assert_eq!(review().map(|v| v.state), Some(VisualState::Unchanged));
-    assert!(e.engine.store.settings(&e.project).unwrap().patched(&json!({ "github": { "visual_threshold": 60.0 } })).is_err(), "past 50%");
+    assert!(e.engine.store.settings(&e.project).unwrap().patched(&json!({ "checks": { "visual_threshold": 60.0 } })).is_err(), "past 50%");
     // Another page gets the first page's checks, against main's page at the same path.
     let with_links = |broken: &[&str]| {
         let report = roll_previews::PageReport {
@@ -1263,7 +1263,7 @@ async fn a_visual_change_waits_for_someone_to_accept_it_at_each_head() {
     let light = e.engine.store.view(e.engine.store.row(&chg.id).unwrap()).unwrap().light();
     let page = light.pages.iter().find(|p| p.path == "/pricing").unwrap();
     assert!(page.links.is_none() && page.against.is_none() && page.base_percent.is_some());
-    // Its endpoints against main's, timed with each one's screenshot (`github.endpoints`).
+    // Its endpoints against main's, timed with each one's screenshot (`checks.endpoints`).
     // And their JSON answers' shapes: a field main's has and the change's doesn't.
     let timed = |ms, shape: &[&str]| roll_previews::PageSpeed {
         ttfb_ms: 1,
@@ -1573,7 +1573,7 @@ async fn a_previews_traces_are_kept_by_its_token_and_read_masked() {
 /// frequent first), and the change is reported again with it; one main has too doesn't count.
 #[tokio::test]
 async fn an_error_mains_preview_doesnt_have_reaches_the_record_and_the_report() {
-    let e = env(json!({ "enabled": true, "github": { "screenshot": true } }));
+    let e = env(json!({ "enabled": true, "checks": { "screenshot": true } }));
     e.secrets.values.lock().push(("STRIPE_KEY".into(), "sk_test_51Hx9".into()));
     let mut png = Vec::new();
     image::RgbaImage::new(4, 4).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
@@ -1647,7 +1647,7 @@ async fn files_go_in_and_out_of_a_previews_service_and_are_said() {
 /// summaries do; a branch's credentials too, `masks.rs`).
 #[tokio::test]
 async fn a_previews_logs_and_job_output_hide_its_secrets() {
-    let e = env(json!({ "enabled": true, "seed": { "image": "node:22", "run": "node seed.js" }, "github": { "screenshot": true } }));
+    let e = env(json!({ "enabled": true, "seed": { "image": "node:22", "run": "node seed.js" }, "checks": { "screenshot": true } }));
     e.secrets.values.lock().push(("STRIPE_KEY".into(), "sk_test_51Hx9".into()));
     let mut png = Vec::new();
     image::RgbaImage::new(4, 4).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
@@ -2262,6 +2262,33 @@ async fn a_roll_only_preview_takes_placeholders_made_by_who_saved_its_rules() {
     assert!(!said().iter().any(|m| m.contains("later.example")), "{:?}", said());
 }
 
+/// The check rules' old names under `github` (`github.screenshot`, before 2026-12) are read as
+/// `checks`'s, `checks` kept where a patch names one under both (the answer says so), and the rules
+/// are answered and kept in today's shape.
+#[tokio::test]
+async fn githubs_old_check_keys_are_read_as_checks() {
+    use tower::ServiceExt;
+    let e = env(json!({ "enabled": true }));
+    let put = |patch: serde_json::Value| {
+        let router = roll_previews::api::router(e.engine.clone());
+        let req = axum::http::Request::put(format!("/v1/previews/projects/{}/settings", e.project)).header("content-type", "application/json").body(axum::body::Body::from(patch.to_string())).unwrap();
+        async move {
+            let resp = router.oneshot(req).await.unwrap();
+            let status = resp.status().as_u16();
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+        }
+    };
+    let answer = put(json!({ "github": { "comment": false, "screenshot": true, "pages": ["/old"] }, "checks": { "pages": ["/new"] } })).await;
+    assert_eq!((&answer["checks"]["screenshot"], &answer["checks"]["pages"], &answer["github"]["comment"]), (&json!(true), &json!(["/new"]), &json!(false)));
+    assert!(answer["github"].get("screenshot").is_none() && answer["github"].get("pages").is_none(), "today's shape: {answer}");
+    assert_eq!(answer["warnings"], json!(["github.pages was left out: checks.pages is set too, and it's the one kept (github.pages is its old name)"]));
+    let kept = e.engine.store.settings(&e.project).unwrap();
+    assert!(kept.checks.screenshot && kept.checks.pages == ["/new"] && !kept.github.comment);
+    assert!(put(json!({ "checks": { "baseline": false } })).await.get("warnings").is_none(), "nothing named twice, nothing said");
+}
+
 /// A signed-in person sees only their own projects' previews (as the workspace's projects); a
 /// token, the operator and admins see all.
 #[tokio::test]
@@ -2509,11 +2536,11 @@ async fn a_rules_reference_to_another_environment_needs_its_writers_reveal_there
     assert!(reveal.0.lock().iter().any(|(_, u)| !*u), "a trusted change's preview is asked as trusted");
 }
 
-/// A Storybook another service serves (`github.storybook`): its stories are pages of their own
+/// A Storybook another service serves (`checks.storybook`): its stories are pages of their own
 /// (`story:<id>`), kept with the rest of that service's pages while it runs what it ran.
 #[tokio::test]
 async fn a_storybooks_stories_are_pages_kept_while_its_service_doesnt_change() {
-    let e = env(json!({ "enabled": true, "github": { "screenshot": true, "storybook": "web:/sb/" } }));
+    let e = env(json!({ "enabled": true, "checks": { "screenshot": true, "storybook": "web:/sb/" } }));
     let mut png = Vec::new();
     image::RgbaImage::new(4, 4).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
     *e.apps.shot.lock() = Some(png);
@@ -3828,7 +3855,7 @@ async fn passes_until(e: &Env, what: &str, done: impl Fn() -> bool) {
 /// run is on the flow.
 #[tokio::test]
 async fn a_flow_from_a_recording_replays_and_its_checkpoint_is_reviewed() {
-    let e = env(json!({ "enabled": true, "visual_review": "check", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "visual_review": "check", "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     let png = |v: u8| {
         let mut out = Vec::new();
         image::RgbaImage::from_pixel(8, 8, image::Rgba([v, v, v, 255])).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
@@ -3882,7 +3909,7 @@ fn grey(v: u8) -> Vec<u8> {
 /// yet", and nothing holds it. Its next push replays the new steps and is compared again.
 #[tokio::test]
 async fn a_flow_edited_after_a_change_branched_is_no_false_diff() {
-    let e = env(json!({ "enabled": true, "visual_review": "check", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "visual_review": "check", "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     *e.apps.shot.lock() = Some(grey(0));
     e.code.open(change("chg_ed", 1));
     let chg = || e.engine.store.row_by_change("chg_ed").unwrap().unwrap();
@@ -3915,7 +3942,7 @@ async fn a_flow_edited_after_a_change_branched_is_no_false_diff() {
 #[tokio::test]
 async fn a_failed_flow_holds_the_change_unless_main_fails_the_same_way() {
     use roll_previews::flows::{FlowFailure, FlowState};
-    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "visual_review": "required", "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     *e.apps.shot.lock() = Some(grey(0));
     e.code.open(change("chg_ff", 1));
     let chg = || e.engine.store.row_by_change("chg_ff").unwrap().unwrap();
@@ -3969,7 +3996,7 @@ async fn a_failed_flow_holds_the_change_unless_main_fails_the_same_way() {
 #[tokio::test]
 async fn a_failed_flows_run_on_a_change_keeps_its_recording_and_mains_keeps_none() {
     use roll_previews::flows::FlowFailure;
-    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     *e.apps.shot.lock() = Some(grey(0));
     e.code.open(change("chg_fr", 1));
     let chg = || e.engine.store.row_by_change("chg_fr").unwrap().unwrap();
@@ -4012,7 +4039,7 @@ async fn a_failed_flows_run_on_a_change_keeps_its_recording_and_mains_keeps_none
 /// change instead of starting a browser at every converge.
 #[tokio::test]
 async fn a_flow_edit_rescreenshots_only_main_and_a_failed_run_waits() {
-    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     *e.apps.shot.lock() = Some(grey(0));
     e.code.heads.lock().insert("acme/web@feat-x".into(), "cs_x".into());
     let (x, _) = e.engine.create(&e.project, "acme/web", Some("feat-x"), None, "ada").await.unwrap();
@@ -4051,7 +4078,7 @@ async fn a_flow_edit_rescreenshots_only_main_and_a_failed_run_waits() {
 /// steps for good, and a selector that carries words is no step.
 #[tokio::test]
 async fn a_typed_step_without_its_value_is_never_replayed() {
-    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     e.code.open(change("chg_ty", 1));
     passes_until(&e, "the change's preview", || e.engine.store.row_by_change("chg_ty").unwrap().is_some_and(|r| r.state == State::Ready)).await;
     let row = e.engine.store.row_by_change("chg_ty").unwrap().unwrap();
@@ -4072,7 +4099,7 @@ async fn a_typed_step_without_its_value_is_never_replayed() {
 /// be driven with the team's steps (and values) first. Its own recordings make no flow either.
 #[tokio::test]
 async fn a_forks_preview_runs_no_flow_before_approval() {
-    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     e.code.open(change("chg_own", 1));
     e.code.open(ChangeInfo { trusted: false, ..change("chg_fork", 2) });
     passes_until(&e, "both previews", || {
@@ -4151,7 +4178,7 @@ fn shot_at(e: &Env, id: &str, head: &str) -> bool {
 /// data as the last, on main's preview and the change's alike.
 #[tokio::test]
 async fn a_flows_writes_never_reach_the_data_the_next_run_starts_from() {
-    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     // A change to the repo of the service its flow is on (the first, api): replayed at each push.
     let (id, live, found) = flow_on_runtime_of(&e, ChangeInfo { repo: "acme/api".into(), ..change("chg_wr", 1) }).await;
     for head in ["cs_wr2", "cs_wr3"] {
@@ -4167,7 +4194,7 @@ async fn a_flows_writes_never_reach_the_data_the_next_run_starts_from() {
     assert!(!e.pg.branches.lock().iter().any(|b| b.ends_with("-f")), "its copies are gone: {:?}", e.pg.branches.lock());
 }
 
-/// A project's flows replay in the other engines it asks for (`github.flow_browsers`), each in a
+/// A project's flows replay in the other engines it asks for (`checks.flow_browsers`), each in a
 /// run of its own on fresh copies of the data: turned on, main's preview replays them there at once
 /// (a change needs main's to be compared with), and a change's checkpoint in Firefox is compared
 /// with main's in Firefox. A failure in one engine is its own result, the engine named, and holds
@@ -4175,13 +4202,13 @@ async fn a_flows_writes_never_reach_the_data_the_next_run_starts_from() {
 #[tokio::test]
 async fn a_flow_replays_in_each_engine_the_project_asks_for_and_fails_there_by_name() {
     use roll_previews::flows::{EngineRun, FlowFailure, FlowState};
-    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "visual_review": "required", "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     let (id, live, found) = flow_on_runtime(&e, "chg_eng").await;
     let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
     let has = |pv: &str, page: &str| e.engine.store.page_checks(pv).unwrap().iter().any(|p| p.path == page);
     passes_until(&e, "main's checkpoint", || has(&base.id, "flow:checkout.1")).await;
     // Firefox turned on: main replays the flow there at the head it serves.
-    let s = e.engine.store.settings(&e.project).unwrap().patched(&json!({ "github": { "flow_browsers": ["firefox"] } })).unwrap();
+    let s = e.engine.store.settings(&e.project).unwrap().patched(&json!({ "checks": { "flow_browsers": ["firefox"] } })).unwrap();
     e.engine.store.put_settings(&e.project, &s).unwrap();
     e.engine.reconverge(&e.project).unwrap();
     passes_until(&e, "main's checkpoint in Firefox", || has(&base.id, "flow:checkout.1@firefox")).await;
@@ -4232,7 +4259,7 @@ async fn a_flow_replays_in_each_engine_the_project_asks_for_and_fails_there_by_n
 #[tokio::test]
 async fn mains_run_in_another_engine_that_broke_is_asked_once_more() {
     use roll_previews::flows::FlowState;
-    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "visual_review": "required", "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     let (id, _, _) = flow_on_runtime(&e, "chg_ffm").await;
     let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
     let has = |pv: &str, page: &str| e.engine.store.page_checks(pv).unwrap().iter().any(|p| p.path == page);
@@ -4241,7 +4268,7 @@ async fn mains_run_in_another_engine_that_broke_is_asked_once_more() {
     // there breaks.
     e.apps.page_report.lock().insert("flow:checkout.1@firefox".into(), failed_at_1("click #add: nothing matched", false));
     e.apps.fail_engine.lock().insert("firefox".into(), 1);
-    let s = e.engine.store.settings(&e.project).unwrap().patched(&json!({ "github": { "flow_browsers": ["firefox"] } })).unwrap();
+    let s = e.engine.store.settings(&e.project).unwrap().patched(&json!({ "checks": { "flow_browsers": ["firefox"] } })).unwrap();
     e.engine.store.put_settings(&e.project, &s).unwrap();
     e.engine.reconverge(&e.project).unwrap();
     passes_until(&e, "main's checkpoint in Firefox at the same head", || has(&base.id, "flow:checkout.1@firefox")).await;
@@ -4262,7 +4289,7 @@ async fn mains_run_in_another_engine_that_broke_is_asked_once_more() {
 #[tokio::test]
 async fn a_timing_failure_in_another_engine_is_retried_there_unless_it_wrote_elsewhere() {
     use roll_previews::flows::{FlowFailure, FlowState};
-    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true, "flow_browsers": ["firefox"] }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "visual_review": "required", "checks": { "screenshot": true, "flow_browsers": ["firefox"] }, "sessions": { "on": true, "days": 3 } }));
     // A change to the repo of the service its flow is on (the first, api): replayed at each push.
     let (id, _, _) = flow_on_runtime_of(&e, ChangeInfo { repo: "acme/api".into(), ..change("chg_ffr", 1) }).await;
     let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
@@ -4298,7 +4325,7 @@ async fn a_timing_failure_in_another_engine_is_retried_there_unless_it_wrote_els
 /// its flows, and what it writes never reaches the preview's own branch.
 #[tokio::test]
 async fn a_flow_recorded_on_another_service_replays_there_on_a_copy() {
-    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     let (id, live, found) = flow_on_runtime(&e, "chg_svc").await;
     let services: Vec<String> = e.engine.store.services(&id).unwrap().into_iter().map(|s| s.name).collect();
     let session = keep_checkout_session_on(&e, &id, &services[1]);
@@ -4327,7 +4354,7 @@ async fn a_flow_recorded_on_another_service_replays_there_on_a_copy() {
 /// activity; the flow on the change's own service, rebuilt at the push, is replayed.
 #[tokio::test]
 async fn a_change_replays_only_the_flows_its_push_could_change() {
-    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     *e.apps.shot.lock() = Some(grey(0));
     e.code.open(ChangeInfo { repo: "acme/api".into(), ..change("chg_tch", 1) });
     passes_until(&e, "the change's preview", || e.engine.store.row_by_change("chg_tch").unwrap().is_some_and(|r| r.state == State::Ready && e.engine.store.screenshot_head(&r.id).unwrap().is_some())).await;
@@ -4358,13 +4385,13 @@ async fn a_change_replays_only_the_flows_its_push_could_change() {
 /// A change's push replays only the flows' runs whose code it can reach (Meticulous replays the
 /// sessions that cover the code a change touched): main's replays say which files each flow's
 /// scripts ran, and which of their lines, and a push whose every file since its merge base is one
-/// only the browser runs (`github.browser_paths`), changed in place, and run by none of a run's
+/// only the browser runs (`checks.browser_paths`), changed in place, and run by none of a run's
 /// flows, or changed only inside a function none of them ran, keeps that run's results, saying
 /// why. A stylesheet, which coverage can't see, replays them all.
 #[tokio::test]
 async fn a_change_keeps_the_flows_runs_its_code_isnt_in() {
     use roll_previews::flows::{FlowStep::*, KeptWhy};
-    let e = env(json!({ "enabled": true, "visual_review": "check", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "visual_review": "check", "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     *e.apps.shot.lock() = Some(grey(0));
     // A change to the repo of the service its flows are on (the first, api).
     e.code.open(ChangeInfo { repo: "acme/api".into(), ..change("chg_cov", 1) });
@@ -4375,7 +4402,7 @@ async fn a_change_keeps_the_flows_runs_its_code_isnt_in() {
     *e.apps.env_source.lock() = Some(Arc::downgrade(&source));
     let api = e.engine.store.services(&id).unwrap()[0].name.clone();
     let mut s = e.engine.store.settings(&e.project).unwrap();
-    s.github.browser_paths.insert(api.clone(), vec!["src/**".into()]);
+    s.checks.browser_paths.insert(api.clone(), vec!["src/**".into()]);
     e.engine.store.put_settings(&e.project, &s).unwrap();
     // Nine flows of five checkpoints: two runs, the first eight's and f-9's. f-9's scripts name
     // src/admin.ts, the others' src/cart.ts.
@@ -4465,7 +4492,7 @@ fn failed_at_1(why: &str, timing: bool) -> roll_previews::PageReport {
 #[tokio::test]
 async fn a_timing_failure_that_passes_on_its_second_try_is_flaky_and_holds_nothing() {
     use roll_previews::flows::{FlowFailure, FlowState};
-    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "visual_review": "required", "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     let (id, runs, result) = flow_tried(&e, "chg_fk", "cs_fk2", vec![Some(failed_at_1("its 20 s were up", true)), None]).await;
     let first = FlowFailure { step: 1, why: "its 20 s were up".into() };
     assert_eq!(runs, 2, "replayed once more");
@@ -4483,7 +4510,7 @@ async fn a_timing_failure_that_passes_on_its_second_try_is_flaky_and_holds_nothi
 #[tokio::test]
 async fn a_flows_retry_never_sends_a_write_outside_the_copies_twice() {
     use roll_previews::flows::{FlowFailure, FlowState};
-    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "visual_review": "required", "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     let api = "api-pr1-shop.preview.test".to_string();
     let first = roll_previews::PageReport { sent_elsewhere: vec![api.clone()], ..failed_at_1("its 20 s were up", true) };
     let (id, runs, result) = flow_tried(&e, "chg_two", "cs_two2", vec![Some(first), None]).await;
@@ -4501,7 +4528,7 @@ async fn a_flows_retry_never_sends_a_write_outside_the_copies_twice() {
 #[tokio::test]
 async fn a_flows_history_keeps_main_apart_from_changes_and_restarts_after_an_edit() {
     use roll_previews::flows::FlowState::{Flaky, Passed};
-    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "visual_review": "required", "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     let (id, _, _) = flow_on_runtime(&e, "chg_hist").await;
     let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
     passes_until(&e, "main's checkpoint", || e.engine.store.page_checks(&base.id).unwrap().iter().any(|p| p.path == "flow:checkout.1")).await;
@@ -4540,7 +4567,7 @@ async fn a_flows_history_keeps_main_apart_from_changes_and_restarts_after_an_edi
 #[tokio::test]
 async fn a_step_that_cant_run_is_never_tried_again_and_holds() {
     use roll_previews::flows::{FlowFailure, FlowState};
-    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "visual_review": "required", "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     let (id, runs, result) = flow_tried(&e, "chg_cr", "cs_cr2", vec![Some(failed_at_1("click #add: nothing matched", false)), None]).await;
     let gone = FlowFailure { step: 1, why: "click #add: nothing matched".into() };
     assert_eq!(runs, 1, "never replayed again");
@@ -4554,7 +4581,7 @@ async fn a_step_that_cant_run_is_never_tried_again_and_holds() {
 #[tokio::test]
 async fn a_timing_failure_that_persists_holds_unless_main_fails_the_same_way() {
     use roll_previews::flows::{FlowFailure, FlowState};
-    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "visual_review": "required", "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     let slow = failed_at_1("its 20 s were up", true);
     let (id, runs, result) = flow_tried(&e, "chg_ps", "cs_ps2", vec![Some(slow.clone()), Some(slow.clone())]).await;
     let up = FlowFailure { step: 1, why: "its 20 s were up".into() };
@@ -4580,7 +4607,7 @@ async fn a_timing_failure_that_persists_holds_unless_main_fails_the_same_way() {
 /// run never puts anything back into, or deletes, what the preview serves.
 #[tokio::test]
 async fn data_a_person_wrote_isnt_lost_to_a_flows_run() {
-    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     let (id, live, _) = flow_on_runtime(&e, "chg_hand").await;
     // Ada adds a row by hand while the flows run (the fake's page runs first, then hers).
     let (pg, at, ours) = (e.pg.clone(), live.clone(), id.clone());
@@ -4603,7 +4630,7 @@ async fn data_a_person_wrote_isnt_lost_to_a_flows_run() {
 /// each flow's last run. No other engine replays them there. Nothing is left copied.
 #[tokio::test]
 async fn a_branch_that_cant_be_copied_runs_flows_on_the_previews_own_data_and_says_so() {
-    let e = env_with_search(json!({ "enabled": true, "github": { "screenshot": true, "flow_browsers": ["firefox"] }, "sessions": { "on": true, "days": 3 } }));
+    let e = env_with_search(json!({ "enabled": true, "checks": { "screenshot": true, "flow_browsers": ["firefox"] }, "sessions": { "on": true, "days": 3 } }));
     let (id, _, found) = flow_on_runtime(&e, "chg_nc").await;
     e.code.edit("chg_nc", |c| c.head = "cs_nc2".into());
     passes_until(&e, "the flow replayed", || shot_at(&e, &id, "cs_nc2")).await;
@@ -4626,7 +4653,7 @@ async fn a_branch_that_cant_be_copied_runs_flows_on_the_previews_own_data_and_sa
 /// into the copy, never into what the preview serves, and the view and the copies go after.
 #[tokio::test]
 async fn a_flows_run_on_roll_apps_runs_in_a_view_on_copies_and_deletes_both() {
-    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     let (id, live, found) = flow_on_runtime(&e, "chg_vw").await;
     // Its services are roll apps', which runs views: nothing of roll's runtime.
     e.apps.runtime.store(false, Ordering::SeqCst);
@@ -4658,7 +4685,7 @@ async fn a_flows_run_on_roll_apps_runs_in_a_view_on_copies_and_deletes_both() {
 /// run, tried again later, never run on what the preview serves.
 #[tokio::test]
 async fn a_deploy_while_a_flows_view_starts_never_runs_its_flows_on_the_previews_own_data() {
-    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     let (id, live, found) = flow_on_runtime(&e, "chg_dv").await;
     e.apps.runtime.store(false, Ordering::SeqCst);
     e.apps.has_views.store(true, Ordering::SeqCst);
@@ -4687,7 +4714,7 @@ async fn a_deploy_while_a_flows_view_starts_never_runs_its_flows_on_the_previews
 /// node and why, never the view's copies taken for the live instance.
 #[tokio::test]
 async fn a_view_an_older_holder_refuses_runs_flows_on_the_previews_own_data_and_says_so() {
-    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     let (id, _live, _found) = flow_on_runtime(&e, "chg_ov").await;
     e.apps.runtime.store(false, Ordering::SeqCst);
     e.apps.has_views.store(true, Ordering::SeqCst);
@@ -4707,7 +4734,7 @@ async fn a_view_an_older_holder_refuses_runs_flows_on_the_previews_own_data_and_
 /// and the activity and the flow's last run say why; nothing is copied.
 #[tokio::test]
 async fn a_roll_apps_without_views_runs_flows_on_the_previews_own_data_and_says_so() {
-    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     let (id, live, found) = flow_on_runtime(&e, "chg_nv").await;
     e.apps.runtime.store(false, Ordering::SeqCst);
     e.code.edit("chg_nv", |c| c.head = "cs_nv2".into());
@@ -4729,7 +4756,7 @@ async fn a_roll_apps_without_views_runs_flows_on_the_previews_own_data_and_says_
 /// own branches are never touched.
 #[tokio::test]
 async fn a_leftover_flows_copy_is_found_where_its_product_made_it() {
-    let e = env_with_bucket(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env_with_bucket(json!({ "enabled": true, "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     let (id, _, _) = flow_on_runtime(&e, "chg_left").await;
     let live = |kind: Kind| e.engine.store.resources(&id).unwrap().into_iter().find(|r| r.kind == kind).and_then(|r| r.r#ref).unwrap();
     let (bucket, redis) = (live(Kind::Bucket), live(Kind::Redis));
@@ -4778,7 +4805,7 @@ async fn a_leftover_flows_copy_is_found_where_its_product_made_it() {
 #[tokio::test]
 async fn a_project_at_its_flow_limits_gets_every_checkpoint_taken() {
     use roll_previews::flows::{FlowState, FlowStep::*, MAX_CHECKPOINTS, MAX_FLOW_PAGES, MAX_FLOW_RUNS, RUN_PAGES};
-    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "visual_review": "required", "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     *e.apps.shot.lock() = Some(grey(0));
     // A change to the repo of the service its flows are on (the first, api), on copies: replayed
     // at each push, side by side.
@@ -4859,11 +4886,11 @@ async fn a_project_at_its_flow_limits_gets_every_checkpoint_taken() {
 
 /// A value given to a flow's typed step is the team's (it may be a real address or a code): an
 /// app that echoes what it's sent shows it in its checkpoint's words and its logs, which anyone
-/// who reads the preview reads. Both show it as `***`, as `github.login`'s.
+/// who reads the preview reads. Both show it as `***`, as `checks.login`'s.
 #[tokio::test]
 async fn a_flows_given_value_is_masked_in_its_page_and_logs() {
     use roll_previews::flows::FlowStep::*;
-    let e = env(json!({ "enabled": true, "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     *e.apps.shot.lock() = Some(grey(0));
     e.code.open(change("chg_gv", 1));
     let chg = || e.engine.store.row_by_change("chg_gv").unwrap().unwrap();
@@ -4896,7 +4923,7 @@ async fn a_flows_given_value_is_masked_in_its_page_and_logs() {
 async fn a_flow_made_from_steps_is_checked_as_a_recorded_one_and_runs() {
     use roll_previews::engine::flows::Imported;
     use roll_previews::flows::FlowStep::{self, *};
-    let e = env(json!({ "enabled": true, "github": { "screenshot": true } }));
+    let e = env(json!({ "enabled": true, "checks": { "screenshot": true } }));
     *e.apps.shot.lock() = Some(grey(0));
     e.code.open(change("chg_pw", 1));
     let chg = || e.engine.store.row_by_change("chg_pw").unwrap().unwrap();
@@ -4946,15 +4973,15 @@ async fn a_flow_made_from_steps_is_checked_as_a_recorded_one_and_runs() {
 }
 
 /// A flow on another service than the first runs signed out there until the project gives that
-/// service a sign-in for its flows (`github.logins`): one that stops at a sign-in the way main's
+/// service a sign-in for its flows (`checks.logins`): one that stops at a sign-in the way main's
 /// does then says it needs one, and holds nothing, instead of reading as broken on main. Given
 /// one, that service's flows' runs sign in with it first (the first service's keep
-/// `github.login`), its typed value kept sealed, answered `***` and masked in what the preview
-/// keeps, as `github.login`'s.
+/// `checks.login`), its typed value kept sealed, answered `***` and masked in what the preview
+/// keeps, as `checks.login`'s.
 #[tokio::test]
 async fn a_flow_on_another_service_signs_in_with_its_own_and_says_when_it_needs_one() {
     use roll_previews::flows::FlowState;
-    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "visual_review": "required", "checks": { "screenshot": true }, "sessions": { "on": true, "days": 3 } }));
     let (id, _, _) = flow_on_runtime(&e, "chg_sgn").await;
     let services: Vec<String> = e.engine.store.services(&id).unwrap().into_iter().map(|s| s.name).collect();
     let admin = services[1].clone();
@@ -4976,9 +5003,9 @@ async fn a_flow_on_another_service_signs_in_with_its_own_and_says_when_it_needs_
     let pw = "pasted-admin-pw-9931";
     let login = json!({ "page": "/login", "steps": [{ "type": ["#pw", pw] }, { "click": "#go" }] });
     let logins: serde_json::Map<String, serde_json::Value> = [(admin.clone(), login)].into_iter().collect();
-    let s = e.engine.store.settings(&e.project).unwrap().patched(&json!({ "github": { "logins": logins } })).unwrap();
+    let s = e.engine.store.settings(&e.project).unwrap().patched(&json!({ "checks": { "logins": logins } })).unwrap();
     e.engine.store.put_settings(&e.project, &s).unwrap();
-    let answered = serde_json::to_value(e.engine.store.settings(&e.project).unwrap()).unwrap()["github"]["logins"][&admin]["steps"].clone();
+    let answered = serde_json::to_value(e.engine.store.settings(&e.project).unwrap()).unwrap()["checks"]["logins"][&admin]["steps"].clone();
     assert_eq!(answered, json!([{ "type": ["#pw", "***"] }, { "click": "#go" }]), "answered masked");
     assert!(!e.at_rest().contains(pw), "sealed at rest");
     e.apps.page_report.lock().remove("flow:admin.1");
@@ -4990,7 +5017,7 @@ async fn a_flow_on_another_service_signs_in_with_its_own_and_says_when_it_needs_
     let signed = |svc: &str| runs.iter().find(|(s, _)| s.starts_with(&format!("{svc}@"))).unwrap_or_else(|| panic!("{svc}'s run: {runs:?}")).1.clone();
     let l = signed(&admin).expect("admin's flows sign in first");
     assert_eq!((l.page.as_str(), &l.steps[0]), ("/login", &roll_previews::settings::Step::Type("#pw".into(), pw.into())), "typed as written");
-    assert!(signed(&services[0]).is_none(), "the first service's flows keep github.login's (none here)");
+    assert!(signed(&services[0]).is_none(), "the first service's flows keep checks.login's (none here)");
     assert_eq!(result("cs_sgn3").unwrap().state, FlowState::Passed);
     let (_, lines) = e.engine.logs(&id, None, 10).await.unwrap();
     assert_eq!(lines, ["admin signed in with ***"], "masked in what the preview keeps");
@@ -5003,7 +5030,7 @@ async fn a_flow_on_another_service_signs_in_with_its_own_and_says_when_it_needs_
 #[tokio::test]
 async fn a_flow_flaky_on_main_is_quarantined_in_that_engine_until_a_clean_streak() {
     use roll_previews::flows::{EngineRun, FlowFailure, FlowState, QUARANTINE_CLEAN, QUARANTINE_FLAKES};
-    let e = env(json!({ "enabled": true, "visual_review": "required", "github": { "screenshot": true, "flow_browsers": ["firefox"] }, "sessions": { "on": true, "days": 3 } }));
+    let e = env(json!({ "enabled": true, "visual_review": "required", "checks": { "screenshot": true, "flow_browsers": ["firefox"] }, "sessions": { "on": true, "days": 3 } }));
     let (id, _, _) = flow_on_runtime_of(&e, ChangeInfo { repo: "acme/api".into(), ..change("chg_qt", 1) }).await;
     let base = e.engine.store.rows(Some(&e.project)).unwrap().into_iter().find(|r| r.change_id.is_none()).unwrap();
     passes_until(&e, "main's checkpoint in Firefox", || e.engine.store.page_checks(&base.id).unwrap().iter().any(|p| p.path == "flow:checkout.1@firefox")).await;

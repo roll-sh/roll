@@ -1,4 +1,4 @@
-//! A service's API, read from its OpenAPI document by the screenshot session (`github.openapi`,
+//! A service's API, read from its OpenAPI document by the screenshot session (`checks.openapi`,
 //! `shot.js`), and what a change does to it against main's (docs/previews.md, "Surfaces"): the
 //! operations it adds and removes (Optic's and Bump's API diff), and what breaks inside an
 //! operation both keep (oasdiff's breaking-change rules).

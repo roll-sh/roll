@@ -6,7 +6,7 @@
 
 use super::*;
 
-/// The most pages read on each (`/` and the project's `github.pages`).
+/// The most pages read on each (`/` and the project's `checks.pages`).
 const PAGES_MAX: usize = 10;
 
 impl Engine {
@@ -112,7 +112,7 @@ impl Engine {
         let main_access = self.store.access(&main.id)?.filter(|a| a.required()).map(|a| a.token);
         let own_access = self.store.access(&r.id)?.filter(|a| a.required()).map(|a| a.token);
         let mut paths = vec!["/".to_string()];
-        paths.extend(s.github.pages.iter().filter(|p| *p != "/").cloned());
+        paths.extend(s.checks.pages.iter().filter(|p| *p != "/").cloned());
         paths.truncate(PAGES_MAX);
         let mut pages = Vec::new();
         for (i, (svc, run)) in runs.iter().enumerate() {
