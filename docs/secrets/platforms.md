@@ -567,18 +567,23 @@ The extension's API and caching are in ["AWS Lambda"](../secrets.md#aws-lambda).
 ## Devices on a private network (EST)
 
 Routers, Wi-Fi clients, IoT devices and printers that speak EST (RFC 7030) get certificates from a
-project's CA with an enrolment binding: an id and a password, sent with HTTP Basic. The device keeps
-its private key. The examples use a CA named `devices` for `dev.internal`, whose id is `ca_example`.
+project's CA with an enrolment binding: an id and a password, sent with HTTP Basic. A binding is a
+one-time code: it enrols one device, which then renews with it. The device keeps its private key.
+The examples use a CA named `devices` for `dev.internal`, whose id is `ca_example`.
 
-1. Make a binding with only the names this batch of devices needs, a cap and an end:
+1. Make one code for each device, with only the names they need and an end:
 
    ```sh
-   roll secrets cas est add devices --name printers.dev.internal --max-uses 20 --days 30 --label floor-3
+   roll secrets cas est add devices --name printers.dev.internal --days 30 --label floor-3 \
+     --count 20 --out floor-3.csv
    ```
 
-   It prints the EST base, the username (`est_…`) and the password, once.
+   `floor-3.csv` is a new file only you can read, with one line per device:
+   `username,password,base`. The codes aren't shown again. For a single device, leave out `--count`
+   and `--out`: in a terminal it prints the EST base, the username (`est_…`) and the password, once.
+   roll prints codes only to a terminal; in a script, use `--out`.
 
-2. Give the device the base, the username and the password. Most devices take the base
+2. Give each device the base and its own username and password. Most devices take the base
    `https://roll.example.com/v1/secrets/est/ca_example`. A device that builds RFC 7030's path itself
    takes the host and the label `ca_example`, and works where rolld serves its host's root
    (`https://roll.example.com/.well-known/est/ca_example`).
@@ -616,9 +621,14 @@ its private key. The examples use a CA named `devices` for `dev.internal`, whose
    For devices that make a new key on every renewal, make the binding with `--allow-new-key`; the
    password is then the only proof that a renewal comes from the device.
 
-4. When the batch is enrolled, or a password leaks, revoke the binding:
-   `roll secrets cas est rm devices est_example`. Certificates it issued stay valid until they end;
-   revoke one with `roll secrets cas revoke devices SERIAL`.
+4. Delete `floor-3.csv` once the devices have enrolled. Keep the bindings: a spent code enrols
+   nothing more, but its device renews with it. If a password leaks, revoke its binding:
+   `roll secrets cas est rm devices est_example`. Its device can't renew after that; give it a new
+   code. Certificates the binding issued stay valid until they end; revoke one with
+   `roll secrets cas revoke devices SERIAL`.
+
+   A device that must enrol again and again with one password (a lab bench that wipes itself) takes
+   a binding made with `--uses N` or `--reusable`.
 
 The rules are in ["EST"](../secrets.md#est).
 
