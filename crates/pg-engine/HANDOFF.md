@@ -8325,6 +8325,13 @@ on a database that is not freshly compacted" has the seven states and what they 
   train's checked stage). The train's result names why a stage failed, keeps every pass's logs
   (`<run>/pass.<N>/`) and records each flake in `~/.cache/pg-engine-train/flakes.tsv`; three of
   one test hold the batch until someone looks (batch-train.sh's header).
+- **The reference image (since 2026-12-15, agent 360, B2's 3-SSI).** The reference containers run
+  `roll-pgref:18.6-vector0.8.7`: the pinned 18.6 image with pgvector v0.8.7 compiled in a build stage
+  and copied over, every package of the pinned image unchanged (`tools/refimage/Dockerfile` names the
+  18.6 digest and pgvector's tag and commit), so isolation specs over vector indexes have a reference.
+  `tools/ref-containers.sh` builds it when it's missing and makes again any container of its own from
+  another image; to rebuild it by hand: `docker build -t roll-pgref:18.6-vector0.8.7
+  crates/pg-engine/tools/refimage`. The pinned image itself is still used by anything that names it.
 - **Benchmark lanes: hold the lock for one pair, through `tools/lane.sh`.** `tools/lane.sh <a|b|c>
   <max-seconds> <command...>` takes `~/.cache/lane-<x>.lock` for that one command, prints who
   holds it and who waits, stops the command's process group when it outlives its limit, and
