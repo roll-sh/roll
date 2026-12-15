@@ -2521,6 +2521,15 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - A file's header in a diff (its name, counts and actions) sticks under the page's header while its
   lines scroll, as GitHub's does, on every diff: the file's box clips its corners with
   `overflow-clip`, not `hidden` (which made it a scroller the header stuck inside, so never).
+
+## A link to a line of a diff (#2805)
+
+- A line number in a diff is a link to its line (`#diff-<path>:R12`, `L` for the old side), and
+  shift-click makes a range (`:R12-R18`), as on GitHub: the address names it without moving the
+  page, and the rows stay highlighted. On a pull request's page the click also starts a comment, as
+  it did. A link followed opens its file (a folded or Viewed one too), draws the rows and puts them
+  in the middle of the screen; a line outside the diff opens at the file (`lib/diff-link.ts`).
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2546,8 +2555,7 @@ Ranked by what a person notices first. The top item is in progress.
    revisions compared); a timeline of pushes,
    reviews, labels, draft and queue events; an update/rebase from the page (the files both
    changed are said since #2797); auto-land when checks pass; a persistent file tree; huge files' "Load diff"; a pending review's drafts kept on a
-   new revision at stale lines; editing and deleting diff comments, reactions, mentions; links to
-   a line; Viewed marks across devices; file-level comments; reopening; the linked
+   new revision at stale lines; editing and deleting diff comments, reactions, mentions; Viewed marks across devices; file-level comments; reopening; the linked
    issue by number (the change has only its `wi_` id).
 4. **The twenty-seventh review's rest** (#2774-#2781): a submodule's link is GitHub's `/tree/<sha>`
    on every host (Bitbucket's and Gitea's differ); a blame range's `before` is withheld on a
