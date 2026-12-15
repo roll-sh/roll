@@ -81,7 +81,10 @@ export type RecordedEvent =
    * another host's origin and path, `i` what made it, `s` its status and `z` its transfer size where the browser said,
    * `p` its phases where it gave them (another host's without `Timing-Allow-Origin` has none). `sv` (on either): the
    * preview's other service it went to (a page on `web` calling `api`), its `u` or `path` that service's path. */
-  | { k: "res"; t: number; ms: number; u: string; sv?: string; i?: string; s?: number; z?: number; p?: RecordedPhases };
+  | { k: "res"; t: number; ms: number; u: string; sv?: string; i?: string; s?: number; z?: number; p?: RecordedPhases }
+  /** One of a flow's steps starting (`n`, 1 on, checkpoints counted), in a failed flow's run's recording: roll's word,
+   * `why` on the step it failed at. Nothing the player shows on the page: the timeline's. */
+  | { k: "step"; t: number; n: number; why?: string };
 
 /** A request's phases as the browser timed them, each `[from, ms]` after its start, in `PHASES`' order. */
 export type RecordedPhases = [number, number][];
@@ -107,7 +110,10 @@ export type TimelineEntry =
   /** `status` 0: the browser didn't say; `host`: another host's origin (null: the preview's own); `service`: the
    * preview's other service it went to (null: the page's own, or another host); `phases`: null where the browser gave
    * none; `method` empty where only the browser saw it (it doesn't say). */
-  | { kind: "request"; t: number; method: string; path: string; status: number; ms: number; host: string | null; service: string | null; phases: PhaseSpan[] | null; size: number | null };
+  | { kind: "request"; t: number; method: string; path: string; status: number; ms: number; host: string | null; service: string | null; phases: PhaseSpan[] | null; size: number | null }
+  /** A flow's step starting (`n`, 1 on, checkpoints counted), in a failed flow's run's recording:
+   * `why` on the step it failed at (roll's word). */
+  | { kind: "step"; t: number; n: number; why: string | null };
 
 /** The most lines a timeline shows, and the longest a line's words (roll keeps 20 errors, 50
  * console lines, 50 page changes, 200 requests of its own and 300 the browser timed, 200
@@ -134,11 +140,20 @@ export function timeline(recording: Recording, from = 0): TimelineEntry[] {
     if (e.k === "error" && typeof e.m === "string") out.push({ kind: "error", t: e.t, text: e.m.slice(0, LINE_MAX) });
     else if (e.k === "console" && typeof e.m === "string" && (e.l === "error" || e.l === "warn")) out.push({ kind: "console", t: e.t, level: e.l, text: e.m.slice(0, LINE_MAX) });
     else if (e.k === "nav" && typeof e.path === "string") out.push({ kind: "page", t: e.t, path: e.path.slice(0, LINE_MAX) });
+    else if (e.k === "step" && Number.isInteger(e.n) && e.n > 0) out.push({ kind: "step", t: e.t, n: e.n, why: typeof e.why === "string" && e.why ? e.why.slice(0, LINE_MAX) : null });
     else if (e.k === "req" && typeof e.path === "string" && Number.isFinite(e.status) && Number.isFinite(e.ms))
       out.push({ kind: "request", t: e.t, method: String(e.method ?? "").slice(0, 10), path: e.path.slice(0, LINE_MAX), status: e.status, ms: e.ms, host: null, service: serviceOf(e.sv), phases: phasesOf(e.p, e.ms), size: sizeOf(e.z) });
     if (out.length >= TIMELINE_MAX) break;
   }
   return out.sort((a, b) => a.t - b.t);
+}
+
+/** Where a failed flow's run stopped, on its recording's clock: the step that says why (its last
+ * step where none does); null in a recording with no steps (a session's or a note's). */
+export function failedStep(recording: Recording): { t: number; n: number } | null {
+  const steps = timeline(recording).filter((l): l is Extract<TimelineEntry, { kind: "step" }> => l.kind === "step");
+  const at = steps.find((s) => s.why) ?? steps.at(-1);
+  return at ? { t: at.t, n: at.n } : null;
 }
 
 /** A request's phases as a recording says them, kept inside its `ms`; null where it says none. */

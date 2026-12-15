@@ -141,6 +141,8 @@ pub const SCREENSHOT_IMAGE: &str = "mcr.microsoft.com/playwright:v1.64.1-noble";
 /// (`shot.js`, in `$ROLL_SHOT_JS`). A command of an operator's own only needs to write `$OUT`.
 pub const SCREENSHOT_COMMAND: &str = r#"CHROME="$(ls -d /ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell | head -1)" node -e "$ROLL_SHOT_JS""#;
 const SHOT_JS: &str = include_str!("shot.js");
+/// Session replay's recorder, which a Chromium flows' run puts into its pages (`$ROLL_RECORDER_JS`).
+const RECORDER_JS: &str = include_str!("recorder.js");
 /// A browser's container's memory (`shot_args`, the other browsers', the stories', `try`'s): what
 /// its running time costs, as a preview container's GiB-hours.
 pub const BROWSER_GIB: f64 = 1.0;
@@ -2878,7 +2880,7 @@ fn browser_story_shots(out: &str, ids: &[&String], browsers: &[&String]) -> Vec<
     shots
 }
 
-const SHOT_OUTPUT_MAX: usize = BODIES_LINE_MAX + (crate::flows::RUN_PAGES + 2) * SCREENSHOT_MAX * 4 / 3 + 2 * SHOT_REPORT_MAX + crate::flows::RUN_PAGES * PAGE_SAID_MAX + crate::store::CROPS_PER_RUN * crate::store::CROP_MAX * 4 / 3 + crate::coverage::LINE_MAX + (64 << 10);
+const SHOT_OUTPUT_MAX: usize = BODIES_LINE_MAX + (crate::flows::RUN_PAGES + 2) * SCREENSHOT_MAX * 4 / 3 + 2 * SHOT_REPORT_MAX + crate::flows::RUN_PAGES * PAGE_SAID_MAX + crate::store::CROPS_PER_RUN * crate::store::CROP_MAX * 4 / 3 + crate::coverage::LINE_MAX + crate::recording::FLOW_LINE_MAX + (64 << 10);
 /// What a run may say of one of its other pages (`pages.json`): its words (40,000 characters,
 /// escaped), its checks and its step, with room to spare.
 const PAGE_SAID_MAX: usize = 320 << 10;
@@ -3645,6 +3647,15 @@ impl Runtime {
         if opts.coverage && opts.pages_only && !flows.is_empty() {
             args.extend(["--env".into(), "COVERAGE=1".into()]);
         }
+        // Every Chromium flows' run records its pages, as a person's page is recorded (main's
+        // too, so both sides' pages run the same); only one that may keep them hands back its
+        // failed flows' recordings.
+        if opts.pages_only && !flows.is_empty() {
+            args.extend(["--env".into(), format!("ROLL_RECORDER_JS={RECORDER_JS}")]);
+            if opts.record {
+                args.extend(["--env".into(), "RECORD=1".into()]);
+            }
+        }
         let mut input = login_line(opts)?;
         input.extend_from_slice(AXE_JS.as_bytes());
         args.extend(["--env".into(), "LOGIN_FILE=/tmp/login.json".into()]);
@@ -3659,7 +3670,8 @@ impl Runtime {
                 "IFS= read -r L; printf '%s' \"$L\" > /tmp/login.json; L=; cat > /tmp/axe.js; {} >/dev/null 2>&1 && base64 -w0 /tmp/s.png && echo && (cat /tmp/s.png.json 2>/dev/null || true) && echo && (base64 -w0 /tmp/s.png.phone.png 2>/dev/null || true) \
                  && echo && (cat /tmp/s.png.pages.json 2>/dev/null || true) && for n in {}; do echo; base64 -w0 /tmp/s.png.$n.png 2>/dev/null || true; done \
                  && echo && (cat /tmp/s.png.crops.json 2>/dev/null || true) && for n in 0 1 2 3 4 5 6 7 8 9; do echo; base64 -w0 /tmp/s.png.crop.$n.png 2>/dev/null || true; done \
-                 && echo && (cat /tmp/s.png.bodies.json 2>/dev/null || true) && echo && (cat /tmp/s.png.coverage.json 2>/dev/null || true)",
+                 && echo && (cat /tmp/s.png.bodies.json 2>/dev/null || true) && echo && (cat /tmp/s.png.coverage.json 2>/dev/null || true) \
+                 && echo && (cat /tmp/s.png.recordings.json 2>/dev/null || true)",
                 self.cfg.screenshot_command,
                 (0..pages_budget(opts)).map(|n| n.to_string()).collect::<Vec<_>>().join(" ")
             ),
@@ -3748,6 +3760,8 @@ impl Runtime {
         let crop_lines: Vec<&str> = lines.by_ref().take(10).collect();
         let bodies = served_bodies(lines.next());
         let asked: Vec<&str> = crops.iter().filter_map(|c| c["note"].as_str()).collect();
+        let coverage = lines.next();
+        let recordings = if opts.record { lines.next().map(crate::recording::flow_takes).unwrap_or_default() } else { Vec::new() };
         let mut shot = crate::ports::Shot {
             png,
             speed: crate::PageSpeed::parse(speed),
@@ -3764,7 +3778,8 @@ impl Runtime {
             login: serde_json::from_str::<serde_json::Value>(speed).ok().and_then(|v| v["login"].as_str().map(|s| s.chars().take(200).collect())),
             skipped: crate::Skipped { pages: cut, ..Default::default() },
             container_ms,
-            coverage: if opts.coverage { lines.next().map(crate::coverage::from_browser).unwrap_or_default() } else { Vec::new() },
+            coverage: if opts.coverage { coverage.map(crate::coverage::from_browser).unwrap_or_default() } else { Vec::new() },
+            recordings,
         };
         // The other browsers', best effort: Chromium's screenshot stands.
         match more {
@@ -3964,7 +3979,7 @@ impl Runtime {
         let pages = page_shots(&pages, said, pngs.into_iter());
         let bodies = served_bodies(lines.next());
         tracing::info!(container = name, engine, pages = pages.len(), run_ms = started.elapsed().as_millis() as u64, "previews: a flows' run in another engine");
-        Ok(crate::ports::Shot { png: Vec::new(), speed: None, health: None, a11y: None, text: None, links: None, api: None, phone: None, pages, crops: Vec::new(), bodies, login: None, skipped: crate::Skipped { pages: cut, ..Default::default() }, coverage: Vec::new(), container_ms: started.elapsed().as_millis() as u64 })
+        Ok(crate::ports::Shot { png: Vec::new(), speed: None, health: None, a11y: None, text: None, links: None, api: None, phone: None, pages, crops: Vec::new(), bodies, login: None, skipped: crate::Skipped { pages: cut, ..Default::default() }, coverage: Vec::new(), recordings: Vec::new(), container_ms: started.elapsed().as_millis() as u64 })
     }
 
     /// The other browsers' image (`BROWSERS_IMAGE`), built once from the screenshot image; a failed

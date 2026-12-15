@@ -1,4 +1,4 @@
-import { Download, Upload } from "lucide-react";
+import { Download, Play, Upload } from "lucide-react";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { type CoverageOff, type EngineMissed, type FlowAssertion, type FlowEngine, type FlowStep, type PreviewFlow, type PreviewSettings, inEngine, MISSED_WHY, previewsApi } from "@/lib/previews-api";
 import { flowSignIn, flowSpec, specFileName } from "@/lib/flow-playwright";
@@ -126,6 +126,8 @@ export function shownFlows(flows: PreviewFlow[], find: string): PreviewFlow[] {
 /** "Import a Playwright test", loaded when it's opened: the change page shows this module's
  * `FlowResults`, and the importer is weight only the previews settings need. */
 const ImportFlow = lazy(() => import("./preview-flow-import").then((m) => ({ default: m.ImportFlow })));
+/** The player, with the run: loaded when a run is first watched. */
+const FlowReplay = lazy(() => import("./preview-replay").then((m) => ({ default: m.FlowReplay })));
 
 /** The project's sign-ins, as its settings answer them: what an exported flow signs in with first. */
 type SignIns = Pick<PreviewSettings["github"], "login" | "logins">;
@@ -134,6 +136,8 @@ export function Flows({ projectId, signIns = {} }: { projectId: string; signIns?
   const [flows, setFlows] = useState<PreviewFlow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
+  // The failed flow whose run is being watched.
+  const [watching, setWatching] = useState<string | null>(null);
   const [find, setFind] = useState("");
   const [importing, setImporting] = useState(false);
   useEffect(() => {
@@ -193,6 +197,17 @@ export function Flows({ projectId, signIns = {} }: { projectId: string; signIns?
                 <span className={`ml-auto text-[11px] ${f.last_run?.failed || f.last_run?.engines?.some((x) => x.failed) ? "text-danger" : "text-subtle"}`}>{lastRun(f)}</span>
               </button>
               {f.last_run?.failed && open !== f.id && <span className="mt-0.5 block break-words text-[11px] text-danger">{f.last_run.failed.why}</span>}
+              {f.last_run?.failed && f.last_run.recording && (
+                <button type="button" aria-expanded={watching === f.id} onClick={() => setWatching(watching === f.id ? null : f.id)} className={`${btn} mt-1 inline-flex items-center gap-1.5`}>
+                  <Play size={14} strokeWidth={1.5} aria-hidden />
+                  {watching === f.id ? "Close the run" : "Watch the run"}
+                </button>
+              )}
+              {watching === f.id && f.last_run?.recording && (
+                <Suspense fallback={<span className="mt-1 block text-[11px] text-subtle">Opening the player…</span>}>
+                  <FlowReplay projectId={projectId} flow={f.id} />
+                </Suspense>
+              )}
               {f.last_run?.engines
                 ?.filter((x) => x.failed)
                 .map((x) => (
