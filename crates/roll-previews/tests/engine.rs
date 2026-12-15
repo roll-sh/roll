@@ -137,14 +137,14 @@ async fn a_repo_without_a_preview_section_gets_one_suggested() {
     let mono = of("acme/mono");
     let toml = mono["toml"].as_str().unwrap_or_else(|| panic!("a suggestion for the monorepo: {mono}"));
     let parsed = code_preview::RollToml::parse(toml).unwrap();
-    let services: Vec<(Option<&str>, Option<&str>, Option<&str>, &str)> = parsed.services.iter().map(|s| (s.name.as_deref(), s.dir.as_deref(), s.build.as_deref(), s.run.as_str())).collect();
-    assert_eq!(services.len(), 2, "{toml}");
-    assert!(services.contains(&(Some("site"), Some("apps/site"), Some("npm install && npm run build"), "npm run start")), "{toml}");
-    assert!(services.contains(&(Some("server"), Some("apps/server"), Some("npm install"), "node server.js")), "{toml}");
+    assert_eq!(parsed.services.len(), 2, "{toml}");
+    let service = |name: &str| parsed.services.iter().find(|s| s.name.as_deref() == Some(name)).unwrap_or_else(|| panic!("a {name} service: {toml}"));
+    let (site, server) = (service("site"), service("server"));
+    assert_eq!((site.dir.as_deref(), site.build.as_deref(), site.run.as_str()), (Some("apps/site"), Some("npm install && npm run build"), "npm run start"), "{toml}");
+    assert_eq!((server.dir.as_deref(), server.build.as_deref(), server.run.as_str()), (Some("apps/server"), Some("npm install"), "node server.js"), "{toml}");
     // What a push rebuilds, read as a preview reads each service's `watch` (relative to its `dir`).
     let rebuilds = |name: &str, path: &str| {
-        let spec = parsed.services.iter().find(|s| s.name.as_deref() == Some(name)).unwrap();
-        let watch = roll_previews::code::service_of("acme/mono", spec).watch;
+        let watch = roll_previews::code::service_of("acme/mono", service(name)).watch;
         let patterns: Vec<_> = watch.iter().map(|w| code_control::review::pattern::Pattern::new(w).unwrap()).collect();
         code_control::review::pattern::any_match(&patterns, path)
     };
