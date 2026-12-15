@@ -2027,7 +2027,8 @@ Where the build differs from this design, both here and in `http-api.md`:
   again on the org's key, or a question's or blocked bot's words as the session's next turn, asked
   by whoever answered); a stop or a closed session withdraws its open ones. `needs_input` opens a
   `question` for whoever asked (else the session's starter). `{owner}` in the answer's path is the
-  bot's owner or the session repo's. Answers in words have `answer.option: null`. A report
+  bot's owner or the session repo's. A provider can confirm typed words that match a choice
+  with its option id. The chat shows the choice's label in that case. A report
   question's `answer.turn` identifies the turn that carries it. In a chat, recording the answer,
   queuing the person's message and waking the bot share one transaction, even without a repo.
   The new turn gets the original question as bounded context unless the person started fresh.

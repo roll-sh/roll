@@ -1037,6 +1037,12 @@ async fn answering_a_chat_question_continues_the_conversation() {
         let path = format!("/v1/code/agents/acme/bots/requests/{}/answer", request["id"].as_str().unwrap());
         let answer = json!({ "text": "Offline search for docs" });
         assert_eq!(w.as_person("bo", "POST", &path, Some(answer.clone())).await.0, StatusCode::NOT_FOUND);
+        // A reply starts work with the same rights as a chat message. Losing access before
+        // answering must leave the question open, even when there is no repo to check.
+        w.reach.by_user.lock().unwrap().remove("usr_ana");
+        assert_eq!(w.as_person("ana", "POST", &path, Some(answer.clone())).await.0, StatusCode::NOT_FOUND);
+        w.set("ana", RepoPermission::Write);
+        assert_eq!(w.needs_you(1).await[0]["request"]["id"], request["id"]);
         let (s, r) = w.as_person("ana", "POST", &path, Some(answer.clone())).await;
         assert_eq!((s, r["state"].as_str()), (StatusCode::OK, Some("answered")), "{r}");
         assert_eq!(w.as_person("ana", "POST", &path, Some(answer)).await.0, StatusCode::CONFLICT);
@@ -1121,7 +1127,9 @@ async fn a_chat_streams_the_next_question_while_the_bot_still_waits() {
     assert_eq!(resp.status(), StatusCode::OK);
     let mut stream = resp.into_body().into_data_stream();
     stream.next().await.unwrap().unwrap();
-    send(&home.out, &home.seq, vec![question("req_second", "Who is it for?")]);
+    let mut second = question("req_second", "Who is it for?");
+    second["body"]["questions"].as_array_mut().unwrap().push(json!({ "id": "where", "header": "Scope", "question": "Where?", "options": [] }));
+    send(&home.out, &home.seq, vec![second.clone()]);
     tokio::time::timeout(PATIENCE, async {
         while let Some(data) = stream.next().await {
             let data = data.unwrap();
@@ -1133,10 +1141,20 @@ async fn a_chat_streams_the_next_question_while_the_bot_still_waits() {
     })
     .await
     .expect("the next question never reached the chat");
-    let (_, v) = w.as_person("ana", "GET", "/v1/code/agents/acme/bots/rev/chat", None).await;
+    // One typed reply answers every part. The provider echoes it under each id. If that
+    // confirmation arrives first, the transcript should still have exactly the words sent.
+    let words = "Writers, in the docs";
+    second["status"] = json!("resolved");
+    second["resolved_by"] = json!("ana");
+    second["response"] = json!({ "type": "answers", "answers": { "q": words, "where": words } });
+    send(&home.out, &home.seq, vec![second, kept_private(thread_json(thread, "running", Some(run), 1), &home.private)]);
+    let v = w.chat_until("ana", "both questions answered", |v| v["requests"].as_array().is_some_and(|rs| rs.len() == 2 && rs.iter().all(|r| r["state"] == "answered"))).await;
     assert_eq!(v["turns"].as_array().unwrap().len(), 1);
     assert_eq!(v["turns"][0]["steers"], json!([]));
-    assert!(v["requests"].as_array().unwrap().iter().any(|r| r["thread_request"] == "req_first" && r["answer"]["text"] == "Offline search"));
+    let requests = v["requests"].as_array().unwrap();
+    assert!(requests.iter().any(|r| r["thread_request"] == "req_first" && r["answer"]["text"] == "Offline search"));
+    let second = requests.iter().find(|r| r["thread_request"] == "req_second").unwrap();
+    assert_eq!(second["answer"]["text"], words);
 }
 
 // ── slice 5: delegating, reviews, checks ──

@@ -1594,7 +1594,9 @@ POST /v1/code/agents/{owner}/bots/estop {on} → OwnerBotSettings
 A report with `needs_input` opens a `question` for whoever asked (else the session's starter).
 The answer and its follow-up turn are saved together, even in a chat without a repo.
 `answer.turn` is the follow-up's id, or null for a past answer saved without a follow-up.
-A provider question resumes the same run and omits this field.
+A provider question resumes the same run and omits this field. If the typed answer matches
+a choice, the provider can confirm it as `answer.option` with that choice's id. A single
+reply to several questions appears once in `answer.text`.
 
 A teammate's ask of a member's own bot opens a `credential` request for the member with a 4-hour
 deadline; past it the turn is refused as declined.

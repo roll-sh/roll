@@ -240,7 +240,17 @@ fn thread_answer(r: &agent_proto::Request) -> Value {
                 [q] => answers.get(&q.id).and_then(|a| q.options.iter().position(|o| &o.label == a)).map(|i| format!("o{i}")),
                 _ => None,
             };
-            let text = option.is_none().then(|| answers.values().cloned().collect::<Vec<_>>().join("; "));
+            let text = option.is_none().then(|| {
+                // One reply in the chat answers every part of a grouped question. The mirror
+                // confirms it once per id. Keep the person's words once, just as the POST does.
+                let mut words = answers.values();
+                if let Some(first) = words.next()
+                    && words.all(|v| v == first)
+                {
+                    return first.clone();
+                }
+                answers.values().cloned().collect::<Vec<_>>().join("; ")
+            });
             json!({ "option": option, "text": text })
         }
         _ => json!({ "option": null, "text": null }),
@@ -637,7 +647,7 @@ async fn answer(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path((o
                 if kind == "chat" {
                     // This is the person's own message, even if a routine or a teammate prompted
                     // the question. Use the same identity and queue as a message from their chat.
-                    if author != subject {
+                    if author != subject || !Code::bot_member(&caller, &bot.owner_id) {
                         return Err(not_found());
                     }
                     let ask =
