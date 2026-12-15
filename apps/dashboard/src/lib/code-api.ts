@@ -564,6 +564,12 @@ export interface Page<T> {
   cursor: string | null;
 }
 
+/** A page of history. Following a file's renames (`follow`): `path` on an item it had another name
+ *  in, and `cursor_path`, the name the next page goes on with (sent as `path` with the cursor). */
+export interface HistoryPage extends Page<ChangesetSummary & { path?: string }> {
+  cursor_path?: string;
+}
+
 /** A file to write: content as text, as base64, or a delete. */
 export type FileWrite = { content: string; mode?: string } | { content_b64: string; mode?: string } | { delete: true };
 
@@ -2200,8 +2206,10 @@ export function createCodeApi(
     readme: (repo: string, rev: string, path?: string) =>
       call<Readme>("GET", `${rp(repo)}/readme/${enc(rev)}${qs({ path })}`),
     paths: (repo: string, rev: string) => call<Paths>("GET", `${rp(repo)}/paths/${enc(rev)}`),
-    log: (repo: string, q: { rev?: string; path?: string; limit?: number; cursor?: string | null } = {}) =>
-      call<Page<ChangesetSummary>>("GET", `${rp(repo)}/log${qs(q)}`),
+    /** `author`: the author's name or email holds it; `q`: the message holds it; `since`/`until`: unix
+     *  seconds. A page short of `limit` with a cursor stopped at the API's read cap (20,000). */
+    log: (repo: string, q: { rev?: string; path?: string; limit?: number; cursor?: string | null; author?: string; q?: string; since?: number; until?: number; follow?: 1 } = {}) =>
+      call<HistoryPage>("GET", `${rp(repo)}/log${qs(q)}`),
     changeset: (repo: string, id: string) => call<Changeset>("GET", `${rp(repo)}/changesets/${enc(id)}`),
     blame: (repo: string, rev: string, path: string) => call<Blame>("GET", `${rp(repo)}/blame/${enc(rev)}/${filePath(path)}`),
     compare: (repo: string, base: string, head: string) =>

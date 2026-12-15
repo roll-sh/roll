@@ -2269,10 +2269,25 @@ pub enum EstCmd {
         max_uses: Option<u32>,
         #[arg(long)]
         label: Option<String>,
+        /// Let a reenroll move a device onto a new key, with the binding's password as the only
+        /// proof. By default a reenroll keeps the certificate's key, which its CSR proves.
+        #[arg(long)]
+        allow_new_key: bool,
     },
     /// The CA's EST base URLs and bindings.
     #[command(alias = "list")]
     Ls { ca: String },
+    /// Change a binding: whether a reenroll may move a device onto a new key.
+    Set {
+        ca: String,
+        id: String,
+        /// A reenroll keeps the certificate's key (its CSR's signature proves the device holds it).
+        #[arg(long, conflicts_with = "allow_new_key", required_unless_present = "allow_new_key")]
+        same_key: bool,
+        /// A reenroll may move onto a new key, with the binding's password as the only proof.
+        #[arg(long)]
+        allow_new_key: bool,
+    },
     /// Revoke a binding: its next request is refused.
     Rm { ca: String, id: String },
 }
@@ -9419,9 +9434,9 @@ async fn acme(c: &Client<'_>, cmd: AcmeCmd, json_out: bool) -> anyhow::Result<()
 async fn est(c: &Client<'_>, cmd: EstCmd, json_out: bool) -> anyhow::Result<()> {
     let at = |ca: &str| format!("{}/cas/{}/est", c.base(), enc(ca));
     match cmd {
-        EstCmd::Add { ca, names, days, max_uses, label } => {
+        EstCmd::Add { ca, names, days, max_uses, label, allow_new_key } => {
             let id = ca_id(c, &ca).await?;
-            let body = json!({ "names": (!names.is_empty()).then_some(names), "days": days, "max_uses": max_uses, "label": label });
+            let body = json!({ "names": (!names.is_empty()).then_some(names), "days": days, "max_uses": max_uses, "label": label, "renew_same_key": !allow_new_key });
             let v = c.call(Method::POST, &format!("{}/bindings", at(&id)), Some(body)).await?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&v)?);
@@ -9454,7 +9469,21 @@ async fn est(c: &Client<'_>, cmd: EstCmd, json_out: bool) -> anyhow::Result<()> 
                     Some(m) => format!("{}/{m} enrolments", b["uses"]),
                     None => format!("{} enrolment(s)", b["uses"]),
                 };
-                println!("{}  {:<16} {}  {uses}  {state}", s(&b["id"]), s(&b["label"]), scope);
+                let rekey = if b["renew_same_key"] == true { "same key" } else { "new key allowed" };
+                println!("{}  {:<16} {}  {uses}  {rekey}  {state}", s(&b["id"]), s(&b["label"]), scope);
+            }
+        }
+        EstCmd::Set { ca, id, same_key, allow_new_key: _ } => {
+            let ca_id = ca_id(c, &ca).await?;
+            let v = c.call(Method::PATCH, &format!("{}/bindings/{}", at(&ca_id), enc(&id)), Some(json!({ "renew_same_key": same_key }))).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            if same_key {
+                println!("{id} renews onto the same key only: a reenroll's CSR carries the key of the certificate it renews");
+            } else {
+                println!("{id} renews onto a new key too: its password is the only proof a reenroll comes from the device");
             }
         }
         EstCmd::Rm { ca, id } => {

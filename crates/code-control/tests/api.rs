@@ -205,6 +205,15 @@ async fn land_merge_and_conflict() {
     assert_eq!(more["cursor"], serde_json::Value::Null);
     let hist = a.ok("GET", &format!("{p}/log?path=notes.txt"), None).await;
     assert_eq!(hist["items"].as_array().unwrap().len(), 3);
+    // Filtered by the message (any case), the author's name, a time; history read to its end: no cursor.
+    let messages = |v: &serde_json::Value| v["items"].as_array().unwrap().iter().map(|i| i["message"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(messages(&a.ok("GET", &format!("{p}/log?q=IN"), None).await), ["init"]);
+    let name = log["items"][0]["author"]["name"].as_str().unwrap().to_uppercase();
+    assert_eq!(messages(&a.ok("GET", &format!("{p}/log?author={}", &name[..2.min(name.len())]), None).await), ["c", "b", "a", "init"]);
+    let after = log["items"][0]["author"]["time"].as_i64().unwrap() + 1;
+    let none = a.ok("GET", &format!("{p}/log?since={after}&author=x"), None).await;
+    assert_eq!((none["items"].as_array().unwrap().len(), &none["cursor"]), (0, &serde_json::Value::Null));
+    assert_eq!(messages(&a.ok("GET", &format!("{p}/log?until={after}&q=b"), None).await), ["b"]);
 
     let head = a.ok("GET", p, None).await;
     let head_id = head["head"].as_str().unwrap().to_string();
@@ -449,6 +458,34 @@ async fn changes_and_work() {
 }
 
 #[tokio::test]
+async fn history_follows_a_renamed_file() {
+    let a = app(None);
+    a.repo("acme", "moves").await;
+    let p = "/v1/code/repos/acme/moves";
+    let land = format!("{p}/land");
+    for (message, files) in [
+        ("start", json!({ "old/name.rs": { "content": "fn a() {}\n" } })),
+        ("edit", json!({ "old/name.rs": { "content": "fn a() { 1 }\n" } })),
+        ("move", json!({ "old/name.rs": { "delete": true }, "new/name.rs": { "content": "fn a() { 1 }\n" } })),
+        ("after", json!({ "new/name.rs": { "content": "fn a() { 2 }\n" } })),
+    ] {
+        a.ok("POST", &land, Some(json!({ "message": message, "files": files }))).await;
+    }
+    let messages = |v: &serde_json::Value| v["items"].as_array().unwrap().iter().map(|i| (i["message"].as_str().unwrap().to_string(), i["path"].as_str().map(str::to_string))).collect::<Vec<_>>();
+    // Without follow, the history starts at the move; with it, it goes on under the old name.
+    let plain = a.ok("GET", &format!("{p}/log?path=new/name.rs"), None).await;
+    assert_eq!(messages(&plain), [("after".to_string(), None), ("move".to_string(), None)]);
+    let followed = a.ok("GET", &format!("{p}/log?path=new/name.rs&follow=1"), None).await;
+    let old = Some("old/name.rs".to_string());
+    assert_eq!(messages(&followed), [("after".into(), None), ("move".into(), None), ("edit".into(), old.clone()), ("start".into(), old)]);
+    // Paged, the cursor says which name the next page goes on with.
+    let first = a.ok("GET", &format!("{p}/log?path=new/name.rs&follow=1&limit=2"), None).await;
+    assert_eq!(first["cursor_path"], "old/name.rs");
+    let next = a.ok("GET", &format!("{p}/log?path=old/name.rs&follow=1&cursor={}", first["cursor"].as_str().unwrap()), None).await;
+    assert_eq!(messages(&next).iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["edit", "start"]);
+}
+
+#[tokio::test]
 async fn readme_is_rendered_and_sanitized() {
     let a = app(None);
     a.repo("acme", "docs").await;
@@ -465,6 +502,17 @@ async fn readme_is_rendered_and_sanitized() {
     assert!(html.contains("src=\"https://api.roll.sh/v1/code/repos/acme/docs/blob/main/img/s.png\""), "{html}");
     let (s, _) = a.req("GET", &format!("{p}/readme/main?path=lib.ts"), None, None).await;
     assert_eq!(s, StatusCode::OK);
+    // None at the root: `.github/`'s, else `docs/`'s, its links from its own folder.
+    a.repo("acme", "tucked").await;
+    let t = "/v1/code/repos/acme/tucked";
+    a.ok("POST", &format!("{t}/land"), Some(json!({ "message": "m", "files": { "docs/README.md": { "content": "[setup](setup.md)\n" }, "src/a.rs": { "content": "\n" } } }))).await;
+    let v = a.ok("GET", &format!("{t}/readme/main"), None).await;
+    assert_eq!(v["path"], "docs/README.md");
+    assert!(v["html"].as_str().unwrap().contains("/blob/main/docs/setup.md\""), "{v}");
+    assert_eq!(a.ok("GET", t, None).await["readme"], "docs/README.md");
+    // `.github/`'s comes before the root's, as on GitHub.
+    a.ok("POST", &format!("{t}/land"), Some(json!({ "message": "m", "files": { "README.md": { "content": "root\n" }, ".github/README.md": { "content": "github\n" } } }))).await;
+    assert_eq!(a.ok("GET", &format!("{t}/readme/main"), None).await["path"], ".github/README.md");
 
     // Raw files are never served as HTML.
     a.ok("POST", &format!("{p}/land"), Some(json!({ "message": "page", "files": { "x.html": { "content": "<script>1</script>" } } }))).await;

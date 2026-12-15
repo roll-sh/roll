@@ -2957,6 +2957,127 @@ async fn a_persons_own_mail_setting_and_one_click_unsubscribe() {
     assert_eq!(call("POST", fresh.strip_prefix("https://roll.example").unwrap(), "List-Unsubscribe=One-Click", None).await.unwrap().status(), 200);
 }
 
+/// The mailbox of the failed-preview mail's tests: a pull request's author `carol-gh` on GitHub
+/// is roll's `usr_carol`; every roll handle names an account too (`usr_<handle>`).
+#[derive(Default)]
+struct FailedMailbox(parking_lot::Mutex<Vec<Sent>>);
+
+/// A mail [`FailedMailbox`] took: to, subject, text and its one-click link.
+type Sent = (String, String, String, Option<String>);
+
+impl roll_previews::ports::Visitors for FailedMailbox {
+    fn may_open(&self, _: &str, _: &str, _: &str) -> bool {
+        false
+    }
+    fn account(&self, handle: &str) -> anyhow::Result<Option<String>> {
+        Ok(Some(format!("usr_{handle}")))
+    }
+    fn account_of_github(&self, login: &str) -> anyhow::Result<Option<String>> {
+        Ok((login == "carol-gh").then(|| "usr_carol".into()))
+    }
+    fn project_name(&self, _: &str) -> Option<String> {
+        Some("Shop".into())
+    }
+    fn mail(&self, user: &str, _project: &str, subject: &str, text: &str, unsubscribe: Option<&str>) -> anyhow::Result<bool> {
+        self.0.lock().push((user.into(), subject.into(), text.into(), unsubscribe.map(str::to_string)));
+        Ok(true)
+    }
+}
+
+/// A preview whose seed fails, its change by `carol-gh` (GitHub's word) though it calls itself
+/// `mallory`'s, with a secret its seed prints, and mail through [`FailedMailbox`].
+fn failing_preview() -> (Env, Arc<FailedMailbox>) {
+    let e = env_with_config(json!({ "enabled": true, "seed": { "image": "node:22", "run": "node seed.js" } }), |c| {
+        c.api_url = Some("https://roll.example".into());
+        c.web_url = Some("https://roll.example".into());
+    });
+    e.secrets.values.lock().push(("STRIPE_KEY".into(), "sk_test_51Hx9".into()));
+    let mailbox = Arc::new(FailedMailbox::default());
+    let _ = e.engine.visitors.set(mailbox.clone());
+    e.apps.seed_exit.store(3, Ordering::SeqCst);
+    e.code.open(ChangeInfo { author: "mallory".into(), verified_author: Some("carol-gh".into()), ..change("chg_f", 4) });
+    (e, mailbox)
+}
+
+/// A failed preview mails its change's author (Vercel's failed-deployment mail): the account the
+/// pull request's author as GitHub checked it linked, never a name the change gives itself, and
+/// nobody else; once a head (a retry that fails again, or a second node that saw the same
+/// failure, sends nothing; the next push's failure does), with the error masked, the preview's
+/// project, a link to its sheet and its own one-click unsubscribe link.
+#[tokio::test]
+async fn a_failed_preview_mails_its_changes_author_once_a_head() {
+    let (e, mailbox) = failing_preview();
+    let sent = || async {
+        e.engine.tend_tells().await;
+        std::mem::take(&mut *mailbox.0.lock())
+    };
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_f").unwrap().unwrap();
+    assert_eq!(p.state, State::Failed);
+    let mail = sent().await;
+    assert_eq!(mail.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["usr_carol"], "{mail:?}");
+    let (_, subject, text, link) = &mail[0];
+    assert!(subject.contains("acme/web #4") && subject.contains("failed"), "{subject}");
+    assert!(text.contains("in project Shop") && text.contains("seed output, STRIPE_KEY=***") && !text.contains("sk_test_51Hx9"), "{text}");
+    assert!(text.contains(&format!("https://roll.example/dashboard/projects/{}/previews?preview={}", e.project, p.id)), "{text}");
+    assert!(link.as_deref().is_some_and(|l| l.starts_with("https://roll.example/v1/previews/unsubscribe?t=") && text.contains(l)), "{link:?}");
+
+    // Tried again at the same head, failing again: nobody is told again.
+    e.engine.store.update(&p.id, |r| r.next_at = 1).unwrap();
+    e.engine.pass().await.unwrap();
+    assert_eq!(e.engine.store.row(&p.id).unwrap().attempts, 2);
+    assert!(!e.engine.store.add_failed_tell(&p.id, &p.head, "usr_carol", "s", "t").unwrap(), "another node's queueing of the same head");
+    assert!(sent().await.is_empty());
+
+    // The next push fails too: told of that one, once.
+    e.code.edit("chg_f", |c| c.head = "cs_4b".into());
+    e.engine.pass().await.unwrap();
+    assert_eq!(e.engine.store.row(&p.id).unwrap().head, "cs_4b");
+    let mail = sent().await;
+    assert_eq!(mail.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["usr_carol"], "{mail:?}");
+    assert!(mail[0].2.contains("failed at cs_4b"), "{}", mail[0].2);
+}
+
+/// A person's own `preview_mail` (on unless they turn it off, `PUT /v1/previews/mail/me`): off,
+/// a failed preview's mail doesn't go and isn't kept; back on, the next push's does, and its
+/// one-click link turns that mail off and nothing else.
+#[tokio::test]
+async fn preview_mail_off_sends_nothing() {
+    use tower::ServiceExt;
+    let (e, mailbox) = failing_preview();
+    let call = |method: &str, uri: &str, body: &str, who: bool| {
+        let mut req = axum::http::Request::builder().method(method).uri(uri).header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap();
+        if who {
+            req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_carol".into(), handle: "carol".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() });
+        }
+        roll_previews::api::router(e.engine.clone()).oneshot(req)
+    };
+    let mine = || async {
+        let resp = call("GET", "/v1/previews/mail/me", "", true).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let v: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        (v["note_mail"].as_str().unwrap().to_string(), v["preview_mail"].as_bool().unwrap())
+    };
+    assert_eq!(mine().await, ("all".to_string(), true), "on until they say otherwise");
+    assert_eq!(call("PUT", "/v1/previews/mail/me", r#"{"preview_mail":false}"#, true).await.unwrap().status(), 200);
+    // The pass fails the preview and sends what's due.
+    e.engine.pass().await.unwrap();
+    let p = e.engine.store.row_by_change("chg_f").unwrap().unwrap();
+    assert_eq!(p.state, State::Failed);
+    e.engine.tend_tells().await;
+    assert!(mailbox.0.lock().is_empty(), "off when it went");
+    assert!(e.engine.store.pending_tells(&p.id).unwrap().is_empty(), "and not kept for later");
+
+    assert_eq!(call("PUT", "/v1/previews/mail/me", r#"{"preview_mail":true}"#, true).await.unwrap().status(), 200);
+    e.code.edit("chg_f", |c| c.head = "cs_4b".into());
+    e.engine.pass().await.unwrap();
+    e.engine.tend_tells().await;
+    let link = mailbox.0.lock().pop().and_then(|m| m.3).expect("the next push's mail, with its link");
+    let path = link.strip_prefix("https://roll.example").unwrap();
+    assert_eq!(call("POST", path, "List-Unsubscribe=One-Click", false).await.unwrap().status(), 200);
+    assert_eq!(mine().await, ("all".to_string(), false), "the link turned this mail off, not the mail about notes");
+}
+
 /// A guest's note through a share link that takes notes: on the change as `guest:<name>`, its
 /// words inert for a pull request, the link's label said; a link that takes none refuses; ten an
 /// hour per link; a guest sees only their link's notes.

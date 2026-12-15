@@ -1816,7 +1816,19 @@ Checked against Elasticsearch 9.5.5 (captures in
   index), then its source searched as the caller (wildcards narrowed to what it may read, its
   document and field level security applied, so only what it sees is copied) and each write
   authorized as a bulk item at the index it goes to (a script's `_index` and `ctx.op = 'delete'`
-  too); a remote source is read with its own credentials. An update reads the whole document
+  too); a remote source is read with its own credentials. A `_delete_by_query` and an
+  `_update_by_query` need their own action on the indices they name and, because their scan is
+  a search made as the caller, `indices:data/read/search` on each of them too: 403 naming the
+  search otherwise, as on Elasticsearch 9.5.5 and OpenSearch 3.9. So `index`, `delete` or `write`
+  without `read` runs neither (a caller who may write and not read would learn what an index
+  holds from `total`), and an API key needs the search on its own descriptors as well as its
+  owner's. A wildcard is resolved for the request's own action and then searched as named: one
+  index the caller writes and may not search refuses the request, unless `ignore_unavailable`
+  drops it. The scan applies the caller's document and field level security. Once it finds
+  something to write, the run also needs `indices:data/write/bulk`, as the `_bulk` its writes
+  are does (by name on Elasticsearch, a cluster permission on OpenSearch): `index`, `delete`,
+  `write` and `all` hold it, and a raw `indices:data/write/update` or `…/delete` with `read` is
+  403 naming the bulk, as on both. An update reads the whole document
   and writes it back, so where the caller's document or field level security restricts the
   index, `_update` (an upsert too) answers 400 `security_exception` "Can't execute an update
   request if field or document level security is enabled" and a bulk update item fails the
@@ -1840,9 +1852,9 @@ Checked against Elasticsearch 9.5.5 (captures in
   | The caller's roles | `_async_search/status` | `_sql/async/status`, `_eql/search/status` |
   |---|---|---|
   | cluster `monitor`, `manage` or `all` (no other built-in cluster privilege), or the superuser | anyone's: 200 | anyone's: 200 |
-  | the API's own action and `cluster:monitor/async_search/status`, both by name | anyone's: 200 | anyone's: 200 |
+  | the API's own action and `cluster:monitor/async_search/status`, both by name (or by a prefix: below) | anyone's: 200 | anyone's: 200 |
   | the API's own action alone (`cluster:monitor/xpack/sql/async/status`, `cluster:monitor/eql/async/status`) | | its own: 200; anyone else's: 404 |
-  | index `read` or `all` on any name, or `indices:data/read/async_search/submit` there | its own: 200; anyone else's: 404 | 403 |
+  | index `read` or `all` on any name, or `indices:data/read/async_search/submit` (or a prefix of it) there | its own: 200; anyone else's: 404 | 403 |
   | anything else (`cancel_task`, index `write`, `indices:data/read/search` alone, no role) | 403 | 403 |
 
   So an owner with only an index's `read` reads its async search's status and gets 403 for its
@@ -1855,22 +1867,64 @@ Checked against Elasticsearch 9.5.5 (captures in
   `_query/async/{id}` and for their deletes, as on Elasticsearch (`manage` deletes through its
   `cancel_task`).
 
+  A raw action name in a role, or in an API key's role descriptors, is a prefix, as on
+  Elasticsearch 9.5.5 (which resolves one to the pattern `<name>*`), for cluster and index
+  actions alike: `cluster:monitor/async_search/stat` grants `…/status`, `cluster:monitor/heal`
+  grants `_cluster/health` and not `_cluster/stats`, `indices:data/read/search` grants
+  `indices:data/read/search/template` too, and `indices:data/read/ge` a get and not an `_mget`.
+  A named privilege is its own patterns and no more. A cluster privilege's raw name is
+  `cluster:…`, `indices:admin/template/…` or `indices:admin/index_template/…`, as on
+  Elasticsearch: a template family's name without its slash (`indices:admin/template`,
+  `indices:admin/template*`) is refused as an unknown privilege, and a role stored with one
+  before that grants nothing by it. `_has_privileges` asked about a raw name
+  answers the same way: the name stands for that prefix and is held when all of it is, so a
+  holder of `…/async_search/stat` has `…/status` and `…/statusx` and not `…/sta`, `monitor`
+  has `cluster:monitor/health` and not `indices:admin/template/get` (which it grants as that one
+  action), and `manage`, which leaves out the security actions, has `cluster:monitor/` and
+  `cluster:admin/xpack/securitx` and not `cluster:`, `cluster:a` or
+  `cluster:admin/xpack/securit` (`manage_security` and `manage_connector` likewise around what
+  they exclude). An OpenSearch-flavor role's action patterns match whole names, as OpenSearch
+  Security's do. Differences left: Elasticsearch lowercases a privilege name before it resolves
+  it (`CLUSTER:MONITOR/HEAL`, `MONITOR`), which roll refuses as unknown, and reads `?` (one
+  character) and `\` (an escape) in a raw name, which roll matches as written.
+
   A status holds Elasticsearch's fields and no more, since `monitor` reads anyone's: `id`,
   `is_running`, `is_partial`, the times, `completion_status` and, for an async search, `_shards`
   as its four counts (`total`, `successful`, `skipped`, `failed`). Never the search's `error` or
   its shards' `failures` (they quote the query, a script's source, index names and uuids), for
   the opener either: those are in the result, which is the opener's. An API key reads what its
   own descriptors and its owner's roles both allow (`monitor` on one side alone is 403), and a
-  request run as another user (`es-security-runas-user`) what that user may. Differences left:
-  a failed async search's status has no `_shards` or `completion_time_in_millis` (Elasticsearch
-  has both), and SQL's has a `start_time_in_millis` Elasticsearch's hasn't.
+  request run as another user (`es-security-runas-user`) what that user may. SQL's and EQL's
+  status of a finished query has `id`, `is_running`, `is_partial`, `expiration_time_in_millis`
+  and `completion_status` (no start time, which is a running query's). An async search's always
+  has `_shards`. One that failed once its shards were known has the shards it had (`total`,
+  `skipped`, every `failed` one counted, `successful` 0, as Elasticsearch keeps them) and
+  `completion_time_in_millis`: all its shards failing, a failure with partial results not
+  allowed, a failed reduce (`failed` 0). One that failed before that (a missing index: 404) has
+  zeros and no completion time. The opener's `GET _async_search/{id}` of a failed search holds,
+  beside `error`, the `response` Elasticsearch has by then (no hits, `_shards` with the grouped
+  `failures`), and `completion_time_in_millis`, in the same cases. Differences left: a search
+  whose body doesn't parse is Elasticsearch's plain 400 with nothing stored, and on roll a stored
+  failure (an id, zeros in its status); a cross-cluster search that fails on a linked cluster
+  reports zeros and no completion time (not checked against Elasticsearch).
 
-  A difference that's stricter, and safe: Elasticsearch applies `keep_alive` of
-  `GET _async_search/status/{id}` and `GET _async_search/{id}` before it checks who asks, so
-  there any caller let in (index `read` somewhere is enough) moves the expiry of somebody
-  else's async search, to a millisecond from now too, while it's answered 404. roll applies a
-  `keep_alive` only on the opener's `GET _async_search/{id}`, and only to extend; on the status
-  call it is checked (400 for a bad one) and changes nothing, for the opener too.
+  `keep_alive` on `GET _async_search/status/{id}` and `GET _async_search/{id}` moves the
+  opener's result to end that long from now, sooner as well as later, as on Elasticsearch: any
+  time over 0 ms (a second at least is the submit's rule; `0`, `-1` and a time under a
+  millisecond leave it), 400 for one that doesn't parse, and the answer shows the new expiry. A
+  result past its expiry is gone (404). A `keep_alive` past the clock's range (`106751991167d`)
+  keeps the result until it's deleted, on a submit too (SQL's, EQL's and ES|QL's as well);
+  Elasticsearch's sum wraps, so there the result is gone at once and a submit answers a negative
+  expiry. A difference that's stricter, and safe: Elasticsearch
+  applies it before it checks who asks, so there any caller let in (index `read` somewhere is
+  enough, and `monitor`) moves the expiry of somebody else's async search, to a millisecond
+  from now too, while a reader is answered 404. On roll nobody's `keep_alive` but the opener's
+  changes anything: `monitor` reads the status it asked for with the expiry as it was.
+
+  A durable result a wake found no room for (roll's own state: it stays stored until its opener
+  asks) answers its opener the breaker's 429 while there is still no room, and `monitor` for its
+  status too; anyone who may not have it gets the 404 any other id answers, without it being
+  read back or charged, and `cancel_task` deletes it as it is.
 - Slow logs: `index.search.slowlog.threshold.{query,fetch}.*` and
   `index.indexing.slowlog.threshold.index.*` log a shard's query or fetch phase, or an index
   operation on the primary, that took longer than a threshold (`took > threshold`, the highest
@@ -2038,7 +2092,7 @@ Checked against Elasticsearch 9.5.5 (captures in
     `_terms_enum` answers no terms;
   - a change to the index's mapping or settings through the alias is refused (403).
 - Document level security, a role's query or an alias bound alike, differs from Elasticsearch
-  9.5.5 in five places, each checked against it:
+  9.5.5 in seven places, each checked against it:
   - **Runtime fields in a restriction.** A role query, or the filter of an alias that bounds
     the reader, runs the script of a runtime field of the mapping, as Elasticsearch's role
     queries do (`dls_runtime_fields.json`): a term-level or `match` query on its name, a
@@ -2070,9 +2124,10 @@ Checked against Elasticsearch 9.5.5 (captures in
         runtime fields (one write would make its script the field), or that leaves an
         indexed field under a runtime field's name, a composite's sub-field included. The
         last is decided on the fields the updated mapping makes, as the restriction decides
-        it: a property or multi-field of that path, a field alias, a `passthrough` object's
-        leaf, a sub-field a type makes (`pattern_text`'s `template_id`), a `flattened`
-        field's key;
+        it: a property or multi-field of that path, a field alias, a sub-field a type makes
+        (`pattern_text`'s `template_id`), a `flattened` field's key. A `passthrough`
+        object's leaf isn't one: its bare name stays the runtime field's (below), so the
+        caller maps it like any field;
       - a data stream's own mappings (`PUT _data_stream/<name>/_mappings`), by the same
         rule: they are every later backing index's;
       - creating an index (a create, a rollover) whose own body defines a runtime field or
@@ -2091,17 +2146,55 @@ Checked against Elasticsearch 9.5.5 (captures in
       (checked on 9.5.5). A runtime field that an index or component template gives a new
       index isn't the creating caller's: a restricted caller creates such an index, by a
       create with no mappings of its own, a rollover or a write, as on Elasticsearch.
-    - **A write maps nothing under a runtime field's name.** Dynamic mapping skips a field
-      at a runtime field's own path, as Elasticsearch does, and also a `passthrough`
-      object's new leaf whose bare name is a runtime field's: the value stays in `_source`
-      and the leaf isn't mapped. Elasticsearch maps the leaf (`attrs.hidden`) and keeps the
-      bare name (`hidden`) its runtime field's (checked on 9.5.5); on roll an indexed field
-      under a runtime name is what a restriction reads, so no writer makes one.
     - **An operator's own switch.** Mapping an indexed field under a runtime field a
       restriction names, by a caller that reads every document, switches the restriction to
       the indexed field at once; documents indexed before hold no value for it, so a
       negated clause shows them all (Elasticsearch keeps reading the runtime field).
       Reindex first, or change the role.
+  - **A restricted reader changes no field a name reads, and no setting its restriction's
+    query reads.** Neither involves a runtime field, and Elasticsearch leaves both open: a
+    role that holds `manage` beside its query does either and reads every document (checked
+    on 9.5.5). A caller whose own reads of an index are under a document restriction is
+    refused (403):
+    - a mapping update, a data stream's own mappings, or the body of an index it creates
+      (a create, a rollover) that maps a field over a name another field answers to. A
+      `passthrough` object's leaf is also read by its bare name (`hidden` for
+      `attrs.hidden`), and that name goes to a field or a field alias mapped at that path,
+      or to the leaf of a pass-through object of a higher priority; a field alias goes
+      where its new `path` says. A role whose query says `hidden` would read the new field,
+      which no document holds, and a negated clause would show every document. Decided on
+      the fields the mapping makes before and after; for an index being made, on whether
+      the request's own body maps one of the fields a name is contested between, a
+      template's included. Another leaf, or the leaf under a pass-through object of a lower
+      priority, changes no name and goes through;
+    - `index.query.default_field` and `index.query_string.lenient`, set or reset: in a
+      settings update, in the body of an index it creates, and in an index, component or
+      legacy template (there for a caller with a role query on any index). A role's
+      `must_not` over a `query_string`, `simple_query_string` or `multi_match` that names
+      no fields reads the default fields, and one no document holds shows every document.
+      Every other setting is the caller's to change.
+
+    Whoever reads every document does all of this as before. Not covered: a write under a
+    pass-through object of a higher priority maps its leaf, as on Elasticsearch, and the
+    bare name is then that leaf's, for every reader (a role's query that must not move
+    names the leaf by its full path); a template that maps a field over a name another
+    template's leaf answers to; and analysis settings changed on a closed index.
+  - **Role entries on one index, split across privileges.** Each action is restricted by the
+    role entries that grant it. A `write`, `index`, `delete`, `manage` or `monitor` entry with
+    no query beside a `read` entry with one leaves reads under the query: searches, counts,
+    gets and a by-query's scan (a delete by query then deletes the documents the caller's
+    searches read). Field level security splits the same way. Elasticsearch first merges the
+    entries of a user's roles that name the same set of indices into one, privileges and
+    queries alike, and an entry without a query (or without `field_security`) lifts the
+    restriction for every action. So there such a role reads every document and field of the
+    index, and two entries with different queries read both queries' documents whatever each
+    grants (checked on 9.5.5, 19 shapes). roll reads the same or less in every one of them:
+    the same where the entries both grant the read (a union, and an entry without a query
+    lifts it, which is what Elasticsearch documents for several roles), where one entry holds
+    both privileges, and where the entries name the index differently (a pattern and a name),
+    which Elasticsearch keeps apart too. A role that relied on a write entry to lift its read
+    entry's query reads less on roll: give the read entry no query, or add `read` to the
+    other.
   - **Term vectors' statistics.** `term_statistics`, `field_statistics` and `filter` are refused
     (400) for a reader some documents are hidden from, and `field_statistics` is off by default
     for it. Elasticsearch answers the shard's numbers, which say how many hidden documents hold
@@ -2116,7 +2209,18 @@ Checked against Elasticsearch 9.5.5 (captures in
     role naming only the alias, whose `field_security` hides the field the alias's filter
     reads, still reads only what the alias shows. On Elasticsearch the alias's filter sees the
     field as unmapped there, and a negated one shows every document.
-  What matches it, and was wrong before: a role's query on a field the same role's
+  What matches it, and was wrong before: a `passthrough` object's leaf whose bare name is a
+  runtime field's (`attrs.hidden` beside a runtime `hidden`) is mapped by a write or a mapping
+  update, and searched by its full path, while the bare name stays the runtime field's for
+  every reader of it (queries, aggregations, `fields`, field caps, ES|QL, SQL and a role's
+  query), whichever was mapped first (`passthrough_runtime_name.json`; roll left the leaf
+  unmapped on a write, and read the leaf by the bare name otherwise). So a restriction on the
+  runtime field reads the runtime field before and after such a write, and an operator who
+  maps a runtime field over a leaf's bare name switches a restriction on that name to the
+  runtime field, as on Elasticsearch. A write maps nothing at a path that already names a
+  field (`DocumentParser.getLeafMapper`): a runtime field's own path, and a pass-through
+  leaf's bare name (a root `hidden` beside `attrs.hidden`; roll mapped it, and the name then
+  read the new field). A role's query on a field the same role's
   `field_security` hides restricts searches as it does gets (searches took the field for
   unmapped, so a negated clause showed every document); a `terms` or `multi_terms` aggregation with
   `min_doc_count: 0` lists only the terms of documents the reader sees; `has_child`,
@@ -2133,6 +2237,14 @@ Checked against Elasticsearch 9.5.5 (captures in
   field level security answers Elasticsearch's 400 (it was a 403). `significant_terms`' background stays inside an
   alias's filter and the reader's restriction. Scores and `explain` use the shard's statistics,
   as on Elasticsearch.
+- A segment's caches of filters (the filter cache, as Lucene's `LRUQueryCache`, and the bit
+  sets of filters that joins, function scores and zero-count buckets ask for) are shared by
+  every reader of the index, a reader's document restriction being a filter like any other.
+  Each entry holds the whole identity of its filter (its type, field numbers and bytes) and a
+  hit compares all of it, as Lucene's cache asks the query's `equals`: two filters under one
+  64-bit hash never answer for each other, the second is evaluated. (The filter cache compared
+  two fixed 64-bit hashes before; the second, foldhash at a public seed, is no obstacle to
+  someone choosing both filters.)
 - The shard request cache charges each entry what it holds (its aggregations and key) until it
   goes, and the cluster's entries together hold at most `indices.requests.cache.size` (1% of the
   node's budget), the least recently used going first. Searches on a point in time don't use

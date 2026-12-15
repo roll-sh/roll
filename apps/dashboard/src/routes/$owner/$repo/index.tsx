@@ -8,6 +8,7 @@ import { RepoPackages } from "@/components/repo/packages";
 import { QuickStart } from "@/components/repo/quick-start";
 import { newReleaseHref, releaseHref, releasesHref } from "@/components/repo/paths";
 import { RefPicker } from "@/components/repo/ref-picker";
+import { EditLink } from "@/components/repo/edit-links";
 import { Directory } from "@/components/repo/sections";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { codeApi, type ChangesetSummary, type Release, type Repo } from "@/lib/code-api";
@@ -51,6 +52,7 @@ function RepoHome() {
             <GitBranch className="size-4" />
             <span className="font-mono tabular-nums">{formatCount(r.stats.changesets)}</span> changesets
           </Link>
+          <EditLink repo={r.full_name} rev={r.default_branch} path="" mode="new" className="ml-auto flex min-h-6 items-center gap-1.5 text-[13px] text-muted hover:text-fg" />
         </div>
         <Directory repo={r} rev={r.default_branch} path="" data={home.dir} />
       </div>

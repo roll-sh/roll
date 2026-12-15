@@ -63,7 +63,7 @@ async fn disjoint_changes_rebase_trivially() {
     // The first-parent log reads newest first.
     let log = store.log(REPO, &head, &Default::default()).unwrap();
     assert_eq!(log.iter().map(|c| c.summary.as_str()).collect::<Vec<_>>(), ["b", "a", "initial"]);
-    let log = store.log(REPO, &head, &code_store::LogQuery { path: Some("b".into()), limit: 10, cursor: None }).unwrap();
+    let log = store.log(REPO, &head, &code_store::LogQuery { path: Some("b".into()), limit: 10, ..Default::default() }).unwrap();
     assert_eq!(log.len(), 1);
 }
 

@@ -23,6 +23,8 @@ pub fn markdown(md: &str, base: &LinkBase) -> String {
     opts.extension.autolink = true;
     opts.extension.tasklist = true;
     opts.extension.footnotes = true;
+    // GitHub's `> [!NOTE]` (and TIP, IMPORTANT, WARNING, CAUTION): a titled block.
+    opts.extension.alerts = true;
     opts.extension.header_id_prefix = Some("user-content-".into());
     // A heading's own link goes to the id the heading has (the prefixed one), and keeps the
     // name comrak gives it (`aria-label`, allowed below): an empty, nameless link otherwise.
@@ -65,16 +67,21 @@ pub fn markdown(md: &str, base: &LinkBase) -> String {
         }
     };
     ammonia::Builder::default()
-        .attribute_filter(move |element, attribute, value| match relative(element, attribute, value) {
-            Some(v) => Some(v.into()),
-            None => Some(value.into()),
+        .attribute_filter(move |element, attribute, value| match (element, attribute) {
+            // Classes only say what roll styles: an alert's and a code block's language. Any other
+            // class could take the page's own styles (a README drawn over the page).
+            ("div" | "p" | "code", "class") => {
+                let kept: Vec<&str> = value.split_whitespace().filter(|c| c.starts_with("markdown-alert") || (element == "code" && c.starts_with("language-"))).collect();
+                (!kept.is_empty()).then(|| kept.join(" ").into())
+            }
+            _ => Some(relative(element, attribute, value).unwrap_or_else(|| value.to_string()).into()),
         })
         .add_tags(["details", "summary", "picture", "source", "input"])
         .add_tag_attributes("input", ["type", "checked", "disabled"])
         .add_tag_attributes("source", ["srcset", "media", "type"])
         .add_tag_attributes("img", ["width", "height", "align"])
-        .add_tag_attributes("p", ["align"])
-        .add_tag_attributes("div", ["align"])
+        .add_tag_attributes("p", ["align", "class"])
+        .add_tag_attributes("div", ["align", "class"])
         .add_tag_attributes("td", ["align"])
         .add_tag_attributes("th", ["align"])
         .add_tag_attributes("code", ["class"])
@@ -337,6 +344,16 @@ mod tests {
         );
         assert!(html.contains("src=\"https://x.dev/l.png\""), "{html}");
         assert!(html.contains("width=\"80\""), "{html}");
+    }
+
+    #[test]
+    fn alerts_render_and_classes_stay_roll_s() {
+        let html = markdown("> [!WARNING]\n> Back up first.\n\n```rust\nfn x() {}\n```\n\n<div class=\"fixed inset-0 markdown-alert-note\">x</div><p class=\"z-50\">y</p>", &base());
+        assert!(html.contains("<div class=\"markdown-alert markdown-alert-warning\">"), "{html}");
+        assert!(html.contains("<p class=\"markdown-alert-title\">Warning</p>"), "{html}");
+        assert!(html.contains("<code class=\"language-rust\">"), "{html}");
+        assert!(!html.contains("fixed") && !html.contains("z-50"), "{html}");
+        assert!(html.contains("<div class=\"markdown-alert-note\">"), "{html}");
     }
 
     #[test]
