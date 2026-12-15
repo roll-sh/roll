@@ -2058,7 +2058,10 @@ on the watchdog's machine, are folded in):
   records are read by a restriction only where named (inference endpoints, query rulesets,
   GeoIP databases), and nothing fails when a new family is added; restore, follow,
   downsample, rollup, a transform's destination, shrink and split are under the check and
-  have no test row;
+  have no test row; documents a restriction's query looks up (a `terms` lookup, an enrich
+  index) are data, which it doesn't see;
+- a by-query that answers 403 for its `refresh` has written by then (review 1 of #2757; not
+  compared with Elasticsearch);
 - differences from Elasticsearch 9.5.5 the pass-through fixture ran into
   (`passthrough_runtime_name.json` asks around them): a hit's `fields` lists runtime fields
   after the mapped ones, and a field before its multi-field when a pattern reaches both, where

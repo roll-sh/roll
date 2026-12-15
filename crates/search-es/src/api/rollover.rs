@@ -664,6 +664,9 @@ pub async fn rollover(ctx: &Ctx<'_>) -> EsResult<Reply> {
         .update(move |st| {
             let (old, new) = apply(st, &t, ni.as_deref(), create, met, now)?;
             // On the index the rollover made (its name is the state's), before the state is kept.
+            // What the body gave it beyond its templates is asked where the state is committed
+            // (`security::invariant`): a caller under a document restriction rolls over to
+            // the index the templates alone make.
             auth.check_new(st, &new, &aliases)?;
             Ok((old, new))
         })
