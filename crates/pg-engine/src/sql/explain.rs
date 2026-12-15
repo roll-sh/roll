@@ -7319,12 +7319,28 @@ impl Builder<'_, '_> {
                     let map: Vec<usize> = (0..c.exported.len()).collect();
                     let bneeded = self.needed.get(&addr(input)).cloned();
                     let order = self.subquery_order(&c, &map, &names, barrier_sorted, bneeded.as_ref());
+                    // (The subquery's other path, in another order (a set operation's sorted
+                    // form beside its hashed one): its scan over that one, for the node above
+                    // to choose from, set_subquery_pathlist.)
+                    let alt_order = c.node.alt.as_ref().map(|a| {
+                        let tmp = Built { node: (**a).clone(), internal: Vec::new(), exported: c.exported.clone() };
+                        self.subquery_order(&tmp, &map, &names, barrier_sorted, bneeded.as_ref())
+                    });
+                    let alt = c.node.alt.take();
                     let saved = self.sub_alias.replace(info.clone());
                     c = self.subquery_scan(c, addr(p));
                     self.sub_alias = saved;
                     // (Its whole row is a Var of its own above: `s.*`.)
                     self.whole_vars.insert(quote_ident(&info.0), info.1.len());
                     c.node.order = order;
+                    if let (Some(a), Some(ao)) = (alt, alt_order) {
+                        let mut n = c.node.clone();
+                        n.startup_cost = a.startup_cost;
+                        n.total_cost = a.total_cost - a.hidden_cost + a.rows * costs::CPU_TUPLE_COST;
+                        n.order = ao;
+                        n.children = vec![a.child("Subquery")];
+                        c.node.alt = Some(Box::new(n));
+                    }
                     c.internal = names.clone();
                     c.exported = names;
                 }
@@ -9556,6 +9572,8 @@ impl Builder<'_, '_> {
                     ..ExNode::new("Aggregate")
                 };
                 n.title = "HashAggregate".into();
+                // (Each form is the set operation's node: `setop_below` finds it by this.)
+                n.key = Some(addr(p));
                 let keys = app
                     .exported
                     .iter()
@@ -9601,7 +9619,9 @@ impl Builder<'_, '_> {
                         sn.details.push(Detail::SortInfo);
                         self.sort_costs(&mut sn, &app.node);
                         sn.disabled = !g.sort;
-                        sn.key = app.node.key;
+                        // (The executor counts the Sort over the arms, or their Merge
+                        // Append, at the set operation's address + 1: `setop_sorted`.)
+                        sn.key = Some(addr(p) + 1);
                         if self.o.verbose {
                             sn.output = app.exported.iter().map(|k| self.pick(k, Cx::Output)).collect();
                         }
@@ -9610,6 +9630,7 @@ impl Builder<'_, '_> {
                         sn
                     };
                     let mut u = ExNode::new("Unique");
+                    u.key = Some(addr(p));
                     u.unique_keys = Some((0..app.exported.len()).collect());
                     u.rows = n.rows;
                     u.width = app.node.width;
@@ -9655,6 +9676,7 @@ impl Builder<'_, '_> {
                         let cmp = 2.0 * costs::CPU_OPERATOR_COST;
                         let logn = nn.log2();
                         let mut ma = ExNode::new("Merge Append");
+                        ma.key = Some(addr(p) + 1);
                         ma.details.push(Detail::List("Sort Key", names.clone()));
                         ma.rows = rows;
                         ma.width = app.node.width;
@@ -9669,6 +9691,7 @@ impl Builder<'_, '_> {
                             ma.children.push(k.child("Member"));
                         }
                         let mut u = ExNode::new("Unique");
+                        u.key = Some(addr(p));
                         u.unique_keys = Some((0..app.exported.len()).collect());
                         u.rows = n.rows;
                         u.width = app.node.width;
@@ -9717,6 +9740,8 @@ impl Builder<'_, '_> {
                     ..ExNode::new("SetOp")
                 };
                 n.title = format!("HashSetOp {cmd}");
+                // (Both forms are the set operation's node: `setop_below` finds it by this.)
+                n.key = Some(addr(p));
                 n.target.push(("Command", cmd.into(), false));
                 // generate_nonunion_paths: the inputs' group counts; INTERSECT puts the
                 // input with fewer groups on the left.
@@ -11728,12 +11753,14 @@ impl Builder<'_, '_> {
             us.details.push(Detail::SortInfo);
             self.sort_costs(&mut us, &app);
             us.disabled = !g.sort;
+            us.key = Some(addr(input) + 1);
             if self.o.verbose {
                 us.output = exported.iter().map(|k| self.pick(k, Cx::Output)).collect();
             }
             us.order = names.clone();
             us.children.push(app.clone().child("Outer"));
             let mut u = ExNode::new("Unique");
+            u.key = Some(addr(input));
             u.unique_keys = Some((0..ncols).collect());
             u.rows = app.rows;
             u.width = app.width;
@@ -11757,42 +11784,25 @@ impl Builder<'_, '_> {
                 best = top;
             }
         }
-        // Sorted: each arm sorted, merged, made unique: in the ORDER BY's order when that
-        // covers every column, else in the columns' (then sorted for the ORDER BY).
-        let order: Vec<usize> = keys
-            .iter()
-            .filter_map(|k| match k.expr {
-                Expr::Col(i, _) => Some(i),
-                _ => None,
-            })
-            .collect();
-        let covers = (0..ncols).all(|i| order.contains(&i));
-        // (EXPLAIN ANALYZE shows the plan that ran.)
-        if (covers || types.iter().all(setop_sortable)) && ncols > 0 && built.len() > 1 && !self.o.analyze {
+        // Sorted: each arm sorted, merged, made unique, in the columns' order (then sorted
+        // for the ORDER BY when they don't lead it). Never in the ORDER BY's own order: the
+        // union's pathkeys are its columns ascending, in the select list's order
+        // (generate_union_paths: make_pathkeys_for_sortclauses of its group list), so
+        // `ORDER BY 2, 1` and `ORDER BY 1 DESC` sort above the hashed form.
+        if types.iter().all(setop_sortable) && ncols > 0 && built.len() > 1 {
             let mut kids = Vec::new();
             let (mut startup, mut run, mut rows) = (0.0, 0.0, 0.0);
             let mut arm_list = Vec::new();
             for (i, c) in built.iter().enumerate() {
-                let (alist, cols): (Vec<String>, Vec<Option<usize>>) = if covers {
-                    keys.iter()
-                        .map(|k| {
-                            let col = match k.expr {
-                                Expr::Col(j, _) => Some(j),
-                                _ => None,
-                            };
-                            (self.show(&k.expr, &c.exported, Cx::Upper) + &sort_suffix(k), col)
-                        })
-                        .unzip()
-                } else {
-                    c.exported
-                        .iter()
-                        .enumerate()
-                        .map(|(j, x)| {
-                            let name = self.pick(x, Cx::Upper);
-                            (self.sort_collated_arms(&arms, &name, j), Some(j))
-                        })
-                        .unzip()
-                };
+                let (alist, cols): (Vec<String>, Vec<Option<usize>>) = c
+                    .exported
+                    .iter()
+                    .enumerate()
+                    .map(|(j, x)| {
+                        let name = self.pick(x, Cx::Upper);
+                        (self.sort_collated_arms(&arms, &name, j), Some(j))
+                    })
+                    .unzip();
                 if i == 0 {
                     arm_list = alist.clone();
                 }
@@ -11831,11 +11841,9 @@ impl Builder<'_, '_> {
             {
                 let width = kids.iter().map(|k| k.width).max().unwrap_or(0);
                 let mut ma = ExNode::new("Merge Append");
-                let names: Vec<String> = if covers {
-                    list.clone()
-                } else {
-                    exported.iter().enumerate().map(|(j, k)| self.sort_collated_arms(&arms, &self.pick(k, Cx::Upper), j)).collect()
-                };
+                ma.key = Some(addr(input) + 1);
+                let names: Vec<String> =
+                    exported.iter().enumerate().map(|(j, k)| self.sort_collated_arms(&arms, &self.pick(k, Cx::Upper), j)).collect();
                 ma.details.push(Detail::List("Sort Key", arm_list));
                 ma.rows = rows;
                 ma.width = width;
@@ -11846,6 +11854,7 @@ impl Builder<'_, '_> {
                     ma.children.push(k.child("Member"));
                 }
                 let mut u = ExNode::new("Unique");
+                u.key = Some(addr(input));
                 u.rows = rows;
                 u.width = width;
                 u.cols = app.cols.clone();
@@ -11854,9 +11863,7 @@ impl Builder<'_, '_> {
                 u.order = names.clone();
                 u.unique_keys = Some((0..ncols).collect());
                 u.children.push(ma.child("Outer"));
-                let u = if covers {
-                    u
-                } else {
+                let u = {
                     let common = list.iter().zip(&names).take_while(|(a, b)| a == b).count();
                     if common == list.len() {
                         u
@@ -21999,6 +22006,47 @@ pub fn sets_sorted(plan: &Arc<Plan>, ctx: &ExecCtx) -> bool {
 /// HashAggregate): the columns its rows come out sorted on.
 pub fn distinct_order(plan: &Arc<Plan>, ctx: &ExecCtx) -> Option<Vec<usize>> {
     level_node(plan, ctx).unique_keys
+}
+
+/// A set operation's sorted form in a plan: the columns its rows come out sorted on (every
+/// one, ascending, in the select list's order), and whether a Merge Append of its arms, each
+/// in that order, makes it (a UNION's `Unique -> Merge Append`) rather than one Sort of them
+/// all (`Unique -> Sort -> Append`; an INTERSECT's or EXCEPT's SetOp over two Sorts).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SetOpOrder {
+    pub cols: Vec<usize>,
+    pub merged: bool,
+}
+
+fn setop_order_of(n: &ExNode) -> Option<SetOpOrder> {
+    let cols = n.unique_keys.clone()?;
+    Some(SetOpOrder { cols, merged: n.children.first().is_some_and(|c| c.node_type == "Merge Append") })
+}
+
+/// The sorted form of the set operation `plan` planned alone; None: hashed.
+pub fn setop_order(plan: &Arc<Plan>, ctx: &ExecCtx) -> Option<SetOpOrder> {
+    setop_order_of(&level_node(plan, ctx))
+}
+
+/// The set operation at plan node `setop`, below `top` (a Sort, or a LIMIT over one; through
+/// projections, filters and subqueries planned apart), as `top`'s plan has it: its sorted
+/// form, or None inside for the hashed one. An ORDER BY its columns lead takes the sorted
+/// form where that costs less than hashing and sorting (create_ordered_paths over
+/// generate_union_paths' two paths), which the set operation planned alone doesn't show.
+/// None: `top`'s tree shows no node of it.
+pub fn setop_below(top: &Arc<Plan>, setop: usize, ctx: &ExecCtx) -> Option<Option<SetOpOrder>> {
+    let o = estimate_options();
+    let mut b = estimate_builder(top, ctx, &o);
+    let mut n = b.level(top);
+    loop {
+        if n.key == Some(setop) && matches!(n.node_type, "Unique" | "Aggregate" | "SetOp") {
+            return Some(setop_order_of(&n));
+        }
+        if n.children.len() != 1 {
+            return None;
+        }
+        n = n.children.swap_remove(0);
+    }
 }
 
 /// A Sort over a DISTINCT (`plan`) that EXPLAIN shows as a Unique over the input sorted.

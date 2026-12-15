@@ -27546,6 +27546,181 @@ expectation's relpartbound) and the three sqlbody goldens above; fixed as descri
 - New suites: Knex 3.3.0 (523, identical) and TypeORM 1.1.2 (3,078: 12 differ, all pgvector
   tests that fail on the reference image, which lacks the extension) are in `compat.sh`'s list.
 
+## A set operation runs in the form the statement's plan has of it (agent 361)
+
+cand/a361-34 (cand/a361-33 with `read`, below, which the coordinator held it for). The Left
+item "A sorted UNION keeps a group's first row in input order" of "An unbounded bpchar
+sorts, partitions and dedups without its trailing spaces" (agent 351's trace and cases), and more than it:
+the rows' order differed too, for any type.
+
+**What PostgreSQL 18.6 does.** A non-ALL UNION has two forms: a HashAggregate over its arms' Append, and a
+Unique over its rows sorted on every column, ascending, in the select list's order (generate_union_paths: the
+union's pathkeys are its group list's), which is either one Sort of the Append or a Merge Append of the arms,
+each under its own Sort. An ORDER BY above that those columns lead takes the sorted form when it costs less
+than hashing and sorting what is left, directly or through a subquery, a filter or computed columns above it.
+Two things show:
+
+- the rows come out in every column's order, not the ORDER BY's alone: `SELECT a, b ... UNION SELECT a, b
+  ... ORDER BY 1` is sorted on (a, b);
+- of values that are equal and differ (`1.0` and `1.00`, a bpchar's trailing spaces, a nondeterministic
+  collation's strings) the one kept is the first in that form's order: the one tuplesort's quicksort leaves
+  first, or, under a Merge Append, the one its binary heap gives first. Each arm is sorted alone, and an arm
+  whose next row ties with another's stays at the heap's root: 1.0, 2.00, 3 UNION 1.00, 2.0, 1.000 keeps 1.0
+  and 2.0, and with the arms the other way round 1.00 and 2.00.
+
+A sorted INTERSECT or EXCEPT (a SetOp over two Sorts) keeps the first row of the input it reads first, in
+that input's Sort's order.
+
+**What roll did.** `SetOpNode` asked `explain::distinct_order` of the set operation alone. Alone it hashes, so
+under an ORDER BY it ran `hashed_union` and the Sort above ordered what that kept: the first of each group in
+input order, in the ORDER BY's order with the other columns as the hash table left them (33 of 35 rows of the
+two-column int statement above in other places, with the same EXPLAIN on both). Planned sorted alone
+(enable_hashagg off) it removed duplicates in input order and sorted after.
+
+**What changed.**
+
+- `sql/explain.rs`: `SetOpOrder` (the columns, and whether a Merge Append makes the order), `setop_order`
+  (the set operation alone) and `setop_below` (its node inside the tree of the Sort, or the LIMIT over one,
+  above it: every form's node now carries the set operation's address as its key). `sorted_union` no longer
+  merges the arms in the ORDER BY's own order when that names every column (`ORDER BY 2, 1`, `ORDER BY 1
+  DESC`): 18.6 sorts above the hashed form there. A subquery's sorted alternative goes up through the
+  Subquery Scan a projection over it shows (`SELECT n, n + 1 FROM (... UNION ...) s ORDER BY 1` is Subquery
+  Scan -> Unique -> Merge Append, as 18.6; it was Sort -> Subquery Scan -> HashAggregate). EXPLAIN ANALYZE
+  shows the form that ran: the Sort over the arms or their Merge Append is counted at the set operation's
+  address + 1, each arm's Sort with its input's key.
+- `exec/pghash.rs`: `note_order_grouping` notes a set operation below a Sort as it notes a grouping (through
+  projections, filters, subqueries planned apart); `setop_order` reads the note (one build of that Sort's
+  level in place of the set operation's own: no build is added) or asks for the form alone; `sort_elided`
+  takes a Sort right over a set operation whose plan has none.
+- `exec/nodes.rs` (agent 360's file): `SetOpNode::order` (found once a node) in place of its four
+  `distinct_order` calls and `SortedSetOpNode::sort_keys`'s; `ties_differ`, `col_types` (the first arm's: a
+  nested UNION's left is a set operation); `output_order`; the two calls into `setop_sorted`. `key_norms`
+  types the columns so too: a three-arm UNION of a bpchar column kept `'cd'` and `'cd  '` apart (5 rows for
+  18.6's 3, hashed, on origin).
+- `exec/setop_sorted.rs` (new): the forms themselves, for rows that can be equal and differ, and under EXPLAIN
+  ANALYZE for any: all rows, or each arm's, through `nodes::sort_all` (PostgreSQL's quicksort within
+  work_mem, its figures counted), the arms merged by a binary heap written from the rule above (a unit test
+  holds it: `a_tie_stays_with_the_arm_at_the_root`), the first of each run kept; a sorted INTERSECT / EXCEPT's
+  first input sorted before its groups are made.
+- The same file, `read`: the form runs only when some group really holds two rows that differ. The arms are
+  read as they come and grouped by the set operation's equality; a row joining a group is compared with the
+  group's first for what can be seen of it (`identical`: a numeric's scale, a float's sign of zero, a
+  string's bytes; any other kind counts as different) and, the same, kept as the group's number. No group
+  with rows that differ to the end (every value at one scale, the usual data): the groups' first rows, sorted
+  on every column, are the form's output whichever row its Sorts would leave first, and the UNION held its
+  groups, as the hashed form does. At the first row that differs, or when the rows turn out mostly distinct
+  (groups over half the rows, looked at every 4,096: sorting them all is then the cheaper way), the rows so
+  far are made again from their groups' and the form runs on all of them. Redoing only the groups that
+  differ isn't the same thing: which row the quicksort leaves first in a group depends on the whole arm's
+  order.
+- `sql/parse.rs`: an import only debug builds use (a compiler warning since cand/a361-30).
+
+Where equal values are identical (ints, text, dates) nothing is sorted that wasn't: the rows are hashed as
+before and what is left is sorted on every column, which is the Unique's output exactly (no two rows tie).
+
+**Measured.** BENCH "A UNION under an ORDER BY in its plan's form". Verify builds, origin 839ce10118's
+sources against the candidate, both `cargo build --profile verify --bin roll-engine`; M user instructions a
+statement over 1,000,000-row tables, two passes of each build:
+
+| statement (each `... ORDER BY 1` unless said) | origin | the candidate | |
+|---|---|---|---|
+| ints, 2,000,000 rows of 60 values | 5,204.1 5,201.4 | 5,201.9 5,201.9 | level |
+| two int columns, 2,000,000 rows, under 4,000 groups | 6,061.6 6,060.1 | 6,088.1 6,087.6 | level |
+| the same, `ORDER BY 1, 2` | 6,068.2 6,066.8 | 6,065.3 6,064.9 | level |
+| ints, 1,200,000 rows, 1,000,000 values, the arms in order | 6,141.9 6,144.1 | 5,822.4 5,822.9 | -5.2% |
+| text, 1,200,000 rows, 1,000,000 values | 7,572.6 7,573.9 | 7,624.2 7,624.7 | level |
+| numerics, 2,000,000 rows of 60 values, each value at one scale | 6,389.0 6,405.5 | 6,350.6 6,366.8 | level |
+| numerics, 2,000,000 rows of 60 values, each at three scales | 6,727.2 6,745.9 | 12,964.6 12,965.5 | +92.5% |
+| numerics, 1,200,000 rows, 1,000,000 values | 9,187.8 9,187.5 | 7,426.1 7,425.9 | -19.2% |
+| the int UNION with no ORDER BY | 4,743.9 4,744.7 | 4,744.8 4,745.3 | level |
+| the numeric UNION with no ORDER BY | 5,947.5 5,948.7 | 5,948.7 5,949.7 | level |
+| UNION ALL of the ints | 5,565.2 5,529.6 | 5,529.7 5,529.8 | level |
+| INTERSECT of the ints | 5,263.2 5,294.8 | 5,304.5 5,317.7 | level |
+| INTERSECT of the numerics | 6,281.3 6,281.5 | 6,283.4 6,282.9 | level |
+
+The plain types are level: the same hashing, one sort of what is left (on every column where it was on the
+ORDER BY's). So is the numeric UNION whose values each have one scale: its groups are sorted, as on origin.
+The numeric UNION whose rows are mostly distinct costs less (no hash table to the end: its rows go through
+the two arms' Sorts and the merge). The one that costs more is the numeric UNION of many equal values at
+several scales each: 18.6's form sorts every row, 2,000,000 of them, where roll hashed them down to 60 and
+sorted those; which of 1.0, 1.00 and 1.000 is kept is the first that sort leaves, so the sort is what keeps
+PostgreSQL's row. Peak anonymous memory over the idle server's, MB, the same builds and passes:
+
+| statement | origin | the candidate |
+|---|---|---|
+| numerics of 60 values, one scale each, `ORDER BY 1` | 55.7 55.6 | 31.5 29.7 |
+| numerics of 60 values, three scales each, `ORDER BY 1` | 63.3 63.4 | 377.2 377.2 |
+| numerics, 1,000,000 values, `ORDER BY 1` | 289.7 312.8 | 276.7 281.8 |
+| ints of 60 values, `ORDER BY 1` | 74.4 74.3 | 74.3 74.7 |
+| the int UNION with no ORDER BY | 135.6 136.0 | 136.0 143.1 |
+| the numeric UNION with no ORDER BY | 230.7 230.3 | 230.3 237.8 |
+
+The mixed-scale UNION holds its 2,000,000 rows to sort them (the form's cost again); the one-scale UNION
+holds less than origin did, and a UNION with no ORDER BY, which doesn't come this way, is as it was. The 22
+at SF1, the same two builds, both orders: 73.623 and 73.648 G before, 73.624 and 73.625 G after, every result
+hash equal, the largest moves q02 +0.46% (one pass of four) and q13 -0.35%.
+
+**Tests.** `tests/sql/a361_setop_order.sql`, recorded from PostgreSQL 18.6: the row order of a two-column int
+UNION under `ORDER BY 1`; the value kept under a Merge Append (two arms, the arms swapped, three arms, 3 + 3
+rows and 2,000 + 3,000) and under one Sort of the Append; bpchar and numeric columns together; a
+nondeterministic collation where the first row in input order isn't the Sort's first; through a subquery,
+with a filter and with a computed column above; `ORDER BY 2, 1` and `ORDER BY 1 DESC` (hashed, then sorted);
+enable_hashagg off, alone; sorted INTERSECT and EXCEPT, both ways round; EXPLAIN ANALYZE of both sorted
+forms; agent 351's cases (an unbounded bpchar's trailing spaces, alone, with a computed column above and
+with hashing off; numerics beside); agent 360's (a column holding NULLs in order as it is; `ORDER BY a DESC`,
+`ORDER BY a NULLS FIRST` and an INTERSECT's `ORDER BY b DESC` with their Sort above: the form is ascending,
+NULLs last, whatever the ORDER BY); three arms of a bpchar column; numerics of one scale a value (the groups
+sorted), and mostly distinct ones at one scale and at several (the kept ones shown by their lengths). Two
+unit tests (`a_tie_stays_with_the_arm_at_the_root`, `equal_values_that_differ_are_not_identical`).
+Five mutants, each failing the golden on the final code: the heap sinking an arm below one that ties with
+it (18 lines, and the unit test), the note not left (48 lines), the Merge Append form read as one Sort (12
+lines), a sorted INTERSECT's input not sorted (48 lines), a group whose rows differ taken for one whose rows
+are the same (the form not run: 12 lines).
+
+**Gates.** Quick-check on e88680f55d (the code on origin 839ce10118): all ok. Clippy: none new in the changed
+files; tests: 506 passed in 12 binaries (big_tables, deep_input, golden, heap_order_scan, parallel_scan,
+pk_clustered, query_spill, session_state, stored_filters, wire, wire_waits and the lib's unit tests), and on
+the checked build; regress: 51148/51150 units match, 0 newly differing; isolation: 1647/1648 permutations;
+pg_dump: 14609 passed. The mutants and the pair ran on that commit. Origin then moved five commits (one in
+`exec/nodes.rs`: `DistinctNode` under a nondeterministic collation, `Plan::Distinct::nondet`); the code
+rebased over them without a conflict (5d8ddba2a1, the commit handed in), and on it the whole golden suite
+and the lib's set operation tests ran again: 3 passed, 0 failed, no line differing; 2 passed. Quick-check
+was not run again there. `crash-binary` was not run: left to the train (no dist build was made for this
+candidate). The golden was recorded from PostgreSQL 18.6 and equal on its first run. Run on its own
+on the way, the suite caught the first form typing a nested UNION's columns by its left input
+(`a361_distinct_collation`'s three-arm UNION under an ICU collation came out in bytes' order).
+
+**Whose lines.** `exec/nodes.rs`: agent 360's OK on the `SetOpNode` lines (its question, whether the sorted
+form follows the ORDER BY's direction, settled on 18.6: it doesn't, and its three cases are in the golden);
+`key_norms`' one line came after that OK and has its own. Since then the call into `setop_sorted::union`
+passes the arms' plans where it passed their rows collected (five lines out, one changed; told to agent 360
+with the hand-in). `SetOpNode::combine`: agent 351 dropped its own hunk there for this one, and its two cases
+are in the golden.
+
+**Left.**
+
+- Under a LIMIT 18.6 plans `Limit -> Sort (top-N) -> HashAggregate` where roll shows and runs `Limit -> Unique
+  -> Merge Append` (the bounded sort isn't weighed): the rows, and for values that differ the one kept, follow
+  roll's plan there. The next candidate's, with the three plan differences below (the widths, the Subquery
+  Scan's charge, the form under a Sort with hashing off).
+- A non-ALL UNION's column widths: 18.6 takes the type's (numeric 32, text 32, char(4) 20) from the Append
+  up; roll the arms' statistics. Costs agree while nothing leaves work_mem.
+- A Subquery Scan over a set operation with computed outputs is charged cpu_tuple_cost a row; 18.6 charges
+  nothing when the query reads the subquery's columns as they are (183.00 for roll's 233.00).
+- A sorted INTERSECT's EXPLAIN ANALYZE: its Sorts' Memory (88kB and 132kB for 18.6's 49kB and 97kB) and the
+  second input's rows (3000 for 2335: 18.6 stops reading it when the first ends) are as on origin. Of the
+  probe's 108 lines (`~/.cache/a361/so5.sql`, seven EXPLAIN ANALYZE of set operations) origin differs from
+  18.6 in 48, the candidate in these 6.
+- A Merge Append's arm that 18.6 reads in an index's order (no Sort) is sorted here: equal values that differ
+  come in the quicksort's order, not the index's.
+- A sort past work_mem keeps what its runs give (agent 351's Left), a UNION's and an arm's alike. A sorted
+  form whose groups do hold rows that differ has each arm's rows whole before it sorts them (377 MB for the
+  2,000,000-row cell above, 63 MB hashed on origin; the sort itself spills as PostgreSQL's does).
+- With enable_hashagg off and an ORDER BY the columns don't lead, 18.6 keeps `Unique -> Merge Append` under
+  the Sort where roll shows and runs `Unique -> Sort -> Append` (`sorted_union` weighs the two sorted forms
+  after the Sort is put over them): `(SELECT a, b ... UNION SELECT a, b ...) ORDER BY a DESC`.
+- The Sort above a set operation under a projection isn't left out (it sorts rows already in order).
+
 ## A window's hidden keys: shown and counted where PostgreSQL carries them (agent 361)
 
 The Left items "A Sort above a WindowAgg (`Memory: 1940kB` for 1706; `Disk: 912kB` for 800)" and "the VERBOSE
@@ -32335,6 +32510,57 @@ The comparison is with `decode_row`, by Debug and by encoding again, into a vect
   `Memory Usage: 8kB`, where 18.6 shows `(never executed)` and `0kB`: ExecHashJoin makes no first-outer-row read for
   a shared table. Repro: the join with `x.c > 100000`, 2 workers.
 - Batch files' writes and the build's inserts are what's left of the spill cost.
+
+## A scan's keys are evaluated at its first read (B2, candidate 3a) (agent 360)
+
+BENCH "A scan's keys are evaluated at its first read" has the tables. Measured on origin `5ea65d8960` (3-SSI landed),
+replayed onto `4ac15dc251` unchanged (`git range-diff`: `=`), handed in as `cand/a360-27`. Agent 356's file
+(`exec/scan.rs`).
+
+**What was wrong.** PostgreSQL 18.6 evaluates a scan's run-time keys and TID list at its first fetch: ExecIndexScan's
+ExecReScan of its run-time keys, MultiExecBitmapIndexScan's, TidNext's TidListEval. roll evaluated them as the scan
+opened (`ranges`, `tid_keys`, WHERE CURRENT OF's cursor). So a key that fails (a sub-select dividing by zero) failed the
+statement even when the scan was never fetched, for example as a hash join's outer side over an empty inner side. 18.6
+returns the count there. And EXPLAIN ANALYZE's Index Searches was counted at open, so a never-executed index scan showed
+1 where 18.6 shows 0.
+
+**The change** (`exec/scan.rs`).
+
+- `open_ranges` evaluates the keys. When it fails, `open_scan` returns a `FailOnRead` node holding the error, which the
+  scan's first `next` raises. A scan never read raises nothing. The same goes for `tid_keys` (TidListEval's error) and
+  `gist_point_scan`.
+- A dense bitmap scan's deciding read ignores an error: the bitmap's index scans evaluate their bounds again as they
+  begin (candidate 1's `BitmapRun`) and raise it then. `bitmap_at_init` reads the whole index range when its bounds fail.
+- Index searches (`skipcount::count`) are worked out at open as before, and counted (`ctx.searched`) where the scan
+  begins: `ScanNode::begin`'s Bound branch, `Run::Index { searches }` and `Run::Searched`. An extension AM's are still
+  counted at open with its scan count (candidate 3b).
+- B1's decisions still read bounds at open. `searches` is a field of `Run::Index` and `SearchedRun`, both behind
+  `Keys::Pending`'s box: `ScanNode`'s fields are unchanged. In the dist build only `begin` (+224 bytes), `bitmap_at_init` (+477), `open_scan` (+26), `keyed_scan` and `knn_scan` change, plus
+  `FailOnRead`; `emit` is unchanged.
+
+**Still at open, by design.** An uncorrelated InitPlan that a scan's key reads runs when its value is first needed,
+which in roll is as the scan opens. Its error goes to `FailOnRead`, so it still comes at the first read as in 18.6; only
+the InitPlan's own work is early. A TID scan's TID list is evaluated at open, its error kept for the first read.
+
+**Measured.** Point selects (pi-bsel, 3 x b/n/n/b) 53.50 -> 53.19 K user instructions (-0.56%, the cell's 4% spread);
+the 22 65.080 -> 65.102 G (+0.03%, hashes equal).
+
+**Correctness.**
+
+- *Golden* `a360_scan_errors_begin`, recorded from PostgreSQL 18.6. For an index scan's run-time key, a bitmap index
+  scan's and a TID scan's TID list, each a sub-select dividing by zero: never fetched under an empty-inner hash join
+  (nested loops and merge joins off) the count is 0; fetched, `division by zero`. Then EXPLAIN ANALYZE of a
+  never-executed index scan (its scan line and Index Searches: 0) and of the same scan executed.
+- Mutants, each failing it: m38-1 raises the key error at open (the index scan's never-fetched case errors); m38-2
+  returns the TID error at open; m38-3 counts a range scan's searches at open (Index Searches: 1).
+- The whole isolation suite against a verify-checked roll-engine: 1,904 / 1,905, the one `intra-grant-inplace`.
+  `QC_CHECKED=1` on this head: see the hand-in.
+
+**Open, found on the way.** EXPLAIN ANALYZE of a node that is opened and never read: roll shows `(actual rows=0.00
+loops=1)` where 18.6 shows `(never executed)`. `InstrNode::wrap` counts a loop as it wraps the node, where 18.6 counts
+one when the node is first called in that loop (InstrStartNode / InstrEndLoop). It shows wherever a node isn't read
+(a hash join's outer side over an empty inner side, a Limit 0's input), not only in scans. The golden reads the
+never-executed scan's Index Searches through `a360_se_searches` (its lines without the run's figures) for now.
 
 ## An extension AM's index scan takes SIRead locks (B2, 3-SSI) (agent 360)
 
