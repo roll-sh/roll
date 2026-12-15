@@ -1203,16 +1203,29 @@ async fn check_copies(ctx: &Ctx<'_>, idx: &IndexMeta, id: &str, routing: Option<
     document::check_active_shards_for(ctx, idx, shard, Some(desc)).await.map_err(|e| EsError::new(e.status, e.kind.clone(), e.reason().to_string()))
 }
 
+/// The indices a delete or update by query scans: the request's, read as its caller searches
+/// them. The request's own action (`…/delete/byquery`, `…/update/byquery`) lets it write; its
+/// scan is a search, so it also needs `indices:data/read/search` on every index it names, as on
+/// Elasticsearch 9.5.5 and OpenSearch 3.9 (whose runs open their scroll as the caller): a 403
+/// naming that action otherwise, or with `ignore_unavailable` the indices it may search. Without
+/// it a caller who may write and not read would learn what an index holds from `total`, one
+/// query at a time. The scan then applies the caller's document and field level security
+/// ([`scan`]). What it finds is written as the caller's bulk request
+/// (`security::authorize_bulk_request`, before the first batch).
+fn searched_indices(ctx: &Ctx, req: &super::by_query_request::ByScroll) -> EsResult<Vec<String>> {
+    Ok(crate::xpack::security::authorize_search(ctx, &req.search.indices, &req.search.opts)?.unwrap_or_else(|| req.search.indices.clone()))
+}
+
 /// `POST /{index}/_delete_by_query`.
 pub async fn delete_by_query(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let req = super::by_query_request::parse_by_query(ctx, false)?;
     let opts = Opts::of(&req);
     let query = req.search.source.query.clone();
-    let indices = req.search.indices.clone();
+    let indices = searched_indices(ctx, &req)?;
     let routing = req.search.routing.clone();
     let slice = req.slice();
     let action = "indices:data/write/delete/byquery";
-    let desc = description(Kind::Delete, &indices, None);
+    let desc = description(Kind::Delete, &req.search.indices, None);
     let d2 = desc.clone();
     run_as_task(ctx, Kind::Delete, opts.rps, None, action, desc, |task, live| async move {
         let one = |slice: Option<(u32, u32)>, max_docs: Option<u64>, live: Arc<Live>| {
@@ -1245,6 +1258,10 @@ pub async fn delete_by_query(ctx: &Ctx<'_>) -> EsResult<Reply> {
                     };
                     if batch.is_empty() {
                         break;
+                    }
+                    // The first batch's writes are the caller's first bulk request.
+                    if s.batches == 0 {
+                        crate::xpack::security::authorize_bulk_request(ctx)?;
                     }
                     throttle.start(batch.len());
                     s.batches += 1;
@@ -1292,14 +1309,14 @@ pub async fn update_by_query(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let opts = Opts::of(&req);
     let query = req.search.source.query.clone();
     let script = req.script.clone();
-    let indices = req.search.indices.clone();
+    let indices = searched_indices(ctx, &req)?;
     let routing = req.search.routing.clone();
     let pipeline = req.pipeline.clone();
     let slice = req.slice();
     // The scroll reads versions only when asked (`ctx._version` is -1 otherwise).
     let with_version = ctx.bool_param("version", false)?;
     let action = "indices:data/write/update/byquery";
-    let desc = description(Kind::Update, &indices, None);
+    let desc = description(Kind::Update, &req.search.indices, None);
     let d2 = desc.clone();
     run_as_task(ctx, Kind::Update, opts.rps, None, action, desc, |task, live| async move {
         let st = ctx.state();
@@ -1337,6 +1354,10 @@ pub async fn update_by_query(ctx: &Ctx<'_>) -> EsResult<Reply> {
                     };
                     if batch.is_empty() {
                         break;
+                    }
+                    // The first batch's writes are the caller's first bulk request.
+                    if s.batches == 0 {
+                        crate::xpack::security::authorize_bulk_request(ctx)?;
                     }
                     throttle.start(batch.len());
                     s.batches += 1;

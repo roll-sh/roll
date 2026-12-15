@@ -5,13 +5,14 @@
  * repo page instead of in every page's entry.
  */
 
+import { readFilter, type CommitFilter } from "./commit-filter";
 import { createServerFn } from "@tanstack/react-start";
 import { createBotsApi } from "./bots-api";
 import { serverCode } from "./code-server";
 import { createReleasesApi } from "./releases-api";
 import { serverApi } from "./roll-api";
 import type { RunFilter } from "./code-api";
-import { readBlob, readBranches, readChange, readChanges, readChangeset, readCompare, readCommits, readHome, readRelease, readReleases, readRun, readRuns, readWork, readWorkItem, runSearch, type ChangeTab, type Query, type WorkTab } from "./repo-read";
+import { readBlob, readBranches, readChange, readChanges, readChangeset, readCompare, readCommits, readHome, readLatestRelease, readRelease, readReleases, readRun, readRuns, readWork, readWorkItem, runSearch, type ChangeTab, type Query, type WorkTab } from "./repo-read";
 
 export const loadHome = createServerFn({ method: "GET" })
   .validator((d: { repo: string; rev: string }) => d)
@@ -23,12 +24,16 @@ export const loadBlob = createServerFn({ method: "GET" })
   .handler(({ data: { repo, rev, path, plain } }) => readBlob(serverCode(), repo, rev, path, plain));
 
 export const loadCommits = createServerFn({ method: "GET" })
-  .validator((d: { repo: string; rev: string; path?: string; cursor?: string }) => d)
-  .handler(({ data: { repo, rev, path, cursor } }) => readCommits(serverCode(), repo, rev, path, cursor));
+  .validator((d: { repo: string; rev: string; path?: string; cursor?: string; filter?: CommitFilter }) => ({ ...d, filter: readFilter(d.filter ?? {}) }))
+  .handler(({ data: { repo, rev, path, cursor, filter } }) => readCommits(serverCode(), repo, rev, path, cursor, filter));
 
 export const loadReleases = createServerFn({ method: "GET" })
   .validator((d: { repo: string; before?: string }) => d)
   .handler(({ data: { repo, before } }) => readReleases(createReleasesApi(serverApi()), repo, before));
+
+export const loadLatestRelease = createServerFn({ method: "GET" })
+  .validator((d: { repo: string }) => d)
+  .handler(({ data: { repo } }) => readLatestRelease(createReleasesApi(serverApi()), repo));
 
 export const loadRelease = createServerFn({ method: "GET" })
   .validator((d: { repo: string; tag: string }) => d)

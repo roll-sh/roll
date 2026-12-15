@@ -127,11 +127,13 @@ CREATE TABLE IF NOT EXISTS note_tells (
     why TEXT NOT NULL DEFAULT 'thread',
     UNIQUE (review_id, to_handle)
 );
--- Each person's own setting for the mail about notes (`notes::NoteMail`), by account (`usr_…`).
+-- Each person's own settings for previews' mail, by account (`usr_…`): about notes
+-- (`notes::NoteMail`), and about their pushes' failed previews (`preview_mail`, on by default).
 CREATE TABLE IF NOT EXISTS note_mail_prefs (
     person TEXT PRIMARY KEY,
     mail TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    preview_mail INTEGER NOT NULL DEFAULT 1
 );
 -- The notes guests left through a share link (their reviews on the change).
 CREATE TABLE IF NOT EXISTS guest_notes (
@@ -901,7 +903,7 @@ pub const VISITORS: usize = 8;
 pub struct Tell {
     pub id: String,
     pub preview: String,
-    /// Their roll handle.
+    /// Their roll handle; their account (`usr_…`) for a failed preview's ([`crate::notes::Why::Failed`]).
     pub to: String,
     pub subject: String,
     pub text: String,
@@ -1653,6 +1655,9 @@ impl Store {
         if !db.has_column("resources", "mask_digest")? {
             db.add_column("resources", "mask_digest", "TEXT")?;
         }
+        if !db.has_column("note_mail_prefs", "preview_mail")? {
+            db.add_column("note_mail_prefs", "preview_mail", "INTEGER NOT NULL DEFAULT 1")?;
+        }
         // Why a tell's person is told (`notes::Why`): what their own setting weighs.
         if !db.has_column("note_tells", "why")? {
             db.add_column("note_tells", "why", "TEXT NOT NULL DEFAULT 'thread'")?;
@@ -1712,7 +1717,9 @@ impl Store {
                 db.add_column("previews", col, "INTEGER")?;
             }
         }
-        for col in ["released", "schema_head", "schema_changes", "runs", "ran_head", "teardown_error", "schema_risks", "reported_by"] {
+        // `failed_told`: the head whose failure its change's author was mailed about (once a head,
+        // `Store::add_failed_tell`).
+        for col in ["released", "schema_head", "schema_changes", "runs", "ran_head", "teardown_error", "schema_risks", "reported_by", "failed_told"] {
             if !db.has_column("previews", col)? {
                 db.add_column("previews", col, "TEXT")?;
             }
@@ -5944,30 +5951,77 @@ impl Store {
         Ok(at.unwrap_or(0))
     }
 
-    /// Whether an unsubscribe link that signed `signed` as `person`'s last change still works:
-    /// their mail is off, or they haven't changed it since (what [`Self::unsubscribe_note_mail`]
-    /// decides, read only).
-    pub fn unsubscribe_works(&self, person: &str, signed: i64) -> Result<bool> {
-        let kept: Option<(String, i64)> = self.db.read(|c| c.query_row("SELECT mail, updated_at FROM note_mail_prefs WHERE person = ?", [person], |r| Ok((r.get(0)?, r.get(1)?))).optional())?;
-        Ok(kept.is_none_or(|(mail, at)| mail == crate::notes::NoteMail::Off.as_str() || at <= signed))
+    /// Whether an unsubscribe link of `what` that signed `signed` as `person`'s last change still
+    /// works: that mail is off, or they haven't changed their settings since (what
+    /// [`Self::unsubscribe_mail`] decides, read only).
+    pub fn unsubscribe_works(&self, person: &str, signed: i64, what: crate::notes::Unsubscribe) -> Result<bool> {
+        let kept: Option<(String, bool, i64)> = self.db.read(|c| c.query_row("SELECT mail, preview_mail, updated_at FROM note_mail_prefs WHERE person = ?", [person], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?))).optional())?;
+        Ok(kept.is_none_or(|(mail, preview, at)| off_already(what, &mail, preview) || at <= signed))
     }
 
-    /// An unsubscribe link's click: `person`'s mail about notes `off`, unless their setting
-    /// changed after `signed` (the link's moment of it): `false` then, and nothing changes. Off
-    /// already: left as it is (a second click answers the same), until they turn mail back on.
-    pub fn unsubscribe_note_mail(&self, person: &str, signed: i64) -> Result<bool> {
+    /// An unsubscribe link's click: `person`'s mail of `what` (about notes, or about failed
+    /// previews) off, unless their settings changed after `signed` (the link's moment of them):
+    /// `false` then, and nothing changes. Off already: left as it is (a second click answers the
+    /// same), until they turn it back on.
+    pub fn unsubscribe_mail(&self, person: &str, signed: i64, what: crate::notes::Unsubscribe) -> Result<bool> {
         let now = self.now_ms()?;
-        let off = crate::notes::NoteMail::Off.as_str();
         self.db.write(|c| {
-            let kept: Option<(String, i64)> = c.query_row("SELECT mail, updated_at FROM note_mail_prefs WHERE person = ?", [person], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-            match kept {
-                Some((mail, _)) if mail == off => return Ok::<_, Error>(true),
-                Some((_, at)) if at > signed => return Ok(false),
+            let kept: Option<(String, bool, i64)> = c.query_row("SELECT mail, preview_mail, updated_at FROM note_mail_prefs WHERE person = ?", [person], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?))).optional()?;
+            match &kept {
+                Some((mail, preview, _)) if off_already(what, mail, *preview) => return Ok::<_, Error>(true),
+                Some((.., at)) if *at > signed => return Ok(false),
                 _ => {}
             }
+            let (mail, preview) = match (what, kept) {
+                (crate::notes::Unsubscribe::Notes, k) => (crate::notes::NoteMail::Off.as_str().to_string(), k.is_none_or(|(_, p, _)| p)),
+                (crate::notes::Unsubscribe::Failed, k) => (k.map_or_else(|| crate::notes::NoteMail::All.as_str().to_string(), |(m, ..)| m), false),
+            };
             c.execute(
-                "INSERT INTO note_mail_prefs (person, mail, updated_at) VALUES (?, ?, ?) ON CONFLICT (person) DO UPDATE SET mail = excluded.mail, updated_at = excluded.updated_at",
-                params![person, off, now],
+                "INSERT INTO note_mail_prefs (person, mail, preview_mail, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (person) DO UPDATE SET mail = excluded.mail, preview_mail = excluded.preview_mail, updated_at = excluded.updated_at",
+                params![person, mail, preview as i64, now],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// Person `person`'s (`usr_…`) own setting for the mail about their pushes' failed previews:
+    /// on until they say otherwise.
+    pub fn preview_mail(&self, person: &str) -> Result<bool> {
+        let kept: Option<i64> = self.db.read(|c| c.query_row("SELECT preview_mail FROM note_mail_prefs WHERE person = ?", [person], |r| r.get(0)).optional())?;
+        Ok(kept.is_none_or(|on| on != 0))
+    }
+
+    pub fn set_preview_mail(&self, person: &str, on: bool) -> Result<()> {
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            c.execute(
+                "INSERT INTO note_mail_prefs (person, mail, preview_mail, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (person) DO UPDATE SET preview_mail = excluded.preview_mail, updated_at = excluded.updated_at",
+                params![person, crate::notes::NoteMail::All.as_str(), on as i64, now],
+            )
+            .map(drop)
+        })?;
+        Ok(())
+    }
+
+    /// The head whose failure preview `id`'s change's author was last mailed about, if any.
+    pub fn failed_told(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.db.read(|c| c.query_row("SELECT failed_told FROM previews WHERE id = ?", [id], |r| r.get::<_, Option<String>>(0)).optional())?.flatten())
+    }
+
+    /// Mail to account `to` (`usr_…`) that preview `id` failed at `head`, queued with the tells
+    /// ([`Self::claim_tells`]) once a head: the preview's `failed_told` moves to `head` in the
+    /// same write (a compare-and-swap), so a retry that fails again, or a second node that saw the
+    /// same failure, queues nothing. `false`: told already.
+    pub fn add_failed_tell(&self, id: &str, head: &str, to: &str, subject: &str, text: &str) -> Result<bool> {
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            let moved = c.execute("UPDATE previews SET failed_told = ? WHERE id = ? AND (failed_told IS NULL OR failed_told <> ?)", params![head, id, head])?;
+            if moved == 0 {
+                return Ok::<_, Error>(false);
+            }
+            c.execute(
+                "INSERT INTO note_tells (id, preview_id, review_id, to_handle, subject, text, next_at, why) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                params![format!("tel_{}", &new_token()[..12]), id, format!("failed:{head}"), to, subject, text, now, crate::notes::Why::Failed.as_str()],
             )?;
             Ok(true)
         })
@@ -6602,6 +6656,15 @@ pub fn month_start(now_ms: i64) -> i64 {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     (days - (d - 1)) * 86_400_000
+}
+
+/// Whether `what`'s mail is off in a person's kept settings (`mail`: about notes; `preview`: about
+/// failed previews).
+fn off_already(what: crate::notes::Unsubscribe, mail: &str, preview: bool) -> bool {
+    match what {
+        crate::notes::Unsubscribe::Notes => mail == crate::notes::NoteMail::Off.as_str(),
+        crate::notes::Unsubscribe::Failed => !preview,
+    }
 }
 
 #[cfg(test)]

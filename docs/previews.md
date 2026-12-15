@@ -744,7 +744,8 @@ behind the `Apps` trait:
     those.
   - Deleting the preview deletes the environments.
 - **`roll.toml` containers**, when the project has no roll apps services. The services are the
-  project's repos whose `roll.toml` has a `[preview]` section, named after the repo. A repo with
+  project's repos whose `roll.toml` has a `[preview]` section, named after the repo, and each of
+  a repo's `[[preview.services]]` (several from one repo, each in its own `dir`: "`[preview]`"). A repo with
   a Compose file and no `roll.toml` gets its services from roll apps' Compose import (`roll apps
   import-compose`, New service's "A file"; docs/apps/README.md), whose services then come into
   each preview through their `pv-` environments: previews read no Compose file themselves, so the
@@ -936,6 +937,63 @@ pages = ["/pricing"]         # more pages for its screenshots; hide = [".clock"]
 `image`, `run` and `port` are required; `build` and `run` are shell commands (`sh -c`, 8 KiB at
 most).
 
+**Several services from one repo** (Vercel's root directory per project, Render's blueprints,
+Railway's services of one repo). A monorepo's web and api both run with `[[preview.services]]`,
+each in its own folder, instead of `[preview]`:
+
+```toml
+[[preview.services]]
+name = "web"                 # required, each name once: its host and ROLL_PREVIEW_URL_WEB
+dir = "apps/web"             # build and run here; watch is relative to it (default: the root)
+image = "node:22-slim"
+build = "corepack enable && pnpm i --frozen-lockfile && pnpm --filter web build"
+run = "pnpm --filter web start --port $PORT"
+port = 3000
+health = "/"
+watch = ["**", "/packages/ui/**"]
+
+[[preview.services]]
+name = "api"
+dir = "apps/api"
+image = "python:3.13-slim"
+build = "pip install -r requirements.txt"
+run = "uvicorn main:app --host 0.0.0.0 --port $PORT"
+port = 8000
+health = "/healthz"
+```
+
+- **The keys.** Each service takes `[preview]`'s keys (`image`, `build`, `run`, `port`,
+  `health`, `watch`, `memory`, `cpus`, `env`, `skew_protection`, `pages`, `hide`,
+  `[[preview.services.states]]`) plus `name` and `dir`. `postgres`, `redis` and `auto` stay
+  `[preview]`'s: they're roll code's own single-container previews', which run one `[preview]`
+  only (a repo with `[[preview.services]]` says so there).
+- **The rules.** `name` is required and is a service name as everywhere (1–20 of a-z, 0-9 and
+  `-`). A repo runs at most 8 services (`config::MAX_SERVICES`). `[preview]` with
+  `[[preview.services]]`, a name used twice, a service with no name and a ninth service are each
+  `roll.toml` errors, said as any is (the preview fails converging with it, naming the key).
+  `[preview]` stays the one-service shorthand at the repo's root, unchanged (it takes no `dir`).
+- **`dir`** is a folder of the repo, written relative to its root (`apps/web`; a trailing `/` is
+  dropped): never absolute, never `.` or `..`, each part of `A-Za-z0-9._-`, or `roll.toml` is
+  refused. The tree is still copied in whole, and the service's `build` and `run` run inside
+  that folder of it (`cd apps/web && …`), so a workspace's shared packages are there.
+  A pushed tree is hostile: before the tree is copied for a start or a build, every part of
+  `dir` is read with `symlink_metadata` in the leased work tree (as `roll.toml` is), and a part
+  that is a link (out of the tree or not), a file, or isn't there fails that service's start
+  saying which (`apps/web is a link…`, `apps/web isn't in the tree at this revision`). The
+  other services start as they would.
+- **`watch` is relative to `dir`**: `src/**` is `apps/web/src/**`, `/package.json` the folder's
+  own, a bare name (`*.ts`) at any depth under it, and `**` the whole folder. Without `watch`,
+  every push rebuilds every service, as with `[preview]`; a folder's own `watch = ["**"]` keeps
+  a service's build through pushes that only touch another's.
+- **Side by side in one preview.** Each service is one of the preview's services as a repo's
+  `[preview]` is: a host of its own (`web-pr482-shop…`, `api-pr482-shop…`), and every service
+  gets every other's URL as `ROLL_PREVIEW_URL_<NAME>` (`ROLL_PREVIEW_URL_API`), as roll apps'
+  services do. Builds are per service (`build:web`, its own kept image), health is per service,
+  and the preview is `ready` once every one answers.
+  `several_services_from_one_repo_run_each_in_its_own_dir`,
+  `a_services_dir_never_leaves_its_tree`,
+  `preview_and_preview_services_together_is_a_config_error`.
+
 **Build once, start fast** (Vercel, Render and Railway build once per commit and wake from the
 result). Without `build`, `run` does everything at every start: the first visit, every push and
 every wake after the freeze window pays for the whole install and build. With `build`, roll's
@@ -987,10 +1045,12 @@ has a URL. roll does the same for `roll.toml` services, without writing anything
   detector (`crates/apps-build`'s `plan`: Next.js, Vite, Astro, Remix, Python, Go, Ruby, PHP, a
   static `index.html`…) reads the default branch's head through previews' code port
   (`Source::suggest`, a leased work tree read as a hostile one, `DirTree`). It only reads files:
-  nothing is installed, built or run. A root it can't place falls back to the first folder roll
-  apps' monorepo import finds an app in (`candidates`), which the section then `cd`s into and
-  `watch`es.
-- **The section** (`roll_previews::suggest`): `image` is the image roll apps' build of it starts
+  nothing is installed, built or run. A root it can't place falls back to the folders roll apps'
+  monorepo import finds an app in (`candidates`): one is a `[preview]` that `cd`s into it and
+  `watch`es it, and several (a `package.json` with a start script in `apps/web` and in
+  `apps/api`, a Python app beside a Next.js one) are `[[preview.services]]`, one per folder (at
+  most 8), named after it, with its `dir` and `watch = ["**"]`.
+- **The section** (`roll_previews::suggest`, or each service): `image` is the image roll apps' build of it starts
   from (`node:22-slim`; `oven/bun:1` for bun), `run` its install, build and start commands joined
   (`corepack enable` first for pnpm and yarn), `port` the one roll apps would give it, `health`
   when its framework declares one (Rails' and Laravel's `/up`), and `watch` for a folder's app. A
@@ -5156,6 +5216,33 @@ service's: "Notes on every preview", below).
   link to the person's settings (`/dashboard/account`, on roll's own URL). Its route is public at
   rolld's gate; `/v1/previews/mail/me` is a person's session's only (roll-access's
   `OPERATOR_ONLY`: no token sets someone's mail). `a_persons_own_mail_setting_and_one_click_unsubscribe`.
+- **Told when your push broke its preview** (Vercel mails a deployment's author when it fails).
+  When a preview's converge fails, its change's author is mailed, once a head: the preview keeps
+  the head it told of (`previews.failed_told`), moved in the same write that queues the mail (a
+  compare-and-swap), so a retry that fails again at the same head, or a second node that saw the
+  same failure, queues nothing, and the next push's failure is told again. The author is a roll
+  account: a pull request's author as its host checked it (`verified_author`, a GitHub login one
+  account linked, `Visitors::account_of_github`; a login two accounts claim names nobody), never
+  the name a change gives itself; a roll change's own author (its handle) only when the change is
+  trusted, since a fork's names whoever its pusher wrote, so a fork's preview mails only a person
+  its host vouched for; a preview of no change, the person who made it (`created_by`). These are
+  the names `GET /v1/previews?by=me` matches a person by (`Engine::authored_by`). Nobody else is told (the project's watchers have the `failed` event and the
+  "Tell me when a pull request's preview fails" automation). The mail says the preview's
+  change (`acme/web #4`) and title, its project's name, the head, the error's first 10 lines and
+  the end (20 lines) of the newest output kept for that head that didn't come up ("Kept output"),
+  each line at most 300 characters with control characters dropped, all masked as its logs are,
+  together and again (a value that became a secret since is masked too; when the masks can't be
+  read, no details at all), then a link to its sheet (`/dashboard/projects/{project}/previews?preview=`,
+  on roll's own URL). It goes through the tells' queue (`note_tells`, `why = 'failed'`, to the
+  account), claimed by `next_at` and dropped once sent, to the person's own address only while
+  their own role in the project opens its previews (`Visitors::mail`, checked when it goes), with
+  their one-click unsubscribe link: the same link and signing as the mail about notes, its token
+  signing a scope of its own (`previews-failed-mail`), which turns only `preview_mail` off (the GET
+  page says so). `preview_mail` is each person's own (`note_mail_prefs.preview_mail`, on by
+  default, `GET`/`PUT /v1/previews/mail/me`, the Account page's Failed previews switch), read
+  when the mail goes, so turning it off holds back what's queued. There's no project switch: it's
+  one mail a push, to the person who pushed. `a_failed_preview_mails_its_changes_author_once_a_head`,
+  `preview_mail_off_sends_nothing`.
 - Notes as Slack threads (Vercel's comments in Slack), both ways, through roll code's chat ops
   (docs/code/chatops.md): the "Preview notes as Slack threads" automation template (trigger
   `code` on `review` events, step `slack.note` with a channel) posts each new note as a message
@@ -5286,10 +5373,10 @@ every route rolld serves under `/v1/previews` with one.
 | `POST /v1/previews` | `{project, repo, branch? , change?}` | 201 `Preview` (or 200 with the project's existing one). 404 unless the repo is on the project's canvas and the project stands for it (`Workspace::trusts`, as for the previews it makes itself: a preview builds and runs the repo). 409 when the change's preview is another project's (a change has one; it's never handed to another project); 400 when `X-Roll-Project` (the project roll-access decided the create on) names another project than the body |
 | `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "note" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head; `note` is a note or a reply said on the preview's pages (a branch's, main's or a Git URL service's own, in the write that keeps it; a change's, as roll code takes its review, once a review), `data: {head, id, reply_to: string \| null, path: string \| null, branch: string \| null, by, outside, note, mentions: string[]}`: `id` the note's or reply's (a change's: its review's), `reply_to` the note a reply answers, `path` its page, `note` its words on one line, cut to 280 characters (`…` where cut), `mentions` the handles it mentions that name someone who can open the project's previews (at most 10; never one that names nobody, and none from outside the team); `outside` a share link's guest's, a reader's who can't push, or any on a fork's preview, which roll MCP's lockdown withholds (`note`, `path`, a guest's name). Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
 | `GET /v1/previews/health` | | `{reseal: {key, resealed: "all" \| n, unopened, finished_at} \| null}`: the reseal after a deployment-key rotation ("Credentials at rest", "Key rotation"); null with no deployment key. The operator's and an admin account's (roll-access's catalogue: a token or another person gets 403) |
-| `GET /v1/previews/mail/me` | | `{note_mail: "all" \| "threads" \| "off"}`: the signed-in person's own setting for the mail about notes, in every project ("Your own mail"); 400 for the operator (no person). Never a token's (403) |
-| `PUT /v1/previews/mail/me` | `{note_mail: "all" \| "threads" \| "off"}` | `{note_mail}`: what of the mail about notes reaches the caller from now on, queued mail too |
+| `GET /v1/previews/mail/me` | | `{note_mail: "all" \| "threads" \| "off", preview_mail: boolean}`: the signed-in person's own settings for the mail about notes ("Your own mail") and about their pushes' failed previews ("Told when your push broke its preview", `true` until they turn it off), in every project; 400 for the operator (no person). Never a token's (403) |
+| `PUT /v1/previews/mail/me` | `{note_mail?: "all" \| "threads" \| "off", preview_mail?: boolean}` (one at least; 400 with neither) | `{note_mail, preview_mail}`: what of previews' mail reaches the caller from now on, queued mail too |
 | `GET /v1/previews/unsubscribe?t=` | | An HTML page that asks (it never acts); 400 for a link roll didn't sign, that expired, or made before the person last changed their setting (while their mail is on). Public: the token is the credential |
-| `POST /v1/previews/unsubscribe?t=` | (`List-Unsubscribe=One-Click`, not read) | An HTML page: the link's person's previews mail is `off` now (RFC 8058); 400 for a bad, expired or superseded link |
+| `POST /v1/previews/unsubscribe?t=` | (`List-Unsubscribe=One-Click`, not read) | An HTML page: the mail the link is about is off now for its person (RFC 8058): `note_mail` `off` from a mail about notes, `preview_mail` `false` from a failed preview's; 400 for a bad, expired or superseded link |
 | `GET /v1/previews/{id}` | | `Preview` |
 | `DELETE /v1/previews/{id}` | | 202 `Preview` (`desired: "deleted"`) |
 | `POST /v1/previews/{id}/refresh` | | `Preview`: redeploy now |
@@ -6902,19 +6989,21 @@ start (a wake, a restart, an earlier push) runs only `run` ("`[preview]`").
 Then a fork approved from GitHub: `roll/approve`'s Approve and run on the head it's on, and
 `@roll preview approve` on every host that says who can push ("Forks").
 Then your previews in one place: `GET /v1/previews?by=me` and "Your previews" across projects.
+Then several services from one repo: `[[preview.services]]`, each named and run in its own `dir`
+(checked against the pushed tree, no link out of it), side by side in one preview with their own
+hosts and `ROLL_PREVIEW_URL_<NAME>`, and suggested for a monorepo with an app in several folders
+("`[preview]`").
+Then told when your push broke its preview: a failed preview mails its change's author once a
+head, under their own `preview_mail` ("Told when your push broke its preview").
 
-1. **Several services from one repo**: `[[preview.services]]`, each with its own `dir`;
-   `[preview]` stays the one-service shorthand.
-2. **Told when your push broke its preview**: a per-person `preview_mail`, on by default as
-   `note_mail` is.
-3. **Seeded once, branched many**: `seed.base`.
-4. **A failed flow's run as a replay**: flows recorded with session replay's recorder, the
+1. **Seeded once, branched many**: `seed.base`.
+2. **A failed flow's run as a replay**: flows recorded with session replay's recorder, the
    recording kept when one fails.
-5. **SQL on a preview's branch**: a query console as the branch's own role, as `reveal`, with an
+3. **SQL on a preview's branch**: a query console as the branch's own role, as `reveal`, with an
    MCP tool.
-6. **Check settings named for what they are**: `github.*`'s check rules move to `checks.*`, the
+4. **Check settings named for what they are**: `github.*`'s check rules move to `checks.*`, the
    old names kept as an alias.
-7. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+5. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the

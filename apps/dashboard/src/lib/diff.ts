@@ -5,6 +5,39 @@ export interface Line {
   text: string;
   old: number | null;
   new: number | null;
+  /** A hunk row's place between the unchanged lines the diff leaves out (expanding them). */
+  gap?: Gap;
+}
+
+/**
+ * The unchanged lines hidden above a hunk row: `index` counts the gaps from the file's start (the
+ * one after the last hunk is last; it has a row of its own once the file is read); `at` says which
+ * ends it has; `hidden` is how many are still left out (null: the gap after the last hunk before
+ * the file's read, which may hold none).
+ */
+export interface Gap {
+  index: number;
+  at: "start" | "between" | "end";
+  hidden: number | null;
+}
+
+/** Each gap's lines shown, by its index: `top` from the change above it, `bottom` up from the one below. */
+export type Reveal = Record<number, { top: number; bottom: number }>;
+
+/** A file's text read to expand its diff, and how far: `all`, or gap by gap. */
+export type Expansion = { text: string; reveal: Reveal | "all" };
+
+/** The new side's first line of a hunk (a hunk with no new lines names the line before it). */
+function hunkNewStart(header: string): number | null {
+  const m = /@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(header);
+  if (!m) return null;
+  return Number(m[1]) + (m[2] === "0" ? 1 : 0);
+}
+
+function fileRows(text: string): string[] {
+  const file = text.split("\n");
+  if (file.length && file[file.length - 1] === "") file.pop();
+  return file;
 }
 
 /**
@@ -45,8 +78,7 @@ export function parsePatch(patch: string): Line[] {
  * hunks before it leave. Hunk headers go; added, deleted and context lines stay as they were.
  */
 export function expandAll(lines: Line[], newText: string): Line[] {
-  const file = newText.split("\n");
-  if (file.length && file[file.length - 1] === "") file.pop();
+  const file = fileRows(newText);
   const out: Line[] = [];
   // The next line on each side, before the first hunk the same on both.
   let nextOld = 1;
@@ -56,8 +88,8 @@ export function expandAll(lines: Line[], newText: string): Line[] {
   };
   for (const l of lines) {
     if (l.kind === "hunk") {
-      const m = /@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(l.text);
-      if (m) fill(Number(m[2]));
+      const start = hunkNewStart(l.text);
+      if (start !== null) fill(start);
       continue;
     }
     out.push(l);
@@ -109,10 +141,96 @@ export function hideWhitespace(lines: Line[]): Line[] {
   return out;
 }
 
+/**
+ * A diff expanded gap by gap (GitHub's 20 lines at a time): each hunk row gets its gap, how many
+ * unchanged lines above it are left out, and the lines `reveal` asks for come from the new file,
+ * numbered on both sides by the offset the hunks before them leave. A gap shown whole loses its row.
+ * Without the file's text (not read yet) only the rows' gaps are marked; the gap after the last
+ * hunk needs the text to be known at all.
+ */
+export function expandSome(lines: Line[], newText: string | null, reveal: Reveal = {}): Line[] {
+  const file = newText === null ? null : fileRows(newText);
+  const out: Line[] = [];
+  let nextOld = 1;
+  let nextNew = 1;
+  let gap = 0;
+  // The unchanged lines from `nextNew` up to `upto`, as far as they're shown, and the row in the
+  // place of the rest (`header`, or one of its own after the last hunk).
+  const fill = (upto: number, header: Line | null) => {
+    const off = nextOld - nextNew;
+    const last = file ? Math.min(upto - 1, file.length) : upto - 1;
+    const total = Math.max(0, last - nextNew + 1);
+    const r = (file && reveal[gap]) || { top: 0, bottom: 0 };
+    const top = Math.min(r.top, total);
+    const bottom = Math.min(r.bottom, total - top);
+    const hidden = total - top - bottom;
+    const row = (n: number): Line => ({ kind: "ctx", text: file![n - 1], old: n + off, new: n });
+    for (let n = nextNew; n < nextNew + top; n++) out.push(row(n));
+    const at = !header ? "end" : gap === 0 ? "start" : "between";
+    if (header && (hidden > 0 || total === 0)) out.push({ ...header, gap: { index: gap, at, hidden } });
+    else if (!header && hidden > 0) out.push({ kind: "hunk", text: "", old: null, new: null, gap: { index: gap, at, hidden } });
+    for (let n = last - bottom + 1; n <= last; n++) out.push(row(n));
+    gap++;
+  };
+  for (const l of lines) {
+    const start = l.kind === "hunk" ? hunkNewStart(l.text) : null;
+    if (start !== null) {
+      fill(start, l);
+      continue;
+    }
+    out.push(l);
+    if (l.old !== null) nextOld = l.old + 1;
+    if (l.new !== null) nextNew = l.new + 1;
+  }
+  if (file) fill(file.length + 1, null);
+  else if (mayGoOn(lines)) out.push({ kind: "hunk", text: "", old: null, new: null, gap: { index: gap, at: "end", hidden: null } });
+  return out;
+}
+
+/** Whether a changed file's diff may stop short of its end (so there may be lines after the last
+ *  hunk): not an added or deleted file's, nor one whose patch reached a side's end (`\ No newline`). */
+function mayGoOn(lines: Line[]): boolean {
+  const last = lines.findLastIndex((l) => l.kind === "hunk");
+  if (last < 0) return false;
+  const m = /@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(lines[last].text);
+  if (!m || m[1] === "0" || m[3] === "0") return false;
+  return !lines.slice(last).some((l) => l.kind === "note");
+}
+
 /** A file's rows as the diff shows them: expanded from its new text when read, whitespace hidden when asked. */
-export function fileLines(patch: string, whole: string | null, quiet: boolean): Line[] {
-  const parsed = whole !== null ? expandAll(parsePatch(patch), whole) : parsePatch(patch);
-  return quiet ? hideWhitespace(parsed) : parsed;
+export function fileLines(patch: string, exp: Expansion | null, quiet: boolean, expandable = false): Line[] {
+  const parsed = parsePatch(patch);
+  // Not expandable (no file to read: a preview, a submodule): its gaps aren't marked at all.
+  const lines = !exp ? (expandable ? expandSome(parsed, null) : parsed) : exp.reveal === "all" ? expandAll(parsed, exp.text) : expandSome(parsed, exp.text, exp.reveal);
+  return quiet ? hideWhitespace(lines) : lines;
+}
+
+/**
+ * Line rows (`diffLines`'s) as a unified patch with `context` unchanged lines around each change,
+ * and its counts: what a diff view takes, for a change that isn't stored yet (an edit's preview).
+ */
+export function toPatch(rows: Line[], context = 3): { patch: string; additions: number; deletions: number } {
+  const changed = rows.map((r, i) => (r.kind === "ctx" ? -1 : i)).filter((i) => i >= 0);
+  let patch = "";
+  let i = 0;
+  while (i < changed.length) {
+    // A hunk: changes no more than twice the context apart, with the context around them.
+    let j = i;
+    while (j + 1 < changed.length && changed[j + 1] - changed[j] <= 2 * context) j++;
+    const from = Math.max(0, changed[i] - context);
+    const to = Math.min(rows.length, changed[j] + context + 1);
+    const part = rows.slice(from, to);
+    const olds = part.filter((r) => r.kind !== "add").length;
+    const news = part.filter((r) => r.kind !== "del").length;
+    // Where each side starts: the first row's number, or (none on a side) the line before it.
+    const before = rows.slice(0, from);
+    const oldStart = olds ? (part.find((r) => r.old !== null)?.old ?? 0) : before.filter((r) => r.kind !== "add").length;
+    const newStart = news ? (part.find((r) => r.new !== null)?.new ?? 0) : before.filter((r) => r.kind !== "del").length;
+    patch += `@@ -${oldStart},${olds} +${newStart},${news} @@\n`;
+    for (const r of part) patch += `${r.kind === "add" ? "+" : r.kind === "del" ? "-" : " "}${r.text}\n`;
+    i = j + 1;
+  }
+  return { patch, additions: rows.filter((r) => r.kind === "add").length, deletions: rows.filter((r) => r.kind === "del").length };
 }
 
 export type Side = Line | null;
@@ -143,11 +261,25 @@ export function splitRows(lines: Line[]): [Side, Side][] {
  * one added.
  */
 export function diffLines(a: string, b: string, limit = 4_000_000): Line[] {
-  const x = a.split("\n");
-  const y = b.split("\n");
+  const xs = a.split("\n");
+  const ys = b.split("\n");
+  // The lines both start and end with are unchanged: the comparison is only of what's between
+  // (an edit of a long file is a few lines, not its length squared).
+  let head = 0;
+  while (head < xs.length && head < ys.length && xs[head] === ys[head]) head++;
+  let tail = 0;
+  while (tail < xs.length - head && tail < ys.length - head && xs[xs.length - 1 - tail] === ys[ys.length - 1 - tail]) tail++;
+  const before = xs.slice(0, head).map((t, k): Line => ({ kind: "ctx", text: t, old: k + 1, new: k + 1 }));
+  const after = xs.slice(xs.length - tail).map((t, k): Line => ({ kind: "ctx", text: t, old: xs.length - tail + k + 1, new: ys.length - tail + k + 1 }));
+  const mid = diffMiddle(xs.slice(head, xs.length - tail), ys.slice(head, ys.length - tail), head, limit);
+  return [...before, ...mid, ...after];
+}
+
+/** The longest-common-subsequence rows of two runs of lines, numbered from `at` (both sides). */
+function diffMiddle(x: string[], y: string[], at: number, limit: number): Line[] {
   const n = x.length;
   const m = y.length;
-  if (n * m > limit) return [...x.map((t, i): Line => ({ kind: "del", text: t, old: i + 1, new: null })), ...y.map((t, j): Line => ({ kind: "add", text: t, old: null, new: j + 1 }))];
+  if (n * m > limit) return [...x.map((t, i): Line => ({ kind: "del", text: t, old: at + i + 1, new: null })), ...y.map((t, j): Line => ({ kind: "add", text: t, old: null, new: at + j + 1 }))];
   // lcs[i][j]: the common lines of x[i..] and y[j..].
   const lcs = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
   for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) lcs[i][j] = x[i] === y[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
@@ -155,9 +287,9 @@ export function diffLines(a: string, b: string, limit = 4_000_000): Line[] {
   let i = 0;
   let j = 0;
   while (i < n || j < m) {
-    if (i < n && j < m && x[i] === y[j]) out.push({ kind: "ctx", text: x[i], old: ++i, new: ++j });
-    else if (i < n && (j === m || lcs[i + 1][j] >= lcs[i][j + 1])) out.push({ kind: "del", text: x[i], old: ++i, new: null });
-    else out.push({ kind: "add", text: y[j], old: null, new: ++j });
+    if (i < n && j < m && x[i] === y[j]) out.push({ kind: "ctx", text: x[i], old: at + ++i, new: at + ++j });
+    else if (i < n && (j === m || lcs[i + 1][j] >= lcs[i][j + 1])) out.push({ kind: "del", text: x[i], old: at + ++i, new: null });
+    else out.push({ kind: "add", text: y[j], old: null, new: at + ++j });
   }
   return out;
 }

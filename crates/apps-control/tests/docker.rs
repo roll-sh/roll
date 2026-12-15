@@ -686,7 +686,15 @@ async fn a_warm_redeploy_is_measured_and_held_to_a_ceiling() {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
-        let (_, d) = call(&w.api, "GET", &format!("{env}/deploys/{dep}"), None, "application/json", None).await;
+        // The router moves just before the store's switch: the store follows within moments.
+        let mut d = Value::Null;
+        for _ in 0..250 {
+            d = call(&w.api, "GET", &format!("{env}/deploys/{dep}"), None, "application/json", None).await.1;
+            if d["status"] == "active" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert_eq!(d["status"], "active", "{d}");
         // npm's install never ran: its layer came from the cache (this builder's, or roll
         // storage's on a new one), and only the one-line change built.
@@ -3176,6 +3184,27 @@ async fn calls_between_two_services_are_counted_on_their_edge() {
     assert!(left.is_empty(), "the instance, its sandbox and its counter are gone: {left}");
     let _ = docker(&["network", "rm", &net]).await;
     w.apps.shutdown().await;
+    // Everything it made carried its home's label, so the documented cleanup filter finds it all.
+    nothing_left_of_home(w._dir.path()).await;
+}
+
+/// No container, volume or network labelled with home `dir` is left on Docker, after a few
+/// seconds for what goes in the background (the metadata probe's).
+async fn nothing_left_of_home(dir: &std::path::Path) {
+    use apps_control::runtime::docker::{HOME_LABEL, docker};
+    let home = format!("label={HOME_LABEL}={}", dir.display());
+    let mut left = String::new();
+    for _ in 0..50 {
+        left.clear();
+        for (what, format) in [(&["ps", "-a"][..], "{{.Names}}"), (&["volume", "ls"][..], "{{.Name}}"), (&["network", "ls"][..], "{{.Name}}")] {
+            left += &docker(&[what, &["--filter", &home, "--format", format]].concat()).await.unwrap();
+        }
+        if left.trim().is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    panic!("left behind with {home}: {left}");
 }
 
 /// A project's layers in roll storage reach a builder that never built it (another node's, or one

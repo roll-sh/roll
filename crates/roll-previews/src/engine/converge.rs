@@ -69,6 +69,10 @@ impl Engine {
                 });
                 if let Ok(row) = updated {
                     let _ = self.store.log(&id, &format!("failed: {}", msg.lines().next().unwrap_or("")));
+                    // Its change's author is told, once a head (a retry that fails again tells nobody).
+                    if row.state == State::Failed && row.desired != Desired::Deleted {
+                        self.tell_failed(&row).await;
+                    }
                     if row.attempts == 1 {
                         self.report(row).await;
                     }
@@ -827,7 +831,7 @@ impl Engine {
                         },
                         None => String::new(),
                     };
-                    let spec = ServiceSpec { name: c.name.clone(), image: String::new(), build: None, run: String::new(), port: 0, memory_mb: c.memory_mb, cpus: 0.0, env: Vec::new(), health: None, skew_protection: false, states: Vec::new(), pages: Vec::new(), hide: Vec::new(), watch: Vec::new() };
+                    let spec = ServiceSpec { name: c.name.clone(), dir: None, image: String::new(), build: None, run: String::new(), port: 0, memory_mb: c.memory_mb, cpus: 0.0, env: Vec::new(), health: None, skew_protection: false, states: Vec::new(), pages: Vec::new(), hide: Vec::new(), watch: Vec::new() };
                     wanted.push((spec, c.repo.unwrap_or_default(), rev, true));
                 }
             }

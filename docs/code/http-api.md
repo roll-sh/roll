@@ -199,7 +199,7 @@ Repo = {
                            behind: number, error: string | null}},
   import: null | {state: "importing" | "done" | "error", commits, total: number | null, error: string | null},
   languages: {[name: string]: number /* bytes */},
-  readme: string | null /* path of the README at head, if any */,
+  readme: string | null /* path of the README at head, if any: .github/'s, else the root's, else docs/'s (GitHub's order) */,
   stats: {merges_today, merges_per_s, queue_depth, changesets, open_changes, open_work, contributors,
           merges_daily: number[] /* 30 daily counts, oldest first */,
           queue_batch: number /* changes in the merge queue's batch being tested now; 0 when none */},
@@ -279,7 +279,8 @@ GET /v1/code/clone-files/{owner}/{repo}/{generation}/{file} → binary pack or i
      Accept-Ranges: bytes, one range (206 with Content-Range, 416 past EOF), or 200
      for the whole file. ETag is the quoted SHA-256. A public file with matching
      If-None-Match returns 304. All downloads are private, no-store to clients.
-GET /refs → [{name /* "main" */, changeset, git: sha | null}]
+GET /refs?at= → [{name /* "main" */, changeset, git: sha | null}]
+     at: only the refs at these changesets (cs_… ids, comma-separated, 200 at most; 400 past that): a history page's marks
 GET /landings?after=&limit=&latest= → {events: [/* a `landed` event's data */ & {seq, at, kind: "landed"}], next}
      what landed on the repo after a place in the land log, oldest first (`limit` 1-500, default 100);
      `next` is past everything read (other repos' landings too); `latest=1` answers no events and the
@@ -297,8 +298,14 @@ GET /archive/{rev}.zip | /archive/{rev}.tar.gz → the files at rev under `<repo
      is left out); past 100,000 files or 2 GiB, 413 `archive_too_large` (clone it); 404 for a rev that isn't one;
      429 with `Retry-After` past 8 being built on a node or the caller's stream slots (each download takes one, as an
      event stream does); a client that takes nothing for 30 s ends its download
-GET /readme/{rev}?path= → {path, html /* rendered GitHub-flavoured markdown, sanitized, relative links rewritten to roll.sh */}
-GET /log?rev=&path=&limit=&cursor= → {items: ChangesetSummary[], cursor: string | null}
+GET /readme/{rev}?path= → {path, html /* rendered GitHub-flavoured markdown (alerts too: div.markdown-alert), sanitized (classes only markdown-alert* and a code block's language-*), relative links rewritten to roll.sh; no path: .github/'s README, else the root's, else docs/'s (GitHub's order) */}
+GET /log?rev=&path=&author=&q=&since=&until=&follow=&limit=&cursor= → {items: (ChangesetSummary & {path?})[], cursor: string | null, cursor_path?}
+     follow=1 (path a file): past the changeset that added it, the file it was renamed from (the same bytes and kind
+     deleted there, git log --follow's exact renames); an item where it had another name has path, and cursor_path is
+     the name the next page goes on with (send it as path with the cursor).
+     author: the author's name or email holds it; q: the message holds it (any case); since/until: authored at or
+     after / before (unix seconds). A page reads at most 20,000 changesets: cursor is where the next one starts whenever
+     history goes on, so a page shorter than limit with a cursor stopped there (the filters matched nothing more in it).
 GET /blame/{rev}/{*path} → {rev /* as asked */, changeset /* resolved */, path, lines, complete: bool, binary: bool,
       ranges: [{start, end /* 1-based, inclusive */, changeset, git_commit: sha | null, author: {name, email, time},
                 time, message /* first line */, before: id | null, before_path: string | null}]}
@@ -1299,9 +1306,12 @@ GET    /v1/code/agents/{owner}/bots/{handle}/memory?repo= → MemoryEntry[]     
 POST   /v1/code/agents/{owner}/bots/{handle}/memory {text, repo: string | null} → 201 MemoryEntry
        the bot itself with a turn's token (its source is that turn), or an admin (its source is them). An admin's `repo` is
        one the bot has access to (400 otherwise), null for everywhere; a turn's is always its turn's repo (null or that repo;
-       400 any other), and `untrusted` when the turn held anything untrusted (bots.md §7.8). Private when it names a private
-       repo, or the bot learned it in one (its turn's subject) or in a chat of a members-only bot. 413 `too_large` (2 KiB),
-       429 `memory_full` (500). The audit row (`memory.add`) says whether it's `untrusted`.
+       400 any other), and `untrusted` when the turn held anything untrusted (bots.md §7.8). An admin's from a token (a
+       scoped or OAuth grant, the operator's too, or an owner token) is `untrusted` and must name `repo` (400 for null:
+       confirming it with `owner_wide` makes it owner-wide); only an admin's session (or the operator's own token) adds a
+       trusted or owner-wide one. Private when it names a private repo, or the bot learned it in one (its turn's subject)
+       or in a chat of a members-only bot. 413 `too_large` (2 KiB), 429 `memory_full` (500). The audit row (`memory.add`)
+       says whether it's `untrusted`, and names a token's grant or owner token (`by`).
 PATCH  /v1/code/agents/{owner}/bots/{handle}/memory/{id} {text} → MemoryEntry         admin; `edited_by` is them
 POST   /v1/code/agents/{owner}/bots/{handle}/memory/{id}/confirm {owner_wide?: boolean} → MemoryEntry
        admin: no longer `untrusted` (`confirmed_by` is them), and with `owner_wide` for every repo (`repo: null`). 400 a
