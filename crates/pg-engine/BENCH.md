@@ -5703,6 +5703,28 @@ recorded one above does.
 TPC-H SF1's 22 (lane C, hashes equal): 65.103 / 65.089 G against 65.131 / 65.107 G, level; peak anon+shmem
 1,620-1,623 MB against 1,608-1,615 MB.
 
+## bpchar index keys compare as bpcharcmp does: the plain dist pair (2026-12-15, agent 352)
+
+HANDOFF "bpchar index keys compare as bpcharcmp does: index key format 4" has what changed. Plain dist builds
+(`tools/dist.sh`): **b130** = origin `a129241897`, **n130** = cand/a352-34's code on it (`c2b25eca5d`). A correctness
+change: the cells show nothing moved. Lane A, `l2prof.sh` with counts only (user instructions of the server's cgroup),
+B N N B:
+
+| cell | b130 | n130 |
+|---|---|---|
+| point selects (`pgbench -S`, scale 8, 8 clients, 200,000) | 6.493 / 6.515 G | 6.491 / 6.513 G |
+| char(12) primary key, 200,000 point selects (`cpsel`) | 37.113 / 37.066 G | 37.082 / 37.119 G |
+| the bulk DELETE (1M rows, two indexes, after an UPDATE of half) | 3.8209 / 3.8215 G | 3.8205 / 3.8205 G |
+
+TPC-B (`split2cg.sh`, scale 32, 32 clients, 480,000 counted, lane A, B N N B): user instructions a transaction 311,711 /
+309,989 → 312,446 / 311,066, roll-conn's 267,968 / 267,137 → 268,104 / 269,184 (inside TPC-B's spread). TPC-H SF1's 22
+(lane C, hashes equal): 65.121 / 65.112 G → 65.100 / 65.090 G; peak anon+shmem 1,613-1,620 MB both.
+
+- The char(12) cells first compared the key with a text expression (`k = 'c' || lpad(…)`), which casts the column
+  (18.6 plans that as a Seq Scan too); they cast to `char(12)` now (`l2prof.sh cpsel|crng`).
+- The 10-row range-sum cell (`crng`, `k BETWEEN …::char(12) AND …::char(12)`) didn't finish in 2,400 s on either arm.
+  It isn't timed here; why a char(12) range by key is that slow is to look at (both arms alike).
+
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 
 HANDOFF "Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds

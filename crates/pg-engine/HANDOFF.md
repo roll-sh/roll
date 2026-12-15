@@ -30050,6 +30050,104 @@ pair"):
 memcmp only when equal) would cut each comparison's cost rather than their number. It adds 16 bytes an entry to the
 memtable's 32 MB: measure it on its own.
 
+**Dropped: the memtable's keys compared by two words** (agent 352, 2026-12-14, measured on `fdd2cd929d`; approved as stage 2
+after cand/a352-32, reviewed by agent 356; the patch is `~/.cache/a352/patches/a352-memkey-two-words-2f9a79601d.patch`).
+- What it was: `MemKey` a newtype over the same `SmallVec<[u8; 40]>`, with a borrowed `KeyQ` (`repr(transparent)` over `[u8]`).
+  Two keys of 16 bytes or more were compared by their first 16 bytes as two big-endian u64s, in line, and by the rest as
+  slices only when those tied. No byte stored beside a key.
+- What it gave (TPC-B recorded, `skl-count.py`, four runs an arm in both orders, every run of the candidate above every
+  run of the base): the skiplist searches 14,038 -> 15,142 instructions a transaction (+7.9%), TPC-B 307,821 -> 311,125
+  (+1.07%).
+  - The memcmp calls under the searches fell, 3,613 -> 2,846.
+  - The searches' own loops grew more, 10,425 -> 12,296. With the compare inline, `search_position` grew from 165 to 265
+    instructions and `search_bound` from 234 to 399: each step loads both keys' lengths and words and branches twice,
+    where the call did it in a dozen instructions in libc.
+  - Keys sharing a long prefix were level (`l2prof.sh lpfx`: 34.04 / 34.24 G against 34.15 / 34.19 G), so the ties
+    weren't the cost.
+- The same lesson as round 42's write buffer: glibc's EVEX memcmp of 32 bytes or less is cheaper than an inline compare
+  at each of a search's ~34 steps. What's left in the memtable is the number of steps. (The cached-head-word variant would
+  pay the same inline compare plus 16 bytes an entry.)
+
+## bpchar index keys compare as bpcharcmp does: index key format 4 (agent 352)
+
+A UNIQUE index on an unbounded bpchar accepted 'ab  ' beside 'ab', where 18.6 raises 23505 (agent 351's find,
+pre-existing). The trim was already there (`storage::keys::KeyColl::put`, `bpchar`), but `binder::dml::key_colls` gave
+a column a `KeyColl` only under a collation that doesn't sort by bytes or isn't deterministic. So under the default
+collation a bpchar key was `encode_value`'s, spaces kept. Equal keys differed, and they ordered by their bytes, where
+18.6 ties them (bpcharcmp) and orders them by TID. cand/a352-34.
+
+**What changed** (index key format 3 → 4).
+- `key_colls` gives a bpchar key a `KeyColl { coll, bpchar: true }` under a collation that sorts by bytes too. That
+  covers a `bpchar[]` key (per element) and `bpchar_pattern_ops` (opclass 4219, under C: PostgreSQL's pattern
+  comparison trims too). `text_pattern_ops` / `varchar_pattern_ops` stay byte-keyed.
+- `KeyColl::trims_only()` is such a key (bpchar, byte-sorting, deterministic, no record fields). `put` keys it as the
+  trimmed string's bytes alone, so a value without trailing spaces keys byte for byte as before. Uniqueness
+  (`index_value_prefix`), bounds, builds and deletes all take `colls`, so they agree. Ties order by row key (18.6: TID).
+- Index-only scans (`exec::scan::index_only_columns_of`) take a trims-only key:
+  - a char(n)'s value is padded back to n characters (`keys::decode_index_value`);
+  - an unbounded bpchar's trailing spaces aren't in its key, so that column isn't index-only and its rows are read.
+- The planner (`paths.rs`, agent 361's `sort_key_coll`) reads a trims-only key as bytes-ordered in `index_pathkeys`,
+  `key_order_op` and the skip-scan test. So a `bpchar_pattern_ops` index still serves `=`, and a merge join keeps two
+  char(n) indexes' order.
+- The executor's `key_order` and the index build's fused path (`session/ddl/parbuild.rs`) admit it too, so char(n)
+  indexes keep their order and their build.
+- Hash indexes already trimmed (`catalog/hashidx.rs`).
+
+**The upgrade, and a bug it found.** `Engine::upgrade_index_keys` (and `downgrade_index_keys_for_test`) rebuilt the
+affected indexes with `REINDEX INDEX`. But in roll a REINDEX of a *valid* index doesn't rewrite its entries: its
+non-concurrent path only computes expression indexes (`evaluate_index_exprs`) and the statistics and size model
+(`index_built`). Only an INVALID index is cleared and built again. So formats 1-3's upgrades never re-encoded a key,
+and their tests passed without the downgrade having written legacy keys.
+- Now each affected index is marked INVALID first (`Engine::mark_index`, its own catalog commit, all of them before the
+  upgrade's session starts), so the REINDEX really builds it on the current keys, or on the legacy keys under
+  `with_legacy_index_keys`.
+- A user-issued REINDEX of a valid index still doesn't rebuild it, where PostgreSQL always does (after a collation
+  library change, for corruption): the coordinator's unowned gap. The upgrade works around it as above.
+
+**Duplicates under the new keys** (the coordinator's rule, every format): a unique index holding rows its rebuilt keys
+find equal ('ab' and 'ab  '; 'abc' and 'ABC' under a nondeterministic ICU collation written in byte order before
+format 2) doesn't fail the open.
+- Its REINDEX's 23505 logs a WARNING naming the index ("index left INVALID: it holds rows its rebuilt keys find equal;
+  remove the duplicates and REINDEX it", with the error and detail). The index stays INVALID (`pg_index.indisvalid`
+  false), and a REINDEX of it fails with "could not create unique index" and `Key (…)=(…) is duplicated.` until the
+  rows are fixed.
+- A format-4 (bpchar) one is also recorded in `Catalog::bpchar_legacy_keys` (persist set tag 106): kept up on its keys
+  before (`bound_indexes_inner` keeps it, `key_colls` doesn't trim it), as PostgreSQL keeps up an index a build failed
+  for. A REINDEX of it takes it out of the set and saves the catalog before building (the build binds the index from
+  the transaction's catalog), so the build is on the new keys; a failed one rolls back.
+- Any other INVALID index isn't kept up meanwhile, as one a failed concurrent build left.
+- Any error other than 23505 still fails the open.
+
+**Tests.**
+- `tests/index_key_format.rs` `bpchar_index_keys_are_upgraded`:
+  - format 4 refuses 'ab  ' beside 'ab', and a lookup of 'ab' finds every spelling;
+  - a duplicate inserted under the legacy keys, then the downgrade (no session until the reopen: the first one
+    upgrades);
+  - after the reopen: the plain and char(5) indexes rebuilt, char(5)'s index-only scan padded, the unique one INVALID
+    and still refusing an exact duplicate, its REINDEX a 23505 with the key, then valid after the DELETE.
+- `a_unique_index_its_new_keys_find_duplicates_in_is_left_invalid`: a nondeterministic ICU unique index; the database
+  opens, the index is INVALID, the WARN line names it (a `tracing_subscriber` writing into a buffer), and REINDEX after
+  the DELETE makes it valid.
+- Golden `a352_bpchar_keys` (from 18.6):
+  - the unique violations' DETAILs (bpchar, (int, bpchar), char(4), `bpchar_pattern_ops`, `bpchar[]`), ON CONFLICT DO
+    NOTHING / DO UPDATE;
+  - lookups, GROUP BY / DISTINCT over the index;
+  - char(5) index-only values, a char(4)[] key;
+  - `=` and `LIKE` over `bpchar_pattern_ops` under ICU;
+  - a char(6) merge join over two Index Only Scans with no Sort;
+  - agent 351's over-an-index block on a row-id table.
+- Mutants, each failing them: no key trimmed; a char(n) not padded back; an unbounded bpchar let through as
+  index-only; an upgrade's unique violation outside format 4 failing the open.
+
+Reviews: agent 351 (semantics), 356 (keys.rs, scan.rs), 361 (binder, paths.rs), the coordinator (the upgrade's rule).
+
+**Left.**
+- Equal bpchar keys come back in their row keys' order: 18.6's TID order on a table without a primary key, but
+  primary-key order on one with, which shows in which equal value DISTINCT / GROUP BY over the index keep (agent 351).
+- A composite key with a char(n) / bpchar field under a byte-sorting collation still keys the field with its trailing
+  spaces (`collation::for_type`, `bpchar` false there), where record equality ignores them (agent 361).
+- A user-issued REINDEX of a valid index doesn't rebuild it (above).
+
 ## Where the LIMIT statements' time goes, stacked no-op casts dropped at planning, a window's Sort holds PostgreSQL's tuple (agent 361)
 
 After "A plain run executes the join tree EXPLAIN shows": the profile the coordinator asked for of the
