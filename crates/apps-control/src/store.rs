@@ -423,6 +423,21 @@ CREATE TABLE IF NOT EXISTS query_results (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS query_results_env ON query_results (service, env, at, bytes);
 CREATE INDEX IF NOT EXISTS query_results_at ON query_results (at, bytes);
+-- A person's recent Data tab runs in an environment (`template_history.rs`): the text sealed for its
+-- row and person (`query-history:<service>/<env>/<person>/<id>`), when it ran, the rows it answered
+-- (none when it failed) and how long it took. At most `MAX_HISTORY` a person an environment.
+CREATE TABLE IF NOT EXISTS query_history (
+    id TEXT PRIMARY KEY,
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    person TEXT NOT NULL,
+    sealed TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    row_count INTEGER,
+    failed INTEGER NOT NULL,
+    took_ms INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS query_history_person ON query_history (service, env, person, at);
 -- A bucket drain's key, minted by roll storage for it: what to revoke when it goes.
 CREATE TABLE IF NOT EXISTS drain_links (
     drain TEXT PRIMARY KEY,
@@ -1214,6 +1229,8 @@ impl Sealer {
 mod reseal;
 #[path = "saved_queries_store.rs"]
 mod saved_queries;
+#[path = "query_history_store.rs"]
+mod query_history;
 pub use reseal::Resealed;
 
 /// Where a followed copy is (`copy_follows.state`).
@@ -3058,7 +3075,7 @@ impl Store {
             c.execute("DELETE FROM deploy_git WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM state WHERE key LIKE ?", [format!("%:{id}/%")])?;
             c.execute("DELETE FROM status_days WHERE key LIKE ?", [format!("%:{id}/%")])?;
-            for t in ["environments", "deployments", "env_views", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_bind_tries", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "env_stores", "move_refusals", "link_keys", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits", "data_rollbacks", "saved_queries", "saved_query_versions", "query_links", "query_results"] {
+            for t in ["environments", "deployments", "env_views", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_bind_tries", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "env_stores", "move_refusals", "link_keys", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "release_waits", "data_rollbacks", "saved_queries", "saved_query_versions", "query_links", "query_results", "query_history"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ?"), [id])?;
             }
             match c.execute("DELETE FROM services WHERE id = ?", [id])? {
@@ -3295,7 +3312,7 @@ impl Store {
             if n == 0 {
                 return Err(Error::NotFound(format!("service {service} has no environment {env}")));
             }
-            for t in ["variables", "env_stores", "move_refusals", "link_keys", "variable_files", "error_groups", "domains", "preview_hosts", "runs", "jobs", "metrics", "deploy_keys", "env_access", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_bind_tries", "variable_runtime_only", "visit_tickets", "visit_sessions", "form_submissions", "env_data", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "saved_queries", "saved_query_versions", "query_links", "query_results"] {
+            for t in ["variables", "env_stores", "move_refusals", "link_keys", "variable_files", "error_groups", "domains", "preview_hosts", "runs", "jobs", "metrics", "deploy_keys", "env_access", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_bind_tries", "variable_runtime_only", "visit_tickets", "visit_sessions", "form_submissions", "env_data", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives", "saved_queries", "saved_query_versions", "query_links", "query_results", "query_history"] {
                 c.execute(&format!("DELETE FROM {t} WHERE service = ? AND env = ?"), [service, env])?;
             }
             // Its schedules', challenge's and base images' state goes with it.

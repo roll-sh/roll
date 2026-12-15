@@ -158,7 +158,7 @@ to 9999, or `day` that isn't a number, is a 400.
   private repos. Where repos are named (`activity`, `day`), every repo the caller can't read, or
   that is gone, is summed into one entry with `repo: null`, last in its list, so a private repo's
   name never leaves. `Owner.repos_count` in `orgs` and the follow lists counts what the caller reads.
-- **Following** is a person's: their own token or session (401 without one; 403 for the admin
+- **Following** is a person's: their own token or session (401 without one; 403 `not_a_person` for the admin
   token, an org's token, an agent's or a review app's; 400 for following yourself). People follow
   people and orgs.
 - **Pins** are the owner's managers' (`Code::manages`: 401 without a token, 403 for anyone else,
@@ -239,7 +239,7 @@ DELETE /v1/code/repos/{owner}/{repo}/star → 204        and unstars it; not sta
 GET    /v1/code/repos/{owner}/{repo}/stargazers → {items: Owner[]}   who starred it, newest first, 100 at most:
        for whoever reads the repo (404 otherwise)
 GET    /v1/code/owners/{owner}/starred → {items: Repo[]}   the repos that owner starred, newest star first, 100 at most
-       **Stars** are a person's: their own token or session (401 without one; 403 for the admin token, an org's
+       **Stars** are a person's: their own token or session (401 without one; 403 `not_a_person` for the admin token, an org's
        token, an agent's or a review app's), on a repo they read (404 otherwise). `starred` answers everyone, with
        only the repos its caller reads: a private repo someone starred is left out as if it weren't starred, and
        out of a profile's `stars`. Both look through the owner's 1,000 newest stars. A repo's stars go when it's
@@ -560,6 +560,8 @@ GET  /v1/code/repos/{owner}/{repo}/changes?state=&before=&q=&limit= → Change[]
 POST /v1/code/repos/{owner}/{repo}/changes {title, body?, changeset | (base + message + files), work_item?, author?, draft?} → Change
 GET  /v1/code/repos/{owner}/{repo}/changes/{number} → Change
 GET  /v1/code/changes/{id} → Change (404 when missing)
+GET  /v1/code/changes/{id}/revisions?before= → ChangeRevision[]    newest first, 100 at most; before: numbered below it (the next page). Each push (or revise) is one
+ChangeRevision = {revision /* from 1 */, base, head /* changeset ids: base the change built on, head its tip */, created_at}
 PATCH /v1/code/changes/{id} {title?, body?, draft?, labels?: string[] /* at most 20, 50 characters each */, work_item?} → Change    marking a queued change draft dequeues it; work_item (wi_…, of the change's repo) links it as if it had been opened with it: 409 if it does another item or is landed/closed
 POST /v1/code/changes/{id}/approve-run → Change                       writers; recorded in the audit log (`approve_run`, detail {change, head, via}); 409 when the change moved to another head meanwhile. From a host: GitHub's `roll/approve` check run's Approve and run, and `@roll preview approve` (docs/previews.md, "Forks")
 POST /v1/code/changes/{id}/revise {changeset | (base + message + files)} → Change
@@ -930,7 +932,7 @@ GET   /v1/code/{changes|work}/{id}/reactions → {subject: Reaction[], comments:
       Reaction = {emoji, count, mine: bool, people: string[] /* the first 10 names */}, in the order below
 PUT|DELETE /v1/code/{changes|work}/{id}[/comments/{cid}]/reactions/{emoji} → 204    a signed-in person who reads the repo
       (GitHub's reactions): emoji one of +1, -1, laugh, hooray, confused, heart, rocket, eyes; once per person per thing,
-      both ways idempotent; a comment of another conversation is a 404; anyone else (an agent's token) gets 403
+      both ways idempotent; a comment of another conversation is a 404; anyone else (an agent's token) gets 403 `not_a_person`
 GET   /v1/code/me/changes → Change[]    a signed-in person's open pull requests (open, queued or conflicting) across the repos
       they read now, the ones they opened (`opened_by`: through the API, or a push of theirs), most recently moved first,
       100 at most (GitHub's Pull requests page); anyone else (an agent's or the operator's token) has none ([])
@@ -1245,13 +1247,13 @@ Bot = {id /* bot_… */, owner, handle, display_name, role, avatar: Avatar,
        provider, model: string | null, effort: string | null, credential, endpoint_id: string | null,
        teammates, home: Home, home_online, allow: string[], fix_checks, budget: BotBudget,
        instructions_rev, busy /* open sessions with a turn not yet ended */, display: DisplayState /* its most urgent open session's */,
-       created_by, created_at, updated_at,
+       created_by, created_at, updated_at, as_of /* ms: when the server read this record; of two, the later read is the newer */,
        usd_month /* this month's turns' usage.usd (keys only) */, last_activity: number | null,
        waiting: {reason, text, resume_at: number | null /* s; the dashboard words it */} | null /* its oldest held turn's */,
        chat?: ChatSummary | null /* the caller's own chat with it: null before they wrote to it (and for a caller who
                                    can't chat: an org's token); absent in a `bot` event that isn't the caller's own */,
        reports_to: string | null /* the lead it reports to (a handle; bots.md §5.11) */, team: string[] /* the bots that report to it, by handle */}
-ChatSummary = {id /* bss_…: the chat */, display: DisplayState, updated_at,
+ChatSummary = {id /* bss_…: the chat */, display: DisplayState, updated_at, as_of /* as Bot.as_of */,
                last: {text /* the first line, plain, ≤ 200 characters */, at, from: "bot" | "me" | "roll" | "asked" | "answered",
                       by: string | null /* the other bot whose words the line is (a handle): set for "asked" and "answered" only */} | null
                      /* the newest turn's: the bot's answer once it reported ("bot"); else roll's words for an end without one (a
@@ -1421,7 +1423,9 @@ SessionSummary = {id /* bss_… */, bot, handle, owner, subject: Subject, open, 
                   halted: {state: "refused" | "failed" | "stopped", reason: string | null, text} | null
                           /* with no turn under way, its newest turn's end when that was refused, failed or stopped (`text` its reason_text) */,
                   branch: string | null, change_id: string | null,
-                  turn_count, started_by, created_at, updated_at}
+                  turn_count, started_by, created_at, updated_at /* s: when it last moved: a message, a turn's end (not a step) */,
+                  as_of /* ms: when the server read it (an event or an answer); the client keeps the later read, never the
+                           later updated_at, which a step or a report doesn't move */}
 Session = SessionSummary & {tracking: string | null /* its tracking comment */, thread_id: string | null, turns: Turn[], requests: BotRequest[] /* oldest first */,
            live: SessionLive | null /* the turn under way; null when none */,
            logs: WorkLog[] /* each of its latest 10 turns that ran, newest first, its own plan and steps; members only ([] for others) */}
@@ -1455,7 +1459,9 @@ TurnCredential = {mode: "owner_plan" | "asker_plan" | "endpoint" | "pool" | null
                  /* recorded on the turn whatever it decided, held and refused turns too */
 Report  = {status: "done" | "failed" | "needs_input", summary /* at most 64 KiB */, changed: {branch, commits, pushed} | null, left: string[] /* at most 50 */}
           /* a stopped turn that didn't report gets one: status "failed", the stop's words, and what it kept (pushed work; its commits are the bot's among the branch's latest 100) */
-LiveStep = {id, kind: "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "other", arg, count: number | null,
+LiveStep = {id, kind: "read" | "search" | "edit" | "command" | "test" | "push" | "comment" | "review" | "web" | "roll" | "other", arg, count: number | null,
+            /* "roll": one of roll's own MCP tools, `arg` the tool and what it was about ("get_change #12", "ask_bot @rev", "list_changes in acme/web"),
+               worded by the dashboard; loading deferred tools (Claude Code's ToolSearch) and the `report` call are never steps */
             result: string | null /* "exit 1" */, status: "running" | "done" | "failed", started_at, ended_at: number | null,
             output: string | null /* a command's output, its last 16 KiB; members only */, lines: {added, removed} | null /* an edit with diffs */}
 SessionLive = {step: LiveStep | null /* the step it's running; null while it thinks or writes */, plan: {text, status}[],
@@ -1682,7 +1688,9 @@ home wiped) is 409 `pool_not_set_up` until the next read sets it up again.
 
 A change's or an issue's conversation, for people and bots. Comments are a person's (signed in, or
 their own token) or a bot's (its token, in a repo it may read): the admin's token, an org's token and
-review apps answer 403, anonymous writes 401.
+review apps answer 403 `not_a_person`, anonymous writes 401. Through rolld, a token with no person behind it
+(one the operator made) gets that 403 from the gate, before roll's policy could ask anyone to approve it; so do
+stars, follows, reactions and release watches.
 
 ```
 Comment = {id /* cmt_… */, subject: {kind: "change" | "work", id, repo /* "owner/name" */},
@@ -1755,7 +1763,8 @@ PUT  /v1/code/work/{id}/plan {text, children, budget_usd, base_rev} → Plan
      `delegate` (400 `not_a_bot`). A revision of an approved plan takes the goal back to `planning`. A
      lead's opens a `plan` request (approve / revise) for the goal's assignee, or whoever delegated it.
 POST /v1/code/work/{id}/plan/approve {rev} → Plan
-     a person who writes the repo (403 `bot_approve` for a bot); 409 `stale_rev` unless `rev` is the
+     a person who writes the repo (403 `bot_approve` for a bot: "A goal's plan is approved by a person, in their
+     session", with the dashboard's inbox); 409 `stale_rev` unless `rev` is the
      newest. In one write: the plan approved, the goal `approved` with the approver as its principal, the
      plan request answered, the budget set aside for the goal (its turns on keys count against it, and the
      owner's month counts what's left of it), and the lead's next turn queued. Approving again changes nothing.

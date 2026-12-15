@@ -1052,7 +1052,7 @@ export interface Environment extends EnvironmentSummary {
   /** Who a closed environment's placeholders are made by; null: no one (its bound keys withheld). */
   closed_by?: string | null;
   /** Data of its own: a branch of each Postgres and Redis database it links. */
-  data?: { mode: "branch"; branches: { kind: "postgres" | "redis"; ref: string }[] };
+  data?: { mode: "branch"; branches: { kind: "postgres" | "redis"; ref: string; /** Its id: a Postgres branch's, a Redis database's. */ branch?: string; name?: string }[] };
   /** false: its schedules don't run. */
   scheduled?: false;
   /** A closed environment's interception (roll secrets' placeholders): requests filtered, placeholders swapped, the latest refusals. */
@@ -1489,6 +1489,17 @@ export interface SavedQuery {
   updated_at: number;
   /** Its text's version: 1 when it was saved, one more each time its text changes. */
   version: number;
+}
+
+/** One of your own recent runs in an environment (`…/template/history`, yours alone), its text sealed at rest. */
+export interface QueryRun {
+  id: string;
+  query: string;
+  at: number;
+  /** The rows it answered; null when it failed. */
+  rows: number | null;
+  failed: boolean;
+  took_ms: number;
 }
 
 /** One of a saved query's earlier texts (`…/template/queries/{q}/versions`): the version it was, who wrote it and when; its text only when one is asked for. */
@@ -2502,6 +2513,9 @@ export const appsApi = {
     call<TemplateColumns>("GET", `${env(id, e)}/template/tables/${enc(table)}/columns${qs({ database })}`),
   templateQuery: (id: string, e: string, ask: QueryAsk, limit?: number) => call<TemplateQuery>("POST", `${env(id, e)}/template/query`, { ...ask, limit }),
   savedQueries: (id: string, e: string) => call<SavedQuery[]>("GET", `${env(id, e)}/template/queries`),
+  /** Your own last 50 runs there, newest first (400 for a caller that's no person). */
+  queryHistory: (id: string, e: string) => call<QueryRun[]>("GET", `${env(id, e)}/template/history`),
+  clearQueryHistory: (id: string, e: string) => call<{ deleted: number }>("DELETE", `${env(id, e)}/template/history`),
   saveQuery: (id: string, e: string, name: string, query: string) => call<SavedQuery>("POST", `${env(id, e)}/template/queries`, { name, query }),
   /** Renamed, its text changed (checked and sealed again; its links run the new text), or both. */
   changeQuery: (id: string, e: string, q: string, change: { name?: string; query?: string }) => call<SavedQuery>("PATCH", `${env(id, e)}/template/queries/${enc(q)}`, change),

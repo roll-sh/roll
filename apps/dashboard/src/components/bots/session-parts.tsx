@@ -1,5 +1,5 @@
 import { useReducedMotion } from "@roll/brand";
-import { Circle, CircleCheck, CircleDot, Eye, FileText, Globe, LoaderCircle, MessageSquare, Pencil, Search, Terminal, Upload, Dot, type LucideIcon } from "lucide-react";
+import { Blocks, Circle, CircleCheck, CircleDot, Eye, FileText, Globe, LoaderCircle, MessageSquare, Pencil, Search, Terminal, Upload, Dot, type LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import type { LiveStep, PlanItem, StepKind, Turn } from "@/lib/bots-api";
@@ -16,6 +16,7 @@ const STEP_ICON: Record<StepKind, LucideIcon> = {
   comment: MessageSquare,
   review: Eye,
   web: Globe,
+  roll: Blocks,
   other: Dot,
 };
 

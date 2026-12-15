@@ -72,7 +72,7 @@ fn author(code: &Code, caller: &Caller, r: &RepoRow) -> Result<Author> {
     match caller {
         Caller::Anonymous => Err(Error::Unauthorized),
         Caller::Owner { id, .. } if code.db.owner_by_id(id)?.is_some_and(|o| o.kind == OwnerKind::User) => Ok(Author::Person(id.clone())),
-        _ => Err(Error::Forbidden("comments are a person's or a bot's: sign in, or use your own token".into())),
+        _ => Err(Error::Coded(403, roll_auth::person_only::CODE, roll_auth::person_only::COMMENTS.into())),
     }
 }
 
@@ -368,7 +368,7 @@ async fn post(code: &Code, caller: &Caller, kind: &'static str, id: &str, b: &Va
             // 7). One still dispatching can be held or refused yet, and the steer lost with it.
             let steering: Option<(String, Option<String>)> = c
                 .query_row(
-                    "SELECT id, steers FROM bot_turns WHERE session_id = ? AND asked_by = ? AND state IN ('running', 'waiting') ORDER BY seq DESC LIMIT 1",
+                    "SELECT id, steers FROM bot_turns WHERE session_id = ? AND asked_by = ? AND state IN ('running', 'waiting') AND report IS NULL ORDER BY seq DESC LIMIT 1",
                     params![session, author_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )

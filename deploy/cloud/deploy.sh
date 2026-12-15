@@ -766,6 +766,27 @@ newer_image() {
   return 1
 }
 
+# The fleet builder's VM stops when its processes exit (the guest out of memory, a crash) and, being
+# reserved, stays stopped: every deploy after it then builds on GitHub. A deploy starts it again;
+# its sealed setup and push key are kept. Quiet when the key or the API can't be reached.
+wake_builder() {
+  local key id
+  key=$(AWS_MAX_ATTEMPTS=1 aws secretsmanager get-secret-value --secret-id "$STACK/machines-api-key" \
+    --query SecretString --output text 2>/dev/null) && [[ $key == mk_* ]] || return 0
+  builder() {
+    curl -fsS --max-time 15 --config <(printf 'header = "Authorization: Bearer %s"\n' "$key") \
+      "https://machines.roll.sh/v1/machines$1" "${@:2}"
+  }
+  id=$(builder '?metadata.role=roll-main-builder' 2>/dev/null |
+    jq -r '.machines[] | select(.state == "stopped") | .id' 2>/dev/null) || return 0
+  [[ $id =~ ^m_[a-z0-9]+$ ]] || return 0
+  if builder "/$id/start" -X POST -H 'Content-Type: application/json' -d '{}' >/dev/null 2>&1; then
+    log "fleet builder $id was stopped: started it again"
+  else
+    log "fleet builder $id is stopped and didn't start"
+  fi
+}
+
 # The push timestamp includes time spent queued for a hosted runner. Prints `tag=<commit>` when
 # it takes a newer main commit's image instead of $1's.
 wait_for_builder() {
@@ -773,6 +794,7 @@ wait_for_builder() {
   [[ $pushed =~ ^[1-9][0-9]{9}$ ]] || return 1
   now=$(date +%s)
   (( pushed <= now )) || return 1
+  wake_builder
   deadline=$((pushed + 720))
   while :; do
     if AWS_MAX_ATTEMPTS=1 image_exists "$tag"; then

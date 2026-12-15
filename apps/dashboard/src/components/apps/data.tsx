@@ -1,6 +1,8 @@
-import { Download, Link2, Pencil, Play, Save, Trash2 } from "lucide-react";
+import { Database, Download, Link2, Pencil, Play, Save, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { appsApi, type QueryAsk, type QueryLink, type QueryVersion, type SavedQuery, type ServiceTemplate, type TemplateQuery, type TemplateTable } from "@/lib/apps-api";
+import { appsApi, type QueryAsk, type QueryLink, type QueryRun, type QueryVersion, type SavedQuery, type ServiceTemplate, type TemplateQuery, type TemplateTable } from "@/lib/apps-api";
+import { api as pgApi, type Branch, type Project } from "@/lib/roll-api";
+import { Link } from "../link";
 import { btn, CopyButton, input, LoadError, Panel, panel, primary, useCopy } from "../ui";
 import { SkeletonLines } from "../loading";
 import { QueryBox } from "./query-box";
@@ -30,13 +32,143 @@ export function cell(v: unknown): string | null {
   return typeof v === "string" ? v : JSON.stringify(v);
 }
 
+/** A roll Postgres the service links: its project (the link's ref), and the environment's own branch of it when it has data of its own. */
+export interface LinkedPg {
+  ref: string;
+  branch?: string;
+}
+
+/**
+ * The Data tab (docs/apps/README.md, "Data tab"): each roll Postgres the service links, with a way
+ * to its console and a read-only query, then a template database's own rows.
+ */
+export function DataTab({ service, env, template, postgres = [] }: { service: string; env: string; template?: ServiceTemplate; postgres?: readonly LinkedPg[] }) {
+  return (
+    <div className="space-y-4">
+      {postgres.length > 0 && <LinkedPostgres links={postgres} />}
+      {template && <TemplateData service={service} env={env} template={template} />}
+    </div>
+  );
+}
+
+/** The branch a link reaches in this environment: its own (`data: "branch"`), else the main one. */
+export function reachedBranch(project: Project, link: LinkedPg): Branch | null {
+  return project.branches.find((b) => (link.branch ? b.id === link.branch : b.parent_id === null)) ?? null;
+}
+
+/**
+ * The service's linked roll Postgres databases, one row each: its name and branch, "Open in
+ * Postgres" (the console, on that branch) and "Query (read-only)", which runs through roll
+ * postgres' own query route with `read_only` (a role that can only read, at `read` on the
+ * endpoint), as the viewer: never roll apps' runner. A database the viewer can't read keeps only
+ * its link out.
+ */
+function LinkedPostgres({ links }: { links: readonly LinkedPg[] }) {
+  return (
+    <Panel title="Postgres" aside={<span className="text-[12px] text-muted">Linked roll Postgres: its rows are in its console</span>}>
+      <ul className="divide-y divide-line">
+        {links.map((l) => (
+          <PgRow key={l.ref} link={l} />
+        ))}
+      </ul>
+    </Panel>
+  );
+}
+
+function PgRow({ link }: { link: LinkedPg }) {
+  const [project, setProject] = useState<Project | null | "unread">(null);
+  const [open, setOpen] = useState(false);
+  const [sql, setSql] = useState("");
+  const [answer, setAnswer] = useState<Shown | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [running, setRunning] = useState(false);
+  useEffect(() => {
+    pgApi.project(link.ref).then(setProject, () => setProject("unread"));
+  }, [link.ref]);
+  const p = project && project !== "unread" ? project : null;
+  const branch = p ? reachedBranch(p, link) : null;
+  const href = `/dashboard/databases?project=${encodeURIComponent(link.ref)}${branch ? `&branch=${encodeURIComponent(branch.id)}` : ""}`;
+  const ep = branch?.endpoint ?? null;
+  const run = async () => {
+    if (!ep || running || !sql.trim()) return;
+    setRunning(true);
+    setError(null);
+    try {
+      const out = await pgApi.query(ep.id, sql, { read_only: true });
+      const last = out.results.findLast((r) => r.columns.length > 0);
+      setAnswer({ columns: last?.columns ?? [], rows: last?.rows ?? [], cut: null, limit: last?.rows.length ?? 0, took_ms: out.took_ms });
+    } catch (e) {
+      setAnswer(null);
+      setError(message(e));
+    } finally {
+      setRunning(false);
+    }
+  };
+  return (
+    <li className="px-5 py-3">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px]">
+        <Database className="size-3.5 shrink-0 text-subtle" strokeWidth={1.5} />
+        {project === null ? (
+          <span className="w-40"><SkeletonLines rows={1} /></span>
+        ) : (
+          <span className="font-mono">{p?.name ?? link.ref}</span>
+        )}
+        {branch && <span className="font-mono text-[12px] text-muted">{branch.name}</span>}
+        {project === "unread" && <span className="text-[12px] text-subtle">its console says whether you can read it</span>}
+        <span className="ml-auto flex items-center gap-2">
+          {ep && (
+            <button type="button" className={btn} aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+              Query (read-only)
+            </button>
+          )}
+          <Link href={href} className="text-[13px] text-accent hover:underline">
+            Open in Postgres
+          </Link>
+        </span>
+      </div>
+      {open && ep && (
+        <form
+          className="mt-3 space-y-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void run();
+          }}
+        >
+          <textarea
+            className={`${input} min-h-20 w-full resize-y font-mono text-[12.5px]`}
+            value={sql}
+            onChange={(e) => setSql(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                e.preventDefault();
+                void run();
+              }
+            }}
+            placeholder="SELECT * FROM users LIMIT 10"
+            spellCheck={false}
+            aria-label={`Query ${p?.name ?? link.ref}`}
+          />
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="mr-auto text-[12px] text-subtle">As a role that can only read: Postgres refuses a write. It wakes the branch&apos;s compute if it&apos;s asleep.</span>
+            <button type="submit" className={primary} disabled={running || !sql.trim()}>
+              <Play className="size-3.5" strokeWidth={1.5} /> {running ? "Running…" : "Run"}
+            </button>
+          </div>
+          {error && <p className="whitespace-pre-wrap break-words font-mono text-[12.5px] text-danger">{error}</p>}
+          {answer && <Rows answer={answer} />}
+        </form>
+      )}
+    </li>
+  );
+}
+
 /**
  * A template database's rows without a client (Railway's Data tab, Heroku's Dataclips): its tables
  * or collections, each opening on its first rows, and a box for one read of your own. RabbitMQ
- * lists its queues. Every read runs in the live instance, woken for it as a shell's is, and says so
- * (docs/apps/README.md, "Data tab").
+ * lists its queues. Every read runs in the live instance, woken for it as a shell's is, and says so.
+ * "Recent" is the viewer's own last runs there (none for a token of no one's).
  */
-export function DataTab({ service, env, template }: { service: string; env: string; template: ServiceTemplate }) {
+function TemplateData({ service, env, template }: { service: string; env: string; template: ServiceTemplate }) {
   const [tables, setTables] = useState<{ list: TemplateTable[]; cut: boolean } | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -50,10 +182,13 @@ export function DataTab({ service, env, template }: { service: string; env: stri
   // Naming the box's query to save it (""), or renaming a saved one (its id).
   const [naming, setNaming] = useState<{ id: string | null; name: string } | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
+  // The viewer's own recent runs; null when they keep none (a token of no one's).
+  const [recent, setRecent] = useState<QueryRun[] | null>(null);
+  const reread = () => appsApi.queryHistory(service, env).then(setRecent, () => setRecent(null));
   // Only the last read's answer shows (one table opened after another).
   const last = useRef(0);
   const chosen = saved.find((q) => q.id === current);
-  const load = () =>
+  const readTables = () =>
     appsApi.templateTables(service, env).then(
       (t) => {
         setTables({ list: t.tables, cut: t.cut });
@@ -62,8 +197,11 @@ export function DataTab({ service, env, template }: { service: string; env: stri
       (e: unknown) => setFailed(message(e)),
     );
   useEffect(() => {
-    void load();
-    if (template !== "rabbitmq") appsApi.savedQueries(service, env).then(setSaved, () => setSaved([]));
+    void readTables();
+    if (template !== "rabbitmq") {
+      appsApi.savedQueries(service, env).then(setSaved, () => setSaved([]));
+      void reread();
+    }
   }, [service, env]);
   const act = async (f: () => Promise<unknown>) => {
     setError(null);
@@ -123,7 +261,15 @@ export function DataTab({ service, env, template }: { service: string; env: stri
       }
     } finally {
       if (n === last.current) setRunning(false);
+      void reread();
     }
+  };
+  /** A recent run's text in the box (not run), or named to keep it as a saved query. */
+  const load = (r: QueryRun, keep: boolean) => {
+    setCurrent(null);
+    setOpened(null);
+    setQuery(r.query);
+    if (keep) setNaming({ id: null, name: "" });
   };
   const open = (t: TemplateTable) => {
     const q = firstRows(template, t);
@@ -135,7 +281,7 @@ export function DataTab({ service, env, template }: { service: string; env: stri
   const several = new Set(tables?.list.map((t) => t.database)).size > 1;
   const what = template === "mysql" ? "Tables" : template === "mongodb" ? "Collections" : "Queues";
 
-  if (failed && !tables) return <Panel title={what}><LoadError what={what.toLowerCase()} error={failed} onRetry={() => void load()} /></Panel>;
+  if (failed && !tables) return <Panel title={what}><LoadError what={what.toLowerCase()} error={failed} onRetry={() => void readTables()} /></Panel>;
 
   if (template === "rabbitmq")
     return (
@@ -239,6 +385,34 @@ export function DataTab({ service, env, template }: { service: string; env: stri
                     />
                   )}
                   {current === q.id && <Links service={service} env={env} saved={q.id} />}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {recent && recent.length > 0 && (
+          <div className="border-t border-line py-1">
+            <div className="flex items-baseline px-5 pb-1 pt-2 text-[11px] text-subtle">
+              <p>Recent</p>
+              <SureButton className="ml-auto hover:text-fg" title="Your own runs here: no one else sees them" sure="Clear yours?" onSure={() => void act(async () => {
+                await appsApi.clearQueryHistory(service, env);
+                setRecent([]);
+              })}>
+                Clear
+              </SureButton>
+            </div>
+            <ul className="max-h-64 overflow-y-auto">
+              {recent.map((r) => (
+                <li key={r.id} className="group flex items-center gap-1 pr-3">
+                  <button type="button" title={r.query} onClick={() => load(r, false)} className="min-w-0 flex-1 px-5 py-1 text-left text-muted transition-colors hover:text-fg">
+                    <span className="block truncate font-mono text-[12px]">{r.query.replace(/\s+/g, " ")}</span>
+                    <span className="block text-[11px] tabular-nums text-subtle">
+                      {clock(r.at, true)} · {r.failed ? <span className="text-danger">failed</span> : `${r.rows} ${r.rows === 1 ? "row" : "rows"}`} · {r.took_ms} ms
+                    </span>
+                  </button>
+                  <button type="button" aria-label="Save as a saved query" title="Save as a saved query" onClick={() => load(r, true)} className="text-subtle opacity-0 transition hover:text-fg focus:opacity-100 group-hover:opacity-100">
+                    <Save className="size-3.5" strokeWidth={1.5} />
+                  </button>
                 </li>
               ))}
             </ul>
@@ -503,8 +677,11 @@ function Links({ service, env, saved }: { service: string; env: string; saved: s
   );
 }
 
+/** What a table of rows shows: a template's answer, or a linked Postgres' last result. */
+type Shown = Pick<TemplateQuery, "columns" | "rows" | "cut" | "limit" | "took_ms">;
+
 /** An answer as a plain table, and what was cut. */
-function Rows({ answer }: { answer: TemplateQuery }) {
+function Rows({ answer }: { answer: Shown }) {
   const n = answer.rows.length;
   const cut = answer.cut === "rows" ? `, the first ${answer.limit}: there are more` : answer.cut === "bytes" ? ", up to 1 MiB of output: there are more" : "";
   return (

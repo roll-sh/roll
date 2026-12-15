@@ -77,6 +77,7 @@ mod metrics;
 pub mod backup_schedule;
 pub mod reach;
 pub mod region;
+mod spool_drain;
 pub mod cutoff;
 pub mod refs;
 mod notices;
@@ -565,8 +566,8 @@ pub struct Secrets {
     recorder: audit::Recorder,
     /// A read region's spool: its reads' audit rows go there, for the home to merge (audit.rs).
     spool: std::sync::OnceLock<Arc<roll_region::spool::Writer>>,
-    /// The home: each read region's last merge of its spool, for health (audit.rs).
-    spool_rounds: std::sync::Mutex<std::collections::BTreeMap<String, serde_json::Value>>,
+    /// The home: each read region's merges of its spool, and whether it's drained (spool_drain.rs).
+    spool_home: spool_drain::SpoolHome,
     /// A read region: reads of values counted this minute by principal, on this node (read.rs,
     /// `read_quota`): its replica takes no count.
     region_reads: std::sync::Mutex<(i64, std::collections::HashMap<String, u32>)>,
@@ -605,6 +606,7 @@ impl Secrets {
         db.ensure_schema(SCHEMA)?;
         db.ensure_schema(region::SCHEMA)?;
         db.ensure_schema(audit::SPOOL_SCHEMA)?;
+        db.ensure_schema(spool_drain::SCHEMA)?;
         db.ensure_schema(shares::SCHEMA)?;
         db.ensure_schema(value_requests::SCHEMA)?;
         // Secret requests' answer tokens (value_requests.rs), by digest; requests made before
@@ -1150,7 +1152,7 @@ impl Secrets {
         if let (Some(github), Ok(keys)) = (&opts.github, &opts.keyring) {
             links.register(Arc::new(github_app::Provider { db: db.clone(), keys: keys.clone(), unwrap: unwrap.clone(), github: github.clone() }));
         }
-        Ok(Secrets { db, keys: opts.keyring, key_refused, audit_required: Default::default(), key_source: opts.key_source, workspace, links, syncs: opts.syncs, deliver: opts.deliver, grants: opts.grants, people: opts.people, workloads: opts.workloads, gateway_links: opts.gateways, unwrap: unwrap.clone(), open: opts.open, trust_forwarded_for: opts.trust_forwarded_for, web_url: opts.web_url, outside: opts.outside, directory: opts.directory, github: opts.github, oidc: Default::default(), logins: Default::default(), answers: Default::default(), reads_per_minute: read::READS_PER_MINUTE.into(), code_refs: Default::default(), reach_holders: Default::default(), sts: opts.sts.clone(), clouds: opts.clouds, public_api, aws_server_id: Default::default(), crls, live_fps: Default::default(), issuer_keys: Default::default(), issuer_rotate_days: issuer::ROTATE_DAYS.into(), audit_keys: Default::default(), audit_rotate_days: audit_key::ROTATE_DAYS.into(), digests: Default::default(), health_cache: Default::default(), counters: Default::default(), acme: Default::default(), recorder: Default::default(), spool: Default::default(), spool_rounds: Default::default(), region_reads: Default::default(), validity: Default::default(), bound_hosts: Default::default(), uses: Default::default(), delete_window_days: deleted::WINDOW_DAYS.into(), rekey_grace_ms: data_keys::GRACE_MS.into(), sync_hold_ms: syncs::HOLD_MS.into(), machines_max: identities::CHAINS_MAX.into(), scan_candidates: std::sync::Mutex::new(leaks::Candidates { minute: leaks::TOKEN_SCAN_CANDIDATES_PER_MINUTE, hour: leaks::TOKEN_SCAN_CANDIDATES_PER_HOUR }), purge_sink_grace_hours: deleted::SINK_GRACE_HOURS.into(), notifier: Default::default(), public_ca: Default::default() })
+        Ok(Secrets { db, keys: opts.keyring, key_refused, audit_required: Default::default(), key_source: opts.key_source, workspace, links, syncs: opts.syncs, deliver: opts.deliver, grants: opts.grants, people: opts.people, workloads: opts.workloads, gateway_links: opts.gateways, unwrap: unwrap.clone(), open: opts.open, trust_forwarded_for: opts.trust_forwarded_for, web_url: opts.web_url, outside: opts.outside, directory: opts.directory, github: opts.github, oidc: Default::default(), logins: Default::default(), answers: Default::default(), reads_per_minute: read::READS_PER_MINUTE.into(), code_refs: Default::default(), reach_holders: Default::default(), sts: opts.sts.clone(), clouds: opts.clouds, public_api, aws_server_id: Default::default(), crls, live_fps: Default::default(), issuer_keys: Default::default(), issuer_rotate_days: issuer::ROTATE_DAYS.into(), audit_keys: Default::default(), audit_rotate_days: audit_key::ROTATE_DAYS.into(), digests: Default::default(), health_cache: Default::default(), counters: Default::default(), acme: Default::default(), recorder: Default::default(), spool: Default::default(), spool_home: Default::default(), region_reads: Default::default(), validity: Default::default(), bound_hosts: Default::default(), uses: Default::default(), delete_window_days: deleted::WINDOW_DAYS.into(), rekey_grace_ms: data_keys::GRACE_MS.into(), sync_hold_ms: syncs::HOLD_MS.into(), machines_max: identities::CHAINS_MAX.into(), scan_candidates: std::sync::Mutex::new(leaks::Candidates { minute: leaks::TOKEN_SCAN_CANDIDATES_PER_MINUTE, hour: leaks::TOKEN_SCAN_CANDIDATES_PER_HOUR }), purge_sink_grace_hours: deleted::SINK_GRACE_HOURS.into(), notifier: Default::default(), public_ca: Default::default() })
     }
 
     pub fn links(&self) -> &Links {
@@ -1260,6 +1262,8 @@ impl Secrets {
     /// (`projects.kek_id`): nothing is opened, and nothing written. A key the sweeper hasn't seen
     /// since it was written without one counts as not resealed until it has.
     pub fn health(&self) -> Result<serde_json::Value> {
+        // Several regions: what a read region's spool still holds under another key needs it too.
+        let (spool, drained) = self.spool_health()?;
         let resealed = match &self.keys {
             Ok(keys) => {
                 let (all, old) = self.db.read(|c| c.query_row("SELECT COUNT(*), COALESCE(SUM(CASE WHEN kek_id IS NULL OR kek_id <> ? THEN 1 ELSE 0 END), 0) FROM projects", [keys.current_id()], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))))?;
@@ -1267,7 +1271,7 @@ impl Secrets {
                 // deployment key too (a handful of rows): the previous key isn't "done with" while
                 // one still needs it. The sweeper reseals them.
                 let issuer_old = if self.clouds.is_some() { issuer::reseal(&self.db, keys, false)? } else { 0 } + audit_key::reseal(&self.db, keys, false)?;
-                if old == 0 && issuer_old == 0 { serde_json::json!("all") } else { serde_json::json!(all - old) }
+                if old == 0 && issuer_old == 0 && drained { serde_json::json!("all") } else { serde_json::json!(all - old) }
             }
             Err(_) => serde_json::Value::Null,
         };
@@ -1281,9 +1285,9 @@ impl Secrets {
         // mid-rotation, rows that open with no key): they wait, and never hold back the others.
         let rekey_stuck: Vec<serde_json::Value> = self.rekey_stuck()?.into_iter().map(|(project, s)| serde_json::json!({ "project": project, "why": s.why, "retry_at": s.retry_at })).collect();
         let mut out = serde_json::json!({ "ok": self.keys.is_ok(), "error": self.key_refused, "key": self.key_source, "fips": FIPS, "resealed": resealed, "customer_managed": customer_managed, "rekeying": self.rekeying()?, "rekey_stuck": rekey_stuck, "issuer_pulled": pulled, "links": self.links.kinds().map(|p| p.kind().to_string()).collect::<Vec<_>>(), "syncs": self.syncs.kinds().map(|t| t.kind().to_string()).collect::<Vec<_>>() });
-        // Several regions (docs/secrets/multi-region.md): a read region's spool, or the home's
-        // merges of every region's. Absent with one region.
-        if let Some(spool) = self.spool_health()? {
+        // Several regions (docs/secrets/multi-region.md): a read region's spool, the home's merges
+        // of every region's, and whether they're drained. Absent with one region.
+        if let Some(spool) = spool {
             out["region"] = serde_json::json!({ "spool": spool });
         }
         Ok(out)

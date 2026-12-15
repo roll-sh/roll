@@ -1104,6 +1104,15 @@ export interface PreviewEnvironment {
   page_a11y?: { issues: { kind: string; count: number; first: string | null; impact?: "minor" | "moderate" | "serious" | "critical" | null; help?: string | null }[]; lang: boolean; title: boolean; seo?: string[] };
 }
 
+/** A change's revision: what a push (or `revise`) made its head, on which base. */
+export interface ChangeRevision {
+  /** From 1. */
+  revision: number;
+  base: string;
+  head: string;
+  created_at: number;
+}
+
 export interface Change {
   id: string;
   repo_id: string;
@@ -2225,6 +2234,8 @@ export function createCodeApi(
     blame: (repo: string, rev: string, path: string) => call<Blame>("GET", `${rp(repo)}/blame/${enc(rev)}/${filePath(path)}`),
     compare: (repo: string, base: string, head: string) =>
       call<Compare>("GET", `${rp(repo)}/compare/${enc(base)}...${enc(head)}`),
+    /** Tree to tree (`base..head`): what differs between two revisions, not since one left the other. */
+    compareTrees: (repo: string, base: string, head: string) => call<Compare>("GET", `${rp(repo)}/compare/${enc(base)}..${enc(head)}`),
     writeChangeset: (repo: string, body: WriteChangeset) => call<Changeset>("POST", `${rp(repo)}/changesets`, body),
     land: (repo: string, body: (WriteChangeset | { changeset: string }) & { ref?: string; bypass?: boolean }) =>
       land(`${rp(repo)}/land`, body),
@@ -2300,6 +2311,8 @@ export function createCodeApi(
     storeUnstored: (id: string, fingerprint: string, body: { key?: string; environment?: string; path?: string }) =>
       call<UnstoredStored>("POST", `${ch(id)}/unstored/${enc(fingerprint)}/store`, body),
 
+    /** Each push's head and base, newest first, 100 a page (`before`: the next page). */
+    revisions: (id: string, before?: number) => call<ChangeRevision[]>("GET", `${ch(id)}/revisions${before ? `?before=${before}` : ""}`),
     reviews: (id: string) => call<Review[]>("GET", `${ch(id)}/reviews`),
     submitReview: (id: string, body: { verdict: Verdict; body?: string; comments?: NewReviewComment[] }) =>
       call<Review>("POST", `${ch(id)}/reviews`, body),

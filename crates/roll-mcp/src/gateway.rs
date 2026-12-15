@@ -47,7 +47,7 @@
 //! - **Untrusted answers.** What an upstream answers is text from outside roll: it comes back in
 //!   an envelope marked `outside`, so lockdown withholds it ([`result`]), and never as roll's own
 //!   answer (an upstream can't pose as an approval or a refusal of roll's). The model reads its
-//!   text inside one boundary random per answer, as customer data (`text::Fence`), and its
+//!   text inside one boundary random per answer, as customer data (`lockdown::Fence`), and its
 //!   structured answer with invisible characters written out.
 //! - **Prompts and resources.** A review pins an upstream's prompts and resources (and resource
 //!   templates) as it pins tools, each by a hash of what a client is shown. Each pinned one is
@@ -1633,7 +1633,7 @@ fn block(b: &Value) -> Value {
 /// A call's MCP result from the route's envelope ([`call`]). Under lockdown everything the
 /// upstream wrote is withheld (`roll_auth::lockdown::withhold`, by the envelope's marks): its
 /// text, its pictures, its structured answer. Otherwise its text blocks come back as one, inside
-/// one boundary random per call (`text::Fence`, as customer data does), then its pictures as they
+/// one boundary random per call (`lockdown::Fence`, as customer data does), then its pictures as they
 /// are, then roll's notes. The structured content is roll's own shape, with the upstream's under
 /// `result`, every string there with its invisible characters written out
 /// (`lockdown::visible`), so nothing an upstream answers reads as roll's.
@@ -1668,7 +1668,7 @@ pub(crate) fn result(mut envelope: Value, locked: bool) -> Value {
     let mut content = Vec::new();
     if !said.is_empty() {
         // Under lockdown what's left is roll's notice alone, once however many blocks it stands for.
-        let text = if locked { lockdown::WITHHELD_UPSTREAM.to_string() } else { crate::text::Fence::fresh().upstream(&said.join("\n\n")) };
+        let text = if locked { lockdown::WITHHELD_UPSTREAM.to_string() } else { lockdown::Fence::fresh().upstream(&said.join("\n\n")) };
         content.push(json!({ "type": "text", "text": text }));
     }
     content.extend(pictures);
@@ -1707,13 +1707,13 @@ fn fit(text: &str, left: &mut usize) -> String {
 /// A prompt's MCP result (`prompts/get`) from its route's envelope ([`get_prompt`]). Under
 /// lockdown everything the upstream wrote is withheld, its description and each message's text
 /// and pictures; the messages keep their roles. Text is cut at lockdown's limit, all told, and
-/// each message's is inside the answer's one boundary (`text::Fence`).
+/// each message's is inside the answer's one boundary (`lockdown::Fence`).
 pub(crate) fn prompt_result(mut envelope: Value, server: &str, locked: bool) -> Value {
     if locked {
         lockdown::withhold(&mut envelope);
     }
     let mut left = lockdown::MAX_TEXT;
-    let fence = crate::text::Fence::fresh();
+    let fence = lockdown::Fence::fresh();
     let messages: Vec<Value> = envelope["messages"]
         .as_array()
         .into_iter()
@@ -1736,13 +1736,13 @@ pub(crate) fn prompt_result(mut envelope: Value, server: &str, locked: bool) -> 
 
 /// A resource's MCP result (`resources/read`) from its route's envelope ([`read_resource`]), at
 /// the roll URI it was asked for. Under lockdown its text and its bytes are withheld; otherwise
-/// its text is inside the answer's one boundary (`text::Fence`).
+/// its text is inside the answer's one boundary (`lockdown::Fence`).
 pub(crate) fn resource_result(mut envelope: Value, uri: &str, locked: bool) -> Value {
     if locked {
         lockdown::withhold(&mut envelope);
     }
     let mut left = lockdown::MAX_TEXT;
-    let fence = crate::text::Fence::fresh();
+    let fence = lockdown::Fence::fresh();
     let contents: Vec<Value> = envelope["contents"]
         .as_array()
         .into_iter()

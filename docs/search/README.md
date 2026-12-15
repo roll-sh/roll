@@ -2077,7 +2077,14 @@ on the watchdog's machine, are folded in):
   (stricter); a reindex's source also needs `indices:data/read/open_point_in_time` there, and
   on roll the search alone; a named privilege held through several raw action names is held
   there in `_has_privileges` and not on roll; a pattern too complex to build is refused there
-  at the role's put (500), and on roll `_has_privileges` answers 400 past its budget;
+  at the role's put (500), and on roll `_has_privileges` answers 400 past its budget; opening
+  a SQL query is authorized as the ES|QL query it compiles to, not by `indices:data/read/sql`
+  and the search of its indices as its cursor's pages are (the same for `read`, different for
+  a role of raw action names); a stored result's owner (`security::resource_owner`) is one for
+  every caller of roll's own scoped routes, as a scroll's was (scopes that submit async
+  searches would read each other's by id); the automata of a query's include and exclude
+  regular expressions are still intersected whole (`Dfa::intersection` and its
+  `universal_states`: bounded by the query's 400,000 states, slow on a long chain);
 - what roll streams into search (#2063, gap 11) leaves: grants narrowed to one topic once roll
   streams names topics as resources; reads metered to the stream's owner (waking a sleeping
   cluster, the `search_link_stream` tool and the fleet and rolld tests are built);
