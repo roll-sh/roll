@@ -18,7 +18,11 @@
 # when the port is in use (or the reference could not bind it): the caller takes another.
 set -eu
 if ! docker info >/dev/null 2>&1; then exec sg docker -c "exec $0 $*"; fi
-IMG=postgres@sha256:77f585114c32fbca283dc835b0596f4e52b51b4c6662d7810b2f4084f60a1873
+# The pinned PostgreSQL 18.6 image (postgres@sha256:77f585114c32fbca283dc835b0596f4e52b51b4c6662d7810b2f4084f60a1873)
+# with pgvector v0.8.7 (commit f37c13f68b57) compiled in and copied over, its packages unchanged: built
+# from tools/refimage, whose Dockerfile names both; image sha256:10175d8ce839e468526cec9b35ab388f6328e3d2da8318f5c4718efc642b1c95
+# as built 2026-12-15. Built here when missing.
+IMG=roll-pgref:18.6-vector0.8.7
 cmd=${1:?usage: ref-containers.sh up|rm <prefix> [<dir> <iso-ref-port>]}
 P=${2:?prefix}
 names="$P-rref $P-iref $P-psql $P-dclient"
@@ -34,6 +38,7 @@ if [ "$cmd" = port ]; then
   exit 1
 fi
 D=${3:?dir}; IREF=${4:?isolation reference port}
+docker image inspect "$IMG" >/dev/null 2>&1 || docker build -q -t "$IMG" "$(dirname "$0")/refimage" >/dev/null
 mkdir -p "$D/pgr" "$D/pgdump" "$D/iso"
 if [ ! -f "$D/pgr/src-repo/src/bin/pg_dump/t/002_pg_dump.pl" ]; then
   rm -rf "$D/pgr/src-repo"
@@ -55,6 +60,10 @@ for c in "$P-psql" "$P-dclient"; do
   fi
 done
 if have "$P-iref" && [ "$(iref_port "$P-iref")" != "$IREF" ]; then docker rm -f -v "$P-iref" >/dev/null; fi
+# One made from another image (the image before pgvector was compiled into it): made again.
+for c in $names; do
+  if have "$c" && [ "$(docker inspect -f '{{.Config.Image}}' "$c")" != "$IMG" ]; then docker rm -f -v "$c" >/dev/null; fi
+done
 if ! running "$P-iref" && ! "$(dirname "$0")/ports.sh" free "$IREF"; then
   echo "ref-containers.sh: port $IREF is in use (isolation reference)" >&2
   exit 3
