@@ -2551,6 +2551,28 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   does (`lib/change-timeline.ts`, `components/code/timeline.tsx`; the conversation takes `events`).
   Labels, draft and the queue keep only their latest state, so they aren't in it yet.
 
+## The twenty-ninth review's fixes (#R29)
+
+- A part of the diff that ends at the head (a revision picked, Since your review) takes comments on
+  its new side only (`compose.newSideOnly`): the server anchors an old-side comment at the merge
+  base, which isn't that part's old side.
+- Line links: a followed link opens only the file it names (`reveal` carries its path), so a click
+  in another file afterwards marks without a jump; the link a page followed or made is followed
+  once per page (`followed`, module-wide), so picking a revision (another viewer) doesn't re-follow
+  it; the same address again isn't written (the router would reload the route); a range whose first
+  line is outside the diff opens at the first it shows; the row is looked for inside its file; line
+  numbers aren't tab stops. Line links are opt-in (`lineLinks`, the code pages): the agents
+  session's diff doesn't rewrite its address or scroll its canvas.
+- The sticky file header takes `--diff-top` (0 in the agents session's own scroller) and is square,
+  so stuck mid-file its corners don't show lines.
+- Revisions: another pull request starts on all its changes (the pick and the list reset); a part
+  cut at the files a compare holds says so (`Truncated`); past a hundred, "Load older revisions"
+  reads the next page; a range from revision 1 is the last revision on its own base; Since your
+  review says when the base moved; a part shows nothing of the last pick while the next is read.
+- The menu: items are checkboxes (a range checks several) in `role="none"` list items, Enter gives
+  the keyboard back to the button, Tab closes it.
+- The revisions route is in the auth matrix test.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2559,23 +2581,11 @@ Ranked by what a person notices first. The top item is in progress.
    since #2719 (releases' `previous` comes from the API), kept until then because the land check
    (`scripts/pr-reverts.mjs`) refuses deleting a file another pull request added in the last three
    days, #2708's.
-2. **The twenty-ninth review** (#2804-#2809, against GitHub and GitLab), most harmful first:
-   - A part of the diff that ends at the head (a revision, Since your review) lets a writer comment on
-     its old side, which the server anchors at the merge base: the wrong line. Only the new side there.
-   - Clicking a line number in another file after following a line link jumps the page (one
-     viewer-wide `reveal` counter); switching revisions re-follows the address's line link (`jumped`
-     is the remounted viewer's); a pick and the revisions list carry over to the next pull request.
-   - The sticky file header sits 2.75rem down inside the agents session's own scroller, and line
-     links rewrite that page's address and `scrollIntoView` its canvas: opt-in per host, the offset
-     the host's.
-   - A truncated part says nothing; more than 100 revisions leave the older unreachable; a range from
-     revision 1 across a rebase diffs against the old base; Since your review never says the base moved.
-   - The revisions menu drops focus on Enter, has list items without `role="none"`, checks several
-     radios for a range; the stuck header's rounded corners show code through them; every line number
-     is a tab stop; clicking the same line twice reloads the route.
-   - Gaps: commit messages per revision (`Compare.changesets` is there), the pick in the URL, line
-     links pinned to a head, test-coverage rows for line links and the revisions menu, the new route
-     in the auth matrix test.
+2. **The twenty-ninth review's rest** (#2804-#2809, against GitHub and GitLab): each revision's
+   commits and messages in the menu (`Compare.changesets` is read and unused), a rebase marked in the
+   menu itself; the pick in the URL (shareable, kept on reload); line links pinned to a revision
+   (GitLab's `diff_id`), a line in a folded gap opened; Viewed marks on a picked revision; a range by
+   touch (Shift only).
 3. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
    - Blame's rows don't link a message's `#123` (history and the changeset's page do).
