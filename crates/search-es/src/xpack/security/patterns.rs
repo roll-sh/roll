@@ -57,9 +57,12 @@ pub const MAX_PATTERN_BYTES: usize = 32_766;
 
 /// What one pattern's automaton may take to build and hold, enforced while it is built
 /// ([`Budget`]). Elasticsearch has no such bound (its roles are one tenant's): a pattern past
-/// it matches nothing here. A pattern of [`MAX_PATTERN_BYTES`] plain characters fits (two NFA
-/// states a character); an index name is at most 255 bytes, so nothing that names one needs
-/// more.
+/// it matches nothing here. The NFA of any pattern of [`MAX_PATTERN_BYTES`] plain characters
+/// fits (two states a character). The table is four bytes a state and a class of bytes the
+/// pattern tells apart: a megabyte is a regular expression naming about a hundred indices one
+/// by one (3,000 characters over forty distinct ones), or 30,000 repeats of one character. An
+/// index name is at most 255 bytes, so a pattern that names indices by what they share needs
+/// far less.
 const BUDGET: Budget = Budget { states: 100_000, transitions: 400_000, table_bytes: 1 << 20 };
 
 /// What the compiled regular expressions kept may hold, and how many: past either, the ones

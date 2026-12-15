@@ -1146,9 +1146,11 @@ mod tests {
         });
         assert_eq!(refused, [true; 4]);
         assert!(cpu.as_secs() < 5, "{cpu:?} of CPU");
-        let d = within(&format!("logs-{}*-?", "a".repeat(30_000))).unwrap();
-        assert!(d.matches(format!("logs-{}-x-1", "a".repeat(30_000)).as_bytes()));
+        let d = within(&format!("logs-{}*-?", "a".repeat(3_000))).unwrap();
+        assert!(d.matches(format!("logs-{}-x-1", "a".repeat(3_000)).as_bytes()));
         assert!(d.heap_bytes() <= small.table_bytes);
+        // Ten times as long, the same pattern's table is past the megabyte: refused, not made.
+        assert!(within(&format!("logs-{}*-?", "a".repeat(30_000))).is_err());
         let d = within("*a????").unwrap();
         assert!(d.matches("xaé日😀b".as_bytes()) && !d.matches(b"xabbb"));
     }

@@ -1163,9 +1163,12 @@ mod tests {
             assert!(matches!(parse(&operands, ALL, false).unwrap(), Node::Intersection(ref v) if v.len() == 2_000));
             assert!(re(&operands).matches(b"abc"));
             // Past the budget: refused, not overflowed.
-            for p in ["a".repeat(2_000_000), vec!["a"; 500_000].join("|"), vec!["a"; 500_000].join("&")] {
+            for p in ["a".repeat(2_000_000), vec!["a"; 500_000].join("|")] {
                 assert!(matches!(compile(&p, ALL, false, DEFAULT_WORK_LIMIT), Err(RegexpError::TooComplex(_))), "{} characters", p.len());
             }
+            // Half a million operands of `&` are one small product at a time: built, in a loop.
+            let d = re(&vec!["a"; 500_000].join("&"));
+            assert!(d.matches(b"a") && !d.matches(b"aa"));
             // A tree made by hand, a million nodes high, drops in a loop too.
             let mut tall = Node::Char('a' as u32);
             for _ in 0..1_000_000 {
@@ -1180,7 +1183,10 @@ mod tests {
     #[test]
     fn a_callers_budget_stops_a_build_as_it_grows() {
         let small = Budget { states: 100_000, transitions: 400_000, table_bytes: 1 << 20 };
-        for p in [".{190000}", "a{60000}", "(a{600})*&(a{601})*", "~(a{50000})", "[a-f0-9x-z]{20000}", ".*a.{15}", "(a*){60000}"] {
+        // A class of forty ranges, 11,000 times: few states, 440,000 transitions.
+        let ranges: String = (0..40).map(|i| char::from_u32(0x4E00 + 2 * i).unwrap()).collect();
+        let wide = format!("[{ranges}]{{11000}}");
+        for p in [".{190000}", "a{60000}", "(a{600})*&(a{601})*", "~(a{50000})", wide.as_str(), ".*a.{15}", "(a*){60000}"] {
             let (e, cpu) = search_test_support::cpu_time(|| compile_within(p, ALL, false, DEFAULT_WORK_LIMIT, &small).unwrap_err());
             assert!(matches!(e, RegexpError::TooComplex(_)), "{p}: {e:?}");
             assert!(cpu.as_secs() < 5, "{p} took {cpu:?} of CPU");
