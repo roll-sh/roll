@@ -320,6 +320,16 @@ enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         p: Option<Phases>,
     },
+    /// One of a flow's steps starting (`n`: its place in the flow's steps, 1 on, checkpoints
+    /// counted), in a failed flow's run's recording: roll's word, from the flows' run that
+    /// replayed it ([`flow_run`]), never the page's (one a page sends is dropped). `why`: what
+    /// stopped the flow there, on the step it failed at.
+    Step {
+        t: u64,
+        n: u32,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        why: String,
+    },
 }
 
 /// An element (`n`, with its attributes) or a text node (`x`), under `p` (0: the document).
@@ -896,6 +906,8 @@ pub fn clean(bytes: &[u8], origin: Option<&str>, hosts: &[String], canvas: bool)
                 }
             }
             Event::Size { w, h, .. } => listed.viewport = (listed.viewport.0.max(*w), listed.viewport.1.max(*h)),
+            // Only roll says where a flow's steps were.
+            Event::Step { .. } => *keep = false,
             Event::Scroll { .. } | Event::Move { .. } => {}
         }
     }
@@ -1312,6 +1324,84 @@ fn masked_url(u: &str, masks: &[String]) -> String {
     format!("{}{}", code_control::ci::mask(&u[..at], masks), page_path(&code_control::ci::mask(&u[at..], masks)))
 }
 
+/// A failed flow's run's recording as a flows' run hands it back (docs/previews.md, "A failed
+/// flow's run as a replay"): which flow, the recorder's JSON as the page gave it (the page's word,
+/// cleaned as a session's before anything keeps it: [`flow_run`]), and when each of the steps up
+/// to where it stopped started on that page's clock (`shot.js`'s word).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FlowTake {
+    pub flow: String,
+    pub steps: Vec<StepAt>,
+    pub json: String,
+}
+
+/// When a flow's step `n` (1 on, checkpoints counted) started, on its recording's clock (ms).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepAt {
+    pub n: u32,
+    pub t: u64,
+}
+
+/// The most a flows' run's recordings line may be (`$OUT.recordings.json`): `shot.js`'s 8 MiB of
+/// them (5 flows at most, each within [`MAX`]), and their steps.
+pub const FLOW_LINE_MAX: usize = (8 << 20) + (64 << 10);
+/// The most recordings a flows' run hands back, and the most steps one says (a flow's 30).
+pub const FLOW_TAKES: usize = 5;
+const FLOW_STEPS: usize = 30;
+
+/// A flows' run's recordings line (`{<flow>: {steps: [{n, t}], recording}}`), read by shape: each
+/// flow's name roll's, its recording within [`MAX`], at most [`FLOW_TAKES`] of them; nothing when
+/// the line isn't that or is past [`FLOW_LINE_MAX`].
+pub fn flow_takes(line: &str) -> Vec<FlowTake> {
+    #[derive(Deserialize)]
+    struct Said<'a> {
+        #[serde(default)]
+        steps: Vec<StepAt>,
+        #[serde(borrow)]
+        recording: &'a serde_json::value::RawValue,
+    }
+    if line.len() > FLOW_LINE_MAX {
+        return Vec::new();
+    }
+    let Ok(said) = serde_json::from_str::<BTreeMap<String, Said<'_>>>(line) else { return Vec::new() };
+    said.into_iter()
+        .filter(|(flow, s)| crate::settings::state_name_ok(flow) && s.recording.get().len() <= MAX)
+        .take(FLOW_TAKES)
+        .map(|(flow, s)| FlowTake { flow, steps: s.steps.into_iter().take(FLOW_STEPS).collect(), json: s.recording.get().to_string() })
+        .collect()
+}
+
+/// A failed flow's run's recording as it's kept beside its run: cleaned as a session's is
+/// ([`clean`]: no origin of its own, since its page was served inside the run's container, so
+/// it lists no pictures or fonts for roll to keep, and its canvases play as boxes), its lines
+/// masked with `masks` (the preview's values) as a kept session's are and none of them kept
+/// without them ([`session_log`]), then `take`'s steps placed on its clock, each after what
+/// happened at the same moment, with `failed`'s words on the step it failed at (at its moment
+/// where it has none: a page that broke before it started). Its JSON.
+pub fn flow_run(take: &FlowTake, failed: &crate::flows::FlowFailure, masks: Option<&[String]>) -> Result<String, String> {
+    let json = clean(take.json.as_bytes(), None, &[], false)?;
+    let json = session_log(&json, masks, &Proxied::default());
+    let mut rec: Recording = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+    let first = rec.events.first().map_or(rec.at, Event::t);
+    let why = |n: u32| if n == failed.step { crate::notes::page_line(&failed.why) } else { String::new() };
+    let mut steps: Vec<Event> = take.steps.iter().filter(|s| s.t <= rec.at && s.n <= failed.step).map(|s| Event::Step { t: s.t.max(first), n: s.n, why: why(s.n) }).collect();
+    if !take.steps.iter().any(|s| s.n == failed.step && s.t <= rec.at) {
+        steps.push(Event::Step { t: rec.at, n: failed.step, why: why(failed.step) });
+    }
+    steps.sort_by_key(Event::t);
+    let mut events = Vec::with_capacity(rec.events.len() + steps.len());
+    let mut steps = steps.into_iter().peekable();
+    for e in std::mem::take(&mut rec.events) {
+        while steps.peek().is_some_and(|s| s.t() < e.t()) {
+            events.extend(steps.next());
+        }
+        events.push(e);
+    }
+    events.extend(steps);
+    rec.events = events;
+    serde_json::to_string(&rec).map_err(|e| e.to_string())
+}
+
 /// A failed or slow request.
 pub fn worth_a_line(l: &crate::RequestLine) -> bool {
     l.status >= 400 || l.ms >= SLOW_MS
@@ -1495,7 +1585,7 @@ pub fn log_summary(json: &str) -> LogSummary {
 impl Event {
     fn t(&self) -> u64 {
         match self {
-            Event::Snap { t, .. } | Event::Mut { t, .. } | Event::Scroll { t, .. } | Event::Move { t, .. } | Event::Click { t, .. } | Event::Input { t, .. } | Event::Key { t, .. } | Event::Size { t, .. } | Event::Canvas { t, .. } | Event::Error { t, .. } | Event::Console { t, .. } | Event::Nav { t, .. } | Event::Req { t, .. } | Event::Res { t, .. } => *t,
+            Event::Snap { t, .. } | Event::Mut { t, .. } | Event::Scroll { t, .. } | Event::Move { t, .. } | Event::Click { t, .. } | Event::Input { t, .. } | Event::Key { t, .. } | Event::Size { t, .. } | Event::Canvas { t, .. } | Event::Error { t, .. } | Event::Console { t, .. } | Event::Nav { t, .. } | Event::Req { t, .. } | Event::Res { t, .. } | Event::Step { t, .. } => *t,
         }
     }
 }

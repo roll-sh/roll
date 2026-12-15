@@ -151,7 +151,8 @@ function Aside({ repo, change: c, status, checks }: { repo: string; change: Chan
   const ejected =
     c.state === "open" && c.queue?.state === "ejected" ? { reason: c.queue.error?.trim() ?? "", output: c.queue.output?.trim() ?? "" } : null;
   return (
-    <aside className="min-w-0 space-y-8 text-[13px]">
+    // In view all the way down a long diff, scrolling on its own when taller than the window.
+    <aside className="min-w-0 space-y-8 text-[13px] lg:sticky lg:top-6 lg:max-h-[calc(100svh-3rem)] lg:self-start lg:overflow-y-auto lg:overscroll-contain">
       {(c.review || status) && (
         <section>
           <h2 className="text-[13px] font-semibold">Review</h2>

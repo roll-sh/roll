@@ -255,7 +255,7 @@ function UpstreamRow({
         {conn?.state === "reconnect" && conn.why && <p className="basis-full pl-5.5 text-[12px] text-muted">{conn.why}</p>}
         {conn?.state === "step_up" && conn.wanted_scopes && (
           <p className="basis-full pl-5.5 text-[12px] text-muted">
-            {u.name} asked for more than you approved. Connecting again asks for <span className="font-mono">{conn.wanted_scopes}</span>; until then, what you approved still works.
+            {u.name} asked for more than you approved. Connecting again asks for these scopes, as {u.name} wrote them (its words, not roll's): <span className="font-mono break-all">{conn.wanted_scopes}</span>. Until then, what you approved still works.
           </p>
         )}
         {error && (

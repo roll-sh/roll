@@ -1,6 +1,7 @@
 import { HorizonMark } from "@roll/brand";
 import { AtSign, Check, ChevronRight, CornerDownRight, Wand2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { useDraft } from "@/lib/drafts";
 import type { Reviewer, ReviewComment, ReviewSource, Thread } from "@/lib/code-api";
 import { applyState, reviewerBadges, reviewerName, stripSuggestion, suggestionDiff, type MiniLine } from "@/lib/review";
 import { findingOf } from "@/lib/ai-review";
@@ -188,8 +189,11 @@ export function ThreadCard({
   location?: boolean;
 }) {
   const [expanded, setExpanded] = useState(!thread.resolved);
+  // A reply being written outlives its row: expanding context, hiding whitespace or switching the
+  // layout draws the row again (the tab keeps it, by thread; sending empties it).
+  // The box itself closes with its row (Resolve shows again); what's in it is kept for the next open.
   const [replyOpen, setReplyOpen] = useState(false);
-  const [reply, setReply] = useState("");
+  const [reply, setReply] = useDraft(`thread-reply:${thread.id}`, () => "");
   const replyRef = useRef<HTMLTextAreaElement>(null);
   const ref = useRef<HTMLDivElement>(null);
   const first = thread.comments[0];

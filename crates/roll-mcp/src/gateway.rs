@@ -280,6 +280,9 @@ enum Failure {
     /// The caller has no authorization of their own to use there (an `oauth` upstream): roll's
     /// words, and the `code` the refusal carries.
     Person { code: &'static str, message: String },
+    /// A person's connection went to `step_up` (connect.rs): roll's words, counting the scopes, and
+    /// the scopes the upstream asked for, as it wrote them (outside text).
+    StepUp { message: String, asked: String },
     /// It answered 429, or roll is leaving it alone since it did: for how long, when that's known.
     Busy(Option<Duration>),
     /// It asks the person to open a page before the request can go on (URL elicitation): each
@@ -350,8 +353,8 @@ impl Failure {
             Failure::Unreachable(w) => w.clone(),
             Failure::Rpc { code, message } => format!("the upstream answered JSON-RPC error {code}: {message}"),
             Failure::Refused => "it refused roll's credential (HTTP 401)".to_string(),
-            Failure::Scope(asked) => format!("it refused roll's credential (HTTP 403): it needs scope {asked}"),
-            Failure::Person { message, .. } | Failure::Credential(message) => message.clone(),
+            Failure::Scope(asked) => format!("it refused roll's credential (HTTP 403): it needs {}", roll_access::upstreams::scopes_said(asked, " more")),
+            Failure::Person { message, .. } | Failure::StepUp { message, .. } | Failure::Credential(message) => message.clone(),
             Failure::Busy(Some(wait)) => format!("it asked roll to wait (HTTP 429): nothing more is sent to it for {} s", seconds(*wait)),
             Failure::Busy(None) => "it asked roll to wait (HTTP 429), without saying how long".to_string(),
             Failure::Elicit(_) => "it asks the person to open a page first (URL elicitation), which roll passes on only to a tool call's client that declared it".to_string(),
@@ -366,6 +369,8 @@ impl Failure {
             Failure::Credential(message) => Some(refuse(StatusCode::CONFLICT, "credential_unavailable", message.clone())),
             Failure::Person { code: code @ "no_person", message } => Some(refuse(StatusCode::FORBIDDEN, code, message.clone())),
             Failure::Person { code, message } => Some(refuse(StatusCode::CONFLICT, code, message.clone())),
+            // The upstream's words are an outside record's: lockdown withholds them.
+            Failure::StepUp { message, asked } => Some((StatusCode::CONFLICT, Json(json!({ "error": message, "code": "step_up", "wanted_scopes": { "outside": true, "upstream_text": asked } }))).into_response()),
             _ => None,
         }
     }

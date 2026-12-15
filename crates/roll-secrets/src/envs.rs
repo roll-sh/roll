@@ -417,6 +417,13 @@ pub(crate) fn insert(
     })
 }
 
+/// Whether `env` asks a person's session for a recent proof (docs/secrets.md, "Step-up"): it's
+/// protected, and its protection's `step_up` or roll secrets' policy's `step_up_protected` says so.
+/// Inside a write, as the write reads it; `Secrets::needs_step_up` asks the same outside one.
+pub(crate) fn asks_step_up(c: &Conn<'_>, env: &EnvRow) -> Result<bool> {
+    Ok(env.protected && (env.step_up || crate::guardrails::read(c)?.step_up_protected))
+}
+
 pub(crate) fn by_slug(c: &Conn<'_>, project: &str, slug: &str) -> Result<EnvRow> {
     c.query_row(&format!("SELECT {ENV_SELECT} FROM environments WHERE project_id = ? AND slug = ? AND forgotten_at IS NULL"), [project, slug], env_row)
         .optional()?
@@ -712,6 +719,9 @@ impl Secrets {
             for at in [slug, new] {
                 self.decides_for_others(caller, &Scope::env(project, at), &page, "renaming an environment")?;
             }
+            // Everything reading it by its slug would read whatever takes the name next, as
+            // unprotecting it would let anyone write there.
+            caller.need_fresh(project, Some(slug), "renaming an environment")?;
             if change.confirm.as_deref() != Some(new) {
                 let mut named = self.named_by(project, slug)?;
                 named.extend(self.named_by(project, new)?);
@@ -1218,6 +1228,8 @@ impl Secrets {
             if decided.is_none() && guarded(c, &env)? {
                 return Err(Error::Conflict("conflict", format!("{slug}:{path} was protected meanwhile: its imports are a standing admin's to set, from their session")));
             }
+            // What the folder imports is what it resolves to, as a write of its values is.
+            caller.need_fresh_write(c, &env, "changing what a folder imports")?;
             c.execute("DELETE FROM imports WHERE env_id = ? AND path = ?", [&env.id, &path])?;
             for (n, i) in list.iter().enumerate() {
                 // Another project's environment that's missing and one that isn't shared answer
