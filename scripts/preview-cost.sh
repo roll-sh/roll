@@ -127,10 +127,10 @@ say "a repo with a service, and one of each data resource"
 api POST /v1/code/owners '{"name":"acme","kind":"org"}' >/dev/null
 api POST /v1/code/repos '{"owner":"acme","name":"web","source":"native"}' >/dev/null
 TOML='[preview]\nimage = \"'"$IMAGE"'\"\nrun = \"env > env.txt && python -m http.server $PORT\"\nport = 8000\nhealth = \"/\"\nskew_protection = true\nmemory = 128\ncpus = 0.25\npages = [\"/index.html\"]\n[[preview.states]]\nname = \"repo-tab\"\npage = \"/\"\nsteps = [{ press = \"Tab\" }]\n'
-# The service's API, as an OpenAPI document (github.openapi): the change removes one operation and adds one.
+# The service's API, as an OpenAPI document (checks.openapi): the change removes one operation and adds one.
 OPENAPI_MAIN='{\"paths\":{\"/users\":{\"get\":{\"parameters\":[{\"name\":\"limit\",\"in\":\"query\",\"schema\":{\"type\":\"integer\"}}]}},\"/users/{id}\":{\"delete\":{}}}}'
 OPENAPI_CHG='"openapi.json":{"content":"{\"paths\":{\"/users\":{\"get\":{\"parameters\":[{\"name\":\"limit\",\"in\":\"query\",\"required\":true,\"schema\":{\"type\":\"integer\"}}]}},\"/orders\":{\"post\":{}}}}"}'
-# A page that answers only once signed in (github.login, live): /login.html sets its cookie when
+# A page that answers only once signed in (checks.login, live): /login.html sets its cookie when
 # what's typed is the service's own GREETING (from its env.txt), and /account.html says which.
 LOGIN_HTML='<!doctype html><html lang="en"><title>Sign in</title><input id="who" aria-label="Who"><script>const x = new XMLHttpRequest(); x.open("GET", "/env.txt", false); x.send(); const want = x.responseText.split("\n"); document.getElementById("who").addEventListener("input", (e) => { if (want.includes("GREETING=" + e.target.value)) document.cookie = "signed=1; path=/"; });</script>'
 ACCOUNT_HTML='<!doctype html><html lang="en"><title>Account</title><p id="state"></p><script>document.getElementById("state").textContent = document.cookie.split("; ").includes("signed=1") ? "signed in" : "signed out";</script>'
@@ -139,7 +139,7 @@ api POST /v1/code/repos/acme/web/land "{\"message\":\"init\",\"files\":{\"roll.t
 # A second service, from a second repo (its default branch in every preview): its pages too.
 api POST /v1/code/repos '{"owner":"acme","name":"wiki","source":"native"}' >/dev/null
 api POST /v1/code/repos/acme/wiki/land "{\"message\":\"init\",\"files\":{\"roll.toml\":{\"content\":\"$TOML\"},\"index.html\":{\"content\":\"the wiki\"}}}" >/dev/null
-# A built Storybook under /storybook/ (github.storybook): 41 stories, one run takes 40. The last,
+# A built Storybook under /storybook/ (checks.storybook): 41 stories, one run takes 40. The last,
 # Deep's, imports lib/deep.js, which the change adds: its module graph (preview-stats.json, as
 # `storybook build --stats-json` writes it) puts it first, so the one left is the 40th listed.
 STORYBOOK=$(python3 - <<'PY2'
@@ -674,10 +674,10 @@ for _ in $(seq 1 30); do
 done
 [ "$ERR_TRACE" = abababababababababababababababab ] || { echo "the error naming the trace should carry it: '$ERR_TRACE'"; exit 1; }
 
-say "a screenshot of the service (github.screenshot), once per head"
+say "a screenshot of the service (checks.screenshot), once per head"
 # And /pricing, which the test service doesn't have (a 404 page, one failed request).
-api PUT "/v1/previews/projects/$PRJ/settings" '{"github":{"screenshot":true,"storybook":"web:/storybook/","pages":["/pricing","web:/","wiki:/"],"widths":[768],"hide":[".clock"],"budget":{"load_ms":60000},"openapi":"/openapi.json","endpoints":["/openapi.json","/env.txt"],"states":[{"name":"tab","page":"/","steps":[{"press":"Tab"},{"click":"body"}]}],"browsers":["firefox","webkit-phone"],"login":{"page":"/","steps":[{"type":["#nope","$GREETING"]}]}}}' >/dev/null
-# roll keeps a preview of the default branch (github.baseline): the change's screenshots are
+api PUT "/v1/previews/projects/$PRJ/settings" '{"checks":{"screenshot":true,"storybook":"web:/storybook/","pages":["/pricing","web:/","wiki:/"],"widths":[768],"hide":[".clock"],"budget":{"load_ms":60000},"openapi":"/openapi.json","endpoints":["/openapi.json","/env.txt"],"states":[{"name":"tab","page":"/","steps":[{"press":"Tab"},{"click":"body"}]}],"browsers":["firefox","webkit-phone"],"login":{"page":"/","steps":[{"type":["#nope","$GREETING"]}]}}}' >/dev/null
+# roll keeps a preview of the default branch (checks.baseline): the change's screenshots are
 # compared with its.
 MAINPV=""
 for _ in $(seq 1 120); do
@@ -685,7 +685,7 @@ for _ in $(seq 1 120); do
   [ -n "$MAINPV" ] && break
   sleep 0.5
 done
-[ -n "$MAINPV" ] || { echo "roll should keep a preview of main once screenshots are on (github.baseline)"; exit 1; }
+[ -n "$MAINPV" ] || { echo "roll should keep a preview of main once screenshots are on (checks.baseline)"; exit 1; }
 # (Screenshots take one slot a node: main's, then this one, each with its pages, states and
 # other browsers, and its 40 stories.)
 for _ in $(seq 1 720); do
@@ -714,7 +714,7 @@ STORY_BROWSERS=$(api GET "/v1/previews/$PV" | jq_ "sorted(x['path'] for x in d['
 # And its interaction test in each of them, as Storybook ran it there.
 PLAY_BROWSERS=$(api GET "/v1/previews/$PV" | jq_ "sorted('%s %s %s' % (x['path'], x.get('play'), x.get('play_error')) for x in d['pages'] if x['path'].startswith('story:deep--one@'))")
 [ "$PLAY_BROWSERS" = "['story:deep--one@firefox failed expected Pay to be visible', 'story:deep--one@webkit-phone failed expected Pay to be visible']" ] || { echo "a story's interaction test should be read in the other browsers too: $PLAY_BROWSERS"; exit 1; }
-# Signed in first (github.login): its $GREETING put in by roll and handed to the browser through
+# Signed in first (checks.login): its $GREETING put in by roll and handed to the browser through
 # its container's stdin. The page has no #nope, so the run says where it stopped, never what it
 # would have typed.
 LOGIN_SAID=$(api GET "/v1/previews/$PV/activity" | jq_ "next((a['message'] for a in d if a['message'].startswith('screenshots: ')), '')")
@@ -1085,7 +1085,7 @@ api PUT "/v1/previews/projects/$PRJ/settings" '{"access":"link"}' >/dev/null
 # Main's load where it was compared comes along (to say "300 ms slower than main").
 # Its words against main's: the change's line in, main's out.
 WORDS=$(api GET "/v1/previews/$PV" | jq_ "(lambda t: '+%s -%s' % (t['added'], t['removed']))(d['base_change'].get('text') or {'added': [], 'removed': []})")
-# Its API against main's, read from each one's OpenAPI document (github.openapi).
+# Its API against main's, read from each one's OpenAPI document (checks.openapi).
 # (Compared again with each screenshot: until the comparison with this head's is in.)
 for _ in $(seq 1 120); do
   API_DIFF=$(api GET "/v1/previews/$PV" | jq_ "(lambda t: '+%s -%s' % (t['added'], t['removed']))(d['base_change'].get('api') or {'added': [], 'removed': []})")
@@ -1096,7 +1096,7 @@ done
 # And what it breaks inside an operation both keep: the limit parameter becomes required.
 API_BREAKING=$(api GET "/v1/previews/$PV" | jq_ "' | '.join(d['base_change'].get('api_breaking') or [])")
 [ "$API_BREAKING" = "GET /users: the parameter query:limit becomes required" ] || { echo "the change's API should name what it breaks in an operation both keep: $API_BREAKING"; exit 1; }
-# Its endpoints timed on the preview's data, against main's (github.endpoints).
+# Its endpoints timed on the preview's data, against main's (checks.endpoints).
 ENDPOINTS=$(api GET "/v1/previews/$PV" | jq_ "' '.join('%s %s %s ms, main %s ms' % (x['path'], x['status'], x['ms'], x['main_ms']) for x in d['base_change'].get('endpoints') or [])")
 case "$ENDPOINTS" in "/openapi.json 200 "*" ms, main "[0-9]*" ms") ;; *) echo "the change's endpoints should be timed against main's: $ENDPOINTS"; exit 1;; esac
 # And its answer's shape against main's: the operation the change removes is a field gone.
@@ -1110,13 +1110,13 @@ RESHAPED=$(api GET "/v1/previews/$PV" | jq_ "' | '.join('%s %s' % (c['path'], c.
 TRY=$(ROLL_API_URL="http://$API" "$ROOT/target/debug/roll" --json preview try "$PV" --service web --out "$HOME_DIR/try.png" / press Tab)
 TRY_SAID=$(echo "$TRY" | jq_ "'%s %s' % (d['status'], 'preview of change 1' in d['text'])")
 [ "$TRY_SAID" = "200 True" ] || { echo "an agent's run should answer the page's status and text: ${TRY:0:300}"; exit 1; }
-# Signed in first as the screenshots are (github.login): the same stop at #nope, said in its answer.
+# Signed in first as the screenshots are (checks.login): the same stop at #nope, said in its answer.
 TRY_LOGIN=$(echo "$TRY" | jq_ "d.get('login') or ''")
 [ "$TRY_LOGIN" = "signing in stopped at type #nope: nothing to type into: the page is the signed-out one" ] || { echo "an agent's run should sign in first and say where it stopped: $TRY_LOGIN"; exit 1; }
 head -c 8 "$HOME_DIR/try.png" | od -An -c | has "P   N   G" || { echo "the run's picture should be a PNG"; exit 1; }
 # Signed in for real: the page behind the sign-in answers as signed in only when roll typed the
 # preview's own GREETING into /login.html (its cookie kept for the run's page), never echoing it.
-api PUT "/v1/previews/projects/$PRJ/settings" '{"github":{"login":{"page":"/login.html","steps":[{"type":["#who","$GREETING"]}]}}}' >/dev/null
+api PUT "/v1/previews/projects/$PRJ/settings" '{"checks":{"login":{"page":"/login.html","steps":[{"type":["#who","$GREETING"]}]}}}' >/dev/null
 TRY_IN=$(ROLL_API_URL="http://$API" "$ROOT/target/debug/roll" --json preview try "$PV" --service web /account.html)
 TRY_IN_SAID=$(echo "$TRY_IN" | jq_ "'%s | %s' % (d.get('login'), d['text'].strip())")
 [ "$TRY_IN_SAID" = "signed in through /login.html first | signed in" ] || { echo "a run behind the sign-in should see the signed-in page: ${TRY_IN:0:300}"; exit 1; }
@@ -1159,7 +1159,7 @@ case "$PAGES" in *"/pricing: "[1-9]*" error(s), "*"% against main"*) ;; *) echo 
 PRICING=$(api GET "/v1/previews/$PV" | jq_ "(lambda p: 'a11y %s, seo %s; new: a11y %s, seo %s, links %s' % (p.get('a11y') is not None, ((p.get('a11y') or {}).get('seo')) is not None, (p.get('against') or {}).get('a11y_added'), (p.get('against') or {}).get('seo_added'), (p.get('against') or {}).get('links_added')))([x for x in d['pages'] if x['path'] == '/pricing'][0])")
 [ "$PRICING" = "a11y True, seo True; new: a11y 0, seo 0, links 0" ] || { echo "/pricing should get the first page's checks, against main's /pricing: $PRICING"; exit 1; }
 case "$PAGES" in *"wiki:/: 0 error(s), "*"% against main"*) ;; *) echo "the wiki service's page should be taken in its own run and compared: $PAGES"; exit 1;; esac
-# A page state (github.states: Tab pressed on /), taken after its step and compared with main's.
+# A page state (checks.states: Tab pressed on /), taken after its step and compared with main's.
 case "$PAGES" in *"state:tab: "*"% against main"*) ;; *) echo "the page state should be taken after its steps and compared: $PAGES"; exit 1;; esac
 # Its click timed to the next paint (INP in the lab), and main's same state's beside it.
 STEP_MS=$(api GET "/v1/previews/$PV" | jq_ "[(isinstance(x.get('step_ms'), int), isinstance((x.get('against') or {}).get('step_ms'), int)) for x in d.get('pages', []) if x['path'] == 'state:tab']")
@@ -1168,7 +1168,7 @@ STEP_MS=$(api GET "/v1/previews/$PV" | jq_ "[(isinstance(x.get('step_ms'), int),
 case "$PAGES" in *"/index.html: "*"% against main"*) ;; *) echo "the repo's own page should be taken and compared: $PAGES"; exit 1;; esac
 # And the repo's own, from its roll.toml ([[preview.states]], versioned with its selectors).
 case "$PAGES" in *"state:repo-tab: "*"% against main"*) ;; *) echo "the repo's own page state should be taken and compared: $PAGES"; exit 1;; esac
-# And in Firefox (github.browsers), compared with main's in Firefox.
+# And in Firefox (checks.browsers), compared with main's in Firefox.
 case "$PAGES" in *"browser:firefox: "*"% against main"*) ;; *) echo "the first page should be taken in Firefox and compared: $PAGES"; exit 1;; esac
 case "$PAGES" in *"browser:webkit-phone: "*"% against main"*) ;; *) echo "the first page should be taken in WebKit at a phone's size and compared: $PAGES"; exit 1;; esac
 # The first page at a tablet's width too, compared with main's at that width.
@@ -1179,10 +1179,10 @@ api PUT "/v1/previews/projects/$PRJ/settings" '{"visual_review":"required"}' >/d
 REVIEW=$(api GET "/v1/previews/$PV" | jq_ "(d.get('visual_review') or {}).get('state')")
 [ "$REVIEW" = changed ] || { echo "a page that differs from main's should wait for a review: $REVIEW"; exit 1; }
 # Under the project's visual threshold (its pages differ by about 0.1%) nothing waits.
-api PUT "/v1/previews/projects/$PRJ/settings" '{"github":{"visual_threshold":5}}' >/dev/null
+api PUT "/v1/previews/projects/$PRJ/settings" '{"checks":{"visual_threshold":5}}' >/dev/null
 UNDER=$(api GET "/v1/previews/$PV" | jq_ "(d.get('visual_review') or {}).get('state')")
 [ "$UNDER" = unchanged ] || { echo "a change under the visual threshold shouldn't wait for a review: $UNDER"; exit 1; }
-api PUT "/v1/previews/projects/$PRJ/settings" '{"github":{"visual_threshold":0}}' >/dev/null
+api PUT "/v1/previews/projects/$PRJ/settings" '{"checks":{"visual_threshold":0}}' >/dev/null
 # Required: the change can't land in roll meanwhile.
 # (roll code hears of the rule with the preview's next report.)
 for _ in $(seq 1 120); do
@@ -1257,12 +1257,12 @@ if [ "${STOP_AT:-}" = against ]; then
   exit 0
 fi
 # Turned off, it goes.
-OFF=$(api PUT "/v1/previews/projects/$PRJ/settings" '{"github":{"baseline":false}}'); echo "$OFF" | has "\"baseline\":false" || { echo "turning the baseline off: $OFF"; exit 1; }
+OFF=$(api PUT "/v1/previews/projects/$PRJ/settings" '{"checks":{"baseline":false}}'); echo "$OFF" | has "\"baseline\":false" || { echo "turning the baseline off: $OFF"; exit 1; }
 for _ in $(seq 1 120); do
   [ "$(api GET "/v1/previews?project=$PRJ" | jq_ "len(d)")" = 1 ] && break
   sleep 0.5
 done
-[ "$(api GET "/v1/previews?project=$PRJ" | jq_ "len(d)")" = 1 ] || { echo "with github.baseline off, main's preview should go"; exit 1; }
+[ "$(api GET "/v1/previews?project=$PRJ" | jq_ "len(d)")" = 1 ] || { echo "with checks.baseline off, main's preview should go"; exit 1; }
 PHONE=$(curl -sS "http://$API/v1/previews/$PV/screenshot?view=phone" | python3 -c "import sys, struct; b=sys.stdin.buffer.read(); print(f'{struct.unpack(\">I\", b[16:20])[0]} px wide, PNG' if b[:4]==b'\x89PNG' else 'not a PNG')")
 case "$PHONE" in "780 px wide, PNG") ;; *) echo "the phone-width screenshot should be 390 px at twice the density: $PHONE"; exit 1;; esac
 
@@ -1486,7 +1486,7 @@ cat <<EOF
 | The page's change since the push before (screenshots) | $VISUAL |
 | The phone-width screenshot | $PHONE |
 | The change's page against main's preview | $BASE (main loads in $MAIN_LOAD ms) |
-| Another page (\`github.pages\`) | $PAGES |
+| Another page (\`checks.pages\`) | $PAGES |
 | Visual review (required): the change's page against main's, one page accepted, then all | changed (blockers $BLOCKED), then $PARTLY, then $REVIEW |
 | Accessibility of the test page (it has no lang and no title) | $A11Y; new against main: $A11Y_NEW |
 | The first page's speed, timed with its screenshot | $SPEED |

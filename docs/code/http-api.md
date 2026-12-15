@@ -502,10 +502,10 @@ Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | 
                           page_speed?: {ttfb_ms, fcp_ms: number | null, load_ms, bytes, before_load_ms: number | null} /* how fast that page loaded, timed with its screenshot */,
                           page_health?: {errors, first_error: string | null, failed, first_failed: string | null} /* what went wrong while it loaded: the page's own words, untrusted */,
                           page_a11y?: {issues: [{kind: "images" | "fields" | "buttons" | "links", count, first: string | null}], lang: bool, title: bool} /* what a screen reader can't name there; first is the page's markup, untrusted */,
-                          base_change?: {branch, percent, phone_percent: number | null, head?: string | null, load_ms?: number, a11y_added?: number, errors_added?: number, text?: TextDiff, links_added?: number, seo_added?: number, api?: TextDiff /* its API operations against the branch's */, api_breaking?: string[] /* what it breaks inside the operations both keep */, endpoints?: {path, ms, status, main_ms: number | null, slower, shape_changes?: {path, main, now: string | null}[]}[] /* github.endpoints' times against the branch's */} /* how much the page differs from the project's preview of the default branch */,
-                          pages?: [{path, errors, percent: number | null, base_percent: number | null}] /* the project's other pages (github.pages): errors while each loaded, its change since the push before, against the default branch */,
-                          speed_budget?: {load_ms, bytes} /* the project's github.budget (0: no limit), for roll/speed */,
-                          visual_review?: {state: 'unchanged' | 'changed' | 'accepted' | 'refused' /* refused: by is who, reason why; roll/visual fails */, branch, percent, by: string | null, required, head?, pages?: {path /* '': the first page; 'stories:untaken': the stories below */, percent, by: string | null, failed? /* a flow's checkpoint under review because its flow failed there where main's same steps didn't: "step 4: click #pay: nothing matched" */}[] /* each page that differs, accepted per page */, untaken? /* stories the change touched its preview's run didn't take: under review until accepted as not taken */, flows?: {name, engine? /* 'firefox' | 'webkit' | 'webkit-phone': its replay in that engine (github.flow_browsers; webkit-phone is WebKit at a phone's size), a result of its own; none: Chromium's */, state: 'passed' | 'failed' | 'broken_on_main' | 'needs_sign_in' /* stops at a sign-in the same way on main, its service's flows signed out (github.logins): holds nothing */ | 'stopped' | 'flaky', step?, why?, sign_in? /* needs_sign_in: the service */, quarantined? /* [flaky, runs]: in quarantine in its engine, flaky on main lately; it runs and reports, never held */, retried? /* its first try failed on timing and it was replayed once more: "step 3: its 20 s were up" */, steady_on_main? /* flaky here where main never was: how many of main's runs of its steps there are (5 or more), none flaky; said, never held */, kept_from? /* not replayed at this head (nothing its run starts from changed since it passed there): the head whose result it keeps */, kept_why? /* 'unchanged': nothing its run starts from changed; 'not_its_code': its service was rebuilt, but none of the files the push touches is one its run's flows ran on main (docs/previews.md, "Flows picked by what a change's code reaches") */}[] /* each of the project's flows replayed at its head (docs/previews.md, "A failed flow is its own result"); broken_on_main and flaky (passed on its second try) hold nothing */, engines_missed?: {engine, why: 'copies' | 'broke' | 'out_of_time' | 'nothing_back' | 'own_data'}[] /* the other engines the flows didn't replay in at its head ("Best effort"): said on the comment, never a blocker */} /* the roll/visual status (the project's visual_review; required: a visual blocker too) */,
+                          base_change?: {branch, percent, phone_percent: number | null, head?: string | null, load_ms?: number, a11y_added?: number, errors_added?: number, text?: TextDiff, links_added?: number, seo_added?: number, api?: TextDiff /* its API operations against the branch's */, api_breaking?: string[] /* what it breaks inside the operations both keep */, endpoints?: {path, ms, status, main_ms: number | null, slower, shape_changes?: {path, main, now: string | null}[]}[] /* checks.endpoints' times against the branch's */} /* how much the page differs from the project's preview of the default branch */,
+                          pages?: [{path, errors, percent: number | null, base_percent: number | null}] /* the project's other pages (checks.pages): errors while each loaded, its change since the push before, against the default branch */,
+                          speed_budget?: {load_ms, bytes} /* the project's checks.budget (0: no limit), for roll/speed */,
+                          visual_review?: {state: 'unchanged' | 'changed' | 'accepted' | 'refused' /* refused: by is who, reason why; roll/visual fails */, branch, percent, by: string | null, required, head?, pages?: {path /* '': the first page; 'stories:untaken': the stories below */, percent, by: string | null, failed? /* a flow's checkpoint under review because its flow failed there where main's same steps didn't: "step 4: click #pay: nothing matched" */}[] /* each page that differs, accepted per page */, untaken? /* stories the change touched its preview's run didn't take: under review until accepted as not taken */, flows?: {name, engine? /* 'firefox' | 'webkit' | 'webkit-phone': its replay in that engine (checks.flow_browsers; webkit-phone is WebKit at a phone's size), a result of its own; none: Chromium's */, state: 'passed' | 'failed' | 'broken_on_main' | 'needs_sign_in' /* stops at a sign-in the same way on main, its service's flows signed out (checks.logins): holds nothing */ | 'stopped' | 'flaky', step?, why?, sign_in? /* needs_sign_in: the service */, quarantined? /* [flaky, runs]: in quarantine in its engine, flaky on main lately; it runs and reports, never held */, retried? /* its first try failed on timing and it was replayed once more: "step 3: its 20 s were up" */, steady_on_main? /* flaky here where main never was: how many of main's runs of its steps there are (5 or more), none flaky; said, never held */, kept_from? /* not replayed at this head (nothing its run starts from changed since it passed there): the head whose result it keeps */, kept_why? /* 'unchanged': nothing its run starts from changed; 'not_its_code': its service was rebuilt, but none of the files the push touches is one its run's flows ran on main (docs/previews.md, "Flows picked by what a change's code reaches") */}[] /* each of the project's flows replayed at its head (docs/previews.md, "A failed flow is its own result"); broken_on_main and flaky (passed on its second try) hold nothing */, engines_missed?: {engine, why: 'copies' | 'broke' | 'out_of_time' | 'nothing_back' | 'own_data'}[] /* the other engines the flows didn't replay in at its head ("Best effort"): said on the comment, never a blocker */} /* the roll/visual status (the project's visual_review; required: a visual blocker too) */,
                           notes?: {path, note, by, crop_url?}[] /* the preview page's open notes, newest first, at most 10; untrusted text; crop_url: a public preview's signed picture of the note's element */, issues?: string[] /* the Linear issues the change names: `ENG-123` in its title, or at the start of its branch's last part (`ada/eng-123-fix`); at most 3 */} /* roll previews (docs/previews.md) */}
 Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, title, body, author,
            state: "open" | "queued" | "landed" | "conflict" | "closed",
@@ -561,7 +561,8 @@ POST /v1/code/repos/{owner}/{repo}/changes {title, body?, changeset | (base + me
 GET  /v1/code/repos/{owner}/{repo}/changes/{number} → Change
 GET  /v1/code/changes/{id} → Change (404 when missing)
 GET  /v1/code/changes/{id}/revisions?before= → ChangeRevision[]    newest first, 100 at most; before: numbered below it (the next page). Each push (or revise) is one
-ChangeRevision = {revision /* from 1 */, base, head /* changeset ids: base the change built on, head its tip */, created_at}
+ChangeRevision = {revision /* from 1 */, base, head /* changeset ids: base the change built on, head its tip */, created_at,
+                  summary /* the first line of head's message; "" when it can't be read */, outside /* a fork's pull request: MCP's lockdown withholds summary */}
 PATCH /v1/code/changes/{id} {title?, body?, draft?, labels?: string[] /* at most 20, 50 characters each */, work_item?} → Change    marking a queued change draft dequeues it; work_item (wi_…, of the change's repo) links it as if it had been opened with it: 409 if it does another item or is landed/closed
 POST /v1/code/changes/{id}/approve-run → Change                       writers; recorded in the audit log (`approve_run`, detail {change, head, via}); 409 when the change moved to another head meanwhile. From a host: GitHub's `roll/approve` check run's Approve and run, and `@roll preview approve` (docs/previews.md, "Forks")
 POST /v1/code/changes/{id}/revise {changeset | (base + message + files)} → Change
@@ -1366,6 +1367,8 @@ POST   /v1/code/agents/{owner}/bots/{handle}/chat {message, key, model?} → 201
        answers the same turn (200). Writing to the chat reads it (`unread` 0). Turns run one at a time, in order,
        in the repo the bot may write first (then by name) of those it may act in within the caller's rights, or
        in none (no checkout: it still answers). 403 `cannot_summon` (a bot the allow list doesn't name), 413 `too_large`.
+       409 `answer_required` if a question opened before the steer. Keep the draft, refresh the chat and let
+       the person answer the question by request id.
 POST   /v1/code/agents/{owner}/bots/{handle}/chat/stop → Chat
        the caller's turn under way is interrupted (as `…/sessions/{id}/stop` does) and what's queued behind it stops;
        the chat stays, reads `stopped`, and the next message is a new turn.
@@ -1384,7 +1387,8 @@ POST   /v1/code/agents/{owner}/bots/{handle}/sessions {subject: {kind: "change" 
        409 `session_open` (it has an open session on that subject: message it; the message names it), 413 `too_large`.
 POST   /v1/code/agents/{owner}/bots/{handle}/sessions/{id}/messages {message, key, model?} → Turn
        a steer when the same person's turn's run is under way (running or waiting; sent on its next step: the
-       turn's `steers`), else a new queued turn after the ones before it; its repo's writers'. 409 `session_closed`.
+       turn's `steers`), else a new queued turn after the ones before it; its repo's writers'. 409 `session_closed`
+       or `answer_required` (answer the open question by request id).
 POST   /v1/code/agents/{owner}/bots/{handle}/sessions/{id}/stop → Session
        a writer of its subject's repo, one of the owner's members, or someone who asked it (403 others):
        queued turns stop at once and the session closes; a running turn is interrupted on its home, `stopping`
@@ -1547,7 +1551,7 @@ BotRequest  = {id /* brq_… */, session, turn: string | null, kind: "question" 
                           one starts no turn: a yes makes the change as the person who answered, a no changes nothing */,
                title, body, options: {id, label, primary}[] /* none: the answer is words */,
                state: "open" | "answered" | "expired" /* an open one past its deadline too */ | "withdrawn" /* its session ended */,
-               answer: {option: string | null, text: string | null} | null, answered_by: string | null,
+               answer: {option: string | null, text: string | null, turn?: string | null /* the follow-up to a report question */} | null, answered_by: string | null,
                deadline: number | null, on_deadline: string | null, created_at, answered_at: number | null}
 InboxItem   = {owner, bot: PublicBot, request: BotRequest, subject: Subject}
 BotUsage    = {month /* "2026-12" */, turns, minutes, usd /* keys only */, tokens: {input, output, cache_read},
@@ -1587,8 +1591,14 @@ POST /v1/code/agents/{owner}/bots/estop {on} → OwnerBotSettings
      400 without `on`. Both stops and pausing are in the audit log (`estop.on`, `estop.off`, `paused`, `resumed`).
 ```
 
-A report with `needs_input` opens a `question` for whoever asked (else the session's starter). A
-teammate's ask of a member's own bot opens a `credential` request for the member with a 4-hour
+A report with `needs_input` opens a `question` for whoever asked (else the session's starter).
+The answer and its follow-up turn are saved together, even in a chat without a repo.
+`answer.turn` is the follow-up's id, or null for a past answer saved without a follow-up.
+A provider question resumes the same run and omits this field. If the typed answer matches
+a choice, the provider can confirm it as `answer.option` with that choice's id. A single
+reply to several questions appears once in `answer.text`.
+
+A teammate's ask of a member's own bot opens a `credential` request for the member with a 4-hour
 deadline; past it the turn is refused as declined.
 
 A request the provider itself opens on the bot's thread while its turn runs (an approval, a
@@ -2190,6 +2200,8 @@ POST /v1/code/agents/{owner}/machines/{machine}/commands CommandRequest {id, com
        `fs.write`, `fs.list` without a project, `request.respond`, `project.add`, `project.remove`,
        `project.update`, `project.pull`, `thread.delete`, `checkpoint.rollback`, `provider.refresh`,
        `machine.configure`, `endpoint.*`, `gateway.*`) needs Code::manages.
+       `run.interrupt {thread, run?}` stops the active run and its delegated tasks. If `run` is set
+       and no longer active on this thread, the daemon returns `ok` and leaves the thread and its tasks alone.
        `machine.configure {settings: MachineSettings}` replaces the machine's settings whole
        (docs/code/agents.md, "Machine settings"); the reply comes after the daemon's `hello` with them
        (Machine.info.settings). Settings that would carry a credential or an address (a variable named

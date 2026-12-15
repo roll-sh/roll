@@ -602,7 +602,7 @@ pub struct PreviewEnvironment {
     /// A public preview's picture of where that is, signed and expiring (as `screenshot_url`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_url: Option<String>,
-    /// The project's other pages (`github.pages`): errors, change since the push before, and
+    /// The project's other pages (`checks.pages`): errors, change since the push before, and
     /// against the default branch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<PreviewPageCheck>,
@@ -970,7 +970,7 @@ pub struct PreviewBaseChange {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seo_added: Option<u32>,
     /// Its API's operations (`GET /users/{id}`) against the branch's, from the OpenAPI document
-    /// roll previews reads (`github.openapi`): `removed` is what callers of the branch's find
+    /// roll previews reads (`checks.openapi`): `removed` is what callers of the branch's find
     /// gone. Untrusted: the change's own document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api: Option<PreviewTextDiff>,
@@ -981,7 +981,7 @@ pub struct PreviewBaseChange {
     /// The branch's OpenAPI document was read and the change's wasn't.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub api_unread: bool,
-    /// Its endpoints' times (roll previews' `github.endpoints`, the median of 10 GETs) against
+    /// Its endpoints' times (roll previews' `checks.endpoints`, the median of 10 GETs) against
     /// the branch's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<PreviewEndpoint>,
@@ -1038,7 +1038,7 @@ pub struct PreviewSlowerRoute {
     /// branch's ms)`. A name is the preview's code's words (untrusted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grew: Option<(String, u64, u64)>,
-    /// The project's budget for it, when its p50 is over it (roll previews' `github.budget.routes`).
+    /// The project's budget for it, when its p50 is over it (roll previews' `checks.budget.routes`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_ms: Option<u64>,
 }
@@ -1356,6 +1356,10 @@ pub struct ChangeRevision {
     pub base: String,
     pub head: String,
     pub created_at: i64,
+    /// The first line of its head's message (GitHub's commits list); empty when it can't be read.
+    pub summary: String,
+    /// The change is an outsider's (a fork's pull request): MCP's lockdown withholds the summary.
+    pub outside: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]

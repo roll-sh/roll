@@ -2255,8 +2255,9 @@ pub enum EabCmd {
 
 #[derive(Subcommand)]
 pub enum EstCmd {
-    /// A new enrolment binding: prints its username and password (shown once) and the CA's EST
-    /// base URL.
+    /// A new enrolment binding, a one-time code by default: its username and password (shown
+    /// once) and the CA's EST base URL. `--count N` makes N one-time codes for a fleet. Codes are
+    /// printed only to a terminal; otherwise `--out FILE` writes them to a new 0600 CSV.
     Add {
         ca: String,
         /// Names it may enrol (each takes every name under it); the CA's whole policy by default.
@@ -2265,9 +2266,18 @@ pub enum EstCmd {
         /// Days until it stops working (until revoked by default).
         #[arg(long)]
         days: Option<u32>,
-        /// Enrolments it makes (simpleenroll; reenrolls take none); no cap by default.
-        #[arg(long)]
+        /// Enrolments it makes (simpleenroll; reenrolls take none); one by default.
+        #[arg(long = "uses", alias = "max-uses", conflicts_with_all = ["reusable", "count"])]
         max_uses: Option<u32>,
+        /// No cap on its enrolments: its password enrols until it's revoked or ends.
+        #[arg(long, conflicts_with = "count")]
+        reusable: bool,
+        /// Make this many one-time codes at once (1–1000), the same names and end.
+        #[arg(long)]
+        count: Option<u32>,
+        /// Write the codes to this new file (CSV: username,password,base), readable only by you.
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
         #[arg(long)]
         label: Option<String>,
         /// Let a reenroll move a device onto a new key, with the binding's password as the only
@@ -9435,19 +9445,62 @@ async fn acme(c: &Client<'_>, cmd: AcmeCmd, json_out: bool) -> anyhow::Result<()
 async fn est(c: &Client<'_>, cmd: EstCmd, json_out: bool) -> anyhow::Result<()> {
     let at = |ca: &str| format!("{}/cas/{}/est", c.base(), enc(ca));
     match cmd {
-        EstCmd::Add { ca, names, days, max_uses, label, allow_new_key } => {
+        EstCmd::Add { ca, names, days, max_uses, reusable, count, out, label, allow_new_key } => {
+            // Codes go to a terminal or a file of the caller's, never into a pipe or a log: checked
+            // before anything is made, so no code is made that can't be shown.
+            if out.is_none() && !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+                bail!("EST codes are shown once and only to a terminal: give --out FILE to write them to a file only you can read");
+            }
+            if let Some(path) = &out
+                && std::fs::symlink_metadata(path).is_ok()
+            {
+                bail!("{} exists: --out writes a new file", path.display());
+            }
             let id = ca_id(c, &ca).await?;
-            let body = json!({ "names": (!names.is_empty()).then_some(names), "days": days, "max_uses": max_uses, "label": label, "renew_same_key": !allow_new_key });
+            let body = json!({ "names": (!names.is_empty()).then_some(names), "days": days, "max_uses": max_uses, "reusable": reusable, "count": count, "label": label, "renew_same_key": !allow_new_key });
             let v = c.call(Method::POST, &format!("{}/bindings", at(&id)), Some(body)).await?;
+            let mut made: Vec<Value> = match v {
+                Value::Array(list) => list,
+                one => vec![one],
+            };
+            if let Some(path) = &out {
+                let mut csv = String::from("username,password,base\n");
+                for k in &made {
+                    csv.push_str(&format!("{},{},{}\n", s(&k["username"]), s(&k["password"]), s(&k["base"])));
+                }
+                write_private(path, &csv).with_context(|| format!("the codes were made but not written: revoke them (roll secrets cas est rm {ca} ID; ids in roll secrets cas est ls {ca})"))?;
+                for k in &mut made {
+                    if let Some(o) = k.as_object_mut() {
+                        o.remove("password");
+                    }
+                }
+                if json_out {
+                    println!("{}", serde_json::to_string_pretty(&made)?);
+                    return Ok(());
+                }
+                let n = made.len();
+                println!("Wrote {n} EST code{} to {} (only you can read it; they aren't shown again)", if n == 1 { "" } else { "s" }, path.display());
+                println!("EST base   {}", s(&made[0]["base"]));
+                return Ok(());
+            }
             if json_out {
+                let v = if count.is_some() { Value::Array(made) } else { made.remove(0) };
                 println!("{}", serde_json::to_string_pretty(&v)?);
                 return Ok(());
             }
-            let (user, base) = (s(&v["username"]), s(&v["base"]));
+            let base = s(&made[0]["base"]).to_string();
             println!("EST base   {base}");
-            println!("Username   {user}");
-            println!("Password   {}", s(&v["password"]));
-            eprintln!("The password isn't shown again. curl: --user {user}:<password> --data-binary @req.b64 -H 'Content-Type: application/pkcs10' {base}/simpleenroll");
+            if made.len() == 1 && count.is_none() {
+                let user = s(&made[0]["username"]);
+                println!("Username   {user}");
+                println!("Password   {}", s(&made[0]["password"]));
+                eprintln!("The password isn't shown again. curl: --user {user}:<password> --data-binary @req.b64 -H 'Content-Type: application/pkcs10' {base}/simpleenroll");
+            } else {
+                for k in &made {
+                    println!("{}  {}", s(&k["username"]), s(&k["password"]));
+                }
+                eprintln!("These passwords aren't shown again. Each enrols once; its device renews with it after.");
+            }
         }
         EstCmd::Ls { ca } => {
             let id = ca_id(c, &ca).await?;

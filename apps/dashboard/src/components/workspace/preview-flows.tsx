@@ -130,7 +130,7 @@ const ImportFlow = lazy(() => import("./preview-flow-import").then((m) => ({ def
 const FlowReplay = lazy(() => import("./preview-replay").then((m) => ({ default: m.FlowReplay })));
 
 /** The project's sign-ins, as its settings answer them: what an exported flow signs in with first. */
-type SignIns = Pick<PreviewSettings["github"], "login" | "logins">;
+type SignIns = Pick<PreviewSettings["checks"], "login" | "logins">;
 
 export function Flows({ projectId, signIns = {} }: { projectId: string; signIns?: SignIns }) {
   const [flows, setFlows] = useState<PreviewFlow[] | null>(null);

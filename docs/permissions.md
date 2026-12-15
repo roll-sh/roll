@@ -2385,10 +2385,13 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   wherever rules reach a token: a consent (an OAuth client's, an MCP client's connect at
   `/v1/mcp`, a device's), an OAuth step-up widening a connection, a token's change of its rules,
   lifetime or `ask_otherwise`, an admin's approval of a waiting token, an approval that's
-  remembered, and the approval of an access request (`GRANT`) or of an elevation (`ELEVATE`): each
-  widens the grant for a while, by the rule asked for or the role's rules. Denying never asks. A
-  chat button has no session to confirm, so such an access request or elevation is approved on the
-  dashboard (the button answers with its link). `deploy` isn't one: it
+  remembered (it widens the grant for a while), the approval of an access request (`GRANT`) or of
+  an elevation (`ELEVATE`): each widens the grant for a while, by the rule asked for or the role's
+  rules (denying never asks; a chat button has no session to confirm, so such an access request or
+  elevation is approved on the dashboard, and the button answers with its link), and a new secret
+  for rules already given (a token's rotation; a machine client's making and rotation: its secret
+  is a token). An enterprise app's new secret isn't: it gets a token only with a person's assertion
+  from the identity provider. `deploy` isn't one: it
   acts, it doesn't read values. Products that take a token without asking it for a recent sign-in
   (roll apps' production values, review 28) rely on this.
 - `POST /v1/access/tokens` with their session makes a grant with `user: "usr_…"`, and so does the

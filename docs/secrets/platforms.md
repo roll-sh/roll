@@ -318,6 +318,20 @@ The injector adds the [sidecar below](#a-sidecar) to each pod that asks for it. 
    ```
 
    A longer template goes in a ConfigMap: `secrets.roll.sh/template-configmap: web-templates/config.yaml.tmpl`.
+   `{{ range . }}…{{ end }}` repeats for every key of the folder, sorted, with `{{ .Key }}` and
+   `{{ .Value }}`. For more files, add `secrets.roll.sh/template.NAME` (or
+   `template-configmap.NAME`); each renders to `/run/roll/NAME`:
+
+   ```yaml
+         secrets.roll.sh/template.app.env: |
+           {{ range . }}export {{ .Key }}={{ .Value | shell }}
+           {{ end }}
+         secrets.roll.sh/template-configmap.nginx.conf: web-templates/nginx.conf.tmpl
+   ```
+
+   The agent rewrites the files when the folder changes. The injector runs no command after that
+   (["A Kubernetes injector"](../secrets.md#a-kubernetes-injector) says why), so an app that loads a
+   file at start watches `/run/roll` for it to be replaced, or reads values from the agent.
 
 5. Read values from the app as on a VM ([step 4](#a-vm-or-a-server)), with the token file and
    address the app's environment names:
@@ -375,7 +389,7 @@ spec:
 
 The kubelet's `httpGet` probes come from the node, which can't reach the pod's `127.0.0.1`. To
 probe the agent, use an `exec` probe: `[roll, secrets, agent, --health]`. The app reads values as
-on a VM (next section).
+on a VM (next section), or from files the agent renders (`--render TEMPLATE=OUT`, next section).
 
 ## A VM or a server
 
@@ -412,6 +426,20 @@ local agent"](../secrets.md#a-local-agent).
    ```
 
    `GET /secrets?env=production&path=/` answers a whole folder as JSON.
+
+   For an app that reads only files, the agent renders them and rewrites them when the folder
+   changes, then runs a command once a burst of changes settles (here, asking the app to reload;
+   no shell unless you write one):
+
+   ```ini
+   ExecStart=/usr/local/bin/roll secrets -p shop -e production agent --token-file /run/roll/agent-token \
+     --render /etc/shop/app.env.tmpl=/run/roll/app.env --render /etc/shop/db.yaml.tmpl=/run/roll/db.yaml \
+     --on-render "curl -fsS -X POST http://127.0.0.1:8080/-/reload"
+   ```
+
+   A template's tags name keys with a filter for where the value goes (`{{ .DATABASE_URL | yaml
+   }}`), or repeat for every key (`{{ range . }}export {{ .Key }}={{ .Value | shell }}{{ end }}`).
+   The rules: ["A local agent"](../secrets.md#a-local-agent).
 
 To start a single process with its values instead of running the agent, use `roll run` in the
 process's unit. It logs in the same way.
@@ -567,18 +595,23 @@ The extension's API and caching are in ["AWS Lambda"](../secrets.md#aws-lambda).
 ## Devices on a private network (EST)
 
 Routers, Wi-Fi clients, IoT devices and printers that speak EST (RFC 7030) get certificates from a
-project's CA with an enrolment binding: an id and a password, sent with HTTP Basic. The device keeps
-its private key. The examples use a CA named `devices` for `dev.internal`, whose id is `ca_example`.
+project's CA with an enrolment binding: an id and a password, sent with HTTP Basic. A binding is a
+one-time code: it enrols one device, which then renews with it. The device keeps its private key.
+The examples use a CA named `devices` for `dev.internal`, whose id is `ca_example`.
 
-1. Make a binding with only the names this batch of devices needs, a cap and an end:
+1. Make one code for each device, with only the names they need and an end:
 
    ```sh
-   roll secrets cas est add devices --name printers.dev.internal --max-uses 20 --days 30 --label floor-3
+   roll secrets cas est add devices --name printers.dev.internal --days 30 --label floor-3 \
+     --count 20 --out floor-3.csv
    ```
 
-   It prints the EST base, the username (`est_…`) and the password, once.
+   `floor-3.csv` is a new file only you can read, with one line per device:
+   `username,password,base`. The codes aren't shown again. For a single device, leave out `--count`
+   and `--out`: in a terminal it prints the EST base, the username (`est_…`) and the password, once.
+   roll prints codes only to a terminal; in a script, use `--out`.
 
-2. Give the device the base, the username and the password. Most devices take the base
+2. Give each device the base and its own username and password. Most devices take the base
    `https://roll.example.com/v1/secrets/est/ca_example`. A device that builds RFC 7030's path itself
    takes the host and the label `ca_example`, and works where rolld serves its host's root
    (`https://roll.example.com/.well-known/est/ca_example`).
@@ -616,9 +649,14 @@ its private key. The examples use a CA named `devices` for `dev.internal`, whose
    For devices that make a new key on every renewal, make the binding with `--allow-new-key`; the
    password is then the only proof that a renewal comes from the device.
 
-4. When the batch is enrolled, or a password leaks, revoke the binding:
-   `roll secrets cas est rm devices est_example`. Certificates it issued stay valid until they end;
-   revoke one with `roll secrets cas revoke devices SERIAL`.
+4. Delete `floor-3.csv` once the devices have enrolled. Keep the bindings: a spent code enrols
+   nothing more, but its device renews with it. If a password leaks, revoke its binding:
+   `roll secrets cas est rm devices est_example`. Its device can't renew after that; give it a new
+   code. Certificates the binding issued stay valid until they end; revoke one with
+   `roll secrets cas revoke devices SERIAL`.
+
+   A device that must enrol again and again with one password (a lab bench that wipes itself) takes
+   a binding made with `--uses N` or `--reusable`.
 
 The rules are in ["EST"](../secrets.md#est).
 

@@ -18,6 +18,7 @@ import { blobHref, changesetHref, commitsHref } from "./paths";
 import { LastChangeBar, Readme } from "./sections";
 import { DownloadLink } from "@/components/code/download-link";
 import { EditLink } from "./edit-links";
+import { NotebookView } from "./notebook";
 
 const INFO = "mr-auto flex min-w-0 items-center gap-x-2 overflow-hidden pl-1 font-mono text-[11.5px] whitespace-nowrap text-subtle";
 /** Languages that are words: their lines wrap unless the viewer says otherwise. */
@@ -129,7 +130,7 @@ export function FileView({
   // rendered Markdown file, an SVG picture) is to its text: the Code view has lines. A whole
   // address: a bare `?…` href resolves against the site's root.
   const navigate = useNavigate();
-  const preview = view.kind === "table" || view.kind === "markdown" || (view.kind === "image" && /\.svg$/i.test(path));
+  const preview = view.kind === "table" || view.kind === "markdown" || view.kind === "notebook" || (view.kind === "image" && /\.svg$/i.test(path));
   useEffect(() => {
     if (!preview || !/^#L\d/.test(window.location.hash)) return;
     const q = new URLSearchParams(window.location.search);
@@ -193,6 +194,22 @@ export function FileView({
     );
   }
 
+  if (view.kind === "media") {
+    return frame(
+      <>
+        <div className={TOOLBAR}>
+          <div className={INFO}>
+            <span className="text-muted">{path.split(".").pop()?.toUpperCase()}</span>
+            <Dot />
+            <span>{formatBytes(size)}</span>
+          </div>
+          {rawLink}
+        </div>
+        <Media repo={repo} rev={changeset ?? rev} path={path} raw={raw} media={view.media} size={size} />
+      </>,
+    );
+  }
+
   if (view.kind === "binary" || view.kind === "large") {
     const binary = view.kind === "binary";
     return frame(
@@ -230,6 +247,28 @@ export function FileView({
     );
   }
 
+  if (view.kind === "notebook") {
+    return frame(
+      <>
+        <div className={TOOLBAR}>
+          <ViewToggle preview />
+          <div className={INFO}>
+            {view.notebook.lang && <span className="text-muted">{view.notebook.lang}</span>}
+            {view.notebook.lang && <Dot />}
+            <span>
+              {view.notebook.cells.length.toLocaleString("en-US")} {view.notebook.cells.length === 1 ? "cell" : "cells"}
+            </span>
+            <Dot />
+            <span>{formatBytes(size)}</span>
+            <Owners repo={repo} path={path} off={defaultBranch && rev !== defaultBranch ? defaultBranch : null} />
+          </div>
+          {rawLink}
+        </div>
+        <NotebookView notebook={view.notebook} tokens={view.tokens} repo={repo} />
+      </>,
+    );
+  }
+
   if (view.kind === "markdown") {
     return frame(
       <>
@@ -263,7 +302,7 @@ export function FileView({
       tokens={view.tokens}
       text={view.text}
       permalink={permalink}
-      lead={(MARKDOWN.test(path) || /\.(csv|tsv|svg)$/i.test(path)) && <ViewToggle preview={false} />}
+      lead={(MARKDOWN.test(path) || /\.(csv|tsv|svg|ipynb)$/i.test(path)) && <ViewToggle preview={false} />}
       info={
         <span className="flex items-center gap-x-2 overflow-hidden whitespace-nowrap">
           {facts}
@@ -343,6 +382,72 @@ function Picture({ repo, rev, path, raw, onSize }: { repo: string; rev: string; 
       ) : (
         // User content from the API.
         <img ref={img} src={src} alt={path} onError={again} onLoad={(e) => onSize({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })} className="max-h-[70vh] max-w-full" />
+      )}
+    </div>
+  );
+}
+
+const MEDIA_TYPES: Record<string, string> = {
+  mp4: "video/mp4",
+  m4v: "video/mp4",
+  webm: "video/webm",
+  mov: "video/quicktime",
+  mp3: "audio/mpeg",
+  m4a: "audio/mp4",
+  ogg: "audio/ogg",
+  oga: "audio/ogg",
+  wav: "audio/wav",
+  flac: "audio/flac",
+};
+
+/** A recording the browser can't stream from the API (a private repo's) is read into memory only up to this. */
+const MEDIA_IN_MEMORY = 64 * 1024 * 1024;
+
+/**
+ * A video or a sound from the repository, played (GitHub's file view): streamed from the API's own
+ * address, which serves it inert; where the browser won't load that (a repo only its readers see),
+ * read as this viewer and played from memory when it isn't too big, else it says to download it.
+ */
+function Media({ repo, rev, path, raw, media, size }: { repo: string; rev: string; path: string; raw: string; media: "video" | "audio"; size: number }) {
+  const [src, setSrc] = useState(raw);
+  const [failed, setFailed] = useState(false);
+  const made = useRef<string | null>(null);
+  useEffect(() => {
+    setSrc(raw);
+    setFailed(false);
+    return () => {
+      if (made.current) URL.revokeObjectURL(made.current);
+      made.current = null;
+    };
+  }, [raw]);
+  const again = async () => {
+    if (made.current || size > MEDIA_IN_MEMORY) return setFailed(true);
+    try {
+      const blob = await codeApi.blob(repo, rev, path);
+      if (!blob) return setFailed(true);
+      const type = MEDIA_TYPES[path.split(".").pop()?.toLowerCase() ?? ""] ?? "application/octet-stream";
+      made.current = URL.createObjectURL(new Blob([blob.bytes as BlobPart], { type }));
+      setSrc(made.current);
+    } catch {
+      setFailed(true);
+    }
+  };
+  // A recording the server's page already failed to load says so before this is listening.
+  const el = useRef<HTMLMediaElement | null>(null);
+  useEffect(() => {
+    if (el.current?.error && el.current.src === raw) void again();
+    // Once per recording: `again` is new on every draw.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [raw]);
+  return (
+    <div className="grid min-h-[min(40vh,20rem)] flex-1 place-items-center p-8">
+      {failed ? (
+        <p className="text-[13px] text-subtle">This {media === "video" ? "video" : "recording"} can&apos;t be played here. Download it to play it.</p>
+      ) : media === "video" ? (
+        // User content from the API: no captions to offer.
+        <video ref={el as React.RefObject<HTMLVideoElement>} src={src} controls preload="metadata" onError={again} aria-label={path} className="max-h-[70vh] max-w-full rounded-lg" />
+      ) : (
+        <audio ref={el as React.RefObject<HTMLAudioElement>} src={src} controls preload="metadata" onError={again} aria-label={path} className="w-full max-w-xl" />
       )}
     </div>
   );
