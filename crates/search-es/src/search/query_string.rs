@@ -1118,7 +1118,7 @@ impl Parser<'_, '_> {
         let quote_fields: Vec<(String, f32)> = match (&self.qs.quote_field_suffix, quoted) {
             (Some(sfx), true) => fields.iter().map(|(f, b)| {
                 let qf = format!("{f}{sfx}");
-                if self.ctx.field(&qf).is_some() { (qf, *b) } else { (f.clone(), *b) }
+                if self.ctx.indexed_field(&qf).is_some() { (qf, *b) } else { (f.clone(), *b) }
             }).collect(),
             _ => fields,
         };
@@ -1507,7 +1507,7 @@ impl Simple<'_, '_> {
         let ty = if quoted { MatchType::Phrase } else { MatchType::Boolean };
         self.per_field(&mut |name| {
             let n = match (&self.s.quote_field_suffix, quoted) {
-                (Some(sfx), true) if self.ctx.field(&format!("{name}{sfx}")).is_some() => format!("{name}{sfx}"),
+                (Some(sfx), true) if self.ctx.indexed_field(&format!("{name}{sfx}")).is_some() => format!("{name}{sfx}"),
                 _ => name.to_string(),
             };
             text::field_query(self.ctx, &n, &Value::Str(t.to_string()), ty, &o, "simple_query_string")

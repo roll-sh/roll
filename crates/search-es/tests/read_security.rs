@@ -411,11 +411,13 @@ async fn request_runtime_fields_never_widen_read_security() {
         assert!(s == 200 && v.to_json().contains("a-only") && !v.to_json().contains("b-only"), "{who}: {s} {}", v.to_json());
     }
     // A restriction on a field that is only a runtime field of the mapping runs its script, as
-    // Elasticsearch's role queries do. While `hidden` is in no mapping, the negated clause
-    // excludes nothing, as on Elasticsearch.
+    // Elasticsearch's role queries do. While `hidden` is in no mapping the restriction matches
+    // nothing, under its negation too (on Elasticsearch a negated clause on an unmapped
+    // field excludes nothing): what the field means is whoever maps it next to say.
     let plain = r#"{"bool":{"must_not":{"term":{"hidden":"yes"}}}}"#;
     for (who, (s, v)) in negated(&c, plain).await.into_iter().filter(|(who, _)| !who.ends_with("no document")) {
-        assert!(s == 200 && v.to_json().contains("b-only"), "{who}, hidden unmapped: {s} {}", v.to_json());
+        let t = v.to_json();
+        assert!((s == 200 || s == 404) && !t.contains("a-only") && !t.contains("b-only"), "{who}, hidden unmapped: {s} {t}");
     }
     // `hidden` by its name, `comp.flag` as a composite's sub-field and `obj.flag` under a path
     // say `yes` of b's document alone; `look` is a lookup field.

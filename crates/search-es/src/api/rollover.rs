@@ -415,9 +415,22 @@ fn apply(st: &mut ClusterState, target: &str, new_index: Option<&str>, create: C
             create.aliases.retain(|(a, _)| a != target);
             let warnings = create_index(st, &unresolved, &name, create, now_ms)?;
             let _ = warnings;
-            // Move the alias: the new index becomes the write index.
+            // Move the alias: the new index becomes the write index. The alias keeps its
+            // filter and routing on the index it moves to. Elasticsearch drops them (its
+            // rollover adds the alias with neither, on both indices), which on roll would
+            // lift the bound of every reader that reaches the indices only through the
+            // filtered alias, for everything written after any rollover.
             let mut new_idx = (*st.metadata.indices[&name]).clone();
-            new_idx.aliases.insert(target.to_string(), AliasMeta { is_write_index: if explicit { Some(true) } else { None }, is_hidden: old_alias.is_hidden, ..AliasMeta::default() });
+            new_idx.aliases.insert(
+                target.to_string(),
+                AliasMeta {
+                    is_write_index: if explicit { Some(true) } else { None },
+                    is_hidden: old_alias.is_hidden,
+                    filter: old_alias.filter.clone(),
+                    index_routing: old_alias.index_routing.clone(),
+                    search_routing: old_alias.search_routing.clone(),
+                },
+            );
             st.metadata.indices.insert(name.clone(), Arc::new(new_idx));
             let mut old_idx = (*write).clone();
             if explicit {

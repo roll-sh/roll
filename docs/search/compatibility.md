@@ -2294,7 +2294,7 @@ Checked against Elasticsearch 9.5.5 (captures in
     `_terms_enum` answers no terms;
   - a change to the index's mapping or settings through the alias is refused (403).
 - Document level security, a role's query or an alias bound alike, differs from Elasticsearch
-  9.5.5 in seven places, each checked against it:
+  9.5.5 in ten places, each checked against it:
   - **Runtime fields in a restriction.** A role query, or the filter of an alias that bounds
     the reader, runs the script of a runtime field of the mapping, as Elasticsearch's role
     queries do (`dls_runtime_fields.json`): a term-level or `match` query on its name, a
@@ -2362,11 +2362,42 @@ Checked against Elasticsearch 9.5.5 (captures in
       any index. A job such a caller owns (a watch, a transform, an ILM policy's steps) is
       refused the same changes when it runs.
 
+    The same rule refuses, for such a caller: an index's delete unless its templates alone
+    make it again as it was (the next index under the name is mapped by its first
+    documents); a data stream's lifecycle; an ISM policy, and any other x-pack record a
+    query or a pipeline reads (an enrich policy and its execution, a trained model or its
+    alias, an inference endpoint); and a rollover with a body by a caller that reaches the
+    index only through a filtered alias.
+
     It is one check, where the cluster state is committed, on what the change left, so it
     doesn't depend on the route a change came by. Whoever reads every document of the index
     does all of this as before, a writer among them: one that reads every document still
     moves a pass-through name with a write, as on Elasticsearch, and a role's query that
     must not move names the leaf by its full path.
+  - **A restriction on a field it can't read as written matches nothing.** On Elasticsearch
+    a restriction is a query like any other, so a negated clause on a field an index doesn't
+    map matches every document, and a numeric range on a string field compares strings. On
+    roll a role's query (or the filter of an alias that bounds the reader) matches nothing,
+    whatever clause the field is under, when it names a field the index doesn't map (a
+    name, or a pattern that reaches no field; a metadata field, an object's path and a
+    runtime field are mapped), or when a `range` has a number or date math for a bound and
+    the field is a string type. And its `exists` also finds a document whose value the
+    mapping dropped (`_ignored`: malformed, longer than `ignore_above`). So a role with
+    `must_not` on an optional field, granted on a pattern of indices, **reads nothing of
+    the indices that don't map the field**, where on Elasticsearch it reads all of them:
+    map the field there (an empty `keyword` is enough). The reason is the first document:
+    whoever sends a field first picks its type, and a document can keep a field from being
+    mapped at all ([dls-invariant.md](dls-invariant.md), four shapes, each of which reads
+    the hidden document on Elasticsearch 9.5.5).
+  - **A rollover keeps its alias's filter and routing.** Elasticsearch's rollover adds the
+    alias to the new index with neither, and drops them from the old one too (checked on
+    9.5.5: after `POST /al-view/_rollover` both indices show `al-view` with no filter). On
+    roll a filtered alias bounds a reader that reaches the index only through it, so the
+    alias moves with its filter and routing: what such a reader sees of the indices written
+    after a rollover is what it saw before.
+  - **`now` in a role's query.** Elasticsearch refuses it (400, "could not read the current
+    timestamp"). roll accepts it and reads the clock at each request, for searches and
+    gets alike: `range publish_at lte now` shows a document from the moment it is due.
   - **Role entries on one index, split across privileges.** Each action is restricted by the
     role entries that grant it. A `write`, `index`, `delete`, `manage` or `monitor` entry with
     no query beside a `read` entry with one leaves reads under the query: searches, counts,

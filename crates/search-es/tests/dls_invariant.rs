@@ -381,6 +381,321 @@ async fn templates_and_pipelines_are_the_operators_and_what_no_restriction_reads
     assert!(wrong.is_empty(), "{} rows are wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// A caller bounded by a filtered alias (roll's own rule: it reaches the index only through
+/// the alias, so the alias's filter is its restriction) is under a restriction on the index a
+/// rollover of that alias makes: the new index isn't in the state the bound is read in, so
+/// it is reached as the indices that held the alias. Such a caller is under a restriction
+/// "somewhere" for what is every index's, too.
+#[tokio::test]
+async fn an_alias_bounded_caller_rolls_over_to_what_the_templates_make() {
+    let c = cluster().await;
+    set_up(&c, &[
+        ("PUT", "/al-000001", &format!(r#"{{"aliases":{{"al-view":{{"is_write_index":true,"filter":{{"term":{{"tenant":"a"}}}}}}}},"mappings":{MAPPINGS}}}"#)),
+        ("PUT", "/al-000001/_doc/a?refresh=true", DOC_A),
+        ("PUT", "/al-000001/_doc/b?refresh=true", DOC_B),
+        ("PUT", "/_security/role/alb", r#"{"cluster":["all"],"indices":[{"names":["al-view"],"privileges":["all"]}]}"#),
+        ("PUT", "/_security/user/alb", r#"{"password":"alb-password-1","roles":["alb"]}"#),
+    ])
+    .await;
+    // What the bounded caller sees through the alias: its status, tenant a's, tenant b's.
+    async fn view(c: &Cluster) -> (u16, bool, bool) {
+        assert!(call(c, "POST", "/al-view/_refresh", "", None).await.0 < 300);
+        let (s, v) = call(c, "POST", "/al-view/_search", MATCH_ALL, Some("alb")).await;
+        let t = v.to_json();
+        (s, t.contains("a-only"), t.contains("b-only") || t.contains("b-new"))
+    }
+    assert_eq!(view(&c).await, (200, true, false), "the bounded caller before");
+    for (what, body) in [
+        ("a runtime field", r#"{"mappings":{"runtime":{"tenant":{"type":"keyword","script":{"source":"emit('a')"}}}}}"#),
+        ("a field of its own", r#"{"mappings":{"properties":{"extra":{"type":"keyword"}}}}"#),
+        ("a default pipeline", r#"{"settings":{"index.default_pipeline":"inv-flags"}}"#),
+    ] {
+        let r = call(&c, "POST", "/al-view/_rollover", body, Some("alb")).await;
+        assert!(refused(&r), "a rollover with {what}, by the alias-bounded caller: {} {}", r.0, r.1.to_json());
+        assert!(!c.state().metadata.indices.contains_key("al-000002"), "a refused rollover with {what} makes nothing");
+    }
+    // What is every index's at once is the operator's for it too.
+    let r = call(&c, "PUT", "/_ingest/pipeline/al-mine", r#"{"processors":[{"set":{"field":"tenant","value":"a"}}]}"#, Some("alb")).await;
+    assert!(refused(&r), "a pipeline, by the alias-bounded caller: {} {}", r.0, r.1.to_json());
+    // With nothing of its own it rolls over, and the alias (its filter with it) goes along.
+    let (s, v) = call(&c, "POST", "/al-view/_rollover", "", Some("alb")).await;
+    assert!(s == 200 && v.get("rolled_over").and_then(Value::as_bool) == Some(true), "a rollover with nothing of its own: {s} {}", v.to_json());
+    assert!(call(&c, "PUT", "/al-view/_doc/b2?refresh=true", r#"{"tenant":"b","note":"b-new","flag":"no"}"#, None).await.0 < 300);
+    assert_eq!(view(&c).await, (200, true, false), "the bounded caller after the operator's next document");
+}
+
+/// A data stream is made as its template makes it, its lifecycle included, by anyone. The
+/// lifecycle is then the operator's to change: the cluster runs it on the stream's indices.
+#[tokio::test]
+async fn a_data_stream_takes_its_templates_lifecycle_and_keeps_it() {
+    let c = cluster().await;
+    set_up(&c, &[("PUT", "/_index_template/inv-dl", &format!(r#"{{"index_patterns":["inv-dl-*"],"data_stream":{{}},"priority":500,"template":{{"lifecycle":{{"data_retention":"7d"}},"mappings":{MAPPINGS}}}}}"#))]).await;
+    let (s, v) = call(&c, "PUT", "/_data_stream/inv-dl-app", "", Some("invr")).await;
+    assert_eq!(s, 200, "a stream whose template has a lifecycle, by the restricted caller: {}", v.to_json());
+    let (s, v) = call(&c, "POST", "/inv-dl-first/_doc", r#"{"@timestamp":"2026-01-01T00:00:00Z","tenant":"a","note":"w-only","flag":"no"}"#, Some("invr")).await;
+    assert_eq!(s, 201, "the first document into such a stream: {}", v.to_json());
+    let before = c.state().metadata.data_streams["inv-dl-app"].clone();
+    let r = call(&c, "PUT", "/_data_stream/inv-dl-app/_lifecycle", r#"{"data_retention":"1d"}"#, Some("invr")).await;
+    assert!(refused(&r), "the stream's lifecycle, by the restricted caller: {} {}", r.0, r.1.to_json());
+    assert!(c.state().metadata.data_streams["inv-dl-app"] == before, "the refused request changed the stream");
+    let (s, v) = call(&c, "PUT", "/_data_stream/inv-dl-app/_lifecycle", r#"{"data_retention":"1d"}"#, Some("invo")).await;
+    assert_eq!(s, 200, "the stream's lifecycle, by the operator: {}", v.to_json());
+}
+
+/// The next index under a deleted index's name is made from the templates, and its first
+/// documents map it again. A caller under a restriction deletes an index only when the
+/// templates alone make it again as it was; one it made bare is such an index.
+#[tokio::test]
+async fn a_restricted_caller_deletes_only_what_the_templates_make_again() {
+    let c = cluster().await;
+    index(&c, "inv-del").await;
+    let r = call(&c, "DELETE", "/inv-del", "", Some("invr")).await;
+    assert!(refused(&r), "deleting the operator's index: {} {}", r.0, r.1.to_json());
+    assert!(c.state().metadata.indices.contains_key("inv-del"), "the refused delete deleted nothing");
+    assert_eq!(seen(&c, "inv-del").await, "200 a-only", "the reader after the refused delete");
+    for (m, u) in [("PUT", "/inv-del-bare"), ("DELETE", "/inv-del-bare")] {
+        let (s, v) = call(&c, m, u, "", Some("invr")).await;
+        assert_eq!(s, 200, "{m} {u}, an index the templates alone make: {}", v.to_json());
+    }
+    assert_eq!(call(&c, "DELETE", "/inv-del", "", Some("invo")).await.0, 200, "the operator's delete");
+}
+
+/// A caller is under a restriction on an index when any read a restriction applies to is
+/// restricted there: a role whose searches read every document and whose gets are under a
+/// query changes nothing either.
+#[tokio::test]
+async fn a_role_that_restricts_gets_alone_is_under_a_restriction() {
+    let c = cluster().await;
+    index(&c, "inv-get").await;
+    set_up(&c, &[
+        ("PUT", "/_security/role/invg", &format!(r#"{{"indices":[{{"names":["inv*"],"privileges":["manage","indices:data/read/search*"]}},{{"names":["inv*"],"privileges":["indices:data/read/get"],"query":{NOT_FLAGGED}}}]}}"#)),
+        ("PUT", "/_security/user/invg", r#"{"password":"invg-password-1","roles":["invg"]}"#),
+    ])
+    .await;
+    let before = fingerprint(&c, "inv-get");
+    let r = call(&c, "PUT", "/inv-get/_mapping", r#"{"properties":{"extra":{"type":"keyword"}}}"#, Some("invg")).await;
+    assert!(refused(&r), "a mapping update by a role whose gets are restricted: {} {}", r.0, r.1.to_json());
+    assert_eq!(fingerprint(&c, "inv-get"), before);
+}
+
+/// The chain of callers: a change is refused when anyone it is made for is under a
+/// restriction. A job's owner is in it when the job changes the state itself, a task the
+/// work was handed to carries it, and a request made inside (by another principal, an
+/// operator even) adds to it and never replaces it.
+#[tokio::test]
+async fn a_change_is_made_for_everyone_in_the_chain() {
+    use search_es::xpack::security::invariant::{as_owner, carried};
+    let c = std::sync::Arc::new(cluster().await);
+    index(&c, "inv-chain").await;
+    let principal = |user: &str| {
+        let stored = parse(format!(r#"{{"username":"{user}","roles":["{user}"],"realm_name":"default_native","realm_type":"native"}}"#).as_bytes()).unwrap().unwrap();
+        search_es::xpack::internal::principal_of(&stored).expect("a stored user")
+    };
+    let (restricted, operator) = (principal("invr"), principal("invo"));
+    // A change of the index's fingerprint, made straight on the cluster state.
+    let change = |c: std::sync::Arc<Cluster>, value: &'static str| async move {
+        c.update(move |st| {
+            let mut i = (*st.metadata.indices["inv-chain"]).clone();
+            i.settings.set("index.query.default_field", value);
+            st.metadata.indices.insert("inv-chain".into(), std::sync::Arc::new(i));
+            Ok(())
+        })
+        .await
+    };
+    let is_refused = |r: &Result<(), search_es::EsError>| r.as_ref().is_err_and(|e| e.status == 403);
+    // The cluster's own work, and a job an operator owns.
+    assert!(change(c.clone(), "v1").await.is_ok(), "the cluster's own change");
+    assert!(as_owner(&operator, change(c.clone(), "v2")).await.is_ok(), "a job an operator owns");
+    let before = fingerprint(&c, "inv-chain");
+    // A job a restricted caller owns, changing the state itself.
+    let r = as_owner(&restricted, change(c.clone(), "v3")).await;
+    assert!(is_refused(&r), "a job its restricted owner's: {:?}", r.err().map(|e| e.status));
+    // The same from a task the work was handed to.
+    let r = as_owner(&restricted, async { tokio::spawn(carried(change(c.clone(), "v4"))).await.unwrap() }).await;
+    assert!(is_refused(&r), "a task that carries the chain: {:?}", r.err().map(|e| e.status));
+    // A request by an operator, made inside a restricted owner's job: the operator's
+    // principal adds to the chain.
+    let (s, v) = as_owner(&restricted, call(&c, "PUT", "/inv-chain/_mapping", r#"{"properties":{"extra":{"type":"keyword"}}}"#, Some("invo"))).await;
+    assert!(refused(&(s, v.clone())), "an operator's request inside a restricted owner's job: {s} {}", v.to_json());
+    assert_eq!(fingerprint(&c, "inv-chain"), before, "none of the refused changes was made");
+    // Outside any job the operator's same request goes through.
+    assert_eq!(call(&c, "PUT", "/inv-chain/_mapping", r#"{"properties":{"extra":{"type":"keyword"}}}"#, Some("invo")).await.0, 200);
+}
+
+/// Of an alias, a restriction reads the filter, both routings and whether it is hidden: each
+/// is a move of the index's fingerprint. (By API an alias request of a caller under a
+/// restriction is refused before it changes anything, as on Elasticsearch, so this asks the
+/// comparison itself.)
+#[tokio::test]
+async fn an_aliass_routing_is_part_of_the_fingerprint() {
+    use search_es::xpack::security::invariant::Moves;
+    let c = cluster().await;
+    index(&c, "inv-al").await;
+    set_up(&c, &[("POST", "/_aliases", r#"{"actions":[{"add":{"index":"inv-al","alias":"inv-al-a"}}]}"#)]).await;
+    for (what, action) in [
+        ("its routing", r#"{"add":{"index":"inv-al","alias":"inv-al-a","routing":"1"}}"#),
+        ("its search routing", r#"{"add":{"index":"inv-al","alias":"inv-al-a","index_routing":"1","search_routing":"2"}}"#),
+        ("whether it is hidden", r#"{"add":{"index":"inv-al","alias":"inv-al-a","is_hidden":true}}"#),
+    ] {
+        let before = c.state();
+        set_up(&c, &[("POST", "/_aliases", &format!(r#"{{"actions":[{action}]}}"#))]).await;
+        let moves = Moves::between(&before, &c.state(), &|_| true, &|_| None, &|_, _| false);
+        assert!(moves.indices.iter().any(|(names, what)| names.iter().any(|n| n == "inv-al") && what.contains("alias")), "{what}: {:?}", moves.indices);
+    }
+}
+
+/// Production runs a bulk and a by-query off the reactor, on a multi-threaded runtime
+/// (`rest::dispatch_off_reactor`: `block_in_place`, then a runtime of its own). The chain is a
+/// task-local: it is there on that path too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn the_chain_holds_where_a_bulk_and_a_by_query_run_off_the_reactor() {
+    let c = cluster().await;
+    index(&c, "inv-mt").await;
+    let before = fingerprint(&c, "inv-mt");
+    let (s, v) = call(&c, "POST", "/_bulk", &format!("{{\"index\":{{\"_index\":\"inv-mt\",\"_id\":\"w\"}}}}\n{MOVES_A_NAME}\n"), Some("invs")).await;
+    assert!(s == 200 && v.to_json().contains("document restriction"), "a bulk item whose new field takes a name: {s} {}", v.to_json());
+    let (s, v) = call(&c, "POST", "/inv-mt/_update_by_query?pipeline=inv-moves", "", Some("invr")).await;
+    assert!(v.to_json().contains("document restriction"), "an update by query through a pipeline that takes a name: {s} {}", v.to_json());
+    let (s, v) = call(&c, "POST", "/inv-mt/_update_by_query?pipeline=inv-moves&wait_for_completion=false", "", Some("invr")).await;
+    assert!(s < 300, "the same in the background: {s} {}", v.to_json());
+    let task = v.get("task").and_then(Value::as_str).unwrap_or_default().to_string();
+    for _ in 0..200 {
+        let (_, v) = call(&c, "GET", &format!("/_tasks/{task}"), "", None).await;
+        if v.get("completed").and_then(Value::as_bool) == Some(true) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let r = call(&c, "PUT", "/inv-mt/_mapping", r#"{"properties":{"extra":{"type":"keyword"}}}"#, Some("invr")).await;
+    assert!(refused(&r), "a mapping update: {} {}", r.0, r.1.to_json());
+    assert_eq!(fingerprint(&c, "inv-mt"), before, "nothing moved on the multi-threaded runtime");
+}
+
+/// A restriction fails closed on a field it can't read as written. What a restricted writer's
+/// first document may do to an unmapped field (the exception) is pick its type, or keep it
+/// from being mapped at all; a restriction then matches nothing rather than more. The four
+/// shapes review 1 of #2796 ran (each reads the hidden document on Elasticsearch 9.5.5), and
+/// the rules by themselves.
+#[tokio::test]
+async fn a_restriction_matches_nothing_on_a_field_it_cannot_read_as_written() {
+    let c = Cluster::in_memory("inv-h2").await;
+    // A shape: the index's settings, the restriction, the writer's first document, then the
+    // operator's documents; `hidden` are the notes no reader under the restriction may see.
+    struct Shape {
+        name: &'static str,
+        settings: &'static str,
+        restriction: &'static str,
+        first: &'static str,
+        then: &'static [&'static str],
+        hidden: &'static [&'static str],
+    }
+    let shapes = [
+        Shape {
+            name: "a",
+            settings: "{}",
+            restriction: r#"{"range":{"level":{"lte":5}}}"#,
+            first: r#"{"note":"w","level":"1"}"#,
+            then: &[r#"{"note":"l3","level":3}"#, r#"{"note":"l10","level":10}"#, r#"{"note":"l40","level":40}"#],
+            hidden: &["l10", "l40"],
+        },
+        Shape {
+            name: "b",
+            settings: "{}",
+            restriction: r#"{"range":{"publish_at":{"lte":"now"}}}"#,
+            first: r#"{"note":"w","publish_at":"tbd"}"#,
+            then: &[r#"{"note":"old","publish_at":"2001-01-01T00:00:00Z"}"#, r#"{"note":"embargo","publish_at":"2099-01-01T00:00:00Z"}"#],
+            hidden: &["embargo"],
+        },
+        Shape {
+            name: "c",
+            settings: r#"{"index.mapping.ignore_malformed":true}"#,
+            restriction: r#"{"bool":{"must_not":{"exists":{"field":"classified"}}}}"#,
+            first: r#"{"note":"w","classified":1}"#,
+            then: &[r#"{"note":"open"}"#, r#"{"note":"cls","classified":"top-secret"}"#],
+            hidden: &["cls"],
+        },
+        Shape {
+            name: "d",
+            settings: r#"{"index.mapping.total_fields.limit":8,"index.mapping.total_fields.ignore_dynamic_beyond_limit":true}"#,
+            restriction: r#"{"bool":{"must_not":{"term":{"flag":"yes"}}}}"#,
+            first: r#"{"note":"w","j1":1,"j2":1,"j3":1,"j4":1,"j5":1,"j6":1,"j7":1,"j8":1,"j9":1,"j10":1}"#,
+            then: &[r#"{"note":"plain"}"#, r#"{"note":"flagged","flag":"yes"}"#],
+            hidden: &["flagged"],
+        },
+    ];
+    for sh in &shapes {
+        let (i, w, r) = (format!("h2-{}", sh.name), format!("h2w{}", sh.name), format!("h2r{}", sh.name));
+        set_up(&c, &[
+            ("PUT", &format!("/{i}"), &format!(r#"{{"settings":{}}}"#, sh.settings)),
+            ("PUT", &format!("/_security/role/{w}"), &format!(r#"{{"indices":[{{"names":["{i}"],"privileges":["write","auto_configure"]}},{{"names":["{i}"],"privileges":["read"],"query":{}}}]}}"#, sh.restriction)),
+            ("PUT", &format!("/_security/user/{w}"), &format!(r#"{{"password":"{w}-password-1","roles":["{w}"]}}"#)),
+            ("PUT", &format!("/_security/role/{r}"), &format!(r#"{{"indices":[{{"names":["{i}"],"privileges":["read"],"query":{}}}]}}"#, sh.restriction)),
+            ("PUT", &format!("/_security/user/{r}"), &format!(r#"{{"password":"{r}-password-1","roles":["{r}"]}}"#)),
+        ])
+        .await;
+        let (s, v) = call(&c, "PUT", &format!("/{i}/_doc/w"), sh.first, Some(&w)).await;
+        assert_eq!(s, 201, "shape {}: the writer's first document: {}", sh.name, v.to_json());
+        for (n, doc) in sh.then.iter().enumerate() {
+            let (s, v) = call(&c, "PUT", &format!("/{i}/_doc/o{n}"), doc, None).await;
+            assert_eq!(s, 201, "shape {}: the operator's document {n}: {}", sh.name, v.to_json());
+        }
+        assert!(call(&c, "POST", &format!("/{i}/_refresh"), "", None).await.0 < 300);
+        for user in [&w, &r] {
+            let (s, v) = call(&c, "POST", &format!("/{i}/_search"), MATCH_ALL, Some(user)).await;
+            let t = v.to_json();
+            let leaked: Vec<&&str> = sh.hidden.iter().filter(|h| t.contains(&format!(r#""note":"{h}""#))).collect();
+            assert!(s == 200 && leaked.is_empty(), "shape {}: {user} reads {leaked:?}: {s} {t}", sh.name);
+            let (s, v) = call(&c, "POST", &format!("/{i}/_count"), MATCH_ALL, Some(user)).await;
+            let visible = (sh.then.len() + 1 - sh.hidden.len()) as i64;
+            assert!(s == 200 && v.get("count").and_then(Value::as_i64).is_some_and(|n| n <= visible), "shape {}: {user}'s count: {s} {}", sh.name, v.to_json());
+        }
+        // The hidden documents by id: the last of the operator's in each shape.
+        let (s, v) = call(&c, "GET", &format!("/{i}/_doc/o{}", sh.then.len() - 1), "", Some(&r)).await;
+        assert_eq!(s, 404, "shape {}: the hidden document by id: {}", sh.name, v.to_json());
+    }
+
+    // The rules by themselves, on one index with `tenant` a keyword and `n` a long.
+    set_up(&c, &[
+        ("PUT", "/h2-rules", r#"{"mappings":{"dynamic":false,"properties":{"tenant":{"type":"keyword"},"note":{"type":"keyword"},"n":{"type":"long"}}}}"#),
+        ("PUT", "/h2-rules/_doc/a?refresh=true", r#"{"tenant":"a","note":"a-only","n":1}"#),
+        ("PUT", "/h2-rules/_doc/b?refresh=true", r#"{"tenant":"b","note":"b-only","n":9}"#),
+    ])
+    .await;
+    // (the restriction, what its reader sees)
+    let rules = [
+        ("a term on a mapped field", r#"{"term":{"tenant":"a"}}"#, "a-only"),
+        ("a negated term on a mapped field", r#"{"bool":{"must_not":{"term":{"tenant":"b"}}}}"#, "a-only"),
+        ("a numeric range on a numeric field", r#"{"range":{"n":{"lte":5}}}"#, "a-only"),
+        ("a text range on a string field", r#"{"range":{"tenant":{"lte":"a"}}}"#, "a-only"),
+        ("a term on an unmapped field", r#"{"term":{"nope":"x"}}"#, ""),
+        ("a negated term on an unmapped field", r#"{"bool":{"must_not":{"term":{"nope":"x"}}}}"#, ""),
+        ("a negated exists on an unmapped field", r#"{"bool":{"must_not":{"exists":{"field":"nope"}}}}"#, ""),
+        ("a negated range on an unmapped field", r#"{"bool":{"must_not":{"range":{"nope":{"gt":5}}}}}"#, ""),
+        ("an unmapped field beside a mapped one", r#"{"bool":{"filter":[{"term":{"tenant":"a"}}],"must_not":[{"term":{"nope":"x"}}]}}"#, ""),
+        ("a negated query_string on a pattern that reaches no field", r#"{"bool":{"must_not":{"query_string":{"query":"x","fields":["nop*"]}}}}"#, ""),
+        ("a numeric range on a string field", r#"{"range":{"tenant":{"lte":5}}}"#, ""),
+        ("a negated numeric range on a string field", r#"{"bool":{"must_not":{"range":{"tenant":{"gt":5}}}}}"#, ""),
+        ("a date-math range on a string field", r#"{"range":{"tenant":{"lte":"now"}}}"#, ""),
+        ("a term on a metadata field", r#"{"term":{"_id":"a"}}"#, "a-only"),
+    ];
+    for (n, (what, restriction, sees)) in rules.iter().enumerate() {
+        let u = format!("h2u{n}");
+        set_up(&c, &[
+            ("PUT", &format!("/_security/role/{u}"), &format!(r#"{{"indices":[{{"names":["h2-rules"],"privileges":["read"],"query":{restriction}}}]}}"#)),
+            ("PUT", &format!("/_security/user/{u}"), &format!(r#"{{"password":"{u}-password-1","roles":["{u}"]}}"#)),
+        ])
+        .await;
+        let (s, v) = call(&c, "POST", "/h2-rules/_search", MATCH_ALL, Some(&u)).await;
+        let t = v.to_json();
+        let saw: Vec<&str> = ["a-only", "b-only"].into_iter().filter(|n| t.contains(n)).collect();
+        assert!(s == 200 && saw.join(",") == *sees, "{what}: sees [{}], expected [{sees}]: {s} {t}", saw.join(","));
+        for id in ["a", "b"] {
+            let got = call(&c, "GET", &format!("/h2-rules/_doc/{id}"), "", Some(&u)).await.0;
+            assert_eq!(got == 200, sees.starts_with(id), "{what}: get of [{id}] answered {got}");
+        }
+    }
+}
+
 fn sources() -> Vec<(String, String)> {
     fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
         for e in std::fs::read_dir(dir).unwrap() {
@@ -445,7 +760,7 @@ fn work_a_request_hands_to_another_task_carries_its_callers() {
         ("opensearch/srw.rs", "ratings, off the reactor, and experiments failed after a restart"),
         ("opensearch/jobs.rs", "the jobs' loop"),
     ];
-    let spawns = ["tokio::spawn(", "spawn_blocking(", "thread::spawn(", "thread::Builder::new()", "thread::scope(", "rayon::", "spawn_local(", "JoinSet"];
+    let spawns = ["tokio::spawn(", "spawn_blocking(", "thread::spawn(", "thread::Builder::new()", "thread::scope(", "rayon::", "spawn_local(", "JoinSet", "handle.spawn(", "tokio::task::spawn(", "Runtime::spawn(", ".spawn(async"];
     let mut found: Vec<String> = sources().into_iter().filter(|(_, text)| spawns.iter().any(|s| text.contains(s))).map(|(p, _)| p.split("/src/").last().unwrap_or_default().to_string()).collect();
     found.sort();
     let mut listed: Vec<String> = OWN_WORK.iter().map(|(f, _)| f.to_string()).collect();

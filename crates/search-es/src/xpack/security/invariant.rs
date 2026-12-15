@@ -167,14 +167,63 @@ const INERT_SETTING_PREFIXES: &[&str] = &[
     "index.resize.",
 ];
 
-/// The x-pack families ([`crate::xpack::store`]) in the fingerprint of every index: the
-/// endpoint a `semantic` or `sparse_vector` query embeds with, the rulesets of a `rule`
-/// query, the databases a pipeline's `geoip` processor looks a document up in, and
-/// OpenSearch's ISM policies, which the cluster runs on the indices they match with nobody's
-/// rights but its own. Every other family is a record of its own API (a watch, a job, a
-/// connector, a role or key, which the security privileges decide), read by no query; a job
-/// that changes an index runs as its owner ([`as_owner`]).
-const READ_FAMILIES: &[&str] = &[crate::xpack::inference::ENDPOINTS, crate::xpack::entsearch::query_rules::RULESETS, "ingest.geoip_database", "ism.policy"];
+/// The x-pack families ([`crate::xpack::store`]) that no query and no document's indexing
+/// reads: records of their own APIs, which the security privileges decide, and the state the
+/// cluster keeps of its jobs. A job that changes an index runs as its owner ([`as_owner`]).
+/// **Every other family is in the fingerprint of every index**, one added later included:
+/// what a pipeline's processor or a query looks up (enrich policies and what they were built
+/// from, trained models and their aliases, inference endpoints and their secrets, query
+/// rulesets, GeoIP databases, OpenSearch's ML models and connectors), and what the cluster
+/// runs on indices with nobody's rights but its own (ISM policies, logs streams).
+const INERT_FAMILIES: &[&str] = &[
+    // Who may read what: the security privileges' own question.
+    "security.",
+    "opendistro_security.",
+    // Jobs and what they keep. They run as their owner, or change no index.
+    "watcher.",
+    "transform",
+    "rollup.",
+    "connector",
+    "connector.",
+    "connector_secret",
+    "fleet_secret",
+    "ml.job",
+    "ml.datafeed",
+    "ml.dfa",
+    "ml.calendar",
+    "ml.event",
+    "ml.filter",
+    "ml.snapshot_upgrade",
+    "ilm.",
+    "slm.",
+    "sm.",
+    "dsl.",
+    "alerting.",
+    "notifications.",
+    "notification.",
+    "autoscaling.",
+    "logstash.",
+    "migrate.",
+    "ccr.",
+    // Whether a model is deployed, and ML Commons' task ids: state, not what a model is.
+    "trained_model_assignment",
+    "os_ml.task",
+    "os_ml.seq",
+    // Read by a request's own query, never by a restriction's.
+    "esql.",
+    "search_application",
+    "roll_chat_profile",
+    "roll.",
+    // An index's own ([`ISM_MANAGED`]), and the ISM loop's bookkeeping.
+    "ism.managed",
+    "ism.meta",
+];
+
+/// Whether x-pack family `family` is one of [`INERT_FAMILIES`]: named whole, or by a prefix
+/// that ends in a dot.
+pub fn inert_family(family: &str) -> bool {
+    INERT_FAMILIES.iter().any(|i| if i.ends_with('.') { family.starts_with(i) } else { family == *i })
+}
 
 /// Which ISM policy runs on which index, by index name: an index's own.
 const ISM_MANAGED: &str = "ism.managed";
@@ -313,6 +362,13 @@ impl Moves {
             let mut out = vec![index.to_string()];
             for md in [p, n] {
                 out.extend(md.indices.get(index).into_iter().flat_map(|i| i.aliases.keys().cloned()));
+                // An index this update makes with an alias the state before has (a rollover's)
+                // is reached as the indices that held the alias are: a caller bounded by the
+                // alias's filter has no bound on a name that isn't in the state before.
+                if !p.indices.contains_key(index) {
+                    let carried: Vec<&String> = md.indices.get(index).into_iter().flat_map(|i| i.aliases.keys()).collect();
+                    out.extend(p.indices.values().filter(|i| carried.iter().any(|a| i.aliases.contains_key(*a))).map(|i| i.name.clone()));
+                }
                 if let Some(ds) = parent(md, index) {
                     out.extend(md.data_stream_aliases.iter().filter(|(_, a)| a.data_streams.contains(&ds)).map(|(a, _)| a.clone()));
                     out.push(ds);
@@ -360,12 +416,32 @@ impl Moves {
                 moves.indices.push((reached, what));
             }
         }
+        // An index this update deletes. The next index under its name is made from the
+        // templates, and its first documents map it again: a caller under a restriction on
+        // the index deletes it only when the templates alone make it the way it was. (A data
+        // stream's indices are made from its template whoever asks.)
+        for (name, was) in &p.indices {
+            if n.indices.contains_key(name) || parent(p, name).is_some() {
+                continue;
+            }
+            let reached = names(name);
+            if asked(&reached) && made_alone(was).is_none_or(|alone| index_moved(&alone, was, &|_, _| false).is_some()) {
+                moves.indices.push((reached, "deletes an index its templates alone don't make again as it was".into()));
+            }
+        }
         if !streams_same {
             for (name, ds) in &n.data_streams {
-                // A new stream has no mappings or settings of its own: its first index is its
-                // template's.
+                // A stream this update makes is compared with the one its template alone makes
+                // (its lifecycle is the template's): its first index is the template's too.
                 let empty = DataStream::default();
-                let was = p.data_streams.get(name).map(|w| &**w).unwrap_or(&empty);
+                let alone = match p.data_streams.contains_key(name) {
+                    true => None,
+                    false => {
+                        let mut probe = prev.clone();
+                        crate::api::data_streams::create_data_stream(&mut probe, name, crate::time::now_millis()).ok().and_then(|_| probe.metadata.data_streams.get(name).cloned())
+                    }
+                };
+                let was = p.data_streams.get(name).map(|w| &**w).or(alone.as_deref()).unwrap_or(&empty);
                 if let Some(what) = stream_moved(was, ds) {
                     let mut reached: Vec<String> = ds.indices.iter().chain(&ds.failure_indices).cloned().collect();
                     reached.push(name.clone());
@@ -472,11 +548,17 @@ fn everywhere_moved(a: &Metadata, b: &Metadata) -> Option<String> {
     if *persistent != b.persistent || *transient != b.transient {
         return Some("changes a cluster setting".into());
     }
-    READ_FAMILIES.iter().find(|f| match (xpack.family_shared(f), b.xpack.family_shared(f)) {
-        (Some(x), Some(y)) => !Arc::ptr_eq(&x, &y) && *x != *y,
-        (None, None) => false,
-        (x, y) => x.is_some_and(|f| !f.is_empty()) || y.is_some_and(|f| !f.is_empty()),
-    }).map(|f| format!("changes [{f}]"))
+    // Every x-pack family but the ones named as read by no query and no document's indexing.
+    let families: std::collections::BTreeSet<&String> = xpack.family_names().chain(b.xpack.family_names()).collect();
+    families
+        .into_iter()
+        .filter(|f| !inert_family(f))
+        .find(|f| match (xpack.family_shared(f), b.xpack.family_shared(f)) {
+            (Some(x), Some(y)) => !Arc::ptr_eq(&x, &y) && *x != *y,
+            (None, None) => false,
+            (x, y) => x.is_some_and(|f| !f.is_empty()) || y.is_some_and(|f| !f.is_empty()),
+        })
+        .map(|f| format!("changes [{f}]"))
 }
 
 fn same_arcs<T: PartialEq>(a: &BTreeMap<String, Arc<T>>, b: &BTreeMap<String, Arc<T>>) -> bool {
@@ -656,8 +738,8 @@ pub fn fingerprint(st: &ClusterState, index: &str) -> String {
     }
     text.push_str(&format!("|{:?}", md.xpack.get(ISM_MANAGED, index).and_then(|r| r.get("policy_id"))));
     text.push_str(&format!("|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}", md.index_templates, md.component_templates, md.templates, md.pipelines, md.scripts, md.synonyms, md.persistent, md.transient));
-    for f in READ_FAMILIES {
-        text.push_str(&format!("|{:?}", md.xpack.family(f)));
+    for f in md.xpack.family_names().filter(|f| !inert_family(f)) {
+        text.push_str(&format!("|{f}={:?}", md.xpack.family(f).filter(|f| !f.is_empty())));
     }
     roll_crypto::sha2::Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -665,6 +747,17 @@ pub fn fingerprint(st: &ClusterState, index: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An x-pack family is in the fingerprint unless it is named inert, one nobody listed too.
+    #[test]
+    fn a_family_is_read_unless_listed() {
+        for read in ["enrich.policy", "enrich.built_from", "ml.trained_model", "ml.model_alias", "os_ml.model", "os_ml.connector", "os_ml.model_group", "inference", "inference_secret", "query_rules", "ingest.geoip_database", "ism.policy", "streams", "a.family_added_next_year"] {
+            assert!(!inert_family(read), "{read}");
+        }
+        for inert in ["security.api_key", "security.role", "watcher.watch", "transform", "connector", "connector.sync_job", "ml.job", "ilm.policy", "ilm.step", "ism.managed", "os_ml.task", "esql.view"] {
+            assert!(inert_family(inert), "{inert}");
+        }
+    }
 
     /// The inert settings are operational ones: nothing a query or a document's indexing reads
     /// is among them, and a setting nobody listed is read.

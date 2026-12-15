@@ -42,17 +42,49 @@ may do that, and only that:
   doesn't take a bare name, and no runtime field takes a name an indexed field answered to.
 
 So the first writer to send a field decides its type by the value it sends, within the
-operator's dynamic rules. If a restriction names a field nobody has mapped yet, that first
-document is what gives it meaning. That is weaker than the sentence at the top, and it is
-there because Elasticsearch's own pattern for a shared index depends on it: a
-`set_security_user` pipeline stamps each document with its writer, the role's query reads the
-stamped field, and the readers' first documents map the index (its `platinum` suite tests
-exactly this). An operator who wants none of it maps the fields a restriction names, or sets
-`dynamic: false` or `strict`.
+operator's dynamic rules. That is weaker than the sentence at the top, and it is there
+because Elasticsearch's own pattern for a shared index depends on it: a `set_security_user`
+pipeline stamps each document with its writer, the role's query reads the stamped field, and
+the readers' first documents map the index (its `platinum` suite tests exactly this). An
+operator who wants none of it maps the fields a restriction names, or sets `dynamic: false`
+or `strict`.
 
 It is given to one update only (`invariant::document_adds_fields`, around the merge of a
 document's dynamic mapping in `write.rs`), and the check still runs on the result. A write
 path that forgot to say so is refused, never let through.
+
+### What keeps the exception from widening a restriction: it fails closed
+
+Picking a field's type is enough to change what a restriction matches, if the restriction
+is read the way Elasticsearch reads it. Review 1 of #2796 ran four shapes; in each a
+restricted writer sent one document first and a reader under the same restriction then read
+a document it was to be kept from, on roll and on Elasticsearch 9.5.5 alike:
+
+| | The restriction | The writer's first document | What happened |
+| --- | --- | --- | --- |
+| A | `range level lte 5` | `"level": "1"`, so `level` is `text` | the range compared strings, and `"10" <= "5"` |
+| B | `range publish_at lte now` | `"publish_at": "tbd"`, so `text` | the same, with a date |
+| C | `must_not exists classified`, `ignore_malformed` on | `"classified": 1`, so `long` | a later `"top-secret"` was dropped as malformed, so the field didn't exist |
+| D | `must_not term flag yes`, a field limit that ignores what is past it | twenty other fields, filling the limit | `flag` was never mapped, and a negated clause on an unmapped field matches everything |
+
+So a restriction is built to fail closed where its field can't be read as written
+(`QueryCtx::restriction_filter`, the one place every restriction is built: searches, gets, a
+k-NN pre-filter). The whole filter matches nothing, whatever clause the field is under:
+
+- **an unmapped field** (D): a name the index doesn't map, or a pattern that reaches no
+  field. Not unmapped: a metadata field, an object's path, a runtime field. On Elasticsearch
+  a negated clause on an unmapped field matches every document. This is the visible
+  difference: a role with `must_not` on an optional field reads nothing of an index that
+  doesn't map the field, where it read everything ([compatibility.md](compatibility.md));
+- **a `range` whose bound is a number or date math, on a string field** (A, B);
+- and **`exists` counts a value the mapping dropped** (C): the field's name in `_ignored`
+  (malformed, longer than `ignore_above`).
+
+A value its field can't parse was an error already (400 on every route, and the reader reads
+nothing). What a restricted writer still chooses after this is between types the
+restriction's literal fits: `"5.7"` into a field it made `long` is stored as 5, and a `term`
+on a field it made `text` matches a token, not the whole value. A range written inside a
+`query_string` is text and isn't covered. An operator who cares maps the field.
 
 ## What a restriction reads
 
@@ -71,7 +103,7 @@ text. Everything below is index metadata, and together it is the **fingerprint**
 | Stored scripts | A restriction's `script` query, a runtime field's or a pipeline's script may be one. |
 | Synonym sets | They are part of the search analyzers that name them, and change without a mapping change. |
 | Cluster settings | What a query may do (`search.allow_expensive_queries`), how indices are made, which scripts run. |
-| Inference endpoints, query rulesets, GeoIP databases, ISM policies | A `semantic` query embeds with an endpoint, a `rule` query reads a ruleset, a pipeline's `geoip` processor reads a database. An ISM policy is run by the cluster, with the cluster's rights, on every index it matches. |
+| Every x-pack record but the ones listed as inert | A `semantic` query embeds with an inference endpoint, a `rule` query reads a ruleset, a pipeline's processors read GeoIP databases, enrich policies and the tables built from them, trained models and their aliases, OpenSearch's ML models and connectors. An ISM policy is run by the cluster, with the cluster's rights, on every index it matches. |
 
 The rule for the list is deny by default. The fingerprint is everything in the cluster state
 except what is named as inert, so something added later is read until someone says it isn't:
@@ -82,11 +114,12 @@ except what is named as inert, so something added later is read until someone sa
 - **Index settings.** `INERT_SETTINGS` lists what no restriction reads: shard and replica
   counts, allocation, refresh, translog, merge, blocks, slow logs, and what the system
   stamps on an index it makes. Any other setting, a new one included, is in the fingerprint.
-- **x-pack records** are the exception, allow by default: `READ_FAMILIES` names the four
-  families above. The others are records of their own APIs (a watch, a job, a connector, a
-  transform), read by no query. This is the weakest part of the list, since a family is a
-  string and nothing fails when one is added. What keeps it from mattering for jobs is the
-  chain below: a job that changes an index does so as its owner.
+- **x-pack records.** `INERT_FAMILIES` lists the families no query and no document's indexing
+  reads: security objects, jobs and their state (a job that changes an index does so as its
+  owner, by the chain below), what only a request's own query reads. Any other family, a new
+  one included, is in the fingerprint of every index: a caller with a role query changes
+  none. A family is a string, so nothing fails to compile when one is added; it is refused
+  for such callers until someone lists it.
 
 Which fields a restriction names isn't asked. A script, a runtime field's script, a field
 pattern and `query_string`'s text reach fields the query's JSON doesn't spell, and roles, API
@@ -101,8 +134,7 @@ Every change of index metadata is a new cluster state, and the cluster state has
 state and before the copy is saved:
 
 1. `Moves::between(prev, next)` lists what moved of the fingerprint: per index, and for every
-   index at once (templates, pipelines, scripts, synonyms, cluster settings, the three
-   families).
+   index at once (templates, pipelines, scripts, synonyms, cluster settings, x-pack records).
 2. If something moved for an index and a caller in the request's chain is under a document
    restriction on it, the update is refused (403) and nothing is saved. What moved for every
    index at once is refused for a caller with a role query on any index.
@@ -117,6 +149,17 @@ before alone makes under its name: its templates', with nothing a request said (
 stream's index: its stream's template and the stream). A restricted caller makes an index
 exactly as its templates do, and chooses only what is inert (shards, replicas). A rollover's
 new index may carry an alias the state before already has, read the same.
+
+- **Who is asked about a new index.** A caller bounded by a filtered alias has no bound on
+  a name that isn't in the state yet. So an index made with an alias the state before has
+  (a rollover's) is reached as the indices that held the alias are, and the bounded caller
+  rolls over to what the templates make.
+- **A new data stream** is compared the same way, with the stream its template alone makes:
+  a template's lifecycle is the stream's from the start.
+- **A deleted index.** The next index under its name is made from the templates, and its
+  first documents map it again. So a caller under a restriction deletes an index only when
+  the templates alone make it again as it was (one it made bare, say). A data stream's
+  indices are left out: they are made from the stream's template whoever asks.
 
 **The chain** is everyone a change is made for (`invariant::in_request`, set where a request
 is dispatched):
@@ -171,9 +214,10 @@ the state unchanged). By what they write:
 | Pipelines, GeoIP databases | `api/ingest.rs`, `api/geoip.rs` | yes, for every index | a pipeline, a delete |
 | Stored scripts | `api/scripts.rs` | yes, for every index | 1 row |
 | Synonym sets | `api/synonyms.rs` | yes, for every index | 1 row |
-| Query rulesets, inference endpoints | `xpack/entsearch/query_rules.rs`, `xpack/inference/` | yes, for every index | a ruleset |
+| x-pack records a query or a pipeline reads | `xpack/entsearch/query_rules.rs`, `xpack/inference/`, `xpack/enrich.rs`, `xpack/ml/models.rs`, `opensearch/ml/`, `opensearch/ism.rs`, and any family not listed inert | yes, for every index | a ruleset, an enrich policy |
 | Cluster settings | `api/cluster.rs` | yes, for every index | 1 row |
-| Open, close, delete | `api/indices.rs` | no: a closed or deleted index is read by nobody | 3 rows, allowed |
+| Open, close | `api/indices.rs` | no: a closed index is read by nobody | 2 rows, allowed |
+| Delete | `api/indices.rs` | compared with what the templates make again | the operator's index refused; one made bare allowed |
 | Lifecycle policies and their steps | `xpack/ilm*.rs`, `xpack/slm.rs`, `opensearch/ism*.rs`, `opensearch/sm.rs`, `api/data_stream_lifecycle.rs` | ILM and SLM policies no: their steps run as the policy's owner, and what a step changes is checked as any change. ISM policies, an index's ISM attachment, `index.lifecycle.*` and a stream's lifecycle yes | a lifecycle policy's name |
 | Security objects | `xpack/security/` (users, roles, keys, tokens, realms), `xpack/security/opensearch/` | no: they are the restrictions and who holds them, which the security privileges decide | none |
 | Other records | `xpack/watcher`, `xpack/transform`, `xpack/ml`, `xpack/entsearch` (connectors, search applications, experiments), `xpack/fleet.rs`, `xpack/logstash.rs`, `xpack/autoscaling.rs`, `xpack/chat`, `xpack/esql` (views, data sources), `opensearch/` (alerting, ML, notifications, search pipelines, relevance), `api/snapshots.rs` (repositories), `api/desired_nodes.rs`, `api/tasks.rs`, `seal.rs`, `query_suggestions.rs` | no | none |
@@ -181,6 +225,12 @@ the state unchanged). By what they write:
 Not driven by a test, though the same check covers them: restore, follow, downsample, rollup,
 transform destinations, shrink and split, inference endpoints, GeoIP databases, a data
 stream alias.
+
+The rest of `tests/dls_invariant.rs`: an alias-bounded caller's rollover; a data stream's
+lifecycle; a role that restricts gets alone; the chain (a job's owner changing the state
+itself, a spawned task, an operator's request inside a restricted owner's job); an alias's
+routing; a bulk and a by-query on a multi-threaded runtime; and the four shapes above with
+the fail-closed rules one by one.
 
 Two tests keep the inventory from going stale without anyone reading it:
 
@@ -203,8 +253,13 @@ document restriction. A caller that reads every document does all of it as befor
   value, a `dense_vector` with no `dims`, a `semantic_text` field's model settings.
 - Any mapping update, any settings update outside the inert list (a lifecycle policy's name
   among them), an index with mappings, settings or aliases of its own, a data stream's
-  lifecycle, any template, pipeline, stored script, synonym set, query ruleset, ISM policy or
-  cluster setting.
+  lifecycle, any template, pipeline, stored script, synonym set, cluster setting, or x-pack
+  record outside the inert list (a query ruleset, an enrich policy or its execution, a
+  trained model or its alias, an inference endpoint, an ISM policy).
+- Deleting an index the templates alone wouldn't make again as it was: most indices outside
+  data streams.
+- **For readers:** a restriction that names a field an index doesn't map reads nothing of
+  that index, under a negation too.
 - A job it owns (a watch, a transform, an ILM policy) changes nothing it couldn't: the job's
   step fails with the same 403.
 
@@ -219,7 +274,23 @@ query changes what the query reads and reads every document.
 - **A writer that reads every document.** It still moves a pass-through name with a write, as
   on Elasticsearch. A role's query that must not move names the leaf by its full path.
 - **A field a restriction names that nobody has mapped.** The first document that carries it
-  maps it, a restricted writer's too (the exception above).
+  maps it, a restricted writer's too (the exception above). Until then the restriction
+  matches nothing, and after it the writer chose among the types the restriction's literal
+  fits.
+- **A remote cluster's mappings.** They are the remote's operators' to change, and the
+  remote keeps its own invariant for whoever a linked request runs as. The local check
+  doesn't see a remote's state.
+- **A superuser who starts or runs a restricted caller's job** makes what the job says: a
+  transform a restricted caller stored and a superuser started creates its destination with
+  the mappings it deduced. The request is the superuser's.
+- **Documents copied out.** Reindex, transforms and enrich execution read under their
+  caller's restriction, and a clone is refused. A restore renamed into an index the caller
+  reads whole is the snapshot privileges' question.
+- **When the operator's changes become searchable.** `index.refresh_interval` and write
+  blocks are inert: a restricted caller with `manage` can delay when a document the
+  operator updated to hide stops being found. That is freshness, not the predicate.
+- **The clock.** `now` in a role query follows the clock at each request (Elasticsearch
+  refuses it; compatibility.md).
 - **Roles, keys and role mappings.** Changing one changes a restriction outright. Who may is
   the security privileges' question (`manage_security`, `manage_own_api_key`).
 - **Which restriction applies.** The invariant doesn't decide how role entries combine, or
@@ -230,7 +301,7 @@ query changes what the query reads and reads every document.
   such a restriction matches, and writing documents is not a change of metadata. A role
   whose query looks documents up must not give its readers write on the index it reads.
   The same holds for `_user` metadata in a templated role query.
-- **x-pack records** other than the four families named, as above.
+- **An x-pack family wrongly listed inert.** The list is by hand.
 - **A request made for a caller the chain doesn't know.** The chain is built where requests
   are dispatched. Code that changed the state for a user without going through a request, or
   from a task spawned without the chain, would be the cluster's own to the check.
