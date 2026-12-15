@@ -1,4 +1,4 @@
-import { ArrowUp, CalendarClock, ChevronRight, CircleAlert, Square } from "lucide-react";
+import { ArrowUp, CalendarClock, ChevronRight, CircleAlert, LoaderCircle, Square } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useDraft } from "@/lib/drafts";
 import { Markdown } from "@/components/code/markdown";
@@ -466,6 +466,11 @@ export function useSuccessWhenDone(going: boolean) {
   }, [going, play]);
 }
 
+type MessageDraft = {
+  text: string;
+  sending?: { text: string; steer: boolean; result: Promise<string | null> };
+};
+
 /**
  * The composer (docs/code/bots.md §10.2.5): one pill at the foot of the conversation, live while the
  * bot runs. Enter sends; while it works on your turn the message steers it (it reads it at its next
@@ -500,14 +505,13 @@ export function Composer({
   draft?: string;
 }) {
   const own = useId();
-  const [text, setText] = useDraft(`bot-message:${draft ?? own}`, () => "");
-  const [sending, setSending] = useState(false);
+  const [{ text, sending }, setDraft] = useDraft<MessageDraft>(`bot-message:${draft ?? own}`, () => ({ text: "" }));
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const area = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
     if (!fill) return;
-    setText(fill.text);
+    setDraft((d) => ({ ...d, text: fill.text }));
     const a = area.current;
     if (!a) return;
     a.focus({ preventScroll: true });
@@ -519,25 +523,39 @@ export function Composer({
     a.style.height = "auto";
     a.style.height = `${Math.min(a.scrollHeight, 200)}px`;
   }, [text]);
-  const go = async () => {
+  // Keep the pending reply with the draft. If the panel closes or expands before the bot
+  // confirms it, the composer that reopens can still clear just the text that was sent.
+  useEffect(() => {
+    if (!sending) return;
+    let open = true;
+    void sending.result.then((error) => {
+      if (!open) return;
+      setDraft((d) => ({ text: error === null && d.text === sending.text ? "" : d.text }));
+      setError(error);
+      setNote(error === null && sending.steer ? "Sent. It reads it after this step." : null);
+    });
+    return () => {
+      open = false;
+    };
+  }, [sending, setDraft]);
+  const go = () => {
     const message = text.trim();
     if (!message || sending || disabled) return;
-    setSending(true);
     setError(null);
-    try {
-      await onSend(message);
-      setText((current) => (current === text ? "" : current));
-      setNote(running && !answering ? "Sent. It reads it after this step." : null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setSending(false);
-    }
+    const send = async () => {
+      try {
+        await onSend(message);
+        return null;
+      } catch (e) {
+        return e instanceof Error ? e.message : String(e);
+      }
+    };
+    setDraft({ text, sending: { text, steer: running && !answering, result: send() } });
   };
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
     e.preventDefault();
-    void go();
+    go();
   };
   const said = error ?? note;
   return (
@@ -545,7 +563,7 @@ export function Composer({
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          void go();
+          go();
         }}
         className="flex items-end gap-2 rounded-[22px] border border-line-2 bg-panel py-1.5 pr-1.5 pl-4 inset-shadow-highlight transition-colors duration-150 focus-within:border-line-3"
       >
@@ -556,7 +574,7 @@ export function Composer({
           autoFocus={autoFocus}
           disabled={disabled}
           onChange={(e) => {
-            setText(e.target.value);
+            setDraft({ text: e.target.value, sending });
             setNote(null);
           }}
           onKeyDown={onKeyDown}
@@ -575,8 +593,8 @@ export function Composer({
             {stopping ? <Busy on>Stopping…</Busy> : "Stop"}
           </button>
         )}
-        <button type="submit" disabled={!text.trim() || sending || disabled} aria-label="Send" className="grid size-8 shrink-0 place-items-center rounded-full bg-fg text-bg transition-opacity duration-150 disabled:opacity-25 outline-none focus-visible:ring-2 focus-visible:ring-accent/60 max-sm:size-9">
-          <ArrowUp className="size-4" />
+        <button type="submit" disabled={!text.trim() || !!sending || disabled} aria-label="Send" aria-busy={!!sending} className="grid size-8 shrink-0 place-items-center rounded-full bg-fg text-bg transition-opacity duration-150 disabled:opacity-25 aria-busy:opacity-80 outline-none focus-visible:ring-2 focus-visible:ring-accent/60 max-sm:size-9">
+          {sending ? <LoaderCircle aria-hidden className="size-4 animate-[spin_1.6s_linear_infinite] motion-reduce:animate-none" /> : <ArrowUp aria-hidden className="size-4" />}
         </button>
       </form>
       {said && (

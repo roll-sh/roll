@@ -142,6 +142,32 @@ describe("replying to a bot's question", () => {
     expect(bots.say).not.toHaveBeenCalled();
   });
 
+  it.each(["", "A new draft"])("keeps a reply in flight across reopening the panel and leaves the next draft intact (%s)", async (draft) => {
+    const saved = { ...question, state: "answered", answer: { option: null, text: "Offline search" } };
+    const done = { ...pending, requests: [saved], turns: [{ ...first, state: "done", reply: "Here is the plan." }] };
+    const ack = Promise.withResolvers<typeof saved>();
+    bots.chat.mockResolvedValueOnce(pending).mockResolvedValueOnce(pending).mockResolvedValue(done);
+    bots.answer.mockReturnValueOnce(ack.promise);
+    const panel = show(true);
+    await screen.findByText("Which feature?");
+    await userEvent.type(screen.getByRole("textbox"), "Offline search{Enter}");
+    expect(bots.answer).toHaveBeenCalledTimes(1);
+    panel.unmount();
+    show(true);
+    await screen.findByText("Which feature?");
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    const box = screen.getByRole("textbox");
+    if (draft) {
+      await userEvent.clear(box);
+      await userEvent.type(box, draft);
+    }
+    await act(async () => ack.resolve(saved));
+    await screen.findByText("Here is the plan.");
+    expect(box).toHaveValue(draft);
+    expect(screen.getAllByText("Offline search")).toHaveLength(1);
+    expect(bots.say).not.toHaveBeenCalled();
+  });
+
   it("answers a report once in the main box and shows its follow-up once", async () => {
     const ask = { ...question, thread_request: null, options: [] };
     const done = { ...first, state: "done", reply: ask.body, report: { status: "needs_input", summary: ask.body, changed: null, left: [] } };

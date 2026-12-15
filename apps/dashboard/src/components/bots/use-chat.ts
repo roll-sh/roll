@@ -3,7 +3,7 @@ import { newKey, viewerBots, type BotRequest, type BotRow, type Chat, type Turn 
 import { activeTurn, turnGoing } from "@/lib/bot-state";
 import { useBotStream } from "@/lib/bots-live";
 import { dropInboxItem } from "@/lib/bots-inbox";
-import { markChatRead, onChatChanged, putTeamChat } from "@/lib/bots-team";
+import { chatChanged, markChatRead, onChatChanged, putTeamChat } from "@/lib/bots-team";
 import { answerError, answerText, submitAnswer } from "./request-answer";
 
 export type ChatState = { status: "loading" } | { status: "error"; error: string } | { status: "ready"; chat: Chat };
@@ -147,7 +147,9 @@ export function useChat(b: BotRow, viewer: string | null) {
   const answered = (saved: BotRequest) => {
     setState((s) => (s.status === "ready" ? { status: "ready", chat: { ...s.chat, requests: mergeRequests(s.chat.requests, [saved]) } } : s));
     markChatRead(b.id);
-    void load();
+    // The person may have closed the panel or expanded it while the answer was on its way.
+    // Refresh the chat that's open now, even when it missed the live event.
+    chatChanged(b.id);
   };
   const send = async (message: string, model?: string | null) => {
     if (question) {
@@ -162,18 +164,18 @@ export function useChat(b: BotRow, viewer: string | null) {
           throw new Error(answerError(e));
         }
         dropInboxItem(question.id);
-        markChatRead(b.id);
+        answered(saved);
       }
       return;
     }
     const t = await viewerBots.say(b.owner, b.handle, { message, key: newKey(), ...(model ? { model } : {}) }).catch((e) => {
       // The bot may have asked for input while the person was typing. Show it with their draft.
-      void load();
+      chatChanged(b.id);
       throw e;
     });
     setState((s) => (s.status === "ready" ? { status: "ready", chat: { ...s.chat, id: s.chat.id ?? t.session, turns: mergeTurns(s.chat.turns, [t]) } } : s));
     markChatRead(b.id);
-    void load();
+    chatChanged(b.id);
   };
   const [stopping, setStopping] = useState(false);
   useEffect(() => {
