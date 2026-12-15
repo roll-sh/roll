@@ -418,6 +418,17 @@ async fn search_at_a_change_head() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     let (s, _) = a.req("GET", &format!("{P}/search?q=(&regex=true&rev={head}"), None, None).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+    // Context: the lines around each match, from the index and at a revision alike; 0-3 lines.
+    let around = |v: &Value| (v["matches"][0]["before"].clone(), v["matches"][0]["after"].clone());
+    let one = a.ok("GET", &format!("{P}/search?q=needle_one&context=2"), None).await;
+    assert_eq!(around(&one), (Value::Null, Value::Null), "a one-line file has nothing around it: {one}");
+    a.ok("POST", &format!("{P}/land"), Some(json!({ "message": "m", "files": { "src/four.rs": { "content": "a\nb\nfn needle_four() {}\nc\n" } } }))).await;
+    let four = a.ok("GET", &format!("{P}/search?q=needle_four&context=1"), None).await;
+    assert_eq!(around(&four), (json!(["b"]), json!(["c"])), "{four}");
+    let at = a.ok("GET", &format!("{P}/search?q=needle_three&rev={head}&context=3"), None).await;
+    assert_eq!(at["matches"][0]["path"], "src/three.rs");
+    let (s, _) = a.req("GET", &format!("{P}/search?q=needle&context=4"), None, None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
 }
 
 /// A chain of `n` changesets on top of `base`, one file each (built in the store directly).

@@ -264,11 +264,10 @@ fn stored(ctx: &Ctx) -> EsResult<(String, Entry)> {
 
 pub fn get(ctx: &Ctx) -> EsResult<Reply> {
     ctx.time_param("wait_for_completion_timeout", TimeValue::MINUS_ONE)?;
-    let (id, e) = stored(ctx)?;
-    if ctx.has_query("keep_alive") {
-        let ka = ctx.time_param("keep_alive", TimeValue::MINUS_ONE)?;
-        ctx.cluster.xpack.results.touch(&id, ctx.now_ms.saturating_add(ka.as_millis()));
-    }
+    // Parsed before the lookup: 400 for one that doesn't parse, whatever the id.
+    let ka = ctx.time_param("keep_alive", TimeValue::MINUS_ONE)?.as_millis();
+    let (id, mut e) = stored(ctx)?;
+    async_results::move_expiry(ctx, &id, &mut e, ka);
     let m = e.response.as_object().cloned().unwrap_or_default();
     Reply::ok(with_id(&id, &m))
 }

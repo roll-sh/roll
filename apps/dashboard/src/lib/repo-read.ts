@@ -132,6 +132,8 @@ export type FileView =
   | { kind: "binary" }
   | { kind: "large" }
   | { kind: "markdown"; info: TextInfo; doc: Doc | null }
+  /** A CSV or TSV file as rows (the first its header), bounded (`lib/csv.ts`). */
+  | { kind: "table"; info: TextInfo; table: import("./csv").Table }
   | { kind: "code"; info: TextInfo; text: string; tokens: import("./highlight").Token[][] | null; outline: import("./highlight").FileSymbol[] };
 
 export interface FileData {
@@ -164,6 +166,10 @@ export async function readBlob(code: CodeApi, repo: string, rev: string, path: s
   const lang = languageFor(path);
   const info = { lines: text.replace(/\n$/, "").split("\n").length, lang, label: lang && languageName(lang), highlighted: size <= HIGHLIGHT_MAX_BYTES };
   if (MARKDOWN.test(path) && !plain) return { ...base, view: { kind: "markdown", info, doc: await readDoc(code, repo, rev, path) } };
+  if (/\.(csv|tsv)$/i.test(path) && !plain) {
+    const { parseTable } = await import("./csv");
+    return { ...base, view: { kind: "table", info, table: parseTable(text, path) } };
+  }
   const lit = await highlightFile(text, lang);
   return { ...base, view: { kind: "code", info, text, tokens: lit?.tokens ?? null, outline: lit?.outline ?? [] } };
 }
@@ -307,6 +313,8 @@ export async function runSearch(code: CodeApi, repo: string, query: Query) {
       case: query.case,
       path: query.path || undefined,
       rev: query.rev || undefined,
+      // Two lines around each match (GitHub's search shows its surroundings).
+      context: 2,
     });
     return { result };
   } catch (e) {

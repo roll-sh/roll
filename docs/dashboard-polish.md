@@ -2354,6 +2354,28 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - A history page reads only the refs at its changesets (`GET …/refs?at=`, MCP's `list_refs` too):
   every tag came with every page. A followed rename in a changeset deleting over 2,000 files looks
   among the same name only.
+
+## Code search shows each match's surroundings (#2770)
+
+- `GET …/search?context=1-3` (and MCP's `search_code`) keeps the lines before and after each match
+  (`before`, `after`; code-index's matcher, at a revision too). The search page asks for two and
+  shows each file's matches in runs with their surroundings, those that touch joined and a `⋯`
+  between the rest, the matched lines brighter (`lib/search-context.ts`).
+
+## Every branch and tag downloads (#2771)
+
+- Branches and Tags give each row a ZIP link (GitHub's per-ref Download ZIP: its files without
+  git, `…/archive/<ref>.zip`, by its full name so a tag and a branch of one name differ; a token
+  reader's private download through `DownloadLink`). The header's Clone menu keeps the default
+  branch's.
+
+## A CSV or TSV file is a table (#2772)
+
+- A `.csv` or `.tsv` file opens as a table (GitHub's): its first row the header, each row
+  numbered, quoted fields as RFC 4180 has them (commas, line breaks, doubled quotes), a cell's
+  long text on hover; Preview and Code switch as a Markdown file's do. Parsed in the loader and
+  bounded (1,000 rows, 50 columns, 500 characters a cell; said when cut), so only what shows leaves
+  it (`lib/csv.ts`).
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2370,10 +2392,11 @@ Ranked by what a person notices first. The top item is in progress.
    - A file's history follows exact renames only (a rename with edits stops it, as the diff's
      renames do).
    - A branch with a `/` in a GitHub-shaped `/tree/feature/login/src` reads as `feature`.
-   - Download ZIP is the default branch only (no archive on a branch's or a tag's page).
-   - Search shows no context lines, no page past its cap, code only.
-   - Branches can't be deleted or made; a branch doesn't link its open change; tags sort by time.
-   - PDF, CSV, notebooks and video get "binary"; an SVG has no source view.
+   - Search has no page past its cap, and searches code only.
+   - A branch doesn't link its open change; tags sort by time. (No New or Delete branch: in roll a
+     pushed branch opens its pull request, and deleting one closes it; a branch made empty here
+     would open an empty one.)
+   - PDF, notebooks and video get "binary"; an SVG has no source view.
    - Single-child folders aren't folded (`src/main/java/com/acme`); a submodule row is plain text.
    - No fork for a reader of a public repo; clone is HTTPS only.
 3. **The twenty-fifth review's rest** (#2760-#2765): a rename with edits ends a file's history
