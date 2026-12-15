@@ -1646,12 +1646,21 @@ impl Apps {
         } else {
             Some(prepared)
         };
-        match &prepared {
-            Some(p) => live.rest_if_asleep(&tpl, p).await,
-            // Every request to the new deployment from here: once the store says it's live, no
-            // visitor gets the old one (a failed switch takes the canary out again).
-            None => live.set_share(100),
-        }
+        // Every request to the new deployment from here: once the store says it's live, no
+        // visitor gets the old one (a failed switch puts the old routing back).
+        let switching = match prepared {
+            Some(p) => {
+                live.rest_if_asleep(&tpl, &p).await;
+                live.route_to(tpl.clone(), p).await
+            }
+            None => {
+                live.set_share(100);
+                None
+            }
+        };
+        // What the old deployment answered isn't this one's (and, should the switch fail, what
+        // this one answered meanwhile isn't the old one's: cleared again below).
+        self.responses.clear(&crate::env_key(&d.service, &d.environment));
         let (sid, e, from, to, vh, snap) = (svc.id.clone(), env.name.clone(), env.active.clone(), d.id.clone(), vars_hash.clone(), snapshot.clone());
         // A preview's first deployment: its seed's record goes with the switch.
         let seed = (crate::preview_seed::seeds(&env) && env.active.is_none()).then(|| crate::preview_seed::seed_key(&svc.id, &env.name, env.created_at));
@@ -1671,8 +1680,6 @@ impl Apps {
             anyhow::ensure!(ok, "another deploy switched this environment meanwhile");
             // Its tree's edge settings are the environment's gate's now.
             live.forget_gate();
-            // What the old deployment answered isn't this one's.
-            self.responses.clear(&crate::env_key(&d.service, &d.environment));
             // A preview's head: production's browser checks on it ([`crate::browser`]).
             if env.ephemeral {
                 self.spawn_preview_checks(&d.service, &d.environment, &d.id);
@@ -1682,23 +1689,23 @@ impl Apps {
         .await;
         // Not switched, for whatever reason: nothing of this deployment keeps running or serving.
         if let Err(e) = switched {
-            match prepared {
-                Some(_) => {
-                    for i in &made {
-                        self.deps.runtime.remove(&i.name).await;
-                    }
-                }
-                None => live.abort_canary().await,
+            match switching {
+                Some(s) => s.undo().await,
+                None if gradual => live.abort_canary().await,
+                // Torn down meanwhile: its instances went with it.
+                None => {}
             }
+            self.responses.clear(&crate::env_key(&d.service, &d.environment));
             return Err(e);
         }
         let closed_on = tpl.spec.network.clone().filter(|_| tpl.spec.closed);
-        match prepared {
-            Some(p) => live.commit(tpl, p).await,
-            None => {
+        match switching {
+            Some(s) => s.keep(),
+            None if gradual => {
                 live.promote_canary().await;
                 log.stream(Stream::System).line("the new deployment takes every request");
             }
+            None => {}
         }
         // Its instances trust the CA its proxy serves: its proxy moves to the next one once
         // every service on the network trusts that too.

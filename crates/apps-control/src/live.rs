@@ -1,7 +1,8 @@
 //! One environment's instances on its service's owner (docs/apps/README.md, "The runtime"):
 //! the waking proxy's side ([`EnvLive::acquire`]), the reaper that suspends, stops and scales
 //! ([`EnvLive::tick`]), and the two halves of a rollout ([`EnvLive::prepare`] and
-//! [`EnvLive::commit`]), or of a gradual one ([`EnvLive::begin_canary`], then
+//! [`EnvLive::commit`], which a deploy splits around the store's switch with
+//! [`EnvLive::route_to`]), or of a gradual one ([`EnvLive::begin_canary`], then
 //! [`EnvLive::promote_canary`] or [`EnvLive::abort_canary`]).
 //!
 //! The state lives only in the owner's memory: a new owner starts from the store (the active
@@ -292,13 +293,61 @@ impl Drop for Lease {
     }
 }
 
-/// A rollout's new instances, started and healthy, waiting for [`EnvLive::commit`].
+/// A rollout's new instances, started and healthy, waiting for [`EnvLive::commit`] or
+/// [`EnvLive::route_to`].
 pub struct Prepared {
     pub made: Vec<Arc<Inst>>,
     pub took: Duration,
     /// The environment's lock, held from a volume service's stop of its old instance to the
     /// commit.
     hold: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+/// A switch under way ([`EnvLive::route_to`]): requests go to the new deployment, and what
+/// served before is kept aside until the store's switch decides.
+#[must_use = "a switch is kept or undone"]
+pub struct Switching {
+    live: Arc<EnvLive>,
+    tpl: Arc<Template>,
+    before: Option<Arc<Template>>,
+    canary: Option<(Arc<Template>, u8)>,
+    old: Vec<Arc<Inst>>,
+    hold: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Switching {
+    /// The store switched: the old instances finish their requests and go.
+    pub fn keep(self) {
+        let Switching { live, tpl, old, hold, .. } = self;
+        live.drain(old, live.drain_of(&tpl.run));
+        drop(hold);
+    }
+
+    /// The store didn't switch: requests go where they went before, and the new deployment's
+    /// instances finish what they took meanwhile and go. When a later switch routed on top of
+    /// this one, it owns what it took, so only this one's old instances go back.
+    pub async fn undo(self) {
+        let Switching { live, tpl, before, canary, old, hold } = self;
+        let _g = match hold {
+            Some(g) => g,
+            None => live.wake.clone().lock_owned().await,
+        };
+        let gone: Vec<Arc<Inst>> = {
+            let mut cur = live.template.lock();
+            if !cur.as_ref().is_some_and(|t| Arc::ptr_eq(t, &tpl)) {
+                drop(cur);
+                live.drain(old, live.drain_of(&tpl.run));
+                return;
+            }
+            *cur = before;
+            *live.canary.lock() = canary;
+            let mut insts = live.insts.lock();
+            let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *insts).into_iter().partition(|i| i.deployment == tpl.deployment);
+            *insts = old.into_iter().chain(keep).collect();
+            gone
+        };
+        live.drain(gone, live.drain_of(&tpl.run));
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1768,7 +1817,8 @@ impl EnvLive {
     /// Make and start the instances a new deployment needs and check their health: the old
     /// ones keep serving meanwhile, except with a volume (one writer) or `rollout.overlap: false`
     /// (one runner): then the old ones stop first, draining for `drain_s`, and the environment
-    /// stays locked until [`EnvLive::commit`], so no request starts an old instance in between.
+    /// stays locked until [`EnvLive::commit`] (or the store's switch is decided, [`EnvLive::route_to`]),
+    /// so no request starts an old instance in between.
     /// On failure nothing of the new deployment is left.
     pub async fn prepare(self: &Arc<Self>, tpl: &Arc<Template>, health_path: Option<&str>) -> anyhow::Result<Prepared> {
         let run = &tpl.run;
@@ -1851,22 +1901,33 @@ impl EnvLive {
     /// they're doing (up to `drain`) and go. An environment that was asleep goes back to sleep
     /// with the new deployment created, so the next request is a start, not a build.
     pub async fn commit(self: &Arc<Self>, tpl: Arc<Template>, prepared: Prepared) {
+        if let Some(s) = self.route_to(tpl, prepared).await {
+            s.keep();
+        }
+    }
+
+    /// [`Self::commit`] in two steps around the store's switch: every request from here goes to
+    /// the new deployment, and the old instances stay as they are until [`Switching::keep`]
+    /// drains them or [`Switching::undo`] puts them back. So once the store says the new one is
+    /// live, nothing reaches the old one, and a switch the store refused leaves the old one
+    /// serving. None: torn down meanwhile (`made` is gone).
+    pub async fn route_to(self: &Arc<Self>, tpl: Arc<Template>, prepared: Prepared) -> Option<Switching> {
         let Prepared { made, hold, .. } = prepared;
-        let _g = match hold {
+        let held = hold.is_some();
+        let g = match hold {
             Some(g) => g,
             None => self.wake.clone().lock_owned().await,
         };
         if self.closed.load(Ordering::SeqCst) {
             self.discard(&made).await;
-            return;
+            return None;
         }
         let was_awake = self.awake_count();
-        *self.template.lock() = Some(tpl.clone());
+        let before = self.template.lock().replace(tpl.clone());
         // A canary of an earlier rollout (one this deploy superseded) goes with the old ones.
-        *self.canary.lock() = None;
-        // Awake instances of this deployment already here stay: a request between the store's
-        // switch and this commit can adopt the deployment from the store and wake one. The rest
-        // (the old deployment's, and one adopted but never started) go.
+        let canary = self.canary.lock().take();
+        // Awake instances of this deployment already here stay (a commit of the deployment that
+        // is live). The rest (the old deployment's, and one adopted but never started) go.
         let old: Vec<Arc<Inst>> = {
             let mut insts = self.insts.lock();
             let (same, old): (Vec<_>, Vec<_>) = std::mem::take(&mut *insts).into_iter().partition(|i| i.deployment == tpl.deployment && i.awake());
@@ -1886,7 +1947,10 @@ impl EnvLive {
                 self.insts.lock().push(i);
             }
         }
-        self.drain(old, self.drain_of(&tpl.run));
+        // A volume's one writer (or a single runner) keeps the environment locked until the
+        // switch is decided ([`Self::prepare`]); any other lets requests in, to the new deployment.
+        let hold = held.then_some(g);
+        Some(Switching { live: self.clone(), tpl, before, canary, old, hold })
     }
 
     /// How long an instance being replaced gets: `run.drain_s`, else the node's default.
@@ -3239,6 +3303,43 @@ mod tests {
         rollout.await.unwrap();
         let up: Vec<_> = fake.instances("svc_x").into_iter().filter(|(_, _, st)| *st == FakeState::Running).collect();
         assert_eq!(up.len(), 1, "{up:?}");
+    }
+
+    #[tokio::test]
+    async fn a_switch_routes_before_the_store_and_a_refused_one_puts_the_old_routing_back() {
+        let fake = Fake::new();
+        let cfg = LiveConfig { probe_every: Duration::from_millis(1), drain: Duration::from_millis(20), ..Default::default() };
+        let live = EnvLive::new("svc_x", "production", fake.clone(), cfg, LogHub::new(None).sink("env:x", Stream::System));
+        let run = Run { min_instances: 1, ..Run::default() };
+        let (old, new) = (template_of("dep_aaaaaaaaaaaa", run.clone(), &[]), template_of("dep_bbbbbbbbbbbb", run, &[]));
+        let p = live.prepare(&old, None).await.unwrap();
+        live.commit(old, p).await;
+        let serving = live.acquire().await.unwrap().inst.name.clone();
+        let running = |dep: &str| fake.instances("svc_x").into_iter().filter(|(_, d, st)| d == dep && *st == FakeState::Running).count();
+        async fn settled(f: impl Fn() -> bool) {
+            for _ in 0..400 {
+                if f() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("never settled");
+        }
+
+        // Routed before the store's switch: the next request is the new deployment's.
+        let s = live.route_to(new.clone(), live.prepare(&new, None).await.unwrap()).await.unwrap();
+        assert_eq!(live.acquire().await.unwrap().inst.deployment, "dep_bbbbbbbbbbbb");
+        // The store refused it: the old instance serves again, as it was, and the new one goes.
+        s.undo().await;
+        let l = live.acquire().await.unwrap();
+        assert_eq!((l.inst.deployment.as_str(), l.inst.name.as_str()), ("dep_aaaaaaaaaaaa", serving.as_str()));
+        drop(l);
+        settled(|| running("dep_bbbbbbbbbbbb") == 0).await;
+
+        // The store switched: the old one drains and goes.
+        live.route_to(new.clone(), live.prepare(&new, None).await.unwrap()).await.unwrap().keep();
+        assert_eq!(live.acquire().await.unwrap().inst.deployment, "dep_bbbbbbbbbbbb");
+        settled(|| running("dep_aaaaaaaaaaaa") == 0).await;
     }
 
     #[tokio::test]

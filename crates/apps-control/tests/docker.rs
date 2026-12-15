@@ -686,7 +686,15 @@ async fn a_warm_redeploy_is_measured_and_held_to_a_ceiling() {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
-        let (_, d) = call(&w.api, "GET", &format!("{env}/deploys/{dep}"), None, "application/json", None).await;
+        // The router moves just before the store's switch: the store follows within moments.
+        let mut d = Value::Null;
+        for _ in 0..250 {
+            d = call(&w.api, "GET", &format!("{env}/deploys/{dep}"), None, "application/json", None).await.1;
+            if d["status"] == "active" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert_eq!(d["status"], "active", "{d}");
         // npm's install never ran: its layer came from the cache (this builder's, or roll
         // storage's on a new one), and only the one-line change built.
