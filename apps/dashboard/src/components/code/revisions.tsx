@@ -23,6 +23,8 @@ export function RevisionMenu({
   more?: (() => void) | null;
 }) {
   const [open, setOpen] = useState(false);
+  // A range without Shift (a touch screen): each click extends the pick, the menu stays open.
+  const [range, setRange] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   useDismiss(open, useCallback(() => setOpen(false), []), box, trigger);
@@ -52,7 +54,18 @@ export function RevisionMenu({
       </button>
       {open && (
         <div role="menu" aria-label="Revisions" className="pop pop-in absolute top-[calc(100%+6px)] left-0 z-30 w-80 max-w-[calc(100vw-2rem)] origin-top-left overflow-hidden rounded-xl py-1">
-          <p className="px-3 py-1.5 text-[11px] text-subtle">What each push changed; shift-click for a range</p>
+          <div className="flex items-center justify-between gap-2 px-3 py-1">
+            <p className="text-[11px] text-subtle">What each push changed; shift-click for a range</p>
+            <button
+              type="button"
+              role="menuitemcheckbox"
+              aria-checked={range}
+              onClick={() => setRange((r) => !r)}
+              className={`min-h-6 shrink-0 rounded-md px-1.5 py-0.5 text-[11px] hover:bg-fg/[0.06] ${range ? "text-accent" : "text-subtle"}`}
+            >
+              Range
+            </button>
+          </div>
           <ul role="none" className="max-h-72 overflow-y-auto overscroll-contain">
             {rows.map((r) => {
               const on = !!pick && r.revision >= pick.from && r.revision <= pick.to;
@@ -64,8 +77,9 @@ export function RevisionMenu({
                     role="menuitemcheckbox"
                     aria-checked={on}
                     onClick={(e) => {
-                      onPick(pickRevision(pick, r.revision, e.shiftKey));
-                      if (e.shiftKey) return;
+                      const extend = e.shiftKey || range;
+                      onPick(pickRevision(pick, r.revision, extend));
+                      if (extend) return;
                       setOpen(false);
                       // The item goes with the menu: the keyboard goes back to the button.
                       trigger.current?.focus();
