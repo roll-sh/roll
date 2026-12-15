@@ -1128,7 +1128,7 @@ mod tests {
                 ("counted operators", format!("a{}", "{1}".repeat(n))),
                 ("mixed operators", format!("a{}", "+?*{2}".repeat(n))),
                 ("groups and operators", format!("{}a{}", "(".repeat(MAX_NESTING), ")?".repeat(MAX_NESTING))),
-                ("operators over a group one short of the limit", format!("{}a{}??", "(~".repeat(MAX_NESTING / 2), ")".repeat(MAX_NESTING / 2))),
+                ("an operator over a tree at the limit", format!("{}a{}?", "(~".repeat(MAX_NESTING - 1), ")".repeat(MAX_NESTING - 1))),
             ] {
                 let e = syntax_err(&p, ALL);
                 assert!(e.starts_with(&format!("regular expression nests more than {MAX_NESTING} levels at position ")), "{what}: {e}");
@@ -1142,7 +1142,7 @@ mod tests {
             assert_eq!(tree.clone(), tree);
             let complements = format!("{}a", "~".repeat(MAX_NESTING - 1));
             assert_eq!(re(&complements).matches(b"a"), MAX_NESTING % 2 == 1);
-            let alternating = format!("{}a{}", "(~".repeat(MAX_NESTING / 2 - 1), ")".repeat(MAX_NESTING / 2 - 1));
+            let alternating = format!("{}a{}", "(~".repeat(MAX_NESTING - 1), ")".repeat(MAX_NESTING - 1));
             assert!(parse(&alternating, ALL, false).is_ok());
         });
     }
