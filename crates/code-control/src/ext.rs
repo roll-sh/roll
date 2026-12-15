@@ -234,6 +234,20 @@ pub trait GrantReach: Send + Sync {
     fn reads(&self, ext: &axum::http::Extensions, repo: &str) -> bool;
 }
 
+/// The deployment's flow guard (docs/mcp.md, "Flow guard") as roll-access's policy and permission
+/// catalogue decide it, for roll code's own MCP server (`crate::mcp_flow`): rolld plugs it in
+/// ([`crate::Code::set_flow_policy`]), so `/v1/code/mcp` refuses what `/v1/mcp` would ask about.
+/// Without it, the policy's defaults hold (the guard on, `flow_guard_acts` `delete`) and a
+/// request's action is its method's.
+pub trait FlowPolicy: Send + Sync {
+    /// The policy's `flow_guard` isn't `off`.
+    fn on(&self) -> bool;
+    /// `action` is one of the policy's `flow_guard_acts`.
+    fn holds(&self, action: roll_auth::scope::Action) -> bool;
+    /// The action roll's permission catalogue gives a request (`None`: it has no row).
+    fn action(&self, method: &str, path: &str, body: Option<&serde_json::Value>) -> Option<roll_auth::scope::Action>;
+}
+
 /// Who asks for an environment's values, as rolld's gate put them on the request: roll secrets
 /// answers as it would a request of theirs to it.
 #[derive(Clone, Copy, Default)]

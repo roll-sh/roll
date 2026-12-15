@@ -696,8 +696,23 @@ so re-publishing an older one leaves it, and never a prerelease):
 `ghcr.io/roll-sh/roll-secrets-csi-provider`. `.github/workflows/release-images.yml` builds them once
 the release exists, from the tag's own commit (`refs/tags/<tag>`, checked against GitHub's tag) with
 its actions pinned by commit, its base images by digest and no build cache, with build provenance
-(`gh attestation verify oci://ghcr.io/roll-sh/roll:<version> --repo roll-sh/roll --signer-workflow
-roll-sh/roll/.github/workflows/release-images.yml`). The
+and an SPDX SBOM for each platform (what syft finds in it: the crates compiled into `roll`, from
+the list `cargo auditable` puts in the binary; the Go modules; the base's Debian packages), each
+signed by the workflow and pushed next to the image:
+
+```sh
+gh attestation verify oci://ghcr.io/roll-sh/roll:<version> --repo roll-sh/roll \
+  --signer-workflow roll-sh/roll/.github/workflows/release-images.yml
+# The SBOMs: one statement a platform, its SPDX document in .verificationResult.statement.predicate.
+gh attestation verify oci://ghcr.io/roll-sh/roll:<version> --repo roll-sh/roll \
+  --signer-workflow roll-sh/roll/.github/workflows/release-images.yml \
+  --predicate-type https://spdx.dev/Document --format json \
+  --jq '.[].verificationResult.statement.predicate'
+```
+
+The CLI's and rolld's tarballs and zips have theirs as release assets (`<asset>.spdx.json`, in
+`SHA256SUMS`), attested for the asset in the same way
+([getting started, step 0](secrets/getting-started.md#0-no-server-yet)). The
 charts and `deploy/` manifests name their own version's images; the `roll` image runs as non-root
 (65532) on a read-only root filesystem, as any user a pod names.
 
@@ -738,6 +753,10 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   | `path` | the folder a read that names none reads (default `/`) |
   | `prefetch` | `ENV:PATH,…` read before the app starts (default the environment's `path`) |
   | `write` | `dotenv` or `json`: the folder also as a file (below) |
+  | `template` | the file rendered from this template instead (below; 16 KiB at most) |
+  | `template-configmap` | the template from a ConfigMap in the pod's namespace, `NAME/KEY` |
+  | `template-output` | the rendered file's name in `/run/roll` (default `secrets`) |
+  | `file-group` | the group (a GID) the agent's files are shared through when its containers run as different users (else the pod's `fsGroup`, only with a `containers` list; below) |
   | `containers` | which containers get the agent (default every one, init containers too) |
   | `run-as-user` | the sidecar's user, when the pod's `securityContext` names none |
   | `port` | the agent's port on 127.0.0.1 (default 2773) |
@@ -747,8 +766,10 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   Each is checked strictly, and so is the pod: an annotation the injector doesn't know, a value
   that doesn't parse, `containers` naming a container the pod hasn't got, a container already
   mounting `/run/roll` or setting the variables below, a container or volume already named as the
-  injector's (`roll-secrets-agent`, `roll-secrets-oidc`), or containers that run as different users.
-  Each is a denied admission whose message names the annotation or field (`secrets.roll.sh/port: a
+  injector's (`roll-secrets-agent`, `roll-secrets-oidc`, `roll-secrets-template`) or a container,
+  served or not, already mounting a volume of those names, `write` with a
+  template or both kinds of template, or containers that run as different users that the pod
+  didn't ask to share the agent's files with (below). Each is a denied admission whose message names the annotation or field (`secrets.roll.sh/port: a
   port, 1–65535 (got "99999")`), never a pod half injected.
 - **A native sidecar.** The agent is the first init container, with `restartPolicy: Always`, so it
   starts before the app (and before the app's own init containers, which can read too) and runs
@@ -772,13 +793,44 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   `run-as-user` (the app's image's user), else it's denied saying so. The sidecar drops every
   capability, has a read-only root filesystem and `RuntimeDefault` seccomp, and runs as non-root
   unless the app runs as root.
+- **Containers of different users** share the agent's files through a group, as Vault Agent
+  Injector's do, only when the pod asks: the group `file-group` names, or the pod's `fsGroup` when
+  `containers` lists the containers the agent serves. A pod's `fsGroup` alone is no ask: every
+  container gets it, a sidecar someone else added (a log shipper) too, so a pod of different users
+  with an `fsGroup` and the default `containers` (all) is denied, saying to name the group or list
+  the containers. The sidecar runs as the
+  `run-as-user` annotation's user, else the pod's `runAsUser`, else the first container's, and
+  writes the token file and its file `0640`, owned by that user and the group (`roll secrets agent
+  --file-group GID --file-mode 0640`). Every container it serves (the listed ones, with a list)
+  that runs as another user must
+  have the group: the pod's `fsGroup` or one of its `supplementalGroups` (every container gets
+  those), or the container's own `runAsGroup`; one without it is denied, naming it. The sidecar
+  gets the group as its own `runAsGroup` when the pod doesn't give it to every container. A pod
+  whose containers run as different users with no group at all is denied, saying how to share one.
+  Containers of one user keep `0600` even with an `fsGroup`, unless `file-group` asks.
+  **Every container the agent serves can read the token, and so ask the agent for every value it
+  can read**, and read the file's values. A container it doesn't serve has no mount of the volume,
+  whatever its groups (one that names the injector's volumes itself is denied), so list in
+  `containers` only those you'd give the values to; `file-group` without a list serves them all.
+  The volume stays an in-memory `emptyDir` mounted by the sidecar and, read-only, the containers it
+  serves only.
 - **A file, for apps that read only one** (`write`), as Vault's templates are mostly used: the agent
   also writes its folder to `/run/roll/secrets.env` (dotenv, quoted as every `.env` roll writes) or
   `/run/roll/secrets.json`, `ROLL_SECRETS_FILE` in the app's environment, and writes it again (a new
-  file renamed over it, 0600) when the folder's digest moves (`roll secrets agent --write`, ["A
-  local agent"](#a-local-agent)). The app reads it as it is when it reads it: a process that
-  loaded it at start keeps those values until it reads it again. It's in the memory volume, so
-  nothing reaches the node's disk.
+  file renamed over it, 0600, or 0640 in the shared group) when the folder's digest moves (`roll
+  secrets agent --write`, ["A local agent"](#a-local-agent)). The app reads it as it is when it
+  reads it: a process that loaded it at start keeps those values until it reads it again. It's in
+  the memory volume, so nothing reaches the node's disk.
+- **A template** (`template`, or `template-configmap: NAME/KEY`) renders the file instead, as Vault
+  Agent's templates do: `--template` (["A local agent"](#a-local-agent): `{{ .KEY }}`, `{{ .KEY |
+  json }}`…, keys of the agent's own folder only), to `/run/roll/<template-output>` (default
+  `/run/roll/secrets`), `ROLL_SECRETS_FILE` in the app's environment. An inline template reaches
+  the sidecar as a downward API file of the pod's own annotation, a ConfigMap's as a `configMap`
+  volume of that one key (any ConfigMap in the pod's namespace, as the pod could mount itself),
+  either read-only at `/run/roll-template` in the sidecar only; the rendered file goes in the memory
+  volume. The injector doesn't parse the template: a tag that doesn't parse, or a key the folder
+  hasn't got, stops the agent at start with a message naming it (its log, `kubectl logs -c
+  roll-secrets-agent`), so the pod doesn't start.
 - **Idempotent.** The injector marks a pod it changed (`secrets.roll.sh/injected`); a pod with the
   mark and the sidecar (a reinvocation, a copy of an injected pod) is left as it is, and a pod
   re-created by its controller is a new pod from its template, injected once. A pod with the mark
@@ -805,7 +857,10 @@ manifest ([A sidecar](secrets/platforms.md#a-sidecar)):
   sees one).
 
 The webhook's tests (`injector_test.go`, AdmissionReview fixtures in `testdata/`): the exact patch
-and the pod after it, a pod that didn't opt in, a second admission, a bad annotation, and the TLS
+and the pod after it, a pod that didn't opt in, a second admission, a bad annotation, containers
+of different users sharing through the pod's `fsGroup` with a `containers` list (the exact patch,
+with a ConfigMap's template; the unlisted container untouched), denied with only the `fsGroup`,
+served through an annotation's group, and denied with no group, an inline template, and the TLS
 bootstrap against a fake API server. The steps: [The
 injector](secrets/platforms.md#the-injector).
 ## AWS Lambda
@@ -900,6 +955,31 @@ to install. An app moves between it and the Lambda extension unchanged:
   are in the file in the clear: put it in memory (a tmpfs, a Kubernetes `emptyDir` with `medium:
   Memory`, as [the injector](#a-kubernetes-injector) does). `/health` answers 503 (`writing`) until
   the file is written.
+- **A template** (`--template FILE` with `--write OUT`), as Vault Agent's and Infisical's agent's
+  templates are used: `OUT` is `FILE` rendered instead of dotenv or JSON, and rendered again each
+  time the folder changes, as above. `FILE` is read once, at start (64 KiB at most, UTF-8). Its tags
+  are `{{ .KEY }}`, the value of `KEY` in the agent's own folder as it is, and `{{ .KEY | filter
+  }}`, the value escaped for where it goes, filters applied left to right: `json` (a JSON string,
+  quoted), `yaml` (a YAML double-quoted scalar, every control character and line separator
+  escaped), `shell` (a single-quoted shell word), `dotenv` (quoted as every `.env` roll writes) and
+  `base64`. That's all of it: no conditions, loops or functions, and nothing that reads a file or
+  the environment or runs anything, so a template can only arrange the folder's values. Every `{{`
+  opens a tag, and a tag that doesn't parse stops the agent at start, naming its line. A key the
+  folder hasn't got (or that isn't given to this login) is an error at start, where the agent
+  exits naming it, and at every render after, where the file keeps what it had and the agent says
+  which key on stderr: never rendered empty. Names that steer programs aren't left out: the
+  template names its keys. (`roll secrets render` is the one-shot `${KEY}` filler for a config
+  file, with `roll://` references to other folders; the agent's template reads only its folder.)
+- **Sharing with a group** (Unix). The token file the agent makes and `--write`'s file are 0600,
+  for the agent's user. `--file-group GID` makes them the group's too, `0640` (`--file-mode`:
+  `0600`, `0640`, `0400` or `0440`; never writable by another, never readable by everyone), for
+  apps that run as other users with that group, as the containers of a Kubernetes pod with an
+  `fsGroup` ([the injector](#a-kubernetes-injector) does this for a pod whose containers run as
+  different users). The agent's user must be in the group. Whatever runs with the group can read
+  the token, and so ask the agent for every value its login can read, as with Vault Agent
+  Injector's shared files: name a group only its apps have. Group 0 is refused, and so is a group
+  mode without `--file-group`. On Windows both flags are refused: the files are that user's and the
+  Administrators' (as a service, `--token-reader` names who else may read the token).
 - **A probe.** `roll secrets agent --health` asks the agent on `--port` for its `/health` and exits 0
   on a 200 (`ok`, or `degraded`, whose reason it prints on stderr), else 1, for an `exec` probe (a
   sidecar's startup probe): it needs no token or login.
@@ -923,9 +1003,10 @@ to install. An app moves between it and the Lambda extension unchanged:
 - **Logs** go to stderr: a line per request without its query string (`GET /secrets/DATABASE_URL 200
   1ms`), folders that changed, lease ids and roll's error messages, never a value.
 
-The token file is 0600, so the agent runs as the app's own user (or both get one `ROLL_AGENT_TOKEN`).
-As a Kubernetes sidecar, the token file sits in a volume only the pod's two containers share, and
-both run as one user so the app can read it; the kubelet's `httpGet` probes come from the node and
+The token file is 0600, so the agent runs as the app's own user (or both get one `ROLL_AGENT_TOKEN`,
+or share a group with `--file-group`). As a Kubernetes sidecar, the token file sits in a volume only
+the pod's containers share, and they run as one user, or share the pod's `fsGroup`, so the app can
+read it; the kubelet's `httpGet` probes come from the node and
 can't reach the pod's 127.0.0.1, so probe with `exec` (`roll secrets agent --health`). [The
 injector](#a-kubernetes-injector) writes all of this for a pod that asks. A systemd unit, a
 sidecar's manifest and an app's read: [A VM or a server](secrets/platforms.md#a-vm-or-a-server) and
@@ -1200,9 +1281,10 @@ roll secrets is always on, like workspace projects: it is not a product in `ROLL
 ### In several regions
 
 The design is [roll secrets in several regions](secrets/multi-region.md): one home writes, and read
-regions serve from a replica of the system database. **Phase 1 is built**: a read region that
-serves metadata and forwards everything else. All of it is off unless `ROLL_REGION` is set: a
-single node and a one-region fleet get no new route, layer or background work.
+regions serve from a replica of the system database. **Phases 1 and 2 are built**: a read region
+that serves metadata, and reveals audited through its own spool, and forwards everything else. All
+of it is off unless `ROLL_REGION` is set: a single node and a one-region fleet get no new route,
+layer, table read or background work.
 
 - **Settings.** `ROLL_REGION` names the node's region, `ROLL_HOME_REGION` the home, and
   `ROLL_REGIONS` lists every region as `name=https://internal-url` (`http://` only to a loopback
@@ -1216,9 +1298,16 @@ single node and a one-region fleet get no new route, layer or background work.
   had reached), `X-Roll-Stale-Ms` (how long ago the home showed the oldest `seq` the replica still
   lacks; `0` when it has them all) and `X-Roll-Region`. A local read that would have to write (a
   project's first touch, a data key resealed during a rotation) goes to the home instead.
-- **Everything else goes to the home** as it came: values, reveals, `…/values`, resolves,
-  exports, digests (a live link's fingerprint comes from its product, which runs at the home),
-  logins, anything that issues, every write, and every route of another product. The home checks
+- **Reads of values** (phase 2; `Served::Values` in the same table): a reveal, a version's value,
+  `…/values` and its exports, `…/values/delta`, `…/resolve` and TOTP codes are answered from the
+  replica, each only once its audit row is stored in the region's spool (below). One that would
+  read a live link or issue a dynamic credential goes home as it came (the design's `LocalOrHome`:
+  whether a read issues is known only as it resolves, so the replica refuses to issue and the
+  layer forwards it); so does every read of values on a node whose region has no spool. A dynamic
+  credential is never issued in a read region: the replica refuses before any provider is called.
+- **Everything else goes to the home** as it came: digests (a live link's fingerprint comes from
+  its product, which runs at the home), logins, anything that issues by its nature, every write,
+  and every route of another product. The home checks
   the caller's credential again; a region decides nothing for it. The forward is signed (below),
   connects within 2 s and answers within 30 s or answers 503 `home_unreachable`, follows no
   redirect, holds at most 32 MiB of request and 64 MiB of answer, and logs no path, header or body.
@@ -1236,16 +1325,78 @@ single node and a one-region fleet get no new route, layer or background work.
   second. The row replicates with everything else, so a replica's copy says how far it has
   replayed, on any Postgres.
 
-**Phase 1's limits.**
+- **The spool** (`ROLL_REGION_SPOOL`, comma-separated `region=s3://bucket[/prefix][?region=…&endpoint=…]`
+  or `region=file:/absolute/path`, the same line on every node; a store in the read region's own
+  account). What a read region's reads would write goes there instead of the replica: roll
+  secrets' audit rows and keys' last reads (`secrets/spool/<region>/<node>/<batch>`), and
+  roll-access's gate rows and tokens' last uses (`access/spool/…`). A node group-commits up to 256
+  rows or 50 ms into one object, put only where nothing is, one batch at a time; a node's name is
+  its own plus when it started, so a restart begins a new run. Each object is the batch's JSON (its
+  product, region, node, number, the previous batch's SHA-256 and the rows) and an HMAC-SHA256 under
+  a key derived from the deployment key (HKDF, info `audit:spool:v1`), which rotates with it as the
+  hops' key does: a node seals with the current key, the home accepts the current, previous and
+  next. Rows hold what the audit log holds (names, never values); an object is read at most 17 MiB
+  and a row is at most 64 KiB, so nothing read back sizes an allocation.
+- **Never a reveal without its audit row.** In a read region a read of values answers only once the
+  batch holding its row is stored, whatever `ROLL_SECRETS_AUDIT_REQUIRED` says: the replica can't
+  hold the row, so one not yet stored is a read with no record anywhere. A spool that can't be
+  written (or doesn't store the batch within 10 s) refuses the read with a 503, and the client asks
+  another region. Rows of reads that already answered (audit rows of metadata reads, last uses) are
+  kept and tried again while the store refuses, up to 65,536 rows a node.
+- **One chain per project.** The home's `secrets:spool-merge:<region>` singleton (and
+  `access:spool-merge:<region>` for roll-access's log) takes each node's batches in order every
+  second, checks each one's MAC and place, and appends its rows to their projects' chains through
+  the same append the home's own rows use, moving `audit_spool_cursors` in the same transaction, so a
+  merge that runs again appends nothing twice. A merged row is numbered at the home, keeps the time
+  of the read (`at` isn't monotone along `seq`; nothing in `verify` assumes it is) and names its
+  region: the chain's v3 form hashes v1's fields, the operator flag and the region, under its own
+  label, and v1 and v2 rows hash as they always did. Only the home signs digests; `roll secrets audit
+  verify`, online and `--file` offline, checks v1, v2 and v3 rows together, and a `roll` from before
+  v3 refuses such an export ("from a newer roll") rather than calling it `edited`. Sinks get merged
+  rows from the home like any other. Merged batches are deleted after 7 days.
+- **A batch that doesn't check out is never appended.** One whose MAC fails (`edited`), that names
+  another place (`replayed`: another number, node, region or product), that's larger than any batch
+  (`too_large`) or isn't one (`malformed`), a number missing between two that are there
+  (`missing`), or one that doesn't follow the batch merged before it (`unlinked`) is kept in
+  `audit_spool_breaks`, shown in `GET /v1/secrets/health` as `region.spool.spool_broken`, and leaves
+  an `audit.spool_gap` row (the region's, v3) in the chain of each project the node's neighbouring
+  batches touched (roll-access: a `spool_gap` row in its log). The node's next good batch is
+  appended after it, so one bad object doesn't hide every later read.
+- **Health.** `GET /v1/secrets/health` gains `region.spool`: in a read region the node's writer
+  (`node`, `batches` stored, rows `pending`, rows `refused`, the last `error`); at the home each
+  region's nodes and the batch each was merged to, its `last_merge`, and `spool_broken`. Absent with
+  one region.
+- **Values and revocation (phase 2's bound, until the ledger).** The design bounds revocation with
+  phase 3's deny ledger; phase 2 has none, and decides every local read on the replica's grants,
+  sessions and memberships. So a read region serves values only while its replica is within
+  **5 s** of the home (`roll_region::VALUES_MAX_STALE`): it has every beacon `seq` the node saw more
+  than 5 s ago, and the home's `seq` moved within the last 5 s; otherwise reads of values answer 503
+  `region_behind` (metadata keeps phase 1's 60 s). A revocation commits before the next beat, and a
+  physical replica replays in commit order, so a replica holding a later `seq` holds the
+  revocation: a revoked token, ended session or removed member stops reading values in a read
+  region within about 7 s of the revocation's commit (5 s, a beat and an ask) while the home
+  answers, and within 10 s of the node's last confirmation when it stops answering. That's the
+  design's 10 s for values, as long as the home's beacon beats; the price is availability: values
+  in a region pause whenever its replica lags more than 5 s, or the beacon singleton moves.
+
+**Phases 1 and 2's limits.**
 
 - Reads stop 10 s into a home outage, or a cut link: there's no ledger yet (phase 3), so a node
-  can't tell a dead home from being cut off while it revokes.
-- A local read is decided on the replica's grants, sessions and memberships. A revocation reaches a
-  read region with the replica (under 60 s while the home is alive), not within the design's 10 s
-  bound, which needs the ledger.
-- No value is served in a read region, so nothing there is audited; reveals there are phase 2's
-  (the spool).
-- Gateways' connections, live links and every other product stay at the home.
+  can't tell a dead home from being cut off while it revokes. While the home is down nothing is
+  merged or signed; batches wait in the spool.
+- A revocation reaches a read region's metadata with the replica (under 60 s while the home is
+  alive), and its values within the 5 s above; the call that revokes answers no `everywhere` or
+  `regions_by` yet (the ledger's).
+- Read quotas (`ROLL_SECRETS_READS_PER_MINUTE`) count on each read-region node, in memory: a token
+  may read that many a minute per node there.
+- A merged roll-access row doesn't name its region (its canonical form is unchanged); its gap rows
+  do, in their arguments. A new network a token is used from in a read region isn't told (its use
+  is merged as a last use only).
+- `ROLL_SECRET_KEY_PREVIOUS` may go only once every spool has been merged past the rotation:
+  health's `resealed` doesn't wait for that yet, so check each region's `last_merge` first.
+- A batch missing from the end of a node's run (nothing after it) can't be told from one not yet
+  written.
+- Gateways' connections, live links, dynamic credentials and every other product stay at the home.
 
 ## Encryption
 
@@ -4879,8 +5030,8 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
 `{ca}` label) works where rolld serves its host's root. Where rolld's public address has a path
 (an API behind a CDN at `https://example.com/api`), use the `/v1/secrets/est/{ca}` base.
 - **Enrolment bindings, always.** An admin of the CA's project makes one (`POST
-  …/cas/{id}/est/bindings {label?, names?, days?, max_uses?}`, audited; `roll secrets cas est add
-  NAME [--name D…] [--days N] [--max-uses N] [--label L]`): an id (`est_…`, the username) and a
+  …/cas/{id}/est/bindings {label?, names?, days?, max_uses?, renew_same_key?}`, audited; `roll
+  secrets cas est add NAME [--name D…] [--days N] [--max-uses N] [--label L] [--allow-new-key]`): an id (`est_…`, the username) and a
   password, shown once and kept sealed with the project's data key. A binding is tied to its CA and
   optionally to narrower `names` (each takes itself and every name under it, within the CA's
   domains), an end, and a cap on enrolments (`max_uses`, 1–100,000). Every request looks its binding
@@ -4908,9 +5059,28 @@ a client that builds that path itself (libest's `estclient` takes only a host, a
   and renews a certificate that binding enrolled, still valid, unrevoked and not renewed before,
   with exactly the CSR's names (DNS names and IP addresses, sorted; roll writes the subject from
   them, so the subject is the same too). The names are checked against the CA's policy and the
-  binding's names again. The CSR may carry the old key or a new one. Without TLS client
-  authentication it can't prove the device holds the old certificate's key: the binding's password
-  is the proof, as for enrolling. So a renewal ends what it renews, in the write that issues the
+  binding's names again.
+- **Proof of the old key.** RFC 7030 proves it with TLS client authentication by the old
+  certificate (§3.3.2), as EJBCA and step-ca require; roll.sh's CDN ends TLS, so that never reaches
+  rolld. No standard EST client proves the old key any other way: `fullcmc` (§4.3), a CMC request
+  the old key signs, isn't in libest, step-ca's clients or most devices, and roll invents no header.
+  So a binding renews onto the **same key only** (`renew_same_key: true`, the default for a new
+  binding): the reenroll's CSR must carry the public key of the certificate it renews (roll keeps a
+  hash of each EST certificate's key), and the CSR's self-signature, checked as on enrolling,
+  proves the device holds that key. A different key is refused, 403 naming the rule ("renews onto
+  the same key only"). Any client can do it with no TLS client authentication: libest's `estclient
+  -r` keeps the key given with `-x` (without `-x` it makes a new one), `openssl req -new -key
+  <the same key>` writes such a CSR, and devices' auto-renewal keeps its key unless set to
+  regenerate one (Cisco IOS's `auto-enroll … regenerate`). A device that wants a new key enrols
+  it (`simpleenroll`, one use). A binding that allows a new key (`renew_same_key: false`: every
+  binding made before the setting existed, so devices that rekey on renewal keep working, or one
+  an admin set so) takes the old key or a new one, with the binding's password as the only proof. An admin
+  changes it on a binding at any time (`PATCH …/est/bindings/{id} {renew_same_key}`, audited as
+  `ca.est.edit`; `roll secrets cas est set NAME ID --same-key|--allow-new-key`; the switch on the
+  binding's row): its next reenroll follows it. A certificate issued before roll kept keys has none
+  to compare, so a same-key binding doesn't renew it (403: enrol it again); certificates live 30
+  days unless the CA's `max_days` says otherwise, so that passes with them.
+- **A renewal ends what it renews**, in the write that issues the
   new certificate: the old one is marked renewed (a second reenroll of it is refused, 403) and
   revoked, `superseded`, as EJBCA does (its CRL and OCSP say so at once on that node, within a
   minute on others). A device's certificates are one lineage with one live certificate: a leaked
@@ -9529,7 +9699,8 @@ rolld's gate resolves the session on every request and carries until when it's f
   databases, clouds' and vendors' registrations, ACME and EST bindings, audit sinks) isn't asked. roll-access asks roll
   secrets before a session changes a token's rules, lifetime or `ask_otherwise`, consents to a
   connection (a device's too) or approves an OAuth step-up whose rules could reveal there
-  (`Access::step_up_for`, answering 403 `reauth_required` as making a token does: making one from a
+  (`Access::step_up_for`, which asks it of any rules that reveal or administer anything too,
+  docs/permissions.md "Step-up"; answering 403 `reauth_required` as making a token does: making one from a
   session asks for a recent sign-in whatever its rules).
 - **Who it asks:** a person's session, theirs or an admin account's (which acts as the operator).
   Never anything without a session: the operator's token, a roll-access token (`rlt_…`, a project's
@@ -10278,12 +10449,13 @@ isn't in the workspace is 404.
 | `POST /v1/secrets/acme/{ca}/cert/{serial}` | JWS, empty | `application/pem-certificate-chain`: the certificate, then the CA's chain (an intermediate's up to its root) |
 | `POST /v1/secrets/acme/{ca}/revoke-cert` | JWS (`kid`, or the certificate's key as `jwk`) of `{certificate, reason?}` | 200; on the CRL at once; `alreadyRevoked` |
 | `POST /v1/secrets/acme/{ca}/key-change` | JWS wrapping the new key's JWS of `{account, oldKey}` | the account; 409 and `Location` if another account has the new key |
-| `GET /cas/{id}/est` | | `{base, well_known, bindings: EstBinding[]}` (`read`; `base` is `<ROLL_CODE_PUBLIC_URL>/v1/secrets/est/{ca}`, `well_known` is `/.well-known/est/{ca}` on that host); a binding is `{id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at}` ("EST") |
-| `POST /cas/{id}/est/bindings` | `{label?, names?, days?, max_uses?}` | 201 `EstBinding` with `username` (its id), `password` (this answer only) and `base` (`admin`, audited) |
+| `GET /cas/{id}/est` | | `{base, well_known, bindings: EstBinding[]}` (`read`; `base` is `<ROLL_CODE_PUBLIC_URL>/v1/secrets/est/{ca}`, `well_known` is `/.well-known/est/{ca}` on that host); a binding is `{id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at, renew_same_key}` ("EST") |
+| `POST /cas/{id}/est/bindings` | `{label?, names?, days?, max_uses?, renew_same_key?}` (`renew_same_key` defaults to `true`) | 201 `EstBinding` with `username` (its id), `password` (this answer only) and `base` (`admin`, audited) |
+| `PATCH /cas/{id}/est/bindings/{binding}` | `{renew_same_key}` | `EstBinding`: its next reenroll renews onto the same key only, or takes a new key too (`admin`, audited as `ca.est.edit`) |
 | `DELETE /cas/{id}/est/bindings/{binding}` | | 204: its next request is refused (`admin`, audited) |
 | `GET /v1/secrets/est/{ca}/cacerts` | | base64 certs-only CMS SignedData (`application/pkcs7-mime; smime-type=certs-only`): the CA's certificate and every one above it, and a rekeyed root's rollover set; no credential (also at `/.well-known/est/{ca}/cacerts`) |
 | `POST /v1/secrets/est/{ca}/simpleenroll` | a PKCS#10 CSR, base64 (`application/pkcs10`); HTTP Basic: a binding's id and password | the issued certificate, base64 certs-only; 401 (no or wrong credentials), 403 (outside the CA's policy or the binding's names; revoked, expired, its maker gone, its uses spent), 429 and `Retry-After` (a wrong password after 10 within 15 minutes) |
-| `POST /v1/secrets/est/{ca}/simplereenroll` | the same | the renewed certificate, the one it renews revoked (`superseded`); 403 unless a certificate this binding enrolled, still valid, unrevoked and not renewed before, has exactly the CSR's names; 429 past 100 reenrolls an hour; takes no use |
+| `POST /v1/secrets/est/{ca}/simplereenroll` | the same | the renewed certificate, the one it renews revoked (`superseded`); 403 unless a certificate this binding enrolled, still valid, unrevoked and not renewed before, has exactly the CSR's names, and (a `renew_same_key` binding) the CSR carries that certificate's key; 429 past 100 reenrolls an hour; takes no use |
 | `GET /ssh-cas` | | `SshCa[]` (`read` on the project; public keys, never private ones) |
 | `POST /ssh-cas` | `{name, principals, max_hours?, host_domains?, max_host_days?, environments?, source_address?, force_command?}` | 201 `SshCa` (`admin`); `environments`: where it links, each by that environment's writers (else anywhere, by the whole project's: what `sign-user` asks); `source_address`, `force_command`: on every user certificate it signs (a link's or `sign-user`'s may only narrow the addresses and repeat the command) |
 | `DELETE /ssh-cas/{id}` | | 204; 409 while a key links to it (`admin`) |

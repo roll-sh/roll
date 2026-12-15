@@ -21,7 +21,7 @@ import { MachineIcon, ProjectIcon } from "../identity";
 import { useStepSummary } from "./builder";
 import { SheetHeader, useSheet } from "./sheet";
 import { inTime, QuietButton, RunDot, stepIcon, Tile, triggerIcon, useAutomations, WeekStrip } from "./shared";
-import { Connecting } from "@/components/ui";
+import { Connecting } from "@/components/loading";
 import { copyPlain } from "@/lib/clipboard";
 
 const RECENT = 5;

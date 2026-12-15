@@ -38,9 +38,10 @@ export function filterQuery(f: CommitFilter): { author?: string; q?: string; sin
 }
 
 /** The commits page's address: its path, filters and page. */
-export function commitsUrl(repo: string, rev: string, o: CommitFilter & { path?: string; cursor?: string }): string {
+export function commitsUrl(repo: string, rev: string, o: CommitFilter & { path?: string; cursor?: string; at?: string }): string {
   const q = new URLSearchParams();
-  for (const k of ["path", "author", "q", "since", "until", "cursor"] as const) if (o[k]) q.set(k, o[k]!);
+  // `at`: the name a followed file had where `cursor` goes on (its history past a rename).
+  for (const k of ["path", "author", "q", "since", "until", "cursor", "at"] as const) if (o[k]) q.set(k, o[k]!);
   const s = q.toString();
   return `/${repo}/commits/${encodeURIComponent(rev)}${s ? `?${s}` : ""}`;
 }

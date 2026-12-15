@@ -62,6 +62,38 @@ boundary random per call (`roll_auth::lockdown::fence`), so a stranger's words n
 roll's. `structuredContent` is unchanged, an answer with no outside record isn't fenced, and the
 server's instructions say what the boundary is. Lockdown stays the way to withhold the text.
 
+## Flow guard
+
+roll's flow guard (docs/mcp.md, "Flow guard") holds an agent back from the lethal trifecta: text
+someone outside wrote, private data, and a call that sends data out. Owner tokens (`rlc_…`: a
+person's own, `agent:<name>`, a bot turn's) aren't roll-access grants, so this server keeps the
+guard's two marks per token itself (`mcp_flow_marks` in control.db, `code_control::mcp_flow`), by
+the same rules and for the same hour:
+
+- `untrusted`: an answer holding an `outside` record (a stranger's comment or issue, a fork's
+  change), unless lockdown kept it from the model; a bot's transcript (`bot_session`, `bot_chat`,
+  `teammate_replies`) whatever the connection.
+- `private`: a repo's content (`read_file`, `search_code`, `blame`, `compare`, `get_changeset`,
+  `log`, `search`, `fetch`, and the transcripts) that isn't public. Each request the call made
+  names its repo as cluster routing finds it; a private or internal repo's, or one that can't be
+  shown public (a search across repos, a chat's or an exchange's transcript), marks, and a public
+  repo's doesn't. A bot session's transcript is its session's repo's. So a bot that reads a
+  stranger's issue and the public repo's files still answers on it.
+
+There are no approvals to wait on here, so what `/v1/mcp` would ask a person about is refused
+(`403 flow_guard`, the same `flow` text, saying to connect through `/v1/mcp` with a scoped token,
+where a person can approve it):
+
+- while both marks are live, a request that sends data out: a tool that reaches outside roll
+  (`openWorldHint` and not read-only) and a write (`write`, `deploy`) to a public repo (its
+  comments, issues and changes);
+- while `untrusted` is live, a request whose action is one of the policy's `flow_guard_acts`
+  (`delete` when left out).
+
+Actions are roll-access's catalogue's, and the policy is the deployment's (rolld plugs both in):
+`flow_guard: off` turns the guard off here too. A call reads its token's marks once, and a mark is
+written the first time and then at most once a minute. The operator's token is never marked.
+
 ## Tools
 
 Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work items are `"wi_…"` or
@@ -77,7 +109,7 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `read_file` | a file at a revision; long files come back in line ranges (`start_line`, `end_line`) | `GET /repos/{r}/blob/{rev}/{path}` |
 | `list_tree` | a directory, with each entry's last change | `GET /repos/{r}/tree/{rev}/{path}` |
 | `list_repos` | the repositories the caller can read, optionally one owner's or one topic's | `GET /repos` |
-| `log` | first-parent history, optionally for one path, an author, words in the message or a time range | `GET /repos/{r}/log` |
+| `log` | first-parent history, optionally for one path (following its renames), an author, words in the message or a time range | `GET /repos/{r}/log` |
 | `blame` | which changeset last changed each line | `GET /repos/{r}/blame/{rev}/{path}` |
 | `get_changeset` | a changeset and its diff | `GET /repos/{r}/changesets/{id}` |
 | `compare` | what head did since it left base (`two_dot`: base's files against head's) | `GET /repos/{r}/compare/{a}...{b}` (`{a}..{b}`) |

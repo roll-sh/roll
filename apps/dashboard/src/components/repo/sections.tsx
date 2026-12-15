@@ -1,5 +1,5 @@
 import { BookOpen, GitCommitHorizontal, History } from "lucide-react";
-import { useEffect, useRef, type MouseEvent } from "react";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { Link } from "@/components/link";
 import { copyPlain } from "@/lib/copy-plain";
 import type { ChangesetSummary, Repo } from "@/lib/code-api";
@@ -123,6 +123,8 @@ export function readmeTarget(root: HTMLElement, hash: string): HTMLElement | nul
 /** A README (or any markdown file), rendered by the API and styled by `.markdown`. */
 export function Readme({ doc, name, bare = false, flat = false }: { doc: Doc; name?: string; bare?: boolean; flat?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
+  // What a screen reader hears when a code block is copied (the button's own label changes too).
+  const [said, say] = useState("");
   // Opened with `#install` in the address, or back and forward to one: its heading.
   useEffect(() => {
     const go = () => {
@@ -142,9 +144,11 @@ export function Readme({ doc, name, bare = false, flat = false }: { doc: Doc; na
       void copyPlain(text, copy.parentElement).then(() => {
         copy.dataset.copied = "";
         copy.setAttribute("aria-label", "Copied");
+        say("Copied");
         setTimeout(() => {
           delete copy.dataset.copied;
           copy.setAttribute("aria-label", "Copy the code");
+          say("");
         }, 1500);
       }, () => {});
       return;
@@ -159,7 +163,14 @@ export function Readme({ doc, name, bare = false, flat = false }: { doc: Doc; na
     el.scrollIntoView({ block: "start" });
   };
   // The API sanitizes this HTML (see docs/code/http-api.md).
-  const body = <div ref={ref} onClick={onClick} className="markdown px-6 py-6 sm:px-10 sm:py-8" dangerouslySetInnerHTML={{ __html: doc.html }} />;
+  const body = (
+    <>
+      <div ref={ref} onClick={onClick} className="markdown px-6 py-6 sm:px-10 sm:py-8" dangerouslySetInnerHTML={{ __html: doc.html }} />
+      <span className="sr-only" aria-live="polite">
+        {said}
+      </span>
+    </>
+  );
   if (bare) return body;
   const title = (
     <>

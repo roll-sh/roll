@@ -144,7 +144,11 @@ describe("launching from the surface", () => {
     const page = screen.getByRole("main");
     // The canvas stays under it.
     expect(within(page).getByLabelText("Agents canvas")).toBeInTheDocument();
-    await userEvent.type(within(page).getByRole("textbox", { name: "Message" }), "Add a --json flag{Enter}");
+    // The sheet is the window's, not the surface's: the surface is a layer of its own, under the
+    // teammate panel.
+    const sheet = screen.getByRole("dialog", { name: "New agent" });
+    expect(page).not.toContainElement(sheet);
+    await userEvent.type(within(sheet).getByRole("textbox", { name: "Message" }), "Add a --json flag{Enter}");
     await waitFor(() => expect(agentsSurface.get().view).toEqual({ kind: "thread", thread: "thr_new" }));
     expect(commands(h)).toContainEqual(expect.objectContaining({ type: "thread.create", project: "prj_1", prompt: "Add a --json flag" }));
     expect(screen.queryByRole("dialog", { name: "New agent" })).toBeNull();

@@ -1,18 +1,25 @@
 //! roll secrets in a read region (docs/secrets/multi-region.md): where each route is answered,
 //! and the home's beacon.
 //!
-//! Phase 1 serves metadata from the replica and forwards everything else to the home: every
-//! value, reveal, resolve, export, digest, login, issue and write. [`ROUTES`] names every route
-//! of [`crate::router`] once; a test fails on a route without a row, or a row without a route.
-//! A path no row matches is forwarded.
+//! Metadata is served from the replica (`Local`). Reads of values (reveals, a version's value,
+//! `…/values` and its exports, `…/values/delta`, `…/resolve`, TOTP codes) are too (`Values`, phase
+//! 2): audited through the region's spool before they answer (audit.rs), and only while the
+//! replica is within [`roll_region::VALUES_MAX_STALE`] of the home. One that would read a live
+//! link or issue a dynamic credential goes home as it came (the design's `LocalOrHome`), and so
+//! does any on a node with no spool. Everything else is forwarded: digests, logins, anything that
+//! issues by its nature, every write. [`ROUTES`] names every route of [`crate::router`] once; a
+//! test fails on a route without a row, or a row without a route. A path no row matches is
+//! forwarded.
 //!
-//! Local reads are decided on the replica: its grants, sessions and memberships as of its lag
-//! (under [`roll_region::MAX_STALE`] while the home is alive). No ledger yet (phase 3), so a
-//! revocation reaches a read region's metadata reads with the replica, not within 10 s.
+//! Local reads are decided on the replica: its grants, sessions and memberships as of its lag.
+//! No ledger yet (phase 3), so a revocation reaches a read region with the replica: metadata
+//! within [`roll_region::MAX_STALE`] while the home is alive, values within
+//! [`roll_region::VALUES_MAX_STALE`] (plus a beat and an ask), not the design's 10 s bound in
+//! every case (docs/secrets.md, "In several regions").
 
 use crate::{Result, Secrets};
 use axum::http::Method;
-use roll_region::Served::{self, Home, Local};
+use roll_region::Served::{self, Home, Local, Values};
 
 /// The beacon (4.1): one row, its `seq` bumped every second by the home's `secrets:beacon`
 /// singleton. A replica's row says how far it has replayed, read the same way on any Postgres.
@@ -43,6 +50,10 @@ impl Secrets {
 }
 
 use code_sql::OptionalExtension;
+
+/// roll secrets' product name in a read region's spool keys (`secrets/spool/<region>/<node>/<batch>`):
+/// its reads' audit rows and last reads (audit.rs), merged by the home.
+pub const SPOOL_PRODUCT: &str = "secrets";
 
 /// Where a request to roll secrets is answered in a read region: its row's, or the home's.
 pub fn served(method: &Method, path: &str) -> Served {
@@ -84,7 +95,8 @@ fn matches(pattern: &str, path: &str) -> Option<usize> {
 
 /// Every route of [`crate::router`], as (method, pattern, where a read region answers it).
 /// `Local` only for reads of names and metadata that don't reveal, resolve, issue, read a live
-/// link or write. Everything else is `Home`.
+/// link or write; `Values` for reads of values that are audited and need nothing but the replica
+/// (they go home by themselves when they'd issue or read a live link). Everything else is `Home`.
 pub const ROUTES: &[(&str, &str, Served)] = &[
     ("DELETE", "/v1/secrets/projects/{project}/atlas-projects/{id}", Home),
     ("DELETE", "/v1/secrets/projects/{project}/audit/sinks/{id}", Home),
@@ -170,11 +182,11 @@ pub const ROUTES: &[(&str, &str, Served)] = &[
     ("GET", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/values", Home),
     ("GET", "/v1/secrets/projects/{project}/environments/{env}/secrets", Local),
     ("GET", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}", Local),
-    ("GET", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/totp", Home),
-    ("GET", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/value", Home),
+    ("GET", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/totp", Values),
+    ("GET", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/value", Values),
     ("GET", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/versions", Local),
-    ("GET", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/versions/{version}/value", Home),
-    ("GET", "/v1/secrets/projects/{project}/environments/{env}/values", Home),
+    ("GET", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/versions/{version}/value", Values),
+    ("GET", "/v1/secrets/projects/{project}/environments/{env}/values", Values),
     ("GET", "/v1/secrets/projects/{project}/events", Home),
     ("GET", "/v1/secrets/projects/{project}/gateways", Home),
     ("GET", "/v1/secrets/projects/{project}/github-apps", Home),
@@ -214,6 +226,7 @@ pub const ROUTES: &[(&str, &str, Served)] = &[
     ("PATCH", "/v1/secrets/projects/{project}/aws-roles/{id}", Home),
     ("PATCH", "/v1/secrets/projects/{project}/aws-users/{id}", Home),
     ("PATCH", "/v1/secrets/projects/{project}/cas/{id}/acme", Home),
+    ("PATCH", "/v1/secrets/projects/{project}/cas/{id}/est/bindings/{binding}", Home),
     ("PATCH", "/v1/secrets/projects/{project}/directories/{id}", Home),
     ("PATCH", "/v1/secrets/projects/{project}/environments/{env}", Home),
     ("PATCH", "/v1/secrets/projects/{project}/github-apps/{id}", Home),
@@ -277,13 +290,13 @@ pub const ROUTES: &[(&str, &str, Served)] = &[
     ("POST", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/close", Home),
     ("POST", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/reopen", Home),
     ("POST", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/review", Home),
-    ("POST", "/v1/secrets/projects/{project}/environments/{env}/resolve", Home),
+    ("POST", "/v1/secrets/projects/{project}/environments/{env}/resolve", Values),
     ("POST", "/v1/secrets/projects/{project}/environments/{env}/rollback", Home),
     ("POST", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/purge", Home),
     ("POST", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/rotate", Home),
     ("POST", "/v1/secrets/projects/{project}/environments/{env}/secrets/{key}/totp/verify", Home),
     ("POST", "/v1/secrets/projects/{project}/environments/{env}/value-requests", Home),
-    ("POST", "/v1/secrets/projects/{project}/environments/{env}/values/delta", Home),
+    ("POST", "/v1/secrets/projects/{project}/environments/{env}/values/delta", Values),
     ("POST", "/v1/secrets/projects/{project}/gateways", Home),
     ("POST", "/v1/secrets/projects/{project}/github-apps", Home),
     ("POST", "/v1/secrets/projects/{project}/health/dismiss", Home),
@@ -354,8 +367,10 @@ mod tests {
         let get = Method::GET;
         assert_eq!(served(&get, "/v1/secrets/projects/p/environments/production/secrets"), Local);
         assert_eq!(served(&get, "/v1/secrets/projects/p/environments/production/secrets/DB_URL"), Local);
-        assert_eq!(served(&get, "/v1/secrets/projects/p/environments/production/secrets/DB_URL/value"), Home, "a reveal");
-        assert_eq!(served(&get, "/v1/secrets/projects/p/environments/production/values"), Home);
+        assert_eq!(served(&get, "/v1/secrets/projects/p/environments/production/secrets/DB_URL/value"), Values, "a reveal");
+        assert_eq!(served(&get, "/v1/secrets/projects/p/environments/production/values"), Values);
+        assert_eq!(served(&Method::POST, "/v1/secrets/projects/p/environments/production/values/delta"), Values);
+        assert_eq!(served(&Method::POST, "/v1/secrets/projects/p/environments/production/diff"), Home);
         assert_eq!(served(&Method::PUT, "/v1/secrets/projects/p/environments/production/secrets/DB_URL"), Home, "a write");
         assert_eq!(served(&get, "/v1/secrets/projects/p/environments/production/secrets/"), Home, "an empty key matches no route");
         assert_eq!(served(&get, "/v1/secrets/nothing/here"), Home);

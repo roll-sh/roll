@@ -614,24 +614,48 @@ async fn clone_snapshot(State(code): S, Path((owner, repo)): Path<(String, Strin
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(snapshot)).into_response())
 }
 
-async fn refs(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Vec<Value>>> {
-    let r = code.readable(&caller, &owner, &repo)?;
-    Ok(Json(code.refs_view(&r)?))
+#[derive(Deserialize)]
+struct RefsQuery {
+    /// Only the refs at these changesets (comma-separated, 200 at most): a history page's marks.
+    at: Option<String>,
 }
 
-async fn tree_root(State(code): S, caller: Caller, Path((owner, repo, rev)): Path<(String, String, String)>) -> Result<Json<Value>> {
+async fn refs(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Q(q): Q<RefsQuery>) -> Result<Json<Vec<Value>>> {
     let r = code.readable(&caller, &owner, &repo)?;
-    Ok(Json(code.tree_view(&r, &rev, "").await?))
+    let at: Option<std::collections::HashSet<&str>> = q.at.as_deref().map(|a| a.split(',').map(str::trim).filter(|s| !s.is_empty()).collect());
+    if at.as_ref().is_some_and(|a| a.len() > 200) {
+        return Err(Error::Invalid("at names 200 changesets at most".into()));
+    }
+    let mut all = code.refs_view(&r)?;
+    if let Some(at) = at {
+        all.retain(|v| v["changeset"].as_str().is_some_and(|c| at.contains(c)));
+    }
+    Ok(Json(all))
+}
+
+#[derive(Deserialize)]
+struct TreeQuery {
+    /// `1`: each folder holding only a folder says the run past it (`fold`), as the file table shows it.
+    fold: Option<String>,
+}
+
+async fn tree_root(State(code): S, caller: Caller, Path((owner, repo, rev)): Path<(String, String, String)>, Q(q): Q<TreeQuery>) -> Result<Json<Value>> {
+    tree_at(code, caller, owner, repo, rev, String::new(), q).await
 }
 
 async fn tree(
     State(code): S,
     caller: Caller,
     Path((owner, repo, rev, path)): Path<(String, String, String, String)>,
+    Q(q): Q<TreeQuery>,
 ) -> Result<Json<Value>> {
+    tree_at(code, caller, owner, repo, rev, path, q).await
+}
+
+async fn tree_at(code: Arc<Code>, caller: Caller, owner: String, repo: String, rev: String, path: String, q: TreeQuery) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
-    let mut v = code.tree_view(&r, &rev, &path).await?;
-    // A fork's tree names its own files (MCP's lockdown).
+    let mut v = code.tree_view(&r, &rev, &path, matches!(q.fold.as_deref(), Some("1" | "true"))).await?;
+    // A fork's tree names its own files (MCP's lockdown), the root's too.
     let cs = v["changeset"].as_str().map(str::to_string);
     code.mark_at(&r, cs.as_deref(), &mut v, &["entries"], None);
     Ok(Json(v))
@@ -837,12 +861,19 @@ struct LogQuery {
     /// Authored at or after / before (unix seconds).
     since: Option<i64>,
     until: Option<i64>,
+    /// `1`: a file's history goes on past its renames (exact ones).
+    follow: Option<String>,
 }
 
 async fn log(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Q(q): Q<LogQuery>) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
-    let filter = code_store::LogQuery { author: q.author.clone(), text: q.q.clone(), since: q.since, until: q.until, ..Default::default() };
-    let mut v = code.log_view(&r, q.rev.as_deref(), q.path.as_deref(), q.limit.unwrap_or(0), q.cursor.as_deref(), filter)?;
+    let follow = matches!(q.follow.as_deref(), Some("1" | "true"));
+    let filter = code_store::LogQuery { author: q.author.clone(), text: q.q.clone(), since: q.since, until: q.until, follow, ..Default::default() };
+    // A filtered page can read 20,000 changesets (the store's synchronous reads): off the async threads.
+    let (c, row, rev, path, cursor) = (code.clone(), r.clone(), q.rev.clone(), q.path.clone(), q.cursor.clone());
+    let mut v = tokio::task::spawn_blocking(move || c.log_view(&row, rev.as_deref(), path.as_deref(), q.limit.unwrap_or(0), cursor.as_deref(), filter))
+        .await
+        .map_err(|e| Error::Internal(e.into()))??;
     // A fork's own changesets' messages are its author's (MCP's lockdown); landed ones aren't.
     code.mark_at(&r, q.rev.as_deref(), &mut v, &[], Some(("items", "id")));
     Ok(Json(v))

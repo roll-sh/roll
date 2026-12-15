@@ -1121,6 +1121,14 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     if let Some(r) = regions.as_ref().filter(|r| r.is_home()) {
         router = router.merge(region::beacon_routes(secrets.clone(), r.me.clone()));
         region::beat(secrets.clone(), cluster.clone());
+        // Every read region's spool, merged into the one audit chain per project.
+        if let Some(keys) = args.deployment_key() {
+            region::merge_spools(r, keys, secrets.clone(), access.clone(), cluster.clone())?;
+        }
+    }
+    // A read region: its reads of values audited through its own spool.
+    if let (Some(r), Some(keys)) = (regions.as_ref().filter(|r| !r.is_home()), args.deployment_key()) {
+        region::start_spools(r, keys, cluster.node_id(), &secrets, &access)?;
     }
     // A node that isn't (or no longer is) sealed answers the unseal with nothing to give.
     router = router.merge(roll_secrets::unseal::unsealed_router());
@@ -1235,6 +1243,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         c.code.relay_through(gated.clone());
         // Searches across repos keep a scoped grant's repos before cutting a page.
         c.code.set_grant_reach(std::sync::Arc::new(access::CodeReach(access.clone())));
+        // Its own MCP server's flow guard decides by roll-access's policy and catalogue.
+        c.code.set_flow_policy(std::sync::Arc::new(access::CodeFlow(access.clone())));
         // Automations (bots' turns among them) start only now: a held turn read before the orgs
         // were plugged in saw its asker reach nothing and was refused.
         c.code.release_automations();

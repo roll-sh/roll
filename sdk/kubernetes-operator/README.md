@@ -142,8 +142,16 @@ spec:
 ```
 
 The app gets `ROLL_AGENT_URL` and `ROLL_AGENT_TOKEN_FILE`; with `secrets.roll.sh/write: dotenv`
-(or `json`) also `ROLL_SECRETS_FILE`, the folder as a file the agent rewrites when it changes. A
-bad annotation is a denied pod whose message names it.
+(or `json`) also `ROLL_SECRETS_FILE`, the folder as a file the agent rewrites when it changes. With
+`secrets.roll.sh/template` (inline, 16 KiB at most) or `secrets.roll.sh/template-configmap:
+NAME/KEY` that file is a template rendered (`{{ .DATABASE_URL | yaml }}`; filters `json`, `yaml`,
+`shell`, `dotenv`, `base64`), at `/run/roll/<secrets.roll.sh/template-output>`. Containers that run
+as different users share the agent's files only when the pod asks: through the group
+`secrets.roll.sh/file-group` names, or the pod's `fsGroup` when `secrets.roll.sh/containers` lists
+the containers that read. The token and the file are 0640 in that group, so anything in the group
+can ask the agent for values, as with Vault Agent Injector. A pod of different users with no group,
+or with an `fsGroup` and no list (a log shipper would get the group too), is denied, saying how to
+opt in. A bad annotation is a denied pod whose message names it.
 
 ```
 helm install roll-secrets-injector injector-chart -n roll-system --create-namespace \

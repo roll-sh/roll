@@ -409,6 +409,10 @@ pub struct Shot {
     /// A flows' run asked for its coverage ([`ShotOptions::coverage`]): what each flow ran.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub coverage: Vec<crate::coverage::Ran>,
+    /// A flows' run asked to record ([`ShotOptions::record`]): each failed flow's recording, as the
+    /// page gave it (cleaned only as it's kept: [`crate::recording::flow_run`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recordings: Vec<crate::recording::FlowTake>,
 }
 
 /// PNG bytes as base64 in JSON (a [`Shot`] from another node).
@@ -591,6 +595,10 @@ pub struct ShotOptions {
     /// scripts' source maps name ([`Shot::coverage`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub coverage: bool,
+    /// A Chromium flows' run whose failed flows' recordings roll may keep (a preview that keeps
+    /// sessions' recordings, not main's): each failed flow's recording ([`Shot::recordings`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record: bool,
     /// A roll apps service's view to run in instead of its environment's live instance (a flows
     /// run on copies of the data: roll apps' `PUT …/views/{name}`), shut in on its holder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1644,6 +1652,16 @@ pub trait Visitors: Send + Sync {
     /// reads. Called off the async workers.
     fn account(&self, _handle: &str) -> anyhow::Result<Option<String>> {
         Ok(None)
+    }
+    /// The account (`usr_…`) that linked the GitHub account with login `login` (a pull request's
+    /// `user.login`), if exactly one did: whom a failed preview's mail reaches. Called off the
+    /// async workers.
+    fn account_of_github(&self, _login: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+    /// Project `project`'s name, for a mail's words (its id when it can't be read).
+    fn project_name(&self, _project: &str) -> Option<String> {
+        None
     }
     /// Mail person `user` (`usr_…`) about `project`'s preview, to their own address, while their
     /// own role in the project opens its previews (the check [`Visitors::mentionable`] makes;

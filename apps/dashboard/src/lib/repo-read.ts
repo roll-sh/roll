@@ -5,6 +5,7 @@
  * API's host ever sees that cookie. Each returns `now` so relative times match on both sides.
  */
 
+import { newestVersionFirst } from "./versions";
 import { filterQuery, type CommitFilter } from "./commit-filter";
 import { ApiError, isNotFound, type ChangesetSummary, type CodeApi, type Owner, type OwnerProfile, type Repo, type RunFilter, type Tree } from "./code-api";
 import { topRepos } from "./owner-page";
@@ -93,14 +94,14 @@ export interface DirectoryData {
 
 /** A directory at a revision, its last change and its README; null when there's no such directory. */
 export async function readDirectory(code: CodeApi, repo: string, rev: string, path: string): Promise<DirectoryData | null> {
-  const [tree, log] = await Promise.all([orNull(code.tree(repo, rev, path)), orNull(code.log(repo, { rev, path: path || undefined, limit: 1 }))]);
+  const [tree, log] = await Promise.all([orNull(code.tree(repo, rev, path, true)), orNull(code.log(repo, { rev, path: path || undefined, limit: 1 }))]);
   if (!tree) return null;
   const entry = tree.entries.find((e) => e.kind === "file" && README.test(e.name));
-  // At the root with none of its own, the API finds one in `.github/` or `docs/` (GitHub's places).
-  const tucked = !entry && !path && tree.entries.some((e) => e.kind === "dir" && (e.name === ".github" || e.name === "docs"));
+  // At the root the API picks it, in GitHub's order: `.github/`'s, the root's, `docs/`'s.
+  const tucked = !path && tree.entries.some((e) => e.kind === "dir" && (e.name === ".github" || e.name === "docs"));
   // Its links stay on the branch you're on (`rev`), never pinned to this changeset.
-  const doc = entry ? await readDoc(code, repo, rev, entry.path) : tucked ? await readDoc(code, repo, rev) : null;
-  return { tree, last: log?.items[0] ?? null, readme: doc && { ...doc, name: entry?.name ?? doc.path }, now: nowSeconds() };
+  const doc = tucked ? await readDoc(code, repo, rev) : entry ? await readDoc(code, repo, rev, entry.path) : null;
+  return { tree, last: log?.items[0] ?? null, readme: doc && { ...doc, name: doc.path === entry?.path ? entry.name : doc.path }, now: nowSeconds() };
 }
 
 export async function readHome(code: CodeApi, rel: ReleasesApi, repo: string, rev: string) {
@@ -120,6 +121,11 @@ export async function readRelease(rel: ReleasesApi, repo: string, tag: string) {
   return { release: await orNull(rel.byTag(repo, tag)), now: nowSeconds() };
 }
 
+/** The newest published release that isn't a prerelease (GitHub's `/releases/latest`), or null. */
+export async function readLatestRelease(rel: ReleasesApi, repo: string) {
+  return orNull(rel.latest(repo));
+}
+
 /** `lang` is the highlighter's id; `label` is the language as people write it. */
 export type TextInfo = { lines: number; lang: string | null; label: string | null; highlighted: boolean };
 export type FileView =
@@ -127,6 +133,8 @@ export type FileView =
   | { kind: "binary" }
   | { kind: "large" }
   | { kind: "markdown"; info: TextInfo; doc: Doc | null }
+  /** A CSV or TSV file as rows (the first its header), bounded (`lib/csv.ts`). */
+  | { kind: "table"; info: TextInfo; table: import("./csv").Table }
   | { kind: "code"; info: TextInfo; text: string; tokens: import("./highlight").Token[][] | null; outline: import("./highlight").FileSymbol[] };
 
 export interface FileData {
@@ -144,7 +152,8 @@ export async function readBlob(code: CodeApi, repo: string, rev: string, path: s
   const [head, log] = await Promise.all([orNull(code.blobHead(repo, rev, path)), orNull(code.log(repo, { rev, path, limit: 1 }))]);
   if (!head) return null;
   const at = { changeset: head.changeset ?? log?.items[0]?.id ?? null, last: log?.items[0] ?? null, now: nowSeconds(), size: head.size };
-  if (IMAGE.test(path)) return { ...at, view: { kind: "image" } };
+  // A picture shows as one; an SVG's source is text too (Code: `?plain=1`).
+  if (IMAGE.test(path) && !(plain && /\.svg$/i.test(path))) return { ...at, view: { kind: "image" } };
   if (head.size > VIEW_MAX_BYTES) return { ...at, view: { kind: "large" } };
   const blob = await orNull(code.blob(repo, head.changeset ?? rev, path));
   if (!blob) return null;
@@ -159,12 +168,41 @@ export async function readBlob(code: CodeApi, repo: string, rev: string, path: s
   const lang = languageFor(path);
   const info = { lines: text.replace(/\n$/, "").split("\n").length, lang, label: lang && languageName(lang), highlighted: size <= HIGHLIGHT_MAX_BYTES };
   if (MARKDOWN.test(path) && !plain) return { ...base, view: { kind: "markdown", info, doc: await readDoc(code, repo, rev, path) } };
+  if (/\.(csv|tsv)$/i.test(path) && !plain) {
+    const table = (await import("./csv")).parseTable(text, path);
+    if (table) return { ...base, view: { kind: "table", info, table } };
+  }
   const lit = await highlightFile(text, lang);
   return { ...base, view: { kind: "code", info, text, tokens: lit?.tokens ?? null, outline: lit?.outline ?? [] } };
 }
 
 export async function readCommits(code: CodeApi, repo: string, rev: string, path?: string, cursor?: string, filter: CommitFilter = {}) {
-  return { page: await orNull(code.log(repo, { rev, path, limit: PAGE, cursor, ...filterQuery(filter) })), now: nowSeconds(), limit: PAGE };
+  // A path's history follows its renames (`path` is where this page starts: the cursor's name).
+  const page = await orNull(code.log(repo, { rev, path, limit: PAGE, cursor, ...filterQuery(filter), follow: path ? 1 : undefined }));
+  // Only the refs at this page's changesets (a repo can have tens of thousands of tags).
+  const refs = page?.items.length ? await code.refs(repo, page.items.map((i) => i.id)).catch(() => null) : null;
+  return { page, now: nowSeconds(), limit: PAGE, marks: page && refs ? refMarks(page.items, refs) : {} };
+}
+
+/** A ref at a changeset of a page: a branch, or a tag (its name without `refs/tags/`). */
+export interface RefMark {
+  name: string;
+  tag: boolean;
+}
+
+/** The branches and tags at each of `items` (GitHub's commit list marks), branches first. */
+export function refMarks(items: { id: string }[], refs: { name: string; changeset: string }[]): Record<string, RefMark[]> {
+  const on = new Set(items.map((i) => i.id));
+  const out: Record<string, RefMark[]> = {};
+  for (const r of refs) {
+    if (!on.has(r.changeset)) continue;
+    const tag = r.name.startsWith("refs/tags/");
+    // Anything else under `refs/` isn't a branch or a tag a person names.
+    if (!tag && r.name.startsWith("refs/")) continue;
+    (out[r.changeset] ??= []).push({ name: tag ? r.name.slice("refs/tags/".length) : r.name, tag });
+  }
+  for (const marks of Object.values(out)) marks.sort((a, b) => Number(a.tag) - Number(b.tag) || a.name.localeCompare(b.name));
+  return out;
 }
 
 /** The most refs the Branches page reads the latest changeset of (one read each, eight at a time). */
@@ -172,17 +210,23 @@ export const BRANCHES_READ = 60;
 
 /** A repo's branches and tags (GitHub's Branches and Tags), each with its latest changeset when it's among the first BRANCHES_READ. */
 export async function readBranches(code: CodeApi, rel: ReleasesApi, repo: string) {
-  // Which tags have a release (the newest 100 the caller sees): a tag's row links to its own.
-  const [refs, releases] = await Promise.all([orNull(code.refs(repo)), rel.list(repo, { limit: 100 }).catch(() => [])]);
-  if (!refs) return { refs: null, released: [], now: nowSeconds() };
+  // Which tags have a release (the newest 100 the caller sees): a tag's row links to its own; and
+  // each branch's open pull request (the newest 200 open), named on its row.
+  const [refs, releases, open] = await Promise.all([orNull(code.refs(repo)), rel.list(repo, { limit: 100 }).catch(() => []), code.changes(repo, "open").catch(() => [])]);
+  const changes: Record<string, { number: number; title: string }> = {};
+  if (!refs) return { refs: null, released: [], changes, now: nowSeconds() };
+  for (const c of open) if (c.branch && !changes[c.branch]) changes[c.branch] = { number: c.number, title: c.title };
   const latest = new Map<string, ChangesetSummary | null>();
-  const queue = refs.slice(0, BRANCHES_READ);
+  // The refs shown first: every branch, then the newest tags (Tags is newest version first).
+  const tag = (n: string) => n.startsWith("refs/tags/");
+  const order = [...refs.filter((r) => !tag(r.name)), ...refs.filter((r) => tag(r.name)).sort((a, b) => newestVersionFirst(a.name.slice(10), b.name.slice(10)))];
+  const queue = order.slice(0, BRANCHES_READ);
   await Promise.all(
     Array.from({ length: 8 }, async () => {
       for (let r = queue.shift(); r; r = queue.shift()) latest.set(r.name, (await orNull(code.log(repo, { rev: r.name, limit: 1 })))?.items[0] ?? null);
     }),
   );
-  return { refs: refs.map((r) => ({ ...r, latest: latest.get(r.name) ?? null })), released: releases.map((x) => x.tag), now: nowSeconds() };
+  return { refs: refs.map((r) => ({ ...r, latest: latest.get(r.name) ?? null })), released: releases.map((x) => x.tag), changes, now: nowSeconds() };
 }
 
 /** Two revisions compared: the changesets on head since base, and the files they change; null when
@@ -277,6 +321,8 @@ export async function runSearch(code: CodeApi, repo: string, query: Query) {
       case: query.case,
       path: query.path || undefined,
       rev: query.rev || undefined,
+      // Two lines around each match (GitHub's search shows its surroundings).
+      context: 2,
     });
     return { result };
   } catch (e) {

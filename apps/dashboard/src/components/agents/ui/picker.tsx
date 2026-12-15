@@ -22,7 +22,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type Keyboard
 import { Combobox, ComboboxItem, ComboboxList, ComboboxSearchInput } from "./combobox";
 import { cn, popupMotion } from "./cn";
 import { useLayer } from "./layer";
-import { Connecting } from "../../ui";
+import { Connecting } from "../../loading";
 
 export interface PickerOption {
   id: string;

@@ -19,7 +19,7 @@ import { SheetHeader } from "./sheet";
 import { Named } from "./named";
 import { QuietButton, RunStatus, StepGlyph, stepIcon, Tile, triggerIcon, useAutomations } from "./shared";
 import { triggerSource } from "@/lib/automations-ui";
-import { Connecting } from "@/components/ui";
+import { Connecting } from "@/components/loading";
 
 /** One automation's runs, newest first. */
 export function RunHistory({ automation, list }: { automation: string; list?: AutomationsView["list"] }) {

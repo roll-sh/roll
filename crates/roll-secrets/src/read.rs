@@ -1024,8 +1024,22 @@ impl Secrets {
         if max == 0 || caller.runtime || caller.principal == "operator" {
             return Ok(());
         }
-        // Counted in the database every node shares, so a fleet allows the limit, not N times it.
         let minute = self.db.now_ms()? / 60_000;
+        // A read region's replica takes no count: each node counts its own (per region, as the
+        // design has it, and here per node too).
+        if self.db.is_read_only() {
+            let mut counts = self.region_reads.lock().unwrap_or_else(|e| e.into_inner());
+            if counts.0 != minute {
+                *counts = (minute, Default::default());
+            }
+            let n = counts.1.entry(caller.principal.clone()).or_default();
+            *n = n.saturating_add(1);
+            if *n > max {
+                return Err(Error::TooMany(format!("more than {max} reads of values a minute: slow down, or cache them (watches follow the digest)")));
+            }
+            return Ok(());
+        }
+        // Counted in the database every node shares, so a fleet allows the limit, not N times it.
         let n: i64 = self.db.write(|c| {
             c.query_row(
                 "INSERT INTO read_counts (principal, minute, n) VALUES (?, ?, 1) ON CONFLICT (principal, minute) DO UPDATE SET n = read_counts.n + 1 RETURNING n",
@@ -1980,6 +1994,10 @@ impl Secrets {
         if rows.is_empty() {
             return;
         }
+        // A read region notes them through its spool, for the home to write.
+        if self.db.is_read_only() {
+            return self.spool_reads(project, rows, caller.did());
+        }
         if let Err(e) = self.note_read_rows(project, rows, caller) {
             tracing::warn!(project, "noting when keys were read failed: {e}");
         }
@@ -2413,6 +2431,9 @@ pub(crate) struct Resolver<'a> {
     /// Refuse dynamic links instead of issuing (syncs: a short-lived credential would expire at
     /// the target; readers that ask for `dynamic=false`).
     pub no_dynamic: bool,
+    /// A read region: the read needs something only the home does (a live link, a dynamic
+    /// credential), so it finishes with [`code_sql::Error::ReadOnly`] and goes home.
+    home: bool,
     /// The read environment's branched resources: a link to one is never followed, however it's
     /// reached (asked for, by reference, through an import or the base).
     branches: Vec<Branch>,
@@ -2458,7 +2479,7 @@ impl<'a> Resolver<'a> {
         // resolve, one key's reveal).
         let no_dynamic = caller.grants.untrusted();
         let branches = s.db.read(|c| envs::by_slug(c, project, slug))?.branches;
-        Ok(Resolver { s, project, dek, caller, resolve, consumer: consumer.into(), envs: HashMap::new(), views: HashMap::new(), done: HashMap::new(), stack: vec![], tainted: Default::default(), members: None, issued: BTreeMap::new(), capped: BTreeMap::new(), no_dynamic, deks: HashMap::new(), branches, withhold_bound: false, through_bound: HashMap::new(), by_key: false, keyed: HashMap::new(), opted_in: false, read: Vec::new(), reads: Default::default(), linkers: HashMap::new() })
+        Ok(Resolver { s, project, dek, caller, resolve, consumer: consumer.into(), envs: HashMap::new(), views: HashMap::new(), done: HashMap::new(), stack: vec![], tainted: Default::default(), members: None, issued: BTreeMap::new(), capped: BTreeMap::new(), no_dynamic, home: false, deks: HashMap::new(), branches, withhold_bound: false, through_bound: HashMap::new(), by_key: false, keyed: HashMap::new(), opted_in: false, read: Vec::new(), reads: Default::default(), linkers: HashMap::new() })
     }
 
     /// `e`'s link, when it names a resource the read environment branched.
@@ -2594,6 +2615,12 @@ impl<'a> Resolver<'a> {
             }
         }
         match &e.row.link {
+            // A read region's replica neither reads a live link (its product runs at the home) nor
+            // issues a credential (the lease record is the home's): the read goes home.
+            Some(l) if (l.mode == Mode::Live || (l.mode == Mode::Dynamic && !self.no_dynamic)) && self.s.db.is_read_only() => {
+                self.home = true;
+                Err(format!("{} {} is read at the home region", l.kind, l.r#ref))
+            }
             Some(l) if l.mode == Mode::Live => {
                 let p = self.s.provider_for(&l.kind, &l.r#ref).map_err(|e| e.to_string())?;
                 p.read_in(&l.r#ref, &l.field, l, &mut self.reads).map_err(|err| format!("{} {}: {err}", l.kind, l.r#ref))
@@ -2712,6 +2739,9 @@ impl<'a> Resolver<'a> {
 
     /// [`Resolver::finish`], with when each lease ends (ms), for an answer's `lease_ends`.
     pub fn finish_with_ends(self, _slug: &str) -> Result<BTreeMap<String, i64>> {
+        if self.home {
+            return Err(Error::Db(code_sql::Error::ReadOnly("a read of a live link or a dynamic credential goes to the home region".into())));
+        }
         self.s.note_read(self.project, &self.read, self.caller);
         let issued: Vec<_> = self.issued.into_iter().filter_map(|((env_id, _, _, _), r)| r.ok().map(|(_, handle, link, at, id)| (env_id, handle, link, at, id))).collect();
         if issued.is_empty() {

@@ -430,7 +430,8 @@ state. A pass of the reconciler:
        `sh -c <run>` in `<image>`, in the change's tree, with the preview's secrets (resolved
        as services get them) and the branches' variables on top, like a check. Use it to anonymise production rows, run migrations or load fixtures. It runs
        before services deploy; a failure fails the preview with the output's tail, and is
-       retried.
+       retried. With `seed.base` the fresh data comes from a seeded base instead, seeded once
+       ("Seeded once, branched many").
    4c. At each new head (and again on fresh data), the project's `release` runs the same way:
        migrations, like Heroku's release phase or Render's `preDeployCommand`. Services deploy
        only after it succeeds; a failure fails the preview and leaves its services on what they
@@ -649,13 +650,59 @@ Two seeds fill a preview, one job each:
   template previews (MySQL, MongoDB, RabbitMQ: an empty volume and sealed passwords of their own,
   never production's). On a fork's preview it runs against those empty template previews only.
 
-So a first run goes: previews' branches, the project's `seed`, the deploy, then
-`run.preview_seed`. A reset of the whole preview's data (asked for all of it, or the project's
+So a first run goes: previews' branches, the project's `seed` (or its seeded base, below), the
+deploy, then `run.preview_seed`. A reset of the whole preview's data (asked for all of it, or the project's
 `reset_every_hours`) goes: branched again, roll apps' own data reset (`POST …/environments/pv-…/
 data/reset`: its template previews emptied, `run.preview_seed` due again; asked again while it
 answers 409, nothing on an older roll apps), the project's `seed`, the redeploy, then
 `run.preview_seed` once that deploy is live. A reset of one resource leaves the template previews
 as they are. The activity says what was emptied, or why it wasn't.
+
+#### Seeded once, branched many
+
+A slow seed (fixtures, a generated dataset) ran again for every preview. Neon's and Supabase's
+seeded parents are paid for once; with `seed.base` (`"seed": {…, "base": true, "inputs":
+["seed/data.sql"]}`) so is roll's (`engine/seeds.rs`):
+
+- **Once, into a base.** The first preview that needs it makes a seeded base: a branch of each of
+  its data resources, made from the resource's masked base where it's masked ("Masked once,
+  branched many"; masked first, then seeded) and from the parent otherwise, and the seed runs on
+  those, once, in the default branch's tree at its head, with the preview's environment pointed
+  at the base's branches (by value, as a rehearsal's is; refused if any of the preview's own
+  branches' values is still in it). The preview's own branches, made only to read that
+  environment from, go, and its next converge branches from the base like every other.
+- **Branched many.** A preview whose data is all fresh (just made, or all of it reset: a reset
+  Postgres branch is branched again under `seed.base`, as a masked one is) branches each resource
+  copy-on-write from the base and runs no seed. Its `release` still runs on that data. A seed
+  that writes a preview's own values (its URL, `ROLL_PREVIEW`) into its rows gets the maker's:
+  keep `base` off for that.
+- **Keyed by its inputs.** The base is the one for the masked bases (or parents) it was made on,
+  the preview's trust (a fork's previews, which run with fewer secrets, have their own), and a
+  digest of the seed's inputs read at the default branch's head: its `image` and `run`, and each
+  file `inputs` names (at most 32 paths; one over 16 MiB counts as absent), or, naming none, the
+  repo's `roll.toml` `[preview]` section. A change whose head digests differently (or changes
+  one of those paths) runs its own seed on its own branches, as without `base`, and never gets
+  a base seeded from other inputs.
+- **One at a time.** Making one is a claim (`seed_bases`, held for the seed's `timeout_s` plus 15
+  minutes): previews that need it meanwhile wait (said once in their activity, looked at again
+  every 3 s) and then branch from it, never making a second. A seed that fails fails the preview
+  that ran it, its output kept as any seed's ("Kept output"), and makes nothing: its branches go
+  and the claim lets go, so the next preview tries again.
+- **Gone when replaced.** A base no preview branches from goes once it isn't the one previews
+  would use now: a newer one of the same resources, one whose inputs at the default branch's head
+  or masked base moved on, or one of a project that turned `base` off (after a preview's branch
+  is deleted, after a branch from a base, and every 10 minutes on the leader, as masked bases).
+  What it holds counts in the project's usage (`GET …/projects/{project}/usage`'s `bytes` and
+  `sleeping_usd_month`), read again by the leader.
+- **Postgres only, so far.** It needs a product whose branches can branch from a branch
+  (`Brancher::branches_from_base`). A preview with any other branched resource, a structure-only
+  or subset branch, `data_at`, or a masked resource with no masked base (`ROLL_PREVIEWS_MASK_BASE_HOURS=0`)
+  seeds its own data as without it, and its activity says why. roll apps' `run.preview_seed` runs
+  per preview as before.
+
+Tests: `engine.rs::with_seed_base_the_seed_runs_once_and_every_preview_branches_its_rows`,
+`a_change_that_edits_the_seeds_inputs_runs_its_own_seed`,
+`concurrent_first_previews_make_one_seeded_base`.
 
 ## Branches per product
 
@@ -4431,6 +4478,50 @@ service's: "Notes on every preview", below).
     until the change's next push meets main's of the same steps. A step changed after a
     checkpoint keeps that checkpoint's baseline; a flow added, edited or deleted before it (by
     name, the order they run in) doesn't.
+  - **A failed flow's run as a replay** (Playwright's trace viewer, Meticulous's replays). A
+    failed flow used to leave one picture and one sentence: its result is the step it failed at
+    and why (`last_run.failed`, `{step, why}`), and the checkpoint taken where it stopped. Now its
+    run is kept too, as a session replay, so the team watches what the page did step by step,
+    with its console and network.
+    - **Recorded.** Every Chromium flows' run puts session replay's own recorder (`recorder.js`)
+      into each of its pages, in the page's own world before its scripts, as a person's page has
+      it (its console's errors and warnings, its uncaught errors, the requests its browser timed),
+      with nowhere to send anything. Main's runs have it too, so both sides' pages run the same
+      code, but hand nothing back. A run that may keep recordings (below) takes a failed flow's
+      where it stopped, while the page is still the preview's: a step that couldn't run, an
+      assertion that didn't hold, its 20 s up, its page broken. `shot.js` hands it back with the
+      run's result, the way coverage is (`$OUT.recordings.json`): the recorder's JSON as the page
+      gave it, and when each step up to there started on the page's clock, roll's word (a step
+      before its page's document began isn't on it). At most 5 a run and 8 MiB in all
+      (`recording::FLOW_TAKES`, `FLOW_LINE_MAX`), the first that fail. A flow that passed, or that
+      roll stopped before a value to give, hands back none, and so does a checkpoint whose
+      picture differs from main's: that's a page under review, not a failed run. A flow that
+      failed on timing and was tried again keeps its second try's, where it failed again. A run
+      whose page left the preview's origin keeps none (its page is another site's). Firefox's and
+      WebKit's runs (`browsers.js`) record nothing yet.
+    - **Kept.** Only on a preview that isn't main's, where recordings can be kept sealed, and on a
+      fork's preview as its sessions are: only at a head a writer approved. The project's
+      `sessions` rule doesn't decide it: that's about its people's sessions, and this is roll's
+      own browser. Cleaned as a session's recording is, by the same Rust (`recording::clean`: no
+      script, nothing active, what was typed masked again), its lines masked with the preview's
+      values (none kept where the masks can't be read), then roll's steps placed on its clock
+      (`{k: "step", n}`, `why` on the step it failed at; one a page sends is dropped:
+      `recording::flow_run`). Its page was served inside the run's container, so it lists no
+      pictures or fonts for roll to keep: its pictures show as boxes, and its text in the
+      player's fonts. It's kept sealed and bound to the project, the flow and the run
+      (`flow_recordings`), beside the flow's last run: the next run replaces it (main's with
+      none), and it goes with its flow and its project. It counts toward the project's sessions'
+      bytes (`PROJECT_SESSION_BYTES`), and is capped the same way: past them the oldest go,
+      sampled sessions first, then sessions and flows' recordings alike by when each was kept.
+    - **Watched.** A failed flow's row in the flows list has "Watch the run" where its last run
+      kept one (`last_run.recording`): the session player, loaded on first use, opens on the step
+      it failed at, which is marked on the scrubber, with each step's start in the console tab
+      (why it failed on that step) beside the page's errors, and the Network tab's waterfall of
+      what its browser timed. Read as the flow's results are (`GET …/flows/{flow}/recording`).
+    - Tests: `shot::a_failed_flows_run_comes_back_with_its_recording_and_a_passing_ones_without`
+      (real Chromium), `store::tests::a_failed_flows_recording_is_masked_capped_and_goes_with_its_run`,
+      `engine::a_failed_flows_run_on_a_change_keeps_its_recording_and_mains_keeps_none`,
+      `preview-replay.test.tsx` ("watches a failed flow's run from the step it failed at").
   - **On a copy of its data.** A flow's steps act: a "Place order" places one. Replayed on the
     preview's own branches, every run added to what the last one left (main's preview too, at
     every flow made or changed), so the checkpoints drifted run after run, and a flow's writes
@@ -5216,6 +5307,33 @@ service's: "Notes on every preview", below).
   link to the person's settings (`/dashboard/account`, on roll's own URL). Its route is public at
   rolld's gate; `/v1/previews/mail/me` is a person's session's only (roll-access's
   `OPERATOR_ONLY`: no token sets someone's mail). `a_persons_own_mail_setting_and_one_click_unsubscribe`.
+- **Told when your push broke its preview** (Vercel mails a deployment's author when it fails).
+  When a preview's converge fails, its change's author is mailed, once a head: the preview keeps
+  the head it told of (`previews.failed_told`), moved in the same write that queues the mail (a
+  compare-and-swap), so a retry that fails again at the same head, or a second node that saw the
+  same failure, queues nothing, and the next push's failure is told again. The author is a roll
+  account: a pull request's author as its host checked it (`verified_author`, a GitHub login one
+  account linked, `Visitors::account_of_github`; a login two accounts claim names nobody), never
+  the name a change gives itself; a roll change's own author (its handle) only when the change is
+  trusted, since a fork's names whoever its pusher wrote, so a fork's preview mails only a person
+  its host vouched for; a preview of no change, the person who made it (`created_by`). These are
+  the names `GET /v1/previews?by=me` matches a person by (`Engine::authored_by`). Nobody else is told (the project's watchers have the `failed` event and the
+  "Tell me when a pull request's preview fails" automation). The mail says the preview's
+  change (`acme/web #4`) and title, its project's name, the head, the error's first 10 lines and
+  the end (20 lines) of the newest output kept for that head that didn't come up ("Kept output"),
+  each line at most 300 characters with control characters dropped, all masked as its logs are,
+  together and again (a value that became a secret since is masked too; when the masks can't be
+  read, no details at all), then a link to its sheet (`/dashboard/projects/{project}/previews?preview=`,
+  on roll's own URL). It goes through the tells' queue (`note_tells`, `why = 'failed'`, to the
+  account), claimed by `next_at` and dropped once sent, to the person's own address only while
+  their own role in the project opens its previews (`Visitors::mail`, checked when it goes), with
+  their one-click unsubscribe link: the same link and signing as the mail about notes, its token
+  signing a scope of its own (`previews-failed-mail`), which turns only `preview_mail` off (the GET
+  page says so). `preview_mail` is each person's own (`note_mail_prefs.preview_mail`, on by
+  default, `GET`/`PUT /v1/previews/mail/me`, the Account page's Failed previews switch), read
+  when the mail goes, so turning it off holds back what's queued. There's no project switch: it's
+  one mail a push, to the person who pushed. `a_failed_preview_mails_its_changes_author_once_a_head`,
+  `preview_mail_off_sends_nothing`.
 - Notes as Slack threads (Vercel's comments in Slack), both ways, through roll code's chat ops
   (docs/code/chatops.md): the "Preview notes as Slack threads" automation template (trigger
   `code` on `review` events, step `slack.note` with a channel) posts each new note as a message
@@ -5346,10 +5464,10 @@ every route rolld serves under `/v1/previews` with one.
 | `POST /v1/previews` | `{project, repo, branch? , change?}` | 201 `Preview` (or 200 with the project's existing one). 404 unless the repo is on the project's canvas and the project stands for it (`Workspace::trusts`, as for the previews it makes itself: a preview builds and runs the repo). 409 when the change's preview is another project's (a change has one; it's never handed to another project); 400 when `X-Roll-Project` (the project roll-access decided the create on) names another project than the body |
 | `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "note" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head; `note` is a note or a reply said on the preview's pages (a branch's, main's or a Git URL service's own, in the write that keeps it; a change's, as roll code takes its review, once a review), `data: {head, id, reply_to: string \| null, path: string \| null, branch: string \| null, by, outside, note, mentions: string[]}`: `id` the note's or reply's (a change's: its review's), `reply_to` the note a reply answers, `path` its page, `note` its words on one line, cut to 280 characters (`…` where cut), `mentions` the handles it mentions that name someone who can open the project's previews (at most 10; never one that names nobody, and none from outside the team); `outside` a share link's guest's, a reader's who can't push, or any on a fork's preview, which roll MCP's lockdown withholds (`note`, `path`, a guest's name). Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
 | `GET /v1/previews/health` | | `{reseal: {key, resealed: "all" \| n, unopened, finished_at} \| null}`: the reseal after a deployment-key rotation ("Credentials at rest", "Key rotation"); null with no deployment key. The operator's and an admin account's (roll-access's catalogue: a token or another person gets 403) |
-| `GET /v1/previews/mail/me` | | `{note_mail: "all" \| "threads" \| "off"}`: the signed-in person's own setting for the mail about notes, in every project ("Your own mail"); 400 for the operator (no person). Never a token's (403) |
-| `PUT /v1/previews/mail/me` | `{note_mail: "all" \| "threads" \| "off"}` | `{note_mail}`: what of the mail about notes reaches the caller from now on, queued mail too |
+| `GET /v1/previews/mail/me` | | `{note_mail: "all" \| "threads" \| "off", preview_mail: boolean}`: the signed-in person's own settings for the mail about notes ("Your own mail") and about their pushes' failed previews ("Told when your push broke its preview", `true` until they turn it off), in every project; 400 for the operator (no person). Never a token's (403) |
+| `PUT /v1/previews/mail/me` | `{note_mail?: "all" \| "threads" \| "off", preview_mail?: boolean}` (one at least; 400 with neither) | `{note_mail, preview_mail}`: what of previews' mail reaches the caller from now on, queued mail too |
 | `GET /v1/previews/unsubscribe?t=` | | An HTML page that asks (it never acts); 400 for a link roll didn't sign, that expired, or made before the person last changed their setting (while their mail is on). Public: the token is the credential |
-| `POST /v1/previews/unsubscribe?t=` | (`List-Unsubscribe=One-Click`, not read) | An HTML page: the link's person's previews mail is `off` now (RFC 8058); 400 for a bad, expired or superseded link |
+| `POST /v1/previews/unsubscribe?t=` | (`List-Unsubscribe=One-Click`, not read) | An HTML page: the mail the link is about is off now for its person (RFC 8058): `note_mail` `off` from a mail about notes, `preview_mail` `false` from a failed preview's; 400 for a bad, expired or superseded link |
 | `GET /v1/previews/{id}` | | `Preview` |
 | `DELETE /v1/previews/{id}` | | 202 `Preview` (`desired: "deleted"`) |
 | `POST /v1/previews/{id}/refresh` | | `Preview`: redeploy now |
@@ -5437,8 +5555,9 @@ every route rolld serves under `/v1/previews` with one.
 | `GET /v1/previews/projects/{project}/hooks` | | `{hooks: [{id, name, branches, created_at, fired_at, made_by}]}` (never their secrets) |
 | `POST /v1/previews/projects/{project}/hooks` | `{name, branches?}` (1–64 characters; globs, `["*"]` by default; at most 20 hooks a project) | 201 `{hook, path}`: `path` is `/v1/previews/hooks/rlb_…`, shown only here (kept as its SHA-256). It's the caller's, as the bypass secret is |
 | `DELETE /v1/previews/projects/{project}/hooks/{hook}` | | 204 |
-| `GET /v1/previews/projects/{project}/flows` | | `{flows: [{id, name, page, steps, recorded, from: {preview, repo?, service?, session?, note?, spec?}, by, at, changed_by, changed_at, version, to_give, last_run?: {preview, head, at, failed?: {step, why}, checkpoints: [{page, step?}], on_copy, own_data?, retried?: {step, why}, recent?: ("passed" | "failed" | "stopped" | "flaky")[], recent_changes?: ("passed" | "failed" | "stopped" | "flaky")[], engines?: [{engine: "firefox" | "webkit" | "webkit-phone", failed?: {step, why}, retried?: {step, why}}], engine_recent?: [{engine, recent?, recent_changes?}], version?, needs_sign_in?}}], log: [{flow, name, what, by, at, version}]}` ("Flows: recorded sessions as regression tests"): the project's flows by name, and the latest 50 makes, changes and deletes (`what`: `made`, `changed` or `deleted`). A typed step's given value is only said to be (`{"type": [selector, {"set": true}]}`). `from.spec`: made from that Playwright test, `from.preview` then one of its service's previews. `from.repo` and `from.service`: where it runs, any of the preview's services (none on a flow made before they were kept: every preview's first service). `to_give`: its typed steps still without a value. `last_run.failed`: the step it failed at (1 on, checkpoints counted) and why, none when it passed or roll stopped it before a value to give. `last_run.on_copy`: it ran on a copy of the preview's data, deleted after; `own_data`: why it ran on the preview's own data instead, where what it wrote stays (neither on a run from before flows ran on copies). `last_run.retried`: its first try failed so on timing and it was replayed once more (without `failed`, it passed then: flaky); `recent`: its last 20 runs' outcomes on main's previews since its steps last changed, oldest first, and `recent_changes` the same on the others ("A flow that fails only on timing is replayed once more", "How often"). `last_run.engines`: how it went in each other engine it replayed in (`github.flow_browsers`, "In Firefox and WebKit too"); the fields beside it are Chromium's, and `engine_recent` each other engine's history, all of the flow's `version` ("A flow that flakes on main, set aside per engine"). `last_run.needs_sign_in`: it failed at a page that asked to sign in, on a run that wasn't signed in ("Signed in on every service"). Read as the project's previews are. MCP: `previews_list_flows` |
+| `GET /v1/previews/projects/{project}/flows` | | `{flows: [{id, name, page, steps, recorded, from: {preview, repo?, service?, session?, note?, spec?}, by, at, changed_by, changed_at, version, to_give, last_run?: {preview, head, at, failed?: {step, why}, checkpoints: [{page, step?}], on_copy, own_data?, retried?: {step, why}, recent?: ("passed" | "failed" | "stopped" | "flaky")[], recent_changes?: ("passed" | "failed" | "stopped" | "flaky")[], engines?: [{engine: "firefox" | "webkit" | "webkit-phone", failed?: {step, why}, retried?: {step, why}}], engine_recent?: [{engine, recent?, recent_changes?}], version?, needs_sign_in?, recording?}}], log: [{flow, name, what, by, at, version}]}` ("Flows: recorded sessions as regression tests"): the project's flows by name, and the latest 50 makes, changes and deletes (`what`: `made`, `changed` or `deleted`). A typed step's given value is only said to be (`{"type": [selector, {"set": true}]}`). `from.spec`: made from that Playwright test, `from.preview` then one of its service's previews. `from.repo` and `from.service`: where it runs, any of the preview's services (none on a flow made before they were kept: every preview's first service). `to_give`: its typed steps still without a value. `last_run.failed`: the step it failed at (1 on, checkpoints counted) and why, none when it passed or roll stopped it before a value to give. `last_run.on_copy`: it ran on a copy of the preview's data, deleted after; `own_data`: why it ran on the preview's own data instead, where what it wrote stays (neither on a run from before flows ran on copies). `last_run.retried`: its first try failed so on timing and it was replayed once more (without `failed`, it passed then: flaky); `recent`: its last 20 runs' outcomes on main's previews since its steps last changed, oldest first, and `recent_changes` the same on the others ("A flow that fails only on timing is replayed once more", "How often"). `last_run.engines`: how it went in each other engine it replayed in (`github.flow_browsers`, "In Firefox and WebKit too"); the fields beside it are Chromium's, and `engine_recent` each other engine's history, all of the flow's `version` ("A flow that flakes on main, set aside per engine"). `last_run.needs_sign_in`: it failed at a page that asked to sign in, on a run that wasn't signed in ("Signed in on every service"). `last_run.recording`: its run's recording is kept (`GET …/flows/{flow}/recording`, "A failed flow's run as a replay"). Read as the project's previews are. MCP: `previews_list_flows` |
 | `GET /v1/previews/projects/{project}/flows/{flow}` | | `{flow}`: one flow as the list has it, with its typed steps' values, for its editor. 404 for a flow the project hasn't. The project's admins only (roll-access `admin`), as editing it is. No MCP tool: a person's, in the dashboard |
+| `GET /v1/previews/projects/{project}/flows/{flow}/recording` | | `{flow, preview, origin, outside?, recording}`: flow `flow`'s last run's recording, where it failed on a preview that keeps them ("A failed flow's run as a replay"), for the dashboard's player, in a kept session's recording's shape (`GET …/sessions/{session}`), with roll's steps in it (`{k: "step", t, n, why?}`, `why` on the step it failed at); `preview` the preview it ran on, `origin` its flow's service's origin there, `outside` a fork's preview's. 404 when its last run kept none (it passed, it was main's, the project's sessions' bytes let it go). `Cache-Control: private, no-store`. Read as the project's previews are, as the flow's results. No MCP tool: a player's data (`previews_list_flows` says where it failed and why) |
 | `POST /v1/previews/projects/{project}/flows` | `{name, preview, session}` or `{name, preview, note}` (a kept session's `pvs_…` id, or a note with a session replay, on one of the project's previews); or `{name, service, page, steps, given?, repo?, spec?}` ("Made from a Playwright test") | 201 `{flow, said}`: the flow derived from that recording on the server (`said`: what it left out, in words: clicks it couldn't name, a password field it stopped at, steps past 30), or made from `steps` (`said` empty): every typed step's value `null`, its values in `given` by the step's number (1 on; a value, sealed, or `$NAME`, the preview's variable at each run), the steps checked as an edit's are (roll's grammar, the recorder's selectors, 30 at most, 1 to 5 checkpoints, no assertion after the last), `page` a path from `/`, `service` one of the project's trusted previews' (`repo` names which repo's, where several have it; the flow runs only on that repo's previews), `spec` the test file's name. 400 for a recording of a fork's preview, a guest's, or a service the preview no longer has, a name outside `a-z 0-9 -`, steps or a page roll doesn't replay, a value in `steps` or a `given` that isn't a typed step's, and a service no preview of the project (or of `repo`) has, or several repos do; 404 for a session or note that isn't the preview's or has no replay; 409 for a name the project has, a 101st flow, or a checkpoint past the project's 200. The project's admins only (roll-access `admin`). No MCP tool: a person's step from a replay they watched or a test they read in the dashboard |
 | `PUT /v1/previews/projects/{project}/flows/{flow}` | `{name?, steps?, version?}` | `{flow}`: renamed, or its steps replaced whole, within what its recording (or its Playwright test) gave (a typed value may be `$NAME`, the preview's variable at each run; steps taken out, typed values given, waits, checkpoints and assertions (`{"text"}`, `{"present"}`, `{"absent"}`, `{"path"}`, bounded as "What a flow holds" says) added; a click, typing or key on an element the recording didn't name, or an assertion after the last checkpoint, is a 400; more than 5 checkpoints is a 400); its `version` raised. 409 when `version` isn't the flow's, or its checkpoints would take the project's past 40. The project's admins only. No MCP tool: a person's edit in the flow's editor |
 | `DELETE /v1/previews/projects/{project}/flows/{flow}` | | 204; its checkpoints leave the visual review at each preview's next screenshot run. The project's admins only. No MCP tool: a person's call |
@@ -5522,7 +5641,9 @@ type Resource = { kind: Kind; parent: string; ref: string | null; mode: "branch"
                   state: "pending" | "ready" | "resetting" | "failed" | "deleting"; error: string | null; bytes: number };
 type Kind = "postgres" | "redis" | "bucket" | "nosql" | "stream" | "queue" | "tasks" | "search";
 type Activity = { at: number; message: string };
-type Job = { image: string; run: string; timeout_s?: number /* 600 */; memory_mb?: number /* 1024 */ };
+type Job = { image: string; run: string; timeout_s?: number /* 600 */; memory_mb?: number /* 1024 */;
+  base?: boolean /* the seed's only: run once into a seeded base previews branch from ("Seeded once, branched many"); false */;
+  inputs?: string[] /* the seed's only: the files it reads, at most 32 (none: roll.toml's [preview] section) */ };
 type Settings = {
   enabled: boolean;
   branches: string[];                 // globs on the change's branch; ["*"]
@@ -6966,17 +7087,20 @@ Then several services from one repo: `[[preview.services]]`, each named and run 
 (checked against the pushed tree, no link out of it), side by side in one preview with their own
 hosts and `ROLL_PREVIEW_URL_<NAME>`, and suggested for a monorepo with an app in several folders
 ("`[preview]`").
+Then told when your push broke its preview: a failed preview mails its change's author once a
+head, under their own `preview_mail` ("Told when your push broke its preview").
+Then seeded once, branched many: `seed.base` runs a slow seed once into a seeded base each preview
+branches copy-on-write, keyed by its inputs at the default branch's head ("Seeded once, branched
+many").
+Then a failed flow's run as a replay: Chromium's flows' runs record their pages with session
+replay's recorder, a failed flow's recording kept beside its run on a change's preview, and
+"Watch the run" opens the player on the step it failed at ("A failed flow's run as a replay").
 
-1. **Told when your push broke its preview**: a per-person `preview_mail`, on by default as
-   `note_mail` is.
-2. **Seeded once, branched many**: `seed.base`.
-3. **A failed flow's run as a replay**: flows recorded with session replay's recorder, the
-   recording kept when one fails.
-4. **SQL on a preview's branch**: a query console as the branch's own role, as `reveal`, with an
+1. **SQL on a preview's branch**: a query console as the branch's own role, as `reveal`, with an
    MCP tool.
-5. **Check settings named for what they are**: `github.*`'s check rules move to `checks.*`, the
+2. **Check settings named for what they are**: `github.*`'s check rules move to `checks.*`, the
    old names kept as an alias.
-6. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
+3. **What coverage can't yet pick by** ("Flows picked by what a change's code reaches"). Each is
    left out because roll can't do it soundly today, so those pushes replay:
     - the server's code. Node's own `NODE_V8_COVERAGE` on main's flows' copies would say what the
       server ran per run, but three things are missing: the copy's process must write it at the

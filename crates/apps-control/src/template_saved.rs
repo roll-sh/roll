@@ -18,10 +18,11 @@
 //! drops them. Its query's edit, the query, the link or its environment going, or a key rotation
 //! drops it, and a run of a query edited meanwhile keeps nothing. A link runs its query at most
 //! once every [`FLOOR`] (a 429 sooner; a kept result doesn't count) and answers at most
-//! [`READS_A_MINUTE`] reads a minute of any kind, on the service's owner, where every read runs.
+//! [`READS_A_MINUTE`] reads a minute of any kind, on the service's owner, where every read runs:
+//! past it, a 429 with `Retry-After` before anything else is read (review 28, finding 2).
 //!
 //! A read that would be a 409 (the database waking, unreachable or failing, or the link's run
-//! still going) or a 429 answers the link's kept result instead, however old within [`STALE_FOR`],
+//! still going) or a [`FLOOR`] 429 answers the link's kept result instead, however old within [`STALE_FOR`],
 //! saying so ([`Stale`]): what a spreadsheet shows rather than `#N/A`. It passes every check a
 //! fresh one does (the maker, expiry, the query's version) and never refreshes what's kept.
 //!
@@ -133,8 +134,6 @@ pub enum Stale {
     Running,
     /// It ran within [`FLOOR`] (a 429).
     Floor,
-    /// It was read [`READS_A_MINUTE`] times in its minute (a 429).
-    Rate,
     /// The database didn't answer: waking, unreachable or failing (a 409).
     Unavailable,
 }
@@ -144,7 +143,6 @@ impl Stale {
         match self {
             Stale::Running => "running",
             Stale::Floor => "floor",
-            Stale::Rate => "rate",
             Stale::Unavailable => "unavailable",
         }
     }
@@ -252,6 +250,12 @@ fn start_run(link: &str) -> Result<Running> {
     r.started.insert(link.to_string(), now);
     r.running.insert(link.to_string());
     Ok(Running(link.to_string()))
+}
+
+/// As if `link`'s [`FLOOR`] had passed: the tests' way past it, never a sleep in the merge gate.
+#[doc(hidden)]
+pub fn end_floor(link: &str) {
+    RUNS.lock().started.remove(link);
 }
 
 fn name_of(o: &serde_json::Map<String, Value>) -> Result<String> {
@@ -425,11 +429,12 @@ impl Apps {
     /// [`STREAM_ROWS`] rows, streamed past its head), audited as the link: its name, the version
     /// that ran, and rows. A run holds the link's slot until it ends, whether or not its reader
     /// stays. A failed run answers [`LINK_FAILED`] with the status it had, never the server's
-    /// words; it's never kept. A 409 or a 429 answers the kept result instead when there's one
-    /// younger than [`STALE_FOR`] ([`Stale`]).
+    /// words; it's never kept. A 409 or a [`FLOOR`] 429 answers the kept result instead when
+    /// there's one younger than [`STALE_FOR`] ([`Stale`]); past [`READS_A_MINUTE`], a 429 first.
     pub async fn shared_query(self: &Arc<Self>, service: &str, token: &str, format: Option<Format>) -> Result<LinkRead> {
         let (env, link) = self.query_link_live(service, token).await?;
-        let counted = count_read(&link.id);
+        // Past the rate, nothing more is read or unsealed, kept result or not.
+        count_read(&link.id)?;
         let (sid, e, q) = (service.to_string(), env.clone(), link.saved.clone());
         let saved = self.db(move |s| s.saved_query(&sid, &e, &q)).await.map_err(|_| Error::NotFound("no such link".into()))?;
         let more = vec![("saved", json!(saved.id)), ("version", json!(saved.version)), ("link", json!(link.id))];
@@ -457,7 +462,6 @@ impl Apps {
                 let _ = match note {
                     Note::Read => this.db(move |s| s.query_link_read(&i, stale_from)).await,
                     Note::Stale => this.db(move |s| s.query_link_stale(&i, stale_from)).await,
-                    Note::Nothing => Ok(()),
                 };
                 if let Some(reads) = kept_read(&id) {
                     let mut data = json!({ "template": t.name(), "rows": k.rows.len(), "cut": k.cut, "failed": false, "kept": true, "reads": reads });
@@ -473,9 +477,6 @@ impl Apps {
                 LinkRead { name, at, rows: fit(a, format), stale }
             }
         };
-        if let Err(e) = counted {
-            return if usable(STALE_FOR) { Ok(answer(Some(Stale::Rate), Note::Nothing).await) } else { Err(e) };
-        }
         if usable(link.max_age * 1000) {
             return Ok(answer(None, Note::Read).await);
         }
@@ -557,13 +558,11 @@ fn fit(a: Answer, format: Option<Format>) -> LinkRows {
 }
 
 /// What a kept answer writes on its link's row: the read counted (and whether it was stale), only
-/// that it was stale (a failed run counted it already), or nothing (a read past its minute's
-/// [`READS_A_MINUTE`]: past the rate, a read costs no write).
+/// that it was stale (a failed run counted it already).
 #[derive(Clone, Copy)]
 enum Note {
     Read,
     Stale,
-    Nothing,
 }
 
 /// A run's failure as a link's holder reads it: its status, never its words.

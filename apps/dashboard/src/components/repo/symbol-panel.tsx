@@ -1,7 +1,7 @@
 import { X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
-import { Connecting } from "@/components/ui";
+import { Connecting } from "@/components/loading";
 import { codeApi, type SymbolLookup } from "@/lib/code-api";
 import { blobHref } from "./paths";
 

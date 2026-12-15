@@ -2075,6 +2075,34 @@ impl SourceConfig {
 }
 
 /// A complete index mapping (the `_doc` root).
+/// `(priority, leaf name, full path)` of every leaf under `o` that resolves at the root through
+/// a pass-through container: `passthrough` objects and `flattened` fields with `passthrough`.
+pub(crate) fn passthrough_leaves(o: &ObjectMapper, prefix: &str, out: &mut Vec<(i64, String, String)>) {
+    for (k, c) in &o.children {
+        let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+        match c {
+            Mapper::Object(child) => {
+                if let ObjectKind::PassThrough { priority, .. } = child.kind {
+                    for (lk, lc) in &child.children {
+                        if let Mapper::Field(_) = lc {
+                            out.push((priority, lk.clone(), format!("{path}.{lk}")));
+                        }
+                    }
+                }
+                crate::stack::maybe_grow(|| passthrough_leaves(child, &path, out));
+            }
+            Mapper::Field(f) if f.ty == "flattened" => {
+                if let Some(priority) = f.raw("passthrough").and_then(|p| p.get("priority")).and_then(Value::as_i64) {
+                    for pk in f.props.keys() {
+                        out.push((priority, pk.clone(), format!("{path}.{pk}")));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mapping {
     pub root: ObjectMapper,
@@ -2959,6 +2987,62 @@ impl Mapping {
     /// Finds a mapper by full dotted path (objects and fields; multi-fields as `field.sub`).
     pub fn lookup(&self, path: &str) -> Option<MapperRef<'_>> {
         lookup_in(&self.root, path)
+    }
+
+    /// Whether `name` is a name a runtime field of this mapping answers to: its own, or a
+    /// composite's sub-field (`comp.flag`).
+    pub fn runtime_answers(&self, name: &str) -> bool {
+        self.runtime.contains_key(name)
+            || name.rsplit_once('.').is_some_and(|(parent, sub)| {
+                self.runtime.get(parent).is_some_and(|rf| rf.ty == "composite" && rf.params.get("fields").and_then(Value::as_object).is_some_and(|f| f.contains_key(sub)))
+            })
+    }
+
+    /// `(priority, bare name, full path)` of every leaf that is also reached by its name
+    /// without the prefix, through a pass-through container (a `passthrough` object, a
+    /// `flattened` field with `passthrough`, a strict columnar mapping's pass-through prefix),
+    /// in no order. Which leaf a bare name reads is the field table's to say
+    /// ([`crate::engine::fields::FieldTable::build`]).
+    /// `(priority, path)` of every pass-through container: a `passthrough` object, a
+    /// `flattened` field with `passthrough`, a strict columnar mapping's pass-through prefix.
+    pub fn passthrough_containers(&self) -> Vec<(i64, String)> {
+        let mut out: Vec<(i64, String)> = Vec::new();
+        for (path, m) in self.field_paths() {
+            let priority = match m {
+                MapperRef::Object(o) => match o.kind {
+                    ObjectKind::PassThrough { priority, .. } => Some(priority),
+                    _ => None,
+                },
+                MapperRef::Field(f) if f.ty == "flattened" => f.raw("passthrough").and_then(|p| p.get("priority")).and_then(Value::as_i64),
+                _ => None,
+            };
+            out.extend(priority.map(|p| (p, path)));
+        }
+        out.extend(self.prefix_properties.iter().filter_map(|(prefix, pp)| pp.passthrough.map(|p| (p, prefix.clone()))));
+        out
+    }
+
+    pub fn passthrough_leaves(&self) -> Vec<(i64, String, String)> {
+        let mut out = Vec::new();
+        passthrough_leaves(&self.root, "", &mut out);
+        // Strict columnar mappings keep a flattened pass-through object's priority in
+        // `prefix_properties`: every field under the prefix passes through (a field's
+        // multi-fields aren't fields of the prefix).
+        if self.prefix_properties.values().any(|pp| pp.passthrough.is_some()) {
+            let fields = self.field_paths();
+            let sub_field = |path: &str| path.rsplit_once('.').is_some_and(|(parent, _)| matches!(self.lookup(parent), Some(MapperRef::Field(_))));
+            for (prefix, pp) in &self.prefix_properties {
+                let Some(priority) = pp.passthrough else { continue };
+                for (path, m) in &fields {
+                    if let (MapperRef::Field(_), Some(rest)) = (m, path.strip_prefix(prefix.as_str()).and_then(|r| r.strip_prefix('.')))
+                        && !sub_field(path)
+                    {
+                        out.push((priority, rest.to_string(), path.clone()));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Every concrete field path with its mapper, in path order (multi-fields included).

@@ -2,7 +2,7 @@ import { GitMerge, GitPullRequest, Sparkles, Star, UserPlus, X, type LucideIcon 
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { Portrait } from "@/components/repo/avatar";
-import { Connecting } from "@/components/ui";
+import { Connecting } from "@/components/loading";
 import type { Owner, Repo } from "@/lib/code-api";
 import { happened, names, personReason, reasonText, viewerFeed, type Feed, type FeedItem, type FeedKind, type Suggestions } from "@/lib/feed-api";
 import { ago } from "@/lib/time";

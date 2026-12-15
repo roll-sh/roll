@@ -571,6 +571,12 @@ impl Code {
         }
     }
 
+    /// The repo a request's path names (its id), found as routing finds it: roll code's own MCP
+    /// server's flow guard asks whether it's public (`crate::mcp_flow`).
+    pub(crate) fn repo_named_by(&self, path: &str) -> Option<String> {
+        classify(path).and_then(|t| self.route_key(&t)).filter(|k| !k.starts_with(AGENTS_KEY))
+    }
+
     /// A daemon's link (`GET /v1/code/agents/connect`) runs where its owner's agents are: the
     /// machine token says whose it is (looked up, like every connect).
     fn agent_link_key(&self, req: &Request) -> Option<String> {
