@@ -437,6 +437,9 @@ impl Brancher for FakeData {
 /// A deploy's variables.
 pub type Vars = Vec<(String, String)>;
 
+/// What a seed or release job writes, given its DATABASE_URL ([`FakeApps::on_seed`]).
+pub type OnSeed = Box<dyn Fn(&str) + Send + Sync>;
+
 /// What a test's page does as a screenshot run takes it: (preview, service, the run's variables).
 pub type OnShot = Box<dyn Fn(&str, &str, &Vars) + Send + Sync>;
 
@@ -558,7 +561,7 @@ pub struct FakeApps {
     /// Runs inside a deploy (an API call landing while the reconciler works).
     pub on_deploy: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// Runs inside each seed or release job, with its DATABASE_URL (what it writes there).
-    pub on_seed: Mutex<Option<Box<dyn Fn(&str) + Send + Sync>>>,
+    pub on_seed: Mutex<Option<OnSeed>>,
     /// How long each seed or release job takes (ms).
     pub seed_ms: std::sync::atomic::AtomicU64,
     /// Which service each screenshot run was of.
