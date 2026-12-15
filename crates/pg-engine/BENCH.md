@@ -2062,6 +2062,29 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## An update's page from its line pointers as left, past the model (2026-12-15, agent 351)
+
+HANDOFF "Tables past the model: an update's page enters the pages record as the fill left it" has the
+change. Plain dist builds, same day, B/N/N/B: **b48** = origin `db918d17c7`, **n97** = `b9fc4c5397`
+(this candidate's code before its replay onto `537f17257a`: clean, origin's commits since touch other
+lines of sizing.rs and big_tables.rs; re-gated there).
+
+| cell | b48 | n97 | |
+|---|---|---|---|
+| TPC-B-like, 32 clients, 480,000 seeded: whole run, instructions a transaction | 385,940 / 381,316 | 386,090 / 376,976 | level |
+| the same: connection threads (exact) | 269,962 / 208,312 | 252,664 / 253,535 | (the window's thread split) |
+| bytes written a transaction | 6,835 / 6,299 | 7,044 / 5,823 | level |
+| peak anon + shmem, MB | 771.1 / 802.2 | 696.4 / 720.1 | level (no growth from `left`) |
+| the bulk script (G) | | | level: update_half +0.41%, delete_quarter +0.44%, create_index +0.66%, the rest within 0.15% |
+| the 22 (tpch01, G) | 11.1387 / 11.1378 | 11.1476 / 11.1398 | level, hashes equal |
+| point select, instructions an op | 44,203 / 44,128 | 44,797 / 44,558 | +1.2% (below) |
+
+**Point selects** (`bench/psprof.sh`, instructions:upp, 20 s each): no sizing or estpages symbol in
+either profile; the shares that move are the connection's idle read poll (`IdleRead::read` -0.57 pp,
+`clock_gettime` -0.63 pp, `sub_timespec` -0.46 pp), `Block::seek` +0.58 pp, `catalog_version` +0.34 pp:
+the poll's instructions follow free CPU (foreign load 3.07 / 3.31 cores, a batch train running), and
+the table (100,000 rows) is modelled, which this change doesn't reach.
+
 ## bpchar without its trailing spaces in sorts (2026-12-14, agent 351)
 
 HANDOFF "An unbounded bpchar sorts, partitions and dedups without its trailing spaces" has the change.
@@ -5679,6 +5702,28 @@ recorded one above does.
 
 TPC-H SF1's 22 (lane C, hashes equal): 65.103 / 65.089 G against 65.131 / 65.107 G, level; peak anon+shmem
 1,620-1,623 MB against 1,608-1,615 MB.
+
+## bpchar index keys compare as bpcharcmp does: the plain dist pair (2026-12-15, agent 352)
+
+HANDOFF "bpchar index keys compare as bpcharcmp does: index key format 4" has what changed. Plain dist builds
+(`tools/dist.sh`): **b130** = origin `a129241897`, **n130** = cand/a352-34's code on it (`c2b25eca5d`). A correctness
+change: the cells show nothing moved. Lane A, `l2prof.sh` with counts only (user instructions of the server's cgroup),
+B N N B:
+
+| cell | b130 | n130 |
+|---|---|---|
+| point selects (`pgbench -S`, scale 8, 8 clients, 200,000) | 6.493 / 6.515 G | 6.491 / 6.513 G |
+| char(12) primary key, 200,000 point selects (`cpsel`) | 37.113 / 37.066 G | 37.082 / 37.119 G |
+| the bulk DELETE (1M rows, two indexes, after an UPDATE of half) | 3.8209 / 3.8215 G | 3.8205 / 3.8205 G |
+
+TPC-B (`split2cg.sh`, scale 32, 32 clients, 480,000 counted, lane A, B N N B): user instructions a transaction 311,711 /
+309,989 → 312,446 / 311,066, roll-conn's 267,968 / 267,137 → 268,104 / 269,184 (inside TPC-B's spread). TPC-H SF1's 22
+(lane C, hashes equal): 65.121 / 65.112 G → 65.100 / 65.090 G; peak anon+shmem 1,613-1,620 MB both.
+
+- The char(12) cells first compared the key with a text expression (`k = 'c' || lpad(…)`), which casts the column
+  (18.6 plans that as a Seq Scan too); they cast to `char(12)` now (`l2prof.sh cpsel|crng`).
+- The 10-row range-sum cell (`crng`, `k BETWEEN …::char(12) AND …::char(12)`) didn't finish in 2,400 s on either arm.
+  It isn't timed here; why a char(12) range by key is that slow is to look at (both arms alike).
 
 ## A window's Sort holds PostgreSQL's tuple, stacked casts dropped: the plain dist pair (2026-12-06, agent 361)
 

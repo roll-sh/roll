@@ -1,0 +1,74 @@
+> CREATE TABLE a351v_y (k text PRIMARY KEY, id int NOT NULL, c float8) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a351v_y SELECT repeat('k', i % 11) || i, i, i / 7.0 FROM generate_series(1, 420000) i
+-- INSERT 0 420000
+
+> SELECT id, ctid FROM a351v_y WHERE id IN (1000, 1007, 1063, 1064) ORDER BY id
+id:int4 | ctid:27
+1000 | (6,73)
+1007 | (6,80)
+1063 | (6,136)
+1064 | (6,137)
+-- SELECT 4
+
+> UPDATE a351v_y SET c = c + 0.1 WHERE id % 500 = 0
+-- UPDATE 840
+
+> UPDATE a351v_y SET c = c + 0.2 WHERE id % 500 = 7
+-- UPDATE 840
+
+> SELECT count(*), count(DISTINCT ctid) FROM a351v_y
+count:int8 | count:int8
+420000 | 420000
+-- SELECT 1
+
+> SELECT id, ctid FROM a351v_y WHERE id IN (1000, 1007, 1064, 2007, 2116, 17506, 17507) ORDER BY id
+id:int4 | ctid:27
+1000 | (2859,107)
+1007 | (6,153)
+1064 | (6,137)
+2007 | (13,152)
+2116 | (13,137)
+17506 | (116,137)
+17507 | (116,150)
+-- SELECT 7
+
+> SELECT md5(string_agg(id || ':' || ctid::text, ',' ORDER BY id)) FROM a351v_y
+md5:text
+cde31a1dfe3ae53a6406e8e9a6044795
+-- SELECT 1
+
+> UPDATE a351v_y SET c = c + 0.3 WHERE id % 500 IN (0, 7, 64)
+-- UPDATE 2520
+
+> SELECT count(*), count(DISTINCT ctid) FROM a351v_y
+count:int8 | count:int8
+420000 | 420000
+-- SELECT 1
+
+> SELECT md5(string_agg(id || ':' || ctid::text, ',' ORDER BY id)) FROM a351v_y
+md5:text
+9a7a452c916d068d2af777f36614318d
+-- SELECT 1
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT n_tup_upd, n_tup_hot_upd, n_tup_newpage_upd FROM pg_stat_user_tables WHERE relname = 'a351v_y'
+n_tup_upd:int8 | n_tup_hot_upd:int8 | n_tup_newpage_upd:int8
+4200 | 1429 | 2771
+-- SELECT 1
+
+> DELETE FROM a351v_y WHERE ctid = '(13,137)' RETURNING id
+id:int4
+2116
+-- DELETE 1
+
+> SELECT count(*), count(DISTINCT ctid) FROM a351v_y
+count:int8 | count:int8
+419999 | 419999
+-- SELECT 1
+

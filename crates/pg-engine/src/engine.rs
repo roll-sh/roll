@@ -1444,8 +1444,11 @@ impl Engine {
     /// default; format 2, those keyed under a collation that doesn't sort by bytes (an
     /// expression key's collation may be one when the database's or a column's is); format
     /// 3, those with composite keys whose fields are under such collations (an expression
-    /// key may be one when the database's default is or a composite type has a COLLATE).
-    fn reencoded_indexes(cat: &Catalog, from: u32) -> Vec<String> {
+    /// key may be one when the database's default is or a composite type has a COLLATE);
+    /// format 4, those with a bpchar key under a collation that sorts by bytes (its trailing
+    /// spaces dropped from the key, `KeyColl::trims_only`). Each with its oid and whether
+    /// format 4 is a reason.
+    fn reencoded_indexes(cat: &Catalog, from: u32) -> Vec<(String, u32, bool)> {
         let mut out = Vec::new();
         let icu_default = !crate::types::collation::default_for(cat).bytewise();
         let collated_composites = cat.composites.values().any(|c| !c.collations.is_empty());
@@ -1464,17 +1467,18 @@ impl Engine {
             let composite = from < 3
                 && (colls.iter().flatten().any(|k| k.coll.fields.is_some())
                     || (btree_expr && (icu_default || collated_composites)));
-            if ix.id == 0 || !(nulls || collated || composite) {
+            let bpchar = from < 4 && colls.iter().flatten().any(crate::storage::keys::KeyColl::trims_only);
+            if ix.id == 0 || !(nulls || collated || composite || bpchar) {
                 continue;
             }
             let schema = cat.schema_name(t.schema);
             if t.partkey.is_some() || schema.starts_with("pg_temp") || schema.starts_with("pg_toast_temp") {
                 continue;
             }
-            out.push(format!(
-                "{}.{}",
-                crate::catalog::quote_ident(schema),
-                crate::catalog::quote_ident(&ix.name)
+            out.push((
+                format!("{}.{}", crate::catalog::quote_ident(schema), crate::catalog::quote_ident(&ix.name)),
+                ix.oid,
+                bpchar,
             ));
         }
         out
@@ -1518,13 +1522,57 @@ impl Engine {
         let names = Self::reencoded_indexes(&cat, cat.index_key_format);
         drop(cat);
         if !names.is_empty() {
+            // (A REINDEX of a valid index leaves its entries as they are: an INVALID one is built
+            // again, `clear_index_entries` and `build_index`, and made valid. Marked before the
+            // session starts: it reads the catalog it began with.)
+            for (_, oid, _) in &names {
+                Self::mark_index(db, *oid, false)?;
+            }
             let mut s = self.internal_session(db);
-            for n in &names {
-                s.query(&format!("REINDEX INDEX {n}"))?;
+            for (n, oid, bpchar) in &names {
+                match s.query(&format!("REINDEX INDEX {n}")) {
+                    Ok(_) => {}
+                    // A unique index holding rows its new keys find equal (bpchar values equal
+                    // without their trailing spaces, strings equal under a nondeterministic
+                    // collation, written before the format) can't be rebuilt on them: it is left
+                    // INVALID, as PostgreSQL leaves an index a build failed for, and a REINDEX of
+                    // it fails naming the duplicate key until the rows are fixed. The database
+                    // opens. A bpchar one is kept up on the keys before meanwhile
+                    // (`Catalog::bpchar_legacy_keys`); any other INVALID index isn't kept up,
+                    // as one a failed concurrent build left.
+                    Err(e) if e.code == code::UNIQUE_VIOLATION => {
+                        warn!(database = %db.name, index = %n, error = %e.message, detail = ?e.detail, "index left INVALID: it holds rows its rebuilt keys find equal; remove the duplicates and REINDEX it");
+                        if *bpchar {
+                            Self::mark_index(db, *oid, true)?;
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             info!(database = %db.name, indexes = names.len(), "rebuilt indexes for the current key format");
         }
         Self::set_index_key_format(db, crate::storage::keys::INDEX_KEY_FORMAT)
+    }
+
+    /// Index `oid` made INVALID (a REINDEX of it builds it again); `legacy`: left so on the
+    /// bpchar keys before index key format 4 (`Catalog::bpchar_legacy_keys`).
+    fn mark_index(db: &Arc<Database>, oid: u32, legacy: bool) -> Result<()> {
+        for _ in 0..20 {
+            let mut c: Catalog = (*db.catalog()).clone();
+            let Some(ix) = c.index(oid).map(|ix| (**ix).clone()) else { return Ok(()) };
+            if legacy {
+                c.bpchar_legacy_keys.insert(oid);
+            }
+            c.put_index(crate::catalog::Index { valid: false, ..ix });
+            let mut txn = db.begin(Isolation::ReadCommitted, false, Arc::new(AtomicBool::new(false)));
+            txn.set_catalog(c)?;
+            match txn.commit() {
+                Ok(_) => return Ok(()),
+                Err(e) if e.code == code::SERIALIZATION_FAILURE => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(internal(format!("could not record index {oid} of database \"{}\" as invalid", db.name)))
     }
 
     /// Testing the upgrade: rebuild `dbname`'s affected indexes in the legacy key format and
@@ -1536,9 +1584,12 @@ impl Engine {
             .ok_or_else(|| internal(format!("no database {dbname}")))?;
         let db = self.open_db(&entry)?;
         let names = Self::reencoded_indexes(&db.catalog(), 0);
+        for (_, oid, _) in &names {
+            Self::mark_index(&db, *oid, false)?;
+        }
         let mut s = self.internal_session(&db);
         crate::storage::keys::with_legacy_index_keys(|| -> Result<()> {
-            for n in &names {
+            for (n, _, _) in &names {
                 s.query(&format!("REINDEX INDEX {n}"))?;
             }
             Ok(())
