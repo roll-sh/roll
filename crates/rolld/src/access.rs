@@ -690,7 +690,9 @@ impl code_control::FlowPolicy for CodeFlow {
     }
 }
 
-pub struct CodeTools;
+/// roll code's tools, fronted on `/v1/mcp`: `code` decides whether what a call read was public
+/// (`code_control::mcp::call`).
+pub struct CodeTools(pub std::sync::Arc<code_control::Code>);
 
 /// roll code's tool name → the roll-wide one.
 fn rename(name: &str) -> String {
@@ -741,33 +743,39 @@ fn code_tool_actions(name: &str) -> Vec<roll_auth::scope::Action> {
     all
 }
 
+/// roll code's tools as `/v1/mcp` lists them ([`CodeTools`]).
+fn code_tools() -> Vec<Value> {
+    code_control::mcp::tools()
+        .into_iter()
+        .map(|mut t| {
+            use roll_auth::scope::Action;
+            let name = t["name"].as_str().unwrap_or_default().to_string();
+            let new = rename(&name);
+            let product = if new.starts_with("agents_") { "agents" } else { "code" };
+            t["name"] = Value::String(new);
+            let actions = code_tool_actions(&name);
+            let names: Vec<&str> = actions.iter().map(|a| a.as_str()).collect();
+            t["_meta"] = serde_json::json!({ "roll/product": product, "roll/fronts": format!("roll code's {name}"), "roll/actions": names });
+            // As roll's own tools: a delete or a deploy (landing ships to the default branch) is
+            // destructive for clients that read hints.
+            if actions.iter().any(|a| matches!(a, Action::Delete | Action::Deploy)) {
+                t["annotations"]["destructiveHint"] = Value::Bool(true);
+            }
+            if let Some(props) = t["inputSchema"]["properties"].as_object_mut() {
+                props.insert("approval".into(), serde_json::json!({ "type": "string", "description": "apr_… from an approval_pending answer: waits, then runs" }));
+            }
+            t
+        })
+        .collect()
+}
+
 impl roll_mcp::ToolSet for CodeTools {
     fn tools(&self) -> Vec<Value> {
-        code_control::mcp::tools()
-            .into_iter()
-            .map(|mut t| {
-                use roll_auth::scope::Action;
-                let name = t["name"].as_str().unwrap_or_default().to_string();
-                let new = rename(&name);
-                let product = if new.starts_with("agents_") { "agents" } else { "code" };
-                t["name"] = Value::String(new);
-                let actions = code_tool_actions(&name);
-                let names: Vec<&str> = actions.iter().map(|a| a.as_str()).collect();
-                t["_meta"] = serde_json::json!({ "roll/product": product, "roll/fronts": format!("roll code's {name}"), "roll/actions": names });
-                // As roll's own tools: a delete or a deploy (landing ships to the default branch) is
-                // destructive for clients that read hints.
-                if actions.iter().any(|a| matches!(a, Action::Delete | Action::Deploy)) {
-                    t["annotations"]["destructiveHint"] = Value::Bool(true);
-                }
-                if let Some(props) = t["inputSchema"]["properties"].as_object_mut() {
-                    props.insert("approval".into(), serde_json::json!({ "type": "string", "description": "apr_… from an approval_pending answer: waits, then runs" }));
-                }
-                t
-            })
-            .collect()
+        code_tools()
     }
 
     fn call(&self, api: axum::Router, headers: axum::http::HeaderMap, extensions: axum::http::Extensions, name: String, mut args: Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>> {
+        let code = self.0.clone();
         Box::pin(async move {
             let Some(original) = code_control::mcp::tools().into_iter().map(|t| t["name"].as_str().unwrap_or_default().to_string()).find(|n| rename(n) == name) else {
                 return serde_json::json!({ "content": [{ "type": "text", "text": format!("unknown tool {name}") }], "isError": true });
@@ -775,7 +783,7 @@ impl roll_mcp::ToolSet for CodeTools {
             if let Some(o) = args.as_object_mut() {
                 o.remove("approval");
             }
-            code_control::mcp::call(&api, &headers, Some(&extensions), &original, &args).await
+            code_control::mcp::call(&code, &api, &headers, Some(&extensions), &original, &args).await
         })
     }
 }
@@ -797,8 +805,8 @@ mod tests {
     #[test]
     fn fronted_code_tools_carry_their_routes_actions() {
         use roll_access::catalog;
-        use roll_mcp::{ToolSet, search::Risk};
-        let tools = super::CodeTools.tools();
+        use roll_mcp::search::Risk;
+        let tools = super::code_tools();
         assert_eq!(tools.len(), code_control::mcp::tools().len());
         for t in &tools {
             let name = t["_meta"]["roll/fronts"].as_str().unwrap().trim_start_matches("roll code's ");
