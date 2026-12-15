@@ -177,6 +177,52 @@ fn encode(s: &str) -> String {
     out
 }
 
+/// `.gitmodules`' submodules: each one's path and the address it's fetched from.
+pub fn gitmodules(text: &str) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let (mut path, mut url): (Option<String>, Option<String>) = (None, None);
+    let mut flush = |path: &mut Option<String>, url: &mut Option<String>| {
+        if let (Some(p), Some(u)) = (path.take(), url.take()) {
+            out.insert(p.trim_matches('/').to_string(), u);
+        }
+    };
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            flush(&mut path, &mut url);
+        } else if let Some((k, v)) = line.split_once('=') {
+            let v = v.trim().trim_matches('"').to_string();
+            match k.trim() {
+                "path" => path = Some(v),
+                "url" => url = Some(v),
+                _ => {}
+            }
+        }
+    }
+    flush(&mut path, &mut url);
+    out
+}
+
+/// A submodule's address as a page a person opens: `https://host/org/repo` (from an `https://`,
+/// `ssh://git@host/…` or `git@host:org/repo` address, without `.git`); nothing else (a relative
+/// path, a local file, another scheme) is a link.
+pub fn web_url(url: &str) -> Option<String> {
+    let u = url.trim();
+    let (host, path) = if let Some(rest) = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://")) {
+        rest.split_once('/')?
+    } else if let Some(rest) = u.strip_prefix("ssh://") {
+        let rest = rest.split_once('@').map_or(rest, |(_, r)| r);
+        rest.split_once('/')?
+    } else if let Some((user_host, path)) = u.split_once(':').filter(|(h, _)| h.contains('@') && !h.contains('/')) {
+        (user_host.split_once('@')?.1, path)
+    } else {
+        return None;
+    };
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h).split(':').next()?;
+    let path = path.trim_matches('/').trim_end_matches(".git");
+    let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-._/~".contains(c));
+    (ok(host) && ok(path) && !path.split('/').any(|p| p == "..")).then(|| format!("https://{host}/{path}"))
+}
+
 /// Pick the README to show from a directory's file names.
 pub fn pick_readme<'a>(names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     const ORDER: &[&str] = &["readme.md", "readme.markdown", "readme.mdown", "readme", "readme.txt", "readme.rst"];
@@ -354,6 +400,17 @@ mod tests {
         assert!(html.contains("<code class=\"language-rust\">"), "{html}");
         assert!(!html.contains("fixed") && !html.contains("z-50"), "{html}");
         assert!(html.contains("<div class=\"markdown-alert-note\">"), "{html}");
+    }
+
+    #[test]
+    fn submodules_link_to_where_they_live() {
+        let m = gitmodules("[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = git@github.com:acme/lib.git\n[submodule \"x\"]\n path = x\n url = ../x\n");
+        assert_eq!(m.get("vendor/lib").and_then(|u| web_url(u)).as_deref(), Some("https://github.com/acme/lib"));
+        assert_eq!(m.get("x").and_then(|u| web_url(u)), None, "a relative address isn't a link");
+        assert_eq!(web_url("https://gitlab.com/a/b.git").as_deref(), Some("https://gitlab.com/a/b"));
+        assert_eq!(web_url("ssh://git@host.dev:2222/a/b").as_deref(), Some("https://host.dev/a/b"));
+        assert_eq!(web_url("javascript:alert(1)"), None);
+        assert_eq!(web_url("https://evil.dev/a\"onmouseover=x"), None);
     }
 
     #[test]

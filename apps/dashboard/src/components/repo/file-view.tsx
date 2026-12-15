@@ -160,6 +160,7 @@ export function FileView({
     return frame(
       <>
         <div className={TOOLBAR}>
+          {kind === "SVG" && <ViewToggle preview />}
           <div className={INFO}>
             <span className="text-muted">{kind}</span>
             {/* A vector has no size of its own to speak of. */}
@@ -251,7 +252,7 @@ export function FileView({
       tokens={view.tokens}
       text={view.text}
       permalink={permalink}
-      lead={(MARKDOWN.test(path) || /\.(csv|tsv)$/i.test(path)) && <ViewToggle preview={false} />}
+      lead={(MARKDOWN.test(path) || /\.(csv|tsv|svg)$/i.test(path)) && <ViewToggle preview={false} />}
       info={
         <span className="flex items-center gap-x-2 overflow-hidden whitespace-nowrap">
           {facts}

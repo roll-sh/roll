@@ -2392,6 +2392,16 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - A tag's ZIP on Tags is named for the tag (`repo-v1.zip`, as its release's), unless a branch has
   its name. A search match's context lines aren't links (one stop a match). An upload's folder
   note clears when files are picked.
+
+## An SVG's source, and where a submodule lives (#2777)
+
+- An SVG shows as a picture with Preview and Code beside it (its source highlighted as XML,
+  `?plain=1`), as a Markdown file's.
+- A submodule's row names the commit it pins (`lib @ abc1234`) and links to where it lives at that
+  commit, as GitHub's does: the tree API reads the root's `.gitmodules` (only when the folder has
+  a submodule) and gives each one `submodule: {commit, url}`, its address turned into a web page's
+  (`https://host/path` from an https, ssh or `git@host:` address; nothing for a relative or other
+  one, `render::web_url`).
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2412,8 +2422,8 @@ Ranked by what a person notices first. The top item is in progress.
    - A branch doesn't link its open change; tags sort by time. (No New or Delete branch: in roll a
      pushed branch opens its pull request, and deleting one closes it; a branch made empty here
      would open an empty one.)
-   - PDF, notebooks and video get "binary"; an SVG has no source view.
-   - Single-child folders aren't folded (`src/main/java/com/acme`); a submodule row is plain text.
+   - PDF, notebooks and video get "binary".
+   - Single-child folders aren't folded (`src/main/java/com/acme`).
    - No fork for a reader of a public repo; clone is HTTPS only.
 3. **The twenty-sixth review's rest** (#2766-#2772): search context isn't merged server-side
    (consecutive matches each carry their neighbours to an MCP client); `refs?at=` still reads every
