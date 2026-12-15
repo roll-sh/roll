@@ -2408,6 +2408,13 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - A folder whose only entry is a folder (and so on) reads as one row, `src/main/java`, opening at
   the end of the run (GitHub's): the tree API gives it `fold` (the path past it), looked up for a
   folder's first 50 folders, 8 deep.
+
+## A branch names its pull request; tags by version (#BRCH)
+
+- A branch's row on Branches links its open pull request (`#12`, its title on hover; the newest
+  200 open changes are read beside the refs), as a pushed branch opens one.
+- Tags are newest version first (`v1.10` before `v1.9`, a numeric collation): they were by their
+  latest change's time, read for the first 60 refs only, so the rest came in no order.
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2425,9 +2432,8 @@ Ranked by what a person notices first. The top item is in progress.
      renames do).
    - A branch with a `/` in a GitHub-shaped `/tree/feature/login/src` reads as `feature`.
    - Search has no page past its cap, and searches code only.
-   - A branch doesn't link its open change; tags sort by time. (No New or Delete branch: in roll a
-     pushed branch opens its pull request, and deleting one closes it; a branch made empty here
-     would open an empty one.)
+   - No New or Delete branch (decided): in roll a pushed branch opens its pull request, and deleting
+     one closes it; a branch made empty here would open an empty one.
    - PDF, notebooks and video get "binary".
    - No fork for a reader of a public repo; clone is HTTPS only.
 3. **The twenty-sixth review's rest** (#2766-#2772): search context isn't merged server-side
