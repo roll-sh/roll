@@ -994,9 +994,10 @@ each in its own folder, instead of `[preview]`:
 name = "web"                 # required, each name once: its host and ROLL_PREVIEW_URL_WEB
 dir = "apps/web"             # build and run here; watch is relative to it (default: the root)
 image = "node:22-slim"
-build = "corepack pnpm i --frozen-lockfile && corepack pnpm --filter web build"
-build_keeps = "tree"         # corepack's pnpm stays in the repo too (COREPACK_HOME), no `corepack enable`
-run = "corepack pnpm --filter web start --port $PORT"
+# pnpm through corepack, put in the repo (/app) rather than the image, and on the path:
+build = "mkdir -p /app/.corepack/bin && export PATH=/app/.corepack/bin:$PATH && corepack enable --install-directory /app/.corepack/bin && pnpm i --frozen-lockfile && pnpm --filter web build"
+build_keeps = "tree"
+run = "export PATH=/app/.corepack/bin:$PATH && pnpm --filter web start --port $PORT"
 env = { COREPACK_HOME = "/app/.corepack" }
 port = 3000
 health = "/"
@@ -1194,9 +1195,15 @@ has a URL. roll does the same for `roll.toml` services, without writing anything
   start script in `apps/web` and in `apps/api`, a Python app beside a Next.js one) are
   `[[preview.services]]`, one per folder (at most 8), named after it, with its `dir`.
 - **The section** (`roll_previews::suggest`, or each service): `image` is the image roll apps' build of it starts
-  from (`node:22-slim`; `oven/bun:1` for bun); `build` its install and build commands joined
-  (`corepack enable` first for pnpm and yarn), so they run once per revision and every start and
-  wake runs from the kept image ("Build once, start fast"); `run` only its start command; `port`
+  from (`node:22-slim`; `oven/bun:1` for bun); `build` its install and build commands joined, so
+  they run once per revision and every start and wake runs from the kept build ("Build once,
+  start fast"), written to stay in the repo's folder where roll knows how and then said so
+  (`build_keeps = "tree"`, which keeps it on the fleet too): npm and bun as they are, pnpm and
+  yarn through corepack's commands put in the tree and on the path
+  (`corepack enable --install-directory /app/.corepack/bin`, `COREPACK_HOME` beside it: plain
+  `corepack enable` writes into the image, and `corepack pnpm …` leaves a script that calls
+  `pnpm` without one), pip into a `.venv` in the folder; any other build is left as its tools
+  run it, without the key, and its "why" says so; `run` only its start command; `port`
   the one roll apps would give it; and `health` its framework's path (Rails' and Laravel's `/up`),
   else `/`, so the preview is `ready` only once the app answers, never while a first start still
   installs. A static build is served by its framework's own preview server (`vite preview`,

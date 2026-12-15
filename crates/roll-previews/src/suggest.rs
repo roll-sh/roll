@@ -72,7 +72,12 @@ pub fn for_tree(repo: &str, base: &str, tree: &dyn Tree) -> RepoSuggestion {
 struct Fields {
     image: String,
     build: Option<String>,
+    /// Whether `build` writes only inside the repo's folder (`build_keeps = "tree"`): said only
+    /// for the builds this writes that way itself.
+    in_tree: bool,
     run: String,
+    /// What its commands need set (`env`).
+    env: Vec<(&'static str, &'static str)>,
     port: u16,
     health: String,
     why: Vec<String>,
@@ -135,7 +140,7 @@ fn one(f: Fields, root: Option<&str>, outside: Vec<String>) -> (String, String) 
         Some(r) => format!("cd {r} && {c}"),
         None => c.to_string(),
     };
-    keys(&mut toml, &f.image, f.build.as_deref().map(cd).as_deref(), &cd(&f.run), f.port, &f.health);
+    keys(&mut toml, &f, f.build.as_deref().map(cd).as_deref(), &cd(&f.run));
     if let Some(r) = root {
         watch(&mut toml, format!("{r}/**"), outside);
     }
@@ -155,7 +160,7 @@ fn services(found: Vec<(String, Fields, Vec<String>)>) -> (String, String) {
         }
         toml.push_str("[[preview.services]]\n");
         toml.push_str(&format!("name = {}\ndir = {}\n", quote(&name), quote(&root)));
-        keys(&mut toml, &f.image, f.build.as_deref(), &f.run, f.port, &f.health);
+        keys(&mut toml, &f, f.build.as_deref(), &f.run);
         watch(&mut toml, "**".into(), outside);
         why.push(format!("{name}: {}", f.why.join(", ")));
         names.push(name);
@@ -163,14 +168,30 @@ fn services(found: Vec<(String, Fields, Vec<String>)>) -> (String, String) {
     (toml, format!("{} apps in one repo, a service each: {}", names.len(), why.join("; ")))
 }
 
-/// A service's image, build, run, port and health lines.
-fn keys(toml: &mut String, image: &str, build: Option<&str>, run: &str, port: u16, health: &str) {
-    toml.push_str(&format!("image = {}\n", quote(image)));
+/// A service's image, build, run, port, health and env lines (`build` and `run` as they're run:
+/// from the app's folder).
+fn keys(toml: &mut String, f: &Fields, build: Option<&str>, run: &str) {
+    toml.push_str(&format!("image = {}\n", quote(&f.image)));
     if let Some(b) = build {
         toml.push_str(&format!("build = {}\n", quote(b)));
+        if f.in_tree {
+            toml.push_str("build_keeps = \"tree\"\n");
+        }
     }
-    toml.push_str(&format!("run = {}\nport = {port}\nhealth = {}\n", quote(run), quote(health)));
+    toml.push_str(&format!("run = {}\nport = {}\nhealth = {}\n", quote(run), f.port, quote(&f.health)));
+    if !f.env.is_empty() {
+        toml.push_str(&format!("env = {{ {} }}\n", f.env.iter().map(|(k, v)| format!("{k} = {}", quote(v))).collect::<Vec<_>>().join(", ")));
+    }
 }
+
+/// Where corepack's package managers and their commands go, inside the tree (a preview's tree is
+/// at `/app`): `corepack enable` alone would put `pnpm` and `yarn` in the image's `/usr/local/bin`,
+/// which a runtime that keeps only the tree doesn't have at the start.
+const COREPACK_HOME: &str = "/app/.corepack";
+const COREPACK_PATH: &str = "export PATH=/app/.corepack/bin:$PATH";
+/// A virtual environment in the app's folder, first on the path: `pip install` alone would write
+/// to the image's site-packages.
+const VENV_PATH: &str = "export PATH=$PWD/.venv/bin:$PATH";
 
 /// A folder app's `watch`: its folder (`own`) and what its build reads `outside` it. None when
 /// that's more than a service may list, or a path is longer than a pattern may be: every push
@@ -238,15 +259,34 @@ fn fields(plan: &apps_build::Plan, root: Option<&str>) -> Result<Fields, String>
         (node_image(&built_in, install.as_deref()), start)
     };
     why.push(format!("built and started in {image}"));
-    // Installed and built once per revision (kept as an image), started from that at every start.
+    // Installed and built once per revision (kept), started from that at every start. Written to
+    // stay in the repo's folder where this knows how, and said so (`build_keeps = "tree"`), so the
+    // build is kept on a runtime that keeps only the tree too: Node's package managers install
+    // into `node_modules` (pnpm and yarn through corepack's commands put in the tree, on the path
+    // at the build and the start, as scripts that call them need), and pip into a virtual
+    // environment in the folder. Anything else is left as its tools run it, unsaid.
+    let starts_with = |c: &Option<String>, with: &[&str]| c.as_deref().is_some_and(|c| with.iter().any(|w| c.starts_with(w)));
+    let corepack = starts_with(&install, &["pnpm ", "yarn "]);
+    let venv = starts_with(&install, &["pip install"]) && start != apps_build::STATIC_START;
+    let node = plan.provider == Provider::Node || starts_with(&install, &["npm ", "pnpm ", "yarn ", "bun "]);
     let mut steps: Vec<String> = Vec::new();
-    if install.as_deref().is_some_and(|i| i.starts_with("pnpm ") || i.starts_with("yarn ")) {
-        steps.push("corepack enable".into());
-    }
+    let (mut env, mut serve) = (Vec::new(), serve);
     if image != "busybox:1.37" {
+        if corepack {
+            steps.extend([format!("mkdir -p {COREPACK_HOME}/bin"), COREPACK_PATH.to_string(), format!("corepack enable --install-directory {COREPACK_HOME}/bin")]);
+            env.push(("COREPACK_HOME", COREPACK_HOME));
+            serve = format!("{COREPACK_PATH} && {serve}");
+        } else if venv {
+            steps.extend(["python -m venv .venv".to_string(), VENV_PATH.to_string()]);
+            serve = format!("{VENV_PATH} && {serve}");
+        }
         steps.extend(install.into_iter().chain(build));
     }
     let build = (!steps.is_empty()).then(|| steps.join(" && "));
+    let in_tree = build.is_some() && (node || venv);
+    if build.is_some() && !in_tree {
+        why.push("its build may install outside the repo's folder, so it's kept only where the whole image is (build_keeps = \"tree\" once it doesn't)".into());
+    }
     if let Some(cmd) = &plan.suggest.pre_deploy.clone().or(plan.release.clone()) {
         why.push(format!("its migrations (`{cmd}`) go in the project's release rule"));
     }
@@ -256,7 +296,7 @@ fn fields(plan: &apps_build::Plan, root: Option<&str>) -> Result<Fields, String>
     // Ready once the app answers, never while its first start still installs: its framework's own
     // path, else its root page.
     let health = plan.suggest.health_path.clone().unwrap_or_else(|| "/".into());
-    Ok(Fields { image, build, run: serve, port: plan.port, health, why })
+    Ok(Fields { image, build, in_tree, run: serve, env, port: plan.port, health, why })
 }
 
 /// What apps-build found, said for a person: "a Next.js app (node)".

@@ -98,6 +98,7 @@ async fn a_repo_without_a_preview_section_gets_one_suggested() {
     for (name, files) in [
         ("web", json!({ "package.json": { "content": package } })),
         ("api", json!({ "package.json": { "content": package }, "roll.toml": { "content": configured } })),
+        ("pn", json!({ "package.json": { "content": package }, "pnpm-lock.yaml": { "content": "lockfileVersion: '9.0'\n" } })),
         ("mono", json!({
             "package.json": { "content": r#"{"name": "mono", "private": true}"# },
             "pnpm-workspace.yaml": { "content": "packages:\n  - apps/*\n  - packages/*\n" },
@@ -113,7 +114,7 @@ async fn a_repo_without_a_preview_section_gets_one_suggested() {
     }
     let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
     let shop = ws.create("", "shop", "", None).unwrap();
-    for repo in ["acme/web", "acme/api", "acme/mono"] {
+    for repo in ["acme/web", "acme/api", "acme/pn", "acme/mono"] {
         ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, repo, 0.0, 0.0).unwrap();
     }
     let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
@@ -132,6 +133,15 @@ async fn a_repo_without_a_preview_section_gets_one_suggested() {
         ("node:22-slim", Some("npm install && npm run build"), "npm run start", 8080, Some("/")),
         "{toml}"
     );
+    assert!(spec.build_in_tree, "npm installs into the folder, and the section says so: {toml}");
+    // pnpm through corepack's commands put in the tree and on the path, at the build and at the
+    // start (a script that calls pnpm finds it), never `corepack enable` into the image.
+    let pn = of("acme/pn");
+    let toml = pn["toml"].as_str().unwrap_or_else(|| panic!("a suggestion for the pnpm repo: {pn}"));
+    let spec = code_preview::RollToml::parse(toml).unwrap().preview.expect("a [preview] section");
+    let (build, path) = (spec.build.as_deref().unwrap_or_default(), "export PATH=/app/.corepack/bin:$PATH && ");
+    assert!(build.starts_with(&format!("mkdir -p /app/.corepack/bin && {path}corepack enable --install-directory /app/.corepack/bin && pnpm install")), "{toml}");
+    assert!(spec.run.starts_with(&format!("{path}pnpm ")) && spec.env.get("COREPACK_HOME").map(String::as_str) == Some("/app/.corepack") && spec.build_in_tree, "{toml}");
     assert_eq!(web["base"], code.store.get_ref(&code.find_repo_following("acme", "web").unwrap().id, "main").unwrap().unwrap().to_string());
     assert_eq!(of("acme/api")["toml"], json!(null), "a repo with a [preview] gets none");
     let mono = of("acme/mono");
