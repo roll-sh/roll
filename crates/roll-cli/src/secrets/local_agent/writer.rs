@@ -41,13 +41,15 @@ pub(super) struct Output {
     last: Option<Zeroizing<String>>,
     /// The agent removed it (roll refused the folder): writing it again is a change.
     removed: bool,
-    /// Names left out (steering programs) were named once.
+    /// The dotenv format's names left out (steering programs) were named once.
     told: AtomicBool,
+    /// The names a template's range left out, as last said (said again when they change).
+    left_out: Vec<String>,
 }
 
 impl Output {
     pub(super) fn new(file: PathBuf, flag: String, render: Render) -> Output {
-        Output { file, flag, render, last: None, removed: false, told: AtomicBool::new(false) }
+        Output { file, flag, render, last: None, removed: false, told: AtomicBool::new(false), left_out: vec![] }
     }
 
     pub(super) fn file(&self) -> &Path {
@@ -94,11 +96,12 @@ impl Writer {
                     let text = Zeroizing::new(match &o.render {
                         Render::Format(format) => crate::secrets::mount::render(&r.values, *format, &[], &o.told),
                         Render::Template(t) => {
-                            if t.ranges() && !o.told.swap(true, Ordering::Relaxed) {
-                                let left: Vec<&str> = r.values.keys().map(String::as_str).filter(|k| crate::sys::steers_here(k)).collect();
-                                if !left.is_empty() {
+                            if t.ranges() {
+                                let left: Vec<String> = r.values.keys().filter(|k| crate::sys::steers_here(k)).cloned().collect();
+                                if !left.is_empty() && left != o.left_out {
                                     eprintln!("roll secrets agent: {}: its range leaves out names that steer this machine's programs (a tag naming one renders it): {}", o.flag, left.join(", "));
                                 }
+                                o.left_out = left;
                             }
                             match t.render(&r.values, &r.withheld) {
                                 Ok(text) => text,

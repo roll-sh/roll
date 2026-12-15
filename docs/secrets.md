@@ -996,9 +996,9 @@ to install. An app moves between it and the Lambda extension unchanged:
   after, where that file keeps what it had and the agent says which key on stderr: never rendered
   empty. A key a tag names is rendered whatever its name: the template names it. A range, which
   names none, leaves out the names that steer programs (`LD_PRELOAD`, `NODE_OPTIONS`…) as the
-  dotenv format does, and says which on stderr once; name one in a tag to render it. (`roll
-  secrets render` is the one-shot `${KEY}` filler for a config file, with `roll://` references to
-  other folders; the agent's template reads only its folder.)
+  dotenv format does, and says which on stderr (again when they change); name one in a tag to
+  render it. (`roll secrets render` is the one-shot `${KEY}` filler for a config file, with
+  `roll://` references to other folders; the agent's template reads only its folder.)
 - **Several files.** `--render FILE=OUT` repeats, with `--write` or without, up to 32 files in all
   (split at the first `=`). Every file is rendered from one read of the agent's own folder, and
   each is written as `--write`'s is: atomically (a new file renamed over it), 0600 or as
