@@ -2607,7 +2607,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   each `#N` in it a link to that pull request or issue and the rest to the changeset
   (`MessageTitle`); a one-line run keeps it in the changeset's tooltip.
 
-## Videos and sounds play (#MEDIA)
+## Videos and sounds play (#2831)
 
 - A video (mp4, m4v, webm, mov) or a sound (mp3, m4a, ogg, wav, flac) in a repo plays on its file
   page, as on GitHub: streamed from the API's own address (it's never read whole to be shown), which
@@ -2636,7 +2636,7 @@ Ranked by what a person notices first. The top item is in progress.
    - Search shows at most 500 matches, and searches code only.
    - No New or Delete branch (decided): in roll a pushed branch opens its pull request, and deleting
      one closes it; a branch made empty here would open an empty one.
-   - PDF and notebooks get "binary" or their source (a PDF is a download: see #MEDIA).
+   - PDF and notebooks get "binary" or their source (a PDF is a download: see #2831).
    - No fork for a reader of a public repo; clone is HTTPS only.
 3. **A pull request's page, against GitHub's** (#2793's review): label, draft and queue events in the timeline (they keep only their latest state: a
    change-events table); an update/rebase from the page (the files both
