@@ -2601,6 +2601,12 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   every line link's address for the rare link read after a push. A view of a revision has its own
   address (`?revisions=`), and a line link copied there opens on it.
 
+## Blame says what each change was (#2828)
+
+- A blame run's second line has its changeset's message (its first line), as GitHub's blame does,
+  each `#N` in it a link to that pull request or issue and the rest to the changeset
+  (`MessageTitle`); a one-line run keeps it in the changeset's tooltip.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2611,7 +2617,6 @@ Ranked by what a person notices first. The top item is in progress.
    days, #2708's.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
-   - Blame's rows don't link a message's `#123` (history and the changeset's page do).
    - A README's `:emoji:` shortcodes print as written (comrak's shortcodes need a new crate).
    - The browser's editor is a text box (no highlighting or line numbers), and can't rename a file.
    - A file's history follows exact renames only (a rename with edits stops it, as the diff's
