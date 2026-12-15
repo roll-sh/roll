@@ -957,6 +957,15 @@ async fn a_field_a_restriction_names_gets_no_type_from_a_restricted_writer() {
         ),
         ("an object where the restriction names a field", BARE, r#"{"term":{"owner":"a"}}"#, r#"{"owner":{"x":1}}"#, true),
         ("a field a lenient match names, on an index that ignores malformed values", r#"{"settings":{"index.mapping.ignore_malformed":true}}"#, r#"{"bool":{"must_not":{"match":{"status":{"query":"secret","lenient":true}}}}}"#, r#"{"status":1}"#, true),
+        // A keyword by the operator's own dynamic template is still the writer's to pick (a
+        // string or a number), and a range isn't a term: only a string term's field passes.
+        (
+            "a range's field the mapping's dynamic template makes a keyword",
+            r#"{"mappings":{"dynamic_templates":[{"s":{"match_mapping_type":"string","mapping":{"type":"keyword"}}}]}}"#,
+            r#"{"range":{"level":{"lte":"5"}}}"#,
+            r#"{"level":"1"}"#,
+            true,
+        ),
         ("a term's field whose literal is a number", BARE, r#"{"term":{"owner":5}}"#, r#"{"owner":"x"}"#, true),
         ("a terms' field with a number among its literals", BARE, r#"{"terms":{"owner":["a",5]}}"#, r#"{"owner":"a"}"#, true),
         ("a term's field another clause names too", BARE, r#"{"bool":{"filter":[{"term":{"owner":"a"}},{"prefix":{"owner":"a"}}]}}"#, r#"{"owner":"a"}"#, true),
