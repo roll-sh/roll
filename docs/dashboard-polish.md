@@ -2484,7 +2484,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   none are its files. It reads the default branch's side since they parted
   (`compare/{head}...{default}`), so a conflict isn't found only by landing.
 
-## The rail stays; links to a file (#RAIL)
+## The rail stays; links to a file (#2800)
 
 - A pull request's rail (what decides whether it lands: blockers, checks, the review) stays in view
   all the way down a long diff, under the page's header, scrolling on its own when taller than the
