@@ -19,7 +19,9 @@ import { StoreInRoll } from "./store-in-roll";
 import { RotateLeaked } from "./rotate-leaked";
 import { ago, btn, Confirm, Connecting, EmptyPanel, ErrorNote, primary } from "../ui";
 import { DiffViewer, type DiffReview } from "./diff";
-import { DiffParts, usePart, useRevisions } from "./revisions";
+import { DiffParts, showRevision, usePart, useRevisions } from "./revisions";
+import { timelineItems } from "./timeline";
+import { changeEvents } from "@/lib/change-timeline";
 import { pickLabel, revisionSpan, type RevisionPick } from "@/lib/revisions";
 import { AiProgress, RunAiReview, useAiJobs } from "./ai";
 import { CodeSearch } from "./search";
@@ -249,6 +251,12 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
   // The two trees a part of the diff compares: since this person's review, or the revisions picked.
   const span = pick ? revisionSpan(revisions, pick) : since && reviewedHead && head ? { from: reviewedHead, to: head, baseMoved: false } : null;
   const { diff: partDiff, error: partError } = usePart(repoName, span?.from, span?.to);
+  // The conversation's pushes, reviews and ending, by the fields they read (the change is read again often).
+  const [state, landedAs, updatedAt] = [change?.state, change?.landed_as ?? null, change?.updated_at ?? 0];
+  const events = useMemo(
+    () => (state ? timelineItems(changeEvents({ state, landed_as: landedAs, updated_at: updatedAt }, revisions, review.reviews), repoName ?? "", (n) => showRevision(setPick, n)) : undefined),
+    [state, landedAs, updatedAt, revisions, review.reviews, repoName],
+  );
   // A part's threads, when it ends at the head: its files' new side only (their lines are the
   // head's), kept the same array while nothing changes (the diff re-reads what it's handed).
   const partThreads = useMemo(() => {
@@ -522,7 +530,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                     />
                   </section>
                 )}
-                <RepoConversation repo={r} kind="change" id={c.id} />
+                <RepoConversation repo={r} kind="change" id={c.id} events={events} />
                 {Object.keys(batch).length > 0 && writer && (
                   <div role="status" className={`${sheet} flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5 text-[13px]`}>
                     <span className="min-w-0 flex-1 text-muted">
