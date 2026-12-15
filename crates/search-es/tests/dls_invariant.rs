@@ -328,7 +328,11 @@ async fn a_restricted_writers_documents_add_fields_and_nothing_else_by_any_route
 
     // A rollover of an alias: with nothing of its own it makes what the templates make and
     // carries the alias; with mappings of its own it is the operator's.
-    set_up(&c, &[("PUT", "/inv-roll-000001", &format!(r#"{{"aliases":{{"inv-roll":{{"is_write_index":true}}}},"mappings":{MAPPINGS}}}"#))]).await;
+    set_up(&c, &[
+        ("PUT", "/_index_template/inv-roll", &format!(r#"{{"index_patterns":["inv-roll-*"],"priority":500,"template":{{"mappings":{MAPPINGS}}}}}"#)),
+        ("PUT", "/inv-roll-000001", r#"{"aliases":{"inv-roll":{"is_write_index":true}}}"#),
+    ])
+    .await;
     let r = call(&c, "POST", "/inv-roll/_rollover", r#"{"mappings":{"properties":{"flag":{"type":"keyword","ignore_above":1}}}}"#, Some("invr")).await;
     assert!(refused(&r), "a rollover with mappings of its own: {} {}", r.0, r.1.to_json());
     assert!(!c.state().metadata.indices.contains_key("inv-roll-000002"), "a refused rollover makes nothing");
@@ -390,9 +394,12 @@ async fn templates_and_pipelines_are_the_operators_and_what_no_restriction_reads
 async fn an_alias_bounded_caller_rolls_over_to_what_the_templates_make() {
     let c = cluster().await;
     set_up(&c, &[
-        ("PUT", "/al-000001", &format!(r#"{{"aliases":{{"al-view":{{"is_write_index":true,"filter":{{"term":{{"tenant":"a"}}}}}}}},"mappings":{MAPPINGS}}}"#)),
-        ("PUT", "/al-000001/_doc/a?refresh=true", DOC_A),
-        ("PUT", "/al-000001/_doc/b?refresh=true", DOC_B),
+        ("PUT", "/_index_template/al", &format!(r#"{{"index_patterns":["al-0*"],"priority":500,"template":{{"mappings":{MAPPINGS}}}}}"#)),
+        ("PUT", "/al-000001", r#"{"aliases":{"al-view":{"is_write_index":true,"filter":{"term":{"tenant":"a"}}}}}"#),
+        // Documents whose fields the template maps, every one: a field a document mapped
+        // would be the index's beyond its templates, and its rollover the operator's.
+        ("PUT", "/al-000001/_doc/a?refresh=true", r#"{"tenant":"a","note":"a-only","flag":"no","class":"open"}"#),
+        ("PUT", "/al-000001/_doc/b?refresh=true", r#"{"tenant":"b","note":"b-only","flag":"yes","class":"Secret"}"#),
         ("PUT", "/_security/role/alb", r#"{"cluster":["all"],"indices":[{"names":["al-view"],"privileges":["all"]}]}"#),
         ("PUT", "/_security/user/alb", r#"{"password":"alb-password-1","roles":["alb"]}"#),
     ])
@@ -422,6 +429,132 @@ async fn an_alias_bounded_caller_rolls_over_to_what_the_templates_make() {
     assert!(s == 200 && v.get("rolled_over").and_then(Value::as_bool) == Some(true), "a rollover with nothing of its own: {s} {}", v.to_json());
     assert!(call(&c, "PUT", "/al-view/_doc/b2?refresh=true", r#"{"tenant":"b","note":"b-new","flag":"no"}"#, None).await.0 < 300);
     assert_eq!(view(&c).await, (200, true, false), "the bounded caller after the operator's next document");
+}
+
+/// A rollover's caller may name the new index, and the name picks the templates. A caller
+/// under a restriction rolls over to a name the templates make as they make the index it
+/// takes over from: outside the template's pattern the alias would write to an index with
+/// none of the operator's mapping, settings or pipeline. For a caller with a role query and
+/// for one bounded by a filtered alias.
+#[tokio::test]
+async fn a_rollover_to_a_chosen_name_is_made_as_the_index_it_takes_over_from() {
+    let c = cluster().await;
+    let template = |pattern: &str| format!(r#"{{"index_patterns":["{pattern}"],"priority":500,"template":{{"settings":{{"index.default_pipeline":"inv-flags"}},"mappings":{MAPPINGS}}}}}"#);
+    set_up(&c, &[
+        ("PUT", "/_index_template/inv-h1", &template("inv-h1-app-*")),
+        ("PUT", "/inv-h1-app-000001", r#"{"aliases":{"inv-h1-write":{"is_write_index":true}}}"#),
+        ("PUT", "/_index_template/alh", &template("alh-app-*")),
+        ("PUT", "/alh-app-000001", r#"{"aliases":{"alh-view":{"is_write_index":true,"filter":{"term":{"tenant":"a"}}}}}"#),
+        ("PUT", "/_security/role/albh", r#"{"indices":[{"names":["alh-view"],"privileges":["all"]}]}"#),
+        ("PUT", "/_security/user/albh", r#"{"password":"albh-password-1","roles":["albh"]}"#),
+    ])
+    .await;
+    for (who, user, alias, outside, inside) in [
+        ("a caller with a role query", "invr", "inv-h1-write", "inv-h1-zz-000002", "inv-h1-app-000002"),
+        ("an alias-bounded caller", "albh", "alh-view", "zzh-000002", "alh-app-000002"),
+    ] {
+        let r = call(&c, "POST", &format!("/{alias}/_rollover/{outside}"), "", Some(user)).await;
+        assert!(refused(&r), "{who}: a rollover to a name outside the template's pattern: {} {}", r.0, r.1.to_json());
+        assert!(!c.state().metadata.indices.contains_key(outside), "{who}: the refused rollover made nothing");
+        let (s, v) = call(&c, "POST", &format!("/{alias}/_rollover/{inside}"), "", Some(user)).await;
+        assert!(s == 200 && v.get("rolled_over").and_then(Value::as_bool) == Some(true), "{who}: a rollover to a name inside the pattern: {s} {}", v.to_json());
+        let (s, v) = call(&c, "GET", &format!("/{inside}/_settings"), "", None).await;
+        assert!(s == 200 && v.to_json().contains("inv-flags"), "{who}: the new index has the template's pipeline: {s} {}", v.to_json());
+    }
+    // The operator rolls over to any name.
+    let (s, v) = call(&c, "POST", "/inv-h1-write/_rollover/inv-h1-zz-000003", "", Some("invo")).await;
+    assert_eq!(s, 200, "the operator's rollover to a name outside the pattern: {}", v.to_json());
+}
+
+/// The next index is the templates' alone. What the index a rollover takes over from has
+/// beyond its templates (a field the operator put on it, one a document mapped, a setting set
+/// on it) isn't in the next index, and would be mapped again by whoever writes first. A
+/// caller under a restriction doesn't roll such an index over, with or without a body, by an
+/// alias or a data stream, at once or by asking for it at the next write; nor does it delete
+/// a data stream whose indices the template wouldn't make again as they are.
+#[tokio::test]
+async fn a_restricted_caller_rolls_over_and_deletes_only_what_the_templates_make_again() {
+    let c = cluster().await;
+    let hand_put = r#"{"properties":{"by_hand":{"type":"keyword"}}}"#;
+    set_up(&c, &[
+        ("PUT", "/_index_template/inv-m2", &format!(r#"{{"index_patterns":["inv-m2-0*"],"priority":500,"template":{{"mappings":{MAPPINGS}}}}}"#)),
+        ("PUT", "/inv-m2-000001", r#"{"aliases":{"inv-m2":{"is_write_index":true}}}"#),
+        ("PUT", "/inv-m2-000001/_mapping", hand_put),
+        ("PUT", "/_index_template/inv-m2s", &format!(r#"{{"index_patterns":["inv-m2s-*"],"data_stream":{{}},"priority":500,"template":{{"mappings":{MAPPINGS}}}}}"#)),
+        ("PUT", "/_data_stream/inv-m2s-put", ""),
+        ("PUT", "/inv-m2s-put/_mapping", hand_put),
+        ("PUT", "/_data_stream/inv-m2s-plain", ""),
+        ("PUT", "/_data_stream/inv-m2s-lazy", ""),
+    ])
+    .await;
+    let refusals = [
+        ("an alias's rollover, of an index with a field put by hand", "POST", "/inv-m2/_rollover"),
+        ("a data stream's rollover, the same", "POST", "/inv-m2s-put/_rollover"),
+        ("asking a stream to roll over at its next write", "POST", "/inv-m2s-lazy/_rollover?lazy=true"),
+        ("deleting a data stream with a field put by hand", "DELETE", "/_data_stream/inv-m2s-put"),
+    ];
+    let before = (c.state().metadata.indices.len(), c.state().metadata.data_streams.clone());
+    for (what, m, uri) in refusals {
+        let r = call(&c, m, uri, "", Some("invr")).await;
+        assert!(refused(&r), "{what}, by the restricted caller: {} {}", r.0, r.1.to_json());
+        assert!(c.state().metadata.indices.len() == before.0 && c.state().metadata.data_streams == before.1, "{what}: the refused request changed something");
+    }
+    // A stream as its template makes it is the caller's to roll over and to delete.
+    for (m, uri) in [("POST", "/inv-m2s-plain/_rollover"), ("DELETE", "/_data_stream/inv-m2s-plain")] {
+        let (s, v) = call(&c, m, uri, "", Some("invr")).await;
+        assert_eq!(s, 200, "{m} {uri}, a stream its template makes: {}", v.to_json());
+    }
+    // The operator does each.
+    for (what, m, uri) in refusals {
+        let (s, v) = call(&c, m, uri, "", Some("invo")).await;
+        assert_eq!(s, 200, "{what}, by the operator: {}", v.to_json());
+    }
+    // An index no template makes at all (its name is a data stream template's now) isn't
+    // the caller's to delete either.
+    set_up(&c, &[("PUT", "/inv-m2n-old", ""), ("PUT", "/_index_template/inv-m2n", r#"{"index_patterns":["inv-m2n-*"],"data_stream":{},"priority":500}"#)]).await;
+    let r = call(&c, "DELETE", "/inv-m2n-old", "", Some("invr")).await;
+    assert!(refused(&r), "deleting an index no template makes: {} {}", r.0, r.1.to_json());
+    assert!(c.state().metadata.indices.contains_key("inv-m2n-old"));
+}
+
+/// A lifecycle's next steps run as the policy's owner, or as the cluster. Whoever moves the
+/// step an index is at chooses what they do: a move to the delete phase is a delete. A caller
+/// under a restriction moves no step and changes no policy.
+#[tokio::test]
+async fn a_restricted_caller_moves_no_lifecycle_step() {
+    let c = cluster().await;
+    set_up(&c, &[
+        ("PUT", "/_ilm/policy/inv-p", r#"{"policy":{"phases":{"hot":{"actions":{"set_priority":{"priority":10}}},"delete":{"min_age":"365d","actions":{"delete":{}}}}}}"#),
+        ("PUT", "/inv-ilm-1", &format!(r#"{{"settings":{{"index.lifecycle.name":"inv-p"}},"mappings":{MAPPINGS}}}"#)),
+        ("PUT", "/inv-ilm-1/_doc/a?refresh=true", DOC_A),
+        ("PUT", "/inv-ilm-1/_doc/b?refresh=true", DOC_B),
+    ])
+    .await;
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    for _ in 0..4 {
+        search_es::xpack::ilm_run::run(&c, now()).await;
+    }
+    let (_, ex) = call(&c, "GET", "/inv-ilm-1/_ilm/explain", "", None).await;
+    let at = |k: &str| ex.pointer(&["indices", "inv-ilm-1", k]).map(|v| v.to_es_string()).unwrap_or_default();
+    let to_delete = format!(r#"{{"current_step":{{"phase":"{}","action":"{}","name":"{}"}},"next_step":{{"phase":"delete","action":"delete","name":"delete"}}}}"#, at("phase"), at("action"), at("step"));
+    let before = fingerprint(&c, "inv-ilm-1");
+    for (what, m, uri, body) in [
+        ("moving the operator's policy to its delete phase", "POST", "/_ilm/move/inv-ilm-1", to_delete.as_str()),
+        ("the same by a phase alone", "POST", "/_ilm/move/inv-ilm-1", r#"{"next_step":{"phase":"delete"}}"#),
+        ("changing the policy", "PUT", "/_ilm/policy/inv-p", r#"{"policy":{"phases":{"delete":{"min_age":"0ms","actions":{"delete":{}}}}}}"#),
+        ("a policy of its own", "PUT", "/_ilm/policy/inv-mine", r#"{"policy":{"phases":{"delete":{"min_age":"0ms","actions":{"delete":{}}}}}}"#),
+    ] {
+        let r = call(&c, m, uri, body, Some("invr")).await;
+        assert!(refused(&r), "{what}, by the restricted caller: {} {}", r.0, r.1.to_json());
+    }
+    for _ in 0..4 {
+        search_es::xpack::ilm_run::run(&c, now()).await;
+    }
+    assert!(c.state().metadata.indices.contains_key("inv-ilm-1") && fingerprint(&c, "inv-ilm-1") == before, "the index is where it was");
+    assert_eq!(seen(&c, "inv-ilm-1").await, "200 a-only");
+    // The operator moves its policy.
+    let (s, v) = call(&c, "POST", "/_ilm/move/inv-ilm-1", &to_delete, Some("invo")).await;
+    assert_eq!(s, 200, "the operator's move: {}", v.to_json());
 }
 
 /// A data stream is made as its template makes it, its lifecycle included, by anyone. The
@@ -542,6 +675,17 @@ async fn an_aliass_routing_is_part_of_the_fingerprint() {
         let moves = Moves::between(&before, &c.state(), &|_| true, &|_| None, &|_, _| false);
         assert!(moves.indices.iter().any(|(names, what)| names.iter().any(|n| n == "inv-al") && what.contains("alias")), "{what}: {:?}", moves.indices);
     }
+    // An index made with an alias the state before doesn't have is made another way than
+    // its templates make it: only an alias carried from an index that held it goes along.
+    let before = c.state();
+    set_up(&c, &[("PUT", "/inv-al-new", r#"{"aliases":{"inv-al-fresh":{}}}"#)]).await;
+    let without_aliases = |made: &search_es::meta::IndexMeta| {
+        let mut alone = made.clone();
+        alone.aliases.clear();
+        Some(std::sync::Arc::new(alone))
+    };
+    let moves = Moves::between(&before, &c.state(), &|_| true, &without_aliases, &|_, _| false);
+    assert!(moves.indices.iter().any(|(names, what)| names.iter().any(|n| n == "inv-al-new") && what.contains("alias [inv-al-fresh]")), "a new index with an alias of its own: {:?}", moves.indices);
 }
 
 /// Production runs a bulk and a by-query off the reactor, on a multi-threaded runtime
