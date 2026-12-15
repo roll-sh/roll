@@ -16,6 +16,7 @@ import { KeysTarget } from "./finder";
 import { blobHref, changesetHref, commitsHref } from "./paths";
 import { LastChangeBar, Readme } from "./sections";
 import { DownloadLink } from "@/components/code/download-link";
+import { EditLink } from "./edit-links";
 
 const INFO = "mr-auto flex min-w-0 items-center gap-x-2 overflow-hidden pl-1 font-mono text-[11.5px] whitespace-nowrap text-subtle";
 /** Languages that are words: their lines wrap unless the viewer says otherwise. */
@@ -198,6 +199,24 @@ export function FileView({
   const facts = <TextFacts info={view.info} size={size} />;
   const menu = outline && <OutlineMenu entries={entries} />;
 
+  if (view.kind === "table") {
+    return frame(
+      <>
+        <div className={TOOLBAR}>
+          <ViewToggle preview />
+          <div className={INFO}>
+            {facts}
+            <Owners repo={repo} path={path} off={defaultBranch && rev !== defaultBranch ? defaultBranch : null} />
+          </div>
+          <EditLink repo={repo} rev={rev} path={path} className={TOOL} />
+          <EditLink repo={repo} rev={rev} path={path} mode="delete" className={TOOL} />
+          {rawLink}
+        </div>
+        <DataTable table={view.table} />
+      </>,
+    );
+  }
+
   if (view.kind === "markdown") {
     return frame(
       <>
@@ -208,6 +227,8 @@ export function FileView({
             <Owners repo={repo} path={path} off={defaultBranch && rev !== defaultBranch ? defaultBranch : null} />
           </div>
           {menu}
+          <EditLink repo={repo} rev={rev} path={path} className={TOOL} />
+          <EditLink repo={repo} rev={rev} path={path} mode="delete" className={TOOL} />
           {rawLink}
         </div>
         {view.doc ? (
@@ -229,7 +250,7 @@ export function FileView({
       tokens={view.tokens}
       text={view.text}
       permalink={permalink}
-      lead={MARKDOWN.test(path) && <ViewToggle preview={false} />}
+      lead={(MARKDOWN.test(path) || /\.(csv|tsv)$/i.test(path)) && <ViewToggle preview={false} />}
       info={
         <span className="flex items-center gap-x-2 overflow-hidden whitespace-nowrap">
           {facts}
@@ -242,6 +263,8 @@ export function FileView({
       actions={
         <>
           {menu}
+          <EditLink repo={repo} rev={rev} path={path} className={TOOL} />
+          <EditLink repo={repo} rev={rev} path={path} mode="delete" className={TOOL} />
           {rawLink}
         </>
       }
@@ -313,6 +336,44 @@ function Picture({ repo, rev, path, raw, onSize }: { repo: string; rev: string; 
 }
 
 /** Preview / Code for markdown files, as links (`?plain=1`). */
+/** A CSV or TSV file as a table (GitHub's): its first row the header, each row numbered, as wide as it needs. */
+function DataTable({ table }: { table: import("@/lib/csv").Table }) {
+  const [head, ...rows] = table.rows;
+  if (!head) return <p className="px-6 py-16 text-center text-[13px] text-subtle">This file is empty.</p>;
+  const cols = Math.max(head.length, ...rows.map((r) => r.length));
+  return (
+    <div className="min-w-0">
+      <div className="scroll-fade-x overflow-x-auto">
+        <table className="min-w-full border-collapse text-[12.5px]">
+          <thead className="bg-panel-2">
+            <tr>
+              <th scope="col" className="w-10 border-b border-line px-3 py-1.5 text-right font-mono text-[11px] font-normal text-subtle" aria-label="Row" />
+              {Array.from({ length: cols }, (_, i) => (
+                <th key={i} scope="col" className="border-b border-l border-line px-3 py-1.5 text-left font-medium whitespace-nowrap">
+                  {head[i] ?? ""}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r, n) => (
+              <tr key={n} className="border-b border-line last:border-0 hover:bg-fg/[0.03]">
+                <td className="px-3 py-1 text-right font-mono text-[11px] text-subtle tabular-nums select-none">{n + 1}</td>
+                {Array.from({ length: cols }, (_, i) => (
+                  <td key={i} className="max-w-[28rem] truncate border-l border-line px-3 py-1 whitespace-pre" title={r[i] && r[i].length > 60 ? r[i] : undefined}>
+                    {r[i] ?? ""}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {table.truncated && <p className="border-t border-line px-4 py-2 text-[12px] text-subtle">The first 1,000 rows and 50 columns; Code or Raw has the rest.</p>}
+    </div>
+  );
+}
+
 function ViewToggle({ preview }: { preview: boolean }) {
   const cls = (on: boolean) => `rounded-md px-2.5 py-0.5 text-[12px] outline-none transition-colors duration-150 focus-visible:text-fg ${on ? TOOL_ON : "text-muted hover:text-fg"}`;
   return (

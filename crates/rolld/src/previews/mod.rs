@@ -73,6 +73,14 @@ impl roll_previews::ports::Visitors for AccountsVisitors {
         Ok(self.accounts.user_by_handle(handle)?)
     }
 
+    fn account_of_github(&self, login: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.accounts.user_by_github_login(login)?)
+    }
+
+    fn project_name(&self, project: &str) -> Option<String> {
+        self.workspace.get(roll_workspace::Scope::All, project).ok().map(|p| p.name)
+    }
+
     /// To the person's own address (roll's accounts), while their own role in the project opens
     /// its previews, with their one-click unsubscribe link (RFC 8058) in the headers.
     fn mail(&self, user: &str, project: &str, subject: &str, text: &str, unsubscribe: Option<&str>) -> anyhow::Result<bool> {

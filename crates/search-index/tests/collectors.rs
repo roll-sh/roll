@@ -615,6 +615,62 @@ fn filter_cache_handles_compound_filters() {
     }
 }
 
+/// Two filters under one 64-bit slot never answer for each other: a segment's caches of
+/// filters compare a filter's whole identity on a hit, so a collision costs the second filter
+/// its cache entry and nothing else. The shard's policy puts every filter in one slot here,
+/// so every pair below collides: the filter cache's doc sets, and the bit sets of
+/// `segment_bits` (a function score's filters, what a reader's document restriction shows of
+/// a `terms` aggregation's zero-count buckets). A reader's restriction is a filter in these
+/// caches like any other, so a hit by the slot alone would show it another filter's documents.
+#[test]
+fn filters_under_one_slot_never_answer_for_each_other() {
+    use search_index::query::PointRangeQuery;
+    use search_index::query::nested::segment_bits;
+    use search_index::search::cache::QueryCachePolicy;
+    let mut rng = common::rng(53);
+    let s = Shard::open(ShardConfig { merge_threads: 0, ..Default::default() }, common::schema(), Vec::new()).unwrap();
+    for i in 0..30_000 {
+        s.index(IndexOp::new(common::to_indexable(&common::random_doc(&mut rng, i)))).unwrap();
+    }
+    s.refresh().unwrap();
+    s.force_merge(Some(1), false).unwrap();
+    let mut policy = QueryCachePolicy::default();
+    policy.slot = |_| 7;
+    let se = s.searcher().with_query_cache(Some(Arc::new(policy)));
+    let plain = se.with_query_cache(None);
+    let range = |(lo, hi): (i64, i64)| -> QueryRef { Arc::new(PointRangeQuery::long(NUM, lo, hi)) };
+    let q = |r: (i64, i64)| -> QueryRef { Arc::new(BooleanQuery::new().must(Arc::new(TermQuery::new(BODY, word(1).into_bytes()))).filter(range(r))) };
+    let run = |se: &search_index::Searcher, q: &QueryRef| {
+        let mut c = TopScoreCollector::new(50, u64::MAX);
+        se.search(q, &mut c).unwrap();
+        let td = c.top_docs();
+        (td.total_hits, td.hits)
+    };
+    // The first is the widest: cached first, it holds the slot the others ask.
+    let ranges = [(-50, 49), (-20, 10), (0, 49), (-50, -10)];
+    let before = s.stats().segment_heap_bytes;
+    for round in 0..4 {
+        for r in ranges {
+            assert_eq!(run(&se, &q(r)), run(&plain, &q(r)), "round {round} range {r:?}");
+            assert_eq!(se.count(&q(r)).unwrap(), plain.count(&q(r)).unwrap(), "round {round} count of {r:?}");
+            assert_eq!(se.count(&range(r)).unwrap(), plain.count(&range(r)).unwrap(), "round {round} count of the filter {r:?}");
+        }
+    }
+    assert!(s.stats().segment_heap_bytes > before, "nothing was cached, so nothing collided");
+    let counts: Vec<u64> = ranges.iter().map(|r| plain.count(&range(*r)).unwrap()).collect();
+    let distinct: std::collections::HashSet<u64> = counts.iter().copied().collect();
+    assert_eq!(distinct.len(), counts.len(), "the filters must differ for a wrong hit to show: {counts:?}");
+    // The bit sets: each filter's own, whichever was asked first.
+    for _ in 0..2 {
+        for r in ranges {
+            for seg in se.segments() {
+                let bits = segment_bits(&se, seg, &range(r)).unwrap();
+                assert_eq!(bits.cardinality() as u64, plain.count(&range(r)).unwrap(), "the bits of {r:?}");
+            }
+        }
+    }
+}
+
 /// `post_filter`: top hits of `q AND filter` (scores of `q` alone) while a counter beside it
 /// sees every match of `q`.
 #[test]

@@ -2240,6 +2240,142 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   loses its row; "Show all lines" still shows every gap at once.
 - What's shown is held by the diff with the file's text (`Expansion`), so find in the diff reads
   the same rows.
+
+## A README's code blocks and alerts (#2755)
+
+- A README's (or a markdown file's) code blocks are highlighted by their fence's language, with
+  shiki's classes as a file's view, in the loader, and have a copy button (shown on hover or
+  focus, always on touch; `lib/readme-code.ts`). Only the blocks' text is read and written back,
+  escaped again, so the API's sanitizing holds.
+- GitHub's alerts (`> [!NOTE]`, TIP, IMPORTANT, WARNING, CAUTION) render as titled blocks
+  (comrak's `alerts`), warnings and cautions in danger, the rest in the accent. The sanitizer keeps
+  only roll's own classes (`markdown-alert*`, a code block's `language-*`): a README could set any
+  class before, and so take the page's own styles.
+- A repo with no README at its root shows `.github/`'s, else `docs/`'s, as GitHub does (the API's
+  `readme` and `/readme/{rev}` both).
+
+## Editing a file in the browser (#2756)
+
+- Edit (a pencil) beside Raw on a file, and Add file on a folder and the repo's home, for whoever
+  can change the repo, open `/<repo>/edit/<rev>/<path>` (GitHub's address; `?new=1`: a new file in
+  that folder, its name typed, folders too). The file is read at the changeset its folder was
+  listed at, which is the write's base, so a landing since merges in or comes back as a conflict,
+  never overwritten. Its mode is kept (a write without one is 100644, so a script would lose its
+  `x`), and a file written with `\r\n` throughout goes back so (a text box reads every break as
+  `\n`). Binary, non-UTF-8 and files over 1 MB say why they can't be edited here.
+- Commit directly to the branch (land: landed opens the file, a queue repo's write becomes its
+  change in the queue, a conflict or blockers say so) or open a pull request with it; a tag or a
+  changeset only takes a pull request. Tab indents (the file's own tab or spaces); Esc then Tab
+  leaves the box. Leaving with changes asks first.
+- The repo page is at its budget (590 of 590 KiB) with Add file on it.
+
+## History filtered (#2759)
+
+- The commits page filters by words in the message, the author's name or email (any case) and a
+  range of days (UTC, both ends kept), held in its address and kept by its links (`lib/commit-filter.ts`);
+  `GET …/log` takes `author`, `q`, `since` and `until`, and so does MCP's `log`.
+- A page reads at most 20,000 changesets (`LOG_SCAN`). It used to end there without a word, the
+  cursor dropped once a page came back short: now the cursor goes on whenever history does (the
+  last changeset read, matching or not), and the page says it stopped and Older looks on. A page
+  that ends with history gives no cursor (it gave one leading to an empty page when the last page
+  was full).
+
+## A file's history follows its renames (#2760)
+
+- A file's history goes on past the changeset that added it, under the name it was renamed from
+  there (`follow=1` on `GET …/log`, and MCP's `log`: the same bytes and kind deleted in that
+  changeset, one of the same name first; `git log --follow`'s exact renames). Rows under the older
+  name say "as old/name.rs", and their file link opens that name; the cursor carries the name the
+  next page goes on with (`cursor_path`, the page's `at`).
+- A path's history that read 20,000 changesets without one said "No changesets." above Older: it
+  says it read that many, and Older goes on.
+
+## The twenty-fourth review's fixes (#2761)
+
+- Editing in the browser:
+  - "Add file" with a name that's there says so: it used to replace that file (with mode 644).
+  - A pull request is offered on the default branch only: a change goes there, so from another
+    branch it carried that branch's whole work. On another branch the edit is committed to it; a
+    tag or a changeset links to editing the file on the default branch.
+  - Tab indents and Shift+Tab outdents each selected line (it replaced the selection), through
+    the browser so Undo takes it back, with the file's own unit (a tab for tab-indented files,
+    Makefiles and Go; else its two or four spaces; a new file two).
+  - A byte order mark goes back as it came; a file mixing line endings says the save writes
+    Unix's (a text box can't keep both).
+  - Leaving through a link with unsaved edits asks in roll's dialog (`useBlocker`), not only on
+    closing the tab; the new file's name error is the field's description.
+- A filtered history page (20,000 changesets of synchronous reads) runs off the async threads.
+- A README's highlighted code is kept by its HTML (checked whole on every hit, 8 M characters in
+  all): the server rendered it on every visit.
+- The gap after a diff's last change has its row before the file is read (twenty down), unless the
+  patch shows it reached the end (an added file, a `\ No newline`).
+- A gap button keeps the focus as lines come in; a README's copy says "Copied" to a screen reader.
+- READMEs in GitHub's order: `.github/`'s, then the root's, then `docs/`'s.
+- GitLab's `/-/commits/<rev>`, `/-/merge_requests`, `/-/branches` and `/-/releases` land;
+  `/releases/latest` asks the API for it (a page of prereleases hid it).
+- To fit the repo page (590 KiB), a package's kind icon and tag chip are their own module
+  (`packages/chips.tsx`): the repo page loaded all of `packages/shared.tsx` for them. Repo page:
+  588 of 590 KiB.
+
+## History's rows name their branches and tags (#2762)
+
+- A row in a history names the branches and tags at its changeset (GitHub's commit list labels):
+  branches first, three, then how many more, each a link to its own history. The page reads the
+  refs beside its log (`refMarks` in `lib/repo-read.ts`); a ref under `refs/` that isn't a tag
+  isn't marked.
+
+## Deleting, uploading, and an edit's preview (#2765)
+
+- Delete (beside Edit on a file) and Upload (beside Add file on a folder) open the editor's page in
+  those modes (`?delete=1`, `?upload=1`): a delete says what goes and commits `delete: true`; an
+  upload takes picked or dropped files (25 MB each, 40 MB in all, inside the API's limits in
+  base64), says which replace a file there (keeping its mode), and lands to the folder. The same
+  commit section as an edit: straight to the branch, or a pull request on the default branch.
+- An edit's "Preview changes" shows its diff against the file as read, in the diff view
+  (`toPatch` in `lib/diff.ts` makes `diffLines`' rows a patch with three lines of context).
+
+## The twenty-fifth review's fixes (#2766)
+
+- Shift+Tab with the caret in a line's indent selected the whole file (the selection's end went
+  before its start), so the next key replaced it: the caret stays a caret on its line. A tab unit
+  outdents spaces by up to four.
+- A followed file's history two pages past a rename went back to the new name (the API leaves out
+  `cursor_path` when it hasn't changed): the older name carries on.
+- "Preview changes" compares only what's between the lines both versions share (a one-line edit
+  of a 2,500-line file showed as every line replaced: the LCS gives up past 2,000 by 2,000), and
+  without the final newline (a phantom last line; adding or taking it away is said instead). The
+  text box stays while the preview shows, so its undo, caret and scroll do too.
+- The gap row after the last change was an empty bar wherever nothing can be expanded (a
+  preview, a submodule): it's marked only where a file can be read (`canExpand`), find too.
+- The README highlight cache counted a concurrent render's entry twice, and emptied itself.
+- The edit page's address keeps its own key (`?new=1`, not a `mode` the router would add), and
+  another file or mode is another editor (nothing typed for one goes to the other).
+- Uploads: a dropped folder is named and left out; a name a folder or link here has is refused.
+- A history page reads only the refs at its changesets (`GET …/refs?at=`, MCP's `list_refs` too):
+  every tag came with every page. A followed rename in a changeset deleting over 2,000 files looks
+  among the same name only.
+
+## Code search shows each match's surroundings (#2770)
+
+- `GET …/search?context=1-3` (and MCP's `search_code`) keeps the lines before and after each match
+  (`before`, `after`; code-index's matcher, at a revision too). The search page asks for two and
+  shows each file's matches in runs with their surroundings, those that touch joined and a `⋯`
+  between the rest, the matched lines brighter (`lib/search-context.ts`).
+
+## Every branch and tag downloads (#2771)
+
+- Branches and Tags give each row a ZIP link (GitHub's per-ref Download ZIP: its files without
+  git, `…/archive/<ref>.zip`, by its full name so a tag and a branch of one name differ; a token
+  reader's private download through `DownloadLink`). The header's Clone menu keeps the default
+  branch's.
+
+## A CSV or TSV file is a table (#2772)
+
+- A `.csv` or `.tsv` file opens as a table (GitHub's): its first row the header, each row
+  numbered, quoted fields as RFC 4180 has them (commas, line breaks, doubled quotes), a cell's
+  long text on hover; Preview and Code switch as a Markdown file's do. Parsed in the loader and
+  bounded (1,000 rows, 50 columns, 500 characters a cell; said when cut), so only what shows leaves
+  it (`lib/csv.ts`).
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2251,33 +2387,40 @@ Ranked by what a person notices first. The top item is in progress.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
    - Blame's rows don't link a message's `#123` (history and the changeset's page do).
-   - README code blocks aren't highlighted or copyable; `> [!NOTE]` alerts and `:emoji:` print as
-     written; a README only in `.github/` or `docs/` isn't found.
-   - No editing from the browser (edit, new file, upload, delete).
-   - Commits can't be filtered (author, date, message), rows have no branch or tag marks.
-   - A file's history doesn't follow renames, and stops at 20,000 changesets without saying so.
+   - A README's `:emoji:` shortcodes print as written (comrak's shortcodes need a new crate).
+   - The browser's editor is a text box (no highlighting or line numbers), and can't rename a file.
+   - A file's history follows exact renames only (a rename with edits stops it, as the diff's
+     renames do).
    - A branch with a `/` in a GitHub-shaped `/tree/feature/login/src` reads as `feature`.
-   - Download ZIP is the default branch only (no archive on a branch's or a tag's page).
-   - Search shows no context lines, no page past its cap, code only.
-   - Branches can't be deleted or made; a branch doesn't link its open change; tags sort by time.
-   - PDF, CSV, notebooks and video get "binary"; an SVG has no source view.
+   - Search has no page past its cap, and searches code only.
+   - A branch doesn't link its open change; tags sort by time. (No New or Delete branch: in roll a
+     pushed branch opens its pull request, and deleting one closes it; a branch made empty here
+     would open an empty one.)
+   - PDF, notebooks and video get "binary"; an SVG has no source view.
    - Single-child folders aren't folded (`src/main/java/com/acme`); a submodule row is plain text.
    - No fork for a reader of a public repo; clone is HTTPS only.
-3. **The twenty-third review's rest** (#2734-#2745): a squash-merged pull request's changeset has
+3. **The twenty-fifth review's rest** (#2760-#2765): a rename with edits ends a file's history
+   (exact renames only); a new file and Markdown have no preview; the editor's view switch has no
+   arrow keys; delete mode doesn't guard a typed message; opening the editor runs the folder's
+   last-change scan it doesn't use.
+4. **The twenty-fourth review's rest** (#2746-#2759): a history filter by `since` reads on to the
+   root (author times needn't fall along history); `#N` links whether or not it exists, and a
+   mirrored host's `(#1234)` names roll's 1234; the editor has no rename or line numbers; `/commits/feature/x` reads a slash branch as `feature`.
+5. **The twenty-third review's rest** (#2734-#2745): a squash-merged pull request's changeset has
    no "Landed from" (no head to find it by: the host's merge commit isn't stored); `/raw/…`,
    `/issues/new` and `/actions` from GitHub are 404s; expanding keeps no scroll anchor; the git id
    button's "copied" isn't announced.
-4. **The twenty-second review's rest** (#2723-#2724): a failed review-file read has no test (blob
+6. **The twenty-second review's rest** (#2723-#2724): a failed review-file read has no test (blob
    reads have no fault hook to make one fail); "Owned by" links names no roll owner may have;
    `RepoIndex::lookup` repeats `definitions` and `references`' SQL; the touch button hides on a
    sideways pan too.
-5. **The twenty-first review's rest** (#2716-#2721):
+7. **The twenty-first review's rest** (#2716-#2721):
    - Names outside ASCII: the index reads only ASCII names (`[A-Za-z_$][A-Za-z0-9_$]*`), so the
      lookup stays ASCII until the index reads any script's (a rebuild of every index).
-6. **The twentieth review's rest** (#2699-#2711), most harmful first:
+8. **The twentieth review's rest** (#2699-#2711), most harmful first:
    - The symbol panel answers only for the default branch (a change's head or an old tag shows the
      default branch's places, saying so).
-7. **The nineteenth review's rest** (#2680-#2697), most harmful first:
+9. **The nineteenth review's rest** (#2680-#2697), most harmful first:
    - A file windowed past 2,000 lines can't be selected whole (⌘A copies what's drawn): Copy is
      the way, and says so nowhere.
    - "Unrelated" histories on a repo past 200,000 changesets read as too far apart, and a first
@@ -2287,27 +2430,27 @@ Ranked by what a person notices first. The top item is in progress.
      is a guess (22 px) rather than a measured row; a long file's server page holds its first 128
      lines only.
    - Renames with edits (under 100% similar) still read as a delete and an add.
-8. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
+10. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
    harmful first:
    - Blame's way back leads to a "binary" page when the older file was.
    - Compare: the list is first-parent only (a merge of 40 reads as one); the branches page has no ahead and behind (a
      walk per branch: wants a cached count).
-9. **The seventeenth review's rest**, most harmful first:
+11. **The seventeenth review's rest**, most harmful first:
    - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
-10. **The twelfth review's rest**, most harmful first:
+12. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
-11. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
+13. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
    operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),
    or used by the CLI's flows (`valuesDelta`, `unstored`, `ensureEnvironment`). Every contract
    route a person reaches for has a client now (#2447).
-12. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
+14. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
    (pooling is #2317).
-13. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+15. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-14. Left as they are, with the reasons: generated notes saved as a release's body keep no outside
+16. Left as they are, with the reasons: generated notes saved as a release's body keep no outside
    mark (`list_releases` returns them as a writer's text: a writer chose to publish them, as on
    GitHub); a published release's watchers are told inside the
    publishing write (at most 1,000 rows, each a select and an upsert: bounded, and the rows can't
@@ -2317,7 +2460,7 @@ Ranked by what a person notices first. The top item is in progress.
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-15. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+17. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),

@@ -2460,26 +2460,41 @@ async fn health(AxState(e): S) -> crate::Result<Json<Value>> {
     Ok(Json(serde_json::json!({ "reseal": r.map(|r| r.json()) })))
 }
 
-/// `GET /v1/previews/mail/me`: `{note_mail: "all" | "threads" | "off"}`, the caller's own setting
-/// for the mail about notes, in every project.
+/// `GET /v1/previews/mail/me`: `{note_mail: "all" | "threads" | "off", preview_mail: bool}`, the
+/// caller's own settings for the mail about notes and about their pushes' failed previews, in
+/// every project.
 async fn my_mail(AxState(e): S, who: Option<axum::Extension<roll_auth::SignedIn>>) -> crate::Result<Json<Value>> {
     let user = person(who)?;
-    let mail = blocking(e, move |e| e.store.note_mail(&user)).await?;
-    Ok(Json(json!({ "note_mail": mail })))
+    let (note_mail, preview_mail) = blocking(e, move |e| Ok((e.store.note_mail(&user)?, e.store.preview_mail(&user)?))).await?;
+    Ok(Json(json!({ "note_mail": note_mail, "preview_mail": preview_mail })))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MyMailBody {
-    note_mail: crate::notes::NoteMail,
+    note_mail: Option<crate::notes::NoteMail>,
+    preview_mail: Option<bool>,
 }
 
-/// `PUT /v1/previews/mail/me` `{note_mail}`: what of the mail about notes reaches the caller.
+/// `PUT /v1/previews/mail/me` `{note_mail?, preview_mail?}` (one at least): what of previews'
+/// mail reaches the caller. Both settings back.
 async fn put_my_mail(AxState(e): S, who: Option<axum::Extension<roll_auth::SignedIn>>, b: Bytes) -> crate::Result<Json<Value>> {
     let user = person(who)?;
-    let MyMailBody { note_mail } = body(&b)?;
-    blocking(e, move |e| e.store.set_note_mail(&user, note_mail)).await?;
-    Ok(Json(json!({ "note_mail": note_mail })))
+    let MyMailBody { note_mail, preview_mail } = body(&b)?;
+    if note_mail.is_none() && preview_mail.is_none() {
+        return Err(Error::BadRequest("note_mail or preview_mail".into()));
+    }
+    let (note_mail, preview_mail) = blocking(e, move |e| {
+        if let Some(m) = note_mail {
+            e.store.set_note_mail(&user, m)?;
+        }
+        if let Some(on) = preview_mail {
+            e.store.set_preview_mail(&user, on)?;
+        }
+        Ok((e.store.note_mail(&user)?, e.store.preview_mail(&user)?))
+    })
+    .await?;
+    Ok(Json(json!({ "note_mail": note_mail, "preview_mail": preview_mail })))
 }
 
 #[derive(Deserialize)]
@@ -2516,18 +2531,20 @@ fn bad_unsubscribe() -> Response {
 /// `GET /v1/previews/unsubscribe?t=…`: what the link does and a button to do it. A GET never
 /// acts (mail scanners open links).
 async fn unsubscribe_page(AxState(e): S, Query(q): Query<UnsubscribeQuery>) -> Response {
-    if e.unsubscribe_person(&q.t).is_none() {
-        return bad_unsubscribe();
+    match e.unsubscribe_what(&q.t) {
+        None => bad_unsubscribe(),
+        Some(crate::notes::Unsubscribe::Notes) => unsubscribe_html(StatusCode::OK, "Stop roll previews' mail about notes?", "You won't get mail about notes and replies on previews, in any project. Your previews mail settings in roll turn it back on.", Some(&q.t)),
+        Some(crate::notes::Unsubscribe::Failed) => unsubscribe_html(StatusCode::OK, "Stop mail about your failed previews?", "You won't get mail when a preview of your push fails, in any project. Your previews mail settings in roll turn it back on.", Some(&q.t)),
     }
-    unsubscribe_html(StatusCode::OK, "Stop roll previews' mail about notes?", "You won't get mail about notes and replies on previews, in any project. Your previews mail settings in roll turn it back on.", Some(&q.t))
 }
 
 /// `POST /v1/previews/unsubscribe?t=…` (RFC 8058; a mail program's one click, or the page's
-/// button): the link's person gets none of the mail about notes now. The token is the credential
-/// and a POST is never a scanner's, so the body isn't read.
+/// button): the link's person gets none of the mail it's about now (notes, or failed previews).
+/// The token is the credential and a POST is never a scanner's, so the body isn't read.
 async fn unsubscribe(AxState(e): S, Query(q): Query<UnsubscribeQuery>) -> Response {
     match blocking(e, move |e| e.unsubscribe(&q.t)).await {
-        Ok(()) => unsubscribe_html(StatusCode::OK, "You're unsubscribed", "roll previews' mail about notes won't reach you. Your previews mail settings in roll turn it back on.", None),
+        Ok(crate::notes::Unsubscribe::Notes) => unsubscribe_html(StatusCode::OK, "You're unsubscribed", "roll previews' mail about notes won't reach you. Your previews mail settings in roll turn it back on.", None),
+        Ok(crate::notes::Unsubscribe::Failed) => unsubscribe_html(StatusCode::OK, "You're unsubscribed", "Mail about your pushes' failed previews won't reach you. Your previews mail settings in roll turn it back on.", None),
         Err(Error::BadRequest(_)) => bad_unsubscribe(),
         Err(e) => e.into_response(),
     }
