@@ -2515,6 +2515,12 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
 - A code search cut at its first 100 matches offers the rest up to the API's 500 ("show up to
   500", `?more=1`, the query kept); past that, narrowing the path is still the way.
 
+
+## A file's name stays in view (#STICKY)
+
+- A file's header in a diff (its name, counts and actions) sticks under the page's header while its
+  lines scroll, as GitHub's does, on every diff: the file's box clips its corners with
+  `overflow-clip`, not `hidden` (which made it a scroller the header stuck inside, so never).
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2539,8 +2545,7 @@ Ranked by what a person notices first. The top item is in progress.
 3. **A pull request's page, against GitHub's** (#2793's review): a revisions list (any two
    revisions compared); a timeline of pushes,
    reviews, labels, draft and queue events; an update/rebase from the page (the files both
-   changed are said since #2797); auto-land when checks pass; sticky file headers on long diffs, a
-   persistent file tree; huge files' "Load diff"; a pending review's drafts kept on a
+   changed are said since #2797); auto-land when checks pass; a persistent file tree; huge files' "Load diff"; a pending review's drafts kept on a
    new revision at stale lines; editing and deleting diff comments, reactions, mentions; links to
    a line; Viewed marks across devices; file-level comments; reopening; the linked
    issue by number (the change has only its `wi_` id).
