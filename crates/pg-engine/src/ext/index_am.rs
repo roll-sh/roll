@@ -31,6 +31,8 @@ pub struct ScanState {
     /// without predicate locks of its own: index_beginscan's PredicateLockRelation) and the
     /// entry ranges its scan reads.
     pub lock: Option<(u32, Vec<(Vec<u8>, Vec<u8>)>)>,
+    /// Each row it fetches SIRead-locked, before its recheck (`exec::scan::next_stored`).
+    pub lock_rows: bool,
 }
 
 impl ScanState {
@@ -48,6 +50,7 @@ impl ScanState {
             form: Box::new(move |v| r.am.entry_value(&am, v)),
             pending: Default::default(),
             lock: None,
+            lock_rows: false,
         })
     }
 

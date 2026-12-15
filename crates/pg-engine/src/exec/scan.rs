@@ -875,9 +875,11 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
         let mut state = crate::ext::index_am::ScanState::open(r, &s.table, ix, &bix.keys, &orderbys, ctx)?;
         // (SSI: the index's relation SIRead-locked at the first fetch, as index_beginscan locks
         // an access method's without predicate locks of its own (ampredlocks false: pgvector's
-        // HNSW and IVFFlat); the rows fetched are locked as they're returned, `emit`.)
+        // HNSW and IVFFlat); each row as it's fetched, before its recheck, as
+        // heapam_index_fetch_tuple does: `next_stored`.)
         if predicate_locked(&s.table, ctx) {
             state.lock = Some((ix.oid, ranges.clone()));
+            state.lock_rows = true;
         }
         let mut plan = s.clone();
         plan.access = Access::Seq;
@@ -1482,6 +1484,7 @@ fn bind_scan(
 /// An index or bitmap heap scan fetched row `key` (stored as `bytes`): PredicateLockTID on
 /// its tuple (not one this transaction wrote), and the conflicts out to the concurrent
 /// transactions that changed it.
+#[inline(always)]
 pub fn ssi_fetched(t: &Table, key: &[u8], bytes: &[u8], ctx: &ExecCtx) -> Result<()> {
     let mine = ctx.txn.borrow().written_by(key).is_some();
     let me = ctx.txn.borrow().id;
@@ -1501,6 +1504,14 @@ pub fn ssi_fetched(t: &Table, key: &[u8], bytes: &[u8], ctx: &ExecCtx) -> Result
         }
     }
     ctx.sess.db.ssi.read_row(me, t.oid, key)
+}
+
+/// `ssi_fetched` for a row an extension access method's scan fetched (`next_stored`). Out of
+/// line, and `ssi_fetched` inlined: `emit`, whose one call kept it inlined, stays as it was
+/// (with the AM's rows locked in `emit`, LLVM outlined it there: point selects +1.3%).
+#[inline(never)]
+fn ssi_fetched_am(t: &Table, key: &[u8], bytes: &[u8], ctx: &ExecCtx) -> Result<()> {
+    ssi_fetched(t, key, bytes, ctx)
 }
 
 /// SSI for a bitmap index scan (btgetbitmap, hashgetbitmap, gingetbitmap): SIRead locks on
@@ -4944,6 +4955,9 @@ impl ScanNode {
             loop {
                 while let Some((check, k, row)) = am.pending.pop_front() {
                     let Some(row) = row else { continue };
+                    if am.lock_rows {
+                        ssi_fetched_am(&self.plan.table, &k, &row, ctx)?;
+                    }
                     if check.is_some() {
                         let cols = decode_table_row(&self.plan.table, &row)?;
                         if !am.keep(&k, check.as_ref(), &cols, ctx)? {
@@ -8752,7 +8766,7 @@ impl ScanNode {
                 None => self.full_row(key, bytes, ctx)?,
             },
         };
-        if (self.plan.index.is_some() || self.keys.is_some() || self.am.is_some())
+        if (self.plan.index.is_some() || self.keys.is_some())
             && self.only.is_none()
             && self.ios_cols.is_none()
             && predicate_locked(&self.plan.table, ctx)
