@@ -766,7 +766,7 @@ fn flows_line(v: &crate::model::PreviewVisualReview) -> String {
     for f in v.flows.iter().filter(|f| f.state == "needs_sign_in").take(5) {
         let svc = f.sign_in.as_deref().map(code).unwrap_or_else(|| "its service".into());
         let inn = f.engine.as_deref().map(|e| format!(" in {}", crate::model::engine_name(e))).unwrap_or_default();
-        out.push_str(&format!("**Flow {}{inn}** stops at a sign-in on main too (step {}): {svc} has no sign-in for its flows, so they run signed out. Give it one in the project's preview settings (`github.logins`).
+        out.push_str(&format!("**Flow {}{inn}** stops at a sign-in on main too (step {}): {svc} has no sign-in for its flows, so they run signed out. Give it one in the project's preview settings (`checks.logins`).
 
 ", code(&f.name), f.step.unwrap_or(0)));
     }
@@ -801,12 +801,12 @@ fn stories(n: u32) -> String {
 }
 
 /// The pages under review that move by themselves (Argos's flaky screenshots): their difference
-/// may be only that, and `github.hide` can name what moves.
+/// may be only that, and `checks.hide` can name what moves.
 fn unstable_line(v: &crate::model::PreviewVisualReview) -> String {
     let moving: Vec<String> = v.pages.iter().filter(|p| p.unstable && p.by.is_none()).map(|p| if p.path.is_empty() { "the first page".to_string() } else { format!("`{}`", p.path.replace('`', "'")) }).collect();
     match moving.len() {
         0 => String::new(),
-        _ => format!("{} moves by itself (two captures a second apart differ), so the difference may be only that: `github.hide` can blank what moves.\n\n", moving.join(", ")),
+        _ => format!("{} moves by itself (two captures a second apart differ), so the difference may be only that: `checks.hide` can blank what moves.\n\n", moving.join(", ")),
     }
 }
 
@@ -1414,7 +1414,7 @@ fn routes_line(s: &crate::model::PreviewSlowerRoutes, branch: &str) -> String {
     format!("{what} (the median of the last hour's traces): {}.\n\n", each.join("; "))
 }
 
-/// The endpoints' times against the branch's (`github.endpoints`): each path the project named,
+/// The endpoints' times against the branch's (`checks.endpoints`): each path the project named,
 /// timed on the preview's data, the slower ones said so.
 fn endpoints_line(endpoints: &[crate::model::PreviewEndpoint], branch: &str) -> String {
     let each: Vec<String> = endpoints
@@ -1733,7 +1733,7 @@ mod preview_tests {
         let mut partly = review("changed", None);
         partly.pages = [("", Some("ada")), ("/pricing", None)].map(|(path, by)| crate::model::PreviewPageReview { path: path.into(), percent: 8.0, by: by.map(Into::into), unstable: path == "/pricing", failed: None }).to_vec();
         assert_eq!(visual_status(&partly), ("pending", "Differs from main by 8.0%: 1 of 2 pages accepted, accept the rest in roll".into()));
-        assert!(review_line(&partly, None).unwrap().ends_with("`/pricing` moves by itself (two captures a second apart differ), so the difference may be only that: `github.hide` can blank what moves.\n\n"), "a page that moves is said to");
+        assert!(review_line(&partly, None).unwrap().ends_with("`/pricing` moves by itself (two captures a second apart differ), so the difference may be only that: `checks.hide` can blank what moves.\n\n"), "a page that moves is said to");
         assert_eq!(visual_status(&review("accepted", Some("ada"))), ("success", "Accepted by ada: differs from main by 8.0%".into()));
         assert_eq!(visual_status(&review("unchanged", None)).0, "success");
         assert_eq!(

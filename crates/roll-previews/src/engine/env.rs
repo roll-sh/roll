@@ -185,19 +185,19 @@ impl EnvSource for Engine {
 }
 
 impl Engine {
-    /// The sign-in a browser run takes first (`github.login`: screenshots, `try`), and why there's
+    /// The sign-in a browser run takes first (`checks.login`: screenshots, `try`), and why there's
     /// none when the project has one: a fork's preview signs in with nothing (its code would get
     /// what's typed), and one whose variables can't be read is taken signed out.
     pub(super) async fn run_login(&self, r: &Row) -> (Option<crate::ports::Login>, Option<String>) {
-        self.login_with(r, self.store.settings(&r.project_id).ok().and_then(|s| s.github.login)).await
+        self.login_with(r, self.store.settings(&r.project_id).ok().and_then(|s| s.checks.login)).await
     }
 
-    /// The sign-in `service`'s flows' runs take first (`github.logins.<service>`; the first
-    /// service's, `github.login` where it has none there), and why there's none where the project
-    /// has one: never on a fork's preview, as `github.login` isn't.
+    /// The sign-in `service`'s flows' runs take first (`checks.logins.<service>`; the first
+    /// service's, `checks.login` where it has none there), and why there's none where the project
+    /// has one: never on a fork's preview, as `checks.login` isn't.
     pub(super) async fn flows_login(&self, r: &Row, service: &str, first: bool) -> (Option<crate::ports::Login>, Option<String>) {
         let s = self.store.settings(&r.project_id).ok();
-        let rule = s.and_then(|s| s.github.logins.get(service).cloned().or(if first { s.github.login } else { None }));
+        let rule = s.and_then(|s| s.checks.logins.get(service).cloned().or(if first { s.checks.login } else { None }));
         self.login_with(r, rule).await
     }
 
@@ -212,7 +212,7 @@ impl Engine {
         }
     }
 
-    /// `github.login` with its `$NAME`s from the preview's own environment, as a start of its
+    /// `checks.login` with its `$NAME`s from the preview's own environment, as a start of its
     /// would get them (its secrets without dynamic credentials, then the project's and its own
     /// variables; a reference never as text), each masked wherever the preview's words are kept,
     /// as a value its steps type as written is (it may be a password someone pasted).
@@ -225,7 +225,7 @@ impl Engine {
                 if let crate::settings::Step::Type(_, text) = st
                     && let Some(name) = crate::settings::var_ref(text)
                 {
-                    let v = vars.get(name).ok_or_else(|| anyhow::anyhow!("github.login's ${name} isn't a variable of the preview's"))?.clone();
+                    let v = vars.get(name).ok_or_else(|| anyhow::anyhow!("checks.login's ${name} isn't a variable of the preview's"))?.clone();
                     used.push(v.clone());
                     *text = v;
                 }

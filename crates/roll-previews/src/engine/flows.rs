@@ -4,7 +4,7 @@
 //! the flow was recorded on run again as `<name>@flows` on copy-on-write copies of every branch,
 //! deleted after, so a flow's writes never reach what the preview serves and the next run starts
 //! from the same data. A service's flows go in runs of 40 checkpoints at most, in Chromium and in
-//! each other engine the project asks for (`github.flow_browsers`), side by side, each on fresh
+//! each other engine the project asks for (`checks.flow_browsers`), side by side, each on fresh
 //! copies of its own.
 
 use super::*;
@@ -75,7 +75,7 @@ impl FlowsTaken {
 }
 
 /// The runtime fact a screenshot run leaves beside [`FLOWS_RAN`]: how the other engines it replayed
-/// the flows in (`github.flow_browsers`) went, at its head ([`EnginesRan`]), so turning one on
+/// the flows in (`checks.flow_browsers`) went, at its head ([`EnginesRan`]), so turning one on
 /// replays main's at once and one that broke is asked once more.
 pub(super) const FLOWS_ENGINES: &str = "flows_engines";
 
@@ -311,10 +311,10 @@ impl Engine {
         self.flows_for_run(r).is_ok_and(|flows| flows != ran || (!flows.is_empty() && !engines.settled(r.build(), &flows, &now)))
     }
 
-    /// The engines the project's flows replay in besides Chromium (`github.flow_browsers`), as
+    /// The engines the project's flows replay in besides Chromium (`checks.flow_browsers`), as
     /// roll checks them.
     pub(super) fn flow_engines(&self, r: &Row) -> Vec<String> {
-        let s = self.store.settings(&r.project_id).map(|s| s.github.flow_browsers).unwrap_or_default();
+        let s = self.store.settings(&r.project_id).map(|s| s.checks.flow_browsers).unwrap_or_default();
         s.into_iter().filter(|b| crate::flows::FLOW_BROWSERS.contains(&b.as_str())).collect()
     }
 
@@ -342,9 +342,9 @@ impl Engine {
         let mut taken = FlowsTaken { shot: None, data: Vec::new(), kept: Vec::new(), inputs: Vec::new(), failed: Vec::new(), failed_ms: 0, not_its_code: Vec::new(), replayed: Vec::new(), missed: Vec::new() };
         let shares = crate::flows::shares(ran);
         let mut units: Vec<FlowsUnit> = Vec::new();
-        // Each service's sign-in for its flows (`github.logins`; the first's, `github.login` where
+        // Each service's sign-in for its flows (`checks.logins`; the first's, `checks.login` where
         // it has none there), resolved once a run, and why there's none.
-        let logins_set = self.store.settings(&r.project_id).map(|s| s.github.logins).unwrap_or_default();
+        let logins_set = self.store.settings(&r.project_id).map(|s| s.checks.logins).unwrap_or_default();
         let mut logins: HashMap<String, (Option<crate::ports::Login>, Option<String>)> = HashMap::new();
         for (i, svc) in services.iter().enumerate() {
             if !ran.iter().any(|f| f.service.as_deref().unwrap_or(&services[0].name) == svc.name) {
@@ -379,7 +379,7 @@ impl Engine {
         let (inputs, rest) = self.flows_inputs(r, base).await?;
         let passed: Vec<FlowsPassed> = if r.change_id.is_some() && !main { self.store.runtime_fact(&r.id, FLOWS_PASSED)?.unwrap_or_default() } else { Vec::new() };
         let had: Vec<String> = self.store.page_checks(&r.id)?.into_iter().map(|p| p.path).collect();
-        let browser_paths = self.store.settings(&r.project_id).map(|s| s.github.browser_paths).unwrap_or_default();
+        let browser_paths = self.store.settings(&r.project_id).map(|s| s.checks.browser_paths).unwrap_or_default();
         let mut run: Vec<(FlowsUnit, String)> = Vec::new();
         // (where, the flows, the head whose results they keep, none of their code is in the push)
         let mut kept: Vec<(String, Vec<String>, String, bool)> = Vec::new();
@@ -512,9 +512,9 @@ impl Engine {
         }
         // The first service's sign-in is said with its screenshots'.
         match (&u.login, why_out) {
-            (Some(l), _) if !first => self.store.log(&r.id, &format!("its flows on {} signed in through {} first (github.logins.{})", svc.name, l.page, svc.name))?,
+            (Some(l), _) if !first => self.store.log(&r.id, &format!("its flows on {} signed in through {} first (checks.logins.{})", svc.name, l.page, svc.name))?,
             (None, Some(why)) if !first => self.store.log(&r.id, &format!("its flows on {} ran signed out: {why}", svc.name))?,
-            (None, None) if signs_in && !first => self.store.log(&r.id, &format!("its flows on {} ran signed out: the project gives {} no sign-in for its flows (github.logins.{})", svc.name, svc.name, svc.name))?,
+            (None, None) if signs_in && !first => self.store.log(&r.id, &format!("its flows on {} ran signed out: the project gives {} no sign-in for its flows (checks.logins.{})", svc.name, svc.name, svc.name))?,
             _ => {}
         }
         Ok(())
@@ -525,7 +525,7 @@ impl Engine {
     /// there go one after another; `until`: when the screenshot run's flows' time is up.
     async fn flows_unit(&self, r: &Row, u: &FlowsUnit, base: &crate::ports::ShotOptions, own: &tokio::sync::Mutex<()>, until: std::time::Instant) -> anyhow::Result<UnitTaken> {
         let (svc, flows, engine) = (&u.svc, &u.flows, u.engine.as_deref());
-        // Its service's own sign-in (`github.logins`, the first's `github.login`), or none.
+        // Its service's own sign-in (`checks.logins`, the first's `checks.login`), or none.
         let opts = crate::ports::ShotOptions { pages: flows.iter().flat_map(|f| f.pages_in(engine)).collect(), flows: u.replay.clone(), hide: base.hide.clone(), login: u.login.clone(), pages_only: true, engine: u.engine.clone(), coverage: u.coverage, record: u.record, ..Default::default() };
         let n = crate::flows::run_index(u.share, engine);
         let mut out = UnitTaken { shot: None, on_copy: false, own_data: None, own: false, late: false, whole: false, failed: false, failed_ms: 0, missed: None };
@@ -621,7 +621,7 @@ impl Engine {
     /// differs between the merge base and either revision (main's coverage is the merge base's:
     /// what the change did before the kept run is that run's code too, and a revert, or main's
     /// changes a rebase brought in, differ there too), with `globs` the paths only the service's
-    /// browser runs (`github.browser_paths`). `shapes` keeps the files read for one push's runs.
+    /// browser runs (`checks.browser_paths`). `shapes` keeps the files read for one push's runs.
     async fn code_unreached(&self, r: &Row, u: &FlowsUnit, p: &FlowsPassed, globs: &[String], shapes: &mut HashMap<String, Option<crate::coverage::Shape>>) -> std::result::Result<(), crate::coverage::Why> {
         use crate::coverage::{Covered, Why};
         let (Some(from), Some(to)) = (p.revision.as_deref(), u.svc.revision.as_deref()) else { return Err(Why::PathsUnknown) };
@@ -1014,7 +1014,7 @@ impl Engine {
     /// to its first step it can't replay; none on a fork's preview at a head nobody approved (its
     /// code would be driven with the team's steps before a writer looked at it), and on one a
     /// writer approved, none of the values given to typed steps (its code would get them, as it
-    /// would `github.login`'s): each stops before its first.
+    /// would `checks.login`'s): each stops before its first.
     pub fn flows_for_run(&self, r: &Row) -> Result<Vec<FlowRun>> {
         let approved = r.trusted || (r.state != State::AwaitingApproval && self.store.ran_head(&r.id)?.as_deref() == Some(r.build()));
         let services: Vec<String> = self.store.services(&r.id)?.into_iter().map(|s| s.name).collect();
@@ -1110,7 +1110,7 @@ struct FlowsUnit {
     flows: Vec<FlowRun>,
     /// `flows` as its runs replay them: their `$NAME`s in place ([`Engine::flows_with_vars`]).
     replay: Vec<FlowRun>,
-    /// The sign-in its runs take first (`github.logins`, the first service's `github.login`).
+    /// The sign-in its runs take first (`checks.logins`, the first service's `checks.login`).
     login: Option<crate::ports::Login>,
     /// Main's Chromium run: it says what each flow ran ([`crate::coverage`]).
     coverage: bool,

@@ -10401,6 +10401,82 @@
      "null"
     ]
    },
+   "checks": {
+    "properties": {
+     "baseline": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     },
+     "budget": {
+      "properties": {
+       "bytes": {
+        "type": [
+         "number",
+         "null"
+        ]
+       },
+       "cls": {
+        "type": [
+         "number",
+         "null"
+        ]
+       },
+       "lcp_ms": {
+        "type": [
+         "number",
+         "null"
+        ]
+       },
+       "load_ms": {
+        "type": [
+         "number",
+         "null"
+        ]
+       }
+      },
+      "type": [
+       "object",
+       "null"
+      ]
+     },
+     "hide": {
+      "type": [
+       "array",
+       "null"
+      ]
+     },
+     "pages": {
+      "type": [
+       "array",
+       "null"
+      ]
+     },
+     "screenshot": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     },
+     "visual_threshold": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "widths": {
+      "type": [
+       "array",
+       "null"
+      ]
+     }
+    },
+    "type": [
+     "object",
+     "null"
+    ]
+   },
    "crons": {
     "type": [
      "boolean",
@@ -10459,44 +10535,6 @@
    },
    "github": {
     "properties": {
-     "baseline": {
-      "type": [
-       "boolean",
-       "null"
-      ]
-     },
-     "budget": {
-      "properties": {
-       "bytes": {
-        "type": [
-         "number",
-         "null"
-        ]
-       },
-       "cls": {
-        "type": [
-         "number",
-         "null"
-        ]
-       },
-       "lcp_ms": {
-        "type": [
-         "number",
-         "null"
-        ]
-       },
-       "load_ms": {
-        "type": [
-         "number",
-         "null"
-        ]
-       }
-      },
-      "type": [
-       "object",
-       "null"
-      ]
-     },
      "comment": {
       "type": [
        "boolean",
@@ -10509,39 +10547,9 @@
        "null"
       ]
      },
-     "hide": {
-      "type": [
-       "array",
-       "null"
-      ]
-     },
-     "pages": {
-      "type": [
-       "array",
-       "null"
-      ]
-     },
-     "screenshot": {
-      "type": [
-       "boolean",
-       "null"
-      ]
-     },
      "status": {
       "type": [
        "boolean",
-       "null"
-      ]
-     },
-     "visual_threshold": {
-      "type": [
-       "number",
-       "null"
-      ]
-     },
-     "widths": {
-      "type": [
-       "array",
        "null"
       ]
      }
@@ -10701,6 +10709,82 @@
      "null"
     ]
    },
+   "checks": {
+    "properties": {
+     "baseline": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     },
+     "budget": {
+      "properties": {
+       "bytes": {
+        "type": [
+         "number",
+         "null"
+        ]
+       },
+       "cls": {
+        "type": [
+         "number",
+         "null"
+        ]
+       },
+       "lcp_ms": {
+        "type": [
+         "number",
+         "null"
+        ]
+       },
+       "load_ms": {
+        "type": [
+         "number",
+         "null"
+        ]
+       }
+      },
+      "type": [
+       "object",
+       "null"
+      ]
+     },
+     "hide": {
+      "type": [
+       "array",
+       "null"
+      ]
+     },
+     "pages": {
+      "type": [
+       "array",
+       "null"
+      ]
+     },
+     "screenshot": {
+      "type": [
+       "boolean",
+       "null"
+      ]
+     },
+     "visual_threshold": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "widths": {
+      "type": [
+       "array",
+       "null"
+      ]
+     }
+    },
+    "type": [
+     "object",
+     "null"
+    ]
+   },
    "crons": {
     "type": [
      "boolean",
@@ -10761,44 +10845,6 @@
    },
    "github": {
     "properties": {
-     "baseline": {
-      "type": [
-       "boolean",
-       "null"
-      ]
-     },
-     "budget": {
-      "properties": {
-       "bytes": {
-        "type": [
-         "number",
-         "null"
-        ]
-       },
-       "cls": {
-        "type": [
-         "number",
-         "null"
-        ]
-       },
-       "lcp_ms": {
-        "type": [
-         "number",
-         "null"
-        ]
-       },
-       "load_ms": {
-        "type": [
-         "number",
-         "null"
-        ]
-       }
-      },
-      "type": [
-       "object",
-       "null"
-      ]
-     },
      "comment": {
       "type": [
        "boolean",
@@ -10811,39 +10857,9 @@
        "null"
       ]
      },
-     "hide": {
-      "type": [
-       "array",
-       "null"
-      ]
-     },
-     "pages": {
-      "type": [
-       "array",
-       "null"
-      ]
-     },
-     "screenshot": {
-      "type": [
-       "boolean",
-       "null"
-      ]
-     },
      "status": {
       "type": [
        "boolean",
-       "null"
-      ]
-     },
-     "visual_threshold": {
-      "type": [
-       "number",
-       "null"
-      ]
-     },
-     "widths": {
-      "type": [
-       "array",
        "null"
       ]
      }
