@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
-import { KindIcon, TagChip } from "@/components/packages/shared";
+import { KindIcon, TagChip } from "@/components/packages/chips";
 import type { Repo } from "@/lib/code-api";
 import { KIND_LABEL, packageHref, viewerPackages, type PackageSummary } from "@/lib/packages-api";
 

@@ -18,21 +18,6 @@ use crate::schema::{PRIMARY_TERM_FIELD, Schema};
 use crate::search::{Explanation, Query, QueryRef, QueryVisitor, Scorable, ScoreMode, Scorer, Searcher, SegmentContext, Weight};
 use crate::util::bitset::FixedBitSet;
 
-/// A filter's whole cache identity ([`Query::cache_identity`]): every write, framed by its
-/// length, so two filters have the same bytes only when they wrote the same things.
-#[derive(Default)]
-struct Identity(Vec<u8>);
-
-impl std::hash::Hasher for Identity {
-    fn write(&mut self, bytes: &[u8]) {
-        self.0.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        self.0.extend_from_slice(bytes);
-    }
-    fn finish(&self) -> u64 {
-        crate::buffer::termhash::hash_bytes(&self.0)
-    }
-}
-
 /// A cached bit set with the identity of the filter it is of.
 struct CachedBits {
     identity: Box<[u8]>,
@@ -54,9 +39,8 @@ const MAX_CACHED_IDENTITY: usize = 4096;
 /// one text, and a `term` on a runtime field prints as one on an indexed field does. A
 /// caller's own filter cached by its text would answer for another's restriction of that text.
 pub fn segment_bits(s: &Searcher, seg: &SegmentContext, filter: &QueryRef) -> Result<Arc<FixedBitSet>> {
-    use std::hash::Hasher;
-    let mut id = Identity::default();
-    let identity = (filter.cache_identity(&mut id) && id.0.len() <= MAX_CACHED_IDENTITY).then(|| (id.finish(), id.0));
+    use crate::search::cache::{Identity, slot_in};
+    let identity = Identity::of(filter.as_ref()).filter(|id| id.len() <= MAX_CACHED_IDENTITY).map(|id| (slot_in(s, &id), id));
     if let Some((key, bytes)) = &identity
         && let Some(hit) = seg.core.cache_get::<CachedBits>("bitset_filter", *key)
     {
