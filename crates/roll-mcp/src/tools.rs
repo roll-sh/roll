@@ -2384,7 +2384,7 @@ pub const OTHERS_TEXT: &[&str] = &[
 
 /// Whether `name` is a tool whose answer is customer data ([`DATA`], [`WRITES_DATA`],
 /// [`OTHERS_TEXT`], and roll code's fronted [`CODE_TRANSCRIPTS`]): what it read comes back inside a
-/// per-call boundary (`text::fence`), and marks the grant both untrusted and private for the flow
+/// per-call boundary (`lockdown::fence`), and marks the grant both untrusted and private for the flow
 /// guard (docs/mcp.md, "Customer data is data").
 pub fn answers_data(name: &str) -> bool {
     DATA.contains(&name) || WRITES_DATA.contains(&name) || OTHERS_TEXT.contains(&name) || CODE_TRANSCRIPTS.contains(&name)

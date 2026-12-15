@@ -21,7 +21,8 @@ if [[ ${1:-} == reload ]]; then reload=1; shift; fi
 id=${1:?pass create, the new stopped machine id, or reload and the builder id}
 [[ $id =~ ^m_[a-z0-9]+$ ]]
 if (( reload )); then
-  machines "/$id/stop" -X POST >/dev/null
+  # A builder that stopped on its own (its processes exited) is already stopped.
+  [[ $(machines "/$id" | jq -r .state) == stopped ]] || machines "/$id/stop" -X POST >/dev/null
   for _ in $(seq 120); do [[ $(machines "/$id" | jq -r .state) == stopped ]] && break; sleep 5; done
 fi
 machines "/$id" | jq -e --slurpfile spec machine.json '
