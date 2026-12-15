@@ -2635,7 +2635,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   and goes to the first that's there, at roll's own address (`feature%2Flogin`), its query kept. An
   address that finds nothing either way is still a 404, and a page that reads costs nothing more.
 
-## The editor numbers its lines and renames (#EDITOR)
+## The editor numbers its lines and renames (#2836)
 
 - The browser's editor has line numbers beside the text (one text node, moved with its scroll, as
   wide as the last number), and the file's name is a field: a new name renames it, written at the
@@ -2653,7 +2653,7 @@ Ranked by what a person notices first. The top item is in progress.
 2. **What people miss in repo browsing** (the twenty-second review's pass against GitHub and
    GitLab), most often hit first:
    - A README's `:emoji:` shortcodes print as written (comrak's shortcodes need a new crate).
-   - The browser's editor doesn't highlight the text (it numbers lines and renames since #EDITOR).
+   - The browser's editor doesn't highlight the text (it numbers lines and renames since #2836).
    - A file's history follows exact renames only (a rename with edits stops it, as the diff's
      renames do).
    - Search shows at most 500 matches, and searches code only.
