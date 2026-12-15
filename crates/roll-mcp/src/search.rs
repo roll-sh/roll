@@ -250,14 +250,14 @@ const SAYS: &[(&str, &str)] = &[
     ("code_create_change", "open a pull request"),
     ("code_land", "merge a pull request when its checks pass"),
     ("code_blame", "who changed a line last"),
-    ("code_list_comments", "review the comments on a pull request or issue"),
+    ("code_list_comments", "review the comments on a pull request"),
     ("previews_list", "previews of branches"),
     ("previews_get", "a branch's preview"),
     ("secrets_list", "which secrets a service uses"),
 ];
 
 /// Words an ask starts with when it only wants to see something ("show me…", "which…", "review
-/// the…"): its read-only tools rank above those that change things.
+/// the…"): tools that change things count half for it.
 const READS: &[&str] = &["show", "which", "who", "whose", "why", "what", "where", "when", "how", "is", "are", "read", "list", "view", "see", "tail", "review the"];
 
 /// Whether `query` asks only to see something (by how it starts: [`READS`]).
@@ -505,11 +505,17 @@ fn tools(all: &[Value], held: &[Value], search: bool, args: &Value) -> Value {
         // answers the same list.
         let small: Vec<String> = words(&query).into_iter().filter(|w| STOP.contains(&w.as_str())).collect();
         let says = |t: &Value| words(t["name"].as_str().unwrap_or("")).iter().filter(|w| small.contains(w)).count();
-        // An ask only to see something: what reads before what writes ("show me the preview for my
-        // branch" is no new preview).
-        let reads = reads(&query);
-        let writes = |t: &Value| reads && !is_read_only(t);
-        scored.sort_by(|a, b| writes(a.1).cmp(&writes(b.1)).then_with(|| b.0.total_cmp(&a.0)).then_with(|| says(b.1).cmp(&says(a.1))).then_with(|| a.1["name"].as_str().cmp(&b.1["name"].as_str())));
+        // An ask only to see something: what changes things counts half ("show me the preview for
+        // my branch" is no new preview), so it comes first only when its title is the ask ("why
+        // did my deploy fail" is `apps_explain_deploy`, which spends a model call).
+        if reads(&query) {
+            for (s, t) in scored.iter_mut() {
+                if !is_read_only(t) && *s < f64::MAX {
+                    *s *= 0.5;
+                }
+            }
+        }
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| says(b.1).cmp(&says(a.1))).then_with(|| a.1["name"].as_str().cmp(&b.1["name"].as_str())));
         let mut picked: Vec<&Value> = Vec::new();
         for (_, t) in &scored {
             if picked.len() >= limit {
