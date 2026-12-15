@@ -772,10 +772,16 @@ async fn put_link(State(apps): S, Path((id, kind, r)): Path<(String, String, Str
     let l = apps.put_link(&id, &kind, &r, body(&b)?, Some(entry)).await?;
     // Where the service's variables live in roll secrets, its link's keys go there too, as the
     // caller; refused, roll apps resolves the link there as before (the environment's log says so).
-    if let Err(e) = apps.link_into_folders(&id, &kind, &r, asker(&ext), actor(&ext)).await {
-        tracing::warn!(service = %id, kind = %kind, error = %e, "apps: a new link's keys couldn't go into roll secrets");
-    }
+    // A stale session roll secrets asks to confirm it's them is asked the same: the link stays
+    // (roll apps resolves it meanwhile), and setting it again once they have keeps it and moves
+    // its keys.
+    let moved = apps.link_into_folders(&id, &kind, &r, asker(&ext), actor(&ext)).await;
     apps.settings_changed();
+    match moved {
+        Err(e @ Error::StepUpRequired(_)) => return Err(e),
+        Err(e) => tracing::warn!(service = %id, kind = %kind, error = %e, "apps: a new link's keys couldn't go into roll secrets"),
+        Ok(()) => {}
+    }
     ok(l)
 }
 
