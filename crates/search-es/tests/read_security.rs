@@ -1829,6 +1829,191 @@ async fn a_scroll_page_asks_its_callers_roles_as_they_are_now() {
     assert_eq!(call(&c, "DELETE", "/_search/scroll/_all", "", Some("manager")).await.0, 200);
     let (s, v) = call(&c, "POST", "/_search/scroll", &page, Some("u")).await;
     assert_eq!((s, id_of(&v).as_deref()), (200, Some("6")), "the 403s cleared nothing, and the manager only its own: {}", v.to_json());
+
+    // roll's own scoped routes run as one key: each scope's scrolls are its own.
+    assert!(call(&c, "PUT", "/a2/_doc/1?refresh=true", r#"{"n":1}"#, None).await.0 < 300);
+    let (s, v) = call_scoped(&c, "POST", "/a1/_search?scroll=5m", OPEN, "a1").await;
+    assert_eq!((s, hits(&v)), (200, 1), "{}", v.to_json());
+    let page = format!(r#"{{"scroll":"5m","scroll_id":"{}"}}"#, v.get("_scroll_id").and_then(Value::as_str).unwrap());
+    let (s, v) = call_scoped(&c, "POST", "/_search/scroll", &page, "a2").await;
+    assert!(s == 404 && !v.to_json().contains(r#""_index":"a1""#), "a call scoped to a2 continued a1's scroll: {s} {}", v.to_json());
+    let (s, v) = call_scoped(&c, "POST", "/_search/scroll", &page, "a1").await;
+    assert_eq!((s, id_of(&v).as_deref()), (200, Some("2")), "{}", v.to_json());
+}
+
+/// A SQL cursor's next page is authorized as Elasticsearch 9.5.5 authorizes it (observed): the
+/// SQL action by name by the caller's roles as they are now (403 for anyone's cursor), then a
+/// search of the indices the query read (403 naming the search). The rows a cursor keeps were
+/// read under its opener's document and field level security: once that changes, the cursor
+/// ends with no rows, as Elasticsearch answers when a role query added since hides the rest.
+/// A 403 leaves the cursor where it was.
+#[tokio::test]
+async fn a_sql_cursors_page_asks_its_callers_roles_as_they_are_now() {
+    let c = Cluster::in_memory("sql-pages").await;
+    let mut setup = vec![("PUT".to_string(), "/s1".to_string(), r#"{"mappings":{"properties":{"n":{"type":"long"},"t":{"type":"keyword"}}}}"#.to_string())];
+    setup.extend((1..=8).map(|n| ("PUT".into(), format!("/s1/_doc/{n}?refresh=true"), format!(r#"{{"n":{n},"t":"t{n}"}}"#))));
+    setup.push(("PUT".into(), "/s2/_doc/1?refresh=true".into(), r#"{"n":1}"#.into()));
+    for (role, body) in [
+        ("read", r#"{"indices":[{"names":["s1"],"privileges":["read"]}]}"#),
+        ("other", r#"{"indices":[{"names":["s2"],"privileges":["read"]}]}"#),
+        ("sql_only", r#"{"indices":[{"names":["s1"],"privileges":["indices:data/read/sql"]}]}"#),
+        ("search_only", r#"{"indices":[{"names":["s1"],"privileges":["indices:data/read/search"]}]}"#),
+        ("apart", r#"{"indices":[{"names":["s2"],"privileges":["indices:data/read/sql"]},{"names":["s1"],"privileges":["indices:data/read/search"]}]}"#),
+        ("low", r#"{"indices":[{"names":["s1"],"privileges":["read"],"query":{"range":{"n":{"lte":2}}}}]}"#),
+        ("fields", r#"{"indices":[{"names":["s1"],"privileges":["read"],"field_security":{"grant":["t"]}}]}"#),
+    ] {
+        setup.push(("PUT".into(), format!("/_security/role/{role}"), body.to_string()));
+    }
+    setup.push(("PUT".into(), "/_security/user/nobody".into(), r#"{"password":"nobody-password-1","roles":[]}"#.into()));
+    for (m, u, b) in &setup {
+        let (s, v) = call(&c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    let cluster = &c;
+    let roles = |r: &'static str| async move { assert_eq!(call(cluster, "PUT", "/_security/user/u", &format!(r#"{{"password":"u-password-1","roles":[{r}]}}"#), None).await.0, 200) };
+    const QUERY: &str = r#"{"query":"select n, t from s1 order by n","fetch_size":2}"#;
+    // A cursor opened by `u` with `read`, two rows a page.
+    let open = || async move {
+        roles(r#""read""#).await;
+        let (s, v) = call(cluster, "POST", "/_sql?format=json", QUERY, Some("u")).await;
+        assert_eq!((s, v.get("rows").map(Value::to_json).as_deref()), (200, Some(r#"[[1,"t1"],[2,"t2"]]"#)), "{}", v.to_json());
+        format!(r#"{{"cursor":"{}"}}"#, v.get("cursor").and_then(Value::as_str).unwrap())
+    };
+    let reason = |v: &Value| v.pointer(&["error", "reason"]).and_then(Value::as_str).unwrap_or_default().to_string();
+    let rows = |v: &Value| v.get("rows").map(Value::to_json).unwrap_or_default();
+    let denied = |action: &str, who: &str| format!("action [indices:data/read/{action}] is unauthorized for {who}, this action is granted by the index privileges [read,all]");
+
+    // The roles as they are at each page: 403 by the SQL action, then by the search; the page
+    // the 403s left comes once the role is back.
+    let page = open().await;
+    roles("").await;
+    let (s, v) = call(&c, "POST", "/_sql?format=json", &page, Some("u")).await;
+    assert_eq!((s, reason(&v)), (403, denied("sql", "user [u] with effective roles []")), "{}", v.to_json());
+    for (role, action) in [(r#""other""#, "search"), (r#""sql_only""#, "search"), (r#""search_only""#, "sql")] {
+        roles(role).await;
+        let (s, v) = call(&c, "POST", "/_sql?format=json", &page, Some("u")).await;
+        assert_eq!((s, reason(&v)), (403, denied(action, &format!("user [u] with effective roles [{}]", role.trim_matches('"')))), "{role}: {}", v.to_json());
+    }
+    roles(r#""apart""#).await;
+    let (s, v) = call(&c, "POST", "/_sql?format=json", &page, Some("u")).await;
+    assert_eq!((s, rows(&v).as_str()), (200, r#"[[3,"t3"],[4,"t4"]]"#), "the SQL action on any index, the search on the query's: {}", v.to_json());
+    // Anyone without the SQL action is refused before the cursor is looked at, a missing one too.
+    for body in [page.as_str(), r#"{"cursor":"bogus"}"#] {
+        let (s, v) = call(&c, "POST", "/_sql?format=json", body, Some("nobody")).await;
+        assert_eq!((s, reason(&v)), (403, denied("sql", "user [nobody] with effective roles []")), "{}", v.to_json());
+    }
+
+    // Document or field level security that isn't what it was at open ends the cursor: rows
+    // kept from before it are never served under it.
+    for (role, what) in [(r#""low""#, "a role query added since"), (r#""fields""#, "field security added since")] {
+        let page = open().await;
+        roles(role).await;
+        let (s, v) = call(&c, "POST", "/_sql?format=json", &page, Some("u")).await;
+        assert!(s == 200 && rows(&v) == "[]" && v.get("cursor").is_none(), "{what}: {s} {}", v.to_json());
+        roles(r#""read""#).await;
+        let (s, v) = call(&c, "POST", "/_sql?format=json", &page, Some("u")).await;
+        assert_eq!(s, 400, "the cursor ended there ({what}): {}", v.to_json());
+    }
+    // Under the same restriction from open to page, the cursor pages on.
+    roles(r#""fields""#).await;
+    let (s, v) = call(&c, "POST", "/_sql?format=json", r#"{"query":"select t from s1 order by t","fetch_size":2}"#, Some("u")).await;
+    assert_eq!((s, rows(&v).as_str()), (200, r#"[["t1"],["t2"]]"#), "{}", v.to_json());
+    let page = format!(r#"{{"cursor":"{}"}}"#, v.get("cursor").and_then(Value::as_str).unwrap());
+    let (s, v) = call(&c, "POST", "/_sql?format=json", &page, Some("u")).await;
+    assert_eq!((s, rows(&v).as_str()), (200, r#"[["t3"],["t4"]]"#), "{}", v.to_json());
+    // Closing asks nothing, as on Elasticsearch.
+    let page = open().await;
+    roles("").await;
+    let (s, v) = call(&c, "POST", "/_sql/close", &page, Some("u")).await;
+    assert_eq!((s, v.get("succeeded").and_then(Value::as_bool)), (200, Some(true)), "{}", v.to_json());
+}
+
+/// A pattern past roll's bounds is refused where it is put and answered where it arrives
+/// anyway, never run to the end: nested or long ones (which overflowed the stack and aborted
+/// the node), ones whose automaton is megabytes, comparisons whose product is millions of
+/// states. Elasticsearch's words where it has them (9.5.5, observed): a role's name over
+/// 32,766 bytes, a name `_has_privileges` can't determinize.
+#[tokio::test]
+async fn a_pattern_past_the_bounds_is_refused_and_answered() {
+    let c = Cluster::in_memory("pattern-bounds").await;
+    for (m, u, b) in [
+        ("PUT", "/a1/_doc/1?refresh=true", r#"{"n":1}"#),
+        ("PUT", "/_security/role/reader", r#"{"cluster":["manage_own_api_key"],"indices":[{"names":["a*"],"privileges":["read"]}]}"#),
+        ("PUT", "/_security/user/reader", r#"{"password":"reader-password-1","roles":["reader"]}"#),
+    ] {
+        let (s, v) = call(&c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    let nested = format!("/{}a{}/", "(".repeat(5_000), ")".repeat(5_000));
+    let stacked = format!("/a{}/", "?".repeat(20_000));
+    let long = "a".repeat(40_000);
+    let long_regexp = format!("/{}/", "a".repeat(40_000));
+    let role = |names: &str| format!(r#"{{"indices":[{{"names":["{names}"],"privileges":["read"]}}]}}"#);
+    let fields = |pattern: &str| format!(r#"{{"indices":[{{"names":["a1"],"privileges":["read"],"field_security":{{"grant":["*"],"except":["{pattern}"]}}}}]}}"#);
+    let error = |v: &Value| (v.pointer(&["error", "type"]).and_then(Value::as_str).unwrap_or_default().to_string(), v.pointer(&["error", "reason"]).and_then(Value::as_str).unwrap_or_default().to_string());
+
+    // A role: nesting is Elasticsearch's validation error, a name too long its storage error.
+    for p in [&nested, &stacked] {
+        let (s, v) = call(&c, "PUT", "/_security/role/hostile", &role(p), None).await;
+        assert_eq!((s, error(&v).1), (400, format!("Validation Failed: 1: invalid regular expression pattern [{p}];")), "{} bytes", p.len());
+        let (s, v) = call(&c, "PUT", "/_security/role/hostile", &fields(p), None).await;
+        assert_eq!((s, error(&v).1.as_str()), (400, "failed to parse indices privileges for role [hostile] - unable to compute field permissions"), "{} bytes", p.len());
+    }
+    for (body, field) in [(role(&long), "indices.names"), (role(&long_regexp), "indices.names"), (fields(&long), "indices.field_security.except")] {
+        let (s, v) = call(&c, "PUT", "/_security/role/hostile", &body, None).await;
+        let (kind, reason) = error(&v);
+        assert!(s == 400 && kind == "document_parsing_exception" && reason.starts_with(&format!("failed to parse field [{field}] of type [keyword] in document with id 'role-hostile'. Preview of field's value: '")), "{s} {kind} {reason:.200}");
+        let cause = v.pointer(&["error", "caused_by", "reason"]).and_then(Value::as_str).unwrap_or_default();
+        assert!(cause.starts_with(&format!("Document contains at least one immense term in field=\"{field}\" (whose UTF8 encoding is longer than the max length 32766)")), "{cause:.200}");
+        assert!(v.to_json().len() < 2_000, "the answer repeats the pattern: {} bytes", v.to_json().len());
+    }
+    assert_eq!(call(&c, "GET", "/_security/role/hostile", "", None).await.0, 404, "none was stored");
+    let longest = "a".repeat(32_765) + "*";
+    assert_eq!(call(&c, "PUT", "/_security/role/longest", &role(&longest), None).await.0, 200, "32,766 bytes are a role's on Elasticsearch");
+    // An API key's descriptors, by a user who may make keys.
+    for p in [&nested, &long] {
+        let body = format!(r#"{{"name":"k","role_descriptors":{{"d":{}}}}}"#, role(p));
+        let (s, v) = call(&c, "POST", "/_security/api_key", &body, Some("reader")).await;
+        assert!(s == 400 && v.to_json().len() < 60_000, "{} bytes in a key's descriptors: {s} {:.300}", p.len(), v.to_json());
+    }
+
+    // `_has_privileges`: a name that can't be compared, too many names, and a comparison of two
+    // patterns too large to make.
+    let ask = |names: String| format!(r#"{{"index":[{{"names":[{names}],"privileges":["read"]}}]}}"#);
+    for (names, wants) in [
+        (r#""/.*a.{17}/""#.to_string(), "the provided index pattern [/.*a.{17}/] is too complex to be evaluated".to_string()),
+        (format!(r#""a1","{}?""#, "a".repeat(1_000_000)), format!("the provided index pattern [{}...] is too complex to be evaluated", "a".repeat(80))),
+        (format!(r#""*a{}""#, "?".repeat(20)), format!("the provided index pattern [*a{}] is too complex to be evaluated", "?".repeat(20))),
+    ] {
+        let (s, v) = call(&c, "POST", "/_security/user/_has_privileges", &ask(names), Some("reader")).await;
+        assert_eq!((s, error(&v)), (400, ("illegal_argument_exception".to_string(), wants)));
+    }
+    let (s, v) = call(&c, "POST", "/_security/user/_has_privileges", &ask(format!(r#""{nested}","{stacked}","a1","a?""#)), Some("reader")).await;
+    let has = |n: &str| v.pointer(&["index", n, "read"]).and_then(Value::as_bool);
+    assert_eq!((s, has(&nested), has(&stacked), has("a1"), has("a?")), (200, Some(false), Some(false), Some(true), Some(true)), "{:.300}", v.to_json());
+    let many = (0..10_001).map(|i| format!(r#""a{i}""#)).collect::<Vec<_>>().join(",");
+    let (s, v) = call(&c, "POST", "/_security/user/_has_privileges", &ask(many), Some("reader")).await;
+    assert_eq!((s, error(&v).1.as_str()), (400, "the index privileges to check are too many: [10001] names times privileges, and one request may ask about [10000]"));
+    let most = (0..10_000).map(|i| format!(r#""a{i}""#)).collect::<Vec<_>>().join(",");
+    let (s, v) = call(&c, "POST", "/_security/user/_has_privileges", &ask(most), Some("reader")).await;
+    assert_eq!((s, v.get("has_all_requested").and_then(Value::as_bool)), (200, Some(true)), "{:.300}", v.to_json());
+    // Held `/(a{5001})*/`, asked `/(a{5000})*/`: a product of 25 million states, never built.
+    assert_eq!(call(&c, "PUT", "/_security/role/reader", r#"{"indices":[{"names":["/(a{5001})*/"],"privileges":["read"]}]}"#, None).await.0, 200);
+    let (s, v) = call(&c, "POST", "/_security/user/_has_privileges", &ask(r#""/(a{5000})*/","/(a{5001})*/""#.to_string()), Some("reader")).await;
+    let has = |n: &str| v.pointer(&["index", n, "read"]).and_then(Value::as_bool);
+    assert_eq!((s, has("/(a{5000})*/"), has("/(a{5001})*/")), (200, Some(false), Some(true)), "{:.300}", v.to_json());
+
+    // A linked cluster's access header carries role descriptors too: read under the same bounds.
+    let (s, v) = call(&c, "POST", "/_security/cross_cluster/api_key", r#"{"name":"link","access":{"search":[{"names":["a*"]}]}}"#, None).await;
+    assert_eq!(s, 200, "{}", v.to_json());
+    let auth = format!("ApiKey {}", v.get("encoded").and_then(Value::as_str).unwrap());
+    for (names, wants) in [(format!("/{}a{}/", "(".repeat(10_000), ")".repeat(10_000)), 403), (format!("/a{}/", "?".repeat(30_000)), 403), ("a*".to_string(), 200)] {
+        let mut req = EsRequest::json("POST", "/a1/_search", "{}".to_string());
+        req.headers.push(("Authorization".into(), auth.clone()));
+        req.headers.push(("x-roll-remote-access".into(), format!(r#"{{"cluster":"home","who":"user [x]","owner":"native:x","roles":[{{"r0":{{"cluster":[],"indices":[{{"names":["{names}"],"privileges":["read"]}}]}}}}]}}"#)));
+        let r = search_es::handle(&c, req).await;
+        assert_eq!(r.status, wants, "{} bytes of pattern in the header: {:.300}", names.len(), String::from_utf8_lossy(&r.body));
+    }
 }
 
 /// A role's index names and its field security's fields are Elasticsearch's patterns (9.5.5,

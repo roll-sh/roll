@@ -24,7 +24,7 @@ pub mod dfa;
 pub mod nfa;
 pub mod regexp;
 
-pub use dfa::{Dfa, TooComplex};
+pub use dfa::{Budget, Dfa, TooComplex};
 
 /// A fast non-cryptographic hasher (FxHash) for the sets of states automaton construction keys
 /// its maps by; inputs are our own state numbers, never untrusted.

@@ -80,13 +80,23 @@ fn hold(ctx: &Ctx, c: &mut SearchContext) -> EsResult<()> {
 }
 
 /// Who a scroll or point in time belongs to: the request's API key (a derived key's own, not
-/// its parent's), or its user and realm. A linked remote cluster's request belongs to the user
-/// it was sent for, under the link's key. The one place an identity is turned into an owner.
+/// its parent's), or its user, realm and the realm's type. A linked remote cluster's request
+/// belongs to the user it was sent for, under the link's key. The one place an identity is
+/// turned into an owner.
+///
+/// roll's own scoped routes all run as one key (`Principal::owner_scoped`), so each scope is its
+/// own owner: a call scoped to one index never continues a scroll opened under another's. A
+/// user's owner starts with `user:`, so no realm's name makes one that reads as a key's or a
+/// link's.
 pub(crate) fn owner_of(ctx: &Ctx) -> String {
     let p = crate::xpack::security::principal(ctx);
     match &p.kind {
         crate::xpack::security::AuthKind::ApiKey(a) => {
             let mut owner = format!("api_key:{}", a.id);
+            if p.is_index_scoped() {
+                owner.push_str(":scope:");
+                owner.push_str(ctx.request.header(crate::xpack::security::INDEX_SCOPE_HEADER).unwrap_or_default());
+            }
             if let Some(d) = &a.derived {
                 owner.push_str(&format!(":derived:{}", d.id));
             }
@@ -96,7 +106,7 @@ pub(crate) fn owner_of(ctx: &Ctx) -> String {
             owner
         }
         crate::xpack::security::AuthKind::OpenSearch(id) if id.link.is_some() => format!("link:{}", id.link.as_ref().map(|l| l.owner.as_str()).unwrap_or_default()),
-        _ => format!("{}:{}", p.realm_name, p.username),
+        _ => format!("user:{}:{}:{}", p.realm_type, p.realm_name, p.username),
     }
 }
 
