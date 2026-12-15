@@ -2551,7 +2551,7 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   does (`lib/change-timeline.ts`, `components/code/timeline.tsx`; the conversation takes `events`).
   Labels, draft and the queue keep only their latest state, so they aren't in it yet.
 
-## The twenty-ninth review's fixes (#R29)
+## The twenty-ninth review's fixes (#2818)
 
 - A part of the diff that ends at the head (a revision picked, Since your review) takes comments on
   its new side only (`compose.newSideOnly`): the server anchors an old-side comment at the merge
