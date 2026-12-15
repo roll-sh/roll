@@ -2607,6 +2607,26 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   each `#N` in it a link to that pull request or issue and the rest to the changeset
   (`MessageTitle`); a one-line run keeps it in the changeset's tooltip.
 
+## Videos and sounds play (#2831)
+
+- A video (mp4, m4v, webm, mov) or a sound (mp3, m4a, ogg, wav, flac) in a repo plays on its file
+  page, as on GitHub: streamed from the API's own address (it's never read whole to be shown), which
+  serves them inert (`render::content_type` names the sound types now; `nosniff`, the sandboxing
+  CSP); where the browser can't load that (a repo only its readers see) it's read as the viewer
+  and played from memory up to 64 MB, else the page says to download it. The dashboard's policy
+  gains `media-src 'self' blob: <API>` (none before: no media played anywhere).
+- PDFs stay a download: the API serves them as attachments (a PDF opens as a document that can hold
+  scripts and links), and showing one inside the dashboard would run a PDF viewer on its origin.
+
+## Notebooks read as notebooks (#2832)
+
+- A Jupyter notebook (`.ipynb`, nbformat 4) reads as one on its file page, as on GitHub: text cells
+  as markdown (raw HTML stays text, `#N` linked), code cells highlighted in the kernel's language
+  with their count, and under them what they printed, their pictures and their errors (colour codes
+  taken out); Preview / Code as Markdown's (`?plain=1`). Nothing in it runs: an output's HTML is left
+  out for its plain text, a picture is a `data:` image only when it's base64 (`lib/notebook.ts`),
+  and code is highlighted only while a file's worth is read.
+
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2625,7 +2645,7 @@ Ranked by what a person notices first. The top item is in progress.
    - Search shows at most 500 matches, and searches code only.
    - No New or Delete branch (decided): in roll a pushed branch opens its pull request, and deleting
      one closes it; a branch made empty here would open an empty one.
-   - PDF, notebooks and video get "binary".
+   - A PDF is a download (see #2831).
    - No fork for a reader of a public repo; clone is HTTPS only.
 3. **A pull request's page, against GitHub's** (#2793's review): label, draft and queue events in the timeline (they keep only their latest state: a
    change-events table); an update/rebase from the page (the files both

@@ -143,6 +143,8 @@ pub(crate) struct Ask<'a> {
     /// A chat's last exchanges, when its conversation couldn't go on and this turn starts a new
     /// one (§2.1).
     pub recap: Option<&'a str>,
+    /// The question from an earlier report that the person's message answers.
+    pub question: Option<&'a str>,
     pub owner: &'a str,
     pub session: &'a str,
     pub turn: &'a str,
@@ -330,6 +332,10 @@ pub(crate) async fn build(code: &Code, a: &Ask<'_>) -> Result<(String, Value, bo
                     .to_string(),
             );
             parts.push(fence("roll", "chat_recap", recap));
+        }
+        if let Some(question) = a.question {
+            parts.push(format!("## Your question\n\n@{person} is answering this question from your earlier report. Continue with their answer below."));
+            parts.push(fence(&format!("@{}", a.bot.handle), "question", question));
         }
     }
     if matches!(a.kind, "change" | "work") {

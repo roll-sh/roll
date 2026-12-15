@@ -63,6 +63,9 @@ export async function readOwner(code: CodeApi, name: string): Promise<OwnerPage>
 
 const README = /^readme(\.(md|markdown|mdx|txt|rst))?$/i;
 const IMAGE = /\.(png|jpe?g|gif|webp|avif|svg|ico|bmp)$/i;
+/** What the browser plays (the API serves these as video and audio, inert). */
+const VIDEO = /\.(mp4|m4v|webm|mov)$/i;
+const AUDIO = /\.(mp3|m4a|ogg|oga|wav|flac)$/i;
 export const MARKDOWN = /\.(md|markdown|mdx)$/i;
 /** Text files larger than this get a download link instead of a view. */
 const VIEW_MAX_BYTES = 2_000_000;
@@ -130,9 +133,13 @@ export async function readLatestRelease(rel: ReleasesApi, repo: string) {
 export type TextInfo = { lines: number; lang: string | null; label: string | null; highlighted: boolean };
 export type FileView =
   | { kind: "image" }
+  /** Played from its raw address, streamed (never read whole to be shown). */
+  | { kind: "media"; media: "video" | "audio" }
   | { kind: "binary" }
   | { kind: "large" }
   | { kind: "markdown"; info: TextInfo; doc: Doc | null }
+  /** A Jupyter notebook's cells (`lib/notebook.ts`), each code cell's lines highlighted where it's small enough. */
+  | { kind: "notebook"; info: TextInfo; notebook: import("./notebook").Notebook; tokens: (import("./highlight").Token[][] | null)[] }
   /** A CSV or TSV file as rows (the first its header), bounded (`lib/csv.ts`). */
   | { kind: "table"; info: TextInfo; table: import("./csv").Table }
   | { kind: "code"; info: TextInfo; text: string; tokens: import("./highlight").Token[][] | null; outline: import("./highlight").FileSymbol[] };
@@ -154,6 +161,7 @@ export async function readBlob(code: CodeApi, repo: string, rev: string, path: s
   const at = { changeset: head.changeset ?? log?.items[0]?.id ?? null, last: log?.items[0] ?? null, now: nowSeconds(), size: head.size };
   // A picture shows as one; an SVG's source is text too (Code: `?plain=1`).
   if (IMAGE.test(path) && !(plain && /\.svg$/i.test(path))) return { ...at, view: { kind: "image" } };
+  if (VIDEO.test(path) || AUDIO.test(path)) return { ...at, view: { kind: "media", media: VIDEO.test(path) ? "video" : "audio" } };
   if (head.size > VIEW_MAX_BYTES) return { ...at, view: { kind: "large" } };
   const blob = await orNull(code.blob(repo, head.changeset ?? rev, path));
   if (!blob) return null;
@@ -168,6 +176,26 @@ export async function readBlob(code: CodeApi, repo: string, rev: string, path: s
   const lang = languageFor(path);
   const info = { lines: text.replace(/\n$/, "").split("\n").length, lang, label: lang && languageName(lang), highlighted: size <= HIGHLIGHT_MAX_BYTES };
   if (MARKDOWN.test(path) && !plain) return { ...base, view: { kind: "markdown", info, doc: await readDoc(code, repo, rev, path) } };
+  if (/\.ipynb$/i.test(path) && !plain) {
+    const { parseNotebook, notebookExtension } = await import("./notebook");
+    const notebook = parseNotebook(text);
+    if (notebook) {
+      const ext = notebookExtension(notebook.lang);
+      const cellLang = ext ? languageFor(`cell.${ext}`) : null;
+      // Highlighted while the code read stays under one file's limit.
+      let budget = HIGHLIGHT_MAX_BYTES;
+      const tokens: (import("./highlight").Token[][] | null)[] = [];
+      for (const c of notebook.cells) {
+        if (c.kind !== "code" || !cellLang || c.source.length > budget) {
+          tokens.push(null);
+          continue;
+        }
+        budget -= c.source.length;
+        tokens.push((await highlightFile(c.source, cellLang))?.tokens ?? null);
+      }
+      return { ...base, view: { kind: "notebook", info, notebook, tokens } };
+    }
+  }
   if (/\.(csv|tsv)$/i.test(path) && !plain) {
     const table = (await import("./csv")).parseTable(text, path);
     if (table) return { ...base, view: { kind: "table", info, table } };

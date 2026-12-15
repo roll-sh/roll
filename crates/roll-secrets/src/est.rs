@@ -12,7 +12,9 @@
 //!   `Content-Transfer-Encoding: base64`); errors plain text that names no secret.
 //! - A client authenticates with HTTP Basic (RFC 7030 §3.2.3): an enrolment binding's id and its
 //!   password, made by an admin of the CA's project (`est_bindings`), shown once and sealed with
-//!   the project's data key. TLS client certificates never reach rolld behind a CDN, so nothing
+//!   the project's data key. A binding is a one-time code by default (one enrolment, as EJBCA's
+//!   and step-ca's are): more uses, or none capped, is the admin's explicit choice. A fleet's codes
+//!   are made in one batch (`count`), each binding its own password, audited as one row. TLS client certificates never reach rolld behind a CDN, so nothing
 //!   relies on them. Every request looks the binding up, never cached: revoked, past its end, its
 //!   uses spent, or its maker no longer reaching the project, and it stops at once. Wrong
 //!   passwords are counted on the binding (only bindings that exist), durably.
@@ -79,8 +81,13 @@ CREATE INDEX IF NOT EXISTS est_certs_binding ON est_certs (binding_id, names);
 
 /// The largest request body read (a CSR, base64).
 const BODY_MAX: usize = 64 * 1024;
-/// Live bindings on one CA, and names in one binding.
-const BINDINGS_MAX: i64 = 200;
+/// Bindings on one CA that can still enrol (unrevoked, before their end, a use left), and names in
+/// one binding. A spent one-time binding doesn't count: it only renews its device's certificate.
+const BINDINGS_MAX: i64 = 5_000;
+/// One-time bindings made in one batch.
+pub const BATCH_MAX: u32 = 1_000;
+/// Bindings a CA's EST settings list, newest first (`total` counts them all).
+const LISTED_MAX: i64 = 2_000;
 const BINDING_NAMES_MAX: usize = 50;
 /// The most uses a binding may be given.
 const USES_MAX: u32 = 100_000;
@@ -106,7 +113,8 @@ pub struct Binding {
     /// policy.
     pub names: Option<Vec<String>>,
     pub expires_at: Option<i64>,
-    /// How many enrolments it makes (`simpleenroll`); none: no cap. Reenrolls take none.
+    /// How many enrolments it makes (`simpleenroll`): 1 for a one-time code, the default; none: no
+    /// cap. Reenrolls take none.
     pub max_uses: Option<i64>,
     pub uses: i64,
     /// A reenroll's CSR must carry the key of the certificate it renews (its signature then proves
@@ -117,6 +125,8 @@ pub struct Binding {
     pub revoked_at: Option<i64>,
     pub revoked_by: Option<String>,
     pub used_at: Option<i64>,
+    /// The batch it was made in (`estb_…`), with the others made with it.
+    pub batch: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -129,9 +139,16 @@ pub struct NewBinding {
     /// Days until it stops working (none: until revoked).
     #[serde(default)]
     pub days: Option<u32>,
-    /// Enrolments it makes (none: no cap).
+    /// Enrolments it makes (none: one, a one-time code).
     #[serde(default)]
     pub max_uses: Option<u32>,
+    /// No cap on its enrolments: an admin's explicit choice, never a default.
+    #[serde(default)]
+    pub reusable: bool,
+    /// Make this many one-time bindings at once (1–[`BATCH_MAX`]), the same names and end, each its
+    /// own password: the answer is a list.
+    #[serde(default)]
+    pub count: Option<u32>,
     /// Reenrolls renew onto the same key only (none: yes).
     #[serde(default)]
     pub renew_same_key: Option<bool>,
@@ -163,14 +180,17 @@ pub struct Settings {
     pub base: String,
     /// The RFC's path, `/.well-known/est/{ca}`, on rolld's host (where rolld serves its root).
     pub well_known: String,
+    /// The newest [`LISTED_MAX`] bindings.
     pub bindings: Vec<Binding>,
+    /// Every binding the CA has.
+    pub total: i64,
 }
 
 pub(crate) fn secret_aad(project: &str, id: &str) -> String {
     format!("roll-secrets:est-binding:{project}:{id}")
 }
 
-const BINDING_COLUMNS: &str = "id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at, renew_same_key";
+const BINDING_COLUMNS: &str = "id, label, names, expires_at, max_uses, uses, created_at, created_by, revoked_at, revoked_by, used_at, renew_same_key, batch";
 
 fn binding_row(r: &code_sql::Row<'_>) -> code_sql::Result<Binding> {
     Ok(Binding {
@@ -186,6 +206,7 @@ fn binding_row(r: &code_sql::Row<'_>) -> code_sql::Result<Binding> {
         revoked_by: r.get(9)?,
         used_at: r.get(10)?,
         renew_same_key: r.get::<_, i64>(11)? != 0,
+        batch: r.get(12)?,
     })
 }
 
@@ -388,13 +409,18 @@ impl Secrets {
         caller.need(Action::Read, &Scope::project(project))?;
         self.project(project)?;
         self.est_ca(Some(project), ca)?;
-        let bindings = self.db.read(|c| c.query(&format!("SELECT {BINDING_COLUMNS} FROM est_bindings WHERE ca_id = ? ORDER BY created_at DESC"), [ca], binding_row))?;
-        Ok(Settings { base: self.est_base(ca)?, well_known: self.est_well_known(ca)?, bindings })
+        let (bindings, total) = self.db.read(|c| {
+            let listed = c.query(&format!("SELECT {BINDING_COLUMNS} FROM est_bindings WHERE ca_id = ? ORDER BY created_at DESC, id LIMIT ?"), params![ca, LISTED_MAX], binding_row)?;
+            let total: i64 = c.query_row("SELECT COUNT(*) FROM est_bindings WHERE ca_id = ?", [ca], |r| r.get(0))?;
+            Ok::<_, Error>((listed, total))
+        })?;
+        Ok(Settings { base: self.est_base(ca)?, well_known: self.est_well_known(ca)?, bindings, total })
     }
 
-    /// A new binding for `ca` (admin, audited): its id and password, shown once; the password is
-    /// kept sealed with the project's data key, bound to the binding.
-    pub fn add_est_binding(&self, project: &str, ca: &str, n: NewBinding, caller: &Caller) -> Result<NewKey> {
+    /// New bindings for `ca` (admin, audited): one, or `count` one-time ones made together (one
+    /// audit row naming the count). Each answers its id and password, shown once; the password is
+    /// kept sealed with the project's data key, bound to its binding.
+    pub fn add_est_binding(&self, project: &str, ca: &str, n: NewBinding, caller: &Caller) -> Result<Vec<NewKey>> {
         caller.need(Action::Admin, &Scope::project(project))?;
         let dek = self.project(project)?;
         let (_, ca_name, policy) = self.est_ca(Some(project), ca)?;
@@ -421,37 +447,75 @@ impl Secrets {
             Some(d) => Some(now + i64::from(d) * 86_400_000),
             None => None,
         };
-        let max_uses = match n.max_uses {
-            Some(u) if !(1..=USES_MAX).contains(&u) => return Err(Error::BadRequest(format!("max_uses is 1–{USES_MAX} (leave it out for no cap)"))),
-            u => u.map(i64::from),
+        // One enrolment unless the admin says otherwise: a leaked code enrols nothing more.
+        let max_uses = match (n.max_uses, n.reusable) {
+            (Some(_), true) => return Err(Error::BadRequest("a binding takes max_uses or reusable, not both".into())),
+            (Some(u), false) if !(1..=USES_MAX).contains(&u) => return Err(Error::BadRequest(format!("max_uses is 1–{USES_MAX} (leave it out for a one-time binding)"))),
+            (Some(u), false) => Some(i64::from(u)),
+            (None, true) => None,
+            (None, false) => Some(1),
         };
+        let count = match n.count {
+            None => 1,
+            Some(k) if !(1..=BATCH_MAX).contains(&k) => return Err(Error::BadRequest(format!("count is 1–{BATCH_MAX}"))),
+            Some(_) if max_uses != Some(1) => return Err(Error::BadRequest("a batch's bindings are one-time codes: leave max_uses and reusable out".into())),
+            Some(k) => k,
+        };
+        let batch = n.count.map(|_| names::new_id("estb", 20));
         let renew_same_key = n.renew_same_key.unwrap_or(true);
-        let id = names::new_id("est", 20);
-        let mut raw = [0u8; 32];
-        roll_crypto::random(&mut raw);
-        let password = Value::new({
-            use base64::Engine;
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
-        });
-        let sealed = dek.seal(&secret_aad(project, &id), &password);
+        let made: Vec<(String, Value, Vec<u8>)> = (0..count)
+            .map(|_| {
+                let id = names::new_id("est", 20);
+                let mut raw = [0u8; 32];
+                roll_crypto::random(&mut raw);
+                let password = Value::new({
+                    use base64::Engine;
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+                });
+                let sealed = dek.seal(&secret_aad(project, &id), &password);
+                (id, password, sealed)
+            })
+            .collect();
         let names_json = names.as_ref().map(crate::json);
+        let wanted = i64::from(count);
         self.db.write(|c| {
-            let live: i64 = c.query_row("SELECT COUNT(*) FROM est_bindings WHERE ca_id = ? AND revoked_at IS NULL", [ca], |r| r.get(0))?;
-            if live >= BINDINGS_MAX {
-                return Err(Error::Conflict("limit", format!("{ca_name} has {BINDINGS_MAX} EST bindings: revoke one first")));
-            }
-            c.execute(
-                "INSERT INTO est_bindings (id, ca_id, project_id, secret, label, names, expires_at, max_uses, uses, created_at, created_by, failures, failures_from, renew_same_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, 0, ?)",
-                params![id, ca, project, sealed, label, names_json, expires_at, max_uses, now, caller.did(), i64::from(renew_same_key)],
+            let live: i64 = c.query_row(
+                "SELECT COUNT(*) FROM est_bindings WHERE ca_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) AND (max_uses IS NULL OR uses < max_uses)",
+                params![ca, now],
+                |r| r.get(0),
             )?;
+            if live + wanted > BINDINGS_MAX {
+                let room = (BINDINGS_MAX - live).max(0);
+                return Err(Error::Conflict("limit", format!("{ca_name} has {live} EST bindings that can still enrol, of {BINDINGS_MAX}: revoke some first (room for {room})")));
+            }
+            for (id, _, sealed) in &made {
+                c.execute(
+                    "INSERT INTO est_bindings (id, ca_id, project_id, secret, label, names, expires_at, max_uses, uses, created_at, created_by, failures, failures_from, renew_same_key, batch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, 0, ?, ?)",
+                    params![id, ca, project, sealed, label, names_json, expires_at, max_uses, now, caller.did(), i64::from(renew_same_key), batch],
+                )?;
+            }
             let scope = names.as_ref().map_or_else(|| "the CA's whole policy".to_string(), |n| n.join(", "));
             let label = if label.is_empty() { String::new() } else { format!(" ({label})") };
-            let cap = max_uses.map_or_else(String::new, |u| format!(", {u} enrolment{}", if u == 1 { "" } else { "s" }));
+            let cap = match max_uses {
+                None => ", no cap on enrolments".to_string(),
+                Some(1) => ", one enrolment".to_string(),
+                Some(u) => format!(", {u} enrolments"),
+            };
             let rekey = if renew_same_key { ", renewing onto the same key only" } else { ", renewing onto a new key too" };
-            audit::record(c, self.keys()?, project, caller, "ca.est.add", None, None, &[], &format!("{ca_name}: made EST binding {id}{label} for {scope}{cap}{rekey}"), now)
+            let what = match &batch {
+                Some(b) => format!("made {count} one-time EST binding{} in batch {b}", if count == 1 { "" } else { "s" }),
+                None => format!("made EST binding {}", made[0].0),
+            };
+            audit::record(c, self.keys()?, project, caller, "ca.est.add", None, None, &[], &format!("{ca_name}: {what}{label} for {scope}{cap}{rekey}"), now)
         })?;
-        let binding = Binding { id: id.clone(), label, names, expires_at, max_uses, uses: 0, created_at: now, created_by: caller.did().to_string(), revoked_at: None, revoked_by: None, used_at: None, renew_same_key };
-        Ok(NewKey { binding, username: id, password, base: self.est_base(ca)? })
+        let base = self.est_base(ca)?;
+        Ok(made
+            .into_iter()
+            .map(|(id, password, _)| {
+                let binding = Binding { id: id.clone(), label: label.clone(), names: names.clone(), expires_at, max_uses, uses: 0, created_at: now, created_by: caller.did().to_string(), revoked_at: None, revoked_by: None, used_at: None, renew_same_key, batch: batch.clone() };
+                NewKey { binding, username: id, password, base: base.clone() }
+            })
+            .collect())
     }
 
     /// Revoke a binding (admin, audited): its next request is refused.

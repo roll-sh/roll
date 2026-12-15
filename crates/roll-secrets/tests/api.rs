@@ -6791,6 +6791,29 @@ async fn a_device_enrols_and_reenrolls_over_est_only_with_a_live_binding() {
     assert_eq!((s, h.get("retry-after").is_some()), (StatusCode::TOO_MANY_REQUESTS, true));
     let (s, _, _) = est_call(&api.router, Method::POST, &format!("{base}/simpleenroll"), Some((user, password)), Some(csr(&device, "p4.dev.internal"))).await;
     assert_eq!(s, StatusCode::OK, "the right password isn't locked out");
+
+    // A binding is a one-time code by default: its second enrolment is refused, and a leaked code
+    // enrols nothing more. Its device still renews: a reenroll takes no use.
+    assert_eq!(other["max_uses"], 1, "{other}");
+    let (s, _, e) = est_call(&api.router, Method::POST, &format!("{base}/simpleenroll"), Some((user, password)), Some(csr(&device, "p5.dev.internal"))).await;
+    assert!(s == StatusCode::FORBIDDEN && e.contains("all 1"), "{s} {e}");
+    let (s, _, body) = est_call(&api.router, Method::POST, &format!("{base}/simplereenroll"), Some((user, password)), Some(csr(&device, "p4.dev.internal"))).await;
+    assert_eq!(s, StatusCode::OK, "a spent one-time binding renews its device: {body}");
+
+    // A fleet's codes in one call: a list, each its own working one-time binding, audited once.
+    let batch = api.ok(Method::POST, &format!("/cas/{id}/est/bindings"), Some(json!({ "label": "line-2", "names": ["sensors.dev.internal"], "days": 7, "count": 3 }))).await;
+    let codes = batch.as_array().unwrap();
+    assert_eq!(codes.len(), 3, "{batch}");
+    for (i, code) in codes.iter().enumerate() {
+        assert_eq!((code["max_uses"].as_i64(), code["names"].clone(), code["expires_at"].clone()), (Some(1), codes[0]["names"].clone(), codes[0]["expires_at"].clone()));
+        let me = Some((code["username"].as_str().unwrap(), code["password"].as_str().unwrap()));
+        let (s, _, body) = est_call(&api.router, Method::POST, &format!("{base}/simpleenroll"), me, Some(csr(&device, &format!("s{i}.sensors.dev.internal")))).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+    }
+    let audit = api.ok(Method::GET, "/audit", None).await;
+    let added: Vec<&Value> = audit.as_array().unwrap().iter().filter(|r| r["action"] == "ca.est.add" && r["summary"].as_str().unwrap().contains("3 one-time EST bindings")).collect();
+    assert_eq!(added.len(), 1, "{audit}");
+    assert_eq!(api.call(Method::POST, &format!("/cas/{id}/est/bindings"), Some(json!({ "count": 2, "reusable": true }))).await.0, StatusCode::BAD_REQUEST, "a batch is one-time codes");
 }
 
 #[tokio::test]

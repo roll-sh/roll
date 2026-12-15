@@ -3,7 +3,7 @@ import { copyOrSay, showNotice } from "@/lib/notice";
 import { useState } from "react";
 import type { AcmeBinding, Ca, CaRevokeReason, EstBinding, NewAcmeKey, NewEstKey, SignedCertificate } from "@/lib/secrets-api";
 import { useSecrets } from "./secrets-page";
-import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, Section, sized, textareaField, useLoad } from "./ui";
+import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, saveText, Section, sized, textareaField, useLoad } from "./ui";
 import { copySecret, copyText } from "@/lib/clipboard";
 import { Switch } from "../ui";
 
@@ -601,15 +601,17 @@ function Acme({ ca }: { ca: Ca }) {
 
 /**
  * EST on a CA (docs/secrets.md, "EST"): its base URLs and enrolment bindings, each a username and
- * password shown once, revoked here.
+ * password shown once, revoked here. A binding is a one-time code by default; a batch's codes go
+ * straight into a file the browser saves, never into the page.
  */
 function Est({ ca }: { ca: Ca }) {
   const { api } = useSecrets();
   const settings = useLoad(() => api.caEst(ca.id), [api, ca.id]);
   const [error, setError] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
-  const [made, setMade] = useState<NewEstKey | null>(null);
+  const [made, setMade] = useState<NewEstKey | { saved: number; file: string } | null>(null);
   const [confirm, setConfirm] = useState<string | null>(null);
+  const [open, setOpen] = useState<string | null>(null);
   const s = settings.data;
   const revoke = (b: EstBinding) =>
     api.revokeEstBinding(ca.id, b.id).then(
@@ -618,6 +620,43 @@ function Est({ ca }: { ca: Ca }) {
     );
   const sameKey = (b: EstBinding, on: boolean) => api.editEstBinding(ca.id, b.id, { renew_same_key: on }).then(settings.reload, (e) => setError(errorText(e)));
   const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+  const groups = s ? estGroups(s.bindings) : [];
+  const row = (b: EstBinding) => (
+    <div key={b.id} className="flex flex-wrap items-center gap-x-3 gap-y-0.5 px-2.5 py-1.5 text-[11.5px]">
+      <span className="font-mono text-fg">{b.id}</span>
+      {b.label && <span className="text-muted">{b.label}</span>}
+      <span className="min-w-0 truncate font-mono text-[11px] text-subtle">{b.names ? b.names.join(", ") : "the CA's names"}</span>
+      <span className="font-mono text-subtle">
+        {b.uses}
+        {b.max_uses !== null && `/${b.max_uses}`} enrolled
+      </span>
+      {b.revoked_at ? (
+        <span className="ml-auto text-danger">revoked {day(b.revoked_at)}</span>
+      ) : (
+        <>
+          <span className="flex items-center gap-1.5 text-subtle" title={b.renew_same_key ? "A reenroll's CSR must carry the key of the certificate it renews: its signature proves the device holds it" : "A reenroll may move onto a new key: the password is the only proof it comes from the device"}>
+            <Switch checked={b.renew_same_key} onChange={(on) => void sameKey(b, on)} aria-label={`${b.id} renews onto the same key only`} />
+            same key on renewal
+          </span>
+          <span className="ml-auto text-subtle">{b.expires_at ? `until ${day(b.expires_at)}` : `made ${ago(b.created_at)}`}</span>
+          {confirm === b.id ? (
+            <span className="flex gap-1">
+              <button className={dangerButton} onClick={() => void revoke(b)}>
+                Revoke
+              </button>
+              <button className={ghost} onClick={() => setConfirm(null)}>
+                Keep
+              </button>
+            </span>
+          ) : (
+            <button className={`${ghost} h-6`} onClick={() => setConfirm(b.id)} title="Its next request is refused">
+              Revoke
+            </button>
+          )}
+        </>
+      )}
+    </div>
+  );
   return (
     <div className="rise basis-full space-y-2 pt-1">
       <ErrorNote error={error ?? settings.error} onDismiss={error ? () => setError(null) : undefined} />
@@ -633,7 +672,16 @@ function Est({ ca }: { ca: Ca }) {
               <CopyButton text={url} label={`Copy the ${what} URL`} />
             </div>
           ))}
-          {made ? (
+          {made && "saved" in made ? (
+            <div className="space-y-2 rounded-lg border border-line-2 p-2.5 text-[11.5px]">
+              <p className="text-muted">
+                Saved {made.saved} one-time code{made.saved === 1 ? "" : "s"} to <span className="font-mono text-fg">{made.file}</span>. They aren&apos;t shown again: keep the file somewhere only you can read, and delete it once the devices have enrolled.
+              </p>
+              <button className={ghost} onClick={() => setMade(null)}>
+                Done
+              </button>
+            </div>
+          ) : made ? (
             <div className="space-y-2 rounded-lg border border-line-2 p-2.5 text-[11.5px]">
               <p className="text-muted">Copy the password now: it isn&apos;t shown again. Devices send both with HTTP Basic.</p>
               {[
@@ -654,76 +702,105 @@ function Est({ ca }: { ca: Ca }) {
               </button>
             </div>
           ) : adding ? (
-            <NewBinding ca={ca} est onMade={(k) => (setAdding(false), setMade(k as NewEstKey), settings.reload())} onCancel={() => setAdding(false)} />
+            <NewBinding
+              ca={ca}
+              est
+              onMade={(k) => (setAdding(false), setMade(k as NewEstKey), settings.reload())}
+              onSaved={(saved, file) => (setAdding(false), setMade({ saved, file }), settings.reload())}
+              onCancel={() => setAdding(false)}
+            />
           ) : (
             <button className={button} onClick={() => setAdding(true)}>
               <Plus className="size-3.5" /> New binding
             </button>
           )}
-          {s.bindings.length > 0 && (
+          {groups.length > 0 && (
             <div className="divide-y divide-line rounded-lg border border-line">
-              {s.bindings.map((b) => (
-                <div key={b.id} className="flex flex-wrap items-center gap-x-3 gap-y-0.5 px-2.5 py-1.5 text-[11.5px]">
-                  <span className="font-mono text-fg">{b.id}</span>
-                  {b.label && <span className="text-muted">{b.label}</span>}
-                  <span className="min-w-0 truncate font-mono text-[11px] text-subtle">{b.names ? b.names.join(", ") : "the CA's names"}</span>
-                  <span className="font-mono text-subtle">
-                    {b.uses}
-                    {b.max_uses !== null && `/${b.max_uses}`} enrolled
-                  </span>
-                  {b.revoked_at ? (
-                    <span className="ml-auto text-danger">revoked {day(b.revoked_at)}</span>
-                  ) : (
-                    <>
-                      <span className="flex items-center gap-1.5 text-subtle" title={b.renew_same_key ? "A reenroll's CSR must carry the key of the certificate it renews: its signature proves the device holds it" : "A reenroll may move onto a new key: the password is the only proof it comes from the device"}>
-                        <Switch checked={b.renew_same_key} onChange={(on) => void sameKey(b, on)} aria-label={`${b.id} renews onto the same key only`} />
-                        same key on renewal
+              {groups.map((g) =>
+                g.batch === null ? (
+                  row(g.bindings[0])
+                ) : (
+                  <div key={g.batch}>
+                    <button className="flex w-full flex-wrap items-center gap-x-3 gap-y-0.5 px-2.5 py-1.5 text-left text-[11.5px] hover:bg-fg/[0.03]" onClick={() => setOpen((o) => (o === g.batch ? null : g.batch))} aria-expanded={open === g.batch}>
+                      <span className="font-mono text-fg">{g.bindings.length} one-time codes</span>
+                      {g.bindings[0].label && <span className="text-muted">{g.bindings[0].label}</span>}
+                      <span className="min-w-0 truncate font-mono text-[11px] text-subtle">{g.bindings[0].names ? g.bindings[0].names.join(", ") : "the CA's names"}</span>
+                      <span className="font-mono text-subtle">
+                        {g.bindings.filter((b) => b.uses > 0).length}/{g.bindings.length} enrolled
                       </span>
-                      <span className="ml-auto text-subtle">{b.expires_at ? `until ${day(b.expires_at)}` : `made ${ago(b.created_at)}`}</span>
-                      {confirm === b.id ? (
-                        <span className="flex gap-1">
-                          <button className={dangerButton} onClick={() => void revoke(b)}>
-                            Revoke
-                          </button>
-                          <button className={ghost} onClick={() => setConfirm(null)}>
-                            Keep
-                          </button>
-                        </span>
-                      ) : (
-                        <button className={`${ghost} h-6`} onClick={() => setConfirm(b.id)} title="Its next request is refused">
-                          Revoke
-                        </button>
-                      )}
-                    </>
-                  )}
-                </div>
-              ))}
+                      {g.bindings.some((b) => b.revoked_at) && <span className="text-subtle">{g.bindings.filter((b) => b.revoked_at).length} revoked</span>}
+                      <span className="ml-auto text-subtle">{g.bindings[0].expires_at ? `until ${day(g.bindings[0].expires_at)}` : `made ${ago(g.bindings[0].created_at)}`}</span>
+                    </button>
+                    {open === g.batch && <div className="divide-y divide-line border-t border-line pl-3">{g.bindings.map(row)}</div>}
+                  </div>
+                ),
+              )}
             </div>
           )}
+          {s.total > s.bindings.length && <p className="text-[11px] text-subtle">The newest {s.bindings.length} of {s.total} bindings.</p>}
         </>
       )}
     </div>
   );
 }
 
-/** A new ACME or EST binding: a label, the names it's for (empty: the CA's), how long it lasts and (EST) how many enrolments it makes. */
-function NewBinding({ ca, est, onMade, onCancel }: { ca: Ca; est?: boolean; onMade: (k: NewAcmeKey | NewEstKey) => void; onCancel: () => void }) {
+/** A CA's EST bindings in their order, a batch's together as one group. */
+function estGroups(bindings: EstBinding[]): { batch: string | null; bindings: EstBinding[] }[] {
+  const out: { batch: string | null; bindings: EstBinding[] }[] = [];
+  const byBatch = new Map<string, EstBinding[]>();
+  for (const b of bindings) {
+    if (b.batch === null) {
+      out.push({ batch: null, bindings: [b] });
+      continue;
+    }
+    const known = byBatch.get(b.batch);
+    if (known) {
+      known.push(b);
+    } else {
+      const group = [b];
+      byBatch.set(b.batch, group);
+      out.push({ batch: b.batch, bindings: group });
+    }
+  }
+  return out;
+}
+
+/** A batch's codes as the CSV `roll secrets cas est add --out` writes. */
+function estCsv(keys: NewEstKey[]): string {
+  return ["username,password,base", ...keys.map((k) => `${k.username},${k.password},${k.base}`)].join("\n") + "\n";
+}
+
+/**
+ * A new ACME or EST binding: a label, the names it's for (empty: the CA's), how long it lasts and
+ * (EST) how many enrolments it makes (one by default) or how many one-time codes to make at once,
+ * which the browser saves as a file (`onSaved`) rather than showing.
+ */
+function NewBinding({ ca, est, onMade, onSaved, onCancel }: { ca: Ca; est?: boolean; onMade: (k: NewAcmeKey | NewEstKey) => void; onSaved?: (count: number, file: string) => void; onCancel: () => void }) {
   const { api } = useSecrets();
   const [label, setLabel] = useState("");
   const [names, setNames] = useState("");
   const [days, setDays] = useState("");
   const [uses, setUses] = useState("");
+  const [count, setCount] = useState("");
   const [sameKey, setSameKey] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const list = names.split(",").map((n) => n.trim().toLowerCase()).filter(Boolean);
-  const ok = list.every((n) => DOMAIN.test(n) || /^[0-9a-f.:]+$/.test(n)) && (days === "" || (Number(days) >= 1 && Number(days) <= 3650)) && (uses === "" || (Number(uses) >= 1 && Number(uses) <= 100000));
+  const ok = list.every((n) => DOMAIN.test(n) || /^[0-9a-f.:]+$/.test(n)) && (days === "" || (Number(days) >= 1 && Number(days) <= 3650)) && (uses === "" || (Number(uses) >= 1 && Number(uses) <= 100000)) && (count === "" || (Number(count) >= 1 && Number(count) <= 1000 && uses === ""));
   const make = async () => {
     setBusy(true);
     setError(null);
     try {
       const b = { label: label.trim() || undefined, names: list.length ? list : undefined, days: days ? Number(days) : undefined };
-      onMade(await (est ? api.addEstBinding(ca.id, { ...b, max_uses: uses ? Number(uses) : undefined, renew_same_key: sameKey }) : api.addAcmeBinding(ca.id, b)));
+      if (est && count) {
+        // Straight into a file: the codes are never kept in the page.
+        const keys = await api.addEstBindings(ca.id, { ...b, count: Number(count), renew_same_key: sameKey });
+        const file = `est-${ca.name}-${keys[0]?.batch ?? "codes"}.csv`;
+        saveText(file, estCsv(keys), "text/csv");
+        onSaved?.(keys.length, file);
+      } else {
+        onMade(await (est ? api.addEstBinding(ca.id, { ...b, max_uses: uses ? Number(uses) : undefined, renew_same_key: sameKey }) : api.addAcmeBinding(ca.id, b)));
+      }
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -754,7 +831,13 @@ function NewBinding({ ca, est, onMade, onCancel }: { ca: Ca; est?: boolean; onMa
       {est && (
         <label className="w-24">
           <span className="mb-1 block text-[11px] font-medium text-subtle">Enrolments</span>
-          <input value={uses} onChange={(e) => setUses(e.target.value.replace(/\D/g, ""))} placeholder="no cap" inputMode="numeric" className={`${field} font-mono text-[12px]`} />
+          <input value={uses} onChange={(e) => setUses(e.target.value.replace(/\D/g, ""))} placeholder="1" inputMode="numeric" disabled={count !== ""} title="A binding is a one-time code unless you allow more" className={`${field} font-mono text-[12px]`} />
+        </label>
+      )}
+      {est && (
+        <label className="w-24">
+          <span className="mb-1 block text-[11px] font-medium text-subtle">Codes</span>
+          <input value={count} onChange={(e) => setCount(e.target.value.replace(/\D/g, ""))} placeholder="1" inputMode="numeric" disabled={uses !== ""} title="Make up to 1,000 one-time codes for a fleet: they download as a CSV, not shown here" className={`${field} font-mono text-[12px]`} />
         </label>
       )}
       {est && (
@@ -764,7 +847,7 @@ function NewBinding({ ca, est, onMade, onCancel }: { ca: Ca; est?: boolean; onMa
         </span>
       )}
       <button type="submit" className={primary} disabled={!ok || busy}>
-        {busy ? "Making it…" : "Make binding"}
+        {busy ? "Making it…" : est && count ? `Make ${count} code${count === "1" ? "" : "s"}` : "Make binding"}
       </button>
       <button type="button" className={ghost} onClick={onCancel}>
         Cancel
