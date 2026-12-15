@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { diffLines, expandAll, expandSome, hideWhitespace, parsePatch, splitRows } from "./diff";
+import { diffLines, expandAll, expandSome, hideWhitespace, parsePatch, splitRows, toPatch } from "./diff";
 
 const patch = [
   "diff --git a/x b/x",
@@ -114,6 +114,19 @@ describe("expandSome", () => {
     const whole = show(expandSome(lines, text, { 0: { top: 26, bottom: 0 }, 1: { top: 0, bottom: 99 } }));
     expect(whole.filter((l) => l.startsWith("gap"))).toEqual([]);
     expect(whole).toHaveLength(61);
+  });
+});
+
+describe("toPatch", () => {
+  it("makes an edit's rows a patch a diff view reads back the same", () => {
+    const a = Array.from({ length: 20 }, (_, i) => `l${i + 1}`).join("\n");
+    const b = a.replace("l2\n", "L2\n").replace("l18", "l18\nnew");
+    const { patch, additions, deletions } = toPatch(diffLines(a, b));
+    expect([additions, deletions]).toEqual([2, 1]);
+    // Two hunks: the changes are more than twice the context apart.
+    expect(patch.split("\n").filter((l) => l.startsWith("@@"))).toEqual(["@@ -1,5 +1,5 @@", "@@ -16,5 +16,6 @@"]);
+    const back = parsePatch(patch).filter((l) => l.kind !== "hunk");
+    expect(back.find((l) => l.kind === "add" && l.text === "new")).toMatchObject({ new: 19 });
   });
 });
 

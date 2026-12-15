@@ -84,4 +84,29 @@ export function newFilePath(dir: string, name: string): { path: string } | { why
   return { path: dir ? `${dir}/${n}` : n };
 }
 
-export const commitTitle = (path: string, created: boolean) => `${created ? "Create" : "Update"} ${path.split("/").pop()}`;
+/** What a commit is called when its message is left empty (GitHub's). */
+export function commitTitle(mode: "edit" | "new" | "delete" | "upload", paths: string[]): string {
+  const name = (paths[0] ?? "").split("/").pop();
+  if (mode === "upload") return paths.length === 1 ? `Add ${name}` : "Add files via upload";
+  return `${mode === "new" ? "Create" : mode === "delete" ? "Delete" : "Update"} ${name}`;
+}
+
+/** Uploads: one file and all of them at most (the API takes 32 MiB a file and 64 MiB a request, in base64). */
+export const UPLOAD_FILE_MAX = 25 * 1024 * 1024;
+export const UPLOAD_MAX = 40 * 1024 * 1024;
+
+/** Bytes as base64 (`content_b64`), in slices so a big file doesn't overflow the call stack. */
+export function toBase64(bytes: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+/** Why a set of uploads can't go (too big, or a name a folder can't hold), or null. */
+export function uploadProblem(files: { name: string; size: number }[]): string | null {
+  const big = files.find((f) => f.size > UPLOAD_FILE_MAX);
+  if (big) return `${big.name} is over 25 MB: add it from a checkout.`;
+  if (files.reduce((n, f) => n + f.size, 0) > UPLOAD_MAX) return "Together they're over 40 MB: add them in parts, or from a checkout.";
+  const bad = files.find((f) => "why" in newFilePath("", f.name));
+  return bad ? `${bad.name} can't be a file's name here.` : null;
+}

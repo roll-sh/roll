@@ -2323,6 +2323,16 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   branches first, three, then how many more, each a link to its own history. The page reads the
   refs beside its log (`refMarks` in `lib/repo-read.ts`); a ref under `refs/` that isn't a tag
   isn't marked.
+
+## Deleting, uploading, and an edit's preview (#EDITMODES)
+
+- Delete (beside Edit on a file) and Upload (beside Add file on a folder) open the editor's page in
+  those modes (`?delete=1`, `?upload=1`): a delete says what goes and commits `delete: true`; an
+  upload takes picked or dropped files (25 MB each, 40 MB in all, inside the API's limits in
+  base64), says which replace a file there (keeping its mode), and lands to the folder. The same
+  commit section as an edit: straight to the branch, or a pull request on the default branch.
+- An edit's "Preview changes" shows its diff against the file as read, in the diff view
+  (`toPatch` in `lib/diff.ts` makes `diffLines`' rows a patch with three lines of context).
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2335,8 +2345,7 @@ Ranked by what a person notices first. The top item is in progress.
    GitLab), most often hit first:
    - Blame's rows don't link a message's `#123` (history and the changeset's page do).
    - A README's `:emoji:` shortcodes print as written (comrak's shortcodes need a new crate).
-   - No upload or delete from the browser (editing and new files are there); the editor is a text
-     box (no highlighting or line numbers).
+   - The browser's editor is a text box (no highlighting or line numbers), and can't rename a file.
    - A file's history follows exact renames only (a rename with edits stops it, as the diff's
      renames do).
    - A branch with a `/` in a GitHub-shaped `/tree/feature/login/src` reads as `feature`.
@@ -2348,8 +2357,7 @@ Ranked by what a person notices first. The top item is in progress.
    - No fork for a reader of a public repo; clone is HTTPS only.
 3. **The twenty-fourth review's rest** (#2746-#2759): a history filter by `since` reads on to the
    root (author times needn't fall along history); `#N` links whether or not it exists, and a
-   mirrored host's `(#1234)` names roll's 1234; the editor has no preview, diff before commit,
-   rename, delete or line numbers; `/commits/feature/x` reads a slash branch as `feature`.
+   mirrored host's `(#1234)` names roll's 1234; the editor has no rename or line numbers; `/commits/feature/x` reads a slash branch as `feature`.
 4. **The twenty-third review's rest** (#2734-#2745): a squash-merged pull request's changeset has
    no "Landed from" (no head to find it by: the host's merge commit isn't stored); `/raw/…`,
    `/issues/new` and `/actions` from GitHub are 404s; expanding keeps no scroll anchor; the git id

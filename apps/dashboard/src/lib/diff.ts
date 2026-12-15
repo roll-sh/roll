@@ -204,6 +204,34 @@ export function fileLines(patch: string, exp: Expansion | null, quiet: boolean):
   return quiet ? hideWhitespace(lines) : lines;
 }
 
+/**
+ * Line rows (`diffLines`'s) as a unified patch with `context` unchanged lines around each change,
+ * and its counts: what a diff view takes, for a change that isn't stored yet (an edit's preview).
+ */
+export function toPatch(rows: Line[], context = 3): { patch: string; additions: number; deletions: number } {
+  const changed = rows.map((r, i) => (r.kind === "ctx" ? -1 : i)).filter((i) => i >= 0);
+  let patch = "";
+  let i = 0;
+  while (i < changed.length) {
+    // A hunk: changes no more than twice the context apart, with the context around them.
+    let j = i;
+    while (j + 1 < changed.length && changed[j + 1] - changed[j] <= 2 * context) j++;
+    const from = Math.max(0, changed[i] - context);
+    const to = Math.min(rows.length, changed[j] + context + 1);
+    const part = rows.slice(from, to);
+    const olds = part.filter((r) => r.kind !== "add").length;
+    const news = part.filter((r) => r.kind !== "del").length;
+    // Where each side starts: the first row's number, or (none on a side) the line before it.
+    const before = rows.slice(0, from);
+    const oldStart = olds ? (part.find((r) => r.old !== null)?.old ?? 0) : before.filter((r) => r.kind !== "add").length;
+    const newStart = news ? (part.find((r) => r.new !== null)?.new ?? 0) : before.filter((r) => r.kind !== "del").length;
+    patch += `@@ -${oldStart},${olds} +${newStart},${news} @@\n`;
+    for (const r of part) patch += `${r.kind === "add" ? "+" : r.kind === "del" ? "-" : " "}${r.text}\n`;
+    i = j + 1;
+  }
+  return { patch, additions: rows.filter((r) => r.kind === "add").length, deletions: rows.filter((r) => r.kind === "del").length };
+}
+
 export type Side = Line | null;
 
 /** Pair deletions with the additions that follow them, so a split view lines changes up. */

@@ -1,17 +1,24 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { FileEdit } from "@/components/repo/file-edit";
+import { FileEdit, type EditMode } from "@/components/repo/file-edit";
 import { repoHead } from "@/lib/code-meta";
 
-/** A file edited in the browser (GitHub's `/edit/<branch>/<path>`), or `?new=1`: a new file in that folder. */
+const MODES = ["new", "delete", "upload"] as const;
+
+/**
+ * A file edited in the browser (GitHub's `/edit/<branch>/<path>`); `?delete=1`: deleted; `?new=1`:
+ * a new file made in that folder; `?upload=1`: files uploaded to it.
+ */
 export const Route = createFileRoute("/$owner/$repo/edit/$rev/$")({
-  validateSearch: (s: Record<string, unknown>): { new?: "1" } => (s.new === "1" || s.new === 1 ? { new: "1" } : {}),
-  head: ({ match, params: { _splat: path } }) => repoHead(match, `Editing ${path || "a new file"}`),
+  validateSearch: (s: Record<string, unknown>): { mode?: EditMode } => {
+    const m = MODES.find((k) => s[k] === "1" || s[k] === 1);
+    return m ? { mode: m } : {};
+  },
+  head: ({ match, params: { _splat: path } }) => repoHead(match, `${match.search.mode === "delete" ? "Deleting" : "Editing"} ${path || "a new file"}`),
   component: EditPage,
 });
 
 function EditPage() {
   const { repo } = Route.useRouteContext();
   const { rev, _splat: path = "" } = Route.useParams();
-  const created = Route.useSearch().new === "1";
-  return <FileEdit repo={repo} rev={rev} path={path.replace(/\/$/, "")} created={created} />;
+  return <FileEdit repo={repo} rev={rev} path={path.replace(/\/$/, "")} mode={Route.useSearch().mode ?? "edit"} />;
 }
