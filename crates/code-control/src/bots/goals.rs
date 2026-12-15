@@ -616,7 +616,9 @@ async fn put_plan(State(code): State<Arc<Code>>, caller: Caller, Path(id): Path<
 /// `POST /v1/code/work/{id}/plan/approve` (§8.3): `{rev}`, by a person who writes the repo, in
 /// their signed-in session (never a token: an agent working the goal approves no plan).
 async fn approve(State(code): State<Arc<Code>>, caller: Caller, via: Via, Path(id): Path<String>, Body(b): Body) -> Result<Json<Value>> {
-    Code::refuse_bot_approve(&caller)?;
+    if caller.bot().is_some() {
+        return Err(Error::Coded(403, "bot_approve", format!("A goal's plan is approved by a person, in their session: {}/dashboard/bots/inbox", code.config.web_url.trim_end_matches('/'))));
+    }
     let (r, w) = code.writable_work(&caller, &id)?;
     code.person_decides(&caller, via, "Approving a goal's plan", "/dashboard/bots/inbox")?;
     let rev = b.get("rev").and_then(Value::as_i64).ok_or_else(|| Error::Invalid("rev is the plan revision you approve".into()))?;

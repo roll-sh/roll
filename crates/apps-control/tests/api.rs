@@ -14773,7 +14773,7 @@ async fn only_the_mcp_gateway_changes_the_mcp_environment() {
     };
     let new = json!({ "project": w.project, "name": "mcp-tracker", "source": { "kind": "upload" } });
     let (s, out) = call(&w.api, "POST", "/v1/apps/services", Some(new.clone())).await;
-    assert!(s == StatusCode::FORBIDDEN && out["error"].as_str().unwrap().contains("PATCH /v1/mcp/upstreams/{id}"), "{out}");
+    assert!(s == StatusCode::FORBIDDEN && out["error"].as_str().unwrap().contains("register one with POST /v1/mcp/upstreams {stdio}"), "{out}");
     let (s, svc) = gateway("POST", "/v1/apps/services".into(), new).await;
     assert_eq!(s, StatusCode::CREATED, "{svc}");
     let id = svc["id"].as_str().unwrap().to_string();

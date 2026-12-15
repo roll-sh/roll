@@ -233,29 +233,45 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
   }, [review.reviews, me, head]);
   const [since, setSince] = useState(false);
   const [sinceDiff, setSinceDiff] = useState<Compare | null>(null);
+  const [sinceError, setSinceError] = useState<string | null>(null);
+  // By name and ids, never the objects: the repo is read again every few seconds and the reviews on
+  // every event, and a diff fetched again redraws (its scroll, folds and find gone).
+  const repoName = repo?.full_name;
+  const reviewedHead = reviewed?.head;
+  // Nothing newer to compare with (reviewed again, at this head): the whole diff, and so after the next push too.
+  useEffect(() => {
+    if (!reviewedHead) setSince(false);
+  }, [reviewedHead]);
   useEffect(() => {
     setSinceDiff(null);
-    if (!since || !repo || !reviewed || !head) return;
+    setSinceError(null);
+    if (!since || !repoName || !reviewedHead || !head) return;
     let alive = true;
-    codeApi.compareTrees(repo.full_name, reviewed.head, head).then(
+    codeApi.compareTrees(repoName, reviewedHead, head).then(
       (d) => alive && setSinceDiff(d),
-      (e) => alive && setDiffError(e instanceof Error ? e.message : String(e)),
+      (e) => alive && setSinceError(e instanceof Error ? e.message : String(e)),
     );
     return () => {
       alive = false;
     };
-  }, [since, repo, reviewed, head]);
+  }, [since, repoName, reviewedHead, head]);
+  // The since view's threads: its files' new side only (their lines are the head's), kept the
+  // same array while nothing changes (the diff re-reads what it's handed).
+  const sinceThreads = useMemo(() => {
+    const paths = new Set((sinceDiff?.files ?? []).map((f) => f.path));
+    return (review.threads ?? []).filter((t) => t.side === "new" && paths.has(t.path));
+  }, [review.threads, sinceDiff]);
   useEffect(() => {
-    if (!repo || !base || !head) return;
+    if (!repoName || !base || !head) return;
     let alive = true;
-    codeApi.compare(repo.full_name, base, head).then(
+    codeApi.compare(repoName, base, head).then(
       (d) => alive && (setDiff(d), setDiffError(null)),
       (e) => alive && setDiffError(e instanceof Error ? e.message : String(e)),
     );
     return () => {
       alive = false;
     };
-  }, [repo, base, head]);
+  }, [repoName, base, head]);
 
   const crumb = repoCrumb(fullName, <span className="font-mono">{change ? `#${change.number}` : id}</span>);
 
@@ -494,6 +510,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
             )}
             {c.state === "open" && c.queue?.state === "ejected" && c.queue.error && <EjectedNote reason={c.queue.error} output={c.queue.output ?? null} />}
             {conflict && c.state !== "landed" && <ConflictNote paths={conflict.paths} head={conflict.head} branch={r.default_branch} />}
+            {!conflict && c.state === "open" && diff && <BehindNote repo={r.full_name} head={c.head} branch={r.default_branch} diff={diff} />}
             <ChangeAgent repo={r.full_name} number={c.number} conflict={!!conflict && c.state !== "landed" && c.state !== "closed"} />
 
             {/* The diff and the talk about it take the room; everything that decides whether it lands is one rail. */}
@@ -556,8 +573,17 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                         </div>
                       )}
                       {since && reviewed ? (
-                        sinceDiff ? (
-                          <DiffViewer files={sinceDiff.files} review={diffReview} viewedScope={c.id} at={repo ? { repo: repo.full_name, rev: sinceDiff.head } : undefined} />
+                        sinceError ? (
+                          <p className="text-[13px] text-danger">{sinceError}</p>
+                        ) : sinceDiff ? (
+                          // Its own Viewed marks (a file's patch here isn't the whole diff's), and only
+                          // the threads on its files' new side (their lines are the head's).
+                          <DiffViewer
+                            files={sinceDiff.files}
+                            review={{ ...diffReview, threads: sinceThreads }}
+                            viewedScope={`${c.id}:since`}
+                            at={repo ? { repo: repo.full_name, rev: sinceDiff.head } : undefined}
+                          />
                         ) : (
                           <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading what changed since your review…" /></div>
                         )
@@ -617,7 +643,8 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                 </Sheet>
               </div>
 
-              <aside className={`${sheet} divide-y divide-line`}>
+              {/* In view all the way down a long diff (under the page's header), scrolling on its own when taller than the window. */}
+              <aside className={`${sheet} divide-y divide-line lg:sticky lg:top-14 lg:max-h-[calc(100svh-4.5rem)] lg:overflow-y-auto lg:overscroll-contain`}>
                 {blockers.length > 0 && c.state !== "landed" && c.state !== "closed" && (
                   <Part title={queuePolicy ? "Before it can queue" : "Before it can land"}>
                     <BlockerList
@@ -797,6 +824,61 @@ function ConflictNote({ paths, head, branch }: { paths: string[]; head: string; 
         <span className="font-mono text-muted">git fetch &amp;&amp; git rebase origin/{branch}</span>, resolve the conflicts and push it again. The new
         revision can land.
       </p>
+    </div>
+  );
+}
+
+/**
+ * Before landing (GitHub's "This branch is out-of-date"): how far the default branch has moved on
+ * since this pull request left it, and the files both changed, where landing may conflict (roll
+ * merges each file three ways: lines apart still merge).
+ */
+function BehindNote({ repo, head, branch, diff }: { repo: string; head: string; branch: string; diff: Compare }) {
+  const [moved, setMoved] = useState<Compare | null>(null);
+  useEffect(() => {
+    setMoved(null);
+    let alive = true;
+    // What the default branch changed since the two parted: its side, from the pull request's head
+    // (the pull request's own base is where it left the branch, never behind it: its count is there).
+    codeApi.compare(repo, head, branch).then(
+      (m) => alive && setMoved(m),
+      () => {},
+    );
+    return () => {
+      alive = false;
+    };
+  }, [repo, head, branch]);
+  if (!moved || moved.changesets.length === 0) return null;
+  const mine = new Set(diff.files.map((f) => f.path));
+  const both = moved.files.filter((f) => mine.has(f.path)).map((f) => f.path);
+  const count = moved.changesets.length;
+  const behind: number | null = moved.changesets_truncated ? null : count;
+  return (
+    <div className="rise mt-4 rounded-xl border border-line bg-panel px-4 py-3 text-[13px]">
+      <p className="flex items-center gap-2 text-muted">
+        <GitMergeConflict className="size-4 text-subtle" />
+        <span>
+          <span className="font-mono text-fg">{branch}</span> has {count.toLocaleString("en-US")}
+          {behind === null ? " or more" : ""} newer changeset{count === 1 ? "" : "s"}
+          {both.length ? (
+            <>
+              ; both changed {both.length} file{both.length === 1 ? "" : "s"}, where landing may conflict (lines apart still merge).
+            </>
+          ) : moved.files_truncated || diff.files_truncated ? (
+            "."
+          ) : (
+            <>, none in this pull request&apos;s files.</>
+          )}
+        </span>
+      </p>
+      {both.length > 0 && (
+        <ul className="mt-2 space-y-0.5 font-mono text-[12px] text-muted">
+          {both.slice(0, 20).map((p) => (
+            <li key={p}>{p}</li>
+          ))}
+          {both.length > 20 && <li className="font-sans text-subtle">and {both.length - 20} more</li>}
+        </ul>
+      )}
     </div>
   );
 }

@@ -78,10 +78,11 @@ pub fn check_env(service: &str, env: &str) -> Result<()> {
 }
 
 /// Whether a service named `name` may be made, or a service renamed to it, by this request:
-/// an `mcp-` one only by the gateway.
+/// an `mcp-` one only by the gateway. Nothing is registered for that name yet, so the refusal
+/// says how to register a server, not how to change one.
 pub fn may_make(ext: &Extensions, name: &str) -> Result<()> {
     if is_mcp_service(name) && ext.get::<Gateway>().is_none() {
-        return Err(refused(&format!("a service named {PREFIX}… is a stdio MCP server's: it")));
+        return Err(Error::Forbidden(format!("names starting {PREFIX} are stdio MCP servers': register one with POST /v1/mcp/upstreams {{stdio}}, or choose another name")));
     }
     Ok(())
 }

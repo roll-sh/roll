@@ -2,7 +2,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Change } from "@/lib/code-api";
+import type { Change, Compare } from "@/lib/code-api";
 import { pendingKey } from "@/lib/review";
 import { api, resetApi } from "@/test/api";
 import { change, fileDiff, info, repo, review, T0, thread, user } from "@/test/fixtures";
@@ -196,5 +196,23 @@ describe("CodeChange: since your review", () => {
     expect(await screen.findByText("src/since.ts")).toBeInTheDocument();
     await u.click(screen.getByRole("radio", { name: "All changes" }));
     expect(screen.queryByText("src/since.ts")).toBeNull();
+  });
+});
+
+describe("CodeChange: behind the default branch", () => {
+  it("says how far main moved on and the files both changed, before landing", async () => {
+    const side = (over: Partial<Compare>): Compare => ({ base: "", head: "", behind: 0, files: [], merge_base: "cs_base000000", merge_base_missing: null, changesets: [], changesets_truncated: false, files_total: 1, files_truncated: false, ...over });
+    // As the server answers: the pull request's own compare is never behind (its base is where it
+    // left main); main's side since then holds the newer changesets.
+    const landed = (id: string) => ({ id, message: "m", author: { name: "a", email: "a@x", time: T0 }, generation: 1, parents: [], git_commit: null, files_changed: 1 }) as unknown as Compare["changesets"][number];
+    api.compare.mockImplementation(
+      async (_repo: string, base: string) =>
+        (base === "cs_base000000"
+          ? side({ base, head: "cs_head000000", behind: 0, files: [fileDiff()] })
+          : side({ base, head: "cs_main", behind: 0, changesets: [landed("cs_m1"), landed("cs_m2")], files: [fileDiff(), fileDiff({ path: "README.md" })], files_total: 2 })),
+    );
+    await openChange();
+    expect(await screen.findByText(/has 2 newer changesets; both changed 1 file/)).toBeInTheDocument();
+    expect(api.compare).toHaveBeenCalledWith("acme/web", "cs_head000000", "main");
   });
 });
