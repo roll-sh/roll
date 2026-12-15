@@ -2541,7 +2541,9 @@ fn counts_over_displaced_rows_inner() {
         ["[Bool(true)]"]
     );
     let counts = ["SELECT count(*) FROM f"];
-    let full = "SELECT id, g, x, t FROM f";
+    // (Every row, through a filter stored-value comparisons don't decide: a scan with no filter
+    // hands its rows to the client serially, not through the chunks.)
+    let full = "SELECT id, g, x, t FROM f WHERE t LIKE 'f%'";
     let check = |s: &mut Session, what: &str| {
         s.query("SET max_parallel_workers_per_gather = 0").unwrap();
         let serial: Vec<Vec<String>> = counts.iter().map(|q| out(s, q)).collect();
