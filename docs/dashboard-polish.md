@@ -2333,6 +2333,27 @@ The twenty-second review (of #2723-#2724, and a pass over repo browsing) found, 
   commit section as an edit: straight to the branch, or a pull request on the default branch.
 - An edit's "Preview changes" shows its diff against the file as read, in the diff view
   (`toPatch` in `lib/diff.ts` makes `diffLines`' rows a patch with three lines of context).
+
+## The twenty-fifth review's fixes (#R25)
+
+- Shift+Tab with the caret in a line's indent selected the whole file (the selection's end went
+  before its start), so the next key replaced it: the caret stays a caret on its line. A tab unit
+  outdents spaces by up to four.
+- A followed file's history two pages past a rename went back to the new name (the API leaves out
+  `cursor_path` when it hasn't changed): the older name carries on.
+- "Preview changes" compares only what's between the lines both versions share (a one-line edit
+  of a 2,500-line file showed as every line replaced: the LCS gives up past 2,000 by 2,000), and
+  without the final newline (a phantom last line; adding or taking it away is said instead). The
+  text box stays while the preview shows, so its undo, caret and scroll do too.
+- The gap row after the last change was an empty bar wherever nothing can be expanded (a
+  preview, a submodule): it's marked only where a file can be read (`canExpand`), find too.
+- The README highlight cache counted a concurrent render's entry twice, and emptied itself.
+- The edit page's address keeps its own key (`?new=1`, not a `mode` the router would add), and
+  another file or mode is another editor (nothing typed for one goes to the other).
+- Uploads: a dropped folder is named and left out; a name a folder or link here has is refused.
+- A history page reads only the refs at its changesets (`GET …/refs?at=`, MCP's `list_refs` too):
+  every tag came with every page. A followed rename in a changeset deleting over 2,000 files looks
+  among the same name only.
 ## Next
 
 Ranked by what a person notices first. The top item is in progress.
@@ -2355,24 +2376,28 @@ Ranked by what a person notices first. The top item is in progress.
    - PDF, CSV, notebooks and video get "binary"; an SVG has no source view.
    - Single-child folders aren't folded (`src/main/java/com/acme`); a submodule row is plain text.
    - No fork for a reader of a public repo; clone is HTTPS only.
-3. **The twenty-fourth review's rest** (#2746-#2759): a history filter by `since` reads on to the
+3. **The twenty-fifth review's rest** (#2760-#2765): a rename with edits ends a file's history
+   (exact renames only); a new file and Markdown have no preview; the editor's view switch has no
+   arrow keys; delete mode doesn't guard a typed message; opening the editor runs the folder's
+   last-change scan it doesn't use.
+4. **The twenty-fourth review's rest** (#2746-#2759): a history filter by `since` reads on to the
    root (author times needn't fall along history); `#N` links whether or not it exists, and a
    mirrored host's `(#1234)` names roll's 1234; the editor has no rename or line numbers; `/commits/feature/x` reads a slash branch as `feature`.
-4. **The twenty-third review's rest** (#2734-#2745): a squash-merged pull request's changeset has
+5. **The twenty-third review's rest** (#2734-#2745): a squash-merged pull request's changeset has
    no "Landed from" (no head to find it by: the host's merge commit isn't stored); `/raw/…`,
    `/issues/new` and `/actions` from GitHub are 404s; expanding keeps no scroll anchor; the git id
    button's "copied" isn't announced.
-5. **The twenty-second review's rest** (#2723-#2724): a failed review-file read has no test (blob
+6. **The twenty-second review's rest** (#2723-#2724): a failed review-file read has no test (blob
    reads have no fault hook to make one fail); "Owned by" links names no roll owner may have;
    `RepoIndex::lookup` repeats `definitions` and `references`' SQL; the touch button hides on a
    sideways pan too.
-6. **The twenty-first review's rest** (#2716-#2721):
+7. **The twenty-first review's rest** (#2716-#2721):
    - Names outside ASCII: the index reads only ASCII names (`[A-Za-z_$][A-Za-z0-9_$]*`), so the
      lookup stays ASCII until the index reads any script's (a rebuild of every index).
-7. **The twentieth review's rest** (#2699-#2711), most harmful first:
+8. **The twentieth review's rest** (#2699-#2711), most harmful first:
    - The symbol panel answers only for the default branch (a change's head or an old tag shows the
      default branch's places, saying so).
-8. **The nineteenth review's rest** (#2680-#2697), most harmful first:
+9. **The nineteenth review's rest** (#2680-#2697), most harmful first:
    - A file windowed past 2,000 lines can't be selected whole (⌘A copies what's drawn): Copy is
      the way, and says so nowhere.
    - "Unrelated" histories on a repo past 200,000 changesets read as too far apart, and a first
@@ -2382,27 +2407,27 @@ Ranked by what a person notices first. The top item is in progress.
      is a guess (22 px) rather than a measured row; a long file's server page holds its first 128
      lines only.
    - Renames with edits (under 100% similar) still read as a delete and an add.
-9. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
+10. **The eighteenth review's rest** (#2675-#2677 against GitHub, GitLab and Sourcegraph), most
    harmful first:
    - Blame's way back leads to a "binary" page when the older file was.
    - Compare: the list is first-parent only (a merge of 40 reads as one); the branches page has no ahead and behind (a
      walk per branch: wants a cached count).
-10. **The seventeenth review's rest**, most harmful first:
+11. **The seventeenth review's rest**, most harmful first:
    - Blame on a phone takes 224 px of 375; a range needs shift or a drag (no touch).
-11. **The twelfth review's rest**, most harmful first:
+12. **The twelfth review's rest**, most harmful first:
    - Completeness: link cards for text in scripts Geist lacks (CJK, Arabic, Devanagari…), which
      draw as boxes.
-12. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
+13. **Calls still without a button:** none a person reaches for. The scan's rest are runners' and
    agents' (`createChange`, `heartbeat`, `postStatus`, `reportCheck`, `writeChangeset`), the
    operator's (`setTerms`, `accountStatement`, `rotateDataKey`), the apps thread's (`dataCopy*`),
    or used by the CLI's flows (`valuesDelta`, `unstored`, `ensureEnvironment`). Every contract
    route a person reaches for has a client now (#2447).
-13. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
+14. **Postgres:** password rotation (pg-control has no route) and a pooled connection choice
    (pooling is #2317).
-14. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
+15. **Other threads' dashboard work as it lands.** On the e2e rolld (rebuilt from main 986ba54680):
    `pv-restart.sh` under `systemd-run … -p MemoryHigh=6G -p MemoryMax=8G`, stopped with the
    dashboard when the drive ends; a signed-in person is `/tmp/polish-tour/{invite,accept}.mjs`.
-15. Left as they are, with the reasons: generated notes saved as a release's body keep no outside
+16. Left as they are, with the reasons: generated notes saved as a release's body keep no outside
    mark (`list_releases` returns them as a writer's text: a writer chose to publish them, as on
    GitHub); a published release's watchers are told inside the
    publishing write (at most 1,000 rows, each a select and an upsert: bounded, and the rows can't
@@ -2412,7 +2437,7 @@ Ranked by what a person notices first. The top item is in progress.
    borrowing tasks' `ui.tsx` (Drawer, `iconBtn`, `LoadMore`, `Spinner`) and with it `tasks-api`
    (6 KiB) on a bucket; ⌘K putting a service ahead of the Services page for "services" (it ranks
    the same way for every kind).
-16. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
+17. Also left as they are: the agents page, 2,185 KiB (713 gzipped), the heaviest by
    far: Base UI 194 KiB and the motion library 126 beyond Home, which its design calls for
    (docs/code/agents-design.md; the agents thread's); `agents-api` on every page (21 KiB, mostly the
    stream decoders the agents row needs; the agents thread's file, regenerated with its fixtures),

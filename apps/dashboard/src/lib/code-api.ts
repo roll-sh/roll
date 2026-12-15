@@ -2181,7 +2181,8 @@ export function createCodeApi(
     /** Moves the repo to another owner the caller manages (an org, docs/orgs.md); its old URL redirects. */
     transferRepo: (repo: string, owner: string) => call<Repo>("POST", `${rp(repo)}/transfer`, { owner }),
 
-    refs: (repo: string) => call<Ref[]>("GET", `${rp(repo)}/refs`),
+    /** `at`: only the refs at these changesets (200 at most). */
+    refs: (repo: string, at?: string[]) => call<Ref[]>("GET", `${rp(repo)}/refs${at ? qs({ at: at.join(",") }) : ""}`),
     tree: (repo: string, rev: string, path = "") => call<Tree>("GET", `${rp(repo)}/tree/${enc(rev)}/${filePath(path)}`),
     /** Raw file bytes; fetch it directly or link to it. */
     blobUrl: (repo: string, rev: string, path: string) => `${base}${rp(repo)}/blob/${enc(rev)}/${filePath(path)}`,

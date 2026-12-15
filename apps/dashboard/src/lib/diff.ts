@@ -198,9 +198,10 @@ function mayGoOn(lines: Line[]): boolean {
 }
 
 /** A file's rows as the diff shows them: expanded from its new text when read, whitespace hidden when asked. */
-export function fileLines(patch: string, exp: Expansion | null, quiet: boolean): Line[] {
+export function fileLines(patch: string, exp: Expansion | null, quiet: boolean, expandable = false): Line[] {
   const parsed = parsePatch(patch);
-  const lines = !exp ? expandSome(parsed, null) : exp.reveal === "all" ? expandAll(parsed, exp.text) : expandSome(parsed, exp.text, exp.reveal);
+  // Not expandable (no file to read: a preview, a submodule): its gaps aren't marked at all.
+  const lines = !exp ? (expandable ? expandSome(parsed, null) : parsed) : exp.reveal === "all" ? expandAll(parsed, exp.text) : expandSome(parsed, exp.text, exp.reveal);
   return quiet ? hideWhitespace(lines) : lines;
 }
 
@@ -260,11 +261,25 @@ export function splitRows(lines: Line[]): [Side, Side][] {
  * one added.
  */
 export function diffLines(a: string, b: string, limit = 4_000_000): Line[] {
-  const x = a.split("\n");
-  const y = b.split("\n");
+  const xs = a.split("\n");
+  const ys = b.split("\n");
+  // The lines both start and end with are unchanged: the comparison is only of what's between
+  // (an edit of a long file is a few lines, not its length squared).
+  let head = 0;
+  while (head < xs.length && head < ys.length && xs[head] === ys[head]) head++;
+  let tail = 0;
+  while (tail < xs.length - head && tail < ys.length - head && xs[xs.length - 1 - tail] === ys[ys.length - 1 - tail]) tail++;
+  const before = xs.slice(0, head).map((t, k): Line => ({ kind: "ctx", text: t, old: k + 1, new: k + 1 }));
+  const after = xs.slice(xs.length - tail).map((t, k): Line => ({ kind: "ctx", text: t, old: xs.length - tail + k + 1, new: ys.length - tail + k + 1 }));
+  const mid = diffMiddle(xs.slice(head, xs.length - tail), ys.slice(head, ys.length - tail), head, limit);
+  return [...before, ...mid, ...after];
+}
+
+/** The longest-common-subsequence rows of two runs of lines, numbered from `at` (both sides). */
+function diffMiddle(x: string[], y: string[], at: number, limit: number): Line[] {
   const n = x.length;
   const m = y.length;
-  if (n * m > limit) return [...x.map((t, i): Line => ({ kind: "del", text: t, old: i + 1, new: null })), ...y.map((t, j): Line => ({ kind: "add", text: t, old: null, new: j + 1 }))];
+  if (n * m > limit) return [...x.map((t, i): Line => ({ kind: "del", text: t, old: at + i + 1, new: null })), ...y.map((t, j): Line => ({ kind: "add", text: t, old: null, new: at + j + 1 }))];
   // lcs[i][j]: the common lines of x[i..] and y[j..].
   const lcs = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
   for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) lcs[i][j] = x[i] === y[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
@@ -272,9 +287,9 @@ export function diffLines(a: string, b: string, limit = 4_000_000): Line[] {
   let i = 0;
   let j = 0;
   while (i < n || j < m) {
-    if (i < n && j < m && x[i] === y[j]) out.push({ kind: "ctx", text: x[i], old: ++i, new: ++j });
-    else if (i < n && (j === m || lcs[i + 1][j] >= lcs[i][j + 1])) out.push({ kind: "del", text: x[i], old: ++i, new: null });
-    else out.push({ kind: "add", text: y[j], old: null, new: ++j });
+    if (i < n && j < m && x[i] === y[j]) out.push({ kind: "ctx", text: x[i], old: at + ++i, new: at + ++j });
+    else if (i < n && (j === m || lcs[i + 1][j] >= lcs[i][j + 1])) out.push({ kind: "del", text: x[i], old: at + ++i, new: null });
+    else out.push({ kind: "add", text: y[j], old: null, new: at + ++j });
   }
   return out;
 }

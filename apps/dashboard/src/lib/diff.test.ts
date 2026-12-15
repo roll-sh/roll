@@ -117,6 +117,18 @@ describe("expandSome", () => {
   });
 });
 
+describe("diffLines on a long file", () => {
+  it("compares only what's between the lines both share (a one-line edit of 3,000 lines)", () => {
+    const a = Array.from({ length: 3000 }, (_, i) => `l${i + 1}`).join("\n");
+    const rows = diffLines(a, a.replace("l1500\n", "L1500\n"));
+    expect(rows.filter((r) => r.kind !== "ctx").map((r) => [r.kind, r.old, r.new, r.text])).toEqual([
+      ["del", 1500, null, "l1500"],
+      ["add", null, 1500, "L1500"],
+    ]);
+    expect(rows.at(-1)).toMatchObject({ kind: "ctx", old: 3000, new: 3000 });
+  });
+});
+
 describe("toPatch", () => {
   it("makes an edit's rows a patch a diff view reads back the same", () => {
     const a = Array.from({ length: 20 }, (_, i) => `l${i + 1}`).join("\n");

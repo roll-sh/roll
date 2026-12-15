@@ -60,7 +60,8 @@ export function tabEdit(text: string, start: number, end: number, unit: string, 
   const stop = text.indexOf("\n", last);
   const to = stop === -1 ? text.length : stop;
   const lines = text.slice(from, to).split("\n");
-  const width = unit === "\t" ? 1 : unit.length;
+  // Outdenting spaces takes off as many as the unit is wide (a tab: four).
+  const width = unit === "\t" ? 4 : unit.length;
   const changed = lines.map((l) => {
     if (!out) return l ? unit + l : l;
     if (l.startsWith("\t")) return l.slice(1);
@@ -68,10 +69,12 @@ export function tabEdit(text: string, start: number, end: number, unit: string, 
     return l.slice(Math.min(spaces, width));
   });
   const insert = changed.join("\n");
-  // The first line's shift moves the selection's start; the end moves by everything.
+  // The first line's shift moves the selection's start (never before its line); the end moves by
+  // everything, never before the start: a caret stays a caret.
   const firstShift = changed[0].length - lines[0].length;
   const a = Math.max(from, start + firstShift);
-  return { from, to, insert, select: [start === end ? a : a, end + (insert.length - (to - from))] };
+  const b = start === end ? a : Math.max(a, end + (insert.length - (to - from)));
+  return { from, to, insert, select: [a, b] };
 }
 
 /** A new file's path from its folder and the name typed (which may hold folders: `docs/a.md`), or why not. */
@@ -102,11 +105,14 @@ export function toBase64(bytes: Uint8Array): string {
   return btoa(s);
 }
 
-/** Why a set of uploads can't go (too big, or a name a folder can't hold), or null. */
-export function uploadProblem(files: { name: string; size: number }[]): string | null {
+/** Why a set of uploads can't go (too big, a name a folder can't hold, or one a folder or link here
+ *  has: a file can't take its place), or null. */
+export function uploadProblem(files: { name: string; size: number }[], here: { name: string; kind: string }[] = []): string | null {
   const big = files.find((f) => f.size > UPLOAD_FILE_MAX);
   if (big) return `${big.name} is over 25 MB: add it from a checkout.`;
   if (files.reduce((n, f) => n + f.size, 0) > UPLOAD_MAX) return "Together they're over 40 MB: add them in parts, or from a checkout.";
-  const bad = files.find((f) => "why" in newFilePath("", f.name));
-  return bad ? `${bad.name} can't be a file's name here.` : null;
+  const bad = files.find((f) => f.name !== f.name.trim() || "why" in newFilePath("", f.name));
+  if (bad) return `${bad.name} can't be a file's name here.`;
+  const taken = files.find((f) => here.some((e) => e.name === f.name && e.kind !== "file"));
+  return taken ? `There's a folder or link called ${taken.name} here: a file can't take its place.` : null;
 }
