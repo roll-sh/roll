@@ -1598,7 +1598,7 @@ enum Step {
     Noop,
     /// A delete of the destination document (`ctx.op = 'delete'`).
     Delete { index: String, id: String, routing: Option<String> },
-    Index { index: String, id: String, generated_id: bool, args: WriteArgs, source: Bytes },
+    Index { index: String, id: String, generated_id: bool, args: Box<WriteArgs>, source: Bytes },
 }
 
 /// The [`Step`] of one document read by a reindex.
@@ -1656,7 +1656,7 @@ fn reindex_step(ctx: &Ctx<'_>, p: &ReindexPlan, d: &SourceDoc) -> EsResult<Step>
         args.version_type = Some(vt);
         args.version = Some(version);
     }
-    Ok(Step::Index { index, id, generated_id, args, source: src })
+    Ok(Step::Index { index, id, generated_id, args: Box::new(args), source: src })
 }
 
 /// A batch's writes, authorized as the items of the bulk request a reindex sends for it as its
@@ -1737,7 +1737,7 @@ async fn reindex_write(ctx: &Ctx<'_>, p: &ReindexPlan, step: Step, denied: Optio
             }
             return Ok(Flow::Next);
         }
-        Step::Index { index, id, generated_id, args, source } => (index, id, generated_id, args, source),
+        Step::Index { index, id, generated_id, args, source } => (index, id, generated_id, *args, source),
     };
     let checked = match (denied, write::resolve_existing(&ctx.state(), &index)) {
         (Some(e), _) => Err(e),
