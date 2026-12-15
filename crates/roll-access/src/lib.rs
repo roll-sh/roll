@@ -119,6 +119,9 @@ impl IntoResponse for Error {
                 let status = if *code == "invalid_client" { StatusCode::UNAUTHORIZED } else { StatusCode::BAD_REQUEST };
                 return (status, [("cache-control", "no-store")], Json(serde_json::json!({ "error": code, "error_description": desc }))).into_response();
             }
+            // A write a read region's replica can't make (an `ask`'s approval, a consumed pass…):
+            // the region's layer sends the request to the home, which can.
+            Error::Db(code_sql::Error::ReadOnly(_)) => return crate::evaluate::to_home(),
             Error::Db(_) | Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
             Error::Code(status, code, _) => (StatusCode::from_u16(*status).unwrap_or(StatusCode::FORBIDDEN), *code),
         };

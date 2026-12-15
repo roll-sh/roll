@@ -40,6 +40,13 @@ CREATE TABLE IF NOT EXISTS audit_spool_regions (
     state TEXT,
     retired TEXT
 );
+CREATE TABLE IF NOT EXISTS audit_spool_marks (
+    region TEXT NOT NULL,
+    node TEXT NOT NULL,
+    batch INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (region, node)
+);
 ";
 
 /// The home's side of read regions' spools on this node: each region's state after the last merge
@@ -92,8 +99,36 @@ impl Store {
         let _ = self.spool.set(writer);
     }
 
-    /// A read region: an audit row to the spool. Without one it's dropped (warned once): the
-    /// replica can't hold it, and waiting would hold the request.
+    /// Whether this node is a read region's with no spool: the gate sends every request home,
+    /// since it couldn't keep the request's audit row ([`crate::evaluate`]).
+    pub(crate) fn unspooled(&self) -> bool {
+        self.db.is_read_only() && self.spool.get().is_none()
+    }
+
+    /// The home: a read region's node stored `batch` of its run `node` (its beacon ask said so):
+    /// kept as the run's high-water mark, which only rises. Every number at or below it that
+    /// isn't in the spool is a gap ([`roll_region::spool::Sink::high_water`]).
+    pub fn note_spool_mark(&self, region: &str, node: &str, batch: u64) -> crate::Result<()> {
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            c.execute(
+                "INSERT INTO audit_spool_marks (region, node, batch, at) VALUES (?, ?, ?, ?) ON CONFLICT (region, node) DO UPDATE SET batch = excluded.batch, at = excluded.at WHERE audit_spool_marks.batch < excluded.batch",
+                params![region, node, batch as i64, now],
+            )
+            .map(drop)
+        })?;
+        Ok(())
+    }
+
+    /// The home: how far `region`'s run `node` is merged (0: none of it yet).
+    pub fn spool_merged(&self, region: &str, node: &str) -> crate::Result<u64> {
+        let b: Option<i64> = self.db.read(|c| c.query_row("SELECT batch FROM audit_spool_cursors WHERE region = ? AND node = ?", params![region, node], |r| r.get(0)).optional())?;
+        Ok(b.unwrap_or(0).max(0) as u64)
+    }
+
+    /// A read region: an audit row to the spool. Without one it isn't kept: the gate sent the
+    /// request home instead ([`Store::unspooled`]); a row only roll writes (a decoy's, from a
+    /// request the home answers anyway) is warned of once.
     pub(crate) fn spool_audit(&self, e: &AuditEvent) {
         match self.spool.get() {
             Some(w) => {
@@ -103,7 +138,7 @@ impl Store {
             }
             None => {
                 static WARNED: std::sync::Once = std::sync::Once::new();
-                WARNED.call_once(|| tracing::warn!("a read region with no spool (ROLL_REGION_SPOOL): the gate's audit rows here aren't kept"));
+                WARNED.call_once(|| tracing::warn!("a read region with no spool (ROLL_REGION_SPOOL): requests go to the home, and an audit row written here isn't kept"));
             }
         }
     }
@@ -221,6 +256,11 @@ impl roll_region::spool::Sink for Sink<'_> {
     fn cursors(&self, region: &str) -> Result<std::collections::BTreeMap<String, roll_region::spool::Cursor>, String> {
         let rows: Vec<(String, i64, String)> = self.0.db.read(|c| c.query("SELECT node, batch, hash FROM audit_spool_cursors WHERE region = ?", [region], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))).map_err(|e| e.to_string())?;
         Ok(rows.into_iter().map(|(node, batch, hash)| (node, roll_region::spool::Cursor { batch: batch.max(0) as u64, hash })).collect())
+    }
+
+    fn high_water(&self, region: &str) -> Result<BTreeMap<String, u64>, String> {
+        let rows: Vec<(String, i64)> = self.0.db.read(|c| c.query("SELECT node, batch FROM audit_spool_marks WHERE region = ?", [region], |r| Ok((r.get(0)?, r.get(1)?)))).map_err(|e| e.to_string())?;
+        Ok(rows.into_iter().map(|(node, batch)| (node, batch.max(0) as u64)).collect())
     }
 
     fn append(&self, region: &str, from: Option<&roll_region::spool::Cursor>, batch: &roll_region::spool::Batch) -> Result<(), String> {

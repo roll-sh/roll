@@ -811,6 +811,28 @@ pub fn read_only_server(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether the server at `url` is a standby replaying another's WAL (`pg_is_in_recovery()`): a
+/// read region's replica must be one, or what it serves isn't the home's.
+pub fn in_recovery(url: &str) -> Result<bool> {
+    let (config, tls) = pg_config(url, None)?;
+    Ok(run(async move {
+        let client = match tls {
+            Some(t) => {
+                let (client, conn) = config.connect(t).await?;
+                tokio::spawn(conn);
+                client
+            }
+            None => {
+                let (client, conn) = config.connect(NoTls).await?;
+                tokio::spawn(conn);
+                client
+            }
+        };
+        let row = client.query_one("SELECT pg_is_in_recovery()", &[]).await?;
+        Ok::<bool, tokio_postgres::Error>(row.get(0))
+    })?)
+}
+
 pub(crate) fn is_read_only_server(url: &str) -> bool {
     let servers = read_only_servers().lock();
     !servers.is_empty() && pg_config(url, None).is_ok_and(|(config, _)| servers.contains(&server_key(&config)))

@@ -532,6 +532,15 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         let url = args.code.cluster.system_database.as_deref().filter(|u| !u.trim().is_empty());
         let url = url.ok_or_else(|| anyhow::anyhow!("a read region ({}) serves from its replica of the system database: set ROLL_SYSTEM_DATABASE to it", r.me))?;
         code_sql::read_only_server(url)?;
+        // A replica that isn't a standby (a copy, or the home's own primary by mistake) serves what
+        // the home never wrote, or what it could write and the home never sees.
+        if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+            anyhow::ensure!(
+                code_sql::in_recovery(url).map_err(|e| anyhow::anyhow!("a read region's system database ({}): {e}", r.me))?,
+                "a read region ({}) serves from a physical standby of the home's system database: ROLL_SYSTEM_DATABASE answers pg_is_in_recovery() false",
+                r.me
+            );
+        }
         info!(region = %r.me, home = %r.home, "a read region: roll secrets' metadata from the replica, everything else forwarded to the home");
     }
     // roll packages' owners are roll code's (docs/packages/README.md).
@@ -1119,7 +1128,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         None => None,
     };
     if let Some(r) = regions.as_ref().filter(|r| r.is_home()) {
-        router = router.merge(region::beacon_routes(secrets.clone(), r.me.clone()));
+        router = router.merge(region::beacon_routes(secrets.clone(), access.clone(), r.me.clone()));
         region::beat(secrets.clone(), cluster.clone());
         // Every read region's spool, merged into the one audit chain per project.
         if let Some(keys) = args.deployment_key() {
@@ -1127,9 +1136,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         }
     }
     // A read region: its reads of values audited through its own spool.
-    if let (Some(r), Some(keys)) = (regions.as_ref().filter(|r| !r.is_home()), args.deployment_key()) {
-        region::start_spools(r, keys, cluster.node_id(), &secrets, &access)?;
-    }
+    let spool_writers = match (regions.as_ref().filter(|r| !r.is_home()), args.deployment_key()) {
+        (Some(r), Some(keys)) => region::start_spools(r, keys, cluster.node_id(), &secrets, &access)?,
+        _ => Vec::new(),
+    };
     // A node that isn't (or no longer is) sealed answers the unseal with nothing to give.
     router = router.merge(roll_secrets::unseal::unsealed_router());
     // roll search's inference endpoints keyed by a project's secret (a sync rotations follow).
@@ -1284,12 +1294,13 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             let (s, a) = (secrets.clone(), access.clone());
             let replica: roll_region::Replica = std::sync::Arc::new(move || s.beacon().map_err(|e| e.to_string()));
             let regional = roll_region::Region::new(r.me.clone(), std::sync::Arc::new(region::Forward::new(r, keys)?), replica)
+                .spools(spool_writers)
                 .client(std::sync::Arc::new(move |req| roll_access::evaluate::client_ip(req, &a.config).map(|ip| ip.to_string())));
             let regional = std::sync::Arc::new(regional);
             regional.spawn();
             router = roll_region::layer(router, regional, region::served).layer(axum::middleware::from_fn(logs::access));
         }
-        (Some(_), Some(keys)) => router = region::accept_hops(router.layer(axum::middleware::from_fn(logs::access)), keys),
+        (Some(r), Some(keys)) => router = region::accept_hops(router.layer(axum::middleware::from_fn(logs::access)), keys, r.regions.clone()),
         _ => router = router.layer(axum::middleware::from_fn(logs::access)),
     }
     if let Some(c) = &code {
